@@ -133,3 +133,48 @@ def test_native_reference_reconciliation_preserves_only_exact_metadata(tmp_path)
         store._commit(state)
     result=store.reconcile(PACK,**OWNER)
     assert result["changes"][0]["status"]=="cancelled"
+
+
+
+@pytest.mark.parametrize("state,expected",[
+    ("never-activated",("authored_package_review_required",409)),
+    ("revoked",("authored_package_review_required",409)),
+    ("lock-held",("capability_pack_lifecycle_busy",503)),
+    ("state-corrupt",("capability_pack_lifecycle_unavailable",503)),
+])
+async def test_task_or_artifact_entry_for_an_unavailable_package_is_typed(tmp_path,monkeypatch,state,expected):
+    # Found by the #1211 native journey: a task made after the exact revoke was a 500 (an uncaught ValueError).
+    # A revoked or inactive package asks for review (409); lifecycle contention or a registry fault is a 503 and
+    # never reads as a review verdict.
+    import fcntl,os
+    from types import SimpleNamespace
+    import src.work_board.authored_packages as authored
+    from src.work_board.repository import BoardError
+    store=CapabilityPackLifecycle(tmp_path/"lifecycle.json")
+    root,manifest=candidate(tmp_path,"1.0.0")
+    if state!="never-activated":
+        digest=install(store,root,manifest)
+    if state=="revoked":
+        revoke=approval(store,manifest,digest,"revoke")
+        store.revoke(PACK,approval_id=revoke,digest=digest,content_digest=digest,authority_digest=manifest.authority_digest,**OWNER)
+    if state=="state-corrupt":
+        store.state_path.write_text("{not json")
+    monkeypatch.setattr(authored,"CapabilityPackLifecycle",lambda:store)
+    entered=[]
+    @authored.stage_package_request
+    async def create(db,request):
+        entered.append(request)
+    request=SimpleNamespace(capability_id=CAP,goal_id="goal-one",goal_revision=1)
+    holder=None
+    if state=="lock-held":
+        # Another open file description holds the exclusive lifecycle lock, as a concurrent writer does.
+        holder=os.open(store.lock_path,os.O_RDWR|os.O_CREAT,0o600)
+        fcntl.flock(holder,fcntl.LOCK_EX)
+    try:
+        with pytest.raises(BoardError) as refused:
+            await create(None,request)
+    finally:
+        if holder is not None:
+            os.close(holder)
+    assert (refused.value.code,refused.value.status_code)==expected
+    assert refused.value.extra["recovery"] and entered==[]

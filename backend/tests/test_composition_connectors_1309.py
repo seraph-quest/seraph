@@ -27,7 +27,7 @@ from src.runtime_plugins.composition import (CONNECTORS_PLUGIN, EXTRA_PLUGIN_FIL
                                              validate_profile)
 from src.runtime_plugins.composition_dump import build_composition_dump, connector_facts, offline_composition_dump
 from src.runtime_plugins.connectors_seam import DOMAIN, available, connectors_seam
-from src.runtime_plugins.cutover import OPERATOR_ONLY_DOMAINS, PROOF_GATED_DOMAINS, cutover_manifest
+from src.runtime_plugins.cutover import PROOF_GATED_DOMAINS, cutover_manifest
 from src.runtime_plugins.ownership import (CAPABILITY_SEAM_DOMAINS, CONNECTORS_DOMAIN, DOMAIN_PROVIDERS,
                                            OPTIONAL_DOMAIN_INTRODUCTIONS, OPTIONAL_DOMAINS)
 from src.runtime_plugins.profiles import (PROFILES, CompositionProfileInvalid, Profile, compose_profile,
@@ -84,9 +84,9 @@ def test_the_row_is_an_optional_capability_seam_last_in_the_capabilities_bundle(
     assert spec == {"id": DOMAIN, "required": False, "dependencies": [], "config": {"providers": {}}}
 
 
-def test_boot_never_cuts_the_seam_over_and_its_inventory_rows_are_its_lifespan_steps():
+def test_boot_cuts_the_seam_over_only_on_its_proof_and_its_inventory_rows_are_its_lifespan_steps():
     entry = next(item for item in cutover_manifest() if item.domain == DOMAIN)
-    assert entry.prerequisites == () and DOMAIN in OPERATOR_ONLY_DOMAINS and DOMAIN not in PROOF_GATED_DOMAINS
+    assert entry.prerequisites == () and DOMAIN in PROOF_GATED_DOMAINS  # #1211: boot cuts it over on its own proof
     owned = {row.key for row in inventory.OWNERS if row.domain == DOMAIN}
     assert owned == {f"src.runtime_plugins.application:_full_services[step=connectors_seam.{step}]" for step in ("begin", "attach", "detach")}
     assert not any(row.target == DOMAIN for row in inventory.GAPS)

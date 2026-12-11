@@ -57,6 +57,57 @@ def group_members(group: int) -> list[str]:
     return [command for _parent, pgid, command in processes().values() if pgid == group]
 
 
+def managed_children(supervisor: int) -> tuple[int, int]:
+    """The supervisor's only two children (#1211): its worker and its plugin tree, as ``(worker, tree)``."""
+    children = {pid: row for pid, row in processes().items() if row[0] == supervisor}
+    trees = [pid for pid, row in children.items() if "dist/src/tree_process.js" in row[2]]
+    assert len(children) == 2 and len(trees) == 1, children
+    (tree,) = trees
+    (worker,) = set(children) - {tree}
+    return worker, tree
+
+
+def check_tree_closed(supervisor: int, tree: int) -> None:
+    """The plugin tree leads its own process group and, on Linux, has the supervisor's closed environment, `/` as
+    its directory, stdin on /dev/null, stdout on the supervisor's stderr, the channel on 3 and 4, and no other
+    open descriptor but Node's own close-on-exec ones."""
+    _parent, group, command = processes()[tree]
+    assert group == tree
+    # Under Node's permission model, with nothing allowed but reading (#1211): no process, thread, addon or write.
+    assert "-permission " in command and "--allow-fs-read=" in command
+    assert not any(flag in command for flag in ("--allow-child-process", "--allow-worker", "--allow-addons",
+                                                "--allow-fs-write", "--allow-wasi"))
+    if sys.platform != "linux":
+        return
+
+    def names(pid: int) -> set[bytes]:
+        return {item.split(b"=", 1)[0] for item in Path(f"/proc/{pid}/environ").read_bytes().split(b"\0") if item}
+
+    assert names(tree) == names(supervisor) and names(tree) <= {b"LANG", b"TZ"}
+    assert os.readlink(f"/proc/{tree}/cwd") == "/"
+    assert all(os.readlink(f"/proc/{tree}/fd/{fd}").startswith("socket:") for fd in (3, 4))
+    assert os.readlink(f"/proc/{tree}/fd/0") == "/dev/null"
+    assert os.readlink(f"/proc/{tree}/fd/1") == os.readlink(f"/proc/{supervisor}/fd/2")
+    assert tree_inherited_descriptors(tree) == []
+
+
+def tree_inherited_descriptors(tree: int) -> list[str]:
+    """The tree's open descriptors beyond stdio and the channel that are not close-on-exec (Linux): what it
+    inherited and kept."""
+    found = []
+    for name in os.listdir(f"/proc/{tree}/fd"):
+        if int(name) in {0, 1, 2, 3, 4}:
+            continue
+        try:
+            info = Path(f"/proc/{tree}/fdinfo/{name}").read_text()
+        except FileNotFoundError:
+            continue  # closed by Node meanwhile
+        flags = next(int(line.split()[1], 8) for line in info.splitlines() if line.startswith("flags:"))
+        if not flags & os.O_CLOEXEC:
+            found.append(name)
+    return found
+
+
 @dataclass
 class Managed:
     process: subprocess.Popen
@@ -94,7 +145,8 @@ class Managed:
         return json.loads(lines[-1])
 
 
-def start(spawned, base: Path, *, name: str = "backend", port: int | None = None, environment=None) -> Managed:
+def start(spawned, base: Path, *, name: str = "backend", port: int | None = None, environment=None,
+          pass_fds: tuple[int, ...] = ()) -> Managed:
     port = port or free_port()
     ready, log = base / f"{name}.ready", base / f"{name}.log"
     environment = environment if environment is not None else backend_environment(base, port)
@@ -102,7 +154,8 @@ def start(spawned, base: Path, *, name: str = "backend", port: int | None = None
         process = spawned.popen(
             [sys.executable, "-I", "-B", str(BACKEND / "managed_entry.py"), "--host", "127.0.0.1", "--port", str(port),
              "--ready-file", str(ready)],
-            cwd=str(BACKEND), env=environment, stdin=subprocess.DEVNULL, stdout=output, stderr=output)
+            cwd=str(BACKEND), env=environment, stdin=subprocess.DEVNULL, stdout=output, stderr=output,
+            pass_fds=pass_fds)
     return Managed(process, ready, log, port)
 
 

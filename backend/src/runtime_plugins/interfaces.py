@@ -19,8 +19,9 @@ A route is served only while its domain is **activated**:
   every request. Losing the child blocks the routes at once; there is no
   cache of an older proof and no timer.
 
-The boot cutover never moves an interface domain (``cutover.OPERATOR_ONLY_DOMAINS``):
-they stay on the legacy Python owner unless an operator moves one explicitly.
+The boot cutover moves an interface domain only on that boot's proof (``cutover.PROOF_GATED_DOMAINS``, #1211):
+without the running tree's proof of the plugin (or with a profile that does not compose it) the
+domain stays on the legacy Python owner.
 
 **The settings interface is never closed by its owner row (D3).** Every
 ``/api/settings/*``, ``/api/user/*`` and ``/api/vault/*`` route, the
@@ -65,9 +66,9 @@ transition) each open socket is closed with the same 1013
 at once (its pending read is woken), a socket running a chat turn after that
 turn sent its final frame. The endpoint sees an ordinary
 ``websocket.disconnect`` and runs its own disconnect path; frames it sends
-after the close have no recipient and are not written. A Cordis child lost
-without a refresh is noticed at the socket's next client message (that
-message is refused by the close, never processed): there is no timer.
+after the close have no recipient and are not written. A lost plugin tree or
+Cordis session stops the worker (#1211), so its sockets close with the process:
+there is no timer.
 
 **A live owner transition drains its domain first (#1353).**
 ``InterfaceGate.transition`` closes admission (new requests answer the typed
@@ -189,7 +190,8 @@ def interface_recovery(reason: str) -> tuple[str, str]:
                 "Cordis runtime (npm ci --prefix runtime/cordis --ignore-scripts, ./manage.sh -e dev cordis build, "
                 "then restart), or roll the domain back to the legacy owner with POST "
                 "/api/runtime/composition/domains/<domain>/owner {\"target\": \"legacy\"} (websocket before http "
-                "before settings); the legacy owner serves the same routes.")
+                "before settings); the legacy owner serves the same routes. That rollback exists only until the legacy "
+                "owner retirement (#1211); after it, start the runtime.")
     if reason.startswith("interface_owner_"):
         return ("finish_owner_transition",
                 "An owner transition of this interface is in progress or blocked; finish it (cutover or rollback) "

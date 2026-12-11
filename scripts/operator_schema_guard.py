@@ -4,7 +4,10 @@ import argparse
 from pathlib import Path
 import sqlite3
 
-SUPPORTED_SCHEMA = 900
+# A workspace with principal columns needs at least the principal schema (900).
+PRINCIPAL_SCHEMA = 900
+# What this runtime reads: up to the #1211 legacy owner retirement marker (``engine.LEGACY_RETIRED_SCHEMA``).
+SUPPORTED_SCHEMA = 901
 
 
 def _connect_read_only(database: Path) -> sqlite3.Connection:
@@ -34,7 +37,7 @@ def check(database: Path, runtime_schema: int = SUPPORTED_SCHEMA) -> None:
     try:
         minimum = db.execute('PRAGMA user_version').fetchone()[0]
         principal_columns = {row[1] for row in db.execute('PRAGMA table_info(operator_sessions)')}
-        required = max(minimum, SUPPORTED_SCHEMA if 'principal_id' in principal_columns else 0)
+        required = max(minimum, PRINCIPAL_SCHEMA if 'principal_id' in principal_columns else 0)
         if required > runtime_schema:
             raise RuntimeError('workspace requires the principal-compatible runtime; stop services and restore a pre-migration backup before downgrade')
     finally:

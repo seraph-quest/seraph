@@ -83,8 +83,8 @@ its owner and is admitted by this seam at its own admitting commit, through
   stored page, so it is not gated.
 
 Not gated: the end-of-day report email (``seraph.scheduler.v1``, SMTP, not
-Gmail). There are no mail agent tools, so no tool list changes. The boot cutover never moves this domain
-(``cutover.OPERATOR_ONLY_DOMAINS``).
+Gmail). There are no mail agent tools, so no tool list changes. The boot cutover moves this domain only
+on that boot's proof (``cutover.PROOF_GATED_DOMAINS``, #1211).
 
 Authority still comes only from ``seraph-trust``: consent, exact approvals, the
 durable job ledger (at-most-once intent and fencing) and the audit trail are

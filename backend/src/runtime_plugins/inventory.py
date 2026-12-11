@@ -89,9 +89,8 @@ PLANNED_SEAMS: Mapping[str | None, str | None] = MappingProxyType({
 # The tracked issue expected to own a gap: an A3.3 slice (#1026 slicing plan)
 # or a capability seam slice (ADR-036 §5). Every gap cites one of these; a new
 # gap needs its issue filed and listed here first.
-GAP_OWNERS = MappingProxyType({
-    "#1211": "A3.3-8 retire the self-starting legacy composition (after the #1210 Node entry)",
-})
+# Empty since #1211 PR B closed the last gap: every finding has an owner or a reason.
+GAP_OWNERS: MappingProxyType[str, str] = MappingProxyType({})
 
 
 @dataclass(frozen=True)
@@ -686,16 +685,7 @@ OWNERS = (*OWNERS,
         f"{_LS}connectors_seam.detach]": "lifespan_step"}),
 )
 
-GAPS: tuple[Gap, ...] = (
-    *_gap(None, None, "#1211",
-          "Python spawns the Cordis child from the composition; the #1210 supervisor starts the worker and #1211 (PR B) removes this host",
-          {"src.runtime_plugins.bridge:CordisHost": "lifecycle_method",
-           # The spawn runs in the shared start body (start and the #1344 deferred restart).
-           "src.runtime_plugins.bridge:CordisHost._start_locked": "subprocess",
-           "src.runtime_plugins.bridge:CordisHost._task": "background_task",
-           f"{_LS}cordis_host.start]": "lifespan_step", f"{_LS}cordis_host.stop]": "lifespan_step",
-           f"{_MO}cordis_host.decline]": "lifespan_step"}),
-)
+GAPS: tuple[Gap, ...] = ()
 
 _BOOTSTRAP = "ADR-036 §1 composition bootstrap: "
 _BRIDGE = "per-call ThreadPoolExecutor(max_workers=1) bridge from a sync tool host to asyncio.run"
@@ -706,6 +696,12 @@ EXCLUSIONS: tuple[Exclusion, ...] = (
                                                    "by browser and research fetches; no seam owns or gates it"),
     }),
     *_excluded("bootstrap", {
+        # #1211 PR B: the managed supervisor runs the plugin tree; the worker's host only opens sessions on its channel.
+        "src.runtime_plugins.bridge:CordisHost": ("lifecycle_method", _BOOTSTRAP + "the worker's session on the supervisor's plugin tree; it starts no tree"),
+        "src.runtime_plugins.bridge:CordisHost._task": ("background_task", _BOOTSTRAP + "that session's frame reader, opening, native callbacks and cleanup"),
+        f"{_LS}cordis_host.start]": ("lifespan_step", _BOOTSTRAP + "opens the session on the supervisor's channel"),
+        f"{_LS}cordis_host.stop]": ("lifespan_step", _BOOTSTRAP + "ends that session with the orderly shutdown"),
+        f"{_MO}cordis_host.decline]": ("lifespan_step", _BOOTSTRAP + "records why a management-only boot opens no session"),
         "src.runtime_plugins.application:compose_application[step=boot_profile]": ("lifespan_step", _BOOTSTRAP + "validates the named profile and patch layers"),
         "src.runtime_plugins.application:compose_application[step=release_profile]": ("lifespan_step", _BOOTSTRAP + "clears the booted profile record"),
         "src.runtime_plugins.application:compose_application[step=_provider_worker]": ("lifespan_step", _BOOTSTRAP + "enters the provider-worker host"),
@@ -722,6 +718,14 @@ EXCLUSIONS: tuple[Exclusion, ...] = (
         f"{_PW}asyncio.to_thread]": ("lifespan_step", _BOOTSTRAP + "shutdown join of tracked threads"),
         "src.runtime_plugins.application:_provider_worker": ("thread", _BOOTSTRAP + "that shutdown join runs on one to_thread call"),
         f"{_LS}run_boot_cutover]": ("lifespan_step", _BOOTSTRAP + "the #1019 boot cutover manifest step"),
+        f"{_LS}app.state.provider_worker.activate_facades]": (
+            "lifespan_step", _BOOTSTRAP + "asks the facades again after the boot cutover moved a facade domain (#1211)"),
+        f"{_LS}prepare_legacy_retirement]": (
+            "lifespan_step", _BOOTSTRAP + "the pre-retirement backup, before any owner moves in this start (#1211 R3)"),
+        f"{_LS}_ensure_unused_vault_key]": (
+            "lifespan_step", _BOOTSTRAP + "the vault key a pre-retirement backup requires, before that backup (#1211 R3)"),
+        f"{_LS}run_legacy_retirement]": (
+            "lifespan_step", _BOOTSTRAP + "the once-only legacy owner retirement after a verified backup (#1211 R2/R3)"),
         f"{_LS}record_env_base_layer]": ("lifespan_step", _BOOTSTRAP + "audits deprecated composition env flags (#1206)"),
         f"{_LS}booted_profile]": ("lifespan_step", _BOOTSTRAP + "reads the booted profile's bundles for interface activation"),
         "src.runtime_plugins.cli:_run_build": ("subprocess process_hook", _BOOTSTRAP + "managed Cordis package build (manage.sh cordis build); its SIGTERM/SIGHUP stop the build group"),
@@ -754,6 +758,9 @@ EXCLUSIONS: tuple[Exclusion, ...] = (
         "src.evals.harness:_browse_webpage_async": ("thread", "deterministic contract harness, not a runtime path"),
         "src.evals.harness:_run_governed_completion_fixture": (
             "thread", "deterministic contract harness, not a runtime path"),
+        # #1211 PR B: bootstrap.js as its own program, for the cli probe diagnostic and the tests; never the application.
+        "src.runtime_plugins.tree_channel:SpawnedTree.open_session": (
+            "subprocess", "one separately run plugin-tree session for cordis probe and tests, never in the application"),
     }),
 )
 

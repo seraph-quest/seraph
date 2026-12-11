@@ -21,7 +21,8 @@ Order, which the design review fixes (items 2, 3, 4 and 7 on #1026):
    Linux sends PDEATHSIG when the forking thread exits.
 4. The frame pipes move off fds 0 and 1 to private non-inheritable
    descriptors, so a later grandchild can neither inject frames nor keep the
-   parent-loss pipe open.
+   parent-loss pipe open. In serving mode the plugin tree's channel on fds 4
+   and 5 (#1211, ``tree_channel``) moves the same way.
 5. Only now are settings (and with them the env file) loaded. The composition
    profile is validated, the worker takes the workspace owner lock and
    activates the mandatory providers first (``ProviderWorker``, #1024).
@@ -123,6 +124,7 @@ EXIT_CODES: Mapping[str, int] = MappingProxyType({
     "workspace_owner_busy": 73,       # another process holds the workspace owner lock
     "workspace_lock_unavailable": 74,  # the lock path is unsafe, unavailable or the root moved
     "hangup": 75,                     # an unrequested SIGHUP that is not PDEATHSIG; orderly, but worker loss
+    "plugin_tree_lost": 77,           # serving mode: the Cordis session on the supervisor's tree was lost, or its channel closed (#1211); orderly
     "mandatory_provider_failed": 78,  # state, authority, audit, tasks or vault failed to activate
 })
 EXIT_EVENT = "seraph_worker_exit"
@@ -817,6 +819,17 @@ def main() -> int:
         parent_watch = _arm_parent_death(parent_pid, hardening)
         try:
             frames_in, frames_out = _detach_stdio()
+            if LAUNCH_FD_ENV in os.environ:
+                from .tree_channel import detach_tree_descriptors
+                # The supervisor always passes its plugin tree's channel; a serving worker without it was not
+                # started by the supervisor (#1211).
+                try:
+                    detached = detach_tree_descriptors()
+                except OSError:
+                    # No private copy of the pair could be made (the first is already closed again).
+                    detached = False
+                if not detached:
+                    raise WorkerExit("invocation_refused", "worker_tree_channel_missing")
             env_names = sorted(os.environ)  # what the parent passed; never the launch record's names
             launch, loop_factory = None, None
             if LAUNCH_FD_ENV in os.environ:

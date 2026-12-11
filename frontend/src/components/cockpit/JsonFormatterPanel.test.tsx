@@ -186,3 +186,32 @@ it.each(["revoke","uninstall"] as const)("keeps retained %s usable with a blocke
  vi.mocked(apiFetch).mockImplementation(async(url)=>{expect(String(url)).toMatch(new RegExp(`/local.time-ledger-summary/${action}$`));return new Response('{}');});
  render(<JsonFormatterPanel {...authoredProps}/>);fireEvent.click(await screen.findByRole("button",{name:"Retry exact authored package request"}));await waitFor(()=>expect(readToolPending(staticKey)).toBeNull());expect(vi.mocked(apiFetch)).toHaveBeenCalledTimes(1);
 });
+
+it.each([
+ ["authored_package_review_required",409,true],
+ ["authored_package_goal_review_stale",409,true],
+ ["capability_pack_lifecycle_busy",503,false],
+ ["capability_pack_lifecycle_unavailable",503,false],
+])("reads the typed refusal of a retained authored create: %s",async(code,status,review)=>{
+ const cap="pack.local.time-ledger-summary.summarize.v1";
+ const authoredKey=toolStorageKey("operator:one","session-one","authored-create");
+ retainToolPending(authoredKey,{kind:"create",goal_id:"goal-one",goal_revision:1,json_text:'{"rows":[]}',input_key:"json-input:one",task_key:"json-task:one",artifact_id:"exact-input",capability_id:cap});
+ const posts:string[]=[];
+ vi.mocked(apiFetch).mockImplementation(async(url,options)=>{if(options?.method==="POST")posts.push(String(url));return new Response(JSON.stringify({detail:{code,message:"refused",recovery:"typed recovery"}}),{status});});
+ render(<JsonFormatterPanel authored ownerPrincipalId="operator:one" ownerSessionId="session-one" goals={[{id:"goal-one",revision:1,title:"Ledger"} as GoalInfo]}/>);
+ fireEvent.click(await screen.findByRole("button",{name:"Retry exact authored package request"}));
+ const alert=await screen.findByText(new RegExp(code));
+ expect(posts).toHaveLength(1);expect(posts[0]).toMatch(/\/api\/work-board\/tasks$/);
+ expect(readToolPending(authoredKey)?.kind).toBe("create");
+ if(!review){
+  expect(alert.textContent).toContain("retain and retry the exact request");
+  expect(screen.queryByRole("button",{name:"Discard pending task request"})).toBeNull();
+  expect(screen.getByRole("button",{name:"Retry exact authored package request"})).toBeEnabled();
+  return;
+ }
+ expect(alert.textContent).toContain("Review, approve and activate the exact package again, or discard this pending request.");
+ fireEvent.click(screen.getByRole("button",{name:"Discard pending task request"}));
+ await waitFor(()=>expect(readToolPending(authoredKey)).toBeNull());
+ expect(screen.queryByRole("button",{name:"Retry exact authored package request"})).toBeNull();
+ expect(posts).toHaveLength(1);
+});

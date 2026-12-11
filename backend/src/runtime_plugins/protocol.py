@@ -217,7 +217,8 @@ def validate_frame(value: Any) -> dict[str, Any]:
         validate_facade_response(payload, method)
     elif method == "runtime.ready":
         closed(payload, {"state", "plugins"})
-        if payload["state"] != "ready":
+        # "blocked": a plugin did not start; the session admits nothing and ends in order (#1211).
+        if type(payload["state"]) is not str or payload["state"] not in {"ready", "blocked"}:
             raise ProtocolError("invalid readiness")
         _plugins(payload["plugins"])
     elif method == "runtime.status":

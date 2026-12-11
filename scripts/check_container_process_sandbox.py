@@ -262,8 +262,17 @@ def _without_apparmor_profile(check: Check) -> None:
                              "        time.sleep(0.5)\n"])
         check.receipt["start_without_profile"] = {"run": started.returncode, "health": healthy.stdout.strip()}
         check.require("starts_without_profile", started.returncode == 0 and healthy.stdout.strip() == "200")
-        if healthy.stdout.strip() != "200":
-            logs = check.run(["docker", "logs", "--tail", "60", name])
+        logs = check.run(["docker", "logs", name])
+        # Always the start of each stream: a plugin tree that did not start (#1211) leaves the backend healthy, and
+        # says why on the supervisor's stderr, before anything else.
+        check.receipt["start_without_profile"]["logs_start"] = {"stdout": logs.stdout[:2000],
+                                                                "stderr": logs.stderr[:4000]}
+        tree_failed = any(marker in logs.stdout + logs.stderr
+                          for marker in ("Cordis blocked at boot", "plugin_tree_not_started", "ERR_ACCESS_DENIED",
+                                         "required_plugin_start_failed"))
+        check.receipt["start_without_profile"]["plugin_tree_started"] = not tree_failed
+        check.require("plugin_tree_starts", not tree_failed)
+        if healthy.stdout.strip() != "200" or tree_failed:
             check.receipt["start_without_profile"]["logs"] = (logs.stdout + logs.stderr)[-6000:]
         probe = _decode(check.run(["docker", "exec", name, "/app/.venv/bin/python", "-c", PROBE]))
         check.receipt["start_without_profile"]["probe"] = probe

@@ -1,6 +1,8 @@
-"""Python owns one trusted child, bounded anonymous pipes and positive cleanup.
+"""Python owns one session on the plugin tree's channel, bounded frames and positive cleanup.
 
-This is a lifecycle host, not a policy engine, agent loop, sandbox or second lane.
+This is a lifecycle host, not a policy engine, agent loop, sandbox or second lane. Since #1211 it starts no
+process: the managed supervisor runs the plugin tree and hands the worker its channel (``tree_channel``). A boot
+is one session on that channel. ``process`` below is that session; its names are kept from the child it replaced.
 """
 from __future__ import annotations
 
@@ -15,6 +17,7 @@ from src.utils.clock import get_clock
 from .composition import CHILD_ENV, CORDIS_VERSION, CompositionBlocked, ReviewedComposition, reviewed_composition_async, scoped_composition
 from .contracts import SERVICE_METHODS, validate_request, validate_result
 from .protocol import MAX_PENDING, ProtocolError, encode_frame, read_frame, rpc_deadline
+from .tree_channel import TreeChannel, TreeChannelUnavailable, TreeSession, inherited_channel
 
 STDERR_LIMIT = 65_536
 # Finite callbacks one original invocation's providers may make. Guardian
@@ -117,6 +120,9 @@ def _recovery_steps(state: str, reason: str | None, *, native: bool, manage: str
                 f"start path when the step resumes successfully. If the step failed, restart with {restart}.")
     if state == "cleanup_unknown":
         return f"Reconcile the unknown Cordis cleanup, then restart with {restart}."
+    if reason in {PLUGIN_TREE_NOT_STARTED, PLUGIN_START_FAILED}:
+        log = "journalctl for your systemd unit" if native else "the backend's log"
+        return f"A Cordis plugin did not start; why is in {log}, at the start. Fix that, then restart with {restart}."
     return f"Restart with {restart}; if it stays blocked run {manage} cordis probe."
 
 
@@ -138,6 +144,12 @@ class ProviderHandshakeDeferred(HostBlocked):
 
 
 # A boot whose provider reports cannot be produced or acknowledged never admits (#1024).
+# A required plugin did not start in the tree (#1211): Cordis is blocked and the worker keeps serving.
+PLUGIN_START_FAILED = "required_plugin_start_failed"
+# The supervisor's tree ended before it ever answered a hello: it did not start (#1211). Like a plugin that does not
+# start, this blocks Cordis and leaves the worker serving management, settings and repair; a restart would fail the
+# same way, so it is not a lost session.
+PLUGIN_TREE_NOT_STARTED = "plugin_tree_not_started"
 _PROVIDER_REPORT_BLOCKS = frozenset({"provider_reports_unavailable", "provider_report_invalid",
                                      "provider_report_not_acknowledged", "provider_activation_unavailable",
                                      PROVIDER_HANDSHAKE_DEFERRED})
@@ -149,11 +161,14 @@ class Pending:
     future: asyncio.Future[dict[str, Any]]
     native_binding: Any = None
     native_callbacks: int = 0
+    # The caller was cancelled after the request went out (#1211): the session goes on, the call's native
+    # callbacks are still served (their effects are recorded as they happen), and its reply is read and dropped.
+    abandoned: bool = False
 
 
 class CordisHost:
     def __init__(self, *, node_path: Path | None = None, service_dispatch: Any = None, native_services: bool = False,
-                 package_root: Path | None = None):
+                 package_root: Path | None = None, channel: TreeChannel | None = None):
         # Only the fixed native owner may resolve/dispatch canonical invocations.
         self.service_dispatch = service_dispatch
         self._native_services = native_services
@@ -161,10 +176,12 @@ class CordisHost:
         self.node_path = node_path
         # A separately reviewed package copy (e.g. an alternative profile); None is the checked-in package.
         self.package_root = package_root
+        # Where the plugin tree is (#1211): None is the managed supervisor's channel, when there is one.
+        self.channel = channel
         self.state = "stopped"
         self.reason: str | None = "not_started"
         self.reviewed: ReviewedComposition | None = None
-        self.process: asyncio.subprocess.Process | None = None
+        self.process: TreeSession | None = None
         self.boot_nonce: str | None = None
         self._out_seq = 0
         self._in_seq = 0
@@ -192,6 +209,17 @@ class CordisHost:
         self._facade_activations: dict[str, dict[str, Any]] = {}
         # (reports source set, activation source set) for the current boot (#1344).
         self._boot_sources: tuple[bool, bool] = (False, False)
+        # #1211: this session answered its hello, and was admitted. Only an answered session can be ended with
+        # the orderly shutdown; losing an admitted one on the supervisor's channel ends the worker.
+        self._hello_answered = False
+        self._session_admitted = False
+        # Called once with the fence reason when an admitted session on the supervisor's channel is lost
+        # (managed_serving sets it to the worker's typed stop).
+        self.on_session_lost: Any = None
+        # Whether the tree on this host's channel ever answered a hello (#1211): losing a tree that did is a lost
+        # tree; losing one that never did is a tree that did not start, which stays so for this worker.
+        self._tree_served = False
+        self._tree_not_started = False
 
     @property
     def admitting(self) -> bool:
@@ -256,11 +284,29 @@ class CordisHost:
         self._tasks[name] = task
         return task
 
+    def _tree_channel_lost(self) -> None:
+        """The supervisor's tree ended its end of the channel, whether a session was open or not (#1211). A tree
+        that ever answered a hello is lost: nothing can start it again while this worker runs, so the worker stops
+        (77) and the supervisor restarts both. One that never answered did not start; the session that was waiting
+        for its hello ends blocked (``_stop_owned``) and the worker keeps serving."""
+        if self._tree_served and self.on_session_lost is not None:
+            self.on_session_lost("plugin_tree_channel_closed")
+
     def _fence(self, reason: str) -> None:
+        lost = self._session_admitted and getattr(self.process, "orderly_only", False) is True
+        self._session_admitted = False
+        if lost and self.on_session_lost is not None:
+            # Nothing on this channel can be restarted provably while the worker runs: the worker stops.
+            self.on_session_lost(reason)
         self.state, self.reason = "blocked", reason
-        for pending in self._pending.values():
+        for request_id, pending in list(self._pending.items()):
             if not pending.future.done():
                 pending.future.set_exception(HostBlocked(reason))
+            if pending.abandoned:
+                # Nobody awaits it: lost before its reply, its outcome is the session's (cleanup_unknown).
+                pending.future.exception()
+                self._pending.pop(request_id, None)
+                self._release_abandoned_key(pending)
         if self.process is not None and (self._cleanup_task is None or self._cleanup_task.done()):
             self._tasks.pop("cleanup", None)
             self._cleanup_task = self._task("cleanup", self.stop(preserve_blocked=True))
@@ -299,6 +345,9 @@ class CordisHost:
     async def _start_locked(self) -> bool:
         if self.admitting:
             return True
+        if self._tree_not_started:
+            self.state, self.reason = "blocked", PLUGIN_TREE_NOT_STARTED
+            return False
         if self._cleanup_state == "unknown":
             self.state, self.reason = "cleanup_unknown", "owned_cleanup_unknown"
             return False
@@ -319,6 +368,12 @@ class CordisHost:
         from .profiles import booted_profile
         booted = booted_profile()
         self.reviewed = scoped_composition(self.reviewed, None if booted is None else booted.profile.bundles)
+        channel = self.channel if self.channel is not None else inherited_channel()
+        if channel is None:
+            # Not under the managed supervisor (#1211): there is no tree, and this host never starts one.
+            self.state, self.reason = "blocked", "cordis_channel_unavailable"
+            self._plugins = []
+            return False
         if self._native_services and self.service_dispatch is None:
             # Construction has no DB/contact side effects. Resolve the fixed
             # owner only after the reviewed package preflight.
@@ -330,6 +385,7 @@ class CordisHost:
         # Which sources this boot ran with: a deferred restart needs the same ones (#1344).
         self._boot_sources = (reports_source is not None, activation_source is not None)
         self.state, self.reason = "starting", None
+        self._hello_answered = self._session_admitted = False
         self.boot_nonce = secrets.token_hex(32)
         self._provider_reports = {}
         self._facade_activations = {}
@@ -340,21 +396,27 @@ class CordisHost:
         self._cleanup_state, self._cordis_disposal = "pending", "not_started"
         self._reaped, self.stderr_bytes = False, 0
         self.process = None
-        # Reserve process ownership before subprocess creation. Shield creation
-        # so cancellation cannot lose the returned trusted child handle.
-        spawn = self._task("spawn", asyncio.create_subprocess_exec(
-            *self.reviewed.child_argv,
-            cwd=str(self.reviewed.root), env=dict(CHILD_ENV), close_fds=True,
-            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE, limit=1_048_580,
-        ))
+        # Reserve session ownership before the session opens. Shield the opening
+        # so cancellation cannot lose the returned session handle.
+        spawn = self._task("spawn", channel.open_session(self.reviewed.child_argv, cwd=str(self.reviewed.root),
+                                                         env=dict(CHILD_ENV)))
         try:
             self.process = await asyncio.shield(spawn)
+            if hasattr(channel, "on_lost"):
+                channel.on_lost = self._tree_channel_lost
             # The loop that owns the child's pipes; other loops must hop onto it (#1020).
             self.owner_loop = asyncio.get_running_loop()
             self._task("stdout", self._read_loop())
-            self._task("stderr", self._stderr_loop())
+            if self.process.stderr is not None:
+                # Only a separately run tree has its own stderr; the supervisor's tree logs to the supervisor's.
+                self._task("stderr", self._stderr_loop())
             response = await self._rpc("bootstrap.hello", internal=True)
+            self._hello_answered = self._tree_served = True
+            if response["payload"]["state"] == "blocked":
+                # A plugin did not start (#1211): a blocked boot whose session still ends in order, so the worker
+                # keeps serving management, settings and repair instead of restarting in a loop.
+                self._plugins = []
+                raise HostBlocked(PLUGIN_START_FAILED)
             self._plugins = response["payload"]["plugins"]
             self._verify_plugins(self._plugins)
             if reports_source is not None:
@@ -385,6 +447,7 @@ class CordisHost:
                 except Exception as exc:  # noqa: BLE001 - typed block, child stopped below
                     raise HostBlocked("provider_activation_unavailable") from exc
             self.state, self.reason = "ready", None
+            self._session_admitted = True
             return True
         except asyncio.CancelledError:
             self.process = await spawn
@@ -393,8 +456,17 @@ class CordisHost:
             raise
         except HostBlocked as exc:
             self.state, self.reason = "blocked", self.reason or (
-                exc.args[0] if exc.args and exc.args[0] in _PROVIDER_REPORT_BLOCKS else "child_failed")
+                exc.args[0] if exc.args and (exc.args[0] in _PROVIDER_REPORT_BLOCKS or exc.args[0] == PLUGIN_START_FAILED)
+                else "child_failed")
             await self._stop_owned(preserve_blocked=True)
+            return False
+        except TreeChannelUnavailable as exc:
+            self.state, self.reason = "blocked", str(exc) or "cordis_channel_unavailable"
+            await self._stop_owned(preserve_blocked=True)
+            channel = self.channel if self.channel is not None else inherited_channel()
+            if getattr(channel, "closed", False) and self.on_session_lost is not None:
+                # The supervisor's channel is gone for good (#1211): the worker stops, as for a lost session.
+                self.on_session_lost("plugin_tree_channel_closed")
             return False
         except (OSError, ProtocolError, asyncio.TimeoutError):
             self.state, self.reason = "blocked", self.reason or "child_failed"
@@ -449,10 +521,14 @@ class CordisHost:
                 expected = "runtime.ready" if request["method"] == "bootstrap.hello" else request["method"]
                 if frame["method"] != expected or any(frame[key] != request[key] for key in ("invocation_ref", "composition_epoch", "composition_digest", "package_digest", "deadline_at")) or frame["deadline_at"] <= int(get_clock().time() * 1000):
                     raise ProtocolError("response identity or deadline mismatch")
-                if frame["method"] in {"runtime.ready", "runtime.status"}:
+                if frame["method"] == "runtime.status" or (frame["method"] == "runtime.ready"
+                                                           and frame["payload"]["state"] == "ready"):
                     self._verify_plugins(frame["payload"]["plugins"])
                 self._in_seq = frame["seq"]
                 pending.future.set_result(frame)
+                if pending.abandoned:
+                    self._pending.pop(frame["request_id"], None)
+                    self._release_abandoned_key(pending)
         except asyncio.CancelledError:
             raise
         except (ProtocolError, HostBlocked, OSError, ValueError, TypeError, KeyError):
@@ -518,7 +594,8 @@ class CordisHost:
                                        payload=payload, native_binding=original_scope)
             return validate_result(method, response["payload"])
         finally:
-            self._native_inflight.discard(key)
+            if not any(entry.abandoned and entry.frame["invocation_ref"] == key for entry in self._pending.values()):
+                self._native_inflight.discard(key)
 
     async def _stderr_loop(self) -> None:
         assert self.process is not None and self.process.stderr is not None
@@ -677,10 +754,21 @@ class CordisHost:
             await get_clock().wait_for(self.process.stdin.drain(), max(0.001, (deadline - int(get_clock().time() * 1000)) / 1000))
             self._write_lock.release()
             locked = False
-            return await get_clock().wait_for(future, max(0.001, (deadline - int(get_clock().time() * 1000)) / 1000))
+            # Shielded: a cancelled caller leaves the request to the session instead of cancelling it.
+            return await get_clock().wait_for(asyncio.shield(future),
+                                              max(0.001, (deadline - int(get_clock().time() * 1000)) / 1000))
         except asyncio.CancelledError:
-            if request_id in self._pending:
-                self._fence("rpc_cancelled")
+            pending = self._pending.get(request_id) if request_id is not None else None
+            # A reply that already arrived leaves nothing open: no fence, nothing to wait for.
+            if pending is not None and not future.done():
+                if internal:
+                    self._fence("rpc_cancelled")
+                else:
+                    # A caller that went away (a closed WebSocket, a cancelled turn) is not a broken session: the
+                    # request is already on the channel, so its reply is read and dropped (#1211). The call's own
+                    # deadline still holds.
+                    pending.abandoned = True
+                    self._task(f"abandoned-{request_id}", self._watch_abandoned(request_id, pending))
             raise
         except (OSError, ConnectionError, asyncio.TimeoutError) as exc:
             if request_id in self._pending:
@@ -690,12 +778,36 @@ class CordisHost:
             if locked:
                 self._write_lock.release()
             self._unresolved -= 1
-            if request_id is not None:
+            abandoned = request_id is not None and getattr(self._pending.get(request_id), "abandoned", False)
+            if request_id is not None and not abandoned:
                 self._pending.pop(request_id, None)
             if future.done() and not future.cancelled():
                 future.exception()  # Retrieve fenced write failures even before awaiting.
-            elif not future.done():
+            elif not future.done() and not abandoned:
                 future.cancel()
+
+    async def _watch_abandoned(self, request_id: str, pending: Pending) -> None:
+        """The deadline of a call whose caller went away: past it with no reply, the session fences as for any call."""
+        name = f"abandoned-{request_id}"
+        try:
+            remaining = (pending.frame["deadline_at"] - int(get_clock().time() * 1000)) / 1000
+            await get_clock().wait_for(asyncio.shield(pending.future), max(0.001, remaining))
+        except asyncio.TimeoutError:
+            # Still unanswered and still this call's; a stop under way settles it itself (as the reader does).
+            if self._pending.get(request_id) is pending and self.state not in {"quiescing", "stopped", "cleanup_unknown"}:
+                self._fence("rpc_failed_or_deadline_expired")
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - a fenced or stopped session already settled this call
+            pass
+        finally:
+            # The reply, the fence or the stop that removed the entry released its invocation; only that one may.
+            self._tasks.pop(name, None)
+
+    def _release_abandoned_key(self, pending: Pending) -> None:
+        """An abandoned service call holds its invocation until it is settled (no second original may run)."""
+        if pending.native_binding is not None:
+            self._native_inflight.discard(pending.frame["invocation_ref"])
 
     async def stop(self, *, preserve_blocked: bool = False) -> None:
         try:
@@ -714,8 +826,13 @@ class CordisHost:
             raise
 
     async def _stop_owned(self, *, preserve_blocked: bool) -> None:
+        # A stop the host asked for is not a lost session (#1211).
+        self._session_admitted = False
         previous_reason = self.reason
         process = self.process
+        # Whether the tree's end had gone before this stop closes the worker's own.
+        # Only a session on the supervisor's channel can say so; anything else (a separately run tree) never did.
+        channel_ended = getattr(process, "channel_ended", False) is True
         if process is None:
             if self._cleanup_state == "pending":
                 self._cleanup_state = "clean"
@@ -732,8 +849,19 @@ class CordisHost:
         original_boot = self.boot_nonce
         now = int(get_clock().time() * 1000)
         drain_deadline = min([now + 10_000, *[pending.frame["deadline_at"] for pending in self._pending.values()]])
-        if process.returncode is None and not preserve_blocked:
+        # A session on the supervisor's channel cannot be ended any other provable way (#1211): while its frames
+        # are still in step, even a blocked boot (a deferred handshake, #1344) ends it with the orderly shutdown.
+        reader = self._tasks.get("stdout")
+        orderly = (not preserve_blocked or (getattr(process, "orderly_only", False) is True and self._hello_answered
+                                            and reader is not None and not reader.done()))
+        if process.returncode is None and orderly:
             try:
+                abandoned = [entry.future for entry in self._pending.values() if entry.abandoned]
+                if abandoned:
+                    # Calls whose callers went away may still be running in the tree, and a shutdown with a call
+                    # in flight cannot be confirmed: let them answer, within the drain deadline.
+                    await get_clock().wait_for(asyncio.wait(abandoned),
+                                               max(0.001, (drain_deadline - int(get_clock().time() * 1000)) / 1000))
                 for domain, activation in list(self._facade_activations.items()):
                     # Best effort: the facade stops forwarding before the child quiesces.
                     try:
@@ -766,6 +894,15 @@ class CordisHost:
             except (HostBlocked, ProtocolError, asyncio.TimeoutError, OSError):
                 self._cordis_disposal = "unconfirmed"
         if not self._reaped:
+            if getattr(process, "orderly_only", False) is True and not self._tree_served and channel_ended:
+                # The tree ended without ever answering a hello: it did not start. Cordis stays blocked and the
+                # worker keeps serving management, settings and repair; restarting would only fail the same way.
+                # (A tree that is alive but did not answer in time is not this: the worker stops, below.)
+                self._tree_not_started = True
+            elif getattr(process, "orderly_only", False) is True and self.on_session_lost is not None:
+                # Closing the supervisor's channel is final (#1211): no later session can start while this
+                # worker runs, admitted or not, so the worker stops and the launcher restarts it.
+                self.on_session_lost("plugin_tree_channel_closed")
             try:
                 if process.returncode is None:
                     process.terminate()
@@ -787,9 +924,13 @@ class CordisHost:
                 pass  # The OS already closed this pipe.
             except (OSError, asyncio.TimeoutError):
                 self._cleanup_state = "unknown"
-        for pending in self._pending.values():
+        for request_id, pending in list(self._pending.items()):
             if not pending.future.done():
                 pending.future.set_exception(HostBlocked("runtime_stopped"))
+            if pending.abandoned:
+                pending.future.exception()  # nobody awaits it
+                self._pending.pop(request_id, None)
+                self._release_abandoned_key(pending)
         for name, task in self._tasks.items():
             if name != "cleanup" and task is not None and not task.done() and task is not asyncio.current_task():
                 task.cancel()
@@ -807,11 +948,14 @@ class CordisHost:
         # pipe/listener/timer destruction even when Cordis disposal is unconfirmed.
         if self._cleanup_state != "unknown":
             self._cleanup_state = "clean"
-        if self._cleanup_state == "unknown":
+        if self._tree_not_started:
+            self.state, self.reason = "blocked", PLUGIN_TREE_NOT_STARTED
+        elif self._cleanup_state == "unknown":
             self.state, self.reason = "cleanup_unknown", "owned_cleanup_unknown"
         else:
             self.state, self.reason = ("blocked", previous_reason) if preserve_blocked else ("stopped", None)
             self._plugins = [{**plugin, "state": "stopped", "reason": None} for plugin in self._plugins]
 
 
+# The application's host: it attaches to the managed supervisor's channel, and is blocked without one.
 cordis_host = CordisHost(native_services=True)

@@ -196,6 +196,21 @@ only to classify it, as "deterministic" or "intermittent, k of N"; the job
 stays red. A daily scheduled workflow runs random order, one process per
 shard, a non-UTC timezone and the realtime files under contention.
 
+CI runs only the suites a pull request can affect (#1493). The `changes` job
+passes the changed files to `scripts/ci_changed_areas.py`. Pushes, and pull
+requests into `main`, run everything. A pull request into another branch that
+changes only `frontend/` and `docs/` skips the backend suites and runs only the
+backend test files listed in `backend/tests/cross_area_reads.txt` (those that
+read files there), plus `frontend-tests` if `frontend/` changed. A
+backend-only one skips `frontend-tests` and `daemon-tests`; a `daemon/` change
+also runs the backend suites. Changes to `.github/`, root `scripts/`,
+`deploy/`, dependency or toolchain files, or any unknown path run everything;
+`docs-contract` always runs. The list is kept exact
+(`tests/support/cross_area_reads.py`): in any backend run, a test that reads
+`frontend/` or `docs/` but is not listed fails and says to add it. A listed
+file that no longer reads them (and whose source names no such path) makes
+the `cross-area-manifest` job fail after all 16 shards pass.
+
 Flaky test triage, before an issue is titled "Flaky" or a test is
 quarantined: from `backend/`, run
 `uv run python scripts/determinism_lanes.py triage <node id>` at the failing

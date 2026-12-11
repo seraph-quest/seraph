@@ -1,6 +1,6 @@
 """#1329 (ADR-036 §5): the sandbox, process and tool-package capability seam ``seraph.sandbox.v1``.
 
-The domain row, its bundle and operator-only cutover, the inventory rows it now
+The domain row, its bundle and proof-gated boot cutover (#1211), the inventory rows it now
 owns, the seam's activation, and every consumer gate: the tool registry,
 ``run_command``, ``start_process``, the tool-package supervisor start, the
 native tool-package claim and the dispatcher preflight. Each refusal happens
@@ -24,7 +24,7 @@ from config.settings import settings
 from src.db.models import AuditEvent, RuntimeCompositionState
 from src.runtime_plugins import capability_seams
 from src.runtime_plugins.capability_seams import ACTIVATED_EVENT, DEACTIVATED_EVENT, CapabilitySeam, SeamBlock
-from src.runtime_plugins.cutover import OPERATOR_ONLY_DOMAINS, PROOF_GATED_DOMAINS, cutover_manifest
+from src.runtime_plugins.cutover import PROOF_GATED_DOMAINS, cutover_manifest
 from src.runtime_plugins.ownership import (CAPABILITY_SEAM_DOMAINS, DOMAIN_PROVIDERS, OPTIONAL_DOMAIN_INTRODUCTIONS,
                                            OPTIONAL_DOMAINS, SANDBOX_DOMAIN, legacy_composition_digest)
 from src.runtime_plugins.sandbox_seam import (SPAWNING_TOOLS, UNAVAILABLE_CODE, SandboxCapabilityUnavailable,
@@ -95,7 +95,7 @@ def _sandbox_prepared(monkeypatch) -> list[str]:
 
 # ------------------------------------------------------------------ tables
 
-def test_the_sandbox_seam_is_an_optional_capability_domain_moved_only_by_an_operator():
+def test_the_sandbox_seam_is_an_optional_capability_domain_cut_over_on_proof():
     assert SANDBOX_DOMAIN == "seraph.sandbox.v1"
     assert SANDBOX_DOMAIN in CAPABILITY_SEAM_DOMAINS and SANDBOX_DOMAIN in OPTIONAL_DOMAINS
     assert OPTIONAL_DOMAIN_INTRODUCTIONS[SANDBOX_DOMAIN] == "1329"
@@ -103,7 +103,7 @@ def test_the_sandbox_seam_is_an_optional_capability_domain_moved_only_by_an_oper
     assert not is_pinned_domain(SANDBOX_DOMAIN)
     entry = next(item for item in cutover_manifest() if item.domain == SANDBOX_DOMAIN)
     assert entry.prerequisites == ()
-    assert SANDBOX_DOMAIN in OPERATOR_ONLY_DOMAINS and SANDBOX_DOMAIN not in PROOF_GATED_DOMAINS
+    assert SANDBOX_DOMAIN in PROOF_GATED_DOMAINS  # #1211: boot cuts it over on its own proof
     from src.runtime_plugins.composition import BUILD_FILES, KNOWN_PLUGINS
     assert SANDBOX_DOMAIN in KNOWN_PLUGINS
     assert {"src/plugins/sandbox/index.ts", "dist/src/plugins/sandbox/index.js"} <= set(BUILD_FILES)

@@ -524,6 +524,6 @@ def test_exit_code_table_is_fixed():
     assert dict(EXIT_CODES) == {"stopped": 0, "invocation_refused": 64, "protocol_violation": 65,
                                 "composition_refused": 66, "launch_record_invalid": 67, "hardening_unavailable": 69, "internal_error": 70,
                                 "parent_lost": 71, "listener_unavailable": 72, "workspace_owner_busy": 73, "workspace_lock_unavailable": 74,
-                                "hangup": 75, "mandatory_provider_failed": 78}
+                                "hangup": 75, "plugin_tree_lost": 77, "mandatory_provider_failed": 78}
     # Only a stop the parent asked for (shutdown frame, SIGTERM, SIGINT) exits 0.
     assert [name for name, code in EXIT_CODES.items() if code == 0] == ["stopped"]

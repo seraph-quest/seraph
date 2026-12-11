@@ -19,6 +19,14 @@ rest of its changes.
   across reboots. Run it again after updating Seraph or AppArmor. If you run
   the image without our Compose files, give it the same security options and
   run the ownership step yourself.
+- **Keep the pre-retirement backup if you might go back
+  ([#1211](https://github.com/seraph-quest/seraph/issues/1211)).** The first
+  start of this release takes a workspace backup, then retires the legacy
+  owner. After that, v2026.12.2 and older refuse the workspace (their
+  `manage.sh` says "Operator schema startup blocked"; their backend says
+  "workspace requires a newer compatible runtime"). To go
+  back, restore the backup that Settings → Diagnostics → Runtime host names with the older
+  release's host CLI.
 
 ### What you will notice
 
@@ -47,6 +55,40 @@ rest of its changes.
   now says "via desktop notification", and when the desktop helper is
   switched off the card says "The desktop link is turned off
   (DAEMON_ENABLED=false)."
+- **The Node supervisor starts the Cordis plugin tree**
+  ([#1211](https://github.com/seraph-quest/seraph/issues/1211)). The Python backend
+  no longer starts a Cordis Node process: the supervisor starts it beside the backend,
+  in its own process group, with only `LANG` and `TZ` and the channel to the backend.
+  Commands are unchanged. If the plugin tree fails after it started, or the backend loses its Cordis
+  session, the backend stops in order (exit 76 or 77) and systemd or you start it
+  again. When the backend exits, the supervisor kills the tree and exits with the
+  backend's code, so a plugin that hangs never keeps it running. A required plugin that does not start blocks
+  Cordis (`required_plugin_start_failed`) and leaves the backend serving management,
+  settings and repair, without a restart loop; so does a plugin tree that fails before it
+  ever answers (`plugin_tree_not_started`). A closed WebSocket or a cancelled turn
+  during a plugin call no longer affects the session.
+- **The interfaces, adapters and capability seams move to Cordis at boot**
+  ([#1211](https://github.com/seraph-quest/seraph/issues/1211)). Settings, HTTP,
+  WebSocket, the observer and channel adapters and the capability seams were moved
+  only by an operator. The first start after this release cuts each of them over
+  once, with an audit event, when the running plugin tree proves its plugin.
+  Without that proof, or with a profile that does not compose the plugin
+  (`headless`), a domain stays on its Python owner. Its owner row gets a higher
+  epoch, so a durable job that is Unknown and bound to the old epoch stays Unknown
+  and is never replayed. If a later start ends with Cordis blocked (for example a
+  provider report fails), the backend keeps serving settings and repair, but the
+  cut-over cockpit API answers `cordis_boot_proof_missing` until a start proves the
+  tree again.
+- **The legacy owner is retired**
+  ([#1211](https://github.com/seraph-quest/seraph/issues/1211)). Goals, memory,
+  artifacts, capabilities, research, source extraction, conversation and
+  connections now move to Cordis at boot too, on the same proof; inference
+  stays on Python. After its backup, the first start retires the legacy owner:
+  the "Roll ... back to legacy" buttons go, the composition API refuses
+  `legacy` with 409 `composition_legacy_retired`, and Settings shows the backup.
+  If you rolled a domain back to legacy, the retirement waits. That domain keeps
+  its legacy path, Settings names it, and the next start tries again once you
+  cut it over to Cordis.
 - **The old local model settings are ignored** ([ADR-040](./decisions/040-operator-own-model-server.md), [#1452](https://github.com/seraph-quest/seraph/issues/1452)).
   `LOCAL_MODEL`, `LOCAL_LLM_API_KEY`, `LOCAL_LLM_API_BASE`, `LOCAL_RUNTIME_*`,
   `SERAPH_VLM_*` and `LOCAL_VLM_*` no longer do anything. Seraph logs a notice
@@ -245,6 +287,21 @@ rest of its changes.
   changes?". The editor now hears it in the same update that accepts it.
 
 ### Internal
+
+- **CI runs only the suites a pull request can affect**
+  ([#1493](https://github.com/seraph-quest/seraph/issues/1493)). A pull
+  request into `develop` (or any branch other than `main`) that changes only
+  the interface or the docs no longer runs the backend suites: the 16 backend
+  test shards (about 4.5 runner-hours), changed-test stress, the quarantine
+  lane, the container sandbox and the determinism check. It runs
+  `docs-contract`, `frontend-tests` when the interface changed, and one job
+  with the backend tests that read `frontend/` or `docs/` files, listed in
+  `backend/tests/cross_area_reads.txt`. A backend-only pull request no longer
+  runs `frontend-tests` or `daemon-tests`. Workflow, CI script, deployment,
+  dependency and toolchain changes, and any path CI does not recognise, still
+  run everything, as do pull requests into `main` and every push to `develop`
+  and `main`. Every backend test run checks the list: a test that reads
+  `frontend/` or `docs/` without being listed fails and says so.
 
 - **Component kit** ([#1368](https://github.com/seraph-quest/seraph/issues/1368)):
   `frontend/src/components/ui/` holds `Button`, `Field` (`Input`, `Select`,

@@ -1055,3 +1055,34 @@ async def test_coach_held_work_survives_generic_cleanup_and_native_cockpit_race(
         assert await journal.reserve_held_checkin(operator) is None
         await journal.offer_native_checkin(operator, device_id="desktop-1")
         assert await native_notification_queue.claim_next(worker_id="desktop", coach_device_id="desktop-1", **scope) is None
+
+        # On the next day, a valid native OS handoff consumes the same slot.
+        clock.advance(14 * 3600)
+        await stage()
+        await journal.offer_native_checkin(operator, device_id="desktop-1")
+        actual = await native_notification_queue.claim_next(worker_id="desktop", coach_device_id="desktop-1", **scope)
+        assert actual is not None and actual.correlation_id == "2026-12-12"
+        receipt = {"worker_id": "desktop", "fencing_token": actual.fencing_token, **scope}
+        assert await native_notification_queue.mark_display_attempted(actual.id, coach_device_id="desktop-1", **receipt)
+        assert await native_notification_queue.ack(actual.id, **receipt)
+        assert await coach_seam.journal().reserve_held_checkin(operator) is None
+        await journal.offer_native_checkin(operator, device_id="desktop-1")
+        assert await native_notification_queue.claim_next(worker_id="desktop", coach_device_id="desktop-1", **scope) is None
+
+
+async def test_morning_focus_stays_in_private_journal_and_prefers_unrehearsed_principles(coach_owners):
+    from src.coach.journal_contracts import PracticeInput, RecordInput
+    from src.runtime_plugins.coach_seam import coach_seam
+
+    operator, other = coach_owners
+    journal = coach_seam.journal()
+    draft = await journal.create_record(operator, RecordInput(type="principle", status="active", title="Draft"))
+    first = await journal.create_record(operator, RecordInput(type="principle", status="active", title="First"))
+    second = await journal.create_record(operator, RecordInput(type="principle", status="active", title="Second"))
+    await journal.keep_draft(operator, first.record.id, expected_revision=first.revision)
+    await journal.keep_draft(operator, second.record.id, expected_revision=second.revision)
+    await journal.add_practice(operator, second.record.id, PracticeInput(kind="rehearsal"))
+    selected = await journal.morning_focus(operator)
+    assert selected is not None and selected.record_id == first.record.id and selected.title == "First"
+    assert selected.record_id != draft.record.id
+    assert await journal.morning_focus(other) is None

@@ -1449,6 +1449,35 @@ enabled, the selected Coach provider checks Trash hourly. The default retention
 is 30 days, and the operator can change it or select never. Turning Coach off
 stops access and its retention job.
 
+### Coach check-ins (#1476)
+
+With the Coach bundle enabled, the authenticated journal accepts morning and
+evening preferences at `/api/coach/journal/checkins/preferences`. Each
+preference is a local hour and minute in `USER_TIMEZONE`. A null preference
+disables that reminder. Both start off. The managed scheduler stages a due
+reminder in the held insight store, where it stays until a local surface can
+receive it, the day is answered, or the next due day replaces it.
+
+The cockpit uses its authenticated WebSocket connection. A paired desktop
+daemon can receive the same reminder through its existing native notification
+outbox. Both wait for the shared held-presence gate. Away, meeting, deep work,
+winding down, focus mode and unknown activity keep the reminder held. The
+handoff is reserved once per kind and day in the canonical database. If the
+process stops after the handoff is reserved, Seraph treats delivery as uncertain
+and avoids a second interruption. The notification contains only the kind of
+check-in. Journal content stays in private Coach.
+
+Read a private morning rehearsal focus at
+`GET /api/coach/journal/checkins/morning/focus`. It chooses an active,
+confirmed principle that was rehearsed least recently, favoring principles
+used more often when equally recent. If none is eligible, it offers the
+latest kept self-image. To mark a check-in answered, send an authenticated
+`POST /api/coach/journal/checkins/{kind}/answer`. An evening answer before
+04:00 belongs to the previous day, including an answer imported from Keel.
+The same day can be marked answered more than once without duplicating
+activity. Coach reminders use their own preferences and stay separate from
+the existing daily briefing, evening review and weekly review.
+
 ### Bundles, named profiles and the patch layer (#1204)
 
 This is A3.3 slice 1 (#1026) of ADR-036 §4/§6. It is part of the composition

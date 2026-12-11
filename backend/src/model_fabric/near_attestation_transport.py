@@ -8,7 +8,9 @@ verify responses or grant dispatch authority. No runtime owner uses it yet.
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from hashlib import sha256
+from hmac import compare_digest
 from importlib.metadata import version
 import re
 import ssl
@@ -28,6 +30,21 @@ from .near_client import NEAR_API_BASE, NO_ALIASING_HEADER, strict_json_object
 
 
 _MODEL_KEY = re.compile(r"[0-9a-f]{64}")
+_BEARER = re.compile(r"[A-Za-z0-9._~+/-]+=*")
+_WIRE_CIPHERTEXT = re.compile(r"[0-9a-fA-F]+")
+_CALLER_HEADERS = frozenset({
+    "host", "content-type", "content-length", "accept", "accept-encoding",
+    "connection", "user-agent", NO_ALIASING_HEADER, "x-signing-algo",
+    "x-model-pub-key", "x-client-pub-key", "x-encryption-version",
+})
+
+
+@dataclass(frozen=True)
+class NearV4WriteHeaders:
+    """Security headers from the trusted E2EE adapter's prepared envelope."""
+
+    client_key: bytes
+    credential_sha256: bytes | None
 
 
 class NearWritePlan:
@@ -37,17 +54,18 @@ class NearWritePlan:
     and must reject a second plan for the same operation.
     """
 
-    def __init__(self, prepared: NearPreparedWrite) -> None:
+    def __init__(self, prepared: NearPreparedWrite, headers: NearV4WriteHeaders) -> None:
         self._prepared = prepared
+        self._headers = headers
         self._lock = Lock()
         self._used = False
 
-    def claim(self) -> NearPreparedWrite:
+    def claim(self) -> tuple[NearPreparedWrite, NearV4WriteHeaders]:
         with self._lock:
             if self._used:
                 raise NearAttestationDenied("near_attestation_write_already_used")
             self._used = True
-            return self._prepared
+            return self._prepared, self._headers
 
 
 class NearAttestedWriteTransport(httpx.AsyncHTTPTransport):
@@ -61,6 +79,7 @@ class NearAttestedWriteTransport(httpx.AsyncHTTPTransport):
         profile_hash: str,
         approved_body_sha256: bytes,
         authorize_write: Callable[[], Awaitable[bool]],
+        get_bearer_credential: Callable[[], str] | None = None,
         verify: ssl.SSLContext | bool = True,
     ) -> None:
         # The httpcore 1.0.9 traces are awaited before the corresponding
@@ -79,38 +98,86 @@ class NearAttestedWriteTransport(httpx.AsyncHTTPTransport):
         self._profile_hash = profile_hash
         self._approved_body_sha256 = approved_body_sha256
         self._authorize_write = authorize_write
+        self._get_bearer_credential = get_bearer_credential
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-        prepared = self._plan.claim()
+        prepared, bound_headers = self._plan.claim()
         if prepared.path not in ("/chat/completions", "/embeddings"):
             raise NearAttestationDenied("near_attestation_write_route_invalid")
         target = httpx.URL(NEAR_API_BASE + prepared.path)
         if request.method != "POST" or request.url != target or request.url.userinfo:
             raise NearAttestationDenied("near_attestation_write_route_invalid")
-        headers = httpx.Headers(request.headers)
+        headers = request.headers
+        names = [name for name, _ in headers.multi_items()]
         if (
-            headers.get_list("host") != [target.netloc.decode("ascii")]
-            or headers.get_list(NO_ALIASING_HEADER) != ["true"]
-            or headers.get_list("x-signing-algo") != ["ed25519"]
-            or headers.get_list("content-type") != ["application/json"]
-            or headers.get_list("content-encoding") not in ([], ["identity"])
-            or "transfer-encoding" in headers
+            len(names) != len(set(names))
+            or not set(names) <= _CALLER_HEADERS
+            or headers.get("host") != target.netloc.decode("ascii")
+            or headers.get(NO_ALIASING_HEADER) != "true"
+            or headers.get("x-signing-algo") != "ed25519"
+            or headers.get("x-encryption-version") != "4"
+            or headers.get("content-type") != "application/json"
         ):
             raise NearAttestationDenied("near_attestation_write_headers_invalid")
-        routing_keys = headers.get_list("x-model-pub-key")
-        if len(routing_keys) != 1 or _MODEL_KEY.fullmatch(routing_keys[0]) is None:
+        if len(bound_headers.client_key) != 32 or headers.get("x-client-pub-key") != bound_headers.client_key.hex():
+            raise NearAttestationDenied("near_attestation_client_key_mismatch")
+        model_key = headers.get("x-model-pub-key", "")
+        if _MODEL_KEY.fullmatch(model_key) is None:
             raise NearAttestationDenied("near_attestation_model_key_mismatch")
-        routing_key = bytes.fromhex(routing_keys[0])
+        routing_key = bytes.fromhex(model_key)
         try:
             body = request.content
             payload = strict_json_object(body)
         except (httpx.RequestNotRead, ValueError, UnicodeError, RecursionError):
             raise NearAttestationDenied("near_attestation_wire_body_invalid") from None
-        if headers.get_list("content-length") != [str(len(body))] or not isinstance(payload, dict):
+        if headers.get("content-length") != str(len(body)) or not isinstance(payload, dict):
             raise NearAttestationDenied("near_attestation_wire_body_invalid")
         model = payload.get("model")
         if not isinstance(model, str):
             raise NearAttestationDenied("near_attestation_model_mismatch")
+        encrypted = payload.get("encrypted_request")
+        outer_fields = {"model", "encrypted_request", "stream"} if prepared.path == "/chat/completions" else {
+            "model", "encrypted_request"
+        }
+        if (
+            not set(payload) <= outer_fields
+            or not isinstance(encrypted, str)
+            or len(encrypted) % 2 != 0
+            or _WIRE_CIPHERTEXT.fullmatch(encrypted) is None
+            or ("stream" in payload and not isinstance(payload["stream"], bool))
+        ):
+            raise NearAttestationDenied("near_attestation_wire_body_invalid")
+
+        # Reconstruct the outgoing header list. User-agent and other HTTPX
+        # defaults are accepted only as input and never copied. Bearer auth
+        # can only come from the adapter for this plan's exact credential.
+        outgoing_headers = {
+            "host": target.netloc.decode("ascii"),
+            "content-type": "application/json",
+            "content-length": str(len(body)),
+            "accept": "text/event-stream" if payload.get("stream") is True else "application/json",
+            "accept-encoding": "identity",
+            "connection": "close",
+            NO_ALIASING_HEADER: "true",
+            "x-signing-algo": "ed25519",
+            "x-encryption-version": "4",
+            "x-client-pub-key": bound_headers.client_key.hex(),
+            "x-model-pub-key": routing_key.hex(),
+        }
+        if bound_headers.credential_sha256 is not None or self._get_bearer_credential is not None:
+            if bound_headers.credential_sha256 is None or self._get_bearer_credential is None:
+                raise NearAttestationDenied("near_attestation_credential_binding_mismatch")
+            try:
+                credential = self._get_bearer_credential()
+            except Exception:
+                raise NearAttestationDenied("near_attestation_credential_unavailable") from None
+            if (
+                not isinstance(credential, str)
+                or _BEARER.fullmatch(credential) is None
+                or not compare_digest(bound_headers.credential_sha256, sha256(credential.encode("ascii")).digest())
+            ):
+                raise NearAttestationDenied("near_attestation_credential_binding_mismatch")
+            outgoing_headers["authorization"] = "Bearer " + credential
 
         # Build our own request from the checked values. In particular, do
         # not inherit host overrides, tracing or arbitrary client extensions.
@@ -162,7 +229,7 @@ class NearAttestedWriteTransport(httpx.AsyncHTTPTransport):
         outgoing = httpx.Request(
             "POST",
             target,
-            headers=headers,
+            headers=outgoing_headers,
             content=body,
             extensions={"timeout": dict(request.extensions.get("timeout", {})), "trace": trace},
         )

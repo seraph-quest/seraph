@@ -25,8 +25,10 @@ from src.model_fabric.near_attestation_policy import (
 
 MODEL = "fixture/model"
 MODEL_KEY = b"x" * 32
+CLIENT_KEY = b"c" * 32
+FIXTURE_BEARER = "offline-fixture-key"
 APPROVED_BODY_DIGEST = sha256(b"approved local fixture").digest()
-WIRE_BODY = b'{"model":"fixture/model","encrypted":"local fixture only"}'
+WIRE_BODY = b'{"model":"fixture/model","encrypted_request":"DEADBEEF"}'
 
 
 @pytest.fixture
@@ -93,24 +95,31 @@ async def local_tls_server(server_tls):
         yield f"https://127.0.0.1:{port}/v1", received
 
 
-def write_plan(spki):
-    return near_attestation_transport.NearWritePlan(NearPreparedWrite(
-        operation_id="attempt",
-        profile_hash="profile",
-        path="/chat/completions",
-        recipient=AttestedNearRecipient(model=MODEL, gateway_spki=spki, model_key=MODEL_KEY),
-        approved_body_sha256=APPROVED_BODY_DIGEST,
-        wire_body_sha256=sha256(WIRE_BODY).digest(),
-    ))
+def write_plan(spki, *, credential=None):
+    return near_attestation_transport.NearWritePlan(
+        NearPreparedWrite(
+            operation_id="attempt",
+            profile_hash="profile",
+            path="/chat/completions",
+            recipient=AttestedNearRecipient(model=MODEL, gateway_spki=spki, model_key=MODEL_KEY),
+            approved_body_sha256=APPROVED_BODY_DIGEST,
+            wire_body_sha256=sha256(WIRE_BODY).digest(),
+        ),
+        near_attestation_transport.NearV4WriteHeaders(
+            client_key=CLIENT_KEY,
+            credential_sha256=None if credential is None else sha256(credential.encode("ascii")).digest(),
+        ),
+    )
 
 
-def transport_for(plan, authorize_write, client_tls):
+def transport_for(plan, authorize_write, client_tls, *, get_bearer_credential=None):
     return near_attestation_transport.NearAttestedWriteTransport(
         plan=plan,
         operation_id="attempt",
         profile_hash="profile",
         approved_body_sha256=APPROVED_BODY_DIGEST,
         authorize_write=authorize_write,
+        get_bearer_credential=get_bearer_credential,
         verify=client_tls,
     )
 
@@ -121,6 +130,8 @@ def wire_headers():
         "x-no-aliasing": "true",
         "x-signing-algo": "ed25519",
         "x-model-pub-key": MODEL_KEY.hex(),
+        "x-client-pub-key": CLIENT_KEY.hex(),
+        "x-encryption-version": "4",
     }
 
 
@@ -169,8 +180,8 @@ async def test_approved_plan_only_sends_its_exact_request_once(tls_contexts, mon
 
     async with local_tls_server(server_tls) as (origin, received):
         monkeypatch.setattr(near_attestation_transport, "NEAR_API_BASE", origin)
-        plan = write_plan(spki)
-        transport = transport_for(plan, authorize, client_tls)
+        plan = write_plan(spki, credential=FIXTURE_BEARER)
+        transport = transport_for(plan, authorize, client_tls, get_bearer_credential=lambda: FIXTURE_BEARER)
         async with httpx.AsyncClient(transport=transport, trust_env=False) as client:
             response = await client.post(origin + "/chat/completions", content=WIRE_BODY, headers=wire_headers())
             assert response.content == b"{}"
@@ -182,6 +193,11 @@ async def test_approved_plan_only_sends_its_exact_request_once(tls_contexts, mon
         raw = await asyncio.wait_for(received, timeout=5)
         assert raw.startswith(b"POST /v1/chat/completions HTTP/1.1\r\n")
         assert raw.endswith(b"\r\n\r\n" + WIRE_BODY)
+        headers = raw.split(b"\r\n\r\n", 1)[0].lower().split(b"\r\n")
+        assert b"authorization: bearer " + FIXTURE_BEARER.encode() in headers
+        assert b"accept-encoding: identity" in headers
+        assert b"x-client-pub-key: " + CLIENT_KEY.hex().encode() in headers
+        assert not any(header.startswith(b"user-agent:") for header in headers)
     assert approval_calls == ["checked"]
 
 
@@ -212,3 +228,39 @@ async def test_origin_endpoint_and_host_header_are_exact(tls_contexts, monkeypat
                 headers=wire_headers() | extra_headers,
             )
         assert exc_info.value.code == code
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("replace_headers", "add_headers", "credential", "body", "code"),
+    [
+        ({}, [("authorization", "Bearer supplied-by-caller")], FIXTURE_BEARER, WIRE_BODY, "write_headers_invalid"),
+        ({}, [("proxy-authorization", "Basic caller-value")], FIXTURE_BEARER, WIRE_BODY, "write_headers_invalid"),
+        ({}, [("x-encrypt-all-fields", "true")], FIXTURE_BEARER, WIRE_BODY, "write_headers_invalid"),
+        ({}, [("X-MODEL-PUB-KEY", MODEL_KEY.hex())], FIXTURE_BEARER, WIRE_BODY, "write_headers_invalid"),
+        ({"x-client-pub-key": "ab" * 32}, [], FIXTURE_BEARER, WIRE_BODY, "client_key_mismatch"),
+        ({"x-encryption-version": "3"}, [], FIXTURE_BEARER, WIRE_BODY, "write_headers_invalid"),
+        ({}, [], "rotated-fixture-key", WIRE_BODY, "credential_binding_mismatch"),
+        ({}, [], "bad\r\ncredential", WIRE_BODY, "credential_binding_mismatch"),
+        ({}, [], FIXTURE_BEARER, WIRE_BODY[:-1] + b',"messages":[]}', "wire_body_invalid"),
+    ],
+)
+async def test_unbound_headers_and_credentials_fail_before_connection(
+    tls_contexts, monkeypatch, replace_headers, add_headers, credential, body, code
+):
+    server_tls, client_tls, spki = tls_contexts
+
+    async def forbid_request(*_args):
+        raise AssertionError("Invalid request reached the underlying transport or approval callback")
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", forbid_request)
+    async with local_tls_server(server_tls) as (origin, received):
+        monkeypatch.setattr(near_attestation_transport, "NEAR_API_BASE", origin)
+        plan = write_plan(spki, credential=FIXTURE_BEARER)
+        transport = transport_for(plan, forbid_request, client_tls, get_bearer_credential=lambda: credential)
+        headers = list((wire_headers() | replace_headers).items()) + add_headers
+        async with httpx.AsyncClient(transport=transport, trust_env=False) as client:
+            with pytest.raises(NearAttestationDenied) as exc_info:
+                await client.post(origin + "/chat/completions", content=body, headers=headers)
+            assert exc_info.value.code == f"near_attestation_{code}"
+        assert not received.done()

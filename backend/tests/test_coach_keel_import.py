@@ -518,6 +518,12 @@ def test_imported_journal_survives_managed_off_on_without_access_while_off(tmp_p
                 )
                 assert receipt.status_code == 200, receipt.text
                 assert receipt.json()["disposition"] == "imported"
+                # A Coach thread/message and its document JSON never become
+                # normal chat history/search or canonical recall records.
+                for path in ("/api/sessions", "/api/sessions/search?q=future_field", "/api/memory/records"):
+                    general = client.get(path)
+                    assert general.status_code == 200, general.text
+                    assert "My thread" not in general.text and "future_field" not in general.text
             record = client.get("/api/coach/journal/records/dc_1")
             if enabled:
                 assert record.status_code == 200, record.text

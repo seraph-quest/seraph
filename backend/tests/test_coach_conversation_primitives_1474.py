@@ -98,6 +98,8 @@ def test_a_stated_rule_forces_the_tool_only_in_principle_mode() -> None:
     ("text", "expected"),
     [
         ('You wrote "What now?" Is that the dilemma? What else?', 'You wrote "What now?" Is that the dilemma?'),
+        ("You wrote 'Am I ready?' What’s next? How soon?", "You wrote 'Am I ready?' What’s next?"),
+        ("You said ‘It isn’t done?’ What got in the way? What else?", "You said ‘It isn’t done?’ What got in the way?"),
         ("You wrote «Czy to dziś?» Co zrobisz？ Co dalej？", "You wrote «Czy to dziś?» Co zrobisz？"),
         ("لماذا حدث ذلك؟ ماذا حدث بعدها؟", "لماذا حدث ذلك؟"),
         ("You wrote “He asked «why?»” What did you say? What else?", "You wrote “He asked «why?»” What did you say?"),

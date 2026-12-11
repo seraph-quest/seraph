@@ -914,7 +914,7 @@ async def test_checkin_preferences_and_answers_reuse_the_private_journal_writer(
     with use_fake_clock(start=start) as clock:
         morning = await journal.checkin_answer(operator, CheckinKind.morning, record=True)
         assert morning.answered and morning.day == date(2026, 12, 10)
-        assert not await journal.activity_between(operator, morning.day, morning.day)
+        assert [item.exercise for item in await journal.activity_between(operator, morning.day, morning.day)] == ["acted_as"]
 
         clock.advance(10 * 60)
         first, second = await asyncio.gather(
@@ -923,9 +923,42 @@ async def test_checkin_preferences_and_answers_reuse_the_private_journal_writer(
         )
         assert first == second and first.answered and first.day == date(2026, 12, 10)
         activities = await coach_seam.journal().activity_between(operator, first.day, first.day)
-        assert [activity.exercise for activity in activities] == ["evening"]
+        assert [activity.exercise for activity in activities] == ["evening", "acted_as"]
         assert not (await journal.checkin_answer(other, CheckinKind.evening)).answered
 
         clock.advance(4 * 3600)
         evening = await coach_seam.journal().checkin_answer(operator, CheckinKind.evening)
         assert not evening.answered and evening.day == date(2026, 12, 11)
+
+
+async def test_checkin_http_preferences_and_answer_are_private(coach_owners, monkeypatch):
+    from httpx import ASGITransport, AsyncClient
+
+    from config.settings import settings
+    from src.auth.service import revoke_session
+    from tests.support.application import serving_app
+
+    operator, _ = coach_owners
+    assert operator is not None
+    monkeypatch.setattr(settings, "operator_auth_secret", "fixture-only")
+    async with AsyncClient(
+        transport=ASGITransport(app=serving_app()), base_url="http://test",
+        headers={"origin": "http://localhost:3001"},
+        cookies={settings.operator_auth_cookie_name: "coach-test-token-0"},
+    ) as client:
+        prefs = "/api/coach/journal/checkins/preferences"
+        default = await client.get(prefs)
+        assert default.status_code == 200 and default.json() == {"morning": None, "evening": None}
+        assert default.headers["cache-control"] == "no-store"
+        assert (await client.put(prefs, json={"morning": "08:15+01:00"})).status_code == 422
+        updated = await client.put(prefs, json={"morning": "08:15"})
+        assert updated.status_code == 200 and updated.json() == {"morning": "08:15:00", "evening": None}
+
+        kind = "/api/coach/journal/checkins/morning/answer"
+        before = await client.get(kind)
+        assert before.status_code == 200 and not before.json()["answered"]
+        after = await client.post(kind)
+        assert after.status_code == 200 and after.json()["answered"]
+        assert after.headers["cache-control"] == "no-store"
+        await revoke_session(operator.session_id)
+        assert (await client.get(kind)).status_code == 401

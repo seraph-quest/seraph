@@ -27,8 +27,7 @@ from src.runtime_plugins.ownership import (CAPABILITY_SEAM_DOMAINS, DOMAIN_PROVI
                                            OPTIONAL_DOMAIN_INTRODUCTIONS, OPTIONAL_DOMAINS, PRE_OPTIONAL_DOMAINS,
                                            introduce_optional_domains_sync, legacy_composition_digest)
 from src.runtime_plugins.profiles import BUNDLES, PROFILES
-from src.runtime_plugins.trust import COACH_DOMAIN
-from src.runtime_plugins.trust import DOMAIN_BUNDLES, is_pinned_domain
+from src.runtime_plugins.trust import COACH_DOMAIN, DOMAIN_BUNDLES, is_pinned_domain
 from tests.test_inference_accounting import accounting_db  # noqa: F401 - fixture
 from tests.test_research_native_vertical import real_auth  # noqa: F401 - fixture
 

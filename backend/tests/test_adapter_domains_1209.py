@@ -24,8 +24,7 @@ from src.runtime_plugins.ownership import (ADAPTER_DOMAINS, BROWSER_DOMAIN, CAPA
                                            DOMAIN_PROVIDERS, DOMAINS, OBSERVER_DOMAIN, OPTIONAL_DOMAIN_INTRODUCTIONS,
                                            OPTIONAL_DOMAINS, PRE_OPTIONAL_DOMAINS, introduce_optional_domains_sync,
                                            legacy_composition_digest)
-from src.runtime_plugins.trust import COACH_DOMAIN
-from src.runtime_plugins.trust import DOMAIN_BUNDLES, is_pinned_domain
+from src.runtime_plugins.trust import COACH_DOMAIN, DOMAIN_BUNDLES, is_pinned_domain
 
 
 # ------------------------------------------------------------------ tables and migration

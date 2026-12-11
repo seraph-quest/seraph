@@ -28,8 +28,7 @@ from src.runtime_plugins.ownership import (BROWSER_DOMAIN, CAPABILITY_SEAM_DOMAI
                                            OPTIONAL_DOMAIN_INTRODUCTIONS, OPTIONAL_DOMAINS, PRE_OPTIONAL_DOMAINS,
                                            _introduce_additive_sync, introduce_optional_domains_sync,
                                            legacy_composition_digest)
-from src.runtime_plugins.trust import COACH_DOMAIN
-from src.runtime_plugins.trust import DOMAIN_BUNDLES, is_pinned_domain
+from src.runtime_plugins.trust import COACH_DOMAIN, DOMAIN_BUNDLES, is_pinned_domain
 
 
 # ------------------------------------------------------------------ tables

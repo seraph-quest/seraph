@@ -36,8 +36,7 @@ from src.runtime_plugins.ownership import (CAPABILITY_SEAM_DOMAINS, DOMAIN_PROVI
                                            REPOSITORY_DOMAIN, introduce_optional_domains_sync,
                                            legacy_composition_digest)
 from src.runtime_plugins.profiles import BUNDLES, PROFILES
-from src.runtime_plugins.trust import COACH_DOMAIN
-from src.runtime_plugins.trust import DOMAIN_BUNDLES, is_pinned_domain
+from src.runtime_plugins.trust import COACH_DOMAIN, DOMAIN_BUNDLES, is_pinned_domain
 from tests.test_general_task_planner import accounting_db, forbid_external_inference  # noqa: F401 - fixtures
 from tests.test_github_activity import (DAY, WARSAW, clock, collect, enable, forbid_network, runner,  # noqa: F401
                                         service, sessions, world)

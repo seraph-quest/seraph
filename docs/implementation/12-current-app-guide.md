@@ -1459,11 +1459,11 @@ restarting Seraph. Turning Coach off retains the switches and prevents reads.
 
 The authenticated Coach evidence endpoint returns only typed summaries.
 Goals and Work board use the current operator and session. Programme
-follow-through uses the current operator identity. Briefing and report
-evidence only reads receipt metadata in a workspace with one operator
-identity, because existing receipts have no operator attribution. Calendar
-uses the recorded busy intervals in the current operator's observer snapshot and makes no provider
-request. The recorded minutes can be incomplete. The evidence endpoint
+follow-through uses the current operator identity. Existing briefing and
+report receipts and the observer calendar feed have no operator attribution,
+so these summaries are available in a workspace with one operator identity.
+Calendar uses only recorded busy intervals from that operator's observer
+snapshot. The recorded minutes can be incomplete. The evidence endpoint
 returns no journal mutation, source text, screen content, message body,
 report narrative, event names, or credentials. A principle, decision review
 or reflection can display the selected sources beneath the Coach reply.

@@ -16,12 +16,13 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterator
+from typing import TYPE_CHECKING, Any, Iterator
 from urllib.parse import quote
 
 from config.settings import settings
 from sqlalchemy import and_, case, exists, func, or_, text, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased, defer
 from sqlmodel import col, select
 
@@ -70,6 +71,9 @@ from src.workspace import (
     canonical_workspace_root,
 )
 import src.vault.redaction as vault_redaction
+
+if TYPE_CHECKING:
+    from src.coach.evidence import EvidenceReadGrant, SourceEvidence
 
 
 def _now() -> datetime:
@@ -7967,7 +7971,9 @@ class MemoryRepository:
                 db.expunge(episode)
             return list(episodes)
 
-    async def coach_report_evidence(self, db, grant):
+    async def coach_report_evidence(
+        self, db: AsyncSession, grant: EvidenceReadGrant,
+    ) -> SourceEvidence | None:
         """Read only the report receipt's date and canonical goal counts."""
         from src.coach.evidence import EvidenceFact, SourceEvidence, require_evidence_read
 

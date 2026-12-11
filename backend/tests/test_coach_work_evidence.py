@@ -125,14 +125,13 @@ async def test_owning_services_disclose_only_closed_summary_fields(coach_owners,
     for source in SOURCES:
         await journal.set_work_evidence_source(operator, source, True)
     evidence = await journal.work_evidence(operator)
-    assert [item.source for item in evidence] == ["goals", "work", "calendar"]
+    assert [item.source for item in evidence] == ["goals", "work"]
     facts = {item.source: {fact.label: fact.count for fact in item.facts} for item in evidence}
     assert facts["goals"] == {
         "Active goals": 1, "Completed goals": 0, "Goals past due": 1,
         "Programme follow-through done": 0, "Programme follow-through blocked": 0,
     }
     assert facts["work"] == {"Work runs done": 1, "Work runs stuck": 1, "Work runs stopped": 1}
-    assert facts["calendar"] == {"Recorded calendar busy minutes": 45}
     assert "Private" not in repr(evidence)
     assert await journal.work_evidence(foreign) == ()
 
@@ -141,13 +140,15 @@ async def test_owning_services_disclose_only_closed_summary_fields(coach_owners,
     async with get_session() as db:
         assert await goal_repository.coach_evidence(db, grant) is None
 
-    # A sole-operator workspace can read the legacy workspace receipts'
-    # approved projections. The receipt body is excluded in either case.
+    # The legacy receipt and calendar feeds lack operator attribution, so
+    # their bounded summaries are available only in a sole-operator workspace.
     async with get_session() as db:
         await db.execute(delete(OperatorSession).where(OperatorSession.id == foreign.session_id))
         await db.execute(delete(OperatorIdentity).where(OperatorIdentity.id == foreign.operator_identity_id))
     receipts = {item.source: item for item in await journal.work_evidence(operator)}
-    assert receipts["daily_briefing"].observed_at is not None
+    observed = receipts["daily_briefing"].observed_at
+    assert observed is not None and observed.utcoffset() == timedelta()
+    assert {fact.label: fact.count for fact in receipts["calendar"].facts} == {"Recorded calendar busy minutes": 45}
     assert {fact.label: fact.count for fact in receipts["end_of_day_report"].facts} == {
         "Active goals": 2, "Completed goals": 3,
     }

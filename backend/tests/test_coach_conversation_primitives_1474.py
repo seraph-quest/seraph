@@ -102,24 +102,39 @@ def test_a_stated_rule_forces_the_tool_only_in_principle_mode() -> None:
         ("لماذا حدث ذلك؟ ماذا حدث بعدها؟", "لماذا حدث ذلك؟"),
         ("You wrote “He asked «why?»” What did you say? What else?", "You wrote “He asked «why?»” What did you say?"),
         ("It cost 2.5. That was unexpected. What did you decide? Tell me more.", "It cost 2.5. That was unexpected. What did you decide?"),
-        ("That took time. The meeting ended. You wrote a note. What now?", "That took time. The meeting ended. You wrote a note."),
-        ("The reading was 2.", "The reading was 2."),
+        ("That took time. The meeting ended. You wrote a note. What now?", "What would you like to work through next?"),
+        ("The reading was 2.", "What would you like to work through next?"),
+        ('You wrote "What now? What else?', "What would you like to work through next?"),
+        ('You wrote "What now?"', "What would you like to work through next?"),
+        ("They wrote »What now?", "What would you like to work through next?"),
+        ("It is done. ?", "What would you like to work through next?"),
+        ("", "What would you like to work through next?"),
     ],
 )
 def test_reply_limiter_is_invariant_to_chunk_boundaries(text: str, expected: str) -> None:
     for split in range(len(text) + 1):
         limiter = ReplyLimiter()
-        actual = limiter.feed(text[:split]) + limiter.feed(text[split:]) + limiter.finish()
-        assert actual == expected
+        assert limiter.feed(text[:split]) is None
+        assert limiter.feed(text[split:]) is None
+        assert limiter.finish() == expected
     limiter = ReplyLimiter()
-    assert "".join(map(limiter.feed, text)) + limiter.finish() == expected
+    for character in text:
+        limiter.feed(character)
+    assert limiter.finish() == expected
+
+
+def test_reply_limiter_replaces_oversize_output_without_exposing_a_partial_reply() -> None:
+    limiter = ReplyLimiter()
+    assert limiter.feed("What happened?") is None
+    assert limiter.feed("x" * 16_384) is None
+    assert limiter.finish() == "What would you like to work through next?"
 
 
 def test_grounding_matches_english_stems_and_requires_non_ascii_words() -> None:
     assert grounding("drafting policies", ("draft policies",)) == 1
     assert grounding("nie podobało", ("nie smuciło",)) == 0
     assert grounding("不要", ("退回",)) == 0
-    assert grounding("?", ("",)) == 1
+    assert grounding("?", ("",)) == 0
 
 
 @pytest.mark.parametrize(
@@ -177,3 +192,43 @@ def test_guard_uses_proposed_wording_only_when_affirmed() -> None:
     assert may_draft_principle(context, "the train is cancelled", "book a flight").code == GuardCode.PRINCIPLE_NOT_GROUNDED
     accepted = TurnContext(context.mode, (*context.user, "Yes"), context.previous_coach)
     assert may_draft_principle(accepted, "the train is cancelled", "book a flight") is None
+
+
+def test_grounding_requires_verbatim_sensitive_claims() -> None:
+    source = ("I did not miss the deadline.", "Delivery was due in 2027.")
+    assert grounding("I missed the deadline", source) < 0.5
+    assert grounding("I did not miss the deadline", source) == 1
+    assert grounding("Delivery was due in 2028", source) == 0
+    assert grounding("Delivery was due in 2027", source) == 1
+    assert grounding("The interest rate was 4.1 percent", ("The interest rate was 4.5 percent",)) == 0
+    assert grounding("I waited 4 minutes", ("I waited 4 minutes and 30 seconds.",)) == 1
+
+
+@pytest.mark.parametrize(
+    ("turns", "previous_coach", "confidence"),
+    [
+        (("The 2027 release should ship.",), "", 95),
+        (("I'll ship Monday. I'm 45 percent sure.",), "", 95),
+        (("I'll ship Monday. Sales grew 95 percent and I'm sure.",), "", 95),
+        (("I'll ship Monday. I'm 90 percent sure.", "I'm not that confident anymore."), "", 90),
+        (("I'll ship Monday.", "95"), "Which port should the app use?", 95),
+        (("I'll ship Monday. I'm not 95 percent sure.",), "", 95),
+        (("I'll ship Monday.", "95.5%"), "How confident are you?", 95),
+    ],
+)
+def test_decision_rejects_an_unstated_confidence(
+    turns: tuple[str, ...], previous_coach: str, confidence: int,
+) -> None:
+    result = may_draft_decision(TurnContext(CoachMode.DECIDE, turns, previous_coach), "I'll ship Monday", confidence)
+    assert result is not None
+    assert result.code == GuardCode.DECISION_NO_CONFIDENCE
+
+
+def test_decision_accepts_exact_confidence_from_a_statement_or_direct_answer() -> None:
+    direct = TurnContext(CoachMode.DECIDE, ("I'll ship Monday.", "95"), "How confident are you?")
+    assert may_draft_decision(direct, "I'll ship Monday", 95) is None
+    explicit = TurnContext(CoachMode.DECIDE, ("I predict delivery in 2027. I'm 80 percent sure.",), "")
+    assert may_draft_decision(explicit, "delivery in 2027", 80) is None
+    result = may_draft_decision(explicit, "delivery in 2028", 80)
+    assert result is not None
+    assert result.code == GuardCode.DECISION_NOT_GROUNDED

@@ -471,8 +471,10 @@ async def get_conversation_status(request: Request, response: Response):
 @router.post("/conversation/turns")
 async def start_conversation_turn(request: Request, response: Response) -> CoachTurnResult:
     from src.coach.conversation import run_conversation
+    from src.model_fabric.gpu_admission import GpuAdmissionError
     from src.model_fabric.own_server_endpoint import OwnServerError
     from src.runtime_plugins.agent_turns import TurnBlocked
+    from src.workflows.inference_accounting import InferenceAccountingError
 
     operator = _operator(request)
     response.headers["Cache-Control"] = "no-store"
@@ -483,7 +485,7 @@ async def start_conversation_turn(request: Request, response: Response) -> Coach
             return await run_conversation(operator, command)
         except TurnBlocked as error:
             raise HTTPException(status_code=503, detail={"code": error.reason_code}) from None
-        except OwnServerError as error:
+        except (OwnServerError, GpuAdmissionError, InferenceAccountingError) as error:
             raise HTTPException(status_code=503, detail={"code": error.code}) from None
         except AuthFailure as error:
             raise HTTPException(status_code=401, detail={"code": error.code}) from None

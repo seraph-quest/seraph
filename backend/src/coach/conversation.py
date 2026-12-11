@@ -15,7 +15,7 @@ from src.auth.service import AuthenticatedOperator
 from src.coach.conversation_contracts import CoachTurnAdoption, CoachTurnContext, CoachTurnInput, CoachTurnResult
 from src.coach.conversation_guards import (
     TurnContext, grounding, may_draft_decision, may_draft_principle, may_draft_self_image,
-    may_log_pain, may_log_win, may_record_reflection,
+    may_log_pain, may_log_win,
 )
 from src.coach.conversation_modes import CoachMode
 from src.coach.journal import CoachImportConflict
@@ -70,6 +70,14 @@ _INSTRUCTIONS = (
     "self_image/forming, win/logged. For principle use data.if_trigger and data.then_action. "
     "For decision use data.prediction and data.confidence_pct. For self_image use data.statement. "
 )
+_EXACT_SCHEMAS = (
+    ("pain", "unreflected", frozenset({"what_happened"})),
+    ("issue", "open", frozenset()),
+    ("principle", "active", frozenset({"if_trigger", "then_action"})),
+    ("decision", "open", frozenset({"prediction", "confidence_pct"})),
+    ("self_image", "forming", frozenset({"statement"})),
+    ("win", "logged", frozenset({"what_happened"})),
+)
 _OUTPUT_LIMIT = 65_536
 
 
@@ -105,16 +113,15 @@ def _proposal(context: TurnContext, record: RecordInput | None) -> RecordInput |
     if record is None:
         return None
     data = record.data
+    if record.due_at is not None or not any(
+        kind == record.type and status == record.status and set(data) == fields
+        for kind, status, fields in _EXACT_SCHEMAS
+    ):
+        return None
     if record.type == "pain":
         happened = data.get("what_happened", record.title)
         if not isinstance(happened, str) or may_log_pain(context, happened):
             return None
-        if record.status == "reflected":
-            root, reflection = data.get("root_cause"), data.get("reflection")
-            if not isinstance(root, str) or (reflection is not None and not isinstance(reflection, str)):
-                return None
-            if may_record_reflection(context, root, reflection):
-                return None
     if record.type == "principle":
         trigger, action = data.get("if_trigger"), data.get("then_action")
         if not isinstance(trigger, str) or not isinstance(action, str) or may_draft_principle(context, trigger, action):

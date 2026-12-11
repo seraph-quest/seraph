@@ -238,7 +238,7 @@ class PracticeKind(StrEnum):
 
 
 def _denied_completion(said: str) -> bool:
-    return bool(_DID_NOT.search(said) and not re.search(r"\b(i did|did it)\b", said, re.I))
+    return bool(_DID_NOT.search(said) and not re.search(r"\bi did\b(?!\s+not\b)|\bdid it\b", said, re.I))
 
 
 def may_log_practice(context: TurnContext, kind: PracticeKind) -> Refusal | None:

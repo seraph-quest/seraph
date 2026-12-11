@@ -93,6 +93,21 @@ def resolve_mode(
     return ModeSelection(sticky, turn)
 
 
+def record_opening_mode(kind: str, status: str) -> CoachMode:
+    """Choose the explicit approach for an authorized record action."""
+    match kind, status:
+        case "pain", "unreflected":
+            return CoachMode.REFLECT
+        case ("issue", _) | ("principle", "revise"):
+            return CoachMode.DIAGNOSE
+        case "decision", "open":
+            return CoachMode.REVIEW
+        case ("principle", _) | ("self_image", _):
+            return CoachMode.REHEARSE
+        case _:
+            return CoachMode.AUTO
+
+
 def required_opening_tool(text: str, mode: CoachMode) -> RequiredOpeningTool | None:
     """Identify a deterministic first-step tool for an explicit pain or rule."""
     text = text.strip()

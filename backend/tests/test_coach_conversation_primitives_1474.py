@@ -23,6 +23,7 @@ from src.coach.conversation_modes import (
     ModeSelection,
     RequiredOpeningTool,
     infer_mode,
+    record_opening_mode,
     required_opening_tool,
     resolve_mode,
 )
@@ -54,10 +55,29 @@ def test_infer_mode_matches_keel_opening_order(text: str, mode: CoachMode | None
     assert infer_mode(text) == mode
 
 
-@pytest.mark.parametrize("record_mode", [CoachMode.REFLECT, CoachMode.DIAGNOSE, CoachMode.REVIEW])
-def test_record_action_sets_and_retains_explicit_mode(record_mode: CoachMode) -> None:
-    assert resolve_mode("Should I quit?", explicit=record_mode) == ModeSelection(record_mode, record_mode)
-    assert resolve_mode("Another weekly review?", stored=record_mode) == ModeSelection(record_mode, record_mode)
+@pytest.mark.parametrize(
+    ("kind", "status", "expected"),
+    [
+        ("pain", "unreflected", CoachMode.REFLECT),
+        ("pain", "reflected", CoachMode.AUTO),
+        ("issue", "open", CoachMode.DIAGNOSE),
+        ("decision", "open", CoachMode.REVIEW),
+        ("decision", "reviewed", CoachMode.AUTO),
+        ("principle", "revise", CoachMode.DIAGNOSE),
+        ("principle", "active", CoachMode.REHEARSE),
+        ("self_image", "active", CoachMode.REHEARSE),
+        ("win", "active", CoachMode.AUTO),
+        ("goal", "active", CoachMode.AUTO),
+    ],
+)
+def test_record_action_sets_and_retains_explicit_mode(
+    kind: str, status: str, expected: CoachMode,
+) -> None:
+    mode = record_opening_mode(kind, status)
+    assert mode == expected
+    assert resolve_mode("Should I quit?", explicit=mode) == ModeSelection(mode, mode)
+    if mode != CoachMode.AUTO:
+        assert resolve_mode("Another weekly review?", stored=mode) == ModeSelection(mode, mode)
 
 
 def test_pain_button_overrides_the_turn_without_changing_the_conversation_mode() -> None:
@@ -125,7 +145,7 @@ def test_grounding_matches_english_stems_and_requires_non_ascii_words() -> None:
         (lambda c: may_log_practice(c, PracticeKind.EVIDENCE), TurnContext(CoachMode.AUTO, ("No… I didn't push back",), ""), GuardCode.PRACTICE_DENIED),
         (lambda c: may_log_practice(c, PracticeKind.EVIDENCE), TurnContext(CoachMode.MORNING, ("Morning check-in.", "ok"), "Want to rehearse it now?"), GuardCode.PRACTICE_NOT_DONE),
         (lambda c: may_log_practice(c, PracticeKind.REHEARSAL), TurnContext(CoachMode.REHEARSE, ("Let's rehearse the meeting",), ""), GuardCode.REHEARSAL_INCOMPLETE),
-        (lambda c: may_log_exercise(c, "quiet_room"), TurnContext(CoachMode.QUIET_ROOM, ("No, I didn't do that",), ""), GuardCode.EXERCISE_DENIED),
+        (lambda c: may_log_exercise(c, "quiet_room"), TurnContext(CoachMode.QUIET_ROOM, ("No, I did not do that",), ""), GuardCode.EXERCISE_DENIED),
         (lambda c: may_log_exercise(c, "quiet_room"), TurnContext(CoachMode.QUIET_ROOM, ("Let's start the quiet room",), ""), GuardCode.EXERCISE_INCOMPLETE),
         (lambda c: may_log_exercise(c, "quiet_room"), TurnContext(CoachMode.AUTO, ("I had a meeting",), ""), GuardCode.EXERCISE_NOT_DONE),
         (may_change_rhythm, TurnContext(CoachMode.AUTO, ("I missed the daily rehearsal.",), ""), GuardCode.RHYTHM_NOT_REQUESTED),

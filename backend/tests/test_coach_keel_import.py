@@ -891,7 +891,7 @@ async def test_import_never_supplies_sessions_to_consolidation_or_strategist_con
     assert "My thread" not in projected and "future_field" not in projected
 
 
-async def test_coach_turn_validation_confirmation_and_replay_stay_in_private_journal(coach_owners):
+async def test_coach_turn_validation_confirmation_and_replay_stay_in_private_journal(coach_owners, real_process_sandbox_gate):
     from src.coach.conversation_contracts import CoachTurnInput
     from src.coach.conversation_modes import CoachMode
     from src.coach.journal import CoachImportConflict
@@ -928,7 +928,7 @@ async def test_coach_turn_validation_confirmation_and_replay_stay_in_private_jou
     assert [turn["role"] for turn in json.loads(thread.messages)] == ["user", "assistant"]
 
 
-async def test_coach_proposal_rejects_replaced_source_and_message_id_reuse(coach_owners):
+async def test_coach_proposal_rejects_replaced_source_and_message_id_reuse(coach_owners, real_process_sandbox_gate):
     from src.coach.conversation_contracts import CoachTurnInput
     from src.coach.journal import CoachImportConflict
     from src.coach.journal_contracts import RecordInput

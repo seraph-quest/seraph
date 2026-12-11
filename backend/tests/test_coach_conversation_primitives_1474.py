@@ -30,6 +30,10 @@ from src.coach.conversation_modes import (
 from src.coach.reply_limits import ReplyLimiter
 
 
+pytestmark = pytest.mark.usefixtures("real_process_sandbox_gate")
+
+
+
 @pytest.mark.parametrize(
     ("text", "mode"),
     [

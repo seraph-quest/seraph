@@ -23,10 +23,10 @@ from config.settings import settings
 from src.auth.ownership import require_current_operator_identity
 from src.auth.service import AuthenticatedOperator
 from src.coach.checkin_delivery import HELD_TYPE, answer_exists, held_id, prepare_held, settle_held
-from src.coach.checkins import CheckinKind, checkin_answer_day
+from src.coach.checkins import CheckinKind, RehearsalCandidate, checkin_answer_day, morning_principle
 from src.coach.rhythm import activity_day
 from src.coach.journal_contracts import (
-    CheckinAnswer, CheckinPreferences, CoachExercise, JournalRecordKind, ManualExerciseInput, PracticeInput, PrincipleOutcomeInput, RecordHistory, RecordInput,
+    CheckinAnswer, CheckinPreferences, CoachExercise, CoachMorningFocus, JournalRecordKind, ManualExerciseInput, PracticeInput, PrincipleOutcomeInput, RecordHistory, RecordInput,
     RecordUpdate, RecordView, RhythmRule, RhythmSettings, RhythmState, ThreadSummary,
 )
 from src.coach.keel_import import (
@@ -587,13 +587,14 @@ class CoachJournalProvider:
                     continue
                 work_id = held_id(owner, kind)
                 day = plan.day.isoformat()
-                versions = (await db.execute(
-                    select(NativeNotificationOutbox.status)
+                versions, active = (await db.execute(
+                    select(func.count(NativeNotificationOutbox.id),
+                           func.count(NativeNotificationOutbox.id).filter(NativeNotificationOutbox.status.in_(ACTIVE_STATUSES)))
                     .where(NativeNotificationOutbox.intervention_type == HELD_TYPE,
                            NativeNotificationOutbox.causation_id == work_id,
                            NativeNotificationOutbox.correlation_id == day)
-                )).scalars().all()
-                if any(status in ACTIVE_STATUSES for status in versions):
+                )).one()
+                if active:
                     continue
                 if not context_manager.held_presence_available() or not context_manager.is_daemon_connected():
                     return
@@ -608,11 +609,56 @@ class CoachJournalProvider:
                         owner_principal_id=operator.principal.principal_id,
                         operator_session_id=operator.session_id, device_id=device_id,
                         correlation_id=day, causation_id=work_id,
-                        idempotency_key=f"{work_id}:{day}:{len(versions)}", _db=db,
+                        idempotency_key=f"{work_id}:{day}:{versions}", _db=db,
                     )
                 finally:
                     reset_runtime_context(tokens)
                 return
+
+    async def morning_focus(self, operator: AuthenticatedOperator) -> CoachMorningFocus | None:
+        async with self._operator_transaction(operator) as (db, owner):
+            record = aliased(CoachJournalItem)
+            evidence = aliased(CoachJournalItem)
+            rehearsed = (select(func.max(func.json_extract(evidence.document_json, "$.created_at")))
+                .where(evidence.owner_identity_id == owner, evidence.collection == "practice",
+                       func.json_extract(evidence.document_json, "$.kind") == "rehearsal",
+                       func.json_extract(evidence.document_json, "$.record_id") == record.item_key)
+                .scalar_subquery())
+            uses = (select(func.count(evidence.item_key))
+                .where(evidence.owner_identity_id == owner, evidence.collection == "principle_outcomes",
+                       func.json_extract(evidence.document_json, "$.principle_id") == record.item_key)
+                .scalar_subquery())
+            rows = (await db.execute(
+                select(record.document_json, rehearsed, uses)
+                .where(record.owner_identity_id == owner, record.collection == "records",
+                       record.deleted_at.is_(None), func.json_extract(record.document_json, "$.confirmed") == 1,
+                       func.json_extract(record.document_json, "$.type") == "principle",
+                       func.json_extract(record.document_json, "$.status") == "active")
+            )).all()
+            records: dict[str, KeelRecord] = {}
+            candidates = []
+            for raw, last, count in rows:
+                value = KeelRecord.model_validate_json(raw)
+                records[value.id] = value
+                candidates.append(RehearsalCandidate(value.id, True, True, last, count, value.updated_at))
+            selected = morning_principle(candidates)
+            if selected is not None:
+                return CoachMorningFocus(selected, "principle", records[selected].title)
+            fallback = await db.scalar(
+                select(record.document_json)
+                .where(record.owner_identity_id == owner, record.collection == "records",
+                       record.deleted_at.is_(None), func.json_extract(record.document_json, "$.confirmed") == 1,
+                       func.json_extract(record.document_json, "$.type") == "self_image",
+                       func.json_extract(record.document_json, "$.status") != "retired")
+                .order_by(func.json_extract(record.document_json, "$.updated_at").desc(), record.item_key)
+                .limit(1)
+            )
+            if fallback is None:
+                return None
+            value = KeelRecord.model_validate_json(fallback)
+            data = json.loads(value.data)
+            statement = data.get("statement") if isinstance(data, dict) else None
+            return CoachMorningFocus(value.id, "self_image", statement if isinstance(statement, str) else value.title)
 
     async def rhythm(self, operator: AuthenticatedOperator) -> RhythmState:
         async with self._operator_transaction(operator) as (db, owner):

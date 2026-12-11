@@ -21,7 +21,7 @@ from src.coach.journal import (
     TrashSnapshot,
 )
 from src.coach.journal_contracts import (
-    CheckinAnswer, CheckinPreferences, JournalRecordKind, ManualExerciseInput, PracticeInput, PrincipleOutcomeInput, RecordHistory, RecordInput,
+    CheckinAnswer, CheckinPreferences, CoachMorningFocus, JournalRecordKind, ManualExerciseInput, PracticeInput, PrincipleOutcomeInput, RecordHistory, RecordInput,
     RecordUpdate, RecordView, RhythmSettings, RhythmState, ThreadSummary,
 )
 from src.coach.keel_import import (
@@ -404,6 +404,14 @@ async def record_checkin_answer(kind: CheckinKind, request: Request, response: R
     response.headers["Cache-Control"] = "no-store"
     with _journal_errors():
         return await coach_seam.journal().checkin_answer(operator, kind, record=True)
+
+
+@router.get("/journal/checkins/morning/focus")
+async def morning_focus(request: Request, response: Response) -> CoachMorningFocus | None:
+    operator = _operator(request)
+    response.headers["Cache-Control"] = "no-store"
+    with _journal_errors():
+        return await coach_seam.journal().morning_focus(operator)
 
 
 @router.get("/journal/rhythm")

@@ -3080,8 +3080,13 @@ async def get_next_native_notification(
     coach_device_id = None
     from src.runtime_plugins.coach_seam import coach_seam
 
-    if getattr(request.state, "native_edge_ingress", False) and coach_seam.evaluate() is None:
-        from src.coach.journal import CoachImportConflict
+    if (
+        request.headers.get("x-seraph-node-pairing")
+        and "origin" not in request.headers and "cookie" not in request.headers
+        and coach_seam.evaluate() is None
+    ):
+        from src.auth.service import AuthFailure
+        from src.coach.journal import CoachImportConflict, CoachJournalAccessDenied
         from src.runtime_plugins.capability_seams import CapabilityUnavailable
 
         try:
@@ -3089,7 +3094,7 @@ async def get_next_native_notification(
             if uploader["owner_principal_id"] == owner_principal_id:
                 coach_device_id = uploader["device_id"]
                 await coach_seam.journal().offer_native_checkin(request.state.operator, device_id=coach_device_id)
-        except (HTTPException, CapabilityUnavailable, CoachImportConflict):
+        except (AuthFailure, HTTPException, CapabilityUnavailable, CoachImportConflict, CoachJournalAccessDenied):
             # Coach does not stop existing native notifications.
             coach_device_id = None
     notification = await native_notification_queue.claim_next(

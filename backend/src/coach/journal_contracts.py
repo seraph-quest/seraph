@@ -145,3 +145,10 @@ class CheckinAnswer:
     kind: CheckinKind
     day: date
     answered: bool
+
+
+@dataclass(frozen=True)
+class CoachMorningFocus:
+    record_id: str
+    kind: Literal["principle", "self_image"]
+    title: str

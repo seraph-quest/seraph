@@ -703,12 +703,12 @@ async def websocket_chat(websocket: WebSocket):
                 from src.runtime_plugins.coach_seam import coach_seam
 
                 if coach_seam.evaluate() is None:
-                    from src.coach.journal import CoachImportConflict
+                    from src.coach.journal import CoachImportConflict, CoachJournalAccessDenied
                     from src.runtime_plugins.capability_seams import CapabilityUnavailable
 
                     try:
                         reminder = await coach_seam.journal().reserve_held_checkin(operator)
-                    except (CapabilityUnavailable, CoachImportConflict):
+                    except (AuthFailure, CapabilityUnavailable, CoachImportConflict, CoachJournalAccessDenied):
                         reminder = None
                     if reminder is not None:
                         # The directly authenticated cockpit is the only recipient.

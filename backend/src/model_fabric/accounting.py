@@ -280,6 +280,26 @@ def require_attested_near_accounting_operation(
     return handle.request.operation_id
 
 
+def assert_attested_near_preflight_authority(*, deadline_at: float) -> None:
+    """Allow content-free evidence reads under the original active lease."""
+    from .near_attestation_policy import NearAttestationDenied
+    from src.utils.clock import get_clock
+
+    settlement = _current_settlement.get()
+    handle = settlement.handle if settlement is not None else None
+    if (
+        handle is None or handle.attested_write_authorizer is None or handle.contacted
+        or handle.request.deadline_at != deadline_at
+    ):
+        raise NearAttestationDenied("near_attestation_accounting_binding_required")
+    if deadline_at <= get_clock().time():
+        raise NearAttestationDenied("near_attestation_deadline_expired")
+    try:
+        assert_current_inference_policy()
+    except Exception as exc:
+        raise NearAttestationDenied(getattr(exc, "code", None) or "provider_policy_revision_changed") from None
+
+
 class DurableInferenceBrokerMixin:
     """No independent executor: delegates scheduling to the existing broker."""
 

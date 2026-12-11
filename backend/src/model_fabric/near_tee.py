@@ -44,7 +44,7 @@ from .contracts import (
 from .near_client import NO_ALIASING_HEADER, near_request_headers
 
 if TYPE_CHECKING:
-    from .near_attestation_policy import AttestedNearRecipient
+    from .near_attestation_evidence import VerifiedGatewayReport, VerifiedModelReport
     from .near_e2ee_v4 import PrepareSdkV4
 
 
@@ -547,7 +547,8 @@ async def near_tee_attested_completion(
     call: NearTeeCall,
     *,
     authorize_write: Callable[[], Awaitable[bool]],
-    resolve_recipient: Callable[[str, float], Awaitable[AttestedNearRecipient]],
+    verify_gateway: Callable[[bytes, bytes, float], Awaitable[VerifiedGatewayReport]],
+    verify_model: Callable[[bytes, bytes, float], Awaitable[VerifiedModelReport]],
     prepare_sdk: PrepareSdkV4,
 ) -> NearTeeOutcome:
     """Prepared JSON entry point for the reviewed verifier and codec composition.
@@ -560,6 +561,7 @@ async def near_tee_attested_completion(
     from src.security.trust_contract import canonical_digest
     from src.utils.http_body import closing_body
     from .accounting import assert_current_inference_policy, require_attested_near_accounting_operation
+    from .near_attestation_evidence import resolve_attested_near_recipient
     from .near_attestation_policy import NearAttestationDenied
     from .near_attestation_transport import NearAttestedWriteTransport
     from .near_client import near_http_client, read_near_response
@@ -586,9 +588,9 @@ async def near_tee_attested_completion(
         raise NearAttestationDenied("near_tee_request_too_large")
     model = selected.profile.model
     deadline = call.context.deadline_at
-    recipient = await resolve_recipient(model, deadline)
-    if recipient.model != model:
-        raise NearAttestationDenied("near_attestation_model_mismatch")
+    recipient = await resolve_attested_near_recipient(
+        model=model, key=call.key, deadline_at=deadline, verify_gateway=verify_gateway, verify_model=verify_model
+    )
     approval_digest = sha256(plaintext).digest()
     prepared = await prepare_near_v4_write(
         plaintext=plaintext, approved_sha256=approval_digest, operation_id=operation_id,

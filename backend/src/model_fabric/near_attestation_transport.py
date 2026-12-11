@@ -39,6 +39,24 @@ _CALLER_HEADERS = frozenset({
 })
 
 
+def require_attestation_transport_version() -> None:
+    # httpcore 1.0.9 traces are awaited before the corresponding
+    # HTTP/1.1 header write. Re-review the boundary on a dependency change.
+    if version("httpcore") != "1.0.9":
+        raise NearAttestationDenied("near_attestation_transport_version_unsupported")
+
+
+def attestation_peer_spki(stream: Any) -> bytes:
+    """Hash the SPKI on the exact normally verified TLS connection."""
+    ssl_object = stream.get_extra_info("ssl_object")
+    certificate_der = ssl_object.getpeercert(binary_form=True) if ssl_object is not None else None
+    if not certificate_der:
+        raise NearAttestationDenied("near_attestation_peer_certificate_missing")
+    certificate = x509.load_der_x509_certificate(certificate_der)
+    spki = certificate.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
+    return sha256(spki).digest()
+
+
 @dataclass(frozen=True)
 class NearV4WriteHeaders:
     """Security headers from the trusted E2EE adapter's prepared envelope."""
@@ -82,10 +100,7 @@ class NearAttestedWriteTransport(httpx.AsyncHTTPTransport):
         get_bearer_credential: Callable[[], str] | None = None,
         verify: ssl.SSLContext | bool = True,
     ) -> None:
-        # The httpcore 1.0.9 traces are awaited before the corresponding
-        # HTTP/1.1 header write. Re-review the boundary on a dependency change.
-        if version("httpcore") != "1.0.9":
-            raise NearAttestationDenied("near_attestation_transport_version_unsupported")
+        require_attestation_transport_version()
         if verify is not True and (
             not isinstance(verify, ssl.SSLContext)
             or verify.verify_mode != ssl.CERT_REQUIRED
@@ -191,14 +206,6 @@ class NearAttestedWriteTransport(httpx.AsyncHTTPTransport):
                 try:
                     if peer_stream is not None:
                         raise NearAttestationDenied("near_attestation_connection_rebound")
-                    ssl_object = stream.get_extra_info("ssl_object")
-                    if ssl_object is None:
-                        raise NearAttestationDenied("near_attestation_peer_certificate_missing")
-                    certificate_der = ssl_object.getpeercert(binary_form=True)
-                    if not certificate_der:
-                        raise NearAttestationDenied("near_attestation_peer_certificate_missing")
-                    certificate = x509.load_der_x509_certificate(certificate_der)
-                    spki = certificate.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
                     check_prepared_near_write(
                         prepared,
                         operation_id=self._operation_id,
@@ -209,7 +216,7 @@ class NearAttestedWriteTransport(httpx.AsyncHTTPTransport):
                         approved_body_sha256=self._approved_body_sha256,
                         wire_body=body,
                         routing_key=routing_key,
-                        observed_gateway_spki=sha256(spki).digest(),
+                        observed_gateway_spki=attestation_peer_spki(stream),
                     )
                     peer_stream = stream
                 except BaseException:

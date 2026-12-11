@@ -12,7 +12,7 @@ import httpx
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from src.model_fabric import near_attestation_transport
+from src.model_fabric import near_attestation_evidence, near_attestation_transport
 from src.model_fabric import candidate_from_profile
 from src.model_fabric.accounting import bind_accounting_profile, bind_precontact_guard
 from src.model_fabric.configuration import near_tee_profile_for_slot
@@ -221,10 +221,13 @@ async def test_attested_completion_adopts_only_after_detached_model_receipt(
         async def __aiter__(self):
             yield self.value
 
-    async def resolve(requested_model, deadline):
-        assert requested_model == model and deadline == operation.deadline_at
+    async def resolve(*, model, key, deadline_at, verify_gateway, verify_model):
+        assert model == profile.model and key == "offline-fixture-key" and deadline_at == operation.deadline_at
         calls.append("resolve")
         return recipient
+
+    async def forbidden_verifier(*_args):
+        pytest.fail("the resolver double must not call a real verifier")
 
     async def prepare_sdk(plaintext, model_key):
         assert b"private fixture" in plaintext.content and model_key == recipient.model_key
@@ -265,10 +268,12 @@ async def test_attested_completion_adopts_only_after_detached_model_receipt(
             {"requests": [{"requestId": billing_id, "costNanoUsd": 1001}]}).encode()))
 
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", intercepted_httpcore)
+    monkeypatch.setattr(near_attestation_evidence, "resolve_attested_near_recipient", resolve)
 
     async def admitted(authorize_write):
         return await near_tee_attested_completion(
-            call, authorize_write=authorize_write, resolve_recipient=resolve, prepare_sdk=prepare_sdk
+            call, authorize_write=authorize_write, verify_gateway=forbidden_verifier,
+            verify_model=forbidden_verifier, prepare_sdk=prepare_sdk,
         )
 
     with bind_precontact_guard(lambda: near_tee_precontact_reason(call)):

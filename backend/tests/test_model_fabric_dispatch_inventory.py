@@ -341,7 +341,7 @@ _CANONICAL_ADAPTERS = (
     ),
     _review(
         "model_fabric/near_tee.py",
-        608,
+        610,
         "near_tee_attested_completion",
         "client.send",
         "canonical_adapter",

@@ -51,7 +51,6 @@ import {
 import {
   COCKPIT_PANES,
   COCKPIT_LAYOUTS,
-  CORE_PANE_IDS,
   getCockpitLayout,
   getDefaultPaneVisibility,
   type CockpitPaneId,
@@ -117,6 +116,7 @@ import { OperatorSurfacePane, useLatestCallbacks, useOperatorSurfaceState } from
 import { GuardianStatePane } from "./GuardianStatePane";
 import { WorkflowTimelinePane } from "./WorkflowTimelinePane";
 import { CommandPalette } from "./CommandPalette";
+import { WindowsMenuDrawer } from "./WindowsMenuDrawer";
 import { activeGoalCandidates, collectGoalTitles, findCurrentGoal, outcomeStateForReceipt } from "./goalHelpers";
 import { ACTIVITY_LEDGER_FILTERS, activityCategoryLabel, activityGroupActionTarget, activityInspectorEntity, buildActivityLedgerGroups, deriveActivitySummary, normalizeActivityLedgerEntry } from "./activityLedgerModel";
 import { boardBoundJobMatchesReference, boardBoundRecord, isBoardBoundWorkflowRun, isBrowserResultReference, isCalendarResultReference, normalizeBoardBoundWorkflowJob, normalizeBoardBrowserResult, normalizeBoardCalendarResult, type BoardArtifactRecord, type BoardBoundWorkflowRun, type BoardBrowserResultPreview, type BoardCalendarResultPreview } from "./boardBoundResults";
@@ -2712,16 +2712,6 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
     },
     [setPaneVisible],
   );
-
-  const panesByGroup = useMemo(() => {
-    const grouped = new Map<string, typeof COCKPIT_PANES>();
-    for (const pane of COCKPIT_PANES) {
-      const current = grouped.get(pane.group) ?? [];
-      current.push(pane);
-      grouped.set(pane.group, current);
-    }
-    return Array.from(grouped.entries());
-  }, []);
 
   const visiblePaneCount = useMemo(
     () => COCKPIT_PANES.filter((pane) => paneVisibility[pane.id]).length,
@@ -10223,86 +10213,22 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
 
         <div className="cockpit-menu-anchor" ref={windowsMenuRef}>
             {windowsMenuOpen && (
-              <div role="dialog" aria-label="Workspace windows" className="cockpit-windows-menu cockpit-windows-menu--brand cockpit-window-launcher-drawer retro-scrollbar">
-                <div className="cockpit-window-launcher-header">
-                  <div className="cockpit-window-launcher-title">Workspace windows</div>
-                  <div className="cockpit-window-launcher-meta">{visiblePaneCount}/{COCKPIT_PANES.length} visible</div>
-                  <button
-                    type="button"
-                    className="cockpit-windows-menu-action"
-                    aria-label="Close windows menu"
-                    onClick={() => setWindowsMenuOpen(false)}
-                  >
-                    Close
-                  </button>
-                </div>
-                <div className="cockpit-windows-menu-group" role="group" aria-label="Layout">
-                  <div className="cockpit-windows-menu-group-title">Layout</div>
-            <div className="cockpit-layout-row">
-              {Object.values(COCKPIT_LAYOUTS).map((layout) => (
-                <button
-                  key={layout.id}
-                  className={`cockpit-action cockpit-action--ghost ${
-                    activeLayoutId === layout.id ? "cockpit-action--active" : ""
-                  }`}
-                  onClick={() => handleSelectLayout(layout.id)}
-                  title={layout.description}
-                >
-                  {layout.label}
-                </button>
-              ))}
-              <button className="cockpit-action cockpit-action--ghost" onClick={handleResetWorkspace}>
-                Reset view
-              </button>
-              <button className="cockpit-action cockpit-action--ghost" onClick={handleSaveWorkspace}>
-                Save view
-              </button>
-            </div>
-                </div>
-                <div className="cockpit-windows-menu-toolbar">
-                  <button
-                    className="cockpit-windows-menu-action"
-                    onClick={() => {
-                      setAdvancedWorkspaceOpen(true);
-                      showAllPanes();
-                    }}
-                  >
-                    Show all
-                  </button>
-                  <button className="cockpit-windows-menu-action" onClick={() => hideNonCorePanes()}>
-                    Hide non-core
-                  </button>
-                  <button className="cockpit-windows-menu-action" onClick={handleResetWorkspace}>
-                    Reset workspace
-                  </button>
-                </div>
-                {panesByGroup.map(([group, panes]) => (
-                  <div key={group} className="cockpit-windows-menu-group">
-                    <div className="cockpit-windows-menu-group-title">{group}</div>
-                    {panes.map((pane) => {
-                      const isCorePane = CORE_PANE_IDS.includes(pane.id);
-                      return (
-                        <div key={pane.id} className="cockpit-windows-menu-row">
-                          <button
-                            className={`cockpit-windows-menu-toggle ${paneVisibility[pane.id] ? "active" : ""}`}
-                            onClick={() => togglePaneVisible(pane.id)}
-                          >
-                            <span className="cockpit-windows-menu-check">{paneVisibility[pane.id] ? "■" : "□"}</span>
-                            <span>{pane.label}</span>
-                            {isCorePane ? <span className="cockpit-windows-menu-core">core</span> : null}
-                          </button>
-                          <button
-                            className="cockpit-windows-menu-focus"
-                            onClick={() => focusPane(pane.id)}
-                          >
-                            Focus
-                          </button>
-                        </div>
-                      );
-                    })}
-                  </div>
-                ))}
-              </div>
+              <WindowsMenuDrawer
+                onClose={() => setWindowsMenuOpen(false)}
+                visiblePaneCount={visiblePaneCount}
+                activeLayoutId={activeLayoutId}
+                onSelectLayout={handleSelectLayout}
+                onResetWorkspace={handleResetWorkspace}
+                onSaveWorkspace={handleSaveWorkspace}
+                onShowAll={() => {
+                  setAdvancedWorkspaceOpen(true);
+                  showAllPanes();
+                }}
+                onHideNonCore={hideNonCorePanes}
+                paneVisibility={paneVisibility}
+                onTogglePane={togglePaneVisible}
+                onFocusPane={focusPane}
+              />
             )}
         </div>
       </header>

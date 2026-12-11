@@ -3,7 +3,9 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from src.coach.checkins import CheckinPlan, plan_checkin
+from src.coach.checkins import (
+    CheckinKind, CheckinPlan, RehearsalCandidate, checkin_answer_day, morning_principle, plan_checkin,
+)
 from src.coach.rhythm import ExerciseEvent, RhythmCell, activity_day, daily_cell, event_cell, free_cell, weekly_cell
 from src.observer.user_state import InterruptionMode, UserState
 from src.utils.clock import get_clock
@@ -68,7 +70,7 @@ def test_held_day_survives_more_than_24_hours_before_next_preference_at_dst_fall
         (True, UserState.available, InterruptionMode.focus, False),
         (False, UserState.available, InterruptionMode.active, False),
         (True, UserState.transitioning, InterruptionMode.balanced, True),
-        (True, UserState.winding_down, InterruptionMode.balanced, True),
+        (True, UserState.winding_down, InterruptionMode.balanced, False),
     ],
 )
 def test_presence_is_required_even_after_the_preference(present, state, mode, eligible):
@@ -124,3 +126,37 @@ def test_event_grace_is_display_only_and_never_appears_before_due_instant():
     resolved = ExerciseEvent(due_at, two_days_later.date())
     assert event_cell(two_days_later.date(), local_now=two_days_later, **{**args, "events": (resolved,)}) == RhythmCell.none
     assert free_cell(two_days_later.date(), completed=frozenset()) == RhythmCell.none
+
+
+def test_evening_answer_before_four_suppresses_the_held_previous_day():
+    zone = ZoneInfo("Europe/Warsaw")
+    answered_at = datetime(2026, 12, 12, 3, 59, tzinfo=zone)
+    previous = date(2026, 12, 11)
+    assert checkin_answer_day(CheckinKind.evening, answered_at) == previous
+    assert checkin_answer_day(CheckinKind.morning, answered_at) == answered_at.date()
+    assert checkin_answer_day(CheckinKind.evening, answered_at.replace(hour=4, minute=0)) == answered_at.date()
+
+    args = dict(
+        held_day=previous, last_delivered_day=None, local_presence=True,
+        state=UserState.available, mode=InterruptionMode.active,
+    )
+    assert plan_checkin(answered_at, time(18), last_answered_day=None, **args) == CheckinPlan(previous, True)
+    assert plan_checkin(
+        answered_at, time(18), last_answered_day=checkin_answer_day(CheckinKind.evening, answered_at), **args,
+    ) == CheckinPlan(None, False)
+
+
+def test_morning_rehearsal_uses_only_active_confirmed_principles_and_keel_ordering():
+    ignored = (
+        RehearsalCandidate("draft", False, True, None, 100, 100),
+        RehearsalCandidate("retired", True, False, None, 100, 100),
+    )
+    older = RehearsalCandidate("old", True, True, 10, 1, 100)
+    recent = RehearsalCandidate("recent", True, True, 11, 900, 500)
+    seldom_used = RehearsalCandidate("seldom", True, True, None, 1, 500)
+    more_used = RehearsalCandidate("frequent", True, True, None, 3, 50)
+    current = RehearsalCandidate("updated", True, True, None, 3, 51)
+    assert morning_principle(ignored) is None
+    assert morning_principle((*ignored, recent, older)) == "old"
+    assert morning_principle((*ignored, recent, older, seldom_used)) == "seldom"
+    assert morning_principle((*ignored, seldom_used, current, more_used)) == "updated"

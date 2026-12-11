@@ -1,9 +1,49 @@
 """Pure Coach check-in selection. The caller owns held work and delivery."""
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import date, datetime, time
+from enum import StrEnum
 
 from src.observer.user_state import InterruptionMode, UserState
+
+from .rhythm import activity_day
+
+
+class CheckinKind(StrEnum):
+    morning = "morning"
+    evening = "evening"
+
+
+def checkin_answer_day(kind: CheckinKind, local_at: datetime) -> date:
+    """Bind the canonical answer marker to Keel's activity date."""
+    return activity_day(kind, local_at)
+
+
+@dataclass(frozen=True)
+class RehearsalCandidate:
+    principle_id: str
+    confirmed: bool
+    active: bool
+    last_rehearsed_at_ms: int | None
+    uses: int
+    updated_at_ms: int
+
+
+def morning_principle(candidates: Iterable[RehearsalCandidate]) -> str | None:
+    """Rank the caller's current, non-deleted principle projections as Keel does."""
+    selected = min(
+        (candidate for candidate in candidates if candidate.confirmed and candidate.active),
+        default=None,
+        key=lambda candidate: (
+            candidate.last_rehearsed_at_ms is not None,
+            candidate.last_rehearsed_at_ms,
+            -candidate.uses,
+            -candidate.updated_at_ms,
+            candidate.principle_id,
+        ),
+    )
+    return selected.principle_id if selected is not None else None
 
 
 @dataclass(frozen=True)
@@ -46,7 +86,7 @@ def plan_checkin(
 
     eligible = (
         local_presence
-        and state in {UserState.available, UserState.transitioning, UserState.winding_down}
+        and state in {UserState.available, UserState.transitioning}
         and mode in {InterruptionMode.active, InterruptionMode.balanced}
     )
     return CheckinPlan(day, eligible)

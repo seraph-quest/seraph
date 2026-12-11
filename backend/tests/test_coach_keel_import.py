@@ -1070,7 +1070,7 @@ async def test_coach_held_work_survives_generic_cleanup_and_native_cockpit_race(
         assert actual is not None and actual.correlation_id == "2026-12-12"
         # Losing a transport claim before OS handoff must not expire the held day.
         expired = actual
-        clock.advance(native_notification_queue.ttl_seconds + 1)
+        clock.advance(native_notification_queue.lease_seconds + 1)
         assert await native_notification_queue.claim_next(worker_id="desktop", coach_device_id="desktop-1", **scope) is None
         await journal.offer_native_checkin(operator, device_id="desktop-1")
         actual = await native_notification_queue.claim_next(worker_id="desktop", coach_device_id="desktop-1", **scope)

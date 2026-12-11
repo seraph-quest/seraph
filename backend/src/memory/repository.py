@@ -7967,6 +7967,32 @@ class MemoryRepository:
                 db.expunge(episode)
             return list(episodes)
 
+    async def coach_report_evidence(self, db, grant):
+        """Read only the report receipt's date and canonical goal counts."""
+        from src.coach.evidence import EvidenceFact, SourceEvidence, require_evidence_read
+
+        if not await require_evidence_read(db, grant, source="end_of_day_report", owner_domain="seraph.memory.v1"):
+            return None
+        metadata = case((func.json_valid(MemoryEpisode.metadata_json) == 1, MemoryEpisode.metadata_json), else_="{}")
+        row = (await db.execute(select(
+            MemoryEpisode.observed_at,
+            func.json_extract(metadata, "$.active_goal_count"),
+            func.json_extract(metadata, "$.completed_goal_count"),
+        ).where(
+            MemoryEpisode.episode_type == MemoryEpisodeType.observer,
+            MemoryEpisode.source_tool_name == END_OF_DAY_REPORT_SOURCE_TOOL,
+            func.json_extract(metadata, "$.kind") == END_OF_DAY_REPORT_KIND,
+            func.json_extract(metadata, "$.artifact_schema") == END_OF_DAY_REPORT_SCHEMA,
+        ).order_by(col(MemoryEpisode.observed_at).desc(), col(MemoryEpisode.id).desc()).limit(1))).first()
+        if row is None:
+            return None
+        observed, active, completed = row
+        return SourceEvidence(source="end_of_day_report", observed_at=observed, facts=tuple(
+            EvidenceFact(label=label, count=count)
+            for label, count in (("Active goals", active), ("Completed goals", completed))
+            if type(count) is int and count >= 0
+        ))
+
     async def list_end_of_day_report_episodes(self, *, limit: int = 30) -> list[MemoryEpisode]:
         """Return stored end-of-day goal report episodes, newest first.
 

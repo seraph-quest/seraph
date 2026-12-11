@@ -9,6 +9,7 @@ from fastapi import APIRouter, HTTPException, Path, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from src.auth.service import AuthenticatedOperator
+from src.coach.evidence import EvidencePreferences, EvidenceSource, SourceEvidence
 from src.coach.journal import (
     DecisionCalibration,
     MAX_TRASH_RETENTION_DAYS,
@@ -121,6 +122,40 @@ async def _private_json(request: Request, model: type[_PrivateBody], *, limit: i
         return model.model_validate_json(data)
     except ValidationError:
         raise HTTPException(status_code=422, detail={"code": "coach_request_invalid"}) from None
+
+
+class EvidenceSourceBody(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    enabled: bool
+
+
+@router.get("/evidence/settings")
+async def get_work_evidence_settings(request: Request, response: Response) -> EvidencePreferences:
+    operator = _operator(request)
+    response.headers["Cache-Control"] = "no-store"
+    with _journal_errors():
+        return await coach_seam.journal().work_evidence_settings(operator)
+
+
+@router.put("/evidence/settings/{source}")
+async def update_work_evidence_settings(
+    request: Request, response: Response, source: EvidenceSource,
+) -> EvidencePreferences:
+    operator = _operator(request)
+    response.headers["Cache-Control"] = "no-store"
+    with _journal_errors():
+        journal = coach_seam.journal()
+        body = await _private_json(request, EvidenceSourceBody, limit=1024)
+        return await journal.set_work_evidence_source(operator, source, body.enabled)
+
+
+@router.get("/evidence")
+async def get_work_evidence(request: Request, response: Response) -> tuple[SourceEvidence, ...]:
+    operator = _operator(request)
+    response.headers["Cache-Control"] = "no-store"
+    with _journal_errors():
+        return await coach_seam.journal().work_evidence(operator)
 
 
 @router.post("/journal/search")

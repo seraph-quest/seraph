@@ -3,6 +3,7 @@ export const JOURNAL_OPERATIONS = [
   'importKeel', 'readRecord', 'searchRecords', 'createRecord', 'recordVersion', 'updateRecord', 'listRecords', 'recordHistory', 'listThreads', 'readThread',
   'addPractice', 'addPrincipleOutcome', 'activityBetween', 'markExerciseDone', 'rhythm', 'setRhythm', 'keepDraft', 'moveToTrash',
   'listTrash', 'restoreTrash', 'deleteTrashed', 'emptyTrash', 'calibration',
+  'workEvidenceSettings', 'setWorkEvidenceSource', 'workEvidence',
 ] as const;
 
 export interface CoachJournalFacade {

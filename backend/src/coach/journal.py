@@ -22,6 +22,10 @@ from sqlalchemy.orm import aliased, load_only
 from config.settings import settings
 from src.auth.ownership import require_current_operator_identity
 from src.auth.service import AuthenticatedOperator
+from src.coach.evidence import (
+    SETTING_KEY as EVIDENCE_SETTING_KEY, EvidencePreferences, EvidenceSource, SourceEvidence, collect_evidence,
+    evidence_preferences,
+)
 from src.coach.journal_contracts import (
     CoachExercise, JournalRecordKind, ManualExerciseInput, PracticeInput, PrincipleOutcomeInput, RecordHistory, RecordInput,
     RecordUpdate, RecordView, RhythmRule, RhythmSettings, RhythmState, ThreadSummary,
@@ -276,6 +280,44 @@ class CoachJournalProvider:
             self._require_active()
             if await require_current(db) != activation:
                 raise CoachImportConflict("coach_owner_changed")
+
+    async def work_evidence_settings(self, operator: AuthenticatedOperator) -> EvidencePreferences:
+        async with self._operator_transaction(operator) as (db, owner):
+            preferences, _ = await evidence_preferences(db, owner)
+            return preferences
+
+    async def set_work_evidence_source(
+        self, operator: AuthenticatedOperator, source: EvidenceSource, enabled: bool,
+    ) -> EvidencePreferences:
+        async with self._operator_transaction(operator) as (db, owner):
+            preferences, row = await evidence_preferences(db, owner)
+            values = preferences.model_dump()
+            if source not in values:
+                raise CoachImportConflict("coach_evidence_source_invalid")
+            if values[source] == enabled:
+                return preferences
+            values[source] = enabled
+            preferences = EvidencePreferences.model_validate(values)
+            if row:
+                row.document_json = preferences.model_dump_json()
+                row.revision += 1
+            else:
+                db.add(CoachJournalItem(
+                    owner_identity_id=owner, collection="settings", item_key=EVIDENCE_SETTING_KEY,
+                    document_json=preferences.model_dump_json(),
+                ))
+            db.add(AuditEvent(
+                actor=operator.principal.principal_id,
+                event_type="coach_evidence_source_changed",
+                summary="Changed a Coach work evidence setting",
+                details_json=json.dumps({"source": source, "enabled": enabled}),
+            ))
+            return preferences
+
+    async def work_evidence(self, operator: AuthenticatedOperator) -> tuple[SourceEvidence, ...]:
+        """Read current opt-ins and their summaries at one serialized authority boundary."""
+        async with self._operator_transaction(operator) as (db, owner):
+            return await collect_evidence(db, operator, owner, self.activation)
 
     async def create_record(self, operator: AuthenticatedOperator, request: RecordInput) -> RecordView:
         async with self._operator_transaction(operator) as (db, owner):

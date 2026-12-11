@@ -1449,6 +1449,23 @@ enabled, the selected Coach provider checks Trash hourly. The default retention
 is 30 days, and the operator can change it or select never. Turning Coach off
 stops access and its retention job.
 
+### Coach work evidence controls (#1477)
+
+When the Coach service is active, **Settings → General → Coach work
+evidence** shows separate switches for Goals and programme follow-through,
+Work board, daily briefing, end-of-day report, and calendar busy time.
+Each switch starts off. Changing a switch takes effect immediately, without
+restarting Seraph. Turning Coach off retains the switches and prevents reads.
+
+The authenticated Coach evidence endpoint returns only typed summaries.
+Goals and Work board use the current operator and session. Programme
+follow-through uses the current operator identity. Briefing and report
+evidence only reads receipt metadata. Calendar uses the recorded busy
+intervals in the current operator's observer snapshot and makes no provider
+request. The recorded minutes can be incomplete. The evidence endpoint
+returns no journal mutation, source text, screen content, message body,
+report narrative, event names, or credentials.
+
 ### Bundles, named profiles and the patch layer (#1204)
 
 This is A3.3 slice 1 (#1026) of ADR-036 §4/§6. It is part of the composition

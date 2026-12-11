@@ -1390,8 +1390,9 @@ Coach. Selection starts only its readiness service and grants no data access,
 consent or inference. Journal and conversation features are tracked under
 [the Coach epic](https://github.com/seraph-quest/seraph/issues/1470).
 
-The authenticated composition dump shows the selected state, the source of the
-setting and the running plugin's readiness. The dev offline dump shows what
+The authenticated composition dump shows the selected state, its source and the
+reviewed plugin identity. `/api/runtime/status` checks the running plugin and
+reports the Coach readiness seam. The dev offline dump shows what
 the next start will select. The first enabled start moves only the Coach owner
 after the Cordis tree proves it. Turning Coach off leaves its stored state and
 owner epoch in place. The readiness seam refuses access while off, during

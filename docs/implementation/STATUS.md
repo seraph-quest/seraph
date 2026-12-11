@@ -682,8 +682,8 @@ See the [guide section](./12-current-app-guide.md#legacy-owner-retirement-1211).
 [#1471](https://github.com/seraph-quest/seraph/issues/1471) is **Partial**.
 The operator patch can select the readiness-only Cordis service
 `seraph.coach.v1` on managed restart. Every profile defaults to off.
-The canonical inventory records its owner, and the live composition dump
-reports plugin readiness separately from the saved patch selection. The
+The canonical inventory records its owner. The composition dump reports
+selection, and runtime status checks plugin readiness. The
 readiness seam fences access when the bundle is off, the plugin does not
 prove readiness, or the canonical state provider is unavailable. The journal
 and conversation features remain planned under

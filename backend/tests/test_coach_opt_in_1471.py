@@ -208,7 +208,8 @@ def test_retired_workspace_toggles_coach_only_on_managed_restart(tmp_path, spawn
             assert _bundle(dump)["status"] == ("selected" if enabled else "not_selected")
             if enabled:
                 assert seam["state"] == "active" and seam["owner_kind"] == "cordis"
-                assert domain["cordis_plugin"]["state"] == "ready"
+                running = next(plugin for plugin in status["cordis_runtime"]["plugins"] if plugin["id"] == COACH_DOMAIN)
+                assert running["state"] == "ready" and running["digest"] == coach_owner[2]
                 assert domain["cordis_plugin"]["digest"] == coach_owner[2]
                 if boot == 1:
                     active_owner = coach_owner

@@ -70,7 +70,8 @@ test('a session repeats no hello and a fenced tree closes its output at once', a
 
 test('every droppable-bundle scope is a candidate, the full profile first', () => {
   const scopes = scopeCandidates();
-  assert.equal(scopes.length, 8);
+  assert.equal(scopes.length, 16);
   assert.deepEqual(scopes[0], []);
-  assert.equal(new Set(scopes.map(scope => scope.join())).size, 8);
+  assert.equal(new Set(scopes.map(scope => scope.join())).size, 16);
+  assert.ok(scopes.some(scope => scope.join() === "seraph-coach"));
 });

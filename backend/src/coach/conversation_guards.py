@@ -117,13 +117,74 @@ def _words(text: str) -> Iterable[str]:
             yield _ENGLISH_ENDING.sub("", word.replace("'", ""))
 
 
+_NEGATION: Final = re.compile(
+    r"\b(?:no|not|never|neither|nor|cannot|without|[\w]+n't)\b",
+    re.IGNORECASE,
+)
+_NUMBER: Final = re.compile(r"(?<![\d.,])[+-]?\d+(?:[.,]\d+)*(?![\d.,]\d)")
+_SIGNIFICANT_TOKEN: Final = re.compile(r"[^\W_]+(?:'[^\W_]+)*|[.,+\-%]", re.UNICODE)
+
+
+def _literal_tokens(text: str) -> tuple[str, ...]:
+    return tuple(_SIGNIFICANT_TOKEN.findall(text.lower().translate(_APOSTROPHE)))
+
+
+def _sensitive_terms(text: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    text = text.lower().translate(_APOSTROPHE)
+    return tuple(_NUMBER.findall(text)), tuple(_NEGATION.findall(text))
+
+
 def grounding(text: str, sources: Iterable[str]) -> float:
-    """Match the proposed wording against meaningful words from the source."""
+    """Compare wording conservatively when numeric claims or negation occur.
+
+    Ordinary English wording can overlap. An assertion involving quantities or
+    negation needs one literal source with the same modifiers, so unrelated
+    turns and negated phrases cannot be combined into affirmative evidence.
+    """
     wanted = tuple(_words(text))
-    if not wanted:
-        return 1.0
-    known = {word for source in sources for word in _words(source)}
-    return sum(word in known for word in wanted) / len(wanted)
+    literal = _literal_tokens(text)
+    if not literal or not any(token[0].isalnum() for token in literal):
+        return 0.0
+    numbers, negations = _sensitive_terms(text)
+    ordinary = set()
+    for source in sources:
+        source_numbers, source_negations = _sensitive_terms(source)
+        if numbers or negations or source_negations:
+            if set(numbers).issubset(source_numbers) and source_negations == negations:
+                tokens = _literal_tokens(source)
+                if any(tokens[index:index + len(literal)] == literal for index in range(len(tokens))):
+                    return 1.0
+        else:
+            ordinary.update(_words(source))
+            if not wanted and literal == _literal_tokens(source):
+                return 1.0
+    return sum(word in ordinary for word in wanted) / len(wanted) if wanted else 0.0
+
+
+_PERCENTAGE: Final = r"(?<![\d.,+-])([0-9]{1,3})\s*(?:%|percent\b|per cent\b)(?!\d)"
+_MARKED_CONFIDENCE: Final = re.compile(
+    rf"{_PERCENTAGE}\s+(?:confident|sure|certain)\b|"
+    rf"\b(?:confidence|confident|sure|certain)(?:\s+(?:is|of|at))?\s*[:(]?\s*{_PERCENTAGE}",
+    re.IGNORECASE,
+)
+_CONFIDENCE_CONTEXT: Final = re.compile(r"\b(?:confidence|confident|sure|certain)\b", re.IGNORECASE)
+_CONFIDENCE_QUESTION: Final = re.compile(r"\bhow (?:confident|sure|certain)\b|\bconfidence (?:as|in)\b", re.IGNORECASE)
+_CONFIDENCE_ANSWER: Final = re.compile(r"\s*([0-9]{1,3})\s*(?:%|percent|per cent)?[.!]?\s*", re.IGNORECASE)
+
+
+def _stated_confidence(context: TurnContext) -> int | None:
+    if _CONFIDENCE_QUESTION.search(context.previous_coach):
+        answer = _CONFIDENCE_ANSWER.fullmatch(context.latest)
+        if answer:
+            return int(answer[1])
+    for turn in reversed(context.user):
+        if not _CONFIDENCE_CONTEXT.search(turn):
+            continue
+        values = [first or second for first, second in _MARKED_CONFIDENCE.findall(turn)]
+        if len(values) != 1 or _NEGATION.search(turn.lower().translate(_APOSTROPHE)):
+            return None
+        return int(values[0])
+    return None
 
 
 def may_log_pain(context: TurnContext, what_happened: str) -> Refusal | None:
@@ -196,8 +257,8 @@ def may_draft_decision(
         missing.append("how confident they are as a percentage")
     if missing:
         return Refusal(GuardCode.DECISION_INCOMPLETE, f"Ask one question about {' and '.join(missing)}.")
-    if not any(re.search(r"\d|percent|per cent|fifty|coin flip|certain|sure", text, re.I) for text in context.user):
-        return Refusal(GuardCode.DECISION_NO_CONFIDENCE, "Ask how sure they are as a percentage.")
+    if type(confidence_pct) is not int or not 0 <= confidence_pct <= 100 or _stated_confidence(context) != confidence_pct:
+        return Refusal(GuardCode.DECISION_NO_CONFIDENCE, "Ask for the exact confidence percentage they want recorded.")
     if grounding(prediction or "", context.user) < 0.4:
         return Refusal(GuardCode.DECISION_NOT_GROUNDED, "Ask for their own prediction or use the wording they supplied.")
     return None

@@ -1458,6 +1458,17 @@ disables that reminder. Both start off. The managed scheduler stages a due
 reminder in the held insight store, where it stays until a local surface can
 receive it, the day is answered, or the next due day replaces it.
 
+Turning the bundle off removes every Coach route, job and timer, but keeps the
+held reminder rows in the canonical store like all Coach data
+([ADR-041](./decisions/041-opt-in-bundles-and-coach-service.md) §3).
+Re-enabling is a restart. After the bundle is proven, the staging tick
+re-derives each owner's pending day from the canonical preferences and the
+current local time, rechecking the current Coach owner epoch inside the same
+transaction. Staged rows carry no readiness, ownership or consent across the
+toggle: a stale held day is resolved on the first tick after re-enable —
+replaced by the next due day of the same kind, or dropped when that day was
+already answered or delivered.
+
 The cockpit uses its authenticated WebSocket connection. A paired desktop
 daemon using the local operator root can receive the same reminder through
 its existing native notification outbox. Both wait for the shared held-presence gate. Away, meeting, deep work,

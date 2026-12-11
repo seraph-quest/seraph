@@ -425,7 +425,7 @@ async def _require_coach_owner(db) -> None:
     try:
         await require_current(db)
     except CapabilityUnavailable as exc:
-        raise TurnBlocked(exc.block.reason_code) from exc
+        raise TurnBlocked(exc.block.reason) from exc
 
 
 async def dispatch_turn_step(dispatcher, frame, payload, scope):

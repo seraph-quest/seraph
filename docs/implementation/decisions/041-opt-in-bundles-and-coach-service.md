@@ -42,20 +42,21 @@ An **opt-in bundle** is a reviewed bundle that is off until the operator turns i
 ### 3. Data while the bundle is off
 
 - **Kept.** Coach records live in the canonical store (`seraph.state.v1`), in tables the coach owns. Their schema is created by the ordinary additive migrations at every start, on or off, so turning the bundle on never needs a migration at an unusual moment, and turning it off never drops anything. Backups and restores include them like all canonical data.
-- **No coach access while off.** The coach seam (`runtime_plugins.coach_seam`) checks each read and write before accessing records. It refuses with the typed block `coach_bundle_not_selected` whenever the bundle is not selected, including in an uncomposed process. Canonical backup, restore and schema maintenance retain their existing authorities. Future routes and consumers must check the same seam. Shared job records remain durable, and later Coach scheduling work must specify how pending jobs resume under current authority after re-enable.
+- **No coach access while off.** The coach seam (`runtime_plugins.coach_seam`) refuses with the typed block `coach_bundle_not_selected` whenever the bundle is not selected, including in an uncomposed process. Future routes and consumers use the same seam. Coach records are outside global memory, search and evidence indexing. Canonical backup, restore and schema maintenance retain their existing authorities. Shared job records remain durable, and later Coach scheduling work must specify how pending jobs resume under current authority after re-enable.
 - **Deleting is separate.** Turning the bundle off never deletes coach data. Deleting it is its own explicit operator action, added by a later child with a confirmation that names what is removed and says it cannot be undone, and an audit event. Goals are the one exception, as #1470 decides: they are ordinary Seraph Goals and stay visible whether the coach is on or off.
 
 ### 4. The coach service
 
 - **Identity.** `seraph.coach.v1`, a new service definition owned by the coach plugin, in the `seraph-coach` bundle. This ADR adds the definition, an optional (`required: false`) readiness-only Cordis plugin of the same id with no service methods yet, the Python seam that decides whether it serves, and the domain row. Later children add methods; each one is reviewed as part of this seam.
 - **Persistence.** Only through `seraph.state.v1`. The coach opens no database, file store or queue of its own.
-- **Dependencies point one way.** The coach may consume the pinned `seraph-trust` services and, as an ordinary consumer, existing seams such as Goals. No plugin outside `seraph-coach` depends on `seraph.coach.v1`, so turning it off can never break anything else.
+- **Dependencies point one way.** The coach may consume the pinned `seraph-trust` services and, as an ordinary consumer, existing seams such as Goals. No plugin outside `seraph-coach` may require `seraph.coach.v1`. Optional projections can show selection and readiness through the composition view. Failure of coach's optional provider keeps the base app serving when its own mandatory dependencies are healthy.
 
 ### 5. Authority
 
 Turning the coach on grants nothing.
 
 - **No new authority.** All authority stays with the pinned `seraph-trust` services: principals, grants, approvals, consent and current-authority checks (`seraph.authority.v1`), the job and effect ledger, audit, the vault, and inference policy. Selecting the bundle grants no observation, egress, execution, learning or inference authority, and no consent.
+- **Read and effect fences.** The coach seam checks selection before admission. Each authorized read and effect rechecks current authority and reviewed provider readiness at the existing state transaction or effect boundary under the owner epoch gate. A stale service handle or a queued job cannot carry prior readiness, ownership or consent across a change.
 - **Its own consents.** Any later coach source (for example work evidence, #1477) or model use keeps its own consent flow and the existing routing contracts (ADR-035, ADR-040). An enable row is not consent and never restores a revoked one. Coach conversations follow #1474. NEAR attestation is owned by #1472.
 - **Not a security switch.** The enable row selects a composition. It cannot carry credentials and cannot touch a pinned row, operator authentication or no-login.
 
@@ -77,9 +78,9 @@ The implementation in the same pull request must prove, deterministically and wi
 - with no enable row, in every reviewed profile, the coach plugin is not composed (the child's scope drops it) and the dump shows `seraph-coach` as `not_selected`;
 - a profile patch that sets the enable row, a non-boolean value and a duplicate row are refused;
 - with the operator patch on, the composition selects `seraph-coach`, the child composes and proves the coach plugin, and the coach seam is active;
-- on a retired workspace, turning it on, off and on again through restarts of the real managed entry leaves the coach owner row's epoch and digest unchanged after the first cutover, preserves the retirement marker, and retains data written while on;
+- on a retired workspace with the bundle off, the seeded initial row cannot serve. Its first enable proves the Cordis plugin before cutover. Subsequent off/on restarts preserve the coach owner row's epoch and digest, the retirement marker, and the data written while on. Unrelated domain owners, digests and epochs remain unchanged on every toggle;
 - while off the coach seam refuses with `coach_bundle_not_selected`, also in an uncomposed process, and the unscoped launcher path cannot activate the coach;
-- a mismatched scope, absent coach proof, and unavailable mandatory persistence cannot admit coach reads or writes. The operator-facing state identifies which condition blocked the service.
+- a mismatched scope, absent coach proof, and unavailable mandatory persistence cannot admit coach reads or writes. The operator-facing state identifies which condition blocked the service. When the failure is specific to the coach provider, the otherwise healthy base app continues serving. Later consumers must prove stale work cannot bypass the read and effect fences.
 
 Acceptance of this decision is not runtime evidence of any coach behaviour.
 

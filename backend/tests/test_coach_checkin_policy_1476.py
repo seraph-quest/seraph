@@ -45,6 +45,20 @@ def test_preference_and_replacement_use_local_days_without_expiring_held_work():
         assert observe() == CheckinPlan(None, False)
 
 
+def test_held_day_survives_more_than_24_hours_before_next_preference_at_dst_fallback():
+    zone = ZoneInfo("Europe/Warsaw")
+    start = datetime(2026, 10, 24, 8, tzinfo=zone).timestamp()
+    day = date(2026, 10, 24)
+    with use_fake_clock(start=start) as clock:
+        clock.advance(24 * 3600 + 30 * 60)
+        now = get_clock().now(zone)
+        assert now.date() == date(2026, 10, 25) and now.time() == time(7, 30)
+        assert plan_checkin(
+            now, time(8), held_day=day, last_answered_day=None, last_delivered_day=None,
+            local_presence=True, state=UserState.available, mode=InterruptionMode.active,
+        ) == CheckinPlan(day, True)
+
+
 @pytest.mark.parametrize(
     ("present", "state", "mode", "eligible"),
     [

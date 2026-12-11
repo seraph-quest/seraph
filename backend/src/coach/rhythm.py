@@ -1,7 +1,7 @@
 """Keel-compatible Coach activity dates and exercise cells (Keel b3fbfe8)."""
 
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from enum import StrEnum
 
 
@@ -97,7 +97,8 @@ def event_cell(
 
     if local_now.utcoffset() is None:
         raise ValueError("Coach events need an aware local instant.")
-    open_days = []
+    now_utc = local_now.astimezone(timezone.utc)
+    open_days: list[date] = []
     for event in events:
         if event.due_at.utcoffset() is None:
             raise ValueError("Coach event deadlines need an aware instant.")
@@ -106,7 +107,7 @@ def event_cell(
         if due_day > day or (event.resolved_day is not None and event.resolved_day <= day):
             continue
         # Compare absolute instants: wall clock may repeat during a DST fold.
-        if day == today and event.due_at.timestamp() > local_now.timestamp():
+        if day == today and event.due_at.astimezone(timezone.utc) > now_utc:
             continue
         open_days.append(due_day)
 

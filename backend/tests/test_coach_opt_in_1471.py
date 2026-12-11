@@ -8,10 +8,14 @@ import sqlite3
 
 import httpx
 import pytest
+from sqlalchemy import text, update
+
+from src.db.engine import get_session, set_state_gate
+from src.db.models import RuntimeCompositionState
 
 from src.runtime_plugins import profiles
 from src.runtime_plugins.capability_seams import CapabilityUnavailable
-from src.runtime_plugins.coach_seam import CoachSeam, require_current
+from src.runtime_plugins.coach_seam import CoachSeam, coach_seam, require_current
 from src.runtime_plugins.composition_dump import build_composition_dump
 from src.runtime_plugins.cutover import _selected_by_profile
 from src.runtime_plugins.trust import COACH_BUNDLE, COACH_DOMAIN
@@ -82,6 +86,75 @@ async def test_unavailable_state_provider_blocks_selected_seam(monkeypatch):
         seam.require()
 
 
+def _select_coach(monkeypatch):
+    composed = _compose(rows=[{"id": ROW, "value": True}])
+    monkeypatch.setattr(profiles, "_booted", composed)
+    return composed.profile.bundles
+
+
+async def _coach_owner(*, epoch: int, digest: str) -> None:
+    async with get_session() as session:
+        await session.execute(update(RuntimeCompositionState)
+                              .where(RuntimeCompositionState.runtime_domain == COACH_DOMAIN)
+                              .values(owner_kind="cordis", state="ready", epoch=epoch, composition_digest=digest))
+        await session.commit()
+
+
+async def test_selected_coach_requires_live_proof_and_consistent_scope(db, monkeypatch):
+    from tests.test_cordis_services_core import _boot_host
+    from src.runtime_plugins.ownership import seed_legacy_inventory_sync
+
+    bundles = _select_coach(monkeypatch)
+    async with db.engine.begin() as conn:
+        await conn.run_sync(seed_legacy_inventory_sync)
+    await _coach_owner(epoch=2, digest="d" * 64)
+    set_state_gate("active")
+    for host in (None, _boot_host({COACH_DOMAIN: "e" * 64})):
+        status = await coach_seam.attach(host, bundles=bundles, audit=False)
+        assert status["reason"] == "coach_boot_proof_missing" and "legacy" not in status["recovery"]
+        with pytest.raises(CapabilityUnavailable, match="coach_boot_proof_missing"):
+            await require_current(None)
+    status = await coach_seam.attach(_boot_host({COACH_DOMAIN: "d" * 64}),
+                                     bundles=profiles.PROFILES["local"].bundles, audit=False)
+    assert status["reason"] == "coach_selection_mismatch"
+
+
+async def test_coach_canonical_transaction_rechecks_epoch_nonce_and_state(db, monkeypatch):
+    from tests.test_cordis_services_core import _boot_host
+    from src.runtime_plugins.ownership import seed_legacy_inventory_sync
+
+    bundles = _select_coach(monkeypatch)
+    async with db.engine.begin() as conn:
+        await conn.run_sync(seed_legacy_inventory_sync)
+        await conn.execute(text("CREATE TABLE test_future_coach_records (value TEXT NOT NULL)"))
+    digest = "d" * 64
+    await _coach_owner(epoch=2, digest=digest)
+    set_state_gate("active")
+    host = _boot_host({COACH_DOMAIN: digest})
+    host.boot_nonce = "a" * 64
+    status = await coach_seam.attach(host, bundles=bundles, audit=False)
+    assert status["state"] == "active"
+    async with get_session() as session:
+        active = await require_current(session)
+        assert (active.owner_kind, active.epoch, active.composition_digest) == ("cordis", 2, digest)
+        await session.execute(text("INSERT INTO test_future_coach_records VALUES ('kept')"))
+        await session.commit()
+    async with get_session() as session:
+        assert await require_current(session) == active
+        assert (await session.execute(text("SELECT value FROM test_future_coach_records"))).scalar_one() == "kept"
+    host.boot_nonce = "b" * 64
+    with pytest.raises(CapabilityUnavailable, match="coach_boot_nonce_changed"):
+        await require_current(None)
+    host.boot_nonce = "a" * 64
+    await _coach_owner(epoch=3, digest=digest)
+    async with get_session() as session:
+        with pytest.raises(CapabilityUnavailable, match="coach_owner_changed"):
+            await require_current(session)
+    set_state_gate("failed", "test_state_lost")
+    with pytest.raises(CapabilityUnavailable, match="coach_state_provider_unavailable"):
+        await require_current(None)
+
+
 def _write_patch(path: Path, enabled: bool) -> None:
     path.write_text(json.dumps({"schema": profiles.PATCH_SCHEMA, "rows": [{"id": ROW, "value": enabled}]}))
     path.chmod(0o600)
@@ -135,11 +208,19 @@ def test_retired_workspace_toggles_coach_only_on_managed_restart(tmp_path, spawn
             assert _bundle(dump)["status"] == ("selected" if enabled else "not_selected")
             if enabled:
                 assert seam["state"] == "active" and seam["owner_kind"] == "cordis"
-                assert domain["cordis_plugin"]["state"] == "ready"
+                running = next(plugin for plugin in status["cordis_runtime"]["plugins"] if plugin["id"] == COACH_DOMAIN)
+                assert running["state"] == "ready" and running["digest"] == coach_owner[2]
                 assert domain["cordis_plugin"]["digest"] == coach_owner[2]
                 if boot == 1:
                     active_owner = coach_owner
                     assert active_owner[:2] == ("cordis", 2)
+                    # Provision an isolated future table while Coach is selected.
+                    # The canonical transaction test above separately exercises the
+                    # production admission boundary, without a test-only API route.
+                    with closing(sqlite3.connect(database)) as conn:
+                        conn.execute("CREATE TABLE test_future_coach_records (value TEXT NOT NULL)")
+                        conn.execute("INSERT INTO test_future_coach_records VALUES (?)", ("kept",))
+                        conn.commit()
             else:
                 assert seam["reason"] == "coach_bundle_not_selected"
                 assert domain["cordis_plugin"] is None
@@ -149,11 +230,5 @@ def test_retired_workspace_toggles_coach_only_on_managed_restart(tmp_path, spawn
         assert backend.wait_exit() == 0, backend.text()[-4000:]
         with closing(sqlite3.connect(database)) as conn:
             assert conn.execute("PRAGMA user_version").fetchone() == (901,)
-            # The journal schema is #1473. Stand in for a future Coach-owned table
-            # within the same canonical store, written during the first enabled lifecycle.
-            if boot == 1:
-                conn.execute("CREATE TABLE test_future_coach_records (value TEXT NOT NULL)")
-                conn.execute("INSERT INTO test_future_coach_records VALUES (?)", ("kept",))
-                conn.commit()
             if boot >= 1:
                 assert conn.execute("SELECT value FROM test_future_coach_records").fetchall() == [("kept",)]

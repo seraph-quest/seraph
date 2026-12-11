@@ -1374,6 +1374,31 @@ dev-only and refused for `-e prod` before any env file is read; production
 reads the status route. A Cordis host snapshot that fails is reported as
 kernel `state: "unavailable"` in the live dump instead of failing the route.
 
+### Optional Coach bundle (#1471)
+
+The reviewed `seraph-coach` bundle is off by default in every profile. To select
+it, add the following row to the existing `rows` list in the workspace's
+`composition.patch.json`, then restart through the normal managed lifecycle.
+
+```json
+{"id": "seraph.coach.v1#enabled", "value": true}
+```
+
+A missing row or `false` leaves Coach off on the next start. Keep the patch's
+existing schema and other rows. No environment flag or profile patch can select
+Coach. Selection starts only its readiness service and grants no data access,
+consent or inference. Journal and conversation features are tracked under
+[the Coach epic](https://github.com/seraph-quest/seraph/issues/1470).
+
+The authenticated composition dump shows the selected state, its source and the
+reviewed plugin identity. `/api/runtime/status` checks the running plugin and
+reports the Coach readiness seam. The dev offline dump shows what
+the next start will select. The first enabled start moves only the Coach owner
+after the Cordis tree proves it. Turning Coach off leaves its stored state and
+owner epoch in place. The readiness seam refuses access while off, during
+management-only startup, or if the reviewed plugin or canonical state provider
+is unavailable. See [ADR-041](./decisions/041-opt-in-bundles-and-coach-service.md).
+
 ### Bundles, named profiles and the patch layer (#1204)
 
 This is A3.3 slice 1 (#1026) of ADR-036 §4/§6. It is part of the composition
@@ -1382,14 +1407,14 @@ catalogues:
 - **Bundles** (`BUNDLES`): `seraph-trust` (pinned), then the core bundles
   `seraph-agent`, `seraph-models`, `seraph-capabilities`, `seraph-domains` and
   `seraph-lifecycle`, which carry today's domain rows (`trust.DOMAIN_BUNDLES`).
-  Last come the app bundles `seraph-cockpit`, `seraph-channels`, `seraph-edge` and
-  `seraph-headless`, which have no domain rows yet.
+  Then come the app bundles `seraph-cockpit`, `seraph-channels`, `seraph-edge` and
+  `seraph-headless`, and the opt-in bundle `seraph-coach`.
 - **Profiles** (`PROFILES`):
 
   | Profile | Bundles | `DEPLOYMENT_ENVIRONMENT` | Env file |
   | --- | --- | --- | --- |
-  | `local` | all but `seraph-headless` | any non-production value (as auth and the worker accept) | `.env.dev` |
-  | `prod` | all but `seraph-headless` | `production` | `.env.prod` |
+  | `local` | trust, core, cockpit, channels and edge | any non-production value (as auth and the worker accept) | `.env.dev` |
+  | `prod` | trust, core, cockpit, channels and edge | `production` | `.env.prod` |
   | `headless` | trust, core, `seraph-channels`, `seraph-headless` | either | either |
 
   `COMPOSITION_PROFILE` selects one. Empty derives it: `production` gives

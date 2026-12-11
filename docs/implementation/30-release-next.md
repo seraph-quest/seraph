@@ -30,6 +30,11 @@ rest of its changes.
 
 ### What you will notice
 
+- **Optional Coach bundle ([#1471](https://github.com/seraph-quest/seraph/issues/1471)).**
+  The bundle defaults to off. The composition dump shows selection and readiness.
+  See [the guide](./12-current-app-guide.md#optional-coach-bundle-1471) for the operator
+  patch row and restart path.
+
 - **Seraph starts only through `manage.sh` or Compose**
   ([#1211](https://github.com/seraph-quest/seraph/issues/1211)). Loading the
   application no longer starts anything. A backend run by hand, such as

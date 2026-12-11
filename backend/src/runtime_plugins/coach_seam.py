@@ -39,6 +39,10 @@ class CoachSeam(CapabilitySeam):
             raise CapabilityUnavailable(self._blocked("capability_provider_failed"))
         return self._journal
 
+    def _blocked(self, reason: str, state: str = "blocked") -> SeamBlock:
+        if reason in {"cordis_boot_proof_missing", "cordis_boot_nonce_changed"}:
+            reason = reason.replace("cordis_", "coach_", 1)
+        return super()._blocked(reason, state)
 
     def _selected(self) -> bool:
         profile = booted_profile()
@@ -47,6 +51,8 @@ class CoachSeam(CapabilitySeam):
     async def _decide(self) -> tuple[SeamActivation | None, SeamBlock | None]:
         if not self._selected():
             return None, self._blocked("coach_bundle_not_selected", "off")
+        if not self.bundle_selected:
+            return None, self._blocked("coach_selection_mismatch")
         if state_gate()[0] != "active":
             return None, self._blocked("coach_state_provider_unavailable")
         activation, block = await super()._decide()

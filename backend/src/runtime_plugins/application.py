@@ -754,8 +754,11 @@ async def _full_services(app: FastAPI):
                     except Exception:
                         logging.getLogger(__name__).exception("Connectors capability seam unavailable")
                     # #1471: selection alone is inert until the reviewed Coach plugin proves this boot.
-                    await coach_seam.attach(cordis_host, bundles=None if booted is None else booted.profile.bundles,
-                                            audit=booted is not None and coach_seam.bundle in booted.profile.bundles)
+                    try:
+                        await coach_seam.attach(cordis_host, bundles=None if booted is None else booted.profile.bundles,
+                                                audit=booted is not None and coach_seam.bundle in booted.profile.bundles)
+                    except Exception:
+                        logging.getLogger(__name__).exception("Coach service unavailable")
                     # #1360: the initial observer context refresh runs once the adapter gate and
                     # every capability seam have attached, so seraph.observer.v1 (and, for the
                     # calendar context source, seraph.calendar.v1) decide it; it is never

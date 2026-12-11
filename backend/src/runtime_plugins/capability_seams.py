@@ -77,6 +77,8 @@ def seam_recovery(capability: str, reason: str) -> tuple[str, str]:
         return RECOVERY_ACTION, management_only_recovery(reason)
     if reason == "coach_bundle_not_selected":
         return ("enable_coach", "Enable the Coach bundle in the workspace composition patch and restart Seraph.")
+    if reason in {"coach_selection_mismatch", "coach_boot_proof_missing", "coach_boot_nonce_changed"}:
+        return ("restart_coach", "Restart Seraph with the reviewed Cordis runtime and verify Coach readiness.")
     if reason == "coach_state_provider_unavailable":
         return ("restore_state_provider", "The canonical state provider is unavailable. Restore it before using Coach.")
     if reason == "coach_owner_changed":

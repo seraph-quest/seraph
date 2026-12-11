@@ -302,7 +302,9 @@ async def test_the_dump_shows_the_booted_profile_and_effective_patch(accounting_
     # Before any boot, the live dump says so rather than guessing.
     release_profile()
     assert (await live_composition_dump(CordisHost()))["profile"] is None
-    assert set(_bundle_status(await live_composition_dump(CordisHost())).values()) == {"declared"}
+    bundle_status = _bundle_status(await live_composition_dump(CordisHost()))
+    assert bundle_status.pop("seraph-coach") == "not_selected"
+    assert set(bundle_status.values()) == {"declared"}
 
 
 @pytest.mark.asyncio

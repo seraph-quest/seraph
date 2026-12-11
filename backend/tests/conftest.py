@@ -69,6 +69,7 @@ CAPABILITY_SEAM_MODULES = (
     "src.runtime_plugins.calendar_seam",
     "src.runtime_plugins.github_seam",
     "src.runtime_plugins.connectors_seam",
+    "src.runtime_plugins.coach_seam",
 )
 for _module in CAPABILITY_SEAM_MODULES:
     importlib.import_module(_module)

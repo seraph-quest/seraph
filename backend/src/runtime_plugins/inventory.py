@@ -686,8 +686,10 @@ OWNERS = (*OWNERS,
     *_owned("seraph.coach.v1", "seraph-coach", {
         f"{_LS}coach_seam.begin]": "lifespan_step",
         f"{_LS}coach_seam.attach]": "lifespan_step",
-        "src.runtime_plugins.coach_seam:CoachSeam._purge_trash": "background_task",
-        f"{_LS}coach_seam.detach]": "lifespan_step"}),
+        f"{_LS}coach_seam.detach]": "lifespan_step",
+        "src.api.coach:router": "router",
+        "src.coach.journal:CoachJournalProvider.import_keel_file": "background_task thread",
+        "src.scheduler.engine:install_coach_trash_retention": "scheduler_job"}),
 )
 
 GAPS: tuple[Gap, ...] = ()

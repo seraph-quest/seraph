@@ -15,6 +15,7 @@ from sqlalchemy import select
 
 from config.settings import settings
 from tests.near_tee_support import RESEARCH_REQUEST_BOUND_MICROUSD, prepare_near_tee_vertical, scripted_near_gateway
+from tests.support.network import answer_dns
 from tests.test_inference_accounting import accounting_db
 from tests.test_research_native_vertical import real_auth, ResponseBytes
 from tests.cordis_research import needs_cordis
@@ -91,6 +92,8 @@ async def test_genuine_research_producer_signed_adoption_discovery_and_pinned_ro
         assert host in {"example.com", "html.duckduckgo.com"} and port == 443
         return ["93.184.216.34"]
     monkeypatch.setattr("src.browser.pinned_transport._blocking_default_resolver", public_dns)
+    # The site policy's resolve_dns preflight looks the sources up too (#1496).
+    answer_dns(monkeypatch, {"example.com": "93.184.216.34", "html.duckduckgo.com": "93.184.216.34"})
     calls = []
     discovery_inputs = []
     def answer_for(body):

@@ -22,6 +22,7 @@ from src.skills.manager import SkillManager
 from src.api.catalog import install_catalog_item_by_name
 from src.extensions.registry import default_manifest_roots_for_workspace
 from src.runbooks.manager import runbook_manager
+from tests.support.network import deny_sockets, fixture_dns  # noqa: F401 - fixtures
 from src.security.trust_contract import PrincipalType
 from src.skills.manager import skill_manager
 from src.starter_packs.manager import starter_pack_manager
@@ -626,7 +627,7 @@ class TestCatalogAPI:
 
     @pytest.mark.asyncio
     async def test_install_mcp_success_registers_runtime_connector(
-        self, client, catalog_data, catalog_extension_runtime
+        self, client, catalog_data, catalog_extension_runtime, fixture_dns
     ):
         with patch("src.api.catalog._load_catalog", return_value=catalog_data), \
              patch.object(mcp_manager, "connect") as connect_mock:

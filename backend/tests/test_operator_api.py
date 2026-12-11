@@ -10,6 +10,8 @@ import pytest
 from fastapi import HTTPException
 from sqlalchemy import text
 
+from tests.support.network import deny_sockets, fixture_dns  # noqa: F401 - fixtures
+
 from src.cockpit.production_operator_control import (
     PRODUCTION_OPERATOR_CONTROL_BLOCKED_CLAIMS,
     PRODUCTION_OPERATOR_CONTROL_CLAIM_BOUNDARY,
@@ -9048,7 +9050,9 @@ async def test_operator_computer_use_benchmark_surface_degrades_summary_on_failu
 
 
 @pytest.mark.asyncio
-async def test_operator_benchmark_proof_degrades_top_level_posture_when_child_benchmark_is_red(client):
+async def test_operator_benchmark_proof_degrades_top_level_posture_when_child_benchmark_is_red(client, fixture_dns):
+    # The unpatched benchmark reports run eval scenarios whose site-policy
+    # checks resolve example hosts; fixture_dns answers them (#1496).
     with patch(
         "src.api.operator.build_computer_use_benchmark_report",
         AsyncMock(

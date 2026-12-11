@@ -17,6 +17,7 @@ from fastapi import FastAPI
 from sqlalchemy import select
 
 from config.settings import settings
+from tests.support.network import answer_dns
 from tests.test_inference_accounting import accounting_db, setup_configuration
 from src.auth.middleware import OperatorAuthMiddleware
 from src.db.models import Goal, WorkBoardAttempt, WorkBoardTask, WorkflowRunState
@@ -137,6 +138,8 @@ async def test_authenticated_parent_two_children_real_public_source_and_dossier(
         assert host == SOURCE_HOST and port == 443
         return [SOURCE_PIN]
     monkeypatch.setattr(pinned_transport, "_blocking_default_resolver", named_source_dns)
+    # The site policy's resolve_dns preflight looks the source up too (#1496).
+    answer_dns(monkeypatch, {SOURCE_HOST: SOURCE_PIN})
     original_connect = socket.socket.connect
     original_connect_ex = socket.socket.connect_ex
     def local_connect(sock, address):

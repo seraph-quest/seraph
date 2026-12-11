@@ -606,10 +606,16 @@ class ResearchNearFixture:
 
 
 def install_research_source(monkeypatch):
-    """The named public source resolves to its fixed pin (no live DNS)."""
+    """The named public source resolves to its fixed pin (no live DNS).
+
+    Both lookups are answered: the pinned transport's resolver and the site
+    policy's ``resolve_dns`` preflight (#1496).
+    """
     from src.browser import pinned_transport
+    from tests.support.network import answer_dns
     from tests.test_research_native_vertical import SOURCE_HOST, SOURCE_PIN
     monkeypatch.setattr(settings, "browser_site_allowlist", SOURCE_HOST)
+    answer_dns(monkeypatch, {SOURCE_HOST: SOURCE_PIN})
 
     def named_source_dns(host, port):
         assert host == SOURCE_HOST and port == 443

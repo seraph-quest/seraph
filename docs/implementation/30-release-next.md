@@ -261,6 +261,19 @@ rest of its changes.
 
 ### Fixes
 
+- **Workflow runs no longer show another conversation's runs**
+  ([#1368](https://github.com/seraph-quest/seraph/issues/1368)). When you
+  switch conversations, including by acting on a workflow from triage, the
+  Workflow timeline and triage drop the previous conversation's runs and, if
+  you had loaded workflow runs, load the new conversation's runs straight away,
+  showing "Loading workflow runs…" in place meanwhile. A fresh conversation
+  starts with an empty list. If the conversation's runs cannot load, you can
+  retry even if workspace history is available. A load still running when
+  you switch, or one overtaken by a newer load, no longer replaces what's
+  shown. A workflow open in the inspector closes when you switch to a
+  conversation that neither ran it nor is its thread. Guardian state offers **Load current
+  work** whenever nothing is loaded for the current conversation.
+
 - **Mail: a Verify or Refresh labels result no longer gets replaced right after
   you open the card** ([#1280](https://github.com/seraph-quest/seraph/issues/1280)).
   Opening the Mail card, or switching to another connection, reads that

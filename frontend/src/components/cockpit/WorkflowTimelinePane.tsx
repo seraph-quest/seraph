@@ -96,7 +96,7 @@ export const WorkflowTimelinePane = memo(function WorkflowTimelinePane({
     runCapabilityActions,
   } = actions;
   return (
-    <section className="cockpit-panel cockpit-panel--embedded">
+    <section className="cockpit-panel cockpit-panel--embedded" data-workflow-runs-region="" tabIndex={-1}>
       <div className="cockpit-operator-row">
         <span className="cockpit-key">workflow run data</span>
         <span className="cockpit-operator-link">{renderDeepLoadState("workflows")}</span>
@@ -310,7 +310,11 @@ export const WorkflowTimelinePane = memo(function WorkflowTimelinePane({
           );
         })}
         {workflowRunsWithArtifacts.length === 0 && (
-          <div className="cockpit-empty">No recent workflow executions in the current audit window.</div>
+          renderDeepLoadState("workflows") === "loading"
+            ? <div className="cockpit-empty" role="status">Loading workflow runs…</div>
+            : renderDeepLoadState("workflows") === "stale"
+              ? <div className="cockpit-empty" role="status">Could not load workflow runs.</div>
+              : <div className="cockpit-empty">No recent workflow executions in the current audit window.</div>
         )}
       </div>
     </section>

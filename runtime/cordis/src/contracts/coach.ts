@@ -1,6 +1,11 @@
+import type { ResolvedPreset } from './agent_presets.js';
+
 export const DOMAIN = 'seraph.coach.v1' as const;
 
-/** Readiness only. The optional service has no invocation methods in #1471. */
-export interface SeraphCoach { readonly domain: typeof DOMAIN; }
+/** The opt-in provider owns Coach's preset. Resolving it grants no authority. */
+export interface SeraphCoach {
+  readonly domain: typeof DOMAIN;
+  resolvePreset(preset_id: string): ResolvedPreset | undefined;
+}
 
 declare module 'cordis' { interface Context { seraphCoach: SeraphCoach; } }

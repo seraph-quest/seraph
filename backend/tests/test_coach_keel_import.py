@@ -949,3 +949,47 @@ async def test_coach_proposal_rejects_replaced_source_and_message_id_reuse(coach
     with pytest.raises(CoachImportConflict, match="coach_proposal_source_changed"):
         await journal.confirm_proposal(operator, result.proposal.proposal_id, result.proposal.confirmation_digest)
     assert await journal.list_records(operator) == []
+
+
+async def test_coach_proposal_http_boundary_requires_authenticated_exact_confirmation(
+    coach_owners, real_process_sandbox_gate, monkeypatch,
+):
+    from httpx import ASGITransport, AsyncClient
+
+    from config.settings import settings
+    from src.auth.service import revoke_session
+    from src.coach.conversation_contracts import CoachTurnInput
+    from src.coach.journal_contracts import RecordInput
+    from src.runtime_plugins.coach_seam import coach_seam
+    from tests.support.application import serving_app
+
+    operator, _ = coach_owners
+    journal = coach_seam.journal()
+    result = await journal.settle_turn(
+        operator,
+        CoachTurnInput(
+            thread_id="private-thread", message_id="request", expected_revision=0, text="I missed the train.",
+        ),
+        "What happened?",
+        RecordInput(type="pain", status="unreflected", title="I missed the train."),
+    )
+    assert result.proposal is not None
+    proposal = result.proposal
+    monkeypatch.setattr(settings, "operator_auth_secret", "fixture-only")
+    async with AsyncClient(
+        transport=ASGITransport(app=serving_app()),
+        base_url="http://test",
+        headers={"origin": "http://localhost:3001"},
+        cookies={settings.operator_auth_cookie_name: "coach-test-token-0"},
+    ) as client:
+        confirm_path = f"/api/coach/conversation/proposals/{proposal.proposal_id}/confirm"
+        thread = await client.get("/api/coach/journal/threads/private-thread")
+        assert thread.status_code == 200 and thread.headers["x-coach-thread-revision"] == "1"
+        assert thread.headers["cache-control"] == "no-store"
+        refused = await client.post(confirm_path, json={"confirmation_digest": "0" * 64})
+        assert refused.status_code == 409 and refused.json()["detail"]["code"] == "coach_proposal_confirmation_changed"
+        response = await client.post(confirm_path, json={"confirmation_digest": proposal.confirmation_digest})
+        assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
+        assert response.json()["record"]["thread_id"] == "private-thread"
+        await revoke_session(operator.session_id)
+        assert (await client.post(confirm_path, json={"confirmation_digest": proposal.confirmation_digest})).status_code == 401

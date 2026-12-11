@@ -31,7 +31,7 @@ from src.coach.conversation_modes import CoachMode, resolve_mode
 from src.coach.reply_limits import ReplyLimiter
 from src.coach.journal_contracts import (
     CoachExercise, JournalRecordKind, ManualExerciseInput, PracticeInput, PrincipleOutcomeInput, RecordHistory, RecordInput,
-    RecordUpdate, RecordView, RhythmRule, RhythmSettings, RhythmState, ThreadSummary,
+    RecordUpdate, RecordView, RhythmRule, RhythmSettings, RhythmState, ThreadSummary, ThreadView,
 )
 from src.coach.keel_import import (
     KeelActivity, KeelImportInputError, KeelPractice, KeelPrincipleOutcome, KeelRecord,
@@ -428,11 +428,15 @@ class CoachJournalProvider:
             return [ThreadSummary(*row) for row in rows]
 
     async def read_thread(self, operator: AuthenticatedOperator, thread_id: str) -> KeelThread | None:
+        view = await self.thread_view(operator, thread_id)
+        return view.thread if view is not None else None
+
+    async def thread_view(self, operator: AuthenticatedOperator, thread_id: str) -> ThreadView | None:
         async with self._operator_transaction(operator) as (db, owner):
             row = await db.get(CoachJournalItem, (owner, "threads", thread_id))
             if row is None or row.deleted_at is not None:
                 return None
-            return KeelThread.model_validate_json(row.document_json)
+            return ThreadView(KeelThread.model_validate_json(row.document_json), row.revision)
 
     async def prepare_turn(self, operator: AuthenticatedOperator, request: CoachTurnInput) -> CoachTurnContext:
         async with self._operator_transaction(operator) as (db, owner):

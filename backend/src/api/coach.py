@@ -9,6 +9,7 @@ from fastapi import APIRouter, HTTPException, Path, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from src.auth.service import AuthenticatedOperator
+from src.coach.conversation_contracts import CoachConfirmation
 from src.coach.journal import (
     DecisionCalibration,
     MAX_TRASH_RETENTION_DAYS,
@@ -437,7 +438,22 @@ async def read_thread(
     operator = _operator(request)
     response.headers["Cache-Control"] = "no-store"
     with _journal_errors():
-        thread = await coach_seam.journal().read_thread(operator, thread_id)
-    if thread is None:
+        view = await coach_seam.journal().thread_view(operator, thread_id)
+    if view is None:
         raise HTTPException(status_code=404, detail={"code": "coach_thread_not_found"})
-    return thread
+    response.headers["X-Coach-Thread-Revision"] = str(view.revision)
+    return view.thread
+
+
+@router.post("/conversation/proposals/{proposal_id}/confirm")
+async def confirm_conversation_proposal(
+    request: Request,
+    response: Response,
+    proposal_id: Annotated[str, Path(min_length=1, max_length=128)],
+) -> RecordView:
+    operator = _operator(request)
+    response.headers["Cache-Control"] = "no-store"
+    with _journal_errors():
+        journal = coach_seam.journal()
+        confirmation = await _private_json(request, CoachConfirmation, limit=512)
+        return await journal.confirm_proposal(operator, proposal_id, confirmation.confirmation_digest)

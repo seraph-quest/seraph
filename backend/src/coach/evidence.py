@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Literal, get_args
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -51,6 +51,13 @@ class SourceEvidence(BaseModel):
     source: EvidenceSource
     facts: tuple[EvidenceFact, ...] = ()
     observed_at: datetime | None = None
+
+    @field_validator("observed_at")
+    @classmethod
+    def _utc_timestamp(cls, value: datetime | None) -> datetime | None:
+        if value is not None and value.tzinfo is None:
+            return value.replace(tzinfo=timezone.utc)
+        return value
 
 
 class TurnWorkEvidence(BaseModel):
@@ -105,9 +112,9 @@ async def require_evidence_read(
     owner = (await inventory(db)).get(owner_domain)
     if owner is None or owner.state != "ready":
         return False
-    if source in {"daily_briefing", "end_of_day_report"}:
-        # Legacy report and briefing delivery receipts have no operator
-        # attribution. A workspace with multiple identities cannot grant them.
+    if source in {"daily_briefing", "end_of_day_report", "calendar"}:
+        # Legacy delivery receipts and the observer calendar feed have no
+        # operator attribution. Multiple identities make the scope ambiguous.
         other = await db.scalar(select(OperatorIdentity.id).where(
             OperatorIdentity.id != grant.owner_identity_id,
         ).limit(1))

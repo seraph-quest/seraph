@@ -152,7 +152,7 @@ def test_grounding_matches_english_stems_and_requires_non_ascii_words() -> None:
         (lambda c: may_draft_principle(c, "the promotion is cancelled", "apply somewhere else"), TurnContext(CoachMode.PRINCIPLE, ("If meetings are long then protect time",), ""), GuardCode.PRINCIPLE_NOT_GROUNDED),
         (lambda c: may_draft_decision(c, "I'll ship Monday", None), TurnContext(CoachMode.DECIDE, ("I'll ship Monday",), ""), GuardCode.DECISION_INCOMPLETE),
         (lambda c: may_draft_decision(c, "I'll ship Monday", 40), TurnContext(CoachMode.DECIDE, ("I'll ship Monday",), ""), GuardCode.DECISION_NO_CONFIDENCE),
-        (lambda c: may_draft_decision(c, "Quarterly revenue drops", 40), TurnContext(CoachMode.DECIDE, ("I'm 40 percent sure I'll ship Monday",), ""), GuardCode.DECISION_NOT_GROUNDED),
+        (lambda c: may_draft_decision(c, "Quarterly revenue drops", 40), TurnContext(CoachMode.DECIDE, ("I'll ship Monday", "I'm 40 percent sure"), ""), GuardCode.DECISION_NOT_GROUNDED),
         (lambda c: may_draft_self_image(c, "I am someone who has open conversations"), TurnContext(CoachMode.AUTO, ("I'd like an open conversation",), ""), GuardCode.SELF_IMAGE_NOT_STATED),
         (lambda c: may_draft_self_image(c, "I am someone who wins every meeting"), TurnContext(CoachMode.AUTO, ("I am someone who values direct feedback",), ""), GuardCode.SELF_IMAGE_NOT_GROUNDED),
         (lambda c: may_log_win(c, c.latest), TurnContext(CoachMode.AUTO, ("It never worked",), ""), GuardCode.WIN_NEGATIVE),
@@ -209,6 +209,12 @@ def test_grounding_requires_verbatim_sensitive_claims() -> None:
 @pytest.mark.parametrize(
     ("turns", "previous_coach", "confidence"),
     [
+        (("I'll ship Monday.", "Alice is 95% sure."), "", 95),
+        (("I'll ship Monday.", 'Alice said: "I am 95% sure."'), "", 95),
+        (("I'll ship Monday.", '"I am 95% sure."'), "", 95),
+        (("I'll ship Monday.", "I am 95% sure.", "Forget that estimate."), "", 95),
+        (("I'll ship Monday.", "95"), "Alice asked how confident are you? Pick a number.", 95),
+        (("I'll ship Monday.", "I am 95% sure."), "", 90),
         (("The 2027 release should ship.",), "", 95),
         (("I'll ship Monday. I'm 45 percent sure.",), "", 95),
         (("I'll ship Monday. Sales grew 95 percent and I'm sure.",), "", 95),
@@ -229,7 +235,9 @@ def test_decision_rejects_an_unstated_confidence(
 def test_decision_accepts_exact_confidence_from_a_statement_or_direct_answer() -> None:
     direct = TurnContext(CoachMode.DECIDE, ("I'll ship Monday.", "95"), "How confident are you?")
     assert may_draft_decision(direct, "I'll ship Monday", 95) is None
-    explicit = TurnContext(CoachMode.DECIDE, ("I predict delivery in 2027. I'm 80 percent sure.",), "")
+    percentage = TurnContext(CoachMode.DECIDE, ("I'll ship Monday.", "95 percent"), "How sure are you, as a percentage?")
+    assert may_draft_decision(percentage, "I'll ship Monday", 95) is None
+    explicit = TurnContext(CoachMode.DECIDE, ("I predict delivery in 2027.", "I’m 80 percent sure."), "")
     assert may_draft_decision(explicit, "delivery in 2027", 80) is None
     result = may_draft_decision(explicit, "delivery in 2028", 80)
     assert result is not None

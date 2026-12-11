@@ -8,7 +8,8 @@ from fastapi import APIRouter, HTTPException, Path, Query, Request, Response
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from src.auth.service import AuthenticatedOperator
+from src.auth.service import AuthFailure, AuthenticatedOperator
+from src.coach.conversation_contracts import CoachConfirmation, CoachTurnInput, CoachTurnResult
 from src.coach.evidence import EvidencePreferences, EvidenceSource, SourceEvidence
 from src.coach.journal import (
     DecisionCalibration,
@@ -472,7 +473,52 @@ async def read_thread(
     operator = _operator(request)
     response.headers["Cache-Control"] = "no-store"
     with _journal_errors():
-        thread = await coach_seam.journal().read_thread(operator, thread_id)
-    if thread is None:
+        view = await coach_seam.journal().thread_view(operator, thread_id)
+    if view is None:
         raise HTTPException(status_code=404, detail={"code": "coach_thread_not_found"})
-    return thread
+    response.headers["X-Coach-Thread-Revision"] = str(view.revision)
+    return view.thread
+
+
+@router.post("/conversation/proposals/{proposal_id}/confirm")
+async def confirm_conversation_proposal(
+    request: Request,
+    response: Response,
+    proposal_id: Annotated[str, Path(min_length=1, max_length=128)],
+) -> RecordView:
+    operator = _operator(request)
+    response.headers["Cache-Control"] = "no-store"
+    with _journal_errors():
+        journal = coach_seam.journal()
+        confirmation = await _private_json(request, CoachConfirmation, limit=512)
+        return await journal.confirm_proposal(operator, proposal_id, confirmation.confirmation_digest)
+
+
+@router.get("/conversation/status")
+async def get_conversation_status(request: Request, response: Response):
+    from src.coach.conversation import conversation_status
+
+    _operator(request)
+    response.headers["Cache-Control"] = "no-store"
+    return await conversation_status()
+
+
+@router.post("/conversation/turns")
+async def start_conversation_turn(request: Request, response: Response) -> CoachTurnResult:
+    from src.coach.conversation import run_conversation
+    from src.model_fabric.own_server_endpoint import OwnServerError
+    from src.runtime_plugins.agent_turns import TurnBlocked
+
+    operator = _operator(request)
+    response.headers["Cache-Control"] = "no-store"
+    with _journal_errors():
+        coach_seam.journal()
+        command = await _private_json(request, CoachTurnInput, limit=64_000)
+        try:
+            return await run_conversation(operator, command)
+        except TurnBlocked as error:
+            raise HTTPException(status_code=503, detail={"code": error.reason_code}) from None
+        except OwnServerError as error:
+            raise HTTPException(status_code=503, detail={"code": error.code}) from None
+        except AuthFailure as error:
+            raise HTTPException(status_code=401, detail={"code": error.code}) from None

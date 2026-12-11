@@ -8,7 +8,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
 
-from src.coach.keel_import import KeelPractice, KeelPrincipleOutcome, KeelRecord
+from src.coach.keel_import import KeelPractice, KeelPrincipleOutcome, KeelRecord, KeelThread
 
 
 JournalRecordKind = Literal["pain", "issue", "principle", "decision", "self_image", "win"]
@@ -117,6 +117,12 @@ class ThreadSummary:
     updated_at: int
     mode: str | None
     about_record: str | None
+
+
+@dataclass(frozen=True)
+class ThreadView:
+    thread: KeelThread
+    revision: int
 
 
 class ManualExerciseInput(BaseModel):

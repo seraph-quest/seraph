@@ -467,7 +467,7 @@ class NativeServiceDispatcher:
             if scope.binding.native_branch == "governed":
                 from .governed_services import dispatch_governed
                 return await dispatch_governed(self, frame, payload, scope)
-            if scope.binding.native_branch in {"agent_loop", "guardian", "delegation", "board_workers"}:
+            if scope.binding.native_branch in {"agent_loop", "coach_turn", "guardian", "delegation", "board_workers"}:
                 from .agent_turns import dispatch_turn_step
                 return await dispatch_turn_step(self, frame, payload, scope)
             if scope.binding.native_branch in {"programme_planning", "programme_discovery"}:

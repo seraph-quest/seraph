@@ -784,7 +784,7 @@ async def test_imported_goal_restore_uses_existing_fresh_work_without_rebinding_
     from src.auth import ownership
     from src.auth.service import authenticate_token, revoke_session
     from src.db.engine import get_session
-    from src.db.models import AuditEvent, Goal, OperatorSession
+    from src.db.models import AuditEvent, Goal, OperatorRecoveryJournal, OperatorSession
     from src.goals.repository import GoalOwnershipConflict
     from src.runtime_plugins.coach_seam import coach_seam
 
@@ -822,6 +822,36 @@ async def test_imported_goal_restore_uses_existing_fresh_work_without_rebinding_
         )
     fresh = await ownership.fresh_work(current, recovery_id)
     current_goal_id = fresh["fresh_work"]["goals"][0]["id"]
+
+    third_token = "third-root-with-same-operator-proof"
+    async with get_session() as session:
+        session.add(OperatorSession(
+            operator_identity_id=original.operator_identity_id,
+            token_hash=hashlib.sha256(third_token.encode()).hexdigest(),
+            idle_expires_at=datetime(2099, 1, 1, tzinfo=UTC),
+            absolute_expires_at=datetime(2099, 1, 1, tzinfo=UTC),
+        ))
+        recovery = await session.get(OperatorRecoveryJournal, recovery_id)
+        original_selections = recovery.selections_json
+    later = await authenticate_token(third_token, touch=False)
+    with pytest.raises(GoalOwnershipConflict, match="coach_goal_fresh_work_not_current"):
+        await journal.restore_trash(
+            later, trashed.collection, trashed.document.id, revision=trashed.revision, recovery_id=recovery_id,
+        )
+
+    async with get_session() as session:
+        recovery = await session.get(OperatorRecoveryJournal, recovery_id)
+        wrong_pair = json.loads(original_selections)
+        wrong_pair[0]["source_principal_id"] = current.principal.principal_id
+        recovery.selections_json = json.dumps(wrong_pair)
+    with pytest.raises(GoalOwnershipConflict, match="coach_goal_fresh_work_not_current"):
+        await journal.restore_trash(
+            current, trashed.collection, trashed.document.id, revision=trashed.revision, recovery_id=recovery_id,
+        )
+    async with get_session() as session:
+        recovery = await session.get(OperatorRecoveryJournal, recovery_id)
+        recovery.selections_json = original_selections
+
     restored = await journal.restore_trash(
         current, trashed.collection, trashed.document.id, revision=trashed.revision, recovery_id=recovery_id,
     )

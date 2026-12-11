@@ -591,13 +591,22 @@ async def fresh_work_goal_for_restore(db, operator, journal_id: str, historical_
     journal = await _journal(db, operator, journal_id)
     if journal.state != "confirmed" or not journal.fresh_work_json:
         return None
-    selected = json.loads(journal.selections_json)
-    if not any(item["kind"] == "goal" and item["record_id"] == historical_goal_id for item in selected):
+    selections = json.loads(journal.selections_json)
+    selected = [
+        item for item in selections
+        if item["kind"] == "goal" and item["record_id"] == historical_goal_id
+    ]
+    if len(selected) != 1:
         return None
     fresh = json.loads(journal.fresh_work_json)
     if fresh.get("current_session_id") != operator.session_id:
         return None
-    await _resolve(db, journal.identity_id, RecoverySelection(kind="goal", record_id=historical_goal_id))
+    historical = await _resolve(db, journal.identity_id, RecoverySelection(kind="goal", record_id=historical_goal_id))
+    if (
+        selected[0].get("source_session_id") != historical.owner_session_id
+        or selected[0].get("source_principal_id") != historical.owner_principal_id
+    ):
+        return None
     matches = [
         row["id"] for row in fresh.get("goals", [])
         if row.get("source_goal_id") == historical_goal_id

@@ -541,14 +541,16 @@ class DurableInferenceBrokerMixin:
                 rejected.code = getattr(exc, "code", "accounting_admission_blocked")
             raise rejected from exc
 
-    async def _contact_accounting(self, handle):
+    async def _contact_accounting(self, handle, *, denial_reason: str | None = None):
         from src.workflows.inference_accounting import InferenceProviderContactDenied
         try:
             contact_kwargs = {"near_contact_witness": _near_contact.get()} if handle.request.runtime_path == "near_text_native" else {}
             if _task_group.get() is not None:
                 contact_kwargs["general_task_binding"] = _task_group.get()
             guard = _precontact_guard.get()
-            if guard is not None:
+            if denial_reason is not None:
+                contact_kwargs["precontact_denial"] = denial_reason
+            elif guard is not None:
                 try:
                     reason = guard()
                 except Exception as exc:
@@ -644,6 +646,22 @@ class DurableInferenceBrokerMixin:
             self._durable_order[handle.request.operation_id] = handle.sequence
 
     async def execute(self, request, operation, **kwargs):
+        return await self._execute_accounted(request, operation, attested_near=False, **kwargs)
+
+    async def execute_attested_near(self, request, operation, **kwargs):
+        """Run an attested nonstreaming transport inside the existing serial lease.
+
+        The owning transport receives the one-shot authorization callback and
+        invokes it on the verified TLS connection immediately before writing
+        HTTP headers. Evidence fetch and preparation happen under the same lease
+        and deadline, outside the durable contact writer.
+        """
+        profile_id = _profile_bindings.get().get(request.operation_id)
+        if not self.durable_accounting or near_tee_profile_slot(request.runtime_path, profile_id) is None:
+            raise InferenceAccountingError("near_attestation_accounting_binding_required")
+        return await self._execute_accounted(request, operation, attested_near=True, **kwargs)
+
+    async def _execute_accounted(self, request, operation, *, attested_near: bool, **kwargs):
         if not self.durable_accounting:
             return await super().execute(request, operation, **kwargs)
         handle = await self._prepare_accounting(request)
@@ -659,8 +677,34 @@ class DurableInferenceBrokerMixin:
         settlement_token = _current_settlement.set(settlement_context)
 
         async def callback():
-            await self._contact_accounting(handle)
-            result = await operation()
+            if attested_near:
+                from .near_attestation_policy import NearAttestationDenied
+
+                owner_task = asyncio.current_task()
+                active = True
+                attempted = False
+
+                async def authorize_write() -> bool:
+                    nonlocal attempted
+                    if not active or asyncio.current_task() is not owner_task or attempted:
+                        raise NearAttestationDenied("near_attestation_contact_authority_invalid")
+                    attempted = True
+                    await self._contact_accounting(handle)
+                    return True
+
+                try:
+                    result = await operation(authorize_write)
+                    if not handle.contacted:
+                        raise NearAttestationDenied("near_attestation_contact_authority_unused")
+                except NearAttestationDenied as error:
+                    if not handle.contacted and handle.committed_denial is None:
+                        await self._contact_accounting(handle, denial_reason=error.code)
+                    raise
+                finally:
+                    active = False
+            else:
+                await self._contact_accounting(handle)
+                result = await operation()
             settlement_context.answered = True
             capture_inference_usage(result)
             if isinstance(result, tuple):

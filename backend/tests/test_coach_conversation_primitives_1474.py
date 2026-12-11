@@ -28,6 +28,7 @@ from src.coach.conversation_modes import (
     resolve_mode,
 )
 from src.coach.reply_limits import ReplyLimiter
+from src.coach.record_tools import repair_tool_name
 
 
 pytestmark = pytest.mark.usefixtures("real_process_sandbox_gate")
@@ -309,3 +310,71 @@ def test_provider_coach_record_tools_use_closed_canonical_arguments():
         record_from_tool("save_decision", {"prediction": "Ship Monday", "confidence_pct": True})
     with pytest.raises(ValidationError):
         record_from_tool("save_pain", {"what_happened": "missed train", "private_data": "hidden"})
+
+
+@pytest.mark.parametrize(
+    ("misspelled", "expected"),
+    [
+        ("save_principle", "save_principle"),
+        ("save_win", "save_win"),
+        ("save_prinsiple", "save_principle"),
+        ("save_painn", "save_pain"),
+        ("save_pain ", "save_pain"),
+        ("save_decison", "save_decision"),
+        ("save_issuee", "save_issue"),
+        ("save_issu", "save_issue"),
+        ("save_self_imaeg", "save_self_image"),
+    ],
+)
+def test_repair_tool_name_fixes_one_obvious_misspelling(misspelled: str, expected: str) -> None:
+    from src.coach.record_tools import record_tool_schemas
+
+    allowed = [schema["function"]["name"] for schema in record_tool_schemas()]
+    assert repair_tool_name(misspelled, allowed) == expected
+
+
+def test_repair_tool_name_never_authorizes_an_ambiguous_or_unregistered_tool() -> None:
+    from src.coach.record_tools import record_tool_schemas
+
+    allowed = [schema["function"]["name"] for schema in record_tool_schemas()]
+    # One character from two registered tools: ambiguous, so nothing runs.
+    assert repair_tool_name("save_wain", allowed) is None
+    # Far from every registered tool: not an obvious misspelling.
+    for name in ("execute_code", "delegate_task", "save_goal", "shipped_it", ""):
+        assert repair_tool_name(name, allowed) is None
+    # Every result is either None or an exactly registered name.
+    for name in ("save_painn", "save_wain", "save_prinsiple", "nope", "save_win "):
+        repaired = repair_tool_name(name, allowed)
+        assert repaired is None or repaired in allowed
+
+
+_APPROACH_OPENINGS: dict[CoachMode, str] = {
+    CoachMode.CAPTURE: "Pain (intensity 5/10): I missed the train",
+    CoachMode.WEEKLY: "Can we do a weekly review?",
+    CoachMode.PRINCIPLE: "If I have three meetings, then protect one hour.",
+    CoachMode.DECIDE: "Should I quit?",
+    CoachMode.REHEARSE: "Let's rehearse the meeting.",
+    CoachMode.GUIDE: "Where am I?",
+    CoachMode.QUIET_ROOM: "Quiet room",
+    CoachMode.DRY_RUN: "Dry run",
+    CoachMode.PAUSE: "Delayed reaction",
+    CoachMode.FORGIVE: "I want to let an old hurt go",
+    CoachMode.HAPPINESS: "One good thing on purpose",
+    CoachMode.MORNING: "Morning check-in",
+    CoachMode.EVENING: "Evening check-in",
+}
+_RECORD_OPENINGS: dict[CoachMode, tuple[str, str]] = {
+    CoachMode.REFLECT: ("pain", "unreflected"),
+    CoachMode.DIAGNOSE: ("issue", "open"),
+    CoachMode.REVIEW: ("decision", "open"),
+}
+
+
+@pytest.mark.parametrize("mode", sorted(_APPROACH_OPENINGS) + sorted(_RECORD_OPENINGS), ids=str)
+def test_each_approach_is_chosen_as_keel_choices_it(mode: CoachMode) -> None:
+    assert len(_APPROACH_OPENINGS) + len(_RECORD_OPENINGS) == 16
+    if mode in _APPROACH_OPENINGS:
+        assert infer_mode(_APPROACH_OPENINGS[mode]) == mode
+    else:
+        kind, status = _RECORD_OPENINGS[mode]
+        assert record_opening_mode(kind, status) == mode

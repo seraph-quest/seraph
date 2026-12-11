@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Annotated, Final, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -68,3 +69,47 @@ def record_from_tool(name: str, arguments: dict) -> RecordInput | None:
             data = {}
         return RecordInput(type=kind, status=status, title=title, data=data)
     return None
+
+
+def _one_deletion_apart(longer: str, shorter: str) -> bool:
+    """True when ``shorter`` equals ``longer`` with exactly one character removed."""
+    index = 0
+    while index < len(shorter) and longer[index] == shorter[index]:
+        index += 1
+    return longer[index + 1:] == shorter[index:]
+
+
+def _obvious_misspelling(candidate: str, target: str) -> bool:
+    """True for a single substitution, insertion, deletion or adjacent transposition."""
+    if candidate == target:
+        return True
+    left, right = len(candidate), len(target)
+    if left == right:
+        differing = [index for index in range(left) if candidate[index] != target[index]]
+        if len(differing) <= 1:
+            return True
+        return (
+            len(differing) == 2
+            and differing[1] == differing[0] + 1
+            and candidate[differing[0]] == target[differing[1]]
+            and candidate[differing[1]] == target[differing[0]]
+        )
+    if abs(left - right) == 1:
+        longer, shorter = (candidate, target) if left > right else (target, candidate)
+        return _one_deletion_apart(longer, shorter)
+    return False
+
+
+def repair_tool_name(name: str, allowed: Sequence[str]) -> str | None:
+    """Repair one obvious misspelling to a single unambiguous registered tool.
+
+    An exactly registered name is returned unchanged. Otherwise the name is
+    repaired only when exactly one allowed tool is a single-character edit
+    away; an ambiguous or non-obvious misspelling returns ``None`` so no tool
+    runs. This never returns a name outside ``allowed`` and never widens
+    authorization, so a repair cannot change which tool is authorized to run.
+    """
+    if name in allowed:
+        return name
+    matches = [tool for tool in allowed if _obvious_misspelling(name, tool)]
+    return matches[0] if len(matches) == 1 else None

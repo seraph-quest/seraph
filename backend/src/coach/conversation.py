@@ -24,6 +24,7 @@ from src.coach.journal_contracts import RecordInput
 from src.coach.native_tools import complete_own_server_step
 from src.coach.preset import RUNTIME_PATH
 from src.coach.record_tools import record_from_tool, record_tool_schemas
+from src.coach.record_tools import repair_tool_name
 from src.coach.opening_actions import operator_opening
 from src.model_fabric.configuration import effective_workload_policy
 from src.model_fabric.contracts import NEAR_TEE_PROVIDER_KIND, OWN_SERVER_PROVIDER_KIND
@@ -157,10 +158,13 @@ async def _generate_adoption(
     if len(calls) != 1:
         raise TurnBlocked("coach_tool_call_count_invalid")
     tool = calls[0].function
-    name = tool.name
     args = tool.arguments
     if not isinstance(args, dict):
         raise TurnBlocked("coach_tool_arguments_invalid")
+    # Fix one obvious misspelling of a single offered tool before the execution
+    # guard. An ambiguous or unregistered name runs no tool and proposes nothing,
+    # so a repair can never widen which tool is authorized to run.
+    name = repair_tool_name(tool.name, [schema["function"]["name"] for schema in tools]) or tool.name
     await turn.decide(
         "tool_calls", step_index=1, call_count=1,
         output_digest=canonical_digest({"name": name, "arguments": args}),

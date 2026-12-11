@@ -2,9 +2,11 @@
 
 from dataclasses import dataclass
 from hashlib import sha256
+import json
 
 import httpx
 import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from src.model_fabric import near_e2ee_v4
 from src.model_fabric.near_attestation_policy import AttestedNearRecipient, NearAttestationDenied
@@ -21,11 +23,13 @@ RESPONSE = b'{"encrypted_response":"abcd"}'
 class _SdkDouble:
     wire_model: str = MODEL
     header_model_key: bytes = MODEL_KEY
+    expected_model_key: bytes = MODEL_KEY
     response_model: str = MODEL
+    response_id: str | None = None
     fail_authentication: bool = False
 
     async def prepare(self, request, model_key):
-        assert model_key == MODEL_KEY
+        assert model_key == self.expected_model_key
         assert request.content == PLAINTEXT
         assert "authorization" not in request.headers
         wire = httpx.Request("POST", request.url, json={
@@ -44,7 +48,10 @@ class _SdkDouble:
         assert response.content == RESPONSE
         if self.fail_authentication:
             raise ValueError("private details from verifier")
-        return httpx.Response(200, json={"model": self.response_model, "data": [1]})
+        payload = {"model": self.response_model, "data": [1]}
+        if self.response_id is not None:
+            payload["id"] = self.response_id
+        return httpx.Response(200, json=payload)
 
 
 @dataclass(frozen=True)
@@ -137,6 +144,60 @@ async def test_response_refusal_never_returns_output_and_spends_decoder(sdk, res
         await open_response(prepared, response, **overrides)
     with pytest.raises(NearAttestationDenied, match="near_e2ee_response_already_used"):
         await open_response(prepared)
+
+
+@pytest.mark.parametrize(
+    ("tamper", "failure"),
+    [
+        (None, None),
+        ("request", "near_attestation_signature_body_mismatch"),
+        ("response", "near_attestation_signature_body_mismatch"),
+        ("signer", "near_attestation_signature_signer_mismatch"),
+        ("forged", "near_attestation_signature_invalid"),
+        ("gateway", "near_attestation_signature_provenance_invalid"),
+        ("untyped", "near_attestation_signature_provenance_invalid"),
+        ("duplicate", "near_attestation_signature_invalid"),
+        ("bad-id", "near_attestation_signature_completion_id_invalid"),
+    ],
+)
+async def test_chat_requires_the_selected_signers_exact_wire_receipt(tamper, failure):
+    private = Ed25519PrivateKey.generate()
+    model_key = private.public_key().public_bytes_raw()
+    completion_id = "../foreign" if tamper == "bad-id" else "chat-fixture"
+    sdk = _SdkDouble(header_model_key=model_key, expected_model_key=model_key, response_id=completion_id)
+    prepared = await prepare(sdk, path="/chat/completions",
+        recipient=AttestedNearRecipient(MODEL, b"s" * 32, model_key))
+    signed_request = prepared.request.content + (b" " if tamper == "request" else b"")
+    signed_response = RESPONSE + (b" " if tamper == "response" else b"")
+    message = f"{MODEL}:{sha256(signed_request).hexdigest()}:{sha256(signed_response).hexdigest()}"
+    receipt = {
+        "text": message,
+        "signature": private.sign(message.encode()).hex() if tamper != "forged" else "00" * 64,
+        "signing_address": model_key.hex() if tamper != "signer" else "00" * 32,
+        "signing_algo": "ed25519",
+        "signature_kind": "gateway" if tamper == "gateway" else "provider_tee",
+    }
+    if tamper == "untyped":
+        del receipt["signature_kind"]
+    encoded = json.dumps(receipt).encode()
+    if tamper == "duplicate":
+        encoded = encoded[:-1] + b', "text": "duplicate"}'
+
+    async def read_receipt(completion_id):
+        assert completion_id == "chat-fixture"
+        return encoded
+
+    async def open_signed():
+        return await prepared.open_signed_completion(RESPONSE, status_code=200,
+            content_type="application/json", byte_limit=1024, read_receipt=read_receipt)
+
+    if failure:
+        with pytest.raises(NearAttestationDenied, match=failure):
+            await open_signed()
+    else:
+        assert await open_signed() == {"model": MODEL, "data": [1], "id": "chat-fixture"}
+    with pytest.raises(NearAttestationDenied, match="near_e2ee_response_already_used"):
+        await open_signed()
 
 
 @pytest.mark.asyncio

@@ -323,7 +323,7 @@ _CANONICAL_ADAPTERS = (
     ),
     _review(
         "model_fabric/near_client.py",
-        99,
+        100,
         "read_near_response",
         "client.stream",
         "canonical_adapter",
@@ -332,12 +332,21 @@ _CANONICAL_ADAPTERS = (
     ),
     _review(
         "model_fabric/near_client.py",
-        162,
+        163,
         "stream_near_events",
         "client.send",
         "canonical_adapter",
         "Shared ADR-035 NEAR TEE streaming leaf (PR3c) for the pinned cloud-api.near.ai/v1 base, reached only from the NEAR TEE text slot's stream transport and streaming capability check, after the same precontact gates, inside the shared serial broker lease with durable accounting and the sealed precontact guard. Same client shape as read_near_response (TLS verification, trust_env=False, redirects disabled), x-no-aliasing, identity encoding, text/event-stream, raw-byte and line caps, strict JSON events, and per-read deadlines that end the stream before the reserved billing window.",
         "Retain beside read_near_response as the NEAR streaming leaf; billing readback stays in the same lease and new callers must keep shared serial admission, policy rechecks and accounting ownership.",
+    ),
+    _review(
+        "model_fabric/near_tee.py",
+        608,
+        "near_tee_attested_completion",
+        "client.send",
+        "canonical_adapter",
+        "Proposed ADR-042 nonstreaming NEAR E2EE transfer. The approved canonical body, pinned SDK wire bytes and selected model key bind the one-shot TLS transport. The durable first-write authorization runs on that pinned connection, and signed receipt verification precedes result mapping. No active caller selects it.",
+        "Activate only with the verified gateway/model resolver and deployment contract, through the existing serial broker and route ownership.",
     ),
     _review(
         "llm_runtime.py",

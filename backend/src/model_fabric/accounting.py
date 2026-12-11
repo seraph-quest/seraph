@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from contextlib import aclosing, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -244,6 +245,7 @@ class _AccountingHandle:
     contacted: bool = False
     committed_denial: object | None = None
     profile_id: str | None = None
+    attested_write_authorizer: Callable[[], Awaitable[bool]] | None = None
 
 
 @dataclass
@@ -258,6 +260,24 @@ class _SettlementContext:
 
 
 _current_settlement: ContextVar[_SettlementContext | None] = ContextVar("inference_settlement_owner", default=None)
+
+
+def require_attested_near_accounting_operation(
+    *, runtime_path: str, profile_id: str, data_digest: str, deadline_at: float,
+    authorize_write: Callable[[], Awaitable[bool]],
+) -> str:
+    """Bind the attested transport to the actual durable lease and approved body."""
+    from .near_attestation_policy import NearAttestationDenied
+
+    settlement = _current_settlement.get()
+    handle = settlement.handle if settlement is not None else None
+    if (
+        handle is None or handle.attested_write_authorizer is not authorize_write
+        or handle.request.runtime_path != runtime_path or handle.profile_id != profile_id
+        or handle.request.data_digest != data_digest or handle.request.deadline_at != deadline_at
+    ):
+        raise NearAttestationDenied("near_attestation_accounting_binding_required")
+    return handle.request.operation_id
 
 
 class DurableInferenceBrokerMixin:
@@ -692,6 +712,7 @@ class DurableInferenceBrokerMixin:
                     await self._contact_accounting(handle)
                     return True
 
+                handle.attested_write_authorizer = authorize_write
                 try:
                     result = await operation(authorize_write)
                     if not handle.contacted:
@@ -702,6 +723,7 @@ class DurableInferenceBrokerMixin:
                     raise
                 finally:
                     active = False
+                    handle.attested_write_authorizer = None
             else:
                 await self._contact_accounting(handle)
                 result = await operation()

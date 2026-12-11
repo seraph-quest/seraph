@@ -22,11 +22,13 @@ import httpx
 
 from .near_attestation_policy import AttestedNearRecipient, NearAttestationDenied, NearPreparedWrite
 from .near_attestation_transport import NearV4WriteHeaders, NearWritePlan
+from .near_attested_signature import verify_near_completion_signature
 from .near_client import NEAR_API_BASE, strict_json_object
 
 
 _REPLY_KEY = re.compile(r"[0-9a-f]{64}")
 _V4_CIPHERTEXT = re.compile(r"[0-9a-fA-F]+")
+_COMPLETION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
 
 
 class PreparedSdkV4(Protocol):
@@ -62,12 +64,12 @@ class PreparedNearV4:
         self,
         request: httpx.Request,
         write_plan: NearWritePlan,
-        model: str,
+        recipient: AttestedNearRecipient,
         decrypt_response: Callable[[httpx.Response], Awaitable[httpx.Response]],
     ) -> None:
         self.request = request
         self.write_plan = write_plan
-        self._model = model
+        self._recipient = recipient
         self._decrypt_response = decrypt_response
         self._response_lock = Lock()
         self._response_used = False
@@ -76,10 +78,43 @@ class PreparedNearV4:
         self, wire_body: bytes, *, status_code: int, content_type: str, byte_limit: int
     ) -> dict[str, object]:
         """Verify one bounded raw JSON response. A failed response also spends this decoder."""
+        self._claim_response()
+        return await self._decode_response(
+            wire_body, status_code=status_code, content_type=content_type, byte_limit=byte_limit
+        )
+
+    async def open_signed_completion(
+        self, wire_body: bytes, *, status_code: int, content_type: str, byte_limit: int,
+        read_receipt: Callable[[str], Awaitable[bytes]],
+    ) -> dict[str, object]:
+        """Only release decoded Chat output after the exact model receipt and v4 response both verify."""
+        self._claim_response()
+        if self.request.url.path != "/v1/chat/completions":
+            raise NearAttestationDenied("near_attestation_signed_completion_invalid")
+        # The provider completion ID is inside the authenticated envelope.
+        # Decrypt privately to obtain it, then verify the detached receipt
+        # for the original wire bodies before releasing any decoded fields.
+        decoded = await self._decode_response(
+            wire_body, status_code=status_code, content_type=content_type, byte_limit=byte_limit
+        )
+        completion_id = decoded.get("id")
+        if not isinstance(completion_id, str) or _COMPLETION_ID.fullmatch(completion_id) is None:
+            raise NearAttestationDenied("near_attestation_signature_completion_id_invalid")
+        receipt = await read_receipt(completion_id)
+        verify_near_completion_signature(
+            receipt=receipt, wire_request=self.request.content, wire_response=wire_body, recipient=self._recipient
+        )
+        return decoded
+
+    def _claim_response(self) -> None:
         with self._response_lock:
             if self._response_used:
                 raise NearAttestationDenied("near_e2ee_response_already_used")
             self._response_used = True
+
+    async def _decode_response(
+        self, wire_body: bytes, *, status_code: int, content_type: str, byte_limit: int
+    ) -> dict[str, object]:
         if status_code != 200 or content_type.split(";", 1)[0].strip().lower() != "application/json":
             raise NearAttestationDenied("near_e2ee_response_invalid")
         if not 0 < len(wire_body) <= byte_limit:
@@ -100,7 +135,7 @@ class PreparedNearV4:
             raise NearAttestationDenied("near_e2ee_response_authentication_failed") from None
         finally:
             await envelope.aclose()
-        if inner.get("model") != self._model:
+        if inner.get("model") != self._recipient.model:
             raise NearAttestationDenied("near_e2ee_response_model_mismatch")
         return inner
 
@@ -183,7 +218,7 @@ async def prepare_near_v4_write(
     )
     headers = NearV4WriteHeaders(bytes.fromhex(reply_keys[0]), credential_sha256)
     return PreparedNearV4(
-        wire, NearWritePlan(prepared_write, headers), recipient.model, sdk_result.decrypt_response
+        wire, NearWritePlan(prepared_write, headers), recipient, sdk_result.decrypt_response
     )
 
 

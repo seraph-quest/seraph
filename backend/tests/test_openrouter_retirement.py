@@ -753,6 +753,29 @@ def test_boot_revoke_carries_current_near_tee_slot_consent():
     assert near_tee_slot_block_reason(completed_final, "text") is None
 
 
+def test_boot_revoke_publishes_near_tee_consent_with_retired_route(model_fabric_workspace):
+    from src.model_fabric.configuration import (
+        near_tee_slot_block_reason,
+        publish_openrouter_route_revoke,
+        write_model_fabric_configuration,
+    )
+
+    before = _boot_revoke_with_near_tee(vision_consent=6)
+    write_model_fabric_configuration(before)
+    with _no_provider_contact():
+        assert publish_openrouter_route_revoke() == {"status": "published", "reason_code": None, "revision": 9}
+        after = read_model_fabric_configuration()
+        assert after.status == "ready"
+        assert after.egress_revision == 9
+        assert after.openrouter_setup is not None and after.openrouter_setup.cloud_egress_acknowledged is False
+        assert after.profiles == tuple(replace(profile, enabled=False) for profile in before.profiles)
+        assert near_tee_slot_block_reason(after, "text") is None
+        assert after.near_tee.slots["text"].purpose_consent_revision == after.egress_revision
+        assert near_tee_slot_block_reason(after, "vision") == "near_tee_purpose_consent_required"
+        assert publish_openrouter_route_revoke()["status"] == "noop"
+        assert read_model_fabric_configuration() == after
+
+
 def test_boot_revoke_never_creates_near_tee_slot_consent():
     """A slot whose consent was not current stays blocked; nothing is widened."""
     from src.model_fabric.configuration import _boot_revoke_plan, near_tee_slot_block_reason

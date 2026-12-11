@@ -1900,7 +1900,10 @@ Model card treats the own-server chat route in `/api/runtime/status`
 the NEAR route: chat is on only when that route is ready, and a blocked
 route shows its plain `reason_label`. Without that route, or from last-known
 settings, the card falls back to the slot status and never shows chat as on.
-The cockpit chat status shows the same route and plain reason. Disabled by default; an existing settings file reads back unchanged. The
+The cockpit chat status shows the same route and plain reason. For NEAR TEE
+and own-server text slots, the nested model-fabric readiness in that API
+response also follows the effective chat route. Disabled by default; an
+existing settings file reads back unchanged. The
 `own_server` provider serves the text slot (non-streaming, streaming and
 chat-agent tool turns) when the operator sets the slot's provider to their own
 server. `POST /api/settings/model-fabric/own-server/check` resolves the

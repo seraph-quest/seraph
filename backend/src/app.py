@@ -696,6 +696,14 @@ def create_app() -> FastAPI:
             fabric_status,
         )
         runtime, effective_runtime = _adr035_chat_identity(runtime, effective_runtime)
+        if effective_runtime.get("active_provider_policy") in {"near_tee_only", "own_server_only"}:
+            # Keep the model-fabric projection on the same chat route as the
+            # effective receipt. The configured profile may be a retired default.
+            readiness = dict(effective_runtime["inference_readiness"])
+            readiness["profile_id"] = effective_runtime.get("configured_profile")
+            fabric_status["inference_readiness"] = readiness
+            if fabric_status["status"] != "degraded":
+                fabric_status["status"] = readiness["status"]
         return {
             "version": app.version,
             "build_id": f"SERAPH_PRIME_v{app.version}",

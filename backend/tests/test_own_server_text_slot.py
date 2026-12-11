@@ -1009,6 +1009,10 @@ async def test_runtime_status_reports_the_own_server_chat_route(client, model_fa
     assert status["provider"] == "own_server" and status["model"] == MODEL
     assert status["active_profile"] == "own_server.text" and status["inference_ready"] is True, status
     assert status["inference_readiness"]["status"] == "ready" and status["inference_readiness"]["reasons"] == []
+    assert payload["model_fabric"]["status"] == "ready"
+    assert payload["model_fabric"]["inference_readiness"] == {
+        **status["inference_readiness"], "profile_id": "own_server.text",
+    }
     assert status["active_provider_policy"] == "own_server_only" and HOST in status["route_label"]
     assert status["own_server_label"] == f"Your own server — text is sent unencrypted to {HOST}"
     assert status["api_base"] == BASE_URL and status["tee_hosting_label"] is None and status["tee_verified"] is False
@@ -1021,6 +1025,10 @@ async def test_runtime_status_reports_the_own_server_chat_route(client, model_fa
     blocked = blocked_payload["effective_runtime"]
     assert blocked["inference_ready"] is False and blocked["provider"] == "none" and blocked["model"] == ""
     assert blocked["inference_readiness"]["reasons"] == ["own_server_address_changed"]
+    assert blocked_payload["model_fabric"]["status"] == "blocked"
+    assert blocked_payload["model_fabric"]["inference_readiness"] == {
+        **blocked["inference_readiness"], "profile_id": "own_server.text",
+    }
     assert HOST in blocked["inference_readiness"]["reason_label"]
     assert "Settings → Model" in blocked["inference_readiness"]["reason_label"]
     assert blocked_payload["provider"] == "none" and blocked_payload["model_label"] == "not configured"

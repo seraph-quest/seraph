@@ -2,6 +2,7 @@ export const DOMAIN = 'seraph.coach.v1' as const;
 export const JOURNAL_OPERATIONS = [
   'importKeel', 'readRecord', 'searchRecords', 'createRecord', 'recordVersion', 'updateRecord', 'listRecords', 'recordHistory', 'listThreads', 'readThread',
   'addPractice', 'addPrincipleOutcome', 'activityBetween', 'markExerciseDone', 'rhythm', 'setRhythm', 'keepDraft', 'moveToTrash',
+  'checkinPreferences', 'setCheckinPreferences', 'checkinAnswer', 'morningFocus',
   'listTrash', 'restoreTrash', 'deleteTrashed', 'emptyTrash', 'calibration',
 ] as const;
 

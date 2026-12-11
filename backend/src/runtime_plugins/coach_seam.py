@@ -27,21 +27,26 @@ class CoachSeam(CapabilitySeam):
         self._journal_attached = False
 
     async def _activate_journal(self) -> None:
-        from src.scheduler.engine import install_coach_trash_retention
+        from src.scheduler.engine import install_coach_checkins, install_coach_trash_retention
 
         install_coach_trash_retention(self._purge_trash)
+        install_coach_checkins(self._stage_checkins)
         self._journal_attached = True
 
     async def _deactivate_journal(self) -> None:
-        from src.scheduler.engine import remove_coach_trash_retention
+        from src.scheduler.engine import remove_coach_jobs
 
         self._journal_attached = False
         self._journal = None
-        remove_coach_trash_retention()
+        remove_coach_jobs()
 
     async def _purge_trash(self) -> None:
         if self.evaluate() is None:
             await self.journal().purge_expired_trash()
+
+    async def _stage_checkins(self) -> None:
+        if self.evaluate() is None:
+            await self.journal().stage_held_checkins()
 
     def journal(self) -> CoachJournalProvider:
         self.require()

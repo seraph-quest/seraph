@@ -47,6 +47,20 @@ class TestNotificationPolling:
         }
 
     @pytest.mark.asyncio
+    async def test_fetch_next_notification_attaches_paired_headers(self):
+        client = AsyncMock()
+        response = MagicMock(status_code=200)
+        response.json.return_value = {"notification": None}
+        client.get.return_value = response
+        headers = {"X-Seraph-Node-Pairing": "fixture-pairing", "X-Seraph-Node-Device": "fixture-device"}
+        await fetch_next_notification(client, "http://localhost:8004", "test-daemon", edge_headers=headers)
+        client.get.assert_awaited_once_with(
+            "http://localhost:8004/api/observer/notifications/next",
+            params={"worker_id": "test-daemon"},
+            headers={**headers, "X-Seraph-Daemon-Id": "test-daemon"},
+        )
+
+    @pytest.mark.asyncio
     async def test_ack_notification_returns_true_on_success(self):
         response = MagicMock()
         response.status_code = 200

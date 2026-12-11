@@ -218,7 +218,11 @@ async function serveSession(frames: AsyncIterator<Frame>, output: Writable, iden
 
 /** The standalone program: one optional `--drop=` scope, served on stdin and stdout. */
 async function main(): Promise<void> {
-  await serveTree(process.stdin, process.stdout, [parseDropped(process.argv.slice(2))], true);
+  // Standalone diagnostics never have a validated operator patch. Only the managed worker
+  // may select an opt-in composition, through its private channel and validated digest.
+  const dropped = parseDropped(process.argv.slice(2));
+  if (!dropped.includes('seraph-coach')) dropped.push('seraph-coach');
+  await serveTree(process.stdin, process.stdout, [dropped], true);
 }
 
 if (process.argv[1] !== undefined && import.meta.filename === process.argv[1]) {

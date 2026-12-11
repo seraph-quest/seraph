@@ -678,6 +678,22 @@ because the journey's native `local_authored_json` step has run only where the
 pinned tool-package profile is supplied, and no operator install has a receipt.
 See the [guide section](./12-current-app-guide.md#legacy-owner-retirement-1211).
 
+**Optional Coach bundle** from
+[#1471](https://github.com/seraph-quest/seraph/issues/1471) is **Partial**.
+The operator patch can select the Cordis service `seraph.coach.v1` on managed
+restart. Every profile defaults to off.
+The canonical inventory records its owner. The composition dump reports
+selection, and runtime status checks plugin readiness. The
+readiness seam fences access when the bundle is off, the plugin does not
+prove readiness, or the canonical state provider is unavailable. The private
+journal and Keel import ([#1473](https://github.com/seraph-quest/seraph/issues/1473))
+serve through the selected Coach provider and the authenticated HTTP
+projection. The journal includes private record search, drafts, practice,
+rhythm, activity, calibration and Trash. The import uses canonical Goals and
+ordinary workspace backup and restore. Conversation and cockpit controls remain
+planned under [#1470](https://github.com/seraph-quest/seraph/issues/1470).
+See the [guide](./12-current-app-guide.md#coach-journal-and-keel-import-1473).
+
 **Interface domains** from
 [#1208](https://github.com/seraph-quest/seraph/issues/1208) (A3.3 slice 5 of
 [#1026](https://github.com/seraph-quest/seraph/issues/1026)) are **Partial**.

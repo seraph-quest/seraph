@@ -28,7 +28,7 @@ issue that removes it. ``inventory.ENV_FLAGS`` classifies every flag.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import hashlib
 import json
 import os
@@ -39,7 +39,7 @@ from types import MappingProxyType
 from typing import Any, Mapping
 
 from .protocol import ProtocolError, decode_json
-from .trust import DOMAIN_BUNDLES, TRUST_BUNDLE
+from .trust import COACH_BUNDLE, COACH_DOMAIN, DOMAIN_BUNDLES, TRUST_BUNDLE
 
 PATCH_SCHEMA = "seraph-composition-patch.v1"
 OPERATOR_PATCH_FILE = "composition.patch.json"
@@ -89,10 +89,13 @@ BUNDLES: tuple[Bundle, ...] = (
     Bundle("seraph-channels", "app", ("paired_channels", "webhooks")),
     Bundle("seraph-edge", "app", ("screen_daemon", "capture_upload", "selected_text_companion")),
     Bundle("seraph-headless", "app", ("headless_runner",)),
+    Bundle(COACH_BUNDLE, "opt_in", ("coach",)),
 )
 BUNDLE_NAMES = tuple(bundle.name for bundle in BUNDLES)
 _BUNDLES = {bundle.name: bundle for bundle in BUNDLES}
 CORE_BUNDLES = tuple(bundle.name for bundle in BUNDLES if bundle.kind == "core")
+OPT_IN_BUNDLES = MappingProxyType({COACH_BUNDLE: f"{COACH_DOMAIN}#enabled"})
+OPT_IN_ROWS = frozenset(OPT_IN_BUNDLES.values())
 
 
 # The stages of a row's environment base layer (ADR-036 §6 removal path, #1206):
@@ -334,6 +337,8 @@ def validate_bundles(bundles: Any) -> tuple[str, ...]:
     for name in bundles:
         if type(name) is not str or name not in _BUNDLES:
             raise CompositionProfileInvalid("profile_bundle_unknown")
+        if name in OPT_IN_BUNDLES:
+            raise CompositionProfileInvalid("profile_opt_in_operator_only")
         if name in seen:
             raise CompositionProfileInvalid("profile_bundle_duplicate")
         seen.add(name)
@@ -374,6 +379,16 @@ def validate_patch(rows: Any, *, layer: str, bundles: tuple[str, ...],
             raise CompositionProfileInvalid("patch_provider_unreviewed", row_id=row_id)
         if set(row) != {"id", "value"}:
             raise CompositionProfileInvalid("patch_row_invalid", row_id=row_id)
+        if row_id in OPT_IN_ROWS:
+            if layer != "operator":
+                raise CompositionProfileInvalid("patch_opt_in_operator_only", row_id=row_id)
+            if type(row["value"]) is not bool:
+                raise CompositionProfileInvalid("patch_value_invalid", row_id=row_id)
+            if row_id in seen:
+                raise CompositionProfileInvalid("patch_row_duplicate", row_id=row_id)
+            seen.add(row_id)
+            applied.append((row_id, row["value"], layer))
+            continue
         connector_id = _connector_row(domain, match[2])
         if connector_id is not None:
             from src.connectors.manifest import CONNECTOR_PROVIDERS
@@ -532,6 +547,10 @@ def compose_profile(requested: str | None, *, deployment_environment: str, local
     applied = validate_patch(list(profile.patch), layer="profile", bundles=bundles, connectors=connectors)
     if operator_patch is not None:
         applied += validate_patch(operator_patch, layer="operator", bundles=bundles, connectors=connectors)
+    enabled = {row_id for row_id, value, _layer in applied if row_id in OPT_IN_ROWS and value}
+    if enabled:
+        profile = replace(profile, bundles=(*bundles, *(name for name, row_id in OPT_IN_BUNDLES.items()
+                                                       if row_id in enabled)))
     env_base = None if env_values is None else env_base_layer(applied, env_values)
     return ComposedProfile(profile, source, tuple(applied), operator_patch is not None, env_base, pins)
 

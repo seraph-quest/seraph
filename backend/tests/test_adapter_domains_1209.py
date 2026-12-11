@@ -24,7 +24,7 @@ from src.runtime_plugins.ownership import (ADAPTER_DOMAINS, BROWSER_DOMAIN, CAPA
                                            DOMAIN_PROVIDERS, DOMAINS, OBSERVER_DOMAIN, OPTIONAL_DOMAIN_INTRODUCTIONS,
                                            OPTIONAL_DOMAINS, PRE_OPTIONAL_DOMAINS, introduce_optional_domains_sync,
                                            legacy_composition_digest)
-from src.runtime_plugins.trust import DOMAIN_BUNDLES, is_pinned_domain
+from src.runtime_plugins.trust import COACH_DOMAIN, DOMAIN_BUNDLES, is_pinned_domain
 
 
 # ------------------------------------------------------------------ tables and migration
@@ -38,7 +38,7 @@ def test_the_adapter_rows_are_optional_domains_and_proof_gated():
                                                REPOSITORY_DOMAIN, SANDBOX_DOMAIN)
     assert DOMAINS == (*PRE_OPTIONAL_DOMAINS, *OPTIONAL_DOMAINS)
     assert OPTIONAL_DOMAINS == (BROWSER_DOMAIN, *ADAPTER_DOMAINS, DOCUMENTS_DOMAIN, SANDBOX_DOMAIN,
-                                REPOSITORY_DOMAIN, EXTERNAL_ADAPTERS_DOMAIN, MAIL_DOMAIN, CALENDAR_DOMAIN, GITHUB_DOMAIN, CONNECTORS_DOMAIN)
+                                REPOSITORY_DOMAIN, EXTERNAL_ADAPTERS_DOMAIN, MAIL_DOMAIN, CALENDAR_DOMAIN, GITHUB_DOMAIN, CONNECTORS_DOMAIN, COACH_DOMAIN)
     assert {domain: OPTIONAL_DOMAIN_INTRODUCTIONS[domain] for domain in ADAPTER_DOMAINS} == {
         OBSERVER_DOMAIN: "1209", CHANNELS_DOMAIN: "1209"}
     # Adapters, not capability seams: the capability seam gate never manages them.
@@ -88,7 +88,7 @@ def test_a_post_1327_install_gains_two_audited_legacy_rows_once(tmp_path):
                                                REPOSITORY_DOMAIN, SANDBOX_DOMAIN)
     engine = _sync_db(tmp_path / "post1327.db", (*PRE_OPTIONAL_DOMAINS, BROWSER_DOMAIN, DOCUMENTS_DOMAIN,
                                                  SANDBOX_DOMAIN, REPOSITORY_DOMAIN,
-                                                 EXTERNAL_ADAPTERS_DOMAIN, MAIL_DOMAIN, CALENDAR_DOMAIN, GITHUB_DOMAIN, CONNECTORS_DOMAIN))
+                                                 EXTERNAL_ADAPTERS_DOMAIN, MAIL_DOMAIN, CALENDAR_DOMAIN, GITHUB_DOMAIN, CONNECTORS_DOMAIN, COACH_DOMAIN))
     with engine.begin() as connection:
         connection.execute(text("UPDATE runtime_composition_states SET epoch = 4 "
                                 "WHERE runtime_domain = 'seraph.http.v1'"))
@@ -125,7 +125,7 @@ def test_a_partial_optional_inventory_converges_without_touching_the_present_row
                                                    REPOSITORY_DOMAIN, SANDBOX_DOMAIN)
         assert introduce_optional_domains_sync(connection) == [BROWSER_DOMAIN, CHANNELS_DOMAIN, DOCUMENTS_DOMAIN,
                                                                   SANDBOX_DOMAIN, REPOSITORY_DOMAIN,
-                                                                  EXTERNAL_ADAPTERS_DOMAIN, MAIL_DOMAIN, CALENDAR_DOMAIN, GITHUB_DOMAIN, CONNECTORS_DOMAIN]
+                                                                  EXTERNAL_ADAPTERS_DOMAIN, MAIL_DOMAIN, CALENDAR_DOMAIN, GITHUB_DOMAIN, CONNECTORS_DOMAIN, COACH_DOMAIN]
         epoch = connection.execute(text("SELECT epoch FROM runtime_composition_states WHERE runtime_domain = :o"),
                                    {"o": OBSERVER_DOMAIN}).scalar_one()
         events = _introduced(connection)
@@ -135,7 +135,7 @@ def test_a_partial_optional_inventory_converges_without_touching_the_present_row
         (BROWSER_DOMAIN, "1327"), (CHANNELS_DOMAIN, "1209"), (DOCUMENTS_DOMAIN, "1330"),
         (SANDBOX_DOMAIN, "1329"), (REPOSITORY_DOMAIN, "1328"),
         (EXTERNAL_ADAPTERS_DOMAIN, "1331"), (MAIL_DOMAIN, "1333"),
-        (CALENDAR_DOMAIN, "1334"), (GITHUB_DOMAIN, "1335"), (CONNECTORS_DOMAIN, "1309")]
+        (CALENDAR_DOMAIN, "1334"), (GITHUB_DOMAIN, "1335"), (CONNECTORS_DOMAIN, "1309"), (COACH_DOMAIN, "1471")]
 
 
 @pytest.mark.parametrize("domains", [

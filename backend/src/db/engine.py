@@ -2459,6 +2459,7 @@ async def init_db() -> None:
     canonical_workspace_registry(settings.workspace_dir).classify_path("seraph.db")
     # Ensure every SQLModel table class is registered before create_all runs.
     from src.db import models as _models  # noqa: F401
+    from src.db.coach_models import ensure_coach_search
 
     os.makedirs(os.path.dirname(_db_path), exist_ok=True)
     async with engine.begin() as conn:
@@ -2505,6 +2506,7 @@ async def init_db() -> None:
         )
         await _ensure_memory_indexes(conn)
         await _ensure_search_indexes(conn)
+        await ensure_coach_search(conn)
         # Seed the fixed Cordis composition inventory only into an empty table
         # (fresh or pre-feature workspace). A partial inventory stays partial
         # so missing mandatory owners keep denying service invocations.

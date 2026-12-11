@@ -69,6 +69,9 @@ def is_pinned_domain(runtime_domain: str) -> bool:
 # ADR-036 §5: the bundle each runtime domain ends up in (its 20, plus the
 # vault row #1199 added under §3, the four #1208 interface rows, the
 # capability seam rows and the two #1209 adapter rows).
+COACH_DOMAIN = "seraph.coach.v1"
+COACH_BUNDLE = "seraph-coach"
+
 DOMAIN_BUNDLES = {
     "seraph.state.v1": TRUST_BUNDLE, "seraph.authority.v1": TRUST_BUNDLE, "seraph.audit.v1": TRUST_BUNDLE,
     "seraph.tasks.v1": TRUST_BUNDLE, "seraph.inference.v1": TRUST_BUNDLE, "seraph.vault.v1": TRUST_BUNDLE,
@@ -98,6 +101,7 @@ DOMAIN_BUNDLES = {
     # The sandbox, process and tool-package seam (#1329).
     "seraph.sandbox.v1": "seraph-capabilities",
     "seraph.repository.v1": "seraph-capabilities",  # #1328
+    COACH_DOMAIN: COACH_BUNDLE,
 }
 
 

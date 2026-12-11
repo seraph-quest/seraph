@@ -549,6 +549,7 @@ async def test_boot_cuts_presets_over_first_and_introduces_new_domains_into_a_10
     from src.runtime_plugins.agent_turns import AGENT_LOOP_DOMAIN, chat_runtime_status
     from src.runtime_plugins.cutover import R1_DOMAINS, cutover_manifest, run_boot_cutover
     from src.runtime_plugins.ownership import DOMAIN_INTRODUCTIONS, inventory
+    from src.runtime_plugins.trust import COACH_DOMAIN
     from tests.cordis_agent_loop import cutover_agent_loop
     manifest = cutover_manifest()
     # #1025 appends the scheduler, then the dispatcher lifecycle (no turn, so no presets prerequisite);
@@ -569,12 +570,14 @@ async def test_boot_cuts_presets_over_first_and_introduces_new_domains_into_a_10
                                                      "seraph.calendar.v1",  # #1334 seam
                                                      "seraph.github.v1",  # #1335 seam
                                                      "seraph.connectors.v1",  # #1309 seam
+                                                     COACH_DOMAIN,  # #1471 opt-in
                                                      *R1_DOMAINS]  # #1211
     # Every turn binds the presets, so every later turn domain waits for them.
     assert all(PRESETS_DOMAIN in entry.prerequisites for entry in manifest[1:5])
     assert [entry.prerequisites for entry in manifest[5:]] == [(), ("seraph.scheduler.v1",), (),
                                                                 ("seraph.settings.v1",), ("seraph.http.v1",), (), (), (), (),
                                                                 (), (), (), (), (), (), (),  # #1328, #1331, #1333, #1334, #1335, #1309
+                                                                (),  # #1471 Coach
                                                                 *[()] * len(R1_DOMAINS)]  # #1211
     async with research_host(durable_job_repository) as host:
         loop_epoch = await cutover_agent_loop(host)
@@ -584,7 +587,9 @@ async def test_boot_cuts_presets_over_first_and_introduces_new_domains_into_a_10
             await db.commit()
         receipts = await run_boot_cutover(host)
         # The proved running tree also cuts the interfaces, adapters and seams over (#1211), in manifest order.
-        assert [item["runtime_domain"] for item in receipts] == [entry.domain for entry in manifest]
+        assert [item["runtime_domain"] for item in receipts] == [
+            entry.domain for entry in manifest if entry.domain != COACH_DOMAIN]
+        # This boot has no operator opt-in, so the reviewed Coach owner remains inert.
         async with get_session() as db:
             rows = await inventory(db)
             introduced = (await db.execute(select(AuditEvent.details_json).where(
@@ -593,6 +598,8 @@ async def test_boot_cuts_presets_over_first_and_introduces_new_domains_into_a_10
         for domain in DOMAIN_INTRODUCTIONS:
             # Introduced as legacy@1, then cut over at epoch 2 on this boot's proof.
             assert (rows[domain].owner_kind, rows[domain].epoch, rows[domain].state) == ("cordis", 2, "ready")
+        coach = rows[COACH_DOMAIN]
+        assert (coach.owner_kind, coach.epoch, coach.state) == ("legacy", 1, "ready")
         assert rows[AGENT_LOOP_DOMAIN].epoch == loop_epoch  # the cut-over chat owner is untouched
         assert (await chat_runtime_status(host))["loop"] == "cordis.agent-loop.v1"
         assert (await guardian_runtime_status(host))["loop"] == "cordis.guardian.v1"

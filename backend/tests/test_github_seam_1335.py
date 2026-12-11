@@ -36,7 +36,7 @@ from src.runtime_plugins.ownership import (CAPABILITY_SEAM_DOMAINS, DOMAIN_PROVI
                                            REPOSITORY_DOMAIN, introduce_optional_domains_sync,
                                            legacy_composition_digest)
 from src.runtime_plugins.profiles import BUNDLES, PROFILES
-from src.runtime_plugins.trust import DOMAIN_BUNDLES, is_pinned_domain
+from src.runtime_plugins.trust import COACH_DOMAIN, DOMAIN_BUNDLES, is_pinned_domain
 from tests.test_general_task_planner import accounting_db, forbid_external_inference  # noqa: F401 - fixtures
 from tests.test_github_activity import (DAY, WARSAW, clock, collect, enable, forbid_network, runner,  # noqa: F401
                                         service, sessions, world)
@@ -54,7 +54,8 @@ def _new_seam() -> CapabilitySeam:
 # ------------------------------------------------------------------ tables
 
 def test_the_github_row_is_the_last_optional_capability_seam_in_the_capabilities_bundle():
-    assert OPTIONAL_DOMAIN_INTRODUCTIONS[GITHUB_DOMAIN] == "1335" and OPTIONAL_DOMAINS[-2:] == (GITHUB_DOMAIN, "seraph.connectors.v1")
+    assert OPTIONAL_DOMAIN_INTRODUCTIONS[GITHUB_DOMAIN] == "1335"
+    assert OPTIONAL_DOMAINS[-3:] == (GITHUB_DOMAIN, "seraph.connectors.v1", COACH_DOMAIN)
     assert GITHUB_DOMAIN in CAPABILITY_SEAM_DOMAINS and DOMAINS == (*PRE_OPTIONAL_DOMAINS, *OPTIONAL_DOMAINS)
     assert DOMAIN_BUNDLES[GITHUB_DOMAIN] == BUNDLE == github_seam.bundle
     assert seam(GITHUB_DOMAIN) is github_seam

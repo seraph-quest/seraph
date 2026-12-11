@@ -60,7 +60,8 @@ def _write_patch(workspace: Path, rows, *, mode=0o600) -> Path:
 def test_the_bundle_catalogue_is_the_adr_table_and_every_domain_has_one_bundle():
     assert [bundle.name for bundle in BUNDLES] == [
         "seraph-trust", "seraph-agent", "seraph-models", "seraph-capabilities", "seraph-domains",
-        "seraph-lifecycle", "seraph-cockpit", "seraph-channels", "seraph-edge", "seraph-headless"]
+        "seraph-lifecycle", "seraph-cockpit", "seraph-channels", "seraph-edge", "seraph-headless",
+        "seraph-coach"]
     assert [bundle.kind for bundle in BUNDLES][:6] == ["trust", *["core"] * 5]
     assert {domain for bundle in BUNDLES for domain in bundle.domains} == set(DOMAINS) == set(DOMAIN_BUNDLES)
     # Of the app bundles only seraph-cockpit carries domain rows: its interface domains (#1208).
@@ -301,7 +302,9 @@ async def test_the_dump_shows_the_booted_profile_and_effective_patch(accounting_
     # Before any boot, the live dump says so rather than guessing.
     release_profile()
     assert (await live_composition_dump(CordisHost()))["profile"] is None
-    assert set(_bundle_status(await live_composition_dump(CordisHost())).values()) == {"declared"}
+    bundle_status = _bundle_status(await live_composition_dump(CordisHost()))
+    assert bundle_status.pop("seraph-coach") == "not_selected"
+    assert set(bundle_status.values()) == {"declared"}
 
 
 @pytest.mark.asyncio

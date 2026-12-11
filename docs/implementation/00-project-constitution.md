@@ -175,6 +175,7 @@ The following architecture decisions are normative:
 38. [ADR-038: OS-enforced workspace view for agent commands](./decisions/038-agent-process-sandbox.md) (extends the #1102 classification, the #1065 repository sandbox and the ADR-036 sandbox seam)
 39. [ADR-039: Agent session network](./decisions/039-agent-session-network.md) (supersedes ADR-038's network bullet)
 40. [ADR-040: The operator's own model server as a per-slot choice](./decisions/040-operator-own-model-server.md) (supersedes ADR-035's NEAR-only clause; #1452)
+41. [ADR-041: Opt-in bundles and the coach service](./decisions/041-opt-in-bundles-and-coach-service.md) (amends ADR-036; #1471)
 
 ADR-033 extends only the versioned setup.v3 target with one optional disabled
 audio route; under ADR-035 that OpenRouter route is never activated and a NEAR

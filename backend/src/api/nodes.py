@@ -13,7 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlmodel import col, select
 
 from config.settings import settings
-from src.auth.service import AuthenticatedOperator, AuthFailure
+from src.auth.service import AuthenticatedOperator, AuthFailure, auth_enabled
 from src.db.engine import get_session
 from src.db.models import PairedEdgeArtifact
 from src.extensions.node_pairing import (
@@ -272,6 +272,13 @@ async def pair_coach_phone(request: Request, response: Response, body: CoachPhon
     from src.auth.coach_phone import pair_coach_phone as pair
 
     operator = _require_coach_pairing_operator(request, response)
+    if (
+        not auth_enabled()
+        or request.url.scheme != "https"
+        or not (request.url.hostname or "").endswith(".ts.net")
+    ):
+        raise HTTPException(status_code=403, detail={"code": "coach_phone_open_tailnet_https"})
+
     try:
         return await pair(operator, body.label.strip() or "iPhone")
     except ExtensionStateRevisionConflict as exc:

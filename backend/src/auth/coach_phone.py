@@ -30,11 +30,11 @@ _PAIR_ID = re.compile(r"pairing-[0-9a-f]{32}")
 _ITEM = r"[A-Za-z0-9_.:-]{1,128}"
 _TAILNET_V4 = ip_network("100.64.0.0/10")
 _TAILNET_V6 = ip_network("fd7a:115c:a1e0::/48")
-_EXACT_ROUTES = {
+_EXACT_ROUTES = frozenset({
     ("GET", "records"), ("GET", "threads"), ("GET", "rhythm"),
     ("GET", "activity"), ("POST", "activity"), ("POST", "search"),
     ("GET", "checkins/preferences"), ("PUT", "checkins/preferences"),
-}
+})
 _READ_ITEM = re.compile(rf"(?:records/{_ITEM}(?:/version|/history)?|threads/{_ITEM})")
 _RECORD_ACTION = re.compile(rf"records/{_ITEM}/(?:keep|discard|practice|outcome)")
 _CHECKIN_ANSWER = re.compile(r"checkins/(?:morning|evening)/answer")

@@ -15,6 +15,11 @@ from tests.support.application import serving_app
 from tests.test_coach_keel_import import coach_owners
 
 
+# These ASGI tests never launch agent processes. Exercise unpatched sandbox
+# behavior if a future route reaches it, without the unrelated host probe.
+pytestmark = pytest.mark.usefixtures("real_process_sandbox_gate")
+
+
 @pytest.mark.parametrize(("scheme", "host", "peer", "accepted"), [
     ("https", "seraph.example.ts.net", "100.72.0.5", True),
     ("https", "seraph.example.ts.net", "fd7a:115c:a1e0::5", True),

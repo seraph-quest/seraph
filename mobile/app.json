@@ -1,0 +1,31 @@
+{
+  "expo": {
+    "name": "Seraph Coach",
+    "slug": "seraph-coach",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "icon": "./assets/images/icon.png",
+    "scheme": "seraph-coach",
+    "userInterfaceStyle": "automatic",
+    "ios": {
+      "bundleIdentifier": "quest.seraph.coach",
+      "supportsTablet": false,
+      "infoPlist": {
+        "ITSAppUsesNonExemptEncryption": false
+      }
+    },
+    "updates": { "enabled": false },
+    "plugins": [
+      "expo-router",
+      ["expo-splash-screen", {
+        "backgroundColor": "#fbfaf8",
+        "dark": { "backgroundColor": "#161615" },
+        "image": "./assets/images/splash-icon.png",
+        "imageWidth": 76
+      }],
+      ["expo-notifications", { "enableRemoteNotifications": false }],
+      "./plugins/withoutPushEntitlement",
+      "expo-asset"
+    ]
+  }
+}

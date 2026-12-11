@@ -1449,6 +1449,21 @@ enabled, the selected Coach provider checks Trash hourly. The default retention
 is 30 days, and the operator can change it or select never. Turning Coach off
 stops access and its retention job.
 
+### Coach on iPhone (#1478)
+
+The iPhone client connects to the configured Tailscale HTTPS cockpit address.
+When the Coach bundle is active, Settings → Accounts → Coach on iPhone creates
+an exact-purpose pairing. The phone can make only its closed set of Coach
+requests. Browser cookies, desktop pairings, general operator routes,
+non-tailnet peers and plain HTTP cannot activate that scope. A revoked pairing
+and an ended operator root block the next request, including a request admitted
+before revocation that has yet to reach the journal writer.
+
+The app keeps the pairing in its device-only Keychain. Reminders run on the
+phone and use the same canonical check-in answer state as the cockpit. The
+[iPhone app README](../../mobile/README.md) contains the Xcode and SideStore
+install procedures and the required physical device check.
+
 ### Bundles, named profiles and the patch layer (#1204)
 
 This is A3.3 slice 1 (#1026) of ADR-036 §4/§6. It is part of the composition

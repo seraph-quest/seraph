@@ -753,17 +753,44 @@ def test_boot_revoke_carries_current_near_tee_slot_consent():
     assert near_tee_slot_block_reason(completed_final, "text") is None
 
 
-def test_boot_revoke_publishes_near_tee_consent_with_retired_route(model_fabric_workspace):
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_boot_revoke_publishes_near_tee_consent_with_retired_route(model_fabric_workspace, monkeypatch, interrupt):
+    from src.model_fabric import near_tee_catalog
     from src.model_fabric.configuration import (
+        near_tee_profile_for_slot,
         near_tee_slot_block_reason,
         publish_openrouter_route_revoke,
         write_model_fabric_configuration,
     )
+    from tests.test_near_tee_text_slot import catalog_record
 
-    before = _boot_revoke_with_near_tee(vision_consent=6)
-    write_model_fabric_configuration(before)
+    write_model_fabric_configuration(_boot_revoke_with_near_tee(vision_consent=6))
+    before = read_model_fabric_configuration()
+    receipts = {}
+    for name, slot in before.near_tee.slots.items():
+        profile = near_tee_profile_for_slot(name, slot)
+        raw = json.dumps(catalog_record(model=slot.model_id)).encode()
+        facts = near_tee_catalog.parse_catalog_record(raw, model_id=slot.model_id)
+        reason, required = near_tee_catalog.evaluate_catalog(facts, slot_name=name, slot=slot)
+        assert reason is None
+        receipts[name] = near_tee_catalog.build_receipt(slot_name=name, slot=slot, profile=profile,
+            facts=facts, raw=raw, reason=reason, required=required, revision=before.egress_revision, now=100.0)
+    near_tee_catalog.write_catalog_receipts(receipts)
     with _no_provider_contact():
-        assert publish_openrouter_route_revoke() == {"status": "published", "reason_code": None, "revision": 9}
+        if interrupt:
+            def interrupted_write(_receipts):
+                raise SystemExit("simulated crash before the rebound receipt is written")
+
+            with monkeypatch.context() as scoped:
+                scoped.setattr(near_tee_catalog, "write_catalog_receipts", interrupted_write)
+                with pytest.raises(SystemExit):
+                    publish_openrouter_route_revoke()
+            intermediate = read_model_fabric_configuration()
+            assert intermediate.egress_revision == 8 and intermediate.egress_revoked is True
+            assert near_tee_catalog.read_catalog_receipts() == receipts
+        assert publish_openrouter_route_revoke() == {
+            "status": "completed" if interrupt else "published", "reason_code": None, "revision": 9,
+        }
         after = read_model_fabric_configuration()
         assert after.status == "ready"
         assert after.egress_revision == 9
@@ -772,6 +799,12 @@ def test_boot_revoke_publishes_near_tee_consent_with_retired_route(model_fabric_
         assert near_tee_slot_block_reason(after, "text") is None
         assert after.near_tee.slots["text"].purpose_consent_revision == after.egress_revision
         assert near_tee_slot_block_reason(after, "vision") == "near_tee_purpose_consent_required"
+        active_profile = near_tee_profile_for_slot("text", after.near_tee.slots["text"])
+        assert near_tee_catalog.catalog_receipt_block_reason("text", active_profile, revision=9) is None
+        assert near_tee_catalog.read_catalog_receipts() == {
+            "text": {**receipts["text"], "configuration_revision": 9},
+            "vision": receipts["vision"],
+        }
         assert publish_openrouter_route_revoke()["status"] == "noop"
         assert read_model_fabric_configuration() == after
 

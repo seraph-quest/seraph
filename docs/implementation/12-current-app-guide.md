@@ -4881,6 +4881,12 @@ historical setup contract for retained configuration; its request-cost bound,
 deployment ceiling, reserve review and overrun latch no longer exist
 ([ADR-037](./decisions/037-no-local-cost-limits.md)).
 
+When startup retires a stored OpenRouter route, it preserves current NEAR TEE
+purpose consent and matching passed catalog receipts for unchanged, selected
+slots. This keeps those slots on their existing checked settings through the
+policy revision change. An interrupted retirement completes before egress
+resumes. Stale consent, stale receipts and operator revocation remain effective.
+
 Open **Settings → Diagnostics → Retired OpenRouter** (formerly the Model tab's
 Advanced and diagnostics fold, the Models & OpenRouter tab, and before that
 Screenshot/VLM) and

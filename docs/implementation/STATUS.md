@@ -2297,7 +2297,9 @@ contacted liabilities reconcile. Lane limits moved to
 a provider-neutral, versioned `inference_lane` (pure migration of retained
 values, whose former deployment ceiling and reserve review are read past since
 ADR-037, #1284; explicit witnessed publication that preserves the ledger and publishes a
-route-scoped revoke of stored OpenRouter routes). Routes without a ready NEAR
+route-scoped revoke of stored OpenRouter routes). The boot publication carries
+current consent and matching passed catalog receipts for unchanged, selected
+NEAR TEE slots. Routes without a ready NEAR
 TEE slot are blocked and say so in runtime status and Settings.
 Provider-intercepted tests assert zero OpenRouter contact on representative
 routes; this is **Partial** pending the NEAR slices. The text below records the

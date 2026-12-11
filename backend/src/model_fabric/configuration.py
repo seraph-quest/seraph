@@ -1676,6 +1676,25 @@ def _boot_revoke_plan(configured: "ModelFabricConfiguration") -> tuple[str, "Mod
     return "publish", final, revision
 
 
+def _carry_boot_near_tee_catalog_receipts(final: "ModelFabricConfiguration") -> None:
+    """Keep passed catalog evidence for unchanged slots with carried consent."""
+    if final.near_tee is None or final.egress_revoked:
+        return
+    from .near_tee_catalog import catalog_receipt_block_reason, read_catalog_receipts, write_catalog_receipts
+
+    receipts = read_catalog_receipts()
+    rebound = {}
+    source_revision = final.egress_revision - 2
+    for name, slot in (final.near_tee.slots or {}).items():
+        if slot is None or near_tee_slot_block_reason(final, name) is not None:
+            continue
+        profile = near_tee_profile_for_slot(name, slot)
+        if catalog_receipt_block_reason(name, profile, receipts=receipts, revision=source_revision) is None:
+            rebound[name] = {**receipts[name], "configuration_revision": final.egress_revision}
+    if rebound:
+        write_catalog_receipts({**receipts, **rebound})
+
+
 def publish_openrouter_route_revoke() -> dict[str, object]:
     """One-shot, idempotent, witnessed boot publication of the ADR-035 revoke.
 
@@ -1695,7 +1714,8 @@ def publish_openrouter_route_revoke() -> dict[str, object]:
     (``carry_near_tee_consents``, the settings-save rule) are carried to the
     final revision, so consented NEAR routes are not fenced; consent is only
     preserved, never created, and nothing is carried while egress is
-    globally revoked.
+    globally revoked. Matching passed catalog receipts are rebound before
+    final publication so unchanged slots can use the same local evidence.
     """
     global _openrouter_route_revoke_status
     if not openrouter_retired():
@@ -1712,10 +1732,12 @@ def publish_openrouter_route_revoke() -> dict[str, object]:
                     marker = BOOT_ROUTE_REVOKE_KEY_PREFIX + ("revoked" if final.egress_revoked else "active")
                     write_model_fabric_configuration(replace(final, egress_revision=base + 1, egress_revoked=True,
                         egress_revocation_key=marker), expected_revision=base, publication_workspace=workspace)
-                    write_model_fabric_configuration(final, expected_revision=base + 1,
+                if plan in {"publish", "complete"}:
+                    # In either path the witnessed intermediate fences egress.
+                    # A second boot can repeat this carry before publishing r+2.
+                    _carry_boot_near_tee_catalog_receipts(final)
+                    write_model_fabric_configuration(final, expected_revision=final.egress_revision - 1,
                         publication_workspace=workspace)
-                elif plan == "complete":
-                    write_model_fabric_configuration(final, expected_revision=base, publication_workspace=workspace)
             if plan in {"publish", "complete"}:
                 result = {"status": "published" if plan == "publish" else "completed", "reason_code": None,
                     "revision": final.egress_revision}

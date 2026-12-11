@@ -25,7 +25,7 @@ export type CoachRecord = {
 };
 export type CoachRecordView = { record: CoachRecord; revision: number };
 export type CoachThreadSummary = { id: string; title: string; about_record: string | null };
-export type CoachThread = CoachThreadSummary & { messages: string };
+export type CoachThread = CoachThreadSummary & { messages: string; revision?: number };
 export type CoachTrashCollection = "records" | "threads" | "goal_import_links";
 export type CoachTrashItem = {
   collection: CoachTrashCollection;
@@ -48,8 +48,8 @@ export class CoachRequestError extends Error {
   }
 }
 
-async function request<T>(path: string, signal: AbortSignal, method = "GET", body?: unknown): Promise<T> {
-  const response = await apiFetch(`${API_URL}/api/coach/journal${path}`, {
+export async function coachRequest(path: string, signal: AbortSignal, method = "GET", body?: unknown): Promise<Response> {
+  const response = await apiFetch(`${API_URL}/api/coach${path}`, {
     method,
     signal,
     cache: "no-store",
@@ -62,10 +62,18 @@ async function request<T>(path: string, signal: AbortSignal, method = "GET", bod
     const failure = await response.json().catch(() => null);
     throw new CoachRequestError(response.status, failure?.detail?.code ?? "coach_request_failed");
   }
+  return response;
+}
+
+async function request<T>(path: string, signal: AbortSignal, method = "GET", body?: unknown): Promise<T> {
+  const response = await coachRequest(`/journal${path}`, signal, method, body);
   return response.json();
 }
 
 export const coachJournal = {
+  logPain: (text: string, intensity: number, dueAt: number, signal: AbortSignal) => request<CoachRecordView>(
+    "/records", signal, "POST", { type: "pain", title: text, status: "unreflected", due_at: dueAt, data: { intensity } },
+  ),
   records: (signal: AbortSignal, kind?: CoachKind, drafts = false) => request<CoachRecordView[]>(
     drafts ? "/records?drafts_only=true" : kind ? `/records?kind=${kind}` : "/records", signal,
   ),
@@ -84,8 +92,8 @@ export const coachJournal = {
   move: (collection: "records" | "threads", id: string, signal: AbortSignal, discard = false) => request<CoachTrashItem>(
     `/${collection}/${encodeURIComponent(id)}/${discard ? "discard" : "trash"}`, signal, "POST",
   ),
-  restore: (item: CoachTrashItem, signal: AbortSignal) => request<CoachThread | CoachRecord>(
-    `/trash/${item.collection}/${encodeURIComponent(item.document.id)}/restore`, signal, "POST", { revision: item.revision },
+  restore: (item: CoachTrashItem, signal: AbortSignal, recoveryId?: string) => request<CoachThread | CoachRecord>(
+    `/trash/${item.collection}/${encodeURIComponent(item.document.id)}/restore`, signal, "POST", { revision: item.revision, recovery_id: recoveryId },
   ),
   delete: (item: CoachTrashItem, signal: AbortSignal) => request<{ deleted: boolean }>(
     `/trash/${item.collection}/${encodeURIComponent(item.document.id)}/delete`, signal, "POST",
@@ -95,7 +103,12 @@ export const coachJournal = {
     "/trash/empty", signal, "POST", { expected_digest: digest, confirmed: true },
   ),
   threads: (signal: AbortSignal) => request<CoachThreadSummary[]>("/threads", signal),
-  thread: (id: string, signal: AbortSignal) => request<CoachThread>(`/threads/${encodeURIComponent(id)}`, signal),
+  thread: async (id: string, signal: AbortSignal): Promise<CoachThread> => {
+    const response = await coachRequest(`/journal/threads/${encodeURIComponent(id)}`, signal);
+    const thread: CoachThread = await response.json();
+    const revision = Number(response.headers.get("X-Coach-Thread-Revision"));
+    return Number.isSafeInteger(revision) && revision > 0 ? { ...thread, revision } : thread;
+  },
   activity: (start: string, end: string, signal: AbortSignal) =>
     request<CoachActivity[]>(`/activity?start=${start}&end=${end}`, signal),
   rhythm: (signal: AbortSignal) => request<CoachRhythm>("/rhythm", signal),

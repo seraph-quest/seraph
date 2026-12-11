@@ -116,3 +116,9 @@
 .coach-grid [data-state="Done"] { background: var(--cockpit-state-selected-fill); }
 .coach-grid [data-state="Due"] { color: var(--cockpit-accent); font-weight: 650; }
 .coach-grid [data-state="Missed"] { color: var(--cockpit-danger); }
+
+.coach-journal-reference {
+  margin-top: var(--space-2);
+  padding: var(--space-2);
+  border-left: 2px solid var(--cockpit-border);
+}

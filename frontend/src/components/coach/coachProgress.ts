@@ -23,10 +23,28 @@ export const COACH_EXERCISES = [
 
 export const MANUAL_EXERCISES = new Set<string>(["quiet_room", "acted_as", "dry_run", "pause", "forgive", "happiness"]);
 
+function dateParts(now: number, timeZone?: string) {
+  const format = (zone?: string) => new Intl.DateTimeFormat("en", {
+    timeZone: zone, year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", hourCycle: "h23",
+  }).formatToParts(now);
+  try {
+    return format(timeZone);
+  } catch {
+    return format("UTC");
+  }
+}
+
 export function calendarDay(now: number, timeZone?: string): string {
-  const parts = new Intl.DateTimeFormat("en", { timeZone, year: "numeric", month: "2-digit", day: "2-digit" })
-    .formatToParts(now);
+  const parts = dateParts(now, timeZone);
   return ["year", "month", "day"].map((kind) => parts.find((part) => part.type === kind)?.value).join("-");
+}
+
+function calendarHour(now: number, timeZone?: string): number {
+  return Number(dateParts(now, timeZone).find((part) => part.type === "hour")?.value);
+}
+
+function latestDay(days: string[]): string {
+  return days.reduce((latest, day) => day > latest ? day : latest, "");
 }
 
 export function offsetDay(day: string, offset: number): string {
@@ -61,7 +79,7 @@ export function coachAgenda(kept: CoachRecordView[], drafts: CoachRecordView[], 
   const reviewDays = activity.filter(({ exercise }) => exercise === "weekly").map(({ day }) => day);
   const oldest = [...kept, ...drafts].reduce((min, { record }) => Math.min(min, record.created_at), Infinity);
   if (Number.isFinite(oldest)) {
-    const latest = [calendarDay(oldest, timeZone), ...reviewDays].sort().reverse()[0];
+    const latest = latestDay([calendarDay(oldest, timeZone), ...reviewDays]);
     if (latest <= offsetDay(today, -7)) {
       result.push({ id: "weekly", action: "Weekly review", title: "Look back at the last seven days" });
     }
@@ -73,6 +91,19 @@ export function coachGrid(today: string, activity: CoachActivity[], rhythm: Coac
   const days = Array.from({ length: 7 }, (_, index) => offsetDay(today, index - 6));
   const done = new Set(activity.map(item => `${item.exercise}:${item.day}`));
   const selfImages = records.filter(({ record }) => record.type === "self_image" && record.status !== "retired");
+  const hour = calendarHour(now, timeZone);
+  const eventRecords = records.flatMap(({ record }) => {
+    if (record.due_at === null || (record.type !== "pain" && record.type !== "decision")) return [];
+    const exercise = record.type === "pain" ? "reflect" : "review";
+    const source = activity.filter((item) => item.exercise === exercise && item.record_id === record.id);
+    const resolved = record.status === "reflected" || record.status === "reviewed";
+    return [{
+      exercise,
+      at: record.due_at,
+      dueDay: calendarDay(record.due_at, timeZone),
+      resolvedDay: resolved ? latestDay(source.map(item => item.day)) || calendarDay(record.updated_at, timeZone) : null,
+    }];
+  });
   const rows = COACH_EXERCISES.flatMap(([id, label]) => {
     const rule = rhythm.rules[id];
     const event = id === "reflect" || id === "review";
@@ -81,28 +112,42 @@ export function coachGrid(today: string, activity: CoachActivity[], rhythm: Coac
     const selfImageDay = id === "acted_as"
       ? calendarDay(Math.min(...selfImages.map(({ record }) => record.created_at)), timeZone)
       : "";
-    const started = [rhythm.started ?? today, rhythm.since[id] ?? "", selfImageDay].sort().reverse()[0];
+    const started = latestDay([rhythm.started ?? today, rhythm.since[id] ?? "", selfImageDay]);
+    const evening = id === "evening" || id === "acted_as";
+    const spillDay = evening && hour < 4 ? offsetDay(today, -1) : null;
     const cells = days.map((day) => {
       if (done.has(`${id}:${day}`)) return "Done";
+      if (day < started) return "–";
       if (event) {
-        const open = records.some(({ record }) => record.due_at !== null && record.due_at <= now
-          && ((id === "reflect" && record.type === "pain" && record.status === "unreflected")
-            || (id === "review" && record.type === "decision" && record.status === "open")));
-        return day === today && open ? "Due" : "–";
+        const open = eventRecords.filter(record => record.exercise === id && record.dueDay <= day
+          && (!record.resolvedDay || record.resolvedDay > day) && (day !== today || record.at <= now));
+        if (open.some(record => offsetDay(record.dueDay, 2) <= day)) return "Missed";
+        return day === today && open.length ? "Due" : "–";
       }
-      if (!rule || rule.per === "off" || day < started) return "–";
-      if (rhythm.rest_days.includes(weekday(day))) return "Rest";
-      if (rule.per === "day") return day === today ? "Due" : "Missed";
-      const weekStart = offsetDay(day, -weekday(day));
-      const priorDone = Array.from({ length: weekday(day) }, (_, index) => offsetDay(weekStart, index))
-        .filter((prior) => prior >= started && done.has(`${id}:${prior}`)).length;
-      const daysLeft = Array.from({ length: 7 - weekday(day) }, (_, index) => offsetDay(day, index))
-        .filter((next) => !rhythm.rest_days.includes(weekday(next))).length;
+      if (!rule || rule.per === "off") return "–";
+      if (rule.per === "day") {
+        if (rhythm.rest_days.includes(weekday(day))) return "Rest";
+        if (day === started && day !== today) return "–";
+        return day === today || day === spillDay ? "Due" : "Missed";
+      }
+      const dayIndex = weekday(day);
+      const weekStart = offsetDay(day, -dayIndex);
+      const priorDone = Array.from({ length: dayIndex }, (_, index) => offsetDay(weekStart, index))
+        .filter((prior) => done.has(`${id}:${prior}`)).length;
       const remaining = (rule.times ?? 1) - priorDone;
-      if (remaining <= 0 || remaining < daysLeft) return "–";
-      return day === today ? "Due" : "Missed";
+      if (day === today && remaining > 0 && 7 - dayIndex <= remaining * 2) return "Due";
+      if (day !== today && dayIndex === 6 && weekStart >= started && remaining > 0) return "Missed";
+      return "–";
     });
-    return [{ id, label, cells }];
+    const todayCell = cells[cells.length - 1];
+    const timely = evening ? hour >= 18 || spillDay !== null : id === "morning" ? hour >= 5 && hour < 15 : true;
+    const due = timely && (todayCell === "Due" || event && todayCell === "Missed"
+      || spillDay !== null && cells[cells.length - 2] === "Due");
+    const timelyCheckin = id === "morning" && hour >= 5 && hour < 12 || id === "evening" && timely;
+    const priority = timelyCheckin ? 0 : todayCell === "Missed" ? 1
+      : ({ quiet_room: 2, rehearse: 3, reflect: 4, review: 5, weekly: 6, acted_as: 7, morning: 8 } as Record<string, number>)[id] ?? 9;
+    return [{ id, label, cells, due, priority }];
   });
-  return { days, rows };
+  const next = rows.filter(row => row.due).sort((a, b) => a.priority - b.priority)[0] ?? null;
+  return { days, rows, next };
 }

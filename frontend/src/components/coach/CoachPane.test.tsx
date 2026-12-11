@@ -5,6 +5,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { CoachJournalService, CoachRecordView, CoachTrashItem, CoachTrashSnapshot } from "../../lib/coachJournal";
 import { isCoachActive } from "../../lib/coachJournal";
+import type { CoachConversationService } from "../../lib/coachConversation";
 import { CoachPane } from "./CoachPane";
 
 const kept: CoachRecordView = {
@@ -28,6 +29,7 @@ const snapshot: CoachTrashSnapshot = {
 function serviceFixture() {
   let trash: CoachTrashSnapshot = { items: [], total: 0, confirmation_digest: "b".repeat(64) };
   const service = {
+    logPain: vi.fn<CoachJournalService["logPain"]>(async () => kept),
     records: vi.fn<CoachJournalService["records"]>(async (_, __, drafts) => drafts ? [draft] : [kept]),
     search: vi.fn<CoachJournalService["search"]>(async () => [kept.record]),
     record: vi.fn<CoachJournalService["record"]>(async (id) => id === draft.record.id ? draft : kept),
@@ -47,29 +49,35 @@ function serviceFixture() {
     })),
     done: vi.fn<CoachJournalService["done"]>(async () => ({ exercise: "quiet_room", day: "2026-12-11", record_id: null })),
   };
-  return { service, setTrash: (next: CoachTrashSnapshot) => { trash = next; } };
+  const conversation = {
+    status: vi.fn<CoachConversationService["status"]>(async () => ({ available: false, reason: "near_attestation_required" })),
+    send: vi.fn<CoachConversationService["send"]>(),
+    confirm: vi.fn<CoachConversationService["confirm"]>(),
+  };
+  return { service, conversation, setTrash: (next: CoachTrashSnapshot) => { trash = next; } };
 }
 
 async function click(name: string) {
-  await act(async () => { fireEvent.click(screen.getByRole("button", { name, exact: true })); });
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name })); });
 }
 
 describe("CoachPane", () => {
   beforeEach(() => window.localStorage.clear());
 
   it("uses only an active Cordis receipt and never requests data when disabled", async () => {
-    const { service } = serviceFixture();
+    const { service, conversation } = serviceFixture();
     expect(isCoachActive({ seams: [{ domain: "seraph.coach.v1", owner_kind: "legacy", state: "active" }] })).toBe(false);
     expect(isCoachActive({ seams: [{ domain: "seraph.coach.v1", owner_kind: "cordis", state: "off" }] })).toBe(false);
     expect(isCoachActive({ seams: [{ domain: "seraph.coach.v1", owner_kind: "cordis", state: "active" }] })).toBe(true);
-    await act(async () => { render(<CoachPane active={false} ownerKey="private" service={service} />); });
+    await act(async () => { render(<CoachPane active={false} ownerKey="private" service={service} conversation={conversation} />); });
     expect(screen.queryByRole("region", { name: "Coach" })).toBeNull();
-    expect(Object.values(service).flatMap(method => method.mock.calls)).toHaveLength(0);
+    for (const method of Object.values(service)) expect(method).not.toHaveBeenCalled();
+    expect(conversation.status).not.toHaveBeenCalled();
   });
 
   it("finds journal records, edits the current revision, and records a principle outcome", async () => {
-    const { service } = serviceFixture();
-    await act(async () => { render(<CoachPane active ownerKey="private" service={service} />); });
+    const { service, conversation } = serviceFixture();
+    await act(async () => { render(<CoachPane active ownerKey="private" service={service} conversation={conversation} />); });
     fireEvent.keyDown(screen.getByRole("region", { name: "Coach" }), { key: "/" });
     expect(screen.getByRole("searchbox")).toHaveFocus();
     fireEvent.change(screen.getByRole("searchbox"), { target: { value: "evidence" } });
@@ -85,8 +93,8 @@ describe("CoachPane", () => {
   });
 
   it("discards without confirmation and supports keyboard undo by the returned Trash revision", async () => {
-    const { service } = serviceFixture();
-    await act(async () => { render(<CoachPane active ownerKey="private" recordId={draft.record.id} service={service} />); });
+    const { service, conversation } = serviceFixture();
+    await act(async () => { render(<CoachPane active ownerKey="private" recordId={draft.record.id} service={service} conversation={conversation} />); });
     await click("Discard");
     expect(service.move).toHaveBeenCalledWith("records", draft.record.id, expect.any(AbortSignal), true);
     expect(screen.queryByRole("alertdialog")).toBeNull();
@@ -96,9 +104,9 @@ describe("CoachPane", () => {
   });
 
   it("uses the displayed revision for Keep and only asks before permanent deletion", async () => {
-    const { service, setTrash } = serviceFixture();
+    const { service, conversation, setTrash } = serviceFixture();
     setTrash(snapshot);
-    await act(async () => { render(<CoachPane active ownerKey="private" recordId={draft.record.id} service={service} />); });
+    await act(async () => { render(<CoachPane active ownerKey="private" recordId={draft.record.id} service={service} conversation={conversation} />); });
     await act(async () => { fireEvent.keyDown(screen.getByRole("region", { name: "Coach" }), { key: "Enter", metaKey: true }); });
     expect(service.keep).toHaveBeenCalledWith(draft, expect.any(AbortSignal));
     await click("Trash");
@@ -113,8 +121,8 @@ describe("CoachPane", () => {
   });
 
   it("shows a real seven-day grid and records an exercise through the journal", async () => {
-    const { service } = serviceFixture();
-    await act(async () => { render(<CoachPane active ownerKey="private" service={service} />); });
+    const { service, conversation } = serviceFixture();
+    await act(async () => { render(<CoachPane active ownerKey="private" service={service} conversation={conversation} />); });
     await click("Where you are");
     expect(screen.getByRole("table").querySelectorAll("th[scope=col]")).toHaveLength(8);
     const quietRoom = screen.getByText("Quiet room", { selector: "strong" }).closest("li")!;
@@ -123,10 +131,10 @@ describe("CoachPane", () => {
   });
 
   it("stores only a day and opaque record reference when tomorrow's reminders are hidden", async () => {
-    const { service } = serviceFixture();
+    const { service, conversation } = serviceFixture();
     const mount = async () => {
       let result: ReturnType<typeof render> | undefined;
-      await act(async () => { result = render(<CoachPane active ownerKey="private" service={service} />); });
+      await act(async () => { result = render(<CoachPane active ownerKey="private" service={service} conversation={conversation} />); });
       return result!;
     };
     const first = await mount();
@@ -139,4 +147,62 @@ describe("CoachPane", () => {
     await mount();
     expect(screen.queryByText(draft.record.title)).toBeNull();
   });
+
+  it("uses the same box for a 1–10 pain log while sending remains unavailable", async () => {
+    const { service, conversation } = serviceFixture();
+    await act(async () => { render(<CoachPane active ownerKey="private" service={service} conversation={conversation} />); });
+    expect(screen.getByRole("button", { name: "Send message" })).toBeDisabled();
+    await click("Pain");
+    fireEvent.change(screen.getByRole("combobox", { name: "Intensity" }), { target: { value: "9" } });
+    fireEvent.change(screen.getByRole("textbox", { name: "What happened?" }), { target: { value: "I rushed a decision." } });
+    await click("Log pain");
+    expect(service.logPain).toHaveBeenCalledWith("I rushed a decision.", 9, expect.any(Number), expect.any(AbortSignal));
+    expect(conversation.send).not.toHaveBeenCalled();
+  });
+
+  it("retries the exact submitted turn and renders its committed Coach reply and journal proposal", async () => {
+    const { service, conversation } = serviceFixture();
+    const proposal = { proposal_id: "proposal1", confirmation_digest: "a".repeat(64), record: {
+      type: "principle" as const, title: "Test assumptions", status: "active", data: { then: "Ask for evidence" },
+    } };
+    conversation.status.mockResolvedValue({ available: true, reason: null, privacy: "verified" });
+    conversation.send.mockRejectedValueOnce(new Error("Transport interrupted")).mockImplementationOnce(async (turn) => {
+      service.thread.mockResolvedValue({
+        id: turn.thread_id, title: "Private Coach thread", revision: 1, about_record: null, messages: JSON.stringify([
+          { id: turn.message_id, role: "user", parts: [{ type: "text", text: turn.text }] },
+          { id: `reply-${turn.message_id}`, role: "assistant", parts: [{ type: "text", text: "What evidence would change your mind?" }] },
+        ]),
+      });
+      return { thread_id: turn.thread_id, message_id: turn.message_id, revision: 1, mode: "principle", reply: "What evidence would change your mind?", proposal };
+    });
+    conversation.confirm.mockResolvedValue(draft);
+    await act(async () => { render(<CoachPane active ownerKey="private" service={service} conversation={conversation} />); });
+    expect(screen.getByText("Sealed model verified")).toBeVisible();
+    const input = screen.getByRole("textbox", { name: "Message Coach" });
+    fireEvent.change(input, { target: { value: "How do I test assumptions?" } });
+    fireEvent.keyDown(input, { key: "Enter", shiftKey: true });
+    expect(conversation.send).not.toHaveBeenCalled();
+    await act(async () => { fireEvent.keyDown(input, { key: "Enter" }); });
+    expect(screen.getByRole("alert")).toHaveTextContent("Retry sends the same turn.");
+    await click("Retry message");
+    expect(conversation.send.mock.calls[0][0]).toEqual(conversation.send.mock.calls[1][0]);
+    expect(screen.getByText("What evidence would change your mind?")).toBeVisible();
+    await click("Save to journal");
+    expect(conversation.confirm).toHaveBeenCalledWith(proposal, expect.any(AbortSignal));
+    await click("Keep");
+    expect(service.keep).toHaveBeenCalledWith(draft, expect.any(AbortSignal));
+  });
+  it("binds a conversation about a record to its exact displayed revision", async () => {
+    const { service, conversation } = serviceFixture();
+    conversation.status.mockResolvedValue({ available: true, reason: null, privacy: "own_server" });
+    await act(async () => { render(<CoachPane active ownerKey="private" recordId={kept.record.id} service={service} conversation={conversation} />); });
+    expect(screen.getByText("Your model server")).toBeVisible();
+    await click("Start a conversation");
+    expect(screen.getByRole("textbox", { name: "Message Coach" })).toHaveValue("Help me think through this journal entry.");
+    await click("Send message");
+    expect(conversation.send).toHaveBeenCalledWith(expect.objectContaining({
+      expected_revision: 0, about_record_id: kept.record.id, about_record_revision: kept.revision,
+    }), expect.any(AbortSignal));
+  });
+
 });

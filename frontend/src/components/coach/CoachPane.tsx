@@ -2,9 +2,12 @@ import { useCallback, useEffect, useRef, useState, type FormEvent, type Keyboard
 
 import {
   COACH_KINDS, CoachRequestError, coachJournal, type CoachJournalService, type CoachKind,
-  type CoachRecord, type CoachRecordView, type CoachTrashItem, type CoachTrashSnapshot,
+  type CoachRecordView, type CoachTrashItem, type CoachTrashSnapshot,
 } from "../../lib/coachJournal";
-import { Button, Field, Input, LoadState, Select, Textarea } from "../ui";
+import { coachConversation, type CoachConversationService, type CoachTurnResult } from "../../lib/coachConversation";
+import { Button, Field, Input, LoadState } from "../ui";
+import { CoachComposer, painReflectionDue } from "./CoachComposer";
+import { RecordEditor, fieldLabel, labelFor, objectFields, showValue } from "./CoachRecordEditor";
 import { calendarDay, coachAgenda, coachGrid, COACH_EXERCISES, MANUAL_EXERCISES, offsetDay } from "./coachProgress";
 import { useCoachRead } from "./useCoachRead";
 import "./CoachPane.css";
@@ -19,28 +22,6 @@ const views: { id: View; title: string }[] = [
   { id: "trash", title: "Trash" },
 ];
 
-const statuses: Record<CoachKind, string[]> = {
-  pain: ["unreflected", "reflected"],
-  issue: ["open", "diagnosed", "fixing", "verified"],
-  principle: ["active", "revise", "retired"],
-  decision: ["open", "reviewed"],
-  self_image: ["forming", "living", "retired"],
-  win: ["logged"],
-};
-
-function objectFields(text: string): Record<string, unknown> {
-  try {
-    const value = JSON.parse(text);
-    return value && typeof value === "object" && !Array.isArray(value) ? value : {};
-  } catch {
-    return {};
-  }
-}
-
-function labelFor(record: CoachRecord) {
-  return record.type === "goal" ? "Goal" : COACH_KINDS[record.type];
-}
-
 function restoreCopy(error: unknown) {
   if (error instanceof CoachRequestError && error.status === 503) return "Coach is unavailable. Reopen this section after checking its status.";
   if (error instanceof CoachRequestError && error.status === 409) return "The journal changed. Reload the current entry and try again.";
@@ -48,7 +29,7 @@ function restoreCopy(error: unknown) {
   return "The journal request failed. Try again.";
 }
 
-type ReadMessages = { role: string; text: string; records: string[] };
+type ReadMessages = { id?: string; role: string; text: string; records: string[] };
 
 function readMessages(raw: string): ReadMessages[] {
   try {
@@ -56,114 +37,23 @@ function readMessages(raw: string): ReadMessages[] {
     if (!Array.isArray(parsed)) return [];
     return parsed.flatMap((message: unknown) => {
       if (!message || typeof message !== "object") return [];
-      const value = message as { role?: string; content?: string; parts?: Array<{ type?: string; text?: string; output?: unknown }> };
+      const value = message as { id?: string; role?: string; content?: string; parts?: Array<{ type?: string; text?: string; record_id?: unknown; output?: unknown }> };
       if (value.role !== "user" && value.role !== "assistant") return [];
       const parts = Array.isArray(value.parts) ? value.parts : [];
       const text = typeof value.content === "string" ? value.content
         : parts.flatMap(part => part?.type === "text" && typeof part.text === "string" ? [part.text] : []).join("\n");
       const records = parts.flatMap((part) => {
+        if (part?.type === "coach-record" && typeof part.record_id === "string" && part.record_id.length <= 128) return [part.record_id];
         if (!part?.type?.startsWith("tool-") || !part.output || typeof part.output !== "object") return [];
         const output = part.output as { recordId?: unknown; record?: { id?: unknown } };
         const id = output.recordId ?? output.record?.id;
         return typeof id === "string" && id.length <= 128 ? [id] : [];
       });
-      return text || records.length ? [{ role: value.role, text, records }] : [];
+      return text || records.length ? [{ id: typeof value.id === "string" ? value.id : undefined, role: value.role, text, records }] : [];
     });
   } catch {
     return [];
   }
-}
-
-const FIELD_LABELS: Record<string, string> = {
-  trigger: "Trigger", then: "Response", if: "Situation", note: "Note", details: "Details", prediction: "Prediction",
-  confidence: "Confidence", confidence_pct: "Confidence", intensity: "Intensity", lesson: "Lesson", outcome: "Outcome",
-};
-
-function showValue(value: unknown): string {
-  if (typeof value === "boolean") return value ? "Yes" : "No";
-  if (value === null || typeof value === "object") return JSON.stringify(value);
-  return String(value);
-}
-
-function RecordEditor({
-  view, busy, onClose, onSave, onKeep, onTrash, onOutcome, onThread,
-}: {
-  view: CoachRecordView;
-  busy: boolean;
-  onClose: () => void;
-  onSave: (title: string, status: string, data: Record<string, unknown>) => void;
-  onKeep: () => void;
-  onTrash: (discard: boolean) => void;
-  onOutcome: (worked: boolean) => void;
-  onThread: () => void;
-}) {
-  const { record } = view;
-  const [editing, setEditing] = useState(false);
-  const [title, setTitle] = useState(record.title);
-  const [status, setStatus] = useState(record.status);
-  const [data, setData] = useState(() => objectFields(record.data));
-  const fields = Object.entries(data).filter(([, value]) => value !== null);
-  const canEdit = record.type !== "goal";
-  const draft = record.confirmed === 0;
-  return (
-    <section className="coach-detail" aria-label="Record details">
-      <div className="coach-row coach-row--split">
-        <h3>{record.title}</h3>
-        <Button size="compact" variant="quiet" onClick={onClose}>Close record</Button>
-      </div>
-      <p className="coach-muted">{labelFor(record)} · {draft ? "Draft" : record.status}</p>
-      {editing && canEdit ? (
-        <form className="coach-form" onSubmit={(event) => {
-          event.preventDefault();
-          if (!busy && title.trim()) onSave(title.trim(), status, data);
-        }}>
-          <Field label="Title"><Input required maxLength={2048} value={title} onChange={(event) => setTitle(event.target.value)} /></Field>
-          <Field label="Status"><Select value={status} onChange={(event) => setStatus(event.target.value)}>
-            {[...new Set([status, ...statuses[record.type as CoachKind]])].map((item) => <option key={item}>{item}</option>)}
-          </Select></Field>
-          {fields.map(([name, value]) => {
-            const label = FIELD_LABELS[name] ?? name.replace(/_/g, " ");
-            if (typeof value === "string") return <Field key={name} label={label}>
-              <Textarea rows={2} maxLength={8192} value={value}
-                onChange={(event) => setData(current => ({ ...current, [name]: event.target.value }))} />
-            </Field>;
-            if (typeof value === "number") return <Field key={name} label={label}>
-              <Input type="number" step="any" value={value} onChange={(event) => {
-                if (Number.isFinite(event.target.valueAsNumber)) setData(current => ({ ...current, [name]: event.target.valueAsNumber }));
-              }} />
-            </Field>;
-            return <p key={name}><strong>{label}</strong> {showValue(value)}</p>;
-          })}
-          <div className="coach-row">
-            <Button type="submit" variant="primary" disabled={busy}>Save changes</Button>
-            <Button onClick={() => { setEditing(false); setTitle(record.title); setStatus(record.status); setData(objectFields(record.data)); }}>Cancel</Button>
-          </div>
-        </form>
-      ) : (
-        <>
-          {fields.length > 0 && <dl className="coach-fields">
-            {fields.map(([name, value]) => <div key={name}>
-              <dt>{FIELD_LABELS[name] ?? name.replace(/_/g, " ")}</dt><dd>{showValue(value)}</dd>
-            </div>)}
-          </dl>}
-          {record.due_at !== null && <p className="coach-muted">Due {new Date(record.due_at).toLocaleDateString()}</p>}
-          <div className="coach-row">
-            {draft && <Button variant="primary" disabled={busy} onClick={onKeep}>Keep</Button>}
-            {canEdit && <Button disabled={busy} onClick={() => setEditing(true)}>Edit</Button>}
-            {(canEdit || record.thread_id) && <Button disabled={busy} onClick={onThread}>
-              {record.thread_id ? "Open conversation" : "Conversations about record"}
-            </Button>}
-            <Button variant="quiet" disabled={busy} onClick={() => onTrash(draft)}>{draft ? "Discard" : "Move to Trash"}</Button>
-          </div>
-          {record.type === "principle" && !draft && <div className="coach-row">
-            <span>Did this help?</span>
-            <Button size="compact" disabled={busy} onClick={() => onOutcome(true)}>It helped</Button>
-            <Button size="compact" disabled={busy} onClick={() => onOutcome(false)}>It didn’t help</Button>
-          </div>}
-        </>
-      )}
-    </section>
-  );
 }
 
 function TrashPanel({ snapshot, busy, onRestore, onDelete, onEmpty }: {
@@ -197,18 +87,22 @@ type CoachPaneProps = {
   timeZone?: string;
   recordId?: string | null;
   service?: CoachJournalService;
+  conversation?: CoachConversationService;
 };
 
-export function CoachPane({ active, ownerKey, sessionKey, timeZone, recordId, service = coachJournal }: CoachPaneProps) {
-  return active ? <ActiveCoachPane key={sessionKey ?? ownerKey} ownerKey={ownerKey} timeZone={timeZone} recordId={recordId} service={service} /> : null;
+export function CoachPane({ active, ownerKey, sessionKey, timeZone, recordId, service = coachJournal, conversation = coachConversation }: CoachPaneProps) {
+  return active ? <ActiveCoachPane key={sessionKey ?? ownerKey} ownerKey={ownerKey} timeZone={timeZone} recordId={recordId} service={service} conversation={conversation} /> : null;
 }
 
-function ActiveCoachPane({ ownerKey, timeZone, recordId, service }: Required<Pick<CoachPaneProps, "ownerKey" | "service">> & Pick<CoachPaneProps, "timeZone" | "recordId">) {
+function ActiveCoachPane({ ownerKey, timeZone, recordId, service, conversation }: Required<Pick<CoachPaneProps, "ownerKey" | "service" | "conversation">> & Pick<CoachPaneProps, "timeZone" | "recordId">) {
   const [view, setView] = useState<View>(recordId ? "journal" : "home");
   const [kind, setKind] = useState<CoachKind | "all" | "drafts">("all");
   const [selectedId, setSelectedId] = useState<string | null>(recordId ?? null);
   const [threadId, setThreadId] = useState<string | null>(null);
   const [aboutRecord, setAboutRecord] = useState<string | null>(null);
+  const [cue, setCue] = useState<{ text: string; key: number; about?: { id: string; revision: number } }>();
+  const [latestTurn, setLatestTurn] = useState<CoachTurnResult | null>(null);
+  const [inlineRecord, setInlineRecord] = useState<{ messageId: string; view: CoachRecordView } | null>(null);
   const [search, setSearch] = useState("");
   const [query, setQuery] = useState("");
   const [refresh, setRefresh] = useState(0);
@@ -224,6 +118,8 @@ function ActiveCoachPane({ ownerKey, timeZone, recordId, service }: Required<Pic
   const [mutationError, setMutationError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [undo, setUndo] = useState<CoachTrashItem | null>(null);
+  const [recoveryItem, setRecoveryItem] = useState<CoachTrashItem | null>(null);
+  const [recoveryId, setRecoveryId] = useState("");
   const [confirm, setConfirm] = useState<CoachTrashItem | { digest: string } | null>(null);
   const confirmAll = !!confirm && "digest" in confirm;
   const [busy, setBusy] = useState(false);
@@ -234,9 +130,11 @@ function ActiveCoachPane({ ownerKey, timeZone, recordId, service }: Required<Pic
   useEffect(() => () => { mutation.current?.abort(); mutation.current = null; }, []);
   useEffect(() => {
     const updateTime = () => setNow(Date.now());
+    const tick = window.setInterval(updateTime, 60_000);
     window.addEventListener("focus", updateTime);
     document.addEventListener("visibilitychange", updateTime);
     return () => {
+      window.clearInterval(tick);
       window.removeEventListener("focus", updateTime);
       document.removeEventListener("visibilitychange", updateTime);
     };
@@ -273,8 +171,10 @@ function ActiveCoachPane({ ownerKey, timeZone, recordId, service }: Required<Pic
   const listActivity = useCallback((signal: AbortSignal) => service.activity(offsetDay(today, -20), today, signal), [service, today]);
   const activity = useCoachRead(view === "home" || view === "progress" ? listActivity : null, refresh);
   const rhythm = useCoachRead(view === "progress" ? service.rhythm : null, refresh);
+  const connection = useCoachRead(conversation.status, refresh);
+  const status = connection.value;
 
-  function mutate<T>(run: (signal: AbortSignal) => Promise<T>, complete: (result: T) => void) {
+  function mutate<T>(run: (signal: AbortSignal) => Promise<T>, complete: (result: T) => void, failure?: (reason: unknown) => boolean) {
     if (mutation.current) return;
     const controller = new AbortController();
     mutation.current = controller;
@@ -286,7 +186,7 @@ function ActiveCoachPane({ ownerKey, timeZone, recordId, service }: Required<Pic
       complete(result);
       reload();
     }, (error: unknown) => {
-      if (!controller.signal.aborted) setMutationError(restoreCopy(error));
+      if (!controller.signal.aborted && !failure?.(error)) setMutationError(restoreCopy(error));
     }).finally(() => {
       if (mutation.current === controller) { mutation.current = null; setBusy(false); }
     });
@@ -298,6 +198,9 @@ function ActiveCoachPane({ ownerKey, timeZone, recordId, service }: Required<Pic
     setThreadId(null);
     setAboutRecord(null);
     setConfirm(null);
+    setRecoveryItem(null);
+    setRecoveryId("");
+    setCue(undefined);
     if (next !== "journal") { setSearch(""); setQuery(""); }
   }
 
@@ -308,32 +211,55 @@ function ActiveCoachPane({ ownerKey, timeZone, recordId, service }: Required<Pic
 
   function snooze(id: string) {
     const freshToday = calendarDay(Date.now(), timeZone);
-    const next = { ...snoozes, [id]: freshToday };
+    const next = { ...Object.fromEntries(Object.entries(snoozes).filter(([, day]) => day >= freshToday)), [id]: freshToday };
     setSnoozes(next);
     try { window.localStorage.setItem(storageKey, JSON.stringify(next)); } catch { /* The current pane still honors the dismissal. */ }
     setNotice("Hidden until tomorrow.");
   }
 
-  function restore(item: CoachTrashItem) {
-    mutate(signal => service.restore(item, signal), () => { setUndo(null); setNotice("Restored."); });
+  function restore(item: CoachTrashItem, receipt?: string) {
+    mutate(signal => receipt ? service.restore(item, signal, receipt) : service.restore(item, signal), () => {
+      setRecoveryItem(null);
+      setRecoveryId("");
+      setUndo(null);
+      setNotice("Restored.");
+    }, (error) => {
+      if (!(error instanceof CoachRequestError)
+        || (error.code !== "coach_goal_fresh_work_required" && error.code !== "coach_goal_fresh_work_not_current")) return false;
+      setRecoveryItem(item);
+      setMutationError(receipt ? "That recovery receipt can’t restore this Goal. Check the current recovery and try again." : null);
+      return true;
+    });
   }
 
   function keep(item: CoachRecordView) {
-    mutate(signal => service.keep(item, signal), () => { setNotice("Draft kept."); });
+    mutate(signal => service.keep(item, signal), (record) => {
+      setInlineRecord(current => current?.view.record.id === record.id
+        ? { ...current, view: { record, revision: current.view.revision + 1 } } : current);
+      setNotice("Draft kept.");
+    });
   }
 
   function move(collection: "records" | "threads", id: string, discard = false) {
     mutate(signal => service.move(collection, id, signal, discard), (item) => {
       setUndo(item);
       setSelectedId(null);
+      if (collection === "records") setInlineRecord(current => current?.view.record.id === id ? null : current);
       if (collection === "threads") setThreadId(null);
     });
   }
 
   function handleKeys(event: KeyboardEvent<HTMLElement>) {
+    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+      event.preventDefault();
+      event.stopPropagation();
+      window.dispatchEvent(new CustomEvent("seraph-cockpit-open-palette"));
+      return;
+    }
     if (event.key === "Escape") {
       if (confirm) setConfirm(null);
       else if (selectedId) setSelectedId(null);
+      else if (recoveryItem) { setRecoveryItem(null); setRecoveryId(""); }
       else if (threadId) setThreadId(null);
       else if (query || search) { setQuery(""); setSearch(""); }
       return;
@@ -350,16 +276,45 @@ function ActiveCoachPane({ ownerKey, timeZone, recordId, service }: Required<Pic
       event.preventDefault();
       restore(undo);
     }
-    if (!editing && (event.metaKey || event.ctrlKey) && event.key === "Enter") {
-      const current = selected.value?.record.confirmed === 0 ? selected.value : drafts.value?.[0];
+    if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+      const current = selected.value?.record.confirmed === 0 ? selected.value
+        : inlineRecord?.view.record.confirmed === 0 ? inlineRecord.view : drafts.value?.[0]
+          ?? (view === "journal" && kind === "drafts" ? kept.value?.[0] : undefined);
       if (current) { event.preventDefault(); keep(current); }
     }
+  }
+
+  function onTurn(result: CoachTurnResult) {
+    setLatestTurn(result);
+    setInlineRecord(null);
+    setThreadId(result.thread_id);
+    setView("conversations");
+    setCue(undefined);
+    reload();
+  }
+
+  function startCoaching(text: string, record?: CoachRecordView) {
+    go("home");
+    setCue(current => ({
+      text, key: (current?.key ?? 0) + 1,
+      about: record ? { id: record.record.id, revision: record.revision } : undefined,
+    }));
+  }
+
+  function saveProposal(result: CoachTurnResult) {
+    const proposal = result.proposal;
+    if (!proposal) return;
+    mutate(signal => conversation.confirm(proposal, signal), (record) => {
+      setInlineRecord({ messageId: `reply-${result.message_id}`, view: record });
+      setLatestTurn({ ...result, proposal: null });
+      setNotice(record.record.confirmed ? "Record saved." : "Draft saved.");
+    });
   }
 
   const agenda = kept.value && drafts.value && activity.value ? coachAgenda(kept.value, drafts.value, activity.value, now, timeZone)
     .filter(({ id }) => snoozes[id] !== today) : [];
   const grid = kept.value && activity.value && rhythm.value ? coachGrid(today, activity.value, rhythm.value, kept.value, now, timeZone) : null;
-  const next = grid?.rows.find(({ cells }) => ["Due", "Missed"].includes(cells[cells.length - 1]));
+  const next = grid?.next;
   const journalList = query ? results : kept;
   const journalRecords = query
     ? results.value?.filter((item) => (kind === "all" || kind === "drafts" || item.type === kind)
@@ -369,7 +324,11 @@ function ActiveCoachPane({ ownerKey, timeZone, recordId, service }: Required<Pic
   return (
     <section className="coach-pane" aria-label="Coach" onKeyDown={handleKeys} tabIndex={0}>
       <div className="coach-heading">
-        <h2>Coach</h2>
+        <div className="coach-row coach-row--split">
+          <h2>Coach</h2>
+          <p className="coach-muted">{status?.privacy === "verified" ? "Sealed model verified"
+            : status?.privacy === "own_server" ? "Your model server" : "Sealed model verification unavailable"}</p>
+        </div>
         <nav className="coach-tabs" aria-label="Coach pages">
           {views.filter(({ id }) => id !== "trash" || (trash.value?.total ?? 0) > 0 || view === "trash")
             .map(({ id, title }) => <Button key={id} size="compact" variant={view === id ? "primary" : "quiet"}
@@ -385,6 +344,9 @@ function ActiveCoachPane({ ownerKey, timeZone, recordId, service }: Required<Pic
       </div>}
 
       {view === "home" && <section className="coach-view" aria-label="Coach home">
+        <CoachComposer service={conversation} status={status} cue={cue} onTurn={onTurn}
+          manualPain={(text, intensity, signal) => service.logPain(text, intensity, painReflectionDue(), signal)}
+          onPain={() => { setNotice("Pain recorded for reflection."); reload(); }} />
         <h3>Ready to review</h3>
         <LoadState state={[kept, drafts, activity].some(item => item.status === "error") ? "error"
           : agenda.length ? "ready" : kept.value && drafts.value && activity.value ? "empty" : "loading"}
@@ -393,13 +355,13 @@ function ActiveCoachPane({ ownerKey, timeZone, recordId, service }: Required<Pic
             <li className="coach-row coach-row--split" key={item.id}>
               <div><strong>{item.title}</strong><p className="coach-muted">{item.action}</p></div>
               <div className="coach-row">
-                {item.recordId && <Button size="compact" onClick={() => openRecord(item.recordId!)}>{item.action}</Button>}
+                {item.recordId ? <Button size="compact" onClick={() => openRecord(item.recordId!)}>{item.action}</Button>
+                  : status?.available && <Button size="compact" onClick={() => startCoaching("Let’s do my weekly review.")}>{item.action}</Button>}
                 <Button size="compact" variant="quiet" onClick={() => snooze(item.id)}>Hide until tomorrow</Button>
               </div>
             </li>
           ))}</ul>
         </LoadState>
-        <p className="coach-muted">New Coach conversations need a verified model connection.</p>
       </section>}
 
       {view === "journal" && <section className="coach-view" aria-label="Coach journal">
@@ -442,12 +404,43 @@ function ActiveCoachPane({ ownerKey, timeZone, recordId, service }: Required<Pic
               <Button size="compact" disabled={busy} onClick={() => move("threads", threadId)}>Move to Trash</Button>
             </div>
             <ol className="coach-transcript">
-              {readMessages(thread.value.messages).map((message, index) => <li key={index}>
+              {readMessages(thread.value.messages).map((message, index) => <li key={message.id ?? index}>
                 <strong>{message.role === "user" ? "You" : "Coach"}</strong>
                 {message.text && <p>{message.text}</p>}
-                {message.records.map(id => <Button key={id} size="compact" onClick={() => openRecord(id)}>Open journal record</Button>)}
+                {message.records.filter(id => id !== inlineRecord?.view.record.id).map(id => (
+                  <div key={id} className="coach-row coach-journal-reference">
+                    <span>Journal record</span><Button size="compact" onClick={() => openRecord(id)}>Open record</Button>
+                  </div>
+                ))}
+                {message.id && latestTurn?.thread_id === threadId && message.id === `reply-${latestTurn.message_id}` && latestTurn.proposal && (
+                  <section className="coach-detail" aria-label="Suggested journal entry">
+                    <p className="coach-muted">Suggested entry</p>
+                    <h3>{latestTurn.proposal.record.title}</h3>
+                    <dl className="coach-fields">{Object.entries(latestTurn.proposal.record.data).map(([field, value]) => (
+                      <div key={field}><dt>{fieldLabel(field)}</dt><dd>{showValue(value)}</dd></div>
+                    ))}</dl>
+                    <div className="coach-row">
+                      <Button disabled={busy} onClick={() => saveProposal(latestTurn)}>Save to journal</Button>
+                      <Button variant="quiet" disabled={busy} onClick={() => setLatestTurn({ ...latestTurn, proposal: null })}>Dismiss suggestion</Button>
+                    </div>
+                  </section>
+                )}
+                {message.id && inlineRecord?.messageId === message.id && (
+                  <section className="coach-detail" aria-label="Journal entry">
+                    <h3>{inlineRecord.view.record.title}</h3>
+                    <div className="coach-row">
+                      {inlineRecord.view.record.confirmed === 0 && <Button disabled={busy} onClick={() => keep(inlineRecord.view)}>Keep</Button>}
+                      <Button disabled={busy} onClick={() => openRecord(inlineRecord.view.record.id)}>Edit record</Button>
+                      {inlineRecord.view.record.confirmed === 0 && <Button disabled={busy} variant="quiet"
+                        onClick={() => move("records", inlineRecord.view.record.id, true)}>Discard</Button>}
+                    </div>
+                  </section>
+                )}
               </li>)}
             </ol>
+            {thread.value.revision !== undefined && <CoachComposer key={threadId} service={conversation} status={status}
+              thread={{ id: threadId, revision: thread.value.revision }} onTurn={onTurn}
+              blockedByProposal={!!latestTurn?.proposal && latestTurn.thread_id === threadId} />}
           </section>}
         </LoadState>}
       </section>}
@@ -474,8 +467,11 @@ function ActiveCoachPane({ ownerKey, timeZone, recordId, service }: Required<Pic
         <h3>Exercises</h3>
         <ul className="coach-list">{COACH_EXERCISES.map(([id, label, description, book]) => <li className="coach-row coach-row--split" key={id}>
           <div><strong>{label}</strong><p className="coach-muted">{book} · {description}</p></div>
-          {MANUAL_EXERCISES.has(id) && <Button size="compact" disabled={busy}
-            onClick={() => mutate(signal => service.done(id, signal), () => setNotice("Exercise recorded."))}>I did it</Button>}
+          <div className="coach-row">
+            {status?.available && <Button size="compact" onClick={() => startCoaching(`Help me with this exercise: ${label}.`)}>Start</Button>}
+            {MANUAL_EXERCISES.has(id) && <Button size="compact" disabled={busy}
+              onClick={() => mutate(signal => service.done(id, signal), () => setNotice("Exercise recorded."))}>I did it</Button>}
+          </div>
         </li>)}</ul>
       </section>}
 
@@ -489,8 +485,25 @@ function ActiveCoachPane({ ownerKey, timeZone, recordId, service }: Required<Pic
           onSave={(title, status, data) => mutate(signal => service.save(selected.value, title, status, data, selected.value.record.due_at, signal), () => setNotice("Record saved."))}
           onTrash={(discard) => move("records", selected.value.record.id, discard)}
           onOutcome={(worked) => mutate(signal => service.outcome(selected.value.record.id, worked, signal), () => setNotice("Outcome recorded."))}
-          onThread={() => { go("conversations"); setThreadId(selected.value.record.thread_id); setAboutRecord(selected.value.record.id); }} />}
+          onThread={() => { go("conversations"); setThreadId(selected.value.record.thread_id); setAboutRecord(selected.value.record.id); }}
+          onStart={status?.available && !selected.value.record.thread_id
+            ? () => startCoaching("Help me think through this journal entry.", selected.value) : undefined} />}
       </LoadState>}
+
+      {recoveryItem && <section className="coach-detail" aria-label="Restore imported Goal">
+        <h3>Restore imported Goal</h3>
+        <p>Use Operator ownership and recovery to create fresh work for this Goal. Then enter the recovery journal ID.</p>
+        <form className="coach-form" onSubmit={(event) => {
+          event.preventDefault();
+          if (recoveryId.trim()) restore(recoveryItem, recoveryId.trim());
+        }}>
+          <Field label="Recovery journal ID"><Input maxLength={128} value={recoveryId} onChange={(event) => setRecoveryId(event.target.value)} /></Field>
+          <div className="coach-row">
+            <Button type="submit" variant="primary" disabled={busy || !recoveryId.trim()}>Restore Goal</Button>
+            <Button onClick={() => { setRecoveryItem(null); setRecoveryId(""); }}>Cancel</Button>
+          </div>
+        </form>
+      </section>}
 
       {confirm && <div className="coach-detail" role="alertdialog" aria-modal="false" aria-labelledby="coach-delete-confirm">
         <h3 id="coach-delete-confirm">{confirmAll ? "Empty Trash?" : "Delete this entry forever?"}</h3>

@@ -29,7 +29,7 @@ from src.runtime_plugins.ownership import (CALENDAR_DOMAIN, CAPABILITY_SEAM_DOMA
                                            OPTIONAL_DOMAIN_INTRODUCTIONS, OPTIONAL_DOMAINS, PRE_OPTIONAL_DOMAINS,
                                            introduce_optional_domains_sync, legacy_composition_digest)
 from src.runtime_plugins.profiles import BUNDLES, PROFILES
-from src.runtime_plugins.trust import DOMAIN_BUNDLES, is_pinned_domain
+from src.runtime_plugins.trust import COACH_DOMAIN, DOMAIN_BUNDLES, is_pinned_domain
 from tests.test_inference_accounting import accounting_db  # noqa: F401 - fixture
 from tests.test_research_native_vertical import real_auth  # noqa: F401 - fixture
 
@@ -50,10 +50,10 @@ def _new_seam() -> CapabilitySeam:
 # ------------------------------------------------------------------ tables
 
 def test_the_calendar_row_is_an_optional_capability_seam_in_the_capabilities_bundle():
-    # Appended after mail; only the later #1335 GitHub and #1309 connectors seams follow (the order is additive).
+    # Appended after mail; #1335 GitHub, #1309 connectors and #1471 Coach follow (the order is additive).
     from src.runtime_plugins.ownership import CONNECTORS_DOMAIN, GITHUB_DOMAIN
     assert OPTIONAL_DOMAIN_INTRODUCTIONS[CALENDAR_DOMAIN] == "1334"
-    assert OPTIONAL_DOMAINS[-3:] == (CALENDAR_DOMAIN, GITHUB_DOMAIN, CONNECTORS_DOMAIN)
+    assert OPTIONAL_DOMAINS[-4:] == (CALENDAR_DOMAIN, GITHUB_DOMAIN, CONNECTORS_DOMAIN, COACH_DOMAIN)
     assert CALENDAR_DOMAIN in CAPABILITY_SEAM_DOMAINS and DOMAINS == (*PRE_OPTIONAL_DOMAINS, *OPTIONAL_DOMAINS)
     assert DOMAIN_BUNDLES[CALENDAR_DOMAIN] == BUNDLE == calendar_seam.bundle
     assert seam(CALENDAR_DOMAIN) is calendar_seam

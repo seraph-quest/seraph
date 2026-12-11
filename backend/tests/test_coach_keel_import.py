@@ -346,6 +346,15 @@ async def test_http_import_search_and_revocation(keel_file, coach_owners, monkey
         assert found.status_code == 200, found.text
         assert found.headers["cache-control"] == "no-store"
         assert [row["id"] for row in found.json()] == ["dc_1"]
+        assert (await client.get("/api/coach/journal/threads/th_1")).status_code == 404
+        trash = (await client.get("/api/coach/journal/trash")).json()
+        thread_row = next(item for item in trash["items"] if item["collection"] == "threads")
+        recovered = await client.post("/api/coach/journal/trash/threads/th_1/restore", json={"revision": thread_row["revision"]})
+        assert recovered.status_code == 200 and recovered.json()["deleted_at"] is None
+        thread_list = (await client.get("/api/coach/journal/threads")).json()
+        assert [row["id"] for row in thread_list] == ["th_1"] and "messages" not in thread_list[0]
+        thread = await client.get("/api/coach/journal/threads/th_1")
+        assert thread.status_code == 200 and thread.json()["messages"] == recovered.json()["messages"]
         await revoke_session(operator.session_id)
         refused = await client.get("/api/coach/journal/records/dc_1")
         assert refused.status_code == 401
@@ -560,7 +569,10 @@ def test_imported_journal_survives_managed_off_on_without_access_while_off(tmp_p
                 assert receipt.json()["disposition"] == "imported"
                 # A Coach thread/message and its document JSON never become
                 # normal chat history/search or canonical recall records.
-                for path in ("/api/sessions", "/api/sessions/search?q=future_field", "/api/memory/records"):
+                for path in (
+                    "/api/sessions", "/api/sessions/search?q=future_field", "/api/memory/records",
+                    "/api/memory/task-proposals", "/api/reports/end-of-day",
+                ):
                     general = client.get(path)
                     assert general.status_code == 200, general.text
                     assert "My thread" not in general.text and "future_field" not in general.text
@@ -763,12 +775,13 @@ async def test_rhythm_overrides_keep_the_original_imported_keys(keel_tables, coa
         assert raw.document_json == '{"key":"rest_days","value":"[0,6]"}'
 
 
-async def test_imported_goal_restore_recovers_only_a_revoked_root_of_the_same_identity(keel_tables, coach_owners):
+async def test_imported_goal_restore_uses_existing_fresh_work_without_rebinding_history(keel_tables, coach_owners):
     import hashlib
     from datetime import UTC, datetime
 
     from sqlalchemy import select
 
+    from src.auth import ownership
     from src.auth.service import authenticate_token, revoke_session
     from src.db.engine import get_session
     from src.db.models import AuditEvent, Goal, OperatorSession
@@ -787,44 +800,62 @@ async def test_imported_goal_restore_recovers_only_a_revoked_root_of_the_same_id
             absolute_expires_at=datetime(2099, 1, 1, tzinfo=UTC),
         )
         session.add(new)
+        original_goal_id = (await session.scalar(select(Goal))).id
     current = await authenticate_token(token, touch=False)
     trashed = next(item for item in (await journal.list_trash(current)).items if item.collection == "goal_import_links")
     assert await journal.restore_trash(other, trashed.collection, trashed.document.id, revision=trashed.revision) is None
-
-    with pytest.raises(GoalOwnershipConflict, match="coach_goal_recovery_requires_review"):
-        await journal.restore_trash(current, trashed.collection, trashed.document.id, revision=trashed.revision)
     await revoke_session(original.session_id)
 
-    for attribute, unsafe in (("proactive_enabled", True), ("goal_programmes_json", '{"active":[]}')):
-        async with get_session() as session:
-            goal = await session.scalar(select(Goal))
-            previous = getattr(goal, attribute)
-            setattr(goal, attribute, unsafe)
-        with pytest.raises(GoalOwnershipConflict, match="coach_goal_recovery_requires_review"):
-            await journal.restore_trash(current, trashed.collection, trashed.document.id, revision=trashed.revision)
-        async with get_session() as session:
-            goal = await session.scalar(select(Goal))
-            setattr(goal, attribute, previous)
-    async with get_session() as session:
-        goal = await session.scalar(select(Goal))
-        child = Goal(title="Child from original Goals scope", parent_id=goal.id,
-                     owner_session_id=original.session_id, owner_principal_id=original.principal.principal_id)
-        session.add(child)
-        child_id = child.id
-    with pytest.raises(GoalOwnershipConflict, match="coach_goal_recovery_requires_review"):
+    with pytest.raises(GoalOwnershipConflict, match="coach_goal_fresh_work_required"):
         await journal.restore_trash(current, trashed.collection, trashed.document.id, revision=trashed.revision)
-    async with get_session() as session:
-        await session.delete(await session.get(Goal, child_id))
 
-    restored = await journal.restore_trash(current, trashed.collection, trashed.document.id, revision=trashed.revision)
+    selections = [ownership.RecoverySelection(kind="goal", record_id=original_goal_id)]
+    preview = await ownership.preview(current, ownership.RecoveryRequest(selections=selections))
+    confirmed = await ownership.confirm(current, ownership.RecoveryConfirmRequest(
+        selections=selections, idempotency_key="coach-goal-exact-fresh-intent",
+        preview_digest=preview["preview_digest"], acknowledge_read_only=True,
+    ))
+    recovery_id = confirmed["journal_id"]
+    with pytest.raises(GoalOwnershipConflict, match="coach_goal_fresh_work_not_current"):
+        await journal.restore_trash(
+            current, trashed.collection, trashed.document.id, revision=trashed.revision, recovery_id=recovery_id,
+        )
+    fresh = await ownership.fresh_work(current, recovery_id)
+    current_goal_id = fresh["fresh_work"]["goals"][0]["id"]
+    restored = await journal.restore_trash(
+        current, trashed.collection, trashed.document.id, revision=trashed.revision, recovery_id=recovery_id,
+    )
     assert restored.status == "done"
     async with get_session() as session:
-        goals = list((await session.execute(select(Goal))).scalars())
-        assert len(goals) == 1
-        goal = goals[0]
-        assert goal.owner_session_id == current.session_id
-        assert goal.owner_principal_id == current.principal.principal_id
-        assert goal.revision == 2 and not goal.proactive_enabled
-        audit = await session.scalar(select(AuditEvent).where(AuditEvent.event_type == "coach_import_goal_owner_recovered"))
+        original_goal = await session.get(Goal, original_goal_id)
+        current_goal = await session.get(Goal, current_goal_id)
+        assert original_goal.owner_session_id == original.session_id and original_goal.status == "abandoned"
+        assert original_goal.revision == 1
+        assert current_goal.owner_session_id == current.session_id and current_goal.status == "completed"
+        assert current_goal.revision == 2 and not current_goal.proactive_enabled
+        assert current_goal.owner_principal_id == current.principal.principal_id
+        audit = await session.scalar(select(AuditEvent).where(AuditEvent.event_type == "coach_import_goal_link_recovered"))
         assert audit.actor == current.principal.principal_id
-        assert "previous_revision" in audit.details_json and "future_field" not in audit.details_json
+        assert json.loads(audit.details_json) == {"source_goal_id": original_goal_id, "goal_id": current_goal_id}
+
+
+async def test_import_never_supplies_sessions_to_consolidation_or_strategist_context(keel_tables, coach_owners, monkeypatch):
+    from src.guardian.state import build_guardian_state
+    from src.observer.sources.goal_source import STRATEGIST_SERVICE_ID
+    from src.runtime_plugins.coach_seam import coach_seam
+    from src.scheduler.jobs import memory_consolidation
+
+    operator, _ = coach_owners
+    await coach_seam.journal().import_keel_snapshot(operator, decode_keel_snapshot(keel_tables))
+    visits = []
+
+    async def record_visit(session_id):
+        visits.append(session_id)
+        return False
+
+    monkeypatch.setattr(memory_consolidation, "consolidate_session", record_visit)
+    await memory_consolidation.run_memory_consolidation()
+    assert visits == []
+    state = await build_guardian_state(service_id=STRATEGIST_SERVICE_ID)
+    projected = repr(state)
+    assert "My thread" not in projected and "future_field" not in projected

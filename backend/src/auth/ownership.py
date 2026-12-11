@@ -586,6 +586,25 @@ async def fresh_work(operator, journal_id):
         return journal_payload(journal)
 
 
+async def fresh_work_goal_for_restore(db, operator, journal_id: str, historical_goal_id: str) -> str | None:
+    """Resolve the current Goal from an explicitly confirmed fresh-work journal."""
+    journal = await _journal(db, operator, journal_id)
+    if journal.state != "confirmed" or not journal.fresh_work_json:
+        return None
+    selected = json.loads(journal.selections_json)
+    if not any(item["kind"] == "goal" and item["record_id"] == historical_goal_id for item in selected):
+        return None
+    fresh = json.loads(journal.fresh_work_json)
+    if fresh.get("current_session_id") != operator.session_id:
+        return None
+    await _resolve(db, journal.identity_id, RecoverySelection(kind="goal", record_id=historical_goal_id))
+    matches = [
+        row["id"] for row in fresh.get("goals", [])
+        if row.get("source_goal_id") == historical_goal_id
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
 async def fresh_work_source_scope(operator, current_task_id, kind, record_id, *, db=None):
     """Exact locally reviewed source for a current fresh intent, never egress.
 

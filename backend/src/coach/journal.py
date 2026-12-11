@@ -24,7 +24,7 @@ from src.auth.ownership import require_current_operator_identity
 from src.auth.service import AuthenticatedOperator
 from src.coach.journal_contracts import (
     CoachExercise, JournalRecordKind, ManualExerciseInput, PracticeInput, PrincipleOutcomeInput, RecordHistory, RecordInput,
-    RecordUpdate, RecordView, RhythmRule, RhythmSettings, RhythmState,
+    RecordUpdate, RecordView, RhythmRule, RhythmSettings, RhythmState, ThreadSummary,
 )
 from src.coach.keel_import import (
     KeelActivity, KeelImportInputError, KeelPractice, KeelPrincipleOutcome, KeelRecord,
@@ -420,6 +420,33 @@ class CoachJournalProvider:
                 outcomes=[KeelPrincipleOutcome.model_validate_json(raw) for raw in results["principle_outcomes"]],
             )
 
+    async def list_threads(self, operator: AuthenticatedOperator, *, limit: int = 100) -> list[ThreadSummary]:
+        async with self._operator_transaction(operator) as (db, owner):
+            document = CoachJournalItem.document_json
+            rows = (await db.execute(
+                select(
+                    CoachJournalItem.item_key,
+                    func.json_extract(document, "$.title"),
+                    func.json_extract(document, "$.created_at"),
+                    func.json_extract(document, "$.updated_at"),
+                    func.json_extract(document, "$.mode"),
+                    func.json_extract(document, "$.about_record"),
+                )
+                .where(CoachJournalItem.owner_identity_id == owner,
+                       CoachJournalItem.collection == "threads",
+                       CoachJournalItem.deleted_at.is_(None))
+                .order_by(func.json_extract(document, "$.updated_at").desc(), CoachJournalItem.item_key)
+                .limit(min(max(limit, 1), 100)),
+            )).all()
+            return [ThreadSummary(*row) for row in rows]
+
+    async def read_thread(self, operator: AuthenticatedOperator, thread_id: str) -> KeelThread | None:
+        async with self._operator_transaction(operator) as (db, owner):
+            row = await db.get(CoachJournalItem, (owner, "threads", thread_id))
+            if row is None or row.deleted_at is not None:
+                return None
+            return KeelThread.model_validate_json(row.document_json)
+
     async def activity_between(self, operator: AuthenticatedOperator, start: date, end: date) -> list[KeelActivity]:
         if end < start:
             raise CoachImportConflict("coach_activity_range_invalid")
@@ -525,7 +552,8 @@ class CoachJournalProvider:
             return TrashSnapshot(items, len(keys), _trash_set_digest(keys))
 
     async def restore_trash(
-        self, operator: AuthenticatedOperator, collection: TrashCollection, item_key: str, *, revision: int,
+        self, operator: AuthenticatedOperator, collection: TrashCollection, item_key: str,
+        *, revision: int, recovery_id: str | None = None,
     ) -> KeelRecord | KeelThread | None:
         async with self._operator_transaction(operator) as (db, owner):
             row = await db.get(CoachJournalItem, (owner, collection, item_key))
@@ -535,7 +563,7 @@ class CoachJournalProvider:
             if collection == "goal_import_links":
                 if row.goal_id is None or row.goal_revision is None:
                     raise CoachImportConflict("coach_goal_link_not_current")
-                await goal_repository.restore_coach_goal(db, operator, CoachGoalRestoreGrant(
+                row.goal_id, row.goal_revision = await goal_repository.restore_coach_goal(db, operator, CoachGoalRestoreGrant(
                     owner_identity_id=owner,
                     principal_id=operator.principal.principal_id,
                     operator_session_id=operator.session_id,
@@ -543,9 +571,9 @@ class CoachJournalProvider:
                     source_id=row.item_key,
                     expected_link_revision=row.revision,
                     expected_revision=row.goal_revision,
+                    recovery_id=recovery_id,
                     status="completed" if document.status == "done" else "active",
                 ))
-                row.goal_revision += 1
             row.deleted_at = None
             row.revision += 1
             row.document_json = document.model_dump_json()

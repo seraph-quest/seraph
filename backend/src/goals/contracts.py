@@ -496,4 +496,5 @@ class CoachGoalRestoreGrant(BaseModel):
     source_id: str = Field(min_length=1)
     expected_link_revision: int = Field(ge=1)
     expected_revision: int = Field(ge=1)
+    recovery_id: str | None = Field(default=None, min_length=1, max_length=128)
     status: Literal["active", "completed"]

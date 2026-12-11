@@ -108,6 +108,17 @@ class RhythmState(RhythmSettings):
     since: dict[CoachExercise, date] = Field(default_factory=dict)
 
 
+
+@dataclass(frozen=True)
+class ThreadSummary:
+    id: str
+    title: str
+    created_at: int
+    updated_at: int
+    mode: str | None
+    about_record: str | None
+
+
 class ManualExerciseInput(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 

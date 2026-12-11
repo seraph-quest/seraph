@@ -21,7 +21,7 @@ from src.coach.journal import (
 )
 from src.coach.journal_contracts import (
     JournalRecordKind, ManualExerciseInput, PracticeInput, PrincipleOutcomeInput, RecordHistory, RecordInput,
-    RecordUpdate, RecordView, RhythmSettings, RhythmState,
+    RecordUpdate, RecordView, RhythmSettings, RhythmState, ThreadSummary,
 )
 from src.coach.keel_import import (
     MAX_KEEL_FILE_BYTES, KeelActivity, KeelImportInputError, KeelPractice, KeelPrincipleOutcome, KeelRecord, KeelThread,
@@ -138,6 +138,10 @@ class RestoreTrashBody(BaseModel):
     revision: int = Field(ge=1)
 
 
+class RestoreLinkedTrashBody(RestoreTrashBody):
+    recovery_id: str | None = Field(default=None, min_length=1, max_length=128)
+
+
 class DeleteTrashBody(RestoreTrashBody):
     confirmed: Literal[True]
 
@@ -209,12 +213,14 @@ async def restore_trash(
     response: Response,
     collection: TrashCollection,
     item_key: Annotated[str, Path(min_length=1, max_length=128)],
-    body: RestoreTrashBody,
+    body: RestoreLinkedTrashBody,
 ) -> KeelRecord | KeelThread:
     operator = _operator(request)
     response.headers["Cache-Control"] = "no-store"
     with _journal_errors():
-        restored = await coach_seam.journal().restore_trash(operator, collection, item_key, revision=body.revision)
+        restored = await coach_seam.journal().restore_trash(
+            operator, collection, item_key, revision=body.revision, recovery_id=body.recovery_id,
+        )
     if restored is None:
         raise HTTPException(status_code=409, detail={"code": "coach_trash_entry_changed"})
     return restored
@@ -408,3 +414,30 @@ async def read_record_history(
     if history is None:
         raise HTTPException(status_code=404, detail={"code": "coach_record_not_found"})
     return history
+
+
+@router.get("/journal/threads")
+async def list_threads(
+    request: Request,
+    response: Response,
+    limit: Annotated[int, Query(ge=1, le=100)] = 100,
+) -> list[ThreadSummary]:
+    operator = _operator(request)
+    response.headers["Cache-Control"] = "no-store"
+    with _journal_errors():
+        return await coach_seam.journal().list_threads(operator, limit=limit)
+
+
+@router.get("/journal/threads/{thread_id}")
+async def read_thread(
+    request: Request,
+    response: Response,
+    thread_id: Annotated[str, Path(min_length=1, max_length=128)],
+) -> KeelThread:
+    operator = _operator(request)
+    response.headers["Cache-Control"] = "no-store"
+    with _journal_errors():
+        thread = await coach_seam.journal().read_thread(operator, thread_id)
+    if thread is None:
+        raise HTTPException(status_code=404, detail={"code": "coach_thread_not_found"})
+    return thread

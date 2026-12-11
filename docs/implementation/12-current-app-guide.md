@@ -1438,9 +1438,10 @@ confidence and outcome, and shows the score after ten such reviews.
 Trashing or discarding a record keeps it available for undo. Restore and
 permanent deletion apply only to the exact Trash revision. Restoring a deleted
 imported Goal uses the Goals service and refuses an independently changed Goal.
-The same operator can recover an unchanged import from a revoked login root
-when the Goal has no child, proactive or programme authority. The recovery is
-audited, and the Goal keeps its existing identity. Purging the private link
+For an earlier login root, explicitly select the historical Goal in the
+ownership recovery flow and create fresh work. Supply that recovery receipt
+when restoring the journal link. The new current Goal receives the link, and
+the historical Goal and authority remain unchanged. Purging the private link
 leaves the ordinary Goal in place. Permanent delete and Empty Trash require
 explicit confirmation. Empty Trash also requires the exact set shown to the
 operator. With the managed scheduler

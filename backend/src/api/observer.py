@@ -3077,10 +3077,26 @@ async def get_next_native_notification(
     if worker_id is None:
         raise HTTPException(status_code=401, detail="worker_id is required for daemon polling")
     owner_principal_id, operator_session_id = _require_authenticated_daemon(request, worker_id)
+    coach_device_id = None
+    from src.runtime_plugins.coach_seam import coach_seam
+
+    if getattr(request.state, "native_edge_ingress", False) and coach_seam.evaluate() is None:
+        from src.coach.journal import CoachImportConflict
+        from src.runtime_plugins.capability_seams import CapabilityUnavailable
+
+        try:
+            uploader, _policy = await _authenticate_paired_daemon(request)
+            if uploader["owner_principal_id"] == owner_principal_id:
+                coach_device_id = uploader["device_id"]
+                await coach_seam.journal().offer_native_checkin(request.state.operator, device_id=coach_device_id)
+        except (HTTPException, CapabilityUnavailable, CoachImportConflict):
+            # Coach does not stop existing native notifications.
+            coach_device_id = None
     notification = await native_notification_queue.claim_next(
         worker_id=worker_id,
         owner_principal_id=owner_principal_id,
         operator_session_id=operator_session_id,
+        coach_device_id=coach_device_id,
     )
     if notification is None:
         if _empty_poll_audit_due(worker_id):

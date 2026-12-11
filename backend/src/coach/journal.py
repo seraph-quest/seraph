@@ -22,7 +22,7 @@ from sqlalchemy.orm import aliased, load_only
 from config.settings import settings
 from src.auth.ownership import require_current_operator_identity
 from src.auth.service import AuthenticatedOperator
-from src.coach.checkin_delivery import answer_exists, prepare_held, settle_held
+from src.coach.checkin_delivery import HELD_TYPE, answer_exists, held_id, prepare_held, settle_held
 from src.coach.checkins import CheckinKind, checkin_answer_day
 from src.coach.rhythm import activity_day
 from src.coach.journal_contracts import (
@@ -565,6 +565,54 @@ class CoachJournalProvider:
                     await settle_held(db, owner, kind, plan.day)
                     return CheckinAnswer(kind, plan.day, False)
             return None
+
+    async def offer_native_checkin(self, operator: AuthenticatedOperator, *, device_id: str) -> None:
+        """Transfer one staged item to the existing native outbox without consuming it."""
+        from src.approval.runtime import reset_runtime_context, set_runtime_context
+        from src.db.models import NativeNotificationOutbox
+        from src.observer.manager import context_manager
+        from src.observer.native_notification_queue import ACTIVE_STATUSES, NativeNotificationQueue
+
+        if not context_manager.held_presence_available() or not context_manager.is_daemon_connected():
+            return
+        async with self._operator_transaction(operator) as (db, owner):
+            row = await db.get(CoachJournalItem, (owner, "settings", "checkin_preferences"))
+            if row is None:
+                return
+            preferences = CheckinPreferences.model_validate_json(row.document_json)
+            local_now = get_clock().now(_journal_zone())
+            for kind in CheckinKind:
+                plan = await prepare_held(db, owner, kind, local_now, preferences, present=True, stage=False)
+                if not plan.eligible or plan.day is None:
+                    continue
+                work_id = held_id(owner, kind)
+                day = plan.day.isoformat()
+                versions = (await db.execute(
+                    select(NativeNotificationOutbox.status)
+                    .where(NativeNotificationOutbox.intervention_type == HELD_TYPE,
+                           NativeNotificationOutbox.causation_id == work_id,
+                           NativeNotificationOutbox.correlation_id == day)
+                )).scalars().all()
+                if any(status in ACTIVE_STATUSES for status in versions):
+                    continue
+                if not context_manager.held_presence_available() or not context_manager.is_daemon_connected():
+                    return
+                # The canonical writer already proved the exact operator binding.
+                # This carries no new tool, model or execution grant across the boundary.
+                tokens = set_runtime_context(None, "high_risk", trust_principal=None)
+                try:
+                    await NativeNotificationQueue(max_attempts=1).enqueue(
+                        intervention_id=None, intervention_type=HELD_TYPE, urgency=1,
+                        title=f"{kind.value.title()} Coach check-in",
+                        body="Your Coach check-in is ready in Seraph.",
+                        owner_principal_id=operator.principal.principal_id,
+                        operator_session_id=operator.session_id, device_id=device_id,
+                        correlation_id=day, causation_id=work_id,
+                        idempotency_key=f"{work_id}:{day}:{len(versions)}", _db=db,
+                    )
+                finally:
+                    reset_runtime_context(tokens)
+                return
 
     async def rhythm(self, operator: AuthenticatedOperator) -> RhythmState:
         async with self._operator_transaction(operator) as (db, owner):

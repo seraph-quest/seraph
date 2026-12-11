@@ -246,3 +246,29 @@ def test_decision_accepts_exact_confidence_from_a_statement_or_direct_answer() -
     result = may_draft_decision(explicit, "delivery in 2028", 80)
     assert result is not None
     assert result.code == GuardCode.DECISION_NOT_GROUNDED
+
+
+def test_coach_role_requires_its_bound_native_branch_before_a_cordis_step() -> None:
+    from src.coach.preset import MAX_STEPS, PRESET_ID, preset_digest
+    from src.runtime_plugins.agent_turns import validate_step_candidate
+    from src.runtime_plugins.dispatch import NativeServiceBlocked
+    from src.runtime_plugins.ownership import closure_dependencies
+    from src.runtime_plugins.trust import COACH_DOMAIN
+
+    projection = {
+        "schema_version": 1, "kind": "final_answer", "call_count": 0, "step_index": 1,
+        "max_steps": MAX_STEPS, "output_ref": "turn-output:" + "a" * 48,
+        "preset_id": PRESET_ID, "preset_digest": preset_digest(), "admitted_role": "coach",
+    }
+    candidate = {
+        "schema_version": 1, "method": "agent-loop.startTurn", "turn_ref": "cordis-turn:1",
+        "projection": projection,
+    }
+    assert validate_step_candidate(candidate, coach=True) == candidate
+    assert COACH_DOMAIN in closure_dependencies("agent-loop.startTurn", "coach_turn")
+    assert COACH_DOMAIN not in closure_dependencies("agent-loop.startTurn", "agent_loop")
+    with pytest.raises(NativeServiceBlocked, match="native_turn_candidate_invalid"):
+        validate_step_candidate(candidate)
+    with pytest.raises(NativeServiceBlocked, match="native_turn_candidate_invalid"):
+        malformed = {**candidate, "projection": {**projection, "preset_digest": "0" * 64}}
+        validate_step_candidate(malformed, coach=True)

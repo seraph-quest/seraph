@@ -46,7 +46,7 @@ DELEGATION_STEP_JOB_KIND = "cordis_delegation_step_v1"
 CHILD_TURN_JOB_KIND = "cordis_child_turn_v1"
 # #1020 WorkBoard draft step: same sealed projection, the board-workers sequencer.
 BOARD_WORKER_STEP_JOB_KIND = "cordis_board_worker_step_v1"
-STEP_JOB_KINDS = {"agent_loop": STEP_JOB_KIND, "guardian": GUARDIAN_STEP_JOB_KIND, "delegation": DELEGATION_STEP_JOB_KIND,
+STEP_JOB_KINDS = {"agent_loop": STEP_JOB_KIND, "coach_turn": STEP_JOB_KIND, "guardian": GUARDIAN_STEP_JOB_KIND, "delegation": DELEGATION_STEP_JOB_KIND,
                   "board_workers": BOARD_WORKER_STEP_JOB_KIND}
 TURN_CONTEXT_TAG = "cordis-turn.v1"
 AGENT_LOOP_DOMAIN = "seraph.agent-loop.v1"
@@ -59,7 +59,7 @@ MAX_CHILDREN = 4
 DECISION_REFS = frozenset({f"tool_intent:{index}" for index in range(MAX_TOOL_CALLS)}
                           | {f"child_admit:{index}" for index in range(MAX_CHILDREN)}
                           | {"continue", "settlement", "final_call"})
-PROFILES = frozenset({"agent", "onboarding", "direct"})
+PROFILES = frozenset({"agent", "onboarding", "direct", "coach"})
 # Grace after the chat timeout so the timeout reply itself can settle.
 SETTLEMENT_GRACE = timedelta(seconds=30)
 LOOP_NAMES = {"cordis": "cordis.agent-loop.v1", "legacy": "legacy.smolagents", "blocked": "blocked"}
@@ -131,16 +131,29 @@ def _preset_current(preset_id, digest, max_steps) -> bool:
         return False
 
 
-def validate_step_candidate(candidate) -> dict:
+def validate_step_candidate(candidate, *, coach: bool = False) -> dict:
     if (type(candidate) is not dict or set(candidate) != {"schema_version", "method", "turn_ref", "projection"}
             or candidate["schema_version"] != 1 or candidate["method"] != "agent-loop.startTurn"
             or type(candidate["turn_ref"]) is not str or not candidate["turn_ref"].startswith("cordis-turn:")):
         raise NativeServiceBlocked("native_turn_candidate_invalid")
     projection = candidate["projection"]
+    fields = {"schema_version", "kind", "call_count", "step_index", "max_steps", "output_ref",
+              "preset_id", "preset_digest"}
+    if coach:
+        fields.add("admitted_role")
+        from src.coach.preset import MAX_STEPS as COACH_MAX_STEPS, PRESET_ID as COACH_PRESET_ID, preset_digest as coach_digest
+        correct_preset = (
+            type(projection) is dict and projection.get("preset_id") == COACH_PRESET_ID
+            and projection.get("preset_digest") == coach_digest() and projection.get("max_steps") == COACH_MAX_STEPS
+            and projection.get("admitted_role") == "coach"
+        )
+    else:
+        correct_preset = type(projection) is dict and _preset_current(
+            projection.get("preset_id"), projection.get("preset_digest"), projection.get("max_steps"),
+        )
     if (type(projection) is not dict
-            or set(projection) != {"schema_version", "kind", "call_count", "step_index", "max_steps", "output_ref",
-                                   "preset_id", "preset_digest"}
-            or not _preset_current(projection.get("preset_id"), projection.get("preset_digest"), projection.get("max_steps"))
+            or set(projection) != fields
+            or not correct_preset
             or projection["schema_version"] != 1 or projection["kind"] not in STEP_KINDS
             or any(type(projection[key]) is not int for key in ("call_count", "step_index", "max_steps"))
             or not 0 <= projection["call_count"] <= MAX_TOOL_CALLS
@@ -405,6 +418,16 @@ def chat_runtime_unavailable_message(status: dict) -> str:
 
 # ---------------------------------------------------------------- child callbacks
 
+async def _require_coach_owner(db) -> None:
+    from .capability_seams import CapabilityUnavailable
+    from .coach_seam import require_current
+
+    try:
+        await require_current(db)
+    except CapabilityUnavailable as exc:
+        raise TurnBlocked(exc.block.reason_code) from exc
+
+
 async def dispatch_turn_step(dispatcher, frame, payload, scope):
     """The step's only readable artifact is its own sealed projection; decisions are finite."""
     method = frame["method"]
@@ -414,6 +437,11 @@ async def dispatch_turn_step(dispatcher, frame, payload, scope):
         if run.job_kind != STEP_JOB_KINDS.get(scope.binding.native_branch):
             raise NativeServiceBlocked("native_turn_candidate_not_bound")
         candidate = _run_candidate(run)
+        if scope.binding.native_branch == "coach_turn":
+            try:
+                await _require_coach_owner(db)
+            except TurnBlocked as exc:
+                raise NativeServiceBlocked(exc.reason_code) from exc
         context = read_context(run)
         if method == "artifacts.read":
             if payload != {"artifact_ref": run.run_identity, "max_bytes": 65536, "offset": 0}:
@@ -478,6 +506,16 @@ async def _token_bound(operator):
 
 # ---------------------------------------------------------------- the turn
 
+def _turn_preset_digest(profile: str, preset_id: str) -> str:
+    if profile == "coach":
+        from src.coach.preset import PRESET_ID, preset_digest
+        if preset_id != PRESET_ID:
+            raise TurnBlocked("agent_preset_changed")
+        return preset_digest()
+    from src.agent.presets import preset_digest
+    return preset_digest(preset_id)
+
+
 class CordisTurn:
     """Python owner of one Cordis chat turn."""
 
@@ -486,9 +524,10 @@ class CordisTurn:
                  parent: "CordisTurn | None" = None):
         self.operator, self.job_id, self.owner, self.fence = operator, job["job_id"], owner, fence
         self.host, self.jobs, self.profile, self.max_steps = host, jobs, profile, max_steps
-        from src.agent.presets import PROFILE_PRESETS, preset_digest
+        from src.agent.presets import PROFILE_PRESETS
         self.preset_id = preset_id or PROFILE_PRESETS[profile]
-        self.preset_digest = preset_digest(self.preset_id)
+        self.native_branch = "coach_turn" if profile == "coach" else "agent_loop"
+        self.preset_digest = _turn_preset_digest(profile, self.preset_id)
         # #1020 PR2: a delegated child's parent turn, and a parent's delegation state.
         self.parent = parent
         self.active_child: "CordisTurn | None" = None
@@ -528,15 +567,20 @@ class CordisTurn:
         if not host.admitting or host.reviewed is None:
             raise TurnBlocked("agent_turn_host_unavailable")
         operator = await _token_bound(operator)
-        from src.agent.presets import PROFILE_PRESETS, preset_digest, preset_max_steps
+        from src.agent.presets import PROFILE_PRESETS, preset_max_steps
         # With delegation on, the chat agent is the orchestrator (#1020 PR2): its own preset.
         from .profiles import delegation_enabled
         delegating = profile == "agent" and delegation_enabled(settings.use_delegation)
-        preset_id = "chat.orchestrator" if delegating else PROFILE_PRESETS[profile]
-        max_steps = preset_max_steps(preset_id)
+        coach = profile == "coach"
+        if coach:
+            from src.coach.preset import MAX_STEPS, PRESET_ID
+            preset_id, max_steps = PRESET_ID, MAX_STEPS
+        else:
+            preset_id = "chat.orchestrator" if delegating else PROFILE_PRESETS[profile]
+            max_steps = preset_max_steps(preset_id)
         candidate = {"schema_version": 1, "conversation_session_id": conversation_session_id, "message_id": message_id,
                      "profile": profile, "max_steps": max_steps, "preset_id": preset_id,
-                     "preset_digest": preset_digest(preset_id), "timeout_seconds": float(timeout_seconds)}
+                     "preset_digest": _turn_preset_digest(profile, preset_id), "timeout_seconds": float(timeout_seconds)}
         job_id = _turn_job_id(operator.session_id, conversation_session_id, message_id)
         deadline = datetime.now(timezone.utc) + timedelta(seconds=float(timeout_seconds)) + SETTLEMENT_GRACE
         from src.auth.service import AuthFailure
@@ -549,8 +593,12 @@ class CordisTurn:
                 current = await authenticate_principal(operator.principal.principal_id, db=db)
                 if current.session_id != operator.session_id or _grants(current.principal) != _grants(operator.principal):
                     raise TurnBlocked("native_original_policy_changed")
-                binding = await bind_invocation(db, method="agent-loop.startTurn", native_branch="agent_loop",
-                                                reviewed_composition=host.reviewed)
+                if coach:
+                    await _require_coach_owner(db)
+                binding = await bind_invocation(
+                    db, method="agent-loop.startTurn", native_branch="coach_turn" if coach else "agent_loop",
+                    reviewed_composition=host.reviewed,
+                )
                 if not any(item.runtime_domain == AGENT_LOOP_DOMAIN and item.owner_kind == "cordis"
                            for item in binding.dependency_vector):
                     raise TurnBlocked("agent_loop_owner_not_cordis")
@@ -559,7 +607,7 @@ class CordisTurn:
                     denial = _delegation_denial(await inventory(db), host)
                     if denial is not None:
                         raise TurnBlocked(denial)
-                memory_revision = await memory_revocation_revision(db)
+                memory_revision = "" if coach else await memory_revocation_revision(db)
         except CompositionBindingError as exc:
             raise TurnBlocked(exc.reason_code) from exc
         authority = {"principal": operator.principal.principal_id, "owner_kind": "user",
@@ -626,6 +674,8 @@ class CordisTurn:
             await validate_invocation(db, RuntimeCompositionBinding.from_json(run.composition_binding_json))
         except CompositionBindingError as exc:
             raise TurnBlocked("agent_turn_epoch_changed") from exc
+        if self.native_branch == "coach_turn":
+            await _require_coach_owner(db)
         return run
 
     async def binding_current(self) -> None:
@@ -693,7 +743,7 @@ class CordisTurn:
             except AuthFailure as exc:
                 raise TurnBlocked("native_original_root_inactive") from exc
             # Direct chat assembles no memory, so a revocation cannot reach its prompt.
-            if self.profile != "direct" and await memory_revocation_revision(db) != self.memory_revision:
+            if self.profile not in {"direct", "coach"} and await memory_revocation_revision(db) != self.memory_revision:
                 raise TurnBlocked("agent_turn_memory_revoked")
 
     def run_sync(self, coroutine):
@@ -722,13 +772,15 @@ class CordisTurn:
                       "max_steps": self.max_steps, "preset_id": self.preset_id, "preset_digest": self.preset_digest,
                       "output_ref": "turn-output:" + hmac.new(self._ref_key, output_digest.encode(),
                                                               hashlib.sha256).hexdigest()[:48]}
+        if self.native_branch == "coach_turn":
+            projection["admitted_role"] = "coach"
         expected = expected_decisions(projection)
         if expected is None:
             raise TurnBlocked("agent_turn_transition_invalid")
         candidate = {"schema_version": 1, "method": "agent-loop.startTurn", "turn_ref": self.job_id,
                      "projection": projection}
         decisions, step_job = await self._sequence(
-            origin_method="agent-loop.startTurn", native_branch="agent_loop", candidate=candidate,
+            origin_method="agent-loop.startTurn", native_branch=self.native_branch, candidate=candidate,
             key=f"turn-step:{_sha(self.job_id)[:40]}:{step_index}:{kind}", expected=expected,
             deadline_at=self.deadline, effect_type="cordis_turn_step")
         self._steps += 1
@@ -862,7 +914,7 @@ class CordisTurn:
                     context = self._context(run)
                     if context is None or context["settlement"] is not None:
                         raise TurnBlocked("agent_turn_context_changed")
-                    if (outcome == "succeeded" and self.profile != "direct"
+                    if (outcome == "succeeded" and self.profile not in {"direct", "coach"}
                             and await memory_revocation_revision(db) != self.memory_revision):
                         # Output assembled from a since-revoked memory is never adopted.
                         raise TurnBlocked("agent_turn_memory_revoked")

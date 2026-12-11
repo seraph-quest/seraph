@@ -85,7 +85,7 @@ test('a step must name a reviewed interactive preset with the exact digest and b
   } finally { await composition.dispose(); }
 });
 
-test('only the composed Coach service resolves its role, which generic chat cannot run', async () => {
+test('Coach steps require the composed role and a sealed Coach admission', async () => {
   const role = 'coach.conversation';
   const full = profile();
   const off = new Composition(scopeProfile(full, ['seraph-coach']));
@@ -119,6 +119,10 @@ test('only the composed Coach service resolves its role, which generic chat cann
         { status: 'blocked', reason_code: reason, memory_status: 'no_learning' });
       assert.deepEqual(fixture.calls.map(([method]) => method), ['artifacts.read']);
     }
+    const admitted = owner({ ...step('final_answer', 0, 1, 4, role, resolved.digest), admitted_role: 'coach' });
+    assert.deepEqual(await on.invoke('agent-loop.startTurn', { turn_ref: 'cordis-svc:step' }, admitted.client),
+      ok({ job_ref: 'cordis-svc:step', revision: 5, state: 'running' }));
+    assert.deepEqual(admitted.calls.map(([method]) => method), ['artifacts.read', 'tasks.checkpoint', 'tasks.inspect']);
   } finally {
     await Promise.all([on.dispose(), off.dispose()]);
   }

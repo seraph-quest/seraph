@@ -1,6 +1,7 @@
 """Actual authenticated SQLite/pack/native/OS/output vertical; no provider calls."""
 import json
 import asyncio
+from contextlib import asynccontextmanager
 import os
 from pathlib import Path
 import shutil
@@ -170,7 +171,22 @@ async def test_actual_authenticated_review_approval_native_formatter_reopen(acco
                 if not held_once:
                     held_once=True;writer_entered.set();await writer_release.wait()
                 return await canonical_current(*args,**kwargs)
-            if mode=='lifecycle_pin':monkeypatch.setattr(tool_package_native,'current',held_current)
+            if mode=='lifecycle_pin':
+                monkeypatch.setattr(tool_package_native,'current',held_current)
+                revoke_finished = asyncio.Event()
+                authority_guard = tool_package_native.authority_guard
+
+                @asynccontextmanager
+                async def watch_after_revoke(jobs, task, attempt, *, full=True):
+                    # The admission callback releases its lifecycle pin before
+                    # the runner parks. Keep the periodic watcher from taking
+                    # another pin until the test has revoked the package.
+                    if not full:
+                        await revoke_finished.wait()
+                    async with authority_guard(jobs, task, attempt, full=full) as staged:
+                        yield staged
+
+                monkeypatch.setattr(tool_package_native, 'authority_guard', watch_after_revoke)
         actual_execute=tool_package_native.execute
         async def traced_execute(*args,**kwargs):
             try:return await actual_execute(*args,**kwargs)
@@ -270,6 +286,7 @@ async def test_actual_authenticated_review_approval_native_formatter_reopen(acco
                 if mode=='lifecycle_pin':
                     revoked=await client.post('/api/capability-packs/seraph.tool.json-format/revoke',json=revoke_body)
                     assert revoked.status_code==200,revoked.text
+                    revoke_finished.set()
                 elif mode in {'goal_revision','vault_drift'}:
                     changed=await client.patch('/api/goals/'+goal_id,json={'title':'New current Goal revision','expected_revision':1})
                     assert changed.status_code==200,changed.text
@@ -305,7 +322,9 @@ async def test_actual_authenticated_review_approval_native_formatter_reopen(acco
                     assert proof['requested_revision']==detail.json()['task']['task_revision']
                 receipt=await asyncio.wait_for(active,timeout=12 if mode=='callback_deadline' else 5)
             finally:
-                if mode=='lifecycle_pin':writer_release.set()
+                if mode=='lifecycle_pin':
+                    writer_release.set()
+                    revoke_finished.set()
                 release.set()
                 if not active.done():active.cancel()
                 await asyncio.gather(active,return_exceptions=True)

@@ -2,7 +2,7 @@ import logging
 import json
 import uuid
 from contextlib import nullcontext
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 from sqlalchemy import delete, update
@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlmodel import select, col
 
+from src.auth.service import AuthenticatedOperator
 from src.db.engine import get_session
 from src.db.session_refs import ensure_sessions_exist
 from src.db.models import (
@@ -242,9 +243,11 @@ class GoalRepository:
             await db.flush()
             return goal
 
-    async def import_coach_goals(self, db: AsyncSession, grant: CoachGoalWriteGrant) -> dict[str, str]:
+    async def import_coach_goals(
+        self, db: AsyncSession, operator: AuthenticatedOperator, grant: CoachGoalWriteGrant,
+    ) -> dict[str, str]:
         """Write only the exact Goal batch authorized for this local Coach import."""
-        from src.auth.service import authenticate_principal
+        from src.auth.ownership import require_current_operator_identity
         from src.runtime_plugins.ownership import inventory
         from src.security.trust_contract import AuthorityGrant, PrincipalType
 
@@ -253,20 +256,28 @@ class GoalRepository:
         current_goals = (await inventory(db)).get("seraph.goals.v1")
         if current_goals is None or current_goals.state != "ready":
             raise GoalOwnershipConflict("coach_goal_provider_unavailable")
-        operator = await authenticate_principal(grant.principal_id, db=db)
+        identity = await require_current_operator_identity(db, operator)
         if (
             operator.session_id != grant.operator_session_id
-            or operator.operator_identity_id != grant.owner_identity_id
-            or operator.ownership_continuity != "stable"
+            or operator.principal.principal_id != grant.principal_id
+            or identity.id != grant.owner_identity_id
             or operator.principal.principal_type is not PrincipalType.OPERATOR
             or AuthorityGrant.CAPABILITY_EXECUTE not in operator.principal.grants
         ):
             raise GoalOwnershipConflict("coach_goal_write_grant_not_current")
+        epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+        def from_milliseconds(value: int) -> datetime:
+            try:
+                return epoch + timedelta(milliseconds=value)
+            except OverflowError:
+                raise GoalOwnershipConflict("coach_keel_goal_timestamp_invalid") from None
+
         links = {}
         for source in grant.goals:
             if source.source_id in links:
                 raise GoalOwnershipConflict("coach_goal_write_grant_duplicate")
-            due_date = datetime.fromtimestamp(source.due_at / 1000, tz=timezone.utc) if source.due_at is not None else None
+            due_date = from_milliseconds(source.due_at) if source.due_at is not None else None
             goal = await self.create(
                 title=source.title,
                 due_date=due_date,
@@ -275,8 +286,8 @@ class GoalRepository:
                 db=db,
             )
             goal.status = source.status
-            goal.created_at = datetime.fromtimestamp(source.created_at / 1000, tz=timezone.utc)
-            goal.updated_at = datetime.fromtimestamp(source.updated_at / 1000, tz=timezone.utc)
+            goal.created_at = from_milliseconds(source.created_at)
+            goal.updated_at = from_milliseconds(source.updated_at)
             links[source.source_id] = goal.id
         return links
 

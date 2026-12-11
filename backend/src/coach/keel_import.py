@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import sqlite3
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from contextlib import closing
 from typing import Annotated, Literal
 
@@ -149,7 +149,7 @@ class KeelImportInputError(ValueError):
     """Typed recovery reason without any source values."""
 
 
-def decode_keel_file(payload: bytes) -> KeelSnapshot:
+def decode_keel_file(payload: bytes, *, cancelled: Callable[[], bool] | None = None) -> KeelSnapshot:
     """Read a standalone SQLite export without opening any source path."""
     if len(payload) > MAX_KEEL_FILE_BYTES:
         raise KeelImportInputError("coach_keel_file_too_large")
@@ -166,6 +166,8 @@ def decode_keel_file(payload: bytes) -> KeelSnapshot:
             connection.execute("PRAGMA query_only = ON")
             connection.deserialize(payload)
             connection.row_factory = sqlite3.Row
+            if cancelled is not None:
+                connection.set_progress_handler(lambda: int(cancelled()), 2048)
             table_types = {
                 row["name"]: row["type"]
                 for row in connection.execute("PRAGMA main.table_list")

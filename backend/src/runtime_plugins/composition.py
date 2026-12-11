@@ -229,7 +229,7 @@ MANDATORY_PLUGINS = (KNOWN_PLUGIN, 'seraph.state.v1', 'seraph.authority.v1', 'se
 # and runtime_plugins.worker.DEPENDENCIES); a profile can neither add nor drop one.
 PLUGIN_DEPENDENCIES: dict[str, tuple[str, ...]] = {
     'seraph.authority.v1': ('seraph.state.v1',),
-    'seraph.coach.v1': ('seraph.state.v1',),
+    'seraph.coach.v1': ('seraph.state.v1', 'seraph.authority.v1', 'seraph.audit.v1', 'seraph.goals.v1'),
     'seraph.audit.v1': ('seraph.state.v1',),
     'seraph.tasks.v1': ('seraph.state.v1', 'seraph.authority.v1'),
     'seraph.goals.v1': ('seraph.state.v1', 'seraph.authority.v1'),

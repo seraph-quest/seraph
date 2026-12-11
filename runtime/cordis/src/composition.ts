@@ -229,7 +229,7 @@ export const MANDATORY_PLUGINS = Object.freeze([HOST_PLUGIN, 'seraph.state.v1', 
 /** Declared, fixed provider dependencies (mirror of the Python validator). */
 export const PLUGIN_DEPENDENCIES: Readonly<Record<string, readonly string[]>> = Object.freeze({
   'seraph.authority.v1': ['seraph.state.v1'],
-  'seraph.coach.v1': ['seraph.state.v1'],
+  'seraph.coach.v1': ['seraph.state.v1', 'seraph.authority.v1', 'seraph.audit.v1', 'seraph.goals.v1'],
   'seraph.audit.v1': ['seraph.state.v1'],
   'seraph.tasks.v1': ['seraph.state.v1', 'seraph.authority.v1'],
   'seraph.goals.v1': ['seraph.state.v1', 'seraph.authority.v1'],

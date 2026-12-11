@@ -143,9 +143,12 @@ def test_refuses_duplicate_source_identity(keel_tables):
 
 @pytest.fixture
 async def coach_owners(db, monkeypatch):
+    import hashlib
     from datetime import UTC, datetime
 
-    from src.auth.service import authenticate_principal
+    from src.auth.service import authenticate_token
+    from src.coach.journal import CoachJournalProvider
+    from src.db.coach_models import ensure_coach_search
     from src.db.engine import get_session
     from src.db.models import OperatorIdentity, OperatorSession, RuntimeCompositionState
     from src.runtime_plugins.capability_seams import SeamActivation
@@ -156,8 +159,10 @@ async def coach_owners(db, monkeypatch):
     activation = SeamActivation(COACH_DOMAIN, "cordis", 2, "c" * 64, DOMAIN_PROVIDERS[COACH_DOMAIN], "boot")
     monkeypatch.setattr(coach_seam, "evaluate", lambda: None)
     monkeypatch.setattr(coach_seam, "activation", activation)
-    principal_ids = []
+    monkeypatch.setattr(coach_seam, "_journal", CoachJournalProvider())
+    tokens = []
     async with get_session() as session:
+        await ensure_coach_search(await session.connection())
         session.add(RuntimeCompositionState(
             runtime_domain=COACH_DOMAIN,
             owner_kind=activation.owner_kind,
@@ -177,35 +182,36 @@ async def coach_owners(db, monkeypatch):
         for index in range(2):
             identity = OperatorIdentity()
             session.add(identity)
+            token = f"coach-test-token-{index}"
             root = OperatorSession(
                 operator_identity_id=identity.id,
-                token_hash=f"coach-test-token-{index}",
+                token_hash=hashlib.sha256(token.encode()).hexdigest(),
                 idle_expires_at=datetime(2099, 1, 1, tzinfo=UTC),
                 absolute_expires_at=datetime(2099, 1, 1, tzinfo=UTC),
             )
             session.add(root)
-            principal_ids.append(root.principal_id)
-    return tuple([await authenticate_principal(principal_id) for principal_id in principal_ids])
+            tokens.append(token)
+    return tuple([await authenticate_token(token, touch=False) for token in tokens])
 
 
 async def test_import_replay_and_read_respect_private_owner_and_link_one_goal(keel_tables, coach_owners):
     from sqlalchemy import select
 
-    from src.coach.journal import import_keel_snapshot, read_keel_record
+    from src.runtime_plugins.coach_seam import coach_seam
     from src.db.coach_models import CoachJournalItem
     from src.db.engine import get_session
     from src.db.models import Goal
 
     operator, other = coach_owners
     snapshot = decode_keel_snapshot(keel_tables)
-    assert (await import_keel_snapshot(operator, snapshot)).disposition == "imported"
-    replay = await import_keel_snapshot(operator, snapshot)
+    assert (await coach_seam.journal().import_keel_snapshot(operator, snapshot)).disposition == "imported"
+    replay = await coach_seam.journal().import_keel_snapshot(operator, snapshot)
     assert replay.disposition == "already_imported"
     assert replay.counts == snapshot.import_counts()
 
-    assert await read_keel_record(operator, "dc_1") == snapshot.records[3]
-    assert await read_keel_record(other, "dc_1") is None
-    assert await read_keel_record(operator, "gl_1") is None
+    assert await coach_seam.journal().read_record(operator, "dc_1") == snapshot.records[3]
+    assert await coach_seam.journal().read_record(other, "dc_1") is None
+    assert await coach_seam.journal().read_record(operator, "gl_1") is None
     async with get_session() as session:
         goals = list((await session.execute(select(Goal))).scalars())
         assert len(goals) == 1
@@ -220,7 +226,7 @@ async def test_import_replay_and_read_respect_private_owner_and_link_one_goal(ke
 async def test_goal_provider_failure_leaves_no_partial_import(keel_tables, coach_owners):
     from sqlalchemy import select
 
-    from src.coach.journal import import_keel_snapshot
+    from src.runtime_plugins.coach_seam import coach_seam
     from src.db.coach_models import CoachJournalItem, CoachKeelImport
     from src.db.engine import get_session
     from src.db.models import Goal, RuntimeCompositionState
@@ -232,7 +238,7 @@ async def test_goal_provider_failure_leaves_no_partial_import(keel_tables, coach
         row.state = "draining"
 
     with pytest.raises(GoalOwnershipConflict, match="coach_goal_provider_unavailable"):
-        await import_keel_snapshot(operator, decode_keel_snapshot(keel_tables))
+        await coach_seam.journal().import_keel_snapshot(operator, decode_keel_snapshot(keel_tables))
     async with get_session() as session:
         assert await session.scalar(select(Goal)) is None
         assert await session.scalar(select(CoachJournalItem)) is None
@@ -240,11 +246,11 @@ async def test_goal_provider_failure_leaves_no_partial_import(keel_tables, coach
 
 
 async def test_import_does_not_read_the_store_when_coach_is_off(keel_tables):
-    from src.coach.journal import import_keel_snapshot
+    from src.coach.journal import CoachJournalProvider
     from src.runtime_plugins.capability_seams import CapabilityUnavailable
 
     with pytest.raises(CapabilityUnavailable, match="coach_bundle_not_selected"):
-        await import_keel_snapshot(None, decode_keel_snapshot(keel_tables))
+        await CoachJournalProvider().import_keel_snapshot(None, decode_keel_snapshot(keel_tables))
 
 
 def test_standalone_backup_reads_losslessly_without_writing_source(keel_file, keel_tables):
@@ -276,3 +282,77 @@ def test_unsupported_source_shape_is_rejected_without_querying_views(keel_file):
 
     with pytest.raises(KeelImportInputError, match="coach_keel_unsupported_source_schema"):
         decode_keel_file(keel_file.read_bytes())
+
+
+async def test_private_full_text_search(keel_tables, coach_owners):
+    from src.runtime_plugins.coach_seam import coach_seam
+
+    operator, other = coach_owners
+    journal = coach_seam.journal()
+    await journal.import_keel_snapshot(operator, decode_keel_snapshot(keel_tables))
+
+    assert [row.id for row in await journal.search_records(operator, "decision")] == ["dc_1"]
+    assert await journal.search_records(other, "decision") == []
+    assert await journal.search_records(operator, "goal") == []
+
+
+async def test_disposed_retained_provider_cannot_reuse_later_activation(keel_tables, coach_owners, monkeypatch):
+    from src.coach.journal import CoachImportConflict, CoachJournalProvider
+    from src.runtime_plugins.coach_seam import coach_seam
+
+    operator, _ = coach_owners
+    stale = coach_seam.journal()
+    monkeypatch.setattr(coach_seam, "_journal", CoachJournalProvider())
+
+    with pytest.raises(CoachImportConflict, match="coach_owner_changed"):
+        await stale.import_keel_snapshot(operator, decode_keel_snapshot(keel_tables))
+
+
+async def test_http_import_search_and_revocation(keel_file, coach_owners, monkeypatch):
+    from httpx import ASGITransport, AsyncClient
+
+    from config.settings import settings
+    from src.auth.service import revoke_session
+    from tests.support.application import serving_app
+
+    operator, _ = coach_owners
+    monkeypatch.setattr(settings, "operator_auth_secret", "fixture-only")
+    async with AsyncClient(
+        transport=ASGITransport(app=serving_app()),
+        base_url="http://test",
+        headers={"origin": "http://localhost:3001"},
+        cookies={settings.operator_auth_cookie_name: "coach-test-token-0"},
+    ) as client:
+        imported = await client.post(
+            "/api/coach/journal/import-keel",
+            content=keel_file.read_bytes(),
+            headers={"content-type": "application/octet-stream"},
+        )
+        assert imported.status_code == 200, imported.text
+        assert imported.json()["disposition"] == "imported"
+        found = await client.post("/api/coach/journal/search", json={"query": "decision"})
+        assert found.status_code == 200, found.text
+        assert found.headers["cache-control"] == "no-store"
+        assert [row["id"] for row in found.json()] == ["dc_1"]
+        await revoke_session(operator.session_id)
+        refused = await client.get("/api/coach/journal/records/dc_1")
+        assert refused.status_code == 401
+        assert "future_field" not in refused.text
+
+
+async def test_invalid_goal_timestamp_keeps_import_atomic(keel_tables, coach_owners):
+    from sqlalchemy import select
+
+    from src.db.coach_models import CoachJournalItem
+    from src.db.engine import get_session
+    from src.db.models import Goal
+    from src.goals.repository import GoalOwnershipConflict
+    from src.runtime_plugins.coach_seam import coach_seam
+
+    operator, _ = coach_owners
+    next(row for row in keel_tables["records"] if row["type"] == "goal")["updated_at"] = 2 ** 63 - 1
+    with pytest.raises(GoalOwnershipConflict, match="coach_keel_goal_timestamp_invalid"):
+        await coach_seam.journal().import_keel_snapshot(operator, decode_keel_snapshot(keel_tables))
+    async with get_session() as session:
+        assert await session.scalar(select(Goal)) is None
+        assert await session.scalar(select(CoachJournalItem)) is None

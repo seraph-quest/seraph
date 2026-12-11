@@ -1,6 +1,13 @@
 export const DOMAIN = 'seraph.coach.v1' as const;
+export const JOURNAL_OPERATIONS = ['importKeel', 'readRecord', 'searchRecords'] as const;
 
-/** Readiness only. The optional service has no invocation methods in #1471. */
-export interface SeraphCoach { readonly domain: typeof DOMAIN; }
+export interface CoachJournalFacade {
+  readonly domain: typeof DOMAIN;
+  readonly provider: 'python';
+  readonly operations: typeof JOURNAL_OPERATIONS;
+}
+export interface SeraphCoach {
+  describeJournal(): CoachJournalFacade;
+}
 
 declare module 'cordis' { interface Context { seraphCoach: SeraphCoach; } }

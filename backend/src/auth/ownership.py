@@ -135,6 +135,21 @@ async def _identity(db, operator):
     return identity
 
 
+async def require_current_operator_identity(db, operator):
+    """Prove the exact admitted bearer or local root and its live data owner."""
+    root = await _current_root(db, operator)
+    continuity, _ = await _ownership_metadata(db, root)
+    identity = await db.get(OperatorIdentity, root.operator_identity_id) if root.operator_identity_id else None
+    if (
+        continuity != "stable"
+        or identity is None
+        or identity.revoked_at is not None
+        or operator.operator_identity_id != identity.id
+    ):
+        raise AuthFailure("ownership_proof_required")
+    return identity
+
+
 def _credential(identity_id, kind):
     raw = secrets.token_urlsafe(32)
     row = OperatorContinuityCredential(

@@ -1,6 +1,8 @@
 """The opt-in Coach readiness gate (#1471). Only the reviewed Cordis owner can serve."""
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.db.engine import state_gate
@@ -11,7 +13,33 @@ from .profiles import booted_profile
 from .trust import COACH_BUNDLE, COACH_DOMAIN
 
 
+if TYPE_CHECKING:
+    from src.coach.journal import CoachJournalProvider
+
+
 class CoachSeam(CapabilitySeam):
+    def __init__(self, domain: str, *, capability: str) -> None:
+        super().__init__(
+            domain, capability=capability, route_prefixes=("/api/coach",),
+            activate=self._activate_journal, deactivate=self._deactivate_journal,
+        )
+        self._journal: CoachJournalProvider | None = None
+
+    async def _activate_journal(self) -> None:
+        from src.coach.journal import CoachJournalProvider
+
+        self._journal = CoachJournalProvider()
+
+    async def _deactivate_journal(self) -> None:
+        self._journal = None
+
+    def journal(self) -> CoachJournalProvider:
+        self.require()
+        if self._journal is None:
+            raise CapabilityUnavailable(self._blocked("capability_provider_failed"))
+        return self._journal
+
+
     def _selected(self) -> bool:
         profile = booted_profile()
         return profile is not None and COACH_BUNDLE in profile.profile.bundles

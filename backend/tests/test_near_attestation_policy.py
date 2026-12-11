@@ -12,11 +12,14 @@ from hashlib import sha256
 import pytest
 
 from src.model_fabric.near_attestation_policy import (
+    AttestedNearRecipient,
     NearAttestationDenied,
+    NearPreparedWrite,
     VerifiedGpuVerdict,
     VerifiedTdxReport,
     check_gateway_binding,
     check_model_binding,
+    check_prepared_near_write,
 )
 
 
@@ -103,3 +106,59 @@ def test_model_requires_a_passed_gpu_verdict_with_the_same_challenge(quote, gpu)
         _check_model(quote, replace(gpu, overall_passed=False))
     with pytest.raises(NearAttestationDenied, match="near_attestation_gpu_nonce_mismatch"):
         _check_model(quote, replace(gpu, nonce=b"x" * 32))
+
+
+@pytest.fixture
+def write_kwargs():
+    return {
+        "operation_id": "job-attempt",
+        "profile_hash": sha256(b"exact slot profile").hexdigest(),
+        "path": "/chat/completions",
+        "model": MODEL,
+        "no_aliasing": True,
+        "approved_body_sha256": sha256(b"plaintext after approval").digest(),
+        "wire_body": b"encoded wire body from the verified adapter",
+        "routing_key": SIGNER,
+        "observed_gateway_spki": SPKI,
+    }
+
+
+@pytest.fixture
+def prepared(write_kwargs):
+    return NearPreparedWrite(
+        operation_id=write_kwargs["operation_id"],
+        profile_hash=write_kwargs["profile_hash"],
+        path="/chat/completions",
+        recipient=AttestedNearRecipient(model=MODEL, gateway_spki=SPKI, model_key=SIGNER),
+        approved_body_sha256=write_kwargs["approved_body_sha256"],
+        wire_body_sha256=sha256(write_kwargs["wire_body"]).digest(),
+    )
+
+
+def test_prepared_write_accepts_exact_chat_and_embedding_bindings(prepared, write_kwargs):
+    check_prepared_near_write(prepared, **write_kwargs)
+    check_prepared_near_write(
+        replace(prepared, path="/embeddings"), **(write_kwargs | {"path": "/embeddings"})
+    )
+
+
+@pytest.mark.parametrize(
+    ("fields", "code"),
+    [
+        ({"operation_id": "other-attempt"}, "write_binding_mismatch"),
+        ({"profile_hash": "different"}, "write_binding_mismatch"),
+        ({"path": "/embeddings"}, "write_binding_mismatch"),
+        ({"path": "/signature/other-attempt"}, "write_route_invalid"),
+        ({"path": "https://example.test/chat/completions"}, "write_route_invalid"),
+        ({"model": "alias"}, "write_binding_mismatch"),
+        ({"no_aliasing": False}, "write_route_invalid"),
+        ({"observed_gateway_spki": b"x" * 32}, "gateway_peer_mismatch"),
+        ({"routing_key": b"x" * 32}, "model_key_mismatch"),
+        ({"approved_body_sha256": b"x" * 32}, "approved_body_mismatch"),
+        ({"wire_body": b"different encoding"}, "wire_body_mismatch"),
+    ],
+)
+def test_prepared_write_rejects_identity_and_content_changes(prepared, write_kwargs, fields, code):
+    with pytest.raises(NearAttestationDenied) as exc_info:
+        check_prepared_near_write(prepared, **(write_kwargs | fields))
+    assert exc_info.value.code == f"near_attestation_{code}"

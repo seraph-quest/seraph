@@ -35,6 +35,75 @@ class VerifiedGpuVerdict:
 class NearAttestationDenied(ValueError):
     """Stable content-free failure code for the eventual operator projection."""
 
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+@dataclass(frozen=True)
+class AttestedNearRecipient:
+    """Recipient identified by a successfully verified gateway and model."""
+
+    model: str
+    gateway_spki: bytes
+    model_key: bytes
+
+
+@dataclass(frozen=True)
+class NearPreparedWrite:
+    """Per-operation write prepared by the reviewed model-key transport.
+
+    The transport adapter has to establish the mapping from the approved
+    plaintext to these wire bytes. A checksum on ciphertext cannot prove the
+    mapping. No raw plaintext, ciphertext or bearer credential is retained
+    by this local handoff.
+    """
+
+    operation_id: str
+    profile_hash: str
+    path: Literal["/chat/completions", "/embeddings"]
+    recipient: AttestedNearRecipient
+    approved_body_sha256: bytes
+    wire_body_sha256: bytes
+
+
+def check_prepared_near_write(
+    prepared: NearPreparedWrite,
+    *,
+    operation_id: str,
+    profile_hash: str,
+    path: str,
+    model: str,
+    no_aliasing: bool,
+    approved_body_sha256: bytes,
+    wire_body: bytes,
+    routing_key: bytes,
+    observed_gateway_spki: bytes,
+) -> None:
+    """Reject a changed operation, identity or body before any HTTP write."""
+    if path not in ("/chat/completions", "/embeddings") or no_aliasing is not True:
+        raise NearAttestationDenied("near_attestation_write_route_invalid")
+    if (
+        not operation_id
+        or not profile_hash
+        or not model
+        or (operation_id, profile_hash, path, model)
+        != (prepared.operation_id, prepared.profile_hash, prepared.path, prepared.recipient.model)
+    ):
+        raise NearAttestationDenied("near_attestation_write_binding_mismatch")
+    if len(observed_gateway_spki) != 32 or not compare_digest(
+        prepared.recipient.gateway_spki, observed_gateway_spki
+    ):
+        raise NearAttestationDenied("near_attestation_gateway_peer_mismatch")
+    if len(routing_key) != 32 or not compare_digest(prepared.recipient.model_key, routing_key):
+        raise NearAttestationDenied("near_attestation_model_key_mismatch")
+    if len(approved_body_sha256) != 32 or not compare_digest(
+        prepared.approved_body_sha256, approved_body_sha256
+    ):
+        raise NearAttestationDenied("near_attestation_approved_body_mismatch")
+    if not compare_digest(prepared.wire_body_sha256, sha256(wire_body).digest()):
+        raise NearAttestationDenied("near_attestation_wire_body_mismatch")
+
 
 def _check_quote(
     quote: VerifiedTdxReport,

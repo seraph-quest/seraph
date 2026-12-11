@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from inspect import isawaitable
 from contextlib import aclosing, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -551,6 +552,8 @@ class DurableInferenceBrokerMixin:
             if guard is not None:
                 try:
                     reason = guard()
+                    if isawaitable(reason):
+                        reason = await reason
                 except Exception as exc:
                     reason = getattr(exc, "code", None) or "precontact_guard_failed"
                 if reason is not None:

@@ -27,6 +27,7 @@ class CoachTurnInput(_PrivateModel):
     expected_revision: int = Field(ge=0)
     text: str = Field(min_length=1, max_length=12_000)
 
+    pain_intensity: int | None = Field(default=None, ge=1, le=10)
     about_record_id: _Reference | None = None
     about_record_revision: int | None = Field(default=None, ge=1)
 
@@ -58,10 +59,12 @@ class CoachTurnAdoption:
     request: CoachTurnInput
     generated_reply: str
     proposed_record: RecordInput | None
+    operator_opening: bool = False
 
     def output_digest(self) -> str:
         return canonical_digest({
             "reply": self.generated_reply,
+            "operator_opening": self.operator_opening,
             "proposal": self.proposed_record.model_dump(mode="json") if self.proposed_record else None,
         })
 
@@ -79,6 +82,7 @@ class CoachTurnResult(_PrivateModel):
     mode: CoachMode
     reply: str
     proposal: CoachProposal | None = None
+    record_id: _Reference | None = None
 
 
 class CoachConfirmation(_PrivateModel):

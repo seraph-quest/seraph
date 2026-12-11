@@ -29,6 +29,7 @@ from src.coach.conversation_contracts import (
 )
 from src.coach.conversation_modes import CoachMode, record_opening_mode, resolve_mode
 from src.coach.reply_limits import ReplyLimiter
+from src.coach.opening_actions import operator_opening
 from src.coach.journal_contracts import (
     CoachExercise, JournalRecordKind, ManualExerciseInput, PracticeInput, PrincipleOutcomeInput, RecordHistory, RecordInput,
     RecordUpdate, RecordView, RhythmRule, RhythmSettings, RhythmState, ThreadSummary, ThreadView,
@@ -450,7 +451,10 @@ class CoachJournalProvider:
             mode = resolve_mode(
                 request.text, _thread_mode(thread), record_opening_mode(record.type, record.status) if record else None,
             ).turn
-            return CoachTurnContext(mode, _thread_context(thread), about_record_title=record.title if record else None)
+            return CoachTurnContext(
+                CoachMode.CAPTURE if request.pain_intensity is not None else mode,
+                _thread_context(thread), about_record_title=record.title if record else None,
+            )
 
     async def settle_turn(
         self, operator: AuthenticatedOperator, request: CoachTurnInput, generated_reply: str,
@@ -470,11 +474,12 @@ class CoachJournalProvider:
         owner = await _current_owner(db, operator)
         return await self._settle_turn_in_db(
             db, owner, operator, adoption.request, adoption.generated_reply, adoption.proposed_record,
+            authorized_opening=adoption.operator_opening,
         )
 
     async def _settle_turn_in_db(
         self, db: AsyncSession, owner: str, operator: AuthenticatedOperator, request: CoachTurnInput,
-        generated_reply: str, proposed_record: RecordInput | None,
+        generated_reply: str, proposed_record: RecordInput | None, *, authorized_opening: bool = False,
     ) -> CoachTurnResult:
         replay = await _turn_replay(db, owner, request)
         if replay is not None:
@@ -507,15 +512,28 @@ class CoachJournalProvider:
                 messages=transcript, mode=mode.sticky, created_at=now, updated_at=now,
                 about_record=record.id if record else None,
             )
-            db.add(CoachJournalItem(
+            row = CoachJournalItem(
                 owner_identity_id=owner, collection="threads", item_key=request.thread_id,
                 document_json=new.model_dump_json(),
-            ))
+            )
+            db.add(row)
         else:
             row.document_json = thread.model_copy(update={
                 "messages": transcript, "mode": mode.sticky, "updated_at": now,
             }).model_dump_json()
             row.revision = revision
+        saved_record_id = None
+        if authorized_opening:
+            opening = operator_opening(request, mode.turn)
+            if opening is None or opening.reply != reply or proposed_record is not None:
+                raise CoachImportConflict("coach_opening_action_changed")
+            saved = _insert_record(db, owner, opening.record, thread_id=request.thread_id)
+            saved_record_id = saved.record.id
+            messages[-1]["parts"].append({"type": "coach-record", "record_id": saved_record_id})
+            updated = KeelThread.model_validate_json(row.document_json).model_copy(update={
+                "messages": json.dumps(messages, ensure_ascii=False, separators=(",", ":")),
+            })
+            row.document_json = updated.model_dump_json()
         confirmation = None
         request_digest = canonical_digest(request.model_dump(mode="json"))
         if proposed_record is not None:
@@ -537,7 +555,7 @@ class CoachJournalProvider:
             )
         result = CoachTurnResult(
             thread_id=request.thread_id, revision=revision, mode=mode.sticky,
-            message_id=request.message_id, reply=reply, proposal=confirmation,
+            message_id=request.message_id, reply=reply, proposal=confirmation, record_id=saved_record_id,
         )
         db.add(CoachJournalItem(
             owner_identity_id=owner, collection="conversation_turns", item_key=_message_key(request.thread_id, request.message_id),

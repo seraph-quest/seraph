@@ -79,7 +79,7 @@ async def test_coach_own_server_route_runs_once_and_confirms_exact_proposal(
                 ) as client:
                     command = {
                         "thread_id": "private-coach-thread", "message_id": "first-message", "expected_revision": 0,
-                        "text": "If meetings overrun, then protect one hour.",
+                        "text": "Turn this into a principle. When meetings overrun, I will protect one hour.",
                     }
                     status = await client.get("/api/coach/conversation/status")
                     assert status.json() == {"available": True, "reason": None, "privacy": "own_server"}, status.text
@@ -111,6 +111,25 @@ async def test_coach_own_server_route_runs_once_and_confirms_exact_proposal(
                     }
                     assert "And what else?" not in thread.text
                     assert command["text"] not in (await client.get("/api/sessions")).text
+                    for message_id, text, intensity, record_type, confirmed_flag in (
+                        ("direct-pain", "What hurt about missing the train.", 6, "pain", 1),
+                        ("direct-rule", "If meetings overrun, then protect one hour.", None, "principle", 0),
+                    ):
+                        body = {
+                            "thread_id": message_id, "message_id": message_id,
+                            "expected_revision": 0, "text": text,
+                        }
+                        if intensity is not None:
+                            body["pain_intensity"] = intensity
+                        recorded = await client.post("/api/coach/conversation/turns", json=body)
+                        assert recorded.status_code == 200, recorded.text
+                        record_id = recorded.json()["record_id"]
+                        assert record_id and recorded.json()["proposal"] is None
+                        result_record = await client.get(f"/api/coach/journal/records/{record_id}")
+                        assert result_record.json()["type"] == record_type
+                        assert result_record.json()["confirmed"] == confirmed_flag
+                        assert (await client.post("/api/coach/conversation/turns", json=body)).json() == recorded.json()
+                    assert len([request for request in server.requests if request.method == "POST"]) == 1
             finally:
                 await seam.detach()
     finally:

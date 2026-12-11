@@ -21,6 +21,7 @@ from src.coach.conversation_modes import CoachMode
 from src.coach.journal import CoachImportConflict
 from src.coach.journal_contracts import RecordInput
 from src.coach.preset import RUNTIME_PATH
+from src.coach.opening_actions import operator_opening
 from src.model_fabric.configuration import effective_workload_policy
 from src.model_fabric.contracts import NEAR_TEE_PROVIDER_KIND, OWN_SERVER_PROVIDER_KIND
 from src.runtime_plugins.agent_turns import LOOP_NAMES, CordisTurn, TurnBlocked
@@ -208,8 +209,8 @@ async def run_conversation(operator: AuthenticatedOperator, request: CoachTurnIn
     prior = await journal.prepare_turn(operator, request)
     if prior.replay is not None:
         return prior.replay
-    reason = _provider_reason()
-    if reason:
+    opening = operator_opening(request, prior.mode)
+    if opening is None and (reason := _provider_reason()):
         raise TurnBlocked(reason)
     timeout = direct_chat_turn_timeout()
     turn, _ = await CordisTurn.admit(
@@ -225,9 +226,12 @@ async def run_conversation(operator: AuthenticatedOperator, request: CoachTurnIn
     reason = "coach_turn_interrupted"
     try:
         async with asyncio.timeout(timeout):
-            raw = await _generate(operator, turn, prior, request.text)
-            result = _parse_reply(raw, prior, request.text)
-            adoption = CoachTurnAdoption(request, result.reply, result.proposal)
+            if opening is not None:
+                adoption = CoachTurnAdoption(request, opening.reply, None, operator_opening=True)
+            else:
+                raw = await _generate(operator, turn, prior, request.text)
+                result = _parse_reply(raw, prior, request.text)
+                adoption = CoachTurnAdoption(request, result.reply, result.proposal)
             await turn.decide("final_answer", step_index=1, output_digest=adoption.output_digest())
             settled = await turn.settle("succeeded", coach_adoption=adoption)
             if not settled:

@@ -272,3 +272,22 @@ def test_coach_role_requires_its_bound_native_branch_before_a_cordis_step() -> N
     with pytest.raises(NativeServiceBlocked, match="native_turn_candidate_invalid"):
         malformed = {**candidate, "projection": {**projection, "preset_digest": "0" * 64}}
         validate_step_candidate(malformed, coach=True)
+
+
+def test_explicit_coach_openings_use_operator_text_and_never_model_invention():
+    from src.coach.conversation_contracts import CoachTurnInput
+    from src.coach.opening_actions import operator_opening
+
+    request = CoachTurnInput(
+        thread_id="thread", message_id="request", expected_revision=0, text="I missed the train.", pain_intensity=7,
+    )
+    pain = operator_opening(request, CoachMode.CAPTURE)
+    assert pain is not None and pain.record.data == {"what_happened": "I missed the train.", "intensity": 7}
+    rule_request = CoachTurnInput(
+        thread_id="thread", message_id="second", expected_revision=1,
+        text="If my meetings overrun, then protect one hour.",
+    )
+    rule = operator_opening(rule_request, CoachMode.PRINCIPLE)
+    assert rule is not None
+    assert rule.record.data == {"if_trigger": "my meetings overrun", "then_action": "protect one hour"}
+    assert operator_opening(rule_request, CoachMode.DECIDE) is None

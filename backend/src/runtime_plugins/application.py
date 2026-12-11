@@ -283,6 +283,7 @@ async def _management_only_services(cause: str):
     from src.runtime_plugins.adapters import adapter_gate
     from src.runtime_plugins.browser_seam import browser_seam
     from src.runtime_plugins.calendar_seam import calendar_seam
+    from src.runtime_plugins.coach_seam import coach_seam
     from src.runtime_plugins.connectors_seam import connectors_seam
     from src.runtime_plugins.documents import documents_seam
     from src.runtime_plugins.external_adapters import external_adapters_seam
@@ -297,7 +298,7 @@ async def _management_only_services(cause: str):
 
     reason = management_only_reason(cause)
     seams = (browser_seam, documents_seam, sandbox_seam, repository_seam, external_adapters_seam, mail_seam,
-             calendar_seam, github_seam, connectors_seam)
+             calendar_seam, github_seam, connectors_seam, coach_seam)
     adapter_gate.begin(declined=reason)
     for seam in seams:
         seam.begin(reason)
@@ -565,6 +566,8 @@ async def _full_services(app: FastAPI):
                 # #1309: the connector SDK seam (no provider and no admission yet).
                 from src.runtime_plugins.connectors_seam import connectors_seam
                 connectors_seam.begin()
+                from src.runtime_plugins.coach_seam import coach_seam
+                coach_seam.begin()
                 try:
                     # Optional native owners remain inside the current Python lifecycle.
                     try:
@@ -750,6 +753,9 @@ async def _full_services(app: FastAPI):
                                 seam_status.get("reason"))
                     except Exception:
                         logging.getLogger(__name__).exception("Connectors capability seam unavailable")
+                    # #1471: selection alone is inert until the reviewed Coach plugin proves this boot.
+                    await coach_seam.attach(cordis_host, bundles=None if booted is None else booted.profile.bundles,
+                                            audit=booted is not None and coach_seam.bundle in booted.profile.bundles)
                     # #1360: the initial observer context refresh runs once the adapter gate and
                     # every capability seam have attached, so seraph.observer.v1 (and, for the
                     # calendar context source, seraph.calendar.v1) decide it; it is never
@@ -812,7 +818,11 @@ async def _full_services(app: FastAPI):
                     finally:
                         # #1309: the connector SDK seam, attached last, is detached last.
                         from src.runtime_plugins.connectors_seam import connectors_seam
-                        await connectors_seam.detach()
+                        try:
+                            await connectors_seam.detach()
+                        finally:
+                            from src.runtime_plugins.coach_seam import coach_seam
+                            await coach_seam.detach()
         from src.model_fabric.near_tee_catalog import near_tee_catalog_refresher
         await near_tee_catalog_refresher.stop()
         from src.operator.home_projection import home_projection

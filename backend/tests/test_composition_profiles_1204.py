@@ -60,7 +60,8 @@ def _write_patch(workspace: Path, rows, *, mode=0o600) -> Path:
 def test_the_bundle_catalogue_is_the_adr_table_and_every_domain_has_one_bundle():
     assert [bundle.name for bundle in BUNDLES] == [
         "seraph-trust", "seraph-agent", "seraph-models", "seraph-capabilities", "seraph-domains",
-        "seraph-lifecycle", "seraph-cockpit", "seraph-channels", "seraph-edge", "seraph-headless"]
+        "seraph-lifecycle", "seraph-cockpit", "seraph-channels", "seraph-edge", "seraph-headless",
+        "seraph-coach"]
     assert [bundle.kind for bundle in BUNDLES][:6] == ["trust", *["core"] * 5]
     assert {domain for bundle in BUNDLES for domain in bundle.domains} == set(DOMAINS) == set(DOMAIN_BUNDLES)
     # Of the app bundles only seraph-cockpit carries domain rows: its interface domains (#1208).

@@ -683,6 +683,10 @@ OWNERS = (*OWNERS,
         f"{_LS}connectors_seam.begin]": "lifespan_step",
         f"{_LS}connectors_seam.attach]": "lifespan_step",
         f"{_LS}connectors_seam.detach]": "lifespan_step"}),
+    *_owned("seraph.coach.v1", "seraph-coach", {
+        f"{_LS}coach_seam.begin]": "lifespan_step",
+        f"{_LS}coach_seam.attach]": "lifespan_step",
+        f"{_LS}coach_seam.detach]": "lifespan_step"}),
 )
 
 GAPS: tuple[Gap, ...] = ()

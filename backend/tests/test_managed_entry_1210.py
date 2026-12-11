@@ -437,18 +437,19 @@ def test_droppable_bundles_agree_with_the_trust_table_and_the_child():
 @needs_runtime
 def test_only_a_profile_that_drops_a_bundle_changes_the_composition():
     reviewed = reviewed_composition(node_path=Path(support.NODE))
-    assert scoped_composition(reviewed, None) is reviewed
+    default = scoped_composition(reviewed, None)
+    assert default.dropped == ("seraph-coach",)
     for name in ("local", "prod"):
-        assert scoped_composition(reviewed, PROFILES[name].bundles) is reviewed
+        assert scoped_composition(reviewed, PROFILES[name].bundles) == default
     headless = scoped_composition(reviewed, PROFILES["headless"].bundles)
-    dropped = {"seraph.settings.v1", "seraph.http.v1", "seraph.websocket.v1", "seraph.observer.v1"}
-    assert headless.dropped == ("seraph-cockpit", "seraph-edge")
+    dropped = {"seraph.settings.v1", "seraph.http.v1", "seraph.websocket.v1", "seraph.observer.v1", "seraph.coach.v1"}
+    assert headless.dropped == ("seraph-cockpit", "seraph-edge", "seraph-coach")
     assert [spec["id"] for spec in headless.profile["plugins"]] == [
         spec["id"] for spec in reviewed.profile["plugins"] if spec["id"] not in dropped]
     assert set(headless.plugin_digests) == set(reviewed.plugin_digests) - dropped
     assert headless.composition_digest != reviewed.composition_digest
     assert headless.package_digest == reviewed.package_digest
-    assert headless.child_argv[-1] == "--drop=seraph-cockpit,seraph-edge" and len(reviewed.child_argv) == 2
+    assert headless.child_argv[-1] == "--drop=seraph-cockpit,seraph-edge,seraph-coach" and len(reviewed.child_argv) == 2
 
 
 @needs_runtime

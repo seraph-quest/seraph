@@ -1,5 +1,6 @@
 """Fixture schema and values use Keel b3fbfe8's logical journal columns."""
 
+import json
 import sqlite3
 from contextlib import closing
 
@@ -222,7 +223,13 @@ async def test_import_replay_and_read_respect_private_owner_and_link_one_goal(ke
         link = await session.get(CoachJournalItem, (operator.operator_identity_id, "goal_import_links", "gl_1"))
         assert link.goal_id == goals[0].id and link.deleted_at == 44
         rows = list((await session.execute(select(CoachJournalItem))).scalars())
-        assert len(rows) == sum(snapshot.import_counts().values())
+        restored = {name: [] for name in keel_tables}
+        for row in rows:
+            table = "records" if row.collection == "goal_import_links" else row.collection
+            restored[table].append(json.loads(row.document_json))
+        for table, records in restored.items():
+            key = "key" if table == "kv" else "id"
+            assert sorted(records, key=lambda row: row[key]) == sorted(keel_tables[table], key=lambda row: row[key])
 
 
 async def test_goal_provider_failure_leaves_no_partial_import(keel_tables, coach_owners):
@@ -787,6 +794,27 @@ async def test_imported_goal_restore_recovers_only_a_revoked_root_of_the_same_id
     with pytest.raises(GoalOwnershipConflict, match="coach_goal_recovery_requires_review"):
         await journal.restore_trash(current, trashed.collection, trashed.document.id, revision=trashed.revision)
     await revoke_session(original.session_id)
+
+    for attribute, unsafe in (("proactive_enabled", True), ("goal_programmes_json", '{"active":[]}')):
+        async with get_session() as session:
+            goal = await session.scalar(select(Goal))
+            previous = getattr(goal, attribute)
+            setattr(goal, attribute, unsafe)
+        with pytest.raises(GoalOwnershipConflict, match="coach_goal_recovery_requires_review"):
+            await journal.restore_trash(current, trashed.collection, trashed.document.id, revision=trashed.revision)
+        async with get_session() as session:
+            goal = await session.scalar(select(Goal))
+            setattr(goal, attribute, previous)
+    async with get_session() as session:
+        goal = await session.scalar(select(Goal))
+        child = Goal(title="Child from original Goals scope", parent_id=goal.id,
+                     owner_session_id=original.session_id, owner_principal_id=original.principal.principal_id)
+        session.add(child)
+        child_id = child.id
+    with pytest.raises(GoalOwnershipConflict, match="coach_goal_recovery_requires_review"):
+        await journal.restore_trash(current, trashed.collection, trashed.document.id, revision=trashed.revision)
+    async with get_session() as session:
+        await session.delete(await session.get(Goal, child_id))
 
     restored = await journal.restore_trash(current, trashed.collection, trashed.document.id, revision=trashed.revision)
     assert restored.status == "done"

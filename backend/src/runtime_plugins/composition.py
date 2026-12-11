@@ -99,6 +99,8 @@ BUILD_FILES = (
     'src/plugins/observer/index.ts',
     'src/contracts/channels.ts',
     'src/plugins/channels/index.ts',
+    'src/contracts/coach.ts',
+    'src/plugins/coach/index.ts',
     'src/contracts/documents.ts',
     'src/plugins/documents/index.ts',
     'src/contracts/sandbox.ts',
@@ -186,6 +188,8 @@ BUILD_FILES = (
     'dist/src/plugins/observer/index.js',
     'dist/src/contracts/channels.js',
     'dist/src/plugins/channels/index.js',
+    'dist/src/contracts/coach.js',
+    'dist/src/plugins/coach/index.js',
     'dist/src/contracts/documents.js',
     'dist/src/plugins/documents/index.js',
     'dist/src/contracts/sandbox.js',
@@ -214,7 +218,8 @@ KNOWN_PLUGINS = (KNOWN_PLUGIN, 'seraph.state.v1', 'seraph.authority.v1', 'seraph
                  'seraph.mail.v1',
                  'seraph.calendar.v1',
                  'seraph.github.v1',
-                 'seraph.connectors.v1')
+                 'seraph.connectors.v1',
+                 'seraph.coach.v1')
 
 
 # Python always hosts state, authority and audit (#1024); their facades and the
@@ -224,6 +229,7 @@ MANDATORY_PLUGINS = (KNOWN_PLUGIN, 'seraph.state.v1', 'seraph.authority.v1', 'se
 # and runtime_plugins.worker.DEPENDENCIES); a profile can neither add nor drop one.
 PLUGIN_DEPENDENCIES: dict[str, tuple[str, ...]] = {
     'seraph.authority.v1': ('seraph.state.v1',),
+    'seraph.coach.v1': ('seraph.state.v1', 'seraph.authority.v1', 'seraph.audit.v1', 'seraph.goals.v1'),
     'seraph.audit.v1': ('seraph.state.v1',),
     'seraph.tasks.v1': ('seraph.state.v1', 'seraph.authority.v1'),
     'seraph.goals.v1': ('seraph.state.v1', 'seraph.authority.v1'),
@@ -258,6 +264,7 @@ DROPPABLE_BUNDLES: dict[str, tuple[str, ...]] = {
     "seraph-cockpit": ("seraph.settings.v1", "seraph.http.v1", "seraph.websocket.v1"),
     "seraph-channels": ("seraph.channels.v1",),
     "seraph-edge": ("seraph.observer.v1",),
+    "seraph-coach": ("seraph.coach.v1",),
 }
 
 
@@ -350,7 +357,9 @@ def validate_profile(value: Any, *, root: Path = PACKAGE_ROOT) -> dict[str, Any]
             position = KNOWN_PLUGINS.index(spec["id"], cursor)
         except ValueError as exc:
             raise ProtocolError("unknown or invalid plugin") from exc
-        if (type(spec["required"]) is not bool or type(spec["dependencies"]) is not list
+        if (type(spec["required"]) is not bool
+                or (spec["id"] == "seraph.coach.v1" and spec["required"])
+                or type(spec["dependencies"]) is not list
                 or spec["dependencies"] != list(PLUGIN_DEPENDENCIES.get(spec["id"], ()))):
             raise ProtocolError("unknown or invalid plugin")
         cursor = position + 1
@@ -557,14 +566,16 @@ def reviewed_composition(*, node_path: Path | None = None, root: Path = PACKAGE_
 
 
 def scoped_composition(reviewed: ReviewedComposition, bundles: tuple[str, ...] | None) -> ReviewedComposition:
-    """The reviewed package composed for a profile's selected ``bundles``; ``None`` is the whole profile.
+    """The reviewed package composed for a profile's selected ``bundles``; ``None`` drops all opt-in bundles.
 
     The child gets the dropped bundles in its argv and derives the same scoped
     profile and digest from the same reviewed files, so it neither composes nor
     answers for an interface the profile leaves out. Selecting every bundle is
     exactly the unscoped composition.
     """
-    dropped = () if bundles is None else tuple(name for name in DROPPABLE_BUNDLES if name not in bundles)
+    from .profiles import OPT_IN_BUNDLES
+    dropped = tuple(name for name in DROPPABLE_BUNDLES
+                    if (name in OPT_IN_BUNDLES if bundles is None else name not in bundles))
     if not dropped:
         return reviewed
     removed = {identifier for name in dropped for identifier in DROPPABLE_BUNDLES[name]}

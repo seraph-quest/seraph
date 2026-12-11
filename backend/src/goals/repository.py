@@ -1,13 +1,16 @@
 import logging
 import json
 import uuid
-from datetime import datetime, timezone
+from contextlib import nullcontext
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 from sqlalchemy import delete, update
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlmodel import select, col
 
+from src.auth.service import AuthenticatedOperator
 from src.db.engine import get_session
 from src.db.session_refs import ensure_sessions_exist
 from src.db.models import (
@@ -21,7 +24,7 @@ from src.db.models import (
     StrategyDelta,
     WorkflowRunState,
 )
-from src.goals.contracts import GoalAdmissionBudget, GoalSuccessCriterion
+from src.goals.contracts import CoachGoalRestoreGrant, CoachGoalWriteGrant, GoalAdmissionBudget, GoalSuccessCriterion
 
 logger = logging.getLogger(__name__)
 
@@ -157,6 +160,8 @@ class GoalRepository:
         admission_budget: GoalAdmissionBudget | dict | None = None,
         setup_goal_id: str | None = None,
         setup_permission_event: AuditEvent | None = None,
+        *,
+        db: AsyncSession | None = None,
     ) -> Goal:
         if level not in _VALID_LEVELS:
             raise ValueError(f"Invalid level '{level}'. Must be one of: {_VALID_LEVELS}")
@@ -173,7 +178,7 @@ class GoalRepository:
             owner_principal_id,
             owner_session_id,
         )
-        async with get_session() as db:
+        async with (get_session() if db is None else nullcontext(db)) as db:
             goal_id = setup_goal_id or uuid.uuid4().hex[:8]
 
             # Build materialized path
@@ -237,6 +242,118 @@ class GoalRepository:
             db.add(goal)
             await db.flush()
             return goal
+
+    async def _require_coach_goals(
+        self, db: AsyncSession, operator: AuthenticatedOperator,
+        grant: CoachGoalWriteGrant | CoachGoalRestoreGrant,
+    ) -> None:
+        from src.auth.ownership import require_current_operator_identity
+        from src.runtime_plugins.ownership import inventory
+        from src.security.trust_contract import AuthorityGrant, PrincipalType
+
+        if not db.in_transaction():
+            raise GoalOwnershipConflict("coach_goal_transaction_required")
+        current_goals = (await inventory(db)).get("seraph.goals.v1")
+        if current_goals is None or current_goals.state != "ready":
+            raise GoalOwnershipConflict("coach_goal_provider_unavailable")
+        identity = await require_current_operator_identity(db, operator)
+        if (
+            operator.session_id != grant.operator_session_id
+            or operator.principal.principal_id != grant.principal_id
+            or identity.id != grant.owner_identity_id
+            or operator.principal.principal_type is not PrincipalType.OPERATOR
+            or AuthorityGrant.CAPABILITY_EXECUTE not in operator.principal.grants
+        ):
+            raise GoalOwnershipConflict("coach_goal_write_grant_not_current")
+
+    async def import_coach_goals(
+        self, db: AsyncSession, operator: AuthenticatedOperator, grant: CoachGoalWriteGrant,
+    ) -> dict[str, str]:
+        """Write only the exact Goal batch authorized for this local Coach import."""
+        await self._require_coach_goals(db, operator, grant)
+        epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+        def from_milliseconds(value: int) -> datetime:
+            try:
+                return epoch + timedelta(milliseconds=value)
+            except OverflowError:
+                raise GoalOwnershipConflict("coach_keel_goal_timestamp_invalid") from None
+
+        links = {}
+        for source in grant.goals:
+            if source.source_id in links:
+                raise GoalOwnershipConflict("coach_goal_write_grant_duplicate")
+            due_date = from_milliseconds(source.due_at) if source.due_at is not None else None
+            goal = await self.create(
+                title=source.title,
+                due_date=due_date,
+                owner_principal_id=grant.principal_id,
+                owner_session_id=grant.operator_session_id,
+                db=db,
+            )
+            goal.status = source.status
+            goal.created_at = from_milliseconds(source.created_at)
+            goal.updated_at = from_milliseconds(source.updated_at)
+            links[source.source_id] = goal.id
+        return links
+
+    async def restore_coach_goal(
+        self, db: AsyncSession, operator: AuthenticatedOperator, grant: CoachGoalRestoreGrant,
+    ) -> tuple[str, int]:
+        """Restore an unchanged linked Goal without adopting historical owner authority."""
+        from src.auth.ownership import fresh_work_goal_for_restore
+        from src.db.coach_models import CoachJournalItem
+        from src.runtime_plugins.coach_seam import require_current
+        from src.utils.clock import get_clock
+
+        await self._require_coach_goals(db, operator, grant)
+        await require_current(db)
+        # Check only the persisted linkage metadata, never the Keel document.
+        link = await db.scalar(select(CoachJournalItem.item_key).where(
+            CoachJournalItem.owner_identity_id == grant.owner_identity_id,
+            CoachJournalItem.collection == "goal_import_links",
+            CoachJournalItem.item_key == grant.source_id,
+            CoachJournalItem.goal_id == grant.goal_id,
+            CoachJournalItem.revision == grant.expected_link_revision,
+            CoachJournalItem.goal_revision == grant.expected_revision,
+            CoachJournalItem.deleted_at.is_not(None),
+        ))
+        if link is None:
+            raise GoalOwnershipConflict("coach_goal_link_not_current")
+        goal = await db.get(Goal, grant.goal_id)
+        if goal is None:
+            raise GoalOwnershipConflict("coach_goal_link_not_current")
+        if goal.revision != grant.expected_revision or goal.status != GoalStatus.abandoned:
+            raise GoalOwnershipConflict("coach_goal_link_changed")
+        if _owner_pair(goal) != (grant.principal_id, grant.operator_session_id):
+            if grant.recovery_id is None:
+                raise GoalOwnershipConflict("coach_goal_fresh_work_required")
+            current_id = await fresh_work_goal_for_restore(db, operator, grant.recovery_id, goal.id)
+            current = await db.get(Goal, current_id) if current_id else None
+            if (
+                current is None
+                or _owner_pair(current) != (grant.principal_id, grant.operator_session_id)
+                or current.revision != 1
+                or current.status != GoalStatus.active
+                or current.parent_id is not None
+                or current.proactive_enabled
+                or current.admission_budget_json is not None
+                or current.guardian_policy_json is not None
+                or current.goal_programmes_json is not None
+            ):
+                raise GoalOwnershipConflict("coach_goal_fresh_work_not_current")
+            db.add(AuditEvent(
+                actor=grant.principal_id,
+                event_type="coach_import_goal_link_recovered",
+                summary="Linked a current fresh Goal to the imported journal",
+                details_json=json.dumps({"source_goal_id": goal.id, "goal_id": current.id}),
+            ))
+            current.due_date = goal.due_date
+            goal = current
+        goal.status = grant.status
+        goal.revision += 1
+        goal.updated_at = get_clock().now(timezone.utc)
+        return goal.id, goal.revision
 
     async def get(self, goal_id: str) -> Optional[Goal]:
         async with get_session() as db:

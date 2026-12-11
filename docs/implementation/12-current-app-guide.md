@@ -1374,6 +1374,81 @@ dev-only and refused for `-e prod` before any env file is read; production
 reads the status route. A Cordis host snapshot that fails is reported as
 kernel `state: "unavailable"` in the live dump instead of failing the route.
 
+### Optional Coach bundle (#1471)
+
+The reviewed `seraph-coach` bundle is off by default in every profile. To select
+it, add the following row to the existing `rows` list in the workspace's
+`composition.patch.json`, then restart through the normal managed lifecycle.
+
+```json
+{"id": "seraph.coach.v1#enabled", "value": true}
+```
+
+A missing row or `false` leaves Coach off on the next start. Keep the patch's
+existing schema and other rows. No environment flag or profile patch can select
+Coach. Selection starts its reviewed service and grants no data access,
+consent or inference. Journal and conversation features are tracked under
+[the Coach epic](https://github.com/seraph-quest/seraph/issues/1470).
+
+The authenticated composition dump shows the selected state, its source and the
+reviewed plugin identity. `/api/runtime/status` checks the running plugin and
+reports the Coach readiness seam. The dev offline dump shows what
+the next start will select. The first enabled start moves only the Coach owner
+after the Cordis tree proves it. Turning Coach off leaves its stored state and
+owner epoch in place. The readiness seam refuses access while off, during
+management-only startup, or if the reviewed plugin or canonical state provider
+is unavailable. See [ADR-041](./decisions/041-opt-in-bundles-and-coach-service.md).
+
+### Coach journal and Keel import (#1473)
+
+The selected Cordis Coach service attaches a retained Python journal provider.
+The HTTP routes project that service. The provider rechecks the exact owner
+epoch and current operator credential inside the canonical transaction at every
+read or effect. When Coach is off, the journal has no serving path. The
+canonical database and its ordinary backup and restore retain the journal.
+
+Import takes one standalone SQLite export. A raw WAL-mode database can omit
+rows that still live in its write-ahead log. Make an export with SQLite
+`VACUUM INTO` from a read-only source connection. Keep the export private.
+Send its bytes to the authenticated
+`POST /api/coach/journal/import-keel` endpoint as
+`application/octet-stream`. The response counts imported rows by kind. The
+same logical export replays as a no-op, leaving any later journal edits intact.
+The import refuses a different export for the same owner. It opens
+the input in memory and never writes to the Keel file.
+
+| Keel table | Canonical destination and field mapping |
+| --- | --- |
+| `threads` | Private thread retains `id`, `title`, the original messages JSON text, `created_at`, `updated_at`, `mode`, `about_record` and `deleted_at`. |
+| `records` | Private record retains `id`, `type`, `title`, `status`, the original data JSON text, `confirmed`, `thread_id`, `due_at`, `created_at`, `updated_at` and `deleted_at`. A `goal` is created through Goals with the same title, dates and projected status, with proactive execution off. Its original fields remain private import metadata on a link to that Goal. A deleted source Goal imports as abandoned. |
+| `principle_outcomes` | Private outcome retains `id`, `principle_id`, `worked`, `note`, `thread_id` and `created_at`. |
+| `practice` | Private practice retains `id`, `record_id`, `kind`, `note`, `thread_id` and `created_at`. |
+| `activity` | Private activity retains `id`, `exercise`, `day`, `at`, `record_id` and `thread_id`. |
+| `kv` | Private settings retain each `key` and original `value`, including rhythms, rest days, snoozes, check-in marks, weekly completion and the stored speech vocabulary. The vocabulary has no runtime use. |
+| `records_fts` | Derived search rows are rebuilt in the private Coach index from live journal records. |
+
+A private full-text search takes its query in a POST body and returns only
+active records owned by the current operator. The journal keeps manual records,
+practice and principle outcomes with the same owner scope. Its activity shows
+completed exercises and its rhythm settings hold the operator's daily, weekly
+and rest-day choices. Drafts remain drafts until
+kept. Calibration counts kept and reviewed decisions with a recorded
+confidence and outcome, and shows the score after ten such reviews.
+
+Trashing or discarding a record keeps it available for undo. Restore and
+permanent deletion apply only to the exact Trash revision. Restoring a deleted
+imported Goal uses the Goals service and refuses an independently changed Goal.
+For an earlier login root, explicitly select the historical Goal in the
+ownership recovery flow and create fresh work. Supply that recovery receipt
+when restoring the journal link. The new current Goal receives the link, and
+the historical Goal and authority remain unchanged. Purging the private link
+leaves the ordinary Goal in place. Permanent delete and Empty Trash require
+explicit confirmation. Empty Trash also requires the exact set shown to the
+operator. With the managed scheduler
+enabled, the selected Coach provider checks Trash hourly. The default retention
+is 30 days, and the operator can change it or select never. Turning Coach off
+stops access and its retention job.
+
 ### Bundles, named profiles and the patch layer (#1204)
 
 This is A3.3 slice 1 (#1026) of ADR-036 §4/§6. It is part of the composition
@@ -1382,14 +1457,14 @@ catalogues:
 - **Bundles** (`BUNDLES`): `seraph-trust` (pinned), then the core bundles
   `seraph-agent`, `seraph-models`, `seraph-capabilities`, `seraph-domains` and
   `seraph-lifecycle`, which carry today's domain rows (`trust.DOMAIN_BUNDLES`).
-  Last come the app bundles `seraph-cockpit`, `seraph-channels`, `seraph-edge` and
-  `seraph-headless`, which have no domain rows yet.
+  Then come the app bundles `seraph-cockpit`, `seraph-channels`, `seraph-edge` and
+  `seraph-headless`, and the opt-in bundle `seraph-coach`.
 - **Profiles** (`PROFILES`):
 
   | Profile | Bundles | `DEPLOYMENT_ENVIRONMENT` | Env file |
   | --- | --- | --- | --- |
-  | `local` | all but `seraph-headless` | any non-production value (as auth and the worker accept) | `.env.dev` |
-  | `prod` | all but `seraph-headless` | `production` | `.env.prod` |
+  | `local` | trust, core, cockpit, channels and edge | any non-production value (as auth and the worker accept) | `.env.dev` |
+  | `prod` | trust, core, cockpit, channels and edge | `production` | `.env.prod` |
   | `headless` | trust, core, `seraph-channels`, `seraph-headless` | either | either |
 
   `COMPOSITION_PROFILE` selects one. Empty derives it: `production` gives

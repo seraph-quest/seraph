@@ -8,6 +8,7 @@ from sqlalchemy import event as sa_event
 from sqlalchemy.orm import Session as OrmSession
 from sqlmodel import Field, SQLModel, Relationship
 from src.browser.forgejo_forms import EMPTY_FORM_PROFILES as _FORGEJO_EMPTY_FORM_PROFILES
+from src.db import coach_models as _coach_models  # noqa: F401 - canonical table registration
 
 
 # ─── Enums ────────────────────────────────────────────────

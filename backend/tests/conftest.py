@@ -51,7 +51,7 @@ from config.settings import settings
 # ``create_all`` creates only the tables whose models are already imported, so
 # without this a table's presence depended on which test imported it first.
 # ``test_hermetic_test_inputs`` keeps this list equal to the table owners in src.
-TABLE_MODEL_MODULES = ("src.db.models", "src.db.task_method_models")
+TABLE_MODEL_MODULES = ("src.db.models", "src.db.task_method_models", "src.db.coach_models")
 for _module in TABLE_MODEL_MODULES:
     importlib.import_module(_module)
 # Register every capability seam before any test snapshots the registry (#1390).
@@ -69,6 +69,7 @@ CAPABILITY_SEAM_MODULES = (
     "src.runtime_plugins.calendar_seam",
     "src.runtime_plugins.github_seam",
     "src.runtime_plugins.connectors_seam",
+    "src.runtime_plugins.coach_seam",
 )
 for _module in CAPABILITY_SEAM_MODULES:
     importlib.import_module(_module)

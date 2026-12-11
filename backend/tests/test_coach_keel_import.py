@@ -10,8 +10,9 @@ from src.coach.keel_import import decode_keel_snapshot
 
 
 @pytest.fixture
-def keel_tables(tmp_path):
-    with closing(sqlite3.connect(tmp_path / "keel-fixture.db")) as source:
+def keel_file(tmp_path):
+    path = tmp_path / "keel-fixture.db"
+    with closing(sqlite3.connect(path)) as source:
         source.row_factory = sqlite3.Row
         source.executescript(
             """
@@ -70,6 +71,14 @@ def keel_tables(tmp_path):
                 )
             ],
         )
+        source.commit()
+    return path
+
+
+@pytest.fixture
+def keel_tables(keel_file):
+    with closing(sqlite3.connect(keel_file)) as source:
+        source.row_factory = sqlite3.Row
         return {
             table: [dict(row) for row in source.execute(f"SELECT * FROM {table}")]
             for table in ("threads", "records", "principle_outcomes", "practice", "activity", "kv")
@@ -130,3 +139,140 @@ def test_refuses_duplicate_source_identity(keel_tables):
 
     with pytest.raises(ValidationError, match="duplicate ids"):
         decode_keel_snapshot(keel_tables)
+
+
+@pytest.fixture
+async def coach_owners(db, monkeypatch):
+    from datetime import UTC, datetime
+
+    from src.auth.service import authenticate_principal
+    from src.db.engine import get_session
+    from src.db.models import OperatorIdentity, OperatorSession, RuntimeCompositionState
+    from src.runtime_plugins.capability_seams import SeamActivation
+    from src.runtime_plugins.coach_seam import coach_seam
+    from src.runtime_plugins.ownership import DOMAIN_PROVIDERS, legacy_composition_digest
+    from src.runtime_plugins.trust import COACH_DOMAIN
+
+    activation = SeamActivation(COACH_DOMAIN, "cordis", 2, "c" * 64, DOMAIN_PROVIDERS[COACH_DOMAIN], "boot")
+    monkeypatch.setattr(coach_seam, "evaluate", lambda: None)
+    monkeypatch.setattr(coach_seam, "activation", activation)
+    principal_ids = []
+    async with get_session() as session:
+        session.add(RuntimeCompositionState(
+            runtime_domain=COACH_DOMAIN,
+            owner_kind=activation.owner_kind,
+            epoch=activation.epoch,
+            composition_digest=activation.composition_digest,
+            state="ready",
+            provider=activation.provider,
+        ))
+        session.add(RuntimeCompositionState(
+            runtime_domain="seraph.goals.v1",
+            owner_kind="legacy",
+            epoch=1,
+            composition_digest=legacy_composition_digest("seraph.goals.v1"),
+            state="ready",
+            provider=DOMAIN_PROVIDERS["seraph.goals.v1"],
+        ))
+        for index in range(2):
+            identity = OperatorIdentity()
+            session.add(identity)
+            root = OperatorSession(
+                operator_identity_id=identity.id,
+                token_hash=f"coach-test-token-{index}",
+                idle_expires_at=datetime(2099, 1, 1, tzinfo=UTC),
+                absolute_expires_at=datetime(2099, 1, 1, tzinfo=UTC),
+            )
+            session.add(root)
+            principal_ids.append(root.principal_id)
+    return tuple([await authenticate_principal(principal_id) for principal_id in principal_ids])
+
+
+async def test_import_replay_and_read_respect_private_owner_and_link_one_goal(keel_tables, coach_owners):
+    from sqlalchemy import select
+
+    from src.coach.journal import import_keel_snapshot, read_keel_record
+    from src.db.coach_models import CoachJournalItem
+    from src.db.engine import get_session
+    from src.db.models import Goal
+
+    operator, other = coach_owners
+    snapshot = decode_keel_snapshot(keel_tables)
+    assert (await import_keel_snapshot(operator, snapshot)).disposition == "imported"
+    replay = await import_keel_snapshot(operator, snapshot)
+    assert replay.disposition == "already_imported"
+    assert replay.counts == snapshot.import_counts()
+
+    assert await read_keel_record(operator, "dc_1") == snapshot.records[3]
+    assert await read_keel_record(other, "dc_1") is None
+    assert await read_keel_record(operator, "gl_1") is None
+    async with get_session() as session:
+        goals = list((await session.execute(select(Goal))).scalars())
+        assert len(goals) == 1
+        assert goals[0].owner_principal_id == operator.principal.principal_id
+        assert goals[0].status == "abandoned"
+        link = await session.get(CoachJournalItem, (operator.operator_identity_id, "goal_import_links", "gl_1"))
+        assert link.goal_id == goals[0].id and link.deleted_at == 44
+        rows = list((await session.execute(select(CoachJournalItem))).scalars())
+        assert len(rows) == sum(snapshot.import_counts().values())
+
+
+async def test_goal_provider_failure_leaves_no_partial_import(keel_tables, coach_owners):
+    from sqlalchemy import select
+
+    from src.coach.journal import import_keel_snapshot
+    from src.db.coach_models import CoachJournalItem, CoachKeelImport
+    from src.db.engine import get_session
+    from src.db.models import Goal, RuntimeCompositionState
+    from src.goals.repository import GoalOwnershipConflict
+
+    operator, _ = coach_owners
+    async with get_session() as session:
+        row = await session.get(RuntimeCompositionState, "seraph.goals.v1")
+        row.state = "draining"
+
+    with pytest.raises(GoalOwnershipConflict, match="coach_goal_provider_unavailable"):
+        await import_keel_snapshot(operator, decode_keel_snapshot(keel_tables))
+    async with get_session() as session:
+        assert await session.scalar(select(Goal)) is None
+        assert await session.scalar(select(CoachJournalItem)) is None
+        assert await session.scalar(select(CoachKeelImport)) is None
+
+
+async def test_import_does_not_read_the_store_when_coach_is_off(keel_tables):
+    from src.coach.journal import import_keel_snapshot
+    from src.runtime_plugins.capability_seams import CapabilityUnavailable
+
+    with pytest.raises(CapabilityUnavailable, match="coach_bundle_not_selected"):
+        await import_keel_snapshot(None, decode_keel_snapshot(keel_tables))
+
+
+def test_standalone_backup_reads_losslessly_without_writing_source(keel_file, keel_tables):
+    from src.coach.keel_import import decode_keel_file
+
+    payload = keel_file.read_bytes()
+    assert decode_keel_file(payload).model_dump(mode="json") == keel_tables
+    assert keel_file.read_bytes() == payload
+
+
+def test_wal_main_file_is_refused_to_avoid_losing_uncheckpointed_rows(keel_file):
+    from src.coach.keel_import import KeelImportInputError, decode_keel_file
+
+    with closing(sqlite3.connect(keel_file)) as source:
+        assert source.execute("PRAGMA journal_mode = WAL").fetchone() == ("wal",)
+        source.execute("INSERT INTO kv VALUES ('uncheckpointed', 'value')")
+        source.commit()
+        with pytest.raises(KeelImportInputError, match="coach_keel_standalone_export_required"):
+            decode_keel_file(keel_file.read_bytes())
+
+
+def test_unsupported_source_shape_is_rejected_without_querying_views(keel_file):
+    from src.coach.keel_import import KeelImportInputError, decode_keel_file
+
+    with closing(sqlite3.connect(keel_file)) as source:
+        source.execute("DROP TABLE kv")
+        source.execute("CREATE VIEW kv AS SELECT 'anything' AS key, 'unsafe' AS value")
+        source.commit()
+
+    with pytest.raises(KeelImportInputError, match="coach_keel_unsupported_source_schema"):
+        decode_keel_file(keel_file.read_bytes())

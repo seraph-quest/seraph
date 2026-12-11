@@ -1,10 +1,12 @@
 import logging
 import json
 import uuid
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from typing import Any, Optional
 
 from sqlalchemy import delete, update
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlmodel import select, col
 
@@ -21,7 +23,7 @@ from src.db.models import (
     StrategyDelta,
     WorkflowRunState,
 )
-from src.goals.contracts import GoalAdmissionBudget, GoalSuccessCriterion
+from src.goals.contracts import CoachGoalWriteGrant, GoalAdmissionBudget, GoalSuccessCriterion
 
 logger = logging.getLogger(__name__)
 
@@ -157,6 +159,8 @@ class GoalRepository:
         admission_budget: GoalAdmissionBudget | dict | None = None,
         setup_goal_id: str | None = None,
         setup_permission_event: AuditEvent | None = None,
+        *,
+        db: AsyncSession | None = None,
     ) -> Goal:
         if level not in _VALID_LEVELS:
             raise ValueError(f"Invalid level '{level}'. Must be one of: {_VALID_LEVELS}")
@@ -173,7 +177,7 @@ class GoalRepository:
             owner_principal_id,
             owner_session_id,
         )
-        async with get_session() as db:
+        async with (get_session() if db is None else nullcontext(db)) as db:
             goal_id = setup_goal_id or uuid.uuid4().hex[:8]
 
             # Build materialized path
@@ -237,6 +241,44 @@ class GoalRepository:
             db.add(goal)
             await db.flush()
             return goal
+
+    async def import_coach_goals(self, db: AsyncSession, grant: CoachGoalWriteGrant) -> dict[str, str]:
+        """Write only the exact Goal batch authorized for this local Coach import."""
+        from src.auth.service import authenticate_principal
+        from src.runtime_plugins.ownership import inventory
+        from src.security.trust_contract import AuthorityGrant, PrincipalType
+
+        if not db.in_transaction():
+            raise GoalOwnershipConflict("coach_goal_transaction_required")
+        current_goals = (await inventory(db)).get("seraph.goals.v1")
+        if current_goals is None or current_goals.state != "ready":
+            raise GoalOwnershipConflict("coach_goal_provider_unavailable")
+        operator = await authenticate_principal(grant.principal_id, db=db)
+        if (
+            operator.session_id != grant.operator_session_id
+            or operator.operator_identity_id != grant.owner_identity_id
+            or operator.ownership_continuity != "stable"
+            or operator.principal.principal_type is not PrincipalType.OPERATOR
+            or AuthorityGrant.CAPABILITY_EXECUTE not in operator.principal.grants
+        ):
+            raise GoalOwnershipConflict("coach_goal_write_grant_not_current")
+        links = {}
+        for source in grant.goals:
+            if source.source_id in links:
+                raise GoalOwnershipConflict("coach_goal_write_grant_duplicate")
+            due_date = datetime.fromtimestamp(source.due_at / 1000, tz=timezone.utc) if source.due_at is not None else None
+            goal = await self.create(
+                title=source.title,
+                due_date=due_date,
+                owner_principal_id=grant.principal_id,
+                owner_session_id=grant.operator_session_id,
+                db=db,
+            )
+            goal.status = source.status
+            goal.created_at = datetime.fromtimestamp(source.created_at / 1000, tz=timezone.utc)
+            goal.updated_at = datetime.fromtimestamp(source.updated_at / 1000, tz=timezone.utc)
+            links[source.source_id] = goal.id
+        return links
 
     async def get(self, goal_id: str) -> Optional[Goal]:
         async with get_session() as db:

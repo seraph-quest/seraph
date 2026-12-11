@@ -700,6 +700,25 @@ async def websocket_chat(websocket: WebSocket):
                 await websocket.send_text(
                     WSResponse(type="pong", content="pong").model_dump_json()
                 )
+                from src.runtime_plugins.coach_seam import coach_seam
+
+                if coach_seam.evaluate() is None:
+                    from src.coach.journal import CoachImportConflict
+                    from src.runtime_plugins.capability_seams import CapabilityUnavailable
+
+                    try:
+                        reminder = await coach_seam.journal().reserve_held_checkin(operator)
+                    except (CapabilityUnavailable, CoachImportConflict):
+                        reminder = None
+                    if reminder is not None:
+                        # The directly authenticated cockpit is the only recipient.
+                        # The private journal is never formatted into this chat frame.
+                        await websocket.send_text(WSResponse(
+                            type="proactive",
+                            intervention_type="coach_checkin",
+                            content=f"Your {reminder.kind.value} Coach check-in is ready.",
+                            urgency=1,
+                        ).model_dump_json())
                 continue
 
             if ws_msg.type == "skip_onboarding":

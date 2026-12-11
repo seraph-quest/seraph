@@ -665,9 +665,10 @@ async def test_coach_retention_job_exists_only_during_attachment_and_uses_schedu
     monkeypatch.setattr(runtime_lifecycle, "run_gated", blocked)
     await seam._activate_journal()
     try:
-        job = scheduler.jobs["coach_trash_retention"]
-        await job()
-        assert seen == ["coach_trash_retention"]
+        assert set(scheduler.jobs) == {"coach_trash_retention", "coach_checkins"}
+        await scheduler.jobs["coach_trash_retention"]()
+        await scheduler.jobs["coach_checkins"]()
+        assert seen == ["coach_trash_retention", "coach_checkins"]
     finally:
         await seam._deactivate_journal()
     assert scheduler.jobs == {}

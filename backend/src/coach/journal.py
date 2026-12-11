@@ -560,7 +560,7 @@ class CoachJournalProvider:
             preferences = CheckinPreferences.model_validate_json(row.document_json)
             local_now = get_clock().now(_journal_zone())
             for kind in CheckinKind:
-                plan = await prepare_held(db, owner, kind, local_now, preferences, present=True)
+                plan = await prepare_held(db, owner, kind, local_now, preferences, present=True, stage=False)
                 if plan.eligible and plan.day is not None and context_manager.held_presence_available():
                     await settle_held(db, owner, kind, plan.day)
                     return CheckinAnswer(kind, plan.day, False)

@@ -1,6 +1,7 @@
 """Private Coach items parked in the existing held insight store."""
 
 import hashlib
+import json
 from datetime import date, datetime
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -35,6 +36,7 @@ async def prepare_held(
     preferences: CheckinPreferences,
     *,
     present: bool = False,
+    stage: bool = True,
 ) -> CheckinPlan:
     """Materialize or replace one bounded held item, inside the canonical writer."""
     identity = _held_id(owner, kind)
@@ -49,10 +51,12 @@ async def prepare_held(
     held_day = date.fromisoformat(held.content) if held is not None else None
     plan = plan_checkin(
         local_now, preferred, held_day=held_day, last_answered_day=None,
-        last_delivered_day=date.fromisoformat(last.document_json) if last is not None else None,
+        last_delivered_day=date.fromisoformat(json.loads(last.document_json)) if last is not None else None,
         # The trusted surface has already checked the central held presence gate.
         local_presence=present, state=UserState.available, mode=InterruptionMode.balanced,
     )
+    if not stage and plan.day is not None and plan.day != held_day:
+        return CheckinPlan(None, False)
     if plan.day is not None and await answer_exists(db, owner, kind, plan.day):
         plan = CheckinPlan(None, False)
     if plan.day is None:
@@ -77,8 +81,8 @@ async def settle_held(db: AsyncSession, owner: str, kind: CheckinKind, day: date
     if marker is None:
         db.add(CoachJournalItem(
             owner_identity_id=owner, collection="checkin_delivery", item_key=kind.value,
-            document_json=day.isoformat(),
+            document_json=json.dumps(day.isoformat()),
         ))
     else:
-        marker.document_json = day.isoformat()
+        marker.document_json = json.dumps(day.isoformat())
         marker.revision += 1

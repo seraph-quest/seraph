@@ -978,7 +978,7 @@ async def test_coach_held_work_survives_generic_cleanup_and_native_cockpit_race(
 
     from sqlalchemy import select
     from config.settings import settings
-    from src.coach.checkin_delivery import HELD_TYPE
+    from src.coach.checkin_delivery import HELD_TYPE, CockpitHandoff
     from src.coach.checkins import CheckinKind
     from src.coach.journal_contracts import CheckinPreferences
     from src.db.engine import get_session
@@ -1046,6 +1046,12 @@ async def test_coach_held_work_survives_generic_cleanup_and_native_cockpit_race(
         marker = await coach_seam.journal().reserve_held_checkin(operator)
         assert marker is not None and marker.kind == CheckinKind.morning
         assert not await native_notification_queue.mark_display_attempted(claim.id, coach_device_id="desktop-1", **receipt)
+        await journal.finish_cockpit_checkin(operator, marker, CockpitHandoff.not_started)
+        recovered = await journal.reserve_held_checkin(operator)
+        assert recovered is not None and recovered.day == marker.day and recovered.receipt != marker.receipt
+        # A stale compensation cannot restore a newer ambiguous handoff.
+        await journal.finish_cockpit_checkin(operator, marker, CockpitHandoff.not_started)
+        await journal.finish_cockpit_checkin(operator, recovered, CockpitHandoff.ambiguous)
         assert await journal.reserve_held_checkin(operator) is None
 
         # A separate evening answer before display suppresses all release paths.
@@ -1062,6 +1068,13 @@ async def test_coach_held_work_survives_generic_cleanup_and_native_cockpit_race(
         await journal.offer_native_checkin(operator, device_id="desktop-1")
         actual = await native_notification_queue.claim_next(worker_id="desktop", coach_device_id="desktop-1", **scope)
         assert actual is not None and actual.correlation_id == "2026-12-12"
+        # Losing a transport claim before OS handoff must not expire the held day.
+        expired = actual
+        clock.advance(native_notification_queue.ttl_seconds + 1)
+        assert await native_notification_queue.claim_next(worker_id="desktop", coach_device_id="desktop-1", **scope) is None
+        await journal.offer_native_checkin(operator, device_id="desktop-1")
+        actual = await native_notification_queue.claim_next(worker_id="desktop", coach_device_id="desktop-1", **scope)
+        assert actual is not None and actual.id != expired.id and actual.correlation_id == expired.correlation_id
         receipt = {"worker_id": "desktop", "fencing_token": actual.fencing_token, **scope}
         assert await native_notification_queue.mark_display_attempted(actual.id, coach_device_id="desktop-1", **receipt)
         assert not await native_notification_queue.ack(actual.id, coach_device_id="other", **receipt)

@@ -1464,7 +1464,9 @@ its existing native notification outbox. Both wait for the shared held-presence 
 winding down, focus mode and unknown activity keep the reminder held. The
 handoff is reserved once per kind and day in the canonical database. If the
 process stops after the handoff is reserved, Seraph treats delivery as uncertain
-and avoids a second interruption. The notification contains only the kind of
+and avoids a second interruption. A cockpit socket that closes before sending
+restores the held day. An expired native claim that never reached the OS may
+be retried while the same held day is current. The notification contains only the kind of
 check-in. Journal content stays in private Coach.
 
 Read a private morning rehearsal focus at

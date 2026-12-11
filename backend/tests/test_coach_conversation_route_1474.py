@@ -7,7 +7,8 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 
 from config.settings import settings
-from src.auth.service import create_session
+from src.auth.ownership import enroll
+from src.auth.service import authenticate_token, create_session
 from src.model_fabric.remote_inference_admission import RemoteInferenceAdmissionBroker
 from src.runtime_plugins import bridge, coach_seam as coach_runtime
 from src.runtime_plugins.cutover import run_boot_cutover
@@ -32,6 +33,8 @@ async def test_coach_own_server_route_runs_once_and_confirms_exact_proposal(
     monkeypatch.setattr(settings, "operator_auth_secret", "fixture-only-coach-route")
     monkeypatch.setattr(settings, "operator_auth_secret_hash", "")
     token, operator = await create_session()
+    await enroll(operator)
+    operator = await authenticate_token(token, touch=False)
     jobs = DurableJobRepository()
     server = OwnServer()
     server.stream_parts = [

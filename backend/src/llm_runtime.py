@@ -3298,6 +3298,7 @@ async def _own_server_stream(
     request_context: Any,
     request_id: str | None,
     runtime_path: str,
+    before_provider_contact=None,
 ):
     """ADR-040 own-server text-slot streaming through the one shared broker.
 
@@ -3348,10 +3349,17 @@ async def _own_server_stream(
         async for delta in own_server_stream_transport(call, state):
             yield delta
 
+    async def precontact():
+        if before_provider_contact is not None:
+            reason = await before_provider_contact()
+            if reason is not None:
+                return reason
+        return own_server_precontact_reason(call)
+
     error_receipt = None
     broker_stream = get_remote_inference_admission_broker().stream(request, admitted)
     try:
-        with bind_precontact_guard(lambda: own_server_precontact_reason(call)):
+        with bind_precontact_guard(precontact):
             try:
                 async for delta in broker_stream:
                     yield delta
@@ -5111,6 +5119,8 @@ async def stream_completion_with_fallback(
     runtime_path: str,
     request_context: Any,
     request_id: str | None = None,
+    *,
+    before_provider_contact=None,
 ):
     """Yield governed inference deltas without reconstructing caller authority."""
     from src.model_fabric import RouteReceiptSession, candidate_from_profile, execute_streaming
@@ -5126,10 +5136,12 @@ async def stream_completion_with_fallback(
 
         async with aclosing(_own_server_stream(messages=messages, temperature=float(temperature),
                 max_tokens=int(max_tokens), request_context=request_context, request_id=request_id,
-                runtime_path=runtime_path)) as stream:
+                runtime_path=runtime_path, before_provider_contact=before_provider_contact)) as stream:
             async for delta in stream:
                 yield delta
         return
+    if before_provider_contact is not None:
+        raise ProviderProfileConfigurationError("this route cannot apply the caller's precontact guard")
     if _near_tee_context(request_context):
         # ADR-035 PR3c: the NEAR TEE text slot streams through the same broker.
         from contextlib import aclosing

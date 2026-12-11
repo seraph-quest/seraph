@@ -169,10 +169,18 @@ async def _generate(operator: AuthenticatedOperator, turn: CordisTurn, prior: Co
     if context.allowed_provider_kinds != (OWN_SERVER_PROVIDER_KIND,):
         raise TurnBlocked("coach_near_attestation_required")
     await turn.check_live()
+    async def before_contact() -> str | None:
+        try:
+            await turn.check_live()
+        except TurnBlocked as error:
+            return error.reason_code
+        return _provider_reason()
+
     chunks: list[str] = []
     size = 0
     async with aclosing(stream_completion_with_fallback(
         messages, 0.3, max_tokens, RUNTIME_PATH, context, context.request_id,
+        before_provider_contact=before_contact,
     )) as stream:
         async for part in stream:
             size += len(part.encode())

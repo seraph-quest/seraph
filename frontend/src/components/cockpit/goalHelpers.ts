@@ -109,4 +109,3 @@ export function outcomeStateForReceipt(
   }
   return execution === "running" || execution === "pending" ? "active" : "partial_metadata";
 }
-

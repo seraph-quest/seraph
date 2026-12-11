@@ -31,4 +31,3 @@ export const COCKPIT_WINDOW_HINTS = {
   desktopShell: "Native continuity, queued notifications, and browser-closed follow-up state.",
   operatorTerminal: "Run packs, workflows, macros, and repair actions from one dense control surface.",
 } as const;
-

@@ -79,22 +79,22 @@ export function WorkflowReceiptStacks({
                       : ""}
                   {` · ${approval.risk_level} risk`}
                 </div>
-  	              {approval.resume_message && (
-  	                <button
-  	                  className="cockpit-feedback-button"
-  	                  aria-label={`Continue approval context for ${workflowName}`}
-  	                  onClick={() => void onQueueLiveResumePlan(workflow, {
-  	                    action: "resume",
+                  {approval.resume_message && (
+                    <button
+                      className="cockpit-feedback-button"
+                      aria-label={`Continue approval context for ${workflowName}`}
+                      onClick={() => void onQueueLiveResumePlan(workflow, {
+                        action: "resume",
                       fallbackDraft: redactApprovalText(
                         approval.resume_message,
                         approval.approval_scope ?? approval.approval_context,
                       ),
-  	                    fallbackThreadId: approval.thread_id ?? approval.session_id,
-  	                    label: workflowName,
-  	                  })}
-  	                >
-  	                  Continue
-  	                </button>
+                        fallbackThreadId: approval.thread_id ?? approval.session_id,
+                        label: workflowName,
+                      })}
+                    >
+                      Continue
+                    </button>
                 )}
                 {(() => {
                   const threadTarget = approval.thread_id ?? approval.session_id;
@@ -231,20 +231,20 @@ export function WorkflowReceiptStacks({
                     >
                       Use Context
                     </button>
-  	                  {checkpointDraft && (
-  	                    <button
-  	                      className="cockpit-feedback-button"
-  	                      aria-label={`Plan retry for step ${step.id} in ${workflowName}`}
-  	                      onClick={() => void onQueueLiveResumePlan(workflow, {
-  	                        action: "retry",
-  	                        stepId: step.id,
-  	                        fallbackDraft: checkpointDraft,
-  	                        label: workflowName,
-  	                      })}
-  	                    >
-  	                      Plan Retry
-  	                    </button>
-  	                  )}
+                      {checkpointDraft && (
+                        <button
+                          className="cockpit-feedback-button"
+                          aria-label={`Plan retry for step ${step.id} in ${workflowName}`}
+                          onClick={() => void onQueueLiveResumePlan(workflow, {
+                            action: "retry",
+                            stepId: step.id,
+                            fallbackDraft: checkpointDraft,
+                            label: workflowName,
+                          })}
+                        >
+                          Plan Retry
+                        </button>
+                      )}
                     {step.recoveryActions?.length ? (
                       <button
                         className="cockpit-feedback-button"

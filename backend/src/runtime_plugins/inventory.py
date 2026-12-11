@@ -689,6 +689,7 @@ OWNERS = (*OWNERS,
         f"{_LS}coach_seam.detach]": "lifespan_step",
         "src.api.coach:router": "router",
         "src.coach.journal:CoachJournalProvider.import_keel_file": "background_task thread",
+        "src.coach.native_tools:complete_own_server_step": "background_task thread",
         "src.scheduler.engine:install_coach_trash_retention": "scheduler_job"}),
 )
 

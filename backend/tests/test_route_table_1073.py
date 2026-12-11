@@ -138,6 +138,10 @@ async def test_interface_gate_stops_every_route_of_a_blocked_domain(gated, monke
 @pytest.mark.asyncio
 async def test_adapter_gate_stops_every_route_of_a_blocked_domain(gated, monkeypatch):
     app, http, _sockets = gated
+    # Optional capability seams have their own route matrix below. Keep them
+    # ready here so only the adapter gate can stop the stub router.
+    for seam in capability_seams._SEAMS.values():
+        monkeypatch.setattr(seam, "evaluate", lambda: None)
     monkeypatch.setattr(adapter_gate, "check", lambda domain: AdapterBlock(domain, "blocked", "test_block"))
     expected = {key: 503 if route_adapter_domain(_concrete(key[1])) else REACHED for key in http}
     assert 503 in expected.values()

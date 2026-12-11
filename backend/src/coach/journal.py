@@ -30,7 +30,7 @@ from src.coach.conversation_contracts import (
 from src.coach.conversation_modes import CoachMode, resolve_mode
 from src.coach.evidence import (
     SETTING_KEY as EVIDENCE_SETTING_KEY, EvidencePreferences, EvidenceSource, SourceEvidence, collect_evidence,
-    evidence_preferences,
+    TurnWorkEvidence, evidence_preferences, evidence_purpose,
 )
 from src.coach.reply_limits import ReplyLimiter
 from src.coach.journal_contracts import (
@@ -473,12 +473,16 @@ class CoachJournalProvider:
         view = await self.thread_view(operator, thread_id)
         return view.thread if view is not None else None
 
-    async def thread_view(self, operator: AuthenticatedOperator, thread_id: str) -> ThreadView | None:
+    async def thread_view(
+        self, operator: AuthenticatedOperator, thread_id: str, *, include_work_evidence: bool = False,
+    ) -> ThreadView | None:
         async with self._operator_transaction(operator) as (db, owner):
             row = await db.get(CoachJournalItem, (owner, "threads", thread_id))
             if row is None or row.deleted_at is not None:
                 return None
-            return ThreadView(KeelThread.model_validate_json(row.document_json), row.revision)
+            thread = KeelThread.model_validate_json(row.document_json)
+            evidence = await _saved_turn_evidence(db, owner, thread) if include_work_evidence else None
+            return ThreadView(thread, row.revision, evidence)
 
     async def prepare_turn(self, operator: AuthenticatedOperator, request: CoachTurnInput) -> CoachTurnContext:
         async with self._operator_transaction(operator) as (db, owner):
@@ -526,11 +530,19 @@ class CoachJournalProvider:
         messages = _thread_messages(thread)
         if any(message.get("id") in (request.message_id, f"reply-{request.message_id}") for message in messages):
             raise CoachImportConflict("coach_turn_message_id_conflict")
+        purpose = evidence_purpose(mode.turn)
+        sources = await collect_evidence(db, operator, owner, self.activation) if purpose is not None else ()
+        work_evidence = TurnWorkEvidence(purpose=purpose, sources=sources) if purpose is not None and sources else None
         for identity, role, content in (
             (request.message_id, "user", request.text),
             (f"reply-{request.message_id}", "assistant", reply),
         ):
-            messages.append({"id": identity, "role": role, "parts": [{"type": "text", "text": content}]})
+            message = {"id": identity, "role": role, "parts": [{"type": "text", "text": content}]}
+            if role == "assistant" and work_evidence is not None:
+                # The actual data lives on the private turn receipt. An imported
+                # Keel message cannot manufacture a trusted evidence snapshot.
+                message["parts"].append({"type": "coach-work-evidence"})
+            messages.append(message)
         transcript = json.dumps(messages, ensure_ascii=False, separators=(",", ":"))
         if len(transcript.encode()) > 1_048_576:
             raise CoachImportConflict("coach_conversation_full")
@@ -571,7 +583,7 @@ class CoachJournalProvider:
             )
         result = CoachTurnResult(
             thread_id=request.thread_id, revision=revision, mode=mode.sticky,
-            message_id=request.message_id, reply=reply, proposal=confirmation,
+            message_id=request.message_id, reply=reply, proposal=confirmation, work_evidence=work_evidence,
         )
         db.add(CoachJournalItem(
             owner_identity_id=owner, collection="conversation_turns", item_key=_message_key(request.thread_id, request.message_id),
@@ -975,6 +987,43 @@ async def _trash_retention_days(db: AsyncSession, owner: str) -> int | None:
 
 def _message_key(thread_id: str, message_id: str) -> str:
     return canonical_digest({"thread_id": thread_id, "message_id": message_id})
+
+
+async def _saved_turn_evidence(
+    db: AsyncSession, owner: str, thread: KeelThread,
+) -> dict[str, TurnWorkEvidence]:
+    if "coach-work-evidence" not in thread.messages:
+        return {}
+    try:
+        messages = _thread_messages(thread)
+    except CoachImportConflict:
+        # Keep imported transcripts readable as originally captured.
+        return {}
+    turns = {}
+    for message in messages:
+        identity, parts = message.get("id"), message.get("parts")
+        if message.get("role") != "assistant" or not isinstance(identity, str) or not identity.startswith("reply-"):
+            continue
+        if not isinstance(parts, list) or not any(
+            isinstance(part, dict) and part.get("type") == "coach-work-evidence" for part in parts
+        ):
+            continue
+        turns[_message_key(thread.id, identity.removeprefix("reply-"))] = identity
+    evidence = {}
+    keys = list(turns)
+    for position in range(0, len(keys), 256):
+        rows = (await db.execute(select(CoachJournalItem.item_key, CoachJournalItem.document_json).where(
+            CoachJournalItem.owner_identity_id == owner,
+            CoachJournalItem.collection == "conversation_turns",
+            CoachJournalItem.item_key.in_(keys[position:position + 256]),
+            CoachJournalItem.deleted_at.is_(None),
+        ))).all()
+        for key, document in rows:
+            result = StoredCoachTurn.model_validate_json(document).result
+            if (result.thread_id == thread.id and f"reply-{result.message_id}" == turns[key]
+                    and result.work_evidence is not None):
+                evidence[turns[key]] = result.work_evidence
+    return evidence
 
 
 async def _turn_replay(db: AsyncSession, owner: str, request: CoachTurnInput) -> CoachTurnResult | None:

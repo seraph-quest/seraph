@@ -50,6 +50,23 @@ class SourceEvidence(BaseModel):
     observed_at: datetime | None = None
 
 
+class TurnWorkEvidence(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    purpose: Literal["principle_outcome", "decision_review", "reflection"]
+    sources: tuple[SourceEvidence, ...] = Field(min_length=1, max_length=5)
+
+
+def evidence_purpose(mode: str) -> Literal["principle_outcome", "decision_review", "reflection"] | None:
+    if mode in {"principle", "rehearse"}:
+        return "principle_outcome"
+    if mode == "review":
+        return "decision_review"
+    if mode in {"reflect", "diagnose", "weekly", "evening", "guide"}:
+        return "reflection"
+    return None
+
+
 @dataclass(frozen=True)
 class EvidenceReadGrant:
     operator: AuthenticatedOperator

@@ -25,7 +25,19 @@ export type CoachRecord = {
 };
 export type CoachRecordView = { record: CoachRecord; revision: number };
 export type CoachThreadSummary = { id: string; title: string; about_record: string | null };
-export type CoachThread = CoachThreadSummary & { messages: string };
+export type CoachEvidenceSource = "goals" | "work" | "daily_briefing" | "end_of_day_report" | "calendar";
+export type CoachTurnWorkEvidence = {
+  purpose: "principle_outcome" | "decision_review" | "reflection";
+  sources: {
+    source: CoachEvidenceSource;
+    observed_at: string | null;
+    facts: { label: string; count: number }[];
+  }[];
+};
+export type CoachThread = CoachThreadSummary & {
+  messages: string;
+  work_evidence?: Record<string, CoachTurnWorkEvidence>;
+};
 export type CoachTrashCollection = "records" | "threads" | "goal_import_links";
 export type CoachTrashItem = {
   collection: CoachTrashCollection;

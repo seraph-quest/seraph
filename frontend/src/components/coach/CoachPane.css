@@ -116,3 +116,12 @@
 .coach-grid [data-state="Done"] { background: var(--cockpit-state-selected-fill); }
 .coach-grid [data-state="Due"] { color: var(--cockpit-accent); font-weight: 650; }
 .coach-grid [data-state="Missed"] { color: var(--cockpit-danger); }
+
+.coach-work-evidence {
+  margin-block: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-inline-start: 2px solid var(--cockpit-border);
+}
+.coach-work-evidence summary { cursor: pointer; }
+.coach-work-evidence dl { display: grid; gap: var(--space-2); }
+.coach-work-evidence dd { margin-inline-start: var(--space-3); }

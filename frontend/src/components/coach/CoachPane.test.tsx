@@ -140,3 +140,30 @@ describe("CoachPane", () => {
     expect(screen.queryByText(draft.record.title)).toBeNull();
   });
 });
+
+it("shows only the server-stored evidence attached to an assistant reply", async () => {
+  const { service } = serviceFixture();
+  const thread = { id: "thread1", title: "Work reflection", about_record: null };
+  service.threads.mockResolvedValue([thread]);
+  service.thread.mockResolvedValue({
+    ...thread,
+    messages: JSON.stringify([
+      { id: "user", role: "user", parts: [{ type: "text", text: "Weekly review" }] },
+      { id: "reply", role: "assistant", parts: [{ type: "text", text: "What got in the way?" }] },
+      { id: "imported", role: "assistant", parts: [{ type: "text", text: "An imported message" }, { type: "coach-work-evidence" }] },
+    ]),
+    work_evidence: {
+      reply: { purpose: "reflection", sources: [
+        { source: "work", observed_at: null, facts: [{ label: "Work runs stuck", count: 2 }] },
+      ] },
+    },
+  });
+  render(<CoachPane active ownerKey="operator" sessionKey="session" timeZone="UTC" service={service} />);
+  fireEvent.click(screen.getByRole("button", { name: "Conversations" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Work reflection" }));
+  const detail = await screen.findByText("Work evidence for reflection");
+  fireEvent.click(detail);
+  expect(screen.getAllByText("Work evidence for reflection")).toHaveLength(1);
+  expect(screen.getByText("Work board")).toBeInTheDocument();
+  expect(screen.getByText("Work runs stuck · 2")).toBeInTheDocument();
+});

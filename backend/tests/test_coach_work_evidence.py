@@ -161,3 +161,32 @@ async def test_http_consent_is_no_store_strict_and_revocable(coach_owners, monke
         assert (await client.get("/api/coach/evidence")).json()[0]["source"] == "goals"
         await revoke_session(operator.session_id)
         assert (await client.get("/api/coach/evidence")).status_code == 401
+
+
+async def test_turn_saves_exact_display_and_never_uses_evidence_as_transcript_input(coach_owners):
+    from src.coach.conversation_contracts import CoachTurnInput
+
+    operator, other = coach_owners
+    journal = coach_seam.journal()
+    await journal.set_work_evidence_source(operator, "goals", True)
+    request = CoachTurnInput(thread_id="work_thread", message_id="one", expected_revision=0, text="Weekly review")
+    first = await journal.settle_turn(operator, request, "What should you take from this week?")
+    assert first.work_evidence is not None
+    assert first.work_evidence.purpose == "reflection"
+    assert [item.source for item in first.work_evidence.sources] == ["goals"]
+    assert first.proposal is None
+
+    await journal.set_work_evidence_source(operator, "goals", False)
+    next_request = request.model_copy(update={"message_id": "two", "expected_revision": 1, "text": "Nothing to save."})
+    context = await journal.prepare_turn(operator, next_request)
+    assert [item.text for item in context.history] == [request.text, first.reply]
+    second = await journal.settle_turn(operator, next_request, "What will you focus on?")
+    assert second.work_evidence is None
+    assert (await journal.prepare_turn(operator, request)).replay == first
+    saved = await journal.thread_view(operator, request.thread_id, include_work_evidence=True)
+    assert saved is not None and saved.work_evidence == {"reply-one": first.work_evidence}
+    assert await journal.thread_view(other, request.thread_id, include_work_evidence=True) is None
+    async with get_session() as db:
+        assert await db.scalar(select(func.count()).select_from(CoachJournalItem).where(
+            CoachJournalItem.collection.in_(("records", "principle_outcomes", "conversation_proposals")),
+        )) == 0

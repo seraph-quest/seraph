@@ -1464,7 +1464,12 @@ evidence only reads receipt metadata. Calendar uses the recorded busy
 intervals in the current operator's observer snapshot and makes no provider
 request. The recorded minutes can be incomplete. The evidence endpoint
 returns no journal mutation, source text, screen content, message body,
-report narrative, event names, or credentials.
+report narrative, event names, or credentials. A principle, decision review
+or reflection can display the selected sources beneath the Coach reply.
+Those facts are attached to the private turn when it settles. A previously
+displayed snapshot remains readable after that source is switched off. The
+facts are absent from later model and journal proposal inputs. The operator
+chooses whether to record an outcome or reflection.
 
 ### Bundles, named profiles and the patch layer (#1204)
 

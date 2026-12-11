@@ -7,6 +7,7 @@ import {
 import { Button, Field, Input, LoadState, Select, Textarea } from "../ui";
 import { calendarDay, coachAgenda, coachGrid, COACH_EXERCISES, MANUAL_EXERCISES, offsetDay } from "./coachProgress";
 import { useCoachRead } from "./useCoachRead";
+import { CoachWorkEvidence } from "./CoachWorkEvidence";
 import "./CoachPane.css";
 
 type View = "home" | "journal" | "conversations" | "progress" | "trash";
@@ -48,7 +49,7 @@ function restoreCopy(error: unknown) {
   return "The journal request failed. Try again.";
 }
 
-type ReadMessages = { role: string; text: string; records: string[] };
+type ReadMessages = { id: string | null; role: string; text: string; records: string[] };
 
 function readMessages(raw: string): ReadMessages[] {
   try {
@@ -56,7 +57,7 @@ function readMessages(raw: string): ReadMessages[] {
     if (!Array.isArray(parsed)) return [];
     return parsed.flatMap((message: unknown) => {
       if (!message || typeof message !== "object") return [];
-      const value = message as { role?: string; content?: string; parts?: Array<{ type?: string; text?: string; output?: unknown }> };
+      const value = message as { id?: unknown; role?: string; content?: string; parts?: Array<{ type?: string; text?: string; output?: unknown }> };
       if (value.role !== "user" && value.role !== "assistant") return [];
       const parts = Array.isArray(value.parts) ? value.parts : [];
       const text = typeof value.content === "string" ? value.content
@@ -67,7 +68,7 @@ function readMessages(raw: string): ReadMessages[] {
         const id = output.recordId ?? output.record?.id;
         return typeof id === "string" && id.length <= 128 ? [id] : [];
       });
-      return text || records.length ? [{ role: value.role, text, records }] : [];
+      return text || records.length ? [{ id: typeof value.id === "string" ? value.id : null, role: value.role, text, records }] : [];
     });
   } catch {
     return [];
@@ -445,6 +446,9 @@ function ActiveCoachPane({ ownerKey, timeZone, recordId, service }: Required<Pic
               {readMessages(thread.value.messages).map((message, index) => <li key={index}>
                 <strong>{message.role === "user" ? "You" : "Coach"}</strong>
                 {message.text && <p>{message.text}</p>}
+                {message.role === "assistant" && message.id && (
+                  <CoachWorkEvidence evidence={thread.value?.work_evidence?.[message.id]} />
+                )}
                 {message.records.map(id => <Button key={id} size="compact" onClick={() => openRecord(id)}>Open journal record</Button>)}
               </li>)}
             </ol>

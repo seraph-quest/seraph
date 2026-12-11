@@ -8,7 +8,7 @@ vi.mock("../../lib/api", () => ({ apiFetch: vi.fn() }));
 const response = (value: unknown, status = 200) =>
   new Response(JSON.stringify(value), { status });
 const runtime = (state: string) => response({
-  capability_runtime: { seams: [{ domain: "seraph.coach.v1", state }] },
+  capability_runtime: { seams: [{ domain: "seraph.coach.v1", state, owner_kind: "cordis" }] },
 });
 const defaults = { goals: false, work: false, daily_briefing: false, end_of_day_report: false, calendar: false };
 

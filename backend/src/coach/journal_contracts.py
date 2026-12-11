@@ -8,6 +8,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
 
+from src.coach.evidence import TurnWorkEvidence
 from src.coach.keel_import import KeelPractice, KeelPrincipleOutcome, KeelRecord, KeelThread
 
 
@@ -123,6 +124,7 @@ class ThreadSummary:
 class ThreadView:
     thread: KeelThread
     revision: int
+    work_evidence: dict[str, TurnWorkEvidence] | None = None
 
 
 class ManualExerciseInput(BaseModel):

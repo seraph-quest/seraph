@@ -10,7 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from src.auth.service import AuthFailure, AuthenticatedOperator
 from src.coach.conversation_contracts import CoachConfirmation, CoachTurnInput, CoachTurnResult
-from src.coach.evidence import EvidencePreferences, EvidenceSource, SourceEvidence
+from src.coach.evidence import EvidencePreferences, EvidenceSource, SourceEvidence, TurnWorkEvidence
 from src.coach.journal import (
     DecisionCalibration,
     MAX_TRASH_RETENTION_DAYS,
@@ -464,20 +464,24 @@ async def list_threads(
         return await coach_seam.journal().list_threads(operator, limit=limit)
 
 
+class CoachThreadRead(KeelThread):
+    work_evidence: dict[str, TurnWorkEvidence] = Field(default_factory=dict)
+
+
 @router.get("/journal/threads/{thread_id}")
 async def read_thread(
     request: Request,
     response: Response,
     thread_id: Annotated[str, Path(min_length=1, max_length=128)],
-) -> KeelThread:
+) -> CoachThreadRead:
     operator = _operator(request)
     response.headers["Cache-Control"] = "no-store"
     with _journal_errors():
-        view = await coach_seam.journal().thread_view(operator, thread_id)
+        view = await coach_seam.journal().thread_view(operator, thread_id, include_work_evidence=True)
     if view is None:
         raise HTTPException(status_code=404, detail={"code": "coach_thread_not_found"})
     response.headers["X-Coach-Thread-Revision"] = str(view.revision)
-    return view.thread
+    return CoachThreadRead(**view.thread.model_dump(), work_evidence=view.work_evidence or {})
 
 
 @router.post("/conversation/proposals/{proposal_id}/confirm")

@@ -693,6 +693,10 @@ rhythm, activity, calibration and Trash. The import uses canonical Goals and
 ordinary workspace backup and restore. Conversation and cockpit controls remain
 planned under [#1470](https://github.com/seraph-quest/seraph/issues/1470).
 See the [guide](./12-current-app-guide.md#coach-journal-and-keel-import-1473).
+Coach work evidence ([#1477](https://github.com/seraph-quest/seraph/issues/1477))
+uses [separate default-off switches](./12-current-app-guide.md#coach-work-evidence-controls-1477)
+and attaches source-labeled work summaries only when a relevant private turn settles.
+
 
 **Interface domains** from
 [#1208](https://github.com/seraph-quest/seraph/issues/1208) (A3.3 slice 5 of

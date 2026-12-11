@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { API_URL } from "../../config/constants";
 import { apiFetch } from "../../lib/api";
+import { isCoachActive } from "../../lib/coachJournal";
 import { SettingsGroup } from "./settingsLayout";
 
 const SOURCES = [
@@ -25,11 +26,6 @@ function preferences(value: unknown): Preferences {
   return parsed;
 }
 
-function coachIsActive(value: unknown): boolean {
-  const snapshot = value as { capability_runtime?: { seams?: unknown } } | null;
-  const seams = snapshot?.capability_runtime?.seams;
-  return Array.isArray(seams) && seams.some(row => row?.domain === "seraph.coach.v1" && row?.state === "active");
-}
 
 export function CoachEvidencePanel() {
   const [values, setValues] = useState<Preferences | null>(null);
@@ -44,7 +40,9 @@ export function CoachEvidencePanel() {
     session.current = request;
     async function read() {
       const runtime = await apiFetch(`${API_URL}/api/runtime/status`, { signal: request.signal });
-      if (!runtime.ok || !coachIsActive(await runtime.json()) || request.signal.aborted) return;
+      if (!runtime.ok) return;
+      const snapshot = await runtime.json();
+      if (!isCoachActive(snapshot?.capability_runtime) || request.signal.aborted) return;
       setAvailable(true);
       const response = await apiFetch(`${API_URL}/api/coach/evidence/settings`, { signal: request.signal });
       if (!response.ok) throw new Error("Coach evidence preferences unavailable");

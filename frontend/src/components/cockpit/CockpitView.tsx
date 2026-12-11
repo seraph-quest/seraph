@@ -119,6 +119,7 @@ import { WindowsMenuDrawer } from "./WindowsMenuDrawer";
 import { VerifiedResultPreview } from "./VerifiedResultPreview";
 import { PartialArtifactReceiptPanel } from "./PartialArtifactReceiptPanel";
 import { WorkflowReceiptStacks } from "./WorkflowReceiptStacks";
+import { PendingApprovalsPane } from "./PendingApprovalsPane";
 import { activeGoalCandidates, collectGoalTitles, findCurrentGoal, outcomeStateForReceipt } from "./goalHelpers";
 import { ACTIVITY_LEDGER_FILTERS, activityCategoryLabel, activityGroupActionTarget, activityInspectorEntity, buildActivityLedgerGroups, deriveActivitySummary, normalizeActivityLedgerEntry } from "./activityLedgerModel";
 import { boardBoundJobMatchesReference, boardBoundRecord, isBoardBoundWorkflowRun, isBrowserResultReference, isCalendarResultReference, normalizeBoardBoundWorkflowJob, normalizeBoardBrowserResult, normalizeBoardCalendarResult, type BoardArtifactRecord, type BoardBoundWorkflowRun, type BoardBrowserResultPreview, type BoardCalendarResultPreview } from "./boardBoundResults";
@@ -836,7 +837,7 @@ function approvalPermissionLabels(value: Record<string, unknown> | null | undefi
   return [...new Set([...required, ...keys])];
 }
 
-type ExactApprovalLoadState = "idle" | "loading" | "ready" | "missing" | "unavailable";
+export type ExactApprovalLoadState = "idle" | "loading" | "ready" | "missing" | "unavailable";
 
 function normalizePendingApprovals(value: unknown): PendingApproval[] {
   if (!Array.isArray(value)) return [];
@@ -10456,108 +10457,19 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
                 onClose={() => closeWindowPane("approvals_pane")}
               >
                 <section className="cockpit-panel cockpit-panel--embedded">
-                  {approvalLoadState === "loading" && (
-                    <div className="cockpit-sublist-item" role="status" aria-live="polite">
-                      Refreshing the authoritative approval list…
-                    </div>
-                  )}
-                  {approvalLoadState === "stale" && (
-                    <div className="cockpit-sublist-item" role="alert">
-                      The approval list could not be refreshed. Existing approval actions remain unavailable until the owner-bound list is read successfully.
-                    </div>
-                  )}
-                  {pendingLifecycleApprovalId && exactApprovalLoadState === "loading" && (
-                    <div className="cockpit-sublist-item" role="status" aria-live="polite">
-                      Reading the exact server-owned approval before selecting it…
-                    </div>
-                  )}
-                  {pendingLifecycleApprovalId && exactApprovalLoadState === "unavailable" && (
-                    <div className="cockpit-sublist-item" role="alert">
-                      The exact approval <span className="font-mono">{pendingLifecycleApprovalId}</span> could not be read for this owner session. No other approval was selected; retry from the procedure card.
-                    </div>
-                  )}
-                  {pendingLifecycleApprovalId && exactApprovalLoadState === "missing" && (
-                    <div className="cockpit-sublist-item" role="status" aria-live="polite">
-                      Exact approval <span className="font-mono">{pendingLifecycleApprovalId}</span> is unavailable for this owner session. No other pending approval was selected; refresh the procedure card to reconcile its server-owned receipt.
-                    </div>
-                  )}
-                  <div className="cockpit-list">
-                    {pendingApprovals.map((approval) => (
-                      <div key={approval.id} className="cockpit-row">
-                      <button
-                        className={`cockpit-row-button ${
-                          selectedInspector?.kind === "approval" && selectedInspector.approval.id === approval.id
-                            ? "active"
-                            : ""
-                        }`}
-                        onClick={() => setSelectedInspector({ kind: "approval", approval })}
-                      >
-                        <div className="cockpit-row-header">
-                          <span className="cockpit-role">{approval.tool_name}</span>
-                          <span className="cockpit-row-age">{formatAge(approval.created_at)}</span>
-                        </div>
-                        <div className="cockpit-row-body">{redactApprovalText(approval.summary, approval.approval_scope ?? approval.approval_context)}</div>
-                        <div className="cockpit-row-meta">
-                          {approval.risk_level} risk
-                          {approval.thread_label
-                            ? ` · ${approval.thread_label}`
-                            : approval.thread_id
-                              ? ` · thread ${approval.thread_id.slice(0, 6)}`
-                              : ""}
-                        </div>
-                        {isLocalHostExecutionApproval(approval) && (
-                          <div className="cockpit-row-meta text-amber-200">Host permission · no isolation guarantee · review the exact host scope</div>
-                        )}
-                      </button>
-                      <div className="cockpit-feedback-row">
-                        {approval.resume_message && (
-                          <button
-                            className="cockpit-feedback-button"
-                            onClick={() =>
-                              void queueThreadDraft(
-                                redactApprovalText(
-                                  approval.resume_message,
-                                  approval.approval_scope ?? approval.approval_context,
-                                ),
-                                approval.thread_id ?? approval.session_id,
-                              )
-                            }
-                          >
-                            Continue
-                          </button>
-                        )}
-                        {(approval.thread_id || approval.session_id) && (
-                          <button
-                            className="cockpit-feedback-button"
-                            onClick={() => void openThread(approval.thread_id ?? approval.session_id)}
-                          >
-                            Open Thread
-                          </button>
-                        )}
-                        <button
-                          className="cockpit-feedback-button"
-                          disabled={approvalActionDisabled(approval)}
-                          onClick={() => void handleApprovalDecision(approval, "approve")}
-                        >
-                          {approvalActionLabel(approval)}
-                        </button>
-                        <button
-                          className="cockpit-feedback-button"
-                          disabled={approvalActionDisabled(approval)}
-                          onClick={() => void handleApprovalDecision(approval, "deny")}
-                        >
-                          Deny
-                        </button>
-                        <span className="cockpit-feedback-status">
-                          {approvalState[approval.id] ?? "pending"}
-                        </span>
-                      </div>
-                      </div>
-                    ))}
-                    {pendingApprovals.length === 0 && approvalLoadState === "ready" && !pendingLifecycleApprovalId && (
-                      <div className="cockpit-empty">No pending approvals.</div>
-                    )}
-                  </div>
+                  <PendingApprovalsPane
+                    approvals={pendingApprovals}
+                    loadState={approvalLoadState}
+                    pendingLifecycleApprovalId={pendingLifecycleApprovalId}
+                    exactApprovalLoadState={exactApprovalLoadState}
+                    selectedApprovalId={selectedInspector?.kind === "approval" ? selectedInspector.approval.id : null}
+                    approvalStateById={approvalState}
+                    onSelectApproval={(approval) => setSelectedInspector({ kind: "approval", approval })}
+                    onQueueThreadDraft={queueThreadDraft}
+                    onOpenThread={openThread}
+                    approvalActionDisabled={approvalActionDisabled}
+                    onApprovalDecision={handleApprovalDecision}
+                  />
                 </section>
               </CockpitWorkspaceWindow>
             )}

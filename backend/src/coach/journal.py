@@ -27,7 +27,7 @@ from src.coach.conversation_contracts import (
     CoachMessage, CoachProposal, CoachProposalBinding, CoachTurnAdoption, CoachTurnContext, CoachTurnInput, CoachTurnResult,
     StoredCoachProposal, StoredCoachTurn, canonical_digest,
 )
-from src.coach.conversation_modes import CoachMode, resolve_mode
+from src.coach.conversation_modes import CoachMode, record_opening_mode, resolve_mode
 from src.coach.reply_limits import ReplyLimiter
 from src.coach.journal_contracts import (
     CoachExercise, JournalRecordKind, ManualExerciseInput, PracticeInput, PrincipleOutcomeInput, RecordHistory, RecordInput,
@@ -445,8 +445,11 @@ class CoachJournalProvider:
                 return CoachTurnContext(replay.mode, (), replay)
             row = await _current_turn_thread(db, owner, request)
             thread = KeelThread.model_validate_json(row.document_json) if row is not None else None
-            mode = resolve_mode(request.text, _thread_mode(thread)).turn
-            return CoachTurnContext(mode, _thread_context(thread))
+            record = await _opening_record(db, owner, request)
+            mode = resolve_mode(
+                request.text, _thread_mode(thread), record_opening_mode(record.type, record.status) if record else None,
+            ).turn
+            return CoachTurnContext(mode, _thread_context(thread), about_record_title=record.title if record else None)
 
     async def settle_turn(
         self, operator: AuthenticatedOperator, request: CoachTurnInput, generated_reply: str,
@@ -477,7 +480,10 @@ class CoachJournalProvider:
             return replay
         row = await _current_turn_thread(db, owner, request)
         thread = KeelThread.model_validate_json(row.document_json) if row is not None else None
-        mode = resolve_mode(request.text, _thread_mode(thread))
+        record = await _opening_record(db, owner, request)
+        mode = resolve_mode(
+            request.text, _thread_mode(thread), record_opening_mode(record.type, record.status) if record else None,
+        )
         limiter = ReplyLimiter()
         limiter.feed(generated_reply)
         reply = limiter.finish()
@@ -498,6 +504,7 @@ class CoachJournalProvider:
             new = KeelThread(
                 id=request.thread_id, title=request.text.strip()[:64] or "Coach conversation",
                 messages=transcript, mode=mode.sticky, created_at=now, updated_at=now,
+                about_record=record.id if record else None,
             )
             db.add(CoachJournalItem(
                 owner_identity_id=owner, collection="threads", item_key=request.thread_id,
@@ -955,6 +962,15 @@ async def _current_turn_thread(db: AsyncSession, owner: str, request: CoachTurnI
         raise CoachImportConflict("coach_thread_revision_changed")
     return row
 
+
+
+async def _opening_record(db: AsyncSession, owner: str, request: CoachTurnInput) -> KeelRecord | None:
+    if request.about_record_id is None:
+        return None
+    row = await db.get(CoachJournalItem, (owner, "records", request.about_record_id))
+    if row is None or row.deleted_at is not None or row.revision != request.about_record_revision:
+        raise CoachImportConflict("coach_about_record_changed")
+    return KeelRecord.model_validate_json(row.document_json)
 
 def _thread_mode(thread: KeelThread | None) -> CoachMode | None:
     try:

@@ -7,7 +7,7 @@ import json
 from dataclasses import dataclass
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from src.coach.conversation_modes import CoachMode
 from src.coach.journal_contracts import RecordInput
@@ -27,6 +27,17 @@ class CoachTurnInput(_PrivateModel):
     expected_revision: int = Field(ge=0)
     text: str = Field(min_length=1, max_length=12_000)
 
+    about_record_id: _Reference | None = None
+    about_record_revision: int | None = Field(default=None, ge=1)
+
+    @model_validator(mode="after")
+    def check_about_record(self) -> CoachTurnInput:
+        if (self.about_record_id is None) != (self.about_record_revision is None) or (
+            self.about_record_id is not None and self.expected_revision != 0
+        ):
+            raise ValueError("the opening turn requires an exact record and revision")
+        return self
+
 
 @dataclass(frozen=True)
 class CoachMessage:
@@ -39,6 +50,7 @@ class CoachTurnContext:
     mode: CoachMode
     history: tuple[CoachMessage, ...]
     replay: CoachTurnResult | None = None
+    about_record_title: str | None = None
 
 
 @dataclass(frozen=True)

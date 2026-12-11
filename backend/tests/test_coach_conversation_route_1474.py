@@ -82,7 +82,7 @@ async def test_coach_own_server_route_runs_once_and_confirms_exact_proposal(
                         "text": "If meetings overrun, then protect one hour.",
                     }
                     status = await client.get("/api/coach/conversation/status")
-                    assert status.json() == {"available": True, "reason": None}, status.text
+                    assert status.json() == {"available": True, "reason": None, "privacy": "own_server"}, status.text
                     response = await client.post("/api/coach/conversation/turns", json=command)
                     assert response.status_code == 200, response.text
                     result = response.json()

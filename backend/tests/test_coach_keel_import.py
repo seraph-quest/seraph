@@ -993,3 +993,31 @@ async def test_coach_proposal_http_boundary_requires_authenticated_exact_confirm
         assert response.json()["record"]["thread_id"] == "private-thread"
         await revoke_session(operator.session_id)
         assert (await client.post(confirm_path, json={"confirmation_digest": proposal.confirmation_digest})).status_code == 401
+
+
+async def test_coach_record_opening_owner_and_exact_revision(
+    coach_owners, real_process_sandbox_gate,
+):
+    from src.coach.conversation_contracts import CoachTurnInput
+    from src.coach.conversation_modes import CoachMode
+    from src.coach.journal import CoachImportConflict
+    from src.coach.journal_contracts import RecordInput
+    from src.runtime_plugins.coach_seam import coach_seam
+
+    operator, other = coach_owners
+    journal = coach_seam.journal()
+    record = await journal.create_record(
+        operator, RecordInput(type="pain", title="Missed the train", status="unreflected"),
+    )
+    command = CoachTurnInput(
+        thread_id="thread-linked", message_id="first-message", expected_revision=0,
+        text="Let's reflect.", about_record_id=record.record.id, about_record_revision=record.revision,
+    )
+    with pytest.raises(CoachImportConflict, match="coach_about_record_changed"):
+        await journal.prepare_turn(other, command)
+    context = await journal.prepare_turn(operator, command)
+    assert context.mode is CoachMode.REFLECT and context.about_record_title == "Missed the train"
+    result = await journal.settle_turn(operator, command, "What happened just before you missed it?")
+    assert result.mode is CoachMode.REFLECT
+    thread = await journal.read_thread(operator, command.thread_id)
+    assert thread is not None and thread.about_record == record.record.id

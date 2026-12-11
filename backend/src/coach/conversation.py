@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import aclosing, suppress
 from dataclasses import dataclass
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -37,6 +38,7 @@ class _Reply(BaseModel):
 class CoachConversationStatus:
     available: bool
     reason: str | None
+    privacy: Literal["own_server", "unverified"] = "unverified"
 
 
 _APPROACHES = (
@@ -96,7 +98,7 @@ async def conversation_status() -> CoachConversationStatus:
         status = await chat_runtime_status()
         if status["loop"] != LOOP_NAMES["cordis"]:
             reason = status["reason"] or "coach_agent_loop_unavailable"
-    return CoachConversationStatus(reason is None, reason)
+    return CoachConversationStatus(reason is None, reason, "own_server" if reason is None else "unverified")
 
 
 def _proposal(context: TurnContext, record: RecordInput | None) -> RecordInput | None:
@@ -157,8 +159,10 @@ async def _generate(operator: AuthenticatedOperator, turn: CordisTurn, prior: Co
     messages = [
         {"role": "system", "content": _INSTRUCTIONS + approach},
         *[{"role": message.role, "content": message.text} for message in prior.history],
-        {"role": "user", "content": text},
     ]
+    if prior.about_record_title is not None:
+        messages.append({"role": "user", "content": "The title of the record I selected: " + prior.about_record_title})
+    messages.append({"role": "user", "content": text})
     max_tokens = min(int(settings.model_max_tokens), 1000)
     context = build_canonical_inference_context(
         RUNTIME_PATH, payload=messages, output_tokens=max_tokens,

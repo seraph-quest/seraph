@@ -523,13 +523,14 @@ class CordisTurn:
 
     def __init__(self, *, operator, job: dict, owner: str, fence: int, host, jobs, profile: str,
                  max_steps: int, deadline: datetime, memory_revision: str, preset_id: str | None = None,
-                 parent: "CordisTurn | None" = None):
+                 parent: "CordisTurn | None" = None, coach_ingress_digest: str | None = None):
         self.operator, self.job_id, self.owner, self.fence = operator, job["job_id"], owner, fence
         self.host, self.jobs, self.profile, self.max_steps = host, jobs, profile, max_steps
         from src.agent.presets import PROFILE_PRESETS
         self.preset_id = preset_id or PROFILE_PRESETS[profile]
         self.native_branch = "coach_turn" if profile == "coach" else "agent_loop"
         self.preset_digest = _turn_preset_digest(profile, self.preset_id)
+        self._coach_ingress_digest = coach_ingress_digest
         # #1020 PR2: a delegated child's parent turn, and a parent's delegation state.
         self.parent = parent
         self.active_child: "CordisTurn | None" = None
@@ -652,7 +653,8 @@ class CordisTurn:
                                            expected_revision=queued["revision"])
             turn = cls(operator=operator, job=job, owner=owner, fence=int(claimed["lease"]["fencing_token"]), host=host,
                        jobs=jobs, profile=profile, max_steps=max_steps, deadline=deadline,
-                       memory_revision=memory_revision, preset_id=preset_id)
+                       memory_revision=memory_revision, preset_id=preset_id,
+                       coach_ingress_digest=candidate.get("coach_request_digest"))
             try:
                 await turn._write_context(lambda context: None, initial=True)
             except BaseException as exc:
@@ -715,6 +717,8 @@ class CordisTurn:
                     context = {"schema_version": 1, "context_tag": TURN_CONTEXT_TAG, "profile": self.profile,
                                "preset_id": self.preset_id, "preset_digest": self.preset_digest,
                                "steps": [], "surface_digest": None, "settlement": None}
+                    if self.native_branch == "coach_turn":
+                        context["coach_ingress_digest"] = self._coach_ingress_digest
                 elif context is None or context["settlement"] is not None:
                     raise TurnBlocked("agent_turn_context_changed")
                 change(context)
@@ -795,8 +799,10 @@ class CordisTurn:
             key=f"turn-step:{_sha(self.job_id)[:40]}:{step_index}:{kind}", expected=expected,
             deadline_at=self.deadline, effect_type="cordis_turn_step")
         self._steps += 1
-        await self._write_context(lambda context: context["steps"].append(
-            {"step_index": step_index, "kind": kind, "decisions": decisions, "step_job": step_job}))
+        decision = {"step_index": step_index, "kind": kind, "decisions": decisions, "step_job": step_job}
+        if self.native_branch == "coach_turn":
+            decision["output_ref"] = projection["output_ref"]
+        await self._write_context(lambda context: context["steps"].append(decision))
         return decisions
 
     async def _sequence(self, *, origin_method: str, native_branch: str, candidate: dict, key: str,
@@ -954,9 +960,16 @@ class CordisTurn:
                         from src.coach.journal import CoachImportConflict, CoachJournalAccessDenied
                         from .coach_seam import coach_seam
 
-                        candidate = _run_candidate(run)
-                        if candidate.get("coach_request_digest") != coach_request_digest(
-                            coach_adoption.request.model_dump(mode="json"),
+                        request_digest = coach_request_digest(coach_adoption.request.model_dump(mode="json"))
+                        steps = context["steps"]
+                        output_ref = "turn-output:" + hmac.new(
+                            self._ref_key, _sha(coach_adoption.generated_reply).encode(), hashlib.sha256,
+                        ).hexdigest()[:48]
+                        if (
+                            request_digest != self._coach_ingress_digest
+                            or request_digest != context.get("coach_ingress_digest")
+                            or not steps or steps[-1]["kind"] != "final_answer"
+                            or steps[-1].get("output_ref") != output_ref
                         ):
                             raise TurnBlocked("coach_turn_adoption_not_bound")
                         try:

@@ -9,11 +9,11 @@ from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from sqlmodel import col, select
 
 from config.settings import settings
-from src.auth.service import AuthenticatedOperator
+from src.auth.service import AuthenticatedOperator, AuthFailure
 from src.db.engine import get_session
 from src.db.models import PairedEdgeArtifact
 from src.extensions.node_pairing import (
@@ -238,6 +238,61 @@ async def list_node_pairings(request: Request):
             for item in inventory
         ]
     }
+
+
+class CoachPhonePairRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    label: str = Field(default="iPhone", min_length=1, max_length=80)
+
+
+def _require_coach_pairing_operator(request: Request, response: Response) -> AuthenticatedOperator:
+    from src.api.coach import _journal_errors
+    from src.runtime_plugins.coach_seam import coach_seam
+
+    response.headers["Cache-Control"] = "no-store"
+    with _journal_errors():
+        coach_seam.journal()
+    operator = getattr(request.state, "operator", None)
+    if not isinstance(operator, AuthenticatedOperator):
+        raise HTTPException(status_code=401, detail={"code": "authentication_required"})
+    return operator
+
+
+@router.get("/nodes/pairings/coach-phone")
+async def list_coach_phones(request: Request, response: Response):
+    from src.auth.coach_phone import list_coach_phone_pairings
+
+    operator = _require_coach_pairing_operator(request, response)
+    return {"pairings": list_coach_phone_pairings(operator.principal.principal_id)}
+
+
+@router.post("/nodes/pairings/coach-phone")
+async def pair_coach_phone(request: Request, response: Response, body: CoachPhonePairRequest):
+    from src.auth.coach_phone import pair_coach_phone as pair
+
+    operator = _require_coach_pairing_operator(request, response)
+    try:
+        return await pair(operator, body.label.strip() or "iPhone")
+    except ExtensionStateRevisionConflict as exc:
+        raise HTTPException(status_code=409, detail={"code": "revision_conflict"}) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail={"code": str(exc)}) from exc
+
+
+@router.post("/nodes/pairings/coach-phone/{pairing_id}/revoke")
+async def revoke_coach_phone(request: Request, response: Response, pairing_id: str):
+    from src.auth.coach_phone import revoke_coach_phone as revoke
+
+    operator = _require_coach_pairing_operator(request, response)
+    try:
+        return await revoke(operator, pairing_id)
+    except ExtensionStateRevisionConflict as exc:
+        raise HTTPException(status_code=409, detail={"code": "revision_conflict"}) from exc
+    except AuthFailure as exc:
+        if exc.code != "coach_phone_pairing_invalid":
+            raise
+        raise HTTPException(status_code=404, detail={"code": "node_pairing_not_found"}) from exc
 
 
 @router.post("/nodes/pairings/pair")

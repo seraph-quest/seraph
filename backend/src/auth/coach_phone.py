@@ -1,0 +1,227 @@
+"""Non-browser, exact-purpose pairing authority for the private Coach client."""
+from __future__ import annotations
+
+from dataclasses import dataclass, field, replace
+from ipaddress import ip_address, ip_network
+import re
+from uuid import uuid4
+
+from sqlalchemy import select, text
+
+from src.auth.service import AuthenticatedOperator, AuthFailure, authenticate_principal
+from src.db.engine import get_session
+from src.db.models import Secret
+from src.extensions.node_pairing import NodePairingPolicy, PairingLifecycleState
+from src.extensions.paired_edge import canonical_edge_scope, create_pairing, current_pairing, resolve_pairing_secret
+from src.extensions.state import (
+    extension_state_entry,
+    load_extension_state_payload,
+    revoke_node_adapter_pairing_entry,
+    save_extension_state_payload,
+)
+from src.security.trust_contract import AuthorityGrant
+from src.vault.repository import secret_binding_digest
+
+_EXTENSION = "seraph.coach-phone"
+_SCOPE = "coach.use"
+_PURPOSE = "coach_private"
+_POLICY = NodePairingPolicy(allowed_capabilities=(_SCOPE,), allowed_data_purposes=(_PURPOSE,))
+_PAIR_ID = re.compile(r"pairing-[0-9a-f]{32}")
+_ITEM = r"[A-Za-z0-9_.:-]{1,128}"
+_TAILNET_V4 = ip_network("100.64.0.0/10")
+_TAILNET_V6 = ip_network("fd7a:115c:a1e0::/48")
+_EXACT_ROUTES = {
+    ("GET", "records"), ("GET", "threads"), ("GET", "rhythm"),
+    ("GET", "activity"), ("POST", "activity"), ("POST", "search"),
+    ("GET", "checkins/preferences"), ("PUT", "checkins/preferences"),
+}
+_READ_ITEM = re.compile(rf"(?:records/{_ITEM}(?:/version|/history)?|threads/{_ITEM})")
+_RECORD_ACTION = re.compile(rf"records/{_ITEM}/(?:keep|discard|practice|outcome)")
+_CHECKIN_ANSWER = re.compile(r"checkins/(?:morning|evening)/answer")
+
+
+def coach_phone_route_allowed(method: str, path: str) -> bool:
+    if method == "POST" and (
+        path == "/api/coach/conversation/turns"
+        or re.fullmatch(rf"/api/coach/conversation/proposals/{_ITEM}/confirm", path)
+    ):
+        return True
+    prefix = "/api/coach/journal/"
+    if not path.startswith(prefix):
+        return False
+    route = path[len(prefix):]
+    return (
+        (method, route) in _EXACT_ROUTES
+        or (method == "GET" and _READ_ITEM.fullmatch(route) is not None)
+        or (method == "POST" and _RECORD_ACTION.fullmatch(route) is not None)
+        or (method in {"GET", "POST"} and _CHECKIN_ANSWER.fullmatch(route) is not None)
+    )
+
+
+def is_coach_phone_transport(*, scheme: str, host: str, peer: str | None) -> bool:
+    if scheme != "https" or not host.endswith(".ts.net"):
+        return False
+    try:
+        address = ip_address(peer or "")
+    except ValueError:
+        return False
+    if address.version == 4:
+        return address in _TAILNET_V4
+    return address in _TAILNET_V6 or (
+        address.ipv4_mapped is not None and address.ipv4_mapped in _TAILNET_V4
+    )
+
+
+@dataclass(frozen=True)
+class CoachPhoneProof:
+    pairing_id: str
+    generation: int
+    credential_ref: str
+    vault_binding: str
+
+
+@dataclass(frozen=True)
+class CoachPhoneOperator(AuthenticatedOperator):
+    """A revalidation ticket accepted by Coach only, never a browser session."""
+
+    _phone_proof: CoachPhoneProof | None = field(default=None, repr=False, compare=False)
+
+
+def _locator(pairing_id: str) -> dict[str, str]:
+    if not isinstance(pairing_id, str) or not _PAIR_ID.fullmatch(pairing_id):
+        raise AuthFailure("coach_phone_pairing_invalid")
+    return {"extension_id": _EXTENSION, "reference": f"coach-phone/{pairing_id}", "name": pairing_id}
+
+
+def _current(payload: dict, pairing_id: str):
+    locator = _locator(pairing_id)
+    entry, state = current_pairing(payload, **locator)
+    if state.lifecycle is PairingLifecycleState.REVOKED:
+        raise AuthFailure("coach_phone_pairing_revoked")
+    if (
+        state.pairing_id != pairing_id
+        or state.lifecycle is not PairingLifecycleState.PAIRED
+        or entry.get("credential_owner_scope_version") != "owner-v1"
+        or entry.get("credential_scope") != canonical_edge_scope(
+            device_id=state.device_id, pairing_id=pairing_id, capability_scope=_SCOPE, data_purpose=_PURPOSE,
+        )
+        or not entry.get("credential_ref")
+    ):
+        raise AuthFailure("coach_phone_pairing_invalid")
+    return entry, state
+
+
+async def authenticate_coach_phone(pairing_id: str, credential: str) -> CoachPhoneOperator:
+    if not re.fullmatch(r"[A-Za-z0-9_-]{43}", credential or ""):
+        raise AuthFailure("coach_phone_pairing_invalid")
+    entry, state = _current(load_extension_state_payload(), pairing_id)
+    locator = _locator(pairing_id)
+    try:
+        secret = await resolve_pairing_secret(
+            entry, state, extension_id=locator["extension_id"], reference=locator["reference"],
+            presented_credential=credential,
+        )
+        current = await authenticate_principal(entry["owner_principal_id"])
+    except (ValueError, KeyError) as exc:
+        raise AuthFailure("coach_phone_pairing_invalid") from exc
+    if current.ownership_continuity != "stable" or not current.operator_identity_id:
+        raise AuthFailure("coach_phone_pairing_revoked")
+    principal = replace(current.principal, grants=tuple(
+        grant for grant in current.principal.grants
+        if grant in {AuthorityGrant.INGRESS, AuthorityGrant.MODEL_INFERENCE, AuthorityGrant.CAPABILITY_EXECUTE}
+    ))
+    return CoachPhoneOperator(
+        session_id=current.session_id,
+        principal=principal,
+        idle_expires_at=current.idle_expires_at,
+        absolute_expires_at=current.absolute_expires_at,
+        operator_identity_id=current.operator_identity_id,
+        _phone_proof=CoachPhoneProof(pairing_id, state.generation, entry["credential_ref"], secret.binding_digest),
+    )
+
+
+async def require_current_coach_phone_identity(db, operator: CoachPhoneOperator) -> str:
+    """Recheck the exact pairing generation and root while holding the Coach writer."""
+    proof = operator._phone_proof
+    if proof is None:
+        raise AuthFailure("coach_phone_pairing_invalid")
+    entry, state = _current(load_extension_state_payload(), proof.pairing_id)
+    if (
+        state.generation != proof.generation
+        or entry["credential_ref"] != proof.credential_ref
+        or entry.get("owner_principal_id") != operator.principal.principal_id
+    ):
+        raise AuthFailure("coach_phone_pairing_revoked")
+    vault_entry = await db.scalar(select(Secret).where(
+        Secret.key == entry.get("credential_vault_key"),
+        Secret.owner_principal_id == operator.principal.principal_id,
+        Secret.revoked_at.is_(None),
+    ).execution_options(populate_existing=True))
+    if vault_entry is None or secret_binding_digest(vault_entry) != proof.vault_binding:
+        raise AuthFailure("coach_phone_pairing_revoked")
+    current = await authenticate_principal(operator.principal.principal_id, db=db)
+    if (
+        current.session_id != operator.session_id
+        or current.ownership_continuity != "stable"
+        or current.operator_identity_id != operator.operator_identity_id
+        or not current.operator_identity_id
+    ):
+        raise AuthFailure("coach_phone_pairing_revoked")
+    return current.operator_identity_id
+
+
+def _public(entry: dict) -> dict:
+    return {"pairing_id": entry["pairing_id"], "label": entry.get("label") or "iPhone",
+            "revoked": bool(entry.get("revoked"))}
+
+
+def _entries(payload: dict, principal_id: str) -> list[dict]:
+    state = extension_state_entry(payload, _EXTENSION, create=False) or {}
+    pairings = state.get("node_pairings")
+    if not isinstance(pairings, dict):
+        return []
+    return [
+        entry for entry in pairings.values()
+        if isinstance(entry, dict) and entry.get("owner_principal_id") == principal_id
+        and _PAIR_ID.fullmatch(str(entry.get("pairing_id") or ""))
+    ]
+
+
+def list_coach_phone_pairings(principal_id: str) -> list[dict]:
+    return [_public(entry) for entry in _entries(load_extension_state_payload(), principal_id)]
+
+
+async def pair_coach_phone(operator: AuthenticatedOperator, label: str) -> dict:
+    from src.auth.ownership import require_current_operator_identity
+
+    async with get_session() as db:
+        await require_current_operator_identity(db, operator)
+    principal = operator.principal.principal_id
+    payload = load_extension_state_payload()
+    if sum(not entry.get("revoked") for entry in _entries(payload, principal)) >= 8:
+        raise ValueError("coach_phone_pairing_limit")
+    pairing_id = f"pairing-{uuid4().hex}"
+    entry, credential, _revision = await create_pairing(
+        payload, **_locator(pairing_id), device_id=f"phone-{uuid4().hex}", pairing_id=pairing_id,
+        owner_principal_id=principal, label=label, capability_scope=_SCOPE, data_purpose=_PURPOSE, policy=_POLICY,
+        expected_revision=int(payload.get("revision") or 0),
+    )
+    return {**_public(entry), "credential": credential}
+
+
+async def revoke_coach_phone(operator: AuthenticatedOperator, pairing_id: str) -> dict:
+    from src.auth.ownership import require_current_operator_identity
+
+    async with get_session() as db:
+        # Journal operations hold this same writer when rechecking the pairing.
+        await db.execute(text("BEGIN IMMEDIATE"))
+        await require_current_operator_identity(db, operator)
+        payload = load_extension_state_payload()
+        locator = _locator(pairing_id)
+        entry, _ = current_pairing(payload, **locator)
+        if entry.get("owner_principal_id") != operator.principal.principal_id:
+            raise AuthFailure("coach_phone_pairing_invalid")
+        if not entry.get("revoked"):
+            entry = revoke_node_adapter_pairing_entry(payload, **locator)
+            save_extension_state_payload(payload, expected_revision=int(payload.get("revision") or 0))
+        return _public(entry)

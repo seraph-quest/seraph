@@ -67,6 +67,10 @@ async def _current_owner(db: AsyncSession, operator: AuthenticatedOperator) -> s
         or AuthorityGrant.CAPABILITY_EXECUTE not in principal.grants
     ):
         raise CoachJournalAccessDenied("coach_operator_required")
+    from src.auth.coach_phone import CoachPhoneOperator, require_current_coach_phone_identity
+
+    if isinstance(operator, CoachPhoneOperator):
+        return await require_current_coach_phone_identity(db, operator)
     identity = await require_current_operator_identity(db, operator)
     return identity.id
 

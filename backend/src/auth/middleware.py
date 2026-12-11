@@ -280,6 +280,7 @@ def _auth_failure_response(path: str, code: str, *, status_code: int) -> JSONRes
 _AUTH_FAILURE_UNAUTHENTICATED = {
     "authentication_required", "invalid_token", "ownership_proof_invalid",
     "session_expired", "session_revoked", "session_unavailable",
+    "coach_phone_pairing_revoked", "coach_phone_pairing_invalid",
 }
 _AUTH_FAILURE_FORBIDDEN = {
     "legacy_ownership_unproved", "mutation_origin_required", "ownership_proof_required",
@@ -370,6 +371,8 @@ def state_provider_unavailable_response(reason_code: str) -> JSONResponse:
 
 class OperatorAuthMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
+        if "x-seraph-coach-pairing" in request.headers:
+            return await self._coach_phone(request, call_next)
         local = False
         if not auth_enabled():
             if test_bypass_enabled():
@@ -463,6 +466,45 @@ class OperatorAuthMiddleware(BaseHTTPMiddleware):
                 raise
             return _auth_failure_response(request.url.path, "auth_storage_busy", status_code=503)
         request.state.operator = operator
+        return await call_next(request)
+
+    @staticmethod
+    async def _coach_phone(request: Request, call_next):
+        from src.auth.coach_phone import (
+            authenticate_coach_phone, coach_phone_route_allowed, is_coach_phone_transport,
+        )
+
+        path = request.url.path
+        if not coach_phone_route_allowed(request.method, path):
+            return _auth_failure_response(path, "coach_phone_scope_forbidden", status_code=403)
+        if (
+            not auth_enabled()
+            or "cookie" in request.headers
+            or "origin" in request.headers
+            or len(_header_values(request.headers, "x-seraph-coach-pairing")) != 1
+            or len(_header_values(request.headers, "authorization")) != 1
+            or validate_request_boundary(host=request.headers.get("host", ""), origin=None, method="GET")
+            or not is_coach_phone_transport(
+                scheme=request.url.scheme, host=_hostname(request.headers.get("host", "")),
+                peer=request.client.host if request.client else None,
+            )
+        ):
+            return _auth_failure_response(path, "coach_phone_transport_denied", status_code=403)
+        scheme, _, credential = request.headers["authorization"].partition(" ")
+        if scheme != "Bearer":
+            return _auth_failure_response(path, "coach_phone_pairing_invalid", status_code=401)
+        try:
+            request.state.operator = await authenticate_coach_phone(
+                request.headers["x-seraph-coach-pairing"], credential,
+            )
+        except AuthFailure as exc:
+            return _auth_failure_response(path, exc.code, status_code=401)
+        except StateProviderUnavailable as exc:
+            return state_provider_unavailable_response(exc.reason_code)
+        except (OperationalError, SQLAlchemyTimeoutError) as exc:
+            if not is_auth_storage_busy(exc):
+                raise
+            return _auth_failure_response(path, "auth_storage_busy", status_code=503)
         return await call_next(request)
 
     @staticmethod

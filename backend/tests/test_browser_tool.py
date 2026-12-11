@@ -10,6 +10,12 @@ from src.audit.repository import audit_repository
 from src.audit.runtime import reset_integration_timeout_rate_limit_state
 from src.tools.browser_tool import browse_webpage
 from src.tools.browser_tool import _route_guarded_browser_request
+from tests.support.network import deny_sockets, fixture_dns  # noqa: F401 - fixtures
+
+# browse_webpage and its route guard check URLs with resolve_dns=True;
+# fixture_dns answers with a public address. Tests of private resolution
+# patch getaddrinfo themselves on top of it (#1496).
+pytestmark = pytest.mark.usefixtures("fixture_dns")
 
 
 class _ImmediateFuture:

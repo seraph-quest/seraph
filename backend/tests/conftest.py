@@ -25,9 +25,14 @@ def pytest_configure(config):
     # running. Registered as plugins so their autouse fixtures wrap every
     # conftest fixture. The cross-area check keeps tests/cross_area_reads.txt
     # (the backend tests CI runs for frontend/docs-only changes) exact.
-    from tests.support import cross_area_reads, leaks, state_isolation
-    for plugin, name in ((state_isolation, "seraph-state-isolation"), (leaks, "seraph-leak-checks"),
-                         (cross_area_reads, "seraph-cross-area-reads")):
+    # The DNS guard (#1496) refuses real lookups of non-local names.
+    from tests.support import cross_area_reads, dns_guard, leaks, state_isolation
+    for plugin, name in (
+        (state_isolation, "seraph-state-isolation"),
+        (leaks, "seraph-leak-checks"),
+        (cross_area_reads, "seraph-cross-area-reads"),
+        (dns_guard, "seraph-dns-guard"),
+    ):
         if not config.pluginmanager.is_registered(plugin):
             config.pluginmanager.register(plugin, name)
 

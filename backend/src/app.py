@@ -535,6 +535,7 @@ async def _capability_runtime_or_unavailable() -> dict:
         from src.runtime_plugins.calendar_seam import calendar_seam  # noqa: F401 - registers the seam (#1334)
         from src.runtime_plugins.github_seam import github_seam  # noqa: F401 - registers the seam (#1335)
         from src.runtime_plugins.connectors_seam import connectors_seam  # noqa: F401 - registers the seam (#1309)
+        from src.runtime_plugins.coach_seam import coach_seam  # noqa: F401 - registers the seam (#1471)
         from src.runtime_plugins.capability_seams import capability_runtime_status
         return await capability_runtime_status()
     except Exception:
@@ -625,6 +626,7 @@ def create_app() -> FastAPI:
     from src.runtime_plugins.external_adapters import external_adapters_seam as _mcp_seam  # noqa: F401 - registers
     from src.runtime_plugins.mail_seam import mail_seam as _mail_seam  # noqa: F401 - registers the seam (#1333)
     from src.runtime_plugins.calendar_seam import calendar_seam as _calendar_seam  # noqa: F401 - registers (#1334)
+    from src.runtime_plugins.coach_seam import coach_seam as _coach_seam  # noqa: F401 - #1471
     from src.runtime_plugins.capability_seams import CapabilitySeamMiddleware
     app.add_middleware(CapabilitySeamMiddleware)
     from src.runtime_plugins.interfaces import InterfaceDomainMiddleware

@@ -37,6 +37,7 @@ import logging
 from .ownership import (DOMAINS, PRESETS_DOMAIN, RECOVERY_EVENT, CompositionBindingError,
                         CompositionDependency, _checked_row, composition_writer, inventory,
                         legacy_composition_digest, transition_owner)
+from .trust import COACH_DOMAIN
 from .trust import PIN_REFUSED_REASON, is_pinned_domain, record_pin_refusal
 
 logger = logging.getLogger(__name__)
@@ -133,6 +134,7 @@ register_cutover_domain("seraph.mail.v1")  # #1333
 register_cutover_domain("seraph.calendar.v1")  # #1334
 register_cutover_domain("seraph.github.v1")  # #1335
 register_cutover_domain("seraph.connectors.v1")  # #1309
+register_cutover_domain(COACH_DOMAIN)  # #1471
 # #1211 decision R1: the remaining transferable domains. goals, memory and artifacts use the facade
 # activation #1342 built (``ProviderWorker.activate_facades``); the other five are decided by their
 # plugins in the running tree. Inference is pinned instead (``trust.TRUST_SERVICES``). Proof-gated:
@@ -195,8 +197,11 @@ def _require_owner_lease() -> None:
 
 def _selected_by_profile(domain: str) -> bool:
     from .composition import DROPPABLE_BUNDLES
-    from .profiles import booted_profile
+    from .profiles import OPT_IN_BUNDLES, booted_profile
+    from .trust import DOMAIN_BUNDLES
     booted = booted_profile()
+    if booted is None and DOMAIN_BUNDLES.get(domain) in OPT_IN_BUNDLES:
+        return False
     return booted is None or not any(domain in plugins and bundle not in booted.profile.bundles
                                      for bundle, plugins in DROPPABLE_BUNDLES.items())
 
@@ -244,6 +249,7 @@ PROOF_GATED_DOMAINS = frozenset({"seraph.scheduler.v1", "seraph.dispatch.v1",
                                  "seraph.calendar.v1",  # #1334
                                  "seraph.github.v1",  # #1335
                                  "seraph.connectors.v1",  # #1309
+                                 COACH_DOMAIN,  # #1471
                                  *R1_DOMAINS})  # #1211
 
 
@@ -319,6 +325,11 @@ async def transition_domain(domain: str, target: str, *, host, actor: str, expec
         # #1211: after the retirement no transferable domain moves back to the legacy owner. Rollback is a
         # re-cut over at a new epoch, or the previous release with the pre-retirement backup.
         raise CompositionBindingError(LEGACY_RETIRED_REASON)
+    if domain == COACH_DOMAIN:
+        if target == "legacy":
+            raise CompositionBindingError("coach_requires_cordis")
+        if _selected_by_profile(domain) and not _proved_now(host, domain):
+            raise CompositionBindingError("cordis_boot_proof_missing")
     if target == "cordis" and not _selected_by_profile(domain):
         # #1210: this boot's child does not compose the plugin, so no boot proof can arrive. The row would
         # stay blocked, also after going back to a profile that selects it.
@@ -363,6 +374,8 @@ async def run_boot_cutover(host) -> list[dict]:
                 for entry in _MANIFEST]
     receipts = []
     for entry in _MANIFEST:
+        if entry.domain == COACH_DOMAIN and not _selected_by_profile(entry.domain):
+            continue
         try:
             with legacy_turns.quiesced(entry.domain), lifecycle_fence_marker():
                 async with get_session() as db:

@@ -93,6 +93,8 @@ export const BUILD_FILES = [
   'src/plugins/observer/index.ts',
   'src/contracts/channels.ts',
   'src/plugins/channels/index.ts',
+  'src/contracts/coach.ts',
+  'src/plugins/coach/index.ts',
   'src/contracts/documents.ts',
   'src/plugins/documents/index.ts',
   'src/contracts/sandbox.ts',
@@ -180,6 +182,8 @@ export const BUILD_FILES = [
   'dist/src/plugins/observer/index.js',
   'dist/src/contracts/channels.js',
   'dist/src/plugins/channels/index.js',
+  'dist/src/contracts/coach.js',
+  'dist/src/plugins/coach/index.js',
   'dist/src/contracts/documents.js',
   'dist/src/plugins/documents/index.js',
   'dist/src/contracts/sandbox.js',
@@ -225,6 +229,7 @@ export const MANDATORY_PLUGINS = Object.freeze([HOST_PLUGIN, 'seraph.state.v1', 
 /** Declared, fixed provider dependencies (mirror of the Python validator). */
 export const PLUGIN_DEPENDENCIES: Readonly<Record<string, readonly string[]>> = Object.freeze({
   'seraph.authority.v1': ['seraph.state.v1'],
+  'seraph.coach.v1': ['seraph.state.v1'],
   'seraph.audit.v1': ['seraph.state.v1'],
   'seraph.tasks.v1': ['seraph.state.v1', 'seraph.authority.v1'],
   'seraph.goals.v1': ['seraph.state.v1', 'seraph.authority.v1'],
@@ -269,7 +274,7 @@ export function validateProfile(value: Json): Profile {
     const spec = closed(value, ['id', 'required', 'dependencies', 'config']);
     // Entries follow the literal registry order: no duplicates, no unknown IDs.
     const position = typeof spec.id === 'string' ? identifiers.indexOf(spec.id, cursor) : -1;
-    if (position < 0 || typeof spec.required !== 'boolean' || !fixedDependencies(spec.id as string, spec.dependencies)) throw new ProtocolError('unknown or invalid plugin');
+    if (position < 0 || typeof spec.required !== 'boolean' || (spec.id === 'seraph.coach.v1' && spec.required) || !fixedDependencies(spec.id as string, spec.dependencies)) throw new ProtocolError('unknown or invalid plugin');
     cursor = position + 1;
     try { CONFIG_SCHEMAS[spec.id as string]!.parse(spec.config); } catch { throw new ProtocolError('invalid plugin configuration'); }
   }
@@ -287,6 +292,7 @@ export const DROPPABLE_BUNDLES: Readonly<Record<string, readonly string[]>> = Ob
   'seraph-cockpit': ['seraph.settings.v1', 'seraph.http.v1', 'seraph.websocket.v1'],
   'seraph-channels': ['seraph.channels.v1'],
   'seraph-edge': ['seraph.observer.v1'],
+  'seraph-coach': ['seraph.coach.v1'],
 });
 /** The child's one optional argument: `--drop=<bundle>[,<bundle>]`, in table order and without repeats. */
 export function parseDropped(args: readonly string[]): string[] {

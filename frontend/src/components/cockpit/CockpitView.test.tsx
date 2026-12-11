@@ -3666,27 +3666,387 @@ describe("CockpitView", () => {
     ]);
     expect(screen.getByRole("button", { name: "loading workflow runs" })).toBeDisabled();
 
+    // The switch starts a load for the new session while the old one is still out.
     await act(async () => { useChatStore.setState({ sessionId: "session-2" }); });
-    await act(async () => {
-      pendingRunLoads.splice(0).forEach((load) => load.resolve(runsResponse("old-run", "old-session-workflow")));
-    });
-
-    expect(screen.queryByText("old-session-workflow")).not.toBeInTheDocument();
-    expect(screen.getByText("No recent workflow executions in the current audit window.")).toBeInTheDocument();
-
-    // The dropped load released the loader, and a load for the new session lands.
-    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "load workflow runs" })); });
     expect(pendingRunLoads.map((load) => load.url)).toEqual([
+      expect.stringContaining("limit=8&session_id=session-1"),
+      expect.stringContaining("limit=40"),
       expect.stringContaining("limit=8&session_id=session-2"),
       expect.stringContaining("limit=40"),
     ]);
+    const [oldSessionLoad, oldLineageLoad, newSessionLoad, newLineageLoad] = pendingRunLoads.splice(0);
+
+    // The old load lands late and is dropped; the new load is still shown as loading.
     await act(async () => {
-      pendingRunLoads.splice(0).forEach((load) => load.resolve(runsResponse("new-run", "new-session-workflow")));
+      oldSessionLoad.resolve(runsResponse("old-run", "old-session-workflow"));
+      oldLineageLoad.resolve(runsResponse("old-run", "old-session-workflow"));
+    });
+    expect(screen.queryByText("old-session-workflow")).not.toBeInTheDocument();
+    expect(screen.getByText("Loading workflow runs…")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "loading workflow runs" })).toBeDisabled();
+
+    await act(async () => {
+      newSessionLoad.resolve(runsResponse("new-run", "new-session-workflow"));
+      newLineageLoad.resolve(mockResponse({ runs: [] }));
     });
 
     expect(screen.getByText("new-session-workflow")).toBeInTheDocument();
     expect(screen.queryByText("old-session-workflow")).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "refresh workflow runs" })).toBeEnabled();
+  });
+
+  it("clears the previous session's workflow runs on a session switch and loads the new session's", async () => {
+    mockCockpitBaselineFetch(fetchMock, {});
+    const baselineFetch = fetchMock.getMockImplementation() as (input: RequestInfo | URL, init?: RequestInit) => Promise<unknown>;
+    const pendingRunLoads: Array<{ url: string; resolve: (value: unknown) => void }> = [];
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/api/workflows/runs?")) {
+        return new Promise((resolve) => { pendingRunLoads.push({ url, resolve }); });
+      }
+      return baselineFetch(input, init);
+    });
+    const runsResponse = (id: string, name: string) => mockResponse({
+      runs: [{ id, workflow_name: name, status: "succeeded", summary: `${name} summary`, updated_at: "2026-12-01T09:00:00Z" }],
+    });
+    const emptyRunsResponse = () => mockResponse({ runs: [] });
+
+    await renderLegacyCockpit(<CockpitView onSend={() => {}} />, ["workflows_pane"]);
+
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "load workflow runs" })); });
+    expect(pendingRunLoads.map((load) => load.url)).toEqual([
+      expect.stringContaining("limit=8&session_id=session-1"),
+      expect.stringContaining("limit=40"),
+    ]);
+    // The session-scoped load returns the session's run; the unfiltered lineage load is empty.
+    await act(async () => {
+      const [sessionLoad, lineageLoad] = pendingRunLoads.splice(0);
+      sessionLoad.resolve(runsResponse("session-1-run", "session-one-workflow"));
+      lineageLoad.resolve(emptyRunsResponse());
+    });
+    expect(screen.getByText("session-one-workflow")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "refresh workflow runs" })).toBeEnabled();
+
+    await act(async () => { useChatStore.setState({ sessionId: "session-2" }); });
+
+    // The old session's runs are gone at once, the new session's runs are loading,
+    // and the list shows that in place rather than an empty state.
+    expect(screen.queryByText("session-one-workflow")).not.toBeInTheDocument();
+    expect(screen.getByText("Loading workflow runs…")).toBeInTheDocument();
+    expect(screen.queryByText("No recent workflow executions in the current audit window.")).not.toBeInTheDocument();
+    expect(pendingRunLoads.map((load) => load.url)).toEqual([
+      expect.stringContaining("limit=8&session_id=session-2"),
+      expect.stringContaining("limit=40"),
+    ]);
+
+    await act(async () => {
+      const [sessionLoad, lineageLoad] = pendingRunLoads.splice(0);
+      sessionLoad.resolve(runsResponse("session-2-run", "session-two-workflow"));
+      lineageLoad.resolve(emptyRunsResponse());
+    });
+    expect(screen.getByText("session-two-workflow")).toBeInTheDocument();
+    expect(screen.queryByText("session-one-workflow")).not.toBeInTheDocument();
+    expect(screen.queryByText("Loading workflow runs…")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "refresh workflow runs" })).toBeEnabled();
+  });
+
+  it("keeps a new conversation's workflow list empty and allows retry after a scoped load fails", async () => {
+    mockCockpitBaselineFetch(fetchMock, {});
+    const baselineFetch = fetchMock.getMockImplementation() as (input: RequestInfo | URL, init?: RequestInit) => Promise<unknown>;
+    const workflowUrls: string[] = [];
+    const previousRun = { id: "previous", workflow_name: "Previous session workflow", session_id: "session-1" };
+    const nextRun = { id: "next", workflow_name: "Next session workflow", session_id: "session-2" };
+    let nextSessionAvailable = false;
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), window.location.origin);
+      if (url.pathname !== "/api/workflows/runs") return baselineFetch(input, init);
+      workflowUrls.push(url.search);
+      if (url.searchParams.get("session_id") === "session-2") {
+        return Promise.resolve(nextSessionAvailable ? mockResponse({ runs: [nextRun] }) : mockResponse({}, false, 503));
+      }
+      return Promise.resolve(mockResponse({ runs: [previousRun] }));
+    });
+
+    await renderLegacyCockpit(<CockpitView onSend={() => {}} />, ["workflows_pane"]);
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "load workflow runs" })); });
+    expect(screen.getByText("Previous session workflow")).toBeInTheDocument();
+
+    workflowUrls.length = 0;
+    await act(async () => { useChatStore.getState().newSession(); });
+    expect(workflowUrls).toEqual(["?limit=40"]);
+    expect(screen.queryByText("Previous session workflow")).not.toBeInTheDocument();
+
+    await act(async () => { useChatStore.setState({ sessionId: "session-2" }); });
+    expect(workflowUrls).toEqual(["?limit=40", "?limit=8&session_id=session-2", "?limit=40"]);
+    expect(screen.getByText("Could not load workflow runs.")).toBeInTheDocument();
+    expect(screen.queryByText("Previous session workflow")).not.toBeInTheDocument();
+
+    nextSessionAvailable = true;
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "load workflow runs" })); });
+    expect(screen.getByText("Next session workflow")).toBeInTheDocument();
+    expect(screen.queryByText("Could not load workflow runs.")).not.toBeInTheDocument();
+  });
+
+  it.each([
+    ["a draft (focus moves to the composer)", "Continue queued: advisory", "composer"],
+    ["open thread (its own button goes away)", "Open thread for queued: advisory", "triage"],
+  ] as const)("keeps focus and shows loading in place when triage %s opens another thread", async (_label, actionName, focusTarget) => {
+    mockCockpitBaselineFetch(fetchMock, {});
+    const baselineFetch = fetchMock.getMockImplementation() as (input: RequestInfo | URL, init?: RequestInit) => Promise<unknown>;
+    const pendingRunLoads: Array<{ url: string; resolve: (value: unknown) => void }> = [];
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/api/workflows/runs?")) {
+        return new Promise((resolve) => { pendingRunLoads.push({ url, resolve }); });
+      }
+      if (url.includes("/api/sessions/session-2/messages")) return Promise.resolve(mockResponse([]));
+      // Open thread is offered only for a thread the cockpit knows about.
+      if (/\/api\/sessions(\?|$)/.test(url)) {
+        return Promise.resolve(mockResponse([
+          { id: "session-1", title: "Session 1", created_at: "", updated_at: "", last_message: null, last_message_role: null },
+          { id: "session-2", title: "Atlas thread", created_at: "", updated_at: "", last_message: null, last_message_role: null },
+        ]));
+      }
+      if (url.includes("/api/observer/continuity")) {
+        return Promise.resolve(mockResponse({
+          daemon: { connected: false, pending_notification_count: 0, capture_mode: "balanced" },
+          notifications: [],
+          queued_insights: [{
+            id: "queued-1",
+            intervention_id: null,
+            content_excerpt: "Draft Atlas follow-up",
+            intervention_type: "advisory",
+            urgency: 2,
+            reasoning: "bundle_delivery",
+            session_id: "session-2",
+            thread_id: "session-2",
+            thread_label: "Atlas thread",
+            continuation_mode: "same_thread",
+            resume_message: "Continue Atlas queued item",
+            created_at: "2026-03-18T12:02:00Z",
+          }],
+          queued_insight_count: 1,
+          recent_interventions: [],
+          reach: { route_statuses: [] },
+          summary: {
+            continuity_health: "attention",
+            primary_surface: "presence",
+            actionable_thread_count: 1,
+            pending_notification_count: 0,
+            queued_insight_count: 1,
+            degraded_route_count: 0,
+            degraded_source_adapter_count: 0,
+            attention_family_count: 0,
+          },
+        }));
+      }
+      return baselineFetch(input, init);
+    });
+    const runsResponse = (id: string, name: string) => mockResponse({
+      runs: [{ id, workflow_name: name, status: "succeeded", summary: `${name} summary`, updated_at: "2026-12-01T09:00:00Z" }],
+    });
+
+    useChatStore.setState({
+      sessions: [
+        ...useChatStore.getState().sessions,
+        { id: "session-2", title: "Atlas thread", created_at: "", updated_at: "", last_message: null, last_message_role: null },
+      ],
+    });
+    await renderLegacyCockpit(<CockpitView onSend={() => {}} />, ["operator_surface_pane", "workflows_pane", "desktop_shell_pane"]);
+    // The queued item comes from presence continuity, which the Desktop shell window loads when shown.
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "load workflow runs" })); });
+    await act(async () => {
+      const [sessionLoad, lineageLoad] = pendingRunLoads.splice(0);
+      sessionLoad.resolve(runsResponse("session-1-run", "session-one-workflow"));
+      lineageLoad.resolve(mockResponse({ runs: [] }));
+    });
+    expect(screen.getAllByText("session-one-workflow").length).toBeGreaterThan(0);
+
+    const triage = await screen.findByLabelText("Active triage");
+    const action = await within(triage).findByRole("button", { name: actionName });
+    // A real click focuses the button first, so the switch starts with focus inside triage.
+    act(() => { action.focus(); });
+    await act(async () => { fireEvent.click(action); });
+
+    // A draft lands in the other thread's composer, which keeps focus. Open thread
+    // removes its own button once the thread is active, so focus stays on triage.
+    await act(async () => {});
+    expect(useChatStore.getState().sessionId).toBe("session-2");
+    const focused = focusTarget === "composer"
+      ? await screen.findByDisplayValue("Continue Atlas queued item")
+      : triage;
+    expect(focused).toHaveFocus();
+    // Triage and the timeline show the reload in place; nothing from session 1 remains.
+    expect(within(triage).getByText("Loading workflow runs…")).toBeInTheDocument();
+    expect(screen.getAllByText("Loading workflow runs…")).toHaveLength(2);
+    expect(screen.queryByText("session-one-workflow")).not.toBeInTheDocument();
+    expect(pendingRunLoads.map((load) => load.url)).toEqual([
+      expect.stringContaining("limit=8&session_id=session-2"),
+      expect.stringContaining("limit=40"),
+    ]);
+
+    await act(async () => {
+      const [sessionLoad, lineageLoad] = pendingRunLoads.splice(0);
+      sessionLoad.resolve(runsResponse("session-2-run", "session-two-workflow"));
+      lineageLoad.resolve(mockResponse({ runs: [] }));
+    });
+    expect(screen.getAllByText("session-two-workflow").length).toBeGreaterThan(0);
+    expect(screen.queryByText("session-one-workflow")).not.toBeInTheDocument();
+    expect(screen.queryByText("Loading workflow runs…")).not.toBeInTheDocument();
+    expect(focused).toHaveFocus();
+  });
+
+  it("keeps focus in the workflow area when the clear removes the focused workflow row", async () => {
+    mockCockpitBaselineFetch(fetchMock, {});
+    const baselineFetch = fetchMock.getMockImplementation() as (input: RequestInfo | URL, init?: RequestInit) => Promise<unknown>;
+    const pendingRunLoads: Array<{ url: string; resolve: (value: unknown) => void }> = [];
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/api/workflows/runs?")) {
+        return new Promise((resolve) => { pendingRunLoads.push({ url, resolve }); });
+      }
+      return baselineFetch(input, init);
+    });
+
+    await renderLegacyCockpit(<CockpitView onSend={() => {}} />, ["workflows_pane"]);
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "load workflow runs" })); });
+    await act(async () => {
+      const [sessionLoad, lineageLoad] = pendingRunLoads.splice(0);
+      sessionLoad.resolve(mockResponse({
+        runs: [{ id: "session-1-run", workflow_name: "session-one-workflow", status: "succeeded", summary: "done", updated_at: "2026-12-01T09:00:00Z" }],
+      }));
+      lineageLoad.resolve(mockResponse({ runs: [] }));
+    });
+    const rowButton = screen.getByText("session-one-workflow").closest("button") as HTMLElement;
+    act(() => { rowButton.focus(); });
+    expect(rowButton).toHaveFocus();
+
+    await act(async () => { useChatStore.setState({ sessionId: "session-2" }); });
+
+    // The row is gone; focus moved to its area (the timeline section), not the page.
+    expect(rowButton).not.toBeInTheDocument();
+    const loading = screen.getByText("Loading workflow runs…");
+    const area = loading.closest("[data-workflow-runs-region]") as HTMLElement;
+    expect(area).toHaveFocus();
+
+    // Focus stays on the area when the new session's runs replace the loading row.
+    await act(async () => {
+      const [sessionLoad, lineageLoad] = pendingRunLoads.splice(0);
+      sessionLoad.resolve(mockResponse({
+        runs: [{ id: "session-2-run", workflow_name: "session-two-workflow", status: "succeeded", summary: "done", updated_at: "2026-12-01T09:00:00Z" }],
+      }));
+      lineageLoad.resolve(mockResponse({ runs: [] }));
+    });
+    expect(screen.getByText("session-two-workflow")).toBeInTheDocument();
+    expect(area).toHaveFocus();
+  });
+
+  it("closes an inspected workflow that belongs to another thread on a session switch", async () => {
+    mockCockpitBaselineFetch(fetchMock, {});
+    const baselineFetch = fetchMock.getMockImplementation() as (input: RequestInfo | URL, init?: RequestInit) => Promise<unknown>;
+    const pendingRunLoads: Array<{ url: string; resolve: (value: unknown) => void }> = [];
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/api/workflows/runs?")) {
+        return new Promise((resolve) => { pendingRunLoads.push({ url, resolve }); });
+      }
+      return baselineFetch(input, init);
+    });
+    const inspectorTitle = (name: string) => screen.queryByText(name, { selector: ".cockpit-inspector-title" });
+
+    await renderLegacyCockpit(<CockpitView onSend={() => {}} />, ["workflows_pane", "inspector_pane"]);
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "load workflow runs" })); });
+    await act(async () => {
+      const [sessionLoad, lineageLoad] = pendingRunLoads.splice(0);
+      sessionLoad.resolve(mockResponse({
+        runs: [{
+          id: "bound-run", workflow_name: "bound-for-two", status: "succeeded", summary: "done",
+          session_id: "session-1", thread_id: "session-2", updated_at: "2026-12-01T09:00:00Z",
+        }],
+      }));
+      lineageLoad.resolve(mockResponse({ runs: [] }));
+    });
+    await act(async () => { fireEvent.click(screen.getByText("bound-for-two").closest("button") as HTMLElement); });
+    expect(inspectorTitle("bound-for-two")).toBeInTheDocument();
+
+    // Switching to the workflow's own thread keeps it inspected.
+    await act(async () => { useChatStore.setState({ sessionId: "session-2" }); });
+    expect(inspectorTitle("bound-for-two")).toBeInTheDocument();
+    await act(async () => {
+      const [sessionLoad, lineageLoad] = pendingRunLoads.splice(0);
+      sessionLoad.resolve(mockResponse({ runs: [] }));
+      lineageLoad.resolve(mockResponse({ runs: [] }));
+    });
+
+    // Back to the session that ran it: still its own, so it stays.
+    await act(async () => { useChatStore.setState({ sessionId: "session-1" }); });
+    expect(inspectorTitle("bound-for-two")).toBeInTheDocument();
+    await act(async () => {
+      const [sessionLoad, lineageLoad] = pendingRunLoads.splice(0);
+      sessionLoad.resolve(mockResponse({ runs: [] }));
+      lineageLoad.resolve(mockResponse({ runs: [] }));
+    });
+
+    // Any other thread closes it.
+    await act(async () => { useChatStore.setState({ sessionId: "session-3" }); });
+    expect(inspectorTitle("bound-for-two")).not.toBeInTheDocument();
+    await act(async () => {
+      const [sessionLoad, lineageLoad] = pendingRunLoads.splice(0);
+      sessionLoad.resolve(mockResponse({ runs: [] }));
+      lineageLoad.resolve(mockResponse({ runs: [] }));
+    });
+  });
+
+  it("does not move focus into the workflow area after the operator pressed elsewhere", async () => {
+    mockCockpitBaselineFetch(fetchMock, {});
+    const baselineFetch = fetchMock.getMockImplementation() as (input: RequestInfo | URL, init?: RequestInit) => Promise<unknown>;
+    const pendingRunLoads: Array<{ url: string; resolve: (value: unknown) => void }> = [];
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/api/workflows/runs?")) {
+        return new Promise((resolve) => { pendingRunLoads.push({ url, resolve }); });
+      }
+      return baselineFetch(input, init);
+    });
+
+    await renderLegacyCockpit(<CockpitView onSend={() => {}} />, ["workflows_pane"]);
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "load workflow runs" })); });
+    await act(async () => {
+      const [sessionLoad, lineageLoad] = pendingRunLoads.splice(0);
+      sessionLoad.resolve(mockResponse({
+        runs: [{ id: "session-1-run", workflow_name: "session-one-workflow", status: "succeeded", summary: "done", updated_at: "2026-12-01T09:00:00Z" }],
+      }));
+      lineageLoad.resolve(mockResponse({ runs: [] }));
+    });
+    const rowButton = screen.getByText("session-one-workflow").closest("button") as HTMLElement;
+    act(() => { rowButton.focus(); });
+    // A press on plain page content outside the workflow areas, which focuses nothing.
+    act(() => {
+      fireEvent.pointerDown(document.body);
+      rowButton.blur();
+    });
+    expect(document.body).toHaveFocus();
+
+    await act(async () => { useChatStore.setState({ sessionId: "session-2" }); });
+
+    expect(rowButton).not.toBeInTheDocument();
+    expect(document.body).toHaveFocus();
+    await act(async () => {
+      const [sessionLoad, lineageLoad] = pendingRunLoads.splice(0);
+      sessionLoad.resolve(mockResponse({ runs: [] }));
+      lineageLoad.resolve(mockResponse({ runs: [] }));
+    });
+  });
+
+  it("does not load workflow runs on a session switch when they were never loaded", async () => {
+    mockCockpitBaselineFetch(fetchMock, {});
+    await renderLegacyCockpit(<CockpitView onSend={() => {}} />, ["workflows_pane"]);
+
+    await act(async () => { useChatStore.setState({ sessionId: "session-2" }); });
+
+    expect(fetchMock.mock.calls.some(([input]) => String(input).includes("/api/workflows/runs?"))).toBe(false);
+    expect(screen.getByRole("button", { name: "load workflow runs" })).toBeEnabled();
+    expect(screen.getByText("No recent workflow executions in the current audit window.")).toBeInTheDocument();
   });
 
   it("keeps a newer workflow-run load when an older one lands after it", async () => {

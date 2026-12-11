@@ -5842,9 +5842,6 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
   // started, is dropped (#1368). A dropped load releases its loading state, unless
   // a newer load owns it, so the operator can load the current session's runs.
   const latestSessionIdRef = useRef(sessionId);
-  useLayoutEffect(() => {
-    latestSessionIdRef.current = sessionId;
-  }, [sessionId]);
   const workflowRunsLoadGenerationRef = useRef(0);
   const loadWorkflowRuns = useCallback(async (isCurrent?: () => boolean) => {
     const startedSessionId = sessionId;
@@ -5860,11 +5857,14 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
     };
     updateDeepPaneState("workflows", "loading");
     const [workflowRunsResult, artifactLineageRunsResult] = await fetchCockpitBatch([
-      () => fetchCockpitJson(`${API_URL}/api/workflows/runs?limit=8${sessionId ? `&session_id=${encodeURIComponent(sessionId)}` : ""}`, 5000),
+      () => startedSessionId
+        ? fetchCockpitJson(`${API_URL}/api/workflows/runs?limit=8&session_id=${encodeURIComponent(startedSessionId)}`, 5000)
+        // A new conversation has no runs until it has a session ID.
+        : Promise.resolve({ ok: true, payload: { runs: [] } }),
       () => fetchCockpitJson(`${API_URL}/api/workflows/runs?limit=40`, 5000),
     ]);
     if (!current()) return drop();
-    let ok = false;
+    let primaryOk = false;
     let primaryRuns: WorkflowRunRecord[] = [];
     let lineageRuns: WorkflowRunRecord[] = [];
     if (workflowRunsResult.ok && workflowRunsResult.payload && typeof workflowRunsResult.payload === "object") {
@@ -5873,7 +5873,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
         ? runs.map((run: Record<string, unknown>) => normalizeWorkflowRun(run))
         : [];
       setWorkflowRuns(primaryRuns);
-      ok = true;
+      primaryOk = true;
     }
     if (!current()) return drop();
     if (artifactLineageRunsResult.ok && artifactLineageRunsResult.payload && typeof artifactLineageRunsResult.payload === "object") {
@@ -5882,14 +5882,81 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
         ? runs.map((run: Record<string, unknown>) => normalizeWorkflowRun(run))
         : [];
       setArtifactLineageRuns(lineageRuns);
-      ok = true;
-    } else if (!ok) {
+    } else if (!primaryOk) {
       setArtifactLineageRuns([]);
     }
     if (!current()) return drop();
-    markDeepPaneLoaded("workflows", ok);
+    markDeepPaneLoaded("workflows", primaryOk);
     return [...lineageRuns, ...primaryRuns];
   }, [fetchCockpitBatch, fetchCockpitJson, markDeepPaneLoaded, sessionId, updateDeepPaneState]);
+
+  // The session-scoped runs (`workflowRuns`, fetched with `session_id`) belong to the
+  // session they were loaded for. On a session switch they are cleared before paint,
+  // so the old session's runs are never shown for the new one. If the operator had
+  // asked for workflow runs (the loader is not idle), the new session's runs load
+  // straight away: opening a workflow's thread from triage switches the session, and
+  // the operator should keep seeing current runs rather than an empty list. The
+  // lineage runs are fetched without a session filter, so they stay until that load
+  // replaces them. Loads still in flight for the old session are dropped by the
+  // session and generation guards above.
+  //
+  // Focus: draft actions move focus to the composer, which never unmounts. A workflow
+  // row the operator acted on can still disappear under them: "open thread" hides
+  // itself once its thread is the active session, and the clear removes the old
+  // session's rows. Focus then falls to the page, so it is put back on the area the row
+  // was in (triage or the timeline, both focusable and mounted while loading and once
+  // loaded). Focus is only ever restored when it fell to the page because the last
+  // focused element in such an area was removed, so it never takes focus from anything.
+  const lastWorkflowRegionFocusRef = useRef<{ element: Element; region: HTMLElement } | null>(null);
+  useEffect(() => {
+    const onFocusIn = (event: FocusEvent) => {
+      const target = event.target instanceof Element ? event.target : null;
+      const region = target?.closest<HTMLElement>("[data-workflow-runs-region]") ?? null;
+      lastWorkflowRegionFocusRef.current = target && region ? { element: target, region } : null;
+    };
+    // A press outside these areas is the operator moving on, even when it focuses
+    // nothing, so a later removal must not pull focus back.
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target instanceof Element ? event.target : null;
+      if (!target?.closest("[data-workflow-runs-region]")) lastWorkflowRegionFocusRef.current = null;
+    };
+    document.addEventListener("focusin", onFocusIn);
+    document.addEventListener("pointerdown", onPointerDown, true);
+    return () => {
+      document.removeEventListener("focusin", onFocusIn);
+      document.removeEventListener("pointerdown", onPointerDown, true);
+    };
+  }, []);
+  const restoreWorkflowRegionFocus = useCallback(() => {
+    const last = lastWorkflowRegionFocusRef.current;
+    if (!last || last.element.isConnected) return;
+    lastWorkflowRegionFocusRef.current = null;
+    // Chrome can still report the removed element as active until its focus fixup runs.
+    const active = document.activeElement;
+    if (active && active !== document.body && active.isConnected) return;
+    if (last.region.isConnected) last.region.focus({ preventScroll: true });
+  }, []);
+  const workflowLoadRequested = deepPaneLoadState.workflows !== "idle";
+  const hasWorkflowRuns = workflowRuns.length > 0;
+  useLayoutEffect(() => {
+    if (latestSessionIdRef.current === sessionId) return;
+    latestSessionIdRef.current = sessionId;
+    // Rows tied to the old session (such as "open thread" for the new one) are already gone.
+    restoreWorkflowRegionFocus();
+    if (hasWorkflowRuns) setWorkflowRuns([]);
+    // The inspector follows the same rule: a workflow tied to other threads closes
+    // rather than showing as if it belonged to this one. It stays when this session is
+    // its thread or the session that ran it, and when it names no thread at all.
+    setSelectedInspector((current) => {
+      if (current?.kind !== "workflow") return current;
+      const owners = [current.workflow.threadId, current.workflow.sessionId].filter(Boolean);
+      return owners.length > 0 && !owners.includes(sessionId) ? null : current;
+    });
+    if (workflowLoadRequested) void loadWorkflowRuns();
+  }, [hasWorkflowRuns, loadWorkflowRuns, restoreWorkflowRegionFocus, sessionId, workflowLoadRequested]);
+  useLayoutEffect(() => {
+    restoreWorkflowRegionFocus();
+  }, [restoreWorkflowRegionFocus, workflowRuns]);
 
   const loadGuardianMemory = useCallback(async () => {
     updateDeepPaneState("guardian_memory", "loading");

@@ -45,6 +45,20 @@ async def test_coach_own_server_route_runs_once_and_confirms_exact_proposal(
         "schema": PATCH_SCHEMA, "rows": [{"id": "seraph.coach.v1#enabled", "value": True}],
     }))
     patch.chmod(0o600)
+    from src.runtime_plugins.tree_channel import SpawnedTree
+
+    class TestManagedCoachTree(SpawnedTree):
+        async def open_session(self, argv, *, cwd, env):
+            # Production opt-in is accepted only by the supervisor's private
+            # tree, never by the standalone diagnostics CLI. Exercise the
+            # same server entry with the selected digest on owned test pipes.
+            program = (
+                'import {serveTree} from "./dist/src/bootstrap.js"; '
+                'await serveTree(process.stdin, process.stdout);'
+            )
+            return await super().open_session((argv[0], "--input-type=module", "-e", program), cwd=cwd, env=env)
+
+    monkeypatch.setattr(bridge, "inherited_channel", TestManagedCoachTree)
     profile = boot_profile()
     monkeypatch.setattr(coach_runtime, "state_gate", lambda: ("active", None))
     seam = coach_runtime.coach_seam

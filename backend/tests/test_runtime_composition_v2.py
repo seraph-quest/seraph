@@ -23,6 +23,7 @@ from src.runtime_plugins.ownership import (
     PYTHON_HOSTED_DOMAINS, STATE_DOMAIN, CompositionBindingError, CompositionDependency, RuntimeCompositionBinding,
     bind_invocation, composition_fence_predicates, composition_writer, introduce_domains_sync,
     introduce_state_domain_sync, legacy_composition_digest, seed_legacy_inventory_sync, transition_owner)
+from src.runtime_plugins.trust import COACH_DOMAIN
 from src.workspace.lifecycle import lifecycle_fence_marker
 from tests.test_cordis_services_core import service_db  # noqa: F401
 
@@ -54,7 +55,8 @@ def test_frozen_domain_and_manifest_tables():
     # #1327: the optional domains (the browser capability seam first, then the #1209 observer and channel
     # adapter interfaces, then the #1330 documents, #1329 sandbox, #1328 repository, #1331 MCP, #1333 mail, #1334 calendar, #1335 GitHub and #1309 connectors seams) follow, added by one additive rule.
     assert DOMAINS == (*PRE_OPTIONAL_DOMAINS, BROWSER_DOMAIN, *ADAPTER_DOMAINS, DOCUMENTS_DOMAIN,
-                       SANDBOX_DOMAIN, REPOSITORY_DOMAIN, EXTERNAL_ADAPTERS_DOMAIN, MAIL_DOMAIN, CALENDAR_DOMAIN, GITHUB_DOMAIN, CONNECTORS_DOMAIN) and len(DOMAINS) == 36
+                       SANDBOX_DOMAIN, REPOSITORY_DOMAIN, EXTERNAL_ADAPTERS_DOMAIN, MAIL_DOMAIN, CALENDAR_DOMAIN, GITHUB_DOMAIN, CONNECTORS_DOMAIN,
+                       COACH_DOMAIN) and len(DOMAINS) == 37
     assert STATE_DOMAIN not in PRE_STATE_DOMAINS and STATE_DOMAIN not in DOMAIN_INTRODUCTIONS
     assert DISPATCH_DOMAIN not in PRE_DISPATCH_DOMAINS and DISPATCH_DOMAIN not in DOMAIN_INTRODUCTIONS
     assert VAULT_DOMAIN not in PRE_VAULT_DOMAINS and VAULT_DOMAIN not in DOMAIN_INTRODUCTIONS
@@ -208,7 +210,7 @@ def test_exact_pre_a31_inventory_gains_one_state_row_and_audit_event(tmp_path):
     before, _ = _rows(engine)
     with engine.begin() as connection:
         assert _upgrade(connection) == (0, [], True, True, True, [PYTHON_HOST_DOMAIN, *INTERFACE_DOMAINS],
-                                        [BROWSER_DOMAIN, *ADAPTER_DOMAINS, DOCUMENTS_DOMAIN, SANDBOX_DOMAIN, REPOSITORY_DOMAIN, EXTERNAL_ADAPTERS_DOMAIN, MAIL_DOMAIN, CALENDAR_DOMAIN, GITHUB_DOMAIN, CONNECTORS_DOMAIN])
+                                        [BROWSER_DOMAIN, *ADAPTER_DOMAINS, DOCUMENTS_DOMAIN, SANDBOX_DOMAIN, REPOSITORY_DOMAIN, EXTERNAL_ADAPTERS_DOMAIN, MAIL_DOMAIN, CALENDAR_DOMAIN, GITHUB_DOMAIN, CONNECTORS_DOMAIN, COACH_DOMAIN])
     with engine.begin() as connection:
         assert _upgrade(connection) == (0, [], False, False, False, [], [])  # idempotent: audited once
     rows, events = _rows(engine)
@@ -228,7 +230,7 @@ def test_chained_steps_bring_a_pre_1020_inventory_to_the_full_set(tmp_path):
         seeded, introduced, state, dispatch, vault, interfaces, optional = _upgrade(connection)
     assert (seeded, sorted(introduced), state, dispatch, vault, interfaces, optional) == (
         0, sorted(DOMAIN_INTRODUCTIONS), True, True, True, [PYTHON_HOST_DOMAIN, *INTERFACE_DOMAINS],
-        [BROWSER_DOMAIN, *ADAPTER_DOMAINS, DOCUMENTS_DOMAIN, SANDBOX_DOMAIN, REPOSITORY_DOMAIN, EXTERNAL_ADAPTERS_DOMAIN, MAIL_DOMAIN, CALENDAR_DOMAIN, GITHUB_DOMAIN, CONNECTORS_DOMAIN])
+        [BROWSER_DOMAIN, *ADAPTER_DOMAINS, DOCUMENTS_DOMAIN, SANDBOX_DOMAIN, REPOSITORY_DOMAIN, EXTERNAL_ADAPTERS_DOMAIN, MAIL_DOMAIN, CALENDAR_DOMAIN, GITHUB_DOMAIN, CONNECTORS_DOMAIN, COACH_DOMAIN])
     rows, events = _rows(engine)
     assert set(rows) == set(DOMAINS) and len(events) == 1
 
@@ -238,7 +240,7 @@ def test_empty_inventory_is_seeded_whole_including_state(tmp_path):
     with engine.begin() as connection:
         assert _upgrade(connection) == (len(DOMAINS), [], False, False, False, [], [])
     rows, events = _rows(engine)
-    assert set(rows) == set(DOMAINS) and len(DOMAINS) == 36 and events == []
+    assert set(rows) == set(DOMAINS) and len(DOMAINS) == 37 and events == []
 
 
 @pytest.mark.parametrize("domains", [
@@ -266,7 +268,7 @@ async def test_init_db_runs_the_migration_on_a_pre_a31_database():
                                                         PYTHON_HOST_DOMAIN, *INTERFACE_DOMAINS, BROWSER_DOMAIN,
                                                         *ADAPTER_DOMAINS, DOCUMENTS_DOMAIN, SANDBOX_DOMAIN,
                                                         REPOSITORY_DOMAIN, EXTERNAL_ADAPTERS_DOMAIN, MAIL_DOMAIN,
-                                                        CALENDAR_DOMAIN, GITHUB_DOMAIN, CONNECTORS_DOMAIN))))
+                                                        CALENDAR_DOMAIN, GITHUB_DOMAIN, CONNECTORS_DOMAIN, COACH_DOMAIN))))
     await init_db()
     async with get_session() as db:
         rows = {row.runtime_domain: row for row in (await db.execute(select(RuntimeCompositionState))).scalars()}
@@ -305,7 +307,7 @@ def test_composition_rows_epochs_and_migration_survive_cli_backup_and_restore(tm
     assert set(epochs) == set(PRE_STATE_DOMAINS) and epochs["seraph.memory.v1"] == 3
     with restored.begin() as connection:
         assert _upgrade(connection) == (0, [], True, True, True, [PYTHON_HOST_DOMAIN, *INTERFACE_DOMAINS],
-                                        [BROWSER_DOMAIN, *ADAPTER_DOMAINS, DOCUMENTS_DOMAIN, SANDBOX_DOMAIN, REPOSITORY_DOMAIN, EXTERNAL_ADAPTERS_DOMAIN, MAIL_DOMAIN, CALENDAR_DOMAIN, GITHUB_DOMAIN, CONNECTORS_DOMAIN])
+                                        [BROWSER_DOMAIN, *ADAPTER_DOMAINS, DOCUMENTS_DOMAIN, SANDBOX_DOMAIN, REPOSITORY_DOMAIN, EXTERNAL_ADAPTERS_DOMAIN, MAIL_DOMAIN, CALENDAR_DOMAIN, GITHUB_DOMAIN, CONNECTORS_DOMAIN, COACH_DOMAIN])
     rows, events = _rows(restored)
     restored.dispose()
     assert set(rows) == set(DOMAINS) and len(events) == 1 and rows["seraph.memory.v1"][1] == 3

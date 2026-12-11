@@ -1692,7 +1692,14 @@ def _carry_boot_near_tee_catalog_receipts(final: "ModelFabricConfiguration") -> 
         if catalog_receipt_block_reason(name, profile, receipts=receipts, revision=source_revision) is None:
             rebound[name] = {**receipts[name], "configuration_revision": final.egress_revision}
     if rebound:
-        write_catalog_receipts({**receipts, **rebound})
+        try:
+            write_catalog_receipts({**receipts, **rebound})
+        except OSError:
+            import logging
+            logging.getLogger(__name__).warning(
+                "Could not carry NEAR TEE catalog receipts during OpenRouter retirement. "
+                "Affected slots need a current catalog check."
+            )
 
 
 def publish_openrouter_route_revoke() -> dict[str, object]:
@@ -1716,6 +1723,8 @@ def publish_openrouter_route_revoke() -> dict[str, object]:
     preserved, never created, and nothing is carried while egress is
     globally revoked. Matching passed catalog receipts are rebound before
     final publication so unchanged slots can use the same local evidence.
+    A failed catalog write leaves those receipts stale. It cannot revoke
+    unrelated provider slots.
     """
     global _openrouter_route_revoke_status
     if not openrouter_retired():

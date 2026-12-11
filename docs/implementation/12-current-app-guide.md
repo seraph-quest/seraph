@@ -4886,6 +4886,8 @@ purpose consent and matching passed catalog receipts for unchanged, selected
 slots. This keeps those slots on their existing checked settings through the
 policy revision change. An interrupted retirement completes before egress
 resumes. Stale consent, stale receipts and operator revocation remain effective.
+If the catalog receipt cannot be written, the affected slot needs a catalog
+check. The retirement completes for the other slots.
 
 Open **Settings → Diagnostics → Retired OpenRouter** (formerly the Model tab's
 Advanced and diagnostics fold, the Models & OpenRouter tab, and before that

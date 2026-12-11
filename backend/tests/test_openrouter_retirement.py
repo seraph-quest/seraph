@@ -753,9 +753,9 @@ def test_boot_revoke_carries_current_near_tee_slot_consent():
     assert near_tee_slot_block_reason(completed_final, "text") is None
 
 
-@pytest.mark.parametrize("interrupt", [False, True])
-def test_boot_revoke_publishes_near_tee_consent_with_retired_route(model_fabric_workspace, monkeypatch, interrupt):
-    from src.model_fabric import near_tee_catalog
+@pytest.mark.parametrize("event", ["normal", "crash_before_catalog", "crash_before_final", "catalog_write_error"])
+def test_boot_revoke_publishes_near_tee_consent_with_retired_route(model_fabric_workspace, monkeypatch, caplog, event):
+    from src.model_fabric import configuration, near_tee_catalog
     from src.model_fabric.configuration import (
         near_tee_profile_for_slot,
         near_tee_slot_block_reason,
@@ -776,35 +776,52 @@ def test_boot_revoke_publishes_near_tee_consent_with_retired_route(model_fabric_
         receipts[name] = near_tee_catalog.build_receipt(slot_name=name, slot=slot, profile=profile,
             facts=facts, raw=raw, reason=reason, required=required, revision=before.egress_revision, now=100.0)
     near_tee_catalog.write_catalog_receipts(receipts)
+    rebound_receipts = {"text": {**receipts["text"], "configuration_revision": 9}, "vision": receipts["vision"]}
     with _no_provider_contact():
-        if interrupt:
-            def interrupted_write(_receipts):
-                raise SystemExit("simulated crash before the rebound receipt is written")
+        with monkeypatch.context() as scoped:
+            if event in {"crash_before_catalog", "catalog_write_error"}:
+                def failed_catalog_write(_receipts):
+                    if event == "crash_before_catalog":
+                        raise SystemExit("simulated crash before writing the rebound receipt")
+                    raise OSError("simulated unreadable catalog directory")
 
-            with monkeypatch.context() as scoped:
-                scoped.setattr(near_tee_catalog, "write_catalog_receipts", interrupted_write)
+                scoped.setattr(near_tee_catalog, "write_catalog_receipts", failed_catalog_write)
+            elif event == "crash_before_final":
+                def interrupted_final_write(target, **kwargs):
+                    if target.egress_revision == 9:
+                        raise SystemExit("simulated crash before the final policy CAS")
+                    write_model_fabric_configuration(target, **kwargs)
+
+                scoped.setattr(configuration, "write_model_fabric_configuration", interrupted_final_write)
+            if event.startswith("crash_"):
                 with pytest.raises(SystemExit):
                     publish_openrouter_route_revoke()
-            intermediate = read_model_fabric_configuration()
-            assert intermediate.egress_revision == 8 and intermediate.egress_revoked is True
-            assert near_tee_catalog.read_catalog_receipts() == receipts
-        assert publish_openrouter_route_revoke() == {
-            "status": "completed" if interrupt else "published", "reason_code": None, "revision": 9,
-        }
+                intermediate = read_model_fabric_configuration()
+                assert intermediate.egress_revision == 8 and intermediate.egress_revoked is True
+                assert near_tee_catalog.read_catalog_receipts() == (
+                    rebound_receipts if event == "crash_before_final" else receipts
+                )
+            else:
+                assert publish_openrouter_route_revoke() == {"status": "published", "reason_code": None, "revision": 9}
+        if event.startswith("crash_"):
+            assert publish_openrouter_route_revoke() == {"status": "completed", "reason_code": None, "revision": 9}
         after = read_model_fabric_configuration()
         assert after.status == "ready"
-        assert after.egress_revision == 9
+        assert after.egress_revision == 9 and after.egress_revoked is False
         assert after.openrouter_setup is not None and after.openrouter_setup.cloud_egress_acknowledged is False
         assert after.profiles == tuple(replace(profile, enabled=False) for profile in before.profiles)
         assert near_tee_slot_block_reason(after, "text") is None
         assert after.near_tee.slots["text"].purpose_consent_revision == after.egress_revision
         assert near_tee_slot_block_reason(after, "vision") == "near_tee_purpose_consent_required"
         active_profile = near_tee_profile_for_slot("text", after.near_tee.slots["text"])
-        assert near_tee_catalog.catalog_receipt_block_reason("text", active_profile, revision=9) is None
-        assert near_tee_catalog.read_catalog_receipts() == {
-            "text": {**receipts["text"], "configuration_revision": 9},
-            "vision": receipts["vision"],
-        }
+        catalog_block = near_tee_catalog.catalog_receipt_block_reason("text", active_profile, revision=9)
+        if event == "catalog_write_error":
+            assert catalog_block == near_tee_catalog.RECEIPT_STALE
+            assert near_tee_catalog.read_catalog_receipts() == receipts
+            assert "Affected slots need a current catalog check." in caplog.text
+        else:
+            assert catalog_block is None
+            assert near_tee_catalog.read_catalog_receipts() == rebound_receipts
         assert publish_openrouter_route_revoke()["status"] == "noop"
         assert read_model_fabric_configuration() == after
 

@@ -498,6 +498,9 @@ async def test_the_composition_api_drains_in_flight_http_requests_before_the_own
     digests = {domain: f"{index}" * 64 for index, domain in enumerate(INTERFACE_DOMAINS, start=1)}
     proving = _boot_host(digests)
     await transition_domain(SETTINGS_DOMAIN, "cordis", host=proving, actor="operator:test")
+    # The app and its composition middleware import the production host at
+    # module scope. Load them before substituting the proof-only transition host.
+    app = serving_app()
     monkeypatch.setattr(bridge, "cordis_host", proving)
     await interface_gate.attach(proving, bundles=None, audit=False)
     waiting = asyncio.Event()
@@ -508,7 +511,6 @@ async def test_the_composition_api_drains_in_flight_http_requests_before_the_own
         return await original(*args, **kwargs)
     monkeypatch.setattr(interface_gate, "_wait_drained", observed)
     entered, release = asyncio.Event(), asyncio.Event()
-    app = serving_app()
 
     async def held_request():
         entered.set()
@@ -518,21 +520,24 @@ async def test_the_composition_api_drains_in_flight_http_requests_before_the_own
         return {"owner_kind": row.owner_kind, "epoch": row.epoch}
     app.add_api_route("/api/held-1353", held_request, methods=["GET"])
     try:
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test",
-                                     headers={"origin": "http://localhost:3001"}) as client:
+        async with (
+            httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test",
+                              headers={"origin": "http://localhost:3001"}) as client,
+            asyncio.TaskGroup() as requests,
+        ):
             assert (await client.post("/api/auth/login", json={"password": "interface-drain-private-secret"})
                     ).status_code == 200
             listed = {item["runtime_domain"]: item for item in
                       (await client.get("/api/runtime/composition/domains")).json()["domains"]}
             epoch = listed[HTTP_DOMAIN]["epoch"]
-            in_flight = asyncio.ensure_future(client.get("/api/held-1353"))
+            in_flight = requests.create_task(client.get("/api/held-1353"))
             await entered.wait()
             # A stale request is refused before anything drains.
             stale = await client.post(f"/api/runtime/composition/domains/{HTTP_DOMAIN}/owner", json={
                 "target": "cordis", "expected_epoch": epoch + 5, "confirm_domain": HTTP_DOMAIN})
             assert stale.status_code == 409 and stale.json()["detail"]["code"] == "composition_owner_changed"
             assert interface_gate.check(HTTP_DOMAIN) is None
-            moving = asyncio.ensure_future(client.post(f"/api/runtime/composition/domains/{HTTP_DOMAIN}/owner", json={
+            moving = requests.create_task(client.post(f"/api/runtime/composition/domains/{HTTP_DOMAIN}/owner", json={
                 "target": "cordis", "expected_epoch": epoch, "confirm_domain": HTTP_DOMAIN}))
             await waiting.wait()
             # New HTTP requests get the typed 503; the settings floor and management stay served.

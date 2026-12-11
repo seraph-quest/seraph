@@ -7,6 +7,10 @@ title: "ADR-042: Verify NEAR AI deployments before inference"
 
 **Status:** Proposed for [#1472](https://github.com/seraph-quest/seraph/issues/1472). The active contract remains [ADR-035](./035-near-tee-hosted-inference-only.md) and [ADR-040](./040-operator-own-model-server.md). This proposal requires independent review and a complete implementation and proof before adoption.
 
+**Tracked work:** [#1472](https://github.com/seraph-quest/seraph/issues/1472), the first ticket of the Coach epic [#1470](https://github.com/seraph-quest/seraph/issues/1470). Blocked-by #1211 is closed.
+
+**Decision class:** Amending decision. On adoption it amends [ADR-035](./035-near-tee-hosted-inference-only.md): the "Seraph does not verify attestation" stance (its Context item 2 and the "Request contract and trust disclosure" clause) becomes the verified sealed-machine contract for NEAR TEE slots, and the `tee_verified=false` projection and the "attestation not verified by Seraph" disclosure change only at entry points that actually send through verified evidence; a catalog assumption or generic TLS session still cannot populate `tee_verified`. Every other ADR-035 rule for NEAR TEE slots (allowlist, slots and admission, catalog check, capability proofs, credential and consent, lane) stays in force unchanged. [ADR-040](./040-operator-own-model-server.md) operator-server semantics are unaffected. [ADR-037](./037-no-local-cost-limits.md) (no Seraph cost limits), [ADR-001](./001-inference-only-model-providers.md) (providers are inference only) and the [no-evals boundary](../00-project-constitution.md#no-evals-and-provider-free-implementation) apply in full.
+
 ## Context
 
 The NEAR catalog supplies routing facts. Seraph currently sends content using the existing HTTPS route whose gateway receives plaintext. A successful attestation report for a model does not by itself identify the peer receiving the request.

@@ -110,7 +110,7 @@ import { ChannelOutputReview } from "./ChannelOutputReview";
 import { ChannelTaskReview } from "./ChannelTaskReview";
 import { partialInspectionKey, partialJobHasExactReceipt, type PartialArtifactInspectionBinding, type PartialArtifactInspectionRequest, type PartialArtifactInspectionReceipt } from "./partialArtifactInspection";
 import { WorkBoardPanel, type WorkBoardArtifactInspectRequest } from "./WorkBoardPanel";
-import { RUNTIME_RECEIPT_STORAGE_KEY, activitySpendBucketLabel, approvalActionLabel, buildExtensionManifestEntity, buildMcpEntity, buildSkillEntity, buildWorkflowDefinitionEntity, canOpenLedgerThread, formatAge, formatContinuityLabel, formatExtensionCompatibilityLabel, formatExtensionDiagnosticsSummary, formatOperatorMode, formatUsd, isLocalHostExecutionApproval, normalizeRuntimeStatus, normalizeWorkflowRun, buildWorkflowReplayDraft, readActionList, replayBlockCopy, shortIdentifier, storeRuntimeReceipt, workflowResumeDetails, workflowStepSummary } from "./cockpitViewShared";
+import { RUNTIME_RECEIPT_STORAGE_KEY, activitySpendBucketLabel, approvalActionLabel, buildExtensionManifestEntity, buildMcpEntity, buildSkillEntity, buildWorkflowDefinitionEntity, canOpenLedgerThread, formatAge, formatContinuityLabel, formatExtensionCompatibilityLabel, formatExtensionDiagnosticsSummary, formatOperatorMode, formatUsd, isLocalHostExecutionApproval, normalizeRuntimeStatus, normalizeWorkflowRun, buildWorkflowReplayDraft, readActionList, replayBlockCopy, shortIdentifier, storeRuntimeReceipt, workflowResumeDetails } from "./cockpitViewShared";
 import { OperatorSurfacePane, useLatestCallbacks, useOperatorSurfaceState } from "./OperatorSurfacePane";
 import { GuardianStatePane } from "./GuardianStatePane";
 import { WorkflowTimelinePane } from "./WorkflowTimelinePane";
@@ -118,6 +118,7 @@ import { CommandPalette } from "./CommandPalette";
 import { WindowsMenuDrawer } from "./WindowsMenuDrawer";
 import { VerifiedResultPreview } from "./VerifiedResultPreview";
 import { PartialArtifactReceiptPanel } from "./PartialArtifactReceiptPanel";
+import { WorkflowReceiptStacks } from "./WorkflowReceiptStacks";
 import { activeGoalCandidates, collectGoalTitles, findCurrentGoal, outcomeStateForReceipt } from "./goalHelpers";
 import { ACTIVITY_LEDGER_FILTERS, activityCategoryLabel, activityGroupActionTarget, activityInspectorEntity, buildActivityLedgerGroups, deriveActivitySummary, normalizeActivityLedgerEntry } from "./activityLedgerModel";
 import { boardBoundJobMatchesReference, boardBoundRecord, isBoardBoundWorkflowRun, isBrowserResultReference, isCalendarResultReference, normalizeBoardBoundWorkflowJob, normalizeBoardBrowserResult, normalizeBoardCalendarResult, type BoardArtifactRecord, type BoardBoundWorkflowRun, type BoardBrowserResultPreview, type BoardCalendarResultPreview } from "./boardBoundResults";
@@ -8372,6 +8373,9 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
     const selectedWorkflowCheckpointDraftByStep = new Map(
       selectedWorkflowCheckpointActions.map((action) => [action.stepId, action.draft]),
     );
+    const selectedWorkflowStepFocusRecords = selectedWorkflow
+      ? workflowStepFocusRecords(selectedWorkflow)
+      : [];
 
     if (selectedInspector.kind === "approval") {
       const approval = selectedInspector.approval;
@@ -8739,218 +8743,26 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
             ))}
           </div>
         )}
-        {selectedInspector.kind === "workflow" && selectedWorkflow && selectedWorkflowApproval && (
-          <div className="cockpit-inspector-stack">
-            <div className="cockpit-inspector-stack-row">
-              <div className="cockpit-key">pending approval</div>
-              <div className="cockpit-value">
-                approval context · {redactApprovalText(selectedWorkflowApproval.summary, selectedWorkflowApproval.approval_scope ?? selectedWorkflowApproval.approval_context)}
-                {selectedWorkflowApproval.thread_label
-                  ? ` · ${selectedWorkflowApproval.thread_label}`
-                  : selectedWorkflowApproval.thread_id
-                    ? ` · thread ${selectedWorkflowApproval.thread_id.slice(0, 6)}`
-                    : ""}
-                {` · ${selectedWorkflowApproval.risk_level} risk`}
-              </div>
-	              {selectedWorkflowApproval.resume_message && (
-	                <button
-	                  className="cockpit-feedback-button"
-	                  aria-label={`Continue approval context for ${selectedWorkflowName}`}
-	                  onClick={() => void queueLiveWorkflowResumePlan(selectedWorkflow, {
-	                    action: "resume",
-                    fallbackDraft: redactApprovalText(
-                      selectedWorkflowApproval.resume_message,
-                      selectedWorkflowApproval.approval_scope ?? selectedWorkflowApproval.approval_context,
-                    ),
-	                    fallbackThreadId: selectedWorkflowApproval.thread_id ?? selectedWorkflowApproval.session_id,
-	                    label: selectedWorkflowName,
-	                  })}
-	                >
-	                  Continue
-	                </button>
-              )}
-              {(() => {
-                const threadTarget = selectedWorkflowApproval.thread_id ?? selectedWorkflowApproval.session_id;
-                if (!threadTarget) return null;
-                return (
-                  <button
-                    className="cockpit-feedback-button"
-                    aria-label={`Open approval thread for ${selectedWorkflowName}`}
-                    onClick={() => void openThread(threadTarget)}
-                  >
-                    Open Thread
-                  </button>
-                );
-              })()}
-              <button
-                className="cockpit-feedback-button"
-                aria-label={`${approvalActionLabel(selectedWorkflowApproval)} approval context for ${selectedWorkflowName}`}
-                disabled={approvalActionDisabled(selectedWorkflowApproval)}
-                onClick={() => void handleApprovalDecision(selectedWorkflowApproval, "approve")}
-              >
-                {approvalActionLabel(selectedWorkflowApproval)}
-              </button>
-              <button
-                className="cockpit-feedback-button"
-                aria-label={`Deny approval context for ${selectedWorkflowName}`}
-                disabled={approvalActionDisabled(selectedWorkflowApproval)}
-                onClick={() => void handleApprovalDecision(selectedWorkflowApproval, "deny")}
-              >
-                Deny
-              </button>
-            </div>
-          </div>
-        )}
-        {selectedInspector.kind === "workflow" && selectedWorkflow && selectedWorkflow.artifacts.length > 0 && (
-          <div className="cockpit-inspector-stack">
-            {selectedWorkflow.artifacts.slice(0, 3).map((artifact) => {
-              const compatible = compatibleArtifactWorkflows(
-                artifact.filePath,
-                workflowDefinitionByName.get(selectedWorkflow.workflowName)?.output_surface_artifact_types,
-                [selectedWorkflow.workflowName, selectedWorkflow.toolName],
-              ).slice(0, 1);
-              return (
-                <div key={`${selectedWorkflow.id}:artifact:${artifact.id}`} className="cockpit-inspector-stack-row">
-                  <div className="cockpit-key">artifact output</div>
-                  <div className="cockpit-value">
-                    artifact output · {artifact.filePath} · {artifact.source} · {formatAge(artifact.createdAt)}
-                  </div>
-                  <button
-                    className="cockpit-feedback-button"
-                    aria-label={`Inspect artifact output ${artifact.filePath}`}
-                    onClick={() => setSelectedInspector({ kind: "artifact", artifact })}
-                  >
-                    Inspect
-                  </button>
-                  <button
-                    className="cockpit-feedback-button"
-                    aria-label={`Use artifact output ${artifact.filePath}`}
-                    onClick={() =>
-                      queueComposerDraft(
-                        `Use the workspace file "${artifact.filePath}" as context for the next action.`,
-                      )
-                    }
-                  >
-                    Use
-                  </button>
-                  {compatible.map((workflow) => (
-                    <button
-                      key={`${selectedWorkflow.id}:${artifact.id}:${workflow.name}`}
-                      className="cockpit-feedback-button"
-                      aria-label={`Run ${workflow.name} from artifact output ${artifact.filePath}`}
-                      onClick={() => queueArtifactWorkflowDraft(workflow, artifact.filePath)}
-                    >
-                      Run {workflow.name}
-                    </button>
-                  ))}
-                </div>
-              );
-            })}
-            {selectedWorkflow.artifacts.length > 3 && (
-              <div className="cockpit-inspector-stack-row">
-                <div className="cockpit-key">artifact output</div>
-                <div className="cockpit-value">
-                  {selectedWorkflow.artifacts.length - 3} more artifact outputs remain available in Recent outputs.
-                </div>
-              </div>
-            )}
-          </div>
-        )}
-        {selectedInspector.kind === "workflow" && selectedWorkflow && Boolean(selectedWorkflow.effectReceipts?.length) && (
-          <div className="cockpit-inspector-stack" aria-label="Workflow effect and readback receipts">
-            {selectedWorkflow.effectReceipts?.map((receipt, index) => (
-              <div key={`${selectedWorkflow.id}:effect:${receipt.effectIdDigest ?? index}`} className="cockpit-inspector-stack-row">
-                <div className="cockpit-key">{receipt.receiptKind === "readback" ? "readback receipt" : "effect receipt"}</div>
-                <div className="cockpit-value">
-                  {receipt.effectType ?? "workflow effect"} · {receipt.status ?? "status unavailable"}
-                  {receipt.reconciliationStatus ? ` · reconciliation ${receipt.reconciliationStatus}` : ""}
-                  {receipt.reconciled === true ? " · reconciled" : ""}
-                  {receipt.exists === true ? " · target exists" : receipt.exists === false ? " · target missing" : ""}
-                </div>
-                {receipt.effectIdDigest && <div className="cockpit-value">effect reference digest {receipt.effectIdDigest}</div>}
-                {receipt.artifactId && <div className="cockpit-value">artifact {receipt.artifactId}</div>}
-                {receipt.childJobId && <div className="cockpit-value">child workflow run {receipt.childJobId}</div>}
-                {receipt.targetPath && <div className="cockpit-value">readback path {receipt.targetPath}</div>}
-                {receipt.targetDigest && <div className="cockpit-value">target SHA-256 {receipt.targetDigest}</div>}
-                {receipt.contentSha256 && <div className="cockpit-value">artifact SHA-256 {receipt.contentSha256}</div>}
-                {receipt.readbackDigest && <div className="cockpit-value">readback SHA-256 {receipt.readbackDigest}</div>}
-                {receipt.recordedAt && <div className="cockpit-value">recorded {formatAge(receipt.recordedAt)}</div>}
-              </div>
-            ))}
-          </div>
-        )}
-        {selectedInspector.kind === "workflow" && selectedWorkflow && workflowStepFocusRecords(selectedWorkflow).length > 0 && (
-          <div className="cockpit-inspector-stack">
-            {workflowStepFocusRecords(selectedWorkflow).map((step) => {
-              const checkpointDraft = selectedWorkflowCheckpointDraftByStep.get(step.id) ?? null;
-              const outputPath = step.artifactPaths[0] ?? null;
-              const compatible = outputPath
-                ? compatibleArtifactWorkflows(
-                    outputPath,
-                    workflowDefinitionByName.get(selectedWorkflow.workflowName)?.output_surface_artifact_types,
-                    [selectedWorkflow.workflowName, selectedWorkflow.toolName],
-                  ).slice(0, 1)
-                : [];
-              return (
-                <div key={`${selectedWorkflow.id}:step-focus:${step.id}`} className="cockpit-inspector-stack-row">
-                  <div className="cockpit-key">{`step ${step.index + 1}`}</div>
-                  <div className="cockpit-value">
-                    {step.tool} · {workflowStepSummary(step)}
-                  </div>
-                  <button
-                    className="cockpit-feedback-button"
-                    aria-label={`Use step context ${step.id} for ${selectedWorkflowName}`}
-                    onClick={() => queueWorkflowStepContext(selectedWorkflow, step)}
-                  >
-                    Use Context
-                  </button>
-	                  {checkpointDraft && (
-	                    <button
-	                      className="cockpit-feedback-button"
-	                      aria-label={`Plan retry for step ${step.id} in ${selectedWorkflowName}`}
-	                      onClick={() => void queueLiveWorkflowResumePlan(selectedWorkflow, {
-	                        action: "retry",
-	                        stepId: step.id,
-	                        fallbackDraft: checkpointDraft,
-	                        label: selectedWorkflowName,
-	                      })}
-	                    >
-	                      Plan Retry
-	                    </button>
-	                  )}
-                  {step.recoveryActions?.length ? (
-                    <button
-                      className="cockpit-feedback-button"
-                      disabled={!selectedWorkflowAuthority?.allowed}
-                      aria-label={`Repair step ${step.id} in ${selectedWorkflowName}`}
-                      onClick={() => void runCapabilityActions(readActionList(step.recoveryActions), `${selectedWorkflow.workflowName} ${step.id}`, selectedWorkflow)}
-                    >
-                      Repair
-                    </button>
-                  ) : null}
-                  {outputPath && (
-                    <button
-                      className="cockpit-feedback-button"
-                      aria-label={`Use step output ${outputPath}`}
-                      onClick={() => queueComposerDraft(`Use the workspace file "${outputPath}" as context for the next action.`)}
-                    >
-                      Use Output
-                    </button>
-                  )}
-                  {outputPath && compatible.map((workflow) => (
-                    <button
-                      key={`${selectedWorkflow.id}:${step.id}:${workflow.name}`}
-                      className="cockpit-feedback-button"
-                      aria-label={`Run ${workflow.name} from step output ${outputPath}`}
-                      onClick={() => queueArtifactWorkflowDraft(workflow, outputPath)}
-                    >
-                      Run {workflow.name}
-                    </button>
-                  ))}
-                </div>
-              );
-            })}
-          </div>
+        {selectedInspector.kind === "workflow" && selectedWorkflow && (
+          <WorkflowReceiptStacks
+            workflow={selectedWorkflow}
+            workflowName={selectedWorkflowName}
+            approval={selectedWorkflowApproval}
+            recoveryAllowed={Boolean(selectedWorkflowAuthority?.allowed)}
+            checkpointDraftByStep={selectedWorkflowCheckpointDraftByStep}
+            stepFocusRecords={selectedWorkflowStepFocusRecords}
+            workflowDefinitionByName={workflowDefinitionByName}
+            compatibleArtifactWorkflows={compatibleArtifactWorkflows}
+            onInspectArtifact={(artifact) => setSelectedInspector({ kind: "artifact", artifact })}
+            onQueueComposerDraft={queueComposerDraft}
+            onQueueArtifactWorkflowDraft={queueArtifactWorkflowDraft}
+            onQueueLiveResumePlan={queueLiveWorkflowResumePlan}
+            onOpenThread={openThread}
+            onApprovalDecision={handleApprovalDecision}
+            approvalActionDisabled={approvalActionDisabled}
+            onQueueWorkflowStepContext={queueWorkflowStepContext}
+            onRunCapabilityActions={runCapabilityActions}
+          />
         )}
         {selectedInspector.kind === "workflow" && selectedWorkflow && (() => {
           const ancestors = workflowAncestorRuns(selectedWorkflow);

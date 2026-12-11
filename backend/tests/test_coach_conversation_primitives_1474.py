@@ -291,3 +291,21 @@ def test_explicit_coach_openings_use_operator_text_and_never_model_invention():
     assert rule is not None
     assert rule.record.data == {"if_trigger": "my meetings overrun", "then_action": "protect one hour"}
     assert operator_opening(rule_request, CoachMode.DECIDE) is None
+
+
+def test_provider_coach_record_tools_use_closed_canonical_arguments():
+    from pydantic import ValidationError
+
+    from src.coach.preset import TOOL_NAMES
+    from src.coach.record_tools import record_from_tool, record_tool_schemas
+
+    offered = {schema["function"]["name"]: schema for schema in record_tool_schemas()}
+    assert len(offered) == 6 and offered.keys() <= set(TOOL_NAMES)
+    assert all(not schema["function"]["parameters"]["additionalProperties"] for schema in offered.values())
+    proposal = record_from_tool("save_decision", {"prediction": "Ship Monday", "confidence_pct": 45})
+    assert proposal is not None and proposal.data == {"prediction": "Ship Monday", "confidence_pct": 45}
+    assert record_from_tool("execute_code", {}) is None
+    with pytest.raises(ValidationError):
+        record_from_tool("save_decision", {"prediction": "Ship Monday", "confidence_pct": True})
+    with pytest.raises(ValidationError):
+        record_from_tool("save_pain", {"what_happened": "missed train", "private_data": "hidden"})

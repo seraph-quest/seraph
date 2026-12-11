@@ -37,11 +37,12 @@ async def test_coach_own_server_route_runs_once_and_confirms_exact_proposal(
     operator = await authenticate_token(token, touch=False)
     jobs = DurableJobRepository()
     server = OwnServer()
-    server.stream_parts = [
-        '{"reply":"What can you protect next time? And what else?","proposal":',
-        '{"type":"principle","title":"Protect time","status":"active","data":',
-        '{"if_trigger":"meetings overrun","then_action":"protect one hour"}}}',
-    ]
+    server.tool_calls = [[{
+        "id": "tool-save-principle", "type": "function", "function": {
+            "name": "save_principle",
+            "arguments": json.dumps({"if_trigger": "meetings overrun", "then_action": "protect one hour"}),
+        },
+    }]]
     await own_server_text_slot(monkeypatch, jobs, server=server)
     patch = Path(settings.workspace_dir) / OPERATOR_PATCH_FILE
     patch.write_text(json.dumps({
@@ -86,13 +87,17 @@ async def test_coach_own_server_route_runs_once_and_confirms_exact_proposal(
                     response = await client.post("/api/coach/conversation/turns", json=command)
                     assert response.status_code == 200, response.text
                     result = response.json()
-                    assert result["reply"] == "What can you protect next time?"
+                    assert result["reply"] == "Would you like to keep this record?"
                     assert result["revision"] == 1
                     assert response.headers["cache-control"] == "no-store"
                     posts = [request for request in server.requests if request.method == "POST"]
                     assert len(posts) == 1
                     sent = json.loads(posts[0].content)
                     assert sent["messages"][-1] == {"role": "user", "content": command["text"]}
+                    assert {tool["function"]["name"] for tool in sent["tools"]} == {
+                        "save_pain", "save_issue", "save_principle", "save_decision", "save_self_image", "save_win",
+                    }
+                    assert sent["tool_choice"] == "auto" and sent["stream"] is False
                     assert (await client.post("/api/coach/conversation/turns", json=command)).json() == result
                     assert len([request for request in server.requests if request.method == "POST"]) == 1
                     proposal = result["proposal"]

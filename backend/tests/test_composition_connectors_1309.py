@@ -34,6 +34,7 @@ from src.runtime_plugins.profiles import (PROFILES, CompositionProfileInvalid, P
                                           composed_connectors, connector_row_id, recovery_text,
                                           reviewed_connector_pins)
 from src.runtime_plugins.protocol import ProtocolError, decode_json
+from src.runtime_plugins.trust import COACH_DOMAIN
 from src.runtime_plugins.trust import DOMAIN_BUNDLES, is_pinned_domain
 from tests.support.network import deny_sockets  # noqa: F401 - fixture
 
@@ -73,7 +74,8 @@ def _digest(root: Path) -> str:
 
 def test_the_row_is_an_optional_capability_seam_last_in_the_capabilities_bundle():
     assert DOMAIN == CONNECTORS_DOMAIN == "seraph.connectors.v1" == CONNECTORS_PLUGIN
-    assert OPTIONAL_DOMAIN_INTRODUCTIONS[DOMAIN] == "1309" and OPTIONAL_DOMAINS[-1] == DOMAIN
+    assert OPTIONAL_DOMAIN_INTRODUCTIONS[DOMAIN] == "1309"
+    assert OPTIONAL_DOMAINS[-2:] == (DOMAIN, COACH_DOMAIN)
     assert DOMAIN in CAPABILITY_SEAM_DOMAINS and DOMAIN_BUNDLES[DOMAIN] == "seraph-capabilities"
     assert not is_pinned_domain(DOMAIN) and DOMAIN_PROVIDERS[DOMAIN] == "python"
     assert KNOWN_PLUGINS[-1] == DOMAIN and PLUGIN_CONFIG_FIELDS[DOMAIN] == frozenset({"providers"})

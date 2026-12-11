@@ -27,6 +27,7 @@ from src.runtime_plugins.ownership import (CAPABILITY_SEAM_DOMAINS, DOMAIN_PROVI
                                            OPTIONAL_DOMAIN_INTRODUCTIONS, OPTIONAL_DOMAINS, PRE_OPTIONAL_DOMAINS,
                                            introduce_optional_domains_sync, legacy_composition_digest)
 from src.runtime_plugins.profiles import BUNDLES, PROFILES
+from src.runtime_plugins.trust import COACH_DOMAIN
 from src.runtime_plugins.trust import DOMAIN_BUNDLES, is_pinned_domain
 from tests.test_inference_accounting import accounting_db  # noqa: F401 - fixture
 from tests.test_research_native_vertical import real_auth  # noqa: F401 - fixture
@@ -53,7 +54,7 @@ def test_the_mail_row_is_an_optional_capability_seam_in_the_capabilities_bundle(
     # Appended after the MCP seam; only the later #1334 calendar, #1335 GitHub and #1309 connectors seams follow (the order is additive).
     from src.runtime_plugins.ownership import CALENDAR_DOMAIN, CONNECTORS_DOMAIN, GITHUB_DOMAIN
     assert OPTIONAL_DOMAIN_INTRODUCTIONS[MAIL_DOMAIN] == "1333"
-    assert OPTIONAL_DOMAINS[-4:] == (MAIL_DOMAIN, CALENDAR_DOMAIN, GITHUB_DOMAIN, CONNECTORS_DOMAIN)
+    assert OPTIONAL_DOMAINS[-5:] == (MAIL_DOMAIN, CALENDAR_DOMAIN, GITHUB_DOMAIN, CONNECTORS_DOMAIN, COACH_DOMAIN)
     assert MAIL_DOMAIN in CAPABILITY_SEAM_DOMAINS and DOMAINS == (*PRE_OPTIONAL_DOMAINS, *OPTIONAL_DOMAINS)
     assert DOMAIN_BUNDLES[MAIL_DOMAIN] == BUNDLE == mail_seam.bundle
     assert seam(MAIL_DOMAIN) is mail_seam

@@ -28,6 +28,7 @@ from src.runtime_plugins.ownership import (BROWSER_DOMAIN, CAPABILITY_SEAM_DOMAI
                                            OPTIONAL_DOMAIN_INTRODUCTIONS, OPTIONAL_DOMAINS, PRE_OPTIONAL_DOMAINS,
                                            _introduce_additive_sync, introduce_optional_domains_sync,
                                            legacy_composition_digest)
+from src.runtime_plugins.trust import COACH_DOMAIN
 from src.runtime_plugins.trust import DOMAIN_BUNDLES, is_pinned_domain
 
 
@@ -122,13 +123,13 @@ _SYNTHETIC_BASE = tuple(domain for domain in PRE_OPTIONAL_DOMAINS if domain not 
 def test_every_subset_of_optional_rows_converges_in_one_run_and_a_second_adds_nothing(tmp_path, config):
     from itertools import combinations
     if config == "real":
-        # #1330, #1329, #1328, #1331, #1333, #1334, #1335 and #1309 test their introductions directly (each domain doubles the
+        # #1330, #1329, #1328, #1331, #1333, #1334, #1335, #1309 and #1471 test their introductions directly (each domain doubles the
         # subsets here), so the real run stays at the 8 subsets of browser, observer and channels.
         from src.runtime_plugins.ownership import (CALENDAR_DOMAIN, CONNECTORS_DOMAIN, DOCUMENTS_DOMAIN, EXTERNAL_ADAPTERS_DOMAIN, GITHUB_DOMAIN,
                                                    MAIL_DOMAIN,
                                                    REPOSITORY_DOMAIN, SANDBOX_DOMAIN)
         direct = (DOCUMENTS_DOMAIN, SANDBOX_DOMAIN, REPOSITORY_DOMAIN, EXTERNAL_ADAPTERS_DOMAIN, MAIL_DOMAIN,
-                  CALENDAR_DOMAIN, GITHUB_DOMAIN, CONNECTORS_DOMAIN)
+                  CALENDAR_DOMAIN, GITHUB_DOMAIN, CONNECTORS_DOMAIN, COACH_DOMAIN)
         base = (*PRE_OPTIONAL_DOMAINS, *direct)
         additive = {domain: issue for domain, issue in OPTIONAL_DOMAIN_INTRODUCTIONS.items() if domain not in direct}
         assert len(additive) == 3

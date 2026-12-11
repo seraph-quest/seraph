@@ -1,9 +1,10 @@
 """Authenticated HTTP projection of the selected Cordis Coach journal."""
 
 from contextlib import aclosing, contextmanager
-from typing import Annotated, Literal
+from datetime import date
+from typing import Annotated, Literal, TypeVar
 
-from fastapi import APIRouter, HTTPException, Path, Request, Response
+from fastapi import APIRouter, HTTPException, Path, Query, Request, Response
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -16,8 +17,15 @@ from src.coach.journal import (
     CoachJournalAccessDenied,
     TrashCollection,
     TrashItem,
+    TrashSnapshot,
 )
-from src.coach.keel_import import MAX_KEEL_FILE_BYTES, KeelImportInputError, KeelRecord, KeelThread
+from src.coach.journal_contracts import (
+    JournalRecordKind, ManualExerciseInput, PracticeInput, PrincipleOutcomeInput, RecordHistory, RecordInput,
+    RecordUpdate, RecordView, RhythmSettings,
+)
+from src.coach.keel_import import (
+    MAX_KEEL_FILE_BYTES, KeelActivity, KeelImportInputError, KeelPractice, KeelPrincipleOutcome, KeelRecord, KeelThread,
+)
 from src.goals.repository import GoalOwnershipConflict
 from src.runtime_plugins.capability_seams import CapabilityUnavailable, blocked_body
 from src.runtime_plugins.coach_seam import coach_seam
@@ -97,24 +105,31 @@ class SearchJournalBody(BaseModel):
     limit: int = Field(default=50, ge=1, le=100)
 
 
+_PrivateBody = TypeVar("_PrivateBody", bound=BaseModel)
+
+
+async def _private_json(request: Request, model: type[_PrivateBody], *, limit: int) -> _PrivateBody:
+    if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
+        raise HTTPException(status_code=415, detail={"code": "coach_json_required"})
+    data = bytearray()
+    async with aclosing(request.stream()) as body:
+        async for chunk in body:
+            if len(data) + len(chunk) > limit:
+                raise HTTPException(status_code=413, detail={"code": "coach_request_too_large"})
+            data.extend(chunk)
+    try:
+        return model.model_validate_json(data)
+    except ValidationError:
+        raise HTTPException(status_code=422, detail={"code": "coach_request_invalid"}) from None
+
+
 @router.post("/journal/search")
 async def search_journal(request: Request, response: Response) -> list[KeelRecord]:
     operator = _operator(request)
     response.headers["Cache-Control"] = "no-store"
     with _journal_errors():
         journal = coach_seam.journal()
-        if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
-            raise HTTPException(status_code=415, detail={"code": "coach_search_json_required"})
-        data = bytearray()
-        async with aclosing(request.stream()) as body:
-            async for chunk in body:
-                if len(data) + len(chunk) > 4096:
-                    raise HTTPException(status_code=413, detail={"code": "coach_search_request_too_large"})
-                data.extend(chunk)
-        try:
-            search = SearchJournalBody.model_validate_json(data)
-        except ValidationError:
-            raise HTTPException(status_code=422, detail={"code": "coach_search_request_invalid"}) from None
+        search = await _private_json(request, SearchJournalBody, limit=4096)
         return await journal.search_records(operator, search.query, limit=search.limit)
 
 
@@ -130,10 +145,11 @@ class DeleteTrashBody(RestoreTrashBody):
 class EmptyTrashBody(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     confirmed: Literal[True]
+    expected_digest: str = Field(pattern=r"^[a-f0-9]{64}$")
 
 
 @router.get("/journal/trash")
-async def list_trash(request: Request, response: Response) -> list[TrashItem]:
+async def list_trash(request: Request, response: Response) -> TrashSnapshot:
     operator = _operator(request)
     response.headers["Cache-Control"] = "no-store"
     with _journal_errors():
@@ -225,7 +241,7 @@ async def empty_trash(request: Request, response: Response, body: EmptyTrashBody
     operator = _operator(request)
     response.headers["Cache-Control"] = "no-store"
     with _journal_errors():
-        return {"deleted_count": await coach_seam.journal().empty_trash(operator)}
+        return {"deleted_count": await coach_seam.journal().empty_trash(operator, expected_digest=body.expected_digest)}
 
 
 @router.get("/journal/calibration")
@@ -258,3 +274,136 @@ async def set_trash_retention(
     response.headers["Cache-Control"] = "no-store"
     with _journal_errors():
         return TrashRetentionBody(days=await coach_seam.journal().set_trash_retention(operator, body.days))
+
+
+@router.post("/journal/records")
+async def create_record(request: Request, response: Response) -> RecordView:
+    operator = _operator(request)
+    response.headers["Cache-Control"] = "no-store"
+    with _journal_errors():
+        journal = coach_seam.journal()
+        body = await _private_json(request, RecordInput, limit=65536)
+        return await journal.create_record(operator, body)
+
+
+@router.get("/journal/records/{record_id}/version")
+async def read_record_version(
+    request: Request,
+    response: Response,
+    record_id: Annotated[str, Path(min_length=1, max_length=128)],
+) -> RecordView:
+    operator = _operator(request)
+    response.headers["Cache-Control"] = "no-store"
+    with _journal_errors():
+        view = await coach_seam.journal().record_view(operator, record_id)
+    if view is None:
+        raise HTTPException(status_code=404, detail={"code": "coach_record_not_found"})
+    return view
+
+
+@router.put("/journal/records/{record_id}")
+async def update_record(
+    request: Request,
+    response: Response,
+    record_id: Annotated[str, Path(min_length=1, max_length=128)],
+) -> RecordView:
+    operator = _operator(request)
+    response.headers["Cache-Control"] = "no-store"
+    with _journal_errors():
+        journal = coach_seam.journal()
+        body = await _private_json(request, RecordUpdate, limit=65536)
+        view = await journal.update_record(operator, record_id, body)
+    if view is None:
+        raise HTTPException(status_code=404, detail={"code": "coach_record_not_found"})
+    return view
+
+
+@router.post("/journal/records/{record_id}/practice")
+async def add_practice(
+    request: Request,
+    response: Response,
+    record_id: Annotated[str, Path(min_length=1, max_length=128)],
+) -> KeelPractice:
+    operator = _operator(request)
+    response.headers["Cache-Control"] = "no-store"
+    with _journal_errors():
+        journal = coach_seam.journal()
+        return await journal.add_practice(operator, record_id, await _private_json(request, PracticeInput, limit=16384))
+
+
+@router.post("/journal/records/{record_id}/outcome")
+async def add_principle_outcome(
+    request: Request,
+    response: Response,
+    record_id: Annotated[str, Path(min_length=1, max_length=128)],
+) -> KeelPrincipleOutcome:
+    operator = _operator(request)
+    response.headers["Cache-Control"] = "no-store"
+    with _journal_errors():
+        journal = coach_seam.journal()
+        return await journal.add_principle_outcome(
+            operator, record_id, await _private_json(request, PrincipleOutcomeInput, limit=16384),
+        )
+
+
+@router.get("/journal/activity")
+async def activity_between(request: Request, response: Response, start: date, end: date) -> list[KeelActivity]:
+    operator = _operator(request)
+    response.headers["Cache-Control"] = "no-store"
+    with _journal_errors():
+        return await coach_seam.journal().activity_between(operator, start, end)
+
+
+@router.post("/journal/activity")
+async def mark_exercise_done(request: Request, response: Response) -> KeelActivity:
+    operator = _operator(request)
+    response.headers["Cache-Control"] = "no-store"
+    with _journal_errors():
+        journal = coach_seam.journal()
+        return await journal.mark_exercise_done(operator, await _private_json(request, ManualExerciseInput, limit=1024))
+
+
+@router.get("/journal/rhythm")
+async def get_rhythm(request: Request, response: Response) -> RhythmSettings:
+    operator = _operator(request)
+    response.headers["Cache-Control"] = "no-store"
+    with _journal_errors():
+        return await coach_seam.journal().rhythm(operator)
+
+
+@router.put("/journal/rhythm")
+async def set_rhythm(request: Request, response: Response) -> RhythmSettings:
+    operator = _operator(request)
+    response.headers["Cache-Control"] = "no-store"
+    with _journal_errors():
+        journal = coach_seam.journal()
+        return await journal.set_rhythm(operator, await _private_json(request, RhythmSettings, limit=4096))
+
+
+@router.get("/journal/records")
+async def list_records(
+    request: Request,
+    response: Response,
+    kind: JournalRecordKind | None = None,
+    drafts_only: bool = False,
+    limit: Annotated[int, Query(ge=1, le=100)] = 100,
+) -> list[RecordView]:
+    operator = _operator(request)
+    response.headers["Cache-Control"] = "no-store"
+    with _journal_errors():
+        return await coach_seam.journal().list_records(operator, kind=kind, drafts_only=drafts_only, limit=limit)
+
+
+@router.get("/journal/records/{record_id}/history")
+async def read_record_history(
+    request: Request,
+    response: Response,
+    record_id: Annotated[str, Path(min_length=1, max_length=128)],
+) -> RecordHistory:
+    operator = _operator(request)
+    response.headers["Cache-Control"] = "no-store"
+    with _journal_errors():
+        history = await coach_seam.journal().record_history(operator, record_id)
+    if history is None:
+        raise HTTPException(status_code=404, detail={"code": "coach_record_not_found"})
+    return history

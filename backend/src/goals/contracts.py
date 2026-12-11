@@ -481,3 +481,17 @@ class CoachGoalWriteGrant(BaseModel):
     principal_id: str = Field(min_length=1)
     operator_session_id: str = Field(min_length=1)
     goals: tuple[CoachImportedGoal, ...]
+
+
+class CoachGoalRestoreGrant(BaseModel):
+    """The exact canonical Goal to restore from its original Coach import link."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    purpose: Literal["coach_keel_restore"] = "coach_keel_restore"
+    owner_identity_id: str = Field(min_length=1)
+    principal_id: str = Field(min_length=1)
+    operator_session_id: str = Field(min_length=1)
+    goal_id: str = Field(min_length=1)
+    expected_revision: int = Field(ge=1)
+    status: Literal["active", "completed"]

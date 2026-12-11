@@ -3,27 +3,41 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import re
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
+from datetime import date, timedelta
+from uuid import uuid4
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from threading import Event
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict
-from sqlalchemy import delete, func, select, text
+from pydantic import BaseModel, ConfigDict, ValidationError
+from sqlalchemy import delete, func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased, load_only
 
+from config.settings import settings
 from src.auth.ownership import require_current_operator_identity
 from src.auth.service import AuthenticatedOperator
-from src.coach.keel_import import KeelImportInputError, KeelRecord, KeelSnapshot, KeelThread, decode_keel_file
+from src.coach.journal_contracts import (
+    JournalRecordKind, ManualExerciseInput, PracticeInput, PrincipleOutcomeInput, RecordHistory, RecordInput,
+    RecordUpdate, RecordView, RhythmRule, RhythmSettings,
+)
+from src.coach.keel_import import (
+    KeelActivity, KeelImportInputError, KeelPractice, KeelPrincipleOutcome, KeelRecord,
+    KeelSnapshot, KeelThread, decode_keel_file,
+)
 from src.db.coach_models import CoachJournalItem, CoachKeelImport
 from src.db.engine import get_session
 from src.db.models import AuditEvent, OperatorIdentity
-from src.goals.contracts import CoachGoalWriteGrant, CoachImportedGoal
+from src.goals.contracts import CoachGoalRestoreGrant, CoachGoalWriteGrant, CoachImportedGoal
 from src.goals.repository import goal_repository
 from src.runtime_plugins.capability_seams import SeamActivation
 from src.runtime_plugins.coach_seam import coach_seam, require_current
+from src.runtime_plugins.lifecycle import assert_tick_fence
 from src.security.trust_contract import AuthorityGrant, PrincipalType
 from src.utils.background import track_task
 from src.utils.clock import get_clock
@@ -56,7 +70,8 @@ async def _current_owner(db: AsyncSession, operator: AuthenticatedOperator) -> s
     return identity.id
 
 
-TrashCollection = Literal["records", "threads"]
+TrashCollection = Literal["records", "threads", "goal_import_links"]
+_TRASH_COLLECTIONS = ("records", "threads", "goal_import_links")
 TRASH_RETENTION_DEFAULT_DAYS = 30
 DAY_MS = 86_400_000
 MAX_TRASH_RETENTION_DAYS = (2 ** 63 - 1) // DAY_MS
@@ -69,6 +84,13 @@ class TrashItem:
     document: KeelRecord | KeelThread
     deleted_at: int
     revision: int
+
+
+@dataclass(frozen=True)
+class TrashSnapshot:
+    items: list[TrashItem]
+    total: int
+    confirmation_digest: str
 
 
 @dataclass(frozen=True)
@@ -160,6 +182,7 @@ class CoachJournalProvider:
                         document_json=row.model_dump_json(),
                         deleted_at=getattr(row, "deleted_at", None),
                         goal_id=goal_id,
+                        goal_revision=1 if goal_id else None,
                     ))
 
             db.add(CoachKeelImport(
@@ -253,6 +276,200 @@ class CoachJournalProvider:
             if await require_current(db) != activation:
                 raise CoachImportConflict("coach_owner_changed")
 
+    async def create_record(self, operator: AuthenticatedOperator, request: RecordInput) -> RecordView:
+        async with self._operator_transaction(operator) as (db, owner):
+            now = int(get_clock().time() * 1000)
+            record = KeelRecord(
+                id=f"coach_{uuid4().hex}",
+                type=request.type,
+                title=request.title,
+                status=request.status,
+                data=_record_data(request),
+                confirmed=0 if request.type in {"principle", "decision", "self_image"} else 1,
+                thread_id=None,
+                due_at=request.due_at,
+                created_at=now,
+                updated_at=now,
+            )
+            stored = CoachJournalItem(
+                owner_identity_id=owner, collection="records", item_key=record.id,
+                document_json=record.model_dump_json(),
+            )
+            db.add(stored)
+            if record.type == "win":
+                _add_activity(db, owner, "win", record.id)
+            return RecordView(record, stored.revision)
+
+    async def list_records(
+        self,
+        operator: AuthenticatedOperator,
+        *,
+        kind: JournalRecordKind | None = None,
+        drafts_only: bool = False,
+        limit: int = 100,
+    ) -> list[RecordView]:
+        async with self._operator_transaction(operator) as (db, owner):
+            query = select(CoachJournalItem.document_json, CoachJournalItem.revision).where(
+                CoachJournalItem.owner_identity_id == owner,
+                CoachJournalItem.collection == "records",
+                CoachJournalItem.deleted_at.is_(None),
+                func.json_extract(CoachJournalItem.document_json, "$.confirmed") == (0 if drafts_only else 1),
+            )
+            if kind is not None:
+                query = query.where(func.json_extract(CoachJournalItem.document_json, "$.type") == kind)
+            rows = (await db.execute(query.order_by(
+                func.json_extract(CoachJournalItem.document_json, "$.updated_at").desc(),
+                CoachJournalItem.item_key,
+            ).limit(min(max(limit, 1), 100)))).all()
+            return [RecordView(KeelRecord.model_validate_json(raw), revision) for raw, revision in rows]
+
+    async def record_view(self, operator: AuthenticatedOperator, record_id: str) -> RecordView | None:
+        async with self._operator_transaction(operator) as (db, owner):
+            row = await db.get(CoachJournalItem, (owner, "records", record_id))
+            if row is None or row.deleted_at is not None:
+                return None
+            return RecordView(KeelRecord.model_validate_json(row.document_json), row.revision)
+
+    async def update_record(
+        self, operator: AuthenticatedOperator, record_id: str, request: RecordUpdate,
+    ) -> RecordView | None:
+        async with self._operator_transaction(operator) as (db, owner):
+            row = await db.get(CoachJournalItem, (owner, "records", record_id))
+            if row is None or row.deleted_at is not None:
+                return None
+            if row.revision != request.expected_revision:
+                raise CoachImportConflict("coach_record_revision_changed")
+            record = KeelRecord.model_validate_json(row.document_json)
+            if record.type != request.type:
+                raise CoachImportConflict("coach_record_kind_changed")
+            updated = record.model_copy(update={
+                "title": request.title,
+                "status": request.status,
+                "data": _record_data(request),
+                "due_at": request.due_at,
+                "updated_at": int(get_clock().time() * 1000),
+            })
+            row.document_json = updated.model_dump_json()
+            row.revision += 1
+            if record.status != updated.status and updated.confirmed:
+                if updated.type == "pain" and updated.status == "reflected":
+                    _add_activity(db, owner, "reflect", updated.id)
+                elif updated.type == "decision" and updated.status == "reviewed":
+                    _add_activity(db, owner, "review", updated.id)
+            return RecordView(updated, row.revision)
+
+    async def add_practice(
+        self, operator: AuthenticatedOperator, record_id: str, request: PracticeInput,
+    ) -> KeelPractice:
+        async with self._operator_transaction(operator) as (db, owner):
+            await _require_kept_record(db, owner, record_id, {"principle", "self_image"})
+            practice = KeelPractice(
+                id=f"coach_{uuid4().hex}",
+                record_id=record_id,
+                kind=request.kind,
+                note=request.note,
+                thread_id=None,
+                created_at=int(get_clock().time() * 1000),
+            )
+            db.add(CoachJournalItem(
+                owner_identity_id=owner, collection="practice", item_key=practice.id,
+                document_json=practice.model_dump_json(),
+            ))
+            _add_activity(db, owner, "rehearse" if practice.kind == "rehearsal" else "acted_as", record_id)
+            return practice
+
+    async def add_principle_outcome(
+        self, operator: AuthenticatedOperator, record_id: str, request: PrincipleOutcomeInput,
+    ) -> KeelPrincipleOutcome:
+        async with self._operator_transaction(operator) as (db, owner):
+            await _require_kept_record(db, owner, record_id, {"principle"})
+            outcome = KeelPrincipleOutcome(
+                id=f"coach_{uuid4().hex}",
+                principle_id=record_id,
+                worked=int(request.worked),
+                note=request.note,
+                thread_id=None,
+                created_at=int(get_clock().time() * 1000),
+            )
+            db.add(CoachJournalItem(
+                owner_identity_id=owner, collection="principle_outcomes", item_key=outcome.id,
+                document_json=outcome.model_dump_json(),
+            ))
+            return outcome
+
+    async def record_history(self, operator: AuthenticatedOperator, record_id: str) -> RecordHistory | None:
+        async with self._operator_transaction(operator) as (db, owner):
+            row = await db.get(CoachJournalItem, (owner, "records", record_id))
+            if row is None or row.deleted_at is not None:
+                return None
+            if not KeelRecord.model_validate_json(row.document_json).confirmed:
+                return RecordHistory(practice=[], outcomes=[])
+            results = {}
+            for collection, reference in (("practice", "$.record_id"), ("principle_outcomes", "$.principle_id")):
+                results[collection] = (await db.execute(
+                    select(CoachJournalItem.document_json)
+                    .where(CoachJournalItem.owner_identity_id == owner, CoachJournalItem.collection == collection,
+                           func.json_extract(CoachJournalItem.document_json, reference) == record_id)
+                    .order_by(func.json_extract(CoachJournalItem.document_json, "$.created_at").desc(),
+                              CoachJournalItem.item_key)
+                    .limit(100),
+                )).scalars().all()
+            return RecordHistory(
+                practice=[KeelPractice.model_validate_json(raw) for raw in results["practice"]],
+                outcomes=[KeelPrincipleOutcome.model_validate_json(raw) for raw in results["principle_outcomes"]],
+            )
+
+    async def activity_between(self, operator: AuthenticatedOperator, start: date, end: date) -> list[KeelActivity]:
+        if end < start:
+            raise CoachImportConflict("coach_activity_range_invalid")
+        async with self._operator_transaction(operator) as (db, owner):
+            record_id = func.json_extract(CoachJournalItem.document_json, "$.record_id")
+            day = func.json_extract(CoachJournalItem.document_json, "$.day")
+            record = aliased(CoachJournalItem)
+            linked = select(record.item_key).where(
+                record.owner_identity_id == owner,
+                record.collection.in_(("records", "goal_import_links")),
+                record.item_key == record_id,
+                record.deleted_at.is_(None),
+                func.json_extract(record.document_json, "$.confirmed") == 1,
+            ).exists()
+            rows = (await db.execute(
+                select(CoachJournalItem.document_json)
+                .where(CoachJournalItem.owner_identity_id == owner,
+                       CoachJournalItem.collection == "activity",
+                       day >= start.isoformat(), day <= end.isoformat(),
+                       or_(record_id.is_(None), linked))
+                .order_by(func.json_extract(CoachJournalItem.document_json, "$.at").desc(), CoachJournalItem.item_key)
+                .limit(512),
+            )).scalars()
+            return [KeelActivity.model_validate_json(raw) for raw in rows]
+
+    async def mark_exercise_done(
+        self, operator: AuthenticatedOperator, request: ManualExerciseInput,
+    ) -> KeelActivity:
+        async with self._operator_transaction(operator) as (db, owner):
+            return _add_activity(db, owner, request.exercise)
+
+    async def rhythm(self, operator: AuthenticatedOperator) -> RhythmSettings:
+        async with self._operator_transaction(operator) as (db, owner):
+            current = await db.get(CoachJournalItem, (owner, "settings", "rhythm"))
+            if current is not None:
+                return RhythmSettings.model_validate_json(current.document_json)
+            return await _imported_rhythm(db, owner)
+
+    async def set_rhythm(self, operator: AuthenticatedOperator, rhythm: RhythmSettings) -> RhythmSettings:
+        async with self._operator_transaction(operator) as (db, owner):
+            # Preserve the original Keel keys behind the new operator setting.
+            row = await db.get(CoachJournalItem, (owner, "settings", "rhythm"))
+            doc = rhythm.model_dump_json()
+            if row is None:
+                db.add(CoachJournalItem(
+                    owner_identity_id=owner, collection="settings", item_key="rhythm", document_json=doc,
+                ))
+            else:
+                row.document_json = doc
+            return rhythm
+
     async def move_to_trash(
         self,
         operator: AuthenticatedOperator,
@@ -261,6 +478,8 @@ class CoachJournalProvider:
         *,
         discard_draft: bool = False,
     ) -> TrashItem | None:
+        if collection == "goal_import_links":
+            raise CoachImportConflict("coach_goal_changes_use_goals")
         async with self._operator_transaction(operator) as (db, owner):
             row = await db.get(CoachJournalItem, (owner, collection, item_key))
             if row is None:
@@ -275,22 +494,20 @@ class CoachJournalProvider:
                 row.document_json = value.model_dump_json()
             return TrashItem(collection=collection, document=value, deleted_at=row.deleted_at, revision=row.revision)
 
-    async def list_trash(self, operator: AuthenticatedOperator, *, limit: int = 100) -> list[TrashItem]:
+    async def list_trash(self, operator: AuthenticatedOperator, *, limit: int = 100) -> TrashSnapshot:
         async with self._operator_transaction(operator) as (db, owner):
-            rows = (
-                await db.execute(
-                    select(CoachJournalItem)
-                    .where(CoachJournalItem.owner_identity_id == owner,
-                           CoachJournalItem.collection.in_(("records", "threads")),
-                           CoachJournalItem.deleted_at.is_not(None))
-                    .order_by(CoachJournalItem.deleted_at.desc(), CoachJournalItem.collection, CoachJournalItem.item_key)
-                    .limit(min(max(limit, 1), 100)),
-                )
-            ).scalars()
-            return [
+            keys = await _trash_set(db, owner)
+            visible = (await db.execute(
+                select(CoachJournalItem)
+                .where(*_trash_filters(owner))
+                .order_by(CoachJournalItem.deleted_at.desc(), CoachJournalItem.collection, CoachJournalItem.item_key)
+                .limit(min(max(limit, 1), 100)),
+            )).scalars()
+            items = [
                 TrashItem(row.collection, _trash_document(row.collection, row.document_json), row.deleted_at, row.revision)
-                for row in rows
+                for row in visible
             ]
+            return TrashSnapshot(items, len(keys), _trash_set_digest(keys))
 
     async def restore_trash(
         self, operator: AuthenticatedOperator, collection: TrashCollection, item_key: str, *, revision: int,
@@ -300,6 +517,18 @@ class CoachJournalProvider:
             if row is None or row.deleted_at is None or row.revision != revision:
                 return None
             document = _trash_document(collection, row.document_json).model_copy(update={"deleted_at": None})
+            if collection == "goal_import_links":
+                if row.goal_id is None or row.goal_revision is None:
+                    raise CoachImportConflict("coach_goal_link_not_current")
+                await goal_repository.restore_coach_goal(db, operator, CoachGoalRestoreGrant(
+                    owner_identity_id=owner,
+                    principal_id=operator.principal.principal_id,
+                    operator_session_id=operator.session_id,
+                    goal_id=row.goal_id,
+                    expected_revision=row.goal_revision,
+                    status="completed" if document.status == "done" else "active",
+                ))
+                row.goal_revision += 1
             row.deleted_at = None
             row.revision += 1
             row.document_json = document.model_dump_json()
@@ -316,6 +545,8 @@ class CoachJournalProvider:
             updated = document.model_copy(update={"confirmed": 1, "updated_at": int(get_clock().time() * 1000)})
             row.revision += 1
             row.document_json = updated.model_dump_json()
+            if updated.type == "decision" and updated.status == "reviewed":
+                _add_activity(db, owner, "review", updated.id)
             return updated
 
     async def delete_trashed(
@@ -326,22 +557,20 @@ class CoachJournalProvider:
             if row is None or row.deleted_at is None or row.revision != revision:
                 return False
             await _remove_trashed_item(db, row)
+            _audit_trash_deletion(db, operator, 1)
             return True
 
-    async def empty_trash(self, operator: AuthenticatedOperator) -> int:
+    async def empty_trash(self, operator: AuthenticatedOperator, *, expected_digest: str) -> int:
         async with self._operator_transaction(operator) as (db, owner):
-            rows = (await db.execute(
-                select(CoachJournalItem).where(
-                    CoachJournalItem.owner_identity_id == owner,
-                    CoachJournalItem.collection.in_(("records", "threads")),
-                    CoachJournalItem.deleted_at.is_not(None),
-                )
-            )).scalars()
-            count = 0
+            keys = await _trash_set(db, owner)
+            if _trash_set_digest(keys) != expected_digest:
+                raise CoachImportConflict("coach_trash_set_changed")
+            rows = await _rows_for_purge(db, *_trash_filters(owner))
             for row in rows:
                 await _remove_trashed_item(db, row)
-                count += 1
-            return count
+            if rows:
+                _audit_trash_deletion(db, operator, len(rows))
+            return len(rows)
 
     async def trash_retention(self, operator: AuthenticatedOperator) -> int | None:
         async with self._operator_transaction(operator) as (db, owner):
@@ -368,10 +597,11 @@ class CoachJournalProvider:
         async with get_session() as db:
             await db.execute(text("BEGIN IMMEDIATE"))
             activation = await require_current(db)
+            await assert_tick_fence(db)
             owners = (await db.execute(
                 select(CoachJournalItem.owner_identity_id)
                 .join(OperatorIdentity, OperatorIdentity.id == CoachJournalItem.owner_identity_id)
-                .where(CoachJournalItem.collection.in_(("records", "threads")),
+                .where(CoachJournalItem.collection.in_(_TRASH_COLLECTIONS),
                        CoachJournalItem.deleted_at.is_not(None),
                        OperatorIdentity.revoked_at.is_(None))
                 .distinct()
@@ -382,14 +612,9 @@ class CoachJournalProvider:
                 days = await _trash_retention_days(db, owner)
                 if days is None:
                     continue
-                rows = (await db.execute(
-                    select(CoachJournalItem)
-                    .where(CoachJournalItem.owner_identity_id == owner,
-                           CoachJournalItem.collection.in_(("records", "threads")),
-                           CoachJournalItem.deleted_at <= now_ms - days * DAY_MS)
-                    .order_by(CoachJournalItem.deleted_at, CoachJournalItem.collection, CoachJournalItem.item_key)
-                    .limit(100)
-                )).scalars()
+                rows = await _rows_for_purge(
+                    db, *_trash_filters(owner), CoachJournalItem.deleted_at <= now_ms - days * DAY_MS, limit=100,
+                )
                 for row in rows:
                     await _remove_trashed_item(db, row)
                     count += 1
@@ -402,6 +627,7 @@ class CoachJournalProvider:
             self._require_active()
             if await require_current(db) != activation:
                 raise CoachImportConflict("coach_owner_changed")
+            await assert_tick_fence(db)
             return count
 
     async def calibration(self, operator: AuthenticatedOperator) -> DecisionCalibration:
@@ -438,8 +664,47 @@ class CoachJournalProvider:
             return DecisionCalibration(total, reviewed, squared_error / reviewed if reviewed >= 10 else None)
 
 
+
+def _trash_filters(owner: str):
+    return (
+        CoachJournalItem.owner_identity_id == owner,
+        CoachJournalItem.collection.in_(_TRASH_COLLECTIONS),
+        CoachJournalItem.deleted_at.is_not(None),
+    )
+
+
+async def _trash_set(db: AsyncSession, owner: str) -> list[tuple[str, str, int]]:
+    rows = (await db.execute(
+        select(CoachJournalItem.collection, CoachJournalItem.item_key, CoachJournalItem.revision)
+        .where(*_trash_filters(owner))
+        .order_by(CoachJournalItem.collection, CoachJournalItem.item_key)
+    )).all()
+    return [(collection, item_key, revision) for collection, item_key, revision in rows]
+
+
+async def _rows_for_purge(db: AsyncSession, *conditions, limit: int | None = None) -> list[CoachJournalItem]:
+    query = select(CoachJournalItem).where(*conditions).options(load_only(
+        CoachJournalItem.owner_identity_id, CoachJournalItem.collection, CoachJournalItem.item_key,
+    )).order_by(CoachJournalItem.deleted_at, CoachJournalItem.collection, CoachJournalItem.item_key)
+    if limit is not None:
+        query = query.limit(limit)
+    return list((await db.execute(query)).scalars())
+
+
+def _trash_set_digest(identities: list[tuple[str, str, int]]) -> str:
+    return hashlib.sha256(json.dumps(identities, separators=(",", ":")).encode()).hexdigest()
+
+
+def _audit_trash_deletion(db: AsyncSession, operator: AuthenticatedOperator, count: int) -> None:
+    db.add(AuditEvent(
+        actor=operator.principal.principal_id, event_type="coach_trash_deleted",
+        summary="Permanently removed Coach Trash entries",
+        details_json=json.dumps({"count": count}),
+    ))
+
+
 def _trash_document(collection: TrashCollection, raw: str) -> KeelRecord | KeelThread:
-    model = KeelRecord if collection == "records" else KeelThread
+    model = KeelThread if collection == "threads" else KeelRecord
     return model.model_validate_json(raw)
 
 
@@ -469,3 +734,66 @@ async def _trash_retention_days(db: AsyncSession, owner: str) -> int | None:
     if days is None or (type(days) is int and 1 <= days <= MAX_TRASH_RETENTION_DAYS):
         return days
     raise CoachImportConflict("coach_trash_retention_invalid")
+
+
+def _record_data(request: RecordInput) -> str:
+    try:
+        return json.dumps(request.data, allow_nan=False, ensure_ascii=False, separators=(",", ":"))
+    except (ValueError, RecursionError):
+        raise CoachImportConflict("coach_record_data_invalid") from None
+
+
+async def _require_kept_record(db: AsyncSession, owner: str, record_id: str, kinds: set[str]) -> None:
+    row = await db.get(CoachJournalItem, (owner, "records", record_id))
+    if row is None or row.deleted_at is not None:
+        raise CoachImportConflict("coach_record_not_current")
+    record = KeelRecord.model_validate_json(row.document_json)
+    if not record.confirmed or record.type not in kinds:
+        raise CoachImportConflict("coach_record_not_eligible")
+
+
+def _add_activity(db: AsyncSession, owner: str, exercise: str, record_id: str | None = None) -> KeelActivity:
+    try:
+        zone = ZoneInfo(settings.user_timezone)
+    except (ValueError, ZoneInfoNotFoundError):
+        zone = ZoneInfo("UTC")
+    now = get_clock().now(zone)
+    assignment = now.date()
+    if exercise in {"evening", "acted_as"} and now.hour < 4:
+        assignment -= timedelta(days=1)
+    activity = KeelActivity(
+        id=f"coach_{uuid4().hex}", exercise=exercise, day=assignment.isoformat(),
+        at=int(now.timestamp() * 1000), record_id=record_id, thread_id=None,
+    )
+    db.add(CoachJournalItem(
+        owner_identity_id=owner, collection="activity", item_key=activity.id,
+        document_json=activity.model_dump_json(),
+    ))
+    return activity
+
+
+async def _imported_rhythm(db: AsyncSession, owner: str) -> RhythmSettings:
+    from src.coach.keel_import import KeelSetting
+
+    defaults = {
+        "morning": RhythmRule(per="day"), "evening": RhythmRule(per="day"), "quiet_room": RhythmRule(per="day"),
+        "rehearse": RhythmRule(per="week", times=3), "weekly": RhythmRule(per="week", times=1),
+        "acted_as": RhythmRule(per="day"),
+    }
+    projected = {"rules": {name: rule.model_dump() for name, rule in defaults.items()}, "rest_days": ()}
+    for source, field in (("rhythm", "rules"), ("rest_days", "rest_days")):
+        row = await db.get(CoachJournalItem, (owner, "kv", source))
+        if row is None:
+            continue
+        try:
+            stored = json.loads(KeelSetting.model_validate_json(row.document_json).value)
+            if field == "rules" and isinstance(stored, dict):
+                stored = {**projected["rules"], **stored}
+            candidate = {**projected, field: stored}
+            RhythmSettings.model_validate(candidate)
+        except (ValueError, ValidationError, RecursionError):
+            # Retain exact old source data under its original key. An odd
+            # setting cannot corrupt the rest of the configured rhythm.
+            continue
+        projected = candidate
+    return RhythmSettings.model_validate(projected)

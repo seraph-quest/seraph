@@ -24,7 +24,7 @@ from src.db.models import (
     StrategyDelta,
     WorkflowRunState,
 )
-from src.goals.contracts import CoachGoalWriteGrant, GoalAdmissionBudget, GoalSuccessCriterion
+from src.goals.contracts import CoachGoalRestoreGrant, CoachGoalWriteGrant, GoalAdmissionBudget, GoalSuccessCriterion
 
 logger = logging.getLogger(__name__)
 
@@ -243,10 +243,10 @@ class GoalRepository:
             await db.flush()
             return goal
 
-    async def import_coach_goals(
-        self, db: AsyncSession, operator: AuthenticatedOperator, grant: CoachGoalWriteGrant,
-    ) -> dict[str, str]:
-        """Write only the exact Goal batch authorized for this local Coach import."""
+    async def _require_coach_goals(
+        self, db: AsyncSession, operator: AuthenticatedOperator,
+        grant: CoachGoalWriteGrant | CoachGoalRestoreGrant,
+    ) -> None:
         from src.auth.ownership import require_current_operator_identity
         from src.runtime_plugins.ownership import inventory
         from src.security.trust_contract import AuthorityGrant, PrincipalType
@@ -265,6 +265,12 @@ class GoalRepository:
             or AuthorityGrant.CAPABILITY_EXECUTE not in operator.principal.grants
         ):
             raise GoalOwnershipConflict("coach_goal_write_grant_not_current")
+
+    async def import_coach_goals(
+        self, db: AsyncSession, operator: AuthenticatedOperator, grant: CoachGoalWriteGrant,
+    ) -> dict[str, str]:
+        """Write only the exact Goal batch authorized for this local Coach import."""
+        await self._require_coach_goals(db, operator, grant)
         epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
         def from_milliseconds(value: int) -> datetime:
@@ -290,6 +296,26 @@ class GoalRepository:
             goal.updated_at = from_milliseconds(source.updated_at)
             links[source.source_id] = goal.id
         return links
+
+    async def restore_coach_goal(
+        self, db: AsyncSession, operator: AuthenticatedOperator, grant: CoachGoalRestoreGrant,
+    ) -> None:
+        """Restore an imported abandoned Goal only at its original revision."""
+        from src.utils.clock import get_clock
+
+        await self._require_coach_goals(db, operator, grant)
+        goal = await db.get(Goal, grant.goal_id)
+        if (
+            goal is None
+            or goal.owner_principal_id != grant.principal_id
+            or goal.owner_session_id != grant.operator_session_id
+        ):
+            raise GoalOwnershipConflict("coach_goal_link_not_current")
+        if goal.revision != grant.expected_revision or goal.status != GoalStatus.abandoned:
+            raise GoalOwnershipConflict("coach_goal_link_changed")
+        goal.status = grant.status
+        goal.revision += 1
+        goal.updated_at = get_clock().now(timezone.utc)
 
     async def get(self, goal_id: str) -> Optional[Goal]:
         async with get_session() as db:

@@ -1386,7 +1386,7 @@ it, add the following row to the existing `rows` list in the workspace's
 
 A missing row or `false` leaves Coach off on the next start. Keep the patch's
 existing schema and other rows. No environment flag or profile patch can select
-Coach. Selection starts only its readiness service and grants no data access,
+Coach. Selection starts its reviewed service and grants no data access,
 consent or inference. Journal and conversation features are tracked under
 [the Coach epic](https://github.com/seraph-quest/seraph/issues/1470).
 
@@ -1414,7 +1414,7 @@ Send its bytes to the authenticated
 `POST /api/coach/journal/import-keel` endpoint as
 `application/octet-stream`. The response counts imported rows by kind. The
 same logical export replays as a no-op, leaving any later journal edits intact.
-A different export for the same owner needs separate review. The import opens
+The import refuses a different export for the same owner. It opens
 the input in memory and never writes to the Keel file.
 
 | Keel table | Canonical destination and field mapping |
@@ -1428,7 +1428,10 @@ the input in memory and never writes to the Keel file.
 | `records_fts` | Derived search rows are rebuilt in the private Coach index from live journal records. |
 
 A private full-text search takes its query in a POST body and returns only
-active records owned by the current operator. Drafts remain drafts until
+active records owned by the current operator. The journal keeps manual records,
+practice and principle outcomes with the same owner scope. Its activity shows
+completed exercises and its rhythm settings hold the operator's daily, weekly
+and rest-day choices. Drafts remain drafts until
 kept. Calibration counts kept and reviewed decisions with a recorded
 confidence and outcome, and shows the score after ten such reviews.
 

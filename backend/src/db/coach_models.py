@@ -17,6 +17,7 @@ class CoachJournalItem(SQLModel, table=True):
     deleted_at: int | None = None
     revision: int = Field(default=1)
     goal_id: str | None = Field(default=None, foreign_key="goals.id", ondelete="SET NULL")
+    goal_revision: int | None = None
 
 
 class CoachKeelImport(SQLModel, table=True):

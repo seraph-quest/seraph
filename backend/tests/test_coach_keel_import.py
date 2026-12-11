@@ -8,6 +8,8 @@ from pydantic import ValidationError
 
 from src.coach.keel_import import decode_keel_snapshot
 from tests.support.clock import fake_clock  # noqa: F401 - fixture
+from tests.support import managed_entry_1210 as managed_support
+from tests.support.processes import spawned  # noqa: F401 - fixture
 
 
 @pytest.fixture
@@ -413,7 +415,7 @@ async def test_trash_undo_reindexes_and_cleanup_cascades(keel_tables, coach_owne
     put_in_trash = await journal.move_to_trash(operator, "records", "pr_1")
     assert put_in_trash.deleted_at == int(fake_clock.time() * 1000)
     assert await journal.search_records(operator, "principle") == []
-    assert await journal.list_trash(other) == []
+    assert (await journal.list_trash(other)).items == []
     assert await journal.restore_trash(operator, "records", "pr_1", revision=put_in_trash.revision + 1) is None
     restored = await journal.restore_trash(operator, "records", "pr_1", revision=put_in_trash.revision)
     assert restored.id == "pr_1" and restored.deleted_at is None
@@ -462,6 +464,8 @@ async def test_trash_retention_uses_clock_and_never_setting(keel_tables, coach_o
     # The source contains an old deleted thread. Clear its deleted-at in this
     # fixture so this assertion covers exactly the two deliberate trash events.
     keel_tables["threads"][0]["deleted_at"] = None
+    for row in keel_tables["records"]:
+        row["deleted_at"] = None
     journal = coach_seam.journal()
     snapshot = decode_keel_snapshot(keel_tables)
     await journal.import_keel_snapshot(operator, snapshot)
@@ -474,5 +478,227 @@ async def test_trash_retention_uses_clock_and_never_setting(keel_tables, coach_o
     assert await journal.purge_expired_trash() == 0
     fake_clock.advance(DAY_MS / 1000)
     assert await journal.purge_expired_trash() == 1
-    assert await journal.list_trash(operator) == []
-    assert [item.document.id for item in await journal.list_trash(other)] == ["si_1"]
+    assert (await journal.list_trash(operator)).items == []
+    assert [item.document.id for item in (await journal.list_trash(other)).items] == ["si_1"]
+
+
+@pytest.mark.skipif(not managed_support.AVAILABLE, reason="the reviewed Cordis package is not built here")
+def test_imported_journal_survives_managed_off_on_without_access_while_off(tmp_path, keel_file, spawned):
+    import json
+    import signal
+
+    import httpx
+
+    from src.runtime_plugins.profiles import OPERATOR_PATCH_FILE, PATCH_SCHEMA
+
+    base = tmp_path.resolve() / "managed"
+    workspace = base / "workspace"
+    workspace.mkdir(mode=0o700, parents=True)
+    patch = workspace / OPERATOR_PATCH_FILE
+
+    def write_patch(enabled):
+        patch.write_text(json.dumps({
+            "schema": PATCH_SCHEMA,
+            "rows": [{"id": "seraph.coach.v1#enabled", "value": enabled}],
+        }))
+        patch.chmod(0o600)
+
+    expected = None
+    for boot, enabled in enumerate((True, False, True)):
+        write_patch(enabled)
+        server = managed_support.start(spawned, base, name=f"journal-{boot}")
+        server.wait_ready()
+        origin = f"http://127.0.0.1:{server.port}"
+        with httpx.Client(base_url=origin, headers={"origin": origin}, trust_env=False, timeout=60) as client:
+            if boot == 0:
+                receipt = client.post(
+                    "/api/coach/journal/import-keel",
+                    content=keel_file.read_bytes(),
+                    headers={"content-type": "application/octet-stream"},
+                )
+                assert receipt.status_code == 200, receipt.text
+                assert receipt.json()["disposition"] == "imported"
+            record = client.get("/api/coach/journal/records/dc_1")
+            if enabled:
+                assert record.status_code == 200, record.text
+                if boot == 0:
+                    expected = record.json()
+                assert record.json() == expected
+            else:
+                assert record.status_code == 503
+                assert record.json()["detail"]["code"] == "coach_bundle_not_selected"
+                assert "future_field" not in record.text
+        server.process.send_signal(signal.SIGTERM)
+        assert server.wait_exit() == 0, server.text()[-4000:]
+
+
+async def test_imported_deleted_goal_restores_canonical_goal_and_preserves_audit(keel_tables, coach_owners):
+    from sqlalchemy import select
+
+    from src.coach.journal import CoachImportConflict
+    from src.db.engine import get_session
+    from src.db.models import AuditEvent, Goal
+    from src.runtime_plugins.coach_seam import coach_seam
+
+    operator, _ = coach_owners
+    journal = coach_seam.journal()
+    await journal.import_keel_snapshot(operator, decode_keel_snapshot(keel_tables))
+    snapshot = await journal.list_trash(operator)
+    goal_link = next(item for item in snapshot.items if item.collection == "goal_import_links")
+    assert goal_link.deleted_at == 44
+    assert (await journal.restore_trash(operator, goal_link.collection, goal_link.document.id, revision=goal_link.revision)).status == "done"
+    async with get_session() as session:
+        goal = await session.scalar(select(Goal))
+        assert goal.status == "completed" and not goal.proactive_enabled
+    with pytest.raises(CoachImportConflict, match="coach_trash_set_changed"):
+        await journal.empty_trash(operator, expected_digest=snapshot.confirmation_digest)
+
+    new_snapshot = await journal.list_trash(operator)
+    assert await journal.empty_trash(operator, expected_digest=new_snapshot.confirmation_digest) == 1
+    async with get_session() as session:
+        audit = await session.scalar(select(AuditEvent).where(AuditEvent.event_type == "coach_trash_deleted"))
+        assert audit.actor == operator.principal.principal_id
+        assert audit.details_json == '{"count": 1}'
+        assert (await session.scalar(select(Goal))).status == "completed"
+
+
+async def test_coach_retention_job_exists_only_during_attachment_and_uses_scheduler_gate(monkeypatch):
+    import asyncio
+
+    from src.runtime_plugins.coach_seam import CoachSeam
+    from src.runtime_plugins.lifecycle import runtime_lifecycle
+    from src.runtime_plugins.trust import COACH_DOMAIN
+    from src.scheduler import engine
+
+    class Scheduler:
+        def __init__(self):
+            self.jobs = {}
+
+        def add_job(self, run, *, id, **_kwargs):
+            self.jobs[id] = run
+
+        def get_job(self, job_id):
+            return self.jobs.get(job_id)
+
+        def remove_job(self, job_id):
+            del self.jobs[job_id]
+
+    scheduler = Scheduler()
+    monkeypatch.setattr(engine, "_scheduler", scheduler)
+    monkeypatch.setattr(engine, "_scheduler_loop", asyncio.get_running_loop())
+    seam = CoachSeam(COACH_DOMAIN, capability="Coach")
+
+    assert (await seam.attach(None, bundles=(), audit=False))["reason"] == "coach_bundle_not_selected"
+    assert scheduler.jobs == {}
+
+    seen = []
+
+    async def blocked(job_id, _run):
+        seen.append(job_id)
+
+    monkeypatch.setattr(runtime_lifecycle, "run_gated", blocked)
+    await seam._activate_journal()
+    try:
+        job = scheduler.jobs["coach_trash_retention"]
+        await job()
+        assert seen == ["coach_trash_retention"]
+    finally:
+        await seam._deactivate_journal()
+    assert scheduler.jobs == {}
+
+
+async def test_canonical_backup_and_restore_preserve_coach_journal(keel_tables, coach_owners, db, tmp_path):
+    from pathlib import Path
+
+    from src.runtime_plugins.coach_seam import coach_seam
+    from src.workspace import backup_workspace, canonical_workspace_registry, restore_workspace
+    from src.workspace.production import ProductionWorkspace, maintenance_fence, reconcile_production_restore
+    from tests.test_workspace_production import _workspace
+
+    operator, _ = coach_owners
+    journal = coach_seam.journal()
+    snapshot = decode_keel_snapshot(keel_tables)
+    await journal.import_keel_snapshot(operator, snapshot)
+
+    root = _workspace(tmp_path)
+    workspace_db = root / "seraph.db"
+    with closing(sqlite3.connect(db.path.as_uri() + "?mode=ro", uri=True)) as source, closing(sqlite3.connect(workspace_db)) as target:
+        source.backup(target)
+        target.execute("PRAGMA journal_mode = DELETE")
+    workspace = ProductionWorkspace(host_root=root)
+    registry = canonical_workspace_registry(root)
+    with maintenance_fence(workspace):
+        archive = Path(backup_workspace(root, registry=registry)["archive_path"])
+
+    with closing(sqlite3.connect(workspace_db)) as fixture:
+        fixture.execute("DELETE FROM coach_journal_items")
+        fixture.commit()
+
+    with maintenance_fence(workspace):
+        assert restore_workspace(
+            root, archive, registry=registry, confirm=True,
+            reconcile_restore=reconcile_production_restore,
+        )["status"] == "restored"
+
+    with closing(sqlite3.connect(workspace_db.as_uri() + "?mode=ro", uri=True)) as restored:
+        count = restored.execute("SELECT COUNT(*) FROM coach_journal_items").fetchone()[0]
+        record = restored.execute(
+            "SELECT document_json FROM coach_journal_items WHERE collection = ? AND item_key = ?",
+            ("records", "dc_1"),
+        ).fetchone()[0]
+        assert count == sum(snapshot.import_counts().values())
+        assert record == snapshot.records[3].model_dump_json()
+
+
+async def test_manual_kept_records_practice_and_private_activity(coach_owners, fake_clock):
+    from datetime import UTC, timedelta
+
+    from src.coach.journal import CoachImportConflict
+    from src.coach.journal_contracts import PracticeInput, PrincipleOutcomeInput, RecordInput, RecordUpdate
+    from src.runtime_plugins.coach_seam import coach_seam
+
+    operator, other = coach_owners
+    journal = coach_seam.journal()
+    created = await journal.create_record(operator, RecordInput(type="principle", title="A rule", status="active"))
+    record_id = created.record.id
+    assert created.record.confirmed == 0
+    assert await journal.record_view(other, record_id) is None
+    with pytest.raises(CoachImportConflict, match="coach_record_not_eligible"):
+        await journal.add_principle_outcome(operator, record_id, PrincipleOutcomeInput(worked=True))
+    assert (await journal.keep_draft(operator, record_id)).confirmed == 1
+    with pytest.raises(CoachImportConflict, match="coach_record_revision_changed"):
+        await journal.update_record(operator, record_id, RecordUpdate(
+            type="principle", title="Change", status="active", expected_revision=created.revision,
+        ))
+    current = await journal.record_view(operator, record_id)
+    updated = await journal.update_record(operator, record_id, RecordUpdate(
+        type="principle", title="Change", status="active", expected_revision=current.revision,
+    ))
+    assert updated.record.title == "Change"
+    assert (await journal.add_practice(operator, record_id, PracticeInput(kind="rehearsal"))).record_id == record_id
+    assert (await journal.add_principle_outcome(operator, record_id, PrincipleOutcomeInput(worked=True))).worked == 1
+    today = fake_clock.now(UTC).date()
+    activities = await journal.activity_between(operator, today - timedelta(days=1), today + timedelta(days=1))
+    assert [activity.exercise for activity in activities] == ["rehearse"]
+    assert await journal.activity_between(other, today - timedelta(days=1), today + timedelta(days=1)) == []
+    await journal.move_to_trash(operator, "records", record_id)
+    assert await journal.activity_between(operator, today - timedelta(days=1), today + timedelta(days=1)) == []
+
+
+async def test_rhythm_overrides_keep_the_original_imported_keys(keel_tables, coach_owners):
+    from src.coach.journal_contracts import RhythmRule, RhythmSettings
+    from src.db.coach_models import CoachJournalItem
+    from src.db.engine import get_session
+    from src.runtime_plugins.coach_seam import coach_seam
+
+    operator, other = coach_owners
+    journal = coach_seam.journal()
+    await journal.import_keel_snapshot(operator, decode_keel_snapshot(keel_tables))
+    imported = await journal.rhythm(operator)
+    assert (imported.rest_days, imported.rules["morning"].per) == ((0, 6), "day")
+    assert (await journal.rhythm(other)).rest_days == ()
+    override = RhythmSettings(rules={"morning": RhythmRule(per="off")}, rest_days=(5, 6))
+    assert await journal.set_rhythm(operator, override) == await journal.rhythm(operator) == override
+    async with get_session() as session:
+        raw = await session.get(CoachJournalItem, (operator.operator_identity_id, "kv", "rest_days"))
+        assert raw.document_json == '{"key":"rest_days","value":"[0,6]"}'

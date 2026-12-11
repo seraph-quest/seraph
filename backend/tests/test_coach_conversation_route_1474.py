@@ -1,0 +1,166 @@
+"""Private Coach HTTP turns through Cordis and an intercepted own-server transport."""
+
+import json
+from pathlib import Path
+
+import pytest
+from httpx import ASGITransport, AsyncClient
+
+from config.settings import settings
+from src.auth.ownership import enroll
+from src.auth.service import authenticate_token, create_session
+from src.model_fabric.remote_inference_admission import RemoteInferenceAdmissionBroker
+from src.runtime_plugins import bridge, coach_seam as coach_runtime
+from src.runtime_plugins.cutover import run_boot_cutover
+from src.runtime_plugins.profiles import OPERATOR_PATCH_FILE, PATCH_SCHEMA, boot_profile, release_profile
+from src.workflows.job_runtime import DurableJobRepository
+from tests.cordis_research import needs_cordis, research_host
+from tests.support.accounting import accounting_db  # noqa:F401
+from tests.support.application import serving_app
+from tests.support.brokers import use_inference_broker
+from tests.test_coach_keel_import import coach_owners  # noqa:F401
+from tests.test_own_server_text_slot import OwnServer, no_real_network  # noqa:F401
+from tests.test_own_server_verticals import own_server_text_slot
+
+
+@needs_cordis
+async def test_coach_own_server_route_runs_once_and_confirms_exact_proposal(
+    accounting_db, monkeypatch, no_real_network, real_process_sandbox_gate,
+):
+    broker = RemoteInferenceAdmissionBroker(durable_accounting=True)
+    use_inference_broker(monkeypatch, broker)
+    monkeypatch.setattr(settings, "operator_auth_allow_unauthenticated_tests", False)
+    monkeypatch.setattr(settings, "operator_auth_secret", "fixture-only-coach-route")
+    monkeypatch.setattr(settings, "operator_auth_secret_hash", "")
+    token, operator = await create_session()
+    await enroll(operator)
+    operator = await authenticate_token(token, touch=False)
+    jobs = DurableJobRepository()
+    server = OwnServer()
+    server.tool_calls = [[{
+        "id": "tool-save-principle", "type": "function", "function": {
+            "name": "save_principle",
+            "arguments": json.dumps({"if_trigger": "meetings overrun", "then_action": "protect one hour"}),
+        },
+    }]]
+    await own_server_text_slot(monkeypatch, jobs, server=server)
+    patch = Path(settings.workspace_dir) / OPERATOR_PATCH_FILE
+    patch.write_text(json.dumps({
+        "schema": PATCH_SCHEMA, "rows": [{"id": "seraph.coach.v1#enabled", "value": True}],
+    }))
+    patch.chmod(0o600)
+    from src.runtime_plugins.tree_channel import SpawnedTree
+
+    class TestManagedCoachTree(SpawnedTree):
+        async def open_session(self, argv, *, cwd, env):
+            # Production opt-in is accepted only by the supervisor's private
+            # tree, never by the standalone diagnostics CLI. Exercise the
+            # same server entry with the selected digest on owned test pipes.
+            program = (
+                'import {serveTree} from "./dist/src/bootstrap.js"; '
+                'await serveTree(process.stdin, process.stdout);'
+            )
+            return await super().open_session((argv[0], "--input-type=module", "-e", program), cwd=cwd, env=env)
+
+    monkeypatch.setattr(bridge, "inherited_channel", TestManagedCoachTree)
+    profile = boot_profile()
+    monkeypatch.setattr(coach_runtime, "state_gate", lambda: ("active", None))
+    seam = coach_runtime.coach_seam
+    try:
+        async with research_host(jobs) as host:
+            monkeypatch.setattr(bridge, "cordis_host", host)
+            await run_boot_cutover(host)
+            await seam.attach(host, bundles=profile.profile.bundles, audit=False)
+            try:
+                assert seam.evaluate() is None, seam.status()
+                async with AsyncClient(
+                    transport=ASGITransport(app=serving_app()), base_url="http://test",
+                    headers={"origin": "http://localhost:3001"},
+                    cookies={settings.operator_auth_cookie_name: token},
+                ) as client:
+                    command = {
+                        "thread_id": "private-coach-thread", "message_id": "first-message", "expected_revision": 0,
+                        "text": "Turn this into a principle. When meetings overrun, I will protect one hour.",
+                    }
+                    status = await client.get("/api/coach/conversation/status")
+                    assert status.json() == {"available": True, "reason": None, "privacy": "own_server"}, status.text
+                    response = await client.post("/api/coach/conversation/turns", json=command)
+                    assert response.status_code == 200, response.text
+                    result = response.json()
+                    assert result["reply"] == "Would you like to keep this record?"
+                    assert result["revision"] == 1
+                    assert response.headers["cache-control"] == "no-store"
+                    posts = [request for request in server.requests if request.method == "POST"]
+                    assert len(posts) == 1
+                    sent = json.loads(posts[0].content)
+                    assert sent["messages"][-1] == {"role": "user", "content": command["text"]}
+                    assert {tool["function"]["name"] for tool in sent["tools"]} == {
+                        "save_pain", "save_issue", "save_principle", "save_decision", "save_self_image", "save_win",
+                    }
+                    assert sent["tool_choice"] == "auto" and sent["stream"] is False
+                    assert (await client.post("/api/coach/conversation/turns", json=command)).json() == result
+                    assert len([request for request in server.requests if request.method == "POST"]) == 1
+                    proposal = result["proposal"]
+                    assert proposal is not None
+                    assert await seam.journal().list_records(operator) == []
+                    confirmed = await client.post(
+                        "/api/coach/conversation/proposals/" + proposal["proposal_id"] + "/confirm",
+                        json={"confirmation_digest": proposal["confirmation_digest"]},
+                    )
+                    assert confirmed.status_code == 200 and confirmed.json()["record"]["confirmed"] == 0
+                    thread = await client.get("/api/coach/journal/threads/private-coach-thread")
+                    assert thread.status_code == 200 and thread.headers["x-coach-thread-revision"] == "1"
+                    message_parts = json.loads(thread.json()["messages"])[-1]["parts"]
+                    assert message_parts[-1] == {
+                        "type": "coach-record", "record_id": confirmed.json()["record"]["id"],
+                    }
+                    assert "And what else?" not in thread.text
+                    assert command["text"] not in (await client.get("/api/sessions")).text
+                    for message_id, text, intensity, record_type, confirmed_flag in (
+                        ("direct-pain", "What hurt about missing the train.", 6, "pain", 1),
+                        ("direct-rule", "If meetings overrun, then protect one hour.", None, "principle", 0),
+                    ):
+                        body = {
+                            "thread_id": message_id, "message_id": message_id,
+                            "expected_revision": 0, "text": text,
+                        }
+                        if intensity is not None:
+                            body["pain_intensity"] = intensity
+                        recorded = await client.post("/api/coach/conversation/turns", json=body)
+                        assert recorded.status_code == 200, recorded.text
+                        record_id = recorded.json()["record_id"]
+                        assert record_id and recorded.json()["proposal"] is None
+                        result_record = await client.get(f"/api/coach/journal/records/{record_id}")
+                        assert result_record.json()["type"] == record_type
+                        assert result_record.json()["confirmed"] == confirmed_flag
+                        assert (await client.post("/api/coach/conversation/turns", json=body)).json() == recorded.json()
+                    assert len([request for request in server.requests if request.method == "POST"]) == 1
+            finally:
+                await seam.detach()
+    finally:
+        release_profile()
+
+
+async def test_coach_near_denied_before_the_existing_inference_transport(
+    coach_owners, monkeypatch, real_process_sandbox_gate,
+):
+    from dataclasses import dataclass
+
+    from src.coach.conversation import run_conversation
+    from src.coach.conversation_contracts import CoachTurnInput
+    from src.model_fabric.contracts import NEAR_TEE_PROVIDER_KIND
+    from src.runtime_plugins.agent_turns import CordisTurn, TurnBlocked
+
+    @dataclass(frozen=True)
+    class NearOnly:
+        allowed_provider_kinds: tuple[str, ...] = (NEAR_TEE_PROVIDER_KIND,)
+
+    def unexpected_admission(*args, **kwargs):
+        pytest.fail("unattested NEAR would admit a Coach turn")
+
+    monkeypatch.setattr("src.coach.conversation.effective_workload_policy", lambda _path: NearOnly())
+    monkeypatch.setattr(CordisTurn, "admit", unexpected_admission)
+    with pytest.raises(TurnBlocked, match="coach_near_attestation_required"):
+        await run_conversation(
+            coach_owners[0], CoachTurnInput(thread_id="thread", message_id="turn", expected_revision=0, text="Private."),
+        )

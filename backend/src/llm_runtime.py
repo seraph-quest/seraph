@@ -3201,6 +3201,7 @@ def _own_server_completion_sync(
     stop: list[str] | None = None,
     response_format: dict[str, Any] | None = None,
     agent: bool = False,
+    before_provider_contact=None,
 ) -> Any:
     """ADR-040 own-server text slot through the existing governed sync path.
 
@@ -3249,8 +3250,15 @@ def _own_server_completion_sync(
         _note_provider_contact()
         return _run_awaitable_sync(own_server_transport(call))
 
+    def precontact():
+        if before_provider_contact is not None:
+            reason = before_provider_contact()
+            if reason:
+                return reason
+        return own_server_precontact_reason(call)
+
     try:
-        with bind_precontact_guard(lambda: own_server_precontact_reason(call)):
+        with bind_precontact_guard(precontact):
             outcome = _execute_sync_with_gpu_admission(
                 context=call.context,
                 decision=call.decision,

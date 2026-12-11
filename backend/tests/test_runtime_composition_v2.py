@@ -43,6 +43,16 @@ def _committed():
         (f"schema2:{index}", raw) for index, raw in enumerate(SCHEMA2)]
 
 
+def _pre_state_committed():
+    """Committed bindings from before the state-bound schema (#1024).
+
+    The Coach turn branch (#1474) is a schema 3 binding that depends on the
+    state owner, so it is not a pre-state binding and is covered by the
+    branch-coverage and schema 3 tests instead of this one.
+    """
+    return [(name, raw) for name, raw in _committed() if json.loads(raw)["schema_version"] in {1, 2}]
+
+
 def test_frozen_domain_and_manifest_tables():
     assert PRE_DISPATCH_DOMAINS == (*PRE_STATE_DOMAINS, STATE_DOMAIN) and len(PRE_STATE_DOMAINS) == 18
     # #1025: the dispatcher lifecycle domain is the next chained exact-prefix step.
@@ -69,7 +79,8 @@ def test_frozen_domain_and_manifest_tables():
     assert BINDING_SCHEMA == 3
 
 
-@pytest.mark.parametrize("raw", [raw for _, raw in _committed()], ids=[name for name, _ in _committed()])
+@pytest.mark.parametrize(
+    "raw", [raw for _, raw in _pre_state_committed()], ids=[name for name, _ in _pre_state_committed()])
 def test_committed_pre_state_bindings_round_trip_byte_identically(raw):
     binding = RuntimeCompositionBinding.from_json(raw)
     assert binding.schema_version in {1, 2} and binding.method_manifest_version == MANIFEST_VERSION_V1

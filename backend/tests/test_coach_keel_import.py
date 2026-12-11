@@ -900,6 +900,138 @@ async def test_import_never_supplies_sessions_to_consolidation_or_strategist_con
     assert "My thread" not in projected and "future_field" not in projected
 
 
+async def test_coach_turn_validation_confirmation_and_replay_stay_in_private_journal(coach_owners, real_process_sandbox_gate):
+    from src.coach.conversation_contracts import CoachTurnInput
+    from src.coach.conversation_modes import CoachMode
+    from src.coach.journal import CoachImportConflict
+    from src.coach.journal_contracts import RecordInput
+    from src.runtime_plugins.coach_seam import coach_seam
+
+    operator, other = coach_owners
+    journal = coach_seam.journal()
+    request = CoachTurnInput(
+        thread_id="private-thread", message_id="turn-message", expected_revision=0,
+        text="If meetings overrun, then protect one hour.",
+    )
+    record = RecordInput(type="principle", status="active", title="Protect time", data={"if_trigger": "meetings overrun"})
+    assert (await journal.prepare_turn(operator, request)).mode is CoachMode.PRINCIPLE
+    result = await journal.settle_turn(operator, request, "What should you protect? What else?", record)
+    assert result.reply == "What should you protect?"
+    assert result.proposal is not None
+    proposal = result.proposal
+    assert (await journal.prepare_turn(operator, request)).replay == result
+    assert await journal.settle_turn(operator, request, "What should be ignored?") == result
+    assert await journal.read_thread(other, request.thread_id) is None
+    assert await journal.list_records(operator) == []
+    with pytest.raises(CoachImportConflict, match="coach_proposal_confirmation_changed"):
+        await journal.confirm_proposal(operator, proposal.proposal_id, "0" * 64)
+    with pytest.raises(CoachImportConflict, match="coach_proposal_not_current"):
+        await journal.confirm_proposal(other, proposal.proposal_id, proposal.confirmation_digest)
+    saved = await journal.confirm_proposal(operator, proposal.proposal_id, proposal.confirmation_digest)
+    assert saved.record.confirmed == 0
+    assert saved.record.thread_id == request.thread_id
+    assert await journal.confirm_proposal(operator, proposal.proposal_id, proposal.confirmation_digest) == saved
+    assert (await journal.list_records(operator, drafts_only=True))[0].record.id == saved.record.id
+    thread = await journal.read_thread(operator, request.thread_id)
+    assert thread is not None
+    assert [turn["role"] for turn in json.loads(thread.messages)] == ["user", "assistant"]
+
+
+async def test_coach_proposal_rejects_replaced_source_and_message_id_reuse(coach_owners, real_process_sandbox_gate):
+    from src.coach.conversation_contracts import CoachTurnInput
+    from src.coach.journal import CoachImportConflict
+    from src.coach.journal_contracts import RecordInput
+    from src.runtime_plugins.coach_seam import coach_seam
+
+    operator, _ = coach_owners
+    journal = coach_seam.journal()
+    request = CoachTurnInput(thread_id="thread", message_id="first", expected_revision=0, text="I missed the train.")
+    record = RecordInput(type="pain", status="unreflected", title="I missed the train.")
+    result = await journal.settle_turn(operator, request, "What happened?", record)
+    assert result.proposal is not None
+    with pytest.raises(CoachImportConflict, match="coach_turn_message_id_conflict"):
+        await journal.prepare_turn(operator, request.model_copy(update={"text": "A different source."}))
+    next_turn = CoachTurnInput(thread_id="thread", message_id="second", expected_revision=1, text="What should I change?")
+    context = await journal.prepare_turn(operator, next_turn)
+    assert [message.text for message in context.history] == [request.text, "What happened?"]
+    await journal.settle_turn(operator, next_turn, "What should change first?")
+    with pytest.raises(CoachImportConflict, match="coach_proposal_source_changed"):
+        await journal.confirm_proposal(operator, result.proposal.proposal_id, result.proposal.confirmation_digest)
+    assert await journal.list_records(operator) == []
+
+
+async def test_coach_proposal_http_boundary_requires_authenticated_exact_confirmation(
+    coach_owners, real_process_sandbox_gate, monkeypatch,
+):
+    from httpx import ASGITransport, AsyncClient
+
+    from config.settings import settings
+    from src.auth.service import revoke_session
+    from src.coach.conversation_contracts import CoachTurnInput
+    from src.coach.journal_contracts import RecordInput
+    from src.runtime_plugins.coach_seam import coach_seam
+    from tests.support.application import serving_app
+
+    operator, _ = coach_owners
+    journal = coach_seam.journal()
+    result = await journal.settle_turn(
+        operator,
+        CoachTurnInput(
+            thread_id="private-thread", message_id="request", expected_revision=0, text="I missed the train.",
+        ),
+        "What happened?",
+        RecordInput(type="pain", status="unreflected", title="I missed the train."),
+    )
+    assert result.proposal is not None
+    proposal = result.proposal
+    monkeypatch.setattr(settings, "operator_auth_secret", "fixture-only")
+    async with AsyncClient(
+        transport=ASGITransport(app=serving_app()),
+        base_url="http://test",
+        headers={"origin": "http://localhost:3001"},
+        cookies={settings.operator_auth_cookie_name: "coach-test-token-0"},
+    ) as client:
+        confirm_path = f"/api/coach/conversation/proposals/{proposal.proposal_id}/confirm"
+        thread = await client.get("/api/coach/journal/threads/private-thread")
+        assert thread.status_code == 200 and thread.headers["x-coach-thread-revision"] == "1"
+        assert thread.headers["cache-control"] == "no-store"
+        refused = await client.post(confirm_path, json={"confirmation_digest": "0" * 64})
+        assert refused.status_code == 409 and refused.json()["detail"]["code"] == "coach_proposal_confirmation_changed"
+        response = await client.post(confirm_path, json={"confirmation_digest": proposal.confirmation_digest})
+        assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
+        assert response.json()["record"]["thread_id"] == "private-thread"
+        await revoke_session(operator.session_id)
+        assert (await client.post(confirm_path, json={"confirmation_digest": proposal.confirmation_digest})).status_code == 401
+
+
+async def test_coach_record_opening_owner_and_exact_revision(
+    coach_owners, real_process_sandbox_gate,
+):
+    from src.coach.conversation_contracts import CoachTurnInput
+    from src.coach.conversation_modes import CoachMode
+    from src.coach.journal import CoachImportConflict
+    from src.coach.journal_contracts import RecordInput
+    from src.runtime_plugins.coach_seam import coach_seam
+
+    operator, other = coach_owners
+    journal = coach_seam.journal()
+    record = await journal.create_record(
+        operator, RecordInput(type="pain", title="Missed the train", status="unreflected"),
+    )
+    command = CoachTurnInput(
+        thread_id="thread-linked", message_id="first-message", expected_revision=0,
+        text="Let's reflect.", about_record_id=record.record.id, about_record_revision=record.revision,
+    )
+    with pytest.raises(CoachImportConflict, match="coach_about_record_changed"):
+        await journal.prepare_turn(other, command)
+    context = await journal.prepare_turn(operator, command)
+    assert context.mode is CoachMode.REFLECT and context.about_record_title == "Missed the train"
+    result = await journal.settle_turn(operator, command, "What happened just before you missed it?")
+    assert result.mode is CoachMode.REFLECT
+    thread = await journal.read_thread(operator, command.thread_id)
+    assert thread is not None and thread.about_record == record.record.id
+
+
 async def test_checkin_preferences_and_answers_reuse_the_private_journal_writer(keel_tables, coach_owners, monkeypatch):
     import asyncio
     from datetime import UTC, date, datetime, time

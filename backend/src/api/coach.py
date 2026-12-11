@@ -8,8 +8,8 @@ from fastapi import APIRouter, HTTPException, Path, Query, Request, Response
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from src.auth.service import AuthenticatedOperator
-from src.coach.conversation_contracts import CoachConfirmation
+from src.auth.service import AuthFailure, AuthenticatedOperator
+from src.coach.conversation_contracts import CoachConfirmation, CoachTurnInput, CoachTurnResult
 from src.coach.journal import (
     DecisionCalibration,
     MAX_TRASH_RETENTION_DAYS,
@@ -457,3 +457,33 @@ async def confirm_conversation_proposal(
         journal = coach_seam.journal()
         confirmation = await _private_json(request, CoachConfirmation, limit=512)
         return await journal.confirm_proposal(operator, proposal_id, confirmation.confirmation_digest)
+
+
+@router.get("/conversation/status")
+async def get_conversation_status(request: Request, response: Response):
+    from src.coach.conversation import conversation_status
+
+    _operator(request)
+    response.headers["Cache-Control"] = "no-store"
+    return await conversation_status()
+
+
+@router.post("/conversation/turns")
+async def start_conversation_turn(request: Request, response: Response) -> CoachTurnResult:
+    from src.coach.conversation import run_conversation
+    from src.model_fabric.own_server_endpoint import OwnServerError
+    from src.runtime_plugins.agent_turns import TurnBlocked
+
+    operator = _operator(request)
+    response.headers["Cache-Control"] = "no-store"
+    with _journal_errors():
+        coach_seam.journal()
+        command = await _private_json(request, CoachTurnInput, limit=64_000)
+        try:
+            return await run_conversation(operator, command)
+        except TurnBlocked as error:
+            raise HTTPException(status_code=503, detail={"code": error.reason_code}) from None
+        except OwnServerError as error:
+            raise HTTPException(status_code=503, detail={"code": error.code}) from None
+        except AuthFailure as error:
+            raise HTTPException(status_code=401, detail={"code": error.code}) from None

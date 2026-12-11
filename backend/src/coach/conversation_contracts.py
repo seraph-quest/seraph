@@ -47,6 +47,12 @@ class CoachTurnAdoption:
     generated_reply: str
     proposed_record: RecordInput | None
 
+    def output_digest(self) -> str:
+        return canonical_digest({
+            "reply": self.generated_reply,
+            "proposal": self.proposed_record.model_dump(mode="json") if self.proposed_record else None,
+        })
+
 
 class CoachProposal(_PrivateModel):
     proposal_id: _Reference

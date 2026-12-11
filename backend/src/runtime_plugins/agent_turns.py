@@ -594,6 +594,8 @@ class CordisTurn:
         if coach_request is not None:
             candidate["coach_request_digest"] = coach_request_digest(coach_request.model_dump(mode="json"))
         job_id = _turn_job_id(operator.session_id, conversation_session_id, message_id)
+        if coach:
+            job_id = "cordis-turn:" + _digest({"turn": job_id, "profile": "coach"})
         deadline = datetime.now(timezone.utc) + timedelta(seconds=float(timeout_seconds)) + SETTLEMENT_GRACE
         from src.auth.service import AuthFailure
         try:
@@ -963,7 +965,7 @@ class CordisTurn:
                         request_digest = coach_request_digest(coach_adoption.request.model_dump(mode="json"))
                         steps = context["steps"]
                         output_ref = "turn-output:" + hmac.new(
-                            self._ref_key, _sha(coach_adoption.generated_reply).encode(), hashlib.sha256,
+                            self._ref_key, coach_adoption.output_digest().encode(), hashlib.sha256,
                         ).hexdigest()[:48]
                         if (
                             request_digest != self._coach_ingress_digest

@@ -312,7 +312,9 @@ export const WorkflowTimelinePane = memo(function WorkflowTimelinePane({
         {workflowRunsWithArtifacts.length === 0 && (
           renderDeepLoadState("workflows") === "loading"
             ? <div className="cockpit-empty" role="status">Loading workflow runs…</div>
-            : <div className="cockpit-empty">No recent workflow executions in the current audit window.</div>
+            : renderDeepLoadState("workflows") === "stale"
+              ? <div className="cockpit-empty" role="status">Could not load workflow runs.</div>
+              : <div className="cockpit-empty">No recent workflow executions in the current audit window.</div>
         )}
       </div>
     </section>

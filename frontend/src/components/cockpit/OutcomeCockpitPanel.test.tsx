@@ -435,7 +435,10 @@ describe("OutcomeCockpitPanel", () => {
     expect(onLoadWork).toHaveBeenCalledOnce();
 
     // Once loaded (or stale/degraded with work shown), the load action stays hidden as before.
-    for (const workLoadState of ["active", "stale", "degraded"] as const) {
+    rerender(<OutcomeCockpitPanel {...fixtureModel({})} onLoadWork={onLoadWork} workLoadState="stale" />);
+    expect(screen.getByRole("button", { name: "Load current work" })).toBeEnabled();
+
+    for (const workLoadState of ["active", "degraded"] as const) {
       rerender(<OutcomeCockpitPanel {...fixtureModel({})} onLoadWork={onLoadWork} workLoadState={workLoadState} />);
       expect(screen.queryByRole("button", { name: "Load current work" })).not.toBeInTheDocument();
     }

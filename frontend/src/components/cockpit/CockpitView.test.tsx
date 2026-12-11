@@ -3750,6 +3750,43 @@ describe("CockpitView", () => {
     expect(screen.getByRole("button", { name: "refresh workflow runs" })).toBeEnabled();
   });
 
+  it("keeps a new conversation's workflow list empty and allows retry after a scoped load fails", async () => {
+    mockCockpitBaselineFetch(fetchMock, {});
+    const baselineFetch = fetchMock.getMockImplementation() as (input: RequestInfo | URL, init?: RequestInit) => Promise<unknown>;
+    const workflowUrls: string[] = [];
+    const previousRun = { id: "previous", workflow_name: "Previous session workflow", session_id: "session-1" };
+    const nextRun = { id: "next", workflow_name: "Next session workflow", session_id: "session-2" };
+    let nextSessionAvailable = false;
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input), window.location.origin);
+      if (url.pathname !== "/api/workflows/runs") return baselineFetch(input, init);
+      workflowUrls.push(url.search);
+      if (url.searchParams.get("session_id") === "session-2") {
+        return Promise.resolve(nextSessionAvailable ? mockResponse({ runs: [nextRun] }) : mockResponse({}, false, 503));
+      }
+      return Promise.resolve(mockResponse({ runs: [previousRun] }));
+    });
+
+    await renderLegacyCockpit(<CockpitView onSend={() => {}} />, ["workflows_pane"]);
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "load workflow runs" })); });
+    expect(screen.getByText("Previous session workflow")).toBeInTheDocument();
+
+    workflowUrls.length = 0;
+    await act(async () => { useChatStore.getState().newSession(); });
+    expect(workflowUrls).toEqual(["?limit=40"]);
+    expect(screen.queryByText("Previous session workflow")).not.toBeInTheDocument();
+
+    await act(async () => { useChatStore.setState({ sessionId: "session-2" }); });
+    expect(workflowUrls).toEqual(["?limit=40", "?limit=8&session_id=session-2", "?limit=40"]);
+    expect(screen.getByText("Could not load workflow runs.")).toBeInTheDocument();
+    expect(screen.queryByText("Previous session workflow")).not.toBeInTheDocument();
+
+    nextSessionAvailable = true;
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "load workflow runs" })); });
+    expect(screen.getByText("Next session workflow")).toBeInTheDocument();
+    expect(screen.queryByText("Could not load workflow runs.")).not.toBeInTheDocument();
+  });
+
   it.each([
     ["a draft (focus moves to the composer)", "Continue queued: advisory", "composer"],
     ["open thread (its own button goes away)", "Open thread for queued: advisory", "triage"],

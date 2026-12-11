@@ -5857,11 +5857,14 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
     };
     updateDeepPaneState("workflows", "loading");
     const [workflowRunsResult, artifactLineageRunsResult] = await fetchCockpitBatch([
-      () => fetchCockpitJson(`${API_URL}/api/workflows/runs?limit=8${sessionId ? `&session_id=${encodeURIComponent(sessionId)}` : ""}`, 5000),
+      () => startedSessionId
+        ? fetchCockpitJson(`${API_URL}/api/workflows/runs?limit=8&session_id=${encodeURIComponent(startedSessionId)}`, 5000)
+        // A new conversation has no runs until it has a session ID.
+        : Promise.resolve({ ok: true, payload: { runs: [] } }),
       () => fetchCockpitJson(`${API_URL}/api/workflows/runs?limit=40`, 5000),
     ]);
     if (!current()) return drop();
-    let ok = false;
+    let primaryOk = false;
     let primaryRuns: WorkflowRunRecord[] = [];
     let lineageRuns: WorkflowRunRecord[] = [];
     if (workflowRunsResult.ok && workflowRunsResult.payload && typeof workflowRunsResult.payload === "object") {
@@ -5870,7 +5873,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
         ? runs.map((run: Record<string, unknown>) => normalizeWorkflowRun(run))
         : [];
       setWorkflowRuns(primaryRuns);
-      ok = true;
+      primaryOk = true;
     }
     if (!current()) return drop();
     if (artifactLineageRunsResult.ok && artifactLineageRunsResult.payload && typeof artifactLineageRunsResult.payload === "object") {
@@ -5879,12 +5882,11 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
         ? runs.map((run: Record<string, unknown>) => normalizeWorkflowRun(run))
         : [];
       setArtifactLineageRuns(lineageRuns);
-      ok = true;
-    } else if (!ok) {
+    } else if (!primaryOk) {
       setArtifactLineageRuns([]);
     }
     if (!current()) return drop();
-    markDeepPaneLoaded("workflows", ok);
+    markDeepPaneLoaded("workflows", primaryOk);
     return [...lineageRuns, ...primaryRuns];
   }, [fetchCockpitBatch, fetchCockpitJson, markDeepPaneLoaded, sessionId, updateDeepPaneState]);
 

@@ -266,7 +266,9 @@ rest of its changes.
   switch conversations, including by acting on a workflow from triage, the
   Workflow timeline and triage drop the previous conversation's runs and, if
   you had loaded workflow runs, load the new conversation's runs straight away,
-  showing "Loading workflow runs…" in place meanwhile. A load still running when
+  showing "Loading workflow runs…" in place meanwhile. A fresh conversation
+  starts with an empty list. If the conversation's runs cannot load, you can
+  retry even if workspace history is available. A load still running when
   you switch, or one overtaken by a newer load, no longer replaces what's
   shown. A workflow open in the inspector closes when you switch to a
   conversation that neither ran it nor is its thread. Guardian state offers **Load current

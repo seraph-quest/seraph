@@ -105,6 +105,10 @@ async def test_coach_own_server_route_runs_once_and_confirms_exact_proposal(
                     assert confirmed.status_code == 200 and confirmed.json()["record"]["confirmed"] == 0
                     thread = await client.get("/api/coach/journal/threads/private-coach-thread")
                     assert thread.status_code == 200 and thread.headers["x-coach-thread-revision"] == "1"
+                    message_parts = json.loads(thread.json()["messages"])[-1]["parts"]
+                    assert message_parts[-1] == {
+                        "type": "coach-record", "record_id": confirmed.json()["record"]["id"],
+                    }
                     assert "And what else?" not in thread.text
                     assert command["text"] not in (await client.get("/api/sessions")).text
             finally:

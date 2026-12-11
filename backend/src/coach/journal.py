@@ -436,7 +436,8 @@ class CoachJournalProvider:
             row = await db.get(CoachJournalItem, (owner, "threads", thread_id))
             if row is None or row.deleted_at is not None:
                 return None
-            return ThreadView(KeelThread.model_validate_json(row.document_json), row.revision)
+            thread = KeelThread.model_validate_json(row.document_json)
+            return ThreadView(await _project_confirmed_records(db, owner, thread), row.revision)
 
     async def prepare_turn(self, operator: AuthenticatedOperator, request: CoachTurnInput) -> CoachTurnContext:
         async with self._operator_transaction(operator) as (db, owner):
@@ -971,6 +972,32 @@ async def _opening_record(db: AsyncSession, owner: str, request: CoachTurnInput)
     if row is None or row.deleted_at is not None or row.revision != request.about_record_revision:
         raise CoachImportConflict("coach_about_record_changed")
     return KeelRecord.model_validate_json(row.document_json)
+
+
+async def _project_confirmed_records(db: AsyncSession, owner: str, thread: KeelThread) -> KeelThread:
+    proposal = aliased(CoachJournalItem)
+    record = aliased(CoachJournalItem)
+    links = (await db.execute(
+        select(func.json_extract(proposal.document_json, "$.binding.message_id"), record.item_key)
+        .select_from(proposal)
+        .join(record, (
+            (record.owner_identity_id == proposal.owner_identity_id)
+            & (record.collection == "records")
+            & (record.item_key == func.json_extract(proposal.document_json, "$.record_id"))
+            & (record.deleted_at.is_(None))
+        ))
+        .where(proposal.owner_identity_id == owner, proposal.collection == "conversation_proposals",
+               proposal.deleted_at.is_(None), func.json_extract(proposal.document_json, "$.binding.thread_id") == thread.id)
+    )).all()
+    if not links:
+        return thread
+    by_message = {f"reply-{message_id}": record_id for message_id, record_id in links}
+    messages = _thread_messages(thread)
+    for message in messages:
+        identity, parts = message.get("id"), message.get("parts")
+        if isinstance(identity, str) and identity in by_message and isinstance(parts, list):
+            parts.append({"type": "coach-record", "record_id": by_message[identity]})
+    return thread.model_copy(update={"messages": json.dumps(messages, ensure_ascii=False, separators=(",", ":"))})
 
 def _thread_mode(thread: KeelThread | None) -> CoachMode | None:
     try:

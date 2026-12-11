@@ -1682,6 +1682,7 @@ class NativeNotificationQueue:
         fencing_token: int,
         owner_principal_id: str | None = None,
         operator_session_id: str | None = None,
+        coach_device_id: str | None = None,
     ) -> bool:
         """Fence the handoff immediately before invoking the OS display call."""
         notification_id = _validate_identifier(notification_id, field="notification_id")
@@ -1723,6 +1724,8 @@ class NativeNotificationQueue:
                     return False
                 coach_candidate = None
                 if row.intervention_type == "coach_checkin":
+                    if coach_device_id is None or row.device_id != coach_device_id:
+                        return False
                     from src.coach.checkin_delivery import native_candidate, settle_held
 
                     coach_candidate = await native_candidate(db, row)

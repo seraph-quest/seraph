@@ -971,3 +971,87 @@ async def test_checkin_http_preferences_and_answer_are_private(coach_owners, mon
         assert after.headers["cache-control"] == "no-store"
         await revoke_session(operator.session_id)
         assert (await client.get(kind)).status_code == 401
+
+
+async def test_coach_held_work_survives_generic_cleanup_and_native_cockpit_race(coach_owners, monkeypatch):
+    from datetime import UTC, datetime, time
+
+    from sqlalchemy import select
+    from config.settings import settings
+    from src.coach.checkin_delivery import HELD_TYPE
+    from src.coach.checkins import CheckinKind
+    from src.coach.journal_contracts import CheckinPreferences
+    from src.db.engine import get_session
+    from src.db.models import QueuedInsight, RuntimeCompositionState
+    from src.observer.insight_queue import insight_queue
+    from src.observer.manager import context_manager
+    from src.observer.native_notification_queue import native_notification_queue
+    from src.runtime_plugins.coach_seam import coach_seam
+    from src.runtime_plugins.lifecycle import Activation, LifecycleBlocked, _TICK
+    from src.runtime_plugins.ownership import DOMAIN_PROVIDERS, SCHEDULER_DOMAIN, legacy_composition_digest
+    from tests.support.clock import use_fake_clock
+
+    monkeypatch.setattr(settings, "user_timezone", "UTC")
+    monkeypatch.setattr(context_manager, "is_daemon_connected", lambda: True)
+    ready = False
+    monkeypatch.setattr(context_manager, "held_presence_available", lambda: ready)
+    operator, other = coach_owners
+    journal = coach_seam.journal()
+    await journal.set_checkin_preferences(operator, CheckinPreferences(morning=time(8), evening=time(18)))
+    activation = Activation(
+        SCHEDULER_DOMAIN, "legacy", 1, legacy_composition_digest(SCHEDULER_DOMAIN), None, "test",
+    )
+    async with get_session() as db:
+        db.add(RuntimeCompositionState(
+            runtime_domain=SCHEDULER_DOMAIN, owner_kind=activation.owner_kind, epoch=activation.epoch,
+            composition_digest=activation.composition_digest, state="ready", provider=DOMAIN_PROVIDERS[SCHEDULER_DOMAIN],
+        ))
+
+    async def stage():
+        token = _TICK.set(activation)
+        try:
+            await coach_seam.journal().stage_held_checkins()
+        finally:
+            _TICK.reset(token)
+
+    start = datetime(2026, 12, 10, 8, tzinfo=UTC).timestamp()
+    with use_fake_clock(start=start) as clock:
+        with pytest.raises(LifecycleBlocked, match="coach_checkins_scheduler_tick_required"):
+            await journal.stage_held_checkins()
+        await stage()
+        assert await journal.reserve_held_checkin(operator) is None
+        clock.advance(24 * 3600 + 1)
+        assert await insight_queue.peek_all() == []
+        assert await insight_queue.drain() == []
+        async with get_session() as db:
+            held = await db.scalar(select(QueuedInsight).where(QueuedInsight.intervention_type == HELD_TYPE))
+            assert held is not None and held.content == "2026-12-10"
+
+        # Tomorrow replaces yesterday and another identity cannot take it.
+        await stage()
+        ready = True
+        assert await journal.reserve_held_checkin(other) is None
+        await journal.offer_native_checkin(operator, device_id="desktop-1")
+        scope = {"owner_principal_id": operator.principal.principal_id, "operator_session_id": operator.session_id}
+        assert await native_notification_queue.claim_next(worker_id="desktop", **scope) is None
+        assert await native_notification_queue.claim_next(worker_id="desktop", coach_device_id="other", **scope) is None
+        claim = await native_notification_queue.claim_next(worker_id="desktop", coach_device_id="desktop-1", **scope)
+        assert claim is not None and claim.body == "Your Coach check-in is ready in Seraph."
+        assert claim.correlation_id == "2026-12-11"
+        receipt = {"worker_id": "desktop", "fencing_token": claim.fencing_token, **scope}
+        assert not await native_notification_queue.mark_display_attempted(claim.id, coach_device_id="other", **receipt)
+        ready = False
+        assert not await native_notification_queue.mark_display_attempted(claim.id, coach_device_id="desktop-1", **receipt)
+        ready = True
+        marker = await coach_seam.journal().reserve_held_checkin(operator)
+        assert marker is not None and marker.kind == CheckinKind.morning
+        assert not await native_notification_queue.mark_display_attempted(claim.id, coach_device_id="desktop-1", **receipt)
+        assert await journal.reserve_held_checkin(operator) is None
+
+        # A separate evening answer before display suppresses all release paths.
+        clock.advance(10 * 3600)
+        await stage()
+        await journal.checkin_answer(operator, CheckinKind.evening, record=True)
+        assert await journal.reserve_held_checkin(operator) is None
+        await journal.offer_native_checkin(operator, device_id="desktop-1")
+        assert await native_notification_queue.claim_next(worker_id="desktop", coach_device_id="desktop-1", **scope) is None

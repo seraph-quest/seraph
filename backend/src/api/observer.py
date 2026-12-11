@@ -3157,6 +3157,7 @@ async def _authenticated_notification_receipt(request: Request, model: type[_Rec
         owner_principal_id, _session_id = _require_authenticated_operator_binding(request)
         if uploader["owner_principal_id"] != owner_principal_id:
             raise HTTPException(status_code=403, detail={"code": "pairing_owner_mismatch"})
+        request.state.coach_receipt_device_id = uploader["device_id"]
     elif getattr(request.state, "operator", None) is None:
         raise HTTPException(status_code=401, detail="authenticated daemon request is required")
     raw = await _read_bounded_body(
@@ -3276,6 +3277,7 @@ async def mark_native_notification_display_attempted(
         fencing_token=body.fencing_token,
         owner_principal_id=owner_principal_id,
         operator_session_id=operator_session_id,
+        coach_device_id=getattr(request.state, "coach_receipt_device_id", None),
     )
     await log_integration_event(
         integration_type="observer_daemon",

@@ -1491,6 +1491,40 @@ The same day can be marked answered more than once without duplicating
 activity. Coach reminders use their own preferences and stay separate from
 the existing daily briefing, evening review and weekly review.
 
+### Coach work evidence controls (#1477)
+
+When the Coach service is active, **Settings → General → Coach work
+evidence** shows separate switches for Goals and programme follow-through,
+Work board, daily briefing, end-of-day report, and calendar busy time.
+Each switch starts off and is stored in the operator's private Coach settings
+row with an audit event. Changing a switch takes effect at the next read,
+without restarting Seraph; evidence already shown stays in its conversation.
+Turning the Coach bundle off retains the switches and prevents every read
+([ADR-041](./decisions/041-opt-in-bundles-and-coach-service.md) §5).
+
+The authenticated Coach evidence endpoints (`GET /api/coach/evidence`,
+`GET /api/coach/evidence/settings` and `PUT /api/coach/evidence/settings/{source}`)
+return only typed summaries: closed fact labels and counts, never source
+text. Goals and Work board use the current operator and session; programme
+follow-through uses the current operator identity. The existing briefing and
+end-of-day report receipts and the observer calendar feed have no operator
+attribution, so those summaries are available only in a workspace with one
+operator identity. Calendar reads only recorded busy intervals from that
+operator's observer snapshot; no screen content, message body, report
+narrative or event name is read, and screen-derived data stays off under its
+existing consent and profile-proof rules. Each read rechecks the Coach
+activation, the owner identity, the settings revision and the owning domain's
+readiness inside the canonical writer transaction, and every read is a typed,
+read-only grant on its owning service.
+
+A settling private turn whose approach has an evidence purpose — principle or
+rehearsal, decision review, or reflection — attaches the selected source
+summaries to its private turn receipt, and the authenticated thread read
+returns them with the settled reply. The facts are absent from later model
+and journal proposal inputs, and no record or outcome is ever saved from
+evidence alone: the operator chooses whether to record an outcome or a
+reflection.
+
 ### Bundles, named profiles and the patch layer (#1204)
 
 This is A3.3 slice 1 (#1026) of ADR-036 §4/§6. It is part of the composition

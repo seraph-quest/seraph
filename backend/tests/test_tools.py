@@ -15,14 +15,10 @@ pytestmark = pytest.mark.usefixtures("db")
 
 
 @pytest.fixture(autouse=True)
-def reset_site_policy():
-    original_allowlist = settings.browser_site_allowlist
-    original_blocklist = settings.browser_site_blocklist
-    settings.browser_site_allowlist = ""
-    settings.browser_site_blocklist = ""
+def reset_site_policy(monkeypatch):
+    monkeypatch.setattr(settings, "browser_site_allowlist", "")
+    monkeypatch.setattr(settings, "browser_site_blocklist", "")
     yield
-    settings.browser_site_allowlist = original_allowlist
-    settings.browser_site_blocklist = original_blocklist
 
 
 class TestFilesystemTool:
@@ -494,7 +490,7 @@ class TestWebSearch:
         assert events[0]["tool_name"] == "web_search:duckduckgo"
         assert events[0]["details"]["timeout_seconds"] == 15
 
-    def test_web_search_filters_site_policy_blocked_results(self, async_db):
+    def test_web_search_filters_site_policy_blocked_results(self, async_db, monkeypatch):
         class MockDDGS:
             def __init__(self, **kwargs):
                 pass
@@ -511,7 +507,7 @@ class TestWebSearch:
                     {"title": "Allowed", "href": "https://allowed.example.org", "body": "Safe result"},
                 ]
 
-        settings.browser_site_blocklist = "example.com"
+        monkeypatch.setattr(settings, "browser_site_blocklist", "example.com")
         with patch("src.tools.web_search_tool.DDGS", MockDDGS):
             result = web_search.forward("search policy")
 
@@ -527,7 +523,9 @@ class TestWebSearch:
         assert events[0]["details"]["filtered_result_count"] == 1
         assert events[0]["details"]["blocked_hostnames"] == ["blocked.example.com"]
 
-    def test_web_search_returns_no_allowed_results_when_allowlist_blocks_everything(self, async_db):
+    def test_web_search_returns_no_allowed_results_when_allowlist_blocks_everything(
+        self, async_db, monkeypatch
+    ):
         class MockDDGS:
             def __init__(self, **kwargs):
                 pass
@@ -543,7 +541,7 @@ class TestWebSearch:
                     {"title": "Other", "href": "https://elsewhere.example.net", "body": "Nope"},
                 ]
 
-        settings.browser_site_allowlist = "allowed.example.org"
+        monkeypatch.setattr(settings, "browser_site_allowlist", "allowed.example.org")
         with patch("src.tools.web_search_tool.DDGS", MockDDGS):
             result = web_search.forward("allowlisted search")
 
@@ -559,7 +557,7 @@ class TestWebSearch:
         assert events[0]["details"]["filtered_result_count"] == 1
         assert events[0]["details"]["blocked_reasons"] == ["not_allowlisted"]
 
-    def test_web_search_filters_missing_href_when_allowlist_active(self, async_db):
+    def test_web_search_filters_missing_href_when_allowlist_active(self, async_db, monkeypatch):
         class MockDDGS:
             def __init__(self, **kwargs):
                 pass
@@ -576,7 +574,7 @@ class TestWebSearch:
                     {"title": "Allowed", "href": "https://allowed.example.org", "body": "Safe result"},
                 ]
 
-        settings.browser_site_allowlist = "allowed.example.org"
+        monkeypatch.setattr(settings, "browser_site_allowlist", "allowed.example.org")
         with patch("src.tools.web_search_tool.DDGS", MockDDGS):
             result = web_search.forward("missing href")
 

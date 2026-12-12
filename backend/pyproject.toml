@@ -56,7 +56,23 @@ dev = [
     "pytest-cov>=6.0.0",
     "httpx>=0.28.0",
     "pytest-timeout>=2.4.0",
+    "mypy>=2.4.1",
 ]
+
+# Backend type gate (#1517). The pinned invocation scripts/check_backend_types.py
+# runs: mypy from backend/ over src/ with the src layout on the search path, so
+# `src.*` imports resolve. Non-strict on the existing code; scripts/typecheck_baseline.json
+# ratchets the per-module error counts, which may only go down. Ruff (lint) is not
+# part of this gate. `platform` is pinned because mypy defaults to the host's
+# sys.platform and typeshed gates Linux-only os attributes (O_PATH, pipe2,
+# pidfd_*) behind sys.platform blocks: an unpinned gate drifts between macOS
+# developers and the ubuntu CI runners, which broke the ratchet on PR #1531's
+# first run. Linux is the CI target.
+[tool.mypy]
+files = ["src"]
+mypy_path = ["."]
+python_version = "3.12"
+platform = "linux"
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

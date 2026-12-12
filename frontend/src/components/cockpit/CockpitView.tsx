@@ -15,6 +15,7 @@ import { useWorkflowRuns } from "../../hooks/useWorkflowRuns";
 import { useCapabilityActions } from "../../hooks/useCapabilityActions";
 import { useExtensionStudio } from "../../hooks/useExtensionStudio";
 import { useGithubFollowthrough } from "../../hooks/useGithubFollowthrough";
+import { useApprovals } from "../../hooks/useApprovals";
 import { useAttentionNavigation } from "../../hooks/useAttentionNavigation";
 import { SERAPH_BUILD_ID } from "../../config/release";
 import { useChatStore } from "../../stores/chatStore";
@@ -73,7 +74,6 @@ import {
   isApprovalAuthorityReady,
   redactApprovalText,
   redactIdentifier,
-  selectApprovalForWorkflow,
   type ApprovalLoadState,
 } from "./cockpitAuthority";
 import { SeraphPresencePane } from "./SeraphPresencePane";
@@ -136,7 +136,6 @@ import type {
   GuardianMemoryLiveControl,
   OperatorM8GuardianBrain,
   PendingApproval,
-  ExactApprovalLoadState,
   DaemonPresenceState,
   GuardianContinuityIntervention,
   ObserverReachRouteStatus,
@@ -215,7 +214,6 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
   const [auditEvents, setAuditEvents] = useState<CockpitAuditEvent[]>([]);
   const [pendingApprovals, setPendingApprovals] = useState<PendingApproval[]>([]);
   const [approvalLoadState, setApprovalLoadState] = useState<ApprovalLoadState>("loading");
-  const [exactApprovalLoadState, setExactApprovalLoadState] = useState<ExactApprovalLoadState>("idle");
   const [operatorAuth, setOperatorAuth] = useState<OperatorAuthState>({
     status: "loading",
     principalId: null,
@@ -223,7 +221,6 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
     expiresAt: null,
   });
   const [feedbackState, setFeedbackState] = useState<Record<string, string>>({});
-  const [approvalState, setApprovalState] = useState<Record<string, string>>({});
   const [selectedInspector, setSelectedInspector] = useState<InspectorSelection | null>(null);
   const [libraryInspectorOpen, setLibraryInspectorOpen] = useState(false);
   const [guardianSelection, setGuardianSelection] = useState<{ ownerKey: string | null; item: GuardianInboxItem } | null>(null);
@@ -306,8 +303,6 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
   const cockpitRefreshInFlightRef = useRef(false);
   const cockpitRefreshCurrentRef = useRef<CockpitRefreshRequest | null>(null);
   const cockpitRefreshPendingRef = useRef<CockpitRefreshRequest | null>(null);
-  const exactApprovalRequestRef = useRef(0);
-  const exactApprovalOwnerKeyRef = useRef<string | null>(null);
   const cockpitMountedRef = useRef(false);
   useEffect(() => {
     // StrictMode runs effect cleanup/setup during its development probe. Reset
@@ -352,7 +347,6 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
     m8: "idle",
   });
   const [doctorPlans, setDoctorPlans] = useState<DoctorPlanRecord[]>([]);
-  const [pendingLifecycleApprovalId, setPendingLifecycleApprovalId] = useState<string | null>(null);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [paletteQuery, setPaletteQuery] = useState("");
   const [windowsMenuOpen, setWindowsMenuOpen] = useState(false);
@@ -514,29 +508,6 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
     writeRunbookMacros(savedRunbooks);
   }, [savedRunbooks]);
 
-  useEffect(() => {
-    if (!pendingLifecycleApprovalId) return;
-    if (exactApprovalLoadState !== "ready") return;
-    const approval = pendingApprovals.find((item) => item.id === pendingLifecycleApprovalId);
-    if (!approval) return;
-    focusPane("approvals_pane");
-    setSelectedInspector({ kind: "approval", approval });
-    setPendingLifecycleApprovalId(null);
-    setExactApprovalLoadState("idle");
-  }, [exactApprovalLoadState, focusPane, pendingApprovals, pendingLifecycleApprovalId]);
-
-  useEffect(() => {
-    if (exactApprovalOwnerKeyRef.current === null) return;
-    const ownerKey = operatorAuth.principalId && operatorAuth.sessionId
-      ? `${operatorAuth.principalId}:${operatorAuth.sessionId}`
-      : null;
-    if (exactApprovalOwnerKeyRef.current === ownerKey) return;
-    exactApprovalRequestRef.current += 1;
-    exactApprovalOwnerKeyRef.current = ownerKey;
-    setPendingLifecycleApprovalId(null);
-    setExactApprovalLoadState("idle");
-  }, [operatorAuth.principalId, operatorAuth.sessionId]);
-
   const fetchCockpitJson = useCallback(async (
     url: string,
     timeoutMs = 5000,
@@ -561,31 +532,6 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
     }
   }, []);
 
-  const loadExactApproval = useCallback(async (approvalId: string, requestNumber: number, ownerKey: string) => {
-    const result = await fetchCockpitJson(
-      `${API_URL}/api/approvals/pending?approval_id=${encodeURIComponent(approvalId)}&limit=1`,
-      5000,
-    );
-    if (exactApprovalRequestRef.current !== requestNumber || exactApprovalOwnerKeyRef.current !== ownerKey) return;
-    if (!result.ok || !Array.isArray(result.payload)) {
-      setExactApprovalLoadState("unavailable");
-      return;
-    }
-    const matches = normalizePendingApprovals(result.payload).filter((approval) => approval.id === approvalId);
-    if (matches.length !== 1) {
-      setExactApprovalLoadState("missing");
-      return;
-    }
-    const [approval] = matches;
-    setPendingApprovals((current) => [
-      ...current.filter((candidate) => candidate.id !== approval.id),
-      approval,
-    ]);
-    // The exact owner-bound row is sufficient authority for this targeted
-    // action even when the capped generic list was unavailable.
-    setApprovalLoadState("ready");
-    setExactApprovalLoadState("ready");
-  }, [fetchCockpitJson]);
 
   const fetchCockpitBatch = useCallback(async (
     requests: Array<() => Promise<CockpitFetchResult>>,
@@ -616,27 +562,16 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
   const currentGoalLoop = currentGoal && goalLoopGoalId === currentGoal.id ? goalLoop : null;
   const latestGoalReceipt = currentGoalLoop?.receipts?.[0] ?? null;
 
-  const wfRuns = useWorkflowRuns({
-    artifacts,
-    workflows,
-    sessionId,
-    approvalLoadState,
-    operatorAuth,
-    activeGoalsForCockpit,
-    currentGoal,
-    currentGoalLoop,
-    latestGoalReceipt,
-    deepPaneLoadState,
-    approvalForWorkflow,
-    fetchCockpitJson,
-    fetchCockpitBatch,
-    updateDeepPaneState,
-    markDeepPaneLoaded,
-    setSelectedInspector,
-    setOperatorStatus,
-    queueComposerDraft,
-    queueThreadDraft,
-  });
+  const latestArtifact = [...artifacts]
+    .sort((left, right) => new Date(right.createdAt).getTime() - new Date(left.createdAt).getTime())[0] ?? null;
+  const latestGuardianDossier = [...artifacts]
+    .filter((artifact) => (
+      artifact.artifactType === "guardian_decision_dossier"
+      && Boolean(artifact.contentSha256)
+      && (!sessionId || !artifact.sessionId || artifact.sessionId === sessionId)
+    ))
+    .sort((left, right) => new Date(right.createdAt).getTime() - new Date(left.createdAt).getTime())[0] ?? null;
+
   // Shell-visible data (runtime, observer, approvals, policy modes) is read by
   // both the bounded shell refresh and the full cockpit refresh. Each read
   // takes a generation; an older response never overwrites newer state (#1172).
@@ -860,28 +795,61 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
     return request.promise;
   }, [refreshCockpitNow]);
 
-  const openApprovalsPane = useCallback((approvalId?: string) => {
-    // The Library card carries the server-created approval id. Refresh before
-    // selecting so a transient empty/stale list never looks like proof that
-    // the exact approval disappeared.
-    const requestNumber = exactApprovalRequestRef.current + 1;
-    exactApprovalRequestRef.current = requestNumber;
-    exactApprovalOwnerKeyRef.current = operatorAuth.principalId && operatorAuth.sessionId
-      ? `${operatorAuth.principalId}:${operatorAuth.sessionId}`
-      : null;
-    setPendingLifecycleApprovalId(approvalId ?? null);
-    setExactApprovalLoadState(approvalId ? "loading" : "idle");
-    setApprovalLoadState("loading");
-    setAdvancedWorkspaceOpen(true);
-    setPaneVisible("approvals_pane", true);
-    window.setTimeout(() => bringToFront("approvals_pane"), 0);
-    setWindowsMenuOpen(false);
-    void refreshCockpit().then(() => {
-      if (approvalId && exactApprovalRequestRef.current === requestNumber && exactApprovalOwnerKeyRef.current) {
-        void loadExactApproval(approvalId, requestNumber, exactApprovalOwnerKeyRef.current);
-      }
-    });
-  }, [bringToFront, loadExactApproval, operatorAuth.principalId, operatorAuth.sessionId, refreshCockpit, setPaneVisible]);
+  const github = useGithubFollowthrough({
+    operatorAuth,
+    sessionId,
+    currentGoal,
+    currentGoalLoop,
+    latestGuardianDossier,
+    pendingApprovals,
+    refreshCockpit,
+    fetchCockpitJson,
+    setOperatorStatus,
+  });
+
+  const approvals = useApprovals({
+    pendingApprovals,
+    setPendingApprovals,
+    approvalLoadState,
+    setApprovalLoadState,
+    operatorAuth,
+    fetchCockpitJson,
+    focusPane,
+    setSelectedInspector,
+    setPaneVisible,
+    bringToFront,
+    setWindowsMenuOpen,
+    setAdvancedWorkspaceOpen,
+    refreshCockpit,
+    setOperatorStatus,
+    openThread,
+    githubFollowthrough: github.githubFollowthrough,
+    setGithubFollowthrough: github.setGithubFollowthrough,
+  });
+
+  const wfRuns = useWorkflowRuns({
+    artifacts,
+    workflows,
+    sessionId,
+    approvalLoadState,
+    operatorAuth,
+    activeGoalsForCockpit,
+    currentGoal,
+    currentGoalLoop,
+    latestGoalReceipt,
+    deepPaneLoadState,
+    approvalForWorkflow: approvals.approvalForWorkflow,
+    fetchCockpitJson,
+    fetchCockpitBatch,
+    updateDeepPaneState,
+    markDeepPaneLoaded,
+    setSelectedInspector,
+    setOperatorStatus,
+    queueComposerDraft,
+    queueThreadDraft,
+  });
+
+
 
   const studio = useExtensionStudio({
     extensionPackages,
@@ -890,7 +858,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
     workflows,
     refreshCockpit,
     appendOperatorFeed,
-    openApprovalsPane,
+    openApprovalsPane: approvals.openApprovalsPane,
   });
 
   const capActions = useCapabilityActions({
@@ -1829,7 +1797,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
     });
 
     wfRuns.workflowRunsWithArtifacts.forEach((workflow) => {
-      const approval = approvalForWorkflow(workflow);
+      const approval = approvals.approvalForWorkflow(workflow);
       const latestBranch = wfRuns.workflowLatestBranchRun(workflow);
       const needsAttention = (
         !!approval
@@ -2197,10 +2165,10 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
     : null), [outcomeWorkflow]);
   // approvalForWorkflow reads pendingApprovals and the operator principal and session.
   const outcomeApproval = useMemo(
-    () => (outcomeWorkflow ? approvalForWorkflow(outcomeWorkflow) : null),
+    () => (outcomeWorkflow ? approvals.approvalForWorkflow(outcomeWorkflow) : null),
     [operatorAuth, outcomeWorkflow, pendingApprovals],
   );
-  const outcomeApprovalActionState = outcomeApproval ? approvalState[outcomeApproval.id] ?? null : null;
+  const outcomeApprovalActionState = outcomeApproval ? approvals.approvalState[outcomeApproval.id] ?? null : null;
   const approvalAuthorityReady = isApprovalAuthorityReady(
     outcomeApproval,
     operatorAuth,
@@ -2368,26 +2336,6 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
       boundRevision: approvalBoundRevision,
     }
     : null), [approvalAuthorityReady, approvalBoundRevision, approvalOutcomeState, approvalScopeLabels, outcomeApproval, outcomeApprovalActionState]);
-  const latestArtifact = [...artifacts]
-    .sort((left, right) => new Date(right.createdAt).getTime() - new Date(left.createdAt).getTime())[0] ?? null;
-  const latestGuardianDossier = [...artifacts]
-    .filter((artifact) => (
-      artifact.artifactType === "guardian_decision_dossier"
-      && Boolean(artifact.contentSha256)
-      && (!sessionId || !artifact.sessionId || artifact.sessionId === sessionId)
-    ))
-    .sort((left, right) => new Date(right.createdAt).getTime() - new Date(left.createdAt).getTime())[0] ?? null;
-  const github = useGithubFollowthrough({
-    operatorAuth,
-    sessionId,
-    currentGoal,
-    currentGoalLoop,
-    latestGuardianDossier,
-    pendingApprovals,
-    refreshCockpit,
-    fetchCockpitJson,
-    setOperatorStatus,
-  });
 
   const latestArtifactLineage = latestArtifact ? resolveArtifactLineage(latestArtifact) : null;
   const artifactSourceMatchesOutcome = Boolean(
@@ -2466,12 +2414,6 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
     artifactRef: latestGoalReceipt?.artifact_ref ?? null,
     learningRecordId: latestGoalReceipt?.learning_record_id ?? null,
   }), [currentGoal, currentGoalLoop, latestGoalReceipt, outcomeExecution, outcomeReceiptIdentityState]);
-  const approvalActionAllowed = (approval: PendingApproval | null | undefined): boolean => (
-    isApprovalAuthorityReady(approval, operatorAuth, approvalLoadState)
-  );
-  const approvalActionDisabled = (approval: PendingApproval | null | undefined): boolean => (
-    !approvalActionAllowed(approval) || approvalState[approval?.id ?? ""] === "saving"
-  );
   function inspectOperatorTriageEntry(entry: OperatorTriageEntry | null | undefined) {
     if (!entry) return;
     if (entry.approval) {
@@ -2500,7 +2442,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
   }
   function approveOperatorTriageEntry(entry: OperatorTriageEntry | null | undefined) {
     if (!entry?.approval) return;
-    void handleApprovalDecision(entry.approval, "approve");
+    void approvals.handleApprovalDecision(entry.approval, "approve");
   }
   function openOperatorTriageThread(entry: OperatorTriageEntry | null | undefined) {
     if (!entry?.threadId || !canOpenLedgerThread(entry.threadId, sessionId, knownSessionIds)) return;
@@ -2751,52 +2693,6 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
     studio.studioEntries,
     visiblePaneCount,
   ]);
-  function approvalForWorkflow(workflow: WorkflowRunRecord): PendingApproval | null {
-    const attachedApprovals: PendingApproval[] = (workflow.pendingApprovals ?? []).map((attached) => ({
-      id: attached.id,
-      workflow_id: attached.workflowId ?? null,
-      goal_id: attached.goalId ?? null,
-      criterion_id: attached.criterionId ?? null,
-      session_id: workflow.sessionId ?? null,
-      thread_id: attached.threadId ?? workflow.threadId ?? workflow.sessionId ?? null,
-      thread_label: attached.threadLabel ?? workflow.threadLabel ?? null,
-      tool_name: workflow.toolName,
-      risk_level: attached.riskLevel ?? workflow.riskLevel ?? "unknown",
-      status: "pending",
-      summary: attached.summary,
-      created_at: attached.createdAt,
-      resume_message: attached.resumeMessage ?? null,
-      approval_conversation_id: attached.approvalConversationId ?? workflow.sessionId ?? null,
-      approval_owner_principal_id: attached.approvalOwnerPrincipalId,
-      approval_owner_operator_session_id: attached.approvalOwnerOperatorSessionId,
-      approval_owner_source: attached.approvalOwnerSource,
-      approval_owner_expires_at: attached.approvalOwnerExpiresAt,
-      approval_expires_at: attached.approvalExpiresAt,
-      decision_expires_at: attached.decisionExpiresAt,
-      expires_at: attached.expiresAt,
-      approval_scope: attached.approvalScope,
-      approval_context: attached.approvalContext,
-      goal_revision: attached.goalRevision,
-      plan_revision: attached.planRevision,
-      candidate_id: attached.candidateId,
-      approval_receipt: attached.approvalReceipt,
-    }));
-    const selected = selectApprovalForWorkflow(pendingApprovals, {
-      workflowId: workflow.runIdentity,
-      goalId: workflow.goalId,
-      goalRevision: workflow.goalRevision,
-      criterionId: workflow.criterionId,
-      planRevision: workflow.planRevision,
-      candidateId: workflow.candidateId,
-      sessionId: workflow.sessionId,
-      conversationId: workflow.sessionId,
-      ownerPrincipalId: operatorAuth.principalId,
-      operatorSessionId: operatorAuth.sessionId,
-      pendingApprovalIds: workflow.pendingApprovalIds,
-      pendingApprovals: attachedApprovals,
-    });
-    return selected;
-  }
 
   function interventionsForWorkflow(workflow: WorkflowRunRecord): GuardianContinuityIntervention[] {
     if (!workflow.sessionId || workflow.sessionId !== sessionId) return [];
@@ -2841,66 +2737,6 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
     }
   }
 
-  async function handleApprovalDecision(approval: PendingApproval, decision: "approve" | "deny") {
-    if (approvalState[approval.id] === "saving") return;
-    if (!approvalActionAllowed(approval)) {
-      setApprovalState((current) => ({
-        ...current,
-        [approval.id]: "locked: approval owner, scope, or expiry is unavailable",
-      }));
-      setOperatorStatus("Approval decision locked until the backend owner, scope, and expiry are current.");
-      return;
-    }
-    if (approval.tool_name === "connector.send" && decision === "approve") {
-      // #1309: a connector send is approved only where its exact message is shown (Settings → Accounts).
-      setApprovalState((current) => ({ ...current, [approval.id]: "read the exact message in Accounts first" }));
-      openSettingsSection("connectors");
-      return;
-    }
-    setApprovalState((current) => ({ ...current, [approval.id]: "saving" }));
-
-    try {
-      const response = await apiFetch(`${API_URL}/api/approvals/${approval.id}/${decision}`, {
-        method: "POST",
-      });
-      if (!response.ok) {
-        setApprovalState((current) => ({ ...current, [approval.id]: "failed" }));
-        return;
-      }
-
-      const payload = await response.json();
-      const nextStatus = payload?.status ?? (decision === "approve" ? "approved" : "denied");
-      setApprovalState((current) => ({ ...current, [approval.id]: nextStatus }));
-      if (github.githubFollowthrough?.approvalId === approval.id) {
-        github.setGithubFollowthrough((current) => current ? {
-          ...current,
-          approvalStatus: nextStatus === "approved"
-            ? "approved"
-            : nextStatus === "denied"
-              ? "denied"
-              : nextStatus === "expired"
-                ? "expired"
-                : "pending",
-        } : current);
-      }
-      setPendingApprovals((current) => current.filter((item) => item.id !== approval.id));
-
-      if (decision === "approve" && payload?.resume_message) {
-        if (payload.session_id) {
-          await openThread(payload.session_id);
-        }
-        appEventBus.emit("approval-resume", {
-          sessionId: payload.session_id ?? approval.session_id ?? null,
-          message: redactApprovalText(
-            payload.resume_message,
-            approval.approval_scope ?? approval.approval_context,
-          ),
-        });
-      }
-    } catch {
-      setApprovalState((current) => ({ ...current, [approval.id]: "failed" }));
-    }
-  }
 
   async function handleSubmit(event: FormEvent) {
     event.preventDefault();
@@ -3520,7 +3356,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
       ? wfRuns.resolveWorkflowRun(selectedInspector.workflow)
       : null;
     const selectedWorkflowAuthority = selectedWorkflow ? wfRuns.workflowRecoveryAuthority(selectedWorkflow) : null;
-    const selectedWorkflowApproval = selectedWorkflow ? approvalForWorkflow(selectedWorkflow) : null;
+    const selectedWorkflowApproval = selectedWorkflow ? approvals.approvalForWorkflow(selectedWorkflow) : null;
     const selectedWorkflowLatestBranch = selectedWorkflow ? wfRuns.workflowLatestBranchRun(selectedWorkflow) : null;
     const selectedWorkflowBestContinuation = selectedWorkflow ? wfRuns.workflowBestContinuationRun(selectedWorkflow) : null;
     const selectedWorkflowCheckpointActions = selectedWorkflow ? workflowCheckpointActions(selectedWorkflow) : [];
@@ -3563,7 +3399,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
         session_id: approval.session_id ?? "n/a",
         thread: approval.thread_label ?? approval.thread_id ?? approval.session_id ?? "n/a",
         status: approval.status,
-        resolution: approvalState[approval.id] ?? "pending",
+        resolution: approvals.approvalState[approval.id] ?? "pending",
         resume_message: approval.resume_message
           ? redactApprovalText(approval.resume_message, approval.approval_scope ?? approval.approval_context)
           : "n/a",
@@ -3578,7 +3414,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
           : "n/a",
         approval_scope: approvalScopeDisplay,
         bound_revision: approval.goal_revision ?? approval.plan_revision ?? "unavailable",
-        authority: approvalActionAllowed(approval) ? "ready" : "locked",
+        authority: approvals.approvalActionAllowed(approval) ? "ready" : "locked",
         owner_principal: owner.principal,
         owner_session: owner.session,
         owner_source: owner.source,
@@ -3787,15 +3623,15 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
               <>
                 <button
                   className="cockpit-feedback-button"
-                  disabled={approvalActionDisabled(selectedWorkflowApproval)}
-                  onClick={() => void handleApprovalDecision(selectedWorkflowApproval, "approve")}
+                  disabled={approvals.approvalActionDisabled(selectedWorkflowApproval)}
+                  onClick={() => void approvals.handleApprovalDecision(selectedWorkflowApproval, "approve")}
                 >
                   {approvalActionLabel(selectedWorkflowApproval)}
                 </button>
                 <button
                   className="cockpit-feedback-button"
-                  disabled={approvalActionDisabled(selectedWorkflowApproval)}
-                  onClick={() => void handleApprovalDecision(selectedWorkflowApproval, "deny")}
+                  disabled={approvals.approvalActionDisabled(selectedWorkflowApproval)}
+                  onClick={() => void approvals.handleApprovalDecision(selectedWorkflowApproval, "deny")}
                 >
                   Deny
                 </button>
@@ -3921,8 +3757,8 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
             onQueueArtifactWorkflowDraft={queueArtifactWorkflowDraft}
             onQueueLiveResumePlan={wfRuns.queueLiveWorkflowResumePlan}
             onOpenThread={openThread}
-            onApprovalDecision={handleApprovalDecision}
-            approvalActionDisabled={approvalActionDisabled}
+            onApprovalDecision={approvals.handleApprovalDecision}
+            approvalActionDisabled={approvals.approvalActionDisabled}
             onQueueWorkflowStepContext={queueWorkflowStepContext}
             onRunCapabilityActions={capActions.runCapabilityActions}
           />
@@ -4936,7 +4772,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
     executeRunbook,
     fetchCockpitBatch,
     fetchCockpitJson,
-    handleApprovalDecision,
+    handleApprovalDecision: approvals.handleApprovalDecision,
     handleExtensionLifecycleFailure: studio.handleExtensionLifecycleFailure,
     inspectLatestWorkflowBranch: wfRuns.inspectLatestWorkflowBranch,
     inspectOperatorEvidenceEntry,
@@ -4975,7 +4811,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
     updateMcpPolicy: capActions.updateMcpPolicy,
     updateToolPolicy: capActions.updateToolPolicy,
   });
-  const operatorSurfaceApprovalActionDisabled = useCallback(approvalActionDisabled, [approvalLoadState, approvalState, operatorAuth]);
+  const operatorSurfaceApprovalActionDisabled = useCallback(approvals.approvalActionDisabled, [approvalLoadState, approvals.approvalState, operatorAuth]);
   const operatorSurfaceFailedWorkflowStep = useCallback(wfRuns.failedWorkflowStep, []);
   const operatorSurfaceRenderDeepLoadButton = useCallback(renderDeepLoadButton, [deepPaneLoadState]);
   const operatorSurfaceRenderDeepLoadState = useCallback(renderDeepLoadState, [deepPaneLoadState]);
@@ -4992,7 +4828,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
     closeGitHubCapacity: github.closeGitHubCapacity,
     continueWorkflowRun: wfRuns.continueWorkflowRun,
     executeGitHubFollowthrough: github.executeGitHubFollowthrough,
-    handleApprovalDecision,
+    handleApprovalDecision: approvals.handleApprovalDecision,
     inspectGitHubCapacity: github.inspectGitHubCapacity,
     inspectGuardianInboxArtifact,
     inspectWorkflowRun: wfRuns.inspectWorkflowRun,
@@ -5011,7 +4847,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
   // operator terminal above.
   const workflowTimelineActions = useLatestCallbacks({
     continueWorkflowRun: wfRuns.continueWorkflowRun,
-    handleApprovalDecision,
+    handleApprovalDecision: approvals.handleApprovalDecision,
     inspectWorkflowRun: wfRuns.inspectWorkflowRun,
     loadWorkflowRuns: wfRuns.loadWorkflowRuns,
     openExtensionStudio: studio.openExtensionStudio,
@@ -5022,7 +4858,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
     repairWorkflowReplay,
     runCapabilityActions: capActions.runCapabilityActions,
   });
-  const workflowTimelineApprovalForWorkflow = useCallback(approvalForWorkflow, [operatorAuth, pendingApprovals]);
+  const workflowTimelineApprovalForWorkflow = useCallback(approvals.approvalForWorkflow, [operatorAuth, pendingApprovals]);
   const workflowTimelineRecoveryAuthority = useCallback(wfRuns.workflowRecoveryAuthority, [activeGoalsForCockpit, approvalLoadState, currentGoal, currentGoalLoop, latestGoalReceipt, operatorAuth, pendingApprovals, wfRuns.workflowRunById, wfRuns.workflowRunByIdentity]);
   const workflowTimelineInterventionsForWorkflow = useCallback(interventionsForWorkflow, [recentInterventions, sessionId]);
   const workflowTimelineStudioEntryForWorkflowRun = useCallback(studio.studioEntryForWorkflowRun, [studio.studioEntries]);
@@ -5091,7 +4927,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
             <button
               type="button"
               className="cockpit-attention-pill"
-              onClick={() => openApprovalsPane()}
+              onClick={() => approvals.openApprovalsPane()}
               title="Review approvals that are blocking Seraph"
             >
               {pendingApprovalCountLabel(pendingApprovals.length)} approval{pendingApprovals.length === 1 ? "" : "s"} waiting
@@ -5157,7 +4993,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
               <h2 className="cockpit-attention-title">Needs you</h2>
               {approvalLoadState === "ready" ? (
                 pendingApprovals.length > 0 ? (
-                  <button type="button" className="cockpit-attention-row cockpit-attention-row--warning" onClick={() => openApprovalsPane()}>
+                  <button type="button" className="cockpit-attention-row cockpit-attention-row--warning" onClick={() => approvals.openApprovalsPane()}>
                     <span className="cockpit-attention-count">{pendingApprovalCountLabel(pendingApprovals.length)}</span>
                     <span>approval{pendingApprovals.length === 1 ? "" : "s"} waiting</span>
                   </button>
@@ -5215,7 +5051,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
               setSelectedGuardianCandidate(null);
               attentionNavigation.focusInbox(target.inbox_id);
               selectCockpitSection("inbox");
-            } else if (target.kind === "approval") openApprovalsPane(target.approval_id);
+            } else if (target.kind === "approval") approvals.openApprovalsPane(target.approval_id);
             else if (target.kind === "method") selectCockpitSection("library");
             else { selectCockpitSection("goals"); appEventBus.emit("attention:inspect-goal", { ...attentionOwner, goalId: target.goal_id, goalRevision: target.goal_revision, programmeId: target.kind === "programme" ? target.programme_id : null }); }
           }}
@@ -5230,7 +5066,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
             }
           }}
           onOpenSection={selectCockpitSection}
-          onOpenApprovals={openApprovalsPane}
+          onOpenApprovals={approvals.openApprovalsPane}
           goalSummary={currentGoal ? {
             goalId: currentGoal.id,
             goalRevision: currentGoal.revision ?? 0,
@@ -5326,7 +5162,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
               summary: redactApprovalText(approval.summary, approval.approval_scope ?? approval.approval_context),
               expires_at: approval.expires_at,
             }))}
-            onOpenApprovals={openApprovalsPane}
+            onOpenApprovals={approvals.openApprovalsPane}
             onOpenTask={(taskId) => {
               setFocusTaskId(taskId);
               selectCockpitSection("work");
@@ -5622,15 +5458,15 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
                   <PendingApprovalsPane
                     approvals={pendingApprovals}
                     loadState={approvalLoadState}
-                    pendingLifecycleApprovalId={pendingLifecycleApprovalId}
-                    exactApprovalLoadState={exactApprovalLoadState}
+                    pendingLifecycleApprovalId={approvals.pendingLifecycleApprovalId}
+                    exactApprovalLoadState={approvals.exactApprovalLoadState}
                     selectedApprovalId={selectedInspector?.kind === "approval" ? selectedInspector.approval.id : null}
-                    approvalStateById={approvalState}
+                    approvalStateById={approvals.approvalState}
                     onSelectApproval={(approval) => setSelectedInspector({ kind: "approval", approval })}
                     onQueueThreadDraft={queueThreadDraft}
                     onOpenThread={openThread}
-                    approvalActionDisabled={approvalActionDisabled}
-                    onApprovalDecision={handleApprovalDecision}
+                    approvalActionDisabled={approvals.approvalActionDisabled}
+                    onApprovalDecision={approvals.handleApprovalDecision}
                   />
                 </section>
               </CockpitWorkspaceWindow>
@@ -6683,7 +6519,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
           activity={seraphActivity}
           roleLabel={labelForRole}
           ageLabel={formatAge}
-          onOpenApprovals={openApprovalsPane}
+          onOpenApprovals={approvals.openApprovalsPane}
           onboarding={
             <OnboardingDock
               onboardingCompleted={onboardingCompleted}

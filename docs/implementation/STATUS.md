@@ -690,13 +690,17 @@ journal and Keel import ([#1473](https://github.com/seraph-quest/seraph/issues/1
 serve through the selected Coach provider and the authenticated HTTP
 projection. The journal includes private record search, drafts, practice,
 rhythm, activity, calibration and Trash. The import uses canonical Goals and
-ordinary workspace backup and restore. Conversation and cockpit controls remain
-planned under [#1470](https://github.com/seraph-quest/seraph/issues/1470).
-See the [guide](./12-current-app-guide.md#coach-journal-and-keel-import-1473). Coach check-in
-preferences and answers are stored in that same private journal. The managed
-scheduler stages reminders through the held-message path. The cockpit and
-paired daemon use one canonical handoff slot per kind and day. See the
-[Coach check-in guide](./12-current-app-guide.md#coach-check-ins-1476).
+ordinary workspace backup and restore. The cockpit projection
+([#1475](https://github.com/seraph-quest/seraph/issues/1475)) shows Coach only
+while the current runtime reports its reviewed owner active. It exposes private
+journal search, record revisions, draft actions, Trash, readiness-aware
+conversations and seven-day activity. Conversation availability and sealed
+model verification come from the backend. Coach check-in preferences and answers
+are stored in that same private journal. The managed scheduler stages reminders
+through the held-message path. The cockpit and paired daemon use one canonical
+handoff slot per kind and day. See the [guide](./12-current-app-guide.md#coach-journal-and-keel-import-1473),
+the [Coach check-in guide](./12-current-app-guide.md#coach-check-ins-1476) and
+[Coach in the cockpit](./12-current-app-guide.md#coach-in-the-cockpit-1475).
 Coach work evidence ([#1477](https://github.com/seraph-quest/seraph/issues/1477))
 uses separate default-off switches per source and attaches source-labeled work
 summaries only when a relevant private turn settles. See the

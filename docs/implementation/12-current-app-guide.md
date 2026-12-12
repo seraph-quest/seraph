@@ -1449,6 +1449,41 @@ enabled, the selected Coach provider checks Trash hourly. The default retention
 is 30 days, and the operator can change it or select never. Turning Coach off
 stops access and its retention job.
 
+### Coach in the cockpit (#1475)
+
+After the optional bundle is selected and its current Cordis owner is active,
+**Coach** appears in the workspace navigation. It has its own Home, Journal,
+Conversations and **Where you are** pages. The default-off cockpit has no Coach
+navigation or Coach requests. A previously saved runtime status does not
+activate the pane.
+
+Home lists cooled pains, decisions ready for review, the weekly review and
+unkept drafts using journal records and activity. **Hide until tomorrow** keeps
+the chosen item off this browser's list until the next calendar day. The browser
+stores the dismissal day and item reference, without the journal text. The
+**Pain** button adds a 1–10 intensity choice to the message box and saves a pain
+directly to the journal. Ordinary messages require the available Coach
+conversation route. The privacy line displays the status reported by that route.
+
+The Journal shows kept records by kind and a separate Drafts filter. Search
+submits privately to the selected Coach provider. Cockpit search also includes
+matching Coach records while the bundle is active. Open a record to edit its
+current revision or record whether a kept principle helped. Record and
+conversation removal moves the entry to Trash and offers **Undo**. **Delete
+forever** and **Empty Trash** ask for confirmation. Restoring an imported Goal
+to a later login root uses the existing confirmed fresh-work journal ID.
+
+The conversation view reads the saved Coach transcript and uses its current
+revision to continue. Only an adopted reply appears in the transcript.
+Suggested records require their displayed confirmation before saving. A saved
+draft can then be kept, edited or discarded. **Where you are** shows seven
+calendar days of journal activity against the recorded rhythm. **I did it**
+logs supported exercises completed away from the cockpit.
+
+Use Enter to send, Shift+Enter for a line break, ⌘Enter to keep a draft,
+⌘Z to undo a removal, / to focus journal search, and Esc to dismiss a record
+or confirmation. ⌘K stays the cockpit's own search.
+
 ### Coach check-ins (#1476)
 
 With the Coach bundle enabled, the authenticated journal accepts morning and

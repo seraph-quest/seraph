@@ -1,3 +1,4 @@
+import { isCoachActive } from "../../lib/coachJournal";
 // Helpers shared by CockpitView and the windows split out of it (#1368).
 // Moved verbatim from CockpitView.tsx; see that file for the cockpit itself.
 import { normalizeModelFabricRuntime } from "../../lib/modelFabric";
@@ -665,6 +666,7 @@ export function normalizeRuntimeStatus(value: unknown): RuntimeStatus | null {
     api_base: typeof record.api_base === "string" ? record.api_base : undefined,
     effective_runtime: effectiveRuntime ?? undefined,
     model_fabric: normalizeModelFabricRuntime(record.model_fabric) ?? undefined,
+    coach_active: isCoachActive(record.capability_runtime),
     timezone: typeof record.timezone === "string" ? record.timezone : undefined,
     llm_logging_enabled: typeof record.llm_logging_enabled === "boolean" ? record.llm_logging_enabled : undefined,
   };

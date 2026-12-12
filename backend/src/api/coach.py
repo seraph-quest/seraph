@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from src.auth.service import AuthFailure, AuthenticatedOperator
 from src.coach.checkins import CheckinKind
 from src.coach.conversation_contracts import CoachConfirmation, CoachTurnInput, CoachTurnResult
+from src.coach.evidence import EvidencePreferences, EvidenceSource, SourceEvidence, TurnWorkEvidence
 from src.coach.journal import (
     DecisionCalibration,
     MAX_TRASH_RETENTION_DAYS,
@@ -123,6 +124,40 @@ async def _private_json(request: Request, model: type[_PrivateBody], *, limit: i
         return model.model_validate_json(data)
     except ValidationError:
         raise HTTPException(status_code=422, detail={"code": "coach_request_invalid"}) from None
+
+
+class EvidenceSourceBody(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    enabled: bool
+
+
+@router.get("/evidence/settings")
+async def get_work_evidence_settings(request: Request, response: Response) -> EvidencePreferences:
+    operator = _operator(request)
+    response.headers["Cache-Control"] = "no-store"
+    with _journal_errors():
+        return await coach_seam.journal().work_evidence_settings(operator)
+
+
+@router.put("/evidence/settings/{source}")
+async def update_work_evidence_settings(
+    request: Request, response: Response, source: EvidenceSource,
+) -> EvidencePreferences:
+    operator = _operator(request)
+    response.headers["Cache-Control"] = "no-store"
+    with _journal_errors():
+        journal = coach_seam.journal()
+        body = await _private_json(request, EvidenceSourceBody, limit=1024)
+        return await journal.set_work_evidence_source(operator, source, body.enabled)
+
+
+@router.get("/evidence")
+async def get_work_evidence(request: Request, response: Response) -> tuple[SourceEvidence, ...]:
+    operator = _operator(request)
+    response.headers["Cache-Control"] = "no-store"
+    with _journal_errors():
+        return await coach_seam.journal().work_evidence(operator)
 
 
 @router.post("/journal/search")
@@ -473,20 +508,24 @@ async def list_threads(
         return await coach_seam.journal().list_threads(operator, limit=limit)
 
 
+class CoachThreadRead(KeelThread):
+    work_evidence: dict[str, TurnWorkEvidence] = Field(default_factory=dict)
+
+
 @router.get("/journal/threads/{thread_id}")
 async def read_thread(
     request: Request,
     response: Response,
     thread_id: Annotated[str, Path(min_length=1, max_length=128)],
-) -> KeelThread:
+) -> CoachThreadRead:
     operator = _operator(request)
     response.headers["Cache-Control"] = "no-store"
     with _journal_errors():
-        view = await coach_seam.journal().thread_view(operator, thread_id)
+        view = await coach_seam.journal().thread_view(operator, thread_id, include_work_evidence=True)
     if view is None:
         raise HTTPException(status_code=404, detail={"code": "coach_thread_not_found"})
     response.headers["X-Coach-Thread-Revision"] = str(view.revision)
-    return view.thread
+    return CoachThreadRead(**view.thread.model_dump(), work_evidence=view.work_evidence or {})
 
 
 @router.post("/conversation/proposals/{proposal_id}/confirm")

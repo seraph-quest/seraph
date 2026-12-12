@@ -701,6 +701,10 @@ through the held-message path. The cockpit and paired daemon use one canonical
 handoff slot per kind and day. See the [guide](./12-current-app-guide.md#coach-journal-and-keel-import-1473),
 the [Coach check-in guide](./12-current-app-guide.md#coach-check-ins-1476) and
 [Coach in the cockpit](./12-current-app-guide.md#coach-in-the-cockpit-1475).
+Coach work evidence ([#1477](https://github.com/seraph-quest/seraph/issues/1477))
+uses separate default-off switches per source and attaches source-labeled work
+summaries only when a relevant private turn settles. See the
+[guide](./12-current-app-guide.md#coach-work-evidence-controls-1477).
 
 **Interface domains** from
 [#1208](https://github.com/seraph-quest/seraph/issues/1208) (A3.3 slice 5 of

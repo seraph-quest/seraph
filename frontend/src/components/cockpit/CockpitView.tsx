@@ -12,6 +12,7 @@ import { apiFetch } from "../../lib/api";
 import { useOptionalOperatorAuth } from "../auth/OperatorAuthGate";
 import { useWorkflowRuns } from "../../hooks/useWorkflowRuns";
 import { useArtifactLineage } from "../../hooks/useArtifactLineage";
+import { useArtifactActions } from "../../hooks/useArtifactActions";
 import { useCapabilityActions } from "../../hooks/useCapabilityActions";
 import { useExtensionStudio } from "../../hooks/useExtensionStudio";
 import { useGithubFollowthrough } from "../../hooks/useGithubFollowthrough";
@@ -42,7 +43,6 @@ import {
   resolveWorkBoardArtifact,
   type ArtifactRecord,
   type WorkflowRunRecord,
-  type WorkflowStepRecord,
 } from "./inspector";
 import {
   COCKPIT_PANES,
@@ -123,7 +123,7 @@ import { COCKPIT_SECTION_LABELS, COCKPIT_WINDOW_HINTS, PENDING_APPROVALS_PAGE, p
 import { readRunbookMacros, writeRunbookMacros } from "./runbookMacros";
 import { normalizeGuardianMemoryLiveControl, normalizeOperatorGuardianState, normalizeOperatorM8GuardianBrain } from "./guardianStateModel";
 import { normalizeOperatorBenchmarkProof } from "./operatorBenchmarkModel";
-import { compareWorkflowRunsNewestFirst, workflowCheckpointActions, type WorkflowFamilyArtifactOutput } from "./workflowRunHelpers";
+import { compareWorkflowRunsNewestFirst, workflowCheckpointActions } from "./workflowRunHelpers";
 
 import type {
   ObserverState,
@@ -1749,6 +1749,18 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
   // Keep the existing operator-triage candidate visible, but require the
   // identity helper below to prove that it belongs to this goal before any
   // effectful control can be exposed.
+  const artifactActions = useArtifactActions({
+    wfRuns,
+    artifacts,
+    selectedInspector,
+    setSelectedInspector,
+    queueComposerDraft,
+    queueArtifactWorkflowDraft,
+    primaryEvidenceEntry,
+    primaryWorkflowTriageEntry,
+    artifactLineage,
+  });
+
   const outcomeWorkflow = m7PrimaryWorkflow;
   const outcomeBindingState = outcomeWorkflow
     ? goalWorkflowBindingState({
@@ -2168,55 +2180,55 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
         inspectOperatorEvidenceEntry(primaryEvidenceEntry);
       } else if (key === "f") {
         event.preventDefault();
-        queueWorkflowLatestFailureContext(primaryWorkflowShortcutTarget());
+        artifactActions.queueWorkflowLatestFailureContext(artifactActions.primaryWorkflowShortcutTarget());
       } else if (key === "w") {
         event.preventDefault();
-        inspectPrimaryWorkflowEntry();
+        artifactActions.inspectPrimaryWorkflowEntry();
       } else if (key === "h") {
         event.preventDefault();
         inspectOperatorWorkflowEntry(primaryWorkflowSupervisionEntry);
       } else if (key === "l") {
         event.preventDefault();
-        wfRuns.inspectLatestWorkflowBranch(primaryWorkflowShortcutTarget());
+        wfRuns.inspectLatestWorkflowBranch(artifactActions.primaryWorkflowShortcutTarget());
       } else if (key === "b") {
         event.preventDefault();
-        wfRuns.inspectWorkflowBestContinuation(primaryWorkflowShortcutTarget());
+        wfRuns.inspectWorkflowBestContinuation(artifactActions.primaryWorkflowShortcutTarget());
       } else if (key === "n") {
         event.preventDefault();
-        wfRuns.continueWorkflowBestContinuation(primaryWorkflowShortcutTarget());
+        wfRuns.continueWorkflowBestContinuation(artifactActions.primaryWorkflowShortcutTarget());
       } else if (key === "g") {
         event.preventDefault();
-        wfRuns.queueWorkflowBestContinuationComparison(primaryWorkflowShortcutTarget());
+        wfRuns.queueWorkflowBestContinuationComparison(artifactActions.primaryWorkflowShortcutTarget());
       } else if (key === "u") {
         event.preventDefault();
-        queueWorkflowOutputContext(primaryWorkflowShortcutTarget());
+        artifactActions.queueWorkflowOutputContext(artifactActions.primaryWorkflowShortcutTarget());
       } else if (key === "p") {
         event.preventDefault();
-        queueWorkflowFamilyPlan(primaryWorkflowShortcutTarget());
+        artifactActions.queueWorkflowFamilyPlan(artifactActions.primaryWorkflowShortcutTarget());
       } else if (key === "t") {
         event.preventDefault();
-        queueWorkflowRecoveryDraft(primaryWorkflowShortcutTarget());
+        artifactActions.queueWorkflowRecoveryDraft(artifactActions.primaryWorkflowShortcutTarget());
       } else if (key === "m") {
         event.preventDefault();
-        inspectPrimaryArtifactEntry();
+        artifactActions.inspectPrimaryArtifactEntry();
       } else if (key === "s") {
         event.preventDefault();
-        openPrimaryArtifactSourceRun();
+        artifactActions.openPrimaryArtifactSourceRun();
       } else if (key === "d") {
         event.preventDefault();
-        continuePrimaryArtifactSourceRun();
+        artifactActions.continuePrimaryArtifactSourceRun();
       } else if (key === "q") {
         event.preventDefault();
-        queuePrimaryArtifactSourceFailure();
+        artifactActions.queuePrimaryArtifactSourceFailure();
       } else if (key === "x") {
         event.preventDefault();
-        queuePrimaryArtifactRelatedOutputComparison();
+        artifactActions.queuePrimaryArtifactRelatedOutputComparison();
       } else if (key === "j") {
         event.preventDefault();
-        queueArtifactFollowOnPlan(primaryArtifactShortcutTarget());
+        artifactActions.queueArtifactFollowOnPlan(artifactActions.primaryArtifactShortcutTarget());
       } else if (key === "y") {
         event.preventDefault();
-        queueArtifactTopFollowOnWorkflowDraft(primaryArtifactShortcutTarget());
+        artifactActions.queueArtifactTopFollowOnWorkflowDraft(artifactActions.primaryArtifactShortcutTarget());
       }
     };
     window.addEventListener("keydown", handleOperatorShortcut);
@@ -2237,23 +2249,23 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
     primaryTriageEntry,
     primaryWorkflowTriageEntry,
     wfRuns.inspectLatestWorkflowBranch,
-    inspectPrimaryArtifactEntry,
+    artifactActions.inspectPrimaryArtifactEntry,
     wfRuns.inspectWorkflowBestContinuation,
-    inspectPrimaryWorkflowEntry,
+    artifactActions.inspectPrimaryWorkflowEntry,
     wfRuns.continueWorkflowBestContinuation,
-    continuePrimaryArtifactSourceRun,
-    openPrimaryArtifactSourceRun,
-    queueArtifactFollowOnPlan,
-    queuePrimaryArtifactRelatedOutputComparison,
-    queuePrimaryArtifactSourceFailure,
-    queueArtifactTopFollowOnWorkflowDraft,
+    artifactActions.continuePrimaryArtifactSourceRun,
+    artifactActions.openPrimaryArtifactSourceRun,
+    artifactActions.queueArtifactFollowOnPlan,
+    artifactActions.queuePrimaryArtifactRelatedOutputComparison,
+    artifactActions.queuePrimaryArtifactSourceFailure,
+    artifactActions.queueArtifactTopFollowOnWorkflowDraft,
     wfRuns.queueWorkflowBestContinuationComparison,
-    queueWorkflowFamilyPlan,
-    queueWorkflowLatestFailureContext,
-    queueWorkflowRecoveryDraft,
-    primaryArtifactShortcutTarget,
-    primaryWorkflowShortcutTarget,
-    queueWorkflowOutputContext,
+    artifactActions.queueWorkflowFamilyPlan,
+    artifactActions.queueWorkflowLatestFailureContext,
+    artifactActions.queueWorkflowRecoveryDraft,
+    artifactActions.primaryArtifactShortcutTarget,
+    artifactActions.primaryWorkflowShortcutTarget,
+    artifactActions.queueWorkflowOutputContext,
     redirectOperatorWorkflowEntry,
     studio.studioOpen,
     wfRuns.workflowRunsWithArtifacts,
@@ -2602,298 +2614,6 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
     await capActions.runCapabilityActions(actions, `${workflow.workflowName} replay`, workflow);
   }
 
-  function workflowStepFocusRecords(workflow: WorkflowRunRecord): WorkflowStepRecord[] {
-    const records = workflow.stepRecords ?? [];
-    return [...records]
-      .sort((left, right) => {
-        const leftPriority =
-          left.status !== "succeeded" || workflow.continuedErrorSteps.includes(left.id)
-            ? 0
-            : left.isRecoverable || (left.recoveryActions?.length ?? 0) > 0
-              ? 1
-              : left.artifactPaths.length > 0
-                ? 2
-                : 3;
-        const rightPriority =
-          right.status !== "succeeded" || workflow.continuedErrorSteps.includes(right.id)
-            ? 0
-            : right.isRecoverable || (right.recoveryActions?.length ?? 0) > 0
-              ? 1
-              : right.artifactPaths.length > 0
-                ? 2
-                : 3;
-        if (leftPriority !== rightPriority) return leftPriority - rightPriority;
-        return right.index - left.index;
-      })
-      .slice(0, 3);
-  }
-
-  function queueWorkflowStepContext(workflow: WorkflowRunRecord, step: WorkflowStepRecord) {
-    const outputPath = step.artifactPaths[0];
-    const parts = [
-      `Review workflow "${workflow.workflowName}" step "${step.id}" (${step.tool}).`,
-      outputPath ? `Latest step output: "${outputPath}".` : null,
-      step.errorSummary ? `Current failure: ${step.errorSummary}.` : null,
-      step.resultSummary ? `Latest result: ${step.resultSummary}.` : null,
-      step.recoveryHint ? `Recovery hint: ${step.recoveryHint}.` : null,
-    ].filter((part): part is string => typeof part === "string" && part.trim().length > 0);
-    queueComposerDraft(parts.join(" "));
-  }
-
-  function queueWorkflowOutputContext(workflow: WorkflowRunRecord | null | undefined) {
-    if (!workflow) return;
-    const resolved = wfRuns.resolveWorkflowRun(workflow);
-    const outputPath = resolved.artifacts[0]?.filePath ?? resolved.artifactPaths[0];
-    if (!outputPath) return;
-    queueComposerDraft(`Use the workspace file "${outputPath}" as context for the next action.`);
-  }
-
-  function artifactSourceOutputSurfaceTypes(artifact: ArtifactRecord | null | undefined): string[] | undefined {
-    const sourceWorkflow = artifactLineage.artifactSourceWorkflow(artifact);
-    if (!sourceWorkflow) return undefined;
-    return wfRuns.workflowDefinitionByName.get(sourceWorkflow.workflowName)?.output_surface_artifact_types;
-  }
-
-  function artifactCompatibleFollowOnWorkflows(artifact: ArtifactRecord | null | undefined): WorkflowInfo[] {
-    if (!artifact) return [];
-    const sourceWorkflow = artifactLineage.artifactSourceWorkflow(artifact);
-    const excludeWorkflowNames = sourceWorkflow
-      ? [sourceWorkflow.workflowName, sourceWorkflow.toolName]
-      : [];
-    return wfRuns.compatibleArtifactWorkflows(
-      artifact.filePath,
-      artifactSourceOutputSurfaceTypes(artifact),
-      excludeWorkflowNames,
-    );
-  }
-
-  function artifactRelatedFamilyOutputs(artifact: ArtifactRecord | null | undefined): WorkflowFamilyArtifactOutput[] {
-    if (!artifact) return [];
-    const sourceWorkflow = artifactLineage.artifactSourceWorkflow(artifact);
-    if (!sourceWorkflow) return [];
-    return wfRuns.workflowFamilyArtifactOutputs(sourceWorkflow).filter((output) => output.filePath !== artifact.filePath);
-  }
-
-  function artifactPrimaryRelatedOutput(
-    artifact: ArtifactRecord | null | undefined,
-  ): WorkflowFamilyArtifactOutput | null {
-    return artifactRelatedFamilyOutputs(artifact)[0] ?? null;
-  }
-
-  function artifactLatestFailureContext(
-    artifact: ArtifactRecord | null | undefined,
-  ): { workflow: WorkflowRunRecord; step: WorkflowStepRecord } | null {
-    return wfRuns.workflowOwnFailureContext(artifactLineage.artifactSourceWorkflow(artifact));
-  }
-
-  function artifactLineageCandidateRuns(
-    artifact: ArtifactRecord | null | undefined,
-  ): WorkflowRunRecord[] {
-    const lineage = artifactLineage.resolveArtifactLineage(artifact);
-    if (!lineage.ambiguous) return [];
-    return lineage.candidateWorkflows.slice(0, 4);
-  }
-
-  function artifactInspectorSummary(artifact: ArtifactRecord | null | undefined): string[] {
-    if (!artifact) return [];
-    const lineage = artifactLineage.resolveArtifactLineage(artifact);
-    const sourceWorkflow = lineage.sourceWorkflow;
-    const followOnWorkflows = artifactCompatibleFollowOnWorkflows(artifact);
-    const relatedOutputs = artifactRelatedFamilyOutputs(artifact);
-    const summary: string[] = [];
-    if (sourceWorkflow) {
-      summary.push(`source ${sourceWorkflow.workflowName}`);
-      summary.push(wfRuns.workflowSupervisionLabel(sourceWorkflow));
-      if (wfRuns.workflowCanContinue(sourceWorkflow)) {
-        summary.push("continue available");
-      }
-    }
-    if (lineage.ambiguous) {
-      summary.push(`source ambiguous (${lineage.candidateWorkflows.length} candidates)`);
-    } else if (!sourceWorkflow) {
-      summary.push("source unavailable");
-    }
-    if (followOnWorkflows.length > 0) {
-      summary.push(`${followOnWorkflows.length} follow-on ${followOnWorkflows.length === 1 ? "workflow" : "workflows"}`);
-    }
-    if (relatedOutputs.length > 0) {
-      summary.push(`${relatedOutputs.length} related ${relatedOutputs.length === 1 ? "output" : "outputs"}`);
-    }
-    return summary;
-  }
-
-  function queueArtifactOutputComparison(
-    artifact: ArtifactRecord | null | undefined,
-    relatedOutputPath: string | null | undefined,
-  ) {
-    if (!artifact || !relatedOutputPath || relatedOutputPath === artifact.filePath) return;
-    queueComposerDraft(
-      `Compare the workspace files "${artifact.filePath}" and "${relatedOutputPath}". `
-      + "Summarize the key differences, what changed between these artifact outputs, and which file is the better base for the next step.",
-    );
-  }
-
-  function queueArtifactFollowOnPlan(artifact: ArtifactRecord | null | undefined) {
-    if (!artifact) return;
-    const lineage = artifactLineage.resolveArtifactLineage(artifact);
-    const sourceWorkflow = lineage.sourceWorkflow;
-    const followOnWorkflows = artifactCompatibleFollowOnWorkflows(artifact).slice(0, 4);
-    const relatedOutputs = artifactRelatedFamilyOutputs(artifact).slice(0, 4);
-    const latestFailure = wfRuns.workflowLatestFailureContext(sourceWorkflow);
-    if (!sourceWorkflow && !lineage.ambiguous && followOnWorkflows.length === 0 && relatedOutputs.length === 0) {
-      queueComposerDraft(`Use the workspace file "${artifact.filePath}" as context for the next action.`);
-      return;
-    }
-    const parts = [
-      `Review next steps for artifact "${artifact.filePath}".`,
-      sourceWorkflow
-        ? `Source workflow: "${sourceWorkflow.workflowName}" (${sourceWorkflow.summary}).`
-        : null,
-      lineage.ambiguous
-        ? `Source workflow is ambiguous across ${lineage.candidateWorkflows.length} recent runs, so do not assume a single source run.`
-        : null,
-      !sourceWorkflow && !lineage.ambiguous
-        ? "A verified source workflow is not available in the current lineage window."
-        : null,
-      sourceWorkflow && wfRuns.workflowCanContinue(sourceWorkflow)
-        ? `The source workflow can continue from its current state.`
-        : null,
-      latestFailure?.step.errorSummary
-        ? `Latest source failure: ${latestFailure.step.errorSummary}.`
-        : null,
-      followOnWorkflows.length > 0
-        ? `Compatible follow-on workflows: ${followOnWorkflows.map((workflow) => `"${workflow.name}"`).join(", ")}.`
-        : null,
-      relatedOutputs.length > 0
-        ? `Related family outputs: ${relatedOutputs.map((output) => `"${output.filePath}"`).join(", ")}.`
-        : null,
-      "Recommend whether to continue the source workflow, compare against a related output, or run one of the compatible follow-on workflows.",
-    ].filter((part): part is string => typeof part === "string" && part.trim().length > 0);
-    queueComposerDraft(parts.join(" "));
-  }
-
-  function queueArtifactTopFollowOnWorkflowDraft(artifact: ArtifactRecord | null | undefined) {
-    if (!artifact) return;
-    const workflow = artifactCompatibleFollowOnWorkflows(artifact)[0];
-    if (!workflow) {
-      queueArtifactFollowOnPlan(artifact);
-      return;
-    }
-    queueArtifactWorkflowDraft(workflow, artifact.filePath, artifactSourceOutputSurfaceTypes(artifact));
-  }
-
-  function primaryArtifactShortcutTarget(): ArtifactRecord | null {
-    if (selectedInspector?.kind === "artifact") {
-      return selectedInspector.artifact;
-    }
-    return primaryEvidenceEntry?.artifact ?? artifacts[0] ?? null;
-  }
-
-  function openPrimaryArtifactSourceRun() {
-    const artifact = primaryArtifactShortcutTarget();
-    if (!artifact) return;
-    wfRuns.inspectWorkflowRun(artifactLineage.artifactSourceWorkflow(artifact));
-  }
-
-  function continuePrimaryArtifactSourceRun() {
-    const artifact = primaryArtifactShortcutTarget();
-    if (!artifact) return;
-    wfRuns.continueWorkflowRun(artifactLineage.artifactSourceWorkflow(artifact));
-  }
-
-  function queuePrimaryArtifactSourceFailure() {
-    const artifact = primaryArtifactShortcutTarget();
-    if (!artifact) return;
-    const sourceFailure = artifactLatestFailureContext(artifact);
-    if (!sourceFailure) return;
-    queueWorkflowStepContext(sourceFailure.workflow, sourceFailure.step);
-  }
-
-  function queuePrimaryArtifactRelatedOutputComparison() {
-    const artifact = primaryArtifactShortcutTarget();
-    if (!artifact) return;
-    queueArtifactOutputComparison(artifact, artifactPrimaryRelatedOutput(artifact)?.filePath);
-  }
-
-  function inspectPrimaryArtifactEntry() {
-    const artifact = primaryArtifactShortcutTarget();
-    if (!artifact) return;
-    setSelectedInspector({ kind: "artifact", artifact });
-  }
-
-  function queueWorkflowFamilyPlan(workflow: WorkflowRunRecord | null | undefined) {
-    if (!workflow) return;
-    const resolved = wfRuns.resolveWorkflowRun(workflow);
-    const currentOutputPath = wfRuns.workflowPrimaryOutputPath(resolved);
-    const bestContinuation = wfRuns.workflowBestContinuationRun(resolved);
-    const latestFailure = wfRuns.workflowFailureLineage(resolved)[0] ?? null;
-    const familyOutputs = wfRuns.workflowFamilyArtifactOutputs(resolved).slice(0, 3);
-    if (!currentOutputPath && !bestContinuation && !latestFailure && familyOutputs.length === 0) return;
-    const parts = [
-      `Review workflow family state for "${resolved.workflowName}".`,
-      currentOutputPath ? `Current output: "${currentOutputPath}".` : null,
-      bestContinuation
-        ? [
-            `Best continuation: "${bestContinuation.summary}"`,
-            wfRuns.workflowPrimaryOutputPath(bestContinuation)
-              ? `latest output "${wfRuns.workflowPrimaryOutputPath(bestContinuation)}"`
-              : null,
-          ].filter((part): part is string => typeof part === "string" && part.length > 0).join(" with ")
-        : null,
-      latestFailure ? `Latest family failure: "${latestFailure.summary}".` : null,
-      familyOutputs.length > 0
-        ? `Related reusable outputs: ${familyOutputs.map((output) => `"${output.filePath}"`).join(", ")}.`
-        : null,
-      "Recommend the best next step, whether to continue a branch, compare outputs, or reuse one of the related outputs.",
-    ].filter((part): part is string => typeof part === "string" && part.trim().length > 0);
-    queueComposerDraft(parts.join(" "));
-  }
-  function queueWorkflowLatestFailureContext(workflow: WorkflowRunRecord | null | undefined) {
-    const latestFailure = wfRuns.workflowLatestFailureContext(workflow);
-    if (!latestFailure) return;
-    queueWorkflowStepContext(latestFailure.workflow, latestFailure.step);
-  }
-  function queueWorkflowRecoveryDraft(workflow: WorkflowRunRecord | null | undefined) {
-    if (!workflow) return;
-    const resolved = wfRuns.resolveWorkflowRun(workflow);
-    const failedStep = wfRuns.failedWorkflowStep(resolved);
-    if (resolved.retryFromStepDraft) {
-      void wfRuns.queueLiveWorkflowResumePlan(resolved, {
-        action: "retry",
-        stepId: failedStep?.id ?? resolved.resumeFromStep,
-        fallbackDraft: resolved.retryFromStepDraft,
-        label: resolved.workflowName,
-      });
-      return;
-    }
-    if (resolved.replayAllowed !== false) {
-      void wfRuns.queueLiveWorkflowResumePlan(resolved, {
-        action: "replay",
-        fallbackDraft: resolved.replayDraft ?? buildWorkflowReplayDraft(resolved),
-        label: resolved.workflowName,
-      });
-    }
-  }
-
-  function primaryWorkflowShortcutTarget(): WorkflowRunRecord | null {
-    const candidates = [
-      primaryWorkflowTriageEntry?.workflow ?? null,
-      ...wfRuns.workspaceWorkflowRunsWithArtifacts,
-    ]
-      .filter((workflow): workflow is WorkflowRunRecord => workflow != null)
-      .map((workflow) => wfRuns.resolveWorkflowRun(workflow));
-    return (
-      candidates.find((workflow) => workflowStepFocusRecords(workflow).length > 0)
-      ?? candidates.find((workflow) => (workflow.artifacts[0]?.filePath ?? workflow.artifactPaths[0]) != null)
-      ?? candidates[0]
-      ?? null
-    );
-  }
-
-  function inspectPrimaryWorkflowEntry() {
-    wfRuns.inspectWorkflowRun(primaryWorkflowShortcutTarget());
-  }
-
   function renderInspectorWindow() {
     return (
       <CockpitWorkspaceWindow
@@ -2957,7 +2677,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
       selectedWorkflowCheckpointActions.map((action) => [action.stepId, action.draft]),
     );
     const selectedWorkflowStepFocusRecords = selectedWorkflow
-      ? workflowStepFocusRecords(selectedWorkflow)
+      ? artifactActions.workflowStepFocusRecords(selectedWorkflow)
       : [];
 
     if (selectedInspector.kind === "approval") {
@@ -3343,7 +3063,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
             onOpenThread={openThread}
             onApprovalDecision={approvals.handleApprovalDecision}
             approvalActionDisabled={approvals.approvalActionDisabled}
-            onQueueWorkflowStepContext={queueWorkflowStepContext}
+            onQueueWorkflowStepContext={artifactActions.queueWorkflowStepContext}
             onRunCapabilityActions={capActions.runCapabilityActions}
           />
         )}
@@ -3412,7 +3132,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
                     <button
                       className="cockpit-feedback-button"
                       aria-label={`Use latest output from best continuation for ${selectedWorkflowName}`}
-                      onClick={() => queueWorkflowOutputContext(selectedWorkflowBestContinuation)}
+                      onClick={() => artifactActions.queueWorkflowOutputContext(selectedWorkflowBestContinuation)}
                     >
                       Use Output
                     </button>
@@ -3445,7 +3165,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
                   <button
                     className="cockpit-feedback-button"
                     aria-label={`Draft next step from workflow family for ${selectedWorkflowName}`}
-                    onClick={() => queueWorkflowFamilyPlan(selectedWorkflow)}
+                    onClick={() => artifactActions.queueWorkflowFamilyPlan(selectedWorkflow)}
                   >
                     Draft Next Step
                   </button>
@@ -3477,7 +3197,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
                     <button
                       className="cockpit-feedback-button"
                       aria-label={`Use failure context from ${entry.workflowName} failure lineage`}
-                      onClick={() => queueWorkflowLatestFailureContext(entry)}
+                      onClick={() => artifactActions.queueWorkflowLatestFailureContext(entry)}
                     >
                       Use Failure
                     </button>
@@ -3533,7 +3253,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
                     <button
                       className="cockpit-feedback-button"
                       aria-label={`Use family output failure from ${shortIdentifier(output.sourceWorkflow.runIdentity ?? output.sourceWorkflow.id)}`}
-                      onClick={() => queueWorkflowStepContext(output.sourceWorkflow, wfRuns.failedWorkflowStep(output.sourceWorkflow)!)}
+                      onClick={() => artifactActions.queueWorkflowStepContext(output.sourceWorkflow, wfRuns.failedWorkflowStep(output.sourceWorkflow)!)}
                     >
                       Use Failure
                     </button>
@@ -3590,7 +3310,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
                     <button
                       className="cockpit-feedback-button"
                       aria-label={`Use ancestor output ${entry.artifactPaths[0] ?? entry.artifacts[0]?.filePath}`}
-                      onClick={() => queueWorkflowOutputContext(entry)}
+                      onClick={() => artifactActions.queueWorkflowOutputContext(entry)}
                     >
                       Use Output
                     </button>
@@ -3645,7 +3365,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
                     <button
                       className="cockpit-feedback-button"
                       aria-label={`Use child branch output ${entry.artifactPaths[0] ?? entry.artifacts[0]?.filePath}`}
-                      onClick={() => queueWorkflowOutputContext(entry)}
+                      onClick={() => artifactActions.queueWorkflowOutputContext(entry)}
                     >
                       Use Output
                     </button>
@@ -3703,7 +3423,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
                     <button
                       className="cockpit-feedback-button"
                       aria-label={`Use peer branch output ${entry.artifactPaths[0] ?? entry.artifacts[0]?.filePath}`}
-                      onClick={() => queueWorkflowOutputContext(entry)}
+                      onClick={() => artifactActions.queueWorkflowOutputContext(entry)}
                     >
                       Use Output
                     </button>
@@ -3829,7 +3549,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
                     <button
                       className="cockpit-feedback-button"
                       aria-label={`Use failure from ${output.scopeLabel} for output history ${output.filePath}`}
-                      onClick={() => queueWorkflowStepContext(output.sourceWorkflow, wfRuns.failedWorkflowStep(output.sourceWorkflow)!)}
+                      onClick={() => artifactActions.queueWorkflowStepContext(output.sourceWorkflow, wfRuns.failedWorkflowStep(output.sourceWorkflow)!)}
                     >
                       Use Failure
                     </button>
@@ -3914,7 +3634,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
                     <button
                       className="cockpit-feedback-button"
                       aria-label={`Use failure from ${entry.scopeLabel} lineage event ${entry.timelineEntry.kind}`}
-                      onClick={() => queueWorkflowStepContext(entry.sourceWorkflow, entry.failureStep!)}
+                      onClick={() => artifactActions.queueWorkflowStepContext(entry.sourceWorkflow, entry.failureStep!)}
                     >
                       Use Failure
                     </button>
@@ -4021,11 +3741,11 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
           const artifact = selectedInspector.artifact;
           const lineage = artifactLineage.resolveArtifactLineage(artifact);
           const sourceWorkflow = lineage.sourceWorkflow;
-          const sourceFailure = artifactLatestFailureContext(artifact);
-          const relatedOutputs = artifactRelatedFamilyOutputs(artifact).slice(0, 3);
+          const sourceFailure = artifactActions.artifactLatestFailureContext(artifact);
+          const relatedOutputs = artifactActions.artifactRelatedFamilyOutputs(artifact).slice(0, 3);
           const primaryRelatedOutput = relatedOutputs[0] ?? null;
-          const candidateRuns = artifactLineageCandidateRuns(artifact);
-          const compatibleWorkflows = artifactCompatibleFollowOnWorkflows(artifact).slice(0, 3);
+          const candidateRuns = artifactActions.artifactLineageCandidateRuns(artifact);
+          const compatibleWorkflows = artifactActions.artifactCompatibleFollowOnWorkflows(artifact).slice(0, 3);
           return (
             <>
               {(artifact as BoardArtifactRecord).partialReceiptBinding && (
@@ -4051,7 +3771,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
                 </button>
                 <button
                   className="cockpit-feedback-button"
-                  onClick={() => queueArtifactFollowOnPlan(artifact)}
+                  onClick={() => artifactActions.queueArtifactFollowOnPlan(artifact)}
                 >
                   Draft Next Step
                 </button>
@@ -4074,7 +3794,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
                 {sourceFailure && (
                   <button
                     className="cockpit-feedback-button"
-                    onClick={() => queueWorkflowStepContext(sourceFailure.workflow, sourceFailure.step)}
+                    onClick={() => artifactActions.queueWorkflowStepContext(sourceFailure.workflow, sourceFailure.step)}
                   >
                     Use Source Failure
                   </button>
@@ -4082,7 +3802,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
                 {primaryRelatedOutput && (
                   <button
                     className="cockpit-feedback-button"
-                    onClick={() => queueArtifactOutputComparison(artifact, primaryRelatedOutput.filePath)}
+                    onClick={() => artifactActions.queueArtifactOutputComparison(artifact, primaryRelatedOutput.filePath)}
                   >
                     Compare Related Output
                   </button>
@@ -4095,7 +3815,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
                       queueArtifactWorkflowDraft(
                         workflow,
                         artifact.filePath,
-                        artifactSourceOutputSurfaceTypes(artifact),
+                        artifactActions.artifactSourceOutputSurfaceTypes(artifact),
                       )
                     }
                   >
@@ -4103,9 +3823,9 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
                   </button>
                 ))}
               </div>
-              {artifactInspectorSummary(artifact).length > 0 && (
+              {artifactActions.artifactInspectorSummary(artifact).length > 0 && (
                 <div className="cockpit-chip-row">
-                  {artifactInspectorSummary(artifact).map((detail) => (
+                  {artifactActions.artifactInspectorSummary(artifact).map((detail) => (
                     <span key={`${artifact.id}:artifact-summary:${detail}`} className="cockpit-chip">
                       {detail}
                     </span>
@@ -4155,7 +3875,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
                         <button
                           className="cockpit-feedback-button"
                           aria-label={`Use source failure for artifact ${artifact.filePath}`}
-                          onClick={() => queueWorkflowStepContext(sourceFailure.workflow, sourceFailure.step)}
+                          onClick={() => artifactActions.queueWorkflowStepContext(sourceFailure.workflow, sourceFailure.step)}
                         >
                           Use Failure
                         </button>
@@ -4164,7 +3884,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
                         <button
                           className="cockpit-feedback-button"
                           aria-label={`Compare related output for artifact ${artifact.filePath}`}
-                          onClick={() => queueArtifactOutputComparison(artifact, primaryRelatedOutput.filePath)}
+                          onClick={() => artifactActions.queueArtifactOutputComparison(artifact, primaryRelatedOutput.filePath)}
                         >
                           Compare
                         </button>
@@ -4203,7 +3923,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
                         <button
                           className="cockpit-feedback-button"
                           aria-label={`Use candidate failure ${candidate.workflowName} for artifact ${artifact.filePath}`}
-                          onClick={() => queueWorkflowStepContext(candidate, wfRuns.failedWorkflowStep(candidate)!)}
+                          onClick={() => artifactActions.queueWorkflowStepContext(candidate, wfRuns.failedWorkflowStep(candidate)!)}
                         >
                           Use Failure
                         </button>
@@ -4228,7 +3948,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
                           queueArtifactWorkflowDraft(
                             workflow,
                             artifact.filePath,
-                            artifactSourceOutputSurfaceTypes(artifact),
+                            artifactActions.artifactSourceOutputSurfaceTypes(artifact),
                           )
                         }
                       >
@@ -4274,7 +3994,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
                         <button
                           className="cockpit-feedback-button"
                           aria-label={`Use related output failure ${output.filePath}`}
-                          onClick={() => queueWorkflowStepContext(output.sourceWorkflow, wfRuns.failedWorkflowStep(output.sourceWorkflow)!)}
+                          onClick={() => artifactActions.queueWorkflowStepContext(output.sourceWorkflow, wfRuns.failedWorkflowStep(output.sourceWorkflow)!)}
                         >
                           Use Failure
                         </button>
@@ -4282,7 +4002,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
                       <button
                         className="cockpit-feedback-button"
                         aria-label={`Compare related output ${output.filePath} with artifact ${artifact.filePath}`}
-                        onClick={() => queueArtifactOutputComparison(artifact, output.filePath)}
+                        onClick={() => artifactActions.queueArtifactOutputComparison(artifact, output.filePath)}
                       >
                         Compare
                       </button>
@@ -4373,16 +4093,16 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
     openOperatorWorkflowThread,
     openThread,
     preflightCapability,
-    queueArtifactFollowOnPlan,
+    queueArtifactFollowOnPlan: artifactActions.queueArtifactFollowOnPlan,
     queueComposerDraft,
     queueLiveWorkflowResumePlan: wfRuns.queueLiveWorkflowResumePlan,
     queueThreadDraft,
     queueWorkflowBestContinuationComparison: wfRuns.queueWorkflowBestContinuationComparison,
-    queueWorkflowFamilyPlan,
-    queueWorkflowLatestFailureContext,
+    queueWorkflowFamilyPlan: artifactActions.queueWorkflowFamilyPlan,
+    queueWorkflowLatestFailureContext: artifactActions.queueWorkflowLatestFailureContext,
     queueWorkflowOutputComparison: wfRuns.queueWorkflowOutputComparison,
-    queueWorkflowOutputContext,
-    queueWorkflowStepContext,
+    queueWorkflowOutputContext: artifactActions.queueWorkflowOutputContext,
+    queueWorkflowStepContext: artifactActions.queueWorkflowStepContext,
     refreshCockpit: cockpitData.refreshCockpit,
     repairWorkflowReplay,
     runCapabilityAction: capActions.runCapabilityAction,
@@ -4437,8 +4157,8 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
     openExtensionStudio: studio.openExtensionStudio,
     openThread,
     queueLiveWorkflowResumePlan: wfRuns.queueLiveWorkflowResumePlan,
-    queueWorkflowOutputContext,
-    queueWorkflowStepContext,
+    queueWorkflowOutputContext: artifactActions.queueWorkflowOutputContext,
+    queueWorkflowStepContext: artifactActions.queueWorkflowStepContext,
     repairWorkflowReplay,
     runCapabilityActions: capActions.runCapabilityActions,
   });
@@ -4449,7 +4169,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
   const workflowTimelineChildRuns = useCallback(wfRuns.workflowChildRuns, [wfRuns.workflowChildrenByParentIdentity]);
   const workflowTimelineSupervisionLabel = useCallback(wfRuns.workflowSupervisionLabel, [wfRuns.workflowChildrenByParentIdentity]);
   const workflowTimelineSupervisionSummary = useCallback(wfRuns.workflowSupervisionSummary, [wfRuns.workflowChildrenByParentIdentity, wfRuns.workflowFamilyByRootIdentity]);
-  const workflowTimelineStepFocusRecords = useCallback(workflowStepFocusRecords, []);
+  const workflowTimelineStepFocusRecords = useCallback(artifactActions.workflowStepFocusRecords, []);
   const workflowTimelineBranchDebugSummary = useCallback(wfRuns.workflowBranchDebugSummary, [cockpitData.operatorAuth, cockpitData.pendingApprovals, wfRuns.workflowChildrenByParentIdentity, wfRuns.workflowFamilyByRootIdentity, wfRuns.workflowRunById, wfRuns.workflowRunByIdentity]);
   const workflowTimelineHistorySummary = useCallback(wfRuns.workflowHistorySummary, [cockpitData.operatorAuth, cockpitData.pendingApprovals, wfRuns.workflowChildrenByParentIdentity, wfRuns.workflowFamilyByRootIdentity, wfRuns.workflowRunById, wfRuns.workflowRunByIdentity]);
 
@@ -4920,9 +4640,9 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
                     {artifacts.map((artifact) => {
                       const lineage = artifactLineage.resolveArtifactLineage(artifact);
                       const sourceWorkflow = lineage.sourceWorkflow;
-                      const sourceFailure = artifactLatestFailureContext(artifact);
-                      const primaryRelatedOutput = artifactPrimaryRelatedOutput(artifact);
-                      const compatibleWorkflows = artifactCompatibleFollowOnWorkflows(artifact).slice(0, 1);
+                      const sourceFailure = artifactActions.artifactLatestFailureContext(artifact);
+                      const primaryRelatedOutput = artifactActions.artifactPrimaryRelatedOutput(artifact);
+                      const compatibleWorkflows = artifactActions.artifactCompatibleFollowOnWorkflows(artifact).slice(0, 1);
                       return (
                         <div key={artifact.id} className="cockpit-row">
                           <button
@@ -4960,7 +4680,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
                             </button>
                             <button
                               className="cockpit-feedback-button"
-                              onClick={() => queueArtifactFollowOnPlan(artifact)}
+                              onClick={() => artifactActions.queueArtifactFollowOnPlan(artifact)}
                             >
                               Draft Next Step
                             </button>
@@ -4983,7 +4703,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
                             {sourceFailure && (
                               <button
                                 className="cockpit-feedback-button"
-                                onClick={() => queueWorkflowStepContext(sourceFailure.workflow, sourceFailure.step)}
+                                onClick={() => artifactActions.queueWorkflowStepContext(sourceFailure.workflow, sourceFailure.step)}
                               >
                                 Use Source Failure
                               </button>
@@ -4991,7 +4711,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
                             {primaryRelatedOutput && (
                               <button
                                 className="cockpit-feedback-button"
-                                onClick={() => queueArtifactOutputComparison(artifact, primaryRelatedOutput.filePath)}
+                                onClick={() => artifactActions.queueArtifactOutputComparison(artifact, primaryRelatedOutput.filePath)}
                               >
                                 Compare Related
                               </button>
@@ -5004,7 +4724,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
                                   queueArtifactWorkflowDraft(
                                     workflow,
                                     artifact.filePath,
-                                    artifactSourceOutputSurfaceTypes(artifact),
+                                    artifactActions.artifactSourceOutputSurfaceTypes(artifact),
                                   )
                                 }
                               >

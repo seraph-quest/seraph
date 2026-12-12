@@ -31,7 +31,7 @@ function workflowRun(
 function makeWfRuns(workflows: WorkflowRunRecord[]): WorkflowRuns {
   return {
     artifactLineageRunsWithArtifacts: workflows,
-    resolveWorkflowRun: (workflow) => workflow,
+    resolveWorkflowRun: (workflow: WorkflowRunRecord) => workflow,
   } as unknown as WorkflowRuns;
 }
 

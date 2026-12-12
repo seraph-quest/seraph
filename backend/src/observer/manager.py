@@ -3,8 +3,12 @@
 import asyncio
 import logging
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Awaitable, Callable
+
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from src.coach.evidence import EvidenceFact, EvidenceReadGrant, SourceEvidence, require_evidence_read
 
 from src.audit.runtime import log_background_task_event
 from src.observer.context import SOURCE_LEFT_OUT, CurrentContext
@@ -252,6 +256,45 @@ class ContextManager:
         if block is None:
             return context
         return _observer_inactive(context, f"{_INACTIVE_PREFIX}{block.reason}")
+
+    async def coach_calendar_evidence(self, db: AsyncSession, grant: EvidenceReadGrant) -> SourceEvidence | None:
+        """Summarize already observed busy intervals without contacting Calendar."""
+        from src.observer.salience import event_start_utc
+        from src.runtime_plugins.calendar_seam import calendar_seam
+
+        if not await require_evidence_read(db, grant, source="calendar", owner_domain="seraph.observer.v1"):
+            return None
+        if not calendar_seam.attached or calendar_seam.evaluate() is not None:
+            return None
+        if not any(source == "calendar" for source, _ in _active_observer_definitions()):
+            return None
+
+        owner = grant.operator
+        context = self.get_context(
+            owner_principal_id=owner.principal.principal_id, owner_session_id=owner.session_id,
+        )
+        if context.calendar_unavailable or context.data_quality_reason == "unscoped_fallback":
+            return None
+        now = get_clock().now(timezone.utc)
+        until = now + timedelta(hours=24)
+        intervals = []
+        for event in context.upcoming_events[:3]:
+            start = event_start_utc(event.get("start"))
+            end = event_start_utc(event.get("end"))
+            if start is not None and end is not None and max(start, now) < min(end, until):
+                intervals.append((max(start, now), min(end, until)))
+        # An empty bounded cache does not establish that the operator is free.
+        if not intervals:
+            return None
+        busy_seconds = 0.0
+        covered_until = now
+        for start, end in sorted(intervals):
+            if end > covered_until:
+                busy_seconds += (end - max(start, covered_until)).total_seconds()
+                covered_until = end
+        return SourceEvidence(source="calendar", facts=(
+            EvidenceFact(label="Recorded calendar busy minutes", count=int(busy_seconds // 60)),
+        ))
 
     def is_daemon_connected(
         self,

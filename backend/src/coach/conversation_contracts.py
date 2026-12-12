@@ -10,6 +10,7 @@ from typing import Annotated, Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from src.coach.conversation_modes import CoachMode
+from src.coach.evidence import TurnWorkEvidence
 from src.coach.journal_contracts import RecordInput
 
 
@@ -83,6 +84,7 @@ class CoachTurnResult(_PrivateModel):
     reply: str
     proposal: CoachProposal | None = None
     record_id: _Reference | None = None
+    work_evidence: TurnWorkEvidence | None = None
 
 
 class CoachConfirmation(_PrivateModel):

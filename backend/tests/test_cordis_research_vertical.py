@@ -250,6 +250,15 @@ async def test_goal_plan_job_cordis_source_canonical_artifact_readback(accountin
                              "Published: 2026-10-14T00:00:00Z", "Summary: Dated entry"]}
         expected = {**expected, "xml_rss": expected["rss"], "text_xml_atom": expected["atom"]}[fmt]
         assert snapshot.lines == expected and snapshot.mime == FORMATS[fmt][0]
+        # The snapshot is dated by its physical fetch (#1083): the acquisition
+        # readback's verified_at for this slot, not the adoption clock.
+        async with env["jobs"]._session() as db:
+            discovery_run = await env["jobs"]._fetch(db, job["job_id"])
+        readbacks = [item for item in json.loads(discovery_run.effect_receipts_json or "[]")
+                     if isinstance(item, dict) and item.get("effect_id") == f"discovery-source:{job['job_id']}:0"
+                     and item.get("receipt_kind") == "readback" and item.get("status") == "succeeded"]
+        assert len(readbacks) == 1
+        assert snapshot.fetched_at == datetime.fromisoformat(readbacks[0]["verified_at"])
         request = json.loads(next(a for a in witness.artifacts.values() if a["kind"] == "extraction")["content"])
         reviewed = env["host"].reviewed
         assert request["pins"]["source_provider_digest"] == reviewed.plugin_digests["seraph.source-extraction.v1"]

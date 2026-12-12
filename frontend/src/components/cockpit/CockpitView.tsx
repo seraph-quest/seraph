@@ -2623,26 +2623,28 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
         onClose={() => closeWindowPane("inspector_pane")}
       >
         <section className="cockpit-panel cockpit-panel--embedded">
-          <InspectorPane
-            wfRuns={wfRuns}
-            approvals={approvals}
-            studio={studio}
-            capActions={capActions}
-            cockpitData={cockpitData}
-            artifactActions={artifactActions}
-            artifactLineage={artifactLineage}
-            selectedInspector={selectedInspector}
-            setSelectedInspector={setSelectedInspector}
-            feedbackState={feedbackState}
-            partialReceiptElement={partialReceiptElement}
-            renderWorkflowCheckpointControls={renderWorkflowCheckpointControls}
-            renderWorkflowRecoveryControls={renderWorkflowRecoveryControls}
-            queueComposerDraft={queueComposerDraft}
-            queueArtifactWorkflowDraft={queueArtifactWorkflowDraft}
-            openThread={openThread}
-            interventionsForWorkflow={interventionsForWorkflow}
-            setSettingsPanelOpen={setSettingsPanelOpen}
-          />
+          <div className="cockpit-feed">
+            <InspectorPane
+              wfRuns={wfRuns}
+              approvals={approvals}
+              studio={studio}
+              capActions={capActions}
+              cockpitData={cockpitData}
+              artifactActions={artifactActions}
+              artifactLineage={artifactLineage}
+              selectedInspector={selectedInspector}
+              setSelectedInspector={setSelectedInspector}
+              feedbackState={feedbackState}
+              partialReceiptElement={partialReceiptElement}
+              renderWorkflowCheckpointControls={renderWorkflowCheckpointControls}
+              renderWorkflowRecoveryControls={renderWorkflowRecoveryControls}
+              queueComposerDraft={queueComposerDraft}
+              queueArtifactWorkflowDraft={queueArtifactWorkflowDraft}
+              openThread={openThread}
+              interventionsForWorkflow={interventionsForWorkflow}
+              setSettingsPanelOpen={setSettingsPanelOpen}
+            />
+          </div>
         </section>
       </CockpitWorkspaceWindow>
     );

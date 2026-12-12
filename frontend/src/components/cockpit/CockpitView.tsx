@@ -13,6 +13,7 @@ import { appEventBus } from "../../lib/appEventBus";
 import { API_URL } from "../../config/constants";
 import { apiFetch } from "../../lib/api";
 import { useOptionalOperatorAuth } from "../auth/OperatorAuthGate";
+import { useCapabilityActions } from "../../hooks/useCapabilityActions";
 import { useExtensionStudio } from "../../hooks/useExtensionStudio";
 import { useAttentionNavigation } from "../../hooks/useAttentionNavigation";
 import { SERAPH_BUILD_ID } from "../../config/release";
@@ -108,7 +109,7 @@ import { ChannelOutputReview } from "./ChannelOutputReview";
 import { ChannelTaskReview } from "./ChannelTaskReview";
 import { partialInspectionKey, partialJobHasExactReceipt, type PartialArtifactInspectionBinding, type PartialArtifactInspectionRequest, type PartialArtifactInspectionReceipt } from "./partialArtifactInspection";
 import { WorkBoardPanel, type WorkBoardArtifactInspectRequest } from "./WorkBoardPanel";
-import { activitySpendBucketLabel, approvalActionLabel, canOpenLedgerThread, formatAge, formatContinuityLabel, formatOperatorMode, formatUsd, isLocalHostExecutionApproval, normalizeRuntimeStatus, normalizeWorkflowRun, buildWorkflowReplayDraft, readActionList, replayBlockCopy, shortIdentifier, storeRuntimeReceipt, workflowResumeDetails } from "./cockpitViewShared";
+import { activitySpendBucketLabel, approvalActionLabel, canOpenLedgerThread, formatAge, formatContinuityLabel, formatUsd, isLocalHostExecutionApproval, normalizeRuntimeStatus, normalizeWorkflowRun, buildWorkflowReplayDraft, readActionList, replayBlockCopy, shortIdentifier, storeRuntimeReceipt, workflowResumeDetails } from "./cockpitViewShared";
 import { OperatorSurfacePane, useLatestCallbacks, useOperatorSurfaceState } from "./OperatorSurfacePane";
 import { GuardianStatePane } from "./GuardianStatePane";
 import { WorkflowTimelinePane } from "./WorkflowTimelinePane";
@@ -127,7 +128,6 @@ import { normalizeExtensionPackagesPayload } from "./extensionStudioModel";
 import { normalizeGuardianMemoryLiveControl, normalizeOperatorGuardianState, normalizeOperatorM8GuardianBrain } from "./guardianStateModel";
 import { normalizeOperatorBenchmarkProof } from "./operatorBenchmarkModel";
 import { compareWorkflowRunsNewestFirst, supportsArtifactRoundtrip, workflowCheckpointActions, workflowFamilyRootIdentity, workflowUpdatedAtMs, type WorkflowCheckpointHistoryEntry, type WorkflowFamilyArtifactOutput, type WorkflowHistoryArtifactEntry, type WorkflowLineageEventEntry } from "./workflowRunHelpers";
-import { isLowRiskBatchCapabilityAction, SUPPORTED_CAPABILITY_ACTION_TYPES } from "./capabilityActionConstants";
 
 import type {
   ObserverState,
@@ -889,6 +889,25 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
     refreshCockpit,
     appendOperatorFeed,
     openApprovalsPane,
+  });
+
+  const capActions = useCapabilityActions({
+    skills,
+    mcpServers,
+    workflows,
+    extensionPackages,
+    catalogItems,
+    starterPacks,
+    toolPolicyMode,
+    mcpPolicyMode,
+    refreshCockpit,
+    appendOperatorFeed,
+    setOperatorStatus,
+    queueComposerDraft,
+    rememberDoctorPlan,
+    workflowRecoveryAuthority,
+    activateStarterPack,
+    handleExtensionLifecycleFailure: studio.handleExtensionLifecycleFailure,
   });
 
   const updateDeepPaneState = useCallback((pane: DeepPaneKey, state: DeepPaneLoadState) => {
@@ -2460,7 +2479,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
           className="cockpit-feedback-button"
           disabled={!authority.allowed}
           aria-label={`Repair step ${failedStep.id} for ${scopeLabel} ${workflow.workflowName}`}
-          onClick={() => void runCapabilityActions(readActionList(failedStep.recoveryActions), `${workflow.workflowName} ${failedStep.id}`, workflow)}
+          onClick={() => void capActions.runCapabilityActions(readActionList(failedStep.recoveryActions), `${workflow.workflowName} ${failedStep.id}`, workflow)}
         >
           Repair Step
         </button>,
@@ -4307,7 +4326,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
         setOperatorStatus(`${runbook.label} drafted to command bar`);
         appendOperatorFeed(`${runbook.label} drafted`, "success");
       } else if (runbook.action) {
-        await runCapabilityAction(runbook.action);
+        await capActions.runCapabilityAction(runbook.action);
       }
     } catch (error) {
       const message = error instanceof Error ? error.message : "Capability preflight failed";
@@ -4337,7 +4356,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
       appendOperatorFeed(`No replay repair actions available for ${workflow.workflowName}`, "failed");
       return;
     }
-    await runCapabilityActions(actions, `${workflow.workflowName} replay`, workflow);
+    await capActions.runCapabilityActions(actions, `${workflow.workflowName} replay`, workflow);
   }
 
   function failedWorkflowStep(workflow: WorkflowRunRecord): WorkflowStepRecord | null {
@@ -4731,366 +4750,6 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
 
   function inspectPrimaryWorkflowEntry() {
     inspectWorkflowRun(primaryWorkflowShortcutTarget());
-  }
-
-  async function toggleWorkflow(workflow: WorkflowInfo, enabled: boolean) {
-    setOperatorStatus(`${enabled ? "Enabling" : "Disabling"} ${workflow.name}...`);
-    try {
-      const response = await apiFetch(`${API_URL}/api/workflows/${workflow.name}`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ enabled }),
-      });
-      if (!response.ok) {
-        setOperatorStatus(`Failed to update ${workflow.name}`);
-        appendOperatorFeed(`Failed to update workflow ${workflow.name}`, "failed");
-        return;
-      }
-      await refreshCockpit();
-      setOperatorStatus(`${workflow.name} ${enabled ? "enabled" : "disabled"}`);
-      appendOperatorFeed(`${workflow.name} ${enabled ? "enabled" : "disabled"}`, "success");
-    } catch {
-      setOperatorStatus(`Failed to update ${workflow.name}`);
-      appendOperatorFeed(`Failed to update workflow ${workflow.name}`, "failed");
-    }
-  }
-
-  async function installCatalogItem(item: CatalogItemInfo) {
-    setOperatorStatus(`Installing ${item.name}...`);
-    rememberDoctorPlan({
-      label: item.name,
-      source: `catalog ${item.type}`,
-      availability: item.installed ? "installed" : "missing",
-      blockingReasons: item.missing_tools?.length ? [`missing tools: ${item.missing_tools.join(", ")}`] : [],
-      autorepairActions: [],
-      recommendedActions: item.recommended_actions ?? [],
-      manualActions: item.recommended_actions ?? [],
-      appliedActions: [],
-      command: null,
-      riskLevel: null,
-      executionBoundaries: [],
-    });
-    try {
-      const identifier = item.catalog_id ?? item.name;
-      const response = await apiFetch(`${API_URL}/api/catalog/install/${encodeURIComponent(identifier)}`, {
-        method: "POST",
-      });
-      const payload = await response.json().catch(() => null);
-      if (!response.ok) {
-        setOperatorStatus(payload?.detail || `Failed to install ${item.name}`);
-        appendOperatorFeed(`Failed to install ${item.name}`, "failed");
-        return;
-      }
-      await refreshCockpit();
-      setOperatorStatus(`${item.name} installed`);
-      appendOperatorFeed(`${item.name} installed`, "success");
-    } catch {
-      setOperatorStatus(`Failed to install ${item.name}`);
-      appendOperatorFeed(`Failed to install ${item.name}`, "failed");
-    }
-  }
-
-  async function sendTestNativeNotification() {
-    setOperatorStatus("Sending native notification test...");
-    try {
-      const response = await apiFetch(`${API_URL}/api/observer/notifications/test`, {
-        method: "POST",
-      });
-      const payload = await response.json().catch(() => null);
-      if (!response.ok) {
-        setOperatorStatus(payload?.detail || "Failed to send native test notification");
-        appendOperatorFeed("Failed to send native test notification", "failed");
-        return;
-      }
-      await refreshCockpit();
-      setOperatorStatus(`Queued native test: ${payload?.title ?? "Seraph test notification"}`);
-      appendOperatorFeed("Queued native test notification", "success");
-    } catch {
-      setOperatorStatus("Failed to send native test notification");
-      appendOperatorFeed("Failed to send native test notification", "failed");
-    }
-  }
-
-  async function runCapabilityActions(
-    actions: CapabilityAction[],
-    label: string,
-    workflow?: WorkflowRunRecord | null,
-  ) {
-    if (workflow) {
-      const authority = workflowRecoveryAuthority(workflow);
-      if (!authority.allowed) {
-        setOperatorStatus(`Workflow repair blocked ${label}: ${authority.reason}.`);
-        return;
-      }
-    }
-    const allowedActions = actions.filter((action) => SUPPORTED_CAPABILITY_ACTION_TYPES.has(action.type));
-    if (allowedActions.length === 0) {
-      setOperatorStatus(`No safe repair actions available for ${label}`);
-      appendOperatorFeed(`No safe repair actions available for ${label}`, "failed");
-      return;
-    }
-    const requiresStepByStepExecution = (
-      allowedActions.length > 1
-      && allowedActions.some((action) => !isLowRiskBatchCapabilityAction(action))
-    );
-    if (requiresStepByStepExecution) {
-      const actionSummary = allowedActions.map((action) => formatCapabilityAction(action)).join(" · ");
-      setOperatorStatus(`${label} requires step-by-step execution`);
-      appendOperatorFeed(
-        `${label} requires step-by-step execution: ${actionSummary}`,
-        "info",
-      );
-      return;
-    }
-    setOperatorStatus(`Repairing ${label}...`);
-    let completed = true;
-    for (const action of allowedActions) {
-      const result = await runCapabilityAction(action);
-      completed = completed && result;
-    }
-    if (!completed) {
-      return;
-    }
-    setOperatorStatus(`${label} repair sequence applied`);
-    appendOperatorFeed(`${label} repair sequence applied`, "success");
-  }
-
-  async function runCapabilityAction(action: CapabilityAction | null | undefined): Promise<boolean> {
-    if (!action) return false;
-    switch (action.type) {
-      case "enable_extension":
-        if (action.name) return enableExtensionPackage(action.name, typeof action.target === "string" ? action.target : undefined);
-        return false;
-      case "toggle_skill": {
-        const skill = skills.find((item) => item.name === action.name);
-        if (skill) await toggleSkill(skill);
-        return true;
-      }
-      case "toggle_workflow": {
-        const workflow = workflows.find((item) => item.name === action.name);
-        if (workflow) await toggleWorkflow(workflow, Boolean(action.enabled));
-        return true;
-      }
-      case "toggle_mcp_server": {
-        const server = mcpServers.find((item) => item.name === action.name);
-        if (server) await toggleMcpServer(server);
-        return true;
-      }
-      case "test_mcp_server": {
-        const server = mcpServers.find((item) => item.name === action.name);
-        if (server) await testMcpServer(server);
-        return true;
-      }
-      case "test_native_notification":
-        await sendTestNativeNotification();
-        return true;
-      case "set_tool_policy":
-        if (action.mode === "safe" || action.mode === "balanced" || action.mode === "full") {
-          await updateToolPolicy(action.mode);
-        }
-        return true;
-      case "set_mcp_policy":
-        if (action.mode === "disabled" || action.mode === "approval" || action.mode === "full") {
-          await updateMcpPolicy(action.mode);
-        }
-        return true;
-      case "install_catalog_item": {
-        const item = catalogItems.find((entry) => entry.name === action.name || entry.catalog_id === action.name);
-        if (item) await installCatalogItem(item);
-        return true;
-      }
-      case "activate_starter_pack": {
-        const pack = starterPacks.find((entry) => entry.name === action.name);
-        if (pack) await activateStarterPack(pack);
-        return true;
-      }
-      case "draft_workflow": {
-        const workflow = workflows.find((entry) => entry.name === action.name);
-        if (workflow) queueComposerDraft(buildWorkflowDraft(workflow));
-        return true;
-      }
-      case "open_settings":
-        setSettingsPanelOpen(true);
-        return true;
-      default:
-        return false;
-    }
-  }
-
-  async function updateToolPolicy(mode: ToolPolicyMode) {
-    if (toolPolicyMode === mode) return;
-    setOperatorStatus(`Setting tool policy to ${formatOperatorMode(mode)}...`);
-    try {
-      const response = await apiFetch(`${API_URL}/api/settings/tool-policy-mode`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ mode }),
-      });
-      if (!response.ok) {
-        setOperatorStatus("Failed to update tool policy");
-        appendOperatorFeed("Failed to update tool policy", "failed");
-        return;
-      }
-      await refreshCockpit();
-      setOperatorStatus(`Tool policy set to ${formatOperatorMode(mode)}`);
-      appendOperatorFeed(`Tool policy set to ${formatOperatorMode(mode)}`, "success");
-    } catch {
-      setOperatorStatus("Failed to update tool policy");
-      appendOperatorFeed("Failed to update tool policy", "failed");
-    }
-  }
-
-  async function updateMcpPolicy(mode: McpPolicyMode) {
-    if (mcpPolicyMode === mode) return;
-    setOperatorStatus(`Setting MCP policy to ${formatOperatorMode(mode)}...`);
-    try {
-      const response = await apiFetch(`${API_URL}/api/settings/mcp-policy-mode`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ mode }),
-      });
-      if (!response.ok) {
-        setOperatorStatus("Failed to update MCP policy");
-        appendOperatorFeed("Failed to update MCP policy", "failed");
-        return;
-      }
-      await refreshCockpit();
-      setOperatorStatus(`MCP policy set to ${formatOperatorMode(mode)}`);
-      appendOperatorFeed(`MCP policy set to ${formatOperatorMode(mode)}`, "success");
-    } catch {
-      setOperatorStatus("Failed to update MCP policy");
-      appendOperatorFeed("Failed to update MCP policy", "failed");
-    }
-  }
-
-  async function toggleSkill(skill: SkillInfo) {
-    setOperatorStatus(`${skill.enabled ? "Disabling" : "Enabling"} ${skill.name}...`);
-    try {
-      const response = await apiFetch(`${API_URL}/api/skills/${skill.name}`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ enabled: !skill.enabled }),
-      });
-      if (!response.ok) {
-        setOperatorStatus(`Failed to update ${skill.name}`);
-        appendOperatorFeed(`Failed to update skill ${skill.name}`, "failed");
-        return;
-      }
-      await refreshCockpit();
-      setOperatorStatus(`${skill.name} ${skill.enabled ? "disabled" : "enabled"}`);
-      appendOperatorFeed(`${skill.name} ${skill.enabled ? "disabled" : "enabled"}`, "success");
-    } catch {
-      setOperatorStatus(`Failed to update ${skill.name}`);
-      appendOperatorFeed(`Failed to update skill ${skill.name}`, "failed");
-    }
-  }
-
-  async function enableExtensionPackage(extensionId: string, displayName?: string): Promise<boolean> {
-    const extensionPackage = extensionPackages.find((item) => item.id === extensionId);
-    const label = displayName ?? extensionPackage?.display_name ?? extensionId;
-    setOperatorStatus(`Enabling ${label}...`);
-    try {
-      const response = await apiFetch(`${API_URL}/api/extensions/${encodeURIComponent(extensionId)}/enable`, {
-        method: "POST",
-      });
-      const payload = await response.json().catch(() => null);
-      if (!response.ok) {
-        const approvalHandled = await studio.handleExtensionLifecycleFailure(
-          payload,
-          `Failed to enable ${label}`,
-          setOperatorStatus,
-        );
-        if (!approvalHandled) {
-          appendOperatorFeed(`Failed to enable extension ${label}`, "failed");
-        }
-        return false;
-      }
-      await refreshCockpit();
-      setOperatorStatus(`${label} enabled`);
-      appendOperatorFeed(`${label} enabled`, "success");
-      return true;
-    } catch {
-      setOperatorStatus(`Failed to enable ${label}`);
-      appendOperatorFeed(`Failed to enable extension ${label}`, "failed");
-      return false;
-    }
-  }
-
-  async function toggleMcpServer(server: McpServerInfo) {
-    setOperatorStatus(`${server.enabled ? "Disabling" : "Enabling"} ${server.name}...`);
-    try {
-      const packagedServer = server.source === "extension" && !!server.extension_id && !!server.extension_reference;
-      const response = await apiFetch(
-        packagedServer
-          ? `${API_URL}/api/extensions/${encodeURIComponent(server.extension_id ?? "")}/connectors/enabled`
-          : `${API_URL}/api/mcp/servers/${server.name}`,
-        packagedServer
-          ? {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ reference: server.extension_reference, enabled: !server.enabled }),
-          }
-          : {
-            method: "PUT",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ enabled: !server.enabled }),
-          },
-      );
-      const payload = await response.json().catch(() => null);
-      if (!response.ok) {
-        const approvalHandled = await studio.handleExtensionLifecycleFailure(
-          payload,
-          `Failed to update ${server.name}`,
-          setOperatorStatus,
-        );
-        if (!approvalHandled) {
-          appendOperatorFeed(`Failed to update MCP ${server.name}`, "failed");
-        }
-        return;
-      }
-      await refreshCockpit();
-      setOperatorStatus(`${server.name} ${server.enabled ? "disabled" : "enabled"}`);
-      appendOperatorFeed(`${server.name} ${server.enabled ? "disabled" : "enabled"}`, "success");
-    } catch {
-      setOperatorStatus(`Failed to update ${server.name}`);
-      appendOperatorFeed(`Failed to update MCP ${server.name}`, "failed");
-    }
-  }
-
-  async function testMcpServer(server: McpServerInfo) {
-    setOperatorStatus(`Testing ${server.name}...`);
-    try {
-      const packagedServer = server.source === "extension" && !!server.extension_id && !!server.extension_reference;
-      const response = await apiFetch(
-        packagedServer
-          ? `${API_URL}/api/extensions/${encodeURIComponent(server.extension_id ?? "")}/connectors/test`
-          : `${API_URL}/api/mcp/servers/${server.name}/test`,
-        packagedServer
-          ? {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ reference: server.extension_reference }),
-          }
-          : { method: "POST" },
-      );
-      const payload = await response.json();
-      if (!response.ok) {
-        setOperatorStatus(payload.detail || `${server.name} test failed`);
-        appendOperatorFeed(`${server.name} test failed`, "failed");
-        return;
-      }
-      if (payload.status === "ok") {
-        setOperatorStatus(`${server.name}: OK — ${payload.tool_count} tools`);
-        appendOperatorFeed(`${server.name}: OK — ${payload.tool_count} tools`, "success");
-      } else {
-        setOperatorStatus(payload.message || `${server.name}: ${payload.status}`);
-        appendOperatorFeed(`${server.name}: ${payload.status}`, "info");
-      }
-      await refreshCockpit();
-    } catch {
-      setOperatorStatus(`${server.name}: connection failed`);
-      appendOperatorFeed(`${server.name}: connection failed`, "failed");
-    }
   }
 
   function renderInspectorWindow() {
@@ -5543,7 +5202,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
             onApprovalDecision={handleApprovalDecision}
             approvalActionDisabled={approvalActionDisabled}
             onQueueWorkflowStepContext={queueWorkflowStepContext}
-            onRunCapabilityActions={runCapabilityActions}
+            onRunCapabilityActions={capActions.runCapabilityActions}
           />
         )}
         {selectedInspector.kind === "workflow" && selectedWorkflow && (() => {
@@ -6136,7 +5795,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
                     <button
                       className="cockpit-feedback-button"
                       aria-label={`Repair ${entry.scopeLabel} lineage event ${entry.failureStep.id}`}
-                      onClick={() => void runCapabilityActions(readActionList(entry.failureStep?.recoveryActions), `${entry.sourceWorkflow.workflowName} ${entry.failureStep?.id}`, entry.sourceWorkflow)}
+                      onClick={() => void capActions.runCapabilityActions(readActionList(entry.failureStep?.recoveryActions), `${entry.sourceWorkflow.workflowName} ${entry.failureStep?.id}`, entry.sourceWorkflow)}
                     >
                       Repair
                     </button>
@@ -6187,7 +5846,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
               <button
                 className="cockpit-feedback-button"
                 onClick={() =>
-                  void runCapabilityActions(
+                  void capActions.runCapabilityActions(
                     selectedInspector.entity.details.recommended_actions as CapabilityAction[],
                     selectedInspector.entity.name,
                   )
@@ -6563,7 +6222,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
     inspectOperatorWorkflowEntry,
     inspectWorkflowBestContinuation,
     inspectWorkflowRun,
-    installCatalogItem,
+    installCatalogItem: capActions.installCatalogItem,
     loadBenchmarkProof,
     loadGuardianMemory,
     markDeepPaneLoaded,
@@ -6584,15 +6243,15 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
     queueWorkflowStepContext,
     refreshCockpit,
     repairWorkflowReplay,
-    runCapabilityAction,
-    runCapabilityActions,
-    sendTestNativeNotification,
-    testMcpServer,
-    toggleMcpServer,
-    toggleSkill,
+    runCapabilityAction: capActions.runCapabilityAction,
+    runCapabilityActions: capActions.runCapabilityActions,
+    sendTestNativeNotification: capActions.sendTestNativeNotification,
+    testMcpServer: capActions.testMcpServer,
+    toggleMcpServer: capActions.toggleMcpServer,
+    toggleSkill: capActions.toggleSkill,
     updateDeepPaneState,
-    updateMcpPolicy,
-    updateToolPolicy,
+    updateMcpPolicy: capActions.updateMcpPolicy,
+    updateToolPolicy: capActions.updateToolPolicy,
   });
   const operatorSurfaceApprovalActionDisabled = useCallback(approvalActionDisabled, [approvalLoadState, approvalState, operatorAuth]);
   const operatorSurfaceFailedWorkflowStep = useCallback(failedWorkflowStep, []);
@@ -6639,7 +6298,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
     queueWorkflowOutputContext,
     queueWorkflowStepContext,
     repairWorkflowReplay,
-    runCapabilityActions,
+    runCapabilityActions: capActions.runCapabilityActions,
   });
   const workflowTimelineApprovalForWorkflow = useCallback(approvalForWorkflow, [operatorAuth, pendingApprovals]);
   const workflowTimelineRecoveryAuthority = useCallback(workflowRecoveryAuthority, [activeGoalsForCockpit, approvalLoadState, currentGoal, currentGoalLoop, latestGoalReceipt, operatorAuth, pendingApprovals, workflowRunById, workflowRunByIdentity]);
@@ -7519,7 +7178,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
                         {actionTarget.recommended_actions?.length ? (
                           <button
                             className="cockpit-feedback-button"
-                            onClick={() => void runCapabilityActions(actionTarget.recommended_actions ?? [], actionTarget.title, actionTargetWorkflow)}
+                            onClick={() => void capActions.runCapabilityActions(actionTarget.recommended_actions ?? [], actionTarget.title, actionTargetWorkflow)}
                           >
                             Repair
                           </button>
@@ -8331,7 +7990,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
           studio={studio}
           extensionPackages={extensionPackages}
           queueComposerDraft={queueComposerDraft}
-          runCapabilityActions={runCapabilityActions}
+          runCapabilityActions={capActions.runCapabilityActions}
         />
       )}
       {paletteOpen && (
@@ -8350,7 +8009,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
           catalogItems={catalogItems}
           executeRunbook={executeRunbook}
           queueComposerDraft={queueComposerDraft}
-          runCapabilityAction={runCapabilityAction}
+          runCapabilityAction={capActions.runCapabilityAction}
         />
       )}
 

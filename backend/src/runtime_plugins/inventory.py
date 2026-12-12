@@ -686,8 +686,14 @@ OWNERS = (*OWNERS,
     *_owned("seraph.coach.v1", "seraph-coach", {
         f"{_LS}coach_seam.begin]": "lifespan_step",
         f"{_LS}coach_seam.attach]": "lifespan_step",
-        "src.runtime_plugins.coach_seam:CoachSeam._purge_trash": "background_task",
-        f"{_LS}coach_seam.detach]": "lifespan_step"}),
+        f"{_LS}coach_seam.detach]": "lifespan_step",
+        "src.api.coach:router": "router",
+        "src.coach.journal:CoachJournalProvider.import_keel_file": "background_task thread",
+        "src.coach.native_tools:complete_own_server_step": "background_task thread",
+        # Both Coach installers (Trash retention and the #1476 check-ins)
+        # delegate to this helper, which performs the add_job call; the
+        # delegating wrappers are not scanned separately.
+        "src.scheduler.engine:_install_coach_job": "scheduler_job"}),
 )
 
 GAPS: tuple[Gap, ...] = ()

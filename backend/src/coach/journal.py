@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import hmac
 import json
 import re
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from threading import Event
@@ -22,9 +23,21 @@ from sqlalchemy.orm import aliased, load_only
 from config.settings import settings
 from src.auth.ownership import require_current_operator_identity
 from src.auth.service import AuthenticatedOperator
+from src.coach.conversation_contracts import (
+    CoachMessage, CoachProposal, CoachProposalBinding, CoachTurnAdoption, CoachTurnContext, CoachTurnInput, CoachTurnResult,
+    StoredCoachProposal, StoredCoachTurn, canonical_digest,
+)
+from src.coach.conversation_modes import CoachMode, record_opening_mode, resolve_mode
+from src.coach.reply_limits import ReplyLimiter
+from src.coach.opening_actions import operator_opening
+from src.coach.checkin_delivery import (
+    HELD_TYPE, CockpitCheckinClaim, CockpitHandoff, answer_exists, finish_cockpit_claim, held_id, paired_correlation, prepare_held, settle_held,
+)
+from src.coach.checkins import CheckinKind, RehearsalCandidate, checkin_answer_day, morning_principle
+from src.coach.rhythm import activity_day
 from src.coach.journal_contracts import (
-    CoachExercise, JournalRecordKind, ManualExerciseInput, PracticeInput, PrincipleOutcomeInput, RecordHistory, RecordInput,
-    RecordUpdate, RecordView, RhythmRule, RhythmSettings, RhythmState, ThreadSummary,
+    CheckinAnswer, CheckinPreferences, CoachExercise, CoachMorningFocus, JournalRecordKind, ManualExerciseInput, PracticeInput, PrincipleOutcomeInput, RecordHistory, RecordInput,
+    RecordUpdate, RecordView, RhythmRule, RhythmSettings, RhythmState, ThreadSummary, ThreadView,
 )
 from src.coach.keel_import import (
     KeelActivity, KeelImportInputError, KeelPractice, KeelPrincipleOutcome, KeelRecord,
@@ -279,27 +292,7 @@ class CoachJournalProvider:
 
     async def create_record(self, operator: AuthenticatedOperator, request: RecordInput) -> RecordView:
         async with self._operator_transaction(operator) as (db, owner):
-            now = int(get_clock().time() * 1000)
-            record = KeelRecord(
-                id=f"coach_{uuid4().hex}",
-                type=request.type,
-                title=request.title,
-                status=request.status,
-                data=_record_data(request),
-                confirmed=0 if request.type in {"principle", "decision", "self_image"} else 1,
-                thread_id=None,
-                due_at=request.due_at,
-                created_at=now,
-                updated_at=now,
-            )
-            stored = CoachJournalItem(
-                owner_identity_id=owner, collection="records", item_key=record.id,
-                document_json=record.model_dump_json(),
-            )
-            db.add(stored)
-            if record.type == "win":
-                _add_activity(db, owner, "win", record.id)
-            return RecordView(record, stored.revision)
+            return _insert_record(db, owner, request)
 
     async def list_records(
         self,
@@ -441,11 +434,177 @@ class CoachJournalProvider:
             return [ThreadSummary(*row) for row in rows]
 
     async def read_thread(self, operator: AuthenticatedOperator, thread_id: str) -> KeelThread | None:
+        view = await self.thread_view(operator, thread_id)
+        return view.thread if view is not None else None
+
+    async def thread_view(self, operator: AuthenticatedOperator, thread_id: str) -> ThreadView | None:
         async with self._operator_transaction(operator) as (db, owner):
             row = await db.get(CoachJournalItem, (owner, "threads", thread_id))
             if row is None or row.deleted_at is not None:
                 return None
-            return KeelThread.model_validate_json(row.document_json)
+            thread = KeelThread.model_validate_json(row.document_json)
+            return ThreadView(await _project_confirmed_records(db, owner, thread), row.revision)
+
+    async def prepare_turn(self, operator: AuthenticatedOperator, request: CoachTurnInput) -> CoachTurnContext:
+        async with self._operator_transaction(operator) as (db, owner):
+            replay = await _turn_replay(db, owner, request)
+            if replay is not None:
+                return CoachTurnContext(replay.mode, (), replay)
+            row = await _current_turn_thread(db, owner, request)
+            thread = KeelThread.model_validate_json(row.document_json) if row is not None else None
+            record = await _opening_record(db, owner, request)
+            mode = resolve_mode(
+                request.text, _thread_mode(thread), record_opening_mode(record.type, record.status) if record else None,
+            ).turn
+            return CoachTurnContext(
+                CoachMode.CAPTURE if request.pain_intensity is not None else mode,
+                _thread_context(thread), about_record_title=record.title if record else None,
+            )
+
+    async def settle_turn(
+        self, operator: AuthenticatedOperator, request: CoachTurnInput, generated_reply: str,
+        proposed_record: RecordInput | None = None,
+    ) -> CoachTurnResult:
+        """Adopt only the final validated reply and private pending proposal."""
+        async with self._operator_transaction(operator) as (db, owner):
+            return await self._settle_turn_in_db(db, owner, operator, request, generated_reply, proposed_record)
+
+    async def adopt_fenced_turn(
+        self, db: AsyncSession, operator: AuthenticatedOperator, adoption: CoachTurnAdoption,
+    ) -> CoachTurnResult:
+        """Use the existing Cordis turn writer and commit with its job fence."""
+        self._require_active()
+        if await require_current(db) != self.activation:
+            raise CoachImportConflict("coach_owner_changed")
+        owner = await _current_owner(db, operator)
+        return await self._settle_turn_in_db(
+            db, owner, operator, adoption.request, adoption.generated_reply, adoption.proposed_record,
+            authorized_opening=adoption.operator_opening,
+        )
+
+    async def _settle_turn_in_db(
+        self, db: AsyncSession, owner: str, operator: AuthenticatedOperator, request: CoachTurnInput,
+        generated_reply: str, proposed_record: RecordInput | None, *, authorized_opening: bool = False,
+    ) -> CoachTurnResult:
+        replay = await _turn_replay(db, owner, request)
+        if replay is not None:
+            return replay
+        row = await _current_turn_thread(db, owner, request)
+        thread = KeelThread.model_validate_json(row.document_json) if row is not None else None
+        record = await _opening_record(db, owner, request)
+        mode = resolve_mode(
+            request.text, _thread_mode(thread), record_opening_mode(record.type, record.status) if record else None,
+        )
+        limiter = ReplyLimiter()
+        limiter.feed(generated_reply)
+        reply = limiter.finish()
+        messages = _thread_messages(thread)
+        if any(message.get("id") in (request.message_id, f"reply-{request.message_id}") for message in messages):
+            raise CoachImportConflict("coach_turn_message_id_conflict")
+        for identity, role, content in (
+            (request.message_id, "user", request.text),
+            (f"reply-{request.message_id}", "assistant", reply),
+        ):
+            messages.append({"id": identity, "role": role, "parts": [{"type": "text", "text": content}]})
+        transcript = json.dumps(messages, ensure_ascii=False, separators=(",", ":"))
+        if len(transcript.encode()) > 1_048_576:
+            raise CoachImportConflict("coach_conversation_full")
+        now = int(get_clock().time() * 1000)
+        revision = request.expected_revision + 1
+        if row is None:
+            new = KeelThread(
+                id=request.thread_id, title=request.text.strip()[:64] or "Coach conversation",
+                messages=transcript, mode=mode.sticky, created_at=now, updated_at=now,
+                about_record=record.id if record else None,
+            )
+            row = CoachJournalItem(
+                owner_identity_id=owner, collection="threads", item_key=request.thread_id,
+                document_json=new.model_dump_json(),
+            )
+            db.add(row)
+        else:
+            row.document_json = thread.model_copy(update={
+                "messages": transcript, "mode": mode.sticky, "updated_at": now,
+            }).model_dump_json()
+            row.revision = revision
+        saved_record_id = None
+        if authorized_opening:
+            opening = operator_opening(request, mode.turn)
+            if opening is None or opening.reply != reply or proposed_record is not None:
+                raise CoachImportConflict("coach_opening_action_changed")
+            saved = _insert_record(db, owner, opening.record, thread_id=request.thread_id)
+            saved_record_id = saved.record.id
+            messages[-1]["parts"].append({"type": "coach-record", "record_id": saved_record_id})
+            updated = KeelThread.model_validate_json(row.document_json).model_copy(update={
+                "messages": json.dumps(messages, ensure_ascii=False, separators=(",", ":")),
+            })
+            row.document_json = updated.model_dump_json()
+        confirmation = None
+        request_digest = canonical_digest(request.model_dump(mode="json"))
+        if proposed_record is not None:
+            if len(proposed_record.title.encode()) + len(_record_data(proposed_record).encode()) > 65_536:
+                raise CoachImportConflict("coach_proposal_too_large")
+            binding = CoachProposalBinding(
+                proposal_id=f"coach_{uuid4().hex}", thread_id=request.thread_id, thread_revision=revision,
+                message_id=request.message_id, message_digest=request_digest,
+                session_id=operator.session_id, principal_id=operator.principal.principal_id,
+                owner_epoch=self.activation.epoch, composition_digest=self.activation.composition_digest,
+                record=proposed_record,
+            )
+            db.add(CoachJournalItem(
+                owner_identity_id=owner, collection="conversation_proposals", item_key=binding.proposal_id,
+                document_json=StoredCoachProposal(binding=binding).model_dump_json(),
+            ))
+            confirmation = CoachProposal(
+                proposal_id=binding.proposal_id, confirmation_digest=binding.digest(), record=proposed_record,
+            )
+        result = CoachTurnResult(
+            thread_id=request.thread_id, revision=revision, mode=mode.sticky,
+            message_id=request.message_id, reply=reply, proposal=confirmation, record_id=saved_record_id,
+        )
+        db.add(CoachJournalItem(
+            owner_identity_id=owner, collection="conversation_turns", item_key=_message_key(request.thread_id, request.message_id),
+            document_json=StoredCoachTurn(request_digest=request_digest, result=result).model_dump_json(),
+        ))
+        return result
+
+    async def confirm_proposal(
+        self, operator: AuthenticatedOperator, proposal_id: str, confirmation_digest: str,
+    ) -> RecordView:
+        async with self._operator_transaction(operator) as (db, owner):
+            row = await db.get(CoachJournalItem, (owner, "conversation_proposals", proposal_id))
+            if row is None or row.deleted_at is not None:
+                raise CoachImportConflict("coach_proposal_not_current")
+            stored = StoredCoachProposal.model_validate_json(row.document_json)
+            binding = stored.binding
+            if (
+                binding.proposal_id != proposal_id
+                or not hmac.compare_digest(binding.digest(), confirmation_digest)
+                or binding.principal_id != operator.principal.principal_id
+                or binding.session_id != operator.session_id
+                or binding.owner_epoch != self.activation.epoch
+                or binding.composition_digest != self.activation.composition_digest
+            ):
+                raise CoachImportConflict("coach_proposal_confirmation_changed")
+            if stored.record_id is not None:
+                recorded = await db.get(CoachJournalItem, (owner, "records", stored.record_id))
+                if recorded is None or recorded.deleted_at is not None or recorded.revision != 1:
+                    raise CoachImportConflict("coach_proposal_already_consumed")
+                return RecordView(KeelRecord.model_validate_json(recorded.document_json), recorded.revision)
+            thread = await db.get(CoachJournalItem, (owner, "threads", binding.thread_id))
+            turn = await db.get(CoachJournalItem, (owner, "conversation_turns", _message_key(
+                binding.thread_id, binding.message_id,
+            )))
+            if (
+                thread is None or thread.deleted_at is not None or thread.revision != binding.thread_revision
+                or turn is None or turn.deleted_at is not None
+                or StoredCoachTurn.model_validate_json(turn.document_json).request_digest != binding.message_digest
+            ):
+                raise CoachImportConflict("coach_proposal_source_changed")
+            result = _insert_record(db, owner, binding.record, thread_id=binding.thread_id)
+            row.document_json = stored.model_copy(update={"record_id": result.record.id}).model_dump_json()
+            row.revision += 1
+            return result
 
     async def activity_between(self, operator: AuthenticatedOperator, start: date, end: date) -> list[KeelActivity]:
         if end < start:
@@ -477,6 +636,200 @@ class CoachJournalProvider:
     ) -> KeelActivity:
         async with self._operator_transaction(operator) as (db, owner):
             return _add_activity(db, owner, request.exercise)
+
+    async def checkin_preferences(self, operator: AuthenticatedOperator) -> CheckinPreferences:
+        async with self._operator_transaction(operator) as (db, owner):
+            row = await db.get(CoachJournalItem, (owner, "settings", "checkin_preferences"))
+            return CheckinPreferences.model_validate_json(row.document_json) if row is not None else CheckinPreferences()
+
+    async def set_checkin_preferences(
+        self, operator: AuthenticatedOperator, preferences: CheckinPreferences,
+    ) -> CheckinPreferences:
+        async with self._operator_transaction(operator) as (db, owner):
+            row = await db.get(CoachJournalItem, (owner, "settings", "checkin_preferences"))
+            if row is None:
+                db.add(CoachJournalItem(
+                    owner_identity_id=owner, collection="settings", item_key="checkin_preferences",
+                    document_json=preferences.model_dump_json(),
+                ))
+            else:
+                row.document_json = preferences.model_dump_json()
+                row.revision += 1
+            return preferences
+
+    async def checkin_answer(
+        self, operator: AuthenticatedOperator, kind: CheckinKind, *, record: bool = False,
+    ) -> CheckinAnswer:
+        """Read or idempotently answer the current activity day without crossing owner scope."""
+        async with self._operator_transaction(operator) as (db, owner):
+            local_at = get_clock().now(_journal_zone())
+            day = checkin_answer_day(kind, local_at)
+            key = f"checkin:{kind.value}:{day.isoformat()}"
+            answered = await answer_exists(db, owner, kind, day)
+            if record and not answered:
+                activity = _add_activity(db, owner, kind.value, local_at=local_at)
+                db.add(CoachJournalItem(
+                    owner_identity_id=owner, collection="checkin_answers", item_key=key,
+                    document_json=activity.model_dump_json(),
+                ))
+            return CheckinAnswer(kind, day, answered or record)
+
+    async def stage_held_checkins(self) -> None:
+        self._require_active()
+        tick = current_tick()
+        if tick is None or tick.domain != SCHEDULER_DOMAIN:
+            raise LifecycleBlocked("coach_checkins_scheduler_tick_required")
+        async with get_session() as db:
+            await db.execute(text("BEGIN IMMEDIATE"))
+            activation = await require_current(db)
+            await assert_tick_fence(db)
+            rows = (await db.execute(
+                select(CoachJournalItem)
+                .join(OperatorIdentity, OperatorIdentity.id == CoachJournalItem.owner_identity_id)
+                .where(CoachJournalItem.collection == "settings",
+                       CoachJournalItem.item_key == "checkin_preferences",
+                       OperatorIdentity.revoked_at.is_(None))
+            )).scalars()
+            local_now = get_clock().now(_journal_zone())
+            for row in rows:
+                preferences = CheckinPreferences.model_validate_json(row.document_json)
+                for kind in CheckinKind:
+                    await prepare_held(db, row.owner_identity_id, kind, local_now, preferences)
+            self._require_active()
+            if await require_current(db) != activation:
+                raise CoachImportConflict("coach_owner_changed")
+            await assert_tick_fence(db)
+
+    async def reserve_held_checkin(
+        self, operator: AuthenticatedOperator,
+    ) -> CockpitCheckinClaim | None:
+        """Hand off one private cockpit reminder from the existing held store."""
+        from src.observer.manager import context_manager
+
+        # No journal read for missing, stale or busy local presence.
+        if not context_manager.held_presence_available():
+            return None
+        async with self._operator_transaction(operator) as (db, owner):
+            row = await db.get(CoachJournalItem, (owner, "settings", "checkin_preferences"))
+            if row is None:
+                return None
+            preferences = CheckinPreferences.model_validate_json(row.document_json)
+            local_now = get_clock().now(_journal_zone())
+            for kind in CheckinKind:
+                plan = await prepare_held(db, owner, kind, local_now, preferences, present=True, stage=False)
+                if plan.eligible and plan.day is not None and context_manager.held_presence_available():
+                    return await settle_held(db, owner, kind, plan.day, cockpit=True)
+            return None
+
+    async def finish_cockpit_checkin(
+        self, operator: AuthenticatedOperator, claim: CockpitCheckinClaim, outcome: CockpitHandoff,
+    ) -> None:
+        async with self._operator_transaction(operator) as (db, owner):
+            await finish_cockpit_claim(db, owner, claim, outcome, get_clock().now(_journal_zone()))
+
+    async def offer_native_checkin(
+        self, operator: AuthenticatedOperator, *, device_id: str, pairing_id: str,
+    ) -> None:
+        """Transfer one staged item to the existing native outbox without consuming it."""
+        from src.approval.runtime import reset_runtime_context, set_runtime_context
+        from src.db.models import NativeNotificationOutbox
+        from src.observer.manager import context_manager
+        from src.observer.native_notification_queue import ACTIVE_STATUSES, NativeNotificationQueue
+
+        principal = operator.principal.principal_id
+
+        def can_offer() -> bool:
+            return (
+                context_manager.held_presence_available()
+                and context_manager.coach_paired_input_is_current(principal, device_id, pairing_id)
+            )
+
+        if not can_offer():
+            return
+        async with self._operator_transaction(operator) as (db, owner):
+            row = await db.get(CoachJournalItem, (owner, "settings", "checkin_preferences"))
+            if row is None:
+                return
+            preferences = CheckinPreferences.model_validate_json(row.document_json)
+            local_now = get_clock().now(_journal_zone())
+            for kind in CheckinKind:
+                plan = await prepare_held(db, owner, kind, local_now, preferences, present=True, stage=False)
+                if not plan.eligible or plan.day is None:
+                    continue
+                work_id = held_id(owner, kind)
+                correlation = paired_correlation(plan.day, pairing_id)
+                versions, active = (await db.execute(
+                    select(func.count(NativeNotificationOutbox.id),
+                           func.count(NativeNotificationOutbox.id).filter(NativeNotificationOutbox.status.in_(ACTIVE_STATUSES)))
+                    .where(NativeNotificationOutbox.intervention_type == HELD_TYPE,
+                           NativeNotificationOutbox.causation_id == work_id,
+                           NativeNotificationOutbox.correlation_id == correlation)
+                )).one()
+                if active:
+                    continue
+                if not can_offer():
+                    return
+                # The canonical writer already proved the exact operator binding.
+                # This carries no new tool, model or execution grant across the boundary.
+                tokens = set_runtime_context(None, "high_risk", trust_principal=None)
+                try:
+                    await NativeNotificationQueue(max_attempts=1).enqueue(
+                        intervention_id=None, intervention_type=HELD_TYPE, urgency=1,
+                        title=f"{kind.value.title()} Coach check-in",
+                        body="Your Coach check-in is ready in Seraph.",
+                        owner_principal_id=operator.principal.principal_id,
+                        operator_session_id=operator.session_id, device_id=device_id,
+                        correlation_id=correlation, causation_id=work_id,
+                        idempotency_key=f"{work_id}:{correlation}:{versions}", _db=db,
+                    )
+                finally:
+                    reset_runtime_context(tokens)
+                return
+
+    async def morning_focus(self, operator: AuthenticatedOperator) -> CoachMorningFocus | None:
+        async with self._operator_transaction(operator) as (db, owner):
+            record = aliased(CoachJournalItem)
+            evidence = aliased(CoachJournalItem)
+            rehearsed = (select(func.max(func.json_extract(evidence.document_json, "$.created_at")))
+                .where(evidence.owner_identity_id == owner, evidence.collection == "practice",
+                       func.json_extract(evidence.document_json, "$.kind") == "rehearsal",
+                       func.json_extract(evidence.document_json, "$.record_id") == record.item_key)
+                .scalar_subquery())
+            uses = (select(func.count(evidence.item_key))
+                .where(evidence.owner_identity_id == owner, evidence.collection == "principle_outcomes",
+                       func.json_extract(evidence.document_json, "$.principle_id") == record.item_key)
+                .scalar_subquery())
+            rows = (await db.execute(
+                select(record.document_json, rehearsed, uses)
+                .where(record.owner_identity_id == owner, record.collection == "records",
+                       record.deleted_at.is_(None), func.json_extract(record.document_json, "$.confirmed") == 1,
+                       func.json_extract(record.document_json, "$.type") == "principle",
+                       func.json_extract(record.document_json, "$.status") == "active")
+            )).all()
+            records: dict[str, KeelRecord] = {}
+            candidates = []
+            for raw, last, count in rows:
+                value = KeelRecord.model_validate_json(raw)
+                records[value.id] = value
+                candidates.append(RehearsalCandidate(value.id, True, True, last, count, value.updated_at))
+            selected = morning_principle(candidates)
+            if selected is not None:
+                return CoachMorningFocus(selected, "principle", records[selected].title)
+            fallback = await db.scalar(
+                select(record.document_json)
+                .where(record.owner_identity_id == owner, record.collection == "records",
+                       record.deleted_at.is_(None), func.json_extract(record.document_json, "$.confirmed") == 1,
+                       func.json_extract(record.document_json, "$.type") == "self_image",
+                       func.json_extract(record.document_json, "$.status") != "retired")
+                .order_by(func.json_extract(record.document_json, "$.updated_at").desc(), record.item_key)
+                .limit(1)
+            )
+            if fallback is None:
+                return None
+            value = KeelRecord.model_validate_json(fallback)
+            data = json.loads(value.data)
+            statement = data.get("statement") if isinstance(data, dict) else None
+            return CoachMorningFocus(value.id, "self_image", statement if isinstance(statement, str) else value.title)
 
     async def rhythm(self, operator: AuthenticatedOperator) -> RhythmState:
         async with self._operator_transaction(operator) as (db, owner):
@@ -775,6 +1128,17 @@ async def _remove_trashed_item(db: AsyncSession, row: CoachJournalItem) -> None:
                 & (func.json_extract(CoachJournalItem.document_json, "$.record_id") == row.item_key)
             ),
         ))
+    if row.collection == "threads":
+        await db.execute(delete(CoachJournalItem).where(
+            CoachJournalItem.owner_identity_id == row.owner_identity_id,
+            (
+                (CoachJournalItem.collection == "conversation_proposals")
+                & (func.json_extract(CoachJournalItem.document_json, "$.binding.thread_id") == row.item_key)
+            ) | (
+                (CoachJournalItem.collection == "conversation_turns")
+                & (func.json_extract(CoachJournalItem.document_json, "$.result.thread_id") == row.item_key)
+            ),
+        ))
     await db.delete(row)
 
 
@@ -790,6 +1154,125 @@ async def _trash_retention_days(db: AsyncSession, owner: str) -> int | None:
         return days
     raise CoachImportConflict("coach_trash_retention_invalid")
 
+
+
+def _message_key(thread_id: str, message_id: str) -> str:
+    return canonical_digest({"thread_id": thread_id, "message_id": message_id})
+
+
+async def _turn_replay(db: AsyncSession, owner: str, request: CoachTurnInput) -> CoachTurnResult | None:
+    row = await db.get(CoachJournalItem, (owner, "conversation_turns", _message_key(request.thread_id, request.message_id)))
+    if row is None:
+        return None
+    thread = await db.get(CoachJournalItem, (owner, "threads", request.thread_id))
+    if row.deleted_at is not None or thread is None or thread.deleted_at is not None:
+        raise CoachImportConflict("coach_turn_no_longer_current")
+    stored = StoredCoachTurn.model_validate_json(row.document_json)
+    if stored.request_digest != canonical_digest(request.model_dump(mode="json")):
+        raise CoachImportConflict("coach_turn_message_id_conflict")
+    return stored.result
+
+
+async def _current_turn_thread(db: AsyncSession, owner: str, request: CoachTurnInput) -> CoachJournalItem | None:
+    row = await db.get(CoachJournalItem, (owner, "threads", request.thread_id))
+    current = 0 if row is None else row.revision
+    if current != request.expected_revision or (row is not None and row.deleted_at is not None):
+        raise CoachImportConflict("coach_thread_revision_changed")
+    return row
+
+
+
+async def _opening_record(db: AsyncSession, owner: str, request: CoachTurnInput) -> KeelRecord | None:
+    if request.about_record_id is None:
+        return None
+    row = await db.get(CoachJournalItem, (owner, "records", request.about_record_id))
+    if row is None or row.deleted_at is not None or row.revision != request.about_record_revision:
+        raise CoachImportConflict("coach_about_record_changed")
+    return KeelRecord.model_validate_json(row.document_json)
+
+
+async def _project_confirmed_records(db: AsyncSession, owner: str, thread: KeelThread) -> KeelThread:
+    proposal = aliased(CoachJournalItem)
+    record = aliased(CoachJournalItem)
+    links = (await db.execute(
+        select(func.json_extract(proposal.document_json, "$.binding.message_id"), record.item_key)
+        .select_from(proposal)
+        .join(record, (
+            (record.owner_identity_id == proposal.owner_identity_id)
+            & (record.collection == "records")
+            & (record.item_key == func.json_extract(proposal.document_json, "$.record_id"))
+            & (record.deleted_at.is_(None))
+        ))
+        .where(proposal.owner_identity_id == owner, proposal.collection == "conversation_proposals",
+               proposal.deleted_at.is_(None), func.json_extract(proposal.document_json, "$.binding.thread_id") == thread.id)
+    )).all()
+    if not links:
+        return thread
+    by_message = {f"reply-{message_id}": record_id for message_id, record_id in links}
+    messages = _thread_messages(thread)
+    for message in messages:
+        identity, parts = message.get("id"), message.get("parts")
+        if isinstance(identity, str) and identity in by_message and isinstance(parts, list):
+            parts.append({"type": "coach-record", "record_id": by_message[identity]})
+    return thread.model_copy(update={"messages": json.dumps(messages, ensure_ascii=False, separators=(",", ":"))})
+
+def _thread_mode(thread: KeelThread | None) -> CoachMode | None:
+    try:
+        return CoachMode(thread.mode) if thread is not None and thread.mode else None
+    except ValueError:
+        return None
+
+
+def _thread_messages(thread: KeelThread | None) -> list[dict]:
+    if thread is None:
+        return []
+    if len(thread.messages.encode()) > 1_048_576:
+        raise CoachImportConflict("coach_conversation_full")
+    try:
+        messages = json.loads(thread.messages)
+    except (ValueError, RecursionError):
+        raise CoachImportConflict("coach_conversation_invalid") from None
+    if not isinstance(messages, list) or any(not isinstance(message, dict) for message in messages):
+        raise CoachImportConflict("coach_conversation_invalid")
+    return messages
+
+
+def _thread_context(thread: KeelThread | None) -> tuple[CoachMessage, ...]:
+    messages = []
+    remaining = 48_000
+    for message in reversed(_thread_messages(thread)[-40:]):
+        role = message.get("role")
+        parts = message.get("parts")
+        if role not in ("user", "assistant") or not isinstance(parts, list):
+            continue
+        content = "\n".join(
+            part["text"] for part in parts
+            if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str)
+        ).strip()
+        if content:
+            if len(content) > remaining:
+                break
+            messages.append(CoachMessage(role, content))
+            remaining -= len(content)
+    return tuple(reversed(messages))
+
+
+def _insert_record(
+    db: AsyncSession, owner: str, request: RecordInput, *, thread_id: str | None = None,
+) -> RecordView:
+    now = int(get_clock().time() * 1000)
+    record = KeelRecord(
+        id=f"coach_{uuid4().hex}", type=request.type, title=request.title, status=request.status,
+        data=_record_data(request), confirmed=0 if request.type in {"principle", "decision", "self_image"} else 1,
+        thread_id=thread_id, due_at=request.due_at, created_at=now, updated_at=now,
+    )
+    row = CoachJournalItem(
+        owner_identity_id=owner, collection="records", item_key=record.id, document_json=record.model_dump_json(),
+    )
+    db.add(row)
+    if record.type == "win":
+        _add_activity(db, owner, "win", record.id)
+    return RecordView(record, row.revision)
 
 def _record_data(request: RecordInput) -> str:
     try:
@@ -807,11 +1290,11 @@ async def _require_kept_record(db: AsyncSession, owner: str, record_id: str, kin
         raise CoachImportConflict("coach_record_not_eligible")
 
 
-def _add_activity(db: AsyncSession, owner: str, exercise: str, record_id: str | None = None) -> KeelActivity:
-    now = get_clock().now(_journal_zone())
-    assignment = now.date()
-    if exercise in {"evening", "acted_as"} and now.hour < 4:
-        assignment -= timedelta(days=1)
+def _add_activity(
+    db: AsyncSession, owner: str, exercise: str, record_id: str | None = None, *, local_at: datetime | None = None,
+) -> KeelActivity:
+    now = local_at if local_at is not None else get_clock().now(_journal_zone())
+    assignment = activity_day(exercise, now)
     activity = KeelActivity(
         id=f"coach_{uuid4().hex}", exercise=exercise, day=assignment.isoformat(),
         at=int(now.timestamp() * 1000), record_id=record_id, thread_id=None,

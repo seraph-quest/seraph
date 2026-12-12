@@ -82,6 +82,7 @@ async def read_near_response(
     error: Callable[[str], Exception],
     prefix: str,
     method: str = "POST",
+    query: dict[str, str] | None = None,
 ) -> tuple[bytes, Any]:
     """One bounded request to the pinned base; returns raw bytes and headers.
 
@@ -97,7 +98,7 @@ async def read_near_response(
     try:
         async with get_clock().timeout(timeout):
             async with client.stream(method, NEAR_API_BASE + path, content=body,
-                    headers=headers, timeout=timeout) as response:
+                    headers=headers, params=query, timeout=timeout) as response:
                 if response.headers.get("content-encoding", "identity").lower() != "identity":
                     raise error(prefix + "_response_encoding_invalid")
                 if response.status_code != 200:

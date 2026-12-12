@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, time
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
 
-from src.coach.keel_import import KeelPractice, KeelPrincipleOutcome, KeelRecord
+from src.coach.checkins import CheckinKind
+from src.coach.keel_import import KeelPractice, KeelPrincipleOutcome, KeelRecord, KeelThread
 
 
 JournalRecordKind = Literal["pain", "issue", "principle", "decision", "self_image", "win"]
@@ -119,7 +120,41 @@ class ThreadSummary:
     about_record: str | None
 
 
+@dataclass(frozen=True)
+class ThreadView:
+    thread: KeelThread
+    revision: int
+
+
 class ManualExerciseInput(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
     exercise: Literal["quiet_room", "acted_as", "dry_run", "pause", "forgive", "happiness"]
+
+
+class CheckinPreferences(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True, hide_input_in_errors=True)
+
+    morning: time | None = None
+    evening: time | None = None
+
+    @model_validator(mode="after")
+    def local_minutes(self) -> CheckinPreferences:
+        for value in (self.morning, self.evening):
+            if value is not None and (value.tzinfo is not None or value.second or value.microsecond):
+                raise ValueError("check-in times use local hours and minutes")
+        return self
+
+
+@dataclass(frozen=True)
+class CheckinAnswer:
+    kind: CheckinKind
+    day: date
+    answered: bool
+
+
+@dataclass(frozen=True)
+class CoachMorningFocus:
+    record_id: str
+    kind: Literal["principle", "self_image"]
+    title: str

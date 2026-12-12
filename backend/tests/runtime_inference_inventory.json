@@ -132,6 +132,10 @@
    "category": "capability_owned",
    "count": 1
   },
+  "coach/native_tools.py::complete_own_server_step::build_canonical_inference_context": {
+   "category": "agent_turn",
+   "count": 1
+  },
   "evals/harness.py::_eval_provider_fallback_chain::completion_with_fallback_sync": {
    "category": "eval_facade",
    "count": 1

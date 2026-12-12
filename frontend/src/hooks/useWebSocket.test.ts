@@ -142,6 +142,56 @@ describe("onboarding acknowledgement", () => {
   });
 });
 
+describe("Coach check-in reminders", () => {
+  it("announces the server's scoped reminder in the chat panel", async () => {
+    const sockets: TestSocket[] = [];
+    class TestSocket {
+      static OPEN = 1;
+      static CLOSED = 3;
+      readyState = TestSocket.OPEN;
+      onopen: (() => void) | null = null;
+      onmessage: ((event: { data: string }) => void) | null = null;
+      onclose: ((event: { code: number }) => void) | null = null;
+      send() {}
+      close() { this.readyState = TestSocket.CLOSED; }
+      constructor() { sockets.push(this); }
+    }
+
+    const { useChatStore } = await import("../stores/chatStore");
+    const previous = useChatStore.getState();
+    useChatStore.setState({
+      chatPanelOpen: false,
+      messages: [],
+      fetchProfile: vi.fn(async () => {}),
+      fetchToolRegistry: vi.fn(async () => {}),
+      restoreLastSession: vi.fn(async () => {}),
+    });
+    vi.stubGlobal("WebSocket", TestSocket);
+    const { unmount } = renderHook(() => useWebSocket());
+    try {
+      await act(async () => {
+        sockets[0].onopen?.();
+        sockets[0].onmessage?.({ data: JSON.stringify({
+          type: "proactive",
+          intervention_type: "coach_checkin",
+          content: "Your morning Coach check-in is ready.",
+          session_id: "",
+          urgency: 1,
+        }) });
+      });
+      const state = useChatStore.getState();
+      expect(state.chatPanelOpen).toBe(true);
+      expect(state.messages).toEqual([
+        expect.objectContaining({ interventionType: "coach_checkin", content: "Your morning Coach check-in is ready." }),
+      ]);
+    } finally {
+      unmount();
+      useChatStore.setState(previous);
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
 describe("blocked interface close (#1352)", () => {
   it("does not reconnect on its own after a 1013 interface_blocked close; Reconnect opens one connection", async () => {
     vi.useFakeTimers();

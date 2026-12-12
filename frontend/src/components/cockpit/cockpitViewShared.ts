@@ -4,7 +4,7 @@ import { normalizeModelFabricRuntime } from "../../lib/modelFabric";
 import { SERAPH_BUILD_ID } from "../../config/release";
 import type { WorkflowInfo } from "../settings/workflowDraft";
 import type { ArtifactRecord, WorkflowEffectReceiptRecord, WorkflowRunRecord, WorkflowStepRecord, WorkflowTimelineEntry } from "./inspector";
-import type { CapabilityAction, ExtensionCapabilityContract, ExtensionCompatibilityInfo, ExtensionDiagnosticsSummary, ExtensionPackageInfo, McpServerInfo, OperatorEntity, PendingApproval, RuntimeInferenceReadiness, RuntimeStatus, SkillInfo } from "./CockpitView";
+import type { CapabilityAction, ExtensionCapabilityContract, ExtensionCompatibilityInfo, ExtensionDiagnosticsSummary, ExtensionPackageInfo, McpServerInfo, OperatorEntity, PendingApproval, RuntimeInferenceReadiness, RuntimeStatus, SkillInfo } from "./cockpitViewTypes";
 
 export function approvalHasLocalHostPermission(value: Record<string, unknown> | null | undefined): boolean {
   if (!value) return false;

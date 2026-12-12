@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import { WorkflowReceiptStacks, type WorkflowReceiptStacksProps } from "./WorkflowReceiptStacks";
 import { normalizeWorkflowRun } from "./cockpitViewShared";
-import type { CapabilityAction, PendingApproval } from "./CockpitView";
+import type { CapabilityAction, PendingApproval } from "./cockpitViewTypes";
 import type { WorkflowInfo } from "../settings/workflowDraft";
 import type { WorkflowRunRecord } from "./inspector";
 

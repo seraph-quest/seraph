@@ -2,7 +2,7 @@
 // OperatorSurfacePane (#1368). Moved verbatim from CockpitView.tsx.
 import type { WorkflowRunRecord, WorkflowStepRecord } from "./inspector";
 import { formatExtensionCompatibilityLabel, formatExtensionDiagnosticsSummary, shortIdentifier } from "./cockpitViewShared";
-import type { CatalogItemInfo, ExtensionContributionInfo, ExtensionPackageInfo, ExtensionPermissionSummary, MarketplaceFlowInfo, RuntimeStatus } from "./CockpitView";
+import type { CatalogItemInfo, ExtensionContributionInfo, ExtensionPackageInfo, ExtensionPermissionSummary, MarketplaceFlowInfo, RuntimeStatus } from "./cockpitViewTypes";
 
 export interface OperatorControlPlaneRole {
   id: string;

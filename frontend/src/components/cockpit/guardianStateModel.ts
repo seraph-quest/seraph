@@ -1,6 +1,6 @@
 // Guardian state / memory control / M8 brain normalisation (#1516).
 // Moved verbatim from CockpitView.tsx; behaviour is unchanged.
-import type { GuardianMemoryLiveControl, OperatorGuardianState, OperatorM8GuardianBrain, OperatorM8GuardianBrainReceipt } from "./CockpitView";
+import type { GuardianMemoryLiveControl, OperatorGuardianState, OperatorM8GuardianBrain, OperatorM8GuardianBrainReceipt } from "./cockpitViewTypes";
 export function normalizeOperatorGuardianState(value: unknown): OperatorGuardianState | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     return null;

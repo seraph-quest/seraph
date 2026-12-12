@@ -1,6 +1,6 @@
 // Saved operator runbook macros, persisted in localStorage (#1516).
 // Moved verbatim from CockpitView.tsx; behaviour is unchanged.
-import type { RunbookInfo } from "./CockpitView";
+import type { RunbookInfo } from "./cockpitViewTypes";
 export const RUNBOOK_MACROS_KEY = "seraph_operator_runbook_macros";
 
 export function readRunbookMacros(): RunbookInfo[] {

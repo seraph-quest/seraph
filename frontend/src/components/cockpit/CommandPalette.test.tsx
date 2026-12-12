@@ -2,7 +2,7 @@ import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
 import { CommandPalette, type CommandPaletteProps } from "./CommandPalette";
-import type { CapabilityAction, CapabilityRecommendation, RunbookInfo } from "./CockpitView";
+import type { CapabilityAction, CapabilityRecommendation, RunbookInfo } from "./cockpitViewTypes";
 import type { WorkflowInfo } from "../settings/workflowDraft";
 
 function workflowInfo(overrides: Partial<WorkflowInfo> = {}): WorkflowInfo {

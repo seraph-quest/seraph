@@ -3,7 +3,7 @@
 // split out of CockpitView. Behaviour and DOM are unchanged.
 import { approvalActionLabel, formatAge, readActionList, workflowStepSummary } from "./cockpitViewShared";
 import { redactApprovalText } from "./cockpitAuthority";
-import type { CapabilityAction, PendingApproval } from "./CockpitView";
+import type { CapabilityAction, PendingApproval } from "./cockpitViewTypes";
 import type { WorkflowInfo } from "../settings/workflowDraft";
 import type { ArtifactRecord, WorkflowRunRecord, WorkflowStepRecord } from "./inspector";
 

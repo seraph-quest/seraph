@@ -3,7 +3,7 @@ import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { normalizeWorkflowRun } from "./cockpitViewShared";
 import { WorkflowTimelinePane, type WorkflowTimelineActions, type WorkflowTimelinePaneProps } from "./WorkflowTimelinePane";
-import type { ExtensionStudioEntry, PendingApproval } from "./CockpitView";
+import type { ExtensionStudioEntry, PendingApproval } from "./cockpitViewTypes";
 
 const failedRun = normalizeWorkflowRun({
   id: "run-1",

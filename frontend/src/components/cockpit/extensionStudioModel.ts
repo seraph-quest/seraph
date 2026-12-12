@@ -19,7 +19,7 @@ import type {
   ExtensionStudioFileInfo,
   ExtensionToggleTargetInfo,
   OperatorEntity,
-} from "./CockpitView";
+} from "./cockpitViewTypes";
 export function managedFileName(value: unknown): string | null {
   if (typeof value !== "string") return null;
   const trimmed = value.trim();

@@ -3,7 +3,7 @@
 // behaviour and DOM are unchanged.
 import { approvalActionLabel, formatAge, isLocalHostExecutionApproval } from "./cockpitViewShared";
 import { redactApprovalText, type ApprovalLoadState } from "./cockpitAuthority";
-import type { ExactApprovalLoadState, PendingApproval } from "./CockpitView";
+import type { ExactApprovalLoadState, PendingApproval } from "./cockpitViewTypes";
 
 export interface PendingApprovalsPaneProps {
   approvals: PendingApproval[];

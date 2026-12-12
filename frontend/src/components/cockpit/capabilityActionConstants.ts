@@ -1,6 +1,6 @@
 // Capability action type allowlists shared by the cockpit and its surfaces (#1516).
 // Moved verbatim from CockpitView.tsx; behaviour is unchanged.
-import type { CapabilityAction } from "./CockpitView";
+import type { CapabilityAction } from "./cockpitViewTypes";
 export const SUPPORTED_CAPABILITY_ACTION_TYPES = new Set<CapabilityAction["type"]>([
   "enable_extension",
   "toggle_skill",

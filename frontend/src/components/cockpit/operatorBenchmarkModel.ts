@@ -12,7 +12,7 @@ import type {
   OperatorTrustBoundaryBenchmark,
   OperatorUserModelBenchmark,
   OperatorWorkflowEnduranceBenchmark,
-} from "./CockpitView";
+} from "./cockpitViewTypes";
 export function normalizeOperatorBenchmarkProof(value: unknown): OperatorBenchmarkProof | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const record = value as Record<string, unknown>;

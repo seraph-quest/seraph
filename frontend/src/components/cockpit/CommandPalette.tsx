@@ -11,7 +11,7 @@ import type {
   SkillInfo,
   StarterPackInfo,
   ToolInfo,
-} from "./CockpitView";
+} from "./cockpitViewTypes";
 import type { WorkflowInfo } from "../settings/workflowDraft";
 
 export interface CommandPaletteProps {

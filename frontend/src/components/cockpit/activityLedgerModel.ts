@@ -1,8 +1,8 @@
 // Activity ledger grouping, labels and normalisation (#1516).
 // Moved verbatim from CockpitView.tsx; behaviour is unchanged.
 import { activitySpendBucketLabel, formatUsd, readActionList } from "./cockpitViewShared";
-import type { ActivityLedgerCategory, ActivityLedgerEntry, ActivityLedgerFilter, ActivityLedgerGroup, ActivityLedgerGroupChild, ActivityLedgerSummary } from "./CockpitView";
-import type { OperatorEntity } from "./CockpitView";
+import type { ActivityLedgerCategory, ActivityLedgerEntry, ActivityLedgerFilter, ActivityLedgerGroup, ActivityLedgerGroupChild, ActivityLedgerSummary } from "./cockpitViewTypes";
+import type { OperatorEntity } from "./cockpitViewTypes";
 export function activityStatusLabel(value: ActivityLedgerEntry): string {
   return `${value.kind.replace(/_/g, " ")} · ${value.status.replace(/_/g, " ")}`;
 }

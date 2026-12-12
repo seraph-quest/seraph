@@ -11,6 +11,7 @@ import { API_URL } from "../../config/constants";
 import { apiFetch } from "../../lib/api";
 import { useOptionalOperatorAuth } from "../auth/OperatorAuthGate";
 import { useWorkflowRuns } from "../../hooks/useWorkflowRuns";
+import { useArtifactLineage } from "../../hooks/useArtifactLineage";
 import { useCapabilityActions } from "../../hooks/useCapabilityActions";
 import { useExtensionStudio } from "../../hooks/useExtensionStudio";
 import { useGithubFollowthrough } from "../../hooks/useGithubFollowthrough";
@@ -122,7 +123,7 @@ import { COCKPIT_SECTION_LABELS, COCKPIT_WINDOW_HINTS, PENDING_APPROVALS_PAGE, p
 import { readRunbookMacros, writeRunbookMacros } from "./runbookMacros";
 import { normalizeGuardianMemoryLiveControl, normalizeOperatorGuardianState, normalizeOperatorM8GuardianBrain } from "./guardianStateModel";
 import { normalizeOperatorBenchmarkProof } from "./operatorBenchmarkModel";
-import { compareWorkflowRunsNewestFirst, workflowCheckpointActions, workflowFamilyRootIdentity, type WorkflowFamilyArtifactOutput } from "./workflowRunHelpers";
+import { compareWorkflowRunsNewestFirst, workflowCheckpointActions, type WorkflowFamilyArtifactOutput } from "./workflowRunHelpers";
 
 import type {
   ObserverState,
@@ -153,7 +154,6 @@ import type {
   OperatorTriageEntry,
   OperatorEvidenceEntry,
   OperatorWorkflowEntry,
-  ArtifactLineageResolution,
   ToolPolicyMode,
   McpPolicyMode,
   ApprovalMode,
@@ -1587,11 +1587,13 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
   // mutated in place, so keying on that message (not the whole trace) is exact and keeps
   // the entries stable across unrelated chat messages (#1368).
   const latestRecentTrace = recentTrace[0];
+  const artifactLineage = useArtifactLineage({ wfRuns });
+
   const operatorEvidenceEntries = useMemo<OperatorEvidenceEntry[]>(() => {
     const entries: OperatorEvidenceEntry[] = [];
     const latestArtifactEvidence = [...artifacts]
       .sort((left, right) => new Date(right.createdAt).getTime() - new Date(left.createdAt).getTime())
-      .map((artifact) => ({ artifact, lineage: resolveArtifactLineage(artifact) }))[0] ?? null;
+      .map((artifact) => ({ artifact, lineage: artifactLineage.resolveArtifactLineage(artifact) }))[0] ?? null;
     if (latestArtifactEvidence) {
       const { artifact, lineage } = latestArtifactEvidence;
       const workflowWithArtifact = lineage.sourceWorkflow;
@@ -1992,7 +1994,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
     }
     : null), [approvalAuthorityReady, approvalBoundRevision, approvalOutcomeState, approvalScopeLabels, outcomeApproval, outcomeApprovalActionState]);
 
-  const latestArtifactLineage = latestArtifact ? resolveArtifactLineage(latestArtifact) : null;
+  const latestArtifactLineage = latestArtifact ? artifactLineage.resolveArtifactLineage(latestArtifact) : null;
   const artifactSourceMatchesOutcome = Boolean(
     outcomeWorkflow
     && latestArtifactLineage?.sourceWorkflow
@@ -2646,88 +2648,15 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
     queueComposerDraft(`Use the workspace file "${outputPath}" as context for the next action.`);
   }
 
-  function workflowsForArtifactRecord(artifact: ArtifactRecord): WorkflowRunRecord[] {
-    const seen = new Set<string>();
-    return wfRuns.artifactLineageRunsWithArtifacts
-      .map((workflow) => wfRuns.resolveWorkflowRun(workflow))
-      .map((workflow) => {
-        const exactArtifact = workflow.artifacts.some((entry) => entry.id === artifact.id);
-        const sessionPathMatch = workflow.artifacts.some((entry) => (
-          entry.filePath === artifact.filePath
-          && (entry.sessionId ?? workflow.sessionId ?? null) === (artifact.sessionId ?? null)
-        ));
-        const sessionArtifactPathMatch = workflow.artifactPaths.includes(artifact.filePath)
-          && (workflow.sessionId ?? null) === (artifact.sessionId ?? null);
-        const score = exactArtifact ? 3 : sessionPathMatch ? 2 : sessionArtifactPathMatch ? 1 : 0;
-        return { workflow, score };
-      })
-      .filter((entry) => entry.score > 0)
-      .filter((workflow) => {
-        const key = workflow.workflow.runIdentity ?? workflow.workflow.id;
-        if (seen.has(key)) return false;
-        seen.add(key);
-        return true;
-      })
-      .sort((left, right) => right.score - left.score || compareWorkflowRunsNewestFirst(left.workflow, right.workflow))
-      .map((entry) => entry.workflow);
-  }
-
-  function resolveArtifactLineage(artifact: ArtifactRecord | null | undefined): ArtifactLineageResolution {
-    if (!artifact) {
-      return {
-        sourceWorkflow: null,
-        candidateWorkflows: [],
-        ambiguous: false,
-        unresolvedReason: "unavailable",
-      };
-    }
-    const candidates = workflowsForArtifactRecord(artifact);
-    if (candidates.length === 0) {
-      return {
-        sourceWorkflow: null,
-        candidateWorkflows: [],
-        ambiguous: false,
-        unresolvedReason: "unavailable",
-      };
-    }
-    const candidateFamilies = new Set(candidates.map((workflow) => workflowFamilyRootIdentity(workflow)));
-    if (candidateFamilies.size === 1) {
-      return {
-        sourceWorkflow: candidates[0] ?? null,
-        candidateWorkflows: candidates,
-        ambiguous: false,
-        unresolvedReason: null,
-      };
-    }
-    if (candidates.length > 1) {
-      return {
-        sourceWorkflow: null,
-        candidateWorkflows: candidates,
-        ambiguous: true,
-        unresolvedReason: "ambiguous",
-      };
-    }
-    return {
-      sourceWorkflow: candidates[0] ?? null,
-      candidateWorkflows: candidates,
-      ambiguous: false,
-      unresolvedReason: null,
-    };
-  }
-
-  function artifactSourceWorkflow(artifact: ArtifactRecord | null | undefined): WorkflowRunRecord | null {
-    return resolveArtifactLineage(artifact).sourceWorkflow;
-  }
-
   function artifactSourceOutputSurfaceTypes(artifact: ArtifactRecord | null | undefined): string[] | undefined {
-    const sourceWorkflow = artifactSourceWorkflow(artifact);
+    const sourceWorkflow = artifactLineage.artifactSourceWorkflow(artifact);
     if (!sourceWorkflow) return undefined;
     return wfRuns.workflowDefinitionByName.get(sourceWorkflow.workflowName)?.output_surface_artifact_types;
   }
 
   function artifactCompatibleFollowOnWorkflows(artifact: ArtifactRecord | null | undefined): WorkflowInfo[] {
     if (!artifact) return [];
-    const sourceWorkflow = artifactSourceWorkflow(artifact);
+    const sourceWorkflow = artifactLineage.artifactSourceWorkflow(artifact);
     const excludeWorkflowNames = sourceWorkflow
       ? [sourceWorkflow.workflowName, sourceWorkflow.toolName]
       : [];
@@ -2740,7 +2669,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
 
   function artifactRelatedFamilyOutputs(artifact: ArtifactRecord | null | undefined): WorkflowFamilyArtifactOutput[] {
     if (!artifact) return [];
-    const sourceWorkflow = artifactSourceWorkflow(artifact);
+    const sourceWorkflow = artifactLineage.artifactSourceWorkflow(artifact);
     if (!sourceWorkflow) return [];
     return wfRuns.workflowFamilyArtifactOutputs(sourceWorkflow).filter((output) => output.filePath !== artifact.filePath);
   }
@@ -2754,20 +2683,20 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
   function artifactLatestFailureContext(
     artifact: ArtifactRecord | null | undefined,
   ): { workflow: WorkflowRunRecord; step: WorkflowStepRecord } | null {
-    return wfRuns.workflowOwnFailureContext(artifactSourceWorkflow(artifact));
+    return wfRuns.workflowOwnFailureContext(artifactLineage.artifactSourceWorkflow(artifact));
   }
 
   function artifactLineageCandidateRuns(
     artifact: ArtifactRecord | null | undefined,
   ): WorkflowRunRecord[] {
-    const lineage = resolveArtifactLineage(artifact);
+    const lineage = artifactLineage.resolveArtifactLineage(artifact);
     if (!lineage.ambiguous) return [];
     return lineage.candidateWorkflows.slice(0, 4);
   }
 
   function artifactInspectorSummary(artifact: ArtifactRecord | null | undefined): string[] {
     if (!artifact) return [];
-    const lineage = resolveArtifactLineage(artifact);
+    const lineage = artifactLineage.resolveArtifactLineage(artifact);
     const sourceWorkflow = lineage.sourceWorkflow;
     const followOnWorkflows = artifactCompatibleFollowOnWorkflows(artifact);
     const relatedOutputs = artifactRelatedFamilyOutputs(artifact);
@@ -2806,7 +2735,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
 
   function queueArtifactFollowOnPlan(artifact: ArtifactRecord | null | undefined) {
     if (!artifact) return;
-    const lineage = resolveArtifactLineage(artifact);
+    const lineage = artifactLineage.resolveArtifactLineage(artifact);
     const sourceWorkflow = lineage.sourceWorkflow;
     const followOnWorkflows = artifactCompatibleFollowOnWorkflows(artifact).slice(0, 4);
     const relatedOutputs = artifactRelatedFamilyOutputs(artifact).slice(0, 4);
@@ -2863,13 +2792,13 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
   function openPrimaryArtifactSourceRun() {
     const artifact = primaryArtifactShortcutTarget();
     if (!artifact) return;
-    wfRuns.inspectWorkflowRun(artifactSourceWorkflow(artifact));
+    wfRuns.inspectWorkflowRun(artifactLineage.artifactSourceWorkflow(artifact));
   }
 
   function continuePrimaryArtifactSourceRun() {
     const artifact = primaryArtifactShortcutTarget();
     if (!artifact) return;
-    wfRuns.continueWorkflowRun(artifactSourceWorkflow(artifact));
+    wfRuns.continueWorkflowRun(artifactLineage.artifactSourceWorkflow(artifact));
   }
 
   function queuePrimaryArtifactSourceFailure() {
@@ -4090,7 +4019,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
         )}
         {selectedInspector.kind === "artifact" && (() => {
           const artifact = selectedInspector.artifact;
-          const lineage = resolveArtifactLineage(artifact);
+          const lineage = artifactLineage.resolveArtifactLineage(artifact);
           const sourceWorkflow = lineage.sourceWorkflow;
           const sourceFailure = artifactLatestFailureContext(artifact);
           const relatedOutputs = artifactRelatedFamilyOutputs(artifact).slice(0, 3);
@@ -4989,7 +4918,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
                   />
                   <div className="cockpit-list">
                     {artifacts.map((artifact) => {
-                      const lineage = resolveArtifactLineage(artifact);
+                      const lineage = artifactLineage.resolveArtifactLineage(artifact);
                       const sourceWorkflow = lineage.sourceWorkflow;
                       const sourceFailure = artifactLatestFailureContext(artifact);
                       const primaryRelatedOutput = artifactPrimaryRelatedOutput(artifact);

@@ -1,4 +1,4 @@
-import { isCoachActive } from "../../lib/coachJournal";
+import { isCoachActive } from "../../lib/coachRuntime";
 // Helpers shared by CockpitView and the windows split out of it (#1368).
 // Moved verbatim from CockpitView.tsx; see that file for the cockpit itself.
 import { normalizeModelFabricRuntime } from "../../lib/modelFabric";

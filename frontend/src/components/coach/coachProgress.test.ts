@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import type { CoachRecordView, CoachRhythm } from "../../lib/coachJournal";
+import type { CoachRecordView, CoachRhythm } from "../../lib/coachContracts";
 import { calendarDay, coachAgenda, coachGrid } from "./coachProgress";
 
 const now = Date.parse("2026-12-11T01:00:00Z");
@@ -38,7 +38,7 @@ describe("Coach progress", () => {
   });
 
   it("only lists cooled pains and uses weekly completion activity to leave a recent review off Home", () => {
-    expect(coachAgenda([pain(now + 1000)], [pain(now, 0)], [{ exercise: "weekly", day: "2026-12-10", record_id: null }], now, tz)
+    expect(coachAgenda([pain(now + 1000)], [pain(now, 0)], [{ id: "activity1", exercise: "weekly", day: "2026-12-10", at: Date.parse("2026-12-10T12:00:00Z"), record_id: null, thread_id: null }], now, tz)
       .map(({ id }) => id)).toEqual(["draft:draft"]);
     expect(coachAgenda([pain(now - 1000)], [], [], now, tz).map(({ id }) => id)).toEqual(["reflect:open-pain", "weekly"]);
   });

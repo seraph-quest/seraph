@@ -1,6 +1,6 @@
 import { CoachPane } from "../coach/CoachPane";
 import { useCoachRead } from "../coach/useCoachRead";
-import { coachJournal } from "../../lib/coachJournal";
+import { coachJournal } from "../../lib/coachClient";
 import { RuntimeOwnerBanner } from "./RuntimeOwnerBanner";
 import { lifecycleRuntimeOrUnavailable, normalizeGuardianRuntime, normalizeRuntimeDomains } from "../../lib/cordisRuntime";
 import type { GuardianRuntimeStatus, LifecycleRuntimeStatus, RuntimeDomainStatus } from "../../lib/cordisRuntime";

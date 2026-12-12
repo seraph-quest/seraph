@@ -1,4 +1,4 @@
-import type { CoachActivity, CoachRecordView, CoachRhythm } from "../../lib/coachJournal";
+import type { CoachActivity, CoachRecordView, CoachRhythm } from "../../lib/coachContracts";
 
 export const COACH_EXERCISES = [
   ["morning", "Morning check-in", "Rehearse a principle before the day tests it.", "Principles"],
@@ -112,7 +112,7 @@ export function coachGrid(today: string, activity: CoachActivity[], rhythm: Coac
     const selfImageDay = id === "acted_as"
       ? calendarDay(Math.min(...selfImages.map(({ record }) => record.created_at)), timeZone)
       : "";
-    const started = latestDay([rhythm.started ?? today, rhythm.since[id] ?? "", selfImageDay]);
+    const started = latestDay([rhythm.started ?? today, rhythm.since?.[id] ?? "", selfImageDay]);
     const evening = id === "evening" || id === "acted_as";
     const spillDay = evening && hour < 4 ? offsetDay(today, -1) : null;
     const cells = days.map((day) => {

@@ -1,7 +1,16 @@
 import { useState } from "react";
 
-import { COACH_KINDS, type CoachKind, type CoachRecord, type CoachRecordView } from "../../lib/coachJournal";
+import type { CoachKind, CoachRecord, CoachRecordView } from "../../lib/coachContracts";
 import { Button, Field, Input, Select, Textarea } from "../ui";
+
+export const COACH_KINDS = {
+  pain: "Pains",
+  issue: "Issues",
+  principle: "Principles",
+  decision: "Decisions",
+  self_image: "Self-images",
+  win: "Wins",
+} as const;
 
 const statuses: Record<CoachKind, string[]> = {
   pain: ["unreflected", "reflected"],

@@ -277,11 +277,10 @@ async def test_live_delivery_falls_back_to_native_when_browser_runtime_is_unavai
 
 
 @pytest.mark.asyncio
-async def test_channel_routing_can_prefer_native_notification_for_live_delivery(tmp_path):
+async def test_channel_routing_can_prefer_native_notification_for_live_delivery(tmp_path, monkeypatch):
     workspace_dir = tmp_path / "workspace"
     workspace_dir.mkdir()
-    original_workspace_dir = settings.workspace_dir
-    settings.workspace_dir = str(workspace_dir)
+    monkeypatch.setattr(settings, "workspace_dir", str(workspace_dir))
     save_extension_state_payload(
         {
             "extensions": {},
@@ -313,7 +312,6 @@ async def test_channel_routing_can_prefer_native_notification_for_live_delivery(
         assert notification.body == "Route to native"
     finally:
         await native_notification_queue.clear()
-        settings.workspace_dir = original_workspace_dir
         for p in patches:
             p.stop()
 
@@ -438,11 +436,10 @@ async def test_native_bundle_delivery_partitions_mixed_sessions_into_separate_no
 
 
 @pytest.mark.asyncio
-async def test_channel_routing_can_prefer_native_notification_for_bundle_delivery(tmp_path):
+async def test_channel_routing_can_prefer_native_notification_for_bundle_delivery(tmp_path, monkeypatch):
     workspace_dir = tmp_path / "workspace"
     workspace_dir.mkdir()
-    original_workspace_dir = settings.workspace_dir
-    settings.workspace_dir = str(workspace_dir)
+    monkeypatch.setattr(settings, "workspace_dir", str(workspace_dir))
     save_extension_state_payload(
         {
             "extensions": {},
@@ -478,17 +475,15 @@ async def test_channel_routing_can_prefer_native_notification_for_bundle_deliver
         assert "Queued update" in notification.body
     finally:
         await native_notification_queue.clear()
-        settings.workspace_dir = original_workspace_dir
         for p in patches:
             p.stop()
 
 
 @pytest.mark.asyncio
-async def test_channel_routing_can_prefer_websocket_for_scheduled_delivery(tmp_path):
+async def test_channel_routing_can_prefer_websocket_for_scheduled_delivery(tmp_path, monkeypatch):
     workspace_dir = tmp_path / "workspace"
     workspace_dir.mkdir()
-    original_workspace_dir = settings.workspace_dir
-    settings.workspace_dir = str(workspace_dir)
+    monkeypatch.setattr(settings, "workspace_dir", str(workspace_dir))
     save_extension_state_payload(
         {
             "extensions": {},
@@ -518,17 +513,15 @@ async def test_channel_routing_can_prefer_websocket_for_scheduled_delivery(tmp_p
         assert await native_notification_queue.count() == 0
     finally:
         await native_notification_queue.clear()
-        settings.workspace_dir = original_workspace_dir
         for p in patches:
             p.stop()
 
 
 @pytest.mark.asyncio
-async def test_channel_routing_can_prefer_native_notification_for_alert_delivery(tmp_path):
+async def test_channel_routing_can_prefer_native_notification_for_alert_delivery(tmp_path, monkeypatch):
     workspace_dir = tmp_path / "workspace"
     workspace_dir.mkdir()
-    original_workspace_dir = settings.workspace_dir
-    settings.workspace_dir = str(workspace_dir)
+    monkeypatch.setattr(settings, "workspace_dir", str(workspace_dir))
     save_extension_state_payload(
         {
             "extensions": {},
@@ -560,66 +553,57 @@ async def test_channel_routing_can_prefer_native_notification_for_alert_delivery
         assert notification.body == "Alert route"
     finally:
         await native_notification_queue.clear()
-        settings.workspace_dir = original_workspace_dir
         for p in patches:
             p.stop()
 
 
-def test_active_channel_adapters_fall_back_to_builtin_transports_when_none_are_active(tmp_path):
+def test_active_channel_adapters_fall_back_to_builtin_transports_when_none_are_active(tmp_path, monkeypatch):
     workspace_dir = tmp_path / "workspace"
     workspace_dir.mkdir()
-    original_workspace_dir = settings.workspace_dir
-    settings.workspace_dir = str(workspace_dir)
-    try:
-        save_extension_state_payload(
-            {
-                "extensions": {
-                    "seraph.core-channel-adapters": {
-                        "connector_state": {
-                            "channels/websocket.yaml": {"enabled": False},
-                            "channels/native-notification.yaml": {"enabled": False},
-                        }
+    monkeypatch.setattr(settings, "workspace_dir", str(workspace_dir))
+    save_extension_state_payload(
+        {
+            "extensions": {
+                "seraph.core-channel-adapters": {
+                    "connector_state": {
+                        "channels/websocket.yaml": {"enabled": False},
+                        "channels/native-notification.yaml": {"enabled": False},
                     }
                 }
             }
-        )
-        assert _active_channel_adapters() == {"websocket", "native_notification"}
-    finally:
-        settings.workspace_dir = original_workspace_dir
+        }
+    )
+    assert _active_channel_adapters() == {"websocket", "native_notification"}
 
 
-def test_active_channel_adapters_keep_builtin_transport_for_unclaimed_route(tmp_path):
+def test_active_channel_adapters_keep_builtin_transport_for_unclaimed_route(tmp_path, monkeypatch):
     workspace_dir = tmp_path / "workspace"
     workspace_dir.mkdir()
-    original_workspace_dir = settings.workspace_dir
-    settings.workspace_dir = str(workspace_dir)
-    try:
-        save_extension_state_payload({"extensions": {}})
-        with (
-            patch(
-                "src.extensions.channels.select_active_channel_adapters",
-                return_value=[
-                    type("Adapter", (), {"transport": "native_notification"})(),
-                ],
-            ),
-            patch(
-                "src.extensions.registry.ExtensionRegistry",
-                return_value=type(
-                    "Registry",
-                    (),
-                    {
-                        "snapshot": lambda self: type(
-                            "Snapshot",
-                            (),
-                            {"list_contributions": lambda _self, _kind: [object()]},
-                        )()
-                    },
-                )(),
-            ),
-        ):
-            assert _active_channel_adapters() == {"websocket", "native_notification"}
-    finally:
-        settings.workspace_dir = original_workspace_dir
+    monkeypatch.setattr(settings, "workspace_dir", str(workspace_dir))
+    save_extension_state_payload({"extensions": {}})
+    with (
+        patch(
+            "src.extensions.channels.select_active_channel_adapters",
+            return_value=[
+                type("Adapter", (), {"transport": "native_notification"})(),
+            ],
+        ),
+        patch(
+            "src.extensions.registry.ExtensionRegistry",
+            return_value=type(
+                "Registry",
+                (),
+                {
+                    "snapshot": lambda self: type(
+                        "Snapshot",
+                        (),
+                        {"list_contributions": lambda _self, _kind: [object()]},
+                    )()
+                },
+            )(),
+        ),
+    ):
+        assert _active_channel_adapters() == {"websocket", "native_notification"}
 
 
 @pytest.mark.asyncio

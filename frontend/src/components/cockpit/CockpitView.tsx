@@ -81,7 +81,8 @@ import { deriveSeraphPresenceMetadataState, deriveSeraphPresenceState } from "./
 import { CockpitStatusMenu } from "./CockpitStatusMenu";
 import { CockpitMoreMenu, type CockpitMenuItem } from "./CockpitMoreMenu";
 import { CockpitConversationDock, conversationWindowMeta } from "./CockpitConversationDock";
-import { Button, Fold } from "../ui";
+import { OnboardingDock } from "./OnboardingDock";
+import { Fold } from "../ui";
 import { ConnectionsOverview } from "./ConnectionsOverview";
 import { useGoalsInlineHost } from "../quest/QuestPanel";
 import { openSettingsSection } from "../../lib/settingsNavigation";
@@ -9331,28 +9332,16 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
           roleLabel={labelForRole}
           ageLabel={formatAge}
           onOpenApprovals={openApprovalsPane}
-          onboarding={onboardingCompleted === false && onSkipOnboarding && !onboardingNoticeDismissed ? (
-            <div className="cockpit-dock-banner" role="group" aria-label="Onboarding actions">
-              <span className="cockpit-dock-banner-text">Seraph is asking a few questions to get to know you.</span>
-              <Button size="compact" onClick={() => void handleSkipOnboarding()}>
-                Skip onboarding
-              </Button>
-              <Button
-                variant="quiet"
-                size="compact"
-                iconOnly
-                className="cockpit-dock-banner-dismiss"
-                aria-label="Dismiss onboarding notice"
-                title="Hide this notice. Skip onboarding stays in the More menu."
-                onClick={() => setOnboardingNoticeDismissed(true)}
-              >
-                ×
-              </Button>
-              {onboardingActionStatus && <span className="cockpit-onboarding-status" role="status">{onboardingActionStatus}</span>}
-            </div>
-          ) : onboardingActionStatus ? (
-            <div className="cockpit-dock-banner" role="status">{onboardingActionStatus}</div>
-          ) : null}
+          onboarding={
+            <OnboardingDock
+              onboardingCompleted={onboardingCompleted}
+              canSkipOnboarding={Boolean(onSkipOnboarding)}
+              noticeDismissed={onboardingNoticeDismissed}
+              actionStatus={onboardingActionStatus}
+              onSkip={handleSkipOnboarding}
+              onDismissNotice={() => setOnboardingNoticeDismissed(true)}
+            />
+          }
           composerValue={composer}
           onComposerChange={setComposer}
           onSubmit={handleSubmit}

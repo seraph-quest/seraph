@@ -5,7 +5,6 @@ import hashlib
 import json
 import os
 import threading
-import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -31,7 +30,8 @@ from src.browser.task_runner import (
 from src.db.models import Goal
 from src.security.site_policy import SiteAccessDecision
 from src.workflows.job_runtime import DurableJobAdmissionDenied, DurableJobRepository
-from tests.support.sync import LIVENESS_SECONDS, Gate, within
+from tests.support.clock import fake_clock, timers_pending  # noqa: F401 - fixtures
+from tests.support.sync import LIVENESS_SECONDS, Gate, Signal, wait_until, within
 
 
 def _input(*, query: str = "") -> dict[str, Any]:
@@ -729,38 +729,42 @@ async def test_transport_rejects_mixed_global_and_private_dns_answers() -> None:
 
 @pytest.mark.asyncio
 async def test_slow_site_policy_is_bounded_off_event_loop() -> None:
-    def slow_policy(_: str) -> SiteAccessDecision:
-        time.sleep(0.05)
-        return SiteAccessDecision(allowed=True, hostname="fixture.example")
+    # The policy blocks a lane worker instead of sleeping: its own timeout
+    # bound ends the wait, and the loop stays free for other work (#1518).
+    with Gate("site policy", bound=None) as gate:
 
-    transport = PinnedBrowserTransport(
-        resolver=lambda *_: ["93.184.216.34"],
-        injected_fetch=lambda _: PinnedBrowserResponse(
-            status_code=200,
-            headers={},
-            content=b"ok",
-            request_url="https://fixture.example/docs",
-            pinned_address="93.184.216.34",
-        ),
-        site_policy=slow_policy,
-        timeout_seconds=0.005,
-    )
-    policy_task = asyncio.create_task(
-        transport.resolve_and_fetch(
-            PinnedBrowserRequest("https://fixture.example/docs", "GET", {}, "document", True, 0),
-            allowed_hosts=["fixture.example"],
-            approved_url_prefixes=["https://fixture.example/docs"],
+        def slow_policy(_: str) -> SiteAccessDecision:
+            gate.arrive_blocking()
+            return SiteAccessDecision(allowed=True, hostname="fixture.example")
+
+        transport = PinnedBrowserTransport(
+            resolver=lambda *_: ["93.184.216.34"],
+            injected_fetch=lambda _: PinnedBrowserResponse(
+                status_code=200,
+                headers={},
+                content=b"ok",
+                request_url="https://fixture.example/docs",
+                pinned_address="93.184.216.34",
+            ),
+            site_policy=slow_policy,
+            timeout_seconds=0.005,
         )
-    )
-    responsive_task = asyncio.create_task(asyncio.sleep(0.001, result="responsive"))
-    policy_result, responsive_result = await asyncio.gather(
-        policy_task,
-        responsive_task,
-        return_exceptions=True,
-    )
-    assert isinstance(policy_result, PinnedTransportError)
-    assert policy_result.code == "site_policy_timeout"
-    assert responsive_result == "responsive"
+        policy_task = asyncio.create_task(
+            transport.resolve_and_fetch(
+                PinnedBrowserRequest("https://fixture.example/docs", "GET", {}, "document", True, 0),
+                allowed_hosts=["fixture.example"],
+                approved_url_prefixes=["https://fixture.example/docs"],
+            )
+        )
+        responsive_task = asyncio.create_task(asyncio.sleep(0, result="responsive"))
+        policy_result, responsive_result = await asyncio.gather(
+            policy_task,
+            responsive_task,
+            return_exceptions=True,
+        )
+        assert isinstance(policy_result, PinnedTransportError)
+        assert policy_result.code == "site_policy_timeout"
+        assert responsive_result == "responsive"
 
 
 @pytest.mark.asyncio
@@ -769,41 +773,50 @@ async def test_blocking_transport_lane_is_bounded_and_does_not_starve_default_ex
     peak = 0
     lock = threading.Lock()
 
-    def slow_resolver(_: str, __: int) -> list[str]:
-        nonlocal active, peak
-        with lock:
-            active += 1
-            peak = max(peak, active)
-        try:
-            time.sleep(0.03)
-            return ["93.184.216.34"]
-        finally:
+    # The resolver parks on a gate instead of sleeping: the lane fills with
+    # both workers parked, then the test releases them (#1518).
+    with Gate("resolver lane", bound=None) as gate:
+
+        def slow_resolver(_: str, __: int) -> list[str]:
+            nonlocal active, peak
             with lock:
-                active -= 1
+                active += 1
+                peak = max(peak, active)
+            try:
+                gate.arrive_blocking()
+                return ["93.184.216.34"]
+            finally:
+                with lock:
+                    active -= 1
 
-    transport = PinnedBrowserTransport(
-        resolver=slow_resolver,
-        injected_fetch=lambda request: PinnedBrowserResponse(
-            status_code=200,
-            headers={},
-            content=b"ok",
-            request_url=request.url,
-            pinned_address="93.184.216.34",
-        ),
-        site_policy=_policy,
-        timeout_seconds=1.0,
-    )
-
-    requests = [
-        transport.resolve_and_fetch(
-            PinnedBrowserRequest("https://fixture.example/docs", "GET", {}, "document", True, 0),
-            allowed_hosts=["fixture.example"],
-            approved_url_prefixes=["https://fixture.example/docs"],
+        transport = PinnedBrowserTransport(
+            resolver=slow_resolver,
+            injected_fetch=lambda request: PinnedBrowserResponse(
+                status_code=200,
+                headers={},
+                content=b"ok",
+                request_url=request.url,
+                pinned_address="93.184.216.34",
+            ),
+            site_policy=_policy,
+            timeout_seconds=1.0,
         )
-        for _ in range(4)
-    ]
-    default_executor_work = asyncio.get_running_loop().run_in_executor(None, lambda: "default-responsive")
-    results = await asyncio.gather(*requests)
+
+        requests = [
+            asyncio.create_task(
+                transport.resolve_and_fetch(
+                    PinnedBrowserRequest("https://fixture.example/docs", "GET", {}, "document", True, 0),
+                    allowed_hosts=["fixture.example"],
+                    approved_url_prefixes=["https://fixture.example/docs"],
+                )
+            )
+            for _ in range(4)
+        ]
+        default_executor_work = asyncio.get_running_loop().run_in_executor(None, lambda: "default-responsive")
+        # Cause: both lane workers are parked in the resolver.
+        await wait_until(lambda: gate.arrivals >= 2, what="the lane saturates", task=requests[0])
+        gate.release()
+        results = await asyncio.gather(*requests)
 
     assert all(item.status_code == 200 for item in results)
     assert await default_executor_work == "default-responsive"
@@ -816,35 +829,44 @@ async def test_slow_sync_injected_network_is_bounded_and_async_fixture_stays_dir
     peak = 0
     lock = threading.Lock()
 
-    def slow_fetch(request: PinnedBrowserRequest) -> PinnedBrowserResponse:
-        nonlocal active, peak
-        with lock:
-            active += 1
-            peak = max(peak, active)
-        try:
-            time.sleep(0.03)
-            return PinnedBrowserResponse(200, {}, b"ok", request.url, "93.184.216.34")
-        finally:
-            with lock:
-                active -= 1
+    # The sync fetch parks on a gate instead of sleeping: the network slots
+    # fill with parked calls, then the test releases them (#1518).
+    with Gate("injected fetch", bound=None) as gate:
 
-    transport = PinnedBrowserTransport(
-        resolver=lambda *_: ["93.184.216.34"],
-        injected_fetch=slow_fetch,
-        site_policy=_policy,
-        timeout_seconds=1.0,
-    )
-    request = PinnedBrowserRequest("https://fixture.example/docs", "GET", {}, "document", True, 0)
-    results = await asyncio.gather(
-        *(
-            transport.resolve_and_fetch(
-                request,
-                allowed_hosts=["fixture.example"],
-                approved_url_prefixes=["https://fixture.example/docs"],
+        def slow_fetch(request: PinnedBrowserRequest) -> PinnedBrowserResponse:
+            nonlocal active, peak
+            with lock:
+                active += 1
+                peak = max(peak, active)
+            try:
+                gate.arrive_blocking()
+                return PinnedBrowserResponse(200, {}, b"ok", request.url, "93.184.216.34")
+            finally:
+                with lock:
+                    active -= 1
+
+        transport = PinnedBrowserTransport(
+            resolver=lambda *_: ["93.184.216.34"],
+            injected_fetch=slow_fetch,
+            site_policy=_policy,
+            timeout_seconds=1.0,
+        )
+        request = PinnedBrowserRequest("https://fixture.example/docs", "GET", {}, "document", True, 0)
+        calls = [
+            asyncio.create_task(
+                transport.resolve_and_fetch(
+                    request,
+                    allowed_hosts=["fixture.example"],
+                    approved_url_prefixes=["https://fixture.example/docs"],
+                )
             )
             for _ in range(4)
-        )
-    )
+        ]
+        # Cause: both network slots hold a parked fetch.
+        await wait_until(lambda: gate.arrivals >= 2, what="the network slots fill", task=calls[0])
+        gate.release()
+        results = await asyncio.gather(*calls)
+
     assert all(item.status_code == 200 for item in results)
     assert peak <= 2
 
@@ -1853,7 +1875,9 @@ async def test_cleanup_timeout_is_bounded_and_holder_retains_partial_resource(tm
 
 
 @pytest.mark.asyncio
-async def test_total_action_budget_stops_late_action_before_success(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_total_action_budget_stops_late_action_before_success(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_clock
+) -> None:
     jobs = FakeJobs()
     browser = FakeBrowser({})
     runner = BrowserTaskRunner(
@@ -1862,6 +1886,10 @@ async def test_total_action_budget_stops_late_action_before_success(tmp_path: Pa
         runtime_controls=lambda **_: True,
         workspace_root=tmp_path,
     )
+
+    # The action parks instead of sleeping: advancing the fake clock past
+    # the execution budget ends the wait (#1518).
+    action_parked = Signal("browser action parked")
 
     async def slow_action(
         state: Any,
@@ -1872,7 +1900,8 @@ async def test_total_action_budget_stops_late_action_before_success(tmp_path: Pa
         index: int | None = None,
         is_initial: bool = False,
     ) -> None:
-        await asyncio.sleep(0.35)
+        action_parked.set()
+        await asyncio.Event().wait()
 
     monkeypatch.setattr(runner, "_run_action", slow_action)
     args = {
@@ -1891,7 +1920,11 @@ async def test_total_action_budget_stops_late_action_before_success(tmp_path: Pa
         "task_priority": 50,
     }
     assert (await runner.run(**args, admission_only=True))["status"] == "admitted"
-    result = await runner.run(**args, admission_only=False)
+    execution = asyncio.create_task(runner.run(**args, admission_only=False))
+    await action_parked.wait(task=execution)
+    deadlines = await timers_pending(fake_clock, what="the parked action waits on its deadline")
+    fake_clock.advance(max(deadlines))
+    result = await within(execution, what="the budget stops the late action")
 
     assert result["status"] == "blocked"
     assert result["reason_code"] == "browser_runtime_deadline"

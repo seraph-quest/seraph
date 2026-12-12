@@ -52,6 +52,32 @@ def write_near_tee_text_configuration(*, egress_revision: int = 2, ceiling_micro
     return configuration
 
 
+# ── Fixture NEAR billing evidence for accounting tests (#1484) ─────────
+
+def capture_fixture_near_billing(operation_id: str, cost_microusd: int) -> None:
+    """Capture authoritative NEAR billing evidence for a fixture operation.
+
+    A NEAR TEE slot operation settles from its own billing readback, never
+    OpenRouter-shaped usage (#1484 removed that vehicle). The evidence is a
+    closed fixture identity derived from the operation id; no provider is
+    contacted. Call it inside the broker's provider callback, where the
+    operation's billing context is active. ``cost_microusd`` is the recorded
+    charge in µUSD (NEAR bills nanoUSD; 1 µUSD = 1000 nanoUSD).
+    """
+    import uuid
+
+    from src.model_fabric.accounting import capture_near_billing_evidence
+    from src.model_fabric.near_text_billing import derive_near_inference_id, parse_near_billing_evidence
+
+    body_id = f"seraph-accounting-fixture-{operation_id}"
+    identity = derive_near_inference_id(body_id=body_id)
+    provider = str(uuid.uuid5(uuid.NAMESPACE_DNS, body_id))
+    capture_near_billing_evidence(parse_near_billing_evidence(
+        response_body=json.dumps({"requests": [{"requestId": provider,
+            "costNanoUsd": cost_microusd * 1000}]}).encode(),
+        original_operation_id=operation_id, inference_identity=identity))
+
+
 def assume_assessment_route_available(monkeypatch) -> None:
     """Precondition for guardian tick/recovery mechanics tests (#1156).
 

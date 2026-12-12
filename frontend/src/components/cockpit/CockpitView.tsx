@@ -13,6 +13,7 @@ import { appEventBus } from "../../lib/appEventBus";
 import { API_URL } from "../../config/constants";
 import { apiFetch } from "../../lib/api";
 import { useOptionalOperatorAuth } from "../auth/OperatorAuthGate";
+import { useExtensionStudio } from "../../hooks/useExtensionStudio";
 import { useAttentionNavigation } from "../../hooks/useAttentionNavigation";
 import { SERAPH_BUILD_ID } from "../../config/release";
 import { useChatStore } from "../../stores/chatStore";
@@ -82,6 +83,7 @@ import { CockpitStatusMenu } from "./CockpitStatusMenu";
 import { CockpitMoreMenu, type CockpitMenuItem } from "./CockpitMoreMenu";
 import { CockpitConversationDock, conversationWindowMeta } from "./CockpitConversationDock";
 import { OnboardingDock } from "./OnboardingDock";
+import { ExtensionStudioOverlay } from "./ExtensionStudioOverlay";
 import { Fold } from "../ui";
 import { ConnectionsOverview } from "./ConnectionsOverview";
 import { useGoalsInlineHost } from "../quest/QuestPanel";
@@ -106,7 +108,7 @@ import { ChannelOutputReview } from "./ChannelOutputReview";
 import { ChannelTaskReview } from "./ChannelTaskReview";
 import { partialInspectionKey, partialJobHasExactReceipt, type PartialArtifactInspectionBinding, type PartialArtifactInspectionRequest, type PartialArtifactInspectionReceipt } from "./partialArtifactInspection";
 import { WorkBoardPanel, type WorkBoardArtifactInspectRequest } from "./WorkBoardPanel";
-import { activitySpendBucketLabel, approvalActionLabel, buildExtensionManifestEntity, buildMcpEntity, buildSkillEntity, buildWorkflowDefinitionEntity, canOpenLedgerThread, formatAge, formatContinuityLabel, formatExtensionCompatibilityLabel, formatExtensionDiagnosticsSummary, formatOperatorMode, formatUsd, isLocalHostExecutionApproval, normalizeRuntimeStatus, normalizeWorkflowRun, buildWorkflowReplayDraft, readActionList, replayBlockCopy, shortIdentifier, storeRuntimeReceipt, workflowResumeDetails } from "./cockpitViewShared";
+import { activitySpendBucketLabel, approvalActionLabel, canOpenLedgerThread, formatAge, formatContinuityLabel, formatOperatorMode, formatUsd, isLocalHostExecutionApproval, normalizeRuntimeStatus, normalizeWorkflowRun, buildWorkflowReplayDraft, readActionList, replayBlockCopy, shortIdentifier, storeRuntimeReceipt, workflowResumeDetails } from "./cockpitViewShared";
 import { OperatorSurfacePane, useLatestCallbacks, useOperatorSurfaceState } from "./OperatorSurfacePane";
 import { GuardianStatePane } from "./GuardianStatePane";
 import { WorkflowTimelinePane } from "./WorkflowTimelinePane";
@@ -121,7 +123,7 @@ import { ACTIVITY_LEDGER_FILTERS, activityCategoryLabel, activityGroupActionTarg
 import { boardBoundJobMatchesReference, boardBoundRecord, isBoardBoundWorkflowRun, isBrowserResultReference, isCalendarResultReference, normalizeBoardBoundWorkflowJob, normalizeBoardBrowserResult, normalizeBoardCalendarResult, type BoardArtifactRecord, type BoardBoundWorkflowRun, type BoardBrowserResultPreview, type BoardCalendarResultPreview } from "./boardBoundResults";
 import { COCKPIT_SECTION_LABELS, COCKPIT_WINDOW_HINTS, PENDING_APPROVALS_PAGE, pendingApprovalCountLabel } from "./cockpitConstants";
 import { readRunbookMacros, writeRunbookMacros } from "./runbookMacros";
-import { buildExtensionStudioDraft, managedFileName, normalizeExtensionLifecycleApprovalDetail, normalizeExtensionPackagesPayload } from "./extensionStudioModel";
+import { normalizeExtensionPackagesPayload } from "./extensionStudioModel";
 import { normalizeGuardianMemoryLiveControl, normalizeOperatorGuardianState, normalizeOperatorM8GuardianBrain } from "./guardianStateModel";
 import { normalizeOperatorBenchmarkProof } from "./operatorBenchmarkModel";
 import { compareWorkflowRunsNewestFirst, supportsArtifactRoundtrip, workflowCheckpointActions, workflowFamilyRootIdentity, workflowUpdatedAtMs, type WorkflowCheckpointHistoryEntry, type WorkflowFamilyArtifactOutput, type WorkflowHistoryArtifactEntry, type WorkflowLineageEventEntry } from "./workflowRunHelpers";
@@ -150,21 +152,15 @@ import type {
   SkillInfo,
   McpServerInfo,
   ToolInfo,
-  OperatorEntity,
   StarterPackInfo,
   CapabilityAction,
   CapabilityBootstrapResponse,
   CapabilityPreflightResponse,
-  WorkflowDiagnosticsPayload,
   DoctorPlanRecord,
-  ExtensionStudioEntry,
-  ExtensionStudioFileInfo,
   BrowserProviderControlInfo,
   BrowserSessionControlInfo,
   BrowserSessionJournalEntry,
   ExtensionPackageInfo,
-  ExtensionPathPreview,
-  ExtensionScaffoldResponse,
   LoggedOperatorError,
   CatalogItemInfo,
   CapabilityRecommendation,
@@ -200,7 +196,6 @@ import {
   isPresenceReachBlocked,
   continuityBoundaryParts,
   formatCapabilityAction,
-  formatLifecyclePlanSummary,
   normalizeBrowserProviders,
   normalizeBrowserSessions,
   normalizeBrowserJournal,
@@ -371,30 +366,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
     m8: "idle",
   });
   const [doctorPlans, setDoctorPlans] = useState<DoctorPlanRecord[]>([]);
-  const [studioOpen, setStudioOpen] = useState(false);
-  const [studioSelectedId, setStudioSelectedId] = useState<string | null>(null);
-  const [studioDraft, setStudioDraft] = useState("");
-  const [studioStatus, setStudioStatus] = useState<string | null>(null);
-  const [studioPackageStatus, setStudioPackageStatus] = useState<string | null>(null);
-  const [studioPackagePreview, setStudioPackagePreview] = useState<ExtensionPathPreview | null>(null);
-  const [studioBusy, setStudioBusy] = useState<string | null>(null);
-  const [studioPreflight, setStudioPreflight] = useState<CapabilityPreflightResponse | null>(null);
-  const [studioWorkflowDiagnostics, setStudioWorkflowDiagnostics] = useState<WorkflowDiagnosticsPayload | null>(null);
-  const [studioDraftValidation, setStudioDraftValidation] = useState<Record<string, unknown> | null>(null);
-  const [studioMcpTestResult, setStudioMcpTestResult] = useState<Record<string, unknown> | null>(null);
-  const [studioMcpUrl, setStudioMcpUrl] = useState("");
-  const [studioMcpDescription, setStudioMcpDescription] = useState("");
-  const [studioExtensionPath, setStudioExtensionPath] = useState("");
-  const [studioScaffoldName, setStudioScaffoldName] = useState("");
-  const [studioScaffoldDisplayName, setStudioScaffoldDisplayName] = useState("");
-  const [studioExtensionConfigDraft, setStudioExtensionConfigDraft] = useState("{}");
-  const [studioExtensionConfigDirty, setStudioExtensionConfigDirty] = useState(false);
   const [pendingLifecycleApprovalId, setPendingLifecycleApprovalId] = useState<string | null>(null);
-  const studioExtensionConfigSelectionRef = useRef<string | null>(null);
-  const studioSelectionRef = useRef<string | null>(null);
-  const studioLoadRequestRef = useRef(0);
-  const studioValidationRequestRef = useRef(0);
-  const studioSaveRequestRef = useRef(0);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [paletteQuery, setPaletteQuery] = useState("");
   const [windowsMenuOpen, setWindowsMenuOpen] = useState(false);
@@ -909,6 +881,16 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
     });
   }, [bringToFront, loadExactApproval, operatorAuth.principalId, operatorAuth.sessionId, refreshCockpit, setPaneVisible]);
 
+  const studio = useExtensionStudio({
+    extensionPackages,
+    mcpServers,
+    skills,
+    workflows,
+    refreshCockpit,
+    appendOperatorFeed,
+    openApprovalsPane,
+  });
+
   const updateDeepPaneState = useCallback((pane: DeepPaneKey, state: DeepPaneLoadState) => {
     setDeepPaneLoadState((current) => ({ ...current, [pane]: state }));
   }, []);
@@ -1358,15 +1340,6 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
     window.addEventListener("pointerdown", handlePointerDown);
     return () => window.removeEventListener("pointerdown", handlePointerDown);
   }, [windowsMenuOpen]);
-
-  useEffect(() => {
-    if (!studioOpen) return;
-    let cancelled = false;
-    void refreshCockpit(() => cancelled);
-    return () => {
-      cancelled = true;
-    };
-  }, [refreshCockpit, studioOpen]);
 
   useEffect(() => {
     syncCockpitPaneStack(paneVisibility);
@@ -2730,10 +2703,6 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
     () => savedRunbooks,
     [savedRunbooks],
   );
-  const extensionPackagesById = useMemo(
-    () => new Map(extensionPackages.map((item) => [item.id, item])),
-    [extensionPackages],
-  );
   const operatorTriageEntries = useMemo<OperatorTriageEntry[]>(() => {
     const entries: OperatorTriageEntry[] = [];
 
@@ -3709,7 +3678,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
         setPaletteOpen(true);
         return;
       }
-      if (paletteOpen || studioOpen || windowsMenuOpen || isEditableTarget(event.target)) return;
+      if (paletteOpen || studio.studioOpen || windowsMenuOpen || isEditableTarget(event.target)) return;
       if (!event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) return;
       if (key === "k") {
         event.preventDefault();
@@ -3821,7 +3790,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
     primaryWorkflowShortcutTarget,
     queueWorkflowOutputContext,
     redirectOperatorWorkflowEntry,
-    studioOpen,
+    studio.studioOpen,
     workflowRunsWithArtifacts,
     windowsMenuOpen,
   ]);
@@ -3832,124 +3801,6 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
   const activitySpendByRuntimePath = useMemo(
     () => (activitySummary?.llm_cost_by_runtime_path ?? []).slice(0, 3),
     [activitySummary],
-  );
-
-  const matchPackageFile = useCallback(
-    (
-      extensionId: string | null | undefined,
-      displayType: "skill" | "workflow" | "mcp_server",
-      name: string,
-      filePath: string | null | undefined,
-    ): ExtensionStudioFileInfo | null => {
-      if (!extensionId) return null;
-      const extensionPackage = extensionPackagesById.get(extensionId);
-      if (!extensionPackage) return null;
-      return extensionPackage.studio_files.find((entry) => {
-        if (entry.role !== "contribution" || entry.display_type !== displayType) return false;
-        if (entry.name === name) return true;
-        return typeof entry.resolved_path === "string" && !!filePath && entry.resolved_path === filePath;
-      }) ?? null;
-    },
-    [extensionPackagesById],
-  );
-
-  const studioEntries = useMemo<ExtensionStudioEntry[]>(
-    () => [
-      ...workflows.map((workflow) => ({
-        ...(() => {
-          const packageFile = matchPackageFile(workflow.extension_id, "workflow", workflow.name, workflow.file_path);
-          const extensionPackage = workflow.extension_id ? extensionPackagesById.get(workflow.extension_id) ?? null : null;
-          return {
-            extensionId: workflow.extension_id ?? null,
-            packageReference: packageFile?.reference ?? null,
-            packageDisplayName: extensionPackage?.display_name ?? null,
-            packageVersion: extensionPackage?.version ?? null,
-            packageLocation: extensionPackage?.location ?? null,
-            packageTrust: extensionPackage?.trust ?? null,
-            studioFormat: packageFile?.format ?? null,
-            saveSupported: workflow.extension_id ? (packageFile?.save_supported ?? false) : true,
-            validationSupported: workflow.extension_id ? (packageFile?.validation_supported ?? false) : true,
-          };
-        })(),
-        id: `workflow:${workflow.name}`,
-        entityType: "workflow_definition" as const,
-        name: workflow.name,
-        summary: workflow.description,
-        availability: workflow.availability ?? (workflow.is_available === false ? "blocked" : "ready"),
-        meta: `${workflow.risk_level} risk · ${workflow.step_count} steps`,
-        entity: buildWorkflowDefinitionEntity(workflow),
-      })),
-      ...skills.map((skill) => ({
-        id: `skill:${skill.name}`,
-        entityType: "skill" as const,
-        name: skill.name,
-        summary: skill.description ?? "Skill capability",
-        availability: skill.availability ?? (skill.enabled ? "ready" : "disabled"),
-        meta: skill.user_invocable ? "invocable skill" : "support skill",
-        entity: buildSkillEntity(skill),
-        ...(() => {
-          const packageFile = matchPackageFile(skill.extension_id, "skill", skill.name, skill.file_path ?? null);
-          const extensionPackage = skill.extension_id ? extensionPackagesById.get(skill.extension_id) ?? null : null;
-          return {
-            extensionId: skill.extension_id ?? null,
-            packageReference: packageFile?.reference ?? null,
-            packageDisplayName: extensionPackage?.display_name ?? null,
-            packageVersion: extensionPackage?.version ?? null,
-            packageLocation: extensionPackage?.location ?? null,
-            packageTrust: extensionPackage?.trust ?? null,
-            studioFormat: packageFile?.format ?? null,
-            saveSupported: skill.extension_id ? (packageFile?.save_supported ?? false) : true,
-            validationSupported: skill.extension_id ? (packageFile?.validation_supported ?? false) : true,
-          };
-        })(),
-      })),
-      ...mcpServers.map((server) => ({
-        ...(() => {
-          const extensionPackage = server.extension_id ? extensionPackagesById.get(server.extension_id) ?? null : null;
-          const packagedServer = server.source === "extension" && !!server.extension_id;
-          return {
-            extensionId: server.extension_id ?? null,
-            packageReference: server.extension_reference ?? null,
-            packageDisplayName: extensionPackage?.display_name ?? server.extension_display_name ?? null,
-            packageVersion: extensionPackage?.version ?? null,
-            packageLocation: extensionPackage?.location ?? null,
-            packageTrust: extensionPackage?.trust ?? null,
-            studioFormat: null,
-            saveSupported: packagedServer ? false : true,
-            validationSupported: packagedServer ? false : true,
-          };
-        })(),
-        id: `mcp:${server.name}`,
-        entityType: "mcp" as const,
-        name: server.name,
-        summary: server.description || server.url || "MCP server",
-        availability: server.availability ?? server.status ?? "unknown",
-        meta: `${server.status ?? "unknown"} · ${server.tool_count ?? 0} tools`,
-        entity: buildMcpEntity(server),
-      })),
-      ...extensionPackages.map((extensionPackage) => {
-        const manifestFile = extensionPackage.studio_files.find((entry) => entry.role === "manifest") ?? null;
-        return {
-          id: `extension:${extensionPackage.id}`,
-          entityType: "extension_manifest" as const,
-          name: extensionPackage.display_name,
-          summary: extensionPackage.summary || extensionPackage.description || "Extension package manifest",
-          availability: extensionPackage.status,
-          meta: `${extensionPackage.location} · ${extensionPackage.trust} · ${extensionPackage.version ?? "unknown version"}`,
-          entity: buildExtensionManifestEntity(extensionPackage),
-          extensionId: extensionPackage.id,
-          packageReference: manifestFile?.reference ?? null,
-          packageDisplayName: extensionPackage.display_name,
-          packageVersion: extensionPackage.version ?? null,
-          packageLocation: extensionPackage.location,
-          packageTrust: extensionPackage.trust,
-          studioFormat: manifestFile?.format ?? "yaml",
-          saveSupported: manifestFile?.save_supported ?? false,
-          validationSupported: manifestFile?.validation_supported ?? false,
-        };
-      }),
-    ],
-    [extensionPackages, extensionPackagesById, matchPackageFile, mcpServers, skills, workflows],
   );
 
   // Rarely used shell controls live in one overflow menu (#1172). Shortcuts are
@@ -4005,8 +3856,8 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
         label: "Extension studio",
         description: "Validate and author extensions, workflows, skills and MCP config.",
         onSelect: () => {
-          setStudioSelectedId(studioEntries[0]?.id ?? null);
-          setStudioOpen(true);
+          studio.setStudioSelectedId(studio.studioEntries[0]?.id ?? null);
+          studio.setStudioOpen(true);
         },
       },
       {
@@ -4031,249 +3882,9 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
     onboardingCompleted,
     setChatDockOpen,
     setQuestPanelOpen,
-    studioEntries,
+    studio.studioEntries,
     visiblePaneCount,
   ]);
-  const selectedStudioEntry = useMemo(
-    () => studioEntries.find((entry) => entry.id === studioSelectedId) ?? studioEntries[0] ?? null,
-    [studioEntries, studioSelectedId],
-  );
-  const selectedExtensionPackage = useMemo(
-    () => (
-      selectedStudioEntry?.extensionId
-        ? extensionPackagesById.get(selectedStudioEntry.extensionId) ?? null
-        : null
-    ),
-    [extensionPackagesById, selectedStudioEntry?.extensionId],
-  );
-  const studioMcpReadOnly = selectedStudioEntry?.entityType === "mcp" && !!selectedStudioEntry.extensionId;
-  const selectedExtensionToggleAction = useMemo(() => {
-    if (!selectedExtensionPackage) return null;
-    const currentlyEnabled = selectedExtensionPackage.enabled !== false;
-    const toggleSupported = currentlyEnabled
-      ? selectedExtensionPackage.disable_supported
-      : selectedExtensionPackage.enable_supported;
-    if (!toggleSupported) return null;
-    const scopeLabel =
-      selectedExtensionPackage.enabled_scope === "toggleable_contributions"
-        ? "contributions"
-        : "extension";
-    return {
-      nextEnabled: !currentlyEnabled,
-      label: `${currentlyEnabled ? "Disable" : "Enable"} ${scopeLabel}`,
-    };
-  }, [selectedExtensionPackage]);
-  useEffect(() => {
-    studioSelectionRef.current = selectedStudioEntry?.id ?? null;
-  }, [selectedStudioEntry?.id]);
-  useEffect(() => {
-    if (selectedStudioEntry?.entityType === "extension_manifest") {
-      const nextSelection = selectedExtensionPackage?.id ?? null;
-      const nextConfig =
-        selectedExtensionPackage?.config && Object.keys(selectedExtensionPackage.config).length > 0
-          ? selectedExtensionPackage.config
-          : {};
-      const nextDraft = JSON.stringify(nextConfig, null, 2);
-      const selectionChanged = studioExtensionConfigSelectionRef.current !== nextSelection;
-      studioExtensionConfigSelectionRef.current = nextSelection;
-      if (selectionChanged || !studioExtensionConfigDirty) {
-        setStudioExtensionConfigDraft(nextDraft);
-        setStudioExtensionConfigDirty(false);
-      }
-      return;
-    }
-    studioExtensionConfigSelectionRef.current = null;
-    setStudioExtensionConfigDirty(false);
-    setStudioExtensionConfigDraft("{}");
-  }, [selectedExtensionPackage?.config, selectedExtensionPackage?.id, selectedStudioEntry?.entityType, studioExtensionConfigDirty]);
-  const studioRecommendedActions = useMemo(
-    () => readActionList(selectedStudioEntry?.entity.details.recommended_actions),
-    [selectedStudioEntry],
-  );
-  const studioPackagePreviewIssueCount = useMemo(() => {
-    if (!studioPackagePreview || !Array.isArray(studioPackagePreview.results)) return 0;
-    return studioPackagePreview.results.reduce((count, result) => {
-      const issues = Array.isArray(result?.issues) ? result.issues.length : 0;
-      return count + issues;
-    }, 0);
-  }, [studioPackagePreview]);
-  const studioPackagePreviewHasLoadErrors = useMemo(
-    () => Array.isArray(studioPackagePreview?.load_errors) && studioPackagePreview.load_errors.length > 0,
-    [studioPackagePreview],
-  );
-  const studioPackagePreviewActionable = useMemo(
-    () => Boolean(studioPackagePreview?.ok)
-      && !studioPackagePreviewHasLoadErrors
-      && studioPackagePreviewIssueCount === 0,
-    [studioPackagePreview, studioPackagePreviewHasLoadErrors, studioPackagePreviewIssueCount],
-  );
-  const studioPackageAction = useMemo(() => {
-    const lifecyclePlan = studioPackagePreview?.lifecycle_plan;
-    const recommendedAction = lifecyclePlan?.recommended_action ?? "install";
-    if (recommendedAction === "update") {
-      return {
-        key: "update",
-        label: "Update package",
-        disabled: !studioPackagePreviewActionable,
-      };
-    }
-    if (recommendedAction === "none") {
-      return {
-        key: "none",
-        label: "Up to date",
-        disabled: true,
-      };
-    }
-    return {
-      key: "install",
-      label: "Install package",
-      disabled: !studioPackagePreviewActionable,
-    };
-  }, [studioPackagePreview, studioPackagePreviewActionable]);
-  const studioSidebarSections = useMemo(() => {
-    const grouped = new Map<string, ExtensionStudioEntry[]>();
-    extensionPackages.forEach((extensionPackage) => {
-      grouped.set(extensionPackage.id, []);
-    });
-    const standalone: ExtensionStudioEntry[] = [];
-    studioEntries.forEach((entry) => {
-      if (entry.extensionId && grouped.has(entry.extensionId)) {
-        grouped.get(entry.extensionId)?.push(entry);
-      } else {
-        standalone.push(entry);
-      }
-    });
-    const sortEntries = (entries: ExtensionStudioEntry[]) => entries.slice().sort((left, right) => {
-      if (left.entityType === "extension_manifest" && right.entityType !== "extension_manifest") return -1;
-      if (right.entityType === "extension_manifest" && left.entityType !== "extension_manifest") return 1;
-      return left.name.localeCompare(right.name);
-    });
-    return {
-      packages: extensionPackages
-        .map((extensionPackage) => ({
-          extension: extensionPackage,
-          entries: sortEntries(grouped.get(extensionPackage.id) ?? []),
-        }))
-        .filter((group) => group.entries.length > 0),
-      standalone: sortEntries(standalone),
-    };
-  }, [extensionPackages, studioEntries]);
-
-  useEffect(() => {
-    if (!studioOpen) return;
-    if (!studioSelectedId && studioEntries[0]) {
-      setStudioSelectedId(studioEntries[0].id);
-      return;
-    }
-    if (studioSelectedId && !studioEntries.some((entry) => entry.id === studioSelectedId)) {
-      setStudioSelectedId(studioEntries[0]?.id ?? null);
-    }
-  }, [studioEntries, studioOpen, studioSelectedId]);
-  const studioWorkflowErrors = useMemo(() => {
-    if (!studioWorkflowDiagnostics || !selectedStudioEntry) return [];
-    const filePath = typeof selectedStudioEntry.entity.details.file_path === "string"
-      ? selectedStudioEntry.entity.details.file_path
-      : null;
-    const errors = Array.isArray(studioWorkflowDiagnostics.load_errors)
-      ? studioWorkflowDiagnostics.load_errors
-      : [];
-    if (!filePath) return errors;
-    return errors.filter((entry) => entry.file_path === filePath || entry.message.includes(selectedStudioEntry.name));
-  }, [selectedStudioEntry, studioWorkflowDiagnostics]);
-  useEffect(() => {
-    if (!studioOpen || !selectedStudioEntry) return;
-    const entryId = selectedStudioEntry.id;
-    const requestId = ++studioLoadRequestRef.current;
-    let cancelled = false;
-    const fallbackDraft = buildExtensionStudioDraft(selectedStudioEntry.entity);
-    setStudioDraft(fallbackDraft);
-    setStudioStatus(null);
-    setStudioPreflight(null);
-    setStudioWorkflowDiagnostics(null);
-    setStudioDraftValidation(null);
-    setStudioMcpTestResult(null);
-    setStudioMcpUrl(typeof selectedStudioEntry.entity.details.url === "string" ? selectedStudioEntry.entity.details.url : "");
-    setStudioMcpDescription(
-      typeof selectedStudioEntry.entity.details.description === "string"
-        ? selectedStudioEntry.entity.details.description
-        : "",
-    );
-    if (selectedStudioEntry.entityType === "mcp" && selectedStudioEntry.extensionId) {
-      setStudioStatus("Packaged MCP definitions are read-only here; use connector test/toggle controls or update the package itself.");
-    }
-    const loadStudioSource = async () => {
-      try {
-        if (selectedStudioEntry.extensionId && selectedStudioEntry.packageReference && selectedStudioEntry.entityType !== "mcp") {
-          const response = await apiFetch(
-            `${API_URL}/api/extensions/${encodeURIComponent(selectedStudioEntry.extensionId)}/source?reference=${encodeURIComponent(selectedStudioEntry.packageReference)}`,
-          );
-          const payload = await response.json().catch(() => null);
-          if (
-            !cancelled
-            && requestId === studioLoadRequestRef.current
-            && studioSelectionRef.current === entryId
-            && response.ok
-            && typeof payload?.content === "string"
-          ) {
-            setStudioDraft(payload.content);
-            setStudioDraftValidation(
-              payload.validation && typeof payload.validation === "object"
-                ? payload.validation as Record<string, unknown>
-                : null,
-            );
-            if (selectedStudioEntry.entityType === "extension_manifest") {
-              setStudioStatus(`${selectedStudioEntry.packageDisplayName ?? selectedStudioEntry.name} manifest loaded`);
-            }
-          }
-          return;
-        }
-        if (selectedStudioEntry.extensionId && selectedStudioEntry.entityType !== "mcp") {
-          if (!cancelled && requestId === studioLoadRequestRef.current && studioSelectionRef.current === entryId) {
-            setStudioDraftValidation(null);
-            setStudioStatus(`Reload extension package metadata before editing ${selectedStudioEntry.name}`);
-          }
-          return;
-        }
-        if (selectedStudioEntry.entityType === "workflow_definition") {
-          const response = await apiFetch(`${API_URL}/api/workflows/${encodeURIComponent(selectedStudioEntry.name)}/source`);
-          const payload = await response.json().catch(() => null);
-          if (
-            !cancelled
-            && requestId === studioLoadRequestRef.current
-            && studioSelectionRef.current === entryId
-            && response.ok
-            && typeof payload?.content === "string"
-          ) {
-            setStudioDraft(payload.content);
-            setStudioDraftValidation(payload && typeof payload === "object" ? payload : null);
-          }
-          return;
-        }
-        if (selectedStudioEntry.entityType === "skill") {
-          const response = await apiFetch(`${API_URL}/api/skills/${encodeURIComponent(selectedStudioEntry.name)}/source`);
-          const payload = await response.json().catch(() => null);
-          if (
-            !cancelled
-            && requestId === studioLoadRequestRef.current
-            && studioSelectionRef.current === entryId
-            && response.ok
-            && typeof payload?.content === "string"
-          ) {
-            setStudioDraft(payload.content);
-            setStudioDraftValidation(payload && typeof payload === "object" ? payload : null);
-          }
-        }
-      } catch {
-        if (!cancelled && requestId === studioLoadRequestRef.current && studioSelectionRef.current === entryId) {
-          setStudioStatus(`Using generated draft for ${selectedStudioEntry.name}`);
-        }
-      }
-    };
-    void loadStudioSource();
-    return () => {
-      cancelled = true;
-    };
-  }, [selectedStudioEntry?.id, studioOpen]);
   function approvalForWorkflow(workflow: WorkflowRunRecord): PendingApproval | null {
     const attachedApprovals: PendingApproval[] = (workflow.pendingApprovals ?? []).map((attached) => ({
       id: attached.id,
@@ -4423,12 +4034,6 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
     return recentInterventions.filter((intervention) => intervention.session_id === workflow.sessionId);
   }
 
-  function studioEntryForWorkflowRun(workflow: WorkflowRunRecord): ExtensionStudioEntry | null {
-    return studioEntries.find(
-      (entry) => entry.entityType === "workflow_definition" && entry.name === workflow.workflowName,
-    ) ?? null;
-  }
-
   function appendOperatorFeed(summary: string, status: "info" | "success" | "failed") {
     setOperatorStatus(
       status === "failed"
@@ -4439,29 +4044,6 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
     );
   }
 
-  async function handleExtensionLifecycleFailure(
-    payload: unknown,
-    fallbackMessage: string,
-    setStatus: (value: string) => void,
-  ): Promise<boolean> {
-    const approvalDetail = normalizeExtensionLifecycleApprovalDetail(payload);
-    if (approvalDetail) {
-      setStatus(`${approvalDetail.message} Review Pending approvals, then retry.`);
-      openApprovalsPane(approvalDetail.approval_id || undefined);
-      appendOperatorFeed(
-        `${approvalDetail.tool_name} requires ${approvalDetail.risk_level} approval`,
-        "info",
-      );
-      return true;
-    }
-
-    const detail = payload && typeof payload === "object" && !Array.isArray(payload)
-      ? (payload as { detail?: unknown }).detail
-      : null;
-    setStatus(typeof detail === "string" ? detail : fallbackMessage);
-    return false;
-  }
-
   function rememberDoctorPlan(plan: Omit<DoctorPlanRecord, "id" | "createdAt">) {
     const next: DoctorPlanRecord = {
       ...plan,
@@ -4469,617 +4051,6 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
       createdAt: new Date().toISOString(),
     };
     setDoctorPlans((current) => [next, ...current].slice(0, 6));
-  }
-
-  function openExtensionStudio(entry: ExtensionStudioEntry | null) {
-    if (!entry) return;
-    setStudioSelectedId(entry.id);
-    setStudioOpen(true);
-  }
-
-  function openExtensionStudioForEntity(entity: OperatorEntity | null) {
-    if (!entity) return;
-    const match = studioEntries.find(
-      (entry) => entry.entityType === entity.entityType && entry.name === entity.name,
-    );
-    if (match) {
-      openExtensionStudio(match);
-      return;
-    }
-    if (entity.entityType === "workflow_definition" || entity.entityType === "skill" || entity.entityType === "mcp") {
-      setStudioSelectedId(`${entity.entityType === "workflow_definition" ? "workflow" : entity.entityType}:${entity.name}`);
-      setStudioOpen(true);
-    }
-  }
-
-  async function refreshStudioValidation() {
-    if (!selectedStudioEntry) return;
-    const entry = selectedStudioEntry;
-    const entryId = entry.id;
-    const fileName = managedFileName(entry.entity.details.file_path);
-    const requestId = ++studioValidationRequestRef.current;
-    setStudioBusy("validation");
-    setStudioStatus(`Validating ${entry.name}...`);
-    try {
-      if (entry.entityType === "extension_manifest" && entry.extensionId && entry.packageReference) {
-        const response = await apiFetch(
-          `${API_URL}/api/extensions/${encodeURIComponent(entry.extensionId)}/source?reference=${encodeURIComponent(entry.packageReference)}`,
-        );
-        const payload = await response.json().catch(() => null);
-        if (requestId !== studioValidationRequestRef.current || studioSelectionRef.current !== entryId) return;
-        setStudioDraftValidation(
-          payload?.validation && typeof payload.validation === "object"
-            ? payload.validation as Record<string, unknown>
-            : null,
-        );
-        if (!response.ok) {
-          setStudioStatus(typeof payload?.detail === "string" ? payload.detail : `Failed to validate ${entry.name}`);
-        } else {
-          setStudioStatus(`${entry.packageDisplayName ?? entry.name} manifest is valid`);
-        }
-        return;
-      }
-
-      if (entry.entityType === "workflow_definition") {
-        const [validationResponse, preflightResponse, diagnosticsResponse] = await Promise.all([
-          apiFetch(`${API_URL}/api/workflows/validate`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ content: studioDraft, file_name: fileName }),
-          }),
-          apiFetch(
-            `${API_URL}/api/capabilities/preflight?target_type=workflow&name=${encodeURIComponent(entry.name)}`,
-          ),
-          apiFetch(`${API_URL}/api/workflows/diagnostics`),
-        ]);
-
-        const validationPayload = await validationResponse.json().catch(() => null);
-        const preflightPayload = preflightResponse.ok
-          ? await preflightResponse.json() as CapabilityPreflightResponse
-          : null;
-        const diagnosticsPayload = diagnosticsResponse.ok
-          ? await diagnosticsResponse.json() as WorkflowDiagnosticsPayload
-          : null;
-        if (requestId !== studioValidationRequestRef.current || studioSelectionRef.current !== entryId) return;
-        setStudioDraftValidation(validationPayload && typeof validationPayload === "object" ? validationPayload : null);
-        setStudioPreflight(preflightPayload);
-        setStudioWorkflowDiagnostics(diagnosticsPayload);
-        setStudioStatus(
-          validationPayload?.valid === false
-            ? `${entry.name} has draft validation errors`
-            : preflightPayload?.ready
-            ? `${entry.name} is runtime-ready`
-            : `${entry.name} still has runtime blockers`,
-        );
-        return;
-      }
-
-      if (entry.entityType === "skill") {
-        const response = await apiFetch(`${API_URL}/api/skills/validate`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ content: studioDraft, file_name: fileName }),
-        });
-        const payload = await response.json().catch(() => null);
-        if (requestId !== studioValidationRequestRef.current || studioSelectionRef.current !== entryId) return;
-        setStudioDraftValidation(payload && typeof payload === "object" ? payload : null);
-        if (!response.ok) {
-          setStudioStatus(typeof payload?.detail === "string" ? payload.detail : `Failed to validate ${entry.name}`);
-        } else if (payload?.valid === false) {
-          setStudioStatus(`${entry.name} has draft validation errors`);
-        } else if (Array.isArray(payload?.missing_tools) && payload.missing_tools.length > 0) {
-          setStudioStatus(`${entry.name} saves cleanly but still needs runtime tools`);
-        } else {
-          setStudioStatus(`${entry.name} is valid and runtime-ready`);
-        }
-        return;
-      }
-
-      if (entry.entityType === "mcp") {
-        const response = await apiFetch(`${API_URL}/api/mcp/servers/validate`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            name: entry.name,
-            url: studioMcpUrl.trim(),
-            description: studioMcpDescription.trim(),
-            enabled: Boolean(entry.entity.details.enabled ?? true),
-            headers:
-              entry.entity.details.headers && typeof entry.entity.details.headers === "object"
-                ? entry.entity.details.headers
-                : null,
-            auth_hint:
-              typeof entry.entity.details.auth_hint === "string"
-                ? entry.entity.details.auth_hint
-                : "",
-          }),
-        });
-        const payload = await response.json().catch(() => null);
-        if (requestId !== studioValidationRequestRef.current || studioSelectionRef.current !== entryId) return;
-        setStudioMcpTestResult(payload && typeof payload === "object" ? payload : null);
-        if (!response.ok) {
-          setStudioStatus(
-            typeof payload?.detail === "string" ? payload.detail : `${entry.name} test failed`,
-          );
-        } else if (payload?.valid === false) {
-          const issues = Array.isArray(payload?.issues)
-            ? payload.issues.filter((item: unknown): item is string => typeof item === "string")
-            : [];
-          setStudioStatus(
-            issues.length > 0
-              ? issues[0]
-              : `${entry.name} config has validation issues`,
-          );
-        } else {
-          const warnings = Array.isArray(payload?.warnings)
-            ? payload.warnings.filter((item: unknown): item is string => typeof item === "string")
-            : [];
-          setStudioStatus(
-            payload?.status === "auth_required"
-              ? `${entry.name} config is valid but still needs auth`
-              : warnings.length > 0
-                ? warnings[0]
-                : `${entry.name} config is ready to test`,
-          );
-        }
-        return;
-      }
-    } catch {
-      if (requestId === studioValidationRequestRef.current && studioSelectionRef.current === entryId) {
-        setStudioStatus(`Failed to validate ${entry.name}`);
-      }
-    } finally {
-      if (requestId === studioValidationRequestRef.current && studioSelectionRef.current === entryId) {
-        setStudioBusy(null);
-      }
-    }
-  }
-
-  async function saveStudioDraft() {
-    if (!selectedStudioEntry || selectedStudioEntry.entityType === "mcp") {
-      await saveStudioMcpConfig();
-      return;
-    }
-    const entry = selectedStudioEntry;
-    if (entry.extensionId && !entry.packageReference) {
-      setStudioStatus(`Reload extension packages before saving ${entry.name}`);
-      return;
-    }
-    const entryId = entry.id;
-    const fileName = managedFileName(entry.entity.details.file_path);
-    const requestId = ++studioSaveRequestRef.current;
-    setStudioBusy("save");
-    setStudioStatus(`Saving ${entry.name}...`);
-    try {
-      if (entry.extensionId && entry.packageReference) {
-        const response = await apiFetch(`${API_URL}/api/extensions/${encodeURIComponent(entry.extensionId)}/source`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            reference: entry.packageReference,
-            content: studioDraft,
-          }),
-        });
-        const payload = await response.json().catch(() => null);
-        if (!response.ok) {
-          if (requestId === studioSaveRequestRef.current && studioSelectionRef.current === entryId) {
-            setStudioStatus(
-              typeof payload?.detail === "string"
-                ? payload.detail
-                : `Failed to save ${entry.name}`,
-            );
-          }
-          return;
-        }
-        await refreshCockpit();
-        if (requestId !== studioSaveRequestRef.current || studioSelectionRef.current !== entryId) return;
-        setStudioDraftValidation(
-          payload?.validation && typeof payload.validation === "object"
-            ? payload.validation as Record<string, unknown>
-            : null,
-        );
-        setStudioStatus(
-          entry.entityType === "extension_manifest"
-            ? `${entry.packageDisplayName ?? entry.name} manifest saved`
-            : `${entry.name} saved`,
-        );
-        appendOperatorFeed(
-          entry.entityType === "extension_manifest"
-            ? `${entry.packageDisplayName ?? entry.name} manifest saved`
-            : `${entry.name} saved`,
-          "success",
-        );
-        return;
-      }
-
-      const endpoint = entry.entityType === "workflow_definition"
-        ? `${API_URL}/api/workflows/save`
-        : `${API_URL}/api/skills/save`;
-      const response = await apiFetch(endpoint, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          content: studioDraft,
-          file_name: fileName,
-        }),
-      });
-      const payload = await response.json().catch(() => null);
-      if (!response.ok) {
-        const detail = payload?.detail;
-        if (requestId === studioSaveRequestRef.current && studioSelectionRef.current === entryId) {
-          setStudioStatus(
-            typeof detail === "string"
-              ? detail
-              : `Failed to save ${entry.name}`,
-          );
-          if (detail && typeof detail === "object") {
-            setStudioDraftValidation(detail as Record<string, unknown>);
-          }
-        }
-        return;
-      }
-      await refreshCockpit();
-      if (requestId !== studioSaveRequestRef.current || studioSelectionRef.current !== entryId) return;
-      await refreshStudioValidation();
-      if (requestId !== studioSaveRequestRef.current || studioSelectionRef.current !== entryId) return;
-      setStudioStatus(`${entry.name} saved`);
-      appendOperatorFeed(`${entry.name} saved`, "success");
-    } catch {
-      if (requestId === studioSaveRequestRef.current && studioSelectionRef.current === entryId) {
-        setStudioStatus(`Failed to save ${entry.name}`);
-      }
-    } finally {
-      if (requestId === studioSaveRequestRef.current && studioSelectionRef.current === entryId) {
-        setStudioBusy(null);
-      }
-    }
-  }
-
-  async function saveStudioMcpConfig() {
-    if (!selectedStudioEntry || selectedStudioEntry.entityType !== "mcp") return;
-    const entry = selectedStudioEntry;
-    const entryId = entry.id;
-    const requestId = ++studioSaveRequestRef.current;
-    setStudioBusy("save");
-    setStudioStatus(`Saving ${entry.name}...`);
-    try {
-      const response = await apiFetch(`${API_URL}/api/mcp/servers/${entry.name}`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          url: studioMcpUrl.trim(),
-          description: studioMcpDescription.trim(),
-        }),
-      });
-      const payload = await response.json().catch(() => null);
-      if (!response.ok) {
-        if (requestId === studioSaveRequestRef.current && studioSelectionRef.current === entryId) {
-          setStudioStatus(
-            typeof payload?.detail === "string" ? payload.detail : `Failed to save ${entry.name}`,
-          );
-        }
-        return;
-      }
-      await refreshCockpit();
-      if (requestId !== studioSaveRequestRef.current || studioSelectionRef.current !== entryId) return;
-      setStudioStatus(`${entry.name} config saved`);
-      appendOperatorFeed(`${entry.name} config saved`, "success");
-    } catch {
-      if (requestId === studioSaveRequestRef.current && studioSelectionRef.current === entryId) {
-        setStudioStatus(`Failed to save ${entry.name}`);
-      }
-    } finally {
-      if (requestId === studioSaveRequestRef.current && studioSelectionRef.current === entryId) {
-        setStudioBusy(null);
-      }
-    }
-  }
-
-  async function validateStudioExtensionPath() {
-    const path = studioExtensionPath.trim();
-    if (!path) {
-      setStudioPackageStatus("Enter a local extension package path first");
-      return;
-    }
-    setStudioBusy("extension-validate");
-    setStudioPackagePreview(null);
-    setStudioPackageStatus(`Validating ${path}...`);
-    try {
-      const response = await apiFetch(`${API_URL}/api/extensions/validate`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ path }),
-      });
-      const payload = await response.json().catch(() => null);
-      if (!response.ok) {
-        setStudioPackageStatus(
-          typeof payload?.detail === "string"
-            ? payload.detail
-            : `Failed to validate ${path}`,
-        );
-        return;
-      }
-      const preview = payload as ExtensionPathPreview;
-      setStudioPackagePreview(preview);
-      const issueCount = Array.isArray(payload?.results)
-        ? payload.results.reduce((count: number, result: unknown) => {
-          if (!result || typeof result !== "object" || Array.isArray(result)) return count;
-          const issues = Array.isArray((result as { issues?: unknown }).issues)
-            ? ((result as { issues?: unknown }).issues as unknown[]).length
-            : 0;
-          return count + issues;
-        }, 0)
-        : 0;
-      const loadErrorCount = Array.isArray(payload?.load_errors) ? payload.load_errors.length : 0;
-      const lifecyclePlan = preview.lifecycle_plan;
-      const packageLabel = payload?.display_name ?? payload?.extension_id ?? path;
-      const currentVersion = lifecyclePlan?.current_version;
-      const candidateVersion = lifecyclePlan?.candidate_version ?? payload?.version;
-      const location = lifecyclePlan?.current_location;
-      const validationFailureSummary = [
-        issueCount > 0 ? `${issueCount} doctor issue${issueCount === 1 ? "" : "s"}` : null,
-        loadErrorCount > 0 ? `${loadErrorCount} load error${loadErrorCount === 1 ? "" : "s"}` : null,
-      ].filter(Boolean).join(" and ");
-      setStudioPackageStatus(
-        issueCount > 0 || loadErrorCount > 0 || payload?.ok === false
-          ? `${packageLabel} failed validation${validationFailureSummary ? ` with ${validationFailureSummary}` : ""}`
-          : lifecyclePlan?.recommended_action === "update"
-            ? `${packageLabel} can update ${currentVersion ?? "installed package"} -> ${candidateVersion ?? "candidate"}`
-            : lifecyclePlan?.mode === "workspace_override"
-              ? `${packageLabel} will install as a workspace override for the ${location ?? "bundled"} package`
-              : lifecyclePlan?.recommended_action === "none"
-                ? `${packageLabel} is already up to date`
-                : `${packageLabel} is valid and installable`,
-      );
-    } catch {
-      setStudioPackagePreview(null);
-      setStudioPackageStatus(`Failed to validate ${path}`);
-    } finally {
-      setStudioBusy(null);
-    }
-  }
-
-  async function scaffoldStudioSkillPack() {
-    const packageName = studioScaffoldName.trim();
-    const displayName = studioScaffoldDisplayName.trim() || packageName;
-    if (!packageName) {
-      setStudioPackageStatus("Enter a package slug before scaffolding");
-      return;
-    }
-    setStudioBusy("extension-scaffold");
-    setStudioPackagePreview(null);
-    setStudioPackageStatus(`Scaffolding ${displayName}...`);
-    try {
-      const response = await apiFetch(`${API_URL}/api/extensions/scaffold`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          package_name: packageName,
-          display_name: displayName,
-          kind: "capability-pack",
-          contributions: ["skills"],
-        }),
-      });
-      const payload = await response.json().catch(() => null);
-      if (!response.ok) {
-        setStudioPackageStatus(
-          typeof payload?.detail === "string"
-            ? payload.detail
-            : `Failed to scaffold ${displayName}`,
-        );
-        return;
-      }
-      const scaffold = payload as ExtensionScaffoldResponse;
-      setStudioExtensionPath(scaffold.path);
-      setStudioPackagePreview(scaffold.preview);
-      const scaffoldLabel = scaffold.preview.display_name ?? displayName;
-      const invalidScaffold = scaffold.status !== "scaffolded" || scaffold.preview.ok === false;
-      if (invalidScaffold) {
-        const issueCount = Array.isArray(scaffold.preview.results)
-          ? scaffold.preview.results.reduce((count, result) => count + (Array.isArray(result.issues) ? result.issues.length : 0), 0)
-          : 0;
-        setStudioPackageStatus(
-          `${scaffoldLabel} scaffolded but needs fixes${issueCount > 0 ? ` (${issueCount} issue${issueCount === 1 ? "" : "s"})` : ""}`,
-        );
-        appendOperatorFeed(
-          `Scaffolded extension package needs fixes: ${scaffoldLabel}`,
-          "info",
-        );
-        return;
-      }
-      setStudioPackageStatus(
-        `${scaffoldLabel} scaffolded with ${scaffold.created_files.length} file${scaffold.created_files.length === 1 ? "" : "s"}`,
-      );
-      appendOperatorFeed(`Scaffolded extension package: ${scaffoldLabel}`, "success");
-    } catch {
-      setStudioPackageStatus(`Failed to scaffold ${displayName}`);
-    } finally {
-      setStudioBusy(null);
-    }
-  }
-
-  async function installStudioExtensionPath() {
-    const path = studioExtensionPath.trim();
-    if (!path) {
-      setStudioPackageStatus("Enter a local extension package path first");
-      return;
-    }
-    setStudioBusy("extension-install");
-    setStudioPackageStatus(`Installing ${path}...`);
-    try {
-      const response = await apiFetch(`${API_URL}/api/extensions/install`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ path }),
-      });
-      const payload = await response.json().catch(() => null);
-      if (!response.ok) {
-        await handleExtensionLifecycleFailure(payload, `Failed to install ${path}`, setStudioPackageStatus);
-        return;
-      }
-      await refreshCockpit();
-      setStudioPackagePreview(null);
-      const extensionId = typeof payload?.extension?.id === "string" ? payload.extension.id : null;
-      if (extensionId) {
-        setStudioSelectedId(`extension:${extensionId}`);
-      }
-      setStudioPackageStatus(
-        `${payload?.extension?.display_name ?? extensionId ?? path} installed`,
-      );
-      appendOperatorFeed(
-        `Installed extension package: ${payload?.extension?.display_name ?? extensionId ?? path}`,
-        "success",
-      );
-    } catch {
-      setStudioPackageStatus(`Failed to install ${path}`);
-    } finally {
-      setStudioBusy(null);
-    }
-  }
-
-  async function updateStudioExtensionPath() {
-    const path = studioExtensionPath.trim();
-    if (!path) {
-      setStudioPackageStatus("Enter a local extension package path first");
-      return;
-    }
-    setStudioBusy("extension-update");
-    setStudioPackageStatus(`Updating ${path}...`);
-    try {
-      const response = await apiFetch(`${API_URL}/api/extensions/update`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ path }),
-      });
-      const payload = await response.json().catch(() => null);
-      if (!response.ok) {
-        await handleExtensionLifecycleFailure(payload, `Failed to update ${path}`, setStudioPackageStatus);
-        return;
-      }
-      await refreshCockpit();
-      setStudioPackagePreview(null);
-      const extensionId = typeof payload?.extension?.id === "string" ? payload.extension.id : null;
-      if (extensionId) {
-        setStudioSelectedId(`extension:${extensionId}`);
-      }
-      setStudioPackageStatus(
-        `${payload?.extension?.display_name ?? extensionId ?? path} updated`,
-      );
-      appendOperatorFeed(
-        `Updated extension package: ${payload?.extension?.display_name ?? extensionId ?? path}`,
-        "success",
-      );
-    } catch {
-      setStudioPackageStatus(`Failed to update ${path}`);
-    } finally {
-      setStudioBusy(null);
-    }
-  }
-
-  async function setSelectedExtensionEnabled(enabled: boolean) {
-    const extensionId = selectedExtensionPackage?.id;
-    if (!extensionId) return;
-    setStudioBusy(enabled ? "extension-enable" : "extension-disable");
-    setStudioStatus(`${enabled ? "Enabling" : "Disabling"} ${selectedExtensionPackage.display_name}...`);
-    try {
-      const response = await apiFetch(
-        `${API_URL}/api/extensions/${encodeURIComponent(extensionId)}/${enabled ? "enable" : "disable"}`,
-        { method: "POST" },
-      );
-      const payload = await response.json().catch(() => null);
-      if (!response.ok) {
-        await handleExtensionLifecycleFailure(
-          payload,
-          `Failed to ${enabled ? "enable" : "disable"} ${selectedExtensionPackage.display_name}`,
-          setStudioStatus,
-        );
-        return;
-      }
-      await refreshCockpit();
-      setStudioStatus(
-        `${selectedExtensionPackage.display_name} ${enabled ? "enabled" : "disabled"}`,
-      );
-      appendOperatorFeed(
-        `${selectedExtensionPackage.display_name} ${enabled ? "enabled" : "disabled"}`,
-        "success",
-      );
-    } catch {
-      setStudioStatus(`Failed to ${enabled ? "enable" : "disable"} ${selectedExtensionPackage.display_name}`);
-    } finally {
-      setStudioBusy(null);
-    }
-  }
-
-  async function saveSelectedExtensionMetadata() {
-    const extensionId = selectedExtensionPackage?.id;
-    if (!extensionId) return;
-    let configPayload: Record<string, unknown>;
-    try {
-      const parsed = JSON.parse(studioExtensionConfigDraft);
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-        setStudioStatus("Extension metadata must be a JSON object");
-        return;
-      }
-      configPayload = parsed as Record<string, unknown>;
-    } catch {
-      setStudioStatus("Extension metadata must be valid JSON");
-      return;
-    }
-    setStudioBusy("extension-configure");
-    setStudioStatus(`Saving metadata for ${selectedExtensionPackage.display_name}...`);
-    try {
-      const response = await apiFetch(`${API_URL}/api/extensions/${encodeURIComponent(extensionId)}/configure`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ config: configPayload }),
-      });
-      const payload = await response.json().catch(() => null);
-      if (!response.ok) {
-        await handleExtensionLifecycleFailure(
-          payload,
-          `Failed to save metadata for ${selectedExtensionPackage.display_name}`,
-          setStudioStatus,
-        );
-        return;
-      }
-      setStudioExtensionConfigDirty(false);
-      await refreshCockpit();
-      setStudioStatus(`${selectedExtensionPackage.display_name} metadata saved`);
-      appendOperatorFeed(`${selectedExtensionPackage.display_name} metadata saved`, "success");
-    } catch {
-      setStudioStatus(`Failed to save metadata for ${selectedExtensionPackage.display_name}`);
-    } finally {
-      setStudioBusy(null);
-    }
-  }
-
-  async function removeSelectedExtension() {
-    const extensionId = selectedExtensionPackage?.id;
-    if (!extensionId) return;
-    setStudioBusy("extension-remove");
-    setStudioStatus(`Removing ${selectedExtensionPackage.display_name}...`);
-    try {
-      const response = await apiFetch(`${API_URL}/api/extensions/${encodeURIComponent(extensionId)}`, {
-        method: "DELETE",
-      });
-      const payload = await response.json().catch(() => null);
-      if (!response.ok) {
-        await handleExtensionLifecycleFailure(
-          payload,
-          `Failed to remove ${selectedExtensionPackage.display_name}`,
-          setStudioStatus,
-        );
-        return;
-      }
-      await refreshCockpit();
-      setStudioSelectedId(null);
-      setStudioStatus(`${selectedExtensionPackage.display_name} removed`);
-      appendOperatorFeed(`${selectedExtensionPackage.display_name} removed`, "success");
-    } catch {
-      setStudioStatus(`Failed to remove ${selectedExtensionPackage.display_name}`);
-    } finally {
-      setStudioBusy(null);
-    }
   }
 
   async function sendFeedback(interventionId: string, feedbackType: "helpful" | "not_helpful") {
@@ -6024,7 +4995,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
       });
       const payload = await response.json().catch(() => null);
       if (!response.ok) {
-        const approvalHandled = await handleExtensionLifecycleFailure(
+        const approvalHandled = await studio.handleExtensionLifecycleFailure(
           payload,
           `Failed to enable ${label}`,
           setOperatorStatus,
@@ -6067,7 +5038,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
       );
       const payload = await response.json().catch(() => null);
       if (!response.ok) {
-        const approvalHandled = await handleExtensionLifecycleFailure(
+        const approvalHandled = await studio.handleExtensionLifecycleFailure(
           payload,
           `Failed to update ${server.name}`,
           setOperatorStatus,
@@ -6401,10 +5372,10 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
                     </button>
                   );
                 })()}
-                {studioEntryForWorkflowRun(selectedWorkflow) && (
+                {studio.studioEntryForWorkflowRun(selectedWorkflow) && (
                   <button
                     className="cockpit-feedback-button"
-                    onClick={() => openExtensionStudio(studioEntryForWorkflowRun(selectedWorkflow))}
+                    onClick={() => studio.openExtensionStudio(studio.studioEntryForWorkflowRun(selectedWorkflow))}
                   >
                     Open Studio
                   </button>
@@ -7182,7 +6153,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
               || selectedInspector.entity.entityType === "mcp") && (
               <button
                 className="cockpit-feedback-button"
-                onClick={() => openExtensionStudioForEntity(selectedInspector.entity)}
+                onClick={() => studio.openExtensionStudioForEntity(selectedInspector.entity)}
               >
                 Open Studio
               </button>
@@ -7228,8 +6199,8 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
             {selectedInspector.entity.entityType === "workflow_definition" && (
               <button
                 className="cockpit-feedback-button"
-                onClick={() => void refreshStudioValidation()}
-                disabled={studioBusy === "validation"}
+                onClick={() => void studio.refreshStudioValidation()}
+                disabled={studio.studioBusy === "validation"}
               >
                 Validate
               </button>
@@ -7585,7 +6556,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
     fetchCockpitBatch,
     fetchCockpitJson,
     handleApprovalDecision,
-    handleExtensionLifecycleFailure,
+    handleExtensionLifecycleFailure: studio.handleExtensionLifecycleFailure,
     inspectLatestWorkflowBranch,
     inspectOperatorEvidenceEntry,
     inspectOperatorTriageEntry,
@@ -7596,7 +6567,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
     loadBenchmarkProof,
     loadGuardianMemory,
     markDeepPaneLoaded,
-    openExtensionStudio,
+    openExtensionStudio: studio.openExtensionStudio,
     openOperatorTriageThread,
     openOperatorWorkflowThread,
     openThread,
@@ -7662,7 +6633,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
     handleApprovalDecision,
     inspectWorkflowRun,
     loadWorkflowRuns,
-    openExtensionStudio,
+    openExtensionStudio: studio.openExtensionStudio,
     openThread,
     queueLiveWorkflowResumePlan,
     queueWorkflowOutputContext,
@@ -7673,7 +6644,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
   const workflowTimelineApprovalForWorkflow = useCallback(approvalForWorkflow, [operatorAuth, pendingApprovals]);
   const workflowTimelineRecoveryAuthority = useCallback(workflowRecoveryAuthority, [activeGoalsForCockpit, approvalLoadState, currentGoal, currentGoalLoop, latestGoalReceipt, operatorAuth, pendingApprovals, workflowRunById, workflowRunByIdentity]);
   const workflowTimelineInterventionsForWorkflow = useCallback(interventionsForWorkflow, [recentInterventions, sessionId]);
-  const workflowTimelineStudioEntryForWorkflowRun = useCallback(studioEntryForWorkflowRun, [studioEntries]);
+  const workflowTimelineStudioEntryForWorkflowRun = useCallback(studio.studioEntryForWorkflowRun, [studio.studioEntries]);
   const workflowTimelineChildRuns = useCallback(workflowChildRuns, [workflowChildrenByParentIdentity]);
   const workflowTimelineSupervisionLabel = useCallback(workflowSupervisionLabel, [workflowChildrenByParentIdentity]);
   const workflowTimelineSupervisionSummary = useCallback(workflowSupervisionSummary, [workflowChildrenByParentIdentity, workflowFamilyByRootIdentity]);
@@ -9296,11 +8267,11 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
                   setRuntimeReceipt={setRuntimeReceipt}
                   setSavedRunbooks={setSavedRunbooks}
                   setSelectedInspector={setSelectedInspector}
-                  setStudioOpen={setStudioOpen}
-                  setStudioSelectedId={setStudioSelectedId}
+                  setStudioOpen={studio.setStudioOpen}
+                  setStudioSelectedId={studio.setStudioSelectedId}
                   skills={skills}
                   starterPacks={starterPacks}
-                  studioEntries={studioEntries}
+                  studioEntries={studio.studioEntries}
                   toolPolicyMode={toolPolicyMode}
                   tools={tools}
                   workflowRunByIdentity={workflowRunByIdentity}
@@ -9355,536 +8326,14 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
         />
       </div>
 
-      {studioOpen && (
-        <div className="cockpit-overlay-backdrop" onClick={() => setStudioOpen(false)}>
-          <section
-            className="cockpit-palette cockpit-studio"
-            onClick={(event) => event.stopPropagation()}
-            aria-label="Extension studio"
-          >
-            <div className="cockpit-window-header">
-              <div className="cockpit-window-header-main">
-                <div className="cockpit-window-title">Extension studio</div>
-                <div className="cockpit-window-meta">
-                  validate, repair, and author extension packages, workflows, skills, and MCP config from one workspace
-                </div>
-              </div>
-              <div className="cockpit-window-controls">
-                <div className="cockpit-window-meta">
-                  {selectedStudioEntry
-                    ? `${selectedStudioEntry.entityType.replace(/_/g, " ")} · ${selectedStudioEntry.availability}`
-                    : "package lifecycle · install / validate"}
-                </div>
-                <button
-                  type="button"
-                  className="cockpit-window-control cockpit-window-control--close"
-                  title="Close extension studio"
-                  aria-label="Close extension studio"
-                  onClick={() => setStudioOpen(false)}
-                >
-                  x
-                </button>
-              </div>
-            </div>
-            <div className="cockpit-studio-shell">
-              <aside className="cockpit-studio-sidebar">
-                <div className="cockpit-operator-row">
-                  <span className="cockpit-key">extensions</span>
-                  <span className="cockpit-operator-link">{studioEntries.length} loaded</span>
-                </div>
-                <div className="cockpit-studio-sidebar-group">
-                  <div className="cockpit-operator-row">
-                    <span className="cockpit-key">new skill pack</span>
-                    <span className="cockpit-row-age">workspace scaffold</span>
-                  </div>
-                  <input
-                    className="cockpit-input"
-                    aria-label="New extension package name"
-                    value={studioScaffoldName}
-                    onChange={(event) => setStudioScaffoldName(event.target.value)}
-                    placeholder="research-pack"
-                  />
-                  <input
-                    className="cockpit-input"
-                    aria-label="New extension display name"
-                    value={studioScaffoldDisplayName}
-                    onChange={(event) => setStudioScaffoldDisplayName(event.target.value)}
-                    placeholder="Research Pack"
-                  />
-                  <div className="cockpit-feedback-row">
-                    <button
-                      className="cockpit-feedback-button"
-                      onClick={() => void scaffoldStudioSkillPack()}
-                      disabled={
-                        !studioScaffoldName.trim()
-                        || studioBusy === "extension-scaffold"
-                        || studioBusy === "extension-install"
-                        || studioBusy === "extension-validate"
-                        || studioBusy === "extension-update"
-                      }
-                    >
-                      Scaffold skill pack
-                    </button>
-                  </div>
-                </div>
-                <div className="cockpit-studio-sidebar-group">
-                  <div className="cockpit-operator-row">
-                    <span className="cockpit-key">package path</span>
-                    <span className="cockpit-row-age">install / validate</span>
-                  </div>
-                  <input
-                    className="cockpit-input"
-                    aria-label="Extension package path"
-                    value={studioExtensionPath}
-                    onChange={(event) => {
-                      setStudioExtensionPath(event.target.value);
-                      setStudioPackagePreview(null);
-                      setStudioPackageStatus(null);
-                    }}
-                    placeholder="/path/to/extension-pack"
-                  />
-                  <div className="cockpit-feedback-row">
-                    <button
-                      className="cockpit-feedback-button"
-                      onClick={() => void validateStudioExtensionPath()}
-                      disabled={
-                        studioBusy === "extension-validate"
-                        || studioBusy === "extension-install"
-                        || studioBusy === "extension-update"
-                      }
-                    >
-                      Validate path
-                    </button>
-                    <button
-                      className="cockpit-feedback-button"
-                      onClick={() => void (
-                        studioPackageAction.key === "update"
-                          ? updateStudioExtensionPath()
-                          : installStudioExtensionPath()
-                      )}
-                      disabled={
-                        studioPackageAction.disabled
-                        || studioBusy === "extension-install"
-                        || studioBusy === "extension-validate"
-                        || studioBusy === "extension-update"
-                      }
-                    >
-                      {studioPackageAction.label}
-                    </button>
-                  </div>
-                  {studioPackageStatus ? (
-                    <div className="cockpit-sublist-item">{studioPackageStatus}</div>
-                  ) : null}
-                  {studioPackagePreview ? (
-                    <>
-                      <div className="cockpit-sublist-item">
-                        {formatLifecyclePlanSummary(studioPackagePreview)
-                          ?? `${studioPackagePreview.display_name} · ${studioPackagePreview.version ?? "unknown version"}`}
-                      </div>
-                      {formatExtensionCompatibilityLabel(studioPackagePreview.compatibility) ? (
-                        <div className="cockpit-sublist-item">
-                          {formatExtensionCompatibilityLabel(studioPackagePreview.compatibility)}
-                        </div>
-                      ) : null}
-                      {formatExtensionDiagnosticsSummary(studioPackagePreview.diagnostics_summary) ? (
-                        <div className="cockpit-sublist-item">
-                          {formatExtensionDiagnosticsSummary(studioPackagePreview.diagnostics_summary)}
-                        </div>
-                      ) : null}
-                    </>
-                  ) : null}
-                </div>
-                {studioSidebarSections.packages.map((group) => (
-                  <div key={group.extension.id} className="cockpit-studio-sidebar-group">
-                    <div className="cockpit-operator-row">
-                      <span className="cockpit-key">{group.extension.display_name}</span>
-                      <span className="cockpit-row-age">{group.extension.location}</span>
-                    </div>
-                    <div className="cockpit-list cockpit-list--palette">
-                      {group.entries.map((entry) => (
-                        <button
-                          key={entry.id}
-                          type="button"
-                          className={`cockpit-sublist-button ${selectedStudioEntry?.id === entry.id ? "active" : ""}`}
-                          onClick={() => setStudioSelectedId(entry.id)}
-                        >
-                          <span>{entry.entityType === "extension_manifest" ? "manifest.yaml" : entry.name}</span>
-                          <span className="cockpit-row-age">
-                            {entry.entityType === "workflow_definition"
-                              ? "workflow"
-                              : entry.entityType === "extension_manifest"
-                                ? "manifest"
-                                : entry.entityType}
-                          </span>
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                ))}
-                {studioSidebarSections.standalone.length ? (
-                  <div className="cockpit-studio-sidebar-group">
-                    <div className="cockpit-operator-row">
-                      <span className="cockpit-key">standalone</span>
-                      <span className="cockpit-row-age">{studioSidebarSections.standalone.length}</span>
-                    </div>
-                    <div className="cockpit-list cockpit-list--palette">
-                      {studioSidebarSections.standalone.map((entry) => (
-                        <button
-                          key={entry.id}
-                          type="button"
-                          className={`cockpit-sublist-button ${selectedStudioEntry?.id === entry.id ? "active" : ""}`}
-                          onClick={() => setStudioSelectedId(entry.id)}
-                        >
-                          <span>{entry.name}</span>
-                          <span className="cockpit-row-age">{entry.entityType === "workflow_definition" ? "workflow" : entry.entityType}</span>
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                ) : null}
-              </aside>
-              <div className="cockpit-studio-main">
-                {selectedStudioEntry ? (
-                <div className="cockpit-inspector">
-                  <div className="cockpit-inspector-title">{selectedStudioEntry.name}</div>
-                  <div className="cockpit-inspector-meta">{selectedStudioEntry.meta}</div>
-                  <div className="cockpit-inspector-body">{selectedStudioEntry.summary}</div>
-                  <div className="cockpit-chip-row">
-                    <span className="cockpit-chip">{selectedStudioEntry.availability}</span>
-                    {selectedStudioEntry.packageDisplayName ? (
-                      <span className="cockpit-chip">
-                        {selectedStudioEntry.packageDisplayName}
-                        {selectedStudioEntry.packageVersion ? ` · ${selectedStudioEntry.packageVersion}` : ""}
-                      </span>
-                    ) : null}
-                    {selectedStudioEntry.packageLocation ? (
-                      <span className="cockpit-chip">
-                        {selectedStudioEntry.packageLocation}
-                        {selectedStudioEntry.packageTrust ? ` · ${selectedStudioEntry.packageTrust}` : ""}
-                      </span>
-                    ) : null}
-                    {typeof selectedStudioEntry.entity.details.file_path === "string" && selectedStudioEntry.entity.details.file_path
-                      ? <span className="cockpit-chip">{String(selectedStudioEntry.entity.details.file_path)}</span>
-                      : null}
-                    {typeof selectedStudioEntry.entity.details.url === "string" && selectedStudioEntry.entity.details.url
-                      ? <span className="cockpit-chip">{String(selectedStudioEntry.entity.details.url)}</span>
-                      : null}
-                  </div>
-                  <div className="cockpit-feedback-row">
-                    <button
-                      className="cockpit-feedback-button"
-                      onClick={() => void refreshStudioValidation()}
-                      disabled={studioBusy === "validation" || selectedStudioEntry.validationSupported === false}
-                    >
-                      {selectedStudioEntry.entityType === "mcp"
-                        ? "Validate config"
-                        : selectedStudioEntry.entityType === "extension_manifest"
-                          ? "Validate manifest"
-                          : "Refresh validation"}
-                    </button>
-                    <button
-                      className="cockpit-feedback-button"
-                      onClick={() => void saveStudioDraft()}
-                      disabled={studioBusy === "save" || selectedStudioEntry.saveSupported === false}
-                    >
-                      {selectedStudioEntry.entityType === "mcp"
-                        ? "Save config"
-                        : selectedStudioEntry.entityType === "extension_manifest"
-                          ? "Save manifest"
-                          : "Save draft"}
-                    </button>
-                    {selectedStudioEntry.entityType !== "mcp" && selectedStudioEntry.entityType !== "extension_manifest" ? (
-                      <button
-                        className="cockpit-feedback-button"
-                        onClick={() => queueComposerDraft(studioDraft)}
-                      >
-                        Queue authoring draft
-                      </button>
-                    ) : null}
-                    {studioRecommendedActions.length ? (
-                      <button
-                        className="cockpit-feedback-button"
-                        onClick={() => void runCapabilityActions(studioRecommendedActions, selectedStudioEntry.name)}
-                      >
-                        Run repairs
-                      </button>
-                    ) : null}
-                    {selectedStudioEntry.entityType === "extension_manifest" && selectedExtensionToggleAction ? (
-                      <button
-                        className="cockpit-feedback-button"
-                        onClick={() => void setSelectedExtensionEnabled(selectedExtensionToggleAction.nextEnabled)}
-                        disabled={studioBusy === "extension-enable" || studioBusy === "extension-disable"}
-                      >
-                        {selectedExtensionToggleAction.label}
-                      </button>
-                    ) : null}
-                    {selectedStudioEntry.entityType === "extension_manifest" && selectedExtensionPackage?.metadata_supported ? (
-                      <button
-                        className="cockpit-feedback-button"
-                        onClick={() => void saveSelectedExtensionMetadata()}
-                        disabled={studioBusy === "extension-configure"}
-                      >
-                        Save metadata
-                      </button>
-                    ) : null}
-                    {selectedStudioEntry.entityType === "extension_manifest" && selectedExtensionPackage?.removable ? (
-                      <button
-                        className="cockpit-feedback-button"
-                        onClick={() => void removeSelectedExtension()}
-                        disabled={studioBusy === "extension-remove"}
-                      >
-                        Remove package
-                      </button>
-                    ) : null}
-                    <button
-                      className="cockpit-feedback-button"
-                      onClick={() => setStudioOpen(false)}
-                    >
-                      Close
-                    </button>
-                  </div>
-                  {studioStatus && (
-                    <div className="cockpit-sublist-item">{studioStatus}</div>
-                  )}
-                  <div className="cockpit-inspector-stack">
-                    <div className="cockpit-inspector-stack-row">
-                      <div className="cockpit-key">doctor plan</div>
-                      <div className="cockpit-value">
-                        {studioPreflight
-                          ? `${studioPreflight.ready ? "ready" : "blocked"} · ${studioPreflight.blocking_reasons.join(" · ") || "no blockers"}`
-                          : selectedStudioEntry.entityType === "extension_manifest"
-                            ? "Manage install state, metadata, and manifest integrity from one package surface."
-                            : selectedStudioEntry.entityType === "skill"
-                              ? "Use validation to check draft syntax and current runtime blockers."
-                            : "Run validation to capture a current plan."}
-                      </div>
-                    </div>
-                    {selectedStudioEntry.entityType === "extension_manifest" && selectedExtensionPackage ? (
-                      <div className="cockpit-inspector-stack-row">
-                        <div className="cockpit-key">package state</div>
-                        <div className="cockpit-value">
-                          {selectedExtensionPackage.status}
-                          {selectedExtensionPackage.version ? ` · ${selectedExtensionPackage.version}` : ""}
-                          {selectedExtensionPackage.version_line ? ` · line ${selectedExtensionPackage.version_line}` : ""}
-                          {selectedExtensionPackage.enabled_scope !== "none"
-                            ? ` · ${selectedExtensionPackage.enabled === false ? "disabled" : "enabled"}`
-                            : ""}
-                          {selectedExtensionPackage.toggleable_contribution_types.length
-                            ? ` · toggles ${selectedExtensionPackage.toggleable_contribution_types.join(", ")}`
-                            : ""}
-                          {selectedExtensionPackage.passive_contribution_types.length
-                            ? ` · passive ${selectedExtensionPackage.passive_contribution_types.join(", ")}`
-                            : ""}
-                        </div>
-                      </div>
-                    ) : null}
-                    {selectedStudioEntry.entityType === "extension_manifest" && selectedExtensionPackage?.compatibility ? (
-                      <div className="cockpit-inspector-stack-row">
-                        <div className="cockpit-key">compatibility</div>
-                        <div className="cockpit-value">
-                          {formatExtensionCompatibilityLabel(selectedExtensionPackage.compatibility)}
-                        </div>
-                      </div>
-                    ) : null}
-                    {selectedStudioEntry.entityType === "extension_manifest" && selectedExtensionPackage?.diagnostics_summary ? (
-                      <div className="cockpit-inspector-stack-row">
-                        <div className="cockpit-key">diagnostics</div>
-                        <div className="cockpit-value">
-                          {formatExtensionDiagnosticsSummary(selectedExtensionPackage.diagnostics_summary)}
-                          {selectedExtensionPackage.diagnostics_summary.highlighted_messages.length
-                            ? ` · ${selectedExtensionPackage.diagnostics_summary.highlighted_messages.join(" · ")}`
-                            : ""}
-                        </div>
-                      </div>
-                    ) : null}
-                    {selectedStudioEntry.entityType === "extension_manifest" && selectedExtensionPackage?.issues.length ? (
-                      <div className="cockpit-inspector-stack-row">
-                        <div className="cockpit-key">doctor issues</div>
-                        <div className="cockpit-value">
-                          {selectedExtensionPackage.issues.map((issue) => issue.message).join(" · ")}
-                        </div>
-                      </div>
-                    ) : null}
-                    {selectedStudioEntry.entityType === "extension_manifest" && selectedExtensionPackage?.load_errors.length ? (
-                      <div className="cockpit-inspector-stack-row">
-                        <div className="cockpit-key">load errors</div>
-                        <div className="cockpit-value">
-                          {selectedExtensionPackage.load_errors.map((error) => error.message).join(" · ")}
-                        </div>
-                      </div>
-                    ) : null}
-                    {selectedStudioEntry.entityType === "extension_manifest" && selectedExtensionPackage?.toggle_targets.length ? (
-                      <div className="cockpit-inspector-stack-row">
-                        <div className="cockpit-key">toggle targets</div>
-                        <div className="cockpit-value">
-                          {selectedExtensionPackage.toggle_targets
-                            .map((target) => `${target.type.replace(/_/g, " ")} ${target.name}`)
-                            .join(" · ")}
-                        </div>
-                      </div>
-                    ) : null}
-                    {selectedStudioEntry.entityType === "extension_manifest" && selectedExtensionPackage?.metadata_supported ? (
-                      <div className="cockpit-inspector-stack-row">
-                        <div className="cockpit-key">metadata scope</div>
-                        <div className="cockpit-value">
-                          {selectedExtensionPackage.config_scope.replace(/_/g, " ")}
-                          {selectedExtensionPackage.publisher?.name
-                            ? ` · publisher ${selectedExtensionPackage.publisher.name}`
-                            : ""}
-                        </div>
-                      </div>
-                    ) : null}
-                    {studioDraftValidation ? (
-                      <div className="cockpit-inspector-stack-row">
-                        <div className="cockpit-key">draft status</div>
-                        <div className="cockpit-value">
-                          {"valid" in studioDraftValidation
-                            ? studioDraftValidation.valid === false
-                              ? "invalid"
-                              : "valid"
-                            : "captured"}
-                          {Array.isArray(studioDraftValidation.missing_tools) && studioDraftValidation.missing_tools.length
-                            ? ` · tools ${studioDraftValidation.missing_tools.join(", ")}`
-                            : ""}
-                          {Array.isArray(studioDraftValidation.missing_skills) && studioDraftValidation.missing_skills.length
-                            ? ` · skills ${studioDraftValidation.missing_skills.join(", ")}`
-                            : ""}
-                        </div>
-                      </div>
-                    ) : null}
-                    {studioDraftValidation && Array.isArray(studioDraftValidation.errors) && studioDraftValidation.errors.length > 0 ? (
-                      <div className="cockpit-inspector-stack-row">
-                        <div className="cockpit-key">draft errors</div>
-                        <div className="cockpit-value">
-                          {studioDraftValidation.errors.map((entry) => {
-                            if (!entry || typeof entry !== "object" || Array.isArray(entry)) return "";
-                            const record = entry as Record<string, unknown>;
-                            return typeof record.message === "string" ? record.message : JSON.stringify(record);
-                          }).filter(Boolean).join(" · ")}
-                        </div>
-                      </div>
-                    ) : null}
-                    {studioPreflight?.autorepair_actions?.length ? (
-                      <div className="cockpit-inspector-stack-row">
-                        <div className="cockpit-key">safe actions</div>
-                        <div className="cockpit-value">
-                          {studioPreflight.autorepair_actions.map((action) => formatCapabilityAction(action)).join(" · ")}
-                        </div>
-                      </div>
-                    ) : null}
-                    {studioPreflight?.recommended_actions?.length ? (
-                      <div className="cockpit-inspector-stack-row">
-                        <div className="cockpit-key">manual actions</div>
-                        <div className="cockpit-value">
-                          {studioPreflight.recommended_actions.map((action) => formatCapabilityAction(action)).join(" · ")}
-                        </div>
-                      </div>
-                    ) : null}
-                    {studioWorkflowErrors.length > 0 ? (
-                      <div className="cockpit-inspector-stack-row">
-                        <div className="cockpit-key">load errors</div>
-                        <div className="cockpit-value">
-                          {studioWorkflowErrors.map((entry) => entry.message).join(" · ")}
-                        </div>
-                      </div>
-                    ) : null}
-                    {studioMcpTestResult ? (
-                      <div className="cockpit-inspector-stack-row">
-                        <div className="cockpit-key">mcp test</div>
-                        <div className="cockpit-value">
-                          {typeof studioMcpTestResult.status === "string" ? studioMcpTestResult.status : "result"}
-                          {typeof studioMcpTestResult.tool_count === "number"
-                            ? ` · ${studioMcpTestResult.tool_count} tools`
-                            : ""}
-                          {typeof studioMcpTestResult.message === "string"
-                            ? ` · ${studioMcpTestResult.message}`
-                            : ""}
-                        </div>
-                      </div>
-                    ) : null}
-                  </div>
-                  {selectedStudioEntry.entityType === "mcp" ? (
-                    <div className="cockpit-studio-form">
-                      <label className="cockpit-key" htmlFor="studio-mcp-url">mcp url</label>
-                      <input
-                        id="studio-mcp-url"
-                        className="cockpit-input"
-                        value={studioMcpUrl}
-                        onChange={(event) => setStudioMcpUrl(event.target.value)}
-                        placeholder="http://host.docker.internal:9001/mcp"
-                        disabled={studioMcpReadOnly}
-                      />
-                      <label className="cockpit-key" htmlFor="studio-mcp-description">description</label>
-                      <input
-                        id="studio-mcp-description"
-                        className="cockpit-input"
-                        value={studioMcpDescription}
-                        onChange={(event) => setStudioMcpDescription(event.target.value)}
-                        placeholder="What this MCP server provides"
-                        disabled={studioMcpReadOnly}
-                      />
-                    </div>
-                  ) : (
-                    <div className="cockpit-studio-form">
-                      <label className="cockpit-key" htmlFor="studio-authoring-draft">
-                        {selectedStudioEntry.entityType === "extension_manifest" ? "manifest draft" : "authoring draft"}
-                      </label>
-                      <textarea
-                        id="studio-authoring-draft"
-                        className="cockpit-input cockpit-studio-textarea"
-                        value={studioDraft}
-                        onChange={(event) => setStudioDraft(event.target.value)}
-                      />
-                      {selectedStudioEntry.entityType === "extension_manifest" && selectedExtensionPackage?.metadata_supported ? (
-                        <>
-                          <label className="cockpit-key" htmlFor="studio-extension-config">package metadata</label>
-                          <textarea
-                            id="studio-extension-config"
-                            className="cockpit-input cockpit-studio-textarea cockpit-studio-textarea--compact"
-                            value={studioExtensionConfigDraft}
-                            onChange={(event) => {
-                              setStudioExtensionConfigDraft(event.target.value);
-                              setStudioExtensionConfigDirty(true);
-                            }}
-                          />
-                        </>
-                      ) : null}
-                    </div>
-                  )}
-                </div>
-                ) : (
-                  <div className="cockpit-inspector">
-                    <div className="cockpit-inspector-title">Extension packages</div>
-                    <div className="cockpit-inspector-meta">install, validate, and inspect lifecycle state</div>
-                    <div className="cockpit-inspector-body">
-                      Enter a local package path to validate or install a new extension. Installed packages appear in the left sidebar with manifest-backed lifecycle controls.
-                    </div>
-                    <div className="cockpit-inspector-stack">
-                      <div className="cockpit-inspector-stack-row">
-                        <div className="cockpit-key">loaded packages</div>
-                        <div className="cockpit-value">{extensionPackages.length}</div>
-                      </div>
-                      <div className="cockpit-inspector-stack-row">
-                        <div className="cockpit-key">workspace packages</div>
-                        <div className="cockpit-value">
-                          {extensionPackages.filter((item) => item.location === "workspace").length}
-                        </div>
-                      </div>
-                      <div className="cockpit-inspector-stack-row">
-                        <div className="cockpit-key">doctor state</div>
-                        <div className="cockpit-value">
-                          {extensionPackages.filter((item) => item.status === "degraded").length} degraded
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-                )}
-              </div>
-            </div>
-          </section>
-        </div>
+      {studio.studioOpen && (
+        <ExtensionStudioOverlay
+          studio={studio}
+          extensionPackages={extensionPackages}
+          queueComposerDraft={queueComposerDraft}
+          runCapabilityActions={runCapabilityActions}
+        />
       )}
-
       {paletteOpen && (
         <CommandPalette
           onClose={() => setPaletteOpen(false)}

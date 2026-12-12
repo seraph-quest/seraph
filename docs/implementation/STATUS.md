@@ -697,6 +697,10 @@ preferences and answers are stored in that same private journal. The managed
 scheduler stages reminders through the held-message path. The cockpit and
 paired daemon use one canonical handoff slot per kind and day. See the
 [Coach check-in guide](./12-current-app-guide.md#coach-check-ins-1476).
+Coach work evidence ([#1477](https://github.com/seraph-quest/seraph/issues/1477))
+uses separate default-off switches per source and attaches source-labeled work
+summaries only when a relevant private turn settles. See the
+[guide](./12-current-app-guide.md#coach-work-evidence-controls-1477).
 
 **Interface domains** from
 [#1208](https://github.com/seraph-quest/seraph/issues/1208) (A3.3 slice 5 of

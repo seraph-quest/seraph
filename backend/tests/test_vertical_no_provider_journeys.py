@@ -51,10 +51,12 @@ _ACTIVE_RUN_STATES = {"accepted", "queued", "running"}
 
 @contextmanager
 def historical_openrouter():
-    """Scope for writing configuration as a pre-retirement install had it."""
-    with patch.object(retirement, "_OPENROUTER_RETIRED", False):
-        yield
-    assert retirement.openrouter_retired() is True
+    """Scope for writing configuration as a pre-retirement install had it.
+
+    Retirement is constant (#1484 removed the re-enable seam): the stored
+    OpenRouter-era configuration is written directly and read as retired.
+    """
+    yield
 
 
 @contextmanager

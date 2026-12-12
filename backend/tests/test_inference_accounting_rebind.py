@@ -7,7 +7,9 @@ import pytest
 from src.db.engine import create_database_engine
 
 from config.settings import settings
-from tests.test_inference_accounting import accounting_db, request, setup_configuration
+from tests.test_inference_accounting import accounting_db, capture_current_near_billing, request
+from tests.near_tee_support import write_near_tee_text_configuration
+from src.model_fabric.accounting import bind_accounting_profile
 from tests.test_inference_accounting_continuity import run_cli
 from tests.support.db import install_database
 from src.model_fabric.remote_inference_admission import RemoteInferenceAdmissionBroker
@@ -20,17 +22,20 @@ from src.workspace.production import ProductionWorkspace, ProductionWorkspaceRec
 
 async def prepare_source(accounting_db):
     root, engine, _factory = accounting_db
-    setup_configuration()
+    write_near_tee_text_configuration()
     await DurableJobRepository().ensure_inference_ledger()
     calls = []
     async def charged():
         calls.append("settled")
+        capture_current_near_billing(17)
         return {"usage": {"cost": "0.000017"}}
     async def unknown():
         calls.append("unknown")
         return {"usage": {"prompt_tokens": 1}}
     broker = RemoteInferenceAdmissionBroker(durable_accounting=True)
+    bind_accounting_profile("retained-spent", "near_tee.text")
     await broker.execute(request("retained-spent"), charged)
+    bind_accounting_profile("retained-unknown", "near_tee.text")
     await broker.execute(request("retained-unknown"), unknown)
     await engine.dispose()
     return root, calls

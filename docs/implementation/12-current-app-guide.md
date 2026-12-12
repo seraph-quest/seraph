@@ -1616,8 +1616,8 @@ tools and process-tool path arguments are denied it
 (`_AGENT_DENIED_RUNTIME_PATHS`). A script the agent writes and runs through the
 process runtime (`python`/`node` with a workspace script) can still write it,
 as it can `mcp-servers.json`; the worst result is a refused boot or a flipped
-scheduler row, tracked in #1216. It is not yet a declared workspace state path,
-so backup and restore do not carry it. It must be 16 KiB or smaller, and it is
+scheduler row, tracked in #1216. It is a declared canonical workspace state
+path, so backup and restore carry it. It must be 16 KiB or smaller, and it is
 parsed as closed JSON that refuses duplicate keys.
 
 **Refusal.** Any refusal raises `CompositionProfileInvalid`, so nothing boots: no
@@ -1753,10 +1753,12 @@ composition dump` passes only `COMPOSITION_PROFILE` and `DEPLOYMENT_ENVIRONMENT`
 into its keyless run.
 
 **Not yet built:**
-- Only `seraph-cockpit` and `seraph-edge` select code: the Cordis child leaves
-  their plugins out when the profile drops them (#1210). Every other bundle is
-  always the one reviewed `runtime/cordis/profile.json`.
-- No env base layer is retired yet; each flag's removal is #1337 to #1341.
+- Bundles select code only through the profile's bundle list and the opt-in row:
+  `headless` leaves the `seraph-cockpit` and `seraph-edge` plugins out
+  (#1210/#1211) and the operator patch row selects `seraph-coach.v1` (#1471);
+  trust and core bundles are always the one reviewed `runtime/cordis/profile.json`.
+- Only the scheduler row's env base layer is retired (#1337); the other four
+  flags' removal is #1338 to #1341.
 - The offline dump cannot show a retired-flag refusal, because it never reads
   the environment.
 

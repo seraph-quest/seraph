@@ -1928,7 +1928,7 @@ Model card treats the own-server chat route in `/api/runtime/status`
 the NEAR route: chat is on only when that route is ready, and a blocked
 route shows its plain `reason_label`. Without that route, or from last-known
 settings, the card falls back to the slot status and never shows chat as on.
-The cockpit chat status shows the same route and plain reason. Disabled by default; an existing settings file reads back unchanged. The
+The cockpit chat status shows the same route and plain reason. For NEAR TEE and own-server text slots, the nested model-fabric readiness in that API response also follows the effective chat route (#1484). Disabled by default; an existing settings file reads back unchanged. The
 `own_server` provider serves the text slot (non-streaming, streaming and
 chat-agent tool turns) when the operator sets the slot's provider to their own
 server. `POST /api/settings/model-fabric/own-server/check` resolves the
@@ -2353,7 +2353,8 @@ usefulness remain externally unverified. See the [setup guide](./12-current-app-
 
 Daily-use readiness ([#1068](https://github.com/seraph-quest/seraph/issues/1068))
 is **Partial** on this branch: Settings (then "Models & OpenRouter", now the
-Diagnostics tab's Retired OpenRouter and Capability checks folds, #1280) proposes chat-ready
+Diagnostics tab's Capability checks fold, #1280; the Retired OpenRouter setup
+fold was removed with the retired provider's UI, #1484) proposes chat-ready
 text capabilities (`streaming`, `tool_use`), an explicit context window
 decoupled from the output cap, dollar-denominated ceiling/request bound, a
 selectable proof lifetime up to 24h, and one Prove route action whose canaries

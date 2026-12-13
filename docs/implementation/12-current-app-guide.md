@@ -4506,7 +4506,7 @@ name; the old **Policies** group is now called **Permissions**.
 | **Accounts** | One card each for Telegram, Calendar, Mail, GitHub, Forgejo, Moltbook and Desktop (old Native) |
 | **Automation** | One card each for Workflows, Goal watches (old Guardian), Repo sandbox, Agent network, Screenshot folder, Background jobs and Reports (end-of-day reports and email delivery) |
 | **Extensions** | One card each for Skills, Find more (old Discover) and MCP servers |
-| **Diagnostics** | Closed folds: Runtime host, Model routes, NEAR slots, Retired OpenRouter, NEAR text (legacy), Cost ledger, Capability checks, Audit log |
+| **Diagnostics** | Closed folds: Runtime host, Model routes, NEAR slots, NEAR text (legacy), Cost ledger, Capability checks, Audit log |
 
 On **General**, theme, workspace hints and interruption mode stay on top. The
 operator session (who is signed in, when the session ends, **Refresh** and
@@ -4648,7 +4648,6 @@ was removed and every control saves through the same endpoint as before:
 | Cordis runtime host (host dump, composition and package hashes, `seraph.*.v1` domain owners) | Diagnostics → Runtime host | `runtime-host` |
 | Inference gateway, model-fabric topology, profiles, routes, fallback, proofs | Diagnostics → Model routes | `model-routes` |
 | NEAR TEE text, vision and embedding slot editors, catalog receipts, re-index | Diagnostics → NEAR slots | `near-slots` |
-| OpenRouter setup (retired) | Diagnostics → Retired OpenRouter | `openrouter` |
 | NEAR text (legacy) | Diagnostics → NEAR text (legacy) | `near-text` |
 | Spend history / inference accounting | Diagnostics → Cost ledger | `cost-ledger` |
 | Manual canaries, Prove route, proof lifetime | Diagnostics → Capability checks | `capability-checks` |
@@ -4787,7 +4786,10 @@ in `/api/runtime/status` (`active_provider_policy: "own_server_only"`, route
 a blocked route shows its plain reason. If the route is missing, the card
 uses the slot status from `GET /api/settings/model-fabric` to say why chat is
 blocked, but never shows it as on. The cockpit chat status names the same
-route and, when blocked, the same plain reason. The "Where models run" line itself is a settings
+route and, when blocked, the same plain reason. For either supported text
+slot, `/api/runtime/status.model_fabric.inference_readiness` reports the
+same chat readiness and slot ID as the effective route (#1484); the
+`model_fabric.status` field can still report degraded metadata. The "Where models run" line itself is a settings
 statement ("Text is set to your own server at `<host>`"): green only when the
 chat route is ready, with the route's reason when it is blocked, and "Last
 known: …" when only last-known settings could be read.
@@ -5055,18 +5057,20 @@ ends in `cost_liability` and the shared lane is not held (#1284, ADR-037).
 
 ### Configure the OpenRouter route (Epic #736/#775)
 
-OpenRouter is retired (ADR-035): the settings panel shows "Retired (ADR-035) —
-no new requests; existing costs can still be settled", every control that could
-activate it is disabled, and the settings API refuses OpenRouter saves and
-capability checks with `openrouter_retired`. The text below records the
-historical setup contract for retained configuration; its request-cost bound,
-deployment ceiling, reserve review and overrun latch no longer exist
+OpenRouter is retired (ADR-035): the settings API refuses OpenRouter saves and
+capability checks with `openrouter_retired`, and #1484 removed the retired
+setup panel and its deep link from Settings → Diagnostics, so the cockpit no
+longer shows any OpenRouter control. Retained OpenRouter configuration still
+loads and stays readable through the settings payload, and existing costs can
+still be settled under Inference accounting. The text below records the
+historical setup contract for that retained configuration; its request-cost
+bound, deployment ceiling, reserve review and overrun latch no longer exist
 ([ADR-037](./decisions/037-no-local-cost-limits.md)).
 
-Open **Settings → Diagnostics → Retired OpenRouter** (formerly the Model tab's
-Advanced and diagnostics fold, the Models & OpenRouter tab, and before that
-Screenshot/VLM) and
-use its **OpenRouter setup** section to save the fixed
+Historically, the operator opened **Settings → Diagnostics → Retired OpenRouter**
+(formerly the Model tab's Advanced and diagnostics fold, the Models & OpenRouter
+tab, and before that Screenshot/VLM) and used its **OpenRouter setup** section
+to save the fixed
 `https://openrouter.ai/api/v1` route without editing an environment file. Enter
 one qualified `provider/model` ID and explicit upstream allow-list for each
 enabled purpose: text, vision, and embedding. Each purpose has its own

@@ -49,7 +49,7 @@ from src.workflows.job_runtime import (
 
 OWNER = WorkBoardOwner(principal_id="operator:followup", session_id="session:followup")
 
-from tests.test_openrouter_setup_api import model_fabric_workspace  # noqa: F401,E402
+from tests.model_fabric_support import model_fabric_workspace  # noqa: F401,E402
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)

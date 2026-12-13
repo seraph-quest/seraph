@@ -453,7 +453,7 @@ _REVIEWED_EXCEPTIONS = (
     ),
     _review(
         "api/model_fabric_settings.py",
-        2793,
+        2864,
         "_execute_canary_transport",
         "client.stream",
         "capability_probe",
@@ -462,7 +462,7 @@ _REVIEWED_EXCEPTIONS = (
     ),
     _review(
         "api/model_fabric_settings.py",
-        2809,
+        2880,
         "_execute_canary_transport",
         "client.post",
         "capability_probe",

@@ -39,7 +39,7 @@ from tests.test_near_tee_text_slot import (  # noqa: F401  (fixtures)
     isolated_broker,
     slot_payload,
 )
-from tests.test_openrouter_setup_api import keyless_openrouter, model_fabric_workspace  # noqa: F401
+from tests.model_fabric_support import keyless_openrouter, model_fabric_workspace  # noqa: F401
 
 
 VISION_MODEL = "Qwen/Qwen3-VL-30B-A3B-Instruct"

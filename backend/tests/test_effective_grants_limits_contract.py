@@ -19,7 +19,7 @@ from tests.test_near_tee_text_slot import (  # noqa: F401  (fixtures)
     _login,
     isolated_broker,
 )
-from tests.test_openrouter_setup_api import keyless_openrouter, model_fabric_workspace  # noqa: F401
+from tests.model_fabric_support import keyless_openrouter, model_fabric_workspace  # noqa: F401
 
 
 def cockpit_accepts_limits(limits) -> bool:

@@ -17,7 +17,7 @@ from src.security.trust_contract import canonical_digest
 from src.workflows.repo_repair import RepoRepairError, RepoRepairService
 from src.workflows.repo_repair_source import repository_transport_route_digest
 from tests.near_tee_support import NEAR_TEE_TEXT_MODEL, write_near_tee_text_configuration
-from tests.test_openrouter_setup_api import model_fabric_workspace  # noqa: F401
+from tests.model_fabric_support import model_fabric_workspace  # noqa: F401
 
 SCHEMA = {"type": "json_schema", "json_schema": {"name": "patch", "schema": {"type": "object"}}}
 

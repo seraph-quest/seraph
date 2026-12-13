@@ -16,7 +16,7 @@ from src.tools.audit import AuditedTool
 from src.security.trust_contract import AuthorityGrant, PrincipalType, TrustPrincipal, canonical_digest
 from src.model_fabric.remote_inference_admission import current_remote_inference_receipt_binding
 from tests.near_tee_support import write_near_tee_text_configuration
-from tests.test_openrouter_setup_api import model_fabric_workspace  # noqa: F401
+from tests.model_fabric_support import model_fabric_workspace  # noqa: F401
 
 # Every test here reaches the database (#1222).
 pytestmark = pytest.mark.usefixtures("db")

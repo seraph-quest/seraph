@@ -34,7 +34,7 @@ from src.model_fabric.contracts import NoCompliantModelRouteError
 from src.model_fabric.retirement import OPENROUTER_RETIRED_REASON, ProviderRetiredError
 from src.security.trust_contract import AuthorityGrant, EgressClass, PrincipalType, TrustPrincipal
 from tests.test_model_fabric_openrouter_policy import _context, _profile, _proofs
-from tests.test_openrouter_setup_api import _v2_setup_payload, keyless_openrouter, model_fabric_workspace  # noqa: F401
+from tests.model_fabric_support import _v2_setup_payload, keyless_openrouter, model_fabric_workspace  # noqa: F401
 
 
 def _principal() -> TrustPrincipal:

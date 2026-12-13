@@ -101,9 +101,6 @@
       "clock-compare": 1,
       "settings-assign": 2
     },
-    "backend/tests/test_openrouter_setup_api.py": {
-      "settings-assign": 4
-    },
     "backend/tests/test_operator_api.py": {
       "sleep": 1
     },

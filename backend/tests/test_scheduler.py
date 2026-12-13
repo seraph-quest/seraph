@@ -7,7 +7,7 @@ import pytest_asyncio
 from src.models.schemas import WSResponse
 from src.scheduler.connection_manager import BroadcastResult, ConnectionManager
 from tests.support.composition import set_scheduler_default
-from tests.test_openrouter_setup_api import model_fabric_workspace  # noqa: F401
+from tests.model_fabric_support import model_fabric_workspace  # noqa: F401
 
 
 # ── ConnectionManager ──────────────────────────────────────

@@ -35,7 +35,7 @@ from tests.test_inference_accounting import accounting_db  # noqa: F401
 from tests.test_work_board_m6_provider_free_journey import isolated_runtime  # noqa: F401
 from tests.test_general_task_persistence import task_runtime  # noqa: F401
 from tests.general_task_method_lifecycle import native_admission_lifecycle  # noqa: F401
-from tests.test_openrouter_setup_api import model_fabric_workspace  # noqa: F401
+from tests.model_fabric_support import model_fabric_workspace  # noqa: F401
 
 # Retired worlds: retained OpenRouter config, fresh install, a NEAR TEE text
 # slot with its credential missing (the NEAR reason wins, as in Settings), and

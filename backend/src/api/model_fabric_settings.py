@@ -2755,14 +2755,14 @@ def _active_profile_readiness(
             ),
             None,
         )
-        reasons = list(slot_reasons)
+        route_reasons = list(slot_reasons)
         if profile is None:
-            reasons.append("active_profile_missing")
+            route_reasons.append("active_profile_missing")
         elif profile.get("model_fabric_eligible") is not True:
-            reasons.append(
+            route_reasons.append(
                 "profile_ineligible:" + str(profile.get("model_fabric_exclusion_reason") or "unknown")
             )
-        deduped_reasons = list(dict.fromkeys(reasons))
+        deduped_reasons = list(dict.fromkeys(route_reasons))
         return {
             "status": "ready" if not deduped_reasons else "blocked",
             "profile_id": route_profile_id,

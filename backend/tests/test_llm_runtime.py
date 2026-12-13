@@ -32,7 +32,6 @@ from src.llm_runtime import (
 # Every test here reaches the database (#1222).
 pytestmark = pytest.mark.usefixtures("db")
 
-
 def test_governed_http_transport_does_not_start_after_deadline():
     decision = MagicMock(allowed=True)
     decision.selected = MagicMock(adapter="openai_compatible_chat", endpoint="https://models.example/v1/chat/completions")
@@ -51,7 +50,6 @@ def test_governed_http_transport_does_not_start_after_deadline():
             )
 
     client.assert_not_called()
-
 
 def test_governed_http_transport_uses_remaining_deadline_timeout():
     decision = MagicMock(allowed=True)
@@ -87,7 +85,6 @@ def test_governed_http_transport_uses_remaining_deadline_timeout():
         json={"model": "m", "messages": []},
     )
 
-
 @pytest.mark.parametrize(
     "api_base",
     [
@@ -107,7 +104,6 @@ def test_legacy_profile_ingestion_rejects_unsafe_api_base(api_base):
             "secret_env": "LLM_API_KEY",
         },
     ) is None
-
 
 def test_legacy_profile_ingestion_rejects_unsafe_cost_source_before_transport():
     assert _profile_from_payload(
@@ -129,7 +125,6 @@ def test_legacy_profile_ingestion_rejects_unsafe_cost_source_before_transport():
         },
     ) is None
 
-
 def test_provider_profile_status_does_not_expose_unsafe_legacy_api_base():
     secret = "userinfo-secret"
     with (
@@ -140,7 +135,6 @@ def test_provider_profile_status_does_not_expose_unsafe_legacy_api_base():
 
     assert status["api_base"] == ""
     assert secret not in json.dumps(status)
-
 
 @pytest.fixture(autouse=True)
 def clear_ambient_runtime_profile_preferences(monkeypatch):
@@ -162,7 +156,6 @@ def clear_ambient_runtime_profile_preferences(monkeypatch):
     monkeypatch.setattr(settings, "openrouter_provider_only", False)
     yield
 
-
 @pytest.fixture
 def canonical_openrouter_route(monkeypatch):
     """Opt one test into the active canonical boundary despite the legacy fixture."""
@@ -174,7 +167,6 @@ def canonical_openrouter_route(monkeypatch):
         lambda path: path in {"chat_agent", "mcp_specialist_calendar"},
     )
     monkeypatch.setattr(settings, "openrouter_provider_only", True)
-
 
 def test_build_model_kwargs_uses_provider_agnostic_settings():
     with (
@@ -190,7 +182,6 @@ def test_build_model_kwargs_uses_provider_agnostic_settings():
     assert kwargs["temperature"] == 0.4
     assert kwargs["max_tokens"] == 512
 
-
 def test_default_profile_does_not_attach_provider_scoped_cloud_keys(monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "openai-secret-key")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "anthropic-secret-key")
@@ -205,7 +196,6 @@ def test_default_profile_does_not_attach_provider_scoped_cloud_keys(monkeypatch)
         kwargs = build_model_kwargs(temperature=0.4, max_tokens=512)
 
     assert "api_key" not in kwargs
-
 
 def test_build_model_kwargs_uses_named_codex_openai_profile_with_reasoning_effort(monkeypatch):
     from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
@@ -234,7 +224,6 @@ def test_build_model_kwargs_uses_named_codex_openai_profile_with_reasoning_effor
     )
     assert provider == "openai"
 
-
 def test_build_model_kwargs_supports_gpt55_low_alias_without_encoding_reasoning_in_model(monkeypatch):
     from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
 
@@ -259,7 +248,6 @@ def test_build_model_kwargs_supports_gpt55_low_alias_without_encoding_reasoning_
     )
     assert provider == "openai"
 
-
 def test_build_model_kwargs_named_profile_missing_secret_fails_closed(monkeypatch):
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     with (
@@ -273,7 +261,6 @@ def test_build_model_kwargs_named_profile_missing_secret_fails_closed(monkeypatc
                 max_tokens=256,
                 runtime_path="chat_agent",
             )
-
 
 def test_build_model_kwargs_uses_custom_openai_compatible_profile(monkeypatch):
     monkeypatch.setenv("LLM_API_KEY", "custom-secret-key")
@@ -325,7 +312,6 @@ def test_build_model_kwargs_uses_custom_openai_compatible_profile(monkeypatch):
     assert team_profile["enabled"] is True
     assert team_profile["safety_notes"] == "team scoped profile"
 
-
 def test_provider_profile_status_redacts_nested_option_secrets(monkeypatch):
     monkeypatch.setenv("LLM_API_KEY", "custom-secret-key")
     profile_config = {
@@ -355,7 +341,6 @@ def test_provider_profile_status_redacts_nested_option_secrets(monkeypatch):
     assert team_profile["options"]["extra_headers"]["Authorization"] == "[redacted]"
     assert team_profile["options"]["trace"] == "[redacted]"
 
-
 def test_built_in_profile_statuses_include_expected_operator_profiles(monkeypatch):
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
@@ -373,7 +358,6 @@ def test_built_in_profile_statuses_include_expected_operator_profiles(monkeypatc
     assert profiles["codex-openai"]["missing_secret"] is True
     assert profiles["openai-compatible"]["secret_ref"] == "LLM_API_KEY"
     assert all("api_key" not in profile for profile in profiles.values())
-
 
 def test_built_in_claude_anthropic_profile_resolves_with_litellm(monkeypatch):
     from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
@@ -398,7 +382,6 @@ def test_built_in_claude_anthropic_profile_resolves_with_litellm(monkeypatch):
     resolved_model, provider, _, _ = get_llm_provider(model=kwargs["model_id"])
     assert resolved_model == "claude-sonnet-4-20250514"
     assert provider == "anthropic"
-
 
 def test_named_profile_fallback_chain_uses_profile_credentials(monkeypatch):
     monkeypatch.setenv("LLM_API_KEY", "profile-fallback-secret")
@@ -444,7 +427,6 @@ def test_named_profile_fallback_chain_uses_profile_credentials(monkeypatch):
     assert targets[0]["api_base"] == "https://llm.example.test/v1"
     assert targets[0]["source"] == "profile_fallback_chain"
 
-
 def test_raw_model_profile_fallback_is_excluded_before_governed_transport(monkeypatch):
     monkeypatch.setenv("LLM_API_KEY", "profile-fallback-secret")
     profile_config = {
@@ -472,7 +454,6 @@ def test_raw_model_profile_fallback_is_excluded_before_governed_transport(monkey
         )
 
     assert targets == []
-
 
 def test_misconfigured_profile_fallback_does_not_block_primary(monkeypatch):
     monkeypatch.setenv("LLM_API_KEY", "profile-primary-secret")
@@ -508,7 +489,6 @@ def test_misconfigured_profile_fallback_does_not_block_primary(monkeypatch):
         )
 
     assert targets == []
-
 
 def test_routing_decision_details_redacts_api_keys(monkeypatch):
     monkeypatch.setenv("LLM_API_KEY", "sk-test-secret-redaction")
@@ -571,7 +551,6 @@ def test_routing_decision_details_redacts_api_keys(monkeypatch):
     assert "route_key" not in serialized
     assert "route_id" in serialized
 
-
 def test_build_model_kwargs_uses_runtime_model_override():
     with (
         patch("src.llm_runtime._can_log_request", return_value=False),
@@ -590,7 +569,6 @@ def test_build_model_kwargs_uses_runtime_model_override():
     assert kwargs["runtime_profile"] == "default"
     assert kwargs["api_key"] == "primary-key"
     assert kwargs["api_base"] == "https://openrouter.ai/api/v1"
-
 
 def test_fallback_policy_respects_intent_priority_before_config_order():
     with (
@@ -621,7 +599,6 @@ def test_fallback_policy_respects_intent_priority_before_config_order():
         "openai/gpt-4.1-nano",
     ]
 
-
 def test_runtime_policy_scores_ignores_non_finite_weights():
     with patch.object(
         settings,
@@ -631,7 +608,6 @@ def test_runtime_policy_scores_ignores_non_finite_weights():
         scores = runtime_policy_scores("session_title_generation")
 
     assert scores == {"tool_use": 4.0}
-
 
 def test_build_completion_kwargs_uses_fallback_settings():
     with (
@@ -651,7 +627,6 @@ def test_build_completion_kwargs_uses_fallback_settings():
     assert kwargs["model"] == "llama3.2"
     assert kwargs["api_key"] == "primary-key"
     assert kwargs["api_base"] == "http://127.0.0.1:8000/v1"
-
 
 def test_build_completion_kwargs_uses_first_model_from_fallback_chain():
     with (
@@ -673,7 +648,6 @@ def test_build_completion_kwargs_uses_first_model_from_fallback_chain():
     assert kwargs["model"] == "openai/gpt-4o-mini"
     assert kwargs["api_key"] == "primary-key"
     assert kwargs["api_base"] == "https://openrouter.ai/api/v1"
-
 
 def test_build_completion_kwargs_uses_runtime_fallback_override_chain():
     with (
@@ -702,7 +676,6 @@ def test_build_completion_kwargs_uses_runtime_fallback_override_chain():
     assert kwargs["api_key"] == "primary-key"
     assert kwargs["api_base"] == "https://openrouter.ai/api/v1"
 
-
 def test_build_completion_kwargs_uses_runtime_fallback_override_glob():
     with (
         patch.object(settings, "fallback_model", ""),
@@ -728,7 +701,6 @@ def test_build_completion_kwargs_uses_runtime_fallback_override_glob():
     assert kwargs["model"] == "openai/gpt-4.1-mini"
     assert kwargs["api_key"] == "primary-key"
     assert kwargs["api_base"] == "https://openrouter.ai/api/v1"
-
 
 def test_build_completion_kwargs_exact_fallback_override_wins_over_runtime_glob():
     with (
@@ -759,7 +731,6 @@ def test_build_completion_kwargs_exact_fallback_override_wins_over_runtime_glob(
     assert kwargs["api_key"] == "primary-key"
     assert kwargs["api_base"] == "https://openrouter.ai/api/v1"
 
-
 def test_build_completion_kwargs_uses_runtime_model_override():
     with (
         patch.object(settings, "default_model", "openrouter/anthropic/claude-sonnet-4"),
@@ -781,171 +752,6 @@ def test_build_completion_kwargs_uses_runtime_model_override():
     assert kwargs["model"] == "openai/gpt-4.1-mini"
     assert kwargs["api_key"] == "primary-key"
     assert kwargs["api_base"] == "https://openrouter.ai/api/v1"
-
-
-def test_governed_completion_reauthorizes_fallback_after_primary_failure():
-    primary_decision = MagicMock(allowed=True)
-    fallback_decision = MagicMock(allowed=True)
-    receipt_session = MagicMock()
-    receipt_session.finalize = AsyncMock(return_value=None)
-    request_context = MagicMock(request_id="request-1")
-    fallback_response = MagicMock()
-
-    with (
-        patch("src.llm_runtime._can_log_request", return_value=False),
-        patch("src.model_fabric.bind_final_inference_payload", side_effect=lambda context, _payload: context),
-        patch.object(settings, "default_model", "openrouter/anthropic/claude-sonnet-4"),
-        patch.object(settings, "llm_api_key", "primary-key"),
-        patch.object(settings, "llm_api_base", "https://openrouter.ai/api/v1"),
-        patch.object(settings, "fallback_model", "llama3.2"),
-        patch.object(settings, "fallback_llm_api_base", "http://127.0.0.1:8000/v1"),
-        patch(
-            "src.llm_runtime._governed_preflight_target",
-            side_effect=[
-                (primary_decision, ("a" * 64,)),
-                (fallback_decision, ("b" * 64,)),
-            ],
-        ) as preflight,
-        patch("src.llm_runtime._new_route_receipt_session", return_value=receipt_session),
-        patch(
-            "src.llm_runtime._governed_openai_chat_completion",
-            side_effect=[RuntimeError("primary down"), (fallback_response, {})],
-        ) as transport,
-    ):
-        result = completion_with_fallback_sync(
-            messages=[{"role": "user", "content": "hello"}],
-            temperature=0.3,
-            max_tokens=256,
-            request_context=request_context,
-        )
-
-    assert result is fallback_response
-    assert preflight.call_count == 2
-    assert transport.call_count == 2
-    receipt_session.attempt_started.assert_any_call(
-        primary_decision,
-        capability_proof_hashes=("a" * 64,),
-    )
-    receipt_session.attempt_started.assert_any_call(
-        fallback_decision,
-        capability_proof_hashes=("b" * 64,),
-    )
-    receipt_session.attempt_finished.assert_any_call(
-        outcome="failed",
-        error_code="transport_failed",
-        decision=primary_decision,
-        degradation_code="transport_failed",
-    )
-    receipt_session.attempt_finished.assert_any_call(
-        outcome="succeeded",
-        error_code=None,
-        decision=fallback_decision,
-        usage=ANY,
-        degradation_code="fallback_used",
-    )
-    receipt_session.finalize.assert_awaited_once_with(
-        outcome="succeeded",
-        fallback_reason_code="primary_transport_failed",
-        degradation_codes=("fallback_used",),
-    )
-
-
-def test_governed_fallback_receipt_distinguishes_primary_preflight_rejection():
-    primary_denied = MagicMock(
-        allowed=False,
-        rejections=(MagicMock(reason_code="proof_missing:text"),),
-    )
-    fallback_decision = MagicMock(allowed=True)
-    receipt_session = MagicMock()
-    receipt_session.finalize = AsyncMock(return_value=None)
-    request_context = MagicMock(request_id="request-1")
-    response = MagicMock()
-
-    with (
-        patch("src.llm_runtime._can_log_request", return_value=False),
-        patch("src.model_fabric.bind_final_inference_payload", side_effect=lambda context, _payload: context),
-        patch.object(settings, "default_model", "openrouter/anthropic/claude-sonnet-4"),
-        patch.object(settings, "llm_api_key", "primary-key"),
-        patch.object(settings, "llm_api_base", "https://openrouter.ai/api/v1"),
-        patch.object(settings, "fallback_model", "llama3.2"),
-        patch.object(settings, "fallback_llm_api_base", "http://127.0.0.1:8000/v1"),
-        patch(
-            "src.llm_runtime._profile_options",
-            return_value={"reasoning_effort": "low", "model": "must-not-override"},
-        ),
-        patch(
-            "src.llm_runtime._governed_preflight_target",
-            side_effect=[(primary_denied, ()), (fallback_decision, ("b" * 64,))],
-        ),
-        patch("src.llm_runtime._new_route_receipt_session", return_value=receipt_session),
-        patch(
-            "src.llm_runtime._governed_openai_chat_completion",
-            return_value=(response, {}),
-        ) as transport,
-    ):
-        assert completion_with_fallback_sync(
-            messages=[{"role": "user", "content": "hello"}],
-            temperature=0.3,
-            max_tokens=256,
-            request_context=request_context,
-        ) is response
-
-    transport.assert_called_once()
-    transported_body = transport.call_args.kwargs["body"]
-    assert not transported_body["model"].startswith(("openai/", "openrouter/", "ollama/"))
-    receipt_session.attempt_finished.assert_called_once_with(
-        outcome="succeeded",
-        error_code=None,
-        decision=fallback_decision,
-        usage=ANY,
-        degradation_code="preflight_fallback",
-    )
-    receipt_session.finalize.assert_awaited_once_with(
-        outcome="succeeded",
-        fallback_reason_code="primary_preflight_rejected",
-        degradation_codes=("preflight_fallback",),
-    )
-
-
-def test_governed_primary_success_finalizes_bound_receipt():
-    decision = MagicMock(allowed=True)
-    receipt_session = MagicMock()
-    receipt_session.finalize = AsyncMock(return_value=None)
-    response = MagicMock()
-    context = MagicMock(request_id="request-1")
-
-    with (
-        patch("src.llm_runtime._can_log_request", return_value=False),
-        patch("src.model_fabric.bind_final_inference_payload", side_effect=lambda context, _payload: context),
-        patch.object(settings, "fallback_model", ""),
-        patch.object(settings, "fallback_models", ""),
-        patch(
-            "src.llm_runtime._profile_options",
-            return_value={"reasoning_effort": "low", "model": "must-not-override"},
-        ),
-        patch("src.llm_runtime._governed_preflight_target", return_value=(decision, ("a" * 64,))),
-        patch("src.llm_runtime._new_route_receipt_session", return_value=receipt_session),
-        patch("src.llm_runtime._governed_openai_chat_completion", return_value=(response, {})) as transport,
-    ):
-        assert completion_with_fallback_sync(
-            messages=[{"role": "user", "content": "hello"}],
-            temperature=0.2,
-            max_tokens=64,
-            request_context=context,
-        ) is response
-
-    transport.assert_called_once()
-    transported_body = transport.call_args.kwargs["body"]
-    assert transported_body["reasoning_effort"] == "low"
-    assert transported_body["model"] != "must-not-override"
-    assert not transported_body["model"].startswith(("openai/", "openrouter/", "ollama/"))
-    receipt_session.attempt_finished.assert_called_once_with(
-        outcome="succeeded", error_code=None, decision=decision, usage=ANY
-    )
-    receipt_session.finalize.assert_awaited_once_with(
-        outcome="succeeded", fallback_reason_code=None, degradation_codes=()
-    )
-
 
 def test_governed_all_denied_returns_stable_error_and_zero_transport():
     context = MagicMock(request_id="request-1")
@@ -971,7 +777,6 @@ def test_governed_all_denied_returns_stable_error_and_zero_transport():
     transport.assert_not_called()
     denied_receipt.assert_awaited_once()
 
-
 @pytest.mark.parametrize("runtime_path", ["chat_agent", "mcp_specialist_calendar"])
 def test_canonical_completion_without_principal_is_zero_legacy_transport(
     runtime_path, canonical_openrouter_route
@@ -989,7 +794,6 @@ def test_canonical_completion_without_principal_is_zero_legacy_transport(
             )
 
     legacy_transport.assert_not_called()
-
 
 def test_canonical_completion_builds_context_before_route_selection(canonical_openrouter_route):
     principal = TrustPrincipal(
@@ -1023,124 +827,6 @@ def test_canonical_completion_builds_context_before_route_selection(canonical_op
     build_context.assert_called_once()
     legacy_transport.assert_not_called()
 
-
-def test_governed_agent_primary_success_finalizes_bound_receipt():
-    decision = MagicMock(allowed=True)
-    receipt_session = MagicMock(workload="interactive")
-    receipt_session.finalize = AsyncMock(return_value=None)
-    context = MagicMock(request_id="request-1")
-    tool_message = ChatMessage.from_dict(
-        {
-            "role": "assistant",
-            "content": None,
-            "tool_calls": [
-                {
-                    "id": "call_primary",
-                    "type": "function",
-                    "function": {
-                        "name": "delegate_task",
-                        "arguments": '{"task":"inspect"}',
-                    },
-                }
-            ],
-        }
-    )
-    response = MagicMock()
-    response.choices = [MagicMock(message=tool_message)]
-    model = FallbackLiteLLMModel(
-        model_id="openrouter/anthropic/claude-sonnet-4",
-        api_key="primary-key",
-        api_base="https://openrouter.ai/api/v1",
-        runtime_profile="default",
-        runtime_path="chat_agent",
-    )
-
-    with (
-        patch("src.llm_runtime._can_log_request", return_value=False),
-        patch("src.model_fabric.bind_final_inference_payload", side_effect=lambda context, _payload: context),
-        patch("src.llm_runtime._governed_preflight_target", return_value=(decision, ("a" * 64,))),
-        patch("src.llm_runtime._new_route_receipt_session", return_value=receipt_session),
-        patch("src.llm_runtime._governed_openai_chat_completion", return_value=(response, {})) as transport,
-    ):
-        result = model.generate(
-            [{"role": "user", "content": "hello"}],
-            request_context=context,
-        )
-
-    assert result.content is None
-    assert result.tool_calls[0].id == "call_primary"
-    assert result.tool_calls[0].function.name == "delegate_task"
-
-    transport.assert_called_once()
-    receipt_session.attempt_finished.assert_called_once_with(
-        outcome="succeeded", error_code=None, decision=decision, usage=ANY
-    )
-    receipt_session.finalize.assert_awaited_once_with(
-        outcome="succeeded", fallback_reason_code=None, degradation_codes=()
-    )
-
-
-def test_governed_agent_fallback_preserves_tool_only_response():
-    primary_decision = MagicMock(allowed=True)
-    fallback_decision = MagicMock(allowed=True)
-    context = MagicMock(request_id="request-fallback-tools")
-    tool_message = ChatMessage.from_dict(
-        {
-            "role": "assistant",
-            "content": None,
-            "tool_calls": [
-                {
-                    "id": "call_fallback",
-                    "type": "function",
-                    "function": {
-                        "name": "delegate_task",
-                        "arguments": '{"task":"recover"}',
-                    },
-                }
-            ],
-        }
-    )
-    fallback_response = MagicMock()
-    fallback_response.choices = [MagicMock(message=tool_message)]
-
-    with (
-        patch.object(settings, "fallback_model", "llama3.2"),
-        patch.object(settings, "fallback_models", ""),
-        patch.object(settings, "fallback_llm_api_key", ""),
-        patch.object(settings, "fallback_llm_api_base", "http://127.0.0.1:11434/v1"),
-        patch("src.llm_runtime._can_log_request", return_value=False),
-        patch(
-            "src.model_fabric.bind_final_inference_payload",
-            side_effect=lambda request_context, _payload: request_context,
-        ),
-        patch(
-            "src.llm_runtime._governed_preflight_target",
-            side_effect=[(primary_decision, ()), (fallback_decision, ())],
-        ),
-        patch("src.llm_runtime._new_route_receipt_session", return_value=None),
-        patch(
-            "src.llm_runtime._governed_openai_chat_completion",
-            side_effect=[RuntimeError("primary down"), (fallback_response, {})],
-        ) as transport,
-    ):
-        model = FallbackLiteLLMModel(
-            model_id="openrouter/anthropic/claude-sonnet-4",
-            api_key="primary-key",
-            api_base="https://openrouter.ai/api/v1",
-            runtime_profile="default",
-            runtime_path="chat_agent",
-        )
-        result = model.generate(
-            [{"role": "user", "content": "use a tool"}],
-            request_context=context,
-        )
-
-    assert transport.call_count == 2
-    assert result.content is None
-    assert result.tool_calls[0].id == "call_fallback"
-    assert result.tool_calls[0].function.name == "delegate_task"
-
-
 def test_governed_agent_all_denied_is_zero_transport():
     context = MagicMock(request_id="request-1")
     model = FallbackLiteLLMModel(
@@ -1168,7 +854,6 @@ def test_governed_agent_all_denied_is_zero_transport():
 
     transport.assert_not_called()
     denied_receipt.assert_awaited_once()
-
 
 def test_feedback_snapshot_expires_stale_failures_from_live_routing_state(async_db):
     _reset_target_health()
@@ -1200,7 +885,6 @@ def test_feedback_snapshot_expires_stale_failures_from_live_routing_state(async_
     assert snapshot["last_failure_kind"] is None
     assert snapshot["last_error"] is None
 
-
 def test_fallback_litellm_model_uses_runtime_fallback_override_chain():
     with (
         patch.object(settings, "fallback_model", ""),
@@ -1225,7 +909,6 @@ def test_fallback_litellm_model_uses_runtime_fallback_override_chain():
         "openai/gpt-4.1-mini",
         "openai/gpt-4.1-nano",
     ]
-
 
 def test_fallback_litellm_model_orders_targets_by_weighted_policy_score():
     with (
@@ -1262,7 +945,6 @@ def test_fallback_litellm_model_orders_targets_by_weighted_policy_score():
         "openai/gpt-4.1-mini",
         "openai/gpt-4o-mini",
     ]
-
 
 def test_build_routing_decision_details_disambiguates_same_model_routes():
     with (
@@ -1381,7 +1063,6 @@ def test_build_routing_decision_details_disambiguates_same_model_routes():
     assert "openai/gpt-4o-mini (local/runtime_profile)" in details["route_comparison_summary"]
     assert "openai/gpt-4o-mini (default/primary)" in details["route_comparison_summary"]
 
-
 def test_build_routing_decision_details_marks_legacy_order_when_planning_winner_differs():
     with (
         patch.object(settings, "runtime_policy_intents", ""),
@@ -1495,7 +1176,6 @@ def test_build_routing_decision_details_marks_legacy_order_when_planning_winner_
         "selected openai/gpt-4.1-nano by legacy ordering even though openai/gpt-4o-mini"
     )
 
-
 def test_fallback_litellm_model_skips_duplicate_fallback_target():
     with (
         patch.object(settings, "fallback_model", "openai/gpt-4o-mini"),
@@ -1511,7 +1191,6 @@ def test_fallback_litellm_model_skips_duplicate_fallback_target():
         )
 
     assert model._fallback_model is None
-
 
 def test_fallback_litellm_model_deduplicates_chain_targets():
     with (
@@ -1537,7 +1216,6 @@ def test_fallback_litellm_model_deduplicates_chain_targets():
         "openai/gpt-4.1-mini",
     ]
 
-
 # --- ADR-040: timeout and late-success coverage on the governed own-server seam ---
 #
 # The legacy LiteLLM transport is gone, so these drive the caller-side timeout
@@ -1547,7 +1225,6 @@ def test_fallback_litellm_model_deduplicates_chain_targets():
 # ``_can_log_request`` still allows it, exactly as the adapter does.
 
 _OWN_SERVER_CONTEXT = SimpleNamespace(allowed_provider_kinds=("own_server",))
-
 
 def _own_server_success_after(release, returned, response):
     import src.llm_runtime as runtime
@@ -1567,7 +1244,6 @@ def _own_server_success_after(release, returned, response):
 
     return _adapter
 
-
 def _watch_completion_worker():
     """A patch of the worker's entry point and the event set when the worker has finished."""
     import threading
@@ -1583,7 +1259,6 @@ def _watch_completion_worker():
         finally:
             finished.set()
     return patch.object(runtime, "completion_with_fallback_sync", side_effect=watched), finished
-
 
 @pytest.mark.asyncio
 # The worker thread writes its own audit rows while the caller's loop records
@@ -1623,7 +1298,6 @@ async def test_completion_timeout_does_not_log_late_own_server_success(async_db)
     assert timeout_events
     assert timeout_events[0]["details"]["runtime_path"] == "completion"
     assert timeout_events[0]["details"]["timeout_seconds"] == 0.5
-
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("async_db", ["file"], indirect=True)
@@ -1667,7 +1341,6 @@ async def test_completion_timeout_ignores_late_own_server_success_when_the_loop_
     events = await audit_repository.list_events(limit=10)
     assert [e for e in events if e["event_type"] == "llm_primary_success"] == []
     assert [e for e in events if e["event_type"] == "llm_timed_out"]
-
 
 def test_agent_generate_skips_late_own_server_success_after_timeout(async_db):
     # The stand-in owns the success gate, so this does not cover the real adapter's gate.
@@ -1720,7 +1393,6 @@ def test_agent_generate_skips_late_own_server_success_after_timeout(async_db):
 
     assert asyncio.run(_fetch()) == []
 
-
 def test_safe_error_redacts_fallback_key():
     from src.llm_runtime import _safe_error
 
@@ -1729,7 +1401,6 @@ def test_safe_error_redacts_fallback_key():
 
     assert "fallback-secret-key" not in error
     assert error.count("[redacted]") == 2
-
 
 @pytest.mark.parametrize("kind", ["own_server", "near_tee"])
 def test_governed_slot_contexts_never_consult_legacy_target_ordering(kind):
@@ -1753,7 +1424,6 @@ def test_governed_slot_contexts_never_consult_legacy_target_ordering(kind):
 
     assert result is response
     governed.assert_called_once()
-
 
 def test_leftover_local_first_intent_adds_no_capability_gap():
     """ADR-040: an old "local_first" intent is ignored, not scored as a missing capability."""

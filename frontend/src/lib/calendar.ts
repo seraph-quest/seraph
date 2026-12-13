@@ -460,10 +460,10 @@ export function validateCalendarExecution(value: unknown): CalendarExecutionProj
     if (input === null) return null;
     if (!isRecord(input)) return null;
     if (Object.keys(input).sort().join("|") !== ["runtime_path", "provider", "model", "upstream_provider", "profile_id", "admission_digest", "status", "cost_microusd"].sort().join("|")) return null;
-    if (input.runtime_path !== "strategist_agent" || input.provider !== "openrouter") return null;
+    if (input.runtime_path !== "strategist_agent") return null;
     return {
       runtime_path: "strategist_agent",
-      provider: "openrouter",
+      provider: requiredString(input.provider, "provider", 256),
       model: requiredString(input.model, "effective model", 256),
       upstream_provider: requiredString(input.upstream_provider, "upstream provider", 256),
       profile_id: requiredString(input.profile_id, "profile ID", 256),

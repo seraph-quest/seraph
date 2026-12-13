@@ -1694,7 +1694,7 @@ export interface CalendarReadReceipt {
 
 export interface CalendarEffectiveRoute {
   runtime_path: "strategist_agent";
-  provider: "openrouter";
+  provider: string;
   model: string;
   upstream_provider: string;
   profile_id: string;

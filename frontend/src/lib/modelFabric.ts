@@ -68,84 +68,8 @@ export interface ModelFabricRuntimeStatus {
   topology: { text: string[]; vlm: string[] };
   runtime_paths: Record<string, ModelFabricWorkloadStatus>;
   workloads: Record<string, ModelFabricWorkloadStatus>;
-  openrouter_setup?: OpenRouterSetupStatus | null;
 }
 
-export type OpenRouterPurpose = "text" | "vision" | "embedding";
-export type OpenRouterOptionalPurpose = OpenRouterPurpose | "audio";
-
-// Values accepted by PUT exclude the response's readiness and proof metadata.
-export interface OpenRouterRouteValue {
-  model_id: string;
-  enabled: boolean;
-  capabilities: string[];
-  allowed_upstreams: string[];
-  temperature: number;
-  max_output_tokens: number;
-  timeout_seconds: number;
-  zero_data_retention: boolean;
-  /** Prompt window, independent of max_output_tokens; null uses the backend default. */
-  context_window_tokens?: number | null;
-}
-
-export interface OpenRouterSlotStatus {
-  status: "configuration_required" | "blocked" | "ready" | "retired";
-  error_code: string | null;
-  proof_expires_at: string | null;
-  /** First capability to (re-)prove, e.g. proof_expired:health. */
-  proof_reason?: string | null;
-}
-
-export interface OpenRouterRouteStatus extends OpenRouterRouteValue, OpenRouterSlotStatus {}
-
-export interface OpenRouterSetupValue {
-  schema_version: "seraph.openrouter.setup.v2" | "seraph.openrouter.setup.v3";
-  routes: Record<OpenRouterPurpose, OpenRouterRouteValue | null> & { audio?: OpenRouterRouteValue | null };
-  api_key?: string;
-  egress_class: string;
-  cloud_egress_acknowledged: true;
-  vision_egress_acknowledged?: true;
-  embedding_egress_acknowledged?: true;
-  max_queued: number;
-  max_inflight: 1;
-  max_outstanding_per_owner: number;
-  max_retries: number;
-  data_collection: "deny";
-  data_retention_policy: "deny";
-  allow_fallbacks: false;
-  require_parameters: true;
-}
-
-export interface OpenRouterSetupStatus {
-  schema_version: "seraph.openrouter.setup.v2" | "seraph.openrouter.setup.v3";
-  profile_id: string;
-  api_base: string;
-  provider_kind: string;
-  routes: Record<OpenRouterPurpose, OpenRouterRouteStatus | null> & { audio?: OpenRouterRouteStatus | null };
-  slot_statuses: Record<OpenRouterPurpose, OpenRouterSlotStatus> & { audio?: OpenRouterSlotStatus };
-  allow_fallbacks: boolean;
-  require_parameters: boolean;
-  data_collection: string;
-  data_retention_policy: string;
-  egress_class: string;
-  cloud_egress_acknowledged: boolean;
-  max_queued: number;
-  max_inflight: number;
-  max_outstanding_per_owner: number;
-  max_retries: number;
-  credential_ref: string;
-  credential_fingerprint: string | null;
-  credential_configured: boolean;
-  status: string;
-  error_code: string | null;
-  provider_calls: string;
-  /** ADR-035: retired by policy; retained state is readable, never activatable. */
-  retired: boolean;
-  retirement_label: string | null;
-  settlement_available: boolean;
-}
-
-export const OPENROUTER_RETIRED_LABEL = "Retired (ADR-035) — no new requests; existing costs can still be settled";
 
 /** Provider-neutral shared-lane queue bounds (ADR-035). Spending limits live in the NEAR account (#1284). */
 export interface InferenceLaneStatus {
@@ -377,7 +301,6 @@ export interface ModelFabricSettingsStatus {
   canary_endpoint: string;
   /** Selectable canary proof lifetime; the backend rejects values above max_seconds. */
   canary_proof_ttl: { default_seconds: number; max_seconds: number };
-  openrouter_setup?: OpenRouterSetupStatus | null;
   near_text?: NearTextSetupStatus | null;
   /** Local metadata failure marker; unrelated settings remain usable. */
   near_text_metadata_unavailable?: boolean;
@@ -395,8 +318,6 @@ export interface ModelFabricSettingsStatus {
   inference_lane?: InferenceLaneStatus | null;
   /** NEAR text readiness, independent of the blocked canonical routes. */
   near_text_ready?: boolean;
-  /** ADR-035: true unless the backend reports OpenRouter as active. */
-  openrouter_retired?: boolean;
   /** Why inference routes are blocked, e.g. openrouter_retired / no_active_provider. */
   inference_block_reason?: string | null;
 }
@@ -672,80 +593,6 @@ export function normalizeNearTeeSetup(value: unknown): NearTeeSetupStatus | null
   };
 }
 
-function normalizeOpenRouterSetup(value: unknown): OpenRouterSetupStatus | null {
-  const record = recordOf(value);
-  // Legacy migration and purpose consent belong to the backend. Never infer a
-  // new purpose from cached v1 metadata or a partially returned route.
-  const rawRoutes = recordOf(record?.routes);
-  if (!record || !["seraph.openrouter.setup.v2", "seraph.openrouter.setup.v3"].includes(String(record.schema_version)) || !rawRoutes) return null;
-  const rawStatuses = recordOf(record.slot_statuses);
-  const routes = {} as OpenRouterSetupStatus["routes"];
-  const slot_statuses = {} as OpenRouterSetupStatus["slot_statuses"];
-  const slots: OpenRouterOptionalPurpose[] = record.schema_version === "seraph.openrouter.setup.v3" ? ["text", "vision", "embedding", "audio"] : ["text", "vision", "embedding"];
-  for (const slot of slots) {
-    const route = recordOf(rawRoutes[slot]);
-    if (rawRoutes[slot] != null && (!route || typeof route.model_id !== "string"
-      || typeof route.enabled !== "boolean" || !Array.isArray(route.capabilities)
-      || !Array.isArray(route.allowed_upstreams)
-      || !["temperature", "max_output_tokens", "timeout_seconds"].every(
-        (field) => typeof route[field] === "number" && Number.isFinite(route[field]),
-      ) || typeof route.zero_data_retention !== "boolean")) return null;
-    const rawState = recordOf(rawStatuses?.[slot]) ?? route;
-    const state: OpenRouterSlotStatus = {
-      status: rawState?.status === "ready" || rawState?.status === "configuration_required" || rawState?.status === "retired" ? rawState.status : "blocked",
-      error_code: typeof rawState?.error_code === "string" ? rawState.error_code : rawState ? null : "slot_metadata_unavailable",
-      proof_expires_at: typeof rawState?.proof_expires_at === "string" ? rawState.proof_expires_at : null,
-      proof_reason: typeof rawState?.proof_reason === "string" ? rawState.proof_reason : null,
-    };
-    slot_statuses[slot] = state;
-    routes[slot] = route ? {
-      model_id: route.model_id as string,
-      enabled: route.enabled as boolean,
-      capabilities: stringArray(route.capabilities),
-      allowed_upstreams: stringArray(route.allowed_upstreams),
-      temperature: route.temperature as number,
-      max_output_tokens: route.max_output_tokens as number,
-      timeout_seconds: route.timeout_seconds as number,
-      zero_data_retention: route.zero_data_retention as boolean,
-      context_window_tokens: typeof route.context_window_tokens === "number" && Number.isSafeInteger(route.context_window_tokens)
-        ? route.context_window_tokens
-        : null,
-      ...state,
-    } : null;
-  }
-  return {
-    schema_version: record.schema_version as OpenRouterSetupStatus["schema_version"],
-    profile_id: typeof record.profile_id === "string" ? record.profile_id : "openrouter",
-    api_base: typeof record.api_base === "string" ? record.api_base : "",
-    provider_kind: typeof record.provider_kind === "string" ? record.provider_kind : "openrouter",
-    routes,
-    slot_statuses,
-    allow_fallbacks: record.allow_fallbacks === true,
-    require_parameters: record.require_parameters !== false,
-    data_collection: typeof record.data_collection === "string" ? record.data_collection : "unknown",
-    data_retention_policy: typeof record.data_retention_policy === "string" ? record.data_retention_policy : "unknown",
-    egress_class: typeof record.egress_class === "string" ? record.egress_class : "unknown",
-    cloud_egress_acknowledged: record.cloud_egress_acknowledged === true,
-    max_queued: typeof record.max_queued === "number" ? record.max_queued : 64,
-    max_inflight: typeof record.max_inflight === "number" ? record.max_inflight : 1,
-    max_outstanding_per_owner: typeof record.max_outstanding_per_owner === "number"
-      ? record.max_outstanding_per_owner
-      : 16,
-    max_retries: typeof record.max_retries === "number" ? record.max_retries : 2,
-    credential_ref: typeof record.credential_ref === "string" ? record.credential_ref : "vault:openrouter_api_key",
-    credential_fingerprint: typeof record.credential_fingerprint === "string"
-      ? record.credential_fingerprint
-      : null,
-    credential_configured: record.credential_configured === true,
-    status: typeof record.status === "string" ? record.status : "configuration_required",
-    error_code: typeof record.error_code === "string" ? record.error_code : null,
-    provider_calls: typeof record.provider_calls === "string" ? record.provider_calls : "manual_canary_only",
-    retired: record.retired === true || record.status === "retired",
-    retirement_label: typeof record.retirement_label === "string" ? record.retirement_label : null,
-    settlement_available: record.settlement_available !== false,
-  };
-}
-
 function normalizeProfile(value: unknown): ModelFabricProfileStatus | null {
   const record = recordOf(value);
   if (!record || typeof record.id !== "string" || typeof record.model !== "string") return null;
@@ -863,7 +710,6 @@ export function normalizeModelFabricRuntime(value: unknown): ModelFabricRuntimeS
     },
     runtime_paths,
     workloads,
-    openrouter_setup: normalizeOpenRouterSetup(record.openrouter_setup),
   };
 }
 
@@ -908,7 +754,6 @@ export function normalizeModelFabricSettings(value: unknown): ModelFabricSetting
       ? record.canary_endpoint
       : "/api/settings/model-fabric/canary",
     canary_proof_ttl: normalizeProofTtl(record.canary_proof_ttl),
-    openrouter_setup: normalizeOpenRouterSetup(record.openrouter_setup),
     near_text: nearText,
     near_text_metadata_unavailable: record.near_text_metadata_unavailable === true || (record.near_text != null && !nearText),
     near_tee: nearTee,
@@ -921,35 +766,8 @@ export function normalizeModelFabricSettings(value: unknown): ModelFabricSetting
     egress_revoked: record.egress_revoked === true,
     inference_lane: normalizeInferenceLane(record.inference_lane),
     near_text_ready: record.near_text_ready === true,
-    // Fail closed: only an explicit "active" report un-retires the UI.
-    openrouter_retired: recordOf(recordOf(record.provider_retirement)?.openrouter)?.state !== "active",
     inference_block_reason: typeof record.inference_block_reason === "string" ? record.inference_block_reason : null,
   };
-}
-
-/**
- * Compact chat-route proof posture for the composer meta line, e.g.
- * "PROOFS 5H LEFT", "PROOF EXPIRED: HEALTH" or "PROOF FAILED: TOOL USE". Null when no text-route proof
- * metadata exists (legacy or unconfigured deployments).
- */
-export function textRouteProofLabel(runtime: ModelFabricRuntimeStatus | null | undefined, now = Date.now()): string | null {
-  const proofs = runtime?.proofs.filter((proof) => proof.profile_id === "openrouter.text") ?? [];
-  if (!proofs.length) return null;
-  const capability = (value: string) => value.replace(/_/g, " ").toUpperCase();
-  // A failed canary needs a different fix than a missing one (check the
-  // model, upstream or timeout before proving again), so name it.
-  const failed = proofs.find((proof) => proof.status === "failed");
-  if (failed) return "PROOF FAILED: " + capability(failed.capability);
-  const expired = proofs.find((proof) => proof.status === "stale");
-  if (expired) return "PROOF EXPIRED: " + capability(expired.capability);
-  const missing = proofs.find((proof) => proof.status !== "fresh");
-  if (missing) return "PROOF MISSING: " + capability(missing.capability);
-  const expiries = proofs.map((proof) => (proof.expires_at ? Date.parse(proof.expires_at) : Number.NaN)).filter(Number.isFinite);
-  if (!expiries.length) return null;
-  const remainingMs = Math.min(...expiries) - now;
-  if (remainingMs <= 0) return "PROOF EXPIRED";
-  const minutes = Math.floor(remainingMs / 60_000);
-  return "PROOFS " + (minutes >= 60 ? Math.floor(minutes / 60) + "H" : Math.max(minutes, 1) + "M") + " LEFT";
 }
 
 export const DEFAULT_PROOF_TTL_SECONDS = 3600;

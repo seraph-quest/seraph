@@ -35,7 +35,6 @@ vi.mock("./settings/ReportDeliveryPanel", () => ({ ReportDeliveryPanel: stub("re
 vi.mock("./settings/CordisRuntimePanel", () => ({ CordisRuntimePanel: stub("runtime-host") }));
 vi.mock("./settings/ModelRoutesPanel", () => ({ ModelRoutesPanel: stub("model-routes") }));
 vi.mock("./settings/NearTeePanel", () => ({ NearTeePanel: stub("near-slots") }));
-vi.mock("./settings/OpenRouterSetupPanel", () => ({ OpenRouterSetupPanel: stub("openrouter") }));
 vi.mock("./settings/NearTextPanel", () => ({ NearTextPanel: stub("near-text") }));
 vi.mock("./settings/InferenceAccountingPanel", () => ({ InferenceAccountingPanel: stub("cost-ledger") }));
 vi.mock("./settings/CapabilityChecksPanel", () => ({ CapabilityChecksPanel: stub("capability-checks") }));
@@ -104,13 +103,12 @@ const MOVED_SECTIONS: ReadonlyArray<[SettingsSectionId, SettingsTabId, string, s
   ["runtime-host", "diagnostics", "runtime-host", "panel-runtime-host"],
   ["model-routes", "diagnostics", "model-routes", "panel-model-routes"],
   ["near-slots", "diagnostics", "near-slots", "panel-near-slots"],
-  ["openrouter", "diagnostics", "openrouter", "panel-openrouter"],
   ["near-text", "diagnostics", "near-text", "panel-near-text"],
   ["cost-ledger", "diagnostics", "cost-ledger", "panel-cost-ledger"],
   ["capability-checks", "diagnostics", "capability-checks", "panel-capability-checks"],
 ];
 
-const DIAGNOSTICS_FOLDS = ["runtime-host", "model-routes", "near-slots", "openrouter", "near-text", "cost-ledger", "capability-checks", "audit"];
+const DIAGNOSTICS_FOLDS = ["runtime-host", "model-routes", "near-slots", "near-text", "cost-ledger", "capability-checks", "audit"];
 
 const scrollIntoView = vi.fn();
 const original = Element.prototype.scrollIntoView;

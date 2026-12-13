@@ -111,7 +111,7 @@ export function NearTextPanel({ setup, stale, policyRevision, policyRevoked = fa
       <label>Maximum answer tokens<input className={inputClass + " mt-1 w-full"} aria-label="NEAR maximum answer tokens" type="number" min={1} max={1024} value={draft.maxOutput} onChange={e => update("maxOutput", e.target.value)} /></label>
       <label>Request timeout · seconds<input className={inputClass + " mt-1 w-full"} aria-label="NEAR request timeout" type="number" min={1} max={45} value={draft.timeout} onChange={e => update("timeout", e.target.value)} /></label>
       <p className="sm:col-span-2 text-[9px] text-retro-text/60">Spending limits are set in your NEAR account.</p>
-      {draft.enabled && !carryConsent && <label className="sm:col-span-2 flex items-start gap-2"><input type="checkbox" aria-label="Acknowledge NEAR plaintext access" checked={acknowledged} onChange={e => setAcknowledged(e.target.checked)} /><span>I acknowledge that NEAR receives my question in plaintext over HTTPS. Global revocation affects both OpenRouter and NEAR.</span></label>}
+      {draft.enabled && !carryConsent && <label className="sm:col-span-2 flex items-start gap-2"><input type="checkbox" aria-label="Acknowledge NEAR plaintext access" checked={acknowledged} onChange={e => setAcknowledged(e.target.checked)} /><span>I acknowledge that NEAR receives my question in plaintext over HTTPS. Global revocation affects NEAR routes.</span></label>}
       {draft.enabled && carryConsent && <p className="sm:col-span-2 text-[9px]">Current plaintext consent applies to this unchanged route.</p>}
     </fieldset>
     {error && <div role="alert" className="mt-2 text-[10px] text-red-400">{error}</div>}

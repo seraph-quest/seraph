@@ -776,6 +776,40 @@ def test_boot_revoke_carries_current_near_tee_slot_consent():
     assert near_tee_slot_block_reason(completed_final, "text") is None
 
 
+def test_boot_revoke_publishes_near_tee_consent_with_retired_route(model_fabric_workspace):
+    """#1281/#1484: the real boot publication carries the current NEAR TEE
+    consent, so a later release does not pause chat or ask for consent again."""
+    from src.model_fabric.configuration import (
+        near_tee_slot_block_reason,
+        publish_openrouter_route_revoke,
+        read_model_fabric_configuration,
+        write_model_fabric_configuration,
+    )
+
+    before = _boot_revoke_with_near_tee(vision_consent=6)
+    write_model_fabric_configuration(before)
+    # The write normalizes profiles (routing model, contract hash); the
+    # persisted state is the baseline the revoke compares against.
+    written = read_model_fabric_configuration()
+    with _no_provider_contact():
+        assert publish_openrouter_route_revoke() == {"status": "published", "reason_code": None, "revision": 9}
+        after = read_model_fabric_configuration()
+        assert after.status == "ready"
+        assert after.egress_revision == 9
+        assert after.openrouter_setup is not None and after.openrouter_setup.cloud_egress_acknowledged is False
+        assert after.profiles == tuple(replace(profile, enabled=False) for profile in written.profiles)
+        # The consented text slot keeps its consent moved to the final
+        # revision: chat is not paused and consent is not asked again. The
+        # stale vision consent stays fenced — consent is preserved, never
+        # created.
+        assert near_tee_slot_block_reason(after, "text") is None
+        assert after.near_tee.slots["text"].purpose_consent_revision == after.egress_revision
+        assert near_tee_slot_block_reason(after, "vision") == "near_tee_purpose_consent_required"
+        # Idempotent: the published state is a noop and stays readable.
+        assert publish_openrouter_route_revoke()["status"] == "noop"
+        assert read_model_fabric_configuration() == after
+
+
 def test_boot_revoke_never_creates_near_tee_slot_consent():
     """A slot whose consent was not current stays blocked; nothing is widened."""
     from src.model_fabric.configuration import _boot_revoke_plan, near_tee_slot_block_reason

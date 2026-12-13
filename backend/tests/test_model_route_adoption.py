@@ -212,7 +212,7 @@ def test_canonical_context_fails_closed_without_fabricating_principal_or_job_ide
             timeout_seconds=10,
         )
 
-def test_canonical_context_requires_exact_caller_supplied_identity_and_defaults_local_only(monkeypatch):
+def test_canonical_context_requires_exact_caller_supplied_identity_and_propagates_policy_egress(monkeypatch):
     from src.model_fabric.caller_context import build_canonical_inference_context
     from src.security.trust_contract import (
         AuthorityGrant,

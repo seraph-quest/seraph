@@ -418,8 +418,11 @@ async def test_elapsed_time_never_ends_a_phone_pairing(coach_owners, monkeypatch
         async with _phone(transport, pair) as phone:
             assert (await phone.post("/api/coach/journal/activity", json={"exercise": "quiet_room"})).status_code == 200
             await _end_root_by_elapsed_time(operator.session_id)
-            # The browser login that paired the phone has idled out and passed its absolute age...
+            # The browser login that paired the phone has idled out and passed its absolute age;
+            # the browser's next request records that expiry on the login row...
             assert (await cockpit.get("/api/coach/journal/records")).status_code == 401
+            async with get_session() as db:
+                assert (await db.get(OperatorSession, operator.session_id)).revoked_at is not None
             # ...and the phone still reads and writes the same journal.
             records = await phone.get("/api/coach/journal/records")
             assert records.status_code == 200, records.text

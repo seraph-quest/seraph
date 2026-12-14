@@ -62,8 +62,15 @@ async def test_charged_native_child_publication_uses_bounded_reads_and_preserves
     from src.work_board.general_task_proposal import seal_proposal_publication, recheck_proposal_publication
     from src.workflows.inference_accounting import InferenceAccountingError
     from src.model_fabric.remote_inference_admission import RemoteInferenceAdmissionBroker
+    from src.model_fabric.accounting import bind_accounting_profile
     from tests.test_inference_accounting import request as inference_request
     from tests.test_specialist_parent_synthesis import genuine_mcp_registry, charged_parent
+    # #1484: ``charged_parent`` plans through ``prepare_literal_planner``, which
+    # still builds the retired OpenRouter route; its literal replies come from
+    # the operator's own server instead (a no-op once that helper is ported).
+    import tests.general_task_test_transport as literal_transport
+    from tests.support.live_planning import prepare_own_server_literal_planner
+    monkeypatch.setattr(literal_transport, "prepare_literal_planner", prepare_own_server_literal_planner)
 
     async with genuine_mcp_registry(task_runtime[1], monkeypatch) as (registry, descriptor, received, protocol):
         from src.work_board.general_task import GeneralTaskService
@@ -117,6 +124,9 @@ async def test_charged_native_child_publication_uses_bounded_reads_and_preserves
                 owner=owner.principal_id if ordinal < 4 else "service:unrelated-history")
             if ordinal < 4:
                 history_request = replace(history_request, session_id=owner.session_id)
+            # #1484: the history calls run on the active own-server text slot
+            # (zero cost); an unbound broker call is the retired OpenRouter route.
+            bind_accounting_profile(history_request.operation_id, "own_server.text")
             await RemoteInferenceAdmissionBroker(durable_accounting=True).execute(history_request, zero_cost_transport)
         assert len(history_contacts) == 8
         async with sessions() as db:

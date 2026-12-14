@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AccountsConnectorCard } from "./AccountsConnectorCard";
 import { McpConnectorCard } from "./McpConnectorCard";
+import { McpInstallForm } from "./McpInstallForm";
 import { connectorsApi, type ConnectorItem, type McpCard } from "../../lib/connectorsApi";
 
 /**
  * The SDK connectors on Settings → Accounts (#1309 slice 5): one generic card
  * each. With no reviewed connector (today) it renders none. Each installed MCP
- * server shows as its own card too (slice 6); installing one grants nothing.
+ * server shows as its own card too (slice 6), and "Add an MCP server" is the
+ * cockpit's way to add one: it starts off with no tool allowed.
  */
 export function ConnectorAccounts({ api = connectorsApi }: { api?: typeof connectorsApi } = {}) {
   const [items, setItems] = useState<ConnectorItem[]>([]);
@@ -27,12 +29,12 @@ export function ConnectorAccounts({ api = connectorsApi }: { api?: typeof connec
     refresh();
     return () => { ++generation.current; };
   }, [refresh]);
-  if (failed && items.length === 0 && cards.length === 0) return null;
   return (
     <>
       {failed && <p role="status" className="text-[10px] text-retro-text/70">Couldn't refresh connectors. Showing what Seraph last knew.</p>}
       {items.map((item) => <AccountsConnectorCard key={item.connector_id} item={item} onChanged={refresh} />)}
       {cards.map((card) => <McpConnectorCard key={card.server} card={card} onChanged={refresh} api={api} />)}
+      <McpInstallForm onInstalled={refresh} api={api} />
     </>
   );
 }

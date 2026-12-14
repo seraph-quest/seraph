@@ -225,6 +225,8 @@ export function mcpCardView(card: McpCard): McpCardView {
         return { status: "Connected. No tools allowed yet.", tone: "warn", action: { kind: "choose_tools", label: "Choose tools" } };
       case "server_down":
         return { status: "The server isn't answering. Nothing was sent.", tone: "bad", action: { kind: "check_again", label: "Check again" } };
+      case "off_in_setup":
+        return { status: "Off in this setup.", tone: "off", action: null };
       case "on": {
         const count = `${card.allowed_count} ${card.allowed_count === 1 ? "tool" : "tools"} allowed.`;
         // Only a card-managed server makes every send ask; an older server follows the approval setting, as before.
@@ -237,6 +239,19 @@ export function mcpCardView(card: McpCard): McpCardView {
   return card.packaged ? { ...view, action: null } : view;
 }
 
-export function mcpToolWords(kind: "read" | "send"): string {
-  return kind === "read" ? "reads" : "can send or change things; asks you every time";
+/** Nothing says what an MCP tool does, so every tool on a card asks first (design question 13). */
+export const MCP_TOOL_WORDS = "asks you first, every time";
+
+/** Said before the card first takes over a server added elsewhere, which until then offered every tool. */
+export const MCP_TAKE_OVER =
+  "From now on, only the tools you pick here are available, and each one asks you first, every time.";
+
+/** Plain lines for tools left off the card; empty when none were. */
+export function mcpLeftOffLines(card: McpCard): string[] {
+  const lines: string[] = [];
+  const { name_collisions: collided, unshowable } = card.left_off ?? { name_collisions: 0, unshowable: 0 };
+  const tools = (count: number) => `${count} ${count === 1 ? "tool" : "tools"}`;
+  if (collided) lines.push(`${tools(collided)} left off because their names collide. ${card.card_managed ? "They can't be allowed." : "They are still available until you choose tools here."}`);
+  if (unshowable) lines.push(`${tools(unshowable)} left off because their names can't be shown plainly. ${card.card_managed ? "They can't be allowed." : "They are still available until you choose tools here."}`);
+  return lines;
 }

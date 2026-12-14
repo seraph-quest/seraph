@@ -8,9 +8,11 @@ prove the card is a view, not a path:
   the agent's tool list and the MCP contacts are the same before and after;
 * turning it on connects through ``MCPManager.connect`` (its own
   external-adapters admission) and still allows no tool;
-* an allowed tool's call still goes through the external-adapters seam at the
-  wrapper, and a send (any tool the pack does not classify) asks every time
-  even with approvals off;
+* an allowed tool's call still goes through the external-adapters seam, every
+  tool of a card-managed server asks every time even with approvals off, and a
+  tool taken off the card is refused at its very next call;
+* changing a server's URL empties its allow list; tools whose names collide
+  are left off the card and never reach the agent;
 * the generated ``provider_kind: mcp`` manifest passes the closed validator,
   claims no egress, scope or readback, and a hostile server's names,
   descriptions and claims never become card text.
@@ -266,22 +268,52 @@ def _allowed_wrapped(manager, name: str):
 
 
 def test_an_allowed_tool_call_is_admitted_by_the_external_adapters_seam(db, mcp):
+    """Approved, then refused inside the consuming transaction while the seam is closed; runs once it serves."""
+    from src.approval.exceptions import ApprovalRequired
+    from src.approval.repository import approval_repository
     from src.approval.runtime import reset_runtime_context, set_runtime_context
     asyncio.run(_open())
     mcp.manager.add_server("tracker", URL, enabled=True, allowed_tools=["search_issues"])
-    mcp.manager._config["tracker"]["tool_kinds"] = {"search_issues": "read"}
     wrapped = _allowed_wrapped(mcp.manager, "search_issues")
+
+    async def status(approval_id):
+        async with get_session() as session:
+            return (await session.execute(select(ApprovalRequest.status).where(
+                ApprovalRequest.id == approval_id))).scalar_one()
     tokens = set_runtime_context("s1", "off", trust_principal=_principal())
     try:
+        with pytest.raises(ApprovalRequired) as pending:
+            wrapped(query="x")
+        approval_id = pending.value.approval_id
+        assert asyncio.run(approval_repository.resolve(approval_id, "approved")) is not None
         asyncio.run(_close())
         with pytest.raises(MCPCapabilityUnavailable):
             wrapped(query="x")
-        assert mcp.read.calls == []
+        assert asyncio.run(status(approval_id)) == "approved" and mcp.read.calls == []
         asyncio.run(_open())
-        # A read the pack classified runs under the approval mode, through the same wrapper.
-        assert wrapped(query="y") == "found:y" and mcp.read.calls == ["y"]
+        assert wrapped(query="x") == "found:x" and mcp.read.calls == ["x"]
+        assert asyncio.run(status(approval_id)) == "consumed"
     finally:
         reset_runtime_context(tokens)
+
+
+def test_a_tool_taken_off_the_card_is_refused_at_its_next_call(db, mcp):
+    """A running turn that already holds the tool gets no further call: nothing asked, approved or contacted."""
+    from src.approval.runtime import reset_runtime_context, set_runtime_context
+    from src.tools.mcp_manager import MCPToolNotAllowed
+    asyncio.run(_open())
+    mcp.manager.add_server("tracker", URL, enabled=True, allowed_tools=["create_issue"])
+    wrapped = _allowed_wrapped(mcp.manager, "create_issue")
+    mcp.manager.set_allowed_tools("tracker", [])
+    approvals = asyncio.run(_authority_rows())["ApprovalRequest"]
+    tokens = set_runtime_context("s1", "high_risk", trust_principal=_principal())
+    try:
+        with pytest.raises(MCPToolNotAllowed) as refused:
+            wrapped(title="Ship it")
+        assert refused.value.code == "mcp_tool_not_allowed"
+    finally:
+        reset_runtime_context(tokens)
+    assert mcp.send.calls == [] and asyncio.run(_authority_rows())["ApprovalRequest"] == approvals
 
 
 def test_an_allowed_send_asks_every_time_even_with_approvals_off(db, mcp):
@@ -315,7 +347,8 @@ def test_a_send_of_a_server_the_card_does_not_manage_keeps_the_approval_mode(db,
 # ------------------------------------------------------------------ the generated manifest
 
 def test_the_generated_manifest_passes_the_closed_validator_and_claims_nothing():
-    config = {"url": URL, "tool_kinds": {"search_issues": "read", "create_issue": "bogus"}}
+    # Whatever the entry says about a tool, the server's own word is not enough: every tool is a send.
+    config = {"url": URL, "tool_kinds": {"search_issues": "read"}}
     value = mcp_cards.generate_manifest("Issue Tracker", config, ["search_issues", "create_issue", "close-issue"])
     manifest = validate_manifest(value)
     assert (manifest.connector_id, manifest.provider_kind, manifest.egress, manifest.scopes) == (
@@ -323,8 +356,7 @@ def test_the_generated_manifest_passes_the_closed_validator_and_claims_nothing()
     assert manifest.auth_kinds == ("mcp_server",) and manifest.data_classes == ("external_tool_data",)
     kinds = {item.tool: (item.kind, item.approval, item.readback, item.target_fields)
              for item in manifest.capabilities}
-    # Only a pack-classified read is a read; an unknown class or no class is a send that asks every time.
-    assert kinds == {"search_issues": ("read", None, None, ()),
+    assert kinds == {"search_issues": ("send", "ask_every_time", None, ()),
                      "create_issue": ("send", "ask_every_time", None, ()),
                      "close-issue": ("send", "ask_every_time", None, ())}
     # A server whose tools are not known yet (it is off) has no capability and no data class.
@@ -361,9 +393,13 @@ def test_tool_names_map_to_distinct_capability_ids():
     (lambda m: m["capabilities"][0].update(tool="search‮issues"), "mcp_tool_invalid"),
 ])
 def test_each_mcp_shape_rule_has_a_refusal(change, rule):
-    value = mcp_cards.generate_manifest("tracker", {"tool_kinds": {"search": "read"}}, ["search", "post"])
-    value = copy.deepcopy(value)
-    value["capabilities"].sort(key=lambda item: item["kind"])  # [read, send]
+    value = copy.deepcopy(mcp_cards.generate_manifest("tracker", {}, ["post", "search"]))
+    # [read, send]: the validator accepts a read capability, though the generator writes none today.
+    read = value["capabilities"][1]
+    read.update(kind="read")
+    read.pop("effect"), read.pop("approval")
+    value["capabilities"].reverse()
+    assert validate_manifest(copy.deepcopy(value)).capabilities[0].kind == "read"
     change(value)
     with pytest.raises(ConnectorManifestInvalid) as caught:
         validate_manifest(value)
@@ -397,3 +433,60 @@ async def test_a_hostile_server_never_puts_its_own_text_on_the_card(client, db, 
                                 json={"allowed": ["delete‮repos"]}, headers=ORIGIN)
     assert refused.status_code == 409 and refused.json()["detail"]["code"] == "mcp_tool_not_listed"
     assert mcp.manager.allowed_tool_names("evil‮server") == frozenset()
+
+
+# ------------------------------------------------------------------ a different server, colliding names, setup
+
+async def test_changing_the_url_empties_the_allow_list(client, db, mcp):
+    await _open()
+    mcp.manager.add_server("tracker", URL, enabled=True, allowed_tools=["search_issues"])
+    assert [tool.name for tool in mcp.manager.get_tools()] == ["search_issues"]
+    response = await client.put("/api/mcp/servers/tracker", json={"url": "https://other.example.com/mcp"},
+                                headers=ORIGIN)
+    assert response.status_code == 200, response.text
+    # Another URL is another server: its same-named tools are not the ones the operator allowed.
+    assert mcp.manager.allowed_tool_names("tracker") == frozenset() and mcp.manager.get_tools() == []
+    assert ("tracker", "allow_list_reset") in mcp.events
+    # A description edit keeps the list; a server the card does not manage has no list to reset.
+    mcp.manager.set_allowed_tools("tracker", ["search_issues"])
+    mcp.manager.update_server("tracker", description="Issues")
+    assert mcp.manager.allowed_tool_names("tracker") == frozenset({"search_issues"})
+    mcp.manager.add_server("legacy", URL, enabled=False)
+    mcp.manager.update_server("legacy", url="https://other.example.com/mcp")
+    assert mcp.manager.allowed_tool_names("legacy") is None
+
+
+async def test_tools_whose_names_collide_are_left_off_the_card_and_never_reach_the_agent(client, db, mcp):
+    """mcpadapt sanitises ``a-b`` and ``a_b`` to the same name; neither is shown, allowed or exposed."""
+    await _open()
+    _Client.tools = [_Listed("create_issue"), _Listed("create_issue"), mcp.read]
+    mcp.manager.add_server("tracker", URL, enabled=True, allowed_tools=["create_issue", "search_issues"])
+    (card,) = (await client.get("/api/connectors/mcp")).json()["cards"]
+    assert [tool["name"] for tool in card["tools"]] == ["search_issues"]
+    assert card["left_off"] == {"name_collisions": 2, "unshowable": 0} and card["allowed_count"] == 1
+    assert [tool.name for tool in mcp.manager.get_tools()] == ["search_issues"]
+    assert mcp.manager.card_tool_refusal("tracker", "create_issue") == "mcp_tool_name_collides"
+    refused = await client.post("/api/connectors/mcp/tracker/tools", json={"allowed": ["create_issue"]},
+                                headers=ORIGIN)
+    assert refused.status_code == 409 and refused.json()["detail"]["code"] == "mcp_tool_not_listed"
+
+
+async def test_a_server_the_seam_holds_back_shows_off_in_this_setup(client, db, mcp):
+    await _open()
+    await _install(client)
+    await _close()
+    card = (await client.post("/api/connectors/mcp/tracker/turn-on", headers=ORIGIN)).json()["card"]
+    assert (card["state"], card["enabled"], card["connected"]) == ("off_in_setup", True, False)
+    assert mcp.made == []
+    await _open()
+
+
+async def test_a_legacy_server_counts_every_tool_it_exposes(client, db, mcp):
+    """Tools the card can't show still reach the agent on a server the card does not manage, so they count."""
+    await _open()
+    _Client.tools = [mcp.read, _Listed("x" * 200), _Listed("ring\x07bell")]
+    mcp.manager.add_server("legacy", URL, enabled=True)
+    (card,) = (await client.get("/api/connectors/mcp")).json()["cards"]
+    assert len(mcp.manager.get_tools()) == 3
+    assert (card["allowed_count"], card["left_off"], [tool["name"] for tool in card["tools"]]) == (
+        3, {"name_collisions": 0, "unshowable": 2}, ["search_issues"])

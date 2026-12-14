@@ -1,15 +1,16 @@
 import { useState } from "react";
 import { SettingsRow, settingsActionClass, settingsLinkClass } from "./settingsLayout";
 import { connectorsApi, ConnectorRequestError, type McpCard } from "../../lib/connectorsApi";
-import { dataClassWords, mcpCardView, mcpToolWords } from "../../lib/connectorCopy";
+import { MCP_TAKE_OVER, MCP_TOOL_WORDS, dataClassWords, mcpCardView, mcpLeftOffLines } from "../../lib/connectorCopy";
 
 /**
  * The Accounts card for one installed MCP server (#1309 slice 6, design §5).
  *
  * A view of the server, not a new path: its tools still run only through the
  * MCP settings, approvals and audit. Above the fold: the name, one status line
- * and at most one button. Choosing tools lists every tool the server showed,
- * each marked as a read or a send; a send asks every time. Everything else
+ * and at most one button. Choosing tools lists every tool the card can show;
+ * each asks first, every time. A server added elsewhere (it offers every
+ * tool) is taken over only after the card says what changes. Everything else
  * sits under a closed Details. The backend owns every check.
  */
 
@@ -34,6 +35,7 @@ export function McpConnectorCard({ card, onChanged, api = connectorsApi }: {
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const [choosing, setChoosing] = useState(false);
+  const [confirmingTurnOn, setConfirmingTurnOn] = useState(false);
   const [picked, setPicked] = useState<Set<string>>(new Set());
 
   async function run(work: () => Promise<unknown>, done?: string) {
@@ -58,7 +60,9 @@ export function McpConnectorCard({ card, onChanged, api = connectorsApi }: {
 
   function primaryAction() {
     const kind = view.action?.kind;
-    if (kind === "turn_on") void run(() => api.turnOnMcp(card.server));
+    // A server added elsewhere offered every tool; say what changes before the card takes it over.
+    if (kind === "turn_on" && !card.card_managed) setConfirmingTurnOn(true);
+    else if (kind === "turn_on") void run(() => api.turnOnMcp(card.server));
     else if (kind === "check_again") void run(() => api.checkMcpAgain(card.server));
     else if (kind === "choose_tools" || kind === "change") openChooser();
   }
@@ -75,6 +79,7 @@ export function McpConnectorCard({ card, onChanged, api = connectorsApi }: {
     void run(async () => {
       await api.chooseMcpTools(card.server, card.tools.map((tool) => tool.name).filter((name) => picked.has(name)));
       setChoosing(false);
+      setConfirmingTurnOn(false);
     }, "Saved.");
   }
 
@@ -84,14 +89,25 @@ export function McpConnectorCard({ card, onChanged, api = connectorsApi }: {
 
   return (
     <SettingsRow label={card.display_name} status={view.status} tone={view.tone} action={action}>
+      {confirmingTurnOn && (
+        <div role="group" aria-label="Turn on with the card" className="flex flex-col gap-1 text-[10px]">
+          <p>{MCP_TAKE_OVER}</p>
+          <div className="flex gap-2">
+            <button type="button" className={settingsActionClass} disabled={busy}
+              onClick={() => void run(async () => { await api.turnOnMcp(card.server); setConfirmingTurnOn(false); })}>Turn on with no tools</button>
+            <button type="button" className={settingsLinkClass} onClick={() => setConfirmingTurnOn(false)}>Not now</button>
+          </div>
+        </div>
+      )}
       {choosing && (
         <form aria-label="Choose tools" className="flex flex-col gap-1 text-[10px]"
           onSubmit={(event) => { event.preventDefault(); save(); }}>
-          {card.tools.length === 0 && <p>The server hasn't listed any tools.</p>}
+          {!card.card_managed && <p>{MCP_TAKE_OVER}</p>}
+          {card.tools.length === 0 && <p>The server hasn't listed any tools the card can show.</p>}
           {card.tools.map((tool) => (
             <label key={tool.name}>
               <input type="checkbox" checked={picked.has(tool.name)}
-                onChange={(event) => toggle(tool.name, event.target.checked)} /> <code>{tool.name}</code>: {mcpToolWords(tool.kind)}
+                onChange={(event) => toggle(tool.name, event.target.checked)} /> <code>{tool.name}</code>: {MCP_TOOL_WORDS}
             </label>
           ))}
           <div className="flex gap-2">
@@ -106,6 +122,8 @@ export function McpConnectorCard({ card, onChanged, api = connectorsApi }: {
         <div className="mt-1 flex flex-col gap-1">
           <p>An MCP server. Seraph calls its tools only through your MCP settings, with your approvals and the audit log.</p>
           {card.packaged && <p>Managed by {card.package ?? "an installed package"}. Change it there.</p>}
+          {card.state === "off_in_setup" && <p>MCP servers are off in this setup, so Seraph doesn't connect to it.</p>}
+          {mcpLeftOffLines(card).map((line) => <p key={line}>{line}</p>)}
           {card.tools.length > 0 && (
             <p>{card.tools.length} {card.tools.length === 1 ? "tool" : "tools"} listed, {card.allowed_count} allowed.</p>
           )}

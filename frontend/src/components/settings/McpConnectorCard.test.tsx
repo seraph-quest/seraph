@@ -10,14 +10,14 @@ function card(overrides: Partial<McpCard> = {}): McpCard {
   return {
     server: SERVER, connector_id: "mcp_tracker_7f3a", display_name: "Issue Tracker", state: "installed_off",
     enabled: false, connected: false, card_managed: true, sends_always_ask: true, packaged: false, package: null,
-    allowed_count: 0, tools: [],
+    allowed_count: 0, left_off: { name_collisions: 0, unshowable: 0 }, tools: [],
     manifest: { provider_kind: "mcp", data_classes: [], scopes: [], egress: [] }, ...overrides,
   };
 }
 
 const TOOLS = [
   { name: "create_issue", kind: "send" as const, allowed: false },
-  { name: "search_issues", kind: "read" as const, allowed: false },
+  { name: "search_issues", kind: "send" as const, allowed: false },
 ];
 
 function fakeApi() {
@@ -45,6 +45,7 @@ const STATES: Array<[string, McpCard, string, string | null]> = [
   ["on", card({ state: "on", enabled: true, connected: true, allowed_count: 2,
     tools: TOOLS.map((tool) => ({ ...tool, allowed: true })) }), "2 tools allowed. Sends always ask you first.", "Change"],
   ["server down", card({ state: "server_down", enabled: true }), "The server isn't answering. Nothing was sent.", "Check again"],
+  ["off in this setup", card({ state: "off_in_setup", enabled: true }), "Off in this setup.", null],
 ];
 
 describe("McpConnectorCard", () => {
@@ -89,14 +90,15 @@ describe("McpConnectorCard", () => {
     await waitFor(() => expect(api.checkMcpAgain).toHaveBeenCalledWith(SERVER));
   });
 
-  it("lists every tool as a read or a send and allows only the ticked ones", async () => {
+  it("lists every tool as asking first and allows only the ticked ones", async () => {
     const api = fakeApi();
     render(<McpConnectorCard card={card({ state: "on_no_tools", enabled: true, connected: true, tools: TOOLS })}
       onChanged={() => {}} api={api} />);
     fireEvent.click(screen.getByRole("button", { name: "Choose tools" }));
     const form = screen.getByRole("form", { name: "Choose tools" });
-    expect(form.textContent).toContain("create_issue: can send or change things; asks you every time");
-    expect(form.textContent).toContain("search_issues: reads");
+    expect(form.textContent).toContain("create_issue: asks you first, every time");
+    expect(form.textContent).toContain("search_issues: asks you first, every time");
+    expect(form.textContent).not.toContain("only the tools you pick");  // already card-managed
     const boxes = within(form).getAllByRole("checkbox") as HTMLInputElement[];
     expect(boxes.map((box) => box.checked)).toEqual([false, false]);
     fireEvent.click(boxes[1]);
@@ -142,6 +144,53 @@ describe("McpConnectorCard", () => {
   });
 });
 
+describe("McpConnectorCard taking over a server added elsewhere", () => {
+  const legacy = (overrides: Partial<McpCard> = {}) => card({ card_managed: false, sends_always_ask: false, ...overrides });
+
+  it("says what changes before Turn on, and turns on only when confirmed", async () => {
+    const api = fakeApi();
+    render(<McpConnectorCard card={legacy()} onChanged={() => {}} api={api} />);
+    fireEvent.click(screen.getByRole("button", { name: "Turn on" }));
+    const group = screen.getByRole("group", { name: "Turn on with the card" });
+    expect(group.textContent).toContain("From now on, only the tools you pick here are available, and each one asks you first, every time.");
+    expect(api.turnOnMcp).not.toHaveBeenCalled();
+    fireEvent.click(within(group).getByRole("button", { name: "Turn on with no tools" }));
+    await waitFor(() => expect(api.turnOnMcp).toHaveBeenCalledWith(SERVER));
+  });
+
+  it("Not now leaves it as it was", () => {
+    const api = fakeApi();
+    render(<McpConnectorCard card={legacy()} onChanged={() => {}} api={api} />);
+    fireEvent.click(screen.getByRole("button", { name: "Turn on" }));
+    fireEvent.click(screen.getByRole("button", { name: "Not now" }));
+    expect(screen.queryByRole("group", { name: "Turn on with the card" })).not.toBeInTheDocument();
+    expect(api.turnOnMcp).not.toHaveBeenCalled();
+  });
+
+  it("says the same in Change before the first choice", () => {
+    render(<McpConnectorCard card={legacy({ state: "on", enabled: true, connected: true, allowed_count: 2,
+      tools: TOOLS.map((tool) => ({ ...tool, allowed: true })) })} onChanged={() => {}} api={fakeApi()} />);
+    fireEvent.click(screen.getByRole("button", { name: "Change" }));
+    expect(screen.getByRole("form", { name: "Choose tools" }).textContent).toContain("From now on, only the tools you pick here are available");
+  });
+
+  it("counts tools left off the card and says they are still available until tools are chosen", () => {
+    const { container } = render(<McpConnectorCard card={legacy({ state: "on", enabled: true, connected: true, allowed_count: 4,
+      left_off: { name_collisions: 2, unshowable: 1 }, tools: [{ ...TOOLS[1], allowed: true }] })} onChanged={() => {}} api={fakeApi()} />);
+    expect(screen.getByRole("status").textContent).toBe("4 tools allowed. Sends ask you first when approvals are on.");
+    const details = (container.querySelector("details") as HTMLElement).textContent;
+    expect(details).toContain("2 tools left off because their names collide. They are still available until you choose tools here.");
+    expect(details).toContain("1 tool left off because their names can't be shown plainly.");
+  });
+
+  it("on a card-managed server, tools left off can't be allowed", () => {
+    const { container } = render(<McpConnectorCard card={card({ state: "on_no_tools", enabled: true, connected: true,
+      left_off: { name_collisions: 2, unshowable: 0 } })} onChanged={() => {}} api={fakeApi()} />);
+    expect((container.querySelector("details") as HTMLElement).textContent)
+      .toContain("2 tools left off because their names collide. They can't be allowed.");
+  });
+});
+
 describe("ConnectorAccounts with MCP cards", () => {
   it("shows each installed MCP server as a card next to the SDK connectors", async () => {
     const api = fakeApi();
@@ -149,6 +198,11 @@ describe("ConnectorAccounts with MCP cards", () => {
     expect(await screen.findByRole("region", { name: "Issue Tracker" })).toBeInTheDocument();
     expect(api.list).toHaveBeenCalledTimes(1);
     expect(api.mcpCards).toHaveBeenCalledTimes(1);
+  });
+
+  it("offers Add an MCP server under Accounts", async () => {
+    render(<ConnectorAccounts api={fakeApi()} />);
+    expect(await screen.findByRole("form", { name: "Add an MCP server" })).toBeInTheDocument();
   });
 
   it("still shows the MCP cards when the connector list fails", async () => {

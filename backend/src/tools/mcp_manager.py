@@ -415,6 +415,14 @@ class _InstrumentedMCPTool:
         return self.wrapped_tool(*args, sanitize_inputs_outputs=sanitize_inputs_outputs, **kwargs)
 
 
+class MCPToolNotAllowed(PermissionError):
+    """#1309 S6: a card-managed server's tool that is not on its allow list (or whose name collides) now."""
+
+    def __init__(self, code: str, server: str, tool_name: str):
+        super().__init__(f"MCP tool '{tool_name}' of server '{server}' is not allowed on its Accounts card ({code}).")
+        self.code = code
+
+
 class MCPManager:
     """Connects to multiple named MCP servers and provides their tools."""
 
@@ -1154,10 +1162,9 @@ class MCPManager:
         server without the key keeps its tools as before.
         """
         tools = self._tools.get(name, [])
-        allowed = self.allowed_tool_names(name)
-        if allowed is None:
+        if self.allowed_tool_names(name) is None:
             return tools
-        return [tool for tool in tools if str(getattr(tool, "name", "")) in allowed]
+        return [tool for tool in tools if self.card_tool_refusal(name, str(getattr(tool, "name", ""))) is None]
 
     def get_discovered_server_tools(self, name: str) -> list:
         """Every tool the connected server listed, allowed or not (what the Accounts card offers)."""
@@ -1176,14 +1183,30 @@ class MCPManager:
             return None
         return frozenset(item for item in allowed if isinstance(item, str))
 
-    def tool_kind(self, name: str, tool_name: str) -> str:
-        """``read`` only when the installed pack says so; anything else is a ``send`` (#1309 Q13)."""
-        from src.connectors.mcp_cards import tool_kind
-        return tool_kind(self._config.get(name), tool_name)
+    def card_tool_refusal(self, name: str, tool_name: str) -> str | None:
+        """Why a card-managed server's tool may not run now, or ``None`` (#1309 S6).
+
+        Read from the current config and tool list on every call: a tool taken
+        off the allow list, or one whose name the server now lists more than
+        once (two tools that sanitise to the same name), is refused from the
+        next call on. A server the card does not manage refuses nothing here.
+        """
+        allowed = self.allowed_tool_names(name)
+        if allowed is None:
+            return None
+        if tool_name not in allowed:
+            return "mcp_tool_not_allowed"
+        listed = sum(1 for tool in self._tools.get(name, []) if str(getattr(tool, "name", "")) == tool_name)
+        if listed > 1:
+            return "mcp_tool_name_collides"
+        return None
 
     def tool_always_asks(self, name: str, tool_name: str) -> bool:
-        """A send of a card-managed server asks every time, whatever the approval mode (#1309 S6)."""
-        return self.allowed_tool_names(name) is not None and self.tool_kind(name, tool_name) == "send"
+        """Every tool of a card-managed server asks every time, whatever the approval mode (#1309 S6).
+
+        Nothing says what an MCP tool does, so each is treated as a send (design question 13).
+        """
+        return self.allowed_tool_names(name) is not None
 
     def set_allowed_tools(self, name: str, tool_names: list[str]) -> bool:
         """Replace the card's allow list for one server. Returns False if the server is not found."""
@@ -1324,6 +1347,15 @@ class MCPManager:
 
         if "url" in kwargs:
             server["url"] = kwargs["url"]
+            if kwargs["url"] != previous_url and isinstance(server.get("allowed_tools"), list):
+                # #1309 S6: another URL is another server; tools allowed on the old one are not allowed on it.
+                server["allowed_tools"] = []
+                log_integration_event_sync(
+                    integration_type="mcp_connector_card",
+                    name=name,
+                    outcome="allow_list_reset",
+                    details={"reason": "url_changed", "allowed_tools": 0},
+                )
         if "description" in kwargs:
             server["description"] = kwargs["description"]
         if "auth_hint" in kwargs:

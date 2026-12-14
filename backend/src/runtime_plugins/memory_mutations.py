@@ -108,9 +108,10 @@ def validate_memory_candidate(value) -> dict:
 
 async def _forget_target(db, *, root_session_id: str, memory_id: str) -> None:
     """The memory exists and belongs to the Root's session (the cockpit's 403 codes)."""
+    from sqlmodel import col
     from src.db.models import Memory
-    row = (await db.execute(select(Memory.id, Memory.source_session_id).where(
-        Memory.id == memory_id).execution_options(populate_existing=True))).first()
+    row = (await db.execute(select(col(Memory.id), col(Memory.source_session_id)).where(
+        col(Memory.id) == memory_id).execution_options(populate_existing=True))).first()
     if row is None:
         raise NativeServiceBlocked("native_memory_unknown")
     bound = str(row.source_session_id or "").strip()

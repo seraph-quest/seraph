@@ -217,6 +217,12 @@ def test_direct_settings_assignment_leaks_without_the_isolation_plugin(pytester,
     result.stdout.fnmatch_lines(["FAILED test_subject.py::test_observe*"])
 
 
+def test_suite_registers_the_settings_isolation_plugin(pytestconfig):
+    # The leak tests above load the plugin themselves, so this pins that the real suite loads it too.
+    from tests.support import settings_isolation
+    assert pytestconfig.pluginmanager.get_plugin("seraph-settings-isolation") is settings_isolation
+
+
 def test_restore_undoes_direct_and_nested_settings_changes():
     # Order-independent check of the helpers the teardown hook calls, run on a
     # private Settings instance so the shared settings object is never changed.

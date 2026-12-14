@@ -136,13 +136,14 @@ rest of its changes.
 - **MCP servers show as accounts**
   ([#1309](https://github.com/seraph-quest/seraph/issues/1309)). Each installed
   MCP server has a card in Settings → Accounts: "Installed. It can't do
-  anything until you allow it." with **Turn on**, then **Choose tools**. A
-  server added from the card starts off with no tool allowed; installing it
-  gives Seraph nothing. Tools you allow reach the agent through the same MCP
-  approvals and audit as before, and any tool the server's package does not
-  mark as a read asks you every time. A server you added before keeps all its
-  tools until you choose tools on its card. See
-  [the guide](./12-current-app-guide.md#connector-sdk-seam-1309).
+  anything until you allow it." with **Turn on**, then **Choose tools**. Add
+  a server with **Add an MCP server** there; the add form in Extensions does
+  the same. A new server starts off with no tool allowed, so adding it gives
+  Seraph nothing. Every tool you allow asks you first, every time, and goes
+  through the same MCP approvals and audit as before. Changing a server's
+  address clears its allowed tools. A server you added before keeps all its
+  tools until you choose tools on its card; the card tells you what changes
+  first. See [the guide](./12-current-app-guide.md#connector-sdk-seam-1309).
 - **Settings → Accounts is one short list**
   ([#1280](https://github.com/seraph-quest/seraph/issues/1280)). Each account
   shows its name, one line saying how it is, and at most one button, such as

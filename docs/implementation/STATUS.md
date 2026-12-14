@@ -1290,12 +1290,16 @@ manifest `target_fields` that bind a send's target to the grant. Proven on
 fakes only, including a send that ends `not_sent` when the provider refuses
 the token refresh at dispatch. Slice 6 adds the MCP-backed connector card: an
 installed MCP server shows in Settings → Accounts with a generated
-`provider_kind: mcp` manifest (no egress, scopes or readback; a tool the pack
-does not classify is a send that asks every time). Installing it writes the
-server entry off with an empty allow list and nothing else: no grant,
-approval or vault row and no change to the agent's tools. Turning it on and
-choosing tools go through the existing MCP manager, and every call stays on
-the external-adapters seam with its approvals and audit. The generic SDK
+`provider_kind: mcp` manifest (no egress, scopes or readback; every tool is a
+send). **Add an MCP server** on Accounts, and the Extensions add form, add a
+server off with an empty allow list and nothing else: no grant, approval or
+vault row and no change to the agent's tools. Turning it on and choosing tools
+go through the existing MCP manager; every allowed tool asks first, every
+time, a tool taken off the card is refused at its next call, a URL change
+empties the list, and every call stays on the external-adapters seam with its
+approvals and audit. The allow list lives in the MCP server entry rather than
+in grant rows (a deviation from design §5 the lead accepted; showing it with
+the effective grants is #1553). The generic SDK
 card list stays empty until a native provider is reviewed (Slack #1310,
 Microsoft 365 #1311). Moving Gmail, Calendar, GitHub and Forgejo
 onto the SDK is **Planned**: the written plan (steps M1 to M5) is the

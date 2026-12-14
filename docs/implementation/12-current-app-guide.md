@@ -3961,24 +3961,33 @@ policy, approvals, secret-ref wrapper and audit.
 - **Generated manifest:** `src/connectors/mcp_cards.py` generates a
   `provider_kind: mcp` manifest from the server's config entry and the tools
   it listed, and the closed validator checks it. An MCP manifest has its own
-  shape: no egress (the endpoint policy owns the server's host, so a local or
-  stdio-style server needs no egress rule), one `mcp_server` auth method with
-  no scopes and no provider revoke, the data class `external_tool_data` only
-  (a native manifest may not name it), and one capability per tool: `read`,
-  or `send` with `effect: external_write` and `approval: ask_every_time`. It
-  claims no readback, target field or grant selector. A tool is a `read` only
-  when the installed pack says so (`tool_kinds` in the server entry); any
-  other tool is a `send` (design question 13). Tool names map to distinct
-  capability ids (`mcp_<server>.<tool>`, a numeric suffix on a clash); a name
-  longer than 128 characters or with a control, format (bidi) or separator
-  character is left off the card and can never be allowed. Server and tool
+  shape: no egress (the endpoint policy owns the server's host, so a local
+  server needs no egress rule), one `mcp_server` auth method with no scopes
+  and no provider revoke, the data class `external_tool_data` only (a native
+  manifest may not name it), and one capability per tool. It claims no
+  readback, target field or grant selector. Nothing says what an MCP tool
+  does, and the server's own word is not enough, so every generated
+  capability is a `send` with `effect: external_write` and `approval:
+  ask_every_time` (design question 13); the validator also accepts a `read`
+  capability, which nothing writes today. Tool names map to distinct
+  capability ids (`mcp_<server>.<tool>`, a numeric suffix on a clash). A
+  name longer than 128 characters or with a control, format (bidi) or
+  separator character, and a name the server lists more than once (two tools
+  that sanitise to the same name, such as `a-b` and `a_b`), is left off the
+  card; the card says how many tools it left off and why. Server and tool
   descriptions and input schemas never reach the card or the manifest. The
-  manifest is not a reviewed provider: it is never in `CONNECTOR_PROVIDERS`,
-  the composition profile or the connectors seam.
+  manifest is never a reviewed provider: a composed connector whose manifest
+  is not `native` is refused with `connector_manifest_invalid`.
+- **Adding a server:** **Add an MCP server** on Settings → Accounts (a name
+  and a URL) is the cockpit's way to add one, and the add form on the MCP
+  servers card in Extensions uses the same install route (a token typed there
+  goes to the vault through `POST /api/mcp/servers/{name}/token`).
+  `POST /api/connectors/mcp` checks the MCP endpoint policy and adds the server
+  turned off with an empty allow list: no grant, approval or vault row, no
+  connection and no change to the agent's tools. `POST /api/mcp/servers` stays
+  as it was, for compatibility with scripts and older clients; no cockpit form
+  calls it. Connector packages add their servers as before.
 - **Routes:** `GET /api/connectors/mcp` lists one card per installed server.
-  `POST /api/connectors/mcp` installs a server (name and URL only, after the
-  MCP endpoint policy) turned off with an empty allow list: no grant,
-  approval or vault row, no connection and no change to the agent's tools.
   `POST /api/connectors/mcp/{name}/turn-on` connects through
   `MCPManager.connect` (its own seam admission) and allows nothing;
   `.../tools` replaces the allow list with tools the card shows;
@@ -3986,21 +3995,30 @@ policy, approvals, secret-ref wrapper and audit.
   `mcp_connector_card` integration event. A server its package manages
   answers `mcp_server_packaged` and is changed through its package.
 - **Allow list:** a server with `allowed_tools` in its entry (every server
-  installed or turned on through the card) exposes only those tools to the
-  agent, specialists, workflows and WorkBoard (`MCPManager.get_server_tools`
-  and `get_tools`). A send among them asks every time, whatever the approval
-  mode (`ApprovalTool` reads the server's current entry at call time). A
-  server without the key keeps every tool and its approval behaviour, as
-  before.
+  added, turned on or given tools through the card) exposes only those tools,
+  and none whose name it lists twice, to the agent, specialists, workflows and
+  WorkBoard (`MCPManager.get_server_tools` and `get_tools`). Every one of them
+  asks first, every time, whatever the approval mode, and a tool taken off the
+  list is refused at its very next call, even in a turn that already holds it
+  (`ApprovalTool` and `AuthorityTool` read the current entry on each call;
+  `MCPToolNotAllowed`). Changing the server's URL (`PUT
+  /api/mcp/servers/{name}`) empties its allow list, recorded as an
+  `allow_list_reset` event, because another URL is another server. A server
+  without the key keeps every tool and its approval behaviour, as before.
 - **Card** (`McpConnectorCard.tsx`): "Installed. It can't do anything until you
   allow it." / **Turn on**; "Connected. No tools allowed yet." / **Choose
-  tools**; "2 tools allowed. Sends always ask you first." / **Change** (for a
-  server the card does not manage: "Sends ask you first when approvals are
-  on."); "The server isn't answering. Nothing was sent." / **Check again**.
-  Choosing lists every tool with "reads" or "can send or change things; asks
-  you every time". A packaged server's card has no button. Details (closed)
+  tools**; "2 tools allowed. Sends always ask you first." / **Change**; "The
+  server isn't answering. Nothing was sent." / **Check again**; "Off in this
+  setup." when the external-adapters seam holds the server back. Choosing
+  lists every tool the card shows with "asks you first, every time". For a
+  server added before this card (it still offers every tool), the count
+  includes tools the card can't show, the line says "Sends ask you first when
+  approvals are on.", and before **Turn on** or **Change** takes it over the
+  card says that from then on only the tools picked there are available and
+  each asks first. A packaged server's card has no button. Details (closed)
   says the tools run only through the MCP settings, approvals and audit log,
-  names the managing package, and counts the tools listed and allowed.
+  names the managing package, counts the tools listed and allowed, and says
+  how many were left off and why.
 
 The migration of Gmail, Calendar, GitHub and Forgejo onto the SDK is
 **Planned**; the written plan is the

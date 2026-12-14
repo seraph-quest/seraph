@@ -43,14 +43,18 @@ import json
 import time
 from typing import Any
 
-from smolagents.agent_types import AgentAudio, AgentImage, handle_agent_output_types
-from smolagents.agents import ActionOutput, RunResult, ToolOutput, populate_template
-from smolagents.memory import ActionStep, FinalAnswerStep, SystemPromptStep, TaskStep, Timing, ToolCall
-from smolagents.models import ChatMessage, MessageRole, parse_json_if_needed
-from smolagents.monitoring import LogLevel
-from smolagents.tools import validate_tool_arguments
-from smolagents.utils import (AgentError, AgentExecutionError, AgentGenerationError, AgentMaxStepsError,
-                              AgentParsingError, AgentToolCallError, AgentToolExecutionError)
+# smolagents ships no type information (no py.typed); each import is ignored for exactly that code,
+# as the other smolagents importers carry it as baseline errors (#1517 ratchet, this module's baseline is 0).
+from smolagents.agent_types import AgentAudio, AgentImage, handle_agent_output_types  # type: ignore[import-untyped]
+from smolagents.agents import ActionOutput, RunResult, ToolOutput, populate_template  # type: ignore[import-untyped]
+from smolagents.memory import (  # type: ignore[import-untyped]
+    ActionStep, FinalAnswerStep, SystemPromptStep, TaskStep, Timing, ToolCall)
+from smolagents.models import ChatMessage, MessageRole, parse_json_if_needed  # type: ignore[import-untyped]
+from smolagents.monitoring import LogLevel  # type: ignore[import-untyped]
+from smolagents.tools import validate_tool_arguments  # type: ignore[import-untyped]
+from smolagents.utils import (  # type: ignore[import-untyped]
+    AgentError, AgentExecutionError, AgentGenerationError, AgentMaxStepsError, AgentParsingError,
+    AgentToolCallError, AgentToolExecutionError)
 
 STOP_SEQUENCES = ("Observation:", "Calling tools:")
 

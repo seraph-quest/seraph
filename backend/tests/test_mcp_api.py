@@ -637,6 +637,36 @@ async def test_test_server_connection_failure_logs_runtime_audit(async_db, clien
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("error", "status_code", "status"), [
+    (ConnectionError("tools listing refused"), 502, "connection_failed"),
+    (RuntimeError("HTTP 401 Unauthorized"), 200, "auth_failed"),
+])
+async def test_test_server_disconnects_a_client_whose_probe_failed_after_connecting(
+        async_db, client, error, status_code, status):
+    """#1026: a probe that connected and then failed closes its client, as the extension connector test does."""
+    mock_client = MagicMock()
+    mock_client.get_tools.side_effect = error
+    mock_client.disconnect.side_effect = RuntimeError("disconnect failed too")
+    with (
+        patch("src.api.mcp.mcp_manager") as mock_mgr,
+        patch("smolagents.MCPClient", return_value=mock_client),
+    ):
+        mock_mgr._config = {"gh": {"url": "http://gh/mcp", "headers": None}}
+        mock_mgr.resolve_headers.return_value = (None, [], [], [])
+
+        resp = await client.post("/api/mcp/servers/gh/test")
+
+    mock_client.disconnect.assert_called_once_with()
+    # The disconnect failure never replaces the probe's own result.
+    assert resp.status_code == status_code
+    if status_code == 200:
+        assert resp.json()["status"] == status
+    events = await audit_repository.list_events(limit=10)
+    assert any(event["event_type"] == "integration_failed" and event["tool_name"] == "mcp_test:gh"
+               and event["details"]["status"] == status for event in events)
+
+
+@pytest.mark.asyncio
 async def test_test_server_credential_resolution_failure_degrades_to_auth_required(async_db, client):
     with patch("src.api.mcp.mcp_manager") as mock_mgr:
         mock_mgr._config = {

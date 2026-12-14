@@ -1464,6 +1464,10 @@ stores the dismissal day and item reference, without the journal text. The
 **Pain** button adds a 1–10 intensity choice to the message box and saves a pain
 directly to the journal. Ordinary messages require the available Coach
 conversation route. The privacy line displays the status reported by that route.
+When the text route allows only NEAR and the sealed machine is not verified, the
+route reports `coach_near_attestation_required`, nothing is sent, and the message
+box says the sealed model needs verification before Coach can send messages. A
+turn refused with that code says the same.
 
 The Journal shows kept records by kind and a separate Drafts filter. Search
 submits privately to the selected Coach provider. Cockpit search also includes
@@ -1481,8 +1485,11 @@ calendar days of journal activity against the recorded rhythm. **I did it**
 logs supported exercises completed away from the cockpit.
 
 Use Enter to send, Shift+Enter for a line break, ⌘Enter to keep a draft,
-⌘Z to undo a removal, / to focus journal search, and Esc to dismiss a record
-or confirmation. ⌘K stays the cockpit's own search.
+⌘Z to undo a removal, / to focus journal search, and Esc to step back one
+level: it leaves the pain scale, then closes a confirmation, an open record, an
+open conversation, or clears the journal search. ⌘K stays the cockpit's own
+search, lists matching Coach records while the bundle is active, and closes with
+Esc.
 
 ### Coach check-ins (#1476)
 

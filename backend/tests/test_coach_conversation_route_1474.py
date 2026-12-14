@@ -178,3 +178,39 @@ async def test_coach_near_denied_before_the_existing_inference_transport(
         await run_conversation(
             coach_owners[0], CoachTurnInput(thread_id="thread", message_id="turn", expected_revision=0, text="Private."),
         )
+
+
+async def test_coach_near_refusal_reaches_the_operator_with_its_exact_reason_code(
+    coach_owners, monkeypatch, real_process_sandbox_gate,
+):
+    """#1474: the cockpit keys its plain-language reason on this exact code."""
+    from dataclasses import dataclass
+
+    from src.model_fabric.contracts import NEAR_TEE_PROVIDER_KIND
+    from src.runtime_plugins.agent_turns import CordisTurn
+
+    @dataclass(frozen=True)
+    class NearOnly:
+        allowed_provider_kinds: tuple[str, ...] = (NEAR_TEE_PROVIDER_KIND,)
+
+    def unexpected_admission(*args, **kwargs):
+        pytest.fail("unattested NEAR would admit a Coach turn")
+
+    monkeypatch.setattr("src.coach.conversation.effective_workload_policy", lambda _path: NearOnly())
+    monkeypatch.setattr(CordisTurn, "admit", unexpected_admission)
+    monkeypatch.setattr(settings, "operator_auth_secret", "fixture-only")
+    async with AsyncClient(
+        transport=ASGITransport(app=serving_app()), base_url="http://test",
+        headers={"origin": "http://localhost:3001"},
+        cookies={settings.operator_auth_cookie_name: "coach-test-token-0"},
+    ) as client:
+        status = await client.get("/api/coach/conversation/status")
+        assert status.status_code == 200, status.text
+        assert status.json() == {
+            "available": False, "reason": "coach_near_attestation_required", "privacy": "unverified",
+        }
+        turn = await client.post("/api/coach/conversation/turns", json={
+            "thread_id": "thread", "message_id": "turn", "expected_revision": 0, "text": "Private.",
+        })
+        assert turn.status_code == 503, turn.text
+        assert turn.json() == {"detail": {"code": "coach_near_attestation_required"}}

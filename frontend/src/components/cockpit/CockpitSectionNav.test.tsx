@@ -24,4 +24,18 @@ describe("CockpitSectionNav", () => {
     fireEvent.click(screen.getByRole("menuitem", { name: "Reports" }));
     expect(onSelect).toHaveBeenCalledWith("reports");
   });
+
+  it("lists Coach only while the coach is available (#1475)", () => {
+    const { unmount } = render(<CockpitSectionNav activeSection="home" onSelect={vi.fn()} />);
+    expect(screen.queryByRole("button", { name: "Coach" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "More" }));
+    expect(screen.queryByRole("menuitem", { name: "Coach" })).toBeNull();
+    unmount();
+    const onSelect = vi.fn();
+    render(<CockpitSectionNav activeSection="home" onSelect={onSelect} coachAvailable />);
+    fireEvent.click(screen.getByRole("button", { name: "Coach" }));
+    expect(onSelect).toHaveBeenCalledWith("coach");
+    fireEvent.click(screen.getByRole("button", { name: "More" }));
+    expect(screen.getByRole("menuitem", { name: "Coach" })).toBeVisible();
+  });
 });

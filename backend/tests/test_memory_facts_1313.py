@@ -4,7 +4,10 @@ No model, provider or network is involved: facts come only from operator
 statements and operator reviews.
 """
 
+import ast
+import base64
 import hashlib
+import re
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -288,19 +291,126 @@ async def test_http_propose_review_and_read(fact_owners, ada, monkeypatch):
         assert foreign.status_code == 404 and foreign.json()["detail"] == {"code": "fact_entity_unavailable"}
 
 
-def test_facts_have_one_writer():
-    """Only the reviewed path constructs fact rows, so no other code writes a fact silently."""
-    import re
+async def test_a_correction_is_never_folded_into_another_pending_proposal(fact_owners, ada):
+    operator, _ = fact_owners
+    first = await _accept(operator, await propose_fact(operator, _stated(ada.id, "role", "Mathematician", "req-1")))
+    plain = await propose_fact(operator, _stated(ada.id, "role", "Programmer", "req-2"))
+    # Same claim as the pending plain proposal, but it names a fact to correct: replaying would lose that.
+    assert await _code(propose_fact(operator, _stated(ada.id, "role", "Programmer", "req-3",
+                                                      corrects_fact_id=first["record_ref"]))) == "fact_claim_pending"
+    assert await _code(propose_fact(operator, _stated(ada.id, "role", "Programmer", "req-2",
+                                                      corrects_fact_id=first["record_ref"]))) == "fact_request_conflict"
+    assert await _count(MemoryFactProposal, MemoryFactProposal.status == "proposed") == 1
 
-    writers = {}
+    await review_fact_proposal(operator, plain["proposal_ref"], action="reject", expected_revision=1,
+                               expected_preview_digest=plain["preview_digest"])
+    correction = await propose_fact(operator, _stated(ada.id, "role", "Programmer", "req-3",
+                                                      corrects_fact_id=first["record_ref"]))
+    assert correction["corrects_fact_id"] == first["record_ref"] and correction["replayed"] is False
+    await _accept(operator, correction)
+    [active] = (await read_entity_facts(operator, ada.id))["facts"]
+    assert active["value_text"] == "Programmer"
+
+
+async def test_a_revoked_session_is_an_authentication_failure(fact_owners, ada):
+    from src.auth.service import revoke_session
+
+    operator, _ = fact_owners
+    await propose_fact(operator, _stated(ada.id, "note", "Wrote notes", "req-1"))
+    await revoke_session(operator.session_id)
+    for call in (read_entity_facts(operator, ada.id), list_fact_proposals(operator),
+                 propose_fact(operator, _stated(ada.id, "note", "More notes", "req-2"))):
+        with pytest.raises(FactReviewError) as raised:
+            await call
+        assert (raised.value.code, raised.value.status_code) == ("authentication_required", 401)
+    assert await _count(MemoryFactProposal) == 1
+
+
+async def test_fact_reads_and_proposal_lists_are_keyset_paged(fact_owners, ada):
+    operator, _ = fact_owners
+    values = ("Analytical Engine", "Difference Engine", "Notes", "Bernoulli numbers", "Looms")
+    for index, value in enumerate(values[:3]):
+        await _accept(operator, await propose_fact(operator, _stated(ada.id, "works_on", value, f"req-{index}")))
+    await _accept(operator, await propose_fact(operator, _stated(ada.id, "note", values[3], "req-3")))
+
+    seen, cursor, pages = [], None, 0
+    while True:
+        page = await read_entity_facts(operator, ada.id, limit=2, cursor=cursor)
+        assert len(page["facts"]) <= 2
+        seen += [(fact["predicate"], fact["value_text"]) for fact in page["facts"]]
+        pages += 1
+        cursor = page["next_cursor"]
+        if cursor is None:
+            break
+    assert pages == 2
+    assert len(seen) == len(set(seen)) == 4
+    assert [predicate for predicate, _ in seen] == ["note", "works_on", "works_on", "works_on"]
+    assert sorted(value for _, value in seen) == sorted(values[:4])
+
+    pending = [await propose_fact(operator, _stated(ada.id, "prefers", value, f"p-{index}"))
+               for index, value in enumerate(("Tea", "Letters", "Mornings"))]
+    first = await list_fact_proposals(operator, limit=2)
+    assert [row["proposal_ref"] for row in first["proposals"]] == [row["proposal_ref"] for row in pending[:2]]
+    second = await list_fact_proposals(operator, limit=2, cursor=first["next_cursor"])
+    assert [row["proposal_ref"] for row in second["proposals"]] == [pending[2]["proposal_ref"]]
+    assert second["next_cursor"] is None
+
+    assert await _code(read_entity_facts(operator, ada.id, cursor="not-a-cursor")) == "fact_cursor_invalid"
+    wrong_shape = base64.urlsafe_b64encode(b'["only-one"]').decode().rstrip("=")
+    assert await _code(list_fact_proposals(operator, cursor=wrong_shape)) == "fact_cursor_invalid"
+    assert await _code(read_entity_facts(operator, ada.id, cursor=first["next_cursor"])) == "fact_cursor_invalid"
+    assert await _code(read_entity_facts(operator, ada.id, limit=0)) == "fact_page_limit_invalid"
+    assert await _code(list_fact_proposals(operator, limit=51)) == "fact_page_limit_invalid"
+
+
+_FACT_MODELS = frozenset({"MemoryFact", "MemoryFactSource"})
+_FACT_TABLES = re.compile(r"\b(insert\s+(or\s+\w+\s+)?into|replace\s+into|update)\s+[\"'`]?memory_fact(s|_sources)\b",
+                          re.IGNORECASE)
+
+
+def _fact_writes(tree: ast.AST) -> list[tuple[str, str]]:
+    """(enclosing function, kind) for every construction, Core insert or raw SQL write of fact rows."""
+    found = []
+
+    def visit(node, function):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            function = node.name
+        if isinstance(node, ast.Call):
+            name = node.func.id if isinstance(node.func, ast.Name) else (
+                node.func.attr if isinstance(node.func, ast.Attribute) else None)
+            if name in _FACT_MODELS:
+                found.append((function, f"construct {name}"))
+            if name in {"insert", "update"} and any(
+                    isinstance(arg, (ast.Name, ast.Attribute)) and getattr(arg, "id", getattr(arg, "attr", None))
+                    in _FACT_MODELS for arg in node.args):
+                found.append((function, f"core {name}"))
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and _FACT_TABLES.search(node.value):
+            found.append((function, "raw sql"))
+        for child in ast.iter_child_nodes(node):
+            visit(child, function)
+
+    visit(tree, None)
+    return found
+
+
+def test_facts_have_one_writer():
+    """Only the reviewed path creates fact rows, so no other code writes a fact silently."""
+    writes = {}
     for path in SRC.rglob("*.py"):
-        text = path.read_text(encoding="utf-8")
-        for needle in ("MemoryFact(", "MemoryFactSource(", "apply_fact_review_in_session("):
-            # A construction or call, not the class or function definition itself.
-            if re.search(r"(?<!class )(?<!def )" + re.escape(needle), text):
-                writers.setdefault(needle, set()).add(path.relative_to(SRC).as_posix())
-    assert writers == {
-        "MemoryFact(": {"memory/facts.py"},
-        "MemoryFactSource(": {"memory/facts.py"},
-        "apply_fact_review_in_session(": {"memory/facts.py"},
-    }
+        rows = _fact_writes(ast.parse(path.read_text(encoding="utf-8")))
+        if rows:
+            writes[path.relative_to(SRC).as_posix()] = rows
+    assert set(writes) == {"memory/facts.py"}, writes
+    assert {function for function, _ in writes["memory/facts.py"]} == {"apply_fact_review_in_session"}
+    assert {kind for _, kind in writes["memory/facts.py"]} == {"construct MemoryFact", "construct MemoryFactSource"}
+
+
+def test_writer_guard_sees_core_inserts_and_raw_sql():
+    sample = ast.parse(
+        "def a():\n    MemoryFact(fact_id='x')\n"
+        "def b(db):\n    db.execute(insert(MemoryFactSource).values())\n"
+        "def c(db):\n    db.exec_driver_sql('INSERT INTO memory_facts (fact_id) VALUES (1)')\n"
+        "def d(db):\n    db.exec_driver_sql('insert or replace into \"memory_fact_sources\" values (1)')\n"
+        "def e(db):\n    db.exec_driver_sql('SELECT * FROM memory_facts')\n")
+    assert _fact_writes(sample) == [("a", "construct MemoryFact"), ("b", "core insert"), ("c", "raw sql"),
+                                    ("d", "raw sql")]

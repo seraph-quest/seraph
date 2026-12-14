@@ -8156,8 +8156,10 @@ value per entity; the others may hold several.
   writes one audit event carrying ids only, never fact text.
 - **One review per claim.** A repeat of the same request, or the same claim
   (compared after Unicode, spacing and case normalisation) while it is
-  pending, returns the existing proposal. A claim that is already an active
-  fact is refused with `fact_claim_already_active`.
+  pending, returns the existing proposal, unless the two differ in the fact
+  they correct (`fact_claim_pending`), so a correction is never folded away.
+  A claim that is already an active fact is refused with
+  `fact_claim_already_active`.
 - **Corrections.** A new value for a single-valued predicate is refused with
   `fact_conflicts_with_active` unless the proposal names the fact it corrects.
   Accepting a correction marks the old fact `superseded` and links it to the
@@ -8168,13 +8170,17 @@ value per entity; the others may hold several.
   evidence text, so they arrive with the deletion cascade that removes their
   facts.
 - **Reading.** `GET /api/memory/entities/{id}/facts` returns the active facts
-  (`include_history=true` adds superseded ones), each with every source. The
-  entity table is shared, so the response carries only the entity type, and
-  it returns 404 `fact_entity_unavailable` unless the reader has a fact or
-  proposal on that entity.
+  (`include_history=true` adds superseded ones), each with every source, at
+  most 50 per page with a `next_cursor`. `GET /api/memory/fact-proposals` is
+  paged the same way. The entity table is shared, so the response carries
+  only the entity type, and it returns 404 `fact_entity_unavailable` unless
+  the reader has a fact or proposal on that entity. Proposing a fact does
+  reveal whether a shared entity id exists (an unknown id answers 404); entity
+  ids are random, and the entity page slice decides whether to close this.
 - **Ownership and lifetime.** Rows belong to the stable operator identity and
   survive re-login. A session without proven ownership continuity is refused
-  with `ownership_proof_required`. Nothing expires and nothing decays; the
+  with 403 `ownership_proof_required`; a revoked or expired session gets 401
+  `authentication_required`, as on the rest of the memory router. Nothing expires and nothing decays; the
   consolidator, embeddings and memory decay do not touch facts.
 - The in-session cores mirror the Cordis `memory.propose` and
   `memory.applyReviewed` shapes, so the #1064 memory mutation service can

@@ -18,8 +18,9 @@ No model call, no embedding, no TTL and no cost limit is involved.
 
 from __future__ import annotations
 
+import base64
 from dataclasses import dataclass
-from datetime import timezone
+from datetime import datetime, timezone
 import hashlib
 import json
 import re
@@ -27,7 +28,7 @@ from types import MappingProxyType
 from typing import Any
 import unicodedata
 
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.exc import IntegrityError
 
 from src.db.engine import get_session
@@ -54,6 +55,7 @@ SOURCE_KINDS = frozenset({"operator", "conversation_message", "memory", "connect
 ENABLED_SOURCE_KINDS = frozenset({"operator"})
 VALUE_MAX = 500
 EXCERPT_MAX = 1000
+PAGE_MAX = 50
 _IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
 
 
@@ -120,6 +122,35 @@ def preview_digest(row: MemoryFactProposal) -> str:
         "corrects": row.corrects_fact_id,
         "sources": source_set_digest([(row.source_kind, row.source_ref, row.source_excerpt)]),
     })
+
+
+def _encode_cursor(values: list[str]) -> str:
+    return base64.urlsafe_b64encode(_canonical(values).encode("utf-8")).decode("ascii").rstrip("=")
+
+
+def _decode_cursor(cursor: str | None, size: int) -> list[str] | None:
+    if cursor is None:
+        return None
+    try:
+        values = json.loads(base64.urlsafe_b64decode((cursor + "=" * (-len(cursor) % 4)).encode("ascii")))
+    except (ValueError, UnicodeError) as exc:
+        raise FactReviewError("fact_cursor_invalid", 400) from exc
+    if type(values) is not list or len(values) != size or not all(type(value) is str for value in values):
+        raise FactReviewError("fact_cursor_invalid", 400)
+    return values
+
+
+def _cursor_time(value: str) -> datetime:
+    try:
+        return datetime.fromisoformat(value)
+    except ValueError as exc:
+        raise FactReviewError("fact_cursor_invalid", 400) from exc
+
+
+def _page_limit(limit: int) -> int:
+    if type(limit) is not int or not 1 <= limit <= PAGE_MAX:
+        raise FactReviewError("fact_page_limit_invalid", 422)
+    return limit
 
 
 def _identifier(value: str | None, code: str) -> str:
@@ -213,11 +244,16 @@ async def propose_fact_in_session(db, owner_identity_id: str, actor: str,
         MemoryFactProposal.owner_identity_id == owner_identity_id,
         MemoryFactProposal.request_idempotency_key == request))
     if existing is not None:
+        if existing.corrects_fact_id != candidate.corrects_fact_id:
+            raise FactReviewError("fact_request_conflict")
         return proposal_projection(existing, replayed=True)
     pending = await db.scalar(select(MemoryFactProposal).where(
         MemoryFactProposal.owner_identity_id == owner_identity_id,
         MemoryFactProposal.claim_key == claim, MemoryFactProposal.status == "proposed"))
     if pending is not None:
+        if pending.corrects_fact_id != candidate.corrects_fact_id:
+            # Replaying would silently drop (or add) a correction target.
+            raise FactReviewError("fact_claim_pending")
         # The same claim is already waiting for review: one claim, one review.
         return proposal_projection(pending, replayed=True)
     active = await db.scalar(select(MemoryFact.fact_id).where(
@@ -350,6 +386,8 @@ async def apply_fact_review_in_session(db, owner_identity_id: str, actor: str, p
         # Retire the old row before the new active row takes the claim slot.
         await db.flush()
     db.add(fact)
+    # Insert the fact before its source row by construction, not by mapper order.
+    await db.flush()
     db.add(MemoryFactSource(fact_id=fact.fact_id, owner_identity_id=owner_identity_id,
                             source_kind=row.source_kind, source_ref=row.source_ref,
                             source_excerpt=row.source_excerpt, proposal_id=row.proposal_id,
@@ -396,7 +434,10 @@ async def _owner(db, operator) -> str:
     try:
         identity = await require_current_operator_identity(db, operator)
     except AuthFailure as exc:
-        raise FactReviewError("ownership_proof_required", 403) from exc
+        if exc.code == "ownership_proof_required":
+            raise FactReviewError("ownership_proof_required", 403) from exc
+        # A revoked or expired session is an authentication failure, as on the rest of the memory router.
+        raise FactReviewError("authentication_required", 401) from exc
     return identity.id
 
 
@@ -428,21 +469,38 @@ async def review_fact_proposal(operator, proposal_id: str, **kwargs) -> dict[str
                                                   **kwargs)
 
 
-async def list_fact_proposals(operator, *, entity_id: str | None = None,
-                              status: str = "proposed", limit: int = 50) -> dict[str, Any]:
+async def list_fact_proposals(operator, *, entity_id: str | None = None, status: str = "proposed",
+                              limit: int = PAGE_MAX, cursor: str | None = None) -> dict[str, Any]:
+    """Oldest first, keyset-paged on (created_at, proposal_id)."""
+    limit = _page_limit(limit)
+    after = _decode_cursor(cursor, 2)
     async with get_session() as db:
         owner = await _owner(db, operator)
         statement = select(MemoryFactProposal).where(MemoryFactProposal.owner_identity_id == owner,
                                                       MemoryFactProposal.status == status)
         if entity_id is not None:
             statement = statement.where(MemoryFactProposal.entity_id == entity_id)
+        if after is not None:
+            created = _cursor_time(after[0])
+            statement = statement.where(or_(
+                MemoryFactProposal.created_at > created,
+                and_(MemoryFactProposal.created_at == created, MemoryFactProposal.proposal_id > after[1])))
         rows = (await db.scalars(statement.order_by(MemoryFactProposal.created_at,
-                                                    MemoryFactProposal.proposal_id).limit(limit))).all()
-        return {"proposals": [proposal_projection(row) for row in rows]}
+                                                    MemoryFactProposal.proposal_id).limit(limit + 1))).all()
+        page = rows[:limit]
+        next_cursor = (_encode_cursor([page[-1].created_at.isoformat(), page[-1].proposal_id])
+                       if len(rows) > limit else None)
+        return {"proposals": [proposal_projection(row) for row in page], "next_cursor": next_cursor}
 
 
-async def read_entity_facts(operator, entity_id: str, *, include_history: bool = False) -> dict[str, Any]:
-    """One entity's facts, each with every source. 404 unless the reader has a fact or proposal on it."""
+async def read_entity_facts(operator, entity_id: str, *, include_history: bool = False,
+                            limit: int = PAGE_MAX, cursor: str | None = None) -> dict[str, Any]:
+    """One entity's facts, each with every source. 404 unless the reader has a fact or proposal on it.
+
+    Keyset-paged on (predicate, created_at, fact_id).
+    """
+    limit = _page_limit(limit)
+    after = _decode_cursor(cursor, 3)
     async with get_session() as db:
         owner = await _owner(db, operator)
         entity = await db.get(MemoryEntity, entity_id)
@@ -458,8 +516,18 @@ async def read_entity_facts(operator, entity_id: str, *, include_history: bool =
         statement = select(MemoryFact).where(MemoryFact.owner_identity_id == owner, MemoryFact.entity_id == entity_id)
         if not include_history:
             statement = statement.where(MemoryFact.status == "active")
-        facts = (await db.scalars(statement.order_by(MemoryFact.predicate, MemoryFact.created_at,
-                                                     MemoryFact.fact_id))).all()
+        if after is not None:
+            created = _cursor_time(after[1])
+            statement = statement.where(or_(
+                MemoryFact.predicate > after[0],
+                and_(MemoryFact.predicate == after[0], or_(
+                    MemoryFact.created_at > created,
+                    and_(MemoryFact.created_at == created, MemoryFact.fact_id > after[2])))))
+        rows = (await db.scalars(statement.order_by(MemoryFact.predicate, MemoryFact.created_at,
+                                                    MemoryFact.fact_id).limit(limit + 1))).all()
+        facts = rows[:limit]
+        next_cursor = (_encode_cursor([facts[-1].predicate, facts[-1].created_at.isoformat(), facts[-1].fact_id])
+                       if len(rows) > limit else None)
         sources: dict[str, list[MemoryFactSource]] = {fact.fact_id: [] for fact in facts}
         if facts:
             for source in (await db.scalars(select(MemoryFactSource).where(
@@ -490,4 +558,5 @@ async def read_entity_facts(operator, entity_id: str, *, include_history: bool =
                     "added_by": source.added_by,
                 } for source in sources[fact.fact_id]],
             } for fact in facts],
+            "next_cursor": next_cursor,
         }

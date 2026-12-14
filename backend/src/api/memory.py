@@ -188,12 +188,13 @@ async def get_fact_proposals(
     entity_id: str | None = Query(default=None, max_length=64),
     status: str = Query(default="proposed", pattern="^(proposed|accepted|rejected|withdrawn)$"),
     limit: int = Query(default=50, ge=1, le=50),
+    cursor: str | None = Query(default=None, max_length=512),
 ):
     authenticated_memory_context(http_request)
     from src.memory.facts import list_fact_proposals
     async with _fact_errors():
         return await list_fact_proposals(http_request.state.operator, entity_id=entity_id, status=status,
-                                         limit=limit)
+                                         limit=limit, cursor=cursor)
 
 
 @router.post("/memory/fact-proposals/{proposal_id}/revise")
@@ -220,12 +221,19 @@ async def post_fact_proposal_review(http_request: Request, proposal_id: str, req
 
 
 @router.get("/memory/entities/{entity_id}/facts")
-async def get_entity_facts(http_request: Request, entity_id: str, include_history: bool = False):
-    """One entity's facts with every source; 404 unless the reader has a fact or proposal on it."""
+async def get_entity_facts(
+    http_request: Request,
+    entity_id: str,
+    include_history: bool = False,
+    limit: int = Query(default=50, ge=1, le=50),
+    cursor: str | None = Query(default=None, max_length=512),
+):
+    """One entity's facts with every source, paged; 404 unless the reader has a fact or proposal on it."""
     authenticated_memory_context(http_request)
     from src.memory.facts import read_entity_facts
     async with _fact_errors():
-        return await read_entity_facts(http_request.state.operator, entity_id, include_history=include_history)
+        return await read_entity_facts(http_request.state.operator, entity_id, include_history=include_history,
+                                       limit=limit, cursor=cursor)
 
 
 class MemoryCorrectionRequest(BaseModel):

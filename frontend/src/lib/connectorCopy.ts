@@ -1,4 +1,4 @@
-import type { ConnectorCapability, ConnectorConnection, ConnectorItem, ConnectorSend } from "./connectorsApi";
+import type { ConnectorCapability, ConnectorConnection, ConnectorItem, ConnectorSend, McpCard } from "./connectorsApi";
 import type { SettingsTone } from "../components/settings/settingsLayout";
 
 /**
@@ -40,6 +40,7 @@ const DATA_CLASS_WORDS: Record<string, string> = {
   issue_text: "issue text",
   file_content: "file contents",
   account_identity: "your account name",
+  external_tool_data: "whatever this server's tools read and send",
 };
 
 const READ_WORDS: Record<string, string> = {
@@ -201,4 +202,41 @@ export function sendLine(item: ConnectorItem, send: ConnectorSend): { text: stri
     return { text: "Not sent. The connection was disconnected before it went out.", needs: null };
   }
   return { text: "Not sent. Nothing left Seraph.", needs: null };
+}
+
+
+// ------------------------------------------------------------------ MCP-backed cards (#1309 slice 6, design §5)
+
+export type McpCardAction = "turn_on" | "choose_tools" | "change" | "check_again";
+
+export interface McpCardView {
+  status: string;
+  tone: SettingsTone;
+  action: { kind: McpCardAction; label: string } | null;
+}
+
+/** Status line and the one button for an installed MCP server, in the design §5 words. */
+export function mcpCardView(card: McpCard): McpCardView {
+  const view = ((): McpCardView => {
+    switch (card.state) {
+      case "installed_off":
+        return { status: "Installed. It can't do anything until you allow it.", tone: "off", action: { kind: "turn_on", label: "Turn on" } };
+      case "on_no_tools":
+        return { status: "Connected. No tools allowed yet.", tone: "warn", action: { kind: "choose_tools", label: "Choose tools" } };
+      case "server_down":
+        return { status: "The server isn't answering. Nothing was sent.", tone: "bad", action: { kind: "check_again", label: "Check again" } };
+      case "on": {
+        const count = `${card.allowed_count} ${card.allowed_count === 1 ? "tool" : "tools"} allowed.`;
+        // Only a card-managed server makes every send ask; an older server follows the approval setting, as before.
+        const sends = card.sends_always_ask ? "Sends always ask you first." : "Sends ask you first when approvals are on.";
+        return { status: `${count} ${sends}`, tone: "good", action: { kind: "change", label: "Change" } };
+      }
+    }
+  })();
+  // A packaged server is changed through its package; the card still shows where it stands.
+  return card.packaged ? { ...view, action: null } : view;
+}
+
+export function mcpToolWords(kind: "read" | "send"): string {
+  return kind === "read" ? "reads" : "can send or change things; asks you every time";
 }

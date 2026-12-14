@@ -39,6 +39,12 @@ DURABILITY = "repository.original_producer_durability.v1"
 DURABILITY_DOMAIN = b"seraph.repository.original_producer_durability.v1\0"
 DURABILITY_FILE = "durability.json"
 MAX_DURABILITY = 16 * 1024
+# Written once by the producer after the backend's ACK and before any command
+# can start (#1063, ADR-043): its absence proves no command ran.
+DISPATCH = "repository.original_producer_dispatch.v1"
+DISPATCH_DOMAIN = b"seraph.repository.original_producer_dispatch.v1\0"
+DISPATCH_FILE = "dispatch.json"
+MAX_DISPATCH = 4 * 1024
 MAX_MESSAGE = 16 * 1024
 MAX_ENVELOPE = 2 * 1024 * 1024
 _KEY_STATE = "_original_producer_state"
@@ -733,6 +739,7 @@ def run_original_producer(executor, job, *, stage, payload, posture, owner, obse
     if _OWNERS[owner][4] == PROFILE_V2:
         payload["original_producer"].update(schema=PROFILE_V2,
             original_deadline_at=_OWNERS[owner][5], durability_filename=DURABILITY_FILE)
+    payload["original_producer"]["dispatch_marker"] = DISPATCH_FILE
     admission = canonical(payload)
     write_once(directory, "admission.json", admission, maximum=MAX_ENVELOPE)
     os.fsync(directory)
@@ -1060,6 +1067,37 @@ class ProducerControl:
 def verify_completion(directory_path, ready, registration_digest, *, maximum_output, expected_deadline=None,
                       expected_wall_cutoff=None, expected_registration=None):
     """Read original registered identity only; signature is never self-issued."""
+    return _verify_completion(directory_path, ready, registration_digest, maximum_output=maximum_output,
+        expected_deadline=expected_deadline, expected_wall_cutoff=expected_wall_cutoff,
+        expected_registration=expected_registration, restart=False)
+
+
+def verify_completion_for_restart(registration, *, maximum_output):
+    """Clock-free verification of a completion found after a restart (#1063, ADR-043).
+
+    Keeps every identity, signature, output-digest and directory-identity check
+    of ``verify_completion``, and also binds the admission digest. Drops only the
+    wall and monotonic comparisons and the ``durability.json`` requirement: a
+    late but valid result is evidence of what happened, and the existing limits
+    still decide what it may authorize. Grants no authority by itself.
+    """
+    if type(registration) is not dict or registration.get("schema") != PROFILE_V2:
+        raise ValueError("original_producer_ownerless_v2_required")
+    try:
+        values = dict(registration["ready"])
+        for name in ("directory_identity", "guard_identity"):
+            values[name] = tuple(values[name])
+        ready = OriginalProducerReady(**values)
+    except (KeyError, TypeError) as exc:
+        raise ValueError("original_producer_completion_registration") from exc
+    return _verify_completion(registration["directory_path"], ready, digest(canonical(registration)),
+        maximum_output=maximum_output, expected_deadline=registration["monotonic_deadline"],
+        expected_wall_cutoff=registration["execution_deadline_at"], expected_registration=registration,
+        restart=True)
+
+
+def _verify_completion(directory_path, ready, registration_digest, *, maximum_output, expected_deadline,
+                       expected_wall_cutoff, expected_registration, restart):
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
     from cryptography.exceptions import InvalidSignature
     from src.execution.repo_sandbox import _open_trusted_directory
@@ -1090,7 +1128,7 @@ def verify_completion(directory_path, ready, registration_digest, *, maximum_out
                 or body["admission_digest"] != ready.admission_digest
                 or any(type(body[name]) not in (int, float) or not math.isfinite(body[name])
                        for name in ("finished_monotonic", "deadline_monotonic"))
-                or body["finished_monotonic"] >= body["deadline_monotonic"]
+                or (not restart and body["finished_monotonic"] >= body["deadline_monotonic"])
                 or (expected_deadline is not None and body["deadline_monotonic"] != expected_deadline)):
             raise ValueError("original_producer_completion_binding")
         if expected_wall_cutoff is not None and body["execution_wall_cutoff"] != expected_wall_cutoff:
@@ -1098,7 +1136,8 @@ def verify_completion(directory_path, ready, registration_digest, *, maximum_out
         try:
             finished_wall = datetime.fromisoformat(body["finished_wall"].replace("Z", "+00:00"))
             cutoff_wall = datetime.fromisoformat(body["execution_wall_cutoff"].replace("Z", "+00:00"))
-            if finished_wall.tzinfo is None or cutoff_wall.tzinfo is None or finished_wall >= cutoff_wall:
+            if finished_wall.tzinfo is None or cutoff_wall.tzinfo is None or (
+                    not restart and finished_wall >= cutoff_wall):
                 raise ValueError("original_producer_wall_deadline")
         except (AttributeError, TypeError, ValueError) as exc:
             raise ValueError("original_producer_wall_deadline") from exc
@@ -1143,11 +1182,78 @@ def verify_completion(directory_path, ready, registration_digest, *, maximum_out
             if (durable.get("schema") != PROFILE_V2 or durable.get("durability_filename") != DURABILITY_FILE
                     or durable.get("original_deadline_at") != expected_registration["original_deadline_at"]):
                 raise ValueError("original_producer_admission_version")
-            _verify_durability(read_file(directory, DURABILITY_FILE, MAX_DURABILITY),
-                completion_raw, expected_registration, ready, admission_raw)
+            if restart:
+                # Restart binds the exact admission instead of the clock attestation.
+                if (digest(admission_raw) != ready.admission_digest
+                        or expected_registration.get("admission_digest") != ready.admission_digest):
+                    raise ValueError("original_producer_admission_changed")
+            else:
+                _verify_durability(read_file(directory, DURABILITY_FILE, MAX_DURABILITY),
+                    completion_raw, expected_registration, ready, admission_raw)
         return body, outputs
     finally:
         os.close(directory)
+
+
+def _dispatch_body(registration_digest, ready_digest, nonce):
+    return {"schema": DISPATCH, "registration_digest": registration_digest,
+        "ready_digest": ready_digest, "nonce": nonce}
+
+
+def dispatch_marker_present(directory_path, *, directory_identity=None):
+    """Whether any ``dispatch.json`` entry exists; validity is not considered.
+
+    A present marker, even one that does not verify, means commands may have
+    been dispatched. Only an absent marker (with a producer-gone proof and an
+    admission that carries ``dispatch_marker``) means no command ran.
+    """
+    from src.execution.repo_sandbox import _open_trusted_directory
+    directory = _open_trusted_directory(Path(directory_path))
+    try:
+        if directory_identity is not None:
+            identity = os.fstat(directory)
+            if (identity.st_dev, identity.st_ino) != tuple(directory_identity):
+                raise ValueError("original_producer_directory_changed")
+        try:
+            os.stat(DISPATCH_FILE, dir_fd=directory, follow_symlinks=False)
+        except FileNotFoundError:
+            return False
+        return True
+    finally:
+        os.close(directory)
+
+
+def verify_dispatch_marker(directory_path, ready, registration_digest):
+    """Verify the producer's signed dispatch marker against its registered ready record."""
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    from cryptography.exceptions import InvalidSignature
+    from src.execution.repo_sandbox import _open_trusted_directory
+    if type(ready) is not OriginalProducerReady:
+        raise ValueError("original_registered_ready_required")
+    directory = _open_trusted_directory(Path(directory_path))
+    try:
+        identity = os.fstat(directory)
+        if ((identity.st_dev, identity.st_ino) != ready.directory_identity or identity.st_uid != os.getuid()
+                or stat.S_IMODE(identity.st_mode) != 0o700):
+            raise ValueError("original_producer_directory_changed")
+        raw = read_file(directory, DISPATCH_FILE, MAX_DISPATCH)
+    finally:
+        os.close(directory)
+    envelope = _closed_json(raw)
+    if type(envelope) is not dict or set(envelope) != {"dispatch", "signature"} or canonical(envelope) != raw:
+        raise ValueError("original_producer_dispatch_envelope")
+    expected = _dispatch_body(registration_digest, digest(canonical(ready.projection())), ready.nonce)
+    if envelope["dispatch"] != expected:
+        raise ValueError("original_producer_dispatch_binding")
+    try:
+        signature = base64.b64decode(envelope["signature"], validate=True)
+        if len(signature) != 64 or base64.b64encode(signature).decode() != envelope["signature"]:
+            raise ValueError("noncanonical original dispatch signature")
+        key = Ed25519PublicKey.from_public_bytes(base64.b64decode(ready.public_key, validate=True))
+        key.verify(signature, DISPATCH_DOMAIN + canonical(expected))
+    except (ValueError, TypeError, AttributeError, InvalidSignature) as exc:
+        raise ValueError("original_producer_dispatch_signature_invalid") from exc
+    return expected
 
 
 def child_main(request, control_fd, guard_fd):
@@ -1162,6 +1268,8 @@ def child_main(request, control_fd, guard_fd):
     if "schema" in durable and not selected_v2:
         raise ValueError("original_producer_admission_version")
     if selected_v2 and durable.get("durability_filename") != DURABILITY_FILE:
+        raise ValueError("original_producer_admission_version")
+    if "dispatch_marker" in durable and durable["dispatch_marker"] != DISPATCH_FILE:
         raise ValueError("original_producer_admission_version")
     if Path(durable["directory"]) != Path(request).parent:
         raise ValueError("original_producer_admission_directory")
@@ -1186,6 +1294,13 @@ def child_main(request, control_fd, guard_fd):
             or ack["ready_digest"] != digest(canonical(ready.projection()))
             or len(ack["registration_digest"]) != 64):
         raise ValueError("original_producer_registration_ack")
+    if "dispatch_marker" in durable:
+        # Durable BEFORE the token is read and any command can be authorized.
+        marker = _dispatch_body(ack["registration_digest"], ack["ready_digest"], ready.nonce)
+        write_once(directory, DISPATCH_FILE, canonical({"dispatch": marker,
+            "signature": base64.b64encode(key.sign(DISPATCH_DOMAIN + canonical(marker))).decode()}),
+            maximum=MAX_DISPATCH)
+        os.fsync(directory)
     controller = ProducerControl(control, ack["registration_digest"], job["deadline_at"] - FINALIZATION_RESERVE_SECONDS)
     repo_supervisor.ORIGINAL_PRODUCER = controller
     try:

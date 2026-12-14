@@ -2024,7 +2024,8 @@ and Settings says readiness was inferred (this is how
 refreshes it; a missing, failed or rebound receipt blocks the slot (age
 never does). Dispatch also needs current capability-check proofs (operator-triggered
 mechanics only, through the broker and ledger). Structured
-callers (`general_task_planner`, `strategist_agent`, `session_consolidation`)
+callers (`general_task_planner`, `strategist_agent` and the external-content
+routes that left it in #1111, `session_consolidation`)
 need a current `structured_output` proof whatever NEAR's catalog lists; the
 catalog's `structured_outputs` feature is recorded as a fact, not a
 capability, and Settings shows the text slot's structured-output state
@@ -2826,6 +2827,14 @@ they do not establish real-account or production usefulness. See the
 
 ### Core guardian platform
 
+- [x] **External-content model routes (#1111):** Mail reply drafts, meeting
+  briefs, guardian opportunity assessment, Work Board proposals and opportunity
+  plans, and repository repair each run on their own registered route
+  (`mail_reply_draft`, `meeting_prep`, `guardian_opportunity_assessment`,
+  `work_board_proposal`, `repository_repair`), declared `external_untrusted`.
+  Only the guardian decision stays on `strategist_agent`. The slot, priority
+  and ledger are unchanged. Route receipts record content origins, Settings
+  shows the route change, and rows that name `strategist_agent` still load.
 - [x] browser-based guardian workspace as the only supported browser shell
 - [x] FastAPI backend with chat, WebSocket, goals, tools, observer, settings, audit, approvals, vault, skills, and MCP APIs
 - [x] native macOS observer daemon for screen/window ingest

@@ -30,6 +30,14 @@ rest of its changes.
 
 ### What you will notice
 
+- **Model calls on external content have their own routes ([#1111](https://github.com/seraph-quest/seraph/issues/1111)).**
+  Mail reply drafts, meeting briefs, guardian opportunity checks, Work Board
+  proposals and repository repair no longer appear as `strategist_agent`.
+  Settings → Model → **External content** lists their new routes. A repository
+  code-egress consent granted before the update, but not used yet, is refused
+  before anything is sent, so review the source and consent again. A Work Board
+  proposal that was still being generated during the update needs one retry.
+  See [the guide](./12-current-app-guide.md#external-content-model-routes-1111).
 - **Optional Coach bundle ([#1471](https://github.com/seraph-quest/seraph/issues/1471)).**
   The bundle defaults to off. The composition dump shows selection and readiness.
   See [the guide](./12-current-app-guide.md#optional-coach-bundle-1471) for the operator

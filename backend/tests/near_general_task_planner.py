@@ -31,8 +31,20 @@ async def prepare_near_literal_planner(sessions, workspace, monkeypatch, owner, 
         state["contacts"].append(body)
         return state["content"]
     install_isolated_broker(monkeypatch)
-    await prepare_near_tee_vertical(monkeypatch, near=scripted_near_gateway(answer, cost_nano=0),
-        jobs=DurableJobRepository(), capabilities=("text", "structured_output"))
+    from src.vault.repository import vault_repository
+    real_store = vault_repository.store
+
+    async def store_once(key, value, *args, **kwargs):
+        # A specialist handoff binds the exact vault state: a key a test put
+        # in the vault before that binding (``store_near_planner_key``) with
+        # this same value is left untouched.
+        if await vault_repository.get(key) == value:
+            return None
+        return await real_store(key, value, *args, **kwargs)
+    with monkeypatch.context() as patched:
+        patched.setattr(vault_repository, "store", store_once)
+        await prepare_near_tee_vertical(monkeypatch, near=scripted_near_gateway(answer, cost_nano=0),
+            jobs=DurableJobRepository(), capabilities=("text", "structured_output"))
     operator = await authenticate_session(owner.session_id, touch=False)
     assert operator.principal.principal_id == owner.principal_id
     async with sessions() as db:
@@ -40,3 +52,12 @@ async def prepare_near_literal_planner(sessions, workspace, monkeypatch, owner, 
             status=GoalStatus.active, revision=1, owner_principal_id=owner.principal_id,
             owner_session_id=owner.session_id))
     return GeneralTaskPlanner(), state
+
+
+async def store_near_planner_key():
+    """Put the intercepted NEAR key in the vault before a fixture binds the
+    vault state (a specialist handoff), so preparing the slot later leaves it
+    unchanged."""
+    from src.vault.repository import vault_repository
+    from tests.near_tee_support import NEAR_TEE_VERTICAL_KEY
+    await vault_repository.store("near_api_key", NEAR_TEE_VERTICAL_KEY)

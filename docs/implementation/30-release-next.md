@@ -28,6 +28,40 @@ rest of its changes.
   back, restore the backup that Settings → Diagnostics → Runtime host names with the older
   release's host CLI.
 
+- **Four composition env flags are removed; use the patch rows instead**
+  ([#1338](https://github.com/seraph-quest/seraph/issues/1338),
+  [#1339](https://github.com/seraph-quest/seraph/issues/1339),
+  [#1340](https://github.com/seraph-quest/seraph/issues/1340),
+  [#1341](https://github.com/seraph-quest/seraph/issues/1341)). They were
+  deprecated in v2026.12.2 and Seraph no longer reads them:
+
+  | Removed env flag | Replacement patch row | To keep the old non-default setting |
+  | --- | --- | --- |
+  | `USE_DELEGATION` | `seraph.delegation.v1#enabled` | `{"id": "seraph.delegation.v1#enabled", "value": true}` |
+  | `SCREENSHOT_FOLDER_INGEST_ENABLED` | `seraph.scheduler.v1#screenshot_folder_ingest` (disable-only) | `{"id": "seraph.scheduler.v1#screenshot_folder_ingest", "value": false}` |
+  | `SCREENSHOT_OBSERVATION_DIGEST_ENABLED` | `seraph.scheduler.v1#screenshot_observation_digest` (disable-only) | `{"id": "seraph.scheduler.v1#screenshot_observation_digest", "value": false}` |
+  | `END_OF_DAY_REPORT_ENABLED` | `seraph.scheduler.v1#end_of_day_report` (disable-only) | `{"id": "seraph.scheduler.v1#end_of_day_report", "value": false}` |
+
+  Put the row in `<workspace>/composition.patch.json` (a new file needs the
+  whole document, for example
+  `{"schema": "seraph-composition-patch.v1", "rows": [{"id": "seraph.delegation.v1#enabled", "value": true}]}`),
+  then delete the flag from your environment file and restart. Nothing changes
+  silently:
+  - a flag still set to its default (`USE_DELEGATION=false`, or `true` for the
+    other three) is ignored; each boot logs a warning and writes one
+    `composition_env_flag_ignored` audit event;
+  - a flag whose value a patch row covers is ignored and audited the same way;
+  - a flag set to its other value (`USE_DELEGATION=true`, or `false` for the
+    other three) with no patch row stops Seraph from starting with
+    `env_flag_retired`. The logged fix gives the exact row to add and the whole
+    file to write, and says what deleting the flag alone would do: delegation
+    goes off, and screenshot ingest, the screenshot digest or the end-of-day
+    report comes back on.
+
+  Settings → Automation no longer names `SCREENSHOT_FOLDER_INGEST_ENABLED` or
+  `END_OF_DAY_REPORT_ENABLED` as the switch for the screenshot folder or the
+  report; the settings API names the patch rows in `control_row`.
+
 ### What you will notice
 
 - **Optional Coach bundle ([#1471](https://github.com/seraph-quest/seraph/issues/1471)).**

@@ -8,6 +8,9 @@ import { PROVIDER_DOMAINS, type ProviderReport } from './contracts/state.js';
 export const MAX_FRAME = 1_048_576;
 export const CONTROL_TIMEOUT_MS = 5_000;
 export const ORDINARY_TIMEOUT_MS = 30_000;
+/** `bootstrap.hello` loads and starts every plugin before it answers, so its time follows the machine (#1555).
+ * Its bound only ends a start that never answers; `BOOT_TIMEOUT` in the worker's `protocol.py` is the same. */
+export const BOOT_TIMEOUT_MS = 60_000;
 export const MAX_PENDING = 32;
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 export type Method = 'bootstrap.hello' | 'runtime.ready' | 'runtime.status' | 'runtime.quiesce' | 'runtime.shutdown' | 'invocation.cancel' | ProviderMethod | FacadeMethod | ServiceMethod;
@@ -40,7 +43,9 @@ export function validateIncomingDeadline(frame: Frame, now = Date.now()): void {
   if (frame.deadline_at <= now) throw new ProtocolError('deadline expired');
   if (frame.kind !== 'request') return; // Pending identity verifies response echo.
   if (methods.has(frame.method)) {
-    if (frame.deadline_at - now > CONTROL_TIMEOUT_MS) throw new ProtocolError('control deadline exceeded');
+    if (frame.method === 'bootstrap.hello') {
+      if (frame.deadline_at - now > BOOT_TIMEOUT_MS) throw new ProtocolError('boot deadline exceeded');
+    } else if (frame.deadline_at - now > CONTROL_TIMEOUT_MS) throw new ProtocolError('control deadline exceeded');
   } else if (isServiceMethod(frame.method)) {
     if (frame.method !== 'inference.request' && frame.deadline_at - now > ORDINARY_TIMEOUT_MS) {
       throw new ProtocolError('ordinary deadline exceeded');

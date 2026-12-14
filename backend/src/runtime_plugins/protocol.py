@@ -13,6 +13,12 @@ MAX_SAFE_INTEGER = 9_007_199_254_740_991
 MAX_PENDING = 32
 CONTROL_TIMEOUT = 5.0
 ORDINARY_TIMEOUT = 30.0
+# ``bootstrap.hello`` is not a quick control message: the tree loads and starts every plugin before it answers,
+# so how long it takes follows the machine (0.14 s idle, past 5 s at four busy processes per core, #1555). Under
+# the control bound a busy machine blocked a working start. This bound only ends a start whose tree never
+# answers; it is not a budget for the work. ``BOOT_TIMEOUT_MS`` in ``runtime/cordis/src/protocol.ts`` is the same.
+BOOT_TIMEOUT = 60.0
+BOOT_METHOD = "bootstrap.hello"
 # Host-to-child provider reports (#1024): Python hosts the providers and only
 # reports their readiness; the child never sends a provider request.
 PROVIDER_METHODS = frozenset({"provider.readiness", "provider.quiesce"})
@@ -98,7 +104,8 @@ def rpc_deadline(method: str, *, now: int, original_deadline: int | None = None)
         if original_deadline <= now:
             raise ProtocolError("deadline expired")
     if method in CONTROL_METHODS:
-        return min(now + int(CONTROL_TIMEOUT * 1000), original_deadline or now + int(CONTROL_TIMEOUT * 1000))
+        bound = now + int((BOOT_TIMEOUT if method == BOOT_METHOD else CONTROL_TIMEOUT) * 1000)
+        return min(bound, original_deadline or bound)
     if method not in SERVICE_METHODS or original_deadline is None:
         raise ProtocolError("original service deadline required")
     return min(now + int(ORDINARY_TIMEOUT * 1000), original_deadline)

@@ -8,8 +8,11 @@ import { Composition, validateProfile } from '../src/composition.js';
 
 const frame: Frame = { protocol: 1, boot_nonce: 'a'.repeat(64), request_id: 'r-1', seq: 1, kind: 'request', method: 'bootstrap.hello', invocation_ref: null, composition_epoch: null, composition_digest: 'b'.repeat(64), package_digest: 'c'.repeat(64), deadline_at: 2_000_000_000_000, payload: {} };
 test('fixed controls and ordinary services retain distinct original deadline classes', () => {
-  validateIncomingDeadline({...frame, deadline_at:6000}, 1000);
-  assert.throws(() => validateIncomingDeadline({...frame, deadline_at:6001}, 1000), /control/);
+  validateIncomingDeadline({...frame, method:'runtime.status', deadline_at:6000}, 1000);
+  assert.throws(() => validateIncomingDeadline({...frame, method:'runtime.status', deadline_at:6001}, 1000), /control/);
+  // The hello starts every plugin before it answers: its own bound, not the control one (#1555).
+  validateIncomingDeadline({...frame, deadline_at:61000}, 1000);
+  assert.throws(() => validateIncomingDeadline({...frame, deadline_at:61001}, 1000), /boot/);
   validateIncomingDeadline({...frame, method:'conversation.read', deadline_at:31000}, 1000);
   assert.throws(() => validateIncomingDeadline({...frame, method:'conversation.read', deadline_at:31001}, 1000), /ordinary/);
   // The initial inference cutoff is sealed by Python; the child cannot mint one.

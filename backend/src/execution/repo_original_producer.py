@@ -1075,11 +1075,14 @@ def verify_completion(directory_path, ready, registration_digest, *, maximum_out
 def verify_completion_for_restart(registration, *, maximum_output):
     """Clock-free verification of a completion found after a restart (#1063, ADR-043).
 
-    Keeps every identity, signature, output-digest and directory-identity check
-    of ``verify_completion``, and also binds the admission digest. Drops only the
-    wall and monotonic comparisons and the ``durability.json`` requirement: a
-    late but valid result is evidence of what happened, and the existing limits
-    still decide what it may authorize. Grants no authority by itself.
+    Keeps every check of ``verify_completion`` (identity, signature, output
+    digests, directory identity, and the signed body's own finished-before-
+    deadline values, which compare recorded values, never the current time),
+    and also binds the admission and ready digests. Drops only the
+    ``durability.json`` attestation, whose observations are clock readings.
+    A result found after a cutoff or after a reboot is evidence of what
+    happened; the existing limits still decide what it may authorize. Grants
+    no authority by itself.
     """
     if type(registration) is not dict or registration.get("schema") != PROFILE_V2:
         raise ValueError("original_producer_ownerless_v2_required")
@@ -1132,7 +1135,7 @@ def _verify_completion(directory_path, ready, registration_digest, *, maximum_ou
                 or body["admission_digest"] != ready.admission_digest
                 or any(type(body[name]) not in (int, float) or not math.isfinite(body[name])
                        for name in ("finished_monotonic", "deadline_monotonic"))
-                or (not restart and body["finished_monotonic"] >= body["deadline_monotonic"])
+                or body["finished_monotonic"] >= body["deadline_monotonic"]
                 or (expected_deadline is not None and body["deadline_monotonic"] != expected_deadline)):
             raise ValueError("original_producer_completion_binding")
         if expected_wall_cutoff is not None and body["execution_wall_cutoff"] != expected_wall_cutoff:
@@ -1140,8 +1143,7 @@ def _verify_completion(directory_path, ready, registration_digest, *, maximum_ou
         try:
             finished_wall = datetime.fromisoformat(body["finished_wall"].replace("Z", "+00:00"))
             cutoff_wall = datetime.fromisoformat(body["execution_wall_cutoff"].replace("Z", "+00:00"))
-            if finished_wall.tzinfo is None or cutoff_wall.tzinfo is None or (
-                    not restart and finished_wall >= cutoff_wall):
+            if finished_wall.tzinfo is None or cutoff_wall.tzinfo is None or finished_wall >= cutoff_wall:
                 raise ValueError("original_producer_wall_deadline")
         except (AttributeError, TypeError, ValueError) as exc:
             raise ValueError("original_producer_wall_deadline") from exc
@@ -1191,6 +1193,8 @@ def _verify_completion(directory_path, ready, registration_digest, *, maximum_ou
                 if (digest(admission_raw) != ready.admission_digest
                         or expected_registration.get("admission_digest") != ready.admission_digest):
                     raise ValueError("original_producer_admission_changed")
+                if expected_registration.get("ready_digest") != digest(canonical(ready.projection())):
+                    raise ValueError("original_producer_completion_registration")
             else:
                 _verify_durability(read_file(directory, DURABILITY_FILE, MAX_DURABILITY),
                     completion_raw, expected_registration, ready, admission_raw)

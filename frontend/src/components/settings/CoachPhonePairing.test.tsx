@@ -35,6 +35,8 @@ describe("Coach phone pairing settings", () => {
       .mockResolvedValueOnce(json({ pairing_id: "pairing-example", label: "iPhone", revoked: true }));
     render(<CoachPhonePairing ownerSessionId="fixture-session" />);
     const pair = await screen.findByRole("button", { name: "Pair an iPhone" });
+    // Signing out of the cockpit never unpairs a phone; only revoking it here does.
+    expect(screen.getByText(/stays paired until you revoke it here/)).toBeTruthy();
     fireEvent.click(pair);
     const code = await screen.findByRole<HTMLTextAreaElement>("textbox", { name: "One-time pairing code" });
     expect(JSON.parse(code.value)).toEqual({ origin: "https://seraph.example.ts.net", pairing_id: "pairing-example", credential: "fixture-code" });

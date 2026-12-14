@@ -1583,14 +1583,24 @@ or not ready, every phone request answers the typed `503` before the pairing is
 read; listing and revoking pairings still work, so a lost phone can always be
 cut off.
 
-A pairing ends only through a real change, never through elapsed time. The
-browser login that created it may idle out or reach its absolute age, and a
-later login of the same operator still lists and revokes it. A revoked pairing
-is refused on the next request with `401 coach_phone_pairing_revoked`. Signing
-out that login, or revoking the operator identity, ends the pairing with
-`401 coach_phone_owner_signed_out`; the phone then asks the operator to sign in
-and pair again. A request admitted just before either change is refused again
-inside the Coach journal writer.
+A phone pairing is independent of any browser login. Signing out of the
+cockpit, or a cockpit login idling out or reaching its absolute age, never ends
+it, and a later login of the same operator still lists and revokes it. It ends
+only when:
+
+1. the operator revokes it in **Settings → Accounts → Coach on iPhone**
+   (`401 coach_phone_pairing_revoked`);
+2. the operator identity is revoked or gone (`401 coach_phone_owner_revoked`);
+3. the configured sign-in secret changes (`401 coach_phone_sign_in_changed`).
+   The pairing stores a keyed digest of the secret, never the secret itself;
+4. a workspace restore invalidates its vault credential
+   (`401 coach_phone_pairing_invalid` or `coach_phone_pairing_revoked`).
+
+A request admitted just before any of these is refused again inside the Coach
+journal writer. A Coach turn started from the phone carries the pairing's proof
+in its declared authority, and its admission and every native step recheck
+that proof in place of the login's state, so a phone turn keeps running after
+the cockpit login has ended while a browser turn on that ended login is refused.
 
 Reminders are local notifications on the phone; there is no push server. A
 check-in answered on the phone is the same journal answer the cockpit records,

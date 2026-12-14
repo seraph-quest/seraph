@@ -704,9 +704,12 @@ summaries only when a relevant private turn settles. See the
 [guide](./12-current-app-guide.md#coach-work-evidence-controls-1477).
 The Coach iPhone client ([#1478](https://github.com/seraph-quest/seraph/issues/1478))
 pairs through the node pairing store with a Coach-only scope that allows only
-its closed list of Coach routes, over Tailscale HTTPS. Revocation or signing out
-the pairing's login applies to the next request; elapsed login time never ends a
-pairing. Coach off refuses every phone request but still allows listing and
+its closed list of Coach routes, over Tailscale HTTPS. A pairing is independent
+of any browser login: it ends only when it is revoked in the Devices list, the
+operator identity is revoked, the sign-in secret changes, or a restore
+invalidates its vault credential, each on the next request. Signing out or a
+login expiring never ends it, and a phone Coach turn rechecks the pairing at
+every step instead of the login. Coach off refuses every phone request but still allows listing and
 revoking pairings, and pairing changes are audited. Its API tests and unit tests exist; the check on a physical iPhone is
 not done yet. See [Coach on iPhone](./12-current-app-guide.md#coach-on-iphone-1478).
 

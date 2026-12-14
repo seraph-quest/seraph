@@ -79,7 +79,9 @@ export function CoachPhonePairing({ ownerSessionId }: { ownerSessionId: string }
   return <SettingsRow label="Coach on iPhone"
     status={currentPairs.length ? `${currentPairs.length} paired` : "No paired iPhones"}
     tone={currentPairs.length ? "good" : "off"}
-    detail={canPair ? "Each pairing only allows private Coach requests." : "Open this cockpit over its Tailscale HTTPS address to pair an iPhone."}
+    detail={canPair
+      ? "Each pairing only allows private Coach requests. A paired iPhone stays paired until you revoke it here; signing out of this cockpit does not unpair it."
+      : "Open this cockpit over its Tailscale HTTPS address to pair an iPhone."}
     action={<button type="button" className={settingsActionClass} disabled={busy || !canPair}
       onClick={() => void change(async () => {
         const current = generation.current;

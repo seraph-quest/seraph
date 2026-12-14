@@ -38,12 +38,19 @@ export function route<P extends ApiPath>(
 }
 
 function failure(status: number, code: string | undefined): ApiError {
-  if (code === "coach_phone_owner_signed_out") {
-    // The login that paired this phone was signed out (or its identity revoked):
-    // that ends the pairing, and only a new pairing from a signed-in cockpit helps.
+  // A pairing is independent of any browser login: signing out of Seraph on the
+  // computer never ends it. It ends only when it is revoked in the Devices list,
+  // the operator's access is revoked, the sign-in secret changes, or a workspace
+  // restore invalidates its credential.
+  if (code === "coach_phone_owner_revoked") {
     return new ApiError(
-      "You signed out of Seraph on your computer, which ended this iPhone's pairing. " +
+      "Your Seraph operator access was revoked, which ended this iPhone's pairing. " +
       "Sign in to Seraph, then pair this iPhone again.", 401);
+  }
+  if (code === "coach_phone_sign_in_changed") {
+    return new ApiError(
+      "The Seraph sign-in secret changed, which ended this iPhone's pairing. " +
+      "Pair this iPhone again from Seraph Settings.", 401);
   }
   if (status === 401) {
     return new ApiError("This iPhone is no longer paired. Create a new code in Seraph Settings.", 401);

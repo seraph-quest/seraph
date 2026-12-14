@@ -48,7 +48,9 @@ rest of its changes.
 - **Coach on iPhone ([#1478](https://github.com/seraph-quest/seraph/issues/1478)).**
   Keel's iPhone app now talks to Seraph's Coach over Tailscale. Pair it from
   Settings → Accounts → Coach on iPhone and revoke it there. The pairing reaches
-  Coach and nothing else. Build and install steps are in `mobile/README.md`.
+  Coach and nothing else. It stays paired when you sign out of the cockpit; it
+  ends when you revoke it, your operator access is revoked, or the sign-in
+  secret changes. Build and install steps are in `mobile/README.md`.
 
 - **Seraph starts only through `manage.sh` or Compose**
   ([#1211](https://github.com/seraph-quest/seraph/issues/1211)). Loading the

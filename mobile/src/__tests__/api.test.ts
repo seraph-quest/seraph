@@ -72,7 +72,9 @@ test("keep sends the draft's revision as JSON", async () => {
 test.each([
   [401, "coach_phone_pairing_revoked", "no longer paired"],
   [401, "coach_phone_pairing_invalid", "no longer paired"],
-  [401, "coach_phone_owner_signed_out", "Sign in to Seraph, then pair this iPhone again"],
+  [401, "authentication_required", "no longer paired"],
+  [401, "coach_phone_owner_revoked", "operator access was revoked"],
+  [401, "coach_phone_sign_in_changed", "sign-in secret changed"],
   [403, "coach_phone_scope_forbidden", "not allowed from the iPhone"],
   [503, "capability_unavailable", "Coach is off"],
   [409, "coach_revision_conflict", "changed on another device"],

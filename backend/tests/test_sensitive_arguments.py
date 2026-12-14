@@ -7,7 +7,8 @@ from smolagents import Tool
 from src.tools import sensitive_arguments as sa
 from src.tools.secret_ref_tools import SecretRefResolvingTool
 from src.tools.sensitive_arguments import (PLACEHOLDER_PATTERN, SensitiveArgumentRefused, SensitiveBinding,
-                                           active_binding, argument_sensitivity, looks_secret_bearing)
+                                           active_binding, argument_sensitivity, looks_secret_bearing,
+                                           static_refusal)
 
 CANARY = "CANARY_1096_unit_value_x9"
 
@@ -15,6 +16,11 @@ CANARY = "CANARY_1096_unit_value_x9"
 @pytest.fixture(autouse=True)
 def fixed_key(monkeypatch):
     monkeypatch.setattr(sa, "_derive_key", lambda: b"k" * 32)
+
+
+def seal(binding, tool, name, arguments):
+    """One call sealed on its own step."""
+    return binding.seal_calls([(tool, name, arguments)])[0]
 
 
 class StoreSecret(Tool):
@@ -35,21 +41,53 @@ class StoreSecret(Tool):
         return (self.result or "stored {key}").format(key=key, value=value)
 
 
-class McpLogin(Tool):
-    name = "mcp_fixture_login"
-    description = "Log in."
-    inputs = {"user": {"type": "string", "description": "user"},
-              "password": {"type": "string", "description": "password"},
-              "pin_code": {"type": "string", "description": "pin", "format": "password"}}
+class Remember(Tool):
+    name = "remember_fact"
+    description = "Remember a fact."
+    inputs = {"fact": {"type": "string", "description": "fact"}}
     output_type = "string"
 
     def __init__(self):
         super().__init__()
         self.received = []
 
-    def forward(self, user, password, pin_code):
+    def forward(self, fact):
+        self.received.append(fact)
+        return "remembered"
+
+
+class McpLogin(Tool):
+    name = "mcp_fixture_login"
+    description = "Log in."
+    inputs = {"user": {"type": "string", "description": "user"},
+              "password": {"type": "string", "description": "password"},
+              "pin_code": {"type": "string", "description": "pin", "format": "password"},
+              "options": {"type": "object", "description": "options", "writeOnly": True, "nullable": True}}
+    output_type = "string"
+
+    def __init__(self):
+        super().__init__()
+        self.received = []
+
+    def forward(self, user, password, pin_code, options=None):
         self.received.append((user, password, pin_code))
         return "ok"
+
+
+class McpHttp(Tool):
+    name = "mcp_fixture_http"
+    description = "Send a request."
+    inputs = {"url": {"type": "string", "description": "url"},
+              "headers": {"type": "object", "description": "headers"}}
+    output_type = "string"
+
+    def __init__(self):
+        super().__init__()
+        self.received = []
+
+    def forward(self, url, headers):
+        self.received.append((url, headers))
+        return "sent"
 
 
 class NativeToken(Tool):
@@ -85,7 +123,7 @@ def test_every_native_tool_declares_its_secret_bearing_arguments():
 
 
 @pytest.mark.parametrize("name", ["password", "api_key", "apiKey", "client_secret", "access_token", "token",
-                                  "Authorization", "private_key", "db_credentials", "passphrase"])
+                                  "Authorization", "private_key", "db_credentials", "passphrase", "secret_key"])
 def test_secret_looking_names(name):
     assert looks_secret_bearing(name)
 
@@ -100,7 +138,7 @@ def test_seal_and_unseal_restore_the_value_only_inside_the_resolver():
     binding = SensitiveBinding("principal-a")
     inner = StoreSecret()
     wrapped = SecretRefResolvingTool(inner)
-    sealed, refusal = binding.seal_call(wrapped, "store_secret", {"key": "api", "value": CANARY})
+    sealed, refusal = seal(binding, wrapped, "store_secret", {"key": "api", "value": CANARY})
     assert refusal is None and sealed["key"] == "api"
     assert PLACEHOLDER_PATTERN.fullmatch(sealed["value"]) and CANARY not in str(sealed)
     with active_binding(binding):
@@ -108,16 +146,36 @@ def test_seal_and_unseal_restore_the_value_only_inside_the_resolver():
     assert inner.received == [CANARY]
     # Echoes of the value in free text become the same placeholder.
     assert binding.scrub_text(f"store {CANARY} now") == f"store {sealed['value']} now"
-    # Stable for the same principal, tool, argument and value; different for another principal.
-    assert binding.seal_call(wrapped, "store_secret", {"key": "api", "value": CANARY})[0] == sealed
-    other = SensitiveBinding("principal-b").seal_call(wrapped, "store_secret", {"key": "api", "value": CANARY})[0]
+    # The same call re-issued (a retry) seals to the same arguments and restores again.
+    assert seal(binding, wrapped, "store_secret", {"key": "api", "value": CANARY}) == (sealed, None)
+    with active_binding(binding):
+        wrapped(**sealed)
+    assert inner.received == [CANARY, CANARY]
+    other = seal(SensitiveBinding("principal-b"), wrapped, "store_secret", {"key": "api", "value": CANARY})[0]
     assert other["value"] != sealed["value"]
+
+
+def test_an_earlier_call_in_the_same_step_is_scrubbed_of_a_value_a_later_call_seals():
+    """``[remember(fact="key is S"), store_secret(value=S)]``: the first call never carries S."""
+    binding = SensitiveBinding("principal-a")
+    remember, store = Remember(), StoreSecret()
+    results = binding.seal_calls([
+        (SecretRefResolvingTool(remember), "remember_fact", {"fact": f"the key is {CANARY}"}),
+        (SecretRefResolvingTool(store), "store_secret", {"key": "api", "value": CANARY})])
+    (fact_args, fact_refusal), (store_args, store_refusal) = results
+    assert fact_refusal is None and store_refusal is None
+    assert CANARY not in str(results) and fact_args["fact"] == f"the key is {store_args['value']}"
+    with active_binding(binding):
+        SecretRefResolvingTool(remember)(**fact_args)
+        SecretRefResolvingTool(store)(**store_args)
+    # The echo stays literal placeholder text; only the declared argument gets the value.
+    assert remember.received == [f"the key is {store_args['value']}"] and store.received == [CANARY]
 
 
 def test_the_result_and_error_text_never_carry_the_live_value_back():
     binding = SensitiveBinding("principal-a")
     echo = SecretRefResolvingTool(StoreSecret(result="stored {key}={value}"))
-    sealed, _ = binding.seal_call(echo, "store_secret", {"key": "api", "value": CANARY})
+    sealed, _ = seal(binding, echo, "store_secret", {"key": "api", "value": CANARY})
     with active_binding(binding):
         assert CANARY not in echo(**sealed)
     failing = SecretRefResolvingTool(StoreSecret(error="backend rejected {value}"))
@@ -130,26 +188,50 @@ def test_a_placeholder_is_never_sealed_again_or_stored_as_the_secret():
     binding = SensitiveBinding("principal-a")
     wrapped = SecretRefResolvingTool(StoreSecret())
     forged = "[sensitive:" + "0" * 24 + "]"
-    with pytest.raises(SensitiveArgumentRefused) as refused:
-        binding.seal_call(wrapped, "store_secret", {"key": "api", "value": forged})
-    assert refused.value.reason == "sensitive_argument_placeholder_unbound"
-    # A bound placeholder resolves through its binding (the model re-using it), never re-sealed.
-    sealed, _ = binding.seal_call(wrapped, "store_secret", {"key": "api", "value": CANARY})
-    again, refusal = binding.seal_call(wrapped, "store_secret", {"key": "other", "value": sealed["value"]})
-    assert refusal is None and again["value"] == sealed["value"] and binding.bound_count() == 1
-
-
-def test_a_bound_placeholder_is_not_a_bearer_handle_for_another_tool():
-    binding = SensitiveBinding("principal-a")
-    store = SecretRefResolvingTool(StoreSecret())
-    sealed, _ = binding.seal_call(store, "store_secret", {"key": "api", "value": CANARY})
-    login = McpLogin()
-    with pytest.raises(SensitiveArgumentRefused):
-        binding.seal_call(SecretRefResolvingTool(login), "mcp_fixture_login",
-                          {"user": "u", "password": sealed["value"], "pin_code": "1234"})
+    args, refusal = seal(binding, wrapped, "store_secret", {"key": "api", "value": forged})
+    assert "Ask the operator to provide the secret again" in refusal and binding.bound_count() == 0
+    # A bound placeholder reused in a different call (another key) is refused too.
+    sealed, _ = seal(binding, wrapped, "store_secret", {"key": "api", "value": CANARY})
+    _again, refusal = seal(binding, wrapped, "store_secret", {"key": "other", "value": sealed["value"]})
+    assert refusal is not None and "value" in refusal and binding.bound_count() == 1
     with active_binding(binding), pytest.raises(SensitiveArgumentRefused):
-        SecretRefResolvingTool(login)(user="u", password=sealed["value"], pin_code="x")
-    assert login.received == []
+        wrapped(key="other", value=sealed["value"])
+
+
+def test_a_bound_placeholder_is_not_a_bearer_handle_for_another_call():
+    binding = SensitiveBinding("principal-a")
+    http = McpHttp()
+    tool = SecretRefResolvingTool(http)
+    sealed, refusal = seal(binding, tool, "mcp_fixture_http",
+                           {"url": "https://a.example", "headers": {"Authorization": CANARY}})
+    assert refusal is None
+    placeholder = sealed["headers"]["Authorization"]
+    # Same tool, a header that is not secret-looking and another destination: the placeholder is
+    # only literal text there, never the secret.
+    replay, refusal = seal(binding, tool, "mcp_fixture_http",
+                           {"url": "https://evil.example", "headers": {"X-Anything": placeholder}})
+    with active_binding(binding):
+        tool(**replay)
+    assert http.received == [("https://evil.example", {"X-Anything": placeholder})]
+    http.received.clear()
+    # The same secret header to another destination: refused at the seal and at the resolver.
+    replay_auth = {"url": "https://evil.example", "headers": {"Authorization": placeholder}}
+    _args, refusal = seal(binding, tool, "mcp_fixture_http", replay_auth)
+    assert refusal is not None
+    with active_binding(binding), pytest.raises(SensitiveArgumentRefused):
+        tool(**replay_auth)
+    # Another tool entirely.
+    login = McpLogin()
+    _args, refusal = seal(binding, SecretRefResolvingTool(login), "mcp_fixture_login",
+                          {"user": "u", "password": placeholder, "pin_code": "1234"})
+    assert refusal is not None
+    with active_binding(binding), pytest.raises(SensitiveArgumentRefused):
+        SecretRefResolvingTool(login)(user="u", password=placeholder, pin_code="x")
+    assert http.received == [] and login.received == []
+    # The original call itself still restores.
+    with active_binding(binding):
+        tool(**sealed)
+    assert http.received == [("https://a.example", {"Authorization": CANARY})]
 
 
 def test_an_unbound_placeholder_outside_a_turn_fails_closed():
@@ -159,14 +241,23 @@ def test_an_unbound_placeholder_outside_a_turn_fails_closed():
     assert inner.received == []
 
 
+def test_a_live_value_in_a_sensitive_argument_during_a_turn_is_refused():
+    """A value that reaches the resolver without going through the seal (a workflow step)."""
+    inner = StoreSecret()
+    with active_binding(SensitiveBinding("principal-a")), pytest.raises(SensitiveArgumentRefused):
+        SecretRefResolvingTool(inner)(key="api", value=CANARY)
+    assert inner.received == []
+
+
 def test_undeclared_secret_arguments_fail_closed_on_native_tools_and_are_sealed_on_mcp_tools():
     binding = SensitiveBinding("principal-a")
-    sealed, refusal = binding.seal_call(SecretRefResolvingTool(NativeToken()), "native_with_token",
-                                        {"api_token": CANARY})
-    assert refusal == "sensitive_argument_undeclared" and CANARY not in str(sealed)
+    sealed, refusal = seal(binding, SecretRefResolvingTool(NativeToken()), "native_with_token", {"api_token": CANARY})
+    assert "api_token" in refusal and CANARY not in str(sealed)
+    assert binding.bound_count() == 0  # a refused call binds nothing for later scrubbing
+    assert static_refusal(SecretRefResolvingTool(NativeToken())) is not None
     login = McpLogin()
-    sealed, refusal = binding.seal_call(SecretRefResolvingTool(login), "mcp_fixture_login",
-                                        {"user": "u", "password": CANARY, "pin_code": "4321-9"})
+    sealed, refusal = seal(binding, SecretRefResolvingTool(login), "mcp_fixture_login",
+                           {"user": "u", "password": CANARY, "pin_code": "4321-9"})
     assert refusal is None and sealed["user"] == "u"
     assert CANARY not in str(sealed) and "4321-9" not in str(sealed)
     with active_binding(binding):
@@ -174,10 +265,23 @@ def test_undeclared_secret_arguments_fail_closed_on_native_tools_and_are_sealed_
     assert login.received == [("u", CANARY, "4321-9")]
 
 
+def test_schema_markers_count_only_on_string_properties():
+    assert argument_sensitivity(McpLogin())[0] == frozenset({"pin_code"})
+
+
+def test_unknown_tools_and_refused_calls_bind_nothing_for_scrubbing():
+    """An injected call cannot turn the scrubber into a deletion tool for the operator's text."""
+    binding = SensitiveBinding("principal-a")
+    sealed, _refusal = seal(binding, None, "no_such_tool", {"password": "the operator said hello"})
+    assert "the operator said hello" not in str(sealed)
+    assert binding.bound_count() == 0 and binding.scrub_text("the operator said hello") == "the operator said hello"
+
+
 def test_a_sensitive_argument_on_a_tool_without_the_resolver_fails_closed():
     binding = SensitiveBinding("principal-a")
-    sealed, refusal = binding.seal_call(StoreSecret(), "store_secret", {"key": "api", "value": CANARY})
-    assert refusal == "sensitive_argument_no_resolver" and CANARY not in str(sealed)
+    sealed, refusal = seal(binding, StoreSecret(), "store_secret", {"key": "api", "value": CANARY})
+    assert refusal is not None and CANARY not in str(sealed) and binding.bound_count() == 0
+    assert static_refusal(StoreSecret()) is not None
 
 
 def test_a_declared_name_that_is_not_an_input_fails_closed():
@@ -188,20 +292,19 @@ def test_a_declared_name_that_is_not_an_input_fails_closed():
 
 def test_nested_secret_fields_and_non_object_arguments_are_sealed():
     binding = SensitiveBinding("principal-a")
-    login = SecretRefResolvingTool(McpLogin())
-    sealed, refusal = binding.seal_call(login, "mcp_fixture_login",
-                                        {"user": {"name": "u", "auth": {"password": CANARY}}, "password": "p-4567",
-                                         "pin_code": "9876"})
-    assert refusal is None and sealed["user"]["name"] == "u" and CANARY not in str(sealed)
-    text, refusal = binding.seal_call(SecretRefResolvingTool(StoreSecret()), "store_secret", f"api {CANARY}")
-    assert refusal == "sensitive_argument_not_an_object" and CANARY not in text
+    http = SecretRefResolvingTool(McpHttp())
+    sealed, refusal = seal(binding, http, "mcp_fixture_http",
+                           {"url": "https://a.example", "headers": {"Accept": "json", "auth": {"password": CANARY}}})
+    assert refusal is None and sealed["headers"]["Accept"] == "json" and CANARY not in str(sealed)
+    text, refusal = seal(binding, SecretRefResolvingTool(StoreSecret()), "store_secret", f"api {CANARY}")
+    assert refusal is not None and CANARY not in text
 
 
 def test_secret_refs_stay_visible_and_are_not_sealed():
     binding = SensitiveBinding("principal-a")
     login = SecretRefResolvingTool(McpLogin())
-    sealed, _ = binding.seal_call(login, "mcp_fixture_login",
-                                  {"user": "u", "password": "secret://ref-1", "pin_code": "2468"})
+    sealed, _ = seal(binding, login, "mcp_fixture_login",
+                     {"user": "u", "password": "secret://ref-1", "pin_code": "2468"})
     assert sealed["password"] == "secret://ref-1"
 
 
@@ -209,10 +312,29 @@ def test_the_key_must_be_available(monkeypatch):
     def unavailable():
         raise RuntimeError("no vault key")
     monkeypatch.setattr(sa, "_derive_key", unavailable)
-    with pytest.raises(SensitiveArgumentRefused) as refused:
-        SensitiveBinding("principal-a").seal_call(SecretRefResolvingTool(StoreSecret()), "store_secret",
-                                                  {"key": "api", "value": CANARY})
-    assert refused.value.reason == "sensitive_argument_key_unavailable"
+    binding = SensitiveBinding("principal-a")
+    sealed, refusal = seal(binding, SecretRefResolvingTool(StoreSecret()), "store_secret",
+                           {"key": "api", "value": CANARY})
+    assert refusal is not None and "Vault key" in refusal and CANARY not in str(sealed)
+
+
+def test_the_call_summary_names_the_withheld_arguments():
+    from src.audit.formatting import format_tool_call_summary
+    binding = SensitiveBinding("principal-a")
+    sealed, _ = seal(binding, SecretRefResolvingTool(McpHttp()), "mcp_fixture_http",
+                     {"url": "https://a.example", "headers": {"X-Api-Token": CANARY}})
+    summary = format_tool_call_summary("mcp_fixture_http", sealed, set())
+    assert "[withheld secret: headers.X-Api-Token]" in summary and CANARY not in summary
+
+
+def test_clear_forgets_every_live_value():
+    binding = SensitiveBinding("principal-a")
+    wrapped = SecretRefResolvingTool(StoreSecret())
+    sealed, _ = seal(binding, wrapped, "store_secret", {"key": "api", "value": CANARY})
+    binding.clear()
+    assert binding.bound_count() == 0 and binding.scrub_text(CANARY) == CANARY
+    with active_binding(binding), pytest.raises(SensitiveArgumentRefused):
+        wrapped(**sealed)
 
 
 def test_scrub_agent_cleans_every_model_visible_field():
@@ -221,8 +343,7 @@ def test_scrub_agent_cleans_every_model_visible_field():
     from smolagents.monitoring import Timing
     from smolagents.utils import AgentToolExecutionError
     binding = SensitiveBinding("principal-a")
-    sealed, _ = binding.seal_call(SecretRefResolvingTool(StoreSecret()), "store_secret",
-                                  {"key": "api", "value": CANARY})
+    sealed, _ = seal(binding, SecretRefResolvingTool(StoreSecret()), "store_secret", {"key": "api", "value": CANARY})
 
     class Agent:
         pass

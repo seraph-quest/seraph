@@ -69,7 +69,7 @@ class SecretRefResolvingTool(Tool):
         invocation = self._normalize_invocation(args, kwargs)
         # #1096: first, before any ref check, restore this tool's own sealed sensitive values.
         # This is the only place a live value re-enters; every layer above saw the placeholder.
-        invocation, live_values = unseal_invocation(self.name, invocation)
+        invocation, live_values = unseal_invocation(self, invocation)
         has_secret_refs = any(_contains_secret_ref(value) for value in invocation.values())
         principal = get_current_trust_principal()
         if has_secret_refs and (session_id is None or principal is None):

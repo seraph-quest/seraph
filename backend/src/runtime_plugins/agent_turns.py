@@ -925,25 +925,43 @@ class CordisTurn:
     # -------------------------------------------------------- sensitive values (#1096)
 
     async def _scrub_rows(self, db) -> int:
-        """Replace sealed values in this turn's own ingress row (written before the turn ran)."""
-        from src.db.models import Message
+        """Replace sealed values in every stored copy of this turn's ingress message (written
+        before the turn ran): its transcript row and the episodic-memory row built from it, then
+        merge the recall index so its old terms are gone."""
+        from sqlalchemy import select, text
+        from src.db.models import MemoryEpisode, Message
+        from src.memory.episodes import build_message_episode
         if self.conversation_session_id is None or self.ingress_message_id is None or not self.sensitive:
             return 0
         row = await db.get(Message, self.ingress_message_id, populate_existing=True)
         if row is None or row.session_id != self.conversation_session_id or not isinstance(row.content, str):
             return 0
+        changed = 0
         scrubbed = self.sensitive.scrub_text(row.content)
-        if scrubbed == row.content:
+        if scrubbed != row.content:
+            row.content = scrubbed
+            db.add(row)
+            changed += 1
+        episodes = (await db.execute(select(MemoryEpisode).where(
+            MemoryEpisode.source_message_id == row.id).execution_options(populate_existing=True))).scalars().all()
+        for episode in episodes:
+            # Rebuilt from the scrubbed message, so a summary cut through the value keeps no prefix of it.
+            draft = build_message_episode(role=episode.source_role or row.role, content=row.content,
+                                          tool_used=episode.source_tool_name)
+            content = draft.content if draft is not None else self.sensitive.scrub_text(episode.content or "")
+            summary = draft.summary if draft is not None else self.sensitive.scrub_text(episode.summary or "")
+            if (content, summary) != (episode.content, episode.summary):
+                episode.content, episode.summary = content, summary
+                db.add(episode)
+                changed += 1
+        if not changed:
             return 0
-        row.content = scrubbed
-        db.add(row)
         await db.flush()
-        from sqlalchemy import text
         if (await db.execute(text("SELECT 1 FROM sqlite_master WHERE type = 'table' "
                                   "AND name = 'session_recall_fts'"))).first() is not None:
-            # The recall index's update trigger re-indexed the row; merge away the old segment.
+            # The recall index's update triggers re-indexed both rows; merge away the old segments.
             await db.execute(text("INSERT INTO session_recall_fts(session_recall_fts) VALUES('optimize')"))
-        return 1
+        return changed
 
     async def scrub_transcript(self) -> None:
         """Committed on its own as soon as a value is sealed: never conditional on settlement."""
@@ -1307,7 +1325,7 @@ class CordisTurn:
         from smolagents.monitoring import LogLevel
         from smolagents.utils import AgentExecutionError, AgentParsingError
         from src.agent.tool_calling_agent import ToolCallingAgent, control_flow_interrupt
-        from src.tools.sensitive_arguments import SensitiveArgumentRefused, active_binding, static_refusal
+        from src.tools.sensitive_arguments import active_binding, static_refusal
         if not isinstance(agent, ToolCallingAgent):
             raise TurnBlocked("agent_turn_agent_unsupported")
         turn = self
@@ -1337,62 +1355,64 @@ class CordisTurn:
             turn.run_sync(turn.pin_surface(surface()))
             try:
                 yield from original_step(memory_step)
-            except AgentParsingError:
+            except AgentParsingError as exc:
                 # A reply without a parsable tool call is an observation; the loop continues.
                 output = memory_step.model_output or ""
                 turn.run_sync(turn.decide("parse_error", step_index=memory_step.step_number, output_digest=_sha(output)))
+                # Its error text and the model output it quotes carry no bound value (#1096).
+                sensitive.scrub_exception(exc)
+                sensitive.scrub_step(memory_step)
                 raise
 
-        def seal(self, chat_message, memory_step) -> int:
-            """#1096 choke point: seal sensitive argument values before smolagents logs, frames,
-            remembers or executes the calls, and before any tool wrapper sees them."""
-            before = sensitive.bound_count()
+        def seal(self, chat_message, memory_step) -> None:
+            """#1096 choke point: seal sensitive argument values of every call of the step before
+            smolagents logs, frames, remembers or executes them, and before any tool wrapper sees
+            them. Every call is sealed first, then every call is re-scrubbed with the values the
+            whole step sealed, so an earlier call cannot carry a value a later call seals."""
             available = {**self.tools, **self.managed_agents}
+            calls = list(chat_message.tool_calls or [])
+            results = sensitive.seal_calls([(available.get(call.function.name), call.function.name,
+                                             call.function.arguments) for call in calls])
             state["refusals"], state["sealed"] = {}, []
-            for call in chat_message.tool_calls or []:
-                function = call.function
-                try:
-                    sealed, reason = sensitive.seal_call(available.get(function.name), function.name,
-                                                         function.arguments)
-                except SensitiveArgumentRefused as exc:
-                    withheld = "[sensitive:withheld]"
-                    sealed = ({key: withheld for key in function.arguments} if isinstance(function.arguments, dict)
-                              else withheld)
-                    reason = exc.reason
-                function.arguments = sealed
+            for call, (sealed, refusal) in zip(calls, results):
+                call.function.arguments = sealed
                 state["sealed"].append(sealed)  # held so the ids below stay unique for this step
-                if reason is not None:
-                    state["refusals"][id(sealed)] = reason
+                if refusal is not None:
+                    state["refusals"][id(sealed)] = refusal
             # Same-step echoes: the model's own text and raw provider payload. The sealed argument
             # objects stay as they are: the refusals above are keyed by their identity.
-            sensitive._scrub_message(chat_message, tool_calls=False)
+            sensitive.scrub_message(chat_message, tool_calls=False)
             if isinstance(memory_step.model_output, str):
                 memory_step.model_output = sensitive.scrub_text(memory_step.model_output)
             if memory_step.model_output_message is not None and memory_step.model_output_message is not chat_message:
-                sensitive._scrub_message(memory_step.model_output_message, tool_calls=False)
-            return before
+                sensitive.scrub_message(memory_step.model_output_message, tool_calls=False)
 
         def process_tool_calls(self, chat_message, memory_step):
-            sealed_before = seal(self, chat_message, memory_step)
-            calls = list(chat_message.tool_calls or [])
-            names = [call.function.name for call in calls]
-            only_final = names == ["final_answer"]
-            output_digest = _digest([[call.function.name, call.function.arguments] for call in calls]
-                                    + [str(chat_message.content or "")])
-            if len(calls) > MAX_TOOL_CALLS:
-                # Over the per-step bound: nothing runs, and the model sees why (an observation).
-                turn.run_sync(turn.decide("parse_error", step_index=memory_step.step_number,
-                                          output_digest=output_digest))
-                raise AgentExecutionError(
-                    f"You requested {len(calls)} tool calls in one step; at most {MAX_TOOL_CALLS} are allowed. "
-                    "Make fewer calls per step.", self.logger)
-            turn.run_sync(turn.decide("final_answer" if only_final else "tool_calls", step_index=memory_step.step_number,
-                                      call_count=0 if only_final else len(calls), output_digest=output_digest))
+            sealed_before = sensitive.bound_count()
             try:
+                seal(self, chat_message, memory_step)
+                calls = list(chat_message.tool_calls or [])
+                names = [call.function.name for call in calls]
+                only_final = names == ["final_answer"]
+                output_digest = _digest([[call.function.name, call.function.arguments] for call in calls]
+                                        + [str(chat_message.content or "")])
+                if len(calls) > MAX_TOOL_CALLS:
+                    # Over the per-step bound: nothing runs, and the model sees why (an observation).
+                    turn.run_sync(turn.decide("parse_error", step_index=memory_step.step_number,
+                                              output_digest=output_digest))
+                    raise AgentExecutionError(
+                        f"You requested {len(calls)} tool calls in one step; at most {MAX_TOOL_CALLS} are allowed. "
+                        "Make fewer calls per step.", self.logger)
+                turn.run_sync(turn.decide("final_answer" if only_final else "tool_calls",
+                                          step_index=memory_step.step_number,
+                                          call_count=0 if only_final else len(calls), output_digest=output_digest))
                 yield from original_process(chat_message, memory_step)
+            except BaseException as exc:
+                sensitive.scrub_exception(exc)
+                raise
             finally:
                 # Observations and errors of this step, before ws.py frames the ActionStep.
-                sensitive._scrub_step(memory_step)
+                sensitive.scrub_step(memory_step)
                 if sensitive.bound_count() != sealed_before:
                     try:
                         turn.run_sync(turn.scrub_transcript())
@@ -1406,6 +1426,12 @@ class CordisTurn:
                 return original_execute(tool_name, arguments)
             step_index, call_index = state["step"], state["call"]
             state["call"] += 1
+            # #1096: a call the choke point refused never runs (no intent, no effect), a
+            # specialist included; the model is told exactly why.
+            target = self.managed_agents.get(tool_name) or self.tools.get(tool_name)
+            refusal = state["refusals"].get(id(arguments)) or static_refusal(target)
+            if refusal is not None:
+                return refusal
             if tool_name in self.managed_agents:
                 # A specialist runs as a durable child turn of this one (#1020 PR2).
                 return turn.delegate(self, tool_name, arguments, step_index=step_index, call_index=call_index,
@@ -1413,11 +1439,6 @@ class CordisTurn:
             if tool_name == "delegate_task":
                 # A delegated child never delegates again; a parent delegates only through its specialists.
                 return "Error: Nested delegation is not allowed."
-            # #1096: a call the choke point refused never runs (no intent, no effect).
-            refusal = state["refusals"].get(id(arguments)) or static_refusal(self.tools[tool_name])
-            if refusal is not None:
-                return (f"Error: {tool_name} was not run ({refusal}): a secret-bearing argument is not declared "
-                        "for this tool or cannot be passed to it safely. Nothing was stored or sent.")
             turn.run_sync(turn.tool_intent(step_index=step_index, call_index=call_index, tool_name=tool_name))
             try:
                 with active_binding(sensitive):

@@ -1306,6 +1306,9 @@ async def chat(request: ChatRequest, http_request: HttpRequest):
             await asyncio.shield(cordis_blocked("agent_turn_cancelled" if cancelled else "agent_turn_failed"))
         raise
     finally:
+        if cordis_turn is not None:
+            # #1096: the turn is over (settled, refused or failed): forget its live secret values.
+            cordis_turn.sensitive.clear()
         if legacy_turn_held:
             legacy_turns.leave(AGENT_LOOP_DOMAIN)
 

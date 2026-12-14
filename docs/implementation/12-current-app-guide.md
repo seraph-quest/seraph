@@ -4188,7 +4188,19 @@ the opening tag's (`i`/`I`/`İ` together; `ı` and `ſ` only themselves); `rss-a
 bounds it but has no reference feed parser). Both normalizers strip comments,
 script/style blocks and tags with linear scans, so unclosed constructs cannot
 stall the shared child. Feed, size and line-ending rejections are recorded per
-source slot and appear as unavailable coverage. Block reasons shown to the
+source slot and appear as unavailable coverage. A rejection the consumer claims
+is recorded with a Python-checked reason: for `plain-text`/`html-text` slots
+Python's reference normalizer decides (a slot it would have extracted is
+recorded as `source_output_mismatch`), and a feed slot may claim only what the
+`rss-atom` provider can report; the slot stays rejected either way. Each slot is
+decided once: the snapshot adoption and the rejection checkpoint each check the
+other inside their own job writer transaction and revision compare-and-set, so a
+rejection that lands first denies the adoption (`native_research_replay_denied`)
+and a checkpoint whose inputs predate an adoption is refused (#1083). If the
+host flips between planning and discovery admission and the sealed plan's
+deadline passes first, the occurrence is recorded once as failed
+(`deadline_expired`); it was never claimed, contacted or charged, so it does not
+hold the next day's occurrence. Block reasons shown to the
 operator come from a fixed Python allowlist; any other child reason is recorded
 as `research_provider_blocked`. The canonical `DiscoveryBriefV1`, Inbox digest and Work
 Board projection are unchanged, the first run still returns findings, and every

@@ -51,15 +51,15 @@ directory. M3 to M5 need read grants and the send path. All of these are on
 `develop`, so every step can start now. One pull request per connector after
 M1.
 
-Existing time windows (Forgejo's read-consent expiry, the GitHub
+The time windows the design listed (Forgejo's read-consent expiry, the GitHub
 follow-through consent expiry, the bound-adapter result purge and the
-secret-ref TTL) carry over unchanged, so the migration changes nothing; their
-removal is tracked separately in
-[#1400](https://github.com/seraph-quest/seraph/issues/1400). New SDK grants
-have no expiry.
+secret-ref TTL) were removed by
+[#1400](https://github.com/seraph-quest/seraph/issues/1400). The migration
+adds none, and SDK grants have no expiry.
 
 Moving Gmail or Calendar data into `ConnectorConnection` is not proposed: the
 generic tables are the path for new connectors only.
 
+The work is tracked in [#1553](https://github.com/seraph-quest/seraph/issues/1553).
 Every step uses deterministic tests only: fakes for every external system, no
 network, no live provider and no model call.

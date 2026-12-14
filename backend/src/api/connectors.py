@@ -603,7 +603,8 @@ async def choose_mcp_tools(name: str, body: McpToolsBody, request: Request):
     manager = _mcp_manager()
     with _mcp_operator_context(request):
         _mcp_server_for_change(name)
-        listed = {str(getattr(tool, "name", "")) for tool in manager.get_discovered_server_tools(name)}
+        # Only tools the card shows (a name it cannot show plainly is left off it) may be allowed.
+        listed = {tool["name"] for tool in _mcp_card(name)["tools"]}
         if not set(body.allowed) <= listed:
             raise HTTPException(status_code=409, detail={"code": "mcp_tool_not_listed"})
         manager.set_allowed_tools(name, list(body.allowed))

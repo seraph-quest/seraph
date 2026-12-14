@@ -132,4 +132,8 @@ in the Keychain.
    paired. **Forget pairing on this iPhone** only removes the code from the
    phone.
 
-Seraph records each pairing and each revocation in its audit log.
+The pairing keeps working when your browser login in Seraph times out, and
+you can revoke it from any later login (also while Coach is off). Signing out
+of the login that created the pairing ends it; the app then asks you to sign in
+and pair again. Seraph records each pairing and each revocation in its audit
+log.

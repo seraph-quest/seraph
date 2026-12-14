@@ -1580,9 +1580,17 @@ peer, or over plain HTTP is refused with `403 coach_phone_transport_denied`.
 The credential is not a session: without its pairing header it is an unknown
 token, and a desktop daemon's credential cannot pass as a phone. With Coach off
 or not ready, every phone request answers the typed `503` before the pairing is
-read. A revoked pairing, or an ended operator login, is refused on the next
-request with `401 coach_phone_pairing_revoked`; a request admitted just before
-is refused again inside the Coach journal writer.
+read; listing and revoking pairings still work, so a lost phone can always be
+cut off.
+
+A pairing ends only through a real change, never through elapsed time. The
+browser login that created it may idle out or reach its absolute age, and a
+later login of the same operator still lists and revokes it. A revoked pairing
+is refused on the next request with `401 coach_phone_pairing_revoked`. Signing
+out that login, or revoking the operator identity, ends the pairing with
+`401 coach_phone_owner_signed_out`; the phone then asks the operator to sign in
+and pair again. A request admitted just before either change is refused again
+inside the Coach journal writer.
 
 Reminders are local notifications on the phone; there is no push server. A
 check-in answered on the phone is the same journal answer the cockpit records,

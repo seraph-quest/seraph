@@ -189,6 +189,10 @@ async def chat_runtime_status(host=None) -> dict:
     if not rows:
         # Only an entirely unseeded inventory has never been cut over; startup seeds
         # every legacy owner row and only a fenced transition writes a Cordis owner.
+        from .cutover import legacy_loop_retired_status, legacy_retired
+        if await legacy_retired():
+            # #1026: an emptied inventory after the retirement (#1211) is no way back to the legacy loop.
+            return legacy_loop_retired_status(None, route="chat_agent", owner_kind=None)
         return {"loop": LOOP_NAMES["legacy"], "route": "chat_agent", "owner_epoch": None, "owner_kind": None, "reason": None,
                 "recovery": None}
     if row is None:

@@ -379,9 +379,12 @@ def route_governed_transport(near, governed_transport) -> None:
     The transport sees the exact NEAR request body and returns
     ``(response, raw)`` as the governed OpenAI-compatible transport did; the
     response's message content becomes the NEAR answer. Raising fails the
-    request.
+    request. It runs in a worker thread, as the governed transport did, so a
+    transport that parks on a threading event never blocks the event loop.
     """
-    def answer(body):
-        response, _raw = governed_transport(body=body)
+    import asyncio
+
+    async def answer(body):
+        response, _raw = await asyncio.to_thread(governed_transport, body=body)
         return response.choices[0].message.content
     near.script = answer

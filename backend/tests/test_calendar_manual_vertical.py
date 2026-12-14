@@ -246,7 +246,14 @@ async def test_calendar_dispatcher_real_durable_two_reads_model_and_readback(
 
     provider_requests: list[tuple[str, str]] = []
 
-    async def vault_get(key: str) -> str:
+    from src.integrations.google_calendar import vault_repository
+    vault_read = vault_repository.get
+
+    async def vault_get(key: str, *args, **kwargs) -> str:
+        # The shared vault object also serves the NEAR key; only the Calendar
+        # OAuth secret is a fixture.
+        if key == "near_api_key":
+            return await vault_read(key, *args, **kwargs)
         assert key == "vault:calendar-vertical"
         return json.dumps(
             {

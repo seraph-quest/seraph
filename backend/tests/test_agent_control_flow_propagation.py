@@ -116,6 +116,8 @@ def _write_own_server_text_slot(tmp_path, monkeypatch) -> None:
     workspace = Path(tmp_path) / "workspace"
     workspace.mkdir()
     monkeypatch.setattr(settings, "workspace_dir", str(workspace))
+    # The soul module binds its file path at import; follow the moved workspace.
+    monkeypatch.setattr("src.memory.soul._soul_path", str(workspace / settings.soul_file))
     monkeypatch.setenv("SERAPH_WORKSPACE_LIFECYCLE_PATH", str(Path(tmp_path) / "deployment-lifecycle"))
     prepare_lifecycle_directory(ProductionWorkspace(host_root=workspace))
     write_own_server_endpoint(OwnServerEndpoint(base_url=OWN_BASE_URL, scheme="http", host=OWN_HOST, port=OWN_PORT,

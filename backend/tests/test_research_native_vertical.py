@@ -243,7 +243,7 @@ async def test_authenticated_parent_two_children_real_public_source_and_dossier(
                 (root/source["file_path"]).write_bytes(b"tampered source after first provider contact")
         controls["after_first_contact"] = change_current_authority
         if scenario == "cancel_policy_denial":
-            # The provider policy reads as changed exactly at the prefunded
+            # The NEAR TEE slot policy reads as changed exactly at the prefunded
             # sibling's contact recheck: it is durably denied and never
             # contacted (ADR-037 keeps consent/policy as the only contact denial).
             from src.model_fabric import effective_policy
@@ -253,9 +253,9 @@ async def test_authenticated_parent_two_children_real_public_source_and_dossier(
                 contacts.append(args)
                 if len(contacts) < 2:
                     return await original_contact(self, *args, **kwargs)
-                current = effective_policy.current_inference_policy
+                current = effective_policy.current_near_tee_policy
                 with monkeypatch.context() as changed:
-                    changed.setattr(effective_policy, "current_inference_policy",
+                    changed.setattr(effective_policy, "current_near_tee_policy",
                         lambda *a, **k: (current(*a, **k)[0], "f" * 64))
                     return await original_contact(self, *args, **kwargs)
             monkeypatch.setattr(DurableJobRepository, "contact_inference_provider", contact_after_policy_change)

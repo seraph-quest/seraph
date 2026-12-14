@@ -53,26 +53,13 @@ class MemoryMutationBlocked(NativeServiceBlocked):
 # ---------------------------------------------------------------- operator gate
 
 def require_memory_operator(operator) -> None:
-    """The checks of ``api.memory.authenticated_memory_context``, repeated here.
+    """The memory routes' own operator gate (``src.auth.service.is_memory_operator``).
 
     Runs inside admission so no caller can admit a memory mutation for an
     agent, service or partial principal.
     """
-    from src.auth.service import AuthenticatedOperator
-    from src.security.trust_contract import AuthorityGrant, PrincipalType
-    principal = getattr(operator, "principal", None)
-    principal_type = getattr(getattr(principal, "principal_type", None), "value", None) or str(
-        getattr(principal, "principal_type", "") or "")
-    grants = {str(getattr(grant, "value", grant)) for grant in getattr(principal, "grants", ())}
-    session_id = str(getattr(operator, "session_id", "") or "").strip()
-    if (not isinstance(operator, AuthenticatedOperator) or principal is None
-            or principal_type != PrincipalType.OPERATOR.value
-            or not bool(getattr(principal, "authenticated", False))
-            or bool(getattr(principal, "revoked", False))
-            or not str(getattr(principal, "principal_id", "") or "").strip()
-            or not session_id
-            or str(getattr(principal, "session_id", "") or "").strip() != session_id
-            or AuthorityGrant.CAPABILITY_EXECUTE.value not in grants):
+    from src.auth.service import is_memory_operator
+    if not is_memory_operator(operator):
         raise NativeServiceBlocked("native_memory_operator_required")
 
 
@@ -252,11 +239,21 @@ async def _sealed_for(jobs, job_id: str) -> dict | None:
         return _sealed(await jobs._fetch(db, job_id, allow_closed=True))
 
 
-async def effect_committed(jobs, job_id: str) -> bool:
+async def effect_committed(jobs, job_id: str, *, memory_id: str) -> bool:
+    """Derived, never stored: the effect and its seal commit in one transaction.
+
+    If the job's private context cannot be read, the canonical ledger decides:
+    a tombstone on the target memory means the delete is committed, so a
+    committed delete is never reported as not committed.
+    """
     try:
         return await _sealed_for(jobs, job_id) is not None
     except NativeServiceBlocked:
-        return False
+        from src.db.models import MemoryTombstone
+        from sqlmodel import col
+        async with jobs._session() as db:
+            return (await db.execute(select(col(MemoryTombstone.id)).where(
+                col(MemoryTombstone.memory_id) == memory_id))).first() is not None
 
 
 async def _readback(db, run) -> dict:
@@ -293,7 +290,11 @@ async def _purge_derived_vectors(owner_session_id: str) -> str:
     from src.memory.repository import DERIVED_VECTOR_PURGE_COVERED, DERIVED_VECTOR_PURGE_KEY, memory_repository
     try:
         purge = await memory_repository.purge_pending_derived_vectors(owner_session_id=owner_session_id)
-    except Exception:  # noqa: BLE001 - the marker stays pending; reconcile and startup finish it
+    except Exception:  # noqa: BLE001 - the durable marker stays pending
+        # Later purges finish it: backend startup, each NEAR re-index, a
+        # recovery restore whose reconcile re-applies a tombstone, and the next
+        # forget, redact or delete for this owner. A reconcile that re-applies
+        # nothing does not purge.
         return "pending"
     return "covered" if purge.get(DERIVED_VECTOR_PURGE_KEY) == DERIVED_VECTOR_PURGE_COVERED else "pending"
 
@@ -305,6 +306,7 @@ async def execute_memory_mutation(*, operator, method: str, request: dict, idemp
     No production caller yet (like ``execute_native_read``).
     """
     from .bridge import HostBlocked, cordis_host
+    from src.workflows.job_runtime import DurableJobError
     from .service_jobs import _block, _jobs, admit_service_job, claim_service_job, open_invocation
     host = host or cordis_host
     jobs = _jobs(jobs)
@@ -320,20 +322,15 @@ async def execute_memory_mutation(*, operator, method: str, request: dict, idemp
     if job["status"] != "accepted":
         # An exact retry reuses original truth; it never re-executes.
         return {"job": job, "replayed": True, "memory_status": MEMORY_STATUS[method],
-                "effect_committed": await effect_committed(jobs, job["job_id"])}
+                "effect_committed": await effect_committed(jobs, job["job_id"], memory_id=candidate["memory_id"])}
     owner, fence = await claim_service_job(job, host=host, jobs=jobs)
     scope = await open_invocation(job_id=job["job_id"], owner=owner, fence=fence, host=host,
                                   admission_replayed=replayed, candidate=candidate, jobs=jobs)
-    purge = None
     try:
-        try:
-            result = await host.request_service(method, {REF_FIELDS[method]: job["job_id"]}, original_scope=scope)
-        finally:
-            sealed = await _sealed_for(jobs, job["job_id"])
-            if sealed is not None:
-                purge = await _purge_derived_vectors(operator.session_id)
+        result = await host.request_service(method, {REF_FIELDS[method]: job["job_id"]}, original_scope=scope)
         if result["status"] != "succeeded":
             raise NativeServiceBlocked(result["reason_code"])
+        sealed = await _sealed_for(jobs, job["job_id"])
         # The child's answer is never authority: it must equal Python's seal.
         if sealed is None or _digest(result) != sealed["result_digest"]:
             raise NativeServiceBlocked("native_child_result_mismatch")
@@ -348,12 +345,22 @@ async def execute_memory_mutation(*, operator, method: str, request: dict, idemp
             job["job_id"], "succeeded", owner=owner, fencing_token=fence,
             result={"method": method, "memory_status": MEMORY_STATUS[method],
                     "sealed_result_digest": sealed["result_digest"], "effect_committed": True,
-                    "inference": "none", "derived_vector_purge": purge},
+                    "inference": "none"},
             result_summary="Memory forgotten through Cordis (irreversible tombstone)",
             terminal_authority_check=readback)
-        return {"job": completed, "result": result, "replayed": False, "memory_status": MEMORY_STATUS[method],
-                "effect_committed": True, "derived_vector_purge": purge, "outcome": dict(proof["outcome"])}
-    except (NativeServiceBlocked, HostBlocked) as exc:
-        reason = getattr(exc, "reason_code", None) or "native_memory_execution_blocked"
+    except (NativeServiceBlocked, HostBlocked, DurableJobError) as exc:
+        reason = getattr(exc, "reason_code", None) or (
+            "native_memory_completion_refused" if isinstance(exc, DurableJobError)
+            else "native_memory_execution_blocked")
         await _block(jobs, scope, reason)
-        raise MemoryMutationBlocked(reason, effect_committed=await effect_committed(jobs, job["job_id"])) from exc
+        committed = await effect_committed(jobs, job["job_id"], memory_id=candidate["memory_id"])
+        if committed:
+            # The tombstone stays (irreversible); its derived vectors still go.
+            await _purge_derived_vectors(operator.session_id)
+        raise MemoryMutationBlocked(reason, effect_committed=committed) from exc
+    # After the terminal transition, so slow store I/O can never push
+    # completion past the job's deadline. Its outcome is reported here and in
+    # the durable marker on the memory row, not in the job's result digest.
+    purge = await _purge_derived_vectors(operator.session_id)
+    return {"job": completed, "result": result, "replayed": False, "memory_status": MEMORY_STATUS[method],
+            "effect_committed": True, "derived_vector_purge": purge, "outcome": dict(proof["outcome"])}

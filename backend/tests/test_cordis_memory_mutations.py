@@ -242,6 +242,10 @@ async def test_a_memory_callback_without_a_memory_job_is_typed_never_silent(serv
 
 # ------------------------------------------------------------------ invariant (d): import guard
 
+_COMPUTED_ORIGINS = frozenset({("runtime_plugins/service_jobs.py", "method"),
+                               ("runtime_plugins/governed_services.py", "method"),
+                               ("runtime_plugins/agent_turns.py", "origin_method")})
+
 def test_only_the_memory_mutation_owner_originates_a_memory_mutation():
     """No production module calls the executor, and nothing else admits a memory
     origin or a ``base`` branch job (later slices may add ``src/api/memory.py``)."""
@@ -270,6 +274,14 @@ def test_only_the_memory_mutation_owner_originates_a_memory_mutation():
                 origin, branch = keywords.get("origin_method"), keywords.get("native_branch")
                 if isinstance(origin, ast.Constant) and origin.value in origins:
                     offenders.append(f"{path}:{node.lineno}: admits a memory mutation origin")
+                elif not isinstance(origin, ast.Constant):
+                    # A computed origin is allowed only where its values are
+                    # closed elsewhere: read candidates (READ_METHODS), governed
+                    # candidates (GOVERNED_ORIGINS) and turn steps (whose
+                    # _sequence refuses every memory mutation, tested below).
+                    named = origin.id if isinstance(origin, ast.Name) else ast.dump(origin)
+                    if (path.relative_to(src).as_posix(), named) not in _COMPUTED_ORIGINS:
+                        offenders.append(f"{path}:{node.lineno}: admits a computed origin {named}")
                 if branch is None or (isinstance(branch, ast.Constant) and branch.value == "base"):
                     offenders.append(f"{path}:{node.lineno}: admits a base-branch job")
     assert offenders == []
@@ -317,7 +329,7 @@ async def test_forget_journey_seals_receipt_audit_and_tombstone_in_one_crossing(
     assert sealed["result_digest"] == memory_mutations._digest(value["result"])
     assert job["result"]["digest"] == job_digest({
         "method": FORGET, "memory_status": "forgotten", "sealed_result_digest": sealed["result_digest"],
-        "effect_committed": True, "inference": "none", "derived_vector_purge": "covered"})
+        "effect_committed": True, "inference": "none"})
     receipts = [item for item in job["checkpoints"] if item["checkpoint_id"] == RESULT_CHECKPOINT]
     assert len(receipts) == 1 and receipts[0]["payload"] == {
         "method": FORGET, "result_digest": sealed["result_digest"], "effect_committed": True, "inference": "none"}
@@ -668,3 +680,75 @@ async def test_a_forget_during_a_held_memory_retrieve_withdraws_the_read(live_ho
             WorkflowRunState.idempotency_key == "held-read"))).scalar_one()
     assert read_run.status == "blocked" and read_run.failure_reason == "native_memory_record_withdrawn"
     assert _persisted_copies(_PRIVATE_TEXT) == []
+
+
+# ------------------------------------------------------------------ review follow-ups
+
+@pytest.mark.asyncio
+async def test_a_turn_can_never_originate_a_memory_mutation():
+    """A chat or coach turn carries the operator's own identity, so the operator
+    gate cannot tell it apart: the turn sequencer refuses memory origins itself."""
+    from src.runtime_plugins.agent_turns import CordisTurn, TurnBlocked
+    for method in sorted(MEMORY_MUTATION_METHODS):
+        with pytest.raises(TurnBlocked) as refused:
+            await CordisTurn._sequence(SimpleNamespace(), origin_method=method, native_branch="base",
+                                       candidate={}, key="turn-memory", expected=[],
+                                       deadline_at=datetime.now(timezone.utc), effect_type="cordis_turn_step")
+        assert refused.value.reason_code == "native_memory_mutation_turn_forbidden"
+
+
+def test_the_memory_routes_and_the_cordis_admission_share_one_operator_gate():
+    from src.api import memory as memory_api
+    from src.auth.service import is_memory_operator
+    assert memory_api.is_memory_operator is is_memory_operator
+    source = Path(memory_mutations.__file__).read_text(encoding="utf-8")
+    assert "is_memory_operator(operator)" in source and "CAPABILITY_EXECUTE" not in source
+
+
+@needs_host
+@pytest.mark.asyncio
+async def test_a_refused_terminal_transition_after_commit_reports_effect_committed(live_host, monkeypatch):
+    from src.workflows.job_runtime import DurableJobLeaseError
+    host, jobs, _ = live_host
+    operator = await _operator()
+    memory_id = await _private_memory(operator)
+    real = jobs.transition_job
+
+    async def refuse_success(job_id, to_status, **kwargs):
+        if to_status == "succeeded":
+            raise DurableJobLeaseError("durable job lease expired")
+        return await real(job_id, to_status, **kwargs)
+    monkeypatch.setattr(jobs, "transition_job", refuse_success)
+    with pytest.raises(MemoryMutationBlocked) as denied:
+        await execute_memory_mutation(operator=operator, method=FORGET, request=_request(memory_id),
+                                      idempotency_key="terminal-refused", host=host, jobs=jobs)
+    assert denied.value.reason_code == "native_memory_completion_refused"
+    assert denied.value.effect_committed is True
+    run = await _memory_run("terminal-refused")
+    assert run.status == "blocked" and run.failure_reason == "native_memory_completion_refused"
+    # The tombstone stays and its derived-vector purge still ran.
+    assert len(await _tombstones(memory_id)) == 1
+    memory = await _memory(memory_id)
+    assert memory.content == _CANONICAL_MEMORY_DELETE_CONTENT
+    assert json.loads(memory.metadata_json)["derived_vector_purge"] == "covered"
+
+
+@needs_host
+@pytest.mark.asyncio
+async def test_effect_committed_reads_the_tombstone_when_the_context_is_unreadable(live_host):
+    from src.runtime_plugins.memory_mutations import effect_committed
+    host, jobs, _ = live_host
+    operator = await _operator()
+    forgotten_id = await _private_memory(operator, "forgotten-memory")
+    kept_id = await _private_memory(operator, "kept-memory")
+    value = await execute_memory_mutation(operator=operator, method=FORGET, request=_request(forgotten_id),
+                                          idempotency_key="unreadable-1", host=host, jobs=jobs)
+    async with get_session() as db:
+        await db.execute(update(WorkflowRunState).where(WorkflowRunState.run_identity == value["job"]["job_id"])
+                         .values(checkpoint_context_json="{not json"))
+    assert await effect_committed(jobs, value["job"]["job_id"], memory_id=forgotten_id) is True
+    # No tombstone: an unreadable context never invents a committed effect.
+    assert await effect_committed(jobs, value["job"]["job_id"], memory_id=kept_id) is False
+    retry = await execute_memory_mutation(operator=operator, method=FORGET, request=_request(forgotten_id),
+                                          idempotency_key="unreadable-1", host=host, jobs=jobs)
+    assert retry["replayed"] is True and retry["effect_committed"] is True

@@ -35,7 +35,7 @@ from src.coach.conversation_contracts import CoachTurnAdoption, CoachTurnInput, 
 from sqlalchemy import func, select
 
 from .contracts import succeeded
-from .dispatch import (NativeServiceBlocked, _append_receipt, _canonical, _digest, _run_candidate, _writer, cas_run,
+from .dispatch import (MEMORY_MUTATION_METHODS, NativeServiceBlocked, _append_receipt, _canonical, _digest, _run_candidate, _writer, cas_run,
                        checkpoint_receipt, read_context)
 
 logger = logging.getLogger(__name__)
@@ -810,6 +810,10 @@ class CordisTurn:
     async def _sequence(self, *, origin_method: str, native_branch: str, candidate: dict, key: str,
                         expected: list[str], deadline_at: datetime, effect_type: str) -> tuple[list[str], str]:
         """Admit, claim and invoke one sequencer step job; its staged decisions must equal ``expected``."""
+        if origin_method in MEMORY_MUTATION_METHODS:
+            # A turn carries the operator's own identity, so the operator gate
+            # cannot tell it apart; a turn never originates a memory mutation (#1064).
+            raise TurnBlocked("native_memory_mutation_turn_forbidden")
         from .bridge import HostBlocked
         from .service_jobs import _block, admit_service_job, claim_service_job, open_invocation
         try:

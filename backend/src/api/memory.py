@@ -9,7 +9,7 @@ from fastapi import Request
 from pydantic import BaseModel, ConfigDict, Field
 
 from src.approval.runtime import reset_runtime_context, set_runtime_context
-from src.auth.service import AuthenticatedOperator
+from src.auth.service import is_memory_operator
 from src.db.models import MemoryKind, MemoryStatus
 from src.extensions.capability_execution import CapabilityJournalError
 from src.memory.benchmark import build_guardian_memory_benchmark_report
@@ -42,7 +42,6 @@ from src.memory.task_methods import TaskMethodReview, inspect_method, review_met
 from src.memory.task_method_invocation import TaskMethodInvoke, invoke_method
 from src.memory.task_lessons import ResearchMethodRequest, create_research_method
 from src.guardian.opportunity_preferences import OpportunityPreferenceActionRequest
-from src.security.trust_contract import AuthorityGrant, PrincipalType
 
 router = APIRouter()
 
@@ -244,22 +243,7 @@ def authenticated_memory_context(
     principal = getattr(operator, "principal", None)
     principal_id = str(getattr(principal, "principal_id", "") or "").strip()
     session_id = str(getattr(operator, "session_id", "") or "").strip()
-    principal_type = getattr(getattr(principal, "principal_type", None), "value", None) or str(
-        getattr(principal, "principal_type", "") or ""
-    ).strip()
-    principal_session_id = str(getattr(principal, "session_id", "") or "").strip()
-    grants = {str(getattr(grant, "value", grant)) for grant in getattr(principal, "grants", ())}
-    if (
-        not isinstance(operator, AuthenticatedOperator)
-        or principal is None
-        or principal_type != PrincipalType.OPERATOR.value
-        or not bool(getattr(principal, "authenticated", False))
-        or bool(getattr(principal, "revoked", False))
-        or not principal_id
-        or not session_id
-        or principal_session_id != session_id
-        or AuthorityGrant.CAPABILITY_EXECUTE.value not in grants
-    ):
+    if not is_memory_operator(operator):
         raise HTTPException(status_code=401, detail={"code": "authentication_required"})
     requested_sessions = {
         str(candidate).strip()

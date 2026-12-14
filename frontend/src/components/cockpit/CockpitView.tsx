@@ -5,7 +5,6 @@ import { RuntimeOwnerBanner } from "./RuntimeOwnerBanner";
 import { HomeMethodInspection } from "./HomeMethodInspection";
 import type { HomeTarget } from "../../lib/homeContinuation";
 import { EffectiveGrantsPanel } from "../settings/EffectiveGrantsPanel";
-import { DocumentReader } from "./DocumentReader";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import { appEventBus } from "../../lib/appEventBus";
@@ -59,13 +58,11 @@ import { Fold } from "../ui";
 import { ConnectionsOverview } from "./ConnectionsOverview";
 import { useGoalsInlineHost } from "../quest/QuestPanel";
 import { openSettingsSection } from "../../lib/settingsNavigation";
-import { CockpitPaneMessage } from "./CockpitPaneMessage";
 import "./CockpitShell.css";
-import { TelegramCaptureControl } from "./TelegramCaptureControl";
 import { ChannelOutputReview } from "./ChannelOutputReview";
 import { ChannelTaskReview } from "./ChannelTaskReview";
 import { WorkBoardPanel } from "./WorkBoardPanel";
-import { activitySpendBucketLabel, canOpenLedgerThread, formatAge, formatContinuityLabel, formatUsd } from "./cockpitViewShared";
+import { formatAge } from "./cockpitViewShared";
 import { OperatorSurfacePane, useOperatorSurfaceState } from "./OperatorSurfacePane";
 import { GuardianStatePane } from "./GuardianStatePane";
 import { WorkflowTimelinePane } from "./WorkflowTimelinePane";
@@ -74,7 +71,6 @@ import { WindowsMenuDrawer } from "./WindowsMenuDrawer";
 import { InspectorPane } from "./InspectorPane";
 import { PendingApprovalsPane } from "./PendingApprovalsPane";
 import { activeGoalCandidates, collectGoalTitles, findCurrentGoal } from "./goalHelpers";
-import { ACTIVITY_LEDGER_FILTERS, activityCategoryLabel, activityGroupActionTarget, activityInspectorEntity } from "./activityLedgerModel";
 import { COCKPIT_SECTION_LABELS, COCKPIT_WINDOW_HINTS, pendingApprovalCountLabel } from "./cockpitConstants";
 import { readRunbookMacros, writeRunbookMacros } from "./runbookMacros";
 
@@ -84,8 +80,6 @@ import type {
 } from "./cockpitViewTypes";
 import {
   labelForRole,
-  isPresenceReachBlocked,
-  continuityBoundaryParts,
 } from "./cockpitViewHelpers";
 import { CockpitWorkspaceWindow, WorkspaceDockedContext } from "./CockpitWorkspaceWindow";
 import {

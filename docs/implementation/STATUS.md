@@ -397,7 +397,12 @@ read, task admission/inspection/checkpoint/cancel, the four metadata reads and
 the read-artifact-audit journey with explicit `no_learning`); the other twenty,
 including inference, Memory mutations, research, conversation/agent-loop,
 scheduler and bound adapters, return typed `blocked` results. Memory
-composition-snapshot accounting is not shipped. See the
+composition-snapshot accounting is not shipped. Since
+[#1064](https://github.com/seraph-quest/seraph/issues/1064) S1, `memory.forget`
+also has a Python owner: an operator-admitted, irreversible canonical tombstone
+sealed with its receipt and audit row in one transaction, with no production
+caller yet (the cockpit routes stay native). `memory.propose` and
+`memory.applyReviewed` remain blocked. See the
 [guide section](./12-current-app-guide.md#cordis-typed-service-bridge-1007).
 
 **Cordis governed capabilities and inference** from

@@ -1589,7 +1589,7 @@ check-in answered on the phone is the same journal answer the cockpit records,
 so that day's held check-in is never delivered to the cockpit or the paired
 desktop. The phone reads every API shape from the generated Coach contract
 (`frontend/src/lib/coachApi.generated.ts`). The
-[iPhone app README](../../mobile/README.md) has the Xcode and SideStore install
+[iPhone app README](https://github.com/seraph-quest/seraph/blob/develop/mobile/README.md) has the Xcode and SideStore install
 steps. The physical iPhone check is still open.
 
 ### Bundles, named profiles and the patch layer (#1204)

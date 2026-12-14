@@ -8,6 +8,7 @@ import re
 from uuid import uuid4
 
 from sqlalchemy import select, text
+from sqlmodel import col
 
 from src.auth.service import AuthenticatedOperator, AuthFailure, authenticate_principal
 from src.db.engine import get_session
@@ -168,9 +169,9 @@ async def require_current_coach_phone_identity(db, operator: CoachPhoneOperator)
     ):
         raise AuthFailure("coach_phone_pairing_revoked")
     vault_entry = await db.scalar(select(Secret).where(
-        Secret.key == entry.get("credential_vault_key"),
-        Secret.owner_principal_id == operator.principal.principal_id,
-        Secret.revoked_at.is_(None),
+        col(Secret.key) == entry.get("credential_vault_key"),
+        col(Secret.owner_principal_id) == operator.principal.principal_id,
+        col(Secret.revoked_at).is_(None),
     ).execution_options(populate_existing=True))
     if vault_entry is None or secret_binding_digest(vault_entry) != proof.vault_binding:
         raise AuthFailure("coach_phone_pairing_revoked")

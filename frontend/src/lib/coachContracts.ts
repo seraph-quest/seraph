@@ -3,10 +3,11 @@
  *
  * The generated client (`coachApi.generated.ts`, produced by
  * `npm run generate:coach-contracts` from the backend OpenAPI export) is the
- * only shape set. Every export here is an indexed access into its schemas, so
- * cockpit components can read contract shapes under coach-domain names
- * without repeating `components["schemas"][...]` at every use site. Nothing
- * in this module defines or copies a shape.
+ * only shape set. Every export here is an indexed access into its schemas or
+ * operations (or a type derived from one), so cockpit components can read
+ * contract shapes under coach-domain names without repeating
+ * `components["schemas"][...]` at every use site. Nothing in this module
+ * defines or copies a shape.
  */
 import type { components, paths } from "./coachApi.generated";
 
@@ -18,12 +19,14 @@ export type CoachThreadSummary = components["schemas"]["ThreadSummary"];
 /** The journal thread body the read endpoint returns. */
 export type CoachThread = components["schemas"]["KeelThread"];
 /**
- * A thread as the cockpit holds it. The revision the composer needs is
- * delivered through the X-Coach-Thread-Revision response header
- * (read_thread in backend/src/api/coach.py), which the OpenAPI export does
- * not model, so the client enriches the read with it.
+ * A thread as the cockpit holds it: the read body plus the revision the
+ * composer needs, which read_thread (backend/src/api/coach.py) declares as the
+ * X-Coach-Thread-Revision response header. The client parses the header into
+ * this field; its type is the contract's.
  */
-export type CoachThreadView = components["schemas"]["CoachThreadRead"] & { revision?: number };
+export type CoachThreadView = components["schemas"]["CoachThreadRead"] & {
+  revision?: paths["/api/coach/journal/threads/{thread_id}"]["get"]["responses"][200]["headers"]["X-Coach-Thread-Revision"];
+};
 export type CoachTrashItem = components["schemas"]["TrashItem"];
 export type CoachTrashSnapshot = components["schemas"]["TrashSnapshot"];
 export type CoachActivity = components["schemas"]["KeelActivity"];
@@ -32,7 +35,6 @@ export type CoachConversationStatus = components["schemas"]["CoachConversationSt
 export type CoachProposal = components["schemas"]["CoachProposal"];
 export type CoachTurnResult = components["schemas"]["CoachTurnResult"];
 
-export type CoachPrincipleOutcome = components["schemas"]["KeelPrincipleOutcome"];
 export type CoachEvidencePreferences = components["schemas"]["EvidencePreferences"];
 /** A work-evidence source the operator can switch on or off. */
 export type CoachEvidenceSource = keyof CoachEvidencePreferences;

@@ -1943,6 +1943,8 @@ export interface operations {
             /** @description Successful Response */
             200: {
                 headers: {
+                    /** @description The thread revision the next conversation turn must expect. */
+                    "X-Coach-Thread-Revision"?: number;
                     [name: string]: unknown;
                 };
                 content: {

@@ -2913,7 +2913,15 @@
                 }
               }
             },
-            "description": "Successful Response"
+            "description": "Successful Response",
+            "headers": {
+              "X-Coach-Thread-Revision": {
+                "description": "The thread revision the next conversation turn must expect.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
           },
           "422": {
             "content": {

@@ -160,6 +160,10 @@ def test_every_coach_route_with_a_body_declares_it():
     assert list(keel) == ["application/octet-stream"]
     assert keel["application/octet-stream"]["schema"]["type"] == "string"
 
+    # The thread revision the composer reads from a header is in the contract too.
+    thread_read = schema["paths"]["/api/coach/journal/threads/{thread_id}"]["get"]["responses"]["200"]
+    assert thread_read["headers"]["X-Coach-Thread-Revision"]["schema"] == {"type": "integer"}
+
 
 def test_undeclared_body_check_fails_a_route_that_reads_its_raw_body():
     router = APIRouter(prefix="/api/coach")

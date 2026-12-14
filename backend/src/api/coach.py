@@ -622,7 +622,18 @@ class CoachThreadRead(KeelThread):
     work_evidence: dict[str, TurnWorkEvidence] = Field(default_factory=dict)
 
 
-@router.get("/journal/threads/{thread_id}", response_model=CoachThreadRead)
+# The thread revision a composer needs travels in a response header; declaring
+# it here puts its name and type in the generated client (#1519).
+THREAD_REVISION_HEADER = "X-Coach-Thread-Revision"
+
+
+@router.get(
+    "/journal/threads/{thread_id}", response_model=CoachThreadRead,
+    responses={200: {"headers": {THREAD_REVISION_HEADER: {
+        "description": "The thread revision the next conversation turn must expect.",
+        "schema": {"type": "integer"},
+    }}}},
+)
 async def read_thread(
     request: Request,
     response: Response,
@@ -634,7 +645,7 @@ async def read_thread(
         view = await coach_seam.journal().thread_view(operator, thread_id, include_work_evidence=True)
     if view is None:
         raise HTTPException(status_code=404, detail={"code": "coach_thread_not_found"})
-    response.headers["X-Coach-Thread-Revision"] = str(view.revision)
+    response.headers[THREAD_REVISION_HEADER] = str(view.revision)
     return CoachThreadRead(**view.thread.model_dump(), work_evidence=view.work_evidence or {})
 
 

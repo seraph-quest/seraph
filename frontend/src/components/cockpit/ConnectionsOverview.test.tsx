@@ -176,6 +176,33 @@ describe("ConnectionsOverview", () => {
     expect(document.activeElement).toBe(document.body);
   });
 
+  it("does not move focus when the sources change while a Try again is still reading", async () => {
+    let hold = false;
+    const held: Array<(value: unknown) => void> = [];
+    fetchMock.mockImplementation(() => (hold ? new Promise((resolve) => held.push(resolve)) : Promise.resolve(response({}, false))));
+    const view = render(<ConnectionsOverview sources={SOURCES} />);
+    expect(await screen.findByRole("alert")).toBeInTheDocument();
+
+    hold = true;
+    const retry = screen.getByRole("button", { name: "Try again" });
+    retry.focus();
+    fireEvent.click(retry);
+    expect(held).toHaveLength(2);
+    // A different list of sources: the alert goes because of the change, not because the retry recovered.
+    view.rerender(<ConnectionsOverview sources={[TELEGRAM]} />);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(document.activeElement).toBe(document.body);
+    expect(held).toHaveLength(3);
+
+    await act(async () => {
+      held[2](response({ paired: true }));
+      await Promise.resolve();
+    });
+    expect(await screen.findByText("Paired. Notices need your OK.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Refresh connections" })).not.toHaveFocus();
+    expect(document.activeElement).toBe(document.body);
+  });
+
   it("shows the empty state, whose one action opens Settings → Accounts, when nothing is connected", async () => {
     serve({ "/api/test/telegram": () => response({ paired: false }), "/api/test/mail": () => response({ labels: [] }) });
     const opened = vi.fn();

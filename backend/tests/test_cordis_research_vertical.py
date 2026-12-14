@@ -683,9 +683,16 @@ async def test_adoption_committed_before_rejection_denies_the_rejection(accounti
             if kind != "snapshot":
                 return await write(jobs, job_id, owner, fence, kind, value, slot)
             gated["task"] = asyncio.create_task(checkpoint(f"source-rejected:{slot}:source_normalized_empty"))
-            await inputs_read.wait()
-            artifact = await write(jobs, job_id, owner, fence, kind, value, slot)
-            release.set()
+            reached = asyncio.create_task(inputs_read.wait())
+            try:
+                # Whichever comes first: a checkpoint that fails before the barrier ends the wait
+                # and fails the assertion below, where it would otherwise hang the test.
+                await asyncio.wait({reached, gated["task"]}, return_when=asyncio.FIRST_COMPLETED)
+                assert inputs_read.is_set(), gated["task"]
+                artifact = await write(jobs, job_id, owner, fence, kind, value, slot)
+            finally:
+                reached.cancel()
+                release.set()
             seen.append(await gated["task"])
             return artifact
         monkeypatch.setattr(goal_discovery, "write_discovery_output", adopt_under_pending_rejection)

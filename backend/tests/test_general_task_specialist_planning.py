@@ -138,10 +138,9 @@ async def test_actual_callback_drift_after_reserve_denies_scripted_contact(task_
         return await original(repository, operation_id, **kwargs)
     monkeypatch.setattr(DurableJobRepository, "contact_inference_provider", drift_before_contact)
     async with sessions() as db:
-        with pytest.raises((BoardError, InferenceAccountingError)) as caught_debug:
+        with pytest.raises((BoardError, InferenceAccountingError)):
             await planner.propose_specialist(db, owner, group=group, binding=binding,
                 task_input=inputs, descriptors=descriptors, original_provenance=provenance, request_key="drift")
-        import traceback; traceback.print_exception(caught_debug.value)
         rows = list((await db.execute(select(InferenceCostReservation))).scalars())
         assert len(rows) == 1 and rows[0].contact_started_at is None and rows[0].bound_microusd == 0
     assert transport["contacts"] == []

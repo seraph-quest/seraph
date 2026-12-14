@@ -10,6 +10,7 @@ export const COCKPIT_SECTIONS: Array<{ id: CockpitSection; label: string }> = [
   { id: "library", label: "Library" },
   { id: "connections", label: "Connections" },
   { id: "reports", label: "Reports" },
+  { id: "coach", label: "Coach" },
 ];
 
 export interface CockpitSectionNavProps {
@@ -17,12 +18,14 @@ export interface CockpitSectionNavProps {
   onSelect: (section: CockpitSection) => void;
   /** "Needs you" summary rendered above the sections (#1172). */
   attention?: ReactNode;
+  coachAvailable?: boolean;
 }
 
-export function CockpitSectionNav({ activeSection, onSelect, attention }: CockpitSectionNavProps) {
+export function CockpitSectionNav({ activeSection, onSelect, attention, coachAvailable = false }: CockpitSectionNavProps) {
   const [moreOpen, setMoreOpen] = useState(false);
-  const primary = COCKPIT_SECTIONS.slice(0, 4);
-  const secondary = COCKPIT_SECTIONS.slice(4);
+  const sections = COCKPIT_SECTIONS.filter(({ id }) => id !== "coach" || coachAvailable);
+  const primary = sections.slice(0, 4);
+  const secondary = sections.slice(4);
 
   const select = (section: CockpitSection) => {
     onSelect(section);
@@ -33,7 +36,7 @@ export function CockpitSectionNav({ activeSection, onSelect, attention }: Cockpi
     <nav className="cockpit-section-nav" aria-label="Workspace sections" data-testid="cockpit-section-nav">
       {attention ? <div className="cockpit-section-nav-attention">{attention}</div> : null}
       <div className="cockpit-section-nav-desktop">
-        {COCKPIT_SECTIONS.map((section) => (
+        {sections.map((section) => (
           <button
             key={section.id}
             type="button"

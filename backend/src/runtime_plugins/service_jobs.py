@@ -72,9 +72,9 @@ async def admit_service_job(*, operator, origin_method: str, native_branch: str,
         if candidate["method"] != origin_method:
             raise NativeServiceBlocked("native_governed_candidate_changed")
         job_kind = GOVERNED_JOB_KIND
-    elif native_branch == "agent_loop":
+    elif native_branch in {"agent_loop", "coach_turn"}:
         from .agent_turns import STEP_JOB_KIND, validate_step_candidate
-        candidate = validate_step_candidate(candidate)
+        candidate = validate_step_candidate(candidate, coach=native_branch == "coach_turn")
         if candidate["method"] != origin_method:
             raise NativeServiceBlocked("native_turn_candidate_changed")
         job_kind = STEP_JOB_KIND

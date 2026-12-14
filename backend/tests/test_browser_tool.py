@@ -38,15 +38,11 @@ class _ImmediateExecutor:
 
 
 @pytest.fixture(autouse=True)
-def reset_browser_site_policy():
-    original_allowlist = settings.browser_site_allowlist
-    original_blocklist = settings.browser_site_blocklist
-    settings.browser_site_allowlist = ""
-    settings.browser_site_blocklist = ""
+def reset_browser_site_policy(monkeypatch):
+    monkeypatch.setattr(settings, "browser_site_allowlist", "")
+    monkeypatch.setattr(settings, "browser_site_blocklist", "")
     reset_integration_timeout_rate_limit_state()
     yield
-    settings.browser_site_allowlist = original_allowlist
-    settings.browser_site_blocklist = original_blocklist
     reset_integration_timeout_rate_limit_state()
 
 
@@ -85,8 +81,8 @@ def test_browse_webpage_logs_success_runtime_audit(async_db):
     assert events[0]["details"]["action"] == "extract"
 
 
-def test_browse_webpage_blocks_site_policy_domain(async_db):
-    settings.browser_site_blocklist = "example.com"
+def test_browse_webpage_blocks_site_policy_domain(async_db, monkeypatch):
+    monkeypatch.setattr(settings, "browser_site_blocklist", "example.com")
 
     result = browse_webpage("https://docs.example.com/guide")
 

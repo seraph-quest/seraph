@@ -8,7 +8,11 @@ from fastapi import APIRouter, HTTPException, Path, Query, Request, Response
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from src.auth.service import AuthenticatedOperator
+from src.auth.service import AuthFailure, AuthenticatedOperator
+from src.coach.checkins import CheckinKind
+from src.coach.conversation import CoachConversationStatus
+from src.coach.conversation_contracts import CoachConfirmation, CoachTurnInput, CoachTurnResult
+from src.coach.evidence import EvidencePreferences, EvidenceSource, SourceEvidence, TurnWorkEvidence
 from src.coach.journal import (
     DecisionCalibration,
     MAX_TRASH_RETENTION_DAYS,
@@ -20,7 +24,7 @@ from src.coach.journal import (
     TrashSnapshot,
 )
 from src.coach.journal_contracts import (
-    JournalRecordKind, ManualExerciseInput, PracticeInput, PrincipleOutcomeInput, RecordHistory, RecordInput,
+    CheckinAnswer, CheckinPreferences, CoachMorningFocus, JournalRecordKind, ManualExerciseInput, PracticeInput, PrincipleOutcomeInput, RecordHistory, RecordInput,
     RecordUpdate, RecordView, RhythmSettings, RhythmState, ThreadSummary,
 )
 from src.coach.keel_import import (
@@ -65,7 +69,7 @@ def _journal_errors():
         ) from None
 
 
-@router.post("/journal/import-keel")
+@router.post("/journal/import-keel", response_model=CoachImportReceipt)
 async def import_keel(request: Request, response: Response) -> CoachImportReceipt:
     """Import one operator-selected stand-alone SQLite export."""
     operator = _operator(request)
@@ -83,7 +87,7 @@ async def import_keel(request: Request, response: Response) -> CoachImportReceip
         return await journal.import_keel_file(operator, bytes(data))
 
 
-@router.get("/journal/records/{record_id}")
+@router.get("/journal/records/{record_id}", response_model=KeelRecord)
 async def get_record(
     request: Request,
     response: Response,
@@ -123,7 +127,41 @@ async def _private_json(request: Request, model: type[_PrivateBody], *, limit: i
         raise HTTPException(status_code=422, detail={"code": "coach_request_invalid"}) from None
 
 
-@router.post("/journal/search")
+class EvidenceSourceBody(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    enabled: bool
+
+
+@router.get("/evidence/settings", response_model=EvidencePreferences)
+async def get_work_evidence_settings(request: Request, response: Response) -> EvidencePreferences:
+    operator = _operator(request)
+    response.headers["Cache-Control"] = "no-store"
+    with _journal_errors():
+        return await coach_seam.journal().work_evidence_settings(operator)
+
+
+@router.put("/evidence/settings/{source}", response_model=EvidencePreferences)
+async def update_work_evidence_settings(
+    request: Request, response: Response, source: EvidenceSource,
+) -> EvidencePreferences:
+    operator = _operator(request)
+    response.headers["Cache-Control"] = "no-store"
+    with _journal_errors():
+        journal = coach_seam.journal()
+        body = await _private_json(request, EvidenceSourceBody, limit=1024)
+        return await journal.set_work_evidence_source(operator, source, body.enabled)
+
+
+@router.get("/evidence", response_model=tuple[SourceEvidence, ...])
+async def get_work_evidence(request: Request, response: Response) -> tuple[SourceEvidence, ...]:
+    operator = _operator(request)
+    response.headers["Cache-Control"] = "no-store"
+    with _journal_errors():
+        return await coach_seam.journal().work_evidence(operator)
+
+
+@router.post("/journal/search", response_model=list[KeelRecord])
 async def search_journal(request: Request, response: Response) -> list[KeelRecord]:
     operator = _operator(request)
     response.headers["Cache-Control"] = "no-store"
@@ -152,7 +190,7 @@ class EmptyTrashBody(BaseModel):
     expected_digest: str = Field(pattern=r"^[a-f0-9]{64}$")
 
 
-@router.get("/journal/trash")
+@router.get("/journal/trash", response_model=TrashSnapshot)
 async def list_trash(request: Request, response: Response) -> TrashSnapshot:
     operator = _operator(request)
     response.headers["Cache-Control"] = "no-store"
@@ -160,7 +198,7 @@ async def list_trash(request: Request, response: Response) -> TrashSnapshot:
         return await coach_seam.journal().list_trash(operator)
 
 
-@router.post("/journal/{collection}/{item_key}/trash")
+@router.post("/journal/{collection}/{item_key}/trash", response_model=TrashItem)
 async def move_to_trash(
     request: Request,
     response: Response,
@@ -176,7 +214,7 @@ async def move_to_trash(
     return item
 
 
-@router.post("/journal/records/{item_key}/discard")
+@router.post("/journal/records/{item_key}/discard", response_model=TrashItem)
 async def discard_draft(
     request: Request,
     response: Response,
@@ -191,7 +229,7 @@ async def discard_draft(
     return item
 
 
-@router.post("/journal/records/{item_key}/keep")
+@router.post("/journal/records/{item_key}/keep", response_model=KeelRecord)
 async def keep_draft(
     request: Request,
     response: Response,
@@ -207,7 +245,7 @@ async def keep_draft(
     return record
 
 
-@router.post("/journal/trash/{collection}/{item_key}/restore")
+@router.post("/journal/trash/{collection}/{item_key}/restore", response_model=KeelRecord | KeelThread)
 async def restore_trash(
     request: Request,
     response: Response,
@@ -226,7 +264,7 @@ async def restore_trash(
     return restored
 
 
-@router.post("/journal/trash/{collection}/{item_key}/delete")
+@router.post("/journal/trash/{collection}/{item_key}/delete", response_model=dict[str, bool])
 async def delete_trash(
     request: Request,
     response: Response,
@@ -243,7 +281,7 @@ async def delete_trash(
     return {"deleted": True}
 
 
-@router.post("/journal/trash/empty")
+@router.post("/journal/trash/empty", response_model=dict[str, int])
 async def empty_trash(request: Request, response: Response, body: EmptyTrashBody) -> dict[str, int]:
     operator = _operator(request)
     response.headers["Cache-Control"] = "no-store"
@@ -251,7 +289,7 @@ async def empty_trash(request: Request, response: Response, body: EmptyTrashBody
         return {"deleted_count": await coach_seam.journal().empty_trash(operator, expected_digest=body.expected_digest)}
 
 
-@router.get("/journal/calibration")
+@router.get("/journal/calibration", response_model=DecisionCalibration)
 async def calibration(request: Request, response: Response) -> DecisionCalibration:
     operator = _operator(request)
     response.headers["Cache-Control"] = "no-store"
@@ -265,7 +303,7 @@ class TrashRetentionBody(BaseModel):
     days: int | None = Field(ge=1, le=MAX_TRASH_RETENTION_DAYS)
 
 
-@router.get("/journal/trash/retention")
+@router.get("/journal/trash/retention", response_model=TrashRetentionBody)
 async def get_trash_retention(request: Request, response: Response) -> TrashRetentionBody:
     operator = _operator(request)
     response.headers["Cache-Control"] = "no-store"
@@ -273,7 +311,7 @@ async def get_trash_retention(request: Request, response: Response) -> TrashRete
         return TrashRetentionBody(days=await coach_seam.journal().trash_retention(operator))
 
 
-@router.put("/journal/trash/retention")
+@router.put("/journal/trash/retention", response_model=TrashRetentionBody)
 async def set_trash_retention(
     request: Request, response: Response, body: TrashRetentionBody,
 ) -> TrashRetentionBody:
@@ -283,7 +321,7 @@ async def set_trash_retention(
         return TrashRetentionBody(days=await coach_seam.journal().set_trash_retention(operator, body.days))
 
 
-@router.post("/journal/records")
+@router.post("/journal/records", response_model=RecordView)
 async def create_record(request: Request, response: Response) -> RecordView:
     operator = _operator(request)
     response.headers["Cache-Control"] = "no-store"
@@ -293,7 +331,7 @@ async def create_record(request: Request, response: Response) -> RecordView:
         return await journal.create_record(operator, body)
 
 
-@router.get("/journal/records/{record_id}/version")
+@router.get("/journal/records/{record_id}/version", response_model=RecordView)
 async def read_record_version(
     request: Request,
     response: Response,
@@ -308,7 +346,7 @@ async def read_record_version(
     return view
 
 
-@router.put("/journal/records/{record_id}")
+@router.put("/journal/records/{record_id}", response_model=RecordView)
 async def update_record(
     request: Request,
     response: Response,
@@ -325,7 +363,7 @@ async def update_record(
     return view
 
 
-@router.post("/journal/records/{record_id}/practice")
+@router.post("/journal/records/{record_id}/practice", response_model=KeelPractice)
 async def add_practice(
     request: Request,
     response: Response,
@@ -338,7 +376,7 @@ async def add_practice(
         return await journal.add_practice(operator, record_id, await _private_json(request, PracticeInput, limit=16384))
 
 
-@router.post("/journal/records/{record_id}/outcome")
+@router.post("/journal/records/{record_id}/outcome", response_model=KeelPrincipleOutcome)
 async def add_principle_outcome(
     request: Request,
     response: Response,
@@ -353,7 +391,7 @@ async def add_principle_outcome(
         )
 
 
-@router.get("/journal/activity")
+@router.get("/journal/activity", response_model=list[KeelActivity])
 async def activity_between(request: Request, response: Response, start: date, end: date) -> list[KeelActivity]:
     operator = _operator(request)
     response.headers["Cache-Control"] = "no-store"
@@ -361,7 +399,7 @@ async def activity_between(request: Request, response: Response, start: date, en
         return await coach_seam.journal().activity_between(operator, start, end)
 
 
-@router.post("/journal/activity")
+@router.post("/journal/activity", response_model=KeelActivity)
 async def mark_exercise_done(request: Request, response: Response) -> KeelActivity:
     operator = _operator(request)
     response.headers["Cache-Control"] = "no-store"
@@ -370,7 +408,50 @@ async def mark_exercise_done(request: Request, response: Response) -> KeelActivi
         return await journal.mark_exercise_done(operator, await _private_json(request, ManualExerciseInput, limit=1024))
 
 
-@router.get("/journal/rhythm")
+@router.get("/journal/checkins/preferences", response_model=CheckinPreferences)
+async def get_checkin_preferences(request: Request, response: Response) -> CheckinPreferences:
+    operator = _operator(request)
+    response.headers["Cache-Control"] = "no-store"
+    with _journal_errors():
+        return await coach_seam.journal().checkin_preferences(operator)
+
+
+@router.put("/journal/checkins/preferences", response_model=CheckinPreferences)
+async def set_checkin_preferences(request: Request, response: Response) -> CheckinPreferences:
+    operator = _operator(request)
+    response.headers["Cache-Control"] = "no-store"
+    with _journal_errors():
+        journal = coach_seam.journal()
+        return await journal.set_checkin_preferences(
+            operator, await _private_json(request, CheckinPreferences, limit=1024),
+        )
+
+
+@router.get("/journal/checkins/{kind}/answer", response_model=CheckinAnswer)
+async def get_checkin_answer(kind: CheckinKind, request: Request, response: Response) -> CheckinAnswer:
+    operator = _operator(request)
+    response.headers["Cache-Control"] = "no-store"
+    with _journal_errors():
+        return await coach_seam.journal().checkin_answer(operator, kind)
+
+
+@router.post("/journal/checkins/{kind}/answer", response_model=CheckinAnswer)
+async def record_checkin_answer(kind: CheckinKind, request: Request, response: Response) -> CheckinAnswer:
+    operator = _operator(request)
+    response.headers["Cache-Control"] = "no-store"
+    with _journal_errors():
+        return await coach_seam.journal().checkin_answer(operator, kind, record=True)
+
+
+@router.get("/journal/checkins/morning/focus", response_model=CoachMorningFocus | None)
+async def morning_focus(request: Request, response: Response) -> CoachMorningFocus | None:
+    operator = _operator(request)
+    response.headers["Cache-Control"] = "no-store"
+    with _journal_errors():
+        return await coach_seam.journal().morning_focus(operator)
+
+
+@router.get("/journal/rhythm", response_model=RhythmState)
 async def get_rhythm(request: Request, response: Response) -> RhythmState:
     operator = _operator(request)
     response.headers["Cache-Control"] = "no-store"
@@ -378,7 +459,7 @@ async def get_rhythm(request: Request, response: Response) -> RhythmState:
         return await coach_seam.journal().rhythm(operator)
 
 
-@router.put("/journal/rhythm")
+@router.put("/journal/rhythm", response_model=RhythmState)
 async def set_rhythm(request: Request, response: Response) -> RhythmState:
     operator = _operator(request)
     response.headers["Cache-Control"] = "no-store"
@@ -387,7 +468,7 @@ async def set_rhythm(request: Request, response: Response) -> RhythmState:
         return await journal.set_rhythm(operator, await _private_json(request, RhythmSettings, limit=4096))
 
 
-@router.get("/journal/records")
+@router.get("/journal/records", response_model=list[RecordView])
 async def list_records(
     request: Request,
     response: Response,
@@ -401,7 +482,7 @@ async def list_records(
         return await coach_seam.journal().list_records(operator, kind=kind, drafts_only=drafts_only, limit=limit)
 
 
-@router.get("/journal/records/{record_id}/history")
+@router.get("/journal/records/{record_id}/history", response_model=RecordHistory)
 async def read_record_history(
     request: Request,
     response: Response,
@@ -416,7 +497,7 @@ async def read_record_history(
     return history
 
 
-@router.get("/journal/threads")
+@router.get("/journal/threads", response_model=list[ThreadSummary])
 async def list_threads(
     request: Request,
     response: Response,
@@ -428,16 +509,67 @@ async def list_threads(
         return await coach_seam.journal().list_threads(operator, limit=limit)
 
 
-@router.get("/journal/threads/{thread_id}")
+class CoachThreadRead(KeelThread):
+    work_evidence: dict[str, TurnWorkEvidence] = Field(default_factory=dict)
+
+
+@router.get("/journal/threads/{thread_id}", response_model=CoachThreadRead)
 async def read_thread(
     request: Request,
     response: Response,
     thread_id: Annotated[str, Path(min_length=1, max_length=128)],
-) -> KeelThread:
+) -> CoachThreadRead:
     operator = _operator(request)
     response.headers["Cache-Control"] = "no-store"
     with _journal_errors():
-        thread = await coach_seam.journal().read_thread(operator, thread_id)
-    if thread is None:
+        view = await coach_seam.journal().thread_view(operator, thread_id, include_work_evidence=True)
+    if view is None:
         raise HTTPException(status_code=404, detail={"code": "coach_thread_not_found"})
-    return thread
+    response.headers["X-Coach-Thread-Revision"] = str(view.revision)
+    return CoachThreadRead(**view.thread.model_dump(), work_evidence=view.work_evidence or {})
+
+
+@router.post("/conversation/proposals/{proposal_id}/confirm", response_model=RecordView)
+async def confirm_conversation_proposal(
+    request: Request,
+    response: Response,
+    proposal_id: Annotated[str, Path(min_length=1, max_length=128)],
+) -> RecordView:
+    operator = _operator(request)
+    response.headers["Cache-Control"] = "no-store"
+    with _journal_errors():
+        journal = coach_seam.journal()
+        confirmation = await _private_json(request, CoachConfirmation, limit=512)
+        return await journal.confirm_proposal(operator, proposal_id, confirmation.confirmation_digest)
+
+
+@router.get("/conversation/status", response_model=CoachConversationStatus)
+async def get_conversation_status(request: Request, response: Response) -> CoachConversationStatus:
+    from src.coach.conversation import conversation_status
+
+    _operator(request)
+    response.headers["Cache-Control"] = "no-store"
+    return await conversation_status()
+
+
+@router.post("/conversation/turns", response_model=CoachTurnResult)
+async def start_conversation_turn(request: Request, response: Response) -> CoachTurnResult:
+    from src.coach.conversation import run_conversation
+    from src.model_fabric.gpu_admission import GpuAdmissionError
+    from src.model_fabric.own_server_endpoint import OwnServerError
+    from src.runtime_plugins.agent_turns import TurnBlocked
+    from src.workflows.inference_accounting import InferenceAccountingError
+
+    operator = _operator(request)
+    response.headers["Cache-Control"] = "no-store"
+    with _journal_errors():
+        coach_seam.journal()
+        command = await _private_json(request, CoachTurnInput, limit=64_000)
+        try:
+            return await run_conversation(operator, command)
+        except TurnBlocked as error:
+            raise HTTPException(status_code=503, detail={"code": error.reason_code}) from None
+        except (OwnServerError, GpuAdmissionError, InferenceAccountingError) as error:
+            raise HTTPException(status_code=503, detail={"code": error.code}) from None
+        except AuthFailure as error:
+            raise HTTPException(status_code=401, detail={"code": error.code}) from None

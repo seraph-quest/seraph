@@ -10,6 +10,7 @@
 import { createHash } from 'node:crypto';
 import { Context, Service, type Plugin } from 'cordis';
 import type { ResolvedPreset, SeraphAgentPresets } from '../../contracts/agent_presets.js';
+import type {} from '../../contracts/coach.js';
 import type { ScopedRequestClient } from '../../contracts/client.js';
 import type { Json } from '../../protocol.js';
 
@@ -73,7 +74,8 @@ export function presetDigest(value: Preset): string { return createHash('sha256'
 export class SeraphAgentPresetsService extends Service implements SeraphAgentPresets {
   constructor(ctx: Context) { super(ctx, 'seraphAgentPresets'); }
   resolve(preset_id: string): ResolvedPreset | undefined {
-    if (typeof preset_id !== 'string' || !Object.hasOwn(PRESETS, preset_id)) return undefined;
+    if (typeof preset_id !== 'string') return undefined;
+    if (!Object.hasOwn(PRESETS, preset_id)) return this.ctx.get('seraphCoach')?.resolvePreset(preset_id);
     const value = PRESETS[preset_id]!;
     return { preset: value, digest: presetDigest(value) };
   }

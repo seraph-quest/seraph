@@ -389,6 +389,8 @@ async def fetch_next_notification(
     client: httpx.AsyncClient,
     url: str,
     worker_id: str | None = None,
+    *,
+    edge_headers: Mapping[str, str] | None = None,
 ) -> dict | None:
     """Fetch one claim for this uniquely identified daemon process."""
     worker = worker_id or DAEMON_WORKER_ID
@@ -396,7 +398,7 @@ async def fetch_next_notification(
         r = await client.get(
             f"{url}/api/observer/notifications/next",
             params={"worker_id": worker},
-            headers={"X-Seraph-Daemon-Id": worker},
+            headers=_receipt_headers(worker, edge_headers),
         )
         if r.status_code == 200:
             return r.json().get("notification")
@@ -989,7 +991,9 @@ async def poll_loop(
             try:
                 if screen_runtime is not None:
                     await screen_runtime.refresh(client, url)
-                notification = await fetch_next_notification(client, url, daemon_worker_id)
+                notification = await fetch_next_notification(
+                    client, receipt_url, daemon_worker_id, edge_headers=receipt_headers,
+                )
                 if notification is not None:
                     notification_id = notification.get("id")
                     fencing_token = notification.get("fencing_token")

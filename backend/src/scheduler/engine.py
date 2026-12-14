@@ -388,24 +388,35 @@ def get_scheduler() -> AsyncIOScheduler | None:
 
 
 
-def install_coach_trash_retention(run) -> None:
-    """Register the optional Coach retention tick under the live scheduler owner."""
+def _install_coach_job(job_id: str, run, *, minutes: int, name: str) -> None:
     if _scheduler is None or _scheduler_loop is None:
         return
     from src.runtime_plugins.lifecycle import job_domain
 
-    job_id = "coach_trash_retention"
     job_domain(job_id)
     _scheduler.add_job(
         _lifecycle_job(_async_job_wrapper(run, _scheduler_loop, job_id=job_id), job_id=job_id),
-        trigger="interval", hours=1, id=job_id, name="Coach Trash retention",
+        trigger="interval", minutes=minutes, id=job_id, name=name,
         coalesce=True, max_instances=1,
     )
 
 
-def remove_coach_trash_retention() -> None:
-    if _scheduler is not None and _scheduler.get_job("coach_trash_retention") is not None:
-        _scheduler.remove_job("coach_trash_retention")
+def install_coach_trash_retention(run) -> None:
+    """Register the optional Coach retention tick under the live scheduler owner."""
+    _install_coach_job("coach_trash_retention", run, minutes=60, name="Coach Trash retention")
+
+
+def install_coach_checkins(run) -> None:
+    """Stage private check-ins under the live scheduler owner."""
+    _install_coach_job("coach_checkins", run, minutes=1, name="Coach check-ins")
+
+
+def remove_coach_jobs() -> None:
+    if _scheduler is None:
+        return
+    for job_id in ("coach_trash_retention", "coach_checkins"):
+        if _scheduler.get_job(job_id) is not None:
+            _scheduler.remove_job(job_id)
 
 
 async def sync_scheduled_jobs() -> None:

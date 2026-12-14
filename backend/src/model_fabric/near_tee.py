@@ -22,10 +22,14 @@ vault key is captured per request with a fingerprint/revision fence.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from contextlib import aclosing
 from dataclasses import dataclass, field
+from hashlib import sha256
 import json
 import re
+from typing import TYPE_CHECKING
+from urllib.parse import quote
 
 from src.utils.clock import get_clock
 
@@ -38,6 +42,10 @@ from .contracts import (
     bind_final_inference_payload,
 )
 from .near_client import NO_ALIASING_HEADER, near_request_headers
+
+if TYPE_CHECKING:
+    from .near_attestation_evidence import VerifiedGatewayReport, VerifiedModelReport
+    from .near_e2ee_v4 import PrepareSdkV4
 
 
 # Extra time a caller adds to a request's own deadline so the best-effort
@@ -513,15 +521,13 @@ def precontact_reason(*, headers: dict[str, str], deadline_at: float, inference_
 
 async def near_tee_transport(call: NearTeeCall) -> NearTeeOutcome:
     """The admitted provider callback; runs only inside the broker lease."""
-    from .accounting import capture_near_billing_evidence, current_near_accounting_operation_id
-    from .near_client import near_http_client, read_near_billing, read_near_response, strict_json_object
-    from .near_text_billing import NearTextBillingError, derive_near_inference_id
+    from .accounting import current_near_accounting_operation_id
+    from .near_client import near_http_client, read_near_response, strict_json_object
 
     # The precontact guard already ran under the contact writer; the header
     # is fixed here and the accounting layer rechecks policy after contact.
     operation_id = current_near_accounting_operation_id()
     encoded = json.dumps(call.body, ensure_ascii=False, separators=(",", ":")).encode()
-    model = str(call.body["model"])
     deadline = call.context.deadline_at
     async with near_http_client() as client:
         # The guard proved >= 1s at contact; never let elapsed contact
@@ -533,29 +539,132 @@ async def near_tee_transport(call: NearTeeCall) -> NearTeeOutcome:
             payload = strict_json_object(raw)
         except (ValueError, UnicodeDecodeError, RecursionError):
             raise NearTeeError("near_tee_response_invalid") from None
-        try:
-            identity = derive_near_inference_id(
-                body_id=payload.get("id") if isinstance(payload, dict) else None,
-                inference_id_header=headers.get("inference-id"))
-        except NearTextBillingError:
-            raise NearTeeError("near_tee_billing_identity_invalid") from None
-        message = None
-        if call.tool_names:
-            message, failure = near_tee_agent_message(payload, model, tool_names=call.tool_names,
-                tool_choice=call.tool_choice)
-            text = message.get("content") if message is not None else None
-        else:
-            text, failure = near_tee_answer(payload, model)
-        if failure is None and near_tee_finish_reason(payload) == "length" \
-                and ("response_format" in call.body or call.slot_name == "vision"):
-            # A JSON answer (response_format, or the vision slot's strict
-            # JSON either mode) cut at the output bound is never a valid
-            # object; name it instead of a later parse error (#1159, #1167).
-            failure = "near_tee_output_truncated"
-        del raw, payload
-        evidence = await read_near_billing(client, key=call.key, identity=identity, operation_id=operation_id,
-            deadline_at=deadline, no_aliasing=True, error=NearTeeError, prefix="near_tee",
-            capture=capture_near_billing_evidence)
+        del raw
+        return await _finish_near_tee_json(call, payload, headers.get("inference-id"), client, operation_id)
+
+
+async def near_tee_attested_completion(
+    call: NearTeeCall,
+    *,
+    authorize_write: Callable[[], Awaitable[bool]],
+    verify_gateway: Callable[[bytes, bytes, float], Awaitable[VerifiedGatewayReport]],
+    verify_model: Callable[[bytes, bytes, float], Awaitable[VerifiedModelReport]],
+    prepare_sdk: PrepareSdkV4,
+) -> NearTeeOutcome:
+    """Prepared JSON entry point for the reviewed verifier and codec composition.
+
+    Run only as the callback to `execute_attested_near`. The current plaintext
+    owner does not select this entry point. Evidence must be bound to the
+    requested model, without passing the approved body to the resolver.
+    """
+    import httpx
+    from src.security.trust_contract import canonical_digest
+    from src.utils.http_body import closing_body
+    from .accounting import assert_current_inference_policy, require_attested_near_accounting_operation
+    from .near_attestation_evidence import resolve_attested_near_recipient
+    from .near_attestation_policy import NearAttestationDenied
+    from .near_attestation_transport import NearAttestedWriteTransport
+    from .near_client import near_http_client, read_near_response
+    from .near_e2ee_v4 import prepare_near_v4_write
+
+    selected = call.decision.selected
+    if (
+        selected is None or selected.profile.provider_kind != NEAR_TEE_PROVIDER_KIND
+        or call.slot_name not in {"text", "vision"}
+        or call.stream or call.body.get("stream", False) is not False
+        or call.body.get("model") != selected.profile.model
+        or call.context.data_digest != canonical_digest(call.body)
+    ):
+        raise NearAttestationDenied("near_attestation_call_binding_invalid")
+    if reason := near_tee_precontact_reason(call):
+        raise NearAttestationDenied(reason)
+    operation_id = require_attested_near_accounting_operation(
+        runtime_path=call.context.runtime_path, profile_id=selected.profile.id,
+        data_digest=call.context.data_digest, deadline_at=call.context.deadline_at,
+        authorize_write=authorize_write,
+    )
+    plaintext = json.dumps(call.body, ensure_ascii=True, separators=(",", ":"), allow_nan=False).encode("ascii")
+    if len(plaintext) > NEAR_TEE_REQUEST_CAP:
+        raise NearAttestationDenied("near_tee_request_too_large")
+    model = selected.profile.model
+    deadline = call.context.deadline_at
+    recipient = await resolve_attested_near_recipient(
+        model=model, key=call.key, deadline_at=deadline, verify_gateway=verify_gateway, verify_model=verify_model
+    )
+    approval_digest = sha256(plaintext).digest()
+    prepared = await prepare_near_v4_write(
+        plaintext=plaintext, approved_sha256=approval_digest, operation_id=operation_id,
+        profile_hash=selected.profile.contract_hash, path="/chat/completions", recipient=recipient,
+        credential_sha256=sha256(call.key.encode("ascii")).digest(), prepare_sdk=prepare_sdk,
+    )
+    remaining = min(call.inference_timeout_seconds, deadline - get_clock().time())
+    if remaining <= 0:
+        raise NearAttestationDenied("near_tee_deadline_insufficient")
+    transport = NearAttestedWriteTransport(
+        plan=prepared.write_plan, operation_id=operation_id, profile_hash=selected.profile.contract_hash,
+        approved_body_sha256=approval_digest, authorize_write=authorize_write, get_bearer_credential=lambda: call.key,
+    )
+    try:
+        async with get_clock().timeout(remaining):
+            async with httpx.AsyncClient(transport=transport, trust_env=False, timeout=remaining) as client:
+                response = await client.send(prepared.request, stream=True, follow_redirects=False)
+                async with aclosing(response):
+                    if response.status_code != 200 or response.headers.get("content-encoding", "identity") != "identity":
+                        raise NearAttestationDenied("near_attestation_response_invalid")
+                    wire = bytearray()
+                    async with closing_body(response.aiter_raw()) as chunks:
+                        async for chunk in chunks:
+                            if len(wire) + len(chunk) > NEAR_TEE_RESPONSE_CAP:
+                                raise NearAttestationDenied("near_e2ee_response_size_invalid")
+                            wire.extend(chunk)
+    except (httpx.HTTPError, TimeoutError):
+        raise NearAttestationDenied("near_attestation_transport_failed") from None
+
+    async with near_http_client() as client:
+        async def read_receipt(completion_id: str) -> bytes:
+            assert_current_inference_policy()
+            receipt, _headers = await read_near_response(
+                client, "/signature/" + quote(completion_id, safe=""), body=None, key=call.key,
+                timeout=deadline - get_clock().time(), cap=8192, no_aliasing=True,
+                error=NearAttestationDenied, prefix="near_attestation_signature", method="GET",
+                query={"signing_algo": "ed25519"},
+            )
+            return receipt
+
+        payload = await prepared.open_signed_completion(
+            bytes(wire), status_code=response.status_code, content_type=response.headers.get("content-type", ""),
+            byte_limit=NEAR_TEE_RESPONSE_CAP, read_receipt=read_receipt,
+        )
+        return await _finish_near_tee_json(call, payload, response.headers.get("inference-id"), client, operation_id)
+
+
+async def _finish_near_tee_json(
+    call: NearTeeCall, payload: object, inference_id: str | None, client, operation_id: str,
+) -> NearTeeOutcome:
+    from .accounting import capture_near_billing_evidence
+    from .near_client import read_near_billing
+    from .near_text_billing import NearTextBillingError, derive_near_inference_id
+
+    model = str(call.body["model"])
+    try:
+        identity = derive_near_inference_id(
+            body_id=payload.get("id") if isinstance(payload, dict) else None, inference_id_header=inference_id)
+    except NearTextBillingError:
+        raise NearTeeError("near_tee_billing_identity_invalid") from None
+    message = None
+    if call.tool_names:
+        message, failure = near_tee_agent_message(payload, model, tool_names=call.tool_names,
+            tool_choice=call.tool_choice)
+        text = message.get("content") if message is not None else None
+    else:
+        text, failure = near_tee_answer(payload, model)
+    if failure is None and near_tee_finish_reason(payload) == "length" \
+            and ("response_format" in call.body or call.slot_name == "vision"):
+        # A JSON answer cut at the output bound is never a valid object (#1159, #1167).
+        failure = "near_tee_output_truncated"
+    evidence = await read_near_billing(client, key=call.key, identity=identity,
+        operation_id=operation_id, deadline_at=call.context.deadline_at,
+        no_aliasing=True, error=NearTeeError, prefix="near_tee", capture=capture_near_billing_evidence)
     # ADR-037 (#1284): the answer is delivered whatever NEAR reports. No
     # charge recorded means the request is "not priced yet" (cost None).
     if failure is not None:

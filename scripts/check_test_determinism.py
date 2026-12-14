@@ -166,6 +166,7 @@ CLOCK_SEAM_MODULES = (
     "integrations/gmail_read.py",
     "memory/consolidator.py",
     "model_fabric/near_client.py",
+    "model_fabric/near_attestation_evidence.py",
     "model_fabric/near_tee.py",
     "model_fabric/near_tee_catalog.py",
     "observer/insight_queue.py",

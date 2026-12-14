@@ -306,9 +306,22 @@ async def _discovery(dispatcher, method, payload, scope):
                 manifest = next(item for item in witness.artifacts.values() if item["kind"] == "manifest")["parsed"]
                 result_id = selection.selected_result_ids[slot]
                 url = next(item.exact_url for item in manifest.results if item.result_id == result_id)
+                # The snapshot is dated by its physical fetch (#1083): the
+                # acquisition readback for this slot records when these exact
+                # bytes were fetched, so its verified_at is the fetch time and
+                # not the adoption time of this writer.
+                readback = next((item for item in json.loads(run.effect_receipts_json or "[]")
+                                 if isinstance(item, dict) and item.get("effect_id") == f"discovery-source:{job_id}:{slot}"
+                                 and item.get("receipt_kind") == "readback" and item.get("status") == "succeeded"), None)
+                if readback is None:
+                    raise NativeServiceBlocked("research_snapshot_readback_changed")
+                try:
+                    fetched_at = datetime.fromisoformat(readback["verified_at"])
+                except (KeyError, TypeError, ValueError) as exc:
+                    raise NativeServiceBlocked("research_snapshot_readback_changed") from exc
                 try:
                     snapshot = PublicSnapshotV1(result_id=result_id, url=url, digest=hashlib.sha256(text.encode()).hexdigest(),
-                                                lines=text.split("\n"), fetched_at=datetime.now(timezone.utc),
+                                                lines=text.split("\n"), fetched_at=fetched_at,
                                                 mime=envelope["media_type"])
                 except ValueError as exc:
                     raise NativeServiceBlocked("native_research_snapshot_invalid") from exc

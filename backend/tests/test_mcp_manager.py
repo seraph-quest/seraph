@@ -227,14 +227,10 @@ class TestMCPManager:
         # Should not raise
         mgr.disconnect("nonexistent")
 
-    def test_resolve_env_vars(self):
+    def test_resolve_env_vars(self, monkeypatch):
         mgr = MCPManager()
-        import os
-        os.environ["TEST_TOKEN_XYZ"] = "my-secret"
-        try:
-            assert mgr._resolve_env_vars("Bearer ${TEST_TOKEN_XYZ}") == "Bearer my-secret"
-        finally:
-            del os.environ["TEST_TOKEN_XYZ"]
+        monkeypatch.setenv("TEST_TOKEN_XYZ", "my-secret")
+        assert mgr._resolve_env_vars("Bearer ${TEST_TOKEN_XYZ}") == "Bearer my-secret"
 
     def test_resolve_env_vars_missing_kept(self):
         mgr = MCPManager()
@@ -242,19 +238,15 @@ class TestMCPManager:
         assert result == "Bearer ${NONEXISTENT_VAR_12345}"
 
     @patch("src.tools.mcp_manager.MCPClient")
-    def test_connect_with_headers(self, MockMCPClient):
+    def test_connect_with_headers(self, MockMCPClient, monkeypatch):
         mock_client = MagicMock()
         mock_client.get_tools.return_value = []
         MockMCPClient.return_value = mock_client
 
         mgr = MCPManager()
-        import os
-        os.environ["TEST_GH_TOKEN"] = "ghp_abc123"
-        try:
-            mgr.connect("github", "http://example.com/mcp",
-                        headers={"Authorization": "Bearer ${TEST_GH_TOKEN}"})
-        finally:
-            del os.environ["TEST_GH_TOKEN"]
+        monkeypatch.setenv("TEST_GH_TOKEN", "ghp_abc123")
+        mgr.connect("github", "http://example.com/mcp",
+                    headers={"Authorization": "Bearer ${TEST_GH_TOKEN}"})
 
         call_args = MockMCPClient.call_args
         params = call_args[0][0]
@@ -286,7 +278,7 @@ class TestMCPManager:
         MockMCPClient.assert_not_called()
 
     @patch("src.tools.mcp_manager.MCPClient")
-    def test_load_config_passes_headers(self, MockMCPClient, tmp_path):
+    def test_load_config_passes_headers(self, MockMCPClient, tmp_path, monkeypatch):
         mock_client = MagicMock()
         mock_client.get_tools.return_value = []
         MockMCPClient.return_value = mock_client
@@ -294,13 +286,9 @@ class TestMCPManager:
         config_file = tmp_path / "mcp-servers.json"
         config_file.write_text('{"mcpServers": {"gh": {"url": "http://gh/mcp", "enabled": true, "headers": {"Authorization": "Bearer ${TEST_LH_TOKEN}"}}}}')
 
-        import os
-        os.environ["TEST_LH_TOKEN"] = "tok_xyz"
-        try:
-            mgr = MCPManager()
-            mgr.load_config(str(config_file))
-        finally:
-            del os.environ["TEST_LH_TOKEN"]
+        monkeypatch.setenv("TEST_LH_TOKEN", "tok_xyz")
+        mgr = MCPManager()
+        mgr.load_config(str(config_file))
 
         call_args = MockMCPClient.call_args
         params = call_args[0][0]
@@ -376,15 +364,11 @@ class TestMCPManager:
         missing = mgr._check_unresolved_vars({"Authorization": "Bearer ${MY_TOKEN}"})
         assert missing == ["MY_TOKEN"]
 
-    def test_check_unresolved_vars_returns_empty_when_resolved(self):
-        import os
-        os.environ["TEST_RESOLVED_VAR"] = "value"
-        try:
-            mgr = MCPManager()
-            missing = mgr._check_unresolved_vars({"Authorization": "Bearer ${TEST_RESOLVED_VAR}"})
-            assert missing == []
-        finally:
-            del os.environ["TEST_RESOLVED_VAR"]
+    def test_check_unresolved_vars_returns_empty_when_resolved(self, monkeypatch):
+        monkeypatch.setenv("TEST_RESOLVED_VAR", "value")
+        mgr = MCPManager()
+        missing = mgr._check_unresolved_vars({"Authorization": "Bearer ${TEST_RESOLVED_VAR}"})
+        assert missing == []
 
     def test_check_unresolved_vars_no_headers(self):
         mgr = MCPManager()
@@ -400,51 +384,36 @@ class TestMCPManager:
         assert missing == ["mcp.server.gh.bearer_token"]
 
     @patch("src.tools.mcp_manager.vault_repository.exists", new_callable=AsyncMock)
-    def test_check_missing_vault_secrets_resolves_env_backed_vault_placeholders(self, mock_exists):
+    def test_check_missing_vault_secrets_resolves_env_backed_vault_placeholders(self, mock_exists, monkeypatch):
         mock_exists.return_value = False
 
-        import os
-
-        os.environ["MCP_TOKEN_REF"] = "${vault:mcp.server.gh.bearer_token}"
-        try:
-            mgr = MCPManager()
-            missing = mgr._check_missing_vault_secrets({"Authorization": "Bearer ${MCP_TOKEN_REF}"})
-        finally:
-            del os.environ["MCP_TOKEN_REF"]
+        monkeypatch.setenv("MCP_TOKEN_REF", "${vault:mcp.server.gh.bearer_token}")
+        mgr = MCPManager()
+        missing = mgr._check_missing_vault_secrets({"Authorization": "Bearer ${MCP_TOKEN_REF}"})
 
         assert missing == ["mcp.server.gh.bearer_token"]
 
     @patch("src.tools.mcp_manager.vault_repository.exists", new_callable=AsyncMock)
-    def test_inspect_headers_reports_env_backed_missing_vault_secrets(self, mock_exists):
+    def test_inspect_headers_reports_env_backed_missing_vault_secrets(self, mock_exists, monkeypatch):
         mock_exists.return_value = False
 
-        import os
-
-        os.environ["MCP_TOKEN_REF"] = "${vault:mcp.server.gh.bearer_token}"
-        try:
-            missing_env, missing_vault, credential_sources = MCPManager.inspect_headers(
-                {"Authorization": "Bearer ${MCP_TOKEN_REF}"}
-            )
-        finally:
-            del os.environ["MCP_TOKEN_REF"]
+        monkeypatch.setenv("MCP_TOKEN_REF", "${vault:mcp.server.gh.bearer_token}")
+        missing_env, missing_vault, credential_sources = MCPManager.inspect_headers(
+            {"Authorization": "Bearer ${MCP_TOKEN_REF}"}
+        )
 
         assert missing_env == []
         assert missing_vault == ["mcp.server.gh.bearer_token"]
         assert credential_sources == ["env", "vault"]
 
     @patch("src.tools.mcp_manager.vault_repository.exists", new_callable=AsyncMock)
-    def test_resolve_headers_reports_env_backed_missing_vault_secrets(self, mock_exists):
+    def test_resolve_headers_reports_env_backed_missing_vault_secrets(self, mock_exists, monkeypatch):
         mock_exists.return_value = False
 
-        import os
-
-        os.environ["MCP_TOKEN_REF"] = "${vault:mcp.server.gh.bearer_token}"
-        try:
-            resolved, missing_env, missing_vault, credential_sources = MCPManager.resolve_headers(
-                {"Authorization": "Bearer ${MCP_TOKEN_REF}"}
-            )
-        finally:
-            del os.environ["MCP_TOKEN_REF"]
+        monkeypatch.setenv("MCP_TOKEN_REF", "${vault:mcp.server.gh.bearer_token}")
+        resolved, missing_env, missing_vault, credential_sources = MCPManager.resolve_headers(
+            {"Authorization": "Bearer ${MCP_TOKEN_REF}"}
+        )
 
         assert resolved == {"Authorization": "Bearer ${MCP_TOKEN_REF}"}
         assert missing_env == []

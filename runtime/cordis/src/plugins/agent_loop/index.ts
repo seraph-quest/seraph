@@ -18,20 +18,22 @@ const blocked = (reason_code: string) => ({ status: 'blocked', reason_code, memo
 export const MAX_TOOL_CALLS = 12;
 const KINDS = ['tool_calls', 'final_answer', 'parse_error', 'max_steps'] as const;
 type Kind = typeof KINDS[number];
-interface Projection { kind: Kind; call_count: number; step_index: number; max_steps: number; preset_id: string; preset_digest: string; }
+interface Projection { kind: Kind; call_count: number; step_index: number; max_steps: number; preset_id: string; preset_digest: string; admitted_role?: 'coach'; }
 
 function projection(content: string): Projection | undefined {
   try {
     const value = JSON.parse(content) as Record<string, unknown>;
-    if (!value || typeof value !== 'object'
-        || Object.keys(value).sort().join(',') !== 'call_count,kind,max_steps,output_ref,preset_digest,preset_id,schema_version,step_index'
+    if (!value || typeof value !== 'object') return undefined;
+    const role = value.admitted_role === 'coach' ? 'coach' : undefined;
+    const keys = 'call_count,kind,max_steps,output_ref,preset_digest,preset_id,schema_version,step_index';
+    if (Object.keys(value).sort().join(',') !== (role ? 'admitted_role,' + keys : keys)
         || value.schema_version !== 1 || !KINDS.includes(value.kind as Kind) || typeof value.output_ref !== 'string'
         || typeof value.preset_id !== 'string' || typeof value.preset_digest !== 'string'
         || !Number.isSafeInteger(value.call_count) || !Number.isSafeInteger(value.step_index) || !Number.isSafeInteger(value.max_steps)) return undefined;
     const call_count = value.call_count as number, step_index = value.step_index as number, max_steps = value.max_steps as number;
     if (call_count < 0 || call_count > MAX_TOOL_CALLS || (value.kind === 'tool_calls') !== (call_count > 0)
         || max_steps < 1 || step_index < 1 || step_index > max_steps + 1) return undefined;
-    return { kind: value.kind as Kind, call_count, step_index, max_steps, preset_id: value.preset_id, preset_digest: value.preset_digest };
+    return { kind: value.kind as Kind, call_count, step_index, max_steps, preset_id: value.preset_id, preset_digest: value.preset_digest, ...(role ? { admitted_role: role } : {}) };
   } catch { return undefined; }
 }
 
@@ -41,7 +43,9 @@ function presetDenial(ctx: Context, step: Projection): string | undefined {
   if (!resolved) return 'agent_preset_unavailable';
   if (resolved.digest !== step.preset_digest) return 'agent_preset_changed';
   const { kind, max_steps, tools } = resolved.preset;
-  if (kind !== 'interactive' && kind !== 'child') return 'agent_preset_kind_invalid';
+  if (step.admitted_role === 'coach' ? kind !== 'coach' : kind !== 'interactive' && kind !== 'child') {
+    return 'agent_preset_kind_invalid';
+  }
   if (typeof max_steps === 'number' && step.max_steps !== max_steps) return 'agent_preset_bound_exceeded';
   if (tools === 'none' && step.kind === 'tool_calls') return 'agent_preset_tools_denied';
   return undefined;

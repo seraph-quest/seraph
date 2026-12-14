@@ -670,7 +670,7 @@ export function useWebSocket() {
             interventionType: data.intervention_type ?? undefined,
           };
 
-          if (data.intervention_type === "alert" || data.intervention_type === "advisory") {
+          if (["alert", "advisory", "coach_checkin"].includes(data.intervention_type ?? "")) {
             setChatPanelOpen(true);
             addMessage(proactiveMsg);
           } else if (data.intervention_type === "nudge") {

@@ -652,7 +652,7 @@ def create_app() -> FastAPI:
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
-        expose_headers=["X-Continuation-Cursor"],
+        expose_headers=["X-Continuation-Cursor", "X-Coach-Thread-Revision"],
     )
     # Native host production (#1138): outermost, so the built cockpit loads
     # with no login and while the HTTP interface domain is blocked, and an

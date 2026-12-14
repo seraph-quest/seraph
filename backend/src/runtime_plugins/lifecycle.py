@@ -76,7 +76,7 @@ SCHEDULER_GATED_JOBS = frozenset({
     "end_of_day_goal_report", "weekly_activity_review", "screenshot_folder_ingest", "screenshot_folder_analysis",
     "screenshot_observation_digest", "inference_ledger_verification",
 })
-OPTIONAL_SCHEDULER_GATED_JOBS = frozenset({"coach_trash_retention"})
+OPTIONAL_SCHEDULER_GATED_JOBS = frozenset({"coach_trash_retention", "coach_checkins"})
 USER_CRON_PREFIX = "user_cron:"
 # Original bounds (never new ones): an in-flight scheduler wrapper (at most one
 # per job, ``max_instances=1``) and a WorkBoard attempt (its runtime bound plus

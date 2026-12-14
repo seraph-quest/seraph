@@ -1449,6 +1449,117 @@ enabled, the selected Coach provider checks Trash hourly. The default retention
 is 30 days, and the operator can change it or select never. Turning Coach off
 stops access and its retention job.
 
+### Coach in the cockpit (#1475)
+
+After the optional bundle is selected and its current Cordis owner is active,
+**Coach** appears in the workspace navigation. It has its own Home, Journal,
+Conversations and **Where you are** pages. The default-off cockpit has no Coach
+navigation or Coach requests. A previously saved runtime status does not
+activate the pane.
+
+Home lists cooled pains, decisions ready for review, the weekly review and
+unkept drafts using journal records and activity. **Hide until tomorrow** keeps
+the chosen item off this browser's list until the next calendar day. The browser
+stores the dismissal day and item reference, without the journal text. The
+**Pain** button adds a 1–10 intensity choice to the message box and saves a pain
+directly to the journal. Ordinary messages require the available Coach
+conversation route. The privacy line displays the status reported by that route.
+
+The Journal shows kept records by kind and a separate Drafts filter. Search
+submits privately to the selected Coach provider. Cockpit search also includes
+matching Coach records while the bundle is active. Open a record to edit its
+current revision or record whether a kept principle helped. Record and
+conversation removal moves the entry to Trash and offers **Undo**. **Delete
+forever** and **Empty Trash** ask for confirmation. Restoring an imported Goal
+to a later login root uses the existing confirmed fresh-work journal ID.
+
+The conversation view reads the saved Coach transcript and uses its current
+revision to continue. Only an adopted reply appears in the transcript.
+Suggested records require their displayed confirmation before saving. A saved
+draft can then be kept, edited or discarded. **Where you are** shows seven
+calendar days of journal activity against the recorded rhythm. **I did it**
+logs supported exercises completed away from the cockpit.
+
+Use Enter to send, Shift+Enter for a line break, ⌘Enter to keep a draft,
+⌘Z to undo a removal, / to focus journal search, and Esc to dismiss a record
+or confirmation. ⌘K stays the cockpit's own search.
+
+### Coach check-ins (#1476)
+
+With the Coach bundle enabled, the authenticated journal accepts morning and
+evening preferences at `/api/coach/journal/checkins/preferences`. Each
+preference is a local hour and minute in `USER_TIMEZONE`. A null preference
+disables that reminder. Both start off. The managed scheduler stages a due
+reminder in the held insight store, where it stays until a local surface can
+receive it, the day is answered, or the next due day replaces it.
+
+Turning the bundle off removes every Coach route, job and timer, but keeps the
+held reminder rows in the canonical store like all Coach data
+([ADR-041](./decisions/041-opt-in-bundles-and-coach-service.md) §3).
+Re-enabling is a restart. After the bundle is proven, the staging tick
+re-derives each owner's pending day from the canonical preferences and the
+current local time, rechecking the current Coach owner epoch inside the same
+transaction. Staged rows carry no readiness, ownership or consent across the
+toggle: a stale held day is resolved on the first tick after re-enable —
+replaced by the next due day of the same kind, or dropped when that day was
+already answered or delivered.
+
+The cockpit uses its authenticated WebSocket connection. A paired desktop
+daemon using the local operator root can receive the same reminder through
+its existing native notification outbox. Both wait for the shared held-presence gate. Away, meeting, deep work,
+winding down, focus mode and unknown activity keep the reminder held. The
+handoff is reserved once per kind and day in the canonical database. If the
+process stops after the handoff is reserved, Seraph treats delivery as uncertain
+and avoids a second interruption. A cockpit socket that closes before sending
+restores the held day. An expired native claim that never reached the OS may
+be retried while the same held day is current. The notification contains only the kind of
+check-in. Journal content stays in private Coach.
+
+Read a private morning rehearsal focus at
+`GET /api/coach/journal/checkins/morning/focus`. It chooses an active,
+confirmed principle that was rehearsed least recently, favoring principles
+used more often when equally recent. If none is eligible, it offers the
+latest kept self-image. To mark a check-in answered, send an authenticated
+`POST /api/coach/journal/checkins/{kind}/answer`. An evening answer before
+04:00 belongs to the previous day, including an answer imported from Keel.
+The same day can be marked answered more than once without duplicating
+activity. Coach reminders use their own preferences and stay separate from
+the existing daily briefing, evening review and weekly review.
+
+### Coach work evidence controls (#1477)
+
+When the Coach service is active, **Settings → General → Coach work
+evidence** shows separate switches for Goals and programme follow-through,
+Work board, daily briefing, end-of-day report, and calendar busy time.
+Each switch starts off and is stored in the operator's private Coach settings
+row with an audit event. Changing a switch takes effect at the next read,
+without restarting Seraph; evidence already shown stays in its conversation.
+Turning the Coach bundle off retains the switches and prevents every read
+([ADR-041](./decisions/041-opt-in-bundles-and-coach-service.md) §5).
+
+The authenticated Coach evidence endpoints (`GET /api/coach/evidence`,
+`GET /api/coach/evidence/settings` and `PUT /api/coach/evidence/settings/{source}`)
+return only typed summaries: closed fact labels and counts, never source
+text. Goals and Work board use the current operator and session; programme
+follow-through uses the current operator identity. The existing briefing and
+end-of-day report receipts and the observer calendar feed have no operator
+attribution, so those summaries are available only in a workspace with one
+operator identity. Calendar reads only recorded busy intervals from that
+operator's observer snapshot; no screen content, message body, report
+narrative or event name is read, and screen-derived data stays off under its
+existing consent and profile-proof rules. Each read rechecks the Coach
+activation, the owner identity, the settings revision and the owning domain's
+readiness inside the canonical writer transaction, and every read is a typed,
+read-only grant on its owning service.
+
+A settling private turn whose approach has an evidence purpose — principle or
+rehearsal, decision review, or reflection — attaches the selected source
+summaries to its private turn receipt, and the authenticated thread read
+returns them with the settled reply. The facts are absent from later model
+and journal proposal inputs, and no record or outcome is ever saved from
+evidence alone: the operator chooses whether to record an outcome or a
+reflection.
+
 ### Coach on iPhone (#1478)
 
 The iPhone client connects to the configured Tailscale HTTPS cockpit address.
@@ -1520,8 +1631,8 @@ tools and process-tool path arguments are denied it
 (`_AGENT_DENIED_RUNTIME_PATHS`). A script the agent writes and runs through the
 process runtime (`python`/`node` with a workspace script) can still write it,
 as it can `mcp-servers.json`; the worst result is a refused boot or a flipped
-scheduler row, tracked in #1216. It is not yet a declared workspace state path,
-so backup and restore do not carry it. It must be 16 KiB or smaller, and it is
+scheduler row, tracked in #1216. It is a declared canonical workspace state
+path, so backup and restore carry it. It must be 16 KiB or smaller, and it is
 parsed as closed JSON that refuses duplicate keys.
 
 **Refusal.** Any refusal raises `CompositionProfileInvalid`, so nothing boots: no
@@ -1657,10 +1768,12 @@ composition dump` passes only `COMPOSITION_PROFILE` and `DEPLOYMENT_ENVIRONMENT`
 into its keyless run.
 
 **Not yet built:**
-- Only `seraph-cockpit` and `seraph-edge` select code: the Cordis child leaves
-  their plugins out when the profile drops them (#1210). Every other bundle is
-  always the one reviewed `runtime/cordis/profile.json`.
-- No env base layer is retired yet; each flag's removal is #1337 to #1341.
+- Bundles select code only through the profile's bundle list and the opt-in row:
+  `headless` leaves the `seraph-cockpit` and `seraph-edge` plugins out
+  (#1210/#1211) and the operator patch row selects `seraph-coach.v1` (#1471);
+  trust and core bundles are always the one reviewed `runtime/cordis/profile.json`.
+- Only the scheduler row's env base layer is retired (#1337); the other four
+  flags' removal is #1338 to #1341.
 - The offline dump cannot show a retired-flag refusal, because it never reads
   the environment.
 

@@ -187,7 +187,7 @@ class CompositionDependency:
 # Finite branch closures. A branch names the methods one original invocation
 # may forward; it never grants the authority those methods check.
 NATIVE_BRANCHES = frozenset({"base", "artifact", "workflow", "programme_planning", "programme_discovery", "governed",
-                             "agent_loop", "guardian", "delegation", "board_workers"})
+                             "agent_loop", "coach_turn", "guardian", "delegation", "board_workers"})
 READ_ORIGINS = frozenset({"capabilities.list", "capabilities.describe", "connections.inspect", "memory.retrieve"})
 ARTIFACT_CHILDREN = ("artifacts.stage", "artifacts.adopt", "artifacts.read", "audit.append")
 WORKFLOW_CHILDREN = ("authority.resolve", "goals.read", "tasks.inspect", "tasks.checkpoint", "tasks.cancel")
@@ -218,7 +218,7 @@ def method_closure(origin_method: str, native_branch: str) -> tuple[str, ...]:
         return tuple(sorted({origin_method, *DISCOVERY_CHILDREN}))
     if native_branch == "governed" and origin_method in GOVERNED_ORIGINS:
         return (origin_method,)
-    if native_branch == "agent_loop" and origin_method == "agent-loop.startTurn":
+    if native_branch in {"agent_loop", "coach_turn"} and origin_method == "agent-loop.startTurn":
         return tuple(sorted({origin_method, *AGENT_LOOP_CHILDREN}))
     if native_branch == "delegation" and origin_method == "delegation.startChild":
         # #1020 PR2 child admission: the same sealed-projection children as a chat step.
@@ -341,6 +341,10 @@ def closure_dependencies(origin_method: str, native_branch: str, *, goal_bound: 
     domains: set[str] = set()
     for method in method_closure(origin_method, native_branch):
         domains.update(method_dependencies(method, goal_bound=goal_bound, presets=presets, state=state))
+    if native_branch == "coach_turn":
+        if not state:
+            raise CompositionBindingError("composition_binding_invalid")
+        domains.add(COACH_DOMAIN)
     return tuple(sorted(domains))
 
 
@@ -351,6 +355,8 @@ def method_manifest_digest(origin_method: str, native_branch: str, *, presets: b
               "native_branch": native_branch, "allowed_child_methods": list(methods),
               "child_dependencies": [[method, list(method_dependencies(method, presets=presets, state=state))]
                                      for method in methods]}
+    if native_branch == "coach_turn":
+        source["branch_dependencies"] = [COACH_DOMAIN]
     return hashlib.sha256(_canonical(source).encode()).hexdigest()
 
 

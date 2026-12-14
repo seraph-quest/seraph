@@ -5,12 +5,13 @@ from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
-from sqlalchemy import delete, update
+from sqlalchemy import delete, func, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlmodel import select, col
 
 from src.auth.service import AuthenticatedOperator
+from src.coach.evidence import EvidenceFact, EvidenceReadGrant, SourceEvidence, require_evidence_read
 from src.db.engine import get_session
 from src.db.session_refs import ensure_sessions_exist
 from src.db.models import (
@@ -20,6 +21,7 @@ from src.db.models import (
     GoalStatus,
     AuditEvent,
     NativeNotificationOutbox,
+    ProgrammeFollowThrough,
     QueuedInsight,
     StrategyDelta,
     WorkflowRunState,
@@ -354,6 +356,37 @@ class GoalRepository:
         goal.revision += 1
         goal.updated_at = get_clock().now(timezone.utc)
         return goal.id, goal.revision
+
+    async def coach_evidence(self, db: AsyncSession, grant: EvidenceReadGrant) -> SourceEvidence | None:
+        """Return goal counts and programme dispositions, without free text."""
+        if not await require_evidence_read(db, grant, source="goals", owner_domain="seraph.goals.v1"):
+            return None
+
+        from src.utils.clock import get_clock
+
+        owner = grant.operator
+        count = func.count()
+        goals = await db.execute(select(
+            count.filter(Goal.status == GoalStatus.active),
+            count.filter(Goal.status == GoalStatus.completed),
+            count.filter(Goal.status == GoalStatus.active, Goal.due_date < get_clock().now(timezone.utc)),
+        ).where(
+            Goal.owner_principal_id == owner.principal.principal_id,
+            Goal.owner_session_id == owner.session_id,
+        ))
+        active, completed, overdue = goals.one()
+        follow_through = await db.execute(select(
+            count.filter(ProgrammeFollowThrough.status == "completed"),
+            count.filter(ProgrammeFollowThrough.status == "blocked"),
+        ).where(ProgrammeFollowThrough.owner_identity_id == grant.owner_identity_id))
+        followed, blocked = follow_through.one()
+        return SourceEvidence(source="goals", facts=(
+            EvidenceFact(label="Active goals", count=active),
+            EvidenceFact(label="Completed goals", count=completed),
+            EvidenceFact(label="Goals past due", count=overdue),
+            EvidenceFact(label="Programme follow-through done", count=followed),
+            EvidenceFact(label="Programme follow-through blocked", count=blocked),
+        ))
 
     async def get(self, goal_id: str) -> Optional[Goal]:
         async with get_session() as db:

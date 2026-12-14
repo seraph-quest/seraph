@@ -66,7 +66,8 @@ def _sha(value: str) -> str:
 def supported(agent) -> bool:
     """Only Seraph's interrupt-aware agent, without smolagents features the executor does not run."""
     from src.agent.tool_calling_agent import ToolCallingAgent
-    return (isinstance(agent, ToolCallingAgent) and getattr(agent, "planning_interval", None) is None
+    # Exactly Seraph's class: a subclass overriding a loop method would otherwise be bypassed silently.
+    return (type(agent) is ToolCallingAgent and getattr(agent, "planning_interval", None) is None
             and not getattr(agent, "stream_outputs", False) and not getattr(agent, "final_answer_checks", None)
             and not getattr(agent, "provide_run_summary", False) and not getattr(agent, "return_full_result", False)
             and getattr(agent, "python_executor", None) is None)
@@ -355,6 +356,11 @@ You have been provided with these additional arguments, that you can access dire
             arguments = {key: agent.state.get(value, value) if isinstance(value, str) else value
                          for key, value in arguments.items()}
         is_managed_agent = tool_name in agent.managed_agents
+        if is_managed_agent and child is None:
+            # A specialist runs only as a durable child turn (via ``CordisTurn.delegate``): a block, never an
+            # observation, so it is raised before the tool-error wrapping below.
+            from .agent_turns import TurnBlocked
+            raise TurnBlocked("agent_turn_child_not_bound")
         try:
             validate_tool_arguments(tool, arguments)
         except (ValueError, TypeError) as e:
@@ -364,9 +370,6 @@ You have been provided with these additional arguments, that you can access dire
             raise AgentToolExecutionError(error_msg, agent.logger) from e
         try:
             if is_managed_agent:
-                if child is None:
-                    from .agent_turns import TurnBlocked
-                    raise TurnBlocked("agent_turn_child_not_bound")
                 return child.run_managed(**arguments) if isinstance(arguments, dict) else child.run_managed(arguments)
             if isinstance(arguments, dict):
                 return tool(**arguments, sanitize_inputs_outputs=True)

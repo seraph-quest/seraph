@@ -19,6 +19,7 @@ import json
 
 import pytest
 from smolagents import Tool
+from smolagents import agents as smolagents_agents
 from smolagents.agents import ActionOutput, ToolOutput
 from smolagents.memory import ActionStep, FinalAnswerStep, ToolCall
 
@@ -139,12 +140,15 @@ async def _both(operator, host, jobs, scenario, *, message_id="m-1", max_steps=5
         agent = ToolCallingAgent(tools=tool_list, model=model, max_steps=max_steps, verbosity_level=0,
                                  max_tool_threads=1)
         agent.state["note"] = "from state"
-        if engine == "legacy":
-            runner = agent
-        else:
-            turn = await _turn(operator, host, jobs, message_id=message_id)
-            runner = _runner(turn, agent)
-        stream, raised = await asyncio.get_running_loop().run_in_executor(None, _consume, runner, "hello")
+        with pytest.MonkeyPatch.context() as patch:
+            if engine == "legacy":
+                runner = agent
+                # as_completed yields already-finished futures in set order; with one thread, submit order is completion order.
+                patch.setattr(smolagents_agents, "as_completed", lambda fs: list(fs))
+            else:
+                turn = await _turn(operator, host, jobs, message_id=message_id)
+                runner = _runner(turn, agent)
+            stream, raised = await asyncio.get_running_loop().run_in_executor(None, _consume, runner, "hello")
         outcomes.append({"inputs": model.inputs, "stream": stream, "raised": raised, "memory": _memory(agent),
                          "effects": [[tool.name, list(tool.seen)] for tool in tool_list]})
     legacy, cordis = outcomes

@@ -190,7 +190,7 @@
     "src/profile/service.py": 4,
     "src/runbooks/loader.py": 1,
     "src/runtime_plugins/adapters.py": 4,
-    "src/runtime_plugins/agent_turns.py": 18,
+    "src/runtime_plugins/agent_turns.py": 15,
     "src/runtime_plugins/application.py": 5,
     "src/runtime_plugins/board_worker_turns.py": 2,
     "src/runtime_plugins/bound_adapters.py": 11,

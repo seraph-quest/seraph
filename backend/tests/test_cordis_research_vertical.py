@@ -734,3 +734,42 @@ async def test_child_rejection_that_python_reproduces_keeps_its_reason(accountin
         assert "tasks.checkpoint" in fixture.methods() and "artifacts.stage" not in fixture.methods()[2:]
         adopted, rejected = await _slot_decisions(env, job["job_id"])
         assert adopted == set() and rejected == {0: "source_normalized_empty"}
+
+
+async def test_host_flip_between_plan_and_admission_never_holds_later_days(accounting_db, real_auth, monkeypatch):  # noqa: F811
+    """The sealed plan outlives a host flip; its deadline passes before admission (#1083)."""
+    from datetime import timedelta
+    from tests.support.clock import use_fake_clock
+    from src.guardian.goal_discovery import ResearchRuntimeBlocked
+    from src.guardian.goal_programmes import goal_programme_service
+    fixture = Fixture(FORMATS["html"])
+    async with discovery(accounting_db, monkeypatch, fixture) as env:
+        service, plan = env["service"], env["service"]._plan
+
+        async def plan_then_flip(**kwargs):
+            staged = await plan(**kwargs)
+            await env["host"].stop()  # the host flips after planning, before discovery admission
+            return staged
+        monkeypatch.setattr(service, "_plan", plan_then_flip)
+        with pytest.raises(ResearchRuntimeBlocked, match="research_runtime_unavailable"):
+            await _admit(env)
+        monkeypatch.setattr(service, "_plan", plan)
+        assert await env["host"].start()
+        planned = len(fixture.frames)
+        with use_fake_clock() as clock:
+            clock.advance(301)  # past the sealed plan's 300 s deadline
+            with pytest.raises(ValueError, match="research plan is expired or not issued yet"):
+                await _admit(env)
+            # Once: the occurrence is visible as expired and is never re-admitted or re-planned.
+            expired = await _admit(env)
+            assert (expired["status"], expired["failure_reason"]) == ("failed", "deadline_expired")
+            assert (await _admit(env))["job_id"] == expired["job_id"]
+            assert len(fixture.frames) == planned and fixture.gets == [] and fixture.posts == []
+            history = (await env["inspect"]()).json()
+        run = next(item for item in history["runs"] if item["job_id"] == expired["job_id"])
+        # Never queued, claimed, contacted or charged: nothing is held for recovery.
+        assert run["status"] == "failed" and run["outstanding_held"] is False and run["recovery"] is None
+        today = goal_programme_service._clock()
+        monkeypatch.setattr(goal_programme_service, "_clock", lambda: today + timedelta(days=1))
+        tomorrow = await _admit(env)
+        assert tomorrow["job_id"] != expired["job_id"] and tomorrow["status"] == "queued"

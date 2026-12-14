@@ -17,6 +17,7 @@ and ``memory.applyReviewed`` stay blocked. Nothing in production calls
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import json
 from types import MappingProxyType
 
@@ -154,7 +155,6 @@ async def _forget_effect(db, run, candidate: dict) -> dict:
     from src.memory.control import _operator_metadata
     from src.memory.repository import (_CANONICAL_MEMORY_DELETE_EXPORT_REASON, _CANONICAL_MEMORY_REDACTED_STATE,
                                        memory_repository)
-    from datetime import datetime, timezone
     memory_id = candidate["memory_id"]
     await _forget_target(db, root_session_id=run.operator_session_id, memory_id=memory_id)
     actor = run.owner_principal_id
@@ -210,6 +210,8 @@ async def dispatch_memory_mutation(dispatcher, frame, payload, scope) -> dict:
         except ValueError as exc:
             # Owner refusals carry free text; only a fixed code is ever kept.
             raise NativeServiceBlocked("native_memory_mutation_rejected") from exc
+        # Read the effect back in the same writer before sealing it.
+        await _verify_tombstone(db, root_session_id=run.operator_session_id, outcome=outcome)
         value = {"record_ref": outcome["memory_id"], "receipt_ref": outcome["tombstone_id"]}
         result = succeeded(method, value)
         # Ids only: the forget result holds no private text, so a plain digest
@@ -219,10 +221,22 @@ async def dispatch_memory_mutation(dispatcher, frame, payload, scope) -> dict:
         receipt = checkpoint_receipt(RESULT_CHECKPOINT, {"method": method, "result_digest": result_digest,
                                                          "effect_committed": True, "inference": "none"},
                                      run.fencing_token)
+        # The job runtime settles a job only on a verified readback receipt. The
+        # effect is local and already read back above, so the receipt is
+        # resolved (never an unsafe or unknown external effect), as for #1018.
+        now = datetime.now(timezone.utc).isoformat()
+        readback = {"effect_id": "cordis-memory:" + run.run_identity, "receipt_kind": "readback",
+                    "effect_type": "cordis_memory_" + method.split(".")[1].lower(), "status": "succeeded",
+                    "target_path": "memory-tombstone:" + outcome["tombstone_id"], "content_sha256": result_digest,
+                    "target_digest": result_digest, "verified_at": now, "recorded_at": now,
+                    "readback_id": "cordis-memory-readback:" + run.run_identity, "reconciled": True,
+                    "reconciliation_status": "resolved", "fencing_token": run.fencing_token,
+                    "details": {"verified": True, "inference": "none"}}
         # The composition SQL predicates ride in this CAS, in the effect's writer.
         await cas_run(db, run, checkpoint_context_json=_canonical(context),
                       checkpoint_receipts_json=_append_receipt(run.checkpoint_receipts_json, receipt,
-                                                               key="checkpoint_id"))
+                                                               key="checkpoint_id"),
+                      effect_receipts_json=_append_receipt(run.effect_receipts_json, readback, key="effect_id"))
         await db.commit()
     # Post-commit: retrieval caches never outlive a committed tombstone.
     from src.memory.snapshots import invalidate_bounded_guardian_snapshot_cache
@@ -246,12 +260,16 @@ async def effect_committed(jobs, job_id: str) -> bool:
 
 async def _readback(db, run) -> dict:
     """The canonical rows still show exactly the sealed effect."""
-    from src.db.models import Memory, MemoryStatus, MemoryTombstone
-    from src.memory.repository import _CANONICAL_MEMORY_DELETE_CONTENT
     sealed = _sealed(run)
     if sealed is None:
         raise NativeServiceBlocked("native_memory_readback_mismatch")
-    outcome = sealed["outcome"]
+    await _verify_tombstone(db, root_session_id=run.operator_session_id, outcome=sealed["outcome"])
+    return sealed
+
+
+async def _verify_tombstone(db, *, root_session_id: str, outcome: dict) -> None:
+    from src.db.models import Memory, MemoryStatus, MemoryTombstone
+    from src.memory.repository import _CANONICAL_MEMORY_DELETE_CONTENT
     tombstone = (await db.execute(select(MemoryTombstone).where(
         MemoryTombstone.memory_id == outcome["memory_id"]).execution_options(populate_existing=True))).scalars().first()
     memory = (await db.execute(select(Memory).where(Memory.id == outcome["memory_id"])
@@ -261,13 +279,12 @@ async def _readback(db, run) -> dict:
     except (TypeError, ValueError):
         metadata = {}
     if (tombstone is None or tombstone.id != outcome["tombstone_id"] or memory is None
-            or memory.source_session_id != run.operator_session_id
+            or memory.source_session_id != root_session_id
             or memory.status != MemoryStatus.archived
             or memory.content != _CANONICAL_MEMORY_DELETE_CONTENT
             or memory.summary != _CANONICAL_MEMORY_DELETE_CONTENT
             or not isinstance(metadata, dict) or metadata.get("canonical_tombstone_id") != tombstone.id):
         raise NativeServiceBlocked("native_memory_readback_mismatch")
-    return sealed
 
 
 async def _purge_derived_vectors(owner_session_id: str) -> str:

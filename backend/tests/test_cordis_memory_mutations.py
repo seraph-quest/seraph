@@ -321,7 +321,13 @@ async def test_forget_journey_seals_receipt_audit_and_tombstone_in_one_crossing(
     receipts = [item for item in job["checkpoints"] if item["checkpoint_id"] == RESULT_CHECKPOINT]
     assert len(receipts) == 1 and receipts[0]["payload"] == {
         "method": FORGET, "result_digest": sealed["result_digest"], "effect_committed": True, "inference": "none"}
-    assert json.loads(run.effect_receipts_json or "[]") == []
+    # The one effect receipt is the in-writer readback, resolved: never an
+    # unknown external effect for recovery.
+    [readback] = json.loads(run.effect_receipts_json)
+    assert readback["receipt_kind"] == "readback" and readback["status"] == "succeeded"
+    assert readback["reconciled"] is True and readback["details"] == {"verified": True, "inference": "none"}
+    assert readback["target_path"] == "memory-tombstone:" + tombstone.id
+    assert readback["target_digest"] == sealed["result_digest"]
     # The tombstone and redaction, by the canonical owner.
     memory = await _memory(memory_id)
     assert memory.status == MemoryStatus.archived

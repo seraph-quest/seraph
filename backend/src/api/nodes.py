@@ -257,7 +257,12 @@ def _require_coach_pairing_operator(
     if coach_active:
         with _journal_errors():
             coach_seam.journal()
+    from src.auth.coach_phone import CoachPhoneOperator
+
     operator = getattr(request.state, "operator", None)
+    if isinstance(operator, CoachPhoneOperator):
+        # A phone never lists, pairs or revokes phones; only the cockpit does.
+        raise HTTPException(status_code=403, detail={"code": "coach_phone_scope_forbidden"})
     if not isinstance(operator, AuthenticatedOperator):
         raise HTTPException(status_code=401, detail={"code": "authentication_required"})
     return operator

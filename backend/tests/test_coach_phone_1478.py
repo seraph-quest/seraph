@@ -404,9 +404,6 @@ async def _end_root_by_elapsed_time(session_id: str) -> None:
 
 
 async def test_elapsed_time_never_ends_a_phone_pairing(coach_owners, monkeypatch, tmp_path):
-    import hashlib
-    from datetime import UTC, datetime
-
     from src.db.engine import get_session
     from src.db.models import OperatorSession
 
@@ -434,13 +431,7 @@ async def test_elapsed_time_never_ends_a_phone_pairing(coach_owners, monkeypatch
 
             # A later login of the same operator sees the pairing and can revoke it.
             token = "coach-test-token-relogin"
-            async with get_session() as db:
-                db.add(OperatorSession(
-                    operator_identity_id=operator.operator_identity_id,
-                    token_hash=hashlib.sha256(token.encode()).hexdigest(),
-                    idle_expires_at=datetime(2099, 1, 1, tzinfo=UTC),
-                    absolute_expires_at=datetime(2099, 1, 1, tzinfo=UTC),
-                ))
+            await _later_login(operator, token)
             async with _cockpit(transport, token) as later:
                 listing = await later.get("/api/nodes/pairings/coach-phone")
                 assert listing.status_code == 200, listing.text
@@ -464,8 +455,32 @@ async def test_another_operator_cannot_list_or_revoke_a_phone(coach_owners, monk
             assert (await phone.get("/api/coach/journal/records")).status_code == 200
 
 
-async def test_signing_out_the_pairing_login_ends_the_pairing_with_its_own_code(coach_owners, monkeypatch, tmp_path):
+async def _later_login(operator, token: str):
+    """A new cockpit login of the same operator identity, as signing in again creates."""
+    import hashlib
+    from datetime import UTC, datetime
+
+    from src.auth.service import authenticate_token
+    from src.db.engine import get_session
+    from src.db.models import OperatorSession
+
+    async with get_session() as db:
+        db.add(OperatorSession(
+            operator_identity_id=operator.operator_identity_id,
+            token_hash=hashlib.sha256(token.encode()).hexdigest(),
+            idle_expires_at=datetime(2099, 1, 1, tzinfo=UTC),
+            absolute_expires_at=datetime(2099, 1, 1, tzinfo=UTC),
+        ))
+    return await authenticate_token(token, touch=False)
+
+
+@pytest.mark.parametrize("expired_first", [False, True])
+async def test_signing_out_of_the_cockpit_never_ends_a_phone_pairing(
+    coach_owners, monkeypatch, tmp_path, expired_first,
+):
     from src.auth.service import revoke_session
+    from src.db.engine import get_session
+    from src.db.models import OperatorSession
 
     operator, _ = coach_owners
     _tailnet_settings(monkeypatch, tmp_path)
@@ -475,10 +490,131 @@ async def test_signing_out_the_pairing_login_ends_the_pairing_with_its_own_code(
         async with _phone(transport, pair) as phone:
             assert (await phone.get("/api/coach/journal/records")).status_code == 200
             admitted = await authenticate_coach_phone(pair["pairing_id"], pair["credential"])
+            if expired_first:
+                await _end_root_by_elapsed_time(operator.session_id)
+                assert (await cockpit.get("/api/coach/journal/records")).status_code == 401
             await revoke_session(operator.session_id)
+            assert (await cockpit.get("/api/coach/journal/records")).status_code == 401
+            async with get_session() as db:
+                assert (await db.get(OperatorSession, operator.session_id)).revoked_at is not None
+            # The cockpit is signed out; the phone stays paired and keeps working.
+            records = await phone.get("/api/coach/journal/records")
+            assert records.status_code == 200, records.text
+            assert (await phone.post("/api/coach/journal/activity", json={"exercise": "quiet_room"})).status_code == 200
+            # Work admitted before the sign-out still passes the writer's pairing recheck.
+            assert await coach_seam.journal().list_records(admitted) == []
+
+
+async def test_revoking_the_operator_identity_ends_a_phone_pairing_after_its_login_expired(
+    coach_owners, monkeypatch, tmp_path,
+):
+    from src.auth.ownership import revoke_identity
+
+    operator, _ = coach_owners
+    _tailnet_settings(monkeypatch, tmp_path)
+    transport = ASGITransport(app=serving_app(), client=_TAILNET_PEER)
+    async with _cockpit(transport) as cockpit:
+        pair = (await cockpit.post("/api/nodes/pairings/coach-phone", json={"label": "iPhone"})).json()
+        async with _phone(transport, pair) as phone:
+            await _end_root_by_elapsed_time(operator.session_id)
+            assert (await cockpit.get("/api/coach/journal/records")).status_code == 401
+            assert (await phone.get("/api/coach/journal/records")).status_code == 200
+            admitted = await authenticate_coach_phone(pair["pairing_id"], pair["credential"])
+            await revoke_identity(await _later_login(operator, "coach-test-token-identity"))
             refused = await phone.get("/api/coach/journal/records")
             assert refused.status_code == 401
-            assert refused.json()["detail"]["code"] == "coach_phone_owner_signed_out"
-            # A request admitted just before the sign-out is refused inside the writer.
-            with pytest.raises(AuthFailure, match="coach_phone_owner_signed_out"):
+            assert refused.json()["detail"]["code"] == "coach_phone_owner_revoked"
+            with pytest.raises(AuthFailure, match="coach_phone_owner_revoked"):
                 await coach_seam.journal().list_records(admitted)
+
+
+async def test_changing_the_sign_in_secret_ends_a_phone_pairing(coach_owners, monkeypatch, tmp_path):
+    from src.extensions.state import extension_state_entry
+
+    _tailnet_settings(monkeypatch, tmp_path)
+    transport = ASGITransport(app=serving_app(), client=_TAILNET_PEER)
+    async with _cockpit(transport) as cockpit:
+        pair = (await cockpit.post("/api/nodes/pairings/coach-phone", json={"label": "iPhone"})).json()
+        payload = load_extension_state_payload()
+        entry = extension_state_entry(payload, "seraph.coach-phone", create=False)["node_pairings"]
+        stored = next(item for item in entry.values() if item.get("pairing_id") == pair["pairing_id"])
+        # Saved once, with its owner identity and a keyed digest (never the secret itself).
+        assert stored["owner_identity_id"] and len(stored["owner_sign_in_digest"]) == 64
+        assert "fixture-only" not in json.dumps(payload)
+        async with _phone(transport, pair) as phone:
+            assert (await phone.get("/api/coach/journal/records")).status_code == 200
+            admitted = await authenticate_coach_phone(pair["pairing_id"], pair["credential"])
+            monkeypatch.setattr(settings, "operator_auth_secret", "fixture-only-changed")
+            refused = await phone.get("/api/coach/journal/records")
+            assert refused.status_code == 401
+            assert refused.json()["detail"]["code"] == "coach_phone_sign_in_changed"
+            with pytest.raises(AuthFailure, match="coach_phone_sign_in_changed"):
+                await coach_seam.journal().list_records(admitted)
+            # The cockpit login is not tied to the secret's digest and still lists the phone.
+            assert [item["pairing_id"] for item in (await cockpit.get("/api/nodes/pairings/coach-phone")).json()[
+                "pairings"]] == [pair["pairing_id"]]
+
+
+async def test_a_phone_turns_authority_survives_the_login_ending_only_with_its_proof(
+    coach_owners, monkeypatch, tmp_path,
+):
+    """M1: every native step rechecks the phone proof the turn's declared authority carries."""
+    from types import SimpleNamespace
+
+    from fastapi import HTTPException
+    from starlette.responses import Response
+
+    from src.api.nodes import _require_coach_pairing_operator
+    from src.auth.coach_phone import coach_phone_authority
+    from src.auth.ownership import _current_root, reauthenticate_operator
+    from src.db.engine import get_session
+    from src.runtime_plugins.agent_turns import TurnBlocked, _token_bound
+    from src.runtime_plugins.dispatch import NativeServiceBlocked, current_operator_root
+
+    operator, _ = coach_owners
+    _tailnet_settings(monkeypatch, tmp_path)
+    transport = ASGITransport(app=serving_app(), client=_TAILNET_PEER)
+    async with _cockpit(transport) as cockpit:
+        pair = (await cockpit.post("/api/nodes/pairings/coach-phone", json={"label": "iPhone"})).json()
+        admitted = await authenticate_coach_phone(pair["pairing_id"], pair["credential"])
+        grants = sorted(str(getattr(grant, "value", grant)) for grant in admitted.principal.grants)
+        base = {"principal": admitted.principal.principal_id, "owner_kind": "user",
+                "session_id": admitted.session_id, "grants": grants}
+        phone_authority = {**base, **coach_phone_authority(admitted)}
+        assert set(phone_authority["coach_phone"]) == {"pairing_id", "generation", "credential_ref", "vault_binding"}
+        # A browser operator never carries a proof.
+        assert coach_phone_authority(operator) == {}
+        run = SimpleNamespace(owner_principal_id=admitted.principal.principal_id,
+                              operator_session_id=admitted.session_id, session_id=admitted.session_id)
+
+        await _end_root_by_elapsed_time(operator.session_id)
+        assert (await cockpit.get("/api/coach/journal/records")).status_code == 401
+        async with get_session() as db:
+            # The phone turn's start and each native step pass on the proof alone...
+            await current_operator_root(db, run, phone_authority)
+            await _current_root(db, admitted)
+            assert (await reauthenticate_operator(db, admitted)).session_id == admitted.session_id
+            # ...while the same authority without it (a browser turn) is refused.
+            with pytest.raises(NativeServiceBlocked, match="native_original_root_inactive"):
+                await current_operator_root(db, run, base)
+            forged = {**phone_authority, "coach_phone": {**phone_authority["coach_phone"], "generation": 99}}
+            with pytest.raises(NativeServiceBlocked, match="native_original_root_inactive"):
+                await current_operator_root(db, run, forged)
+            with pytest.raises(AuthFailure):
+                await _current_root(db, operator)
+        assert await _token_bound(admitted) is admitted
+        with pytest.raises(TurnBlocked, match="native_original_root_inactive"):
+            await _token_bound(operator)
+        # A phone operator can never manage phone pairings, even past the route list.
+        request = SimpleNamespace(state=SimpleNamespace(operator=admitted))
+        with pytest.raises(HTTPException) as denied:
+            _require_coach_pairing_operator(request, Response())
+        assert denied.value.status_code == 403
+
+        later = await _later_login(operator, "coach-test-token-turn")
+        async with _cockpit(transport, "coach-test-token-turn") as relogin:
+            assert (await relogin.post(f"/api/nodes/pairings/coach-phone/{pair['pairing_id']}/revoke")).status_code == 200
+        assert later.operator_identity_id == operator.operator_identity_id
+        async with get_session() as db:
+            with pytest.raises(NativeServiceBlocked, match="native_original_root_inactive"):
+                await current_operator_root(db, run, phone_authority)

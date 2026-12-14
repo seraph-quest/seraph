@@ -493,7 +493,20 @@ async def memory_revocation_revision(db) -> str:
 
 async def _token_bound(operator):
     """A WS operator is re-authenticated by session id each message; bind it to that
-    session's current token so every Root check below is the exact REST check."""
+    session's current token so every Root check below is the exact REST check.
+
+    A Coach phone (#1478) has no browser token: its pairing proof is rechecked
+    instead, and its login's sign-out or expiry is never read."""
+    from src.auth.coach_phone import CoachPhoneOperator, require_current_coach_phone_owner
+    from src.auth.service import AuthFailure
+    if isinstance(operator, CoachPhoneOperator):
+        from src.db.engine import get_session
+        try:
+            async with get_session() as db:
+                await require_current_coach_phone_owner(db, operator)
+        except AuthFailure as exc:
+            raise TurnBlocked("native_original_root_inactive") from exc
+        return operator
     if getattr(operator, "_token_hash", None):
         return operator
     from dataclasses import replace
@@ -558,8 +571,7 @@ class CordisTurn:
         A replayed ingress returns ``(None, True)``: the original turn is never re-run.
         """
         from config.settings import settings
-        from src.auth.ownership import _current_root
-        from src.auth.service import authenticate_principal
+        from src.auth.ownership import _current_root, reauthenticate_operator
         from src.db.engine import get_session
         from src.workflows.job_runtime import DurableJobIdentity, DurableJobSpec
         from .bridge import cordis_host
@@ -576,6 +588,9 @@ class CordisTurn:
             raise TurnBlocked("coach_turn_request_not_bound")
         if not host.admitting or host.reviewed is None:
             raise TurnBlocked("agent_turn_host_unavailable")
+        from src.auth.coach_phone import CoachPhoneOperator, coach_phone_authority
+        if isinstance(operator, CoachPhoneOperator) and profile != "coach":
+            raise TurnBlocked("coach_phone_scope_forbidden")
         operator = await _token_bound(operator)
         from src.agent.presets import PROFILE_PRESETS, preset_max_steps
         # With delegation on, the chat agent is the orchestrator (#1020 PR2): its own preset.
@@ -604,9 +619,10 @@ class CordisTurn:
                     await _current_root(db, operator)
                 except AuthFailure as exc:
                     raise TurnBlocked("native_original_root_inactive") from exc
-                current = await authenticate_principal(
-                    operator.principal.principal_id, db=db, elapsed_exempt=getattr(operator, "root_elapsed_exempt", False),
-                )
+                try:
+                    current = await reauthenticate_operator(db, operator)
+                except AuthFailure as exc:
+                    raise TurnBlocked("native_original_root_inactive") from exc
                 if current.session_id != operator.session_id or _grants(current.principal) != _grants(operator.principal):
                     raise TurnBlocked("native_original_policy_changed")
                 if coach:
@@ -627,7 +643,10 @@ class CordisTurn:
         except CompositionBindingError as exc:
             raise TurnBlocked(exc.reason_code) from exc
         authority = {"principal": operator.principal.principal_id, "owner_kind": "user",
-                     "session_id": operator.session_id, "grants": _grants(current.principal)}
+                     "session_id": operator.session_id, "grants": _grants(current.principal),
+                     # A Coach phone's pairing proof (#1478): the digest covers it, and every
+                     # native step rechecks it in place of the login's sign-out and expiry.
+                     **coach_phone_authority(operator)}
         spec = DurableJobSpec(
             identity=DurableJobIdentity(job_id=job_id, owner_kind="user", owner_principal_id=operator.principal.principal_id,
                                         job_kind=TURN_JOB_KIND, capability_version="1",
@@ -1108,7 +1127,7 @@ class CordisTurn:
                            "parent_turn": self.job_id}
         authority = {"principal": self.operator.principal.principal_id, "owner_kind": "user",
                      "session_id": self.operator.session_id, "grants": _grants(self.operator.principal),
-                     "parent_job_id": self.job_id}
+                     "parent_job_id": self.job_id, **coach_phone_authority(self.operator)}
         spec = DurableJobSpec(
             identity=DurableJobIdentity(job_id=job_id, owner_kind="user",
                                         owner_principal_id=self.operator.principal.principal_id,

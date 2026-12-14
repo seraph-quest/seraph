@@ -45,8 +45,8 @@ async def admit_service_job(*, operator, origin_method: str, native_branch: str,
                             deadline_at: datetime | None = None,
                             admission_authority_check=None) -> tuple[dict, bool]:
     """Admit one Cordis-bound job; returns (job, replayed)."""
-    from src.auth.ownership import _current_root
-    from src.auth.service import authenticate_principal
+    from src.auth.coach_phone import CoachPhoneOperator, coach_phone_authority
+    from src.auth.ownership import _current_root, reauthenticate_operator
     from src.db.engine import get_session
     from src.db.models import WorkflowRunState
     from src.workflows.job_runtime import DurableJobIdempotencyConflict, DurableJobIdentity, DurableJobSpec
@@ -87,11 +87,14 @@ async def admit_service_job(*, operator, origin_method: str, native_branch: str,
         job_kind = DELEGATION_STEP_JOB_KIND
     else:
         raise NativeServiceBlocked("native_branch_unsupported")
+    if isinstance(operator, CoachPhoneOperator) and native_branch != "coach_turn":
+        # A Coach phone pairing (#1478) admits only its own Coach turn's steps.
+        raise NativeServiceBlocked("coach_phone_scope_forbidden")
     job_id = "cordis-svc:" + _digest({"root": operator.session_id, "kind": job_kind, "key": idempotency_key})
     for attempt in range(2):
         async with get_session() as db:
             await _current_root(db, operator)
-            current = await authenticate_principal(operator.principal.principal_id, db=db)
+            current = await reauthenticate_operator(db, operator)
             if current.session_id != operator.session_id or _grants(current.principal) != _grants(operator.principal):
                 raise NativeServiceBlocked("native_original_policy_changed")
             binding = await bind_invocation(db, method=origin_method, native_branch=native_branch,
@@ -105,7 +108,9 @@ async def admit_service_job(*, operator, origin_method: str, native_branch: str,
                 # An exact retry carries the original cutoff; it never renews it.
                 deadline = prior.deadline_at.replace(tzinfo=prior.deadline_at.tzinfo or timezone.utc)
         authority = {"principal": operator.principal.principal_id, "owner_kind": "user",
-                     "session_id": operator.session_id, "grants": _grants(current.principal)}
+                     "session_id": operator.session_id, "grants": _grants(current.principal),
+                     # A Coach phone's pairing proof (#1478), rechecked in place of its login at every step.
+                     **coach_phone_authority(operator)}
         if extra_authority:
             if native_branch != "governed" or set(extra_authority) != {"adapter_scope"}:
                 raise NativeServiceBlocked("native_authority_extension_invalid")

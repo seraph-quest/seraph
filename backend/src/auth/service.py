@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import ClassVar
 from datetime import datetime, timedelta, timezone
 import base64
 import re
@@ -19,7 +18,7 @@ from sqlalchemy.exc import OperationalError
 
 from config.settings import settings
 from src.db.engine import bound_lock_wait, get_session, is_database_locked
-from src.db.models import OperatorIdentity, OperatorSession
+from src.db.models import OperatorSession
 from src.security.trust_contract import AuthorityGrant, PrincipalType, TrustPrincipal
 
 
@@ -43,10 +42,6 @@ class AuthenticatedOperator:
     ownership_recovery_action: str | None = field(default=None, compare=False)
     operator_identity_id: str | None = field(default=None, compare=False)
     _continuity_token: str | None = field(default=None, repr=False, compare=False)
-    # A paired Coach phone (#1478) acts on its root login until a real change
-    # ends it (revocation, sign-out, a revoked identity), never because the
-    # browser login idled out or reached its absolute age.
-    root_elapsed_exempt: ClassVar[bool] = False
 
 
 _OWNERSHIP_STABLE = "stable"
@@ -944,7 +939,7 @@ async def drop_ended_login_secret_refs() -> None:
             revoke_owner_secret_refs(principal_id)
 
 
-async def authenticate_principal(principal_id: str, *, db=None, elapsed_exempt: bool = False) -> AuthenticatedOperator:
+async def authenticate_principal(principal_id: str, *, db=None) -> AuthenticatedOperator:
     """Recheck server-bound device authority without adopting role metadata.
 
     Device credentials are separate ingress proofs. They may act only while
@@ -954,41 +949,17 @@ async def authenticate_principal(principal_id: str, *, db=None, elapsed_exempt: 
         return test_bypass_operator()
     if db is None:
         async with get_session() as session:
-            return await authenticate_principal(principal_id, db=session, elapsed_exempt=elapsed_exempt)
+            return await authenticate_principal(principal_id, db=session)
     record = (await db.execute(select(OperatorSession).where(
         OperatorSession.principal_id == principal_id,
         OperatorSession.is_bearer_tombstone.is_(False),
     ).execution_options(populate_existing=True))).scalar_one_or_none()
     now = datetime.now(timezone.utc)
-    if record is None:
-        raise AuthFailure('session_revoked')
-    if elapsed_exempt:
-        # Only for a paired Coach phone (#1478): elapsed time alone never ends
-        # its pairing. A sign-out or a revoked identity still does.
-        if record.revoked_at is not None and not root_ended_by_elapsed_time(record):
-            raise AuthFailure('session_revoked')
-        identity = await db.get(OperatorIdentity, record.operator_identity_id) if record.operator_identity_id else None
-        if identity is None or identity.revoked_at is not None:
-            raise AuthFailure('session_revoked')
-    elif record.revoked_at is not None or now >= _aware(record.idle_expires_at) or now >= _aware(record.absolute_expires_at):
+    if record is None or record.revoked_at is not None or now >= _aware(record.idle_expires_at) or now >= _aware(record.absolute_expires_at):
         raise AuthFailure('session_revoked')
     if _is_local_root(record) and not local_no_login_active():
         raise AuthFailure('session_revoked')
     return await _operator_from_record(db, record)
-
-
-def root_ended_by_elapsed_time(record: OperatorSession) -> bool:
-    """Whether a root login's revocation is only its expiry being recorded.
-
-    A browser request on an expired login records the expiry as ``revoked_at``
-    (``_find_token_record``, ``_find_session_record``). That instant is at or
-    after the earlier expiry; a sign-out or identity revocation of a live login
-    happens before it. A paired Coach phone (#1478) treats only the latter as
-    an end, and separately requires a live operator identity.
-    """
-    if record.revoked_at is None:
-        return False
-    return _aware(record.revoked_at) >= min(_aware(record.idle_expires_at), _aware(record.absolute_expires_at))
 
 
 def _is_local_root(record: OperatorSession) -> bool:

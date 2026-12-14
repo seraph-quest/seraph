@@ -388,8 +388,13 @@ async def create_pairing(
     data_purpose: str = "screen_capture",
     policy: NodePairingPolicy | None = None,
     expected_revision: int | None = None,
+    owner_binding: dict[str, str] | None = None,
 ) -> tuple[dict[str, Any], str, int]:
-    """Pair an edge and return its one-time raw credential to the caller."""
+    """Pair an edge and return its one-time raw credential to the caller.
+
+    ``owner_binding`` adds caller-owned fields to the entry before its only
+    save, so a pairing is never persisted without them.
+    """
 
     _, current = current_pairing(payload, extension_id=extension_id, reference=reference, name=name)
     effective_policy = policy or NodePairingPolicy()
@@ -427,6 +432,10 @@ async def create_pairing(
     )
     entry["credential_owner_scope_version"] = "owner-v1"
     entry["credential_vault_key"] = key
+    if owner_binding:
+        if any(name in entry for name in owner_binding):
+            raise ValueError("pairing_owner_binding_conflict")
+        entry.update(owner_binding)
     set_node_adapter_pairing_entry(
         payload,
         extension_id=extension_id,

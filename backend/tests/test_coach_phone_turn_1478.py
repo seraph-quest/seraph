@@ -8,9 +8,10 @@ import json
 from pathlib import Path
 
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy import select
 
 from config.settings import settings
-from src.auth.coach_phone import pair_coach_phone
+from src.auth.coach_phone import authenticate_coach_phone, pair_coach_phone
 from src.auth.ownership import enroll
 from src.auth.service import authenticate_token, create_session
 from src.model_fabric.remote_inference_admission import RemoteInferenceAdmissionBroker
@@ -27,6 +28,20 @@ from tests.test_own_server_verticals import own_server_text_slot
 
 _HOST = "seraph.example.ts.net"
 _ORIGIN = f"https://{_HOST}"
+
+
+async def _end_login_by_elapsed_time(session_id: str) -> None:
+    """Put the pairing's cockpit login past its idle and absolute expiry (auth reads the wall clock)."""
+    from datetime import UTC, datetime
+
+    from src.db.engine import get_session
+    from src.db.models import OperatorSession
+
+    async with get_session() as db:
+        root = await db.get(OperatorSession, session_id)
+        root.idle_expires_at = datetime(2000, 1, 1, tzinfo=UTC)
+        root.absolute_expires_at = datetime(2000, 1, 2, tzinfo=UTC)
+        db.add(root)
 
 
 @needs_cordis
@@ -80,15 +95,29 @@ async def test_paired_phone_runs_and_confirms_a_private_coach_turn(
                 assert seam.evaluate() is None, seam.status()
                 pair = await pair_coach_phone(operator, "iPhone")
                 transport = ASGITransport(app=serving_app(), client=("100.72.0.10", 12000))
+                command = {
+                    "thread_id": "phone-thread", "message_id": "phone-first", "expected_revision": 0,
+                    "text": "When the train is late, I will call ahead.",
+                }
+                # The cockpit login that paired the phone expires, and the browser's next
+                # request writes that expiry back to the login row. A browser turn is refused.
+                await _end_login_by_elapsed_time(operator.session_id)
+                async with AsyncClient(transport=transport, base_url=_ORIGIN, headers={"origin": _ORIGIN},
+                                       cookies={settings.operator_auth_cookie_name: token}) as cockpit:
+                    browser = await cockpit.post("/api/coach/conversation/turns", json=command)
+                    assert browser.status_code == 401, browser.text
+                    assert (await cockpit.post("/api/coach/conversation/turns", json=command)).status_code == 401
+                from src.db.engine import get_session
+                from src.db.models import OperatorSession, WorkflowRunState
+                async with get_session() as db:
+                    assert (await db.get(OperatorSession, operator.session_id)).revoked_at is not None
+                assert server.requests == []
                 async with AsyncClient(transport=transport, base_url=_ORIGIN, headers={
                     "x-seraph-coach-pairing": pair["pairing_id"], "authorization": f"Bearer {pair['credential']}",
                 }) as phone:
                     status = await phone.get("/api/coach/conversation/status")
                     assert status.json() == {"available": True, "reason": None, "privacy": "own_server"}, status.text
-                    command = {
-                        "thread_id": "phone-thread", "message_id": "phone-first", "expected_revision": 0,
-                        "text": "When the train is late, I will call ahead.",
-                    }
+                    # The phone's turn runs on its pairing proof: its start and every native step.
                     response = await phone.post("/api/coach/conversation/turns", json=command)
                     assert response.status_code == 200, response.text
                     result = response.json()
@@ -109,7 +138,8 @@ async def test_paired_phone_runs_and_confirms_a_private_coach_turn(
                     assert thread.status_code == 200 and thread.headers["x-coach-thread-revision"] == "1"
                     # The phone's turn and draft are the operator's own Coach data, and the
                     # phone sees the draft it can keep.
-                    drafts = await seam.journal().list_records(operator, drafts_only=True)
+                    phone_operator = await authenticate_coach_phone(pair["pairing_id"], pair["credential"])
+                    drafts = await seam.journal().list_records(phone_operator, drafts_only=True)
                     assert [view.record.id for view in drafts] == [record["id"]]
                     listed = await phone.get("/api/coach/journal/records", params={"drafts_only": "true"})
                     assert [view["record"]["id"] for view in listed.json()] == [record["id"]]
@@ -118,6 +148,14 @@ async def test_paired_phone_runs_and_confirms_a_private_coach_turn(
                         json={"revision": listed.json()[0]["revision"]},
                     )
                     assert kept.status_code == 200 and kept.json()["confirmed"] == 1, kept.text
+                    # Every job of the phone turn (the turn and its sequencer steps) carries the proof.
+                    async with get_session() as db:
+                        runs = (await db.execute(select(WorkflowRunState).where(
+                            WorkflowRunState.owner_principal_id == operator.principal.principal_id))).scalars().all()
+                    authorities = [json.loads(run.declared_authority_json or "{}") for run in runs
+                                   if run.run_identity.startswith(("cordis-turn:", "cordis-svc:"))]
+                    assert authorities and all(
+                        item.get("coach_phone", {}).get("pairing_id") == pair["pairing_id"] for item in authorities)
                     # A general route stays closed to the same pairing.
                     assert (await phone.get("/api/sessions")).status_code == 403
             finally:

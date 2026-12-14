@@ -280,7 +280,8 @@ def _auth_failure_response(path: str, code: str, *, status_code: int) -> JSONRes
 _AUTH_FAILURE_UNAUTHENTICATED = {
     "authentication_required", "invalid_token", "ownership_proof_invalid",
     "session_expired", "session_revoked", "session_unavailable",
-    "coach_phone_pairing_revoked", "coach_phone_pairing_invalid", "coach_phone_owner_signed_out",
+    "coach_phone_pairing_revoked", "coach_phone_pairing_invalid", "coach_phone_owner_revoked",
+    "coach_phone_sign_in_changed",
 }
 _AUTH_FAILURE_FORBIDDEN = {
     "legacy_ownership_unproved", "mutation_origin_required", "ownership_proof_required",

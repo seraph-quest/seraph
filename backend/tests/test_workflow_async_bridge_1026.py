@@ -42,7 +42,7 @@ async def test_the_workflow_async_bridge_runs_on_a_tracked_thread_in_the_callers
 
 
 @pytest.mark.asyncio
-async def test_the_bridge_still_raises_the_coroutines_error(monkeypatch):
+async def test_the_bridge_still_raises_the_coroutines_error():
     async def failing():
         raise LookupError("workflow row missing")
 

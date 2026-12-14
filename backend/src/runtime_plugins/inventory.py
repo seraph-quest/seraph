@@ -711,10 +711,13 @@ GAPS: tuple[Gap, ...] = ()
 _BOOTSTRAP = "ADR-036 §1 composition bootstrap: "
 _BRIDGE = "per-call ThreadPoolExecutor(max_workers=1) bridge from a sync tool host to asyncio.run"
 EXCLUSIONS: tuple[Exclusion, ...] = (
-    # #1327: shared, not owned by the browser seam.
+    # #1327: shared, not owned by the browser seam. #1026: pinned to the process, never shut down at a
+    # composition's exit: a running getaddrinfo cannot be cancelled, a later composition in the same process
+    # (tests, the harness command) reuses the lane, and concurrent.futures joins its workers at interpreter exit.
     *_excluded("utility", {
-        "src.browser.pinned_transport:<module>": ("thread", "shared process-lifetime two-slot DNS/site-policy lane used "
-                                                   "by browser and research fetches; no seam owns or gates it"),
+        "src.browser.pinned_transport:<module>": ("thread", "process-pinned two-slot DNS/site-policy lane shared by "
+                                                   "browser and research fetches; no seam owns it and no "
+                                                   "composition stops it (joined at interpreter exit)"),
     }),
     *_excluded("bootstrap", {
         # #1211 PR B: the managed supervisor runs the plugin tree; the worker's host only opens sessions on its channel.

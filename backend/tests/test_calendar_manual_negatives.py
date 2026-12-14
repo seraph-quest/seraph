@@ -464,7 +464,9 @@ async def test_calendar_real_vertical_model_timeout_keeps_root_liability_without
         # only then does the dispatcher's 1 s model wait expire (#1247).
         await ctx.model_reached.wait(task=admission)
         assert ctx.model_reached.is_set(), await admission
-        assert await timers_pending(fake_clock, what="the dispatcher parks on its model wait") == [1.0]
+        # The dispatcher's 1 s model wait, and the parked NEAR request's own
+        # 30 s slot timeout (the NEAR TEE route since #1484), which must not fire first.
+        assert sorted(await timers_pending(fake_clock, what="the dispatcher parks on its model wait")) == [1.0, 30.0]
         fake_clock.advance(1)
         result = await within(admission, what="the timed-out admission returns")
         # The model is still parked, so the dispatcher must own its late

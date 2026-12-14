@@ -1797,7 +1797,8 @@ recognises, not every line of runtime code.
   `asyncio.TaskGroup` forms, and `track_task` (a repository's `create_task`
   method is not one);
 - `thread`: `threading.Thread`/`Timer`, `concurrent.futures.ThreadPoolExecutor`,
-  `asyncio.to_thread` and any `.run_in_executor(...)`;
+  `asyncio.to_thread`, the tracked `run_in_tracked_thread`/`start_tracked_thread`
+  and any `.run_in_executor(...)`;
 - `subprocess`: exactly `subprocess.Popen`/`run`/`call`/`check_call`/
   `check_output`/`getoutput`/`getstatusoutput`,
   `asyncio.create_subprocess_exec`/`create_subprocess_shell`, `os.system`/
@@ -1809,7 +1810,22 @@ recognises, not every line of runtime code.
   `.add_signal_handler(...)`;
 - `lifespan_step`: a step call in the `src.app` lifespan functions, keyed
   `<function>[step=<callee>]`, plus `@app.on_event` handlers and
-  `add_event_handler` calls.
+  `add_event_handler` calls;
+- `composition` (#1026): a `compose_application(...)` or `TestClient(...)` call,
+  or an assignment to `.lifespan_context`. Only the two serving entries and the
+  eval harness's test helper have one.
+
+**One composition per process (#1026).** `compose_application` refuses with
+`composition_already_running` while a provider worker is attached, before it
+touches anything. The eval harness's entry points (`run_benchmark_suites`,
+`run_runtime_evals`) refuse with `benchmark_proof_offline_only` while a
+composition is live, so no operator benchmark route runs harness scenarios in
+the serving backend: `/api/operator/benchmark-proof` returns the cockpit's shape
+from the static suite catalogue with that posture and the offline command, and
+the other benchmark routes answer a typed 409. The scan also refuses an import
+of a `test_helper` row's symbol from other `backend/src` code, and an import of
+the harness except through `run_benchmark_suites`, whose first statement must
+be the refusal.
 
 Names resolve through each module's imports, so `import subprocess as sp`,
 `from subprocess import run` and `from concurrent import futures` reach the same

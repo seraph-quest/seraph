@@ -202,30 +202,16 @@ async def _configure_model_route(async_db, monkeypatch, tmp_path):
     monkeypatch.setattr(settings, "operator_auth_secret", "mail-reply-vertical-auth")
     monkeypatch.setattr(settings, "operator_auth_secret_hash", "")
     from src.model_fabric.remote_inference_admission import RemoteInferenceAdmissionBroker
-    from tests.near_tee_support import prepare_near_tee_vertical, scripted_near_gateway
+    from tests.near_tee_support import prepare_scripted_near_text_route
 
     broker = RemoteInferenceAdmissionBroker(durable_accounting=True)
     use_inference_broker(monkeypatch, broker)
-
-    def unexpected(_body):
-        raise AssertionError("unexpected NEAR completion: no mail answer scripted")
-
-    gateway = scripted_near_gateway(lambda body: gateway.script(body))
-    gateway.script = unexpected
-    return await prepare_near_tee_vertical(monkeypatch, jobs=DurableJobRepository(), near=gateway)
+    return await prepare_scripted_near_text_route(monkeypatch, jobs=DurableJobRepository())
 
 
 def _route_model(near, governed_transport) -> None:
-    """Answer the next NEAR completion through ``governed_transport(body=...)``.
-
-    The transport sees the exact NEAR request body (as it saw the governed
-    request body before) and returns ``(response, raw)``; its message content
-    becomes the NEAR answer. Raising fails the request, as before.
-    """
-    def answer(body):
-        response, _raw = governed_transport(body=body)
-        return response.choices[0].message.content
-    near.script = answer
+    from tests.near_tee_support import route_governed_transport
+    route_governed_transport(near, governed_transport)
 
 
 def _reply_body(key: str) -> dict[str, object]:

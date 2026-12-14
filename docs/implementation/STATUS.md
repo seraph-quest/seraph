@@ -391,14 +391,19 @@ macOS and later typed-service/research migration are not proven by it.
 
 The **Cordis typed service bridge core** from
 [#1007](https://github.com/seraph-quest/seraph/issues/1007) is **Partial**: the
-fourteen typed services and 34-method closed inventory exist as forwarding-only
+seventeen typed services and 37-method closed inventory exist as forwarding-only
 providers, with per-domain `RuntimeCompositionState` ownership epochs fencing
-Cordis-bound jobs. Fourteen methods have native Python owners (authority, goal
-read, task admission/inspection/checkpoint/cancel, the four metadata reads and
-the read-artifact-audit journey with explicit `no_learning`); the other twenty,
-including inference, Memory mutations, research, conversation/agent-loop,
-scheduler and bound adapters, return typed `blocked` results. Memory
-composition-snapshot accounting is not shipped. See the
+Cordis-bound jobs. Eighteen methods have native Python owners: authority, goal
+read, task admission/inspection/checkpoint/cancel, the four metadata reads, the
+read-artifact-audit journey with explicit `no_learning`, the three #1018
+governed methods (bound adapters fail closed), and, since
+[#1064](https://github.com/seraph-quest/seraph/issues/1064) S1, `memory.forget`.
+That forget is an operator-admitted, irreversible canonical tombstone sealed
+with its receipt and audit row in one transaction, with no production caller
+yet (the cockpit routes stay native). The other nineteen, including
+`memory.propose` and `memory.applyReviewed`, research, conversation/agent-loop
+and scheduler, return typed `blocked` results. Memory composition-snapshot
+accounting is not shipped. See the
 [guide section](./12-current-app-guide.md#cordis-typed-service-bridge-1007).
 
 **Cordis governed capabilities and inference** from

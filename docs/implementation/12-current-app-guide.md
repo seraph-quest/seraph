@@ -220,9 +220,40 @@ the value Python builds from the durable job row, including the checkpoint
 receipt's recorded revision); any difference blocks the job with
 `native_child_result_mismatch`, and only Python-owned values are returned. An
 exact retry reuses the same job and never re-executes; an interrupted stage
-stays visibly unresolved as an `intent` effect. All other methods (`tasks.settle`,
+stays visibly unresolved as an `intent` effect.
+
+`memory.forget` has a Python owner since #1064 (slice S1):
+`runtime_plugins.memory_mutations.execute_memory_mutation`, with no production
+caller yet; the cockpit forget, archive and delete routes stay native (ADR-003).
+A forget through Cordis is always the irreversible canonical tombstone
+(delete/export semantics, never the reversible archive) and requires
+`acknowledge_irreversible: true`. Admission runs the memory routes' operator
+gate (an authenticated, unrevoked `operator` principal bound to its Root
+session, holding `capability_execute`, source role `operator`) and rechecks
+inside its own writer that the memory exists and belongs to the Root's session
+(`native_memory_unknown`, `memory_owner_session_unbound`,
+`memory_owner_session_forbidden`). It then admits one `runtime_service_memory_v1`
+job on the `base` branch, whose closure is the method alone. The one crossing
+carries only the job reference. The callback re-resolves authority, the lease,
+fence and composition vector, then tombstones through the existing session-pure
+owner in the dispatcher's own writer (a SAVEPOINT), and in the same
+transaction writes the sealed ids-only result, the `cordis-memory:result`
+checkpoint receipt (`effect_committed: true`, `inference: none`) and a
+`memory_forgotten` audit row (`operator_label: delete_permanently`). As with the
+native delete, the tombstone clears every `MemorySnapshot` row. After commit the
+snapshot cache is invalidated and the derived-vector purge runs, reported as
+`derived_vector_purge` `covered` or `pending`. A second callback
+(`native_memory_replay_denied`), a wrong reference
+(`native_memory_reference_not_bound`) and a memory callback under any other job
+kind (`native_memory_candidate_not_bound`) are refused. A child answer that
+differs from the seal blocks the job with `native_child_result_mismatch`, and
+the refusal reports `effect_committed: true`. Completion reads the tombstone
+back (`native_memory_readback_mismatch` otherwise) and does not re-require the
+Root after the effect committed.
+
+All other methods (`tasks.settle`,
 `memory.propose`,
-`memory.applyReviewed`, `memory.forget`, `research.*`, `conversation.*`,
+`memory.applyReviewed`, `research.*`, `conversation.*`,
 `agent-loop.*`, `scheduler.*`, `connections.invokeBoundAdapter`,
 `source-extraction.extract`) return a typed `blocked` reason as Python callbacks
 (`research.*` and `source-extraction.extract` are Cordis-owned since #1008 and

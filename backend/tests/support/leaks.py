@@ -361,6 +361,95 @@ def _is_process_lifetime(thread: threading.Thread) -> bool:
     return any(thread.name.startswith(entry.name_prefix) for entry in PROCESS_LIFETIME_THREADS)
 
 
+# ── Who owns a SQLite connection ────────────────────────
+#
+# An aiosqlite worker thread still parked on its queue after teardown means a
+# connection was never closed. The thread itself only shows aiosqlite code, so
+# the pool's own events record, on the thread object, who opened the
+# connection and who had it last. Read only when a leak is reported.
+
+_BACKEND_ROOT = str(Path(__file__).resolve().parents[2]) + os.sep
+_OPENED_BY, _HELD_BY, _LAST_EVENT = "_seraph_opened_by", "_seraph_held_by", "_seraph_last_event"
+# Registered once per process, on the Pool class, so every engine a test builds is covered.
+_OWNER_LISTENERS: list[tuple[str, object]] = []
+
+
+def _call_site() -> str:
+    """The repo frames of the running task, across SQLAlchemy's greenlet hop."""
+
+    import greenlet
+
+    frames: list[str] = []
+    current = greenlet.getcurrent()
+    while current is not None and len(frames) < 5:
+        frame = sys._getframe() if current is greenlet.getcurrent() else current.gr_frame  # noqa: SLF001
+        while frame is not None and len(frames) < 5:
+            name = frame.f_code.co_filename
+            if name.startswith(_BACKEND_ROOT) and "site-packages" not in name and name != __file__:
+                frames.append(f"{name[len(_BACKEND_ROOT):]}:{frame.f_lineno}:{frame.f_code.co_name}")
+            frame = frame.f_back
+        current = current.parent
+    try:
+        task = asyncio.current_task()
+    except RuntimeError:
+        task = None
+    owner = f"task {task.get_name()!r}" if task is not None else f"thread {threading.current_thread().name!r}"
+    return f"{owner} at {' <- '.join(frames) or 'no repo frame'}"
+
+
+def _worker_thread(dbapi_connection) -> threading.Thread | None:
+    driver = getattr(dbapi_connection, "driver_connection", None)
+    thread = getattr(driver, "_thread", None)
+    return thread if isinstance(thread, threading.Thread) else None
+
+
+def track_connection_owners() -> None:
+    """Record each pooled SQLite connection's opener and last holder on its worker thread."""
+
+    from sqlalchemy import event
+    from sqlalchemy.pool import Pool
+
+    def opened(dbapi_connection, _record) -> None:
+        thread = _worker_thread(dbapi_connection)
+        if thread is not None:
+            setattr(thread, _OPENED_BY, _call_site())
+
+    def checked_out(dbapi_connection, _record, _proxy) -> None:
+        thread = _worker_thread(dbapi_connection)
+        if thread is not None:
+            setattr(thread, _HELD_BY, _call_site())
+            setattr(thread, _LAST_EVENT, "checked out and not returned")
+
+    def checked_in(dbapi_connection, _record) -> None:
+        thread = _worker_thread(dbapi_connection)
+        if thread is not None:
+            setattr(thread, _LAST_EVENT, "returned to its pool, which was not disposed")
+
+    def invalidated(dbapi_connection, _record, exception) -> None:
+        thread = _worker_thread(dbapi_connection)
+        if thread is not None:
+            cause = type(exception).__name__ if exception is not None else "no exception"
+            setattr(thread, _LAST_EVENT, f"invalidated ({cause}) by {_call_site()}, and its close did not finish")
+
+    if _OWNER_LISTENERS:
+        return
+    _OWNER_LISTENERS.extend((("connect", opened), ("checkout", checked_out), ("checkin", checked_in),
+                             ("invalidate", invalidated), ("soft_invalidate", invalidated)))
+    for name, listener in _OWNER_LISTENERS:
+        event.listen(Pool, name, listener)
+
+
+def _connection_owner(thread: threading.Thread) -> str:
+    target = getattr(thread, "_target", None)
+    if getattr(target, "__module__", None) != "aiosqlite.core":
+        return ""
+    opened = getattr(thread, _OPENED_BY, None)
+    if opened is None:
+        return "; its connection never finished opening in a pool (cancelled or failed during connect, or opened outside a pool)"
+    held, last = getattr(thread, _HELD_BY, None), getattr(thread, _LAST_EVENT, "never checked out")
+    return f"; connection opened by {opened}; last held by {held or 'nobody'}; {last}"
+
+
 def describe_thread(thread: threading.Thread) -> str:
     frame = sys._current_frames().get(thread.ident)  # noqa: SLF001 - diagnostics
     where = ""
@@ -371,7 +460,7 @@ def describe_thread(thread: threading.Thread) -> str:
         frame = frame.f_back
     target = getattr(thread, "_target", None)
     target_name = getattr(target, "__qualname__", None) or (repr(target) if target is not None else "run()")
-    return f"thread {thread.name!r} daemon={thread.daemon} target={target_name}{where}"
+    return f"thread {thread.name!r} daemon={thread.daemon} target={target_name}{where}{_connection_owner(thread)}"
 
 
 def leaked_threads(before: Iterable[threading.Thread]) -> list[threading.Thread]:
@@ -477,6 +566,7 @@ def pytest_configure(config) -> None:
     # Marking the loop as explicitly unset makes that call raise instead (the
     # plugin handles it), so no implicit loop is ever made.
     asyncio.set_event_loop(None)
+    track_connection_owners()
 
 
 @pytest.hookimpl(wrapper=True, tryfirst=True)

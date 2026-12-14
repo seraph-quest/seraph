@@ -128,6 +128,51 @@ def test_thread_check_fails_a_test_that_leaves_a_thread_running(leak_pytester):
     ])
 
 
+CONNECTIONS = '''
+from sqlalchemy.ext.asyncio import create_async_engine
+
+from src.db.connection import OwningQueuePool, open_connection
+
+KEPT = []
+
+def _engine(tmp_path):
+    return create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'leak.db'}", poolclass=OwningQueuePool,
+                               connect_args={"async_creator_fn": open_connection})
+
+async def test_keeps_a_connection_checked_out(tmp_path):
+    engine = _engine(tmp_path)
+    connection = await engine.connect()
+    KEPT.append((engine, connection))
+
+async def test_returns_a_connection_but_never_disposes(tmp_path):
+    engine = _engine(tmp_path)
+    async with engine.connect():
+        pass
+    KEPT.append((engine, None))
+
+async def test_disposes_its_engine(tmp_path):
+    engine = _engine(tmp_path)
+    async with engine.connect():
+        pass
+    await engine.dispose()
+'''
+
+
+def test_a_leaked_sqlite_worker_names_who_opened_and_last_held_its_connection(leak_pytester):
+    result = _run(leak_pytester, CONNECTIONS, "tests.support.leaks")
+    result.assert_outcomes(passed=3, errors=2)
+    result.stdout.fnmatch_lines([
+        "*ERROR at teardown of test_keeps_a_connection_checked_out*",
+        "*_connection_worker_thread*connection opened by task *test_subject.py:*:test_keeps_a_connection_checked_out*"
+        "last held by task *test_subject.py:*:test_keeps_a_connection_checked_out*checked out and not returned*",
+    ])
+    result.stdout.fnmatch_lines([
+        "*ERROR at teardown of test_returns_a_connection_but_never_disposes*",
+        "*connection opened by task *test_returns_a_connection_but_never_disposes*"
+        "returned to its pool, which was not disposed*",
+    ])
+
+
 CHILDREN = f'''
 import subprocess
 import sys

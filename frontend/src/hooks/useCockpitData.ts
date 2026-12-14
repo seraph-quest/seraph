@@ -177,14 +177,6 @@ export function useCockpitData({ sessionId }: CockpitDataInputs): CockpitData {
   const cockpitRefreshPendingRef = useRef<CockpitRefreshRequest | null>(null);
   const cockpitMountedRef = useRef(false);
 
-  useEffect(() => {
-    // StrictMode runs effect cleanup/setup during its development probe. Reset
-    // the flag in setup so a probe cleanup cannot suppress the real mount.
-    cockpitMountedRef.current = true;
-    return () => {
-      cockpitMountedRef.current = false;
-    };
-  }, []);
 
   const [toolPolicyMode, setToolPolicyMode] = useState<ToolPolicyMode | "unknown">("unknown");
   const [mcpPolicyMode, setMcpPolicyMode] = useState<McpPolicyMode | "unknown">("unknown");
@@ -544,4 +536,20 @@ export function useCockpitData({ sessionId }: CockpitDataInputs): CockpitData {
     refreshCockpit,
     cockpitMountedRef,
   };
+}
+
+/**
+ * Marks the cockpit mounted. CockpitView calls it right after its attention navigation hook,
+ * where this effect ran before the data moved into useCockpitData, so the effect order is
+ * unchanged (#1529).
+ */
+export function useCockpitMountedEffect(cockpitMountedRef: { current: boolean }) {
+  useEffect(() => {
+    // StrictMode runs effect cleanup/setup during its development probe. Reset
+    // the flag in setup so a probe cleanup cannot suppress the real mount.
+    cockpitMountedRef.current = true;
+    return () => {
+      cockpitMountedRef.current = false;
+    };
+  }, []);
 }

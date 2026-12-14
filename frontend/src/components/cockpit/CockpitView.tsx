@@ -2,28 +2,22 @@ import { CoachPane } from "../coach/CoachPane";
 import { useCoachSection } from "../../hooks/useCoachSection";
 import { useCoachPaletteRecords } from "../../hooks/useCoachPaletteRecords";
 import { RuntimeOwnerBanner } from "./RuntimeOwnerBanner";
-import { lifecycleRuntimeOrUnavailable, normalizeGuardianRuntime, normalizeRuntimeDomains } from "../../lib/cordisRuntime";
 import { HomeMethodInspection } from "./HomeMethodInspection";
 import type { HomeTarget } from "../../lib/homeContinuation";
 import { EffectiveGrantsPanel } from "../settings/EffectiveGrantsPanel";
-import { DocumentReader } from "./DocumentReader";
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import { appEventBus } from "../../lib/appEventBus";
-import { API_URL } from "../../config/constants";
-import { apiFetch } from "../../lib/api";
 import { useOptionalOperatorAuth } from "../auth/OperatorAuthGate";
 import { useWorkflowRuns } from "../../hooks/useWorkflowRuns";
 import { useArtifactLineage } from "../../hooks/useArtifactLineage";
 import { useArtifactActions } from "../../hooks/useArtifactActions";
 import { useCapabilityActions } from "../../hooks/useCapabilityActions";
-import { useExtensionStudio } from "../../hooks/useExtensionStudio";
 import { useGithubFollowthrough } from "../../hooks/useGithubFollowthrough";
 import { useApprovals } from "../../hooks/useApprovals";
 import { useCockpitData } from "../../hooks/useCockpitData";
 import { useAttentionNavigation } from "../../hooks/useAttentionNavigation";
 import { useMoreMenuItems } from "../../hooks/useMoreMenuItems";
-import { SERAPH_BUILD_ID } from "../../config/release";
 import { useChatStore } from "../../stores/chatStore";
 import { useQuestStore } from "../../stores/questStore";
 import { useCockpitLayoutStore } from "../../stores/cockpitLayoutStore";
@@ -31,21 +25,11 @@ import type { CockpitSection } from "../../stores/cockpitLayoutStore";
 import { usePanelLayoutStore } from "../../stores/panelLayoutStore";
 import type {
   CanonicalMemoryLink,
-  ConnectionStatus,
-  GuardianInboxEvidencePreview,
-  GuardianInboxEvidenceRef,
   GuardianInboxItem,
   WorkBoardTask,
 } from "../../types";
 import {
-  buildWorkflowDraft,
-  type WorkflowInfo,
-} from "../settings/workflowDraft";
-import {
   collectArtifacts,
-  resolveWorkBoardArtifact,
-  type ArtifactRecord,
-  type WorkflowRunRecord,
 } from "./inspector";
 import {
   COCKPIT_PANES,
@@ -54,15 +38,6 @@ import {
   getDefaultPaneVisibility,
   type CockpitPaneId,
 } from "./layouts";
-import {
-  type OutcomeCockpitState,
-  type OutcomeEvidenceSummary,
-  type OutcomeGoalSummary,
-  type OutcomeResultSummary,
-  type OutcomeRouteSummary,
-  type OutcomeWorkSummary,
-  type OutcomeApprovalSummary,
-} from "./OutcomeCockpitPanel";
 import { GuardianInboxPanel, type GuardianInboxPanelHandle } from "./GuardianInboxPanel";
 import { CockpitSectionNav } from "./CockpitSectionNav";
 import { CockpitHome } from "./CockpitHome";
@@ -71,14 +46,9 @@ import { GuardianCandidateInspector } from "./GuardianCandidateInspector";
 import { CanonicalMemoryPanel } from "./CanonicalMemoryPanel";
 import { ProcedureV2Review } from "./ProcedureV2Review";
 import {
-  displayApprovalScopeTarget,
-  goalWorkflowBindingState,
-  isApprovalAuthorityReady,
   redactApprovalText,
-  redactIdentifier,
 } from "./cockpitAuthority";
 import { SeraphPresencePane } from "./SeraphPresencePane";
-import { deriveSeraphPresenceMetadataState, deriveSeraphPresenceState } from "./seraphPresence";
 import { CockpitStatusMenu } from "./CockpitStatusMenu";
 import { CockpitMoreMenu } from "./CockpitMoreMenu";
 import { CockpitConversationDock, conversationWindowMeta } from "./CockpitConversationDock";
@@ -88,92 +58,56 @@ import { Fold } from "../ui";
 import { ConnectionsOverview } from "./ConnectionsOverview";
 import { useGoalsInlineHost } from "../quest/QuestPanel";
 import { openSettingsSection } from "../../lib/settingsNavigation";
-import { CockpitPaneMessage } from "./CockpitPaneMessage";
-import {
-  chatFabricRouteDegraded,
-  deriveChatRuntimeIdentity,
-  deriveConnectionItem,
-  deriveContextItem,
-  deriveDesktopItem,
-  deriveInterruptionItem,
-  derivePolicyItem,
-  deriveVersionItem,
-  summarizeShellStatus,
-  type ShellStatusAction,
-  type ShellStatusItem,
-} from "../../lib/cockpitShellStatus";
 import "./CockpitShell.css";
-import { TelegramCaptureControl } from "./TelegramCaptureControl";
 import { ChannelOutputReview } from "./ChannelOutputReview";
 import { ChannelTaskReview } from "./ChannelTaskReview";
-import { partialInspectionKey, partialJobHasExactReceipt, type PartialArtifactInspectionBinding, type PartialArtifactInspectionRequest, type PartialArtifactInspectionReceipt } from "./partialArtifactInspection";
-import { WorkBoardPanel, type WorkBoardArtifactInspectRequest } from "./WorkBoardPanel";
-import { activitySpendBucketLabel, canOpenLedgerThread, formatAge, formatContinuityLabel, formatUsd, isLocalHostExecutionApproval, normalizeRuntimeStatus, readActionList, storeRuntimeReceipt } from "./cockpitViewShared";
-import { OperatorSurfacePane, useLatestCallbacks, useOperatorSurfaceState } from "./OperatorSurfacePane";
+import { WorkBoardPanel } from "./WorkBoardPanel";
+import { formatAge } from "./cockpitViewShared";
+import { OperatorSurfacePane, useOperatorSurfaceState } from "./OperatorSurfacePane";
 import { GuardianStatePane } from "./GuardianStatePane";
 import { WorkflowTimelinePane } from "./WorkflowTimelinePane";
 import { CommandPalette } from "./CommandPalette";
 import { WindowsMenuDrawer } from "./WindowsMenuDrawer";
 import { InspectorPane } from "./InspectorPane";
 import { PendingApprovalsPane } from "./PendingApprovalsPane";
-import { activeGoalCandidates, collectGoalTitles, findCurrentGoal, outcomeStateForReceipt } from "./goalHelpers";
-import { ACTIVITY_LEDGER_FILTERS, activityCategoryLabel, activityGroupActionTarget, activityInspectorEntity, buildActivityLedgerGroups, deriveActivitySummary, normalizeActivityLedgerEntry } from "./activityLedgerModel";
-import { boardBoundJobMatchesReference, type BoardArtifactRecord } from "./boardBoundResults";
-import { COCKPIT_SECTION_LABELS, COCKPIT_WINDOW_HINTS, PENDING_APPROVALS_PAGE, pendingApprovalCountLabel } from "./cockpitConstants";
+import { activeGoalCandidates, collectGoalTitles, findCurrentGoal } from "./goalHelpers";
+import { COCKPIT_SECTION_LABELS, COCKPIT_WINDOW_HINTS, pendingApprovalCountLabel } from "./cockpitConstants";
 import { readRunbookMacros, writeRunbookMacros } from "./runbookMacros";
-import { normalizeGuardianMemoryLiveControl, normalizeOperatorGuardianState, normalizeOperatorM8GuardianBrain } from "./guardianStateModel";
-import { normalizeOperatorBenchmarkProof } from "./operatorBenchmarkModel";
-import { compareWorkflowRunsNewestFirst, workflowCheckpointActions } from "./workflowRunHelpers";
 
 import type {
-  ObserverState,
-  OperatorBenchmarkProof,
-  OperatorGuardianState,
-  GuardianMemoryLiveControl,
-  OperatorM8GuardianBrain,
-  DaemonPresenceState,
-  GuardianContinuityIntervention,
-  ObserverReachRouteStatus,
-  ObserverImportedReachSnapshot,
-  ObserverSourceAdapterSnapshot,
-  ObserverPresenceSurfaceSnapshot,
-  ObserverContinuitySummary,
-  ObserverContinuityThread,
-  ObserverContinuityRecoveryAction,
-  ObserverContinuitySnapshot,
-  StarterPackInfo,
-  CapabilityAction,
-  CapabilityBootstrapResponse,
-  CapabilityPreflightResponse,
-  DoctorPlanRecord,
-  LoggedOperatorError,
   RunbookInfo,
-  ActivityLedgerSummary,
-  ActivityLedgerFilter,
-  ActivityLedgerEntry,
-  OperatorTriageEntry,
-  OperatorEvidenceEntry,
-  OperatorWorkflowEntry,
-  ToolPolicyMode,
-  McpPolicyMode,
-  ApprovalMode,
   InspectorSelection,
-  CockpitFetchResult,
-  DeepPaneKey
 } from "./cockpitViewTypes";
 import {
-  normalizeApprovalPermissionList,
-  approvalPermissionLabels,
-  normalizePendingApprovals,
-  hasConfirmedContinuityPayload,
   labelForRole,
-  isEditableTarget,
-  isPresenceReachBlocked,
-  continuityBoundaryParts,
-  formatCapabilityAction,
-  strictReasonOf,
 } from "./cockpitViewHelpers";
 import { CockpitWorkspaceWindow, WorkspaceDockedContext } from "./CockpitWorkspaceWindow";
+import {
+  SessionsPane,
+  PrioritiesPane,
+  RecentOutputsPane,
+  LatestResponsePane,
+  ActivityLedgerPane,
+  InterventionsPane,
+  AuditPane,
+  TracePane,
+  ConversationPane,
+  DesktopShellPane,
+} from "./CockpitWorkspacePanes";
+import { useCockpitMountedEffect } from "../../hooks/useCockpitData";
+import { useExtensionStudio, useExtensionStudioOpenRefresh, useExtensionStudioSelectionEffects } from "../../hooks/useExtensionStudio";
+import { useCockpitCommands } from "./hooks/useCockpitCommands";
+import { useCockpitContinuity } from "./hooks/useCockpitContinuity";
+import { useOperatorDeepPanes } from "./hooks/useOperatorDeepPanes";
+import { useCockpitSectionRefresh } from "./hooks/useCockpitSectionRefresh";
+import { useCockpitWindowEvents } from "./hooks/useCockpitWindowEvents";
+import { useWorkBoardInspection, useWorkBoardInspectionRefs } from "./hooks/useWorkBoardInspection";
+import { useCapabilityRepair } from "./hooks/useCapabilityRepair";
+import { useShellStatus } from "./hooks/useShellStatus";
+import { useOperatorEntries } from "./hooks/useOperatorEntries";
+import { useOutcomeSummaries } from "./hooks/useOutcomeSummaries";
+import { useOperatorTriageActions } from "./hooks/useOperatorTriageActions";
+import { useDeepLoadRenderers, useGuardianStateCallbacks, useOperatorSurfaceCallbacks, useWorkflowTimelineCallbacks } from "./hooks/usePaneCallbacks";
 
 interface CockpitViewProps {
   onSend: (message: string) => boolean | void | Promise<boolean | void>;
@@ -181,9 +115,6 @@ interface CockpitViewProps {
 }
 
 export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
-  const inputRef = useRef<HTMLTextAreaElement>(null);
-  const [composer, setComposer] = useState("");
-  const [feedbackState, setFeedbackState] = useState<Record<string, string>>({});
   const [selectedInspector, setSelectedInspector] = useState<InspectorSelection | null>(null);
   const [libraryInspectorOpen, setLibraryInspectorOpen] = useState(false);
   const [guardianSelection, setGuardianSelection] = useState<{ ownerKey: string | null; item: GuardianInboxItem } | null>(null);
@@ -216,6 +147,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
     : cockpitData.operatorAuth.status === "authenticated" && !attentionAuth && cockpitData.operatorAuth.principalId && cockpitData.operatorAuth.sessionId && cockpitData.operatorAuth.expiresAt && Date.parse(cockpitData.operatorAuth.expiresAt) > Date.now()
       ? { principalId: cockpitData.operatorAuth.principalId, sessionId: cockpitData.operatorAuth.sessionId } : null;
   const attentionNavigation = useAttentionNavigation(attentionOwner);
+  useCockpitMountedEffect(cockpitData.cockpitMountedRef);
   const attentionOwnerKey = attentionOwner ? `${attentionOwner.principalId}:${attentionOwner.sessionId}` : null;
   const [homeInspection, setHomeInspection] = useState<{ ownerKey: string; target: HomeTarget; focusId: string | null } | null>(null);
   const currentHomeInspection = homeInspection?.ownerKey === attentionOwnerKey ? homeInspection : null;
@@ -229,46 +161,28 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
       : current);
   }, [attentionOwnerKey]);
   const [selectedProcedureSourceTask, setSelectedProcedureSourceTask] = useState<WorkBoardTask | null>(null);
-  const [daemonPresence, setDaemonPresence] = useState<DaemonPresenceState | null>(null);
-  const [desktopNotifications, setDesktopNotifications] = useState<ObserverContinuitySnapshot["notifications"]>([]);
-  const [queuedInsights, setQueuedInsights] = useState<ObserverContinuitySnapshot["queued_insights"]>([]);
-  const [queuedBundleCount, setQueuedBundleCount] = useState(0);
-  const [recentInterventions, setRecentInterventions] = useState<GuardianContinuityIntervention[]>([]);
-  const [desktopRouteStatuses, setDesktopRouteStatuses] = useState<ObserverReachRouteStatus[]>([]);
-  const [continuityImportedReach, setContinuityImportedReach] = useState<ObserverImportedReachSnapshot | null>(null);
-  const [continuitySourceAdapters, setContinuitySourceAdapters] = useState<ObserverSourceAdapterSnapshot | null>(null);
-  const [continuityPresenceSurfaces, setContinuityPresenceSurfaces] = useState<ObserverPresenceSurfaceSnapshot | null>(null);
-  const [continuitySummary, setContinuitySummary] = useState<ObserverContinuitySummary | null>(null);
-  const [continuityHasConfirmedPayload, setContinuityHasConfirmedPayload] = useState(false);
-  const [continuityThreads, setContinuityThreads] = useState<ObserverContinuityThread[]>([]);
-  const [continuityRecoveryActions, setContinuityRecoveryActions] = useState<ObserverContinuityRecoveryAction[]>([]);
+  const continuity = useCockpitContinuity({ cockpitData, sessionId });
+  const {
+    daemonPresence, desktopNotifications, queuedInsights, recentInterventions, desktopRouteStatuses,
+    continuityImportedReach, continuitySourceAdapters, continuityPresenceSurfaces, continuitySummary,
+    continuityThreads, continuityRecoveryActions, loadPresenceContinuity, interventionsForWorkflow,
+  } = continuity;
   const [savedRunbooks, setSavedRunbooks] = useState<RunbookInfo[]>(() => readRunbookMacros());
-  const [activityLedger, setActivityLedger] = useState<ActivityLedgerEntry[]>([]);
-  const [activitySummary, setActivitySummary] = useState<ActivityLedgerSummary | null>(null);
+  const deepPanes = useOperatorDeepPanes({ cockpitData, sessionId });
+  const {
+    activitySummary, operatorBenchmarkProof, operatorGuardianState, guardianMemoryLiveControl,
+    operatorM8GuardianBrain, activityFilter, setActivityFilter, loadActivityLedger, loadGuardianMemory,
+    visibleActivityGroups, activitySpendByCapabilityFamily, activitySpendByRuntimePath,
+  } = deepPanes;
   const operatorSurfaceState = useOperatorSurfaceState();
-  const [operatorBenchmarkProof, setOperatorBenchmarkProof] = useState<OperatorBenchmarkProof | null>(null);
-  const [operatorGuardianState, setOperatorGuardianState] = useState<OperatorGuardianState | null>(null);
-  const [guardianMemoryLiveControl, setGuardianMemoryLiveControl] = useState<GuardianMemoryLiveControl | null>(null);
-  const [operatorM8GuardianBrain, setOperatorM8GuardianBrain] = useState<OperatorM8GuardianBrain | null>(null);
-  const [activityFilter, setActivityFilter] = useState<ActivityLedgerFilter>("all");
-  const activityLedgerScopeRef = useRef<string>("");
   const goalLoopRequestKeyRef = useRef<string | null>(null);
-  const workBoardInspectionGenerationRef = useRef(0);
-  const partialReceiptElement = useRef<HTMLDivElement | null>(null);
-  const partialPresentation = useRef<{ binding: PartialArtifactInspectionBinding; current: () => boolean; resolve: (value: PartialArtifactInspectionReceipt | null) => void } | null>(null);
-  const currentPartialOwner = useRef(cockpitData.operatorAuth);
-  currentPartialOwner.current = cockpitData.operatorAuth;
-  useEffect(() => () => {
-    workBoardInspectionGenerationRef.current += 1;
-    partialPresentation.current?.resolve(null); partialPresentation.current = null;
-  }, []);
+  const inspectionRefs = useWorkBoardInspectionRefs({ cockpitData });
+  const { workBoardInspectionGenerationRef, partialReceiptElement } = inspectionRefs;
   const [operatorStatus, setOperatorStatus] = useState<string | null>(null);
-  const [workBoardEvidenceStatus, setWorkBoardEvidenceStatus] = useState<string | null>(null);
   const [onboardingActionStatus, setOnboardingActionStatus] = useState<string | null>(null);
   // The onboarding notice is a slim, dismissible dock banner (#1172); Skip
   // onboarding stays reachable from the More menu while onboarding is active.
   const [onboardingNoticeDismissed, setOnboardingNoticeDismissed] = useState(false);
-  const [doctorPlans, setDoctorPlans] = useState<DoctorPlanRecord[]>([]);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [paletteQuery, setPaletteQuery] = useState("");
   const [windowsMenuOpen, setWindowsMenuOpen] = useState(false);
@@ -320,6 +234,13 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
   const clearSessionContinuity = useChatStore((s) => s.clearSessionContinuity);
   const setQuestPanelOpen = useChatStore((s) => s.setQuestPanelOpen);
   const setSettingsPanelOpen = useChatStore((s) => s.setSettingsPanelOpen);
+  const commands = useCockpitCommands({ cockpitData, onSend, isAgentBusy, switchSession, setOperatorStatus });
+  const {
+    inputRef, composer, setComposer, feedbackState, doctorPlans, submitDisabled, appendOperatorFeed,
+    rememberDoctorPlan, sendFeedback, handleSubmit, queueComposerDraft, dismissDesktopNotification,
+    dismissAllDesktopNotifications, queueArtifactWorkflowDraft, activateStarterPack, openThread, queueThreadDraft,
+    preflightCapability, bootstrapCapability,
+  } = commands;
 
   const handleSkipOnboarding = useCallback(async () => {
     if (!onSkipOnboarding) return;
@@ -537,326 +458,14 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
     handleExtensionLifecycleFailure: studio.handleExtensionLifecycleFailure,
   });
 
-  const loadPresenceContinuity = useCallback(async (isCurrent: () => boolean = () => true) => {
-    if (!isCurrent()) return;
-    cockpitData.updateDeepPaneState("presence", "loading");
-    const result = await cockpitData.fetchCockpitJson(`${API_URL}/api/observer/continuity`, 5000, () => !isCurrent());
-    if (!isCurrent()) {
-      // A hidden Connections refresh may be cancelled during section
-      // hydration/navigation. Release its visible loading state so an
-      // operator can explicitly retry from the current surface.
-      cockpitData.updateDeepPaneState("presence", "idle");
-      return;
-    }
-    if (result.ok && hasConfirmedContinuityPayload(result.payload)) {
-      const continuityPayload = result.payload;
-      setDaemonPresence(continuityPayload.daemon);
-      setDesktopNotifications(continuityPayload.notifications ?? []);
-      setQueuedInsights(continuityPayload.queued_insights);
-      // Older observer receipts did not include the aggregate count. Preserve
-      // the useful queued-item signal from the bounded page in that case.
-      setQueuedBundleCount(continuityPayload.queued_insight_count);
-      setRecentInterventions(continuityPayload.recent_interventions);
-      setDesktopRouteStatuses(continuityPayload.reach?.route_statuses ?? []);
-      setContinuityImportedReach(continuityPayload.imported_reach ?? null);
-      setContinuitySourceAdapters(continuityPayload.source_adapters ?? null);
-      setContinuityPresenceSurfaces(continuityPayload.presence_surfaces ?? null);
-      setContinuitySummary(continuityPayload.summary ?? null);
-      setContinuityThreads(continuityPayload.threads ?? []);
-      setContinuityRecoveryActions(continuityPayload.recovery_actions ?? []);
-      setContinuityHasConfirmedPayload(true);
-      cockpitData.markDeepPaneLoaded("presence", true);
-      return;
-    }
-    cockpitData.markDeepPaneLoaded("presence", false);
-  }, [cockpitData.fetchCockpitJson, cockpitData.markDeepPaneLoaded, cockpitData.updateDeepPaneState]);
+  const sectionRefresh = useCockpitSectionRefresh({
+    cockpitData, activeSection, advancedWorkspaceOpen, libraryCapabilitiesOpen, loadPresenceContinuity,
+  });
 
-  const loadActivityLedger = useCallback(async () => {
-    cockpitData.updateDeepPaneState("activity", "loading");
-    const activityLedgerScope = sessionId ?? "__all__";
-    const result = await cockpitData.fetchCockpitJson(`${API_URL}/api/activity/ledger?limit=40${sessionId ? `&session_id=${encodeURIComponent(sessionId)}` : ""}`, 5000);
-    if (
-      result.ok
-      && result.payload
-      && typeof result.payload === "object"
-      && Array.isArray((result.payload as { items?: unknown }).items)
-    ) {
-      const payload = result.payload as { items?: unknown; summary?: unknown };
-      const items = Array.isArray(payload.items)
-        ? payload.items.flatMap((item) => (item && typeof item === "object" && !Array.isArray(item)
-          ? [normalizeActivityLedgerEntry(item as Record<string, unknown>)]
-          : []))
-        : [];
-      const derivedSummary = deriveActivitySummary(items);
-      setActivityLedger(items);
-      setActivitySummary(
-        payload.summary && typeof payload.summary === "object"
-          ? ({ ...derivedSummary, ...(payload.summary as Partial<ActivityLedgerSummary>) } as ActivityLedgerSummary)
-          : derivedSummary,
-      );
-      activityLedgerScopeRef.current = activityLedgerScope;
-      cockpitData.markDeepPaneLoaded("activity", true);
-      return;
-    }
-    if (activityLedgerScopeRef.current !== activityLedgerScope) {
-      setActivityLedger([]);
-      setActivitySummary(deriveActivitySummary([]));
-      activityLedgerScopeRef.current = activityLedgerScope;
-      cockpitData.updateDeepPaneState("activity", "failed");
-      return;
-    }
-    cockpitData.markDeepPaneLoaded("activity", false);
-  }, [cockpitData.fetchCockpitJson, cockpitData.markDeepPaneLoaded, sessionId, cockpitData.updateDeepPaneState]);
-
-  const loadGuardianMemory = useCallback(async () => {
-    cockpitData.updateDeepPaneState("guardian_memory", "loading");
-    const result = await cockpitData.fetchCockpitJson(`${API_URL}/api/operator/guardian-memory-live-control${sessionId ? `?owner_session_id=${encodeURIComponent(sessionId)}` : ""}`, 5000);
-    if (result.ok) {
-      setGuardianMemoryLiveControl(normalizeGuardianMemoryLiveControl(result.payload));
-      cockpitData.markDeepPaneLoaded("guardian_memory", true);
-      return;
-    }
-    cockpitData.markDeepPaneLoaded("guardian_memory", false);
-  }, [cockpitData.fetchCockpitJson, cockpitData.markDeepPaneLoaded, sessionId, cockpitData.updateDeepPaneState]);
-
-  const loadBenchmarkProof = useCallback(async () => {
-    cockpitData.updateDeepPaneState("benchmark", "loading");
-    const [benchmarkProofResult, guardianStateResult] = await cockpitData.fetchCockpitBatch([
-      () => cockpitData.fetchCockpitJson(`${API_URL}/api/operator/benchmark-proof`, 5000),
-      () => cockpitData.fetchCockpitJson(`${API_URL}/api/operator/guardian-state${sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : ""}`, 5000),
-    ], undefined, 2);
-    if (benchmarkProofResult.ok) setOperatorBenchmarkProof(normalizeOperatorBenchmarkProof(benchmarkProofResult.payload));
-    if (guardianStateResult.ok) setOperatorGuardianState(normalizeOperatorGuardianState(guardianStateResult.payload));
-    cockpitData.markDeepPaneLoaded("benchmark", benchmarkProofResult.ok || guardianStateResult.ok);
-  }, [cockpitData.fetchCockpitBatch, cockpitData.fetchCockpitJson, cockpitData.markDeepPaneLoaded, sessionId, cockpitData.updateDeepPaneState]);
-
-  const loadM8GuardianBrain = useCallback(async () => {
-    cockpitData.updateDeepPaneState("m8", "loading");
-    const result = await cockpitData.fetchCockpitJson(`${API_URL}/api/operator/m8-guardian-brain${sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : ""}`, 5000);
-    if (result.ok) {
-      setOperatorM8GuardianBrain(normalizeOperatorM8GuardianBrain(result.payload));
-      cockpitData.markDeepPaneLoaded("m8", true);
-      return;
-    }
-    cockpitData.markDeepPaneLoaded("m8", false);
-  }, [cockpitData.fetchCockpitJson, cockpitData.markDeepPaneLoaded, sessionId, cockpitData.updateDeepPaneState]);
-
-  // Shell status (#1172): the header, status popover and attention summary are
-  // visible in every section, so their sources refresh in every section. The
-  // full cockpit batch below still owns Work/Connections/Windows; this bounded
-  // batch only reads the runtime, observer, approval and policy endpoints the
-  // shell displays, and never runs while the full batch is active.
-  const refreshShellStatus = useCallback(async (isCancelled: () => boolean = () => false) => {
-    const generation = cockpitData.beginShellDataRead();
-    const [runtimeStatusResult, observerResult, approvalsResult, toolModeResult, mcpModeResult, approvalModeResult] = await cockpitData.fetchCockpitBatch([
-      () => cockpitData.fetchCockpitJson(`${API_URL}/api/runtime/status`, 5000, isCancelled),
-      () => cockpitData.fetchCockpitJson(`${API_URL}/api/observer/state`, 5000, isCancelled),
-      () => cockpitData.fetchCockpitJson(`${API_URL}/api/approvals/pending?limit=${PENDING_APPROVALS_PAGE}`, 5000, isCancelled),
-      () => cockpitData.fetchCockpitJson(`${API_URL}/api/settings/tool-policy-mode`, 5000, isCancelled),
-      () => cockpitData.fetchCockpitJson(`${API_URL}/api/settings/mcp-policy-mode`, 5000, isCancelled),
-      () => cockpitData.fetchCockpitJson(`${API_URL}/api/settings/approval-mode`, 5000, isCancelled),
-    ], isCancelled, 3);
-    if (isCancelled() || !cockpitData.claimShellDataWrite(generation)) return;
-    const runtimeStatusPayload = runtimeStatusResult.ok ? normalizeRuntimeStatus(runtimeStatusResult.payload) : null;
-    if (runtimeStatusResult.ok && runtimeStatusResult.payload && typeof runtimeStatusResult.payload === "object") {
-      const raw = runtimeStatusResult.payload as { guardian_runtime?: unknown; runtime_domains?: unknown;
-        scheduler_runtime?: unknown; dispatch_runtime?: unknown };
-      cockpitData.setRuntimeOwners({ guardian: normalizeGuardianRuntime(raw.guardian_runtime ?? null),
-        domains: normalizeRuntimeDomains(raw.runtime_domains ?? null),
-        lifecycle: [lifecycleRuntimeOrUnavailable(raw.scheduler_runtime, "seraph.scheduler.v1"),
-          lifecycleRuntimeOrUnavailable(raw.dispatch_runtime, "seraph.dispatch.v1")] });
-    }
-    if (runtimeStatusPayload) {
-      storeRuntimeReceipt(runtimeStatusPayload);
-      cockpitData.setRuntimeReceipt({ status: runtimeStatusPayload, source: "runtime_status" });
-    } else {
-      cockpitData.setRuntimeReceipt((current) => (current ? { ...current, source: "retained" } : null));
-    }
-    if (observerResult.ok) cockpitData.setObserverState((observerResult.payload as ObserverState | null) ?? {});
-    if (approvalsResult.ok && Array.isArray(approvalsResult.payload)) {
-      cockpitData.setPendingApprovals(normalizePendingApprovals(approvalsResult.payload));
-      cockpitData.setApprovalLoadState("ready");
-    } else {
-      cockpitData.setPendingApprovals([]);
-      cockpitData.setApprovalLoadState("stale");
-    }
-    const modeOf = (result: CockpitFetchResult) => (result.ok && result.payload && typeof result.payload === "object"
-      ? (result.payload as { mode?: string }).mode ?? "unknown" : null);
-    const toolMode = modeOf(toolModeResult);
-    if (toolMode) cockpitData.setToolPolicyMode(toolMode as ToolPolicyMode | "unknown");
-    const mcpMode = modeOf(mcpModeResult);
-    if (mcpMode) cockpitData.setMcpPolicyMode(mcpMode as McpPolicyMode | "unknown");
-    const approvalModeValue = modeOf(approvalModeResult);
-    if (approvalModeValue) cockpitData.setApprovalMode(approvalModeValue as ApprovalMode | "unknown");
-    cockpitData.setStrictModesReason((current) => strictReasonOf(current, [toolModeResult, mcpModeResult, approvalModeResult]));
-  }, [cockpitData.beginShellDataRead, cockpitData.claimShellDataWrite, cockpitData.fetchCockpitBatch, cockpitData.fetchCockpitJson]);
-
-  const fullCockpitRefreshActive = advancedWorkspaceOpen || activeSection === "work" || activeSection === "connections";
-  useEffect(() => {
-    if (fullCockpitRefreshActive) return;
-    let disposed = false;
-    const isCancelled = () => disposed || !cockpitData.cockpitMountedRef.current;
-    void refreshShellStatus(isCancelled);
-    const interval = window.setInterval(() => void refreshShellStatus(isCancelled), 30_000);
-    return () => {
-      disposed = true;
-      window.clearInterval(interval);
-    };
-  }, [fullCockpitRefreshActive, refreshShellStatus]);
-
-  // Desktop presence is part of the shell status; confirm it once per mount
-  // (Connections and the status popover refresh it on demand).
-  const presenceShellCheckRef = useRef(false);
-  useEffect(() => {
-    if (presenceShellCheckRef.current) return;
-    presenceShellCheckRef.current = true;
-    void loadPresenceContinuity(() => cockpitData.cockpitMountedRef.current);
-  }, [loadPresenceContinuity]);
-
-  useEffect(() => {
-    if (!advancedWorkspaceOpen && activeSection !== "work" && activeSection !== "connections") return;
-    let disposed = false;
-    const effectWasAdvanced = advancedWorkspaceOpen;
-    const isCancelled = () => {
-      if (!cockpitData.cockpitMountedRef.current) return true;
-      if (useCockpitLayoutStore.getState().activeSection !== activeSection) return true;
-      // Opening Windows replaces the quiet section effect while keeping the
-      // in-flight batch useful. Closing an already-open Windows workspace
-      // should cancel its refresh because that surface is no longer visible.
-      return disposed && effectWasAdvanced;
-    };
-
-    const refresh = () => {
-      if (isCancelled()) return;
-      void cockpitData.refreshCockpit(isCancelled);
-    };
-
-    void refresh();
-    const interval = window.setInterval(() => {
-      void refresh();
-    }, 30_000);
-    return () => {
-      disposed = true;
-      window.clearInterval(interval);
-    };
-  }, [activeSection, advancedWorkspaceOpen, cockpitData.refreshCockpit]);
-
-  useEffect(() => {
-    if (activeSection !== "connections") return;
-    let cancelled = false;
-    const isCurrent = () => (
-      !cancelled
-      && cockpitData.cockpitMountedRef.current
-      && useCockpitLayoutStore.getState().activeSection === "connections"
-    );
-    void loadPresenceContinuity(isCurrent);
-    return () => {
-      cancelled = true;
-    };
-  }, [activeSection, loadPresenceContinuity]);
-
-  useEffect(() => {
-    if (activeSection !== "library" || !libraryCapabilitiesOpen) return;
-    let cancelled = false;
-    void cockpitData.refreshCockpit(() => cancelled);
-    return () => {
-      cancelled = true;
-    };
-  }, [activeSection, libraryCapabilitiesOpen, cockpitData.refreshCockpit]);
-
-  useEffect(() => {
-    if (activeSection !== "inbox" && activeSection !== "library" && activeSection !== "work" && activeSection !== "connections") return;
-    let cancelled = false;
-    void cockpitData.fetchCockpitJson(`${API_URL}/api/auth/session`, 5000, () => cancelled).then((result) => {
-      if (cancelled) return;
-      const payload = result.ok && result.payload && typeof result.payload === "object"
-        ? result.payload as { authenticated?: unknown; principal_id?: unknown; session_id?: unknown; absolute_expires_at?: unknown; idle_expires_at?: unknown }
-        : null;
-      if (
-        payload?.authenticated === true
-        && typeof payload.principal_id === "string"
-        && payload.principal_id.trim()
-        && typeof payload.session_id === "string"
-        && payload.session_id.trim()
-      ) {
-        cockpitData.setOperatorAuth({
-          status: "authenticated",
-          principalId: payload.principal_id.trim(),
-          sessionId: payload.session_id.trim(),
-          expiresAt: typeof payload.absolute_expires_at === "string"
-            ? payload.absolute_expires_at
-            : typeof payload.idle_expires_at === "string" ? payload.idle_expires_at : null,
-        });
-      } else if (result.status === 401 || result.status === 403) {
-        cockpitData.setOperatorAuth({ status: "unauthorized", principalId: null, sessionId: null, expiresAt: null });
-      } else {
-        cockpitData.setOperatorAuth({ status: "degraded", principalId: null, sessionId: null, expiresAt: null });
-      }
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [activeSection, cockpitData.fetchCockpitJson]);
-
-  useEffect(() => {
-    // Shift+C reveals the conversation dock when collapsed, then focuses it.
-    const focusComposer = () => {
-      if (!useCockpitLayoutStore.getState().chatDockOpen) {
-        useCockpitLayoutStore.getState().setChatDockOpen(true);
-        window.setTimeout(() => inputRef.current?.focus(), 0);
-        return;
-      }
-      inputRef.current?.focus();
-    };
-    window.addEventListener("seraph-cockpit-focus-composer", focusComposer as EventListener);
-    return () => {
-      window.removeEventListener("seraph-cockpit-focus-composer", focusComposer as EventListener);
-    };
-  }, []);
-
-  useEffect(() => {
-    const handleCompose = (event: Event) => {
-      const message = (event as CustomEvent<{ message?: string }>).detail?.message?.trim();
-      if (!message) return;
-      setComposer(message);
-      inputRef.current?.focus();
-    };
-
-    window.addEventListener("seraph-cockpit-compose", handleCompose as EventListener);
-    return () => {
-      window.removeEventListener("seraph-cockpit-compose", handleCompose as EventListener);
-    };
-  }, []);
-
-  useEffect(() => {
-    const openPalette = () => setPaletteOpen(true);
-    window.addEventListener("seraph-cockpit-open-palette", openPalette as EventListener);
-    return () => {
-      window.removeEventListener("seraph-cockpit-open-palette", openPalette as EventListener);
-    };
-  }, []);
-
-  useEffect(() => {
-    if (!paletteOpen) return;
-    const handleEscape = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        setPaletteOpen(false);
-      }
-    };
-    window.addEventListener("keydown", handleEscape);
-    return () => window.removeEventListener("keydown", handleEscape);
-  }, [paletteOpen]);
-
-  useEffect(() => {
-    if (!windowsMenuOpen) return;
-    const handlePointerDown = (event: PointerEvent) => {
-      if (!windowsMenuRef.current?.contains(event.target as Node)) {
-        setWindowsMenuOpen(false);
-      }
-    };
-    window.addEventListener("pointerdown", handlePointerDown);
-    return () => window.removeEventListener("pointerdown", handlePointerDown);
-  }, [windowsMenuOpen]);
+  useCockpitWindowEvents({
+    inputRef, setComposer, paletteOpen, setPaletteOpen, windowsMenuOpen, windowsMenuRef, setWindowsMenuOpen,
+  });
+  useExtensionStudioOpenRefresh(studio, cockpitData.refreshCockpit);
 
   useEffect(() => {
     syncCockpitPaneStack(paneVisibility);
@@ -926,291 +535,20 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
         ) ?? null,
     [messages],
   );
-  function inspectWorkBoardWorkflowRun(workflowRunId: string, ownerSessionId: string | null) {
-    const inspectionGeneration = ++workBoardInspectionGenerationRef.current;
-    const isCurrentInspection = () => inspectionGeneration === workBoardInspectionGenerationRef.current;
-    setWorkBoardEvidenceStatus("Loading workflow evidence for the task's immutable run link.");
-    if (!ownerSessionId) {
-      const message = "Task workflow evidence is unavailable because the task's canonical owner session is missing.";
-      setWorkBoardEvidenceStatus(message);
-      setOperatorStatus(message);
-      return;
-    }
-    focusPane("workflows_pane");
-    setOperatorStatus("Loading workflow evidence for the task's immutable run link.");
-    void wfRuns.loadBoardBoundWorkflowRun(workflowRunId, ownerSessionId, isCurrentInspection).then(({ workflow, status }) => {
-      if (!isCurrentInspection()) return;
-      if (!workflow) {
-        const message = wfRuns.boardWorkflowEvidenceUnavailable(status);
-        setWorkBoardEvidenceStatus(message);
-        setOperatorStatus(message);
-        return;
-      }
-      setSelectedInspector({ kind: "workflow", workflow });
-      setWorkBoardEvidenceStatus(null);
-    }).catch(() => {
-      if (!isCurrentInspection()) return;
-      const message = "Workflow evidence could not be loaded. Refresh workflow evidence and retry.";
-      setWorkBoardEvidenceStatus(message);
-      setOperatorStatus(message);
-    });
-  }
-  useEffect(() => {
-    const pending = partialPresentation.current;
-    if (!pending) return;
-    const artifact = selectedInspector?.kind === "artifact" ? selectedInspector.artifact as BoardArtifactRecord : null;
-    const key = partialInspectionKey(pending.binding);
-    if (pending.current() && visibleSections.inspector && artifact?.partialReceiptBinding
-      && partialInspectionKey(artifact.partialReceiptBinding) === key
-      && partialReceiptElement.current?.dataset.partialReceipt === key) {
-      partialPresentation.current = null;
-      pending.resolve({ binding: pending.binding, presented: true });
-    } else if (!pending.current() || (artifact && artifact.partialReceiptBinding && partialInspectionKey(artifact.partialReceiptBinding) !== key)) {
-      partialPresentation.current = null; pending.resolve(null);
-    }
-  }, [selectedInspector, visibleSections.inspector, cockpitData.operatorAuth.status, cockpitData.operatorAuth.principalId, cockpitData.operatorAuth.sessionId]);
-
-  async function inspectPartialArtifactReceipt({ binding, signal }: PartialArtifactInspectionRequest): Promise<PartialArtifactInspectionReceipt | null> {
-    const inspectionGeneration = ++workBoardInspectionGenerationRef.current;
-    partialPresentation.current?.resolve(null); partialPresentation.current = null;
-    const current = () => !signal.aborted && cockpitData.cockpitMountedRef.current
-      && inspectionGeneration === workBoardInspectionGenerationRef.current
-      && currentPartialOwner.current.status === "authenticated"
-      && currentPartialOwner.current.principalId === binding.ownerPrincipalId
-      && currentPartialOwner.current.sessionId === binding.ownerSessionId;
-    if (!current()) return null;
-    const output = binding.output;
-    setWorkBoardEvidenceStatus("Loading the exact authenticated partial artifact receipt.");
-    const reference = { artifact_id: output.artifact_id, content_sha256: output.content_sha256 };
-    try {
-      const { job, workflow } = await wfRuns.loadBoardBoundWorkflowRun(output.child_job_id, binding.ownerSessionId, current, null, null, binding);
-      if (!current()) return null;
-      if (!job || !workflow || !partialJobHasExactReceipt(job, binding)) throw Error("Exact partial artifact receipt or child lineage is unavailable.");
-      const artifact = resolveWorkBoardArtifact(workflow.artifacts, reference, { ownerSessionId: binding.ownerSessionId, workflowRunId: output.child_job_id });
-      if (!artifact || artifact.sizeBytes !== output.size_bytes) throw Error("Exact partial artifact metadata is unavailable.");
-      return await new Promise(resolve => {
-        const pending = { binding, current, resolve };
-        partialPresentation.current = pending;
-        const abort = () => { if (partialPresentation.current === pending) partialPresentation.current = null; resolve(null); };
-        signal.addEventListener("abort", abort, { once: true });
-        pending.resolve = value => { signal.removeEventListener("abort", abort); resolve(value); };
-        setSelectedInspector({ kind: "artifact", artifact: { ...artifact, partialReceiptBinding: binding } as BoardArtifactRecord });
-        focusPane("inspector_pane");
-        setWorkBoardEvidenceStatus(null);
-      });
-    } catch (error) {
-      if (current()) { const message = (error as Error).message; setWorkBoardEvidenceStatus(message); setOperatorStatus(message); }
-      return null;
-    }
-  }
-
-  function inspectWorkBoardArtifact(request: WorkBoardArtifactInspectRequest) {
-    const inspectionGeneration = ++workBoardInspectionGenerationRef.current;
-    const isCurrentInspection = () => inspectionGeneration === workBoardInspectionGenerationRef.current;
-    setWorkBoardEvidenceStatus(null);
-    const { reference, ownerSessionId, workflowRunId, parentWorkflowRunId } = request;
-    const expectedParentWorkflowRunId = parentWorkflowRunId && parentWorkflowRunId !== workflowRunId
-      ? parentWorkflowRunId
-      : null;
-    if (workflowRunId) {
-      if (!ownerSessionId) {
-        const message = "Task workflow evidence is unavailable because the task's canonical owner session is missing.";
-        setWorkBoardEvidenceStatus(message);
-        setOperatorStatus(message);
-        return;
-      }
-      focusPane("workflows_pane");
-      setWorkBoardEvidenceStatus("Loading workflow evidence for the task's immutable run link.");
-      setOperatorStatus("Loading workflow evidence for the task's immutable run link.");
-      void wfRuns.loadBoardBoundWorkflowRun(workflowRunId, ownerSessionId, isCurrentInspection, reference, reference).then(({ job, workflow, status, browserResultRequested, browserResult, calendarResultRequested, calendarResult }) => {
-        if (!isCurrentInspection()) return;
-        if (!job || !workflow) {
-          const message = wfRuns.boardWorkflowEvidenceUnavailable(status);
-          setWorkBoardEvidenceStatus(message);
-          setOperatorStatus(message);
-          return;
-        }
-        if (expectedParentWorkflowRunId && workflow.parentRunIdentity !== expectedParentWorkflowRunId) {
-          const message = "Task child workflow evidence is hidden because its parent does not match the task's immutable run link.";
-          setWorkBoardEvidenceStatus(message);
-          setOperatorStatus(message);
-          return;
-        }
-        if (!boardBoundJobMatchesReference(job, reference)) {
-          const message = "The task's linked artifact is unavailable in the authenticated durable job evidence. Refresh the task and retry.";
-          setWorkBoardEvidenceStatus(message);
-          setOperatorStatus(message);
-          return;
-        }
-        const artifact = resolveWorkBoardArtifact(workflow.artifacts, reference, { ownerSessionId, workflowRunId });
-        if (artifact) {
-          const selectedArtifact: BoardArtifactRecord = {
-            ...artifact,
-            ...(browserResultRequested
-              ? { browserResultRequested: true, browserResult: browserResult ?? null }
-              : {}),
-            ...(calendarResultRequested
-              ? { calendarResultRequested: true, calendarResult: calendarResult ?? null }
-              : {}),
-          };
-          setSelectedInspector({ kind: "artifact", artifact: selectedArtifact });
-          focusPane("inspector_pane");
-        } else {
-          setSelectedInspector({ kind: "workflow", workflow });
-        }
-        setWorkBoardEvidenceStatus(null);
-      }).catch(() => {
-        if (!isCurrentInspection()) return;
-        const message = "Workflow evidence could not be loaded. Refresh workflow evidence and retry.";
-        setWorkBoardEvidenceStatus(message);
-        setOperatorStatus(message);
-      });
-      return;
-    }
-
-    const artifact = resolveWorkBoardArtifact(artifacts, reference, { ownerSessionId, workflowRunId: null });
-    if (artifact) {
-      setSelectedInspector({ kind: "artifact", artifact });
-      focusPane("inspector_pane");
-      setWorkBoardEvidenceStatus(null);
-      return;
-    }
-    focusPane("inspector_pane");
-    const message = `Exact task evidence ${reference.file_path ?? reference.target_path ?? reference.artifact_id ?? reference.effect_id ?? "reference"} is not in the current session index. Refresh activity and workflow evidence, then inspect again.`;
-    setWorkBoardEvidenceStatus(message);
-    setOperatorStatus(message);
-  }
-
-  function inspectGuardianInboxArtifact(
-    reference: GuardianInboxEvidenceRef,
-    preview?: GuardianInboxEvidencePreview,
-  ) {
-    const currentOwnerSession = cockpitData.operatorAuth.sessionId;
-    const ownerSessionId = reference.owner_session_id ?? preview?.owner_session_id ?? currentOwnerSession;
-    const contentSha256 = reference.content_sha256 ?? reference.sha256 ?? preview?.sha256 ?? null;
-    if (!currentOwnerSession || !ownerSessionId || ownerSessionId !== currentOwnerSession) {
-      setOperatorStatus("Guardian evidence is unavailable because its canonical owner session does not match this operator session.");
-      return;
-    }
-    if (preview?.owner_session_id && preview.owner_session_id !== currentOwnerSession) {
-      setOperatorStatus("Guardian evidence preview is unavailable because its owner session does not match this operator session.");
-      return;
-    }
-    if (preview?.artifact_id && preview.artifact_id !== reference.artifact_id) {
-      setOperatorStatus("Guardian evidence preview is unavailable because its artifact identity does not match the verified reference.");
-      return;
-    }
-    if (preview?.sha256 && contentSha256 && preview.sha256.toLowerCase() !== contentSha256.toLowerCase()) {
-      setOperatorStatus("Guardian evidence preview is unavailable because its digest does not match the verified reference.");
-      return;
-    }
-    const artifactId = reference.artifact_id ?? preview?.artifact_id;
-    const filePath = reference.file_path ?? preview?.file_path;
-    if (!artifactId || !filePath || !contentSha256 || !/^[a-f0-9]{64}$/i.test(contentSha256)) {
-      setOperatorStatus("Guardian evidence is unavailable because its verified artifact metadata is incomplete.");
-      return;
-    }
-    const workflowRunId = reference.workflow_run_id ?? preview?.workflow_run_id ?? null;
-    const artifact: ArtifactRecord = {
-      id: artifactId,
-      source: "authenticated guardian inbox evidence",
-      filePath,
-      sessionId: currentOwnerSession,
-      createdAt: reference.last_verified_at ?? new Date().toISOString(),
-      summary: preview?.text ?? "Verified Guardian evidence preview unavailable; refresh the inbox detail.",
-      artifactType: reference.artifact_type ?? preview?.artifact_type ?? "guardian_evidence",
-      producer: "guardian.research-watch.v1",
-      runId: workflowRunId,
-      contentSha256,
-      trustBoundary: {
-        owner_session_id: currentOwnerSession,
-        workflow_run_id: workflowRunId,
-        trust: preview?.trust ?? "verified_metadata_only",
-        source: "authenticated_guardian_inbox_detail",
-      },
-      recoveryHint: preview ? null : "Refresh Guardian evidence details to load the bounded redacted preview.",
-    };
-    setSelectedInspector({ kind: "artifact", artifact });
-    focusPane("inspector_pane");
-  }
-  function renderWorkflowCheckpointControls(
-    workflow: WorkflowRunRecord,
-    scopeLabel: string,
-    keyPrefix: string,
-  ) {
-    const authority = wfRuns.workflowRecoveryAuthority(workflow);
-    return workflowCheckpointActions(workflow).map((action) => (
-      <button
-        key={`${keyPrefix}:${action.stepId}:${action.label}`}
-        className="cockpit-feedback-button"
-        disabled={!authority.allowed}
-        aria-label={`${action.label} from ${scopeLabel} ${workflow.workflowName}`}
-        onClick={() => void wfRuns.queueLiveWorkflowResumePlan(workflow, {
-          action: action.kind === "retry_failed_step" ? "retry" : "branch",
-          stepId: action.stepId,
-          actionHandle: action.actionHandle,
-          fallbackDraft: action.draft,
-          label: `${scopeLabel} ${workflow.workflowName}`,
-        })}
-      >
-        {action.label}
-      </button>
-    ));
-  }
-  function renderWorkflowRecoveryControls(
-    workflow: WorkflowRunRecord,
-    scopeLabel: string,
-    keyPrefix: string,
-  ) {
-    const failedStep = wfRuns.failedWorkflowStep(workflow);
-    const authority = wfRuns.workflowRecoveryAuthority(workflow);
-    const controls: ReactNode[] = [];
-    if (workflow.retryFromStepDraft) {
-      controls.push(
-        <button
-          key={`${keyPrefix}:retry-step`}
-          className="cockpit-feedback-button"
-          disabled={!authority.allowed}
-          aria-label={`Retry step for ${scopeLabel} ${workflow.workflowName}`}
-          onClick={() => void wfRuns.queueLiveWorkflowResumePlan(workflow, {
-            action: "retry",
-            stepId: failedStep?.id ?? workflow.resumeFromStep,
-            fallbackDraft: workflow.retryFromStepDraft,
-            label: `${scopeLabel} ${workflow.workflowName}`,
-          })}
-        >
-          Retry Step
-        </button>,
-      );
-    }
-    if (workflow.replayAllowed === false && workflow.replayRecommendedActions?.length) {
-      controls.push(
-        <button
-          key={`${keyPrefix}:repair-replay`}
-          className="cockpit-feedback-button"
-          disabled={!authority.allowed}
-          aria-label={`Repair replay for ${scopeLabel} ${workflow.workflowName}`}
-          onClick={() => void repairWorkflowReplay(workflow)}
-        >
-          Repair Replay
-        </button>,
-      );
-    }
-    if (failedStep?.recoveryActions?.length) {
-      controls.push(
-        <button
-          key={`${keyPrefix}:repair-step:${failedStep.id}`}
-          className="cockpit-feedback-button"
-          disabled={!authority.allowed}
-          aria-label={`Repair step ${failedStep.id} for ${scopeLabel} ${workflow.workflowName}`}
-          onClick={() => void capActions.runCapabilityActions(readActionList(failedStep.recoveryActions), `${workflow.workflowName} ${failedStep.id}`, workflow)}
-        >
-          Repair Step
-        </button>,
-      );
-    }
-    return controls;
-  }
+  const inspection = useWorkBoardInspection({
+    refs: inspectionRefs, cockpitData, wfRuns, artifacts, selectedInspector, setSelectedInspector, visibleSections,
+    focusPane, setOperatorStatus,
+  });
+  const {
+    workBoardEvidenceStatus, inspectWorkBoardWorkflowRun, inspectPartialArtifactReceipt, inspectWorkBoardArtifact,
+    inspectGuardianInboxArtifact,
+  } = inspection;
+  const repair = useCapabilityRepair({
+    wfRuns, capActions, setOperatorStatus, appendOperatorFeed, preflightCapability, bootstrapCapability, queueComposerDraft,
+  });
+  const {
+    renderWorkflowCheckpointControls, renderWorkflowRecoveryControls, executeRunbook, repairWorkflowReplay,
+  } = repair;
   // Memoized so the entries built from it keep their identity between renders (#1368).
   const recentTrace = useMemo(() => messages
     .filter((message) => message.role === "step" || message.role === "error")
@@ -1225,529 +563,25 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
     [sessions],
   );
   const topGoals = collectGoalTitles(goalTree, 5);
-  const runtimeStatus = cockpitData.runtimeReceipt?.status ?? null;
-  const runtimeAvailable = cockpitData.runtimeReceipt !== null;
-  const effectiveConnectionStatus: ConnectionStatus = connectionStatus === "connected"
-    ? "connected"
-    : connectionStatus === "connecting" || connectionStatus === "error"
-      ? "disconnected"
-      : connectionStatus;
-  const runtimeRouteLabel = runtimeStatus?.effective_runtime?.route_label
-    || runtimeStatus?.effective_runtime?.provider_label
-    || runtimeStatus?.provider
-    || "unknown";
-  const interactiveFabricRoute = runtimeStatus?.model_fabric?.runtime_paths.chat_agent
-    ?? runtimeStatus?.model_fabric?.workloads.interactive;
-  const actualFabricRoute = interactiveFabricRoute?.succeeded;
-  const attemptedFabricRoute = interactiveFabricRoute?.attempted;
-  const selectedFabricRoute = interactiveFabricRoute?.selected;
-  // A route with no attempts reports persistence "unknown"; that is not a
-  // degraded route (#1172). chatFabricRouteDegraded needs attempt evidence.
-  const runtimeDegraded = runtimeStatus?.model_fabric?.status === "degraded"
-    || chatFabricRouteDegraded(interactiveFabricRoute);
-  const runtimeReadinessStatus = runtimeStatus?.effective_runtime?.inference_readiness?.status;
-  const runtimeBlocked = runtimeStatus?.effective_runtime?.inference_ready === false
-    || runtimeReadinessStatus === "configuration_required";
-  const runtimeReadinessDegraded = runtimeReadinessStatus === "degraded";
-  // An empty effective model means no slot serves chat (#1189): fall through
-  // to the backend's "not configured" label rather than showing nothing.
-  const runtimeModelLabel = (
-    actualFabricRoute?.model
-    || attemptedFabricRoute?.model
-    || selectedFabricRoute?.model
-    || runtimeStatus?.effective_runtime?.model_label
-    || runtimeStatus?.effective_runtime?.model
-    || runtimeStatus?.model_label
-    || runtimeStatus?.model
-    || "unknown"
-  )
-    .replace(/^openrouter\//, "")
-    .replace(/^anthropic\//, "")
-    .replace(/[_/-]+/g, " ")
-    .toUpperCase();
-  const presenceMetadataState = deriveSeraphPresenceMetadataState(
-    cockpitData.deepPaneLoadState.presence,
-    continuityHasConfirmedPayload,
-  );
-  const presenceMetadataUnavailable = presenceMetadataState === "unavailable";
-  const presenceMetadataStale = presenceMetadataState === "stale";
-  // Connections, outside the floating Windows workspace (#1368 slice 7).
-  const connectionsDocked = activeSection === "connections" && !advancedWorkspaceOpen;
-  // The desktop row reuses the continuity read Connections already makes.
-  const connectionsDesktop = {
-    status: continuityHasConfirmedPayload ? daemonPresence : null,
-    failed: cockpitData.deepPaneLoadState.presence === "stale",
-  };
-  const isConnectionsCurrent = () => (
-    cockpitData.cockpitMountedRef.current && useCockpitLayoutStore.getState().activeSection === "connections"
-  );
-  const desktopShellMeta = presenceMetadataUnavailable
-    ? "presence unknown · alerts unknown"
-    : presenceMetadataStale
-      ? `last confirmed · ${daemonPresence?.connected ? "linked" : "offline"} · ${desktopNotifications.length} alerts`
-      : `${daemonPresence?.connected ? "linked" : "offline"} · ${desktopNotifications.length} alerts`;
-  const desktopContinuitySummary = presenceMetadataUnavailable
-    ? "presence unknown · bundle unknown · recent unknown"
-    : presenceMetadataStale
-      ? `presence last confirmed · ${daemonPresence?.connected ? "linked" : "offline"} · bundle last confirmed ${queuedInsights.length} · recent last confirmed ${recentInterventions.length}`
-      : `presence ${daemonPresence?.connected ? "linked" : "offline"} · bundle ${queuedInsights.length} · recent ${recentInterventions.length}`;
-  const submitDisabled = isAgentBusy || !composer.trim();
-  const operatorRunbooks = useMemo(
-    () => cockpitData.runbooks,
-    [cockpitData.runbooks],
-  );
-  const allActivityGroups = useMemo(
-    () => buildActivityLedgerGroups(activityLedger),
-    [activityLedger],
-  );
-  const visibleActivityGroups = useMemo(
-    () => (activityFilter === "all"
-      ? allActivityGroups
-      : allActivityGroups.filter(
-        (group) =>
-          group.lead.category === activityFilter
-          || group.children.some((child) => child.item?.category === activityFilter),
-      )),
-    [activityFilter, allActivityGroups],
-  );
-  const seraphPresenceSnapshot = useMemo(
-    () => ({
-      connectionStatus: effectiveConnectionStatus,
-      metadataState: presenceMetadataState,
-      animationState: agentVisual.animationState,
-      isAgentBusy,
-      pendingApprovalCount: cockpitData.pendingApprovals.length,
-      pendingNotificationCount: continuitySummary?.pending_notification_count ?? desktopNotifications.length,
-      queuedInsightCount: continuitySummary?.queued_insight_count ?? queuedInsights.length,
-      degradedRouteCount: continuitySummary?.degraded_route_count ?? desktopRouteStatuses.filter((route) => route.status !== "ready").length,
-      degradedSourceAdapterCount: continuitySummary?.degraded_source_adapter_count ?? continuitySourceAdapters?.summary.degraded_adapter_count ?? 0,
-      attentionImportedFamilyCount: continuitySummary?.attention_family_count ?? continuityImportedReach?.summary.attention_family_count ?? 0,
-      attentionPresenceSurfaceCount: continuitySummary?.attention_presence_surface_count ?? continuityPresenceSurfaces?.summary.attention_surface_count ?? 0,
-      actionableThreadCount: continuitySummary?.actionable_thread_count ?? continuityThreads.length,
-      continuityHealth: continuitySummary?.continuity_health ?? null,
-      recommendedFocus: continuitySummary?.recommended_focus ?? null,
-      recentTraceRole: recentTrace[0]?.role ?? null,
-      recentTraceTool: recentTrace.find((message) => message.toolUsed)?.toolUsed ?? null,
-      latestResponseRole: latestResponse?.role ?? null,
-      ambientState,
-      dataQuality: cockpitData.observerState?.data_quality ?? null,
-      dataQualityReason: cockpitData.observerState?.data_quality_reason ?? null,
-      recentInterventionCount: recentInterventions.length,
-      operatorStatus,
-    }),
-    [
-      agentVisual.animationState,
-      ambientState,
-      effectiveConnectionStatus,
-      continuityHasConfirmedPayload,
-      presenceMetadataState,
-      continuitySummary?.actionable_thread_count,
-      continuitySummary?.attention_family_count,
-      continuitySummary?.attention_presence_surface_count,
-      continuitySummary?.continuity_health,
-      continuitySummary?.degraded_route_count,
-      continuitySummary?.degraded_source_adapter_count,
-      continuitySummary?.pending_notification_count,
-      continuitySummary?.queued_insight_count,
-      continuitySummary?.recommended_focus,
-      continuityImportedReach?.summary.attention_family_count,
-      continuityPresenceSurfaces?.summary.attention_surface_count,
-      continuitySourceAdapters?.summary.degraded_adapter_count,
-      continuityThreads.length,
-      desktopNotifications.length,
-      desktopRouteStatuses,
-      cockpitData.deepPaneLoadState.presence,
-      isAgentBusy,
-      latestResponse?.role,
-      cockpitData.observerState?.data_quality,
-      cockpitData.observerState?.data_quality_reason,
-      operatorStatus,
-      cockpitData.pendingApprovals.length,
-      queuedInsights.length,
-      recentInterventions.length,
-      recentTrace,
-    ],
-  );
-  // Shell status (#1172): one honest summary for the header and its popover.
-  const chatRuntimeIdentity = useMemo(
-    () => deriveChatRuntimeIdentity(runtimeStatus, cockpitData.runtimeReceipt?.source ?? null),
-    [cockpitData.runtimeReceipt?.source, runtimeStatus],
-  );
-  const shellStatusItems = useMemo<ShellStatusItem[]>(() => {
-    const chatItem: ShellStatusItem = {
-      id: "chat_model",
-      label: "Chat model",
-      value: chatRuntimeIdentity.label,
-      tone: chatRuntimeIdentity.tone,
-      reason: chatRuntimeIdentity.reason
-        ?? (chatRuntimeIdentity.lastReceipt ? `Last chat receipt: ${chatRuntimeIdentity.lastReceipt}.` : null),
-      source: "/api/runtime/status · effective_runtime",
-      action: chatRuntimeIdentity.tone === "ok"
-        ? { kind: "settings", label: "Open Settings → Model", section: "model" }
-        : chatRuntimeIdentity.tone === "unknown"
-          ? { kind: "refresh", label: "Check again" }
-          : { kind: "settings", label: "Open Settings → Model", section: "model" },
-    };
-    return [
-      deriveConnectionItem(connectionStatus),
-      chatItem,
-      derivePolicyItem(cockpitData.toolPolicyMode, cockpitData.mcpPolicyMode, cockpitData.approvalMode, cockpitData.strictModesReason),
-      deriveContextItem(cockpitData.observerState?.data_quality ?? null, cockpitData.observerState !== null, cockpitData.observerState?.data_quality_reason ?? null),
-      deriveDesktopItem(daemonPresence, presenceMetadataState, cockpitData.deepPaneLoadState.presence === "stale"),
-      deriveInterruptionItem(
-        cockpitData.observerState?.attention_budget_remaining ?? null,
-        cockpitData.observerState !== null,
-        presenceMetadataState === "unavailable" ? null : queuedBundleCount,
-      ),
-      deriveVersionItem(SERAPH_BUILD_ID, runtimeStatus, cockpitData.runtimeReceipt?.source ?? null),
-    ];
-  }, [
-    cockpitData.approvalMode,
-    chatRuntimeIdentity,
-    connectionStatus,
-    daemonPresence,
-    cockpitData.deepPaneLoadState.presence,
-    cockpitData.mcpPolicyMode,
-    cockpitData.observerState,
-    presenceMetadataState,
-    queuedBundleCount,
-    cockpitData.runtimeReceipt?.source,
-    runtimeStatus,
-    cockpitData.strictModesReason,
-    cockpitData.toolPolicyMode,
-  ]);
-  const shellStatusSummary = useMemo(() => summarizeShellStatus(shellStatusItems), [shellStatusItems]);
-  const seraphActivity = useMemo(() => deriveSeraphPresenceState(seraphPresenceSnapshot), [seraphPresenceSnapshot]);
+  const shellStatus = useShellStatus({
+    cockpitData, connectionStatus, continuity, agentVisual, isAgentBusy, ambientState, recentTrace, latestResponse,
+    operatorStatus, activeSection, advancedWorkspaceOpen, sectionRefresh,
+  });
+  const {
+    runtimeStatus, effectiveConnectionStatus, presenceMetadataUnavailable, presenceMetadataStale, connectionsDocked,
+    connectionsDesktop, isConnectionsCurrent, desktopShellMeta, desktopContinuitySummary, seraphPresenceSnapshot,
+    chatRuntimeIdentity, shellStatusItems, shellStatusSummary, seraphActivity, handleShellStatusAction,
+  } = shellStatus;
 
-  const handleShellStatusAction = useCallback((action: ShellStatusAction) => {
-    if (action.kind === "settings") openSettingsSection(action.section);
-    else if (action.kind === "load-presence") void loadPresenceContinuity(() => cockpitData.cockpitMountedRef.current);
-    else if (fullCockpitRefreshActive) void cockpitData.refreshCockpit();
-    else void refreshShellStatus(() => !cockpitData.cockpitMountedRef.current);
-  }, [fullCockpitRefreshActive, loadPresenceContinuity, cockpitData.refreshCockpit, refreshShellStatus]);
-
-
-  const operatorMacros = useMemo(
-    () => savedRunbooks,
-    [savedRunbooks],
-  );
-  const operatorTriageEntries = useMemo<OperatorTriageEntry[]>(() => {
-    const entries: OperatorTriageEntry[] = [];
-
-    cockpitData.pendingApprovals.forEach((approval) => {
-      const threadLabel = approval.thread_label
-        ?? (approval.thread_id ? sessionTitleById[approval.thread_id] : null)
-        ?? (approval.thread_id ? `thread ${approval.thread_id.slice(0, 6)}` : null);
-      entries.push({
-        id: `approval:${approval.id}`,
-        kind: "approval",
-        label: `approval: ${approval.tool_name}`,
-        detail: `awaiting approval · ${redactApprovalText(approval.summary, approval.approval_scope ?? approval.approval_context)}`,
-        meta: [approval.risk_level, threadLabel, formatAge(approval.created_at)].filter(Boolean).join(" · "),
-        priority: 100,
-        threadId: approval.thread_id ?? approval.session_id ?? null,
-        continueMessage: approval.resume_message
-          ? redactApprovalText(approval.resume_message, approval.approval_scope ?? approval.approval_context)
-          : null,
-        approval,
-      });
-    });
-
-    wfRuns.workflowRunsWithArtifacts.forEach((workflow) => {
-      const approval = approvals.approvalForWorkflow(workflow);
-      const latestBranch = wfRuns.workflowLatestBranchRun(workflow);
-      const needsAttention = (
-        !!approval
-        || workflow.status === "running"
-        || workflow.status === "awaiting_approval"
-        || workflow.status === "failed"
-        || workflow.status === "degraded"
-        || workflow.replayAllowed === false
-        || workflow.checkpointContextAvailable === true
-        || latestBranch !== null
-      );
-      if (!needsAttention) return;
-
-      let priority = 78;
-      if (approval) priority = 96;
-      else if (workflow.status === "running") priority = 92;
-      else if (workflow.status === "awaiting_approval") priority = 90;
-      else if (workflow.status === "failed" || workflow.status === "degraded") priority = 88;
-      else if (workflow.replayAllowed === false) priority = 82;
-
-      const threadLabel = workflow.threadLabel
-        ?? (workflow.threadId ? sessionTitleById[workflow.threadId] : null)
-        ?? (workflow.threadId ? `thread ${workflow.threadId.slice(0, 6)}` : null);
-      entries.push({
-        id: `workflow:${workflow.id}`,
-        kind: "workflow",
-        label: `workflow ${formatContinuityLabel(workflow.status)}: ${workflow.workflowName}`,
-        detail: `${formatContinuityLabel(workflow.status)} · ${workflow.summary}`,
-        meta: [
-          wfRuns.workflowSupervisionLabel(workflow),
-          approval ? "approval waiting" : null,
-          latestBranch ? `latest branch ${latestBranch.workflowName}` : null,
-          threadLabel,
-          formatAge(workflow.updatedAt),
-        ].filter(Boolean).join(" · "),
-        priority,
-        threadId: approval?.thread_id ?? approval?.session_id ?? workflow.threadId ?? workflow.sessionId ?? null,
-        continueMessage: approval?.resume_message
-          ? redactApprovalText(approval.resume_message, approval.approval_scope ?? approval.approval_context)
-          : workflow.threadContinueMessage ?? null,
-        workflow,
-      });
-    });
-
-    queuedInsights.forEach((item) => {
-      const threadLabel = item.thread_label
-        ?? (item.thread_id ? sessionTitleById[item.thread_id] : null)
-        ?? (item.thread_id ? `thread ${item.thread_id.slice(0, 6)}` : "ambient queue");
-      entries.push({
-        id: `queued:${item.id}`,
-        kind: "queued",
-        label: `queued: ${item.intervention_type}`,
-        detail: `queued follow-up · ${item.content_excerpt}`,
-        meta: [
-          item.continuation_mode ? formatContinuityLabel(item.continuation_mode) : "queued",
-          threadLabel,
-          formatAge(item.created_at),
-        ].filter(Boolean).join(" · "),
-        priority: 84,
-        threadId: item.thread_id ?? item.session_id ?? null,
-        continueMessage: item.resume_message ?? `Follow up on this deferred guardian item: ${item.content_excerpt}`,
-      });
-    });
-
-    desktopRouteStatuses
-      .filter((route) => route.status !== "ready")
-      .forEach((route) => {
-        entries.push({
-          id: `reach:${route.route}`,
-          kind: "reach",
-          label: `reach: ${route.label}`,
-          detail: `${formatContinuityLabel(route.status)} · ${route.summary}`,
-          meta: [
-            formatContinuityLabel(route.status),
-            route.selected_transport ? `via ${formatContinuityLabel(route.selected_transport)}` : null,
-            route.repair_hint,
-          ].filter(Boolean).join(" · "),
-          priority: route.status === "unavailable" ? 86 : 72,
-          route,
-        });
-      });
-
-    continuityRecoveryActions
-      .filter((action) => (
-        action.kind === "source_adapter_repair"
-        || action.kind === "imported_reach_attention"
-        || action.kind === "presence_repair"
-        || action.kind === "presence_follow_up"
-      ))
-      .forEach((action) => {
-        const followUpBlocked = action.kind === "presence_follow_up" && isPresenceReachBlocked(action);
-        entries.push({
-          id: `recovery:${action.id}`,
-          kind: "reach",
-          label: `reach: ${action.label}`,
-          detail: `${formatContinuityLabel(action.status)} · ${action.detail}`,
-          meta: [
-            formatContinuityLabel(action.surface),
-            ...continuityBoundaryParts(action),
-            followUpBlocked ? "follow-up blocked" : null,
-            action.repair_hint,
-          ].filter(Boolean).join(" · "),
-          priority: action.kind === "source_adapter_repair"
-            ? 80
-            : action.kind === "presence_repair"
-              ? 76
-              : action.kind === "presence_follow_up"
-                ? 73
-                : 74,
-          repairDraft: followUpBlocked
-            ? undefined
-            : action.kind === "presence_follow_up"
-            ? (action.continue_message ?? `Plan follow-up for ${action.label.toLowerCase()}: ${action.detail}`)
-            : `Review ${action.label.toLowerCase()}: ${action.detail}${action.repair_hint ? ` Repair hint: ${action.repair_hint}` : ""}`,
-          draftActionLabel: action.kind === "presence_follow_up" ? "follow-up" : "repair",
-          recoveryAction: action,
-        });
-      });
-
-    return entries
-      .sort((left, right) => right.priority - left.priority || left.label.localeCompare(right.label))
-      .slice(0, 8);
-  }, [
-    continuityRecoveryActions,
-    desktopRouteStatuses,
-    cockpitData.pendingApprovals,
-    queuedInsights,
-    sessionTitleById,
-    wfRuns.workflowRunsWithArtifacts,
-  ]);
-  // The evidence entries read only the newest trace message. Chat messages are never
-  // mutated in place, so keying on that message (not the whole trace) is exact and keeps
-  // the entries stable across unrelated chat messages (#1368).
-  const latestRecentTrace = recentTrace[0];
   const artifactLineage = useArtifactLineage({ wfRuns });
-
-  const operatorEvidenceEntries = useMemo<OperatorEvidenceEntry[]>(() => {
-    const entries: OperatorEvidenceEntry[] = [];
-    const latestArtifactEvidence = [...artifacts]
-      .sort((left, right) => new Date(right.createdAt).getTime() - new Date(left.createdAt).getTime())
-      .map((artifact) => ({ artifact, lineage: artifactLineage.resolveArtifactLineage(artifact) }))[0] ?? null;
-    if (latestArtifactEvidence) {
-      const { artifact, lineage } = latestArtifactEvidence;
-      const workflowWithArtifact = lineage.sourceWorkflow;
-      const threadLabel = workflowWithArtifact
-        ? workflowWithArtifact.threadLabel
-          ?? (workflowWithArtifact.threadId ? sessionTitleById[workflowWithArtifact.threadId] : null)
-          ?? (workflowWithArtifact.threadId ? `thread ${workflowWithArtifact.threadId.slice(0, 6)}` : null)
-        : null;
-      entries.push({
-        id: `artifact:${artifact.id}`,
-        kind: "artifact",
-        label: `artifact: ${artifact.filePath}`,
-        detail: workflowWithArtifact
-          ? `${workflowWithArtifact.workflowName} · ${formatContinuityLabel(workflowWithArtifact.status)} · ${artifact.summary}`
-          : `${lineage.ambiguous ? "source ambiguous" : "source unresolved"} · ${artifact.summary}`,
-        meta: [
-          artifact.source,
-          lineage.ambiguous ? "source ambiguous" : !workflowWithArtifact ? "source unresolved" : null,
-          threadLabel,
-          formatAge(artifact.createdAt),
-        ].filter(Boolean).join(" · "),
-        sortKey: new Date(artifact.createdAt).getTime(),
-        threadId: workflowWithArtifact?.threadId ?? workflowWithArtifact?.sessionId ?? artifact.sessionId ?? null,
-        artifact,
-        workflow: workflowWithArtifact ?? undefined,
-      });
-    }
-
-    const latestTrace = latestRecentTrace;
-    if (latestTrace) {
-      const relatedAudit = cockpitData.auditEvents.find((event) => event.tool_name === latestTrace.toolUsed) ?? null;
-      entries.push({
-        id: `trace:${latestTrace.id}`,
-        kind: "trace",
-        label: `trace: ${latestTrace.toolUsed ?? labelForRole(latestTrace)}`,
-        detail: latestTrace.content,
-        meta: [
-          latestTrace.stepNumber != null ? `step ${latestTrace.stepNumber}` : null,
-          relatedAudit?.summary ?? null,
-          formatAge(latestTrace.timestamp),
-        ].filter(Boolean).join(" · "),
-        sortKey: latestTrace.timestamp,
-        trace: latestTrace,
-        audit: relatedAudit,
-      });
-    }
-
-    const approval = cockpitData.pendingApprovals[0] ?? null;
-    if (approval) {
-      const threadLabel = approval.thread_label
-        ?? (approval.thread_id ? sessionTitleById[approval.thread_id] : null)
-        ?? (approval.thread_id ? `thread ${approval.thread_id.slice(0, 6)}` : null);
-      entries.push({
-        id: `approval-context:${approval.id}`,
-        kind: "approval",
-        label: `approval context: ${approval.tool_name}`,
-        detail: `approval context · ${redactApprovalText(approval.summary, approval.approval_scope ?? approval.approval_context)}`,
-        meta: [
-          approval.risk_level,
-          approval.extension_action ? `extension ${approval.extension_action}` : null,
-          threadLabel,
-          formatAge(approval.created_at),
-        ].filter(Boolean).join(" · "),
-        sortKey: new Date(approval.created_at).getTime(),
-        threadId: approval.thread_id ?? approval.session_id ?? null,
-        continueMessage: approval.resume_message
-          ? redactApprovalText(approval.resume_message, approval.approval_scope ?? approval.approval_context)
-          : null,
-        approval,
-      });
-    }
-
-    return entries
-      .sort((left, right) => right.sortKey - left.sortKey || left.label.localeCompare(right.label))
-      .slice(0, 3);
-  }, [
-    // resolveArtifactLineage reads the lineage runs and both run indexes (#1368).
-    wfRuns.artifactLineageRunsWithArtifacts,
-    cockpitData.auditEvents,
-    artifacts,
-    latestRecentTrace,
-    cockpitData.pendingApprovals,
-    sessionTitleById,
-    wfRuns.workflowRunById,
-    wfRuns.workflowRunByIdentity,
-  ]);
-  const operatorWorkflowEntries = useMemo<OperatorWorkflowEntry[]>(() => {
-    const seen = new Set<string>();
-    return wfRuns.workspaceWorkflowRunsWithArtifacts
-      .map((workflow) => wfRuns.resolveWorkflowRun(workflow))
-      .filter((workflow) => {
-        const key = workflow.runIdentity ?? workflow.id;
-        if (seen.has(key)) return false;
-        seen.add(key);
-        return true;
-      })
-      .map((workflow) => {
-        const latestBranch = wfRuns.workflowLatestBranchRun(workflow);
-        const bestContinuation = wfRuns.workflowBestContinuationRun(workflow);
-        const latestFailure = wfRuns.workflowLatestFailureContext(workflow);
-        const outputPath = wfRuns.workflowPrimaryOutputPath(workflow);
-        const threadLabel = workflow.threadLabel
-          ?? (workflow.threadId ? sessionTitleById[workflow.threadId] : null)
-          ?? (workflow.threadId ? `thread ${workflow.threadId.slice(0, 6)}` : null);
-        const historySummary = wfRuns.workflowHistorySummary(workflow);
-        const branchSummary = wfRuns.workflowBranchDebugSummary(workflow);
-        let priority = 50;
-        if ((workflow.pendingApprovalCount ?? 0) > 0) priority = 98;
-        else if (workflow.status === "running") priority = 94;
-        else if (workflow.status === "awaiting_approval") priority = 92;
-        else if (workflow.status === "failed" || workflow.status === "degraded") priority = 90;
-        else if (latestBranch) priority = 82;
-        else if (historySummary.length > 0) priority = 76;
-        else if (outputPath) priority = 68;
-        return {
-          id: `supervision:${workflow.id}`,
-          label: `workflow: ${workflow.workflowName}`,
-          detail: `${wfRuns.workflowSupervisionLabel(workflow)} · ${workflow.summary}`,
-          meta: [threadLabel, formatAge(workflow.updatedAt)].filter(Boolean).join(" · "),
-          priority,
-          threadId: workflow.threadId ?? workflow.sessionId ?? null,
-          workflow,
-          latestBranch,
-          bestContinuation,
-          latestFailure,
-          outputPath,
-          historySummary: historySummary.join(" · "),
-          branchSummary: branchSummary.join(" · "),
-        };
-      })
-      .sort((left, right) => (
-        right.priority - left.priority
-        || compareWorkflowRunsNewestFirst(left.workflow, right.workflow)
-        || left.label.localeCompare(right.label)
-      ))
-      .slice(0, 8);
-    // workflowBestContinuationRun also reads the approval and sign-in state.
-  }, [cockpitData.operatorAuth, cockpitData.pendingApprovals, sessionId, sessionTitleById, wfRuns.workspaceWorkflowRunsWithArtifacts]);
-  const primaryTriageEntry = operatorTriageEntries[0] ?? null;
-  const primaryApprovalTriageEntry = operatorTriageEntries.find((entry) => entry.approval) ?? null;
-  const primaryWorkflowTriageEntry = operatorTriageEntries.find((entry) => entry.workflow) ?? null;
-  const primaryEvidenceEntry = operatorEvidenceEntries[0] ?? null;
-  const primaryWorkflowSupervisionEntry = operatorWorkflowEntries[0] ?? null;
-  const m7PrimaryWorkflow = operatorTriageEntries.find((entry) => (
-    entry.workflow
-    && ["awaiting_approval", "degraded", "failed"].includes(entry.workflow.status)
-  ))?.workflow
-    ?? primaryWorkflowTriageEntry?.workflow
-    ?? primaryWorkflowSupervisionEntry?.workflow
-    ?? wfRuns.workflowRunsWithArtifacts.find((workflow) => ["running", "awaiting_approval", "degraded", "failed"].includes(workflow.status))
-    ?? wfRuns.workflowRunsWithArtifacts[0]
-    ?? null;
+  const entries = useOperatorEntries({
+    cockpitData, wfRuns, approvals, savedRunbooks, continuity, sessionTitleById, recentTrace, artifacts,
+    artifactLineage, sessionId,
+  });
+  const {
+    operatorRunbooks, operatorMacros, operatorTriageEntries, operatorEvidenceEntries, operatorWorkflowEntries,
+    primaryApprovalTriageEntry, primaryWorkflowTriageEntry, primaryEvidenceEntry, m7PrimaryWorkflow,
+  } = entries;
   // Keep the existing operator-triage candidate visible, but require the
   // identity helper below to prove that it belongs to this goal before any
   // effectful control can be exposed.
@@ -1763,524 +597,21 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
     artifactLineage,
   });
 
-  const outcomeWorkflow = m7PrimaryWorkflow;
-  const outcomeBindingState = outcomeWorkflow
-    ? goalWorkflowBindingState({
-      activeGoalCount: activeGoalsForCockpit.length,
-      goalId: currentGoal?.id,
-      goalRevision: currentGoal?.revision ?? currentGoalLoop?.goal.revision,
-      criterionId: currentGoalLoop?.criterion?.criterion_id ?? currentGoal?.success_criterion?.criterion_id,
-      planRevision: latestGoalReceipt?.plan_revision ?? null,
-      candidateId: latestGoalReceipt?.candidate_id ?? null,
-      workflowGoalId: outcomeWorkflow.goalId,
-      workflowGoalRevision: outcomeWorkflow.goalRevision,
-      workflowCriterionId: outcomeWorkflow.criterionId,
-      workflowPlanRevision: outcomeWorkflow.planRevision,
-      workflowCandidateId: outcomeWorkflow.candidateId,
-    })
-    : activeGoalsForCockpit.length > 1 ? "ambiguous" : currentGoal ? "unlinked" : null;
-  const outcomeBindingUnavailableReason = outcomeBindingState === "stale"
-    ? "Workflow metadata is from a different goal revision; refresh before acting."
-    : outcomeBindingState === "ambiguous"
-      ? "Goal/workflow metadata is ambiguous; inspect the matching identifiers before acting."
-      : outcomeBindingState === "unlinked"
-        ? "The workflow is not linked to the current goal; consequential controls are locked."
-        : null;
-  const goalOutcomeState: OutcomeCockpitState = (() => {
-    if (!currentGoal) {
-      if (activeGoalsForCockpit.length > 1) return "partial_metadata";
-      return goalTree.length === 0 && loadingGoals ? "loading" : "empty";
-    }
-    if (loadingGoals || goalLoopLoading) return "loading";
-    if (goalLoopError) {
-      if (goalLoopError.code === "stale_goal_revision") return "stale";
-      if (goalLoopError.status === 401 || goalLoopError.status === 403 || goalLoopError.code === "authentication_required") return "unauthorized";
-      if (goalLoopError.status === 503 || goalLoopError.status === 0) return "degraded";
-      return goalLoopError.status === 502 ? "partial_metadata" : "failed";
-    }
-    if (!currentGoalLoop || currentGoalLoop.goal.revision !== (currentGoal.revision ?? currentGoalLoop.goal.revision)) return "partial_metadata";
-    if (
-      latestGoalReceipt?.goal_revision != null
-      && latestGoalReceipt.goal_revision !== currentGoalLoop.goal.revision
-    ) return "stale";
-    if (
-      latestGoalReceipt
-      && latestGoalReceipt.goal_id !== currentGoal.id
-    ) return "stale";
-    if (
-      latestGoalReceipt
-      && (!latestGoalReceipt.goal_id || latestGoalReceipt.goal_revision == null || !latestGoalReceipt.criterion_id)
-    ) return "partial_metadata";
-    if (!currentGoalLoop.criterion) return "partial_metadata";
-    return outcomeStateForReceipt(latestGoalReceipt, true, currentGoal.status);
-  })();
-  const workflowLoadState = cockpitData.deepPaneLoadState.workflows;
-  const workOutcomeState: OutcomeCockpitState = (() => {
-    if (workflowLoadState === "loading") return "loading";
-    if (workflowLoadState === "stale") return "stale";
-    if (workflowLoadState === "failed") return "degraded";
-    if (workflowLoadState === "idle") return "partial_metadata";
-    if (!outcomeWorkflow) return "empty";
-    if (outcomeBindingState && outcomeBindingState !== "matched") return "partial_metadata";
-    if (outcomeWorkflow.status === "awaiting_approval") return "awaiting_approval";
-    if (outcomeWorkflow.status === "failed") return "failed";
-    if (outcomeWorkflow.status === "degraded") return "degraded";
-    if (outcomeWorkflow.status === "denied") return "blocked";
-    if (outcomeWorkflow.status === "succeeded" || outcomeWorkflow.status === "approved") return "recovered";
-    return "active";
-  })();
-  const outcomeFailedStep = outcomeWorkflow ? wfRuns.failedWorkflowStep(outcomeWorkflow) : null;
-  // Memoized so GuardianStatePane (#1368) skips renders while the inputs are unchanged.
-  const outcomeCheckpoint = useMemo(() => (outcomeWorkflow
-    ? workflowCheckpointActions(outcomeWorkflow).find((action) => action.kind !== "retry_failed_step") ?? null
-    : null), [outcomeWorkflow]);
-  // approvalForWorkflow reads pendingApprovals and the operator principal and session.
-  const outcomeApproval = useMemo(
-    () => (outcomeWorkflow ? approvals.approvalForWorkflow(outcomeWorkflow) : null),
-    [cockpitData.operatorAuth, outcomeWorkflow, cockpitData.pendingApprovals],
-  );
-  const outcomeApprovalActionState = outcomeApproval ? approvals.approvalState[outcomeApproval.id] ?? null : null;
-  const approvalAuthorityReady = isApprovalAuthorityReady(
-    outcomeApproval,
-    cockpitData.operatorAuth,
-    cockpitData.approvalLoadState,
-  ) && outcomeBindingState === "matched";
-  const outcomeRecoveryAuthority = outcomeWorkflow ? wfRuns.workflowRecoveryAuthority(outcomeWorkflow) : null;
-  const recoveryAuthorityReady = Boolean(outcomeRecoveryAuthority?.allowed);
-  const approvalOutcomeState: OutcomeCockpitState = (() => {
-    if (!outcomeApproval) {
-      return cockpitData.approvalLoadState === "loading"
-        ? "loading"
-        : cockpitData.approvalLoadState === "stale" ? "stale" : "empty";
-    }
-    if (cockpitData.approvalLoadState !== "ready") return cockpitData.approvalLoadState;
-    if (outcomeBindingState && outcomeBindingState !== "matched") return "partial_metadata";
-    const status = outcomeApproval.status.toLowerCase();
-    if (!approvalAuthorityReady || status === "unauthorized" || status === "forbidden") return "unauthorized";
-    if (["expired", "stale", "revoked"].includes(status)) return "stale";
-    if (status === "blocked") return "blocked";
-    if (outcomeApprovalActionState?.toLowerCase().includes("fail")) return "failed";
-    return "awaiting_approval";
-  })();
-  const routeReadiness = runtimeStatus?.effective_runtime?.inference_readiness;
-  const routeOutcomeState: OutcomeCockpitState = !runtimeAvailable
-    ? "partial_metadata"
-    : cockpitData.runtimeReceipt?.source === "retained"
-      ? "stale"
-      : runtimeBlocked
-        ? "blocked"
-        : runtimeDegraded || runtimeReadinessDegraded
-          ? "degraded"
-          : runtimeStatus?.effective_runtime ? "active" : "partial_metadata";
-  const outcomeRoute = useMemo<OutcomeRouteSummary>(() => ({
-    state: routeOutcomeState,
-    provider: runtimeStatus?.effective_runtime?.provider_label ?? runtimeStatus?.provider ?? "unknown",
-    model: runtimeModelLabel,
-    route: runtimeStatus?.effective_runtime?.route_label ?? runtimeRouteLabel,
-    upstream: actualFabricRoute
-      ? `${actualFabricRoute.profile_id} · receipt persisted`
-      : attemptedFabricRoute
-        ? `${attemptedFabricRoute.profile_id} · ${attemptedFabricRoute.outcome}`
-        : selectedFabricRoute?.profile_id ?? runtimeStatus?.effective_runtime?.active_profile ?? null,
-    egress: routeReadiness?.cloud_egress ?? "unknown",
-    queue: runtimeStatus?.effective_runtime?.queue_status_endpoint ? "status endpoint advertised" : "queue status unavailable",
-    detail: runtimeBlocked
-      ? [
-        "Runtime readiness is blocked by the backend; unrelated cockpit controls remain available.",
-        routeReadiness?.reasons?.length ? `reason ${routeReadiness.reasons.join(", ")}` : null,
-      ].filter(Boolean).join(" ")
-      : routeReadiness?.status && routeReadiness.status !== "ready"
-        ? `Runtime readiness: ${routeReadiness.status.replace(/_/g, " ")}`
-        : runtimeStatus?.effective_runtime?.summary_label ?? null,
-  }), [actualFabricRoute, attemptedFabricRoute, routeOutcomeState, routeReadiness, runtimeBlocked, runtimeModelLabel, runtimeRouteLabel, runtimeStatus, selectedFabricRoute]);
-  const outcomeGoal = useMemo<OutcomeGoalSummary | null>(() => (currentGoal
-    ? {
-      id: currentGoal.id,
-      title: currentGoal.title,
-      status: currentGoal.status,
-      state: goalOutcomeState,
-      revision: currentGoal.revision ?? currentGoalLoop?.goal.revision ?? null,
-      progress: currentGoal.progress ?? null,
-      criterionId: currentGoalLoop?.criterion?.criterion_id ?? currentGoal.success_criterion?.criterion_id ?? null,
-      criterionSummary: currentGoalLoop?.criterion?.description ?? currentGoal.success_criterion?.description ?? null,
-      latestExecution: latestGoalReceipt?.execution_status ?? null,
-      latestVerification: latestGoalReceipt?.verification ?? null,
-      latestUsefulness: latestGoalReceipt?.usefulness ?? null,
-      latestLearning: latestGoalReceipt?.learning ?? null,
-    }
-    : null), [currentGoal, currentGoalLoop, goalOutcomeState, latestGoalReceipt]);
-  const outcomeWork = useMemo<OutcomeWorkSummary | null>(() => (outcomeWorkflow
-    ? {
-      id: outcomeWorkflow.id,
-      label: outcomeWorkflow.workflowName,
-      status: outcomeWorkflow.status,
-      state: workOutcomeState,
-      summary: outcomeWorkflow.summary,
-      updatedAt: outcomeWorkflow.updatedAt,
-      stepLabel: outcomeWorkflow.resumeFromStep
-        ?? outcomeWorkflow.stepRecords?.find((step) => step.status !== "succeeded")?.id
-        ?? outcomeWorkflow.resumeCheckpointLabel
-        ?? null,
-      artifactLabel: outcomeWorkflow.artifacts[0]?.filePath ?? outcomeWorkflow.artifactPaths[0] ?? null,
-      threadLabel: outcomeWorkflow.threadLabel ?? outcomeWorkflow.threadId ?? outcomeWorkflow.sessionId ?? null,
-      nextAction: outcomeApproval
-        ? `Review approval for ${outcomeApproval.tool_name}`
-        : outcomeBindingUnavailableReason
-          ? outcomeBindingUnavailableReason
-        : outcomeFailedStep
-          ? `Inspect failed step ${outcomeFailedStep.id}`
-          : outcomeWorkflow.status === "running"
-            ? "Monitor backend run"
-            : wfRuns.workflowCanContinue(outcomeWorkflow)
-              ? `Continue ${outcomeWorkflow.resumeCheckpointLabel ?? "from the recorded checkpoint"}`
-              : "Inspect backend receipt",
-      recoveryHint: outcomeBindingUnavailableReason
-        ?? outcomeWorkflow.approvalRecoveryMessage
-        ?? outcomeFailedStep?.recoveryHint
-        ?? outcomeWorkflow.resumeCheckpointLabel
-        ?? null,
-      canInspect: true,
-      canContinue: recoveryAuthorityReady && wfRuns.workflowCanContinue(outcomeWorkflow),
-      canRetry: recoveryAuthorityReady && Boolean(outcomeWorkflow.retryFromStepDraft),
-      canBranch: recoveryAuthorityReady && Boolean(outcomeCheckpoint),
-    }
-    : null),
-  // workflowCanContinue reads the workflow's approval (pendingApprovals, operatorAuth).
-  [cockpitData.operatorAuth, outcomeApproval, outcomeBindingUnavailableReason, outcomeCheckpoint, outcomeFailedStep, outcomeWorkflow, cockpitData.pendingApprovals, recoveryAuthorityReady, workOutcomeState]);
-  const approvalScopeRecord = outcomeApproval?.approval_scope && typeof outcomeApproval.approval_scope === "object"
-    ? outcomeApproval.approval_scope
-    : outcomeApproval?.approval_context && typeof outcomeApproval.approval_context === "object"
-      ? outcomeApproval.approval_context
-      : null;
-  const approvalScopeLabels = useMemo(() => (outcomeApproval
-    ? [
-      ...(outcomeApproval.lifecycle_boundaries ?? []),
-      ...displayApprovalScopeTarget(approvalScopeRecord),
-      typeof outcomeApproval.goal_revision === "number" ? `goal revision ${outcomeApproval.goal_revision}` : null,
-      typeof outcomeApproval.plan_revision === "number" ? `plan revision ${outcomeApproval.plan_revision}` : null,
-    ].filter((value): value is string => Boolean(value))
-    : []), [approvalScopeRecord, outcomeApproval]);
-  const approvalBoundRevision = typeof outcomeApproval?.goal_revision === "number"
-    ? `goal ${outcomeApproval.goal_revision}`
-    : typeof outcomeApproval?.plan_revision === "number"
-      ? `plan ${outcomeApproval.plan_revision}`
-      : typeof approvalScopeRecord?.goal_revision === "number"
-        ? `goal ${approvalScopeRecord.goal_revision}`
-        : typeof approvalScopeRecord?.plan_revision === "number" ? `plan ${approvalScopeRecord.plan_revision}` : null;
-  const outcomeApprovalSummary = useMemo<OutcomeApprovalSummary | null>(() => (outcomeApproval
-    ? {
-      id: outcomeApproval.id,
-      toolLabel: [outcomeApproval.extension_display_name, outcomeApproval.extension_action].filter(Boolean).join(" · ") || outcomeApproval.tool_name,
-      summary: redactApprovalText(
-        outcomeApproval.summary,
-        outcomeApproval.approval_scope ?? outcomeApproval.approval_context,
-      ),
-      riskLevel: outcomeApproval.risk_level,
-      state: approvalOutcomeState,
-      createdAt: outcomeApproval.created_at,
-      actionStatus: outcomeApprovalActionState,
-      scope: approvalScopeLabels,
-      permissions: [...new Set([
-        ...approvalPermissionLabels(outcomeApproval.permissions),
-        ...normalizeApprovalPermissionList(outcomeApproval.required_permissions),
-      ])],
-      localHostExecutionRequired: isLocalHostExecutionApproval(outcomeApproval),
-      threadLabel: outcomeApproval.thread_label ?? outcomeApproval.thread_id ?? outcomeApproval.session_id ?? null,
-      authorized: approvalAuthorityReady,
-      ownerPrincipal: redactIdentifier(outcomeApproval.approval_owner_principal_id),
-      ownerSession: redactIdentifier(outcomeApproval.approval_owner_operator_session_id),
-      ownerSource: outcomeApproval.approval_owner_source ?? outcomeApproval.approval_source ?? "unavailable",
-      ownerExpiry: String(
-        outcomeApproval.approval_owner_expires_at
-          ?? outcomeApproval.expires_at
-          ?? outcomeApproval.approval_expires_at
-          ?? outcomeApproval.decision_expires_at
-          ?? "",
-      ) || null,
-      approvalExpiry: String(
-        outcomeApproval.expires_at
-          ?? outcomeApproval.approval_expires_at
-          ?? outcomeApproval.decision_expires_at
-          ?? outcomeApproval.approval_owner_expires_at
-          ?? "",
-      ) || null,
-      boundRevision: approvalBoundRevision,
-    }
-    : null), [approvalAuthorityReady, approvalBoundRevision, approvalOutcomeState, approvalScopeLabels, outcomeApproval, outcomeApprovalActionState]);
-
-  const latestArtifactLineage = latestArtifact ? artifactLineage.resolveArtifactLineage(latestArtifact) : null;
-  const artifactSourceMatchesOutcome = Boolean(
-    outcomeWorkflow
-    && latestArtifactLineage?.sourceWorkflow
-    && !latestArtifactLineage.ambiguous
-    && (latestArtifactLineage.sourceWorkflow.runIdentity ?? latestArtifactLineage.sourceWorkflow.id)
-      === (outcomeWorkflow.runIdentity ?? outcomeWorkflow.id),
-  );
-  const artifactEvidenceEntry = artifactSourceMatchesOutcome
-    ? operatorEvidenceEntries.find((entry) => entry.artifact?.id === latestArtifact?.id) ?? null
-    : null;
-  const artifactLineageBound = Boolean(
-    outcomeBindingState === "matched" && artifactSourceMatchesOutcome,
-  );
-  // The lineage is rebuilt each render; the evidence reads only these two fields of it.
-  const latestArtifactLineageAmbiguous = latestArtifactLineage?.ambiguous;
-  const latestArtifactLineageSourceWorkflow = latestArtifactLineage?.sourceWorkflow;
-  const outcomeEvidence = useMemo<OutcomeEvidenceSummary>(() => (latestArtifact
-    ? {
-      state: artifactLineageBound ? "active" : "partial_metadata",
-      label: latestArtifact.filePath,
-      summary: latestArtifact.summary,
-      source: latestArtifact.source,
-      createdAt: latestArtifact.createdAt,
-      provenance: artifactLineageBound
-        ? artifactEvidenceEntry?.detail ?? latestArtifact.source
-        : latestArtifactLineageAmbiguous
-          ? "source ambiguous; artifact is not bound to the current workflow"
-          : latestArtifactLineageSourceWorkflow
-            ? "artifact belongs to a different workflow than the current goal"
-            : "source unresolved; artifact is not bound to the current workflow",
-      handle: latestArtifact.id,
-    }
-    : {
-      state: cockpitData.auditEvents.length ? "partial_metadata" : "empty",
-      label: "No artifact receipt",
-      summary: cockpitData.auditEvents.length ? "Audit events are present, but no file artifact receipt is linked." : "No artifact receipt is available in the current audit window.",
-      source: "audit endpoint",
-      provenance: null,
-      handle: null,
-    }), [artifactEvidenceEntry, artifactLineageBound, cockpitData.auditEvents.length, latestArtifact, latestArtifactLineageAmbiguous, latestArtifactLineageSourceWorkflow]);
-  const outcomeExecution = latestGoalReceipt?.execution_status ?? "unknown";
-  const outcomeCriterionId = currentGoalLoop?.criterion?.criterion_id
-    ?? currentGoal?.success_criterion?.criterion_id
-    ?? null;
-  const outcomeReceiptIdentityState: OutcomeCockpitState | null = latestGoalReceipt
-    ? latestGoalReceipt.goal_id !== currentGoal?.id
-      || (latestGoalReceipt.goal_revision != null && currentGoalLoop?.goal.revision != null
-        && latestGoalReceipt.goal_revision !== currentGoalLoop.goal.revision)
-      || (latestGoalReceipt.criterion_id && outcomeCriterionId && latestGoalReceipt.criterion_id !== outcomeCriterionId)
-      ? "stale"
-      : !latestGoalReceipt.goal_id
-        || latestGoalReceipt.goal_revision == null
-        || !latestGoalReceipt.criterion_id
-        ? "partial_metadata"
-        : null
-    : null;
-  const outcomeResult = useMemo<OutcomeResultSummary>(() => ({
-    state: outcomeReceiptIdentityState
-      ?? outcomeStateForReceipt(latestGoalReceipt, Boolean(currentGoalLoop?.criterion), currentGoal?.status),
-    label: latestGoalReceipt?.receipt_type ?? latestGoalReceipt?.event_type ?? "No outcome receipt",
-    summary: latestGoalReceipt
-      ? [latestGoalReceipt.reason, latestGoalReceipt.artifact_ref ? `artifact ${latestGoalReceipt.artifact_ref}` : null].filter(Boolean).join(" · ") || "Receipt fields are available; inspect verification before deciding success."
-      : "The goal loop endpoint has not supplied a backend outcome receipt.",
-    source: "goal loop endpoint",
-    execution: outcomeExecution,
-    verification: latestGoalReceipt?.verification ?? "unknown",
-    usefulness: latestGoalReceipt?.usefulness ?? "unknown",
-    learning: latestGoalReceipt?.learning ?? "unknown",
-    createdAt: latestGoalReceipt?.created_at ?? null,
-    receiptType: latestGoalReceipt?.receipt_type ?? null,
-    candidateId: latestGoalReceipt?.candidate_id ?? null,
-    outcomeId: latestGoalReceipt?.outcome_id ?? null,
-    criterionId: latestGoalReceipt?.criterion_id ?? null,
-    artifactRef: latestGoalReceipt?.artifact_ref ?? null,
-    learningRecordId: latestGoalReceipt?.learning_record_id ?? null,
-  }), [currentGoal, currentGoalLoop, latestGoalReceipt, outcomeExecution, outcomeReceiptIdentityState]);
-  function inspectOperatorTriageEntry(entry: OperatorTriageEntry | null | undefined) {
-    if (!entry) return;
-    if (entry.approval) {
-      setSelectedInspector({ kind: "approval", approval: entry.approval });
-      return;
-    }
-    if (entry.workflow) {
-      wfRuns.inspectWorkflowRun(entry.workflow);
-      return;
-    }
-    if (entry.recoveryAction && !entry.route) {
-      focusPane("operator_surface_pane");
-      return;
-    }
-    focusPane("desktop_shell_pane");
-  }
-  function continueOperatorTriageEntry(entry: OperatorTriageEntry | null | undefined) {
-    if (!entry) return;
-    if (entry.workflow) {
-      wfRuns.continueWorkflowRun(entry.workflow);
-      return;
-    }
-    if (entry.continueMessage) {
-      void queueThreadDraft(entry.continueMessage, entry.threadId ?? undefined);
-    }
-  }
-  function approveOperatorTriageEntry(entry: OperatorTriageEntry | null | undefined) {
-    if (!entry?.approval) return;
-    void approvals.handleApprovalDecision(entry.approval, "approve");
-  }
-  function openOperatorTriageThread(entry: OperatorTriageEntry | null | undefined) {
-    if (!entry?.threadId || !canOpenLedgerThread(entry.threadId, sessionId, knownSessionIds)) return;
-    void openThread(entry.threadId);
-  }
-  function redirectOperatorWorkflowEntry(entry: OperatorTriageEntry | null | undefined) {
-    if (!entry?.workflow) return;
-    queueComposerDraft(wfRuns.buildWorkflowRedirectDraft(entry.workflow));
-  }
-  function inspectOperatorEvidenceEntry(entry: OperatorEvidenceEntry | null | undefined) {
-    if (!entry) return;
-    if (entry.approval) {
-      setSelectedInspector({ kind: "approval", approval: entry.approval });
-      return;
-    }
-    if (entry.artifact) {
-      setSelectedInspector({ kind: "artifact", artifact: entry.artifact });
-      return;
-    }
-    if (entry.trace) {
-      setSelectedInspector({ kind: "trace", message: entry.trace });
-    }
-  }
-  function inspectOperatorWorkflowEntry(entry: OperatorWorkflowEntry | null | undefined) {
-    if (!entry) return;
-    wfRuns.inspectWorkflowRun(entry.workflow);
-  }
-  function continueOperatorWorkflowEntry(entry: OperatorWorkflowEntry | null | undefined) {
-    if (!entry) return;
-    wfRuns.continueWorkflowRun(entry.workflow);
-  }
-  function openOperatorWorkflowThread(entry: OperatorWorkflowEntry | null | undefined) {
-    if (!entry?.threadId || !canOpenLedgerThread(entry.threadId, sessionId, knownSessionIds)) return;
-    void openThread(entry.threadId);
-  }
-  useEffect(() => {
-    const handleOperatorShortcut = (event: KeyboardEvent) => {
-      const key = event.key.toLowerCase();
-      if ((event.ctrlKey || event.metaKey) && key === "k") {
-        event.preventDefault();
-        setPaletteOpen(true);
-        return;
-      }
-      if (paletteOpen || studio.studioOpen || windowsMenuOpen || isEditableTarget(event.target)) return;
-      if (!event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) return;
-      if (key === "k") {
-        event.preventDefault();
-        setPaletteOpen(true);
-      } else if (key === "i") {
-        event.preventDefault();
-        inspectOperatorTriageEntry(primaryTriageEntry);
-      } else if (key === "a") {
-        event.preventDefault();
-        approveOperatorTriageEntry(primaryApprovalTriageEntry);
-      } else if (key === "c") {
-        event.preventDefault();
-        continueOperatorTriageEntry(primaryTriageEntry);
-      } else if (key === "o") {
-        event.preventDefault();
-        openOperatorTriageThread(primaryTriageEntry);
-      } else if (key === "r") {
-        event.preventDefault();
-        redirectOperatorWorkflowEntry(primaryWorkflowTriageEntry);
-      } else if (key === "e") {
-        event.preventDefault();
-        inspectOperatorEvidenceEntry(primaryEvidenceEntry);
-      } else if (key === "f") {
-        event.preventDefault();
-        artifactActions.queueWorkflowLatestFailureContext(artifactActions.primaryWorkflowShortcutTarget());
-      } else if (key === "w") {
-        event.preventDefault();
-        artifactActions.inspectPrimaryWorkflowEntry();
-      } else if (key === "h") {
-        event.preventDefault();
-        inspectOperatorWorkflowEntry(primaryWorkflowSupervisionEntry);
-      } else if (key === "l") {
-        event.preventDefault();
-        wfRuns.inspectLatestWorkflowBranch(artifactActions.primaryWorkflowShortcutTarget());
-      } else if (key === "b") {
-        event.preventDefault();
-        wfRuns.inspectWorkflowBestContinuation(artifactActions.primaryWorkflowShortcutTarget());
-      } else if (key === "n") {
-        event.preventDefault();
-        wfRuns.continueWorkflowBestContinuation(artifactActions.primaryWorkflowShortcutTarget());
-      } else if (key === "g") {
-        event.preventDefault();
-        wfRuns.queueWorkflowBestContinuationComparison(artifactActions.primaryWorkflowShortcutTarget());
-      } else if (key === "u") {
-        event.preventDefault();
-        artifactActions.queueWorkflowOutputContext(artifactActions.primaryWorkflowShortcutTarget());
-      } else if (key === "p") {
-        event.preventDefault();
-        artifactActions.queueWorkflowFamilyPlan(artifactActions.primaryWorkflowShortcutTarget());
-      } else if (key === "t") {
-        event.preventDefault();
-        artifactActions.queueWorkflowRecoveryDraft(artifactActions.primaryWorkflowShortcutTarget());
-      } else if (key === "m") {
-        event.preventDefault();
-        artifactActions.inspectPrimaryArtifactEntry();
-      } else if (key === "s") {
-        event.preventDefault();
-        artifactActions.openPrimaryArtifactSourceRun();
-      } else if (key === "d") {
-        event.preventDefault();
-        artifactActions.continuePrimaryArtifactSourceRun();
-      } else if (key === "q") {
-        event.preventDefault();
-        artifactActions.queuePrimaryArtifactSourceFailure();
-      } else if (key === "x") {
-        event.preventDefault();
-        artifactActions.queuePrimaryArtifactRelatedOutputComparison();
-      } else if (key === "j") {
-        event.preventDefault();
-        artifactActions.queueArtifactFollowOnPlan(artifactActions.primaryArtifactShortcutTarget());
-      } else if (key === "y") {
-        event.preventDefault();
-        artifactActions.queueArtifactTopFollowOnWorkflowDraft(artifactActions.primaryArtifactShortcutTarget());
-      }
-    };
-    window.addEventListener("keydown", handleOperatorShortcut);
-    return () => window.removeEventListener("keydown", handleOperatorShortcut);
-  }, [
-    approveOperatorTriageEntry,
-    continueOperatorTriageEntry,
-    continueOperatorWorkflowEntry,
-    inspectOperatorEvidenceEntry,
-    inspectOperatorTriageEntry,
-    inspectOperatorWorkflowEntry,
-    openOperatorTriageThread,
-    openOperatorWorkflowThread,
-    paletteOpen,
-    primaryApprovalTriageEntry,
-    primaryEvidenceEntry,
-    primaryWorkflowSupervisionEntry,
-    primaryTriageEntry,
-    primaryWorkflowTriageEntry,
-    wfRuns.inspectLatestWorkflowBranch,
-    artifactActions.inspectPrimaryArtifactEntry,
-    wfRuns.inspectWorkflowBestContinuation,
-    artifactActions.inspectPrimaryWorkflowEntry,
-    wfRuns.continueWorkflowBestContinuation,
-    artifactActions.continuePrimaryArtifactSourceRun,
-    artifactActions.openPrimaryArtifactSourceRun,
-    artifactActions.queueArtifactFollowOnPlan,
-    artifactActions.queuePrimaryArtifactRelatedOutputComparison,
-    artifactActions.queuePrimaryArtifactSourceFailure,
-    artifactActions.queueArtifactTopFollowOnWorkflowDraft,
-    wfRuns.queueWorkflowBestContinuationComparison,
-    artifactActions.queueWorkflowFamilyPlan,
-    artifactActions.queueWorkflowLatestFailureContext,
-    artifactActions.queueWorkflowRecoveryDraft,
-    artifactActions.primaryArtifactShortcutTarget,
-    artifactActions.primaryWorkflowShortcutTarget,
-    artifactActions.queueWorkflowOutputContext,
-    redirectOperatorWorkflowEntry,
-    studio.studioOpen,
-    wfRuns.workflowRunsWithArtifacts,
-    windowsMenuOpen,
-  ]);
-  const activitySpendByCapabilityFamily = useMemo(
-    () => (activitySummary?.llm_cost_by_capability_family ?? []).slice(0, 3),
-    [activitySummary],
-  );
-  const activitySpendByRuntimePath = useMemo(
-    () => (activitySummary?.llm_cost_by_runtime_path ?? []).slice(0, 3),
-    [activitySummary],
-  );
+  const outcome = useOutcomeSummaries({
+    m7PrimaryWorkflow, activeGoalsForCockpit, currentGoal, currentGoalLoop, latestGoalReceipt, goalTree, loadingGoals,
+    goalLoopLoading, goalLoopError, cockpitData, wfRuns, approvals, shellStatus, latestArtifact, artifactLineage,
+    operatorEvidenceEntries,
+  });
+  const {
+    outcomeWorkflow, workflowLoadState, outcomeFailedStep, outcomeCheckpoint, outcomeApproval, approvalAuthorityReady,
+    recoveryAuthorityReady, outcomeApprovalSummary, outcomeEvidence, outcomeGoal, outcomeResult, outcomeRoute,
+    outcomeWork,
+  } = outcome;
+  const triage = useOperatorTriageActions({
+    setSelectedInspector, wfRuns, approvals, artifactActions, studio, entries, focusPane, sessionId, knownSessionIds,
+    openThread, queueThreadDraft, queueComposerDraft, paletteOpen, setPaletteOpen, windowsMenuOpen,
+  });
+  useExtensionStudioSelectionEffects(studio);
 
   // Rarely used shell controls live in one overflow menu (#1172). Shortcuts are
   // shown here and in tooltips instead of permanent hint chips.
@@ -2301,256 +632,6 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
   });
   const coachPalette = useCoachPaletteRecords({ coachAvailable, paletteOpen, paletteQuery, attentionOwnerKey });
 
-  function interventionsForWorkflow(workflow: WorkflowRunRecord): GuardianContinuityIntervention[] {
-    if (!workflow.sessionId || workflow.sessionId !== sessionId) return [];
-    return recentInterventions.filter((intervention) => intervention.session_id === workflow.sessionId);
-  }
-
-  function appendOperatorFeed(summary: string, status: "info" | "success" | "failed") {
-    setOperatorStatus(
-      status === "failed"
-        ? `Action failed: ${summary}`
-        : status === "success"
-          ? summary
-          : `Action recorded: ${summary}`,
-    );
-  }
-
-  function rememberDoctorPlan(plan: Omit<DoctorPlanRecord, "id" | "createdAt">) {
-    const next: DoctorPlanRecord = {
-      ...plan,
-      id: `${Date.now()}-${Math.random().toString(16).slice(2)}`,
-      createdAt: new Date().toISOString(),
-    };
-    setDoctorPlans((current) => [next, ...current].slice(0, 6));
-  }
-
-  async function sendFeedback(interventionId: string, feedbackType: "helpful" | "not_helpful") {
-    setFeedbackState((current) => ({ ...current, [interventionId]: "saving" }));
-
-    try {
-      const response = await apiFetch(`${API_URL}/api/observer/interventions/${interventionId}/feedback`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ feedback_type: feedbackType }),
-      });
-      const payload = await response.json();
-      setFeedbackState((current) => ({
-        ...current,
-        [interventionId]: payload.recorded ? feedbackType : "failed",
-      }));
-    } catch {
-      setFeedbackState((current) => ({ ...current, [interventionId]: "failed" }));
-    }
-  }
-
-
-  async function handleSubmit(event: FormEvent) {
-    event.preventDefault();
-    const message = composer.trim();
-    if (!message || submitDisabled) return;
-    const sent = await onSend(message);
-    if (sent !== false) {
-      setComposer("");
-    }
-  }
-
-  function queueComposerDraft(message: string) {
-    setComposer(message);
-    inputRef.current?.focus();
-  }
-
-  async function dismissDesktopNotification(notificationId: string) {
-    try {
-      const response = await apiFetch(`${API_URL}/api/observer/notifications/${notificationId}/dismiss`, {
-        method: "POST",
-      });
-      if (!response.ok) return;
-      await cockpitData.refreshCockpit();
-    } catch {
-      // ignore
-    }
-  }
-
-  async function dismissAllDesktopNotifications() {
-    try {
-      const response = await apiFetch(`${API_URL}/api/observer/notifications/dismiss-all`, {
-        method: "POST",
-      });
-      if (!response.ok) return;
-      await cockpitData.refreshCockpit();
-    } catch {
-      // ignore
-    }
-  }
-
-  function queueArtifactWorkflowDraft(
-    workflow: WorkflowInfo,
-    artifactPath: string,
-    producedArtifactTypes?: string[],
-  ) {
-    queueComposerDraft(buildWorkflowDraft(workflow, artifactPath, producedArtifactTypes));
-  }
-
-  async function activateStarterPack(pack: StarterPackInfo) {
-    setOperatorStatus(`Bootstrapping ${pack.label}...`);
-    try {
-      const payload = await bootstrapCapability("starter_pack", pack.name, pack.label);
-      if (payload.ready) {
-        const command = payload.command || pack.sample_prompt;
-        if (command) {
-          queueComposerDraft(command);
-          appendOperatorFeed(`${pack.label} drafted`, "success");
-          setOperatorStatus(`${pack.label} drafted to command bar`);
-        } else {
-          setOperatorStatus(`${pack.label} is ready`);
-        }
-      }
-    } catch {
-      // bootstrapCapability already reports failures into the operator surface
-    }
-  }
-
-  async function openThread(sessionIdToOpen: string | null | undefined) {
-    if (!sessionIdToOpen) return false;
-    if (useChatStore.getState().sessionId === sessionIdToOpen) {
-      return true;
-    }
-    await switchSession(sessionIdToOpen, "restored");
-    const opened = useChatStore.getState().sessionId === sessionIdToOpen;
-    if (!opened) {
-      setOperatorStatus("Unable to open that thread.");
-    }
-    return opened;
-  }
-
-  async function queueThreadDraft(message: string, sessionIdToOpen?: string | null) {
-    if (sessionIdToOpen) {
-      const opened = await openThread(sessionIdToOpen);
-      if (!opened) return;
-    }
-    queueComposerDraft(message);
-  }
-
-  async function preflightCapability(targetType: "runbook" | "workflow" | "starter_pack", name: string) {
-    const response = await apiFetch(
-      `${API_URL}/api/capabilities/preflight?target_type=${encodeURIComponent(targetType)}&name=${encodeURIComponent(name)}`,
-    );
-    const payload = await response.json().catch(() => null);
-    if (!response.ok) {
-      throw new Error(payload?.detail || "Capability preflight failed");
-    }
-    return payload as CapabilityPreflightResponse;
-  }
-
-  async function bootstrapCapability(
-    targetType: "runbook" | "workflow" | "starter_pack",
-    name: string,
-    label: string,
-    preflight?: CapabilityPreflightResponse | null,
-  ) {
-    const response = await apiFetch(`${API_URL}/api/capabilities/bootstrap`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ target_type: targetType, name }),
-    });
-    const payload = await response.json().catch(() => null);
-    if (!response.ok || !payload) {
-      const detail = payload?.detail || `Failed to bootstrap ${label}`;
-      setOperatorStatus(detail);
-      appendOperatorFeed(detail, "failed");
-      const error = new Error(detail) as LoggedOperatorError;
-      error.operatorLogged = true;
-      throw error;
-    }
-    const result = payload as CapabilityBootstrapResponse;
-    await cockpitData.refreshCockpit();
-    rememberDoctorPlan({
-      label,
-      source: targetType,
-      availability: result.availability,
-      blockingReasons: result.blocking_reasons ?? [],
-      autorepairActions: preflight?.autorepair_actions ?? [],
-      recommendedActions: preflight?.recommended_actions ?? [],
-      manualActions: result.manual_actions ?? [],
-      appliedActions: (result.applied_actions ?? []).map((action) => formatCapabilityAction(action)),
-      command: result.command ?? preflight?.command ?? null,
-      riskLevel: result.risk_level ?? preflight?.risk_level ?? null,
-      executionBoundaries: result.execution_boundaries ?? preflight?.execution_boundaries ?? [],
-    });
-    if (result.applied_actions?.length) {
-      appendOperatorFeed(
-        `${label}: ${result.applied_actions.map((action) => formatCapabilityAction(action)).join(" · ")}`,
-        result.ready ? "success" : "info",
-      );
-    }
-    if (!result.ready && result.manual_actions?.length) {
-      appendOperatorFeed(
-        `${label}: ${result.manual_actions.map((action) => formatCapabilityAction(action)).join(" · ")}`,
-        "info",
-      );
-    }
-    if (result.ready) {
-      setOperatorStatus(`${label} ready`);
-    } else {
-      setOperatorStatus(
-        result.blocking_reasons?.[0]
-          ? `${label} still blocked: ${result.blocking_reasons[0]}`
-          : `${label} still blocked`,
-      );
-    }
-    return result;
-  }
-
-  async function executeRunbook(runbook: RunbookInfo) {
-    setOperatorStatus(`Preflighting ${runbook.label}...`);
-    try {
-      const preflight = await preflightCapability("runbook", runbook.id);
-      if (!preflight.ready) {
-        const bootstrap = await bootstrapCapability("runbook", runbook.id, runbook.label, preflight);
-        if (bootstrap.ready && bootstrap.command) {
-          queueComposerDraft(bootstrap.command);
-          appendOperatorFeed(`${runbook.label} drafted`, "success");
-        }
-        return;
-      }
-      if (preflight.command) {
-        queueComposerDraft(preflight.command);
-        setOperatorStatus(`${runbook.label} drafted to command bar`);
-        appendOperatorFeed(`${runbook.label} drafted`, "success");
-      } else if (runbook.action) {
-        await capActions.runCapabilityAction(runbook.action);
-      }
-    } catch (error) {
-      const message = error instanceof Error ? error.message : "Capability preflight failed";
-      if (!(error instanceof Error && (error as LoggedOperatorError).operatorLogged)) {
-        setOperatorStatus(message);
-        appendOperatorFeed(message, "failed");
-      }
-    }
-  }
-
-  async function repairWorkflowReplay(workflow: WorkflowRunRecord) {
-    const actions: CapabilityAction[] = Array.isArray(workflow.replayRecommendedActions)
-      ? workflow.replayRecommendedActions.flatMap((item) => {
-          if (
-            !item
-            || typeof item !== "object"
-            || typeof item.type !== "string"
-            || typeof item.label !== "string"
-          ) {
-            return [];
-          }
-          return [item as unknown as CapabilityAction];
-        })
-      : [];
-    if (!actions.length) {
-      setOperatorStatus(`No replay repair actions available for ${workflow.workflowName}`);
-      appendOperatorFeed(`No replay repair actions available for ${workflow.workflowName}`, "failed");
-      return;
-    }
-    await capActions.runCapabilityActions(actions, `${workflow.workflowName} replay`, workflow);
-  }
 
   function renderInspectorWindow() {
     return (
@@ -2602,143 +683,35 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
     return <Fold framed lazy summary={summary}>{content}</Fold>;
   }
 
-  function renderDeepLoadButton(pane: DeepPaneKey, label: string, onClick: () => void) {
-    const state = cockpitData.deepPaneLoadState[pane];
-    const buttonLabel = state === "loading" ? "loading" : state === "loaded" ? "refresh" : "load";
-    return (
-      <button
-        type="button"
-        className="cockpit-operator-button"
-        aria-label={`${buttonLabel} ${label}`}
-        disabled={state === "loading"}
-        onClick={onClick}
-      >
-        {buttonLabel}
-      </button>
-    );
-  }
+  const deepLoad = useDeepLoadRenderers({ cockpitData });
+  const { renderDeepLoadButton, renderDeepLoadState } = deepLoad;
 
-  function renderDeepLoadState(pane: DeepPaneKey) {
-    const state = cockpitData.deepPaneLoadState[pane];
-    if (state === "idle") return "not loaded";
-    if (state === "loading") return "loading";
-    if (state === "loaded") return "loaded";
-    if (state === "stale") return "stale";
-    return "unavailable";
-  }
+  const operatorSurface = useOperatorSurfaceCallbacks({
+    commands, triage, repair, deepPanes, deepLoad, wfRuns, cockpitData, approvals, studio, capActions, artifactActions,
+    sessionId,
+  });
+  const {
+    operatorSurfaceActions, operatorSurfaceApprovalActionDisabled, operatorSurfaceFailedWorkflowStep,
+    operatorSurfaceRenderDeepLoadButton, operatorSurfaceRenderDeepLoadState,
+    operatorSurfaceWorkflowBestContinuationRun, operatorSurfaceWorkflowCanContinue,
+    operatorSurfaceWorkflowLatestBranchRun, operatorSurfaceWorkflowLatestFailureContext,
+    operatorSurfaceWorkflowPrimaryOutputPath,
+  } = operatorSurface;
 
-  // OperatorSurfacePane is memoized (#1368). Event callbacks reach it through stable
-  // wrappers; the helpers it calls while rendering keep their identity until the data
-  // they read changes, so the pane re-renders exactly then.
-  const operatorSurfaceActions = useLatestCallbacks({
-    activateStarterPack,
-    appendOperatorFeed,
-    approveOperatorTriageEntry,
-    bootstrapCapability,
-    buildWorkflowRedirectDraft: wfRuns.buildWorkflowRedirectDraft,
-    continueOperatorTriageEntry,
-    continueOperatorWorkflowEntry,
-    continueWorkflowBestContinuation: wfRuns.continueWorkflowBestContinuation,
-    continueWorkflowRun: wfRuns.continueWorkflowRun,
-    executeRunbook,
-    fetchCockpitBatch: cockpitData.fetchCockpitBatch,
-    fetchCockpitJson: cockpitData.fetchCockpitJson,
-    handleApprovalDecision: approvals.handleApprovalDecision,
-    handleExtensionLifecycleFailure: studio.handleExtensionLifecycleFailure,
-    inspectLatestWorkflowBranch: wfRuns.inspectLatestWorkflowBranch,
-    inspectOperatorEvidenceEntry,
-    inspectOperatorTriageEntry,
-    inspectOperatorWorkflowEntry,
-    inspectWorkflowBestContinuation: wfRuns.inspectWorkflowBestContinuation,
-    inspectWorkflowRun: wfRuns.inspectWorkflowRun,
-    installCatalogItem: capActions.installCatalogItem,
-    loadBenchmarkProof,
-    loadGuardianMemory,
-    markDeepPaneLoaded: cockpitData.markDeepPaneLoaded,
-    openExtensionStudio: studio.openExtensionStudio,
-    openOperatorTriageThread,
-    openOperatorWorkflowThread,
-    openThread,
-    preflightCapability,
-    queueArtifactFollowOnPlan: artifactActions.queueArtifactFollowOnPlan,
-    queueComposerDraft,
-    queueLiveWorkflowResumePlan: wfRuns.queueLiveWorkflowResumePlan,
-    queueThreadDraft,
-    queueWorkflowBestContinuationComparison: wfRuns.queueWorkflowBestContinuationComparison,
-    queueWorkflowFamilyPlan: artifactActions.queueWorkflowFamilyPlan,
-    queueWorkflowLatestFailureContext: artifactActions.queueWorkflowLatestFailureContext,
-    queueWorkflowOutputComparison: wfRuns.queueWorkflowOutputComparison,
-    queueWorkflowOutputContext: artifactActions.queueWorkflowOutputContext,
-    queueWorkflowStepContext: artifactActions.queueWorkflowStepContext,
-    refreshCockpit: cockpitData.refreshCockpit,
-    repairWorkflowReplay,
-    runCapabilityAction: capActions.runCapabilityAction,
-    runCapabilityActions: capActions.runCapabilityActions,
-    sendTestNativeNotification: capActions.sendTestNativeNotification,
-    testMcpServer: capActions.testMcpServer,
-    toggleMcpServer: capActions.toggleMcpServer,
-    toggleSkill: capActions.toggleSkill,
-    updateDeepPaneState: cockpitData.updateDeepPaneState,
-    updateMcpPolicy: capActions.updateMcpPolicy,
-    updateToolPolicy: capActions.updateToolPolicy,
+  const { guardianStateActions } = useGuardianStateCallbacks({
+    github, wfRuns, approvals, deepPanes, inspectGuardianInboxArtifact, openThread, selectCockpitSection,
   });
-  const operatorSurfaceApprovalActionDisabled = useCallback(approvals.approvalActionDisabled, [cockpitData.approvalLoadState, approvals.approvalState, cockpitData.operatorAuth]);
-  const operatorSurfaceFailedWorkflowStep = useCallback(wfRuns.failedWorkflowStep, []);
-  const operatorSurfaceRenderDeepLoadButton = useCallback(renderDeepLoadButton, [cockpitData.deepPaneLoadState]);
-  const operatorSurfaceRenderDeepLoadState = useCallback(renderDeepLoadState, [cockpitData.deepPaneLoadState]);
-  const operatorSurfaceWorkflowBestContinuationRun = useCallback(wfRuns.workflowBestContinuationRun, [cockpitData.operatorAuth, cockpitData.pendingApprovals, sessionId, wfRuns.workflowFamilyByRootIdentity, wfRuns.workflowRunById, wfRuns.workflowRunByIdentity]);
-  const operatorSurfaceWorkflowCanContinue = useCallback(wfRuns.workflowCanContinue, [cockpitData.operatorAuth, cockpitData.pendingApprovals, sessionId]);
-  const operatorSurfaceWorkflowLatestBranchRun = useCallback(wfRuns.workflowLatestBranchRun, [wfRuns.workflowChildrenByParentIdentity, wfRuns.workflowFamilyByRootIdentity, wfRuns.workflowRunByIdentity]);
-  const operatorSurfaceWorkflowLatestFailureContext = useCallback(wfRuns.workflowLatestFailureContext, [wfRuns.workflowFamilyByRootIdentity, wfRuns.workflowRunById, wfRuns.workflowRunByIdentity]);
-  const operatorSurfaceWorkflowPrimaryOutputPath = useCallback(wfRuns.workflowPrimaryOutputPath, [wfRuns.workflowRunById, wfRuns.workflowRunByIdentity]);
-
-  // GuardianStatePane is memoized (#1368), with the same split as the operator terminal:
-  // event callbacks through stable wrappers, data that keeps its identity until it changes.
-  const guardianStateActions = useLatestCallbacks({
-    cancelGitHubFollowthrough: github.cancelGitHubFollowthrough,
-    closeGitHubCapacity: github.closeGitHubCapacity,
-    continueWorkflowRun: wfRuns.continueWorkflowRun,
-    executeGitHubFollowthrough: github.executeGitHubFollowthrough,
-    handleApprovalDecision: approvals.handleApprovalDecision,
-    inspectGitHubCapacity: github.inspectGitHubCapacity,
-    inspectGuardianInboxArtifact,
-    inspectWorkflowRun: wfRuns.inspectWorkflowRun,
-    loadBenchmarkProof,
-    loadM8GuardianBrain,
-    loadWorkflowRuns: wfRuns.loadWorkflowRuns,
-    openThread,
-    prepareGitHubFollowthrough: github.prepareGitHubFollowthrough,
-    queueLiveWorkflowResumePlan: wfRuns.queueLiveWorkflowResumePlan,
-    reconcileGitHubFollowthrough: github.reconcileGitHubFollowthrough,
-    selectCockpitSection,
+  const workflowTimeline = useWorkflowTimelineCallbacks({
+    wfRuns, approvals, studio, artifactActions, capActions, cockpitData, openThread, repairWorkflowReplay,
+    interventionsForWorkflow, recentInterventions, activeGoalsForCockpit, currentGoal, currentGoalLoop,
+    latestGoalReceipt, sessionId,
   });
-  // WorkflowTimelinePane is memoized (#1368), with the same split: event callbacks
-  // through stable wrappers, render-time helpers keyed to the data they read. The
-  // deep-load, approval, failed-step and latest-branch helpers are shared with the
-  // operator terminal above.
-  const workflowTimelineActions = useLatestCallbacks({
-    continueWorkflowRun: wfRuns.continueWorkflowRun,
-    handleApprovalDecision: approvals.handleApprovalDecision,
-    inspectWorkflowRun: wfRuns.inspectWorkflowRun,
-    loadWorkflowRuns: wfRuns.loadWorkflowRuns,
-    openExtensionStudio: studio.openExtensionStudio,
-    openThread,
-    queueLiveWorkflowResumePlan: wfRuns.queueLiveWorkflowResumePlan,
-    queueWorkflowOutputContext: artifactActions.queueWorkflowOutputContext,
-    queueWorkflowStepContext: artifactActions.queueWorkflowStepContext,
-    repairWorkflowReplay,
-    runCapabilityActions: capActions.runCapabilityActions,
-  });
-  const workflowTimelineApprovalForWorkflow = useCallback(approvals.approvalForWorkflow, [cockpitData.operatorAuth, cockpitData.pendingApprovals]);
-  const workflowTimelineRecoveryAuthority = useCallback(wfRuns.workflowRecoveryAuthority, [activeGoalsForCockpit, cockpitData.approvalLoadState, currentGoal, currentGoalLoop, latestGoalReceipt, cockpitData.operatorAuth, cockpitData.pendingApprovals, wfRuns.workflowRunById, wfRuns.workflowRunByIdentity]);
-  const workflowTimelineInterventionsForWorkflow = useCallback(interventionsForWorkflow, [recentInterventions, sessionId]);
-  const workflowTimelineStudioEntryForWorkflowRun = useCallback(studio.studioEntryForWorkflowRun, [studio.studioEntries]);
-  const workflowTimelineChildRuns = useCallback(wfRuns.workflowChildRuns, [wfRuns.workflowChildrenByParentIdentity]);
-  const workflowTimelineSupervisionLabel = useCallback(wfRuns.workflowSupervisionLabel, [wfRuns.workflowChildrenByParentIdentity]);
-  const workflowTimelineSupervisionSummary = useCallback(wfRuns.workflowSupervisionSummary, [wfRuns.workflowChildrenByParentIdentity, wfRuns.workflowFamilyByRootIdentity]);
-  const workflowTimelineStepFocusRecords = useCallback(artifactActions.workflowStepFocusRecords, []);
-  const workflowTimelineBranchDebugSummary = useCallback(wfRuns.workflowBranchDebugSummary, [cockpitData.operatorAuth, cockpitData.pendingApprovals, wfRuns.workflowChildrenByParentIdentity, wfRuns.workflowFamilyByRootIdentity, wfRuns.workflowRunById, wfRuns.workflowRunByIdentity]);
-  const workflowTimelineHistorySummary = useCallback(wfRuns.workflowHistorySummary, [cockpitData.operatorAuth, cockpitData.pendingApprovals, wfRuns.workflowChildrenByParentIdentity, wfRuns.workflowFamilyByRootIdentity, wfRuns.workflowRunById, wfRuns.workflowRunByIdentity]);
+  const {
+    workflowTimelineActions, workflowTimelineApprovalForWorkflow, workflowTimelineRecoveryAuthority,
+    workflowTimelineInterventionsForWorkflow, workflowTimelineStudioEntryForWorkflowRun, workflowTimelineChildRuns,
+    workflowTimelineSupervisionLabel, workflowTimelineSupervisionSummary, workflowTimelineStepFocusRecords,
+    workflowTimelineBranchDebugSummary, workflowTimelineHistorySummary,
+  } = workflowTimeline;
 
   // attentionOwner is rebuilt each render (its expiry check reads the clock); the pane
   // reads only these two fields, so key a stable copy on them.
@@ -3099,50 +1072,9 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
                 minHeight={180}
                 onClose={() => closeWindowPane("sessions_pane")}
               >
-                <section className="cockpit-panel cockpit-panel--embedded">
-                  <div className="cockpit-session-helper">
-                    <div className="cockpit-key">thread control</div>
-                    <div className="cockpit-session-helper-row">
-                      <div className="cockpit-session-helper-text">
-                        Start fresh opens a blank thread and keeps earlier sessions in the list. Seraph names it after the first completed reply.
-                      </div>
-                      <button
-                        type="button"
-                        className="cockpit-feedback-button"
-                        onClick={() => newSession()}
-                      >
-                        Start fresh
-                      </button>
-                    </div>
-                  </div>
-                  <div className="cockpit-list">
-                    {sessions.slice(0, 8).map((session) => (
-                      <button
-                        key={session.id}
-                        className={`cockpit-session ${session.id === sessionId ? "active" : ""}`}
-                        onClick={() => {
-                          clearSessionContinuity(session.id);
-                          switchSession(session.id, "live");
-                        }}
-                      >
-                        <span className="cockpit-session-title">
-                          {session.title}
-                          {sessionContinuity[session.id] && (
-                            <span className="cockpit-session-badge">
-                              {sessionContinuity[session.id] === "new_activity"
-                                ? "new activity"
-                                : sessionContinuity[session.id]}
-                            </span>
-                          )}
-                        </span>
-                        <span className="cockpit-session-meta">{formatAge(session.updated_at)}</span>
-                      </button>
-                    ))}
-                    {sessions.length === 0 && (
-                      <div className="cockpit-empty">No saved sessions yet.</div>
-                    )}
-                  </div>
-                </section>
+                <SessionsPane clearSessionContinuity={clearSessionContinuity} newSession={newSession}
+                  sessionContinuity={sessionContinuity} sessionId={sessionId} sessions={sessions}
+                  switchSession={switchSession} />
               </CockpitWorkspaceWindow>
             )}
 
@@ -3157,34 +1089,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
                 minHeight={220}
                 onClose={() => closeWindowPane("goals_pane")}
               >
-                <section className="cockpit-panel cockpit-panel--embedded">
-                  {dashboard ? (
-                    <div className="cockpit-domain-stack">
-                      {Object.entries(dashboard.domains).map(([domain, stat]) => (
-                        <div key={domain} className="cockpit-domain-row">
-                          <div className="cockpit-domain-label">{domain.replace("_", " ")}</div>
-                          <div className="cockpit-domain-bar">
-                            <div
-                              className="cockpit-domain-fill"
-                              style={{ width: `${stat.progress}%` }}
-                            />
-                          </div>
-                          <div className="cockpit-domain-value">{stat.progress}%</div>
-                        </div>
-                      ))}
-                    </div>
-                  ) : (
-                    <div className="cockpit-empty">Priority board unavailable.</div>
-                  )}
-                  <div className="cockpit-sublist">
-                    {topGoals.map((goal) => (
-                      <div key={goal} className="cockpit-sublist-item">
-                        {goal}
-                      </div>
-                    ))}
-                    {topGoals.length === 0 && <div className="cockpit-empty">No active priorities yet.</div>}
-                  </div>
-                </section>
+                <PrioritiesPane dashboard={dashboard} topGoals={topGoals} />
               </CockpitWorkspaceWindow>
             )}
 
@@ -3199,120 +1104,11 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
                 minHeight={180}
                 onClose={() => closeWindowPane("outputs_pane")}
               >
-                <section className="cockpit-panel cockpit-panel--embedded">
-                  <DocumentReader
-                    goals={activeGoalsForCockpit}
-                    ownerPrincipalId={cockpitData.operatorAuth.principalId}
-                    ownerSessionId={cockpitData.operatorAuth.sessionId}
-                    onOpenTask={(taskId) => {
-                      setFocusTaskId(taskId);
-                      selectCockpitSection("work");
-                    }}
-                  />
-                  <div className="cockpit-list">
-                    {artifacts.map((artifact) => {
-                      const lineage = artifactLineage.resolveArtifactLineage(artifact);
-                      const sourceWorkflow = lineage.sourceWorkflow;
-                      const sourceFailure = artifactActions.artifactLatestFailureContext(artifact);
-                      const primaryRelatedOutput = artifactActions.artifactPrimaryRelatedOutput(artifact);
-                      const compatibleWorkflows = artifactActions.artifactCompatibleFollowOnWorkflows(artifact).slice(0, 1);
-                      return (
-                        <div key={artifact.id} className="cockpit-row">
-                          <button
-                            className={`cockpit-row-button ${
-                              selectedInspector?.kind === "artifact" && selectedInspector.artifact.id === artifact.id
-                                ? "active"
-                                : ""
-                            }`}
-                            onClick={() => setSelectedInspector({ kind: "artifact", artifact })}
-                          >
-                            <div className="cockpit-row-header">
-                              <span className="cockpit-role">{artifact.filePath}</span>
-                              <span className="cockpit-row-age">{formatAge(artifact.createdAt)}</span>
-                            </div>
-                            <div className="cockpit-row-body">{artifact.summary}</div>
-                            <div className="cockpit-row-meta">
-                              {artifact.source}
-                              {sourceWorkflow ? ` · ${sourceWorkflow.workflowName} · ${wfRuns.workflowSupervisionLabel(sourceWorkflow)}` : ""}
-                              {lineage.ambiguous ? ` · source ambiguous` : !sourceWorkflow ? ` · source unresolved` : ""}
-                              {sourceFailure ? ` · failure context ready` : ""}
-                              {primaryRelatedOutput ? ` · related ${primaryRelatedOutput.filePath}` : ""}
-                              {compatibleWorkflows.length > 0 ? ` · ${compatibleWorkflows.length} follow-on ready` : ""}
-                            </div>
-                          </button>
-                          <div className="cockpit-feedback-row">
-                            <button
-                              className="cockpit-feedback-button"
-                              onClick={() =>
-                                queueComposerDraft(
-                                  `Use the workspace file "${artifact.filePath}" as context for the next action.`,
-                                )
-                              }
-                            >
-                              Use
-                            </button>
-                            <button
-                              className="cockpit-feedback-button"
-                              onClick={() => artifactActions.queueArtifactFollowOnPlan(artifact)}
-                            >
-                              Draft Next Step
-                            </button>
-                            {sourceWorkflow && (
-                              <button
-                                className="cockpit-feedback-button"
-                                onClick={() => wfRuns.inspectWorkflowRun(sourceWorkflow)}
-                              >
-                                Open Source
-                              </button>
-                            )}
-                            {sourceWorkflow && wfRuns.workflowCanContinue(sourceWorkflow) && (
-                              <button
-                                className="cockpit-feedback-button"
-                                onClick={() => wfRuns.continueWorkflowRun(sourceWorkflow)}
-                              >
-                                Continue Source
-                              </button>
-                            )}
-                            {sourceFailure && (
-                              <button
-                                className="cockpit-feedback-button"
-                                onClick={() => artifactActions.queueWorkflowStepContext(sourceFailure.workflow, sourceFailure.step)}
-                              >
-                                Use Source Failure
-                              </button>
-                            )}
-                            {primaryRelatedOutput && (
-                              <button
-                                className="cockpit-feedback-button"
-                                onClick={() => artifactActions.queueArtifactOutputComparison(artifact, primaryRelatedOutput.filePath)}
-                              >
-                                Compare Related
-                              </button>
-                            )}
-                            {compatibleWorkflows.map((workflow) => (
-                              <button
-                                key={`${artifact.id}:outputs-pane:${workflow.name}`}
-                                className="cockpit-feedback-button"
-                                onClick={() =>
-                                  queueArtifactWorkflowDraft(
-                                    workflow,
-                                    artifact.filePath,
-                                    artifactActions.artifactSourceOutputSurfaceTypes(artifact),
-                                  )
-                                }
-                              >
-                                Run {workflow.name}
-                              </button>
-                            ))}
-                          </div>
-                        </div>
-                      );
-                    })}
-                    {artifacts.length === 0 && (
-                      <div className="cockpit-empty">No recent file outputs in the current audit window.</div>
-                    )}
-                  </div>
-                </section>
+                <RecentOutputsPane activeGoalsForCockpit={activeGoalsForCockpit} artifactActions={artifactActions}
+                  artifactLineage={artifactLineage} artifacts={artifacts} cockpitData={cockpitData}
+                  queueArtifactWorkflowDraft={queueArtifactWorkflowDraft} queueComposerDraft={queueComposerDraft}
+                  selectCockpitSection={selectCockpitSection} selectedInspector={selectedInspector}
+                  setFocusTaskId={setFocusTaskId} setSelectedInspector={setSelectedInspector} wfRuns={wfRuns} />
               </CockpitWorkspaceWindow>
             )}
 
@@ -3366,31 +1162,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
             minHeight={160}
             onClose={() => closeWindowPane("response_pane")}
           >
-            <section className="cockpit-panel cockpit-panel--embedded cockpit-panel--response">
-              {isAgentBusy && (
-                <div className="cockpit-pending-response" aria-live="polite">
-                  <div className="cockpit-row-header">
-                    <span className="cockpit-role">status</span>
-                    <span className="cockpit-row-meta">agent responding</span>
-                  </div>
-                  <div className="cockpit-pending-copy">
-                    Seraph is responding
-                    <span className="cockpit-thinking-inline" aria-hidden="true">
-                      <span className="thinking-dot">.</span>
-                      <span className="thinking-dot">.</span>
-                      <span className="thinking-dot">.</span>
-                    </span>
-                  </div>
-                </div>
-              )}
-              {latestResponse ? (
-                <div className="cockpit-response-body">{latestResponse.content}</div>
-              ) : (
-                <div className="cockpit-empty cockpit-response-empty">
-                  No response yet. Send a message below to begin this thread.
-                </div>
-              )}
-            </section>
+            <LatestResponsePane isAgentBusy={isAgentBusy} latestResponse={latestResponse} />
           </CockpitWorkspaceWindow>
         )}
 
@@ -3462,171 +1234,14 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
             minHeight={220}
             onClose={() => closeWindowPane("operator_timeline_pane")}
           >
-            <section className="cockpit-panel cockpit-panel--embedded">
-              <div className="cockpit-ledger-toolbar">
-                <div className="cockpit-ledger-summary">
-                  {renderDeepLoadButton("activity", "activity ledger", () => void loadActivityLedger())}
-                  <span className="cockpit-ledger-badge">{renderDeepLoadState("activity")}</span>
-                  <span className="cockpit-ledger-badge">
-                    spend {formatUsd(activitySummary?.llm_cost_usd ?? 0) ?? "$0.0000"}
-                  </span>
-                  <span className="cockpit-ledger-badge">
-                    {activitySummary?.user_triggered_llm_calls ?? 0} user llm
-                  </span>
-                  <span className="cockpit-ledger-badge">
-                    {activitySummary?.autonomous_llm_calls ?? 0} auto llm
-                  </span>
-                  <span className="cockpit-ledger-badge">
-                    {activitySummary?.failure_count ?? 0} failures
-                  </span>
-                  {activitySummary?.is_partial ? (
-                    <span className="cockpit-ledger-badge">
-                      partial {activitySummary.partial_sources?.join(", ") || "window"}
-                    </span>
-                  ) : null}
-                </div>
-                {activitySpendByCapabilityFamily.length > 0 ? (
-                  <div className="cockpit-ledger-summary">
-                    {activitySpendByCapabilityFamily.map((bucket) => (
-                      <span key={`family:${bucket.key}`} className="cockpit-ledger-badge">
-                        {activitySpendBucketLabel(bucket.key)} {formatUsd(bucket.cost_usd) ?? "$0.0000"} · {bucket.calls}x
-                      </span>
-                    ))}
-                  </div>
-                ) : null}
-                {activitySpendByRuntimePath.length > 0 ? (
-                  <div className="cockpit-ledger-summary">
-                    {activitySpendByRuntimePath.map((bucket) => (
-                      <span key={`runtime:${bucket.key}`} className="cockpit-ledger-badge">
-                        {bucket.key} {formatUsd(bucket.cost_usd) ?? "$0.0000"}
-                      </span>
-                    ))}
-                  </div>
-                ) : null}
-                <div className="cockpit-ledger-filter-row">
-                  {ACTIVITY_LEDGER_FILTERS.map((filter) => (
-                    <button
-                      key={filter}
-                      className={`cockpit-ledger-filter ${activityFilter === filter ? "active" : ""}`}
-                      onClick={() => setActivityFilter(filter)}
-                    >
-                      {activityCategoryLabel(filter)}
-                    </button>
-                  ))}
-                </div>
-              </div>
-              <div className="cockpit-list">
-	                {visibleActivityGroups.map((group) => {
-	                  const actionTarget = activityGroupActionTarget(group);
-	                  const actionTargetWorkflow = wfRuns.workflowRuns.find((item) => item.threadId === actionTarget.thread_id);
-	                  return (
-                    <div key={group.key} className="cockpit-row cockpit-ledger-group">
-                      <button
-                        className="cockpit-row-button cockpit-ledger-parent"
-                        onClick={() =>
-                          setSelectedInspector({
-                            kind: "operator",
-                            entity: activityInspectorEntity(group.lead),
-                          })
-                        }
-                      >
-                        <div className="cockpit-ledger-line cockpit-ledger-line--primary">
-                          <span className="cockpit-ledger-icon">{group.icon}</span>
-                          <span className="cockpit-role">{group.title}</span>
-                          <span className="cockpit-row-age">{formatAge(group.updatedAt)}</span>
-                        </div>
-                        <div className="cockpit-ledger-line cockpit-ledger-line--summary">{group.summary}</div>
-                        {group.detail ? (
-                          <div className="cockpit-ledger-line cockpit-ledger-line--summary">{group.detail}</div>
-                        ) : null}
-                        <div className="cockpit-row-meta">{group.meta}</div>
-                      </button>
-                      {group.children.length > 0 && (
-                        <div className="cockpit-ledger-children">
-                          {group.children.map((child) => {
-                            const childItem = child.item;
-                            return childItem ? (
-                              <button
-                                key={child.key}
-                                className="cockpit-ledger-child"
-                                onClick={() =>
-                                  setSelectedInspector({
-                                    kind: "operator",
-                                    entity: activityInspectorEntity(childItem),
-                                  })
-                                }
-                              >
-                                <span className="cockpit-ledger-icon">{child.icon}</span>
-                                <span className="cockpit-ledger-child-label">{child.label}</span>
-                                <span className="cockpit-ledger-child-summary">{child.summary}</span>
-                                <span className="cockpit-ledger-child-meta">{child.meta}</span>
-                              </button>
-                            ) : (
-                              <div key={child.key} className="cockpit-ledger-child cockpit-ledger-child--static">
-                                <span className="cockpit-ledger-icon">{child.icon}</span>
-                                <span className="cockpit-ledger-child-label">{child.label}</span>
-                                <span className="cockpit-ledger-child-summary">{child.summary}</span>
-                                <span className="cockpit-ledger-child-meta">{child.meta}</span>
-                              </div>
-                            );
-                          })}
-                          {group.footer ? (
-                            <div className="cockpit-ledger-footer">{group.footer}</div>
-                          ) : null}
-                        </div>
-                      )}
-	                      <div className="cockpit-feedback-row">
-	                        {actionTarget.continue_message && (
-	                          <button
-	                            className="cockpit-feedback-button"
-	                            onClick={() => {
-	                              if (actionTargetWorkflow) {
-	                                wfRuns.continueWorkflowRun(actionTargetWorkflow);
-	                                return;
-	                              }
-	                              void queueThreadDraft(actionTarget.continue_message ?? "", actionTarget.thread_id);
-	                            }}
-	                          >
-	                            Continue
-	                          </button>
-	                        )}
-                        {canOpenLedgerThread(actionTarget.thread_id, sessionId, knownSessionIds) && (
-                          <button
-                            className="cockpit-feedback-button"
-                            onClick={() => void openThread(actionTarget.thread_id)}
-                          >
-                            Open Thread
-                          </button>
-                        )}
-	                        {actionTarget.replay_draft && actionTarget.replay_allowed !== false && actionTargetWorkflow && (
-	                          <button
-	                            className="cockpit-feedback-button"
-	                            onClick={() => void wfRuns.queueLiveWorkflowResumePlan(actionTargetWorkflow, {
-	                              action: "replay",
-	                              fallbackDraft: actionTarget.replay_draft,
-	                              label: actionTargetWorkflow.workflowName,
-	                            })}
-	                          >
-	                            Replay
-                          </button>
-                        )}
-                        {actionTarget.recommended_actions?.length ? (
-                          <button
-                            className="cockpit-feedback-button"
-                            onClick={() => void capActions.runCapabilityActions(actionTarget.recommended_actions ?? [], actionTarget.title, actionTargetWorkflow)}
-                          >
-                            Repair
-                          </button>
-                        ) : null}
-                      </div>
-                    </div>
-                  );
-                })}
-                {visibleActivityGroups.length === 0 && (
-                  <div className="cockpit-empty">No recent activity ledger entries for this filter.</div>
-                )}
-              </div>
-            </section>
+            <ActivityLedgerPane activityFilter={activityFilter}
+              activitySpendByCapabilityFamily={activitySpendByCapabilityFamily}
+              activitySpendByRuntimePath={activitySpendByRuntimePath} activitySummary={activitySummary}
+              capActions={capActions} knownSessionIds={knownSessionIds} loadActivityLedger={loadActivityLedger}
+              openThread={openThread} queueThreadDraft={queueThreadDraft} renderDeepLoadButton={renderDeepLoadButton}
+              renderDeepLoadState={renderDeepLoadState} sessionId={sessionId} setActivityFilter={setActivityFilter}
+              setSelectedInspector={setSelectedInspector} visibleActivityGroups={visibleActivityGroups}
+              wfRuns={wfRuns} />
           </CockpitWorkspaceWindow>
         )}
 
@@ -3731,66 +1346,9 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
             minHeight={220}
             onClose={() => closeWindowPane("interventions_pane")}
           >
-            <section className="cockpit-panel cockpit-panel--embedded">
-              <div className="cockpit-list">
-                {recentInterventions.map((message) => (
-                  <div key={message.id} className="cockpit-row">
-                    <button
-                      className={`cockpit-row-button ${
-                        selectedInspector?.kind === "intervention" && selectedInspector.intervention.id === message.id
-                          ? "active"
-                          : ""
-                      }`}
-                      onClick={() => setSelectedInspector({ kind: "intervention", intervention: message })}
-                    >
-                      <div className="cockpit-row-header">
-                        <span className="cockpit-role">{message.intervention_type}</span>
-                        <span className="cockpit-row-age">{formatAge(message.updated_at)}</span>
-                      </div>
-                      <div className="cockpit-row-body">{message.content_excerpt}</div>
-                      <div className="cockpit-row-meta">
-                        {formatContinuityLabel(message.continuity_surface)} · {formatContinuityLabel(message.latest_outcome)}
-                        {message.thread_label
-                          ? ` · ${message.thread_label}`
-                          : message.thread_id
-                            ? ` · thread ${message.thread_id.slice(0, 6)}`
-                            : ""}
-                      </div>
-                    </button>
-                    {message.id && (
-                      <div className="cockpit-feedback-row">
-                        {(message.thread_id || message.session_id) && (
-                          <button
-                            className="cockpit-feedback-button"
-                            onClick={() => void openThread(message.thread_id ?? message.session_id)}
-                          >
-                            Open Thread
-                          </button>
-                        )}
-                        <button
-                          className="cockpit-feedback-button"
-                          onClick={() => sendFeedback(message.id, "helpful")}
-                        >
-                          Helpful
-                        </button>
-                        <button
-                          className="cockpit-feedback-button"
-                          onClick={() => sendFeedback(message.id, "not_helpful")}
-                        >
-                          Not helpful
-                        </button>
-                        <span className="cockpit-feedback-status">
-                          {feedbackState[message.id] ?? message.feedback_type ?? "unrated"}
-                        </span>
-                      </div>
-                    )}
-                  </div>
-                ))}
-                {recentInterventions.length === 0 && (
-                  <div className="cockpit-empty">No proactive interventions yet.</div>
-                )}
-              </div>
-            </section>
+            <InterventionsPane feedbackState={feedbackState} openThread={openThread}
+              recentInterventions={recentInterventions} selectedInspector={selectedInspector}
+              sendFeedback={sendFeedback} setSelectedInspector={setSelectedInspector} />
           </CockpitWorkspaceWindow>
         )}
 
@@ -3805,33 +1363,8 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
             minHeight={220}
             onClose={() => closeWindowPane("audit_pane")}
           >
-            <section className="cockpit-panel cockpit-panel--embedded">
-              <div className="cockpit-list">
-                {cockpitData.auditEvents.map((event) => (
-                  <button
-                    key={event.id}
-                    className={`cockpit-row-button ${
-                      selectedInspector?.kind === "audit" && selectedInspector.event.id === event.id
-                        ? "active"
-                        : ""
-                    }`}
-                    onClick={() => setSelectedInspector({ kind: "audit", event })}
-                  >
-                    <div className="cockpit-row-header">
-                      <span className="cockpit-role">{event.tool_name ?? event.event_type}</span>
-                      <span className="cockpit-row-age">{formatAge(event.created_at)}</span>
-                    </div>
-                    <div className="cockpit-row-body">{event.summary}</div>
-                    <div className="cockpit-row-meta">
-                      {event.event_type} · {event.risk_level} · {event.policy_mode}
-                    </div>
-                  </button>
-                ))}
-                {cockpitData.auditEvents.length === 0 && (
-                  <div className="cockpit-empty">No audit events available.</div>
-                )}
-              </div>
-            </section>
+            <AuditPane cockpitData={cockpitData} selectedInspector={selectedInspector}
+              setSelectedInspector={setSelectedInspector} />
           </CockpitWorkspaceWindow>
         )}
 
@@ -3846,30 +1379,8 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
             minHeight={180}
             onClose={() => closeWindowPane("trace_pane")}
           >
-            <section className="cockpit-panel cockpit-panel--embedded">
-              <div className="cockpit-list">
-                {recentTrace.map((message) => (
-                  <button
-                    key={message.id}
-                    className={`cockpit-row-button ${
-                      selectedInspector?.kind === "trace" && selectedInspector.message.id === message.id
-                        ? "active"
-                        : ""
-                    }`}
-                    onClick={() => setSelectedInspector({ kind: "trace", message })}
-                  >
-                    <div className="cockpit-row-header">
-                      <span className="cockpit-role">{labelForRole(message)}</span>
-                      <span className="cockpit-row-age">{formatAge(message.timestamp)}</span>
-                    </div>
-                    <div className="cockpit-row-body">{message.content}</div>
-                  </button>
-                ))}
-                {recentTrace.length === 0 && (
-                  <div className="cockpit-empty">No live tool or error trace yet.</div>
-                )}
-              </div>
-            </section>
+            <TracePane recentTrace={recentTrace} selectedInspector={selectedInspector}
+              setSelectedInspector={setSelectedInspector} />
           </CockpitWorkspaceWindow>
         )}
 
@@ -3921,34 +1432,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
                 minHeight={260}
                 onClose={() => closeWindowPane("conversation_pane")}
               >
-              <section className="cockpit-panel cockpit-panel--embedded cockpit-chat-panel">
-                <div className="cockpit-feed">
-                  {recentConversation.map((message) => (
-                    <CockpitPaneMessage key={message.id} message={message} label={labelForRole(message)} age={formatAge(message.timestamp)} />
-                  ))}
-                  {isAgentBusy && (
-                    <div className="cockpit-message cockpit-message--pending" aria-live="polite">
-                      <div className="cockpit-row-header">
-                        <span className="cockpit-role">status</span>
-                        <span className="cockpit-row-age">working</span>
-                      </div>
-                      <div className="cockpit-message-body cockpit-pending-copy">
-                        Seraph is responding
-                        <span className="cockpit-thinking-inline" aria-hidden="true">
-                          <span className="thinking-dot">.</span>
-                          <span className="thinking-dot">.</span>
-                          <span className="thinking-dot">.</span>
-                        </span>
-                      </div>
-                    </div>
-                  )}
-                  {recentConversation.length === 0 && (
-                    <div className="cockpit-empty">
-                      Fresh thread. Send a message below to start a new saved session.
-                    </div>
-                  )}
-                </div>
-              </section>
+              <ConversationPane isAgentBusy={isAgentBusy} recentConversation={recentConversation} />
               </CockpitWorkspaceWindow>
             )}
 
@@ -3964,332 +1448,22 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
                 minHeight={220}
                 onClose={() => closeWindowPane("desktop_shell_pane")}
               >
-              <section className="cockpit-panel cockpit-panel--embedded">
-                <div className="cockpit-sublist">
-                  <TelegramCaptureControl ownerPrincipalId={cockpitData.operatorAuth.principalId} ownerSessionId={cockpitData.operatorAuth.sessionId} goals={activeGoalsForCockpit} />
-                  <div className="cockpit-operator-row">
-                    <span className="cockpit-key">continuity details</span>
-                    <span className="cockpit-operator-link">{renderDeepLoadState("presence")}</span>
-                    <div className="cockpit-operator-actions">
-                      {renderDeepLoadButton("presence", "presence continuity", () => void loadPresenceContinuity())}
-                    </div>
-                  </div>
-                  <div className="cockpit-sublist-item">
-                    {desktopContinuitySummary}
-                  </div>
-                  {continuitySummary && (
-                    <>
-                      <div className="cockpit-sublist-item">
-                        continuity {formatContinuityLabel(continuitySummary.continuity_health)} · threads {continuitySummary.actionable_thread_count} · ambient {continuitySummary.ambient_item_count}
-                      </div>
-                      <div className="cockpit-sublist-item">
-                        alerts {continuitySummary.pending_notification_count} · queued {continuitySummary.queued_insight_count} · degraded routes {continuitySummary.degraded_route_count}
-                        {continuitySummary.degraded_source_adapter_count ? ` · adapters ${continuitySummary.degraded_source_adapter_count} degraded` : ""}
-                        {continuitySummary.attention_presence_surface_count ? ` · presence ${continuitySummary.attention_presence_surface_count} attention` : ""}
-                        {continuitySummary.attention_family_count ? ` · imported ${continuitySummary.attention_family_count} attention` : ""}
-                        {continuitySummary.recommended_focus ? ` · focus ${continuitySummary.recommended_focus}` : ""}
-                      </div>
-                    </>
-                  )}
-                  {continuitySourceAdapters?.summary && (
-                    <div className="cockpit-sublist-item">
-                      typed adapters {continuitySourceAdapters.summary.ready_adapter_count}/{continuitySourceAdapters.summary.adapter_count} ready
-                      {continuitySourceAdapters.summary.authenticated_adapter_count
-                        ? ` · authenticated ${continuitySourceAdapters.summary.authenticated_ready_adapter_count}/${continuitySourceAdapters.summary.authenticated_adapter_count}`
-                        : ""}
-                    </div>
-                  )}
-                  {continuityImportedReach?.summary && (
-                    <div className="cockpit-sublist-item">
-                      imported reach {continuityImportedReach.summary.active_family_count}/{continuityImportedReach.summary.family_count} active
-                      {continuityImportedReach.summary.attention_family_count
-                        ? ` · ${continuityImportedReach.summary.attention_family_count} attention`
-                        : ""}
-                    </div>
-                  )}
-                  {continuityPresenceSurfaces?.summary && (
-                    <div className="cockpit-sublist-item">
-                      presence {continuityPresenceSurfaces.summary.ready_surface_count}/{continuityPresenceSurfaces.summary.surface_count} ready
-                      {continuityPresenceSurfaces.summary.attention_surface_count
-                        ? ` · ${continuityPresenceSurfaces.summary.attention_surface_count} attention`
-                        : ""}
-                      {continuityPresenceSurfaces.summary.paired_surface_count
-                        ? ` · ${continuityPresenceSurfaces.summary.paired_surface_count} paired`
-                        : ""}
-                      {continuityPresenceSurfaces.summary.unpaired_surface_count
-                        ? ` · ${continuityPresenceSurfaces.summary.unpaired_surface_count} unpaired`
-                        : ""}
-                      {continuityPresenceSurfaces.summary.revoked_surface_count
-                        ? ` · ${continuityPresenceSurfaces.summary.revoked_surface_count} revoked`
-                        : ""}
-                      {continuityPresenceSurfaces.summary.blocked_device_surface_count
-                        ? ` · ${continuityPresenceSurfaces.summary.blocked_device_surface_count} blocked reach`
-                        : ""}
-                    </div>
-                  )}
-                  {continuityPresenceSurfaces?.surfaces.slice(0, 2).map((surface) => (
-                    <div key={surface.id} className="cockpit-sublist-item">
-                      {surface.label}: {formatContinuityLabel(surface.status)}
-                      {surface.package_label ? ` · ${surface.package_label}` : ""}
-                      {continuityBoundaryParts(surface).length ? ` · ${continuityBoundaryParts(surface).join(" · ")}` : ""}
-                      {surface.last_seen_at ? ` · last seen ${surface.last_seen_at}` : ""}
-                      {surface.spool_count ? ` · spool ${surface.spool_count}` : ""}
-                      {surface.recovery_state ? ` · recovery ${formatContinuityLabel(surface.recovery_state)}` : ""}
-                      {surface.repair_hint ? ` · ${surface.repair_hint}` : surface.follow_up_hint ? ` · ${surface.follow_up_hint}` : ""}
-                    </div>
-                  ))}
-                  {desktopRouteStatuses.map((route) => (
-                    <div key={route.route} className="cockpit-sublist-item">
-                      {route.label}: {formatContinuityLabel(route.status)}
-                      {route.selected_transport ? ` via ${formatContinuityLabel(route.selected_transport)}` : ""}
-                      {route.repair_hint ? ` · ${route.repair_hint}` : ""}
-                    </div>
-                  ))}
-                </div>
-                <div className="cockpit-list">
-                  {continuityRecoveryActions.slice(0, 8).map((action) => (
-                    <div key={action.id} className="cockpit-row">
-                      <div className="cockpit-row-header">
-                        <span className="cockpit-role">{action.label}</span>
-                        <span className="cockpit-row-age">{formatContinuityLabel(action.status)}</span>
-                      </div>
-                      <div className="cockpit-row-body">{action.detail}</div>
-                      <div className="cockpit-row-meta">
-                        {formatContinuityLabel(action.surface)}
-                        {continuityBoundaryParts(action).length ? ` · ${continuityBoundaryParts(action).join(" · ")}` : ""}
-                        {action.repair_hint ? ` · ${action.repair_hint}` : ""}
-                      </div>
-                      <div className="cockpit-feedback-row">
-                        {action.continue_message && (
-                          <button
-                            className="cockpit-feedback-button"
-                            onClick={() => void queueThreadDraft(action.continue_message ?? action.detail, action.thread_id ?? undefined)}
-                          >
-                            Continue
-                          </button>
-                        )}
-                        {action.open_thread_available && action.thread_id && (
-                          <button
-                            className="cockpit-feedback-button"
-                            onClick={() => void openThread(action.thread_id)}
-                          >
-                            Open Thread
-                          </button>
-                        )}
-                        {action.kind === "reach_repair" && (
-                          <button
-                            className="cockpit-feedback-button"
-                            onClick={() => queueComposerDraft(`Review ${action.label.toLowerCase()}: ${action.detail}${action.repair_hint ? ` Repair hint: ${action.repair_hint}` : ""}`)}
-                          >
-                            Draft repair
-                          </button>
-                        )}
-                        {(action.kind === "source_adapter_repair" || action.kind === "imported_reach_attention" || action.kind === "presence_repair") && (
-                          <>
-                            <button
-                              className="cockpit-feedback-button"
-                              onClick={() => queueComposerDraft(`Review ${action.label.toLowerCase()}: ${action.detail}${action.repair_hint ? ` Repair hint: ${action.repair_hint}` : ""}`)}
-                            >
-                              Draft repair
-                            </button>
-                            <button
-                              className="cockpit-feedback-button"
-                              onClick={() => focusPane("operator_surface_pane")}
-                            >
-                              Operator
-                            </button>
-                          </>
-                        )}
-                        {action.kind === "presence_follow_up" && (
-                          <>
-                            {isPresenceReachBlocked(action) ? (
-                              <span className="cockpit-feedback-status">follow-up blocked</span>
-                            ) : (
-                              <button
-                                className="cockpit-feedback-button"
-                                onClick={() => queueComposerDraft(action.continue_message ?? `Plan follow-up for ${action.label.toLowerCase()}: ${action.detail}`)}
-                              >
-                                Draft follow-up
-                              </button>
-                            )}
-                            <button
-                              className="cockpit-feedback-button"
-                              onClick={() => focusPane("operator_surface_pane")}
-                            >
-                              Operator
-                            </button>
-                          </>
-                        )}
-                      </div>
-                    </div>
-                  ))}
-                  {continuityThreads.slice(0, 3).map((thread) => (
-                    <div key={thread.id} className="cockpit-row">
-                      <div className="cockpit-row-header">
-                        <span className="cockpit-role">{thread.thread_label ?? (thread.thread_id ? `thread ${thread.thread_id.slice(0, 6)}` : "ambient follow-up")}</span>
-                        <span className="cockpit-row-age">{thread.latest_updated_at ? formatAge(thread.latest_updated_at) : formatContinuityLabel(thread.primary_surface)}</span>
-                      </div>
-                      <div className="cockpit-row-body">{thread.summary}</div>
-                      <div className="cockpit-row-meta">
-                        {thread.surfaces.map((surface) => formatContinuityLabel(surface)).join(" · ")}
-                        {thread.continuation_mode ? ` · ${formatContinuityLabel(thread.continuation_mode)}` : ""}
-                      </div>
-                      <div className="cockpit-feedback-row">
-                        {thread.continue_message && (
-                          <button
-                            className="cockpit-feedback-button"
-                            onClick={() => void queueThreadDraft(thread.continue_message ?? thread.summary, thread.thread_id ?? undefined)}
-                          >
-                            Continue
-                          </button>
-                        )}
-                        {thread.open_thread_available && thread.thread_id && (
-                          <button
-                            className="cockpit-feedback-button"
-                            onClick={() => void openThread(thread.thread_id)}
-                          >
-                            Open Thread
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  ))}
-                  {desktopNotifications.slice(0, 3).map((notification) => (
-                    <div key={notification.id} className="cockpit-row">
-                      <div className="cockpit-row-header">
-                        <span className="cockpit-role">{notification.title}</span>
-                        <span className="cockpit-row-age">{formatAge(notification.created_at)}</span>
-                      </div>
-                      <div className="cockpit-row-body">{notification.body}</div>
-                      <div className="cockpit-row-meta">
-                        {notification.surface ?? "notification"}
-                        {notification.continuation_mode ? ` · ${notification.continuation_mode.replace(/_/g, " ")}` : ""}
-                        {(notification.thread_label ?? (notification.thread_id ? sessionTitleById[notification.thread_id] : null))
-                          ? ` · ${notification.thread_label ?? sessionTitleById[notification.thread_id ?? ""]}`
-                          : notification.thread_id
-                            ? ` · thread ${notification.thread_id.slice(0, 6)}`
-                            : ""}
-                      </div>
-                      <div className="cockpit-feedback-row">
-                        <button
-                          className="cockpit-feedback-button"
-                          onClick={() =>
-                            void queueThreadDraft(
-                              notification.resume_message
-                                || `Follow up on this desktop alert: ${notification.body}`,
-                              notification.thread_id ?? notification.session_id,
-                            )
-                          }
-                        >
-                          Continue
-                        </button>
-                        {(notification.thread_id || notification.session_id) && (
-                          <button
-                            className="cockpit-feedback-button"
-                            onClick={() => void openThread(notification.thread_id ?? notification.session_id)}
-                          >
-                            Open Thread
-                          </button>
-                        )}
-                        <button
-                          className="cockpit-feedback-button"
-                          onClick={() => void dismissDesktopNotification(notification.id)}
-                        >
-                          Dismiss
-                        </button>
-                      </div>
-                    </div>
-                  ))}
-                  {desktopNotifications.length > 1 && (
-                    <button className="cockpit-feedback-button" onClick={() => void dismissAllDesktopNotifications()}>
-                      Dismiss All Alerts
-                    </button>
-                  )}
-                  {queuedInsights.slice(0, 2).map((item) => (
-                    <div key={item.id} className="cockpit-row">
-                      <div className="cockpit-row-header">
-                        <span className="cockpit-role">{item.intervention_type}</span>
-                        <span className="cockpit-row-age">{formatAge(item.created_at)}</span>
-                      </div>
-                      <div className="cockpit-row-body">{item.content_excerpt}</div>
-                      <div className="cockpit-row-meta">
-                        {item.continuation_mode ? `${formatContinuityLabel(item.continuation_mode)} · ` : ""}
-                        {item.thread_label
-                          ?? (item.thread_id ? sessionTitleById[item.thread_id] ?? `thread ${item.thread_id.slice(0, 6)}` : "ambient queue")}
-                      </div>
-                      <div className="cockpit-feedback-row">
-                        <button
-                          className="cockpit-feedback-button"
-                          onClick={() =>
-                            void queueThreadDraft(
-                              item.resume_message ?? `Follow up on this deferred guardian item: ${item.content_excerpt}`,
-                              item.thread_id ?? item.session_id,
-                            )
-                          }
-                        >
-                          Draft Follow-up
-                        </button>
-                        {(item.thread_id || item.session_id) && (
-                          <button
-                            className="cockpit-feedback-button"
-                            onClick={() => void openThread(item.thread_id ?? item.session_id)}
-                          >
-                            Open Thread
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  ))}
-                  {recentInterventions.slice(0, 2).map((item) => (
-                    <div key={`desktop-${item.id}`} className="cockpit-row">
-                      <div className="cockpit-row-header">
-                        <span className="cockpit-role">{item.intervention_type}</span>
-                        <span className="cockpit-row-age">{formatAge(item.updated_at)}</span>
-                      </div>
-                      <div className="cockpit-row-body">{item.content_excerpt}</div>
-                      <div className="cockpit-row-meta">
-                        {formatContinuityLabel(item.continuity_surface)} · {formatContinuityLabel(item.latest_outcome)}
-                        {item.continuation_mode ? ` · ${formatContinuityLabel(item.continuation_mode)}` : ""}
-                      </div>
-                      <div className="cockpit-feedback-row">
-                        <button
-                          className="cockpit-feedback-button"
-                          onClick={() =>
-                            void queueThreadDraft(
-                              item.resume_message ?? `Continue from this guardian intervention: ${item.content_excerpt}`,
-                              item.thread_id ?? item.session_id,
-                            )
-                          }
-                        >
-                          Continue
-                        </button>
-                        {(item.thread_id || item.session_id) && (
-                          <button
-                            className="cockpit-feedback-button"
-                            onClick={() => void openThread(item.thread_id ?? item.session_id)}
-                          >
-                            Open Thread
-                          </button>
-                        )}
-                        <button
-                          className="cockpit-feedback-button"
-                          onClick={() => sendFeedback(item.id, "helpful")}
-                        >
-                          Helpful
-                        </button>
-                      </div>
-                    </div>
-                  ))}
-                  {presenceMetadataUnavailable && (
-                    <div className="cockpit-empty">Desktop continuity items unknown. Load presence continuity to confirm.</div>
-                  )}
-                  {!presenceMetadataUnavailable && desktopNotifications.length === 0 && queuedInsights.length === 0 && recentInterventions.length === 0 && (
-                    <div className="cockpit-empty">
-                      {presenceMetadataStale ? "No desktop continuity items in the last confirmed snapshot." : "No desktop continuity items yet."}
-                    </div>
-                  )}
-                </div>
-              </section>
+              <DesktopShellPane activeGoalsForCockpit={activeGoalsForCockpit} cockpitData={cockpitData}
+                continuityImportedReach={continuityImportedReach}
+                continuityPresenceSurfaces={continuityPresenceSurfaces}
+                continuityRecoveryActions={continuityRecoveryActions}
+                continuitySourceAdapters={continuitySourceAdapters} continuitySummary={continuitySummary}
+                continuityThreads={continuityThreads} desktopContinuitySummary={desktopContinuitySummary}
+                desktopNotifications={desktopNotifications} desktopRouteStatuses={desktopRouteStatuses}
+                dismissAllDesktopNotifications={dismissAllDesktopNotifications}
+                dismissDesktopNotification={dismissDesktopNotification} focusPane={focusPane}
+                loadPresenceContinuity={loadPresenceContinuity} openThread={openThread}
+                presenceMetadataStale={presenceMetadataStale}
+                presenceMetadataUnavailable={presenceMetadataUnavailable} queueComposerDraft={queueComposerDraft}
+                queueThreadDraft={queueThreadDraft} queuedInsights={queuedInsights}
+                recentInterventions={recentInterventions} renderDeepLoadButton={renderDeepLoadButton}
+                renderDeepLoadState={renderDeepLoadState} sendFeedback={sendFeedback}
+                sessionTitleById={sessionTitleById} />
               </CockpitWorkspaceWindow>,
             )}
 

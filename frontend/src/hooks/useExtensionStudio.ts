@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type RefObject, type SetStateAction } from "react";
 import { API_URL } from "../config/constants";
 import { apiFetch } from "../lib/api";
 import type { WorkflowInfo } from "../components/settings/workflowDraft";
@@ -109,6 +109,13 @@ export interface ExtensionStudioState {
   removeSelectedExtension: () => Promise<void>;
 }
 
+/** The studio state plus the refs its effects share (#1529). */
+export interface ExtensionStudioHook extends ExtensionStudioState {
+  studioSelectionRef: RefObject<string | null>;
+  studioExtensionConfigSelectionRef: RefObject<string | null>;
+  studioLoadRequestRef: RefObject<number>;
+}
+
 export function useExtensionStudio({
   skills,
   mcpServers,
@@ -117,7 +124,7 @@ export function useExtensionStudio({
   refreshCockpit,
   appendOperatorFeed,
   openApprovalsPane,
-}: ExtensionStudioInputs): ExtensionStudioState {
+}: ExtensionStudioInputs): ExtensionStudioHook {
 
   // ---- moved verbatim from CockpitView (state) ----
   const [studioOpen, setStudioOpen] = useState(false);
@@ -145,16 +152,6 @@ export function useExtensionStudio({
   const studioLoadRequestRef = useRef(0);
   const studioValidationRequestRef = useRef(0);
   const studioSaveRequestRef = useRef(0);
-
-  // ---- moved verbatim from CockpitView (effect-open-refresh) ----
-  useEffect(() => {
-    if (!studioOpen) return;
-    let cancelled = false;
-    void refreshCockpit(() => cancelled);
-    return () => {
-      cancelled = true;
-    };
-  }, [refreshCockpit, studioOpen]);
 
   // ---- moved verbatim from CockpitView (ext-packages-by-id) ----
   const extensionPackagesById = useMemo(
@@ -312,29 +309,6 @@ export function useExtensionStudio({
       label: `${currentlyEnabled ? "Disable" : "Enable"} ${scopeLabel}`,
     };
   }, [selectedExtensionPackage]);
-  useEffect(() => {
-    studioSelectionRef.current = selectedStudioEntry?.id ?? null;
-  }, [selectedStudioEntry?.id]);
-  useEffect(() => {
-    if (selectedStudioEntry?.entityType === "extension_manifest") {
-      const nextSelection = selectedExtensionPackage?.id ?? null;
-      const nextConfig =
-        selectedExtensionPackage?.config && Object.keys(selectedExtensionPackage.config).length > 0
-          ? selectedExtensionPackage.config
-          : {};
-      const nextDraft = JSON.stringify(nextConfig, null, 2);
-      const selectionChanged = studioExtensionConfigSelectionRef.current !== nextSelection;
-      studioExtensionConfigSelectionRef.current = nextSelection;
-      if (selectionChanged || !studioExtensionConfigDirty) {
-        setStudioExtensionConfigDraft(nextDraft);
-        setStudioExtensionConfigDirty(false);
-      }
-      return;
-    }
-    studioExtensionConfigSelectionRef.current = null;
-    setStudioExtensionConfigDirty(false);
-    setStudioExtensionConfigDraft("{}");
-  }, [selectedExtensionPackage?.config, selectedExtensionPackage?.id, selectedStudioEntry?.entityType, studioExtensionConfigDirty]);
   const studioRecommendedActions = useMemo(
     () => readActionList(selectedStudioEntry?.entity.details.recommended_actions),
     [selectedStudioEntry],
@@ -408,18 +382,6 @@ export function useExtensionStudio({
     };
   }, [extensionPackages, studioEntries]);
 
-  // ---- moved verbatim from CockpitView (effect-selection-normalize) ----
-  useEffect(() => {
-    if (!studioOpen) return;
-    if (!studioSelectedId && studioEntries[0]) {
-      setStudioSelectedId(studioEntries[0].id);
-      return;
-    }
-    if (studioSelectedId && !studioEntries.some((entry) => entry.id === studioSelectedId)) {
-      setStudioSelectedId(studioEntries[0]?.id ?? null);
-    }
-  }, [studioEntries, studioOpen, studioSelectedId]);
-
   // ---- moved verbatim from CockpitView (memo-workflow-errors) ----
   const studioWorkflowErrors = useMemo(() => {
     if (!studioWorkflowDiagnostics || !selectedStudioEntry) return [];
@@ -433,101 +395,6 @@ export function useExtensionStudio({
     return errors.filter((entry) => entry.file_path === filePath || entry.message.includes(selectedStudioEntry.name));
   }, [selectedStudioEntry, studioWorkflowDiagnostics]);
 
-  // ---- moved verbatim from CockpitView (effect-load-source) ----
-  useEffect(() => {
-    if (!studioOpen || !selectedStudioEntry) return;
-    const entryId = selectedStudioEntry.id;
-    const requestId = ++studioLoadRequestRef.current;
-    let cancelled = false;
-    const fallbackDraft = buildExtensionStudioDraft(selectedStudioEntry.entity);
-    setStudioDraft(fallbackDraft);
-    setStudioStatus(null);
-    setStudioPreflight(null);
-    setStudioWorkflowDiagnostics(null);
-    setStudioDraftValidation(null);
-    setStudioMcpTestResult(null);
-    setStudioMcpUrl(typeof selectedStudioEntry.entity.details.url === "string" ? selectedStudioEntry.entity.details.url : "");
-    setStudioMcpDescription(
-      typeof selectedStudioEntry.entity.details.description === "string"
-        ? selectedStudioEntry.entity.details.description
-        : "",
-    );
-    if (selectedStudioEntry.entityType === "mcp" && selectedStudioEntry.extensionId) {
-      setStudioStatus("Packaged MCP definitions are read-only here; use connector test/toggle controls or update the package itself.");
-    }
-    const loadStudioSource = async () => {
-      try {
-        if (selectedStudioEntry.extensionId && selectedStudioEntry.packageReference && selectedStudioEntry.entityType !== "mcp") {
-          const response = await apiFetch(
-            `${API_URL}/api/extensions/${encodeURIComponent(selectedStudioEntry.extensionId)}/source?reference=${encodeURIComponent(selectedStudioEntry.packageReference)}`,
-          );
-          const payload = await response.json().catch(() => null);
-          if (
-            !cancelled
-            && requestId === studioLoadRequestRef.current
-            && studioSelectionRef.current === entryId
-            && response.ok
-            && typeof payload?.content === "string"
-          ) {
-            setStudioDraft(payload.content);
-            setStudioDraftValidation(
-              payload.validation && typeof payload.validation === "object"
-                ? payload.validation as Record<string, unknown>
-                : null,
-            );
-            if (selectedStudioEntry.entityType === "extension_manifest") {
-              setStudioStatus(`${selectedStudioEntry.packageDisplayName ?? selectedStudioEntry.name} manifest loaded`);
-            }
-          }
-          return;
-        }
-        if (selectedStudioEntry.extensionId && selectedStudioEntry.entityType !== "mcp") {
-          if (!cancelled && requestId === studioLoadRequestRef.current && studioSelectionRef.current === entryId) {
-            setStudioDraftValidation(null);
-            setStudioStatus(`Reload extension package metadata before editing ${selectedStudioEntry.name}`);
-          }
-          return;
-        }
-        if (selectedStudioEntry.entityType === "workflow_definition") {
-          const response = await apiFetch(`${API_URL}/api/workflows/${encodeURIComponent(selectedStudioEntry.name)}/source`);
-          const payload = await response.json().catch(() => null);
-          if (
-            !cancelled
-            && requestId === studioLoadRequestRef.current
-            && studioSelectionRef.current === entryId
-            && response.ok
-            && typeof payload?.content === "string"
-          ) {
-            setStudioDraft(payload.content);
-            setStudioDraftValidation(payload && typeof payload === "object" ? payload : null);
-          }
-          return;
-        }
-        if (selectedStudioEntry.entityType === "skill") {
-          const response = await apiFetch(`${API_URL}/api/skills/${encodeURIComponent(selectedStudioEntry.name)}/source`);
-          const payload = await response.json().catch(() => null);
-          if (
-            !cancelled
-            && requestId === studioLoadRequestRef.current
-            && studioSelectionRef.current === entryId
-            && response.ok
-            && typeof payload?.content === "string"
-          ) {
-            setStudioDraft(payload.content);
-            setStudioDraftValidation(payload && typeof payload === "object" ? payload : null);
-          }
-        }
-      } catch {
-        if (!cancelled && requestId === studioLoadRequestRef.current && studioSelectionRef.current === entryId) {
-          setStudioStatus(`Using generated draft for ${selectedStudioEntry.name}`);
-        }
-      }
-    };
-    void loadStudioSource();
-    return () => {
-      cancelled = true;
-    };
-  }, [selectedStudioEntry?.id, studioOpen]);
 
   // ---- moved verbatim from CockpitView (fn-studio-entry-for-run) ----
   function studioEntryForWorkflowRun(workflow: WorkflowRunRecord): ExtensionStudioEntry | null {
@@ -1174,6 +1041,9 @@ export function useExtensionStudio({
   }
 
   return {
+    studioSelectionRef,
+    studioExtensionConfigSelectionRef,
+    studioLoadRequestRef,
     studioOpen,
     setStudioOpen,
     studioSelectedId,
@@ -1235,4 +1105,169 @@ export function useExtensionStudio({
     saveSelectedExtensionMetadata,
     removeSelectedExtension,
   };
+}
+
+/**
+ * The studio's open-refresh effect. CockpitView calls it where the effect ran before the studio
+ * moved into this hook, so the cockpit's effects keep their original order (#1529).
+ */
+export function useExtensionStudioOpenRefresh(
+  studio: ExtensionStudioState,
+  refreshCockpit: (isCancelled?: () => boolean) => Promise<void>,
+) {
+  const { studioOpen } = studio;
+  // ---- moved verbatim from CockpitView (effect-open-refresh) ----
+  useEffect(() => {
+    if (!studioOpen) return;
+    let cancelled = false;
+    void refreshCockpit(() => cancelled);
+    return () => {
+      cancelled = true;
+    };
+  }, [refreshCockpit, studioOpen]);
+}
+
+/**
+ * The studio's selection, config-draft, selection-normalize and source-load effects, called by
+ * CockpitView where they ran before the move, after the operator shortcut effect (#1529).
+ */
+export function useExtensionStudioSelectionEffects(studio: ExtensionStudioHook) {
+  const {
+    studioSelectionRef, studioExtensionConfigSelectionRef, studioLoadRequestRef, selectedStudioEntry,
+    selectedExtensionPackage, studioExtensionConfigDirty, setStudioExtensionConfigDraft, setStudioExtensionConfigDirty,
+    studioOpen, studioSelectedId, studioEntries, setStudioSelectedId, setStudioDraft, setStudioStatus,
+    setStudioPreflight, setStudioWorkflowDiagnostics, setStudioDraftValidation, setStudioMcpTestResult,
+    setStudioMcpUrl, setStudioMcpDescription,
+  } = studio;
+  useEffect(() => {
+    studioSelectionRef.current = selectedStudioEntry?.id ?? null;
+  }, [selectedStudioEntry?.id]);
+  useEffect(() => {
+    if (selectedStudioEntry?.entityType === "extension_manifest") {
+      const nextSelection = selectedExtensionPackage?.id ?? null;
+      const nextConfig =
+        selectedExtensionPackage?.config && Object.keys(selectedExtensionPackage.config).length > 0
+          ? selectedExtensionPackage.config
+          : {};
+      const nextDraft = JSON.stringify(nextConfig, null, 2);
+      const selectionChanged = studioExtensionConfigSelectionRef.current !== nextSelection;
+      studioExtensionConfigSelectionRef.current = nextSelection;
+      if (selectionChanged || !studioExtensionConfigDirty) {
+        setStudioExtensionConfigDraft(nextDraft);
+        setStudioExtensionConfigDirty(false);
+      }
+      return;
+    }
+    studioExtensionConfigSelectionRef.current = null;
+    setStudioExtensionConfigDirty(false);
+    setStudioExtensionConfigDraft("{}");
+  }, [selectedExtensionPackage?.config, selectedExtensionPackage?.id, selectedStudioEntry?.entityType, studioExtensionConfigDirty]);
+
+  // ---- moved verbatim from CockpitView (effect-selection-normalize) ----
+  useEffect(() => {
+    if (!studioOpen) return;
+    if (!studioSelectedId && studioEntries[0]) {
+      setStudioSelectedId(studioEntries[0].id);
+      return;
+    }
+    if (studioSelectedId && !studioEntries.some((entry) => entry.id === studioSelectedId)) {
+      setStudioSelectedId(studioEntries[0]?.id ?? null);
+    }
+  }, [studioEntries, studioOpen, studioSelectedId]);
+
+  // ---- moved verbatim from CockpitView (effect-load-source) ----
+  useEffect(() => {
+    if (!studioOpen || !selectedStudioEntry) return;
+    const entryId = selectedStudioEntry.id;
+    const requestId = ++studioLoadRequestRef.current;
+    let cancelled = false;
+    const fallbackDraft = buildExtensionStudioDraft(selectedStudioEntry.entity);
+    setStudioDraft(fallbackDraft);
+    setStudioStatus(null);
+    setStudioPreflight(null);
+    setStudioWorkflowDiagnostics(null);
+    setStudioDraftValidation(null);
+    setStudioMcpTestResult(null);
+    setStudioMcpUrl(typeof selectedStudioEntry.entity.details.url === "string" ? selectedStudioEntry.entity.details.url : "");
+    setStudioMcpDescription(
+      typeof selectedStudioEntry.entity.details.description === "string"
+        ? selectedStudioEntry.entity.details.description
+        : "",
+    );
+    if (selectedStudioEntry.entityType === "mcp" && selectedStudioEntry.extensionId) {
+      setStudioStatus("Packaged MCP definitions are read-only here; use connector test/toggle controls or update the package itself.");
+    }
+    const loadStudioSource = async () => {
+      try {
+        if (selectedStudioEntry.extensionId && selectedStudioEntry.packageReference && selectedStudioEntry.entityType !== "mcp") {
+          const response = await apiFetch(
+            `${API_URL}/api/extensions/${encodeURIComponent(selectedStudioEntry.extensionId)}/source?reference=${encodeURIComponent(selectedStudioEntry.packageReference)}`,
+          );
+          const payload = await response.json().catch(() => null);
+          if (
+            !cancelled
+            && requestId === studioLoadRequestRef.current
+            && studioSelectionRef.current === entryId
+            && response.ok
+            && typeof payload?.content === "string"
+          ) {
+            setStudioDraft(payload.content);
+            setStudioDraftValidation(
+              payload.validation && typeof payload.validation === "object"
+                ? payload.validation as Record<string, unknown>
+                : null,
+            );
+            if (selectedStudioEntry.entityType === "extension_manifest") {
+              setStudioStatus(`${selectedStudioEntry.packageDisplayName ?? selectedStudioEntry.name} manifest loaded`);
+            }
+          }
+          return;
+        }
+        if (selectedStudioEntry.extensionId && selectedStudioEntry.entityType !== "mcp") {
+          if (!cancelled && requestId === studioLoadRequestRef.current && studioSelectionRef.current === entryId) {
+            setStudioDraftValidation(null);
+            setStudioStatus(`Reload extension package metadata before editing ${selectedStudioEntry.name}`);
+          }
+          return;
+        }
+        if (selectedStudioEntry.entityType === "workflow_definition") {
+          const response = await apiFetch(`${API_URL}/api/workflows/${encodeURIComponent(selectedStudioEntry.name)}/source`);
+          const payload = await response.json().catch(() => null);
+          if (
+            !cancelled
+            && requestId === studioLoadRequestRef.current
+            && studioSelectionRef.current === entryId
+            && response.ok
+            && typeof payload?.content === "string"
+          ) {
+            setStudioDraft(payload.content);
+            setStudioDraftValidation(payload && typeof payload === "object" ? payload : null);
+          }
+          return;
+        }
+        if (selectedStudioEntry.entityType === "skill") {
+          const response = await apiFetch(`${API_URL}/api/skills/${encodeURIComponent(selectedStudioEntry.name)}/source`);
+          const payload = await response.json().catch(() => null);
+          if (
+            !cancelled
+            && requestId === studioLoadRequestRef.current
+            && studioSelectionRef.current === entryId
+            && response.ok
+            && typeof payload?.content === "string"
+          ) {
+            setStudioDraft(payload.content);
+            setStudioDraftValidation(payload && typeof payload === "object" ? payload : null);
+          }
+        }
+      } catch {
+        if (!cancelled && requestId === studioLoadRequestRef.current && studioSelectionRef.current === entryId) {
+          setStudioStatus(`Using generated draft for ${selectedStudioEntry.name}`);
+        }
+      }
+    };
+    void loadStudioSource();
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedStudioEntry?.id, studioOpen]);
 }

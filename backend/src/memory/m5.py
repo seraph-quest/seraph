@@ -2111,7 +2111,9 @@ async def create_memory_proposal(
     The public route creates a deterministic, provider-free candidate from
     safe structured proof identifiers.  No model route is contacted.  The
     optional candidate argument is reserved for a governed test adapter and
-    is sanitized by the same canonical path.
+    is sanitized by the same canonical path.  This wrapper owns the unit of
+    work: one session, SQLite's writer lock, then
+    :func:`create_memory_proposal_in_session`.
     """
 
     owner_principal_id = _safe_identifier(owner_principal_id, field="owner_principal_id")
@@ -2122,6 +2124,47 @@ async def create_memory_proposal(
         from src.work_board.repository import _begin_sqlite_immediate
 
         await _begin_sqlite_immediate(db)
+        return await create_memory_proposal_in_session(
+            db,
+            owner_principal_id=owner_principal_id,
+            owner_session_id=owner_session_id,
+            task_id=task_id,
+            expected_task_revision=expected_task_revision,
+            attempt_id=attempt_id,
+            candidate_text=candidate_text,
+            candidate_kind=candidate_kind,
+            preferred_capability_id=preferred_capability_id,
+            decision_effect=decision_effect,
+        )
+
+
+async def create_memory_proposal_in_session(
+    db: AsyncSession,
+    *,
+    owner_principal_id: str,
+    owner_session_id: str,
+    task_id: str,
+    expected_task_revision: int,
+    attempt_id: str,
+    candidate_text: str | None = None,
+    candidate_kind: MemoryKind | str | None = None,
+    preferred_capability_id: str | None = None,
+    decision_effect: MemoryProposalDecisionEffect | str = MemoryProposalDecisionEffect.none,
+) -> dict[str, Any]:
+        """Create or replay one source verified proposal in the caller's unit of work.
+
+        Session-pure core of :func:`create_memory_proposal`. Everything runs
+        on ``db``, whose transaction the caller owns (and, on SQLite, has
+        already taken the writer lock for). It never begins, commits or rolls
+        back, never opens another session, and sanitises text only through
+        :func:`_sanitize_m5_memory_text_in_session`. Rows are flushed, so the
+        caller's commit or rollback decides whether any of it persists.
+        """
+
+        owner_principal_id = _safe_identifier(owner_principal_id, field="owner_principal_id")
+        owner_session_id = _safe_identifier(owner_session_id, field="owner_session_id")
+        task_id = _safe_identifier(task_id, field="task_id")
+        attempt_id = _safe_identifier(attempt_id, field="attempt_id")
         task = (
             await db.execute(
                 select(WorkBoardTask).where(
@@ -2569,6 +2612,20 @@ async def _canonical_accept(
     db.add(proposal)
 
 
+def _normalized_proposal_action(action: str, reason: str | None) -> tuple[str, str | None]:
+    """Return the canonical review action and, for a rollback, its required reason."""
+
+    action = str(action or "").strip().lower()
+    if action not in {"accept", "edit_accept", "reject", "rollback", "recover"}:
+        raise ValueError("unknown_proposal_action")
+    normalized_rollback_reason: str | None = None
+    if action == "rollback":
+        if not isinstance(reason, str) or not reason.strip() or len(reason.strip()) > 500:
+            raise ValueError("rollback_reason_invalid")
+        normalized_rollback_reason = reason.strip()
+    return action, normalized_rollback_reason
+
+
 async def apply_memory_proposal_action(
     *,
     owner_principal_id: str,
@@ -2597,18 +2654,56 @@ async def apply_memory_proposal_action(
             or schema_row.capability_id == "memory.opportunity-preference.v1"
             or _decode_object(schema_row.memory_scope_json).get("schema_version") == "guardian_opportunity_preference.v1"):
             raise ValueError("opportunity_preference_requires_specialized_review")
-    action = str(action or "").strip().lower()
-    if action not in {"accept", "edit_accept", "reject", "rollback", "recover"}:
-        raise ValueError("unknown_proposal_action")
-    normalized_rollback_reason: str | None = None
-    if action == "rollback":
-        if not isinstance(reason, str) or not reason.strip() or len(reason.strip()) > 500:
-            raise ValueError("rollback_reason_invalid")
-        normalized_rollback_reason = reason.strip()
+    action, normalized_rollback_reason = _normalized_proposal_action(action, reason)
     async with get_session() as db:
         from src.work_board.repository import _begin_sqlite_immediate
 
         await _begin_sqlite_immediate(db)
+        return await apply_memory_proposal_action_in_session(
+            db,
+            owner_principal_id=owner_principal_id,
+            owner_session_id=owner_session_id,
+            proposal_id=proposal_id,
+            action=action,
+            expected_revision=expected_revision,
+            expected_preview_text_digest=expected_preview_text_digest,
+            expected_task_revision=expected_task_revision,
+            expected_goal_revision=expected_goal_revision,
+            edited_text=edited_text,
+            decision_effect=decision_effect,
+            reason=reason,
+            corrects_memory_id=corrects_memory_id,
+            preferred_capability_id=preferred_capability_id,
+        )
+
+
+async def apply_memory_proposal_action_in_session(
+    db: AsyncSession,
+    *,
+    owner_principal_id: str,
+    owner_session_id: str,
+    proposal_id: str,
+    action: str,
+    expected_revision: int,
+    expected_preview_text_digest: str | None = None,
+    expected_task_revision: int | None = None,
+    expected_goal_revision: int | None = None,
+    edited_text: str | None = None,
+    decision_effect: MemoryProposalDecisionEffect | str | None = None,
+    reason: str | None = None,
+    corrects_memory_id: str | None = None,
+    preferred_capability_id: str | None = None,
+) -> dict[str, Any]:
+        """Apply one review action to a proposal in the caller's unit of work.
+
+        Session-pure core of :func:`apply_memory_proposal_action`, under the
+        same contract as :func:`create_memory_proposal_in_session`: only
+        ``db``, no begin, commit or rollback, no second session, and
+        sanitising only through :func:`_sanitize_m5_memory_text_in_session`.
+        It repeats the specialised-review schema checks on the row it reads.
+        """
+
+        action, normalized_rollback_reason = _normalized_proposal_action(action, reason)
         proposal = (
             await db.execute(
                 select(MemoryProposal).where(
@@ -2894,7 +2989,9 @@ __all__ = [
     "M5GoalDecision",
     "M5SourceProof",
     "apply_memory_proposal_action",
+    "apply_memory_proposal_action_in_session",
     "create_memory_proposal",
+    "create_memory_proposal_in_session",
     "evaluate_goal_candidate_memory",
     "list_memory_proposals",
     "list_work_board_decision_receipts",

@@ -1088,12 +1088,16 @@ def verify_completion_for_restart(registration, *, maximum_output):
         for name in ("directory_identity", "guard_identity"):
             values[name] = tuple(values[name])
         ready = OriginalProducerReady(**values)
+        directory_path = registration["directory_path"]
+        expected_deadline = registration["monotonic_deadline"]
+        expected_wall_cutoff = registration["execution_deadline_at"]
+        if "original_deadline_at" not in registration:
+            raise KeyError("original_deadline_at")
     except (KeyError, TypeError) as exc:
         raise ValueError("original_producer_completion_registration") from exc
-    return _verify_completion(registration["directory_path"], ready, digest(canonical(registration)),
-        maximum_output=maximum_output, expected_deadline=registration["monotonic_deadline"],
-        expected_wall_cutoff=registration["execution_deadline_at"], expected_registration=registration,
-        restart=True)
+    return _verify_completion(directory_path, ready, digest(canonical(registration)),
+        maximum_output=maximum_output, expected_deadline=expected_deadline,
+        expected_wall_cutoff=expected_wall_cutoff, expected_registration=registration, restart=True)
 
 
 def _verify_completion(directory_path, ready, registration_digest, *, maximum_output, expected_deadline,

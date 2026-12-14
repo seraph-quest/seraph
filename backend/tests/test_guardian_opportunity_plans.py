@@ -307,6 +307,30 @@ def test_unfinalized_native_output_digest_is_not_public_review_authority(status)
     assert proposal.proposal_digest == 'a'*64
 
 
+@pytest.mark.parametrize('stored', ['work_board_proposal', 'strategist_agent', 'chat_agent', 'mixed'])
+def test_plan_resume_binding_accepts_a_pre_1111_strategist_plan(stored):
+    """#1111: a plan proposal recorded on strategist_agent before the upgrade
+    (its result already received and paid for) still binds on resume, so it is
+    adopted instead of stuck as proposal_binding_conflict. Another route, or a
+    route/capability pair no code ever wrote, does not."""
+    from types import SimpleNamespace
+    from src.db.models import WorkBoardProposal
+    from src.guardian.opportunity_plans import plan_route_binding_matches
+    from src.work_board import triage
+    owner = SimpleNamespace(principal_id='owner', session_id='root')
+    card = SimpleNamespace(goal_id='goal', goal_revision=3)
+    route_id = 'work_board_proposal' if stored == 'mixed' else stored
+    capability_id = 'strategist_agent' if stored == 'mixed' else stored
+    proposal = WorkBoardProposal(owner_principal_id='owner', owner_session_id='root', parent_task_id='card',
+        kind='opportunity_plan', idempotency_key='plan', route_id=route_id, capability_id=capability_id,
+        capability_version='contract', grant_revision=3,
+        authority_digest=triage._authority_digest(owner, card, route_id, 'contract', capability_id=capability_id))
+    expected = stored in {'work_board_proposal', 'strategist_agent'}
+    assert plan_route_binding_matches(proposal, owner, card, 'work_board_proposal', 'contract') is expected
+    # A changed contract version is still a conflict, whatever the route.
+    assert plan_route_binding_matches(proposal, owner, card, 'work_board_proposal', 'other-contract') is False
+
+
 async def test_optional_postcommit_auto_stage_root_revocation_has_no_new_effect(async_db, monkeypatch):
     """Isolated optional-hook auth race; does not seed or claim M2 success."""
     from types import SimpleNamespace

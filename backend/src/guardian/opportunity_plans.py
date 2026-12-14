@@ -451,6 +451,21 @@ async def generate_plan(*, operator, opportunity_id, request, server_witness=Non
     return await _resume_plan(operator, owner, opportunity_id, existing_id, server_witness=server_witness)
 
 
+def plan_route_binding_matches(proposal, owner, card, route: str, version: str) -> bool:
+    """A stored plan proposal is bound to the current proposal route (#1111).
+
+    A plan proposal from before the upgrade names ``strategist_agent`` for its
+    route and capability; its authority digest was computed with those values,
+    so its received (and paid) result is still adopted rather than stuck.
+    """
+    from src.model_fabric.caller_context import stored_route_matches
+    from src.work_board import triage
+    return (triage._stored_proposal_identity(proposal) and stored_route_matches(proposal.route_id, route)
+            and proposal.capability_version == version
+            and proposal.authority_digest == triage._authority_digest(owner, card, proposal.route_id, version,
+                                                                      capability_id=proposal.capability_id))
+
+
 async def _resume_plan(operator, owner, opportunity_id, proposal_id, *, server_witness=None):
     from src.work_board import triage
     from src.memory.evidence_execution import _current_operator
@@ -478,8 +493,7 @@ async def _resume_plan(operator, owner, opportunity_id, proposal_id, *, server_w
         goal, _, _, _, _ = await assert_opportunity_current(db, opportunity)
         card = await db.scalar(select(WorkBoardTask).where(WorkBoardTask.task_id == proposal.parent_task_id))
         route, version = triage._route_binding()
-        if (proposal.route_id != route or proposal.capability_version != version
-                or proposal.authority_digest != triage._authority_digest(owner, card, route, version)):
+        if not plan_route_binding_matches(proposal, owner, card, route, version):
             raise OpportunityError("proposal_binding_conflict")
         offer = {"available_blueprint_ids": binding["offered_blueprints"]}
         expires_at = utc(proposal.expires_at)

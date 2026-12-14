@@ -152,6 +152,22 @@ def near_settled_rows(snapshot, runtime_path: str):
     return [row for row in snapshot["operations"] if row["runtime_path"] == runtime_path]
 
 
+async def assert_external_route_receipt(runtime_path: str, workload: str):
+    """#1111: the route receipt the real call wrote names its own route.
+
+    The caller's registered route, its workload and the external content
+    origin, read back from the persisted receipt (hash-checked); nothing of
+    this call is recorded under ``strategist_agent``.
+    """
+    from src.model_fabric.repository import model_fabric_repository
+    receipt = await model_fabric_repository.latest_route(runtime_path=runtime_path, outcome="succeeded")
+    assert receipt is not None, runtime_path
+    assert (receipt.runtime_path, receipt.workload) == (runtime_path, workload)
+    assert "external_untrusted" in receipt.content_origins, receipt.content_origins
+    assert await model_fabric_repository.latest_route(runtime_path="strategist_agent") is None
+    return receipt
+
+
 def assume_repository_repair_route_available(monkeypatch) -> None:
     """Precondition for repository registration/admission mechanics tests.
 

@@ -1101,7 +1101,13 @@ async def test_expiry_and_rejection_race_persist_one_expired_revision(async_db):
 
 
 @pytest.mark.asyncio
-async def test_fresh_key_cannot_bypass_unknown_contact_proposal(async_db, monkeypatch):
+@pytest.mark.parametrize("legacy", [False, True], ids=["current", "pre_1111_strategist_route"])
+@pytest.mark.parametrize("contact_state", ["unknown", "started"])
+async def test_fresh_key_cannot_bypass_unknown_contact_proposal(async_db, monkeypatch, legacy, contact_state):
+    # #1111: a proposal from before the upgrade names strategist_agent for its
+    # route and capability; its unresolved contact still blocks a second contact.
+    stored_route = "strategist_agent" if legacy else triage_service._PROPOSAL_ROUTE
+    stored_capability = "strategist_agent" if legacy else triage_service._PROPOSAL_CAPABILITY
     async with async_db() as db:
         goal = Goal(
             id="goal-fresh-key-contact",
@@ -1141,21 +1147,22 @@ async def test_fresh_key_cannot_bypass_unknown_contact_proposal(async_db, monkey
                 kind="specify",
                 idempotency_key="old-key",
             ),
-            capability_id=triage_service._PROPOSAL_CAPABILITY,
+            capability_id=stored_capability,
             capability_version="route-contract",
             authority_digest=triage_service._authority_digest(
                 OWNER,
                 task,
-                triage_service._PROPOSAL_ROUTE,
+                stored_route,
                 "route-contract",
+                capability_id=stored_capability,
             ),
             grant_revision=task.goal_revision,
             input_digest=triage_service._proposal_input_digest(task=task, kind="specify"),
-            route_id=triage_service._PROPOSAL_ROUTE,
+            route_id=stored_route,
             admission_job_id="work-board-proposal:proposal-unknown-contact-existing",
             effect_id_digest="a" * 16,
             provider_contact_started=True,
-            provider_contact_state="unknown",
+            provider_contact_state=contact_state,
             status="pending_inference",
             proposal_json=json.dumps({"proposed_tasks": [], "proposed_links": []}),
             expires_at=_now() + timedelta(minutes=10),

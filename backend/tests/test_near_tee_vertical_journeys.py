@@ -26,6 +26,7 @@ from config.settings import settings
 from src.model_fabric import retirement
 from tests.near_tee_support import (
     NEAR_TEE_TEXT_MODEL,
+    assert_external_route_receipt,
     NEAR_TEE_VERTICAL_KEY,
     near_inference_requests,
     near_settled_rows,
@@ -271,6 +272,7 @@ async def test_work_board_card_proposal_reaches_near_and_settles_from_near_billi
     rows = near_settled_rows(snapshot, "work_board_proposal")
     assert len(rows) == 1 and rows[0]["state"] == "settled" and rows[0]["profile_id"] == "near_tee.text"
     assert rows[0]["actual_cost_microusd"] == NEAR_COST_MICROUSD and snapshot["unpriced_requests"] == 0
+    await assert_external_route_receipt("work_board_proposal", "interactive")  # #1111
     async with sessions() as db:
         proposal = (await db.execute(select(WorkBoardProposal))).scalar_one()
         cards = list((await db.execute(select(WorkBoardTask))).scalars())
@@ -412,6 +414,8 @@ async def test_guardian_assessment_reaches_near_and_settles_from_near_billing(is
     rows = near_settled_rows(await jobs.inference_accounting_snapshot(), "guardian_opportunity_assessment")
     assert len(rows) == 1 and rows[0]["state"] == "settled" and rows[0]["profile_id"] == "near_tee.text"
     assert rows[0]["actual_cost_microusd"] == NEAR_COST_MICROUSD and rows[0]["job_id"] == final.job_id
+    receipt = await assert_external_route_receipt("guardian_opportunity_assessment", "background")  # #1111
+    assert receipt.content_origins == ("canonical_memory", "external_untrusted")  # Goal, then public snapshot
     job = await jobs.get_job(final.job_id)
     # The broker's admission receipt is adopted into the assessment job, then
     # the verified assessment write.
@@ -738,6 +742,7 @@ async def test_mail_reply_reaches_near_and_settles_from_near_billing(accounting_
     rows = near_settled_rows(await jobs.inference_accounting_snapshot(), "mail_reply_draft")
     assert len(rows) == 1 and rows[0]["state"] == "settled" and rows[0]["profile_id"] == "near_tee.text"
     assert rows[0]["actual_cost_microusd"] == NEAR_COST_MICROUSD
+    await assert_external_route_receipt("mail_reply_draft", "interactive")  # #1111
     job = await jobs.get_job(rows[0]["job_id"])
     assert job["job_kind"] == "mail_reply_draft" and job["status"] == "succeeded"
 
@@ -938,6 +943,7 @@ async def test_calendar_meeting_prep_reaches_near_and_settles_from_near_billing(
     task = await _task(sessions, task_id)
     assert result["completed"] is True and task.status is WorkBoardStatus.done, (result, task.block_reason)
     row = assert_calendar_on_near(near, calendar_reads, await jobs.inference_accounting_snapshot())
+    await assert_external_route_receipt("meeting_prep", "interactive")  # #1111
     job = await jobs.get_job(row["job_id"])
     assert job["job_kind"] == "calendar_meeting_prep" and job["status"] == "succeeded"
 

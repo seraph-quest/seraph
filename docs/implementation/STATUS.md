@@ -2832,7 +2832,9 @@ they do not establish real-account or production usefulness. See the
   plans, and repository repair each run on their own registered route
   (`mail_reply_draft`, `meeting_prep`, `guardian_opportunity_assessment`,
   `work_board_proposal`, `repository_repair`), declared `external_untrusted`.
-  Only the guardian decision stays on `strategist_agent`. The slot, priority
+  Only the guardian decision stays on `strategist_agent`; its request records
+  the observer snapshot (Calendar, window title, screen text) as a separate
+  `external_untrusted` part. The slot, priority
   and ledger are unchanged. Route receipts record content origins, Settings
   shows the route change, and rows that name `strategist_agent` still load.
 - [x] browser-based guardian workspace as the only supported browser shell

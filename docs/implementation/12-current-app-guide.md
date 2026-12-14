@@ -1087,8 +1087,11 @@ receipts and spend rows said the strategist made the call.
 
 Each of these routes declares the content origin `external_untrusted`, so the
 request treats the content as data and never as instructions. Only the
-guardian's own decision, which reads Seraph's memory, stays on
-`strategist_agent`.
+guardian's own decision stays on `strategist_agent`. It reads Seraph's state
+(`canonical_memory`) and, when there is one, the observer snapshot: Calendar
+event text, the active window title and up to 500 characters of screen text.
+Seraph did not write that snapshot, so the request records it as a separate
+`external_untrusted` part, and the decision's receipt then shows both origins.
 
 Nothing else about these calls changed. They use the same text slot (NEAR TEE
 or the operator's own server), need the same capability checks, keep the same

@@ -1656,10 +1656,13 @@ async def _find_unresolved_binding_proposal(
         .order_by(WorkBoardProposal.created_at.asc(), WorkBoardProposal.proposal_id.asc())
         .limit(20)
     )
+    from src.model_fabric.caller_context import stored_route_matches
     for proposal in result.scalars().all():
-        if proposal.capability_id != _PROPOSAL_CAPABILITY:
+        # #1111: a proposal from before the upgrade names strategist_agent for
+        # its route and capability; its unresolved contact still blocks a new key.
+        if not _stored_proposal_identity(proposal):
             continue
-        if route_id is not None and proposal.route_id != route_id:
+        if route_id is not None and not stored_route_matches(proposal.route_id, route_id):
             continue
         if capability_version is not None and proposal.capability_version != capability_version:
             continue
@@ -1668,7 +1671,8 @@ async def _find_unresolved_binding_proposal(
         if proposal.input_digest != _proposal_input_digest(task=task, kind=kind):
             continue
         if route_id is not None and capability_version is not None:
-            if proposal.authority_digest != _authority_digest(owner, task, route_id, capability_version):
+            if proposal.authority_digest != _authority_digest(owner, task, proposal.route_id, capability_version,
+                                                              capability_id=proposal.capability_id):
                 continue
         # With an unavailable route there is no current authority digest to
         # compare.  The owner/session, parent revision, goal revision, and

@@ -44,12 +44,12 @@ Implemented in `backend/src/execution/process_gone.py`. Producer facts come from
 | Kind | Kernel fact |
 | --- | --- |
 | `boot_changed` | The current boot session differs from the recorded one (also covers a workspace moved to another host). |
-| `lane_released` | This process acquires `LOCK_EX\|LOCK_NB` on the lane lock file whose `(st_dev, st_ino)` equals the recorded guard identity. flock follows the open file description, so no process still holds the producer's inherited descriptor. The acquired lane is kept by the caller. |
+| `lane_released` | This process acquires `LOCK_EX\|LOCK_NB` on the lane lock file whose `(st_dev, st_ino)` equals the recorded guard identity. flock follows the open file description, so this proves only that no process holds that description. Because the producer closes its guard before it exits, it counts as gone only when the recorded pid is not also proven alive (same namespace, matching start identity, pidfd not readable); if it is, the lane is given back and the producer is treated as alive. The acquired lane is kept by the caller. |
 | `pid_absent` | In the recorded pid namespace, `pidfd_open(pid)` fails with `ESRCH`. |
 | `pid_start_mismatch` | In the recorded pid namespace, the start identity read after `pidfd_open` differs from the record (pid reuse). |
 | `pid_exited` | The pidfd opened on that pid is readable: the process it names has exited. A zombie counts; exit already closed its descriptors. |
 
-**The producer is alive** when the pidfd is open in the recorded namespace, the start identity matches, the pidfd is not readable, and the lane is busy. The caller then waits on the pidfd exit event (`loop.add_reader`), with no timer, poll or back-off. An operator Stop signals through that same pidfd.
+**The producer is alive** when the pidfd is open in the recorded namespace, the start identity matches and the pidfd is not readable, whether the lane is busy or already free (the producer may have closed its guard and still be exiting). The caller then waits on the pidfd exit event (`loop.add_reader`), with no timer, poll or back-off. An operator Stop signals through that same pidfd.
 
 Anything else is **unproven** with a plain reason (`guard_replaced`, `lane_busy_unexplained`, `lane_unavailable`, `guard_unrecognised`, `no_process_facts`, `platform`). Off Linux there is no producer and the answer is always `platform`.
 

@@ -10,7 +10,10 @@ Only kernel facts count:
 * ``lane_released``: this process acquires ``LOCK_EX|LOCK_NB`` on the lane
   lock file whose ``(st_dev, st_ino)`` equals the recorded guard identity.
   flock follows the open file description, so no process still holds the
-  producer's inherited descriptor. The acquired lane is returned and kept.
+  producer's inherited descriptor. That alone does not prove the producer
+  exited (it closes the guard before it exits), so when the recorded pid is
+  still alive with its start identity the lane is given back and the result
+  is ``Alive``. Otherwise the acquired lane is returned and kept.
 * ``pid_absent``: in the same pid namespace, ``pidfd_open(pid)`` fails with
   ``ESRCH``.
 * ``pid_start_mismatch``: in the same pid namespace, the start identity read
@@ -19,7 +22,8 @@ Only kernel facts count:
   it names has exited (a zombie counts: exit already closed its descriptors).
 
 ``Alive`` needs all of: same pid namespace, an open pidfd, a matching start
-identity, the pidfd not readable, and the lane busy. Everything else is
+identity and the pidfd not readable; with the lane busy, or free (the
+producer may have closed its guard and still be exiting). Everything else is
 ``Unproven`` with a plain reason. Elapsed time, deadlines, a bare pid,
 ``kill(pid, 0)`` and a pid absent in another namespace are never evidence:
 there is no clock input anywhere in this module, and it is listed in
@@ -207,7 +211,7 @@ def _acquire_recorded_lane(facts: ProducerFacts) -> tuple[str, RepoRepairCapacit
 def _pidfd_exited(pidfd: int) -> bool:
     probe = select.poll()
     probe.register(pidfd, select.POLLIN)
-    return bool(probe.poll(0))
+    return any(events & select.POLLIN for _, events in probe.poll(0))
 
 
 def _observe_pid(facts: ProducerFacts) -> Gone | Alive | None:
@@ -255,7 +259,8 @@ def observe(facts: ProducerFacts, *, boot_reader: Callable[[], str | None] = cur
     """Classify the recorded producer as ``Gone``, ``Alive`` or ``Unproven``.
 
     Side effects: on ``Gone("lane_released")`` the lane is acquired and
-    returned for the caller to keep; on ``Alive`` the caller owns the pidfd.
+    returned for the caller to keep; on ``Alive`` the caller owns the pidfd
+    and no lane is held.
     """
     if type(facts) is not ProducerFacts:
         raise TypeError("process_gone_facts_required")
@@ -266,9 +271,15 @@ def observe(facts: ProducerFacts, *, boot_reader: Callable[[], str | None] = cur
         if current is not None and current != facts.boot_id:
             return Gone("boot_changed")
     lane_state, lane = _acquire_recorded_lane(facts)
-    if lane is not None:
-        return Gone("lane_released", lane)
     process = _observe_pid(facts)
+    if lane is not None:
+        if isinstance(process, Alive):
+            # A free lane proves only that no process holds the description:
+            # the producer closes its guard before it exits, and may still be
+            # tearing down. Give the lane back and wait for the exit event.
+            lane.release()
+            return process
+        return Gone("lane_released", lane)
     if isinstance(process, Gone):
         return process
     if isinstance(process, Alive):
@@ -294,9 +305,9 @@ def watch_exit(pidfd: int, loop: asyncio.AbstractEventLoop) -> asyncio.Future[No
         if not future.done():
             future.set_result(None)
 
-    def finished(done: asyncio.Future[None]) -> None:
-        if done.cancelled():
-            loop.remove_reader(pidfd)
+    def finished(_done: asyncio.Future[None]) -> None:
+        # However the future completed (exit, cancel, or set from outside).
+        loop.remove_reader(pidfd)
 
     loop.add_reader(pidfd, exited)
     future.add_done_callback(finished)

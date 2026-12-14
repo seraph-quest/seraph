@@ -26,8 +26,17 @@ from src.execution.process_reap import kill_then_reap
 from src.workflows.repair_capacity import RepoRepairCapacityLane
 from tests.support.processes import spawned  # noqa: F401  (fixture)
 
-LINUX_ONLY = pytest.mark.skipif(
-    sys.platform != "linux", reason="pidfd, /proc start identity and pid namespaces are Linux-only")
+def _pidfd_platform_ready() -> bool:
+    """The same readiness check the supervisor uses (Linux x86_64 pidfd), as test_repo_node.py does."""
+    try:
+        repo_supervisor.platform_ready()
+    except (ValueError, OSError):
+        return False
+    return True
+
+
+LINUX_ONLY = pytest.mark.skipif(not _pidfd_platform_ready(),
+    reason="needs the supervisor's Linux x86_64 pidfd, /proc start identity and pid namespaces")
 
 # Inherits the lane descriptor, says it is ready, then blocks until killed.
 _HOLDER = "import os, sys; os.write(int(sys.argv[1]), b'r'); sys.stdin.buffer.read()"
@@ -148,6 +157,29 @@ def test_killed_and_reaped_holder_gives_lane_released_and_the_lane_is_kept(tmp_p
     finally:
         _close(result)
     assert not _lane_is_busy(workspace)
+
+
+@LINUX_ONLY
+def test_a_live_producer_that_closed_its_guard_is_alive_not_lane_released(tmp_path, spawned):  # noqa: F811
+    # The producer closes its guard before it exits: a free lane alone must not
+    # count as gone while the recorded process is still running.
+    workspace, lock_path, identity = _lane_file(tmp_path)
+    child = _start_child(spawned)
+    result = process_gone.observe(_facts(child, lock_path, identity))
+    try:
+        assert isinstance(result, process_gone.Alive)
+        assert result.pid == child.pid
+    finally:
+        _close(result)
+    # The lane taken for the check was given back.
+    assert not _lane_is_busy(workspace)
+    _kill_and_reap(child)
+    gone = process_gone.observe(_facts_for_dead(child, lock_path, identity))
+    try:
+        assert gone == process_gone.Gone("lane_released")
+        assert gone.lane is not None and gone.lane.acquired
+    finally:
+        _close(gone)
 
 
 @LINUX_ONLY
@@ -311,6 +343,11 @@ async def test_cancelling_watch_exit_removes_the_reader(tmp_path, spawned):  # n
         await asyncio.sleep(0)
         assert exited.cancelled()
         assert loop.remove_reader(result.pidfd) is False
+        # A future completed from outside (the child is still running) also drops its reader.
+        outside = process_gone.watch_exit(result.pidfd, loop)
+        outside.set_result(None)
+        await asyncio.sleep(0)
+        assert loop.remove_reader(result.pidfd) is False
     finally:
         result.close()
     assert holder.poll() is None
@@ -346,6 +383,8 @@ def test_the_module_is_held_to_the_clock_seam():
     root = Path(__file__).resolve().parents[2]
     spec = importlib.util.spec_from_file_location("_determinism", root / "scripts/check_test_determinism.py")
     module = importlib.util.module_from_spec(spec)
+    # Its dataclasses resolve annotations through sys.modules (Python 3.12).
+    sys.modules.setdefault(spec.name, module)
     spec.loader.exec_module(module)
     assert "execution/process_gone.py" in module.CLOCK_SEAM_MODULES
     assert module.scan_clock_seam(root / "backend/src", root, modules=("execution/process_gone.py",)) == []

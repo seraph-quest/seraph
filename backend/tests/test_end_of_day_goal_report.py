@@ -729,7 +729,7 @@ async def test_run_report_stores_episode_and_keeps_email_preview_only(async_db):
     from sqlmodel import select
     from src.scheduler.jobs.end_of_day_goal_report import run_end_of_day_goal_report
 
-    with patch.object(settings, "end_of_day_report_enabled", True), patch.object(
+    with patch.object(
         settings, "email_reports_enabled", True
     ), patch.object(settings, "email_reports_preview_required", True), patch(
         "src.scheduler.jobs.end_of_day_goal_report.build_end_of_day_goal_report",
@@ -1084,8 +1084,8 @@ async def test_a_guardian_blocked_report_records_blocked_and_sends_no_email(asyn
     deliver = AsyncMock()
     blocked = AsyncMock()
     with patch.object(settings, "report_archive_dir", str(tmp_path / "reports")), patch.object(
-        settings, "end_of_day_report_enabled", True
-    ), patch.object(settings, "email_reports_enabled", True), patch.object(
+        settings, "email_reports_enabled", True
+    ), patch.object(
         settings, "email_reports_preview_required", False
     ), patch.object(settings, "user_timezone", "UTC"), patch.object(
         job, "_collect_github_activity", AsyncMock(return_value=None)

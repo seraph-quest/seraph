@@ -28,7 +28,6 @@ def _cloud_policy() -> WorkloadPolicy:
 
 @pytest.mark.asyncio
 async def test_digest_gate_is_independent_of_end_of_day_report_flag(monkeypatch):
-    monkeypatch.setattr(settings, "screenshot_observation_digest_enabled", True)
     monkeypatch.setattr(settings, "end_of_day_report_llm_enabled", False)
     monkeypatch.setattr(settings, "openrouter_api_key", "test-key")
     monkeypatch.setattr(settings, "openrouter_allowed_upstreams", "anthropic")
@@ -48,7 +47,6 @@ async def test_digest_gate_is_independent_of_end_of_day_report_flag(monkeypatch)
 
 @pytest.mark.asyncio
 async def test_legacy_provider_flag_cannot_reactivate_local_screen_route(monkeypatch):
-    monkeypatch.setattr(settings, "screenshot_observation_digest_enabled", True)
     monkeypatch.setattr(settings, "openrouter_provider_only", False)
     monkeypatch.setattr(module, "resolve_runtime_profile", lambda **_kwargs: "local-gemma-report-thinking")
     ready = AsyncMock(return_value=(True, "unexpected"))

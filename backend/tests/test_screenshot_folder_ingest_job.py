@@ -6,6 +6,8 @@ import pytest
 from sqlmodel import select
 
 from src.db.models import ScreenObservation
+from src.runtime_plugins.profiles import SCREENSHOT_FOLDER_INGEST_ROW
+from tests.support.composition import set_row_default
 
 
 @pytest.mark.asyncio
@@ -15,7 +17,6 @@ async def test_screenshot_folder_ingest_job_reads_images_from_configured_folder(
     root = tmp_path / "screenshots"
     image = _write_screenshot(root, "job-capture.png")
     monkeypatch.setenv("SERAPH_SCREENSHOT_FOLDER", str(root))
-    monkeypatch.setattr("src.scheduler.jobs.screenshot_folder_ingest.settings.screenshot_folder_ingest_enabled", True)
     monkeypatch.setattr("src.scheduler.jobs.screenshot_folder_ingest.settings.screenshot_folder_ingest_limit", 20)
 
     await run_screenshot_folder_ingest()
@@ -49,7 +50,7 @@ async def test_screenshot_folder_ingest_job_respects_disabled_setting(async_db, 
     root = tmp_path / "screenshots"
     _write_screenshot(root, "disabled.png")
     monkeypatch.setenv("SERAPH_SCREENSHOT_FOLDER", str(root))
-    monkeypatch.setattr("src.scheduler.jobs.screenshot_folder_ingest.settings.screenshot_folder_ingest_enabled", False)
+    set_row_default(monkeypatch, SCREENSHOT_FOLDER_INGEST_ROW, False)
 
     await run_screenshot_folder_ingest()
 
@@ -66,7 +67,6 @@ async def test_screenshot_folder_ingest_job_uses_configured_limit(async_db, tmp_
     for index in range(12):
         _write_screenshot(root, f"capture-{index:02d}.png")
     monkeypatch.setenv("SERAPH_SCREENSHOT_FOLDER", str(root))
-    monkeypatch.setattr("src.scheduler.jobs.screenshot_folder_ingest.settings.screenshot_folder_ingest_enabled", True)
     monkeypatch.setattr("src.scheduler.jobs.screenshot_folder_ingest.settings.screenshot_folder_ingest_limit", 20)
 
     await run_screenshot_folder_ingest()
@@ -99,7 +99,6 @@ async def test_legacy_capture_settings_do_not_affect_folder_ingest_or_duplicates
     for index in range(3):
         _write_screenshot(root, f"legacy-{index}.png")
     monkeypatch.setenv("SERAPH_SCREENSHOT_FOLDER", str(root))
-    monkeypatch.setattr("src.scheduler.jobs.screenshot_folder_ingest.settings.screenshot_folder_ingest_enabled", True)
     monkeypatch.setattr("src.scheduler.jobs.screenshot_folder_ingest.settings.screenshot_folder_ingest_limit", 20)
 
     await run_screenshot_folder_ingest()

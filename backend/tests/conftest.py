@@ -1,5 +1,4 @@
 import asyncio
-import copy
 import importlib
 import os
 import sys
@@ -25,10 +24,12 @@ def pytest_configure(config):
     # running. Registered as plugins so their autouse fixtures wrap every
     # conftest fixture. The cross-area check keeps tests/cross_area_reads.txt
     # (the backend tests CI runs for frontend/docs-only changes) exact.
-    # The DNS guard (#1496) refuses real lookups of non-local names.
-    from tests.support import cross_area_reads, dns_guard, leaks, state_isolation
+    # The DNS guard (#1496) refuses real lookups of non-local names. Settings
+    # isolation (#1219) restores the shared settings object after every test.
+    from tests.support import cross_area_reads, dns_guard, leaks, settings_isolation, state_isolation
     for plugin, name in (
         (state_isolation, "seraph-state-isolation"),
+        (settings_isolation, "seraph-settings-isolation"),
         (leaks, "seraph-leak-checks"),
         (cross_area_reads, "seraph-cross-area-reads"),
         (dns_guard, "seraph-dns-guard"),
@@ -93,45 +94,11 @@ from tests.support.db import (arm_canonical_engine_sentinel, create_test_databas
                               take_late_canonical_engine_violations)
 
 # ── Settings isolation ──────────────────────────────────
-
-_SETTINGS_SNAPSHOT_KEY = pytest.StashKey[dict]()
-
-
-def snapshot_settings() -> dict:
-    """Return a deep copy of the shared settings object's field values and fields-set."""
-    snapshot = copy.deepcopy(settings.__dict__)
-    snapshot[_FIELDS_SET_KEY] = set(settings.__pydantic_fields_set__)
-    return snapshot
-
-
-# Not a settings field name, so it never collides with one.
-_FIELDS_SET_KEY = "__pydantic_fields_set__"
-
-
-def restore_settings(snapshot: dict) -> None:
-    """Return the shared settings object to ``snapshot``, in place."""
-    # The top-level ``__pydantic_fields_set__`` is restored too: boot reads
-    # ``settings.model_fields_set`` to find the composition env flags the
-    # environment set (``profiles.explicit_env_values``), and an attribute
-    # assignment adds to it. Nested models such as ``repo_sandbox`` are
-    # restored whole, so their own fields-set comes back.
-    snapshot = dict(snapshot)
-    fields_set = snapshot.pop(_FIELDS_SET_KEY, None)
-    if fields_set is not None:
-        object.__setattr__(settings, "__pydantic_fields_set__", set(fields_set))
-    current = settings.__dict__
-    for name in [name for name in current if name not in snapshot]:
-        del current[name]
-    for name, value in snapshot.items():
-        if name not in current or current[name] != value:
-            current[name] = value
-
+# The shared settings object is snapshotted before and restored after every
+# test by the ``tests.support.settings_isolation`` plugin registered above.
 
 @pytest.hookimpl(wrapper=True)
 def pytest_runtest_setup(item):
-    # Taken before any fixture runs, so the restore below returns the shared
-    # settings object to exactly its pre-test state.
-    item.stash[_SETTINGS_SNAPSHOT_KEY] = snapshot_settings()
     # A connection made between tests came from work the previous test left
     # running; report it instead of clearing it (#1241).
     late = take_late_canonical_engine_violations()
@@ -152,16 +119,6 @@ def pytest_runtest_teardown(item, nextitem):
     try:
         return (yield)
     finally:
-        # Runs after every fixture finalizer, including ``monkeypatch`` undo, so a
-        # direct ``settings.x = ...`` assignment (or an in-place change to a nested
-        # settings model) in a test or fixture cannot leak into the next test.
-        # This also undoes settings changes made by a module-, class- or
-        # session-scoped fixture: such a fixture must set them per test instead.
-        snapshot = item.stash.get(_SETTINGS_SNAPSHOT_KEY, None)
-        if snapshot is not None:
-            # Items live for the whole session; do not keep every test's copy.
-            del item.stash[_SETTINGS_SNAPSHOT_KEY]
-            restore_settings(snapshot)
         try:
             _fail_on_canonical_engine_violations("teardown")
         finally:
@@ -255,7 +212,7 @@ def isolate_operator_auth_defaults(monkeypatch):
     """Reset per-process auth state and keep catalog refresh off in tests.
 
     Operator auth settings need no reset here: the root conftest loads no env
-    file and pins the auth environment, and the settings restore above undoes
+    file and pins the auth environment, and the settings isolation plugin undoes
     any per-test change.
     """
 

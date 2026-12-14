@@ -22,7 +22,7 @@ from tests.support.live_planning import prepare_own_server_literal_planner as pr
 
 
 
-async def specialist_fixture(task_runtime, monkeypatch):
+async def specialist_fixture(task_runtime, monkeypatch, *, near_tee=False):
     monkeypatch.setattr(settings, "use_delegation", True)
     registry = ToolRegistry()
     registry.start()
@@ -75,7 +75,12 @@ async def specialist_fixture(task_runtime, monkeypatch):
             limits=context.envelope.task_input.limits, inference_egress_acknowledged=True)
     plan = PlanSpec(revision=1, steps=[{"step_id":"read", "tool_id":"read_file",
         "input":{"file_path":"notes.txt"}, "output_contract":read.output_schema}])
-    planner, transport = await prepare_literal_planner(sessions, task_runtime[1], monkeypatch, owner, plan)
+    if near_tee:
+        # An uncertain-on-error provider, as the retired OpenRouter route was (#1484).
+        from tests.support.live_planning import prepare_near_tee_literal_planner
+        planner, transport = await prepare_near_tee_literal_planner(sessions, task_runtime[1], monkeypatch, owner, plan)
+    else:
+        planner, transport = await prepare_literal_planner(sessions, task_runtime[1], monkeypatch, owner, plan)
     return sessions, dispatcher, planner, transport, owner, group, accounting, child_input, [read], context.envelope.proposal_provenance
 
 
@@ -121,7 +126,7 @@ async def test_foreign_original_specialist_binding_denies_before_reservation_or_
 
 @pytest.mark.asyncio
 async def test_actual_callback_drift_after_reserve_denies_scripted_contact(task_runtime, monkeypatch, native_admission_lifecycle):
-    sessions, dispatcher, planner, transport, owner, group, binding, inputs, descriptors, provenance = await specialist_fixture(task_runtime, monkeypatch)
+    sessions, dispatcher, planner, transport, owner, group, binding, inputs, descriptors, provenance = await specialist_fixture(task_runtime, monkeypatch, near_tee=True)
     from src.workflows.job_runtime import DurableJobRepository
     original = DurableJobRepository.contact_inference_provider
     async def drift_before_contact(repository, operation_id, **kwargs):

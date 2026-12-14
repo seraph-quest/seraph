@@ -30,6 +30,16 @@ BASE_URL = f"http://{HOST}:{PORT}/v1"
 MODEL = "literal-planner-fixture"
 
 
+class _Body(httpx.AsyncByteStream):
+    """An unread response body: the pinned reader streams it (a ``json=`` response is pre-read)."""
+
+    def __init__(self, raw: bytes):
+        self.raw = raw
+
+    async def __aiter__(self):
+        yield self.raw
+
+
 def install_own_server_planner(monkeypatch, state: dict, *, egress_revision: int = 2) -> None:
     """A ready, consented own-server text slot answering ``state["content"]``.
 
@@ -50,9 +60,9 @@ def install_own_server_planner(monkeypatch, state: dict, *, egress_revision: int
         if state.get("before_reply") is not None:
             await state["before_reply"](body)
         state["contacts"].append(body)
-        return httpx.Response(200, json={"id": "gen-functional-proposal", "model": MODEL,
-            "choices": [{"index": 0, "finish_reason": "stop",
-                "message": {"role": "assistant", "content": state["content"]}}]})
+        return httpx.Response(200, headers={"content-type": "application/json"}, stream=_Body(json.dumps(
+            {"id": "gen-functional-proposal", "model": MODEL, "choices": [{"index": 0, "finish_reason": "stop",
+                "message": {"role": "assistant", "content": state["content"]}}]}).encode()))
 
     async def resolve(host, port):
         assert (host, port) == (HOST, PORT), f"unexpected lookup {host}:{port}"
@@ -150,3 +160,36 @@ async def prepare_near_tee_planning(accounting_db, monkeypatch, **near_options):
     route = near_tee_vertical_route("general_task_planner")
     assert route is not None and route.provider_kind == "near_tee", route
     return jobs, owner, near
+
+
+async def prepare_near_tee_literal_planner(sessions, workspace, monkeypatch, owner, plan, *, cost_nano: int = 0):
+    """``prepare_own_server_literal_planner`` on the NEAR TEE text slot.
+
+    For guards whose observable outcome depends on the provider being
+    uncertain-on-error, as the retired OpenRouter route was and the own server
+    is not (ADR-040). The scripted gateway answers ``state["content"]``,
+    records each completion body in ``state["contacts"]`` and bills
+    ``cost_nano``. Returns ``(GeneralTaskPlanner(), state)``.
+    """
+    from src.model_fabric.near_tee_vertical import near_tee_vertical_route
+    from src.model_fabric.remote_inference_admission import RemoteInferenceAdmissionBroker
+    from src.workflows.job_runtime import DurableJobRepository
+    from src.workspace.production import ProductionWorkspace, prepare_lifecycle_directory
+    from tests.near_tee_support import prepare_near_tee_vertical, scripted_near_gateway
+    from tests.support.brokers import use_inference_broker
+    monkeypatch.setenv("SERAPH_WORKSPACE_LIFECYCLE_PATH", str(workspace.parent / "planning-deployment-lifecycle"))
+    prepare_lifecycle_directory(ProductionWorkspace(host_root=workspace))
+    state = {"content": json.dumps(plan.model_dump(mode="json")), "contacts": []}
+
+    def answer(body):
+        state["contacts"].append(body)
+        return state["content"]
+    await prepare_near_tee_vertical(monkeypatch, jobs=DurableJobRepository(),
+        near=scripted_near_gateway(answer, cost_nano=cost_nano))
+    use_inference_broker(monkeypatch, RemoteInferenceAdmissionBroker(durable_accounting=True))
+    operator, _owner = await _operator_owner(monkeypatch, owner)
+    await _planning_goal(sessions, operator)
+    route = near_tee_vertical_route("general_task_planner")
+    assert route is not None and route.provider_kind == "near_tee", route
+    from src.work_board.general_task_planner import GeneralTaskPlanner
+    return GeneralTaskPlanner(), state

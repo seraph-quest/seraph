@@ -1,46 +1,31 @@
+/**
+ * Runtime Coach HTTP client for the cockpit (#1519 follow-up).
+ *
+ * Response shapes are the generated contract's: every type used here comes
+ * from the generated client (via coachContracts.ts) or is inferred from this
+ * module's own service objects. This file carries the runtime behaviour the
+ * cockpit uses; it replaces the hand-written shape sets in the former
+ * coachJournal.ts and coachConversation.ts, so the generated client is the
+ * only shape set. The request/response behaviour is unchanged.
+ */
 import { API_URL } from "../config/constants";
 import { apiFetch } from "./api";
-
-export const COACH_KINDS = {
-  pain: "Pains",
-  issue: "Issues",
-  principle: "Principles",
-  decision: "Decisions",
-  self_image: "Self-images",
-  win: "Wins",
-} as const;
-
-export type CoachKind = keyof typeof COACH_KINDS;
-export type CoachRecord = {
-  id: string;
-  type: CoachKind | "goal";
-  title: string;
-  status: string;
-  data: string;
-  confirmed: 0 | 1;
-  thread_id: string | null;
-  due_at: number | null;
-  created_at: number;
-  updated_at: number;
-};
-export type CoachRecordView = { record: CoachRecord; revision: number };
-export type CoachThreadSummary = { id: string; title: string; about_record: string | null };
-export type CoachThread = CoachThreadSummary & { messages: string; revision?: number };
-export type CoachTrashCollection = "records" | "threads" | "goal_import_links";
-export type CoachTrashItem = {
-  collection: CoachTrashCollection;
-  document: CoachThread | CoachRecord;
-  deleted_at: number;
-  revision: number;
-};
-export type CoachTrashSnapshot = { items: CoachTrashItem[]; total: number; confirmation_digest: string };
-export type CoachActivity = { exercise: string; day: string; record_id: string | null };
-export type CoachRhythm = {
-  rules: Record<string, { per: "day" | "week" | "off"; times: number | null }>;
-  rest_days: number[];
-  started: string | null;
-  since: Record<string, string>;
-};
+import type {
+  CoachActivity,
+  CoachConversationStatus,
+  CoachKind,
+  CoachProposal,
+  CoachRecord,
+  CoachRecordView,
+  CoachRhythm,
+  CoachThread,
+  CoachThreadSummary,
+  CoachThreadView,
+  CoachTrashItem,
+  CoachTrashSnapshot,
+  CoachTurnRequest,
+  CoachTurnResult,
+} from "./coachContracts";
 
 export class CoachRequestError extends Error {
   constructor(readonly status: number, readonly code: string) {
@@ -48,7 +33,7 @@ export class CoachRequestError extends Error {
   }
 }
 
-export async function coachRequest(path: string, signal: AbortSignal, method = "GET", body?: unknown): Promise<Response> {
+async function coachRequest(path: string, signal: AbortSignal, method = "GET", body?: unknown): Promise<Response> {
   const response = await apiFetch(`${API_URL}/api/coach${path}`, {
     method,
     signal,
@@ -92,7 +77,7 @@ export const coachJournal = {
   move: (collection: "records" | "threads", id: string, signal: AbortSignal, discard = false) => request<CoachTrashItem>(
     `/${collection}/${encodeURIComponent(id)}/${discard ? "discard" : "trash"}`, signal, "POST",
   ),
-  restore: (item: CoachTrashItem, signal: AbortSignal, recoveryId?: string) => request<CoachThread | CoachRecord>(
+  restore: (item: CoachTrashItem, signal: AbortSignal, recoveryId?: string) => request<CoachRecord | CoachThread>(
     `/trash/${item.collection}/${encodeURIComponent(item.document.id)}/restore`, signal, "POST", { revision: item.revision, recovery_id: recoveryId },
   ),
   delete: (item: CoachTrashItem, signal: AbortSignal) => request<{ deleted: boolean }>(
@@ -103,9 +88,9 @@ export const coachJournal = {
     "/trash/empty", signal, "POST", { expected_digest: digest, confirmed: true },
   ),
   threads: (signal: AbortSignal) => request<CoachThreadSummary[]>("/threads", signal),
-  thread: async (id: string, signal: AbortSignal): Promise<CoachThread> => {
+  thread: async (id: string, signal: AbortSignal): Promise<CoachThreadView> => {
     const response = await coachRequest(`/journal/threads/${encodeURIComponent(id)}`, signal);
-    const thread: CoachThread = await response.json();
+    const thread: CoachThreadView = await response.json();
     const revision = Number(response.headers.get("X-Coach-Thread-Revision"));
     return Number.isSafeInteger(revision) && revision > 0 ? { ...thread, revision } : thread;
   },
@@ -118,11 +103,28 @@ export const coachJournal = {
 
 export type CoachJournalService = typeof coachJournal;
 
-export function isCoachActive(runtime: unknown): boolean {
-  const status = runtime as { seams?: unknown };
-  return Array.isArray(status?.seams) && status.seams.some((value: unknown) => {
-    if (!value || typeof value !== "object") return false;
-    const seam = value as Record<string, unknown>;
-    return seam.domain === "seraph.coach.v1" && seam.state === "active" && seam.owner_kind === "cordis";
-  });
-}
+export const coachConversation = {
+  status: async (signal: AbortSignal): Promise<CoachConversationStatus> => {
+    const response = await coachRequest("/conversation/status", signal);
+    const value: CoachConversationStatus = await response.json();
+    return {
+      available: value.available === true,
+      reason: typeof value.reason === "string" ? value.reason : null,
+      privacy: value.privacy === "own_server" ? "own_server" : "unverified",
+    };
+  },
+  send: async (turn: CoachTurnRequest, signal: AbortSignal): Promise<CoachTurnResult> => {
+    const result = await (await coachRequest("/conversation/turns", signal, "POST", turn)).json() as CoachTurnResult;
+    if (result.thread_id !== turn.thread_id || result.message_id !== turn.message_id
+      || result.revision !== turn.expected_revision + 1 || typeof result.reply !== "string") {
+      throw new Error("Coach returned an unexpected turn.");
+    }
+    return result;
+  },
+  confirm: async (proposal: CoachProposal, signal: AbortSignal): Promise<CoachRecordView> => {
+    return (await coachRequest(`/conversation/proposals/${encodeURIComponent(proposal.proposal_id)}/confirm`,
+      signal, "POST", { confirmation_digest: proposal.confirmation_digest })).json();
+  },
+};
+
+export type CoachConversationService = typeof coachConversation;

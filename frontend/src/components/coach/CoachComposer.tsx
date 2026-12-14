@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 
-import type { CoachConversationService, CoachConversationStatus, CoachTurnRequest, CoachTurnResult } from "../../lib/coachConversation";
-import { CoachRequestError, type CoachRecordView } from "../../lib/coachJournal";
+import { CoachRequestError, type CoachConversationService } from "../../lib/coachClient";
+import type { CoachConversationStatus, CoachRecordView, CoachTurnRequest, CoachTurnResult } from "../../lib/coachContracts";
 import { Button, Field, Select, Textarea } from "../ui";
 
 type Props = {

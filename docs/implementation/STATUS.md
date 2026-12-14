@@ -465,10 +465,9 @@ provider digests, live plugin states, pins, an empty effective patch) is in
 `/api/runtime/status` as `composition`, at `GET /api/runtime/composition/dump`,
 and offline through `./manage.sh -e dev composition dump`. It is built from an
 allow-list of codes and digests and holds no secrets (tested against a
-vault-seeded workspace). Partial because bundles select no code (the named
-profiles and patch layer arrived in #1204, below), the inference, execution guard and
-operator authentication pins are still targets, and the offline dump reports
-no live plugin state. See the
+vault-seeded workspace). Partial because the execution guard and operator
+authentication pins are still targets (the inference pin arrived with #1211), and
+the offline dump reports no live plugin state. See the
 [guide section](./12-current-app-guide.md#pinned-trust-domains-and-composition-dump-1198).
 
 **Pinned credential vault** from
@@ -527,15 +526,13 @@ denied the patch file; a script the agent runs through the process runtime is
 not (the same boundary as `mcp-servers.json`, tracked in #1216).
 
 Partial because:
-- bundles select no code: the Cordis plugin set is still the one fixed reviewed
+- bundles select code only by the profile's bundle list and the opt-in row: the
+  tree composes the booted profile's scope (#1210/#1211), `headless` leaves the
+  `seraph-cockpit` and `seraph-edge` plugins out and the operator patch selects
+  `seraph-coach.v1` (#1471); trust and core bundles are always the one reviewed
   `profile.json`;
-- `headless` drops `seraph-cockpit` routes since
-  [#1208](https://github.com/seraph-quest/seraph/issues/1208) (its interface
-  domains stay inactive), but the Cordis child still composes every plugin;
 - no catalogued row adds a reviewed alternative provider (such rows are refused
   `patch_provider_unreviewed`);
-- the patch file is not a declared workspace state path, so backup and restore
-  do not carry it;
 - only the scheduler row's env base layer is retired; the other four flags are
   deprecated (still honoured, logged and audited at boot) and each removal is
   its own issue ([#1338](https://github.com/seraph-quest/seraph/issues/1338) to

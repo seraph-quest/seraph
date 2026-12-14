@@ -1,13 +1,12 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 
 import {
-  COACH_KINDS, CoachRequestError, coachJournal, type CoachJournalService, type CoachKind,
-  type CoachRecordView, type CoachTrashItem, type CoachTrashSnapshot,
-} from "../../lib/coachJournal";
-import { coachConversation, type CoachConversationService, type CoachTurnResult } from "../../lib/coachConversation";
+  CoachRequestError, coachConversation, coachJournal, type CoachConversationService, type CoachJournalService,
+} from "../../lib/coachClient";
+import type { CoachKind, CoachRecordView, CoachTrashItem, CoachTrashSnapshot, CoachTurnResult } from "../../lib/coachContracts";
 import { Button, Field, Input, LoadState } from "../ui";
 import { CoachComposer, painReflectionDue } from "./CoachComposer";
-import { RecordEditor, fieldLabel, labelFor, objectFields, showValue } from "./CoachRecordEditor";
+import { COACH_KINDS, RecordEditor, fieldLabel, labelFor, objectFields, showValue } from "./CoachRecordEditor";
 import { calendarDay, coachAgenda, coachGrid, COACH_EXERCISES, MANUAL_EXERCISES, offsetDay } from "./coachProgress";
 import { useCoachRead } from "./useCoachRead";
 import "./CoachPane.css";
@@ -328,8 +327,8 @@ function ActiveCoachPane({ ownerKey, timeZone, recordId, service, conversation }
       <div className="coach-heading">
         <div className="coach-row coach-row--split">
           <h2>Coach</h2>
-          <p className="coach-muted">{status?.privacy === "verified" ? "Sealed model verified"
-            : status?.privacy === "own_server" ? "Your model server" : "Sealed model verification unavailable"}</p>
+          <p className="coach-muted">{status?.privacy === "own_server" ? "Your model server"
+            : "Sealed model verification unavailable"}</p>
         </div>
         <nav className="coach-tabs" aria-label="Coach pages">
           {views.filter(({ id }) => id !== "trash" || (trash.value?.total ?? 0) > 0 || view === "trash")
@@ -418,7 +417,7 @@ function ActiveCoachPane({ ownerKey, timeZone, recordId, service, conversation }
                   <section className="coach-detail" aria-label="Suggested journal entry">
                     <p className="coach-muted">Suggested entry</p>
                     <h3>{latestTurn.proposal.record.title}</h3>
-                    <dl className="coach-fields">{Object.entries(latestTurn.proposal.record.data).map(([field, value]) => (
+                    <dl className="coach-fields">{Object.entries(latestTurn.proposal.record.data ?? {}).map(([field, value]) => (
                       <div key={field}><dt>{fieldLabel(field)}</dt><dd>{showValue(value)}</dd></div>
                     ))}</dl>
                     <div className="coach-row">

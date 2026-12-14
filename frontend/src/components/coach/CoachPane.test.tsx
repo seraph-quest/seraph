@@ -3,9 +3,9 @@ import "@testing-library/jest-dom/vitest";
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-import type { CoachJournalService, CoachRecordView, CoachTrashItem, CoachTrashSnapshot } from "../../lib/coachJournal";
-import { isCoachActive } from "../../lib/coachJournal";
-import type { CoachConversationService } from "../../lib/coachConversation";
+import type { CoachConversationService, CoachJournalService } from "../../lib/coachClient";
+import type { CoachRecordView, CoachTrashItem, CoachTrashSnapshot } from "../../lib/coachContracts";
+import { isCoachActive } from "../../lib/coachRuntime";
 import { CoachPane } from "./CoachPane";
 
 const kept: CoachRecordView = {
@@ -47,10 +47,10 @@ function serviceFixture() {
     rhythm: vi.fn<CoachJournalService["rhythm"]>(async () => ({
       rules: { quiet_room: { per: "day", times: null } }, started: null, since: {}, rest_days: [],
     })),
-    done: vi.fn<CoachJournalService["done"]>(async () => ({ exercise: "quiet_room", day: "2026-12-11", record_id: null })),
+    done: vi.fn<CoachJournalService["done"]>(async () => ({ id: "activity1", exercise: "quiet_room", day: "2026-12-11", at: 1700000000000, record_id: null, thread_id: null })),
   };
   const conversation = {
-    status: vi.fn<CoachConversationService["status"]>(async () => ({ available: false, reason: "near_attestation_required" })),
+    status: vi.fn<CoachConversationService["status"]>(async () => ({ available: false, reason: "near_attestation_required", privacy: "unverified" })),
     send: vi.fn<CoachConversationService["send"]>(),
     confirm: vi.fn<CoachConversationService["confirm"]>(),
   };
@@ -165,10 +165,11 @@ describe("CoachPane", () => {
     const proposal = { proposal_id: "proposal1", confirmation_digest: "a".repeat(64), record: {
       type: "principle" as const, title: "Test assumptions", status: "active", data: { then: "Ask for evidence" },
     } };
-    conversation.status.mockResolvedValue({ available: true, reason: null, privacy: "verified" });
+    conversation.status.mockResolvedValue({ available: true, reason: null, privacy: "own_server" });
     conversation.send.mockRejectedValueOnce(new Error("Transport interrupted")).mockImplementationOnce(async (turn) => {
       service.thread.mockResolvedValue({
-        id: turn.thread_id, title: "Private Coach thread", revision: 1, about_record: null, messages: JSON.stringify([
+        id: turn.thread_id, title: "Private Coach thread", revision: 1, about_record: null,
+        created_at: 1700000000000, updated_at: 1700000000000, messages: JSON.stringify([
           { id: turn.message_id, role: "user", parts: [{ type: "text", text: turn.text }] },
           { id: `reply-${turn.message_id}`, role: "assistant", parts: [{ type: "text", text: "What evidence would change your mind?" }] },
         ]),
@@ -177,7 +178,7 @@ describe("CoachPane", () => {
     });
     conversation.confirm.mockResolvedValue(draft);
     await act(async () => { render(<CoachPane active ownerKey="private" service={service} conversation={conversation} />); });
-    expect(screen.getByText("Sealed model verified")).toBeVisible();
+    expect(screen.getByText("Your model server")).toBeVisible();
     const input = screen.getByRole("textbox", { name: "Message Coach" });
     fireEvent.change(input, { target: { value: "How do I test assumptions?" } });
     fireEvent.keyDown(input, { key: "Enter", shiftKey: true });

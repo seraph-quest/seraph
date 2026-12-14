@@ -1045,3 +1045,16 @@ def test_wrong_dispatch_marker_value_is_refused_before_ready(tmp_path, spawned):
     assert process.returncode != 0
     assert b"original_producer_admission_version" in stderr
     assert sorted(path.name for path in directory.iterdir()) == ["admission.json"]
+
+
+def test_the_producer_keeps_its_lane_guard_until_the_kernel_closes_it_at_exit():
+    """#1063 slice 3, ADR-043: a free lane must mean the producer exited, not that
+    it reached its cleanup. Nothing in ``child_main`` closes or unlocks the guard."""
+    import ast
+    import inspect
+    import textwrap
+    tree = ast.parse(textwrap.dedent(inspect.getsource(producer.child_main)))
+    touching = [ast.unparse(node) for node in ast.walk(tree) if isinstance(node, ast.Call)
+        and any(isinstance(arg, ast.Name) and arg.id == "guard_fd" for arg in node.args)
+        and ast.unparse(node.func) not in {"os.fstat"}]
+    assert touching == []

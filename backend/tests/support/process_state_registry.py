@@ -156,6 +156,9 @@ PROCESS_STATE: dict[str, Entry] = {
     "src.model_fabric.remote_inference_admission:_process_broker": Entry("rebound", Owned()),
     # The clock seam (#1225): a test that leaves a FakeClock installed fails.
     "src.utils.clock:_clock": Entry("rebound", Owned()),
+    # Restart-recovery crash points (#1063): tests install a hook with
+    # ``crashpoints.installed``; one that leaves it installed fails.
+    "src.execution.crashpoints:_HOOK": Entry("rebound", Owned()),
     # ── primitive ─────────────────────────────────────────
     "src.api.calendar:_CALENDAR_CONNECTION_CREATE_LOCK": Entry("primitive", RESTORE),
     "src.api.calendar:_CALENDAR_CONSENT_CREATE_LOCK": Entry("primitive", RESTORE),

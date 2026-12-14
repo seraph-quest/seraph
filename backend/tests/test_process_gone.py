@@ -160,9 +160,10 @@ def test_killed_and_reaped_holder_gives_lane_released_and_the_lane_is_kept(tmp_p
 
 
 @LINUX_ONLY
-def test_a_live_producer_that_closed_its_guard_is_alive_not_lane_released(tmp_path, spawned):  # noqa: F811
-    # The producer closes its guard before it exits: a free lane alone must not
-    # count as gone while the recorded process is still running.
+def test_a_running_recorded_process_wins_over_a_free_lane(tmp_path, spawned):  # noqa: F811
+    # The producer keeps its guard until it exits, so this is not expected;
+    # as a defence a free lane still never counts as gone while the recorded
+    # process is provably running.
     workspace, lock_path, identity = _lane_file(tmp_path)
     child = _start_child(spawned)
     result = process_gone.observe(_facts(child, lock_path, identity))
@@ -353,6 +354,97 @@ async def test_cancelling_watch_exit_removes_the_reader(tmp_path, spawned):  # n
     assert holder.poll() is None
 
 
+def _lock_bytes(lock_path: Path) -> tuple[bytes, int]:
+    return lock_path.read_bytes(), os.stat(lock_path).st_mtime_ns
+
+
+@LINUX_ONLY
+def test_probe_mode_proves_without_keeping_or_writing_the_lane(tmp_path, spawned):  # noqa: F811
+    workspace, lock_path, identity = _lane_file(tmp_path)
+    holder = _start_child(spawned, holding=lock_path)
+    facts = _facts(holder, lock_path, identity)
+    before = _lock_bytes(lock_path)
+    alive = process_gone.observe(facts, lane="probe")
+    try:
+        assert isinstance(alive, process_gone.Alive)
+    finally:
+        _close(alive)
+    _kill_and_reap(holder)
+    gone = process_gone.observe(facts, lane="probe")
+    assert gone == process_gone.Gone("lane_released")
+    # Probed, not kept: nothing to release, the lane is free, the file untouched.
+    assert gone.lane is None
+    assert not _lane_is_busy(workspace)
+    assert _lock_bytes(lock_path) == before
+    # Without a registration only the lane file is known; the probe still proves it.
+    lane_only = process_gone.ProducerFacts.lane_only(workspace)
+    assert process_gone.observe(lane_only, lane="probe") == process_gone.Gone("lane_released")
+    assert not _lane_is_busy(workspace)
+
+
+@LINUX_ONLY
+def test_skip_mode_never_touches_the_lane(tmp_path, spawned):  # noqa: F811
+    workspace, lock_path, identity = _lane_file(tmp_path)
+    child = _start_child(spawned)
+    other = os.open(lock_path, os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        facts = _facts(child, lock_path, identity)
+        # A running recorded pid is alive on the pid proof alone; the busy
+        # lane held by someone else is not even looked at.
+        alive = process_gone.observe(facts, lane="skip")
+        try:
+            assert isinstance(alive, process_gone.Alive)
+        finally:
+            _close(alive)
+        _kill_and_reap(child)
+        assert process_gone.observe(facts, lane="skip") == process_gone.Gone("pid_absent")
+        # With no pid to prove, skip is unproven rather than a guess.
+        assert process_gone.observe(process_gone.ProducerFacts.lane_only(workspace),
+            lane="skip") == process_gone.Unproven("lane_not_checked")
+    finally:
+        os.close(other)
+    with pytest.raises(ValueError, match="process_gone_lane_mode"):
+        process_gone.observe(facts, lane="keep")
+
+
+@LINUX_ONLY
+def test_pidfd_fdinfo_names_the_recorded_pid(tmp_path, spawned):  # noqa: F811
+    child = _start_child(spawned)
+    pidfd = repo_supervisor.pidfd_open(child.pid)
+    try:
+        assert process_gone._pidfd_target(pidfd) == child.pid
+    finally:
+        os.close(pidfd)
+    _kill_and_reap(child)
+
+
+@LINUX_ONLY
+def test_a_start_mismatch_counts_only_when_fdinfo_confirms_the_pid(tmp_path, spawned, monkeypatch):  # noqa: F811
+    workspace, lock_path, identity = _lane_file(tmp_path)
+    holder = _start_child(spawned, holding=lock_path)
+    wrong = _facts(holder, lock_path, identity, start_identity=str(int(repo_supervisor.start_identity(holder.pid)) + 1))
+    # A /proc from another pid namespace shows another number for the pidfd:
+    # then /proc identities describe someone else and prove nothing.
+    monkeypatch.setattr(process_gone, "_pidfd_target", lambda pidfd: holder.pid + 1)
+    assert process_gone.observe(wrong) == process_gone.Unproven("lane_busy_unexplained")
+    right = process_gone.observe(_facts(holder, lock_path, identity))
+    try:
+        # Nor is a running process with the right identity then alive.
+        assert right == process_gone.Unproven("lane_busy_unexplained")
+    finally:
+        _close(right)
+    # Unreadable fdinfo (an old kernel) keeps a mismatch unproven too.
+    monkeypatch.setattr(process_gone, "_pidfd_target", lambda pidfd: None)
+    assert process_gone.observe(wrong) == process_gone.Unproven("lane_busy_unexplained")
+    # The kernel reports -1 once the process behind the pidfd is gone.
+    monkeypatch.setattr(process_gone, "_pidfd_target", lambda pidfd: -1)
+    assert process_gone.observe(wrong) == process_gone.Gone("pid_exited")
+    monkeypatch.undo()
+    assert process_gone.observe(wrong) == process_gone.Gone("pid_start_mismatch")
+    assert _lane_is_busy(workspace)
+
+
 # ── Pure checks (every platform) ──────────────────────────────────────
 
 
@@ -364,7 +456,7 @@ def test_off_linux_everything_is_unproven_platform(monkeypatch):
 
 
 def test_the_classifier_takes_no_clock_input():
-    assert list(inspect.signature(process_gone.observe).parameters) == ["facts", "boot_reader"]
+    assert list(inspect.signature(process_gone.observe).parameters) == ["facts", "boot_reader", "lane"]
     assert list(inspect.signature(process_gone.watch_exit).parameters) == ["pidfd", "loop"]
     fields = set(process_gone.ProducerFacts.__dataclass_fields__)
     assert fields == {"pid", "start_identity", "boot_id", "pid_namespace", "guard_path", "guard_identity"}

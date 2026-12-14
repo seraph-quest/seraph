@@ -111,7 +111,7 @@ async def closed_at_admission(db, run) -> bool:
     effects = _effect_ledger_or_raise(run.effect_receipts_json)
     if _job_has_unsafe_effects(effects) or any(item.get("effect_type") != "research_artifact_readback" for item in effects):
         return False
-    return await db.scalar(select(InferenceCostReservation.operation_id).where(
+    return await db.scalar(select(InferenceCostReservation).where(
         InferenceCostReservation.job_id == run.run_identity).limit(1)) is None
 
 

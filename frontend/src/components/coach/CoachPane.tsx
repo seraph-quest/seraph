@@ -7,7 +7,7 @@ import type { CoachKind, CoachRecordView, CoachTrashItem, CoachTrashSnapshot, Co
 import { Button, Field, Input, LoadState } from "../ui";
 import { CoachComposer, painReflectionDue } from "./CoachComposer";
 import { COACH_KINDS, RecordEditor, fieldLabel, labelFor, objectFields, showValue } from "./CoachRecordEditor";
-import { calendarDay, coachAgenda, coachGrid, COACH_EXERCISES, MANUAL_EXERCISES, offsetDay } from "./coachProgress";
+import { calendarDay, coachAgenda, coachGrid, COACH_EXERCISES, isManualExercise, offsetDay } from "./coachProgress";
 import { useCoachRead } from "./useCoachRead";
 import "./CoachPane.css";
 
@@ -474,7 +474,7 @@ function ActiveCoachPane({ ownerKey, timeZone, recordId, service, conversation }
           <div><strong>{label}</strong><p className="coach-muted">{book} · {description}</p></div>
           <div className="coach-row">
             {status?.available && <Button size="compact" onClick={() => startCoaching(`Help me with this exercise: ${label}.`)}>Start</Button>}
-            {MANUAL_EXERCISES.has(id) && <Button size="compact" disabled={busy}
+            {isManualExercise(id) && <Button size="compact" disabled={busy}
               onClick={() => mutate(signal => service.done(id, signal), () => setNotice("Exercise recorded."))}>I did it</Button>}
           </div>
         </li>)}</ul>

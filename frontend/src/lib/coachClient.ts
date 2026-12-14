@@ -1,9 +1,10 @@
 /**
  * Runtime Coach HTTP client for the cockpit (#1519 follow-up).
  *
- * Response shapes are the generated contract's: every type used here comes
- * from the generated client (via coachContracts.ts) or is inferred from this
- * module's own service objects. This file carries the runtime behaviour the
+ * Request and response shapes are the generated contract's: every body this
+ * module sends is checked against its generated request type with
+ * `satisfies`, and every type used here comes from the generated client (via
+ * coachContracts.ts) or is inferred from this module's own service objects. This file carries the runtime behaviour the
  * cockpit uses; it replaces the hand-written shape sets in the former
  * coachJournal.ts and coachConversation.ts, so the generated client is the
  * only shape set. The request/response behaviour is unchanged.
@@ -12,12 +13,24 @@ import { API_URL } from "../config/constants";
 import { apiFetch } from "./api";
 import type {
   CoachActivity,
+  CoachConfirmationRequest,
   CoachConversationStatus,
+  CoachDeleteRequest,
+  CoachDeleteResult,
+  CoachEmptyTrashRequest,
+  CoachEmptyTrashResult,
+  CoachExerciseDoneRequest,
+  CoachKeepRequest,
   CoachKind,
+  CoachOutcomeRequest,
   CoachProposal,
   CoachRecord,
+  CoachRecordInput,
+  CoachRecordUpdate,
   CoachRecordView,
+  CoachRestoreRequest,
   CoachRhythm,
+  CoachSearchRequest,
   CoachThread,
   CoachThreadSummary,
   CoachThreadView,
@@ -50,6 +63,14 @@ async function coachRequest(path: string, signal: AbortSignal, method = "GET", b
   return response;
 }
 
+/**
+ * The record update the editor sends: the generated RecordUpdate, except that
+ * `type` is the record's own type as read. A goal record's type is outside
+ * RecordUpdate's kinds, so the backend refuses such a save with 422
+ * coach_request_invalid, exactly as before the contract was declared.
+ */
+type SavedRecordUpdate = Omit<CoachRecordUpdate, "type"> & { type: CoachRecord["type"] };
+
 async function request<T>(path: string, signal: AbortSignal, method = "GET", body?: unknown): Promise<T> {
   const response = await coachRequest(`/journal${path}`, signal, method, body);
   return response.json();
@@ -57,35 +78,37 @@ async function request<T>(path: string, signal: AbortSignal, method = "GET", bod
 
 export const coachJournal = {
   logPain: (text: string, intensity: number, dueAt: number, signal: AbortSignal) => request<CoachRecordView>(
-    "/records", signal, "POST", { type: "pain", title: text, status: "unreflected", due_at: dueAt, data: { intensity } },
+    "/records", signal, "POST",
+    { type: "pain", title: text, status: "unreflected", due_at: dueAt, data: { intensity } } satisfies CoachRecordInput,
   ),
   records: (signal: AbortSignal, kind?: CoachKind, drafts = false) => request<CoachRecordView[]>(
     drafts ? "/records?drafts_only=true" : kind ? `/records?kind=${kind}` : "/records", signal,
   ),
-  search: (query: string, signal: AbortSignal) => request<CoachRecord[]>("/search", signal, "POST", { query }),
+  search: (query: string, signal: AbortSignal) => request<CoachRecord[]>("/search", signal, "POST", { query } satisfies CoachSearchRequest),
   record: (id: string, signal: AbortSignal) => request<CoachRecordView>(`/records/${encodeURIComponent(id)}/version`, signal),
   save: (view: CoachRecordView, title: string, status: string, data: Record<string, unknown>, dueAt: number | null, signal: AbortSignal) =>
     request<CoachRecordView>(`/records/${encodeURIComponent(view.record.id)}`, signal, "PUT", {
       type: view.record.type, title, status, data, due_at: dueAt, expected_revision: view.revision,
-    }),
+    } satisfies SavedRecordUpdate),
   keep: (view: CoachRecordView, signal: AbortSignal) => request<CoachRecord>(
-    `/records/${encodeURIComponent(view.record.id)}/keep`, signal, "POST", { revision: view.revision },
+    `/records/${encodeURIComponent(view.record.id)}/keep`, signal, "POST", { revision: view.revision } satisfies CoachKeepRequest,
   ),
   outcome: (id: string, worked: boolean, signal: AbortSignal) =>
-    request<unknown>(`/records/${encodeURIComponent(id)}/outcome`, signal, "POST", { worked }),
+    request<unknown>(`/records/${encodeURIComponent(id)}/outcome`, signal, "POST", { worked } satisfies CoachOutcomeRequest),
   trash: (signal: AbortSignal) => request<CoachTrashSnapshot>("/trash", signal),
   move: (collection: "records" | "threads", id: string, signal: AbortSignal, discard = false) => request<CoachTrashItem>(
     `/${collection}/${encodeURIComponent(id)}/${discard ? "discard" : "trash"}`, signal, "POST",
   ),
   restore: (item: CoachTrashItem, signal: AbortSignal, recoveryId?: string) => request<CoachRecord | CoachThread>(
-    `/trash/${item.collection}/${encodeURIComponent(item.document.id)}/restore`, signal, "POST", { revision: item.revision, recovery_id: recoveryId },
+    `/trash/${item.collection}/${encodeURIComponent(item.document.id)}/restore`, signal, "POST",
+    { revision: item.revision, recovery_id: recoveryId } satisfies CoachRestoreRequest,
   ),
-  delete: (item: CoachTrashItem, signal: AbortSignal) => request<{ deleted: boolean }>(
+  delete: (item: CoachTrashItem, signal: AbortSignal) => request<CoachDeleteResult>(
     `/trash/${item.collection}/${encodeURIComponent(item.document.id)}/delete`, signal, "POST",
-    { revision: item.revision, confirmed: true },
+    { revision: item.revision, confirmed: true } satisfies CoachDeleteRequest,
   ),
-  empty: (digest: string, signal: AbortSignal) => request<{ deleted_count: number }>(
-    "/trash/empty", signal, "POST", { expected_digest: digest, confirmed: true },
+  empty: (digest: string, signal: AbortSignal) => request<CoachEmptyTrashResult>(
+    "/trash/empty", signal, "POST", { expected_digest: digest, confirmed: true } satisfies CoachEmptyTrashRequest,
   ),
   threads: (signal: AbortSignal) => request<CoachThreadSummary[]>("/threads", signal),
   thread: async (id: string, signal: AbortSignal): Promise<CoachThreadView> => {
@@ -97,8 +120,8 @@ export const coachJournal = {
   activity: (start: string, end: string, signal: AbortSignal) =>
     request<CoachActivity[]>(`/activity?start=${start}&end=${end}`, signal),
   rhythm: (signal: AbortSignal) => request<CoachRhythm>("/rhythm", signal),
-  done: (exercise: string, signal: AbortSignal) =>
-    request<CoachActivity>("/activity", signal, "POST", { exercise }),
+  done: (exercise: CoachExerciseDoneRequest["exercise"], signal: AbortSignal) =>
+    request<CoachActivity>("/activity", signal, "POST", { exercise } satisfies CoachExerciseDoneRequest),
 };
 
 export type CoachJournalService = typeof coachJournal;
@@ -123,7 +146,7 @@ export const coachConversation = {
   },
   confirm: async (proposal: CoachProposal, signal: AbortSignal): Promise<CoachRecordView> => {
     return (await coachRequest(`/conversation/proposals/${encodeURIComponent(proposal.proposal_id)}/confirm`,
-      signal, "POST", { confirmation_digest: proposal.confirmation_digest })).json();
+      signal, "POST", { confirmation_digest: proposal.confirmation_digest } satisfies CoachConfirmationRequest)).json();
   },
 };
 

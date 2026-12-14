@@ -1464,6 +1464,10 @@ stores the dismissal day and item reference, without the journal text. The
 **Pain** button adds a 1–10 intensity choice to the message box and saves a pain
 directly to the journal. Ordinary messages require the available Coach
 conversation route. The privacy line displays the status reported by that route.
+When the text route allows only NEAR and the sealed machine is not verified, the
+route reports `coach_near_attestation_required`, nothing is sent, and the message
+box says the sealed model needs verification before Coach can send messages. A
+turn refused with that code says the same.
 
 The Journal shows kept records by kind and a separate Drafts filter. Search
 submits privately to the selected Coach provider. Cockpit search also includes
@@ -1481,8 +1485,20 @@ calendar days of journal activity against the recorded rhythm. **I did it**
 logs supported exercises completed away from the cockpit.
 
 Use Enter to send, Shift+Enter for a line break, ⌘Enter to keep a draft,
-⌘Z to undo a removal, / to focus journal search, and Esc to dismiss a record
-or confirmation. ⌘K stays the cockpit's own search.
+⌘Z to undo a removal, / to focus journal search, and Esc to step back one
+level: it leaves the pain scale, then closes a confirmation, an open record, an
+open conversation, or clears the journal search. ⌘K stays the cockpit's own
+search, lists matching Coach records while the bundle is active, and closes with
+Esc.
+
+The cockpit's Coach request and response types come from one generated client
+([#1519](https://github.com/seraph-quest/seraph/issues/1519)). Every
+`/api/coach/*` route declares its response model, any request body and the
+thread revision header in the backend OpenAPI export. A body route still reads
+and checks its own JSON or Keel file, with the same limits and error codes.
+`npm run generate:coach-contracts` in `frontend/` rewrites
+`coach.schema.json` and `coachApi.generated.ts`, so a contract change shows as
+a committed diff.
 
 ### Coach check-ins (#1476)
 
@@ -4204,7 +4220,19 @@ the opening tag's (`i`/`I`/`İ` together; `ı` and `ſ` only themselves); `rss-a
 bounds it but has no reference feed parser). Both normalizers strip comments,
 script/style blocks and tags with linear scans, so unclosed constructs cannot
 stall the shared child. Feed, size and line-ending rejections are recorded per
-source slot and appear as unavailable coverage. Block reasons shown to the
+source slot and appear as unavailable coverage. A rejection the consumer claims
+is recorded with a Python-checked reason: for `plain-text`/`html-text` slots
+Python's reference normalizer decides (a slot it would have extracted is
+recorded as `source_output_mismatch`), and a feed slot may claim only what the
+`rss-atom` provider can report; the slot stays rejected either way. Each slot is
+decided once: the snapshot adoption and the rejection checkpoint each check the
+other inside their own job writer transaction and revision compare-and-set, so a
+rejection that lands first denies the adoption (`native_research_replay_denied`)
+and a checkpoint whose inputs predate an adoption is refused (#1083). If the
+host flips between planning and discovery admission and the sealed plan's
+deadline passes first, the occurrence is recorded once as failed
+(`deadline_expired`); it was never claimed, contacted or charged, so it does not
+hold the next day's occurrence. Block reasons shown to the
 operator come from a fixed Python allowlist; any other child reason is recorded
 as `research_provider_blocked`. The canonical `DiscoveryBriefV1`, Inbox digest and Work
 Board projection are unchanged, the first run still returns findings, and every

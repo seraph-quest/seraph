@@ -1,10 +1,13 @@
 """Authenticated HTTP projection of the selected Cordis Coach journal."""
 
+from collections.abc import Awaitable, Callable, Coroutine
 from contextlib import aclosing, contextmanager
 from datetime import date
-from typing import Annotated, Literal, TypeVar
+from typing import Annotated, Any, Generic, Literal, TypeVar
 
-from fastapi import APIRouter, HTTPException, Path, Query, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, Response, params
+from fastapi.routing import APIRoute
+from fastapi.utils import create_model_field
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -34,7 +37,83 @@ from src.goals.repository import GoalOwnershipConflict
 from src.runtime_plugins.capability_seams import CapabilityUnavailable, blocked_body
 from src.runtime_plugins.coach_seam import coach_seam
 
-router = APIRouter(prefix="/coach")
+_Body = TypeVar("_Body")
+
+
+class _BodyDeclaration(Generic[_Body]):
+    """A request body the route documents in its contract but reads itself.
+
+    FastAPI documents ``model`` as the operation's request body (see
+    ``_CoachRoute``) and never parses it. The handler receives a
+    ``DeclaredBody`` and reads it with ``read()`` at the point it always did,
+    after its authentication and Coach capability checks, so the media-type
+    rule, the bounded streaming read and the private error codes are unchanged.
+    """
+
+    def __init__(self, model: Any, media_type: str, read: Callable[[Request], Awaitable[_Body]]) -> None:
+        self.model = model
+        self.media_type = media_type
+        self._read = read
+
+    async def __call__(self, request: Request) -> "DeclaredBody[_Body]":
+        return DeclaredBody(self._read, request)
+
+
+class DeclaredBody(Generic[_Body]):
+    """The handler's handle on its declared request body; nothing is read until ``read()``."""
+
+    def __init__(self, read: Callable[[Request], Awaitable[_Body]], request: Request) -> None:
+        self._read = read
+        self._request = request
+
+    async def read(self) -> _Body:
+        return await self._read(self._request)
+
+
+def _body_declaration(route: APIRoute) -> _BodyDeclaration[Any] | None:
+    declared = [
+        dependency.call for dependency in route.dependant.dependencies
+        if isinstance(dependency.call, _BodyDeclaration)
+    ]
+    if len(declared) > 1:
+        raise RuntimeError(f"{route.path} declares more than one request body")
+    return declared[0] if declared else None
+
+
+def declared_body_model(route: APIRoute) -> Any | None:
+    """The model a route declares through a ``DeclaredBody`` parameter, if any."""
+    declaration = _body_declaration(route)
+    return None if declaration is None else declaration.model
+
+
+class _CoachRoute(APIRoute):
+    """Documents a ``DeclaredBody`` parameter as the operation's request body (#1519).
+
+    ``APIRoute.__init__`` builds the request handler while the route has no
+    FastAPI body field, so FastAPI neither reads nor validates the body; the
+    field set afterwards only feeds the OpenAPI export.
+    """
+
+    def __init__(self, path: str, endpoint: Callable[..., Any], **kwargs: Any) -> None:
+        super().__init__(path, endpoint, **kwargs)
+        declaration = _body_declaration(self)
+        if declaration is None:
+            return
+        if self.body_field is not None:
+            raise RuntimeError(f"{path} mixes a declared body with a FastAPI-parsed body")
+        self.body_field = create_model_field(
+            name="body", type_=declaration.model,
+            field_info=params.Body(annotation=declaration.model, media_type=declaration.media_type),
+        )
+        self._documents_declared_body = True
+
+    def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
+        if getattr(self, "_documents_declared_body", False):
+            raise RuntimeError(f"{self.path}: a declared-body route must not rebuild a body-parsing handler")
+        return super().get_route_handler()
+
+
+router = APIRouter(prefix="/coach", route_class=_CoachRoute)
 
 
 def _operator(request: Request) -> AuthenticatedOperator:
@@ -69,22 +148,31 @@ def _journal_errors():
         ) from None
 
 
+async def _keel_file(request: Request) -> bytes:
+    if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/octet-stream":
+        raise HTTPException(status_code=415, detail={"code": "coach_keel_binary_file_required"})
+    data = bytearray()
+    async with aclosing(request.stream()) as body:
+        async for chunk in body:
+            if len(data) + len(chunk) > MAX_KEEL_FILE_BYTES:
+                raise KeelImportInputError("coach_keel_file_too_large")
+            data.extend(chunk)
+    return bytes(data)
+
+
+KeelFileBody = Annotated[
+    DeclaredBody[bytes], Depends(_BodyDeclaration(bytes, "application/octet-stream", _keel_file)),
+]
+
+
 @router.post("/journal/import-keel", response_model=CoachImportReceipt)
-async def import_keel(request: Request, response: Response) -> CoachImportReceipt:
+async def import_keel(request: Request, response: Response, body: KeelFileBody) -> CoachImportReceipt:
     """Import one operator-selected stand-alone SQLite export."""
     operator = _operator(request)
     response.headers["Cache-Control"] = "no-store"
     with _journal_errors():
         journal = coach_seam.journal()
-        if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/octet-stream":
-            raise HTTPException(status_code=415, detail={"code": "coach_keel_binary_file_required"})
-        data = bytearray()
-        async with aclosing(request.stream()) as body:
-            async for chunk in body:
-                if len(data) + len(chunk) > MAX_KEEL_FILE_BYTES:
-                    raise KeelImportInputError("coach_keel_file_too_large")
-                data.extend(chunk)
-        return await journal.import_keel_file(operator, bytes(data))
+        return await journal.import_keel_file(operator, await body.read())
 
 
 @router.get("/journal/records/{record_id}", response_model=KeelRecord)
@@ -127,10 +215,32 @@ async def _private_json(request: Request, model: type[_PrivateBody], *, limit: i
         raise HTTPException(status_code=422, detail={"code": "coach_request_invalid"}) from None
 
 
+def _json_body(model: type[_PrivateBody], *, limit: int) -> Any:
+    """Declare ``model`` as a private JSON request body read with at most ``limit`` bytes."""
+
+    async def read(request: Request) -> _PrivateBody:
+        return await _private_json(request, model, limit=limit)
+
+    return Depends(_BodyDeclaration(model, "application/json", read))
+
+
 class EvidenceSourceBody(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     enabled: bool
+
+
+EvidenceSourceRequest = Annotated[DeclaredBody[EvidenceSourceBody], _json_body(EvidenceSourceBody, limit=1024)]
+SearchJournalRequest = Annotated[DeclaredBody[SearchJournalBody], _json_body(SearchJournalBody, limit=4096)]
+RecordInputRequest = Annotated[DeclaredBody[RecordInput], _json_body(RecordInput, limit=65536)]
+RecordUpdateRequest = Annotated[DeclaredBody[RecordUpdate], _json_body(RecordUpdate, limit=65536)]
+PracticeRequest = Annotated[DeclaredBody[PracticeInput], _json_body(PracticeInput, limit=16384)]
+PrincipleOutcomeRequest = Annotated[DeclaredBody[PrincipleOutcomeInput], _json_body(PrincipleOutcomeInput, limit=16384)]
+ManualExerciseRequest = Annotated[DeclaredBody[ManualExerciseInput], _json_body(ManualExerciseInput, limit=1024)]
+CheckinPreferencesRequest = Annotated[DeclaredBody[CheckinPreferences], _json_body(CheckinPreferences, limit=1024)]
+RhythmSettingsRequest = Annotated[DeclaredBody[RhythmSettings], _json_body(RhythmSettings, limit=4096)]
+CoachConfirmationRequest = Annotated[DeclaredBody[CoachConfirmation], _json_body(CoachConfirmation, limit=512)]
+CoachTurnRequest = Annotated[DeclaredBody[CoachTurnInput], _json_body(CoachTurnInput, limit=64_000)]
 
 
 @router.get("/evidence/settings", response_model=EvidencePreferences)
@@ -143,14 +253,14 @@ async def get_work_evidence_settings(request: Request, response: Response) -> Ev
 
 @router.put("/evidence/settings/{source}", response_model=EvidencePreferences)
 async def update_work_evidence_settings(
-    request: Request, response: Response, source: EvidenceSource,
+    request: Request, response: Response, source: EvidenceSource, body: EvidenceSourceRequest,
 ) -> EvidencePreferences:
     operator = _operator(request)
     response.headers["Cache-Control"] = "no-store"
     with _journal_errors():
         journal = coach_seam.journal()
-        body = await _private_json(request, EvidenceSourceBody, limit=1024)
-        return await journal.set_work_evidence_source(operator, source, body.enabled)
+        setting = await body.read()
+        return await journal.set_work_evidence_source(operator, source, setting.enabled)
 
 
 @router.get("/evidence", response_model=tuple[SourceEvidence, ...])
@@ -162,12 +272,12 @@ async def get_work_evidence(request: Request, response: Response) -> tuple[Sourc
 
 
 @router.post("/journal/search", response_model=list[KeelRecord])
-async def search_journal(request: Request, response: Response) -> list[KeelRecord]:
+async def search_journal(request: Request, response: Response, body: SearchJournalRequest) -> list[KeelRecord]:
     operator = _operator(request)
     response.headers["Cache-Control"] = "no-store"
     with _journal_errors():
         journal = coach_seam.journal()
-        search = await _private_json(request, SearchJournalBody, limit=4096)
+        search = await body.read()
         return await journal.search_records(operator, search.query, limit=search.limit)
 
 
@@ -322,13 +432,12 @@ async def set_trash_retention(
 
 
 @router.post("/journal/records", response_model=RecordView)
-async def create_record(request: Request, response: Response) -> RecordView:
+async def create_record(request: Request, response: Response, body: RecordInputRequest) -> RecordView:
     operator = _operator(request)
     response.headers["Cache-Control"] = "no-store"
     with _journal_errors():
         journal = coach_seam.journal()
-        body = await _private_json(request, RecordInput, limit=65536)
-        return await journal.create_record(operator, body)
+        return await journal.create_record(operator, await body.read())
 
 
 @router.get("/journal/records/{record_id}/version", response_model=RecordView)
@@ -351,13 +460,13 @@ async def update_record(
     request: Request,
     response: Response,
     record_id: Annotated[str, Path(min_length=1, max_length=128)],
+    body: RecordUpdateRequest,
 ) -> RecordView:
     operator = _operator(request)
     response.headers["Cache-Control"] = "no-store"
     with _journal_errors():
         journal = coach_seam.journal()
-        body = await _private_json(request, RecordUpdate, limit=65536)
-        view = await journal.update_record(operator, record_id, body)
+        view = await journal.update_record(operator, record_id, await body.read())
     if view is None:
         raise HTTPException(status_code=404, detail={"code": "coach_record_not_found"})
     return view
@@ -368,12 +477,13 @@ async def add_practice(
     request: Request,
     response: Response,
     record_id: Annotated[str, Path(min_length=1, max_length=128)],
+    body: PracticeRequest,
 ) -> KeelPractice:
     operator = _operator(request)
     response.headers["Cache-Control"] = "no-store"
     with _journal_errors():
         journal = coach_seam.journal()
-        return await journal.add_practice(operator, record_id, await _private_json(request, PracticeInput, limit=16384))
+        return await journal.add_practice(operator, record_id, await body.read())
 
 
 @router.post("/journal/records/{record_id}/outcome", response_model=KeelPrincipleOutcome)
@@ -381,14 +491,13 @@ async def add_principle_outcome(
     request: Request,
     response: Response,
     record_id: Annotated[str, Path(min_length=1, max_length=128)],
+    body: PrincipleOutcomeRequest,
 ) -> KeelPrincipleOutcome:
     operator = _operator(request)
     response.headers["Cache-Control"] = "no-store"
     with _journal_errors():
         journal = coach_seam.journal()
-        return await journal.add_principle_outcome(
-            operator, record_id, await _private_json(request, PrincipleOutcomeInput, limit=16384),
-        )
+        return await journal.add_principle_outcome(operator, record_id, await body.read())
 
 
 @router.get("/journal/activity", response_model=list[KeelActivity])
@@ -400,12 +509,12 @@ async def activity_between(request: Request, response: Response, start: date, en
 
 
 @router.post("/journal/activity", response_model=KeelActivity)
-async def mark_exercise_done(request: Request, response: Response) -> KeelActivity:
+async def mark_exercise_done(request: Request, response: Response, body: ManualExerciseRequest) -> KeelActivity:
     operator = _operator(request)
     response.headers["Cache-Control"] = "no-store"
     with _journal_errors():
         journal = coach_seam.journal()
-        return await journal.mark_exercise_done(operator, await _private_json(request, ManualExerciseInput, limit=1024))
+        return await journal.mark_exercise_done(operator, await body.read())
 
 
 @router.get("/journal/checkins/preferences", response_model=CheckinPreferences)
@@ -417,14 +526,14 @@ async def get_checkin_preferences(request: Request, response: Response) -> Check
 
 
 @router.put("/journal/checkins/preferences", response_model=CheckinPreferences)
-async def set_checkin_preferences(request: Request, response: Response) -> CheckinPreferences:
+async def set_checkin_preferences(
+    request: Request, response: Response, body: CheckinPreferencesRequest,
+) -> CheckinPreferences:
     operator = _operator(request)
     response.headers["Cache-Control"] = "no-store"
     with _journal_errors():
         journal = coach_seam.journal()
-        return await journal.set_checkin_preferences(
-            operator, await _private_json(request, CheckinPreferences, limit=1024),
-        )
+        return await journal.set_checkin_preferences(operator, await body.read())
 
 
 @router.get("/journal/checkins/{kind}/answer", response_model=CheckinAnswer)
@@ -460,12 +569,12 @@ async def get_rhythm(request: Request, response: Response) -> RhythmState:
 
 
 @router.put("/journal/rhythm", response_model=RhythmState)
-async def set_rhythm(request: Request, response: Response) -> RhythmState:
+async def set_rhythm(request: Request, response: Response, body: RhythmSettingsRequest) -> RhythmState:
     operator = _operator(request)
     response.headers["Cache-Control"] = "no-store"
     with _journal_errors():
         journal = coach_seam.journal()
-        return await journal.set_rhythm(operator, await _private_json(request, RhythmSettings, limit=4096))
+        return await journal.set_rhythm(operator, await body.read())
 
 
 @router.get("/journal/records", response_model=list[RecordView])
@@ -513,7 +622,18 @@ class CoachThreadRead(KeelThread):
     work_evidence: dict[str, TurnWorkEvidence] = Field(default_factory=dict)
 
 
-@router.get("/journal/threads/{thread_id}", response_model=CoachThreadRead)
+# The thread revision a composer needs travels in a response header; declaring
+# it here puts its name and type in the generated client (#1519).
+THREAD_REVISION_HEADER = "X-Coach-Thread-Revision"
+
+
+@router.get(
+    "/journal/threads/{thread_id}", response_model=CoachThreadRead,
+    responses={200: {"headers": {THREAD_REVISION_HEADER: {
+        "description": "The thread revision the next conversation turn must expect.",
+        "schema": {"type": "integer"},
+    }}}},
+)
 async def read_thread(
     request: Request,
     response: Response,
@@ -525,7 +645,7 @@ async def read_thread(
         view = await coach_seam.journal().thread_view(operator, thread_id, include_work_evidence=True)
     if view is None:
         raise HTTPException(status_code=404, detail={"code": "coach_thread_not_found"})
-    response.headers["X-Coach-Thread-Revision"] = str(view.revision)
+    response.headers[THREAD_REVISION_HEADER] = str(view.revision)
     return CoachThreadRead(**view.thread.model_dump(), work_evidence=view.work_evidence or {})
 
 
@@ -534,12 +654,13 @@ async def confirm_conversation_proposal(
     request: Request,
     response: Response,
     proposal_id: Annotated[str, Path(min_length=1, max_length=128)],
+    body: CoachConfirmationRequest,
 ) -> RecordView:
     operator = _operator(request)
     response.headers["Cache-Control"] = "no-store"
     with _journal_errors():
         journal = coach_seam.journal()
-        confirmation = await _private_json(request, CoachConfirmation, limit=512)
+        confirmation = await body.read()
         return await journal.confirm_proposal(operator, proposal_id, confirmation.confirmation_digest)
 
 
@@ -553,7 +674,7 @@ async def get_conversation_status(request: Request, response: Response) -> Coach
 
 
 @router.post("/conversation/turns", response_model=CoachTurnResult)
-async def start_conversation_turn(request: Request, response: Response) -> CoachTurnResult:
+async def start_conversation_turn(request: Request, response: Response, body: CoachTurnRequest) -> CoachTurnResult:
     from src.coach.conversation import run_conversation
     from src.model_fabric.gpu_admission import GpuAdmissionError
     from src.model_fabric.own_server_endpoint import OwnServerError
@@ -564,7 +685,7 @@ async def start_conversation_turn(request: Request, response: Response) -> Coach
     response.headers["Cache-Control"] = "no-store"
     with _journal_errors():
         coach_seam.journal()
-        command = await _private_json(request, CoachTurnInput, limit=64_000)
+        command = await body.read()
         try:
             return await run_conversation(operator, command)
         except TurnBlocked as error:

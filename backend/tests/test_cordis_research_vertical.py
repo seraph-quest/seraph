@@ -612,11 +612,14 @@ def _capture_research_scope(monkeypatch):
 
     async def checkpoint(ref):
         from src.runtime_plugins.dispatch import NativeServiceBlocked
+        from src.workflows.job_runtime import DurableJobError
         try:
             return await original(captured["dispatcher"], {"method": "tasks.checkpoint"}, {"checkpoint_ref": ref},
                                   captured["scope"])
         except NativeServiceBlocked as exc:
             return {"status": "blocked", "reason_code": exc.reason_code}
+        except DurableJobError as exc:  # the dispatcher blocks these as native_original_job_authority_changed
+            return {"status": "refused", "error": str(exc)}
     return checkpoint
 
 
@@ -689,8 +692,9 @@ async def test_adoption_committed_before_rejection_denies_the_rejection(accounti
         job = await _admit(env)
         done = await env["service"].run(job["job_id"])
         assert done["status"] == "succeeded", done
-        # The rejection's writer saw the committed adoption on the row, not its stale inputs.
-        assert seen == [{"status": "blocked", "reason_code": "native_receipt_replay_denied"}]
+        # The rejection's writer refuses inputs read before the adoption committed
+        # (the witness must match the row it holds), so it never records a decision.
+        assert seen == [{"status": "refused", "error": "programme physical readback is not current at this writer"}]
         adopted, rejected = await _slot_decisions(env, job["job_id"])
         assert adopted == {0} and rejected == {}
 
@@ -704,7 +708,7 @@ async def test_child_claimed_rejection_is_recorded_only_as_python_verifies_it(ac
         capture, claims = research_dispatch.dispatch_research, []
 
         async def claim_instead_of_stage(dispatcher, frame, payload, scope):
-            if frame["method"] != "artifacts.stage":
+            if frame["method"] != "artifacts.stage" or not payload["request_ref"].startswith("snapshot:"):
                 return await capture(dispatcher, frame, payload, scope)
             claims.append(await checkpoint("source-rejected:0:source_feed_malformed"))
             # The consumer reports the slot as rejected content and carries on.

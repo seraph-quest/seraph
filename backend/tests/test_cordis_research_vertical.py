@@ -592,3 +592,141 @@ async def test_snapshot_too_large_to_store_rejects_only_its_slot(accounting_db, 
         brief = next(a for a in witness.artifacts.values() if a["kind"] == "brief")["parsed"]
         assert brief["coverage"]["unavailable"] == [{"result_id": brief["coverage"]["unavailable"][0]["result_id"],
                                                      "reason": "source_output_oversize"}]
+
+
+# ---------------------------------------------------------------- #1083: one decision per source slot
+
+def _capture_research_scope(monkeypatch):
+    """Record the real dispatcher and original scope of the consumer's callbacks.
+
+    Lets a test issue the same Python-owned callback the child would, at an
+    exact point, through the real research owner.
+    """
+    from src.runtime_plugins import research_dispatch
+    captured, original = {}, research_dispatch.dispatch_research
+
+    async def capture(dispatcher, frame, payload, scope):
+        captured.update(dispatcher=dispatcher, scope=scope)
+        return await original(dispatcher, frame, payload, scope)
+    monkeypatch.setattr(research_dispatch, "dispatch_research", capture)
+
+    async def checkpoint(ref):
+        from src.runtime_plugins.dispatch import NativeServiceBlocked
+        try:
+            return await original(captured["dispatcher"], {"method": "tasks.checkpoint"}, {"checkpoint_ref": ref},
+                                  captured["scope"])
+        except NativeServiceBlocked as exc:
+            return {"status": "blocked", "reason_code": exc.reason_code}
+    return checkpoint
+
+
+async def _slot_decisions(env, job_id):
+    from src.runtime_plugins.dispatch import read_context
+    from src.runtime_plugins.research_dispatch import rejected_slots
+    async with env["jobs"]._session() as db:
+        run = await env["jobs"]._fetch(db, job_id)
+    witness = await _artifacts(env, job_id)
+    adopted = {a["slot"] for a in witness.artifacts.values() if a["kind"] == "snapshot"}
+    assert adopted == {int(item["checkpoint_id"].rsplit(":", 1)[1]) for item in json.loads(run.checkpoint_receipts_json)
+                       if item.get("checkpoint_id", "").startswith("discovery:artifact:snapshot:")}
+    return adopted, rejected_slots(read_context(run))
+
+
+async def test_rejection_committed_before_adoption_denies_the_snapshot(accounting_db, real_auth, monkeypatch):  # noqa: F811
+    """A checkpoint lands between the stage's slot check and its adoption CAS."""
+    from src.guardian import goal_discovery
+    from src.guardian.goal_discovery import ResearchRuntimeBlocked
+    fixture = Fixture(FORMATS["html"])
+    async with discovery(accounting_db, monkeypatch, fixture) as env:
+        checkpoint = _capture_research_scope(monkeypatch)
+        write, seen = goal_discovery.write_discovery_output, []
+
+        async def reject_then_adopt(jobs, job_id, owner, fence, kind, value, slot=0):
+            if kind == "snapshot":
+                # The stage has already passed its in-writer slot check and released the writer.
+                seen.append(await checkpoint(f"source-rejected:{slot}:source_normalized_empty"))
+            return await write(jobs, job_id, owner, fence, kind, value, slot)
+        monkeypatch.setattr(goal_discovery, "write_discovery_output", reject_then_adopt)
+        job = await _admit(env)
+        with pytest.raises(ResearchRuntimeBlocked, match="native_research_replay_denied"):
+            await env["service"].run(job["job_id"])
+        assert [item["status"] for item in seen] == ["succeeded"]
+        adopted, rejected = await _slot_decisions(env, job["job_id"])
+        # The adoption CAS saw the committed rejection: the slot is denied only.
+        # Python's reference extracts this HTML, so the recorded reason is its own.
+        assert adopted == set() and rejected == {0: "source_output_mismatch"}
+
+
+async def test_adoption_committed_before_rejection_denies_the_rejection(accounting_db, real_auth, monkeypatch):  # noqa: F811
+    """A checkpoint reads its inputs, then the adoption commits before it takes the writer."""
+    import src.workflows.research_sources as research_sources
+    from src.guardian import goal_discovery
+    fixture = Fixture(FORMATS["html"])
+    async with discovery(accounting_db, monkeypatch, fixture) as env:
+        checkpoint = _capture_research_scope(monkeypatch)
+        inputs_read, release = asyncio.Event(), asyncio.Event()
+        reader, gated = research_sources.physical_discovery_inputs, {"task": None}
+
+        async def gated_inputs(*args, **kwargs):
+            witness = await reader(*args, **kwargs)
+            if asyncio.current_task() is gated["task"]:
+                inputs_read.set()
+                await release.wait()  # barrier: the adoption below commits now
+            return witness
+        monkeypatch.setattr(research_sources, "physical_discovery_inputs", gated_inputs)
+        write, seen = goal_discovery.write_discovery_output, []
+
+        async def adopt_under_pending_rejection(jobs, job_id, owner, fence, kind, value, slot=0):
+            if kind != "snapshot":
+                return await write(jobs, job_id, owner, fence, kind, value, slot)
+            gated["task"] = asyncio.create_task(checkpoint(f"source-rejected:{slot}:source_normalized_empty"))
+            await inputs_read.wait()
+            artifact = await write(jobs, job_id, owner, fence, kind, value, slot)
+            release.set()
+            seen.append(await gated["task"])
+            return artifact
+        monkeypatch.setattr(goal_discovery, "write_discovery_output", adopt_under_pending_rejection)
+        job = await _admit(env)
+        done = await env["service"].run(job["job_id"])
+        assert done["status"] == "succeeded", done
+        # The rejection's writer saw the committed adoption on the row, not its stale inputs.
+        assert seen == [{"status": "blocked", "reason_code": "native_receipt_replay_denied"}]
+        adopted, rejected = await _slot_decisions(env, job["job_id"])
+        assert adopted == {0} and rejected == {}
+
+
+async def test_child_claimed_rejection_is_recorded_only_as_python_verifies_it(accounting_db, real_auth, monkeypatch):  # noqa: F811
+    """A consumer that claims a rejection Python's reference contradicts cannot choose the reason."""
+    from src.runtime_plugins import research_dispatch
+    fixture = Fixture(FORMATS["html"])
+    async with discovery(accounting_db, monkeypatch, fixture) as env:
+        checkpoint = _capture_research_scope(monkeypatch)
+        capture, claims = research_dispatch.dispatch_research, []
+
+        async def claim_instead_of_stage(dispatcher, frame, payload, scope):
+            if frame["method"] != "artifacts.stage":
+                return await capture(dispatcher, frame, payload, scope)
+            claims.append(await checkpoint("source-rejected:0:source_feed_malformed"))
+            # The consumer reports the slot as rejected content and carries on.
+            return {"status": "blocked", "reason_code": "source_feed_malformed", "memory_status": "no_learning"}
+        monkeypatch.setattr(research_dispatch, "dispatch_research", claim_instead_of_stage)
+        job = await _admit(env)
+        done = await env["service"].run(job["job_id"])
+        assert done["status"] == "degraded", done
+        assert [item["status"] for item in claims] == ["succeeded"]
+        adopted, rejected = await _slot_decisions(env, job["job_id"])
+        assert adopted == set() and rejected == {0: "source_output_mismatch"}
+        brief = next(a for a in (await _artifacts(env, job["job_id"])).artifacts.values() if a["kind"] == "brief")["parsed"]
+        assert [item["reason"] for item in brief["coverage"]["unavailable"]] == ["source_output_mismatch"]
+
+
+async def test_child_rejection_that_python_reproduces_keeps_its_reason(accounting_db, real_auth, monkeypatch):  # noqa: F811
+    # Whitespace-only text: the provider and Python's reference both normalize it to nothing.
+    fixture = Fixture(("text/plain", b"  \n \t \n  "))
+    async with discovery(accounting_db, monkeypatch, fixture) as env:
+        job = await _admit(env)
+        done = await env["service"].run(job["job_id"])
+        assert done["status"] == "degraded", done
+        assert "tasks.checkpoint" in fixture.methods() and "artifacts.stage" not in fixture.methods()[2:]
+        adopted, rejected = await _slot_decisions(env, job["job_id"])
+        assert adopted == set() and rejected == {0: "source_normalized_empty"}

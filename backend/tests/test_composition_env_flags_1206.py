@@ -406,6 +406,8 @@ def test_boot_refuses_a_retired_flag_and_accepts_the_patch_row(row_id, tmp_path,
     stale = not spec.default
     helper = READERS[row_id]
     monkeypatch.setattr(profiles, "_booted", None)
+    # Never read the process environment's launcher env file name.
+    monkeypatch.delenv(profiles.LAUNCHER_ENV_FILE_ENV, raising=False)
     monkeypatch.setattr(settings, "workspace_dir", str(tmp_path))
     monkeypatch.setattr(settings, "deployment_environment", "development")
     monkeypatch.setattr(settings, "composition_profile", "")

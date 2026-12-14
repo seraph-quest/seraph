@@ -1,8 +1,9 @@
 """Cordis agent-loop chat turns (#1019).
 
 One durable ``cordis_chat_turn_v1`` job owns each chat ingress on the Cordis
-route. The turn's loop runs in Python exactly as legacy chat does (the same
-smolagents agent, prompts, model owner, wrapped tools, approvals and frames);
+route. The turn's loop is the Python step executor (``step_executor``, #1108),
+driven by this turn: the same agent, prompts, model owner, wrapped tools,
+approvals and frames as legacy chat, but never smolagents' own ``agent.run``;
 at every step boundary a short ``agent-loop.startTurn`` invocation on its own
 step job asks the reviewed Cordis sequencer for the next transition. The child
 sees only a sealed projection of Python's parse (kind and call count, never
@@ -28,7 +29,6 @@ import logging
 import secrets
 from types import MappingProxyType
 import threading
-from types import MethodType
 
 from src.coach.conversation_contracts import CoachTurnAdoption, CoachTurnInput, canonical_digest as coach_request_digest
 
@@ -189,6 +189,10 @@ async def chat_runtime_status(host=None) -> dict:
     if not rows:
         # Only an entirely unseeded inventory has never been cut over; startup seeds
         # every legacy owner row and only a fenced transition writes a Cordis owner.
+        from .cutover import legacy_loop_retired_status, legacy_retired
+        if await legacy_retired():
+            # #1026: an emptied inventory after the retirement (#1211) is no way back to the legacy loop.
+            return legacy_loop_retired_status(None, route="chat_agent", owner_kind=None)
         return {"loop": LOOP_NAMES["legacy"], "route": "chat_agent", "owner_epoch": None, "owner_kind": None, "reason": None,
                 "recovery": None}
     if row is None:
@@ -1199,7 +1203,10 @@ class CordisTurn:
         return child
 
     def delegate(self, agent, tool_name: str, arguments, *, step_index: int, call_index: int, execute):
-        """Run one managed-agent call as a durable child turn (from the agent's worker thread).
+        """Run one managed-agent call as a durable child turn (from the executor's worker thread).
+
+        ``execute(tool_name, arguments, child_executor)`` is the parent executor's tool call, which
+        runs the specialist through ``child_executor`` with its managed-agent task and report framing.
 
         Refusals before admission (nesting, the per-turn cap, no time left) are observations,
         exactly as legacy limits are, and do not count toward the cap; every admitted child does,
@@ -1242,14 +1249,11 @@ class CordisTurn:
         # Admitted: the child counts toward the cap from here, whatever happens next.
         self.children_ran += 1
         self.active_child = child
-        restore = None
         try:
             try:
-                restore = child.attach(managed)
-                result = execute(tool_name, arguments)
+                # The child runs on its own step executor (refused here if the specialist is unsupported).
+                result = execute(tool_name, arguments, child.bind(managed))
             finally:
-                if restore is not None:
-                    restore()
                 self.active_child = None
         except BaseException as exc:
             interrupt = control_flow_interrupt(exc)
@@ -1311,175 +1315,23 @@ class CordisTurn:
         self.cancel()
         return await self.settle("cancelled", reason="agent_turn_cancelled", message=message)
 
-    # -------------------------------------------------------- the legacy loop, sequenced
+    # -------------------------------------------------------- the step executor (#1108)
 
-    def attach(self, agent) -> None:
-        """Bind the smolagents agent's step boundaries to this turn.
+    def bind(self, agent):
+        """This turn's step executor over ``agent``; its ``run`` replaces ``agent.run`` (#1108).
 
-        Same agent, prompts, model owner and wrapped tools as legacy. Tool calls
-        run sequentially in call order (``max_tool_threads=1``); smolagents
-        already records observations in call-id order, so memory and frames match.
-        Only Seraph's ``ToolCallingAgent`` is accepted: it re-raises approval and
-        clarification interrupts out of the loop instead of observing them (#1107).
+        Same agent, prompts, model owner and wrapped tools as legacy; the loop itself is
+        ``step_executor.StepExecutor``, never smolagents' own. Only Seraph's ``ToolCallingAgent``
+        is accepted: it re-raises approval and clarification interrupts out of the loop instead of
+        observing them (#1107).
         """
-        from smolagents.monitoring import LogLevel
-        from smolagents.utils import AgentExecutionError, AgentParsingError
-        from src.agent.tool_calling_agent import ToolCallingAgent, control_flow_interrupt
-        from src.tools.sensitive_arguments import active_binding, static_refusal
-        if not isinstance(agent, ToolCallingAgent):
-            raise TurnBlocked("agent_turn_agent_unsupported")
-        turn = self
-        agent.max_tool_threads = 1
-
-        def surface() -> str:
-            # The turn's tool surface (names, schemas, descriptions), instructions (which carry
-            # the onboarding URL allowlist) and temperature: pinned at step 1, compared after.
-            return _sha(json.dumps([sorted(
-                [name, str(getattr(tool, "description", "")), getattr(tool, "inputs", {}),
-                 str(getattr(tool, "output_type", ""))] for name, tool in {**agent.tools, **agent.managed_agents}.items()),
-                _sha(str(getattr(agent, "instructions", "") or "")), str(getattr(agent.model, "temperature", None))],
-                sort_keys=True, default=str))
-        original_step = agent._step_stream
-        original_process = agent.process_tool_calls
-        original_execute = agent.execute_tool_call
-        original_max_steps = agent._handle_max_steps_reached
-        state = {"step": 0, "call": 0, "refusals": {}, "sealed": []}
-        sensitive = turn.sensitive
-
-        def step_stream(self, memory_step):
-            state["step"], state["call"] = memory_step.step_number, 0
-            # #1096: nothing a call sealed reaches the model again (task, prompt, earlier steps).
-            sensitive.scrub_agent(self)
-            turn.run_sync(turn.check_live())
-            # Pinned at the first step and compared at every later one.
-            turn.run_sync(turn.pin_surface(surface()))
-            try:
-                yield from original_step(memory_step)
-            except AgentParsingError as exc:
-                # A reply without a parsable tool call is an observation; the loop continues.
-                output = memory_step.model_output or ""
-                turn.run_sync(turn.decide("parse_error", step_index=memory_step.step_number, output_digest=_sha(output)))
-                # Its error text and the model output it quotes carry no bound value (#1096).
-                sensitive.scrub_exception(exc)
-                sensitive.scrub_step(memory_step)
-                raise
-
-        def seal(self, chat_message, memory_step) -> None:
-            """#1096 choke point: seal sensitive argument values of every call of the step before
-            smolagents logs, frames, remembers or executes them, and before any tool wrapper sees
-            them. Every call is sealed first, then every call is re-scrubbed with the values the
-            whole step sealed, so an earlier call cannot carry a value a later call seals."""
-            available = {**self.tools, **self.managed_agents}
-            calls = list(chat_message.tool_calls or [])
-            results = sensitive.seal_calls([(available.get(call.function.name), call.function.name,
-                                             call.function.arguments) for call in calls])
-            state["refusals"], state["sealed"] = {}, []
-            for call, (sealed, refusal) in zip(calls, results):
-                call.function.arguments = sealed
-                state["sealed"].append(sealed)  # held so the ids below stay unique for this step
-                if refusal is not None:
-                    state["refusals"][id(sealed)] = refusal
-            # Same-step echoes: the model's own text and raw provider payload. The sealed argument
-            # objects stay as they are: the refusals above are keyed by their identity.
-            sensitive.scrub_message(chat_message, tool_calls=False)
-            if isinstance(memory_step.model_output, str):
-                memory_step.model_output = sensitive.scrub_text(memory_step.model_output)
-            if memory_step.model_output_message is not None and memory_step.model_output_message is not chat_message:
-                sensitive.scrub_message(memory_step.model_output_message, tool_calls=False)
-
-        def process_tool_calls(self, chat_message, memory_step):
-            sealed_before = sensitive.bound_count()
-            try:
-                seal(self, chat_message, memory_step)
-                calls = list(chat_message.tool_calls or [])
-                names = [call.function.name for call in calls]
-                only_final = names == ["final_answer"]
-                output_digest = _digest([[call.function.name, call.function.arguments] for call in calls]
-                                        + [str(chat_message.content or "")])
-                if len(calls) > MAX_TOOL_CALLS:
-                    # Over the per-step bound: nothing runs, and the model sees why (an observation).
-                    turn.run_sync(turn.decide("parse_error", step_index=memory_step.step_number,
-                                              output_digest=output_digest))
-                    raise AgentExecutionError(
-                        f"You requested {len(calls)} tool calls in one step; at most {MAX_TOOL_CALLS} are allowed. "
-                        "Make fewer calls per step.", self.logger)
-                turn.run_sync(turn.decide("final_answer" if only_final else "tool_calls",
-                                          step_index=memory_step.step_number,
-                                          call_count=0 if only_final else len(calls), output_digest=output_digest))
-                yield from original_process(chat_message, memory_step)
-            except BaseException as exc:
-                sensitive.scrub_exception(exc)
-                raise
-            finally:
-                # Observations and errors of this step, before ws.py frames the ActionStep.
-                sensitive.scrub_step(memory_step)
-                if sensitive.bound_count() != sealed_before:
-                    try:
-                        turn.run_sync(turn.scrub_transcript())
-                    except Exception:
-                        # Settlement scrubs the same row again inside its own transaction.
-                        logger.warning("Turn %s could not scrub its ingress row yet", turn.job_id, exc_info=False)
-
-        def execute_tool_call(self, tool_name, arguments):
-            if tool_name == "final_answer" or tool_name not in {**self.tools, **self.managed_agents}:
-                # final_answer settles; an unknown tool fails before any effect (an observation).
-                return original_execute(tool_name, arguments)
-            step_index, call_index = state["step"], state["call"]
-            state["call"] += 1
-            # #1096: a call the choke point refused never runs (no intent, no effect), a
-            # specialist included; the model is told exactly why.
-            target = self.managed_agents.get(tool_name) or self.tools.get(tool_name)
-            refusal = state["refusals"].get(id(arguments)) or static_refusal(target)
-            if refusal is not None:
-                return refusal
-            if tool_name in self.managed_agents:
-                # A specialist runs as a durable child turn of this one (#1020 PR2).
-                return turn.delegate(self, tool_name, arguments, step_index=step_index, call_index=call_index,
-                                     execute=original_execute)
-            if tool_name == "delegate_task":
-                # A delegated child never delegates again; a parent delegates only through its specialists.
-                return "Error: Nested delegation is not allowed."
-            turn.run_sync(turn.tool_intent(step_index=step_index, call_index=call_index, tool_name=tool_name))
-            try:
-                with active_binding(sensitive):
-                    result = original_execute(tool_name, arguments)
-            except BaseException as exc:
-                # An approval or clarification pause stops before the tool's effect.
-                no_effect = control_flow_interrupt(exc) is not None
-                turn.run_sync(turn.tool_outcome(step_index=step_index, call_index=call_index, tool_name=tool_name,
-                                                outcome="no_effect" if no_effect else "failed"))
-                raise
-            turn.run_sync(turn.tool_outcome(step_index=step_index, call_index=call_index, tool_name=tool_name,
-                                            outcome="succeeded"))
-            return result
-
-        def handle_max_steps(self, task, *args, **kwargs):
-            turn.run_sync(turn.decide("max_steps", step_index=self.max_steps + 1, output_digest=_sha("max_steps")))
-            turn.run_sync(turn.check_live())
-            # The final call re-sends the task as a template argument: scrub it too (#1096).
-            task = sensitive.scrub_agent(self, task)
-            return original_max_steps(task, *args, **kwargs)
-
-        saved = {name: agent.__dict__.get(name) for name in
-                 ("_step_stream", "process_tool_calls", "execute_tool_call", "_handle_max_steps_reached")}
-        agent._step_stream = MethodType(step_stream, agent)
-        agent.process_tool_calls = MethodType(process_tool_calls, agent)
-        agent.execute_tool_call = MethodType(execute_tool_call, agent)
-        agent._handle_max_steps_reached = MethodType(handle_max_steps, agent)
+        from smolagents.monitoring import LogLevel  # type: ignore[import-untyped]
+        from .step_executor import StepExecutor
+        runner = StepExecutor(self, agent)
         # The smolagents console prints the operator's task and raw tool arguments before any
         # classification can run; on a Cordis turn it is off (#1096).
-        logger_level = agent.logger.level
         agent.logger.level = LogLevel.OFF
-
-        def restore() -> None:
-            agent.logger.level = logger_level
-            # A specialist instance may be delegated to again: each call attaches its own child turn.
-            for name, value in saved.items():
-                if value is None:
-                    agent.__dict__.pop(name, None)
-                else:
-                    agent.__dict__[name] = value
-        return restore
+        return runner
 
     async def decide_direct(self, final_text: str) -> None:
         """Direct chat: one tool-less inference whose sealed output is final by construction."""

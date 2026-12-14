@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextvars
 from dataclasses import replace
 from datetime import datetime, timezone
 import hashlib
@@ -11,7 +10,6 @@ import json
 import logging
 import os
 import re
-import threading
 import time
 from typing import Any
 
@@ -104,20 +102,22 @@ def _run_async(coro):
     except RuntimeError:
         return asyncio.run(coro)
 
+    from src.utils.background import start_tracked_thread
     result: dict[str, Any] = {}
-    caller_context = contextvars.copy_context()
 
     def runner() -> None:
         try:
-            result["value"] = caller_context.run(asyncio.run, coro)
+            result["value"] = asyncio.run(coro)
         except BaseException as exc:
             result["error"] = exc
 
-    thread = threading.Thread(target=runner, daemon=True)
-    thread.start()
+    # A tracked thread (#1026), run in a copy of the caller's context: a bridge
+    # that outlives the bound below is still joined by the shutdown within its
+    # liveness bound, and reported by name if it is still running then.
+    thread = start_tracked_thread(runner, name="workflow-async-bridge")
     # A synchronous tool can be called from an async request loop.  Keep the
     # compatibility bridge bounded so a stuck DB operation cannot pin the
-    # request thread forever or silently leave a second event loop behind.
+    # request thread forever.
     thread.join(timeout=30.0)
     if thread.is_alive():
         raise RuntimeError("durable workflow async bridge timed out after 30 seconds")

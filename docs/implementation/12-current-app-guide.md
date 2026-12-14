@@ -859,7 +859,16 @@ memory markers. Turn state persists only digests, step kinds, decisions and
 tool receipts (tool name and outcome); observations, arguments and model text
 stay in the in-memory agent, redacted for WS frames exactly as legacy. The
 turn runs the same agent legacy builds (prompts, `get_model` owner, wrapped
-`get_tools` surface, onboarding surface, approvals and frames). At each step
+`get_tools` surface, onboarding surface, approvals and frames), but not its
+loop (#1108): `CordisTurn.bind(agent)` returns the turn's step executor
+(`runtime_plugins/step_executor.py`), whose `run` replaces `agent.run` on the
+Cordis route for chat, onboarding and delegated specialist turns. smolagents'
+`run`, step, tool-call, managed-agent and max-steps methods are never called
+there; the agent supplies prompts, memory serialization, the model owner and
+wrapped tools, and the executor reproduces smolagents 1.26's observable loop
+(model inputs, stream items, memory, tool order and errors; pinned against
+smolagents' loop by `tests/test_cordis_step_executor_1108.py`). The legacy owner
+still runs smolagents' loop. At each step
 boundary a short `agent-loop.startTurn` invocation on its own step job asks the
 reviewed sequencer for the transition: the child reads only a sealed projection
 (step kind, call count, step index, budget; never text, a tool name or an
@@ -867,7 +876,7 @@ argument) and stages finite decisions (`tool_intent:<n>`, `continue`,
 `settlement`, `final_call`), which Python accepts only when they equal its own
 parse (`native_child_result_mismatch` otherwise). A turn settles only on
 `final_answer`; a reply without a tool call, an unknown tool, invalid arguments
-and a raising tool stay smolagents observations; max-steps exhaustion makes the
+and a raising tool stay observations, as in smolagents; max-steps exhaustion makes the
 same single tool-less final call. Before every step and tool call Python
 rechecks the turn lease, fence and bound epoch, the operator Root, the deadline,
 cancellation and the memory revocation marker, which is read at admission
@@ -1085,14 +1094,58 @@ loops:
 
 Both are fixed.
 
+### External-content model routes (#1111)
+
+Every model call that sends content Seraph did not write runs on its own
+registered route, and that route states where the content came from. Before
+#1111 these callers borrowed the guardian's `strategist_agent` route, so their
+receipts and spend rows said the strategist made the call.
+
+| Caller | What it sends | Route | Workload |
+|---|---|---|---|
+| Work Board Mail reply draft | a Gmail message, plus the operator's reply intent | `mail_reply_draft` | interactive |
+| Work Board meeting brief | a Calendar event | `meeting_prep` | interactive |
+| Guardian opportunity assessment | a public web snapshot, plus the Goal | `guardian_opportunity_assessment` | background |
+| Work Board proposals (Specify, Decompose) and Guardian opportunity plans | the card and its evidence excerpts, or public evidence plus the Goal | `work_board_proposal` | interactive |
+| Repository repair (proposal and iterations) | repository source and test diagnostics | `repository_repair` | interactive |
+
+Each of these routes declares the content origin `external_untrusted`, so the
+request treats the content as data and never as instructions. Only the
+guardian's own decision stays on `strategist_agent`. It reads Seraph's state
+(`canonical_memory`) and, when there is one, the observer snapshot: Calendar
+event text, the active window title and up to 500 characters of screen text.
+Seraph did not write that snapshot, so the request records it as a separate
+`external_untrusted` part, and the decision's receipt then shows both origins.
+
+Nothing else about these calls changed. They use the same text slot (NEAR TEE
+or the operator's own server), need the same capability checks, keep the same
+broker priority, and spend from the same ledger with the same owner. Each
+route receipt records the content origins of its request
+(`content_origins`). Settings → Model → **External content** lists each of
+these routes with its workload and the route it replaced, and the origins
+on its last receipt.
+
+Rows recorded before #1111 still say `strategist_agent`, and they still load,
+display and settle: spend reservations, job intents, repository repair
+consents, proposals and checkpoints, Work Board proposals, and Mail and
+Calendar route projections. A new request uses only the new route. When you
+upgrade, two things in flight are refused before any contact and need one
+retry:
+- a repository code-egress consent that was granted but not used yet. Its
+  route digest names the old route, so review the source and consent again.
+- a Work Board proposal still being generated. Generate it again. A proposal
+  that was already generated can still be accepted.
+
 ### Cordis Board worker drafts (#1020, part 3)
 
 The Mail reply draft (`work.mail-reply-draft.v1`) and the meeting brief
 (`calendar.meeting-prep.v1`) are the dispatcher's only inline model calls.
 When the `seraph.board-workers.v1` owner is Cordis, each runs as one worker
 turn under its reviewed preset (`worker.mail_reply_draft`,
-`worker.meeting_prep`: `strategist_agent`, temperature 0.2, 2048 tokens,
-`json_object`, one step, no tools).
+`worker.meeting_prep`: temperature 0.2, 2048 tokens, `json_object`, one step,
+no tools). Since #1111 each runs on its own route, `mail_reply_draft` and
+`meeting_prep`, no longer on `strategist_agent`; see
+[External-content model routes](#external-content-model-routes-1111).
 
 How a worker turn runs:
 1. **Before the first provider contact** (the Gmail or Calendar source read),
@@ -1479,6 +1532,10 @@ stores the dismissal day and item reference, without the journal text. The
 **Pain** button adds a 1–10 intensity choice to the message box and saves a pain
 directly to the journal. Ordinary messages require the available Coach
 conversation route. The privacy line displays the status reported by that route.
+When the text route allows only NEAR and the sealed machine is not verified, the
+route reports `coach_near_attestation_required`, nothing is sent, and the message
+box says the sealed model needs verification before Coach can send messages. A
+turn refused with that code says the same.
 
 The Journal shows kept records by kind and a separate Drafts filter. Search
 submits privately to the selected Coach provider. Cockpit search also includes
@@ -1496,8 +1553,20 @@ calendar days of journal activity against the recorded rhythm. **I did it**
 logs supported exercises completed away from the cockpit.
 
 Use Enter to send, Shift+Enter for a line break, ⌘Enter to keep a draft,
-⌘Z to undo a removal, / to focus journal search, and Esc to dismiss a record
-or confirmation. ⌘K stays the cockpit's own search.
+⌘Z to undo a removal, / to focus journal search, and Esc to step back one
+level: it leaves the pain scale, then closes a confirmation, an open record, an
+open conversation, or clears the journal search. ⌘K stays the cockpit's own
+search, lists matching Coach records while the bundle is active, and closes with
+Esc.
+
+The cockpit's Coach request and response types come from one generated client
+([#1519](https://github.com/seraph-quest/seraph/issues/1519)). Every
+`/api/coach/*` route declares its response model, any request body and the
+thread revision header in the backend OpenAPI export. A body route still reads
+and checks its own JSON or Keel file, with the same limits and error codes.
+`npm run generate:coach-contracts` in `frontend/` rewrites
+`coach.schema.json` and `coachApi.generated.ts`, so a contract change shows as
+a committed diff.
 
 ### Coach check-ins (#1476)
 
@@ -1796,7 +1865,8 @@ recognises, not every line of runtime code.
   `asyncio.TaskGroup` forms, and `track_task` (a repository's `create_task`
   method is not one);
 - `thread`: `threading.Thread`/`Timer`, `concurrent.futures.ThreadPoolExecutor`,
-  `asyncio.to_thread` and any `.run_in_executor(...)`;
+  `asyncio.to_thread`, the tracked `run_in_tracked_thread`/`start_tracked_thread`
+  and any `.run_in_executor(...)`;
 - `subprocess`: exactly `subprocess.Popen`/`run`/`call`/`check_call`/
   `check_output`/`getoutput`/`getstatusoutput`,
   `asyncio.create_subprocess_exec`/`create_subprocess_shell`, `os.system`/
@@ -1808,7 +1878,22 @@ recognises, not every line of runtime code.
   `.add_signal_handler(...)`;
 - `lifespan_step`: a step call in the `src.app` lifespan functions, keyed
   `<function>[step=<callee>]`, plus `@app.on_event` handlers and
-  `add_event_handler` calls.
+  `add_event_handler` calls;
+- `composition` (#1026): a `compose_application(...)` or `TestClient(...)` call,
+  or an assignment to `.lifespan_context`. Only the two serving entries and the
+  eval harness's test helper have one.
+
+**One composition per process (#1026).** `compose_application` refuses with
+`composition_already_running` while a provider worker is attached, before it
+touches anything. The eval harness's entry points (`run_benchmark_suites`,
+`run_runtime_evals`) refuse with `benchmark_proof_offline_only` while a
+composition is live, so no operator benchmark route runs harness scenarios in
+the serving backend: `/api/operator/benchmark-proof` returns the cockpit's shape
+from the static suite catalogue with that posture and the offline command, and
+the other benchmark routes answer a typed 409. The scan also refuses an import
+of a `test_helper` row's symbol from other `backend/src` code, and an import of
+the harness except through `run_benchmark_suites`, whose first statement must
+be the refusal.
 
 Names resolve through each module's imports, so `import subprocess as sp`,
 `from subprocess import run` and `from concurrent import futures` reach the same
@@ -4203,7 +4288,19 @@ the opening tag's (`i`/`I`/`İ` together; `ı` and `ſ` only themselves); `rss-a
 bounds it but has no reference feed parser). Both normalizers strip comments,
 script/style blocks and tags with linear scans, so unclosed constructs cannot
 stall the shared child. Feed, size and line-ending rejections are recorded per
-source slot and appear as unavailable coverage. Block reasons shown to the
+source slot and appear as unavailable coverage. A rejection the consumer claims
+is recorded with a Python-checked reason: for `plain-text`/`html-text` slots
+Python's reference normalizer decides (a slot it would have extracted is
+recorded as `source_output_mismatch`), and a feed slot may claim only what the
+`rss-atom` provider can report; the slot stays rejected either way. Each slot is
+decided once: the snapshot adoption and the rejection checkpoint each check the
+other inside their own job writer transaction and revision compare-and-set, so a
+rejection that lands first denies the adoption (`native_research_replay_denied`)
+and a checkpoint whose inputs predate an adoption is refused (#1083). If the
+host flips between planning and discovery admission and the sealed plan's
+deadline passes first, the occurrence is recorded once as failed
+(`deadline_expired`); it was never claimed, contacted or charged, so it does not
+hold the next day's occurrence. Block reasons shown to the
 operator come from a fixed Python allowlist; any other child reason is recorded
 as `research_provider_blocked`. The canonical `DiscoveryBriefV1`, Inbox digest and Work
 Board projection are unchanged, the first run still returns findings, and every
@@ -6848,8 +6945,8 @@ mutation is allowed. Artifact reads expose only safe identity, digest, expiry,
 and lifecycle metadata. The server then inspects a private snapshot, pauses
 for explicit code-egress consent (its source preview shows the model and what
 the provider can read, and the consent must name that model; a model changed
-since the preview is refused, #1195), and asks the governed `strategist_agent`
-route for one strict patch proposal. The operator reviews the exact proposal
+since the preview is refused, #1195), and asks the governed `repository_repair`
+route (#1111; `strategist_agent` before) for one strict patch proposal. The operator reviews the exact proposal
 and approval target before the selected executor's staged test/readback path
 can run.
 
@@ -8152,6 +8249,54 @@ the selected browser journey; macOS execution and native desktop capture remain
 unverified.
 
 ## Memory
+
+### Sourced entity facts (#1313)
+
+**Partial (slice 1).** A fact is a typed claim about one entity
+(`memory_entities`): a predicate from a closed list (`role`, `located_in`,
+`works_on`, `member_of`, `prefers`, `committed_to`, `note`) and a value,
+optionally naming a second entity. `role` and `located_in` hold one active
+value per entity; the others may hold several.
+
+- **Never written silently.** `POST /api/memory/fact-proposals` creates or
+  replays a proposal and writes no fact. `POST
+  /api/memory/fact-proposals/{id}/review` with `accept` or `reject` must
+  quote the revision and `preview_digest` the operator saw. A changed proposal
+  is refused with `fact_proposal_changed`. `POST .../revise` stages an edited
+  value as the next revision, which the operator then accepts. Accepting
+  writes the fact and its source row; rejecting records no learning. Each step
+  writes one audit event carrying ids only, never fact text.
+- **One review per claim.** A repeat of the same request, or the same claim
+  (compared after Unicode, spacing and case normalisation) while it is
+  pending, returns the existing proposal, unless the two differ in the fact
+  they correct (`fact_claim_pending`), so a correction is never folded away.
+  A claim that is already an active fact is refused with
+  `fact_claim_already_active`.
+- **Corrections.** A new value for a single-valued predicate is refused with
+  `fact_conflicts_with_active` unless the proposal names the fact it corrects.
+  Accepting a correction marks the old fact `superseded` and links it to the
+  new one; nothing is rewritten in place.
+- **Sources.** Every fact has source rows (`source_kind`, `source_ref`,
+  optional excerpt). Slice 1 enables only operator-stated facts, whose source
+  is the operator's own request id. Message, memory and connector sources copy
+  evidence text, so they arrive with the deletion cascade that removes their
+  facts.
+- **Reading.** `GET /api/memory/entities/{id}/facts` returns the active facts
+  (`include_history=true` adds superseded ones), each with every source, at
+  most 50 per page with a `next_cursor`. `GET /api/memory/fact-proposals` is
+  paged the same way. The entity table is shared, so the response carries
+  only the entity type, and it returns 404 `fact_entity_unavailable` unless
+  the reader has a fact or proposal on that entity. Proposing a fact does
+  reveal whether a shared entity id exists (an unknown id answers 404); entity
+  ids are random, and the entity page slice decides whether to close this.
+- **Ownership and lifetime.** Rows belong to the stable operator identity and
+  survive re-login. A session without proven ownership continuity is refused
+  with 403 `ownership_proof_required`; a revoked or expired session gets 401
+  `authentication_required`, as on the rest of the memory router. Nothing expires and nothing decays; the
+  consolidator, embeddings and memory decay do not touch facts.
+- The in-session cores mirror the Cordis `memory.propose` and
+  `memory.applyReviewed` shapes, so the #1064 memory mutation service can
+  route fact reviews through Cordis with the other memory mutations.
 
 ### Cockpit shell layout (#1172)
 

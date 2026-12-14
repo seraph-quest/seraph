@@ -486,8 +486,12 @@ class DurableInferenceBrokerMixin:
                     raise InferenceAccountingError("accounting_profile_binding_invalid")
             task_binding = _task_group.get()
             repository_witness = current_repository_iteration_accounting_witness()
-            expected_task_route = ("strategist_agent" if repository_witness is not None
-                or (task_binding is not None and task_binding.get("role") == "communication_preparation")
+            # #1111: repository iterations and communication sources run on
+            # their own routes, no longer on strategist_agent.
+            from src.work_board.communication_contracts import communication_source_route
+            expected_task_route = ("repository_repair" if repository_witness is not None
+                else communication_source_route(task_binding)
+                if task_binding is not None and task_binding.get("role") == "communication_preparation"
                 else "general_task_planner")
             if task_binding is not None and request.runtime_path != expected_task_route:
                 raise InferenceAccountingError("general_task_group_runtime_invalid")

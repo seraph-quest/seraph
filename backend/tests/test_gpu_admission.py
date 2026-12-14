@@ -651,6 +651,13 @@ async def test_inference_context_derives_interactive_identity_and_priority():
     [
         ("chat_agent", "interactive", GpuPriority.INTERACTIVE_CHAT),
         ("strategist_agent", "background", GpuPriority.ACCEPTED_SCHEDULED_GOAL),
+        # #1111: the routes that moved off strategist_agent keep its priority,
+        # whatever workload label they now carry.
+        ("mail_reply_draft", "interactive", GpuPriority.ACCEPTED_SCHEDULED_GOAL),
+        ("meeting_prep", "interactive", GpuPriority.ACCEPTED_SCHEDULED_GOAL),
+        ("guardian_opportunity_assessment", "background", GpuPriority.ACCEPTED_SCHEDULED_GOAL),
+        ("work_board_proposal", "interactive", GpuPriority.ACCEPTED_SCHEDULED_GOAL),
+        ("repository_repair", "interactive", GpuPriority.ACCEPTED_SCHEDULED_GOAL),
         ("daily_briefing", "report", GpuPriority.REPORTS_RESEARCH_MEMORY),
         ("session_consolidation", "background", GpuPriority.REPORTS_RESEARCH_MEMORY),
         ("screenshot_image_analysis", "vision", GpuPriority.SCREENSHOT_BACKGROUND),

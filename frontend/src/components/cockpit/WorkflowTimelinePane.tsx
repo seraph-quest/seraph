@@ -3,7 +3,7 @@
 import { memo, type ReactNode } from "react";
 import type { WorkflowRunRecord, WorkflowStepRecord } from "./inspector";
 import { approvalActionLabel, buildWorkflowReplayDraft, formatAge, isLocalHostExecutionApproval, readActionList, replayBlockCopy, workflowResumeDetails, workflowStepSummary } from "./cockpitViewShared";
-import type { CapabilityAction, DeepPaneKey, ExtensionStudioEntry, GuardianContinuityIntervention, InspectorSelection, PendingApproval } from "./CockpitView";
+import type { CapabilityAction, DeepPaneKey, ExtensionStudioEntry, GuardianContinuityIntervention, InspectorSelection, PendingApproval } from "./cockpitViewTypes";
 
 export interface WorkflowTimelineActions {
   continueWorkflowRun: (workflow: WorkflowRunRecord | null | undefined) => void;

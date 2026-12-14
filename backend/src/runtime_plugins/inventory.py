@@ -22,7 +22,8 @@ Each finding is a ``(module:symbol, shape)`` pair:
   ``asyncio.TaskGroup`` forms, and ``track_task``. A repository's own
   ``create_task`` method is not one.
 * ``thread``: ``threading.Thread``/``Timer``, ``concurrent.futures.ThreadPoolExecutor``,
-  ``asyncio.to_thread`` and any ``.run_in_executor(...)``.
+  ``asyncio.to_thread``, the tracked ``run_in_tracked_thread``/``start_tracked_thread``
+  and any ``.run_in_executor(...)``.
 * ``subprocess``: exactly ``SUBPROCESS_CALLS`` (``subprocess.Popen``/``run``/
   ``call``/``check_call``/``check_output``/``getoutput``/``getstatusoutput``,
   ``asyncio.create_subprocess_exec``/``shell``, ``os.system``/``popen``,
@@ -36,6 +37,10 @@ Each finding is a ``(module:symbol, shape)`` pair:
   (``runtime_plugins.application``, once the ``src.app`` lifespan, #1211),
   keyed ``function[step=<callee>]``, plus ``@app.on_event`` handlers and
   ``add_event_handler`` calls.
+* ``composition``: a ``compose_application(...)`` call, a ``TestClient(...)``
+  (which runs an application's lifespan) or an assignment to a
+  ``.lifespan_context`` (#1026). One process holds one composition, so only
+  the two serving entries and a test helper may have one.
 
 Names resolve through each module's imports, so ``import subprocess as sp``,
 ``from subprocess import run`` and ``from concurrent import futures`` reach
@@ -77,7 +82,7 @@ from typing import Mapping
 SRC_ROOT = Path(__file__).resolve().parents[1]
 
 SHAPES = frozenset({"lifecycle_method", "scheduler_job", "router", "websocket", "app_factory", "background_task",
-                    "thread", "subprocess", "lifespan_step", "process_hook"})
+                    "thread", "subprocess", "lifespan_step", "process_hook", "composition"})
 PROVIDERS = frozenset({"python", "node"})
 EXCLUSION_KINDS = frozenset({"bootstrap", "utility", "contract", "test_helper"})
 
@@ -173,10 +178,11 @@ OWNERS: tuple[Owner, ...] = (
         "src.runtime_plugins.worker_entry:_Session.serve": "background_task",
         "src.runtime_plugins.worker_entry:_Session._dispatch": "background_task",
         # #1210: the managed worker's server and readiness tasks end before the application's shutdown.
-        "src.runtime_plugins.managed_serving:serve_application": "background_task",
+        "src.runtime_plugins.managed_serving:serve_application": "background_task composition",
         # #1211: the management-only server's stop handlers end its server before the composition's shutdown.
         "src.runtime_plugins.management_serving:_stop_on_signals": "lifecycle_method process_hook",
-        "src.runtime_plugins.management_serving:serve": "background_task",  # the one-line serving announcement
+        # The one-line serving announcement, and the management-only boot's one composition.
+        "src.runtime_plugins.management_serving:serve": "background_task composition",
         # #1211: the operator's saved observer, tool and approval modes are canonical state read back at
         # every boot, whatever bundles the profile selects: they bound what every profile may do, and
         # an unreadable row applies the strictest modes. No cockpit or settings route is involved.
@@ -191,6 +197,8 @@ OWNERS: tuple[Owner, ...] = (
         "src.audit.runtime:log_background_task_event_sync": "background_task",
         "src.audit.runtime:log_integration_event": "background_task",
         "src.audit.runtime:log_integration_event_sync": "background_task",
+        # The sync audit writers' own tracked thread and loop; the shutdown joins it before the engine closes.
+        "src.audit.runtime:_run_coro_on_dedicated_loop": "thread",
         "src.llm_runtime:_log_llm_runtime_event_sync": "background_task",
     }, required=True),
     *_owned("seraph.tasks.v1", _T, {
@@ -213,6 +221,8 @@ OWNERS: tuple[Owner, ...] = (
         "src.llm_runtime:completion_with_fallback": "thread",
         "src.workflows.inference_accounting:InferenceAccountingRepositoryMixin._full_ledger_pass":
             "thread",
+        # The due full ledger verification pass, on one tracked thread the shutdown joins.
+        "src.workflows.inference_ledger:start_due_full_pass": "thread",
     }, required=True),
     # seraph-agent.
     *_owned("seraph.agent-loop.v1", "seraph-agent", {"src.agent.direct_chat:run_direct_local_chat": "thread"}),
@@ -701,10 +711,13 @@ GAPS: tuple[Gap, ...] = ()
 _BOOTSTRAP = "ADR-036 §1 composition bootstrap: "
 _BRIDGE = "per-call ThreadPoolExecutor(max_workers=1) bridge from a sync tool host to asyncio.run"
 EXCLUSIONS: tuple[Exclusion, ...] = (
-    # #1327: shared, not owned by the browser seam.
+    # #1327: shared, not owned by the browser seam. #1026: process-lifetime, never shut down at a
+    # composition's exit: a running getaddrinfo cannot be cancelled, a later composition in the same process
+    # (tests, the harness command) reuses the lane, and concurrent.futures joins its workers at interpreter exit.
     *_excluded("utility", {
-        "src.browser.pinned_transport:<module>": ("thread", "shared process-lifetime two-slot DNS/site-policy lane used "
-                                                   "by browser and research fetches; no seam owns or gates it"),
+        "src.browser.pinned_transport:<module>": ("thread", "process-lifetime two-slot DNS/site-policy lane shared by "
+                                                   "browser and research fetches; no seam owns it and no "
+                                                   "composition stops it (joined at interpreter exit)"),
     }),
     *_excluded("bootstrap", {
         # #1211 PR B: the managed supervisor runs the plugin tree; the worker's host only opens sessions on its channel.
@@ -715,6 +728,10 @@ EXCLUSIONS: tuple[Exclusion, ...] = (
         f"{_MO}cordis_host.decline]": ("lifespan_step", _BOOTSTRAP + "records why a management-only boot opens no session"),
         "src.runtime_plugins.application:compose_application[step=boot_profile]": ("lifespan_step", _BOOTSTRAP + "validates the named profile and patch layers"),
         "src.runtime_plugins.application:compose_application[step=release_profile]": ("lifespan_step", _BOOTSTRAP + "clears the booted profile record"),
+        "src.runtime_plugins.application:compose_application[step=_claim_composition]": (
+            "lifespan_step", _BOOTSTRAP + "refuses a second composition in this process (#1026)"),
+        "src.runtime_plugins.application:compose_application[step=_release_composition]": (
+            "lifespan_step", _BOOTSTRAP + "ends this process's one composition after its profile is released"),
         "src.runtime_plugins.application:compose_application[step=_provider_worker]": ("lifespan_step", _BOOTSTRAP + "enters the provider-worker host"),
         f"{_PW}_full_services]": ("lifespan_step", _BOOTSTRAP + "startup/shutdown wiring of the mapped services"),
         f"{_PW}management_only_cause]": ("lifespan_step", _BOOTSTRAP + "reads the launcher's management-only reason (#1210)"),
@@ -769,6 +786,9 @@ EXCLUSIONS: tuple[Exclusion, ...] = (
         "src.evals.harness:_browse_webpage_async": ("thread", "deterministic contract harness, not a runtime path"),
         "src.evals.harness:_run_governed_completion_fixture": (
             "thread", "deterministic contract harness, not a runtime path"),
+        # #1026: its second composition can run only where none is live (compose_application refuses otherwise).
+        "src.evals.harness:_make_sync_client_with_db": (
+            "composition", "deterministic contract harness's own app; never inside a serving backend"),
         # #1211 PR B: bootstrap.js as its own program, for the cli probe diagnostic and the tests; never the application.
         "src.runtime_plugins.tree_channel:SpawnedTree.open_session": (
             "subprocess", "one separately run plugin-tree session for cordis probe and tests, never in the application"),
@@ -1206,9 +1226,13 @@ _OS_SPAWN = ("os.fork", "os.forkpty", "os.spawn", "os.exec", "os.posix_spawn")
 # Loop methods that spawn a child: ``loop.subprocess_exec``/``subprocess_shell``.
 _LOOP_SUBPROCESS = frozenset({"subprocess_exec", "subprocess_shell"})
 # Canonical thread forms, plus any ``.run_in_executor(...)``. ``run_in_tracked_thread``
-# is the tracked ``to_thread`` (#1345), so its caller stays an inventoried thread owner.
+# is the tracked ``to_thread`` (#1345) and ``start_tracked_thread`` the tracked
+# ``threading.Thread`` (#1026), so their callers stay inventoried thread owners.
 THREAD_CALLS = frozenset({"threading.Thread", "threading.Timer", "concurrent.futures.ThreadPoolExecutor",
-                          "asyncio.to_thread", "src.utils.background.run_in_tracked_thread"})
+                          "asyncio.to_thread", "src.utils.background.run_in_tracked_thread",
+                          "src.utils.background.start_tracked_thread"})
+# A second application composition (#1026): composing, or running an app's lifespan through a test client.
+COMPOSITION_CALLS = frozenset({"compose_application", "TestClient"})
 # Process-wide hooks: exit handlers and signal handlers, plus any ``.add_signal_handler(...)``.
 PROCESS_HOOK_CALLS = frozenset({"atexit.register", "signal.signal"})
 # Calls inside the lifespan that are plumbing, not steps: logging, paths, files.
@@ -1335,6 +1359,8 @@ class _Scanner(ast.NodeVisitor):
             self._add(f"{function.name}[step={name}]", "lifespan_step")
 
     def visit_Assign(self, node: ast.Assign) -> None:
+        if any(isinstance(target, ast.Attribute) and target.attr == "lifespan_context" for target in node.targets):
+            self._add(self._symbol(), "composition")
         if isinstance(node.value, ast.Call) and _callee_name(node.value.func) == "APIRouter" \
                 and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
             self._add(".".join([*self.scope, node.targets[0].id]), "router")
@@ -1389,6 +1415,8 @@ class _Scanner(ast.NodeVisitor):
             self._add(self._symbol(), "subprocess")
         elif canonical in PROCESS_HOOK_CALLS or name == "add_signal_handler":
             self._add(self._symbol(), "process_hook")
+        elif name in COMPOSITION_CALLS:
+            self._add(self._symbol(), "composition")
         self.generic_visit(node)
 
 
@@ -1414,7 +1442,100 @@ def stale(found: set[tuple[str, str]]) -> list[tuple[str, str]]:
     return sorted(accounted() - found)
 
 
-__all__ = ["EXCLUSIONS", "EXCLUSION_KINDS", "Exclusion", "GAPS", "GAP_OWNERS", "Gap", "OWNERS", "Owner",
-           "PLANNED_SEAMS", "PROCESS_HOOK_CALLS", "PROVIDERS", "SHAPES", "SUBPROCESS_CALLS", "THREAD_CALLS",
-           "accounted", "row_problems", "rows", "scan_lifecycle_shapes", "stale",
-           "unaccounted"]
+# --- Test helpers stay out of runtime code (#1026) --------------------------------
+#
+# A ``test_helper`` row is not a runtime owner only while no runtime code reaches
+# it. The operator benchmark routes once reached the eval harness, whose second
+# composition then replaced the serving backend's provider worker. So:
+#
+# * the top-level symbol of every ``test_helper`` row may be imported by no other
+#   module under ``backend/src``, except an importer listed in ``HELPER_IMPORTERS``;
+# * a module that is a test helper as a whole (``TEST_HELPER_MODULES``) may be
+#   imported only through its listed entry points, and each entry point's first
+#   statement is ``refuse_in_serving_process()`` (``src.evals.offline_proof``),
+#   so it never runs while a runtime composition is live.
+#
+# Imports are read wherever they are written, function-local ones included.
+
+TEST_HELPER_MODULES: Mapping[str, frozenset[str]] = MappingProxyType({
+    "src.evals.harness": frozenset({"run_benchmark_suites"}),
+})
+SERVING_REFUSAL = "refuse_in_serving_process"
+HELPER_IMPORTERS: Mapping[str, tuple[frozenset[str], str]] = MappingProxyType({
+    "src.runtime_plugins.tree_channel:SpawnedTree": (
+        frozenset({"src.runtime_plugins.cli"}), "the cordis probe diagnostic command, its own process"),
+})
+
+
+def helper_symbols() -> dict[str, str]:
+    """``module:Symbol`` of every ``test_helper`` row's top-level symbol, keyed to its row."""
+    found: dict[str, str] = {}
+    for row in EXCLUSIONS:
+        if row.kind == "test_helper":
+            module, _, symbol = row.key.partition(":")
+            found.setdefault(f"{module}:{symbol.split('[', 1)[0].split('.', 1)[0]}", row.key)
+    return found
+
+
+def _imported(tree: ast.AST, module: str, is_package: bool) -> set[tuple[str, str]]:
+    """Every ``(module, name)`` the module imports, anywhere in it; ``name`` is ``*`` for a module import."""
+    found: set[tuple[str, str]] = set()
+    package = module.split(".") if is_package else module.split(".")[:-1]
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            found |= {(alias.name, "*") for alias in node.names}
+        elif isinstance(node, ast.ImportFrom):
+            base = node.module or ""
+            if node.level:
+                parent = package[:len(package) - node.level + 1]
+                base = ".".join([*parent, base] if base else parent)
+            for alias in node.names:
+                found.add((base, alias.name))
+                found.add((f"{base}.{alias.name}", "*"))  # ``from pkg import module``
+    return found
+
+
+def helper_imports(root: Path | None = None) -> list[tuple[str, str]]:
+    """``(importer, module:name)`` for each import of test-helper code that the rules above refuse."""
+    source_root = SRC_ROOT if root is None else Path(root)
+    symbols = helper_symbols()
+    refused: set[tuple[str, str]] = set()
+    for path in sorted(source_root.rglob("*.py")):
+        importer = module_name(path, source_root)
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for module, name in _imported(tree, importer, path.name == "__init__.py"):
+            if module == importer:
+                continue
+            if module in TEST_HELPER_MODULES and name not in TEST_HELPER_MODULES[module]:
+                refused.add((importer, f"{module}:{name}"))
+            key = f"{module}:{name}"
+            if key in symbols and importer not in HELPER_IMPORTERS.get(key, (frozenset(), ""))[0]:
+                refused.add((importer, key))
+    return sorted(refused)
+
+
+def unrefused_entry_points(root: Path | None = None) -> list[str]:
+    """``TEST_HELPER_MODULES`` entry points whose first statement is not ``refuse_in_serving_process()``."""
+    source_root = SRC_ROOT if root is None else Path(root)
+    missing: list[str] = []
+    for module, entries in TEST_HELPER_MODULES.items():
+        path = source_root.parent.joinpath(*module.split(".")).with_suffix(".py")
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        functions = {node.name: node for node in tree.body
+                     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
+        for entry in sorted(entries):
+            body = list(functions[entry].body) if entry in functions else []
+            if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant):
+                body = body[1:]  # the docstring
+            first = body[0] if body else None
+            if not (isinstance(first, ast.Expr) and isinstance(first.value, ast.Call)
+                    and _callee_name(first.value.func) == SERVING_REFUSAL and not first.value.args):
+                missing.append(f"{module}:{entry}")
+    return missing
+
+
+__all__ = ["COMPOSITION_CALLS", "EXCLUSIONS", "EXCLUSION_KINDS", "Exclusion", "GAPS", "GAP_OWNERS", "Gap",
+           "HELPER_IMPORTERS", "OWNERS", "Owner", "PLANNED_SEAMS", "PROCESS_HOOK_CALLS", "PROVIDERS", "SERVING_REFUSAL",
+           "SHAPES", "SUBPROCESS_CALLS", "TEST_HELPER_MODULES", "THREAD_CALLS", "accounted", "helper_imports",
+           "helper_symbols", "row_problems", "rows", "scan_lifecycle_shapes", "stale", "unaccounted",
+           "unrefused_entry_points"]

@@ -16,7 +16,7 @@ import {
   type OutcomeRouteSummary,
   type OutcomeWorkSummary,
 } from "./OutcomeCockpitPanel";
-import type { CockpitGitHubFollowthrough, DeepPaneKey, DeepPaneLoadState, InspectorSelection, ObserverState, OperatorAuthState, OperatorGuardianState, OperatorM8GuardianBrain, PendingApproval } from "./CockpitView";
+import type { CockpitGitHubFollowthrough, DeepPaneKey, DeepPaneLoadState, InspectorSelection, ObserverState, OperatorAuthState, OperatorGuardianState, OperatorM8GuardianBrain, PendingApproval } from "./cockpitViewTypes";
 
 export interface GuardianStateActions {
   cancelGitHubFollowthrough: () => Promise<void>;

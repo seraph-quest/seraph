@@ -230,6 +230,10 @@ class RouteReceipt:
     degradation_codes: tuple[str, ...] = ()
     cost: CostEstimate = field(default_factory=CostEstimate)
     usage: TokenUsage = field(default_factory=TokenUsage)
+    # #1111: the origins of the content the request carried (its context
+    # provenance), in order. Empty on receipts recorded before #1111, which
+    # keep their original hash.
+    content_origins: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         for field_name in (
@@ -256,6 +260,11 @@ class RouteReceipt:
                 safe_code(value, field_name=field_name)
         for code in self.degradation_codes:
             safe_code(code, field_name="degradation_code")
+        object.__setattr__(self, "content_origins", tuple(self.content_origins))
+        if len(self.content_origins) > 8 or len(set(self.content_origins)) != len(self.content_origins):
+            raise ValueError("content origins must be unique and bounded")
+        for origin in self.content_origins:
+            safe_code(origin, field_name="content_origin")
         if self.outcome == "succeeded" and not self.actual_profile_id:
             raise ValueError("successful route receipt requires an actual profile")
         if self.actual_model is not None and len(self.actual_model) > 256:
@@ -265,7 +274,7 @@ class RouteReceipt:
             raise ValueError("route attempt indexes must be unique")
 
     def as_safe_dict(self) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "receipt_id": self.receipt_id,
             "request_id": self.request_id,
             "route_decision_id": self.route_decision_id,
@@ -288,6 +297,10 @@ class RouteReceipt:
             "latency_ms": self.latency_ms,
             "attempts": [attempt.as_safe_dict() for attempt in self.attempts],
         }
+        if self.content_origins:
+            # Only when recorded, so a pre-#1111 receipt's hash is unchanged.
+            payload["content_origins"] = list(self.content_origins)
+        return payload
 
     @property
     def receipt_hash(self) -> str:

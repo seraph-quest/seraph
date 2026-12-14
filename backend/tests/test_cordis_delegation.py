@@ -110,8 +110,8 @@ def _reply(message_id, content):
 
 
 async def _run(turn, agent, task="hello"):
-    turn.attach(agent)
-    return await asyncio.get_running_loop().run_in_executor(None, lambda: agent.run(task))
+    runner = turn.bind(agent)
+    return await asyncio.get_running_loop().run_in_executor(None, lambda: runner.run(task))
 
 
 async def _runs(jobs, kind):

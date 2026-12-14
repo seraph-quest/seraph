@@ -3920,16 +3920,16 @@ class FallbackLiteLLMModel(BaseLiteLLMModel):
         owner stages and consents these bytes; the NEAR sync path verifies
         its sealed binding against the actual final body and target before
         broker admission. The body is the one ``generate`` sends for these
-        messages on the NEAR TEE text slot serving ``strategist_agent``
-        (same temperature and output bound); OpenRouter is never a target.
+        messages on the NEAR TEE text slot serving ``repository_repair``
+        (#1111; same temperature and output bound); OpenRouter is never a target.
         """
-        if (self._runtime_path != "strategist_agent"
+        if (self._runtime_path != "repository_repair"
                 or type(max_tokens) is not int or not 1 <= max_tokens <= 4096):
-            raise PermissionError("fixed governed repository strategist route required")
+            raise PermissionError("fixed governed repository repair route required")
         # The governed text slot serving the route: NEAR TEE or, under
         # ADR-040, the operator's own server (same body, its own target).
-        near_controls = (_near_tee_runtime_controls("strategist_agent")
-            or _own_server_runtime_controls("strategist_agent"))
+        near_controls = (_near_tee_runtime_controls("repository_repair")
+            or _own_server_runtime_controls("repository_repair"))
         if not near_controls:
             from src.model_fabric.near_tee_vertical import repository_repair_route_block
             raise PermissionError(repository_repair_route_block() or "near_tee_slot_unconfigured")

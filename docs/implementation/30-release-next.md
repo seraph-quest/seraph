@@ -30,6 +30,14 @@ rest of its changes.
 
 ### What you will notice
 
+- **Model calls on external content have their own routes ([#1111](https://github.com/seraph-quest/seraph/issues/1111)).**
+  Mail reply drafts, meeting briefs, guardian opportunity checks, Work Board
+  proposals and repository repair no longer appear as `strategist_agent`.
+  Settings → Model → **External content** lists their new routes. A repository
+  code-egress consent granted before the update, but not used yet, is refused
+  before anything is sent, so review the source and consent again. A Work Board
+  proposal that was still being generated during the update needs one retry.
+  See [the guide](./12-current-app-guide.md#external-content-model-routes-1111).
 - **Chat can store Vault secrets again on the Cordis agent loop
   ([#1096](https://github.com/seraph-quest/seraph/issues/1096)).** `store_secret` is no
   longer refused there. Its `value` is replaced by a `[sensitive:…]` placeholder everywhere
@@ -325,6 +333,16 @@ rest of its changes.
   run everything, as do pull requests into `main` and every push to `develop`
   and `main`. Every backend test run checks the list: a test that reads
   `frontend/` or `docs/` without being listed fails and says so.
+
+- **Cordis chat turns run on Seraph's own step executor**
+  ([#1108](https://github.com/seraph-quest/seraph/issues/1108), first slice).
+  On the Cordis agent-loop owner, chat, onboarding and delegated specialist
+  turns no longer call smolagents' `agent.run`: `backend/src/runtime_plugins/step_executor.py`
+  drives each step (model call, sequencer decision, tool calls, approval pause,
+  cancel, max steps) through the turn. Prompts, model route, tools, frames and
+  transcripts are unchanged; a characterization suite compares every model
+  input, stream item and tool execution with smolagents' loop. The legacy owner
+  still runs smolagents' loop until the legacy owner is retired on the workspace.
 
 - **Component kit** ([#1368](https://github.com/seraph-quest/seraph/issues/1368)):
   `frontend/src/components/ui/` holds `Button`, `Field` (`Input`, `Select`,

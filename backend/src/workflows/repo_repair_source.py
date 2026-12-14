@@ -679,7 +679,7 @@ def committed_row_unchanged(row, expected) -> bool:
 def _repository_route_identity(*, required=True):
     """``(profile_id, upstream)`` the iteration's code-egress consent names (#1184).
 
-    The governed text slot serving ``strategist_agent``: the consent names
+    The governed text slot serving ``repository_repair`` (#1111): the consent names
     NEAR (``near_tee``) or the operator's own server (``own_server``,
     ADR-040), which receives the consented source and diagnostics as
     plaintext. None (or a lease error when ``required``) without one.
@@ -705,7 +705,7 @@ def _repository_policy_limits():
     from src.model_fabric.caller_context import canonical_route_spec
     from src.model_fabric.near_tee_vertical import near_tee_vertical_route
     from src.workflows.job_runtime import DurableJobLeaseError
-    if (slot_route := near_tee_vertical_route("strategist_agent")) is not None:
+    if (slot_route := near_tee_vertical_route("repository_repair")) is not None:
         # #1184: the governed text slot (NEAR TEE or, ADR-040, the operator's
         # own server) serves the iteration under its policy.
         from src.model_fabric.configuration import read_model_fabric_configuration
@@ -721,12 +721,12 @@ def _repository_policy_limits():
     if openrouter_retired():
         # No NEAR TEE slot serves the iteration: repository repair has no route.
         raise DurableJobLeaseError("original repository text route unavailable")
-    configured, digest = _policy_for_runtime("strategist_agent")
+    configured, digest = _policy_for_runtime("repository_repair")
     setup = configured.openrouter_setup
     if setup is None:
         raise DurableJobLeaseError("original repository text route unavailable")
     if setup.schema_version == OPENROUTER_SETUP_V2_SCHEMA_VERSION:
-        slot = route_slot_for_task_class(canonical_route_spec("strategist_agent").task_class)
+        slot = route_slot_for_task_class(canonical_route_spec("repository_repair").task_class)
         route = (setup.routes or {}).get(slot)
         if slot != "text" or route is None or not route.enabled:
             raise DurableJobLeaseError("original repository text route unavailable")
@@ -1617,7 +1617,7 @@ async def _prepare_repository_iteration(service, jobs, *, job_id, owner, iterati
             stdout, stderr = prior_diagnostics["stdout"], prior_diagnostics["stderr"]
         candidate = await service.prepare_iteration_egress(iteration_id=iteration,
             source_payload=packet_payload, stdout=stdout, stderr=stderr)
-        kwargs = build_model_kwargs(temperature=0.2, max_tokens=4096, runtime_path="strategist_agent")
+        kwargs = build_model_kwargs(temperature=0.2, max_tokens=4096, runtime_path="repository_repair")
         model = service.model_factory(**kwargs)
         response_format = {"type": "json_schema", "json_schema": {
             "name": "seraph_repo_repair_proposal", "strict": True,
@@ -1928,7 +1928,7 @@ async def repository_source_preview(service, jobs, *, job_id, owner):
                 "source_manifest_sha256": prepared["source_manifest_digest"],
                 "artifact_sha256": prepared["source_packet_artifact_digest"],
                 "selected_files": envelope["source_packet"]["files"], "omissions": []},
-            "egress": {"runtime_path": "strategist_agent", "effective_profile_id": profile_id,
+            "egress": {"runtime_path": "repository_repair", "effective_profile_id": profile_id,
                 "effective_upstream": upstream, "maximum_input_bytes": 65536,
                 "provider_plaintext_disclosure": repository_repair_egress_disclosure(upstream),
                 # #1184: the exact consented NEAR body's output bound (the slot's).
@@ -2207,7 +2207,7 @@ async def grant_repository_iteration_consent(service, jobs, *, job_id, owner, re
             expected_digest=prepared["egress_envelope_digest"]))
         candidate = await source.prepare_iteration_egress(iteration_id=prepared["iteration_id"],
             source_payload=envelope["source_packet"], stdout=envelope["diagnostics"]["stdout"], stderr=envelope["diagnostics"]["stderr"])
-        kwargs = build_model_kwargs(temperature=0.2, max_tokens=4096, runtime_path="strategist_agent")
+        kwargs = build_model_kwargs(temperature=0.2, max_tokens=4096, runtime_path="repository_repair")
         model = source.model_factory(**kwargs)
         finalized = source.finalize_iteration_egress(candidate, model=model, response_format=body["response_format"])
         route_identity = _repository_route_identity(required=False)
@@ -2249,7 +2249,7 @@ async def grant_repository_iteration_consent(service, jobs, *, job_id, owner, re
                 workflow_run_id=job_id, source_packet_id=prepared["source_packet_id"],
                 source_digest=prepared["source_manifest_digest"], source_manifest_digest=prepared["source_manifest_digest"],
                 goal_id=run.goal_id, goal_revision=run.goal_revision, input_digest=run.input_digest,
-                effective_profile_id=request.expected_profile_id, effective_upstream=route_identity[1], runtime_path="strategist_agent",
+                effective_profile_id=request.expected_profile_id, effective_upstream=route_identity[1], runtime_path="repository_repair",
                 iteration_id=prepared["iteration_id"], egress_envelope_schema="seraph.repo_iteration_egress.v1",
                 egress_envelope_artifact_ref=prepared["egress_envelope_artifact_ref"], egress_envelope_sha256=prepared["egress_envelope_digest"],
                 diagnostics_sha256=prepared["diagnostics_digest"], redaction_version=prepared["redaction_version"],
@@ -2367,9 +2367,9 @@ async def run_repository_iteration(service, *, jobs, binding, descriptor, inputs
             _request_body_digest=prepared["request_body_digest"], _request_route_digest=prepared["request_route_digest"],
             _canonical_source=canonical, _seal=_SEAL)
     model = service.model_factory(**build_model_kwargs(temperature=0.2, max_tokens=4096,
-        runtime_path="strategist_agent"))
+        runtime_path="repository_repair"))
     scoped_principal = replace(principal, job_id=ticket.job_id)
-    inference_context = build_canonical_inference_context("strategist_agent", payload=body["messages"],
+    inference_context = build_canonical_inference_context("repository_repair", payload=body["messages"],
         # #1184: exactly the consented NEAR body's output bound.
         output_tokens=int(body["max_tokens"]), timeout_seconds=min(120.0, phase_timeout), principal=scoped_principal,
         session_id=scoped_principal.session_id, job_id=ticket.job_id,
@@ -2382,7 +2382,7 @@ async def run_repository_iteration(service, *, jobs, binding, descriptor, inputs
         with bind_remote_inference_receipt(repository=jobs, job_id=ticket.job_id,
                 owner=run.lease_owner, fencing_token=run.fencing_token, repository_iteration_witness=witness), \
                 bind_repository_iteration_accounting(witness), \
-                bind_near_tee_egress(runtime_path="strategist_agent",
+                bind_near_tee_egress(runtime_path="repository_repair",
                     body_digest=prepared["request_body_digest"], route_digest=prepared["request_route_digest"],
                     refusal_code="repository_iteration_final_transport_changed"):
             # #1184: only the consented exact NEAR body and target may leave.
@@ -2453,7 +2453,7 @@ async def run_repository_iteration(service, *, jobs, binding, descriptor, inputs
             goal_id=run.goal_id, goal_revision=run.goal_revision,
             repository_ref=context["work"].repository_ref,
             base_snapshot_digest=output.base_snapshot_sha256, source_packet_id=prepared["source_packet_id"],
-            source_digest=prepared["source_manifest_digest"], model_runtime_path="strategist_agent",
+            source_digest=prepared["source_manifest_digest"], model_runtime_path="repository_repair",
             model_profile_id=cost.profile_id, model_request_digest=prepared["request_body_digest"],
             model_output_digest=response_digest, model_response_artifact_id=response_ref.removeprefix("workspace-json:"),
             model_response_artifact_sha256=response_digest, patch_artifact_id=patch_ref.removeprefix("workspace-json:"),
@@ -4788,7 +4788,7 @@ def verify_repository_iteration_transport_body(body, *, target, runtime_path) ->
     if witness is None:
         return
     assert_repository_iteration_witness(witness)
-    if (runtime_path != "strategist_agent" or not is_near_tee_target(target)
+    if (runtime_path != "repository_repair" or not is_near_tee_target(target)
             or witness._request_body_digest is None or witness._request_route_digest is None
             or canonical_digest(body) != witness._request_body_digest
             or repository_transport_route_digest(target, runtime_path) != witness._request_route_digest):
@@ -4837,7 +4837,7 @@ def verify_repository_iteration_near_call(call, *, runtime_path) -> None:
     assert_repository_iteration_witness(witness)
     target = own_server_target(profile_id=profile.id, profile_contract_hash=profile.contract_hash,
         model_id=str(body.get("model")), base_url=str(profile.api_base or ""))
-    if (runtime_path != "strategist_agent"
+    if (runtime_path != "repository_repair"
             or witness._request_body_digest is None or witness._request_route_digest is None
             or canonical_digest(body) != witness._request_body_digest
             or repository_transport_route_digest(target, runtime_path) != witness._request_route_digest):

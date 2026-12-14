@@ -263,7 +263,7 @@ def _reservation_negative(row, native, state):
     return InferenceCostReservation(operation_id="negative:"+row.id, deployment_id="negative",
         job_id=row.job_id, owner_id=row.owner_principal_id, goal_id=row.goal_id,
         goal_revision=row.goal_revision, payload_digest="0"*64, policy_digest="0"*64,
-        runtime_path="strategist_agent", profile_id="negative", period_id="negative",
+        runtime_path="guardian_opportunity_assessment", profile_id="negative", period_id="negative",
         settings_revision=1, ceiling_microusd=1, bound_microusd=1, sequence=1,
         priority=2, deadline_at=datetime.now(timezone.utc)+timedelta(minutes=1),
         state=state, job_fencing_token=native["lease"]["fencing_token"])

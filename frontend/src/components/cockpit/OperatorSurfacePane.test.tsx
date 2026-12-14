@@ -9,6 +9,7 @@ import {
   type OperatorSurfacePaneProps,
   type OperatorSurfaceState,
 } from "./OperatorSurfacePane";
+import { normalizeOperatorBenchmarkProof } from "./operatorBenchmarkModel";
 
 function surfaceState(): OperatorSurfaceState {
   return {
@@ -194,5 +195,62 @@ describe("useOperatorSurfaceState", () => {
     expect(result.current).toBe(initial);
     expect(initial.operatorControlPlane).toBeNull();
     expect(initial.browserWorkbenchCapture).toBe("extract");
+  });
+});
+
+describe("OperatorSurfacePane benchmark proof (#1026)", () => {
+  const command = "cd backend && uv run python -m src.evals.harness --benchmark-suite <suite>";
+  // The shape /api/operator/benchmark-proof returns while the app is running (backend/src/api/operator.py).
+  const offlinePayload = {
+    summary: {
+      suite_count: 2,
+      scenario_count: 5,
+      benchmark_posture: "benchmark_proof_offline_only",
+      operator_status: "benchmark_proof_offline_only",
+      remaining_gap: "benchmark_suites_run_offline",
+      governed_improvement_status: "benchmark_proof_offline_only",
+      reason: "benchmark_proof_offline_only",
+      recovery: `Benchmarks run offline, not inside the running app (they would replace its runtime state). Run: ${command}`,
+    },
+    suites: [],
+    governed_improvement: {
+      target_count: 0,
+      target_types: [],
+      gate_policy: {
+        min_review_ready_score: 0.7,
+        min_strong_score: 0.9,
+        requires_human_review: true,
+        blocks_on_constraint_failure: true,
+        required_benchmark_suites: ["trust_boundary_and_safety_receipts"],
+        proof_contract: "deterministic_benchmark_suites_plus_review_receipts",
+      },
+      required_suite_count: 1,
+      summary: null,
+      failure_report: [],
+      policy: null,
+      latest_run: null,
+      recent_receipts: [],
+    },
+  };
+
+  it("shows how to run the benchmarks offline when the running app does not run them", () => {
+    const proof = normalizeOperatorBenchmarkProof(offlinePayload);
+    expect(proof?.summary.reason).toBe("benchmark_proof_offline_only");
+    render(<OperatorSurfacePane {...paneProps((pane: string) => `state ${pane}`)} operatorBenchmarkProof={proof} />);
+    const benchmark = within(screen.getByRole("region", { name: "Benchmark proof" }));
+    const note = benchmark.getByRole("note");
+    expect(note).toHaveTextContent("Benchmarks run offline");
+    expect(note).toHaveTextContent(`Run: ${command}`);
+  });
+
+  it("shows no offline note for a payload without one", () => {
+    const summary: Record<string, unknown> = { ...offlinePayload.summary };
+    delete summary.reason;
+    delete summary.recovery;
+    const proof = normalizeOperatorBenchmarkProof({ ...offlinePayload, summary });
+    expect(proof?.summary.recovery).toBeUndefined();
+    render(<OperatorSurfacePane {...paneProps((pane: string) => `state ${pane}`)} operatorBenchmarkProof={proof} />);
+    const benchmark = within(screen.getByRole("region", { name: "Benchmark proof" }));
+    expect(benchmark.queryByRole("note")).not.toBeInTheDocument();
   });
 });

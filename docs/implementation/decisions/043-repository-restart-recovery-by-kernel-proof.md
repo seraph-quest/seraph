@@ -9,7 +9,7 @@ title: "ADR-043: Repository restart recovery by kernel proof"
 
 **Tracked work:** [#1063](https://github.com/seraph-quest/seraph/issues/1063) (split from #1009). Delivery is eight small pull requests; the checklist lives on the issue.
 
-**Decision class:** Amending decision. On adoption it supersedes, for restart recovery only, ADR-032's clock-based acceptance (durability attestation, wall and monotonic cutoffs as evidence), its same-boot host binding, and its recovery commitment as a recovery prerequisite. ADR-030's bounds, Stop semantics and partial-result rules, ADR-032's v4 grammar for live admissions, and every existing limit stay in force unchanged.
+**Decision class:** Amending decision. On adoption it supersedes, for restart recovery only, ADR-032's clock-based acceptance (the `durability.json` attestation, whose observations are clock readings taken after the fact), its same-boot host binding, and its recovery commitment as a recovery prerequisite. ADR-030's bounds, Stop semantics and partial-result rules, ADR-032's v4 grammar for live admissions, and every existing limit stay in force unchanged.
 
 ## Context
 
@@ -71,7 +71,7 @@ The producer writes a signed, write-once `dispatch.json` over `{registration_dig
 
 ### Clock-free completion verification for restart
 
-`verify_completion_for_restart` keeps every identity, signature, output-digest and directory-identity check of `verify_completion` and drops the wall and monotonic comparisons and the `durability.json` requirement. The live path and its checks are unchanged. A late but valid result is evidence of what happened; the existing limits still Stop the Root, so a late result never yields success.
+`verify_completion_for_restart` keeps every check of `verify_completion`: identity, signature, output digests, directory identity, and the signed body's own finished-before-deadline values (they compare values recorded inside the signed body, never the current time, and a real producer refuses to sign a late body). It also binds the registration's admission and ready digests. It drops only the `durability.json` requirement. The live path and its checks are unchanged. A valid result found after a cutoff or after a reboot is evidence of what happened; the existing limits still Stop the Root, so it never yields success after a limit.
 
 ### Classification of an orphaned iteration
 
@@ -122,7 +122,7 @@ Decided by the lead on 2026-12-14 on the design's recommendations. The operator 
 | --- | --- |
 | D1 | Any current authenticated session of the owning principal may run the two closing actions on boot orphans after the original session has expired. New execution keeps the existing session-bound approval. |
 | D2 | Unsandboxed commands whose producer died without a completion keep the lane and Task held until a reboot proves death. No operator "I checked" override in #1063. |
-| D3 | A valid result found after restart is adopted as evidence even if it finished after the cutoff or is found after a reboot. The existing limits then Stop the Root, so a late result never yields success. |
+| D3 | A valid result found after restart is adopted as evidence even if it is found after the cutoff or after a reboot (its signed body still has to show it finished before its own recorded deadlines). The existing limits then Stop the Root, so a late discovery never yields success. |
 | D4 | An approval consumed with no command run closes the iteration without a result (Stop-only). It is never re-executed under the consumed approval; the retry is a new task. |
 | D5 | Downtime counts against the 900 s bound and the cutoff. No authority or budget is renewed. |
 | D6 | The boot reconciler performs closing effects (adopt, remove the worktree, hand back the lane, complete requested Stops) without a click, as `close_expired_repository_roots` already does. |
@@ -140,5 +140,5 @@ Decided by the lead on 2026-12-14 on the design's recommendations. The operator 
 ## Verification
 
 - Slice 1: `backend/tests/test_process_gone.py` exercises each proof against real child processes (lane holder alive; killed and reaped gives `lane_released` with the lane kept; wrong recorded start gives `pid_start_mismatch`; injected boot gives `boot_changed`; replaced lock inode gives `Unproven`; `ESRCH` counts only in the recorded namespace; a zombie gives `pid_exited`; `watch_exit` resolves on a real kill) and checks that the classifier takes no clock input.
-- Slice 2: dispatch marker present at the first command message, absent when the parent closes before the acknowledgement; the restart verifier accepts a late completion without `durability.json` and rejects signature, digest, directory-identity and registration tampering; existing live-path assertions unchanged.
+- Slice 2: dispatch marker present at the first command message, absent when the parent closes before the acknowledgement; the restart verifier accepts a completion without `durability.json`, still refuses a body signed after its own cutoffs, and rejects signature, digest, directory-identity, admission and registration tampering; a planted marker stops the producer before any command and a wrong `dispatch_marker` value is refused before READY; existing live-path assertions unchanged.
 - Adoption to Accepted needs the managed crash/restart receipt of slice 8.

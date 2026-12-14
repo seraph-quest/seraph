@@ -20,6 +20,16 @@ BASE_URL = f"http://{HOST}:{PORT}/v1"
 MODEL = "literal-planner-fixture"
 
 
+class _Reply(httpx.AsyncByteStream):
+    """A one-shot streamed reply, read the way the own-server adapter reads a server."""
+
+    def __init__(self, body):
+        self.body = body
+
+    async def __aiter__(self):
+        yield self.body
+
+
 async def prepare_own_server_planner(sessions, workspace, monkeypatch, owner, plan):
     """Return ``(GeneralTaskPlanner(), state)``; ``state["content"]`` is the reply and
     ``state["contacts"]`` receives each request body before the reply is read."""
@@ -44,9 +54,10 @@ async def prepare_own_server_planner(sessions, workspace, monkeypatch, owner, pl
             request.url.raw_path.decode()) == ("POST", "http", ADDRESS, PORT, "/v1/chat/completions"), str(request.url)
         assert request.headers["host"] == f"{HOST}:{PORT}"
         state["contacts"].append(json.loads(request.content))
-        return httpx.Response(200, json={"id": "gen-functional-proposal", "model": MODEL,
+        reply = json.dumps({"id": "gen-functional-proposal", "model": MODEL,
             "choices": [{"index": 0, "finish_reason": "stop",
-                "message": {"role": "assistant", "content": state["content"]}}]})
+                "message": {"role": "assistant", "content": state["content"]}}]}).encode()
+        return httpx.Response(200, headers={"content-type": "application/json"}, stream=_Reply(reply))
 
     async def resolve(host, port):
         assert (host, port) == (HOST, PORT), f"unexpected lookup {host}:{port}"

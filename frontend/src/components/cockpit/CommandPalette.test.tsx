@@ -175,4 +175,25 @@ describe("CommandPalette", () => {
     expect(screen.getByText("Runbook 39")).toBeInTheDocument();
     expect(screen.queryByText("Runbook 40")).not.toBeInTheDocument();
   });
+
+  it("lists Coach records above the capability rows and opens the picked record", () => {
+    const onOpenCoachRecord = vi.fn();
+    const coachRecords = [{
+      id: "coach-1", title: "Test assumptions", confirmed: 1, type: "principle", status: "active",
+      data: "{}", thread_id: null, due_at: null, created_at: 1700000000000, updated_at: 1700000000000,
+    }] as unknown as NonNullable<CommandPaletteProps["coachRecords"]>;
+    render(<CommandPalette {...paletteProps({ query: "test", coachRecords, onOpenCoachRecord })} />);
+
+    expect(screen.getByText("Test assumptions")).toBeTruthy();
+    expect(screen.getByText("Coach record")).toBeTruthy();
+    expect(screen.queryByText("No matching capabilities or repair actions.")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Open record" }));
+    expect(onOpenCoachRecord).toHaveBeenCalledWith("coach-1");
+  });
+
+  it("keeps the empty state when there are no Coach records either", () => {
+    render(<CommandPalette {...paletteProps({ query: "nothing", coachRecords: [] })} />);
+    expect(screen.getByText("No matching capabilities or repair actions.")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Open record" })).toBeNull();
+  });
 });

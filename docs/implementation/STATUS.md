@@ -1253,16 +1253,16 @@ See the
 
 **Connector SDK seam** from
 [#1309](https://github.com/seraph-quest/seraph/issues/1309) (ADR-036 §5) is
-**Partial** (slices 1 to 5 of 7). One optional `seraph-capabilities` owner row,
+**Partial** (slices 1 to 6 of 7). Partial because no native connector
+provider is reviewed yet and the migration of the existing connectors (slice
+7) is Planned. One optional `seraph-capabilities` owner row,
 `seraph.connectors.v1` (additive optional-domain rule, last in the optional
 order), a readiness-only `required: false` Cordis plugin whose closed config
 maps reviewed connector ids to manifest digests, the closed
 `seraph-connector-manifest.v1` validator, the composition refusals
 (`connector_manifest_missing`, `connector_manifest_invalid`,
 `connector_manifest_changed`, and the patch-row refusal for a connector with no
-reviewed manifest) and a secret-free `connectors` dump block. Partial because no
-connector provider is reviewed yet: the seam admits no work, gates no route and
-nothing changes for the operator. Slice 2 adds the `ConnectorConnection` table
+reviewed manifest) and a secret-free `connectors` dump block. Slice 2 adds the `ConnectorConnection` table
 (vault references only), the provider-scoped credential handle (manifest
 egress hosts only; re-checks the connection and reads the credential in one
 transaction before each call), PKCE connect with no timer on the login, and
@@ -1287,8 +1287,17 @@ exact payload the card showed, an operator "check again" readback or audited
 "it was / wasn't sent" verdict for an unknown send (never a resend), plain
 "Not sent." lines, stopping a running read before its next call, and
 manifest `target_fields` that bind a send's target to the grant. Proven on
-fakes only; no provider is reviewed, so the card list is empty and nothing
-changes for the operator yet. Moving Gmail, Calendar, GitHub and Forgejo
+fakes only, including a send that ends `not_sent` when the provider refuses
+the token refresh at dispatch. Slice 6 adds the MCP-backed connector card: an
+installed MCP server shows in Settings → Accounts with a generated
+`provider_kind: mcp` manifest (no egress, scopes or readback; a tool the pack
+does not classify is a send that asks every time). Installing it writes the
+server entry off with an empty allow list and nothing else: no grant,
+approval or vault row and no change to the agent's tools. Turning it on and
+choosing tools go through the existing MCP manager, and every call stays on
+the external-adapters seam with its approvals and audit. The generic SDK
+card list stays empty until a native provider is reviewed (Slack #1310,
+Microsoft 365 #1311). Moving Gmail, Calendar, GitHub and Forgejo
 onto the SDK is **Planned**: the written plan (steps M1 to M5) is the
 [connector SDK migration plan](./connector-sdk-migration-plan.md), carried out in [#1553](https://github.com/seraph-quest/seraph/issues/1553). See the
 [guide section](./12-current-app-guide.md#connector-sdk-seam-1309).

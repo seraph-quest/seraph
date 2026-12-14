@@ -3953,6 +3953,59 @@ the operator until one is (Slack is #1310).
   profile row that turned it off, **Stop the read in progress** and
   **Disconnect**.
 
+Slice 6 adds the MCP-backed connector card (design §5). The card is a view of
+an installed MCP server, not a new path: its tools still run only through the
+external-adapters seam (`seraph.external-adapters.v1`) with its endpoint
+policy, approvals, secret-ref wrapper and audit.
+
+- **Generated manifest:** `src/connectors/mcp_cards.py` generates a
+  `provider_kind: mcp` manifest from the server's config entry and the tools
+  it listed, and the closed validator checks it. An MCP manifest has its own
+  shape: no egress (the endpoint policy owns the server's host, so a local or
+  stdio-style server needs no egress rule), one `mcp_server` auth method with
+  no scopes and no provider revoke, the data class `external_tool_data` only
+  (a native manifest may not name it), and one capability per tool: `read`,
+  or `send` with `effect: external_write` and `approval: ask_every_time`. It
+  claims no readback, target field or grant selector. A tool is a `read` only
+  when the installed pack says so (`tool_kinds` in the server entry); any
+  other tool is a `send` (design question 13). Tool names map to distinct
+  capability ids (`mcp_<server>.<tool>`, a numeric suffix on a clash); a name
+  longer than 128 characters or with a control, format (bidi) or separator
+  character is left off the card and can never be allowed. Server and tool
+  descriptions and input schemas never reach the card or the manifest. The
+  manifest is not a reviewed provider: it is never in `CONNECTOR_PROVIDERS`,
+  the composition profile or the connectors seam.
+- **Routes:** `GET /api/connectors/mcp` lists one card per installed server.
+  `POST /api/connectors/mcp` installs a server (name and URL only, after the
+  MCP endpoint policy) turned off with an empty allow list: no grant,
+  approval or vault row, no connection and no change to the agent's tools.
+  `POST /api/connectors/mcp/{name}/turn-on` connects through
+  `MCPManager.connect` (its own seam admission) and allows nothing;
+  `.../tools` replaces the allow list with tools the card shows;
+  `.../check-again` reconnects. Each change is recorded as an
+  `mcp_connector_card` integration event. A server its package manages
+  answers `mcp_server_packaged` and is changed through its package.
+- **Allow list:** a server with `allowed_tools` in its entry (every server
+  installed or turned on through the card) exposes only those tools to the
+  agent, specialists, workflows and WorkBoard (`MCPManager.get_server_tools`
+  and `get_tools`). A send among them asks every time, whatever the approval
+  mode (`ApprovalTool` reads the server's current entry at call time). A
+  server without the key keeps every tool and its approval behaviour, as
+  before.
+- **Card** (`McpConnectorCard.tsx`): "Installed. It can't do anything until you
+  allow it." / **Turn on**; "Connected. No tools allowed yet." / **Choose
+  tools**; "2 tools allowed. Sends always ask you first." / **Change** (for a
+  server the card does not manage: "Sends ask you first when approvals are
+  on."); "The server isn't answering. Nothing was sent." / **Check again**.
+  Choosing lists every tool with "reads" or "can send or change things; asks
+  you every time". A packaged server's card has no button. Details (closed)
+  says the tools run only through the MCP settings, approvals and audit log,
+  names the managing package, and counts the tools listed and allowed.
+
+The migration of Gmail, Calendar, GitHub and Forgejo onto the SDK is
+**Planned**; the written plan is the
+[connector SDK migration plan](./connector-sdk-migration-plan.md).
+
 ### Scheduler and dispatcher lifecycle (#1025)
 
 Two runtime domains own a lifecycle, not a store: `seraph.scheduler.v1` (the

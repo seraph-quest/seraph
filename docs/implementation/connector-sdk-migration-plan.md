@@ -1,4 +1,5 @@
 ---
+slug: /connector-sdk-migration-plan
 title: Connector SDK Migration Plan
 ---
 

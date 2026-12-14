@@ -3,14 +3,14 @@
 smolagents turns every tool exception into an observation. These tests drive
 Seraph's real ``ToolCallingAgent`` through the production chat transports and
 agent factory, with the real ``FallbackLiteLLMModel`` canonical preflight and
-route selection. Only the governed OpenRouter transport (the owned boundary
-below the model), the proof store and admission bookkeeping are scripted, so
-no provider is contacted and nothing is spent.
+route selection. The chat slot is the operator's own server (ADR-040); only
+that server (an ``httpx.MockTransport`` behind its pinned address) and the
+admission bookkeeping are scripted, so no provider is contacted and nothing
+is spent. (OpenRouter, the earlier vehicle, is retired: #1484.)
 """
 from __future__ import annotations
 
 import json
-import time
 from contextlib import ExitStack
 from typing import Any
 from unittest.mock import patch
@@ -24,10 +24,10 @@ from config.settings import settings
 from src.agent.exceptions import AgentControlFlowInterrupt, ClarificationRequired
 from src.agent.tool_calling_agent import ToolCallingAgent
 from src.approval.exceptions import ApprovalRequired
-from src.security.trust_contract import AuthorityGrant, EgressClass, PrincipalType, TrustPrincipal
+from src.security.trust_contract import AuthorityGrant, PrincipalType, TrustPrincipal
 from tests.support.http_clients import client_with_transport
 
-# ADR-035: drives the real agent loop over the scripted governed OpenRouter transport; retired chat denial is covered in test_openrouter_retirement.py
+# Drives the real agent loop over the scripted own-server text slot; retired chat denial is covered in test_openrouter_retirement.py
 pytestmark = pytest.mark.usefixtures("db")
 
 PRINCIPAL = TrustPrincipal(principal_id="operator:test", principal_type=PrincipalType.OPERATOR,
@@ -48,11 +48,11 @@ def _is_observation(message: dict) -> bool:
 class ScriptedProvider:
     """The provider behind the governed transport's own HTTP client.
 
-    Requests leave ``_governed_openai_chat_completion`` exactly as they would
-    for OpenRouter; an ``httpx.MockTransport`` answers them, so the real
+    Requests leave the own-server adapter exactly as they would for the
+    operator's server; an ``httpx.MockTransport`` answers them, so the real
     request serialization and response parsing both run. One tool call per
     turn: ``tool`` until the run has an observation for it, then
-    ``final_answer``.
+    ``final_answer``. A request without tools (a plain caller) gets text.
     """
 
     def __init__(self, tool: str, arguments: dict[str, Any]):
@@ -60,93 +60,118 @@ class ScriptedProvider:
         self.bodies: list[dict] = []
 
     def handle(self, request: httpx.Request) -> httpx.Response:
-        assert request.url.host == "openrouter.ai", request.url
+        assert (request.method, request.url.host, request.url.port, request.url.raw_path.decode()) == (
+            "POST", OWN_ADDRESS, OWN_PORT, "/v1/chat/completions"), request.url
+        assert request.headers["host"] == f"{OWN_HOST}:{OWN_PORT}"
         body = json.loads(request.content)
         self.bodies.append(body)
+        if not body.get("tools"):
+            return self._reply({"id": f"gen-{len(self.bodies)}", "object": "chat.completion",
+                "model": body["model"], "choices": [{"index": 0, "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": "plain reply"}}]})
         observed = any(_is_observation(message) for message in body["messages"])
         name, arguments = ("final_answer", {"answer": "done"}) if observed else (self.tool, self.arguments)
         call = {"id": f"call-{len(self.bodies)}", "type": "function",
                 "function": {"name": name, "arguments": json.dumps(arguments)}}
-        return httpx.Response(200, json={
+        return self._reply({
             "id": f"gen-{len(self.bodies)}", "object": "chat.completion", "model": body["model"],
             "choices": [{"index": 0, "finish_reason": "tool_calls",
                          "message": {"role": "assistant", "content": None, "tool_calls": [call]}}],
-            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15, "cost": 0.000001}})
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}})
+
+    @staticmethod
+    def _reply(payload: dict) -> httpx.Response:
+        return httpx.Response(200, headers={"content-type": "application/json"},
+                              stream=_OneShot(json.dumps(payload).encode()))
+
+    async def resolve(self, host, port):
+        assert (host, port) == (OWN_HOST, OWN_PORT), f"unexpected lookup {host}:{port}"
+        return [OWN_ADDRESS]
 
     def offered_tools(self) -> set[str]:
         return {tool["function"]["name"] for tool in self.bodies[0].get("tools", [])}
 
 
-def _openrouter_route():
-    from src.model_fabric import candidate_from_profile
-    from src.model_fabric.configuration import (
-        OPENROUTER_SETUP_V2_SCHEMA_VERSION, OpenRouterRoute, OpenRouterSetup, openrouter_profiles_for_setup,
-    )
-    from src.model_fabric.proofs import build_model_route_proof
-    route = OpenRouterRoute(model_id="openrouter/anthropic/claude-sonnet-4", enabled=True,
-                            capabilities=("text", "tool_use", "structured_output", "streaming"),
-                            allowed_upstreams=("anthropic",), temperature=0.7, max_output_tokens=4096,
-                            timeout_seconds=120.0, zero_data_retention=False, request_cost_bound_microusd=50_000)
-    setup = OpenRouterSetup(schema_version=OPENROUTER_SETUP_V2_SCHEMA_VERSION,
-                            routes={"text": route, "vision": None, "embedding": None}, purpose_consents={},
-                            egress_class=EgressClass.CLOUD_ALLOWED_FULL, cloud_egress_acknowledged=True,
-                            spend_ceiling_microusd=5_000_000)
-    (profile,) = openrouter_profiles_for_setup(setup)
-    candidate, now = candidate_from_profile(profile), time.time()
-    values = {capability: "supported" for capability in profile.capabilities}
-    values.update({"health": "healthy", "latency_ms": 900})
-    proofs = {capability: build_model_route_proof(
-        profile=profile, endpoint_class=candidate.endpoint_class, adapter=candidate.adapter,
-        capability=capability, canary_version="seraph.manual-canary.v1", outcome="passed",
-        checked_at=now - 60, expires_at=now + 86_000, probe_receipt_id=f"probe-{capability}",
-        probe_receipt_hash="c" * 64, proven_value=value) for capability, value in values.items()}
-    return setup, profile, proofs
+class _OneShot(httpx.AsyncByteStream):
+    def __init__(self, body: bytes):
+        self.body = body
+
+    async def __aiter__(self):
+        yield self.body
+
+
+OWN_HOST = "agent.tail1234.ts.net"
+OWN_PORT = 18081
+OWN_ADDRESS = "100.101.102.105"
+OWN_BASE_URL = f"http://{OWN_HOST}:{OWN_PORT}/v1"
+OWN_MODEL = "agent-loop-fixture"
+
+
+def _write_own_server_text_slot(tmp_path, monkeypatch) -> None:
+    """A ready, consented, keyless own-server text slot in this test's own workspace; no contact."""
+    from pathlib import Path
+    from src.model_fabric.configuration import (ModelFabricConfiguration, OwnServerEndpoint, OwnServerSetup,
+        OwnServerSlot, write_model_fabric_configuration, write_own_server_endpoint)
+    from src.workspace.production import ProductionWorkspace, prepare_lifecycle_directory
+    workspace = Path(tmp_path) / "workspace"
+    workspace.mkdir()
+    monkeypatch.setattr(settings, "workspace_dir", str(workspace))
+    # The soul module binds its file path at import; follow the moved workspace.
+    monkeypatch.setattr("src.memory.soul._soul_path", str(workspace / settings.soul_file))
+    monkeypatch.setenv("SERAPH_WORKSPACE_LIFECYCLE_PATH", str(Path(tmp_path) / "deployment-lifecycle"))
+    prepare_lifecycle_directory(ProductionWorkspace(host_root=workspace))
+    write_own_server_endpoint(OwnServerEndpoint(base_url=OWN_BASE_URL, scheme="http", host=OWN_HOST, port=OWN_PORT,
+        path="/v1", addresses=(OWN_ADDRESS,), checked_at="2026-12-09T00:00:00+00:00", revision=1,
+        models=(OWN_MODEL,), last_revision=1))
+    write_model_fabric_configuration(ModelFabricConfiguration(status="ready", egress_revision=2,
+        own_server=OwnServerSetup(base_url=OWN_BASE_URL, slot_providers={"text": "own_server"},
+            endpoint_revision_floor=1, slots={"text": OwnServerSlot(model_id=OWN_MODEL, max_input_tokens=131072,
+                max_output_tokens=4096, enabled=True, timeout_seconds=120.0,
+                purpose_consent_revision=2, consent_endpoint_revision=1)})))
+
+
+def _agent_model(*, flatten: bool = False):
+    from src import llm_runtime
+    return llm_runtime.FallbackLiteLLMModel(model_id=OWN_MODEL, api_base=OWN_BASE_URL, api_key=None,
+                                            runtime_path="chat_agent", max_tokens=512,
+                                            flatten_messages_as_text=flatten)
 
 
 @pytest.fixture
-def scripted_chat_model(monkeypatch):
-    """The production chat agent with a real model whose provider is scripted."""
+def scripted_chat_model(monkeypatch, tmp_path):
+    """The production chat agent with a real model whose own server is scripted."""
     from src import llm_runtime
-    from src.model_fabric.configuration import openrouter_policy_for_setup
-    from src.model_fabric.repository import model_fabric_repository
+    from src.model_fabric import own_server_endpoint
+    from src.model_fabric.near_tee_vertical import near_tee_vertical_route
 
-    setup, profile, proofs = _openrouter_route()
-    monkeypatch.setattr(settings, "openrouter_api_key", "fixture-openrouter-key")
+    _write_own_server_text_slot(tmp_path, monkeypatch)
+    route = near_tee_vertical_route("chat_agent")
+    assert route is not None and route.provider_kind == "own_server", route
     monkeypatch.setattr("src.api.chat.should_use_direct_local_chat", lambda *a, **k: False)
     monkeypatch.setattr("src.api.ws.should_use_direct_local_chat", lambda *a, **k: False, raising=False)
     monkeypatch.setattr("src.api.chat.get_current_trust_principal", lambda: PRINCIPAL)
 
     def model(**_kwargs):
-        return llm_runtime.FallbackLiteLLMModel(model_id=profile.routing_model, api_base=profile.api_base,
-                                                api_key="fixture-openrouter-key", runtime_profile=profile.id,
-                                                runtime_path="chat_agent", max_tokens=512)
-
-    async def latest_capability_proof(*, capability, **_kwargs):
-        return proofs.get(capability)
+        return _agent_model()
 
     providers: list[ScriptedProvider] = []
 
-    real_client = httpx.Client
+    real_client = httpx.AsyncClient
 
     def script(tool: str, arguments: dict[str, Any]) -> ScriptedProvider:
         provider = ScriptedProvider(tool, arguments)
         providers.append(provider)
 
-        client = client_with_transport(lambda: httpx.MockTransport(provider.handle), base=real_client, replace=True)
-        # Only the governed transport builds a synchronous httpx.Client here.
-        stack.enter_context(patch.object(httpx, "Client", client))
+        client = client_with_transport(lambda: httpx.MockTransport(provider.handle), base=real_client)
+        # The own-server adapter builds its own httpx.AsyncClient and resolves the pinned name.
+        stack.enter_context(patch.object(httpx, "AsyncClient", client))
+        stack.enter_context(patch.object(own_server_endpoint, "system_resolver", provider.resolve))
         return provider
 
     with ExitStack() as stack:
         for target in (
             patch("src.agent.factory.get_model", side_effect=model),
-            patch.object(llm_runtime, "provider_profiles", return_value={profile.id: profile}),
-            patch.object(llm_runtime, "_fallback_targets", return_value=[]),
-            patch("src.model_fabric.caller_context.effective_workload_policy",
-                  return_value=openrouter_policy_for_setup(setup, "chat_agent")),
-            patch.object(model_fabric_repository, "latest_capability_proof", side_effect=latest_capability_proof),
             patch.object(llm_runtime, "_execute_sync_with_gpu_admission", side_effect=lambda **kw: kw["operation"]()),
-            patch.object(llm_runtime, "_new_route_receipt_session", return_value=None),
             patch.object(llm_runtime, "_can_log_request", return_value=False),
         ):
             stack.enter_context(target)
@@ -666,15 +691,11 @@ def test_agent_memory_matches_litellm_including_flatten_models(flatten):
 def test_plain_string_generate_on_a_flatten_model_sends_the_legacy_body(scripted_chat_model, monkeypatch):
     """A direct caller (mail reply, calendar) on a flatten route: unchanged body, no exception."""
     from src import llm_runtime
-    _setup, profile, _proofs = _openrouter_route()
     principal = TrustPrincipal(principal_id="operator:test", principal_type=PrincipalType.OPERATOR,
                                grants=(AuthorityGrant.MODEL_INFERENCE,), session_id="session-1107")
     monkeypatch.setattr(llm_runtime, "get_current_trust_principal", lambda: principal)
     provider = scripted_chat_model("final_answer", {"answer": "ignored"})
-    model = llm_runtime.FallbackLiteLLMModel(model_id=profile.routing_model, api_base=profile.api_base,
-                                             api_key="fixture-openrouter-key", runtime_profile=profile.id,
-                                             runtime_path="chat_agent", max_tokens=512,
-                                             flatten_messages_as_text=True)
+    model = _agent_model(flatten=True)
     messages = [{"role": "system", "content": "You draft replies."}, {"role": "user", "content": "Reply to Ann."}]
     model.generate(messages)
     assert provider.bodies[0]["messages"] == messages

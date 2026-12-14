@@ -20,7 +20,7 @@ async def copied_evidence_fixture(task_runtime, monkeypatch, *, delegate_input_m
     from src.work_board.review import complete_review
     from src.db.models import WorkBoardAttempt, WorkBoardTask, WorkflowRunState
     from tests.test_general_task_native_guard import running_task
-    from tests.general_task_test_transport import prepare_literal_planner
+    from tests.general_task_own_server_transport import prepare_own_server_planner
     from src.auth.service import authenticate_session
     sessions, workspace = task_runtime
     monkeypatch.setattr(settings, "use_delegation", True)
@@ -74,7 +74,7 @@ async def copied_evidence_fixture(task_runtime, monkeypatch, *, delegate_input_m
     plan = PlanSpec(revision=1,steps=[{"step_id":"write","tool_id":"write_file",
         "input":{"file_path":"copied-result.txt","content":{"from_evidence":reference,
             "pointer":"/output/content"}},"output_contract":by_id["write_file"].output_schema}])
-    planner, transport = await prepare_literal_planner(sessions,workspace,monkeypatch,owner,plan)
+    planner, transport = await prepare_own_server_planner(sessions,workspace,monkeypatch,owner,plan)
     service.planner = planner
     return sessions, workspace, owner, dispatcher, service, envelope, original, reference, plan, planner, transport
 

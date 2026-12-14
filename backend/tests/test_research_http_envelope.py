@@ -63,7 +63,8 @@ def intercept_near(monkeypatch, stream, *, status=200, headers=None):
         assert http_request.headers["accept-encoding"] == "identity"
         if str(http_request.url) == NEAR_BILLING:
             identity = json.loads(http_request.content)["requestIds"][0]
-            return httpx.Response(200, json={"requests": [{"requestId": identity, "costNanoUsd": 2_000}]})
+            return httpx.Response(200, stream=ResponseStream(json.dumps(
+                {"requests": [{"requestId": identity, "costNanoUsd": 2_000}]}).encode()))
         assert str(http_request.url) == NEAR_COMPLETIONS
         calls.append(http_request)
         return httpx.Response(status, headers=headers, stream=stream)

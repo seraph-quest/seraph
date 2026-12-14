@@ -112,8 +112,8 @@ def _run_async(coro):
             result["error"] = exc
 
     # A tracked thread (#1026), run in a copy of the caller's context: a bridge
-    # that outlives the bound below is still joined by the shutdown, so its
-    # event loop never runs past the engine's disposal.
+    # that outlives the bound below is still joined by the shutdown within its
+    # liveness bound, and reported by name if it is still running then.
     thread = start_tracked_thread(runner, name="workflow-async-bridge")
     # A synchronous tool can be called from an async request loop.  Keep the
     # compatibility bridge bounded so a stuck DB operation cannot pin the

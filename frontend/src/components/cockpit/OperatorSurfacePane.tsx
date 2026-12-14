@@ -2248,6 +2248,10 @@ export const OperatorSurfacePane = memo(function OperatorSurfacePane({
           </div>
           {operatorBenchmarkProof ? (
             <>
+              {operatorBenchmarkProof.summary.recovery ? (
+                // #1026: the running app does not run benchmarks; say how to run them offline.
+                <div className="cockpit-operator-note" role="note">{operatorBenchmarkProof.summary.recovery}</div>
+              ) : null}
               <div className="cockpit-sublist-item">
                 {[
                   operatorBenchmarkProof.summary.operator_status.replace(/_/g, " "),

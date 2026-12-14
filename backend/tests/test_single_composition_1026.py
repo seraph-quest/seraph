@@ -114,3 +114,53 @@ async def test_a_second_composition_is_refused_and_changes_nothing(client, monke
         assert second.state.composition is None and not hasattr(second.state, "provider_worker")
         assert (await client.get("/health")).json() == {"status": "ok"}
     assert _live_state()[0] is None
+
+
+async def test_a_composition_starting_on_another_thread_before_any_worker_attaches_is_refused():
+    """The claim, not the attached worker, decides: two compositions starting on two threads cannot both pass."""
+    import asyncio
+    import threading
+    from src.runtime_plugins import application
+    from src.runtime_plugins.worker import current_worker
+    outcome: list[BaseException | None] = []
+
+    async def second():
+        async with application.compose_application(FastAPI()):
+            pytest.fail("a second composition must not start")
+
+    def on_another_thread():
+        try:
+            asyncio.run(second())
+            outcome.append(None)
+        except BaseException as exc:  # noqa: BLE001 - asserted below
+            outcome.append(exc)
+
+    application._claim_composition()  # the first composition passed its check; its worker is not attached yet
+    try:
+        assert current_worker() is None
+        thread = threading.Thread(target=on_another_thread, name="second-composition")
+        thread.start()
+        thread.join()
+        assert len(outcome) == 1 and isinstance(outcome[0], application.CompositionAlreadyRunning)
+        assert application._COMPOSING == [True]  # a refused composition never clears the first one's claim
+        assert current_worker() is None
+    finally:
+        application._release_composition()
+    assert application._COMPOSING == [False]
+
+
+async def test_a_composition_releases_its_claim_however_it_ends(client, monkeypatch, tmp_path):
+    from src.runtime_plugins import application
+    from src.runtime_plugins.profiles import CompositionProfileInvalid
+    app_module = _isolated_composition(monkeypatch, tmp_path)
+    async with app_module.compose_application(client._transport.app):
+        assert application._COMPOSING == [True]
+    assert application._COMPOSING == [False]
+
+    def refused_profile():
+        raise CompositionProfileInvalid("planted")
+    monkeypatch.setattr("src.runtime_plugins.profiles.boot_profile", refused_profile)
+    with pytest.raises(CompositionProfileInvalid):
+        async with app_module.compose_application(FastAPI()):
+            pytest.fail("an invalid profile never boots")
+    assert application._COMPOSING == [False]

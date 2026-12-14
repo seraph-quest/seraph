@@ -24,6 +24,7 @@ import json
 import logging
 import os
 import sys
+import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -60,27 +61,48 @@ class CompositionAlreadyRunning(RuntimeError):
                          "run another application in its own process")
 
 
+# Set while a composition runs, from its check until its profile is released (#1026). The
+# attached worker alone left a window: a second composition starting on another thread
+# before the first attached its worker passed the check too.
+_COMPOSING_LOCK = threading.Lock()
+_COMPOSING = [False]
+
+
+def _claim_composition() -> None:
+    from src.runtime_plugins.worker import current_worker
+    with _COMPOSING_LOCK:
+        if _COMPOSING[0] or current_worker() is not None:
+            raise CompositionAlreadyRunning()
+        _COMPOSING[0] = True
+
+
+def _release_composition() -> None:
+    with _COMPOSING_LOCK:
+        _COMPOSING[0] = False
+
+
 @asynccontextmanager
 async def compose_application(app: FastAPI):
     from src.runtime_plugins.profiles import CompositionProfileInvalid, boot_profile, recovery_text, release_profile
-    from src.runtime_plugins.worker import current_worker
 
     # #1026: refused before anything is validated, attached or released, so the live
     # composition's worker, state gate and booted profile stay exactly as they are.
-    if current_worker() is not None:
-        raise CompositionAlreadyRunning()
-    # ADR-036 §3/§6 (#1204): validate the named profile and its patch layers
-    # before any provider activates; a refused composition never boots.
+    _claim_composition()
     try:
-        boot_profile()
-    except CompositionProfileInvalid as exc:
-        logging.getLogger(__name__).error(recovery_text(exc))
-        raise
-    try:
-        async with _provider_worker(app):
-            yield
+        # ADR-036 §3/§6 (#1204): validate the named profile and its patch layers
+        # before any provider activates; a refused composition never boots.
+        try:
+            boot_profile()
+        except CompositionProfileInvalid as exc:
+            logging.getLogger(__name__).error(recovery_text(exc))
+            raise
+        try:
+            async with _provider_worker(app):
+                yield
+        finally:
+            release_profile()
     finally:
-        release_profile()
+        _release_composition()
 
 
 def _log_agent_command_host() -> None:

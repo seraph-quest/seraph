@@ -711,11 +711,11 @@ GAPS: tuple[Gap, ...] = ()
 _BOOTSTRAP = "ADR-036 §1 composition bootstrap: "
 _BRIDGE = "per-call ThreadPoolExecutor(max_workers=1) bridge from a sync tool host to asyncio.run"
 EXCLUSIONS: tuple[Exclusion, ...] = (
-    # #1327: shared, not owned by the browser seam. #1026: pinned to the process, never shut down at a
+    # #1327: shared, not owned by the browser seam. #1026: process-lifetime, never shut down at a
     # composition's exit: a running getaddrinfo cannot be cancelled, a later composition in the same process
     # (tests, the harness command) reuses the lane, and concurrent.futures joins its workers at interpreter exit.
     *_excluded("utility", {
-        "src.browser.pinned_transport:<module>": ("thread", "process-pinned two-slot DNS/site-policy lane shared by "
+        "src.browser.pinned_transport:<module>": ("thread", "process-lifetime two-slot DNS/site-policy lane shared by "
                                                    "browser and research fetches; no seam owns it and no "
                                                    "composition stops it (joined at interpreter exit)"),
     }),
@@ -728,6 +728,10 @@ EXCLUSIONS: tuple[Exclusion, ...] = (
         f"{_MO}cordis_host.decline]": ("lifespan_step", _BOOTSTRAP + "records why a management-only boot opens no session"),
         "src.runtime_plugins.application:compose_application[step=boot_profile]": ("lifespan_step", _BOOTSTRAP + "validates the named profile and patch layers"),
         "src.runtime_plugins.application:compose_application[step=release_profile]": ("lifespan_step", _BOOTSTRAP + "clears the booted profile record"),
+        "src.runtime_plugins.application:compose_application[step=_claim_composition]": (
+            "lifespan_step", _BOOTSTRAP + "refuses a second composition in this process (#1026)"),
+        "src.runtime_plugins.application:compose_application[step=_release_composition]": (
+            "lifespan_step", _BOOTSTRAP + "ends this process's one composition after its profile is released"),
         "src.runtime_plugins.application:compose_application[step=_provider_worker]": ("lifespan_step", _BOOTSTRAP + "enters the provider-worker host"),
         f"{_PW}_full_services]": ("lifespan_step", _BOOTSTRAP + "startup/shutdown wiring of the mapped services"),
         f"{_PW}management_only_cause]": ("lifespan_step", _BOOTSTRAP + "reads the launcher's management-only reason (#1210)"),

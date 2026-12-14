@@ -628,6 +628,9 @@ export function normalizeOperatorBenchmarkProof(value: unknown): OperatorBenchma
       governed_improvement_benchmark_posture: typeof summaryRecord.governed_improvement_benchmark_posture === "string"
         ? summaryRecord.governed_improvement_benchmark_posture
         : "unknown",
+      ...(typeof summaryRecord.reason === "string" ? { reason: summaryRecord.reason } : {}),
+      ...(typeof summaryRecord.recovery === "string" && summaryRecord.recovery.trim()
+        ? { recovery: summaryRecord.recovery } : {}),
     },
     suites: Array.isArray(record.suites)
       ? record.suites.flatMap((entry) => {

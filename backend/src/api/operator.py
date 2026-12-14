@@ -3669,7 +3669,8 @@ async def get_operator_production_parity_readiness():
 async def get_operator_benchmark_proof():
     if composition_live():
         # #1026: the suites never run inside the serving backend; the pane shows the offline instruction.
-        return _operator_benchmark_proof_offline_payload()
+        # Off the event loop, as the full build is: reading the evolution targets touches the filesystem.
+        return await asyncio.to_thread(_operator_benchmark_proof_offline_payload)
     return await asyncio.to_thread(_run_operator_benchmark_proof_sync)
 
 

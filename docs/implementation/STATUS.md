@@ -689,10 +689,13 @@ changes only through an explicit correction, which supersedes the old fact.
 The read API returns one entity's facts with their sources, paged, and answers
 404 to a reader with no fact or proposal on that entity. Proposing a fact does
 reveal whether a shared entity id exists: an unknown id answers 404. Entity
-ids are random, and the entity page slice decides whether to close this. Only operator-stated facts are enabled.
-Conversation, memory and connector sources, extraction, entity pages,
-deletion cascade and daily/weekly rollups are later slices. No cockpit view
-yet. See the [guide section](./12-current-app-guide.md#sourced-entity-facts-1313).
+ids are random, and the entity page slice decides whether to close this.
+Sources can be operator statements or conversation messages (slice 2a). A
+message must belong to the same operator, and its excerpt must quote the
+message. Deleting the conversation removes the copied evidence in the same
+transaction (see the guide). Memory and connector sources, extraction,
+entity pages and daily/weekly rollups are later slices. Nothing calls the
+message-source path yet: extraction (S4) will. No cockpit view yet. See the [guide section](./12-current-app-guide.md#sourced-entity-facts-1313).
 
 **Optional Coach bundle** from
 [#1471](https://github.com/seraph-quest/seraph/issues/1471) is **Partial**.

@@ -9,9 +9,13 @@ writer, mirroring the Cordis memory methods (``memory.propose`` returns
 mutation service routes an ``entity_fact`` candidate to these same cores, so
 fact writes move to Cordis with every other memory mutation.
 
-Slice 1 enables only operator-stated facts as sources. Message, memory and
-connector sources copy evidence text, so they are enabled only together with
-the deletion cascade that removes their facts (a later slice).
+Enabled sources: operator statements (slice 1) and conversation messages
+(slice 2a). A message source must belong to the same operator identity and
+its excerpt must be a verbatim part of the message. Deleting the
+conversation removes its source rows, scrubs copied text from proposals,
+withdraws pending proposals and retracts facts left without evidence, in the
+deleting transaction (``remove_conversation_sources_in_session``). Memory and
+connector sources wait for their own cascades.
 
 No model call, no embedding, no TTL and no cost limit is involved.
 """
@@ -33,7 +37,7 @@ from sqlalchemy.exc import IntegrityError
 
 from src.db.engine import get_session
 from src.db.fact_models import MemoryFact, MemoryFactProposal, MemoryFactSource
-from src.db.models import AuditEvent, MemoryEntity
+from src.db.models import AuditEvent, MemoryEntity, Message, OperatorSession
 from src.utils.clock import get_clock
 
 SCHEMA_VERSION = "entity_fact_proposal.v1"
@@ -52,7 +56,7 @@ PREDICATES = MappingProxyType({
 # Every source kind the store understands; ``connector_item`` waits for #1310.
 SOURCE_KINDS = frozenset({"operator", "conversation_message", "memory", "connector_item"})
 # Kinds a proposal may cite today. Others need the deletion cascade first.
-ENABLED_SOURCE_KINDS = frozenset({"operator"})
+ENABLED_SOURCE_KINDS = frozenset({"operator", "conversation_message"})
 VALUE_MAX = 500
 EXCERPT_MAX = 1000
 PAGE_MAX = 50
@@ -169,6 +173,30 @@ def _audit(db, *, actor: str, event_type: str, summary: str, details: dict[str, 
     return event.id
 
 
+async def _message_owner(db, message: Message) -> str | None:
+    if not message.operator_session_id:
+        return None
+    root = await db.get(OperatorSession, message.operator_session_id)
+    return root.operator_identity_id if root is not None else None
+
+
+async def _check_source(db, owner_identity_id: str, source_kind: str, source_ref: str,
+                        excerpt: str | None) -> None:
+    """A cited source must exist, belong to this owner, and contain its excerpt verbatim."""
+    if source_kind == "operator":
+        return
+    if source_kind != "conversation_message":
+        raise FactReviewError("fact_source_kind_not_enabled", 422)
+    if excerpt is None:
+        raise FactReviewError("fact_source_excerpt_invalid", 422)
+    message = await db.get(Message, source_ref)
+    # Another owner's message and a missing one answer the same, with no existence hint.
+    if message is None or await _message_owner(db, message) != owner_identity_id:
+        raise FactReviewError("fact_source_unavailable", 404)
+    if value_key(excerpt) not in value_key(message.content):
+        raise FactReviewError("fact_source_excerpt_mismatch", 422)
+
+
 async def _entity(db, entity_id: str | None, code: str = "fact_entity_unavailable") -> MemoryEntity:
     entity = await db.get(MemoryEntity, entity_id) if entity_id else None
     if entity is None:
@@ -227,6 +255,7 @@ async def propose_fact_in_session(db, owner_identity_id: str, actor: str,
         raise FactReviewError("fact_source_excerpt_invalid", 422)
     if excerpt is not None and (not excerpt or len(excerpt) > EXCERPT_MAX):
         raise FactReviewError("fact_source_excerpt_invalid", 422)
+    await _check_source(db, owner_identity_id, candidate.source_kind, source_ref, excerpt)
     await _entity(db, candidate.entity_id)
     if candidate.object_entity_id is not None:
         if candidate.object_entity_id == candidate.entity_id:
@@ -356,6 +385,7 @@ async def apply_fact_review_in_session(db, owner_identity_id: str, actor: str, p
     await _entity(db, row.entity_id)
     if row.object_entity_id is not None:
         await _entity(db, row.object_entity_id, "fact_object_entity_unavailable")
+    await _check_source(db, owner_identity_id, row.source_kind, row.source_ref, row.source_excerpt)
     target = None
     if row.corrects_fact_id is not None:
         target = await _active_fact(db, owner_identity_id, row.corrects_fact_id)
@@ -560,3 +590,65 @@ async def read_entity_facts(operator, entity_id: str, *, include_history: bool =
             } for fact in facts],
             "next_cursor": next_cursor,
         }
+
+
+async def remove_conversation_sources_in_session(db, message_ids: list[str] | tuple[str, ...]) -> dict[str, int]:
+    """Removing a conversation removes what was copied from it, in the caller's transaction.
+
+    - every fact source citing one of the messages is deleted;
+    - an accepted fact left with no source is retracted, unless the operator
+      edited its value, in which case the operator's review becomes its source;
+    - every proposal citing one of the messages loses its excerpt; a pending
+      one is withdrawn and loses its value too, and so does a rejected one.
+
+    Facts are never re-created here; only the operator review writes a fact.
+    """
+    refs = sorted({str(ref) for ref in message_ids if ref})
+    counts = {"sources_removed": 0, "facts_retracted": 0, "facts_kept_by_operator": 0, "proposals_withdrawn": 0}
+    if not refs:
+        return counts
+    now = get_clock().now(timezone.utc)
+    sources = (await db.scalars(select(MemoryFactSource).where(
+        MemoryFactSource.source_kind == "conversation_message", MemoryFactSource.source_ref.in_(refs)))).all()
+    touched = sorted({source.fact_id for source in sources})
+    for source in sources:
+        await db.delete(source)
+    counts["sources_removed"] = len(sources)
+    await db.flush()
+    for fact_id in touched:
+        fact = await db.get(MemoryFact, fact_id)
+        remaining = await db.scalar(select(MemoryFactSource.id).where(MemoryFactSource.fact_id == fact_id).limit(1))
+        if fact is None or remaining is not None:
+            continue
+        if fact.operator_edited:
+            db.add(MemoryFactSource(fact_id=fact.fact_id, owner_identity_id=fact.owner_identity_id,
+                                    source_kind="operator", source_ref=fact.origin_proposal_id, source_excerpt=None,
+                                    proposal_id=fact.origin_proposal_id, added_by="operator_edit_kept",
+                                    created_at=now))
+            counts["facts_kept_by_operator"] += 1
+            continue
+        if fact.status == "active":
+            fact.status = "retracted"
+            fact.revision += 1
+            fact.updated_at = now
+            db.add(fact)
+            counts["facts_retracted"] += 1
+    proposals = (await db.scalars(select(MemoryFactProposal).where(
+        MemoryFactProposal.source_kind == "conversation_message", MemoryFactProposal.source_ref.in_(refs)))).all()
+    for proposal in proposals:
+        proposal.source_excerpt = None
+        if proposal.status == "proposed":
+            proposal.status = "withdrawn"
+            counts["proposals_withdrawn"] += 1
+        if proposal.status in {"withdrawn", "rejected"}:
+            # Never reviewed into a fact: the value came from the removed text.
+            proposal.value_text = ""
+        proposal.revision += 1
+        proposal.updated_at = now
+        proposal.preview_digest = preview_digest(proposal)
+        db.add(proposal)
+    await db.flush()
+    if any(counts.values()):
+        _audit(db, actor="system", event_type="memory_fact_sources_removed",
+               summary="Conversation deleted: fact sources removed", details={**counts, "source_kind": "conversation_message"})
+    return counts

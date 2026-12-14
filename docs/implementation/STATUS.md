@@ -702,6 +702,12 @@ Coach work evidence ([#1477](https://github.com/seraph-quest/seraph/issues/1477)
 uses separate default-off switches per source and attaches source-labeled work
 summaries only when a relevant private turn settles. See the
 [guide](./12-current-app-guide.md#coach-work-evidence-controls-1477).
+The Coach iPhone client ([#1478](https://github.com/seraph-quest/seraph/issues/1478))
+pairs through the node pairing store with a Coach-only scope that allows only
+its closed list of Coach routes, over Tailscale HTTPS. Revocation applies to the
+next request, Coach off refuses every phone request, and pairing changes are
+audited. Its API tests and unit tests exist; the check on a physical iPhone is
+not done yet. See [Coach on iPhone](./12-current-app-guide.md#coach-on-iphone-1478).
 
 **Interface domains** from
 [#1208](https://github.com/seraph-quest/seraph/issues/1208) (A3.3 slice 5 of

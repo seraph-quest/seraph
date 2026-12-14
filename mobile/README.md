@@ -1,42 +1,135 @@
 # Seraph Coach on iPhone
 
-The Keel phone client now uses the configured Seraph Coach over Tailscale. It keeps Today, the exercise grid, journal, conversations, and local reminders. Use the iOS keyboard or iOS dictation to enter text.
+Keel's iPhone app, now a client of Seraph's Coach. It keeps the same screens:
+**Today** (where you are, the exercise grid, the check-ins), **Chat** (your
+Coach conversations), **Journal** (records and drafts) and **Settings**
+(pairing and reminders). Type, or use iOS dictation on the keyboard: the app
+has no microphone access and sends no audio.
 
-## Pair an iPhone
+## What it talks to, and what it doesn't
 
-1. Turn on the Coach bundle in Seraph and start Seraph behind its Tailscale HTTPS ingress. Open the cockpit at its configured `https://device.tailnet.ts.net` address.
-2. In **Settings → Accounts → Coach on iPhone**, create a pairing. Copy the complete code into **Settings** in the iPhone app. Treat the code like a password.
-3. Keep Tailscale connected on the phone. Coach requests use the single exact address in the selected code. The app refuses redirects, HTTP, alternate hosts, and browser cookies. The server requires its normal trusted ingress and a Tailscale peer.
-4. To remove an iPhone's access, select **Revoke** in Seraph Settings. If the root login has ended, sign in and create a fresh pairing.
+- **Only your Seraph, only over Tailscale.** The app stores one address, your
+  Seraph's Tailscale HTTPS name (`https://<machine>.<tailnet>.ts.net`). It
+  refuses plain HTTP, other hosts, ports and redirects, and it sends no
+  cookies. Seraph accepts a phone request only from a Tailscale address,
+  through its HTTPS ingress.
+- **Only Coach.** The pairing allows a closed list of Coach requests (journal
+  records and drafts, search, exercises, rhythm, check-ins, conversations).
+  Every other Seraph route refuses it, and a desktop daemon's pairing never
+  opens Coach. When Coach is off in Seraph, no phone request is answered.
+- **Reminders are local.** Morning and evening check-ins, the one-hour
+  follow-up and the midday nudge are scheduled on the phone with
+  `expo-notifications`. There is no push server, no push token and no
+  `aps-environment` entitlement. Reminder text is generic.
+- **One check-in a day.** Answering a check-in on the phone records it in the
+  same Coach journal the cockpit uses, so Seraph does not deliver that day's
+  check-in in the cockpit or on the desktop, and the phone drops its own
+  follow-up.
+- **No analytics, no over-the-air updates, no other servers.**
 
-The phone stores the pairing in its device-only Keychain. It sends its requests only to Coach. Notifications run on the phone and display generic reminder text. The bundle has no push entitlement, OTA updates, microphone access, analytics, or external upload destinations. A phone answer is recorded by the same Coach journal check-in writer used by the cockpit, and cancels today's local follow-up.
+The app's API types come from the cockpit's generated Coach contract
+(`frontend/src/lib/coachApi.generated.ts`) through type-only imports, so keep
+the whole Seraph repository checked out when you build.
 
-## Build and install
+## Develop
 
-Use a Mac with Xcode and its iOS SDK, CocoaPods, and Node 24.3 or later on Node 24. From this directory:
+Node 24 (24.3 or later). From this directory:
 
 ```sh
 npm ci
-npm run typecheck
-npm test -- --runInBand
-EXPO_NO_TELEMETRY=1 npx expo prebuild -p ios
+npm run typecheck   # tsc --noEmit, including the shared Coach contract
+npm test            # jest-expo: the request client, pairing and reminder schedule
 ```
 
-Open the generated `ios/SeraphCoach.xcworkspace` in Xcode. Select the app scheme and the connected iPhone. With an Apple development team selected under **Signing & Capabilities**, build and run. The local Keychain module requires this native build.
+CI runs the same two commands in the `mobile-tests` job.
 
-For SideStore, create a Release archive in Xcode from the same workspace and scheme with code signing disabled, or run:
+## Build the app on the Mac
+
+### Prerequisites
+
+- macOS with **Xcode** from the App Store. Open it once to accept the license
+  and install the iOS platform.
+- Xcode command-line tools: `xcode-select --install`.
+- **Node 24** and **CocoaPods** (`brew install node cocoapods`).
+- This repository cloned on the Mac.
+
+You don't need a paid Apple Developer account. SideStore signs the app with
+your free Apple ID.
+
+### 1. Generate the iOS project
 
 ```sh
-xcodebuild -workspace ios/SeraphCoach.xcworkspace -scheme SeraphCoach \
-  -configuration Release -destination 'generic/platform=iOS' \
-  -archivePath build/SeraphCoach.xcarchive CODE_SIGNING_ALLOWED=NO archive
+cd mobile
+npm ci
+EXPO_NO_TELEMETRY=1 npx expo prebuild -p ios --clean
+```
+
+This writes `ios/` from `app.json` and the config plugins, then runs
+`pod install`. `ios/` is generated and git-ignored. Run it again after
+changing `app.json` or adding a native package.
+
+Check that the push entitlement isn't there; a free Apple ID can't sign an
+app that has it:
+
+```sh
+grep -c aps-environment ios/SeraphCoach/SeraphCoach.entitlements   # must print 0
+```
+
+`enableRemoteNotifications: false` on the `expo-notifications` plugin and the
+local plugin `plugins/withoutPushEntitlement.js` keep it out.
+
+### 2. Build an unsigned `.ipa`
+
+```sh
+xcodebuild \
+  -workspace ios/SeraphCoach.xcworkspace \
+  -scheme SeraphCoach \
+  -configuration Release \
+  -sdk iphoneos \
+  -destination 'generic/platform=iOS' \
+  -archivePath build/SeraphCoach.xcarchive \
+  CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+  archive
+
+rm -rf build/Payload build/SeraphCoach.ipa
 mkdir -p build/Payload
 cp -R build/SeraphCoach.xcarchive/Products/Applications/SeraphCoach.app build/Payload/
 (cd build && zip -qry SeraphCoach.ipa Payload)
+ls -lh build/SeraphCoach.ipa
 ```
 
-Follow the [SideStore installation instructions](https://docs.sidestore.io/docs/installation/install) on the iPhone. In SideStore open **My Apps**, select **+**, and choose the IPA. After installation or refresh, switch from SideStore's local VPN back to Tailscale.
+The Release build bundles the JavaScript, so the app runs without a dev
+server. Send `build/SeraphCoach.ipa` to the iPhone with AirDrop, the Files
+app or iCloud Drive.
 
-## Device acceptance
+If you have a development team in Xcode, you can instead open
+`ios/SeraphCoach.xcworkspace`, select the iPhone and press Run.
 
-Use an isolated Seraph workspace and a test iPhone. Verify the four tabs, send a text turn against the supported test transport, mark a supported exercise, and answer a check-in. Confirm that the cockpit sees the answer and suppresses its corresponding notification. Revoke the pairing and verify a plain refusal when reloading the phone journal. Record screenshots with test data only.
+## Install it with SideStore
+
+1. Install SideStore on the iPhone by following
+   [its installation guide](https://docs.sidestore.io/docs/installation/install).
+2. In SideStore, open **My Apps**, tap **+** and choose `SeraphCoach.ipa`.
+3. SideStore refreshes the free-account signature every 7 days. Refreshing
+   uses SideStore's own local VPN; afterwards, switch back to Tailscale
+   (iOS runs one VPN at a time).
+
+To update, build a new `.ipa` and install it the same way; the pairing stays
+in the Keychain.
+
+## Pair the iPhone with Seraph
+
+1. In Seraph, turn on the Coach bundle and run Seraph behind its Tailscale
+   HTTPS ingress, with that `ts.net` name in the allowed hosts and origins.
+2. Open the cockpit at that `https://….ts.net` address (pairing is only
+   offered there), sign in, and go to **Settings → Accounts → Coach on iPhone → Pair an
+   iPhone**. Seraph shows a one-time code. Treat it like a password.
+3. On the iPhone, with Tailscale on, open **Seraph Coach → Settings**, paste
+   the code and tap **Pair iPhone**. The app checks the code against Seraph
+   before saving it in the device-only Keychain.
+4. To cut the phone off, select **Revoke** next to it in Seraph Settings. The
+   phone's next request is refused, and the app tells you it is no longer
+   paired. **Forget pairing on this iPhone** only removes the code from the
+   phone.
+
+Seraph records each pairing and each revocation in its audit log.

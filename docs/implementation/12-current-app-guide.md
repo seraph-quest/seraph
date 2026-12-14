@@ -1562,18 +1562,35 @@ reflection.
 
 ### Coach on iPhone (#1478)
 
-The iPhone client connects to the configured Tailscale HTTPS cockpit address.
-When the Coach bundle is active, Settings → Accounts → Coach on iPhone creates
-an exact-purpose pairing. The phone can make only its closed set of Coach
-requests. Browser cookies, desktop pairings, general operator routes,
-non-tailnet peers and plain HTTP cannot activate that scope. A revoked pairing
-and an ended operator root block the next request, including a request admitted
-before revocation that has yet to reach the journal writer.
+The iPhone app in `mobile/` is a Coach client. It connects only to Seraph's
+Tailscale HTTPS address. When the Coach bundle is active and the cockpit is
+open at its `ts.net` address, **Settings → Accounts → Coach on iPhone** creates
+a pairing through the node pairing store (`/api/nodes/pairings/coach-phone`,
+scope `coach.use`) and shows its one-time code. **Revoke** ends it. Pairing and
+revocation each write an audit event that names only the pairing.
 
-The app keeps the pairing in its device-only Keychain. Reminders run on the
-phone and use the same canonical check-in answer state as the cockpit. The
-[iPhone app README](../../mobile/README.md) contains the Xcode and SideStore
-install procedures and the required physical device check.
+A phone request carries `X-Seraph-Coach-Pairing` and its bearer credential.
+It is accepted only for the closed list of Coach routes the app uses
+(`COACH_PHONE_ROUTES` in `backend/src/auth/coach_phone.py`): journal records
+and drafts, keep and discard, search, threads, activity, rhythm, the morning
+focus, check-in answers, conversation status, turns and proposal confirmation.
+Every other route refuses it with `403 coach_phone_scope_forbidden` before
+authentication. A request with a cookie or an `Origin`, from a non-Tailscale
+peer, or over plain HTTP is refused with `403 coach_phone_transport_denied`.
+The credential is not a session: without its pairing header it is an unknown
+token, and a desktop daemon's credential cannot pass as a phone. With Coach off
+or not ready, every phone request answers the typed `503` before the pairing is
+read. A revoked pairing, or an ended operator login, is refused on the next
+request with `401 coach_phone_pairing_revoked`; a request admitted just before
+is refused again inside the Coach journal writer.
+
+Reminders are local notifications on the phone; there is no push server. A
+check-in answered on the phone is the same journal answer the cockpit records,
+so that day's held check-in is never delivered to the cockpit or the paired
+desktop. The phone reads every API shape from the generated Coach contract
+(`frontend/src/lib/coachApi.generated.ts`). The
+[iPhone app README](../../mobile/README.md) has the Xcode and SideStore install
+steps. The physical iPhone check is still open.
 
 ### Bundles, named profiles and the patch layer (#1204)
 

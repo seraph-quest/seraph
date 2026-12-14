@@ -15,7 +15,10 @@ from src.workflows.inference_accounting import InferenceAccountingError
 from tests.test_general_task_native_guard import running_task
 from tests.test_general_task_persistence import task_runtime
 from tests.test_work_board_m6_provider_free_journey import isolated_runtime
-from tests.general_task_test_transport import prepare_literal_planner
+# #1484: the literal planner runs on the operator's own server (the retired
+# OpenRouter route cannot be contacted). Bound to the old name so callers that
+# patch ``prepare_literal_planner`` here keep working.
+from tests.support.live_planning import prepare_own_server_literal_planner as prepare_literal_planner
 
 
 

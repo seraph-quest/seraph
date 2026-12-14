@@ -27,8 +27,8 @@ async def api(task_runtime, monkeypatch):
     from src.api import work_board as module
     registry = Registry()
     registry.blocked_tools = lambda: []
-    from tests.general_task_test_transport import prepare_literal_planner
-    planner, transport = await prepare_literal_planner(sessions, workspace, monkeypatch,
+    from tests.support.live_planning import prepare_own_server_literal_planner
+    planner, transport = await prepare_own_server_literal_planner(sessions, workspace, monkeypatch,
         WorkBoardOwner(principal_id=OWNER, session_id=SESSION), request(registry).plan)
     service = GeneralTaskService(registry, planner=planner)
     service.start()

@@ -14,7 +14,7 @@ from tests.test_general_task_contract import request, Registry
 from tests.test_general_task_native_guard import running_task
 from tests.test_general_task_persistence import task_runtime
 from tests.test_work_board_m6_provider_free_journey import isolated_runtime
-from tests.general_task_test_transport import prepare_literal_planner
+from tests.support.live_planning import prepare_own_server_literal_planner
 
 
 
@@ -31,7 +31,7 @@ async def continuation_fixture(task_runtime, monkeypatch, *, max_calls=2, legacy
     sessions, dispatcher, service, envelope, current = await running_task(task_runtime, creation_request=creation)
     owner = WorkBoardOwner(principal_id=current["manifest"]["owner_principal_id"],
         session_id=current["manifest"]["original_root_id"])
-    planner, transport = await prepare_literal_planner(sessions, task_runtime[1], monkeypatch, owner,
+    planner, transport = await prepare_own_server_literal_planner(sessions, task_runtime[1], monkeypatch, owner,
         envelope.plan.model_copy(update={"revision": 2}))
     async with sessions() as db:
         parent = await dispatcher.jobs._fetch(db, current["job"]["job_id"])

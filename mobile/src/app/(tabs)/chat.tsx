@@ -3,7 +3,7 @@ import { useCallback, useState } from "react";
 import { api, readable } from "../../api";
 import { useSettings } from "../../settings";
 import { openCoachThread } from "../../start";
-import type { ThreadSummary } from "../../types";
+import type { ThreadSummary } from "../../contract";
 import { Body, Button, Card, Heading, Notice } from "../../components/ui";
 import { NeedsPairing, Page } from "../../components/Page";
 

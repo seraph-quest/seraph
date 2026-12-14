@@ -4,18 +4,21 @@ import { View } from "react-native";
 import { api, readable } from "../../api";
 import { useSettings } from "../../settings";
 import { openCoachThread } from "../../start";
-import type { RecordKind, RecordView } from "../../types";
+import type { RecordKind, RecordView } from "../../contract";
 import { Body, Button, Card, Heading, Notice, Tag } from "../../components/ui";
 import { Input, NeedsPairing, Page } from "../../components/Page";
 
-const kinds: Array<[RecordKind | undefined, string]> = [
-  [undefined, "All"], ["pain", "Pain"], ["issue", "Issues"], ["principle", "Principles"],
+type Filter = RecordKind | "drafts" | undefined;
+
+// Drafts are separate: the kept journal never lists an unconfirmed record.
+const kinds: Array<[Filter, string]> = [
+  [undefined, "All"], ["drafts", "Drafts"], ["pain", "Pain"], ["issue", "Issues"], ["principle", "Principles"],
   ["decision", "Decisions"], ["self_image", "Self-image"], ["win", "Wins"],
 ];
 
 export default function JournalScreen() {
   const { pairing } = useSettings();
-  const [kind, setKind] = useState<RecordKind>();
+  const [kind, setKind] = useState<Filter>();
   const [records, setRecords] = useState<{ pairingId: string; list: RecordView[] } | null>(null);
   const [search, setSearch] = useState("");
   const [visibleIDs, setVisibleIDs] = useState<Set<string> | null>(null);
@@ -28,7 +31,7 @@ export default function JournalScreen() {
     let active = true;
     setError("");
     setVisibleIDs(null);
-    void api.records(pairing, kind).then(list => {
+    void (kind === "drafts" ? api.records(pairing, undefined, true) : api.records(pairing, kind)).then(list => {
       if (active) setRecords({ pairingId: pairing.pairing_id, list });
     }).catch(failure => {
       if (active) { setRecords(null); setError(readable(failure)); }
@@ -82,7 +85,7 @@ export default function JournalScreen() {
             record.thread_id ?? undefined,
           )} />
       </Card>)}
-      {records?.pairingId === pairing.pairing_id && records.list.length === 0 && <Body muted>No records yet.</Body>}
+      {records?.pairingId === pairing.pairing_id && records.list.length === 0 && <Body muted>{kind === "drafts" ? "No drafts." : "No records yet."}</Body>}
     </>}
   </Page>;
 }

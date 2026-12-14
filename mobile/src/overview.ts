@@ -1,6 +1,7 @@
 import { EXERCISES, GRACE_DAYS, SPILLS, type Exercise } from "./exercises";
 import { dayKey } from "./settingsModel";
-import type { Activity, Cell, Overview, RecordView, Rhythm, Step } from "./types";
+import type { Activity, RecordView, Rhythm } from "./contract";
+import type { Cell, Overview, Step } from "./types";
 
 export function shiftDay(day: string, offset: number): string {
   const date = new Date(`${day}T00:00:00Z`);
@@ -35,7 +36,7 @@ export function overview(now: Date, activity: Activity[], rhythm: Rhythm, record
     const selfImageDay = id === "acted_as"
       ? dayKey(new Date(Math.min(...selfImages.map(({ record }) => record.created_at))))
       : "";
-    const start = [rhythm.started ?? today, rhythm.since[id] ?? "", selfImageDay].sort().at(-1) ?? today;
+    const start = [rhythm.started ?? today, rhythm.since?.[id] ?? "", selfImageDay].sort().at(-1) ?? today;
     const pending = event ? records.filter(({ record }) => record.confirmed && record.due_at !== null && (
       (id === "reflect" && record.type === "pain" && record.status === "unreflected") ||
       (id === "review" && record.type === "decision" && record.status === "open")

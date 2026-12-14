@@ -6,7 +6,8 @@ import { newID, useSettings } from "../../settings";
 import { cancelTodaysFollowUp } from "../../notifications";
 import { Body, Button, Card, Heading, Notice, Tag } from "../../components/ui";
 import { Input, NeedsPairing, Page } from "../../components/Page";
-import type { CoachMessage, CoachProposal } from "../../types";
+import type { CoachProposal } from "../../contract";
+import type { CoachMessage } from "../../types";
 
 function parseMessages(raw: string): CoachMessage[] {
   try {
@@ -34,6 +35,7 @@ export default function Conversation() {
   const [answered, setAnswered] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [offline, setOffline] = useState("");
   const pending = useRef<{ id: string; text: string; revision: number } | null>(null);
   const generation = useRef(0);
 
@@ -50,6 +52,12 @@ export default function Conversation() {
     setBusy(false);
     setError("");
     pending.current = null;
+    setOffline("");
+    void api.status(pairing).then(status => {
+      if (current === generation.current && !status.available) {
+        setOffline("Coach conversations are unavailable in Seraph right now. Your journal still works.");
+      }
+    }).catch(() => {});
     void api.thread(pairing, id).then(({ data, revision }) => {
       if (current === generation.current) { setMessages(parseMessages(data.messages)); setRevision(revision); }
     }).catch(failure => {
@@ -70,12 +78,12 @@ export default function Conversation() {
     setBusy(true);
     setError("");
     try {
-      const reply = await api.turn(pairing, id, turn.id, turn.revision, turn.text);
+      const reply = await api.turn(pairing, { thread_id: id, message_id: turn.id, expected_revision: turn.revision, text: turn.text });
       if (current !== generation.current) return;
       pending.current = null;
       setMessages(items => [...items, { role: "user", text: value }, { role: "assistant", text: reply.reply }]);
       setRevision(reply.revision);
-      setProposal(reply.proposal);
+      setProposal(reply.proposal ?? null);
       setText("");
     } catch (failure) {
       if (current === generation.current) setError(readable(failure));
@@ -113,6 +121,7 @@ export default function Conversation() {
     <Heading>Coach</Heading>
     {!pairing && <NeedsPairing />}
     {error && <Notice tone="pain">{error}</Notice>}
+    {offline && <Notice>{offline}</Notice>}
     {pairing && <>
       {messages.map((message, index) => <Card key={index}>
         <Tag tone={message.role === "user" ? "muted" : "accent"}>{message.role === "user" ? "You" : "Coach"}</Tag>
@@ -121,7 +130,7 @@ export default function Conversation() {
       {proposal && <Card>
         <Tag>Suggested journal entry</Tag>
         <Body>{proposal.record.title}</Body>
-        {Object.entries(proposal.record.data).map(([key, value]) => <Body muted key={key}>
+        {Object.entries(proposal.record.data ?? {}).map(([key, value]) => <Body muted key={key}>
           {key.replaceAll("_", " ")}: {typeof value === "string" ? value : JSON.stringify(value)}
         </Body>)}
         <Button title="Confirm this entry" busy={busy} onPress={() => void keep()} />

@@ -1,42 +1,12 @@
-export type CheckinKind = "morning" | "evening";
-export type CoachMode = "auto" | "capture" | "reflect" | "diagnose" | "decide" | "principle" | "review" | "weekly" |
-  "rehearse" | "morning" | "evening" | "guide" | "quiet_room" | "dry_run" | "pause" | "forgive" |
-  "happiness";
-export type RecordKind = "pain" | "issue" | "principle" | "decision" | "self_image" | "win";
-export interface RecordItem {
-  id: string;
-  type: RecordKind;
-  title: string;
-  status: string;
-  data: string;
-  confirmed: 0 | 1;
-  due_at: number | null;
-  created_at: number;
-  thread_id: string | null;
-}
-export interface RecordView { record: RecordItem; revision: number }
-export interface ThreadSummary { id: string; title: string; updated_at: number }
-export interface ThreadDetail extends ThreadSummary { messages: string }
+/**
+ * App-local view types. API shapes live in `contract.ts` (generated from the
+ * backend); these describe only what the phone computes for its own screens.
+ */
+import type { CoachMode } from "./contract";
+
+export type { CheckinKind, CoachMode, RecordKind } from "./contract";
+
 export interface CoachMessage { role: "user" | "assistant"; text: string }
-export interface CoachProposal {
-  proposal_id: string;
-  confirmation_digest: string;
-  record: { title: string; type: RecordKind; status: string; data: Record<string, unknown> };
-}
-export interface CoachReply {
-  thread_id: string;
-  message_id: string;
-  reply: string;
-  revision: number;
-  proposal: CoachProposal | null;
-}
-export interface Activity { exercise: string; day: string }
-export interface Rhythm {
-  rules: Record<string, { per: "day" | "week" | "off"; times: number | null }>;
-  rest_days: number[];
-  started: string | null;
-  since: Record<string, string>;
-}
 export type Cell = "done" | "due" | "missed" | "rest" | "none";
 export type Book = "principles" | "maltz";
 export interface OverviewRow {

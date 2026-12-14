@@ -1,0 +1,418 @@
+"""The Cordis-driven step executor for chat turns (#1108).
+
+One ``StepExecutor`` drives one Cordis turn's loop (a chat, onboarding or
+delegated child turn): every step boundary, model step, tool step, approval
+pause, cancellation and settlement decision goes through the turn
+(``CordisTurn``) and its reviewed ``agent-loop.startTurn`` sequencer. smolagents'
+own loop (``MultiStepAgent.run``, ``_run_stream``, ``_step_stream``,
+``process_tool_calls``, ``execute_tool_call``, ``__call__`` and the max-steps
+handler) is never called on the Cordis route.
+
+The agent object the factories build stays the bundle of what a turn uses:
+its prompt templates and instructions, its memory (and smolagents' memory
+serialization, so the model sees exactly the messages it saw before), its
+model owner (``model.generate`` with native tool calling, governed route,
+broker and ledger) and its wrapped tool stack (approval, audit, secret refs).
+
+The loop reproduces the observable behaviour of smolagents 1.26.0 that the
+legacy-vs-Cordis parity suites pin, including the parts that look odd:
+
+* A step with two or more calls runs them in call order, each in a copy of the
+  context taken before the first runs (smolagents used a one-thread pool). The
+  first failing call ends the step with its error, but every later call of the
+  step still runs, as the pool's ``shutdown(wait=True)`` ran them; their
+  results and errors are dropped, and the step records no calls or
+  observations. The same applies when the step is closed early by a final
+  answer given alongside other calls.
+* Memory records calls and observations sorted by call id; duplicate ids
+  collapse to one execution (both ``ToolCall`` objects are still yielded).
+* The stream yields the step's ``ActionStep`` even when the step raises, and
+  after the max-steps final call it yields the last ``ActionStep`` again.
+* The max-steps final call turns a model error into the text "Error in
+  generating final LLM output: ..." (today's behaviour, kept).
+
+Budget-free: no cost, token or time limit is added. The bounds are the
+existing ones: the preset's ``max_steps``, ``MAX_TOOL_CALLS`` per step,
+``MAX_CHILDREN`` per turn and the turn's existing chat-timeout deadline.
+"""
+from __future__ import annotations
+
+from contextvars import copy_context
+import hashlib
+import json
+import time
+from typing import Any
+
+from smolagents.agent_types import AgentAudio, AgentImage, handle_agent_output_types
+from smolagents.agents import ActionOutput, RunResult, ToolOutput, populate_template
+from smolagents.memory import ActionStep, FinalAnswerStep, SystemPromptStep, TaskStep, Timing, ToolCall
+from smolagents.models import ChatMessage, MessageRole, parse_json_if_needed
+from smolagents.monitoring import LogLevel
+from smolagents.tools import validate_tool_arguments
+from smolagents.utils import (AgentError, AgentExecutionError, AgentGenerationError, AgentMaxStepsError,
+                              AgentParsingError, AgentToolCallError, AgentToolExecutionError)
+
+STOP_SEQUENCES = ("Observation:", "Calling tools:")
+
+
+def _sha(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def supported(agent) -> bool:
+    """Only Seraph's interrupt-aware agent, without smolagents features the executor does not run."""
+    from src.agent.tool_calling_agent import ToolCallingAgent
+    return (isinstance(agent, ToolCallingAgent) and getattr(agent, "planning_interval", None) is None
+            and not getattr(agent, "stream_outputs", False) and not getattr(agent, "final_answer_checks", None)
+            and not getattr(agent, "provide_run_summary", False) and not getattr(agent, "return_full_result", False)
+            and getattr(agent, "python_executor", None) is None)
+
+
+class StepExecutor:
+    """Drives one Cordis turn's loop over one agent; ``run`` has ``agent.run``'s shape."""
+
+    def __init__(self, turn, agent):
+        from .agent_turns import TurnBlocked
+        if not supported(agent):
+            raise TurnBlocked("agent_turn_agent_unsupported")
+        self.turn, self.agent = turn, agent
+        self._step = 0
+        self._call = 0
+
+    # -------------------------------------------------------- entry
+
+    def run(self, task: str, stream: bool = False, reset: bool = True, images=None,
+            additional_args: dict | None = None, max_steps: int | None = None):
+        agent = self.agent
+        max_steps = max_steps or agent.max_steps
+        agent.task = task
+        agent.interrupt_switch = False
+        if additional_args:
+            agent.state.update(additional_args)
+            agent.task += f"""
+You have been provided with these additional arguments, that you can access directly using the keys as variables:
+{str(additional_args)}."""
+        agent.memory.system_prompt = SystemPromptStep(system_prompt=agent.system_prompt)
+        if reset:
+            agent.memory.reset()
+            agent.monitor.reset()
+        agent.logger.log_task(
+            content=agent.task.strip(),
+            subtitle=f"{type(agent.model).__name__} - {(agent.model.model_id if hasattr(agent.model, 'model_id') else '')}",
+            level=LogLevel.INFO, title=agent.name if hasattr(agent, "name") else None)
+        agent.memory.steps.append(TaskStep(task=agent.task, task_images=images))
+        if stream:
+            return self._run_stream(agent.task, max_steps, images)
+        steps = list(self._run_stream(agent.task, max_steps, images))
+        assert isinstance(steps[-1], FinalAnswerStep)
+        return steps[-1].output
+
+    def surface(self) -> str:
+        """The turn's tool surface (names, schemas, descriptions), instructions (which carry the
+        onboarding URL allowlist) and temperature: pinned at step 1, compared after."""
+        agent = self.agent
+        return _sha(json.dumps([sorted(
+            [name, str(getattr(tool, "description", "")), getattr(tool, "inputs", {}),
+             str(getattr(tool, "output_type", ""))] for name, tool in {**agent.tools, **agent.managed_agents}.items()),
+            _sha(str(getattr(agent, "instructions", "") or "")), str(getattr(agent.model, "temperature", None))],
+            sort_keys=True, default=str))
+
+    # -------------------------------------------------------- the loop
+
+    def _finalize(self, memory_step) -> None:
+        if not isinstance(memory_step, FinalAnswerStep):
+            memory_step.timing.end_time = time.time()
+        self.agent.step_callbacks.callback(memory_step, agent=self.agent)
+
+    def _run_stream(self, task: str, max_steps: int, images):
+        agent = self.agent
+        agent.step_number = 1
+        returned_final_answer = False
+        final_answer = None
+        action_step = None
+        while not returned_final_answer and agent.step_number <= max_steps:
+            if agent.interrupt_switch:
+                raise AgentError("Agent interrupted.", agent.logger)
+            action_step = ActionStep(step_number=agent.step_number, timing=Timing(start_time=time.time()),
+                                     observations_images=images)
+            agent.logger.log_rule(f"Step {agent.step_number}", level=LogLevel.INFO)
+            try:
+                for output in self._step_stream(action_step):
+                    yield output
+                    if isinstance(output, ActionOutput) and output.is_final_answer:
+                        final_answer = output.output
+                        agent.logger.log(f"Final answer: {final_answer}", level=LogLevel.INFO)
+                        returned_final_answer = True
+                        action_step.is_final_answer = True
+            except AgentGenerationError:
+                # Not a model mistake: the loop stops.
+                raise
+            except AgentError as error:
+                # A model mistake (parse, tool or call error) is an observation; the loop goes on.
+                action_step.error = error
+            finally:
+                self._finalize(action_step)
+                agent.memory.steps.append(action_step)
+                yield action_step
+                agent.step_number += 1
+        if not returned_final_answer and agent.step_number == max_steps + 1:
+            final_answer = self._max_steps_reached(task)
+            yield action_step
+        final_answer_step = FinalAnswerStep(handle_agent_output_types(final_answer))
+        self._finalize(final_answer_step)
+        yield final_answer_step
+
+    def _step_stream(self, memory_step: ActionStep):
+        """One step: boundary checks, one model call, the sequencer's decision, then the tool step."""
+        turn, agent = self.turn, self.agent
+        self._step, self._call = memory_step.step_number, 0
+        turn.run_sync(turn.check_live())
+        # Pinned at the first step and compared at every later one.
+        turn.run_sync(turn.pin_surface(self.surface()))
+        try:
+            input_messages = agent.write_memory_to_messages().copy()
+            memory_step.model_input_messages = input_messages
+            try:
+                chat_message = agent.model.generate(input_messages, stop_sequences=list(STOP_SEQUENCES),
+                                                    tools_to_call_from=agent.tools_and_managed_agents)
+                agent.logger.log_markdown(content=str(chat_message.content or chat_message.raw or ""),
+                                          title="Output message of the LLM:", level=LogLevel.DEBUG)
+                memory_step.model_output_message = chat_message
+                memory_step.model_output = chat_message.content
+                memory_step.token_usage = chat_message.token_usage
+            except Exception as e:
+                raise AgentGenerationError(f"Error while generating output:\n{e}", agent.logger) from e
+            if chat_message.tool_calls is None or len(chat_message.tool_calls) == 0:
+                try:
+                    chat_message = agent.model.parse_tool_calls(chat_message)
+                except Exception as e:
+                    raise AgentParsingError(f"Error while parsing tool call from model output: {e}", agent.logger)
+            else:
+                for tool_call in chat_message.tool_calls:
+                    tool_call.function.arguments = parse_json_if_needed(tool_call.function.arguments)
+            final_answer, got_final_answer = None, False
+            tool_step = self._process_tool_calls(chat_message, memory_step)
+            try:
+                for output in tool_step:
+                    yield output
+                    if isinstance(output, ToolOutput) and output.is_final_answer:
+                        if len(chat_message.tool_calls) > 1:
+                            raise AgentExecutionError(
+                                "If you want to return an answer, please do not perform any other tool calls than "
+                                "the final answer tool call!", agent.logger)
+                        if got_final_answer:
+                            raise AgentToolExecutionError(
+                                "You returned multiple final answers. Please return only one single final answer!",
+                                agent.logger)
+                        final_answer = output.output
+                        got_final_answer = True
+                        if isinstance(final_answer, str) and final_answer in agent.state.keys():
+                            final_answer = agent.state[final_answer]
+            finally:
+                # Closing the tool step runs the step's remaining calls before the error leaves.
+                tool_step.close()
+            yield ActionOutput(output=final_answer, is_final_answer=got_final_answer)
+        except AgentParsingError:
+            # A reply without a parsable tool call is an observation; the loop continues.
+            output = memory_step.model_output or ""
+            turn.run_sync(turn.decide("parse_error", step_index=memory_step.step_number, output_digest=_sha(output)))
+            raise
+
+    def _process_tool_calls(self, chat_message: ChatMessage, memory_step: ActionStep):
+        from .agent_turns import MAX_TOOL_CALLS
+        from .dispatch import _digest
+        turn, agent = self.turn, self.agent
+        calls = list(chat_message.tool_calls or [])
+        only_final = [item.function.name for item in calls] == ["final_answer"]
+        output_digest = _digest([[item.function.name, item.function.arguments] for item in calls]
+                                + [str(chat_message.content or "")])
+        if len(calls) > MAX_TOOL_CALLS:
+            # Over the per-step bound: nothing runs, and the model sees why (an observation).
+            turn.run_sync(turn.decide("parse_error", step_index=memory_step.step_number, output_digest=output_digest))
+            raise AgentExecutionError(
+                f"You requested {len(calls)} tool calls in one step; at most {MAX_TOOL_CALLS} are allowed. "
+                "Make fewer calls per step.", agent.logger)
+        turn.run_sync(turn.decide("final_answer" if only_final else "tool_calls", step_index=memory_step.step_number,
+                                  call_count=0 if only_final else len(calls), output_digest=output_digest))
+        assert chat_message.tool_calls is not None
+        parallel_calls: dict[str, ToolCall] = {}
+        for chat_tool_call in chat_message.tool_calls:
+            tool_call = ToolCall(name=chat_tool_call.function.name, arguments=chat_tool_call.function.arguments,
+                                 id=chat_tool_call.id)
+            yield tool_call
+            parallel_calls[tool_call.id] = tool_call
+        outputs: dict[str, ToolOutput] = {}
+        if len(parallel_calls) == 1:
+            tool_output = self._run_tool_call(next(iter(parallel_calls.values())))
+            outputs[tool_output.id] = tool_output
+            yield tool_output
+        else:
+            # Each call runs in a copy of the context taken before any of them runs.
+            queued = [(copy_context(), tool_call) for tool_call in parallel_calls.values()]
+            error: BaseException | None = None
+            try:
+                while queued:
+                    context, tool_call = queued.pop(0)
+                    try:
+                        tool_output = context.run(self._run_tool_call, tool_call)
+                    except BaseException as exc:  # noqa: BLE001 - the step's first failure, raised below
+                        error = exc
+                        break
+                    outputs[tool_output.id] = tool_output
+                    yield tool_output
+            finally:
+                # Every later call of the step still runs; its result and error are dropped.
+                for context, tool_call in queued:
+                    try:
+                        context.run(self._run_tool_call, tool_call)
+                    except BaseException:  # noqa: BLE001,S110 - dropped, as the pool dropped it
+                        pass
+            if error is not None:
+                raise error
+        memory_step.tool_calls = [parallel_calls[key] for key in sorted(parallel_calls.keys())]
+        memory_step.observations = memory_step.observations or ""
+        for tool_output in [outputs[key] for key in sorted(outputs.keys())]:
+            memory_step.observations += tool_output.observation + "\n"
+        memory_step.observations = (memory_step.observations.rstrip("\n") if memory_step.observations
+                                    else memory_step.observations)
+
+    def _run_tool_call(self, tool_call: ToolCall) -> ToolOutput:
+        agent = self.agent
+        tool_name, tool_arguments = tool_call.name, tool_call.arguments or {}
+        agent.logger.log(f"Calling tool: '{tool_name}' with arguments: {tool_arguments}", level=LogLevel.INFO)
+        result = self._execute_tool_call(tool_name, tool_arguments)
+        if type(result) in (AgentImage, AgentAudio):
+            observation_name = "image.png" if type(result) is AgentImage else "audio.mp3"
+            agent.state[observation_name] = result
+            observation = f"Stored '{observation_name}' in memory."
+        else:
+            observation = str(result).strip()
+        agent.logger.log(f"Observations: {observation.replace('[', '|')}", level=LogLevel.INFO)
+        return ToolOutput(id=tool_call.id, output=result, is_final_answer=tool_name == "final_answer",
+                          observation=observation, tool_call=tool_call)
+
+    # -------------------------------------------------------- tool step
+
+    def _execute_tool_call(self, tool_name: str, arguments):
+        """One call: the Cordis-only refusals, delegation, or intent -> wrapped tool -> outcome.
+
+        ``final_answer`` and unknown tools take no call index; every other call does.
+        """
+        from src.agent.tool_calling_agent import control_flow_interrupt
+        turn, agent = self.turn, self.agent
+        if tool_name == "final_answer" or tool_name not in {**agent.tools, **agent.managed_agents}:
+            # final_answer settles; an unknown tool fails before any effect (an observation).
+            return self._call_tool(tool_name, arguments)
+        step_index, call_index = self._step, self._call
+        self._call += 1
+        if tool_name in agent.managed_agents:
+            # A specialist runs as a durable child turn of this one on its own executor (#1020 PR2).
+            return turn.delegate(agent, tool_name, arguments, step_index=step_index, call_index=call_index,
+                                 execute=self._call_tool)
+        if tool_name == "delegate_task":
+            # A delegated child never delegates again; a parent delegates only through its specialists.
+            return "Error: Nested delegation is not allowed."
+        if tool_name == "store_secret":
+            # Disclosed regression: the value never enters a Cordis-route effect.
+            return ("store_secret is not available on the Cordis agent loop. "
+                    "Store the secret in Settings -> Vault instead.")
+        turn.run_sync(turn.tool_intent(step_index=step_index, call_index=call_index, tool_name=tool_name))
+        try:
+            result = self._call_tool(tool_name, arguments)
+        except BaseException as exc:
+            # An approval or clarification pause stops before the tool's effect.
+            no_effect = control_flow_interrupt(exc) is not None
+            turn.run_sync(turn.tool_outcome(step_index=step_index, call_index=call_index, tool_name=tool_name,
+                                            outcome="no_effect" if no_effect else "failed"))
+            raise
+        turn.run_sync(turn.tool_outcome(step_index=step_index, call_index=call_index, tool_name=tool_name,
+                                        outcome="succeeded"))
+        return result
+
+    def _call_tool(self, tool_name: str, arguments, child: "StepExecutor | None" = None) -> Any:
+        """Run one tool or managed agent; a pause or revocation in the error's cause chain leaves the loop."""
+        from src.agent.tool_calling_agent import control_flow_interrupt, runtime_revocation
+        try:
+            return self._invoke(tool_name, arguments, child)
+        except AgentToolExecutionError as error:
+            exit_error = control_flow_interrupt(error) or runtime_revocation(error)
+            if exit_error is None:
+                raise
+            raise exit_error from None
+
+    def _invoke(self, tool_name: str, arguments, child: "StepExecutor | None"):
+        agent = self.agent
+        available_tools = {**agent.tools, **agent.managed_agents}
+        if tool_name not in available_tools:
+            raise AgentToolExecutionError(
+                f"Unknown tool {tool_name}, should be one of: {', '.join(available_tools)}.", agent.logger)
+        tool = available_tools[tool_name]
+        if isinstance(arguments, dict):
+            arguments = {key: agent.state.get(value, value) if isinstance(value, str) else value
+                         for key, value in arguments.items()}
+        is_managed_agent = tool_name in agent.managed_agents
+        try:
+            validate_tool_arguments(tool, arguments)
+        except (ValueError, TypeError) as e:
+            raise AgentToolCallError(str(e), agent.logger) from e
+        except Exception as e:
+            error_msg = f"Error executing tool '{tool_name}' with arguments {str(arguments)}: {type(e).__name__}: {e}"
+            raise AgentToolExecutionError(error_msg, agent.logger) from e
+        try:
+            if is_managed_agent:
+                if child is None:
+                    from .agent_turns import TurnBlocked
+                    raise TurnBlocked("agent_turn_child_not_bound")
+                return child.run_managed(**arguments) if isinstance(arguments, dict) else child.run_managed(arguments)
+            if isinstance(arguments, dict):
+                return tool(**arguments, sanitize_inputs_outputs=True)
+            return tool(arguments, sanitize_inputs_outputs=True)
+        except Exception as e:
+            if is_managed_agent:
+                error_msg = (f"Error executing request to team member '{tool_name}' with arguments {str(arguments)}: "
+                             f"{e}\nPlease try again or request to another team member")
+            else:
+                error_msg = (f"Error executing tool '{tool_name}' with arguments {str(arguments)}: "
+                             f"{type(e).__name__}: {e}\nPlease try again or use another tool")
+            raise AgentToolExecutionError(error_msg, agent.logger) from e
+
+    def run_managed(self, task: str, **kwargs) -> str:
+        """A delegated specialist's run, framed by its managed-agent task and report templates."""
+        agent = self.agent
+        full_task = populate_template(agent.prompt_templates["managed_agent"]["task"],
+                                      variables=dict(name=agent.name, task=task))
+        result = self.run(full_task, **kwargs)
+        report = result.output if isinstance(result, RunResult) else result
+        return populate_template(agent.prompt_templates["managed_agent"]["report"],
+                                 variables=dict(name=agent.name, final_answer=report))
+
+    # -------------------------------------------------------- max steps
+
+    def _max_steps_reached(self, task: str) -> Any:
+        """The sequencer's ``final_call`` decision, then one tool-less final call (today's text on error)."""
+        turn, agent = self.turn, self.agent
+        turn.run_sync(turn.decide("max_steps", step_index=agent.max_steps + 1, output_digest=_sha("max_steps")))
+        turn.run_sync(turn.check_live())
+        started = time.time()
+        final_answer = self._final_answer_message(task)
+        final_memory_step = ActionStep(step_number=agent.step_number,
+                                       error=AgentMaxStepsError("Reached max steps.", agent.logger),
+                                       timing=Timing(start_time=started, end_time=time.time()),
+                                       token_usage=final_answer.token_usage)
+        final_memory_step.action_output = final_answer.content
+        self._finalize(final_memory_step)
+        agent.memory.steps.append(final_memory_step)
+        return final_answer.content
+
+    def _final_answer_message(self, task: str) -> ChatMessage:
+        agent = self.agent
+        messages = [ChatMessage(role=MessageRole.SYSTEM, content=[
+            {"type": "text", "text": agent.prompt_templates["final_answer"]["pre_messages"]}])]
+        messages += agent.write_memory_to_messages()[1:]
+        messages.append(ChatMessage(role=MessageRole.USER, content=[{"type": "text", "text": populate_template(
+            agent.prompt_templates["final_answer"]["post_messages"], variables={"task": task})}]))
+        try:
+            return agent.model.generate(messages)
+        except Exception as e:
+            return ChatMessage(role=MessageRole.ASSISTANT,
+                               content=[{"type": "text", "text": f"Error in generating final LLM output: {e}"}])

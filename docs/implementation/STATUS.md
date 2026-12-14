@@ -20,7 +20,8 @@ merged to `develop` with the required validation receipts.
 all-plugin composition target. Parts of it run on `develop` (each entry below
 states its own proof limits): an optional reviewed Cordis child process
 (`runtime/cordis`) hosting typed service facades over Python owners (#1007,
-#1018), guardian research (#1008), the chat agent loop (#1019), and presets,
+#1018), guardian research (#1008), the chat agent loop (#1019; its loop is Seraph's
+step executor, not smolagents' `agent.run`, since #1108's first slice), and presets,
 guardian, delegation and Board worker turns (#1020). Each runtime domain
 changes owner only through its fenced `RuntimeCompositionState` epoch. The
 Python/FastAPI backend remains the parent process and the owner of canonical

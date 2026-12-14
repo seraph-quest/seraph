@@ -320,6 +320,16 @@ rest of its changes.
   and `main`. Every backend test run checks the list: a test that reads
   `frontend/` or `docs/` without being listed fails and says so.
 
+- **Cordis chat turns run on Seraph's own step executor**
+  ([#1108](https://github.com/seraph-quest/seraph/issues/1108), first slice).
+  On the Cordis agent-loop owner, chat, onboarding and delegated specialist
+  turns no longer call smolagents' `agent.run`: `backend/src/runtime_plugins/step_executor.py`
+  drives each step (model call, sequencer decision, tool calls, approval pause,
+  cancel, max steps) through the turn. Prompts, model route, tools, frames and
+  transcripts are unchanged; a characterization suite compares every model
+  input, stream item and tool execution with smolagents' loop. The legacy owner
+  still runs smolagents' loop until the legacy owner is retired on the workspace.
+
 - **Component kit** ([#1368](https://github.com/seraph-quest/seraph/issues/1368)):
   `frontend/src/components/ui/` holds `Button`, `Field` (`Input`, `Select`,
   `Textarea`), `Checkbox`, `Pill`, `Card`, `Fold`, `EmptyState` and `LoadState`, with

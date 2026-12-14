@@ -859,7 +859,16 @@ memory markers. Turn state persists only digests, step kinds, decisions and
 tool receipts (tool name and outcome); observations, arguments and model text
 stay in the in-memory agent, redacted for WS frames exactly as legacy. The
 turn runs the same agent legacy builds (prompts, `get_model` owner, wrapped
-`get_tools` surface, onboarding surface, approvals and frames). At each step
+`get_tools` surface, onboarding surface, approvals and frames), but not its
+loop (#1108): `CordisTurn.bind(agent)` returns the turn's step executor
+(`runtime_plugins/step_executor.py`), whose `run` replaces `agent.run` on the
+Cordis route for chat, onboarding and delegated specialist turns. smolagents'
+`run`, step, tool-call, managed-agent and max-steps methods are never called
+there; the agent supplies prompts, memory serialization, the model owner and
+wrapped tools, and the executor reproduces smolagents 1.26's observable loop
+(model inputs, stream items, memory, tool order and errors; pinned against
+smolagents' loop by `tests/test_cordis_step_executor_1108.py`). The legacy owner
+still runs smolagents' loop. At each step
 boundary a short `agent-loop.startTurn` invocation on its own step job asks the
 reviewed sequencer for the transition: the child reads only a sealed projection
 (step kind, call count, step index, budget; never text, a tool name or an
@@ -867,7 +876,7 @@ argument) and stages finite decisions (`tool_intent:<n>`, `continue`,
 `settlement`, `final_call`), which Python accepts only when they equal its own
 parse (`native_child_result_mismatch` otherwise). A turn settles only on
 `final_answer`; a reply without a tool call, an unknown tool, invalid arguments
-and a raising tool stay smolagents observations; max-steps exhaustion makes the
+and a raising tool stay observations, as in smolagents; max-steps exhaustion makes the
 same single tool-less final call. Before every step and tool call Python
 rechecks the turn lease, fence and bound epoch, the operator Root, the deadline,
 cancellation and the memory revocation marker, which is read at admission

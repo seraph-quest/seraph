@@ -125,12 +125,8 @@ def _consume(runner, task):
 
 
 def _runner(turn, agent):
-    """The Cordis turn's loop over ``agent``: the step executor (#1108), or before it smolagents' attached run."""
-    bind = getattr(turn, "bind", None)
-    if bind is not None:
-        return bind(agent)
-    turn.attach(agent)
-    return agent
+    """The Cordis turn's loop over ``agent``: its step executor (#1108)."""
+    return turn.bind(agent)
 
 
 async def _both(operator, host, jobs, scenario, *, message_id="m-1", max_steps=5):
@@ -341,3 +337,31 @@ async def test_a_cancel_during_a_tool_stops_the_turn_at_the_next_boundary(accoun
         assert turn_failure_reason(stopped.value) == "agent_turn_cancelled"
         assert echo.seen == ["a"] and len(model.inputs) == 1
         assert await _receipts(jobs, turn) == ([[1, "tool_calls", ["tool_intent:0"]]], [["echo", "succeeded", "1:0"]])
+
+
+async def test_the_cordis_route_never_runs_smolagents_own_loop(accounting_db, real_auth, scripted):  # noqa: F811
+    """#1108 acceptance: no smolagents loop method runs on a Cordis turn, the max-steps final call included."""
+    from config.settings import settings
+    from smolagents import ToolCallingAgent as SmolagentsToolCallingAgent
+    from smolagents.agents import MultiStepAgent
+
+    def refused(*_args, **_kwargs):
+        raise AssertionError("smolagents' own loop ran on the Cordis route")
+    for owner, name in ((MultiStepAgent, "run"), (MultiStepAgent, "_run_stream"), (MultiStepAgent, "__call__"),
+                        (MultiStepAgent, "_handle_max_steps_reached"), (MultiStepAgent, "provide_final_answer"),
+                        (MultiStepAgent, "step"), (SmolagentsToolCallingAgent, "_step_stream"),
+                        (SmolagentsToolCallingAgent, "process_tool_calls"),
+                        (SmolagentsToolCallingAgent, "execute_tool_call"), (ToolCallingAgent, "execute_tool_call")):
+        scripted.setattr(owner, name, refused)
+    scripted.setattr(settings, "agent_max_steps", 2)
+    jobs = DurableJobRepository()
+    async with agent_loop_host(jobs) as host:
+        operator = await _session()
+        turn = await _turn(operator, host, jobs)
+        echo = Echo()
+        model = RecordingModel([tools(call("echo", {"text": "a"}), call("echo", {"text": "b"}, "call-2")),
+                                text("no tool call here"), text("summary")])
+        agent = ToolCallingAgent(tools=[echo], model=model, max_steps=2, verbosity_level=0)
+        runner = _runner(turn, agent)
+        answer = await asyncio.get_running_loop().run_in_executor(None, lambda: runner.run("hello"))
+        assert str(answer) == "summary" and echo.seen == ["a", "b"] and len(model.inputs) == 3

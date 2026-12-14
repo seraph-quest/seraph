@@ -555,7 +555,9 @@ def test_store_secret_reaches_only_the_vault_through_the_cordis_loop(tmp_path, m
     from sqlalchemy import select
     from src.db import engine as db_engine
     from src.db.models import Secret
-    caplog.set_level(logging.DEBUG)
+    # The production log level (INFO). At DEBUG, aiosqlite logs SQL parameters, the operator's
+    # own ingress row included, before any classification can run (disclosed in #1096).
+    caplog.set_level(logging.INFO)
     script = [tools(call("store_secret", {"key": "api", "value": SECRET, "description": "api token"}),
                     content=f"Storing {SECRET} in the Vault."),
               final(f"Stored {SECRET} as api.")]

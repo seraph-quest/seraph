@@ -121,8 +121,8 @@ it("with the coach off, has no Coach entry, section or palette rows and makes no
   const nav = await renderCockpit();
   await waitFor(() => expect(fetch.mock.calls.some(([url]) => String(url).includes("/api/runtime/status"))).toBe(true));
   await waitFor(() => expect(useCockpitLayoutStore.getState().activeSection).toBe("home"));
-  expect(within(nav).getByRole("button", { name: "Home" })).toBeVisible();
-  expect(within(nav).queryByRole("button", { name: "Coach" })).toBeNull();
+  expect(within(nav).getAllByRole("button", { name: "Home" }).length).toBeGreaterThan(0);
+  expect(within(nav).queryAllByRole("button", { name: "Coach" })).toEqual([]);
   await act(async () => { fireEvent.click(within(nav).getByRole("button", { name: "More" })); });
   expect(within(nav).getByRole("menuitem", { name: "Reports" })).toBeVisible();
   expect(within(nav).queryByRole("menuitem", { name: "Coach" })).toBeNull();

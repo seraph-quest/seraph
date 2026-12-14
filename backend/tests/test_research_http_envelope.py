@@ -111,7 +111,7 @@ async def test_bounded_research_http_positive_has_one_actual_post(accounting_db,
     stream = ResponseStream(json.dumps(payload).encode())
     calls = intercept_near(monkeypatch, stream)
     repository, broker = await near_slot_ledger()
-    outcome = await near_execute(broker, "response-positive", near_call())
+    outcome = await near_execute(broker, "response-positive", near_call(seconds=30))
     assert outcome.text == "literal synthesis" and outcome.failure_code is None and outcome.cost_microusd == 2
     assert len(calls) == 1 and stream.closed
     (row,) = (await repository.inference_accounting_snapshot())["operations"]

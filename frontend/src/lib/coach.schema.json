@@ -63,6 +63,21 @@
         "title": "CheckinPreferences",
         "type": "object"
       },
+      "CoachConfirmation": {
+        "additionalProperties": false,
+        "properties": {
+          "confirmation_digest": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Confirmation Digest",
+            "type": "string"
+          }
+        },
+        "required": [
+          "confirmation_digest"
+        ],
+        "title": "CoachConfirmation",
+        "type": "object"
+      },
       "CoachConversationStatus": {
         "properties": {
           "available": {
@@ -275,6 +290,83 @@
         "title": "CoachThreadRead",
         "type": "object"
       },
+      "CoachTurnInput": {
+        "additionalProperties": false,
+        "properties": {
+          "about_record_id": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "minLength": 1,
+                "pattern": "^[a-zA-Z0-9_-]+$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "About Record Id"
+          },
+          "about_record_revision": {
+            "anyOf": [
+              {
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "About Record Revision"
+          },
+          "expected_revision": {
+            "minimum": 0.0,
+            "title": "Expected Revision",
+            "type": "integer"
+          },
+          "message_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "pattern": "^[a-zA-Z0-9_-]+$",
+            "title": "Message Id",
+            "type": "string"
+          },
+          "pain_intensity": {
+            "anyOf": [
+              {
+                "maximum": 10.0,
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pain Intensity"
+          },
+          "text": {
+            "maxLength": 12000,
+            "minLength": 1,
+            "title": "Text",
+            "type": "string"
+          },
+          "thread_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "pattern": "^[a-zA-Z0-9_-]+$",
+            "title": "Thread Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "thread_id",
+          "message_id",
+          "expected_revision",
+          "text"
+        ],
+        "title": "CoachTurnInput",
+        "type": "object"
+      },
       "CoachTurnResult": {
         "additionalProperties": false,
         "properties": {
@@ -483,6 +575,20 @@
           }
         },
         "title": "EvidencePreferences",
+        "type": "object"
+      },
+      "EvidenceSourceBody": {
+        "additionalProperties": false,
+        "properties": {
+          "enabled": {
+            "title": "Enabled",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "enabled"
+        ],
+        "title": "EvidenceSourceBody",
         "type": "object"
       },
       "HTTPValidationError": {
@@ -837,6 +943,84 @@
         "title": "KeelThread",
         "type": "object"
       },
+      "ManualExerciseInput": {
+        "additionalProperties": false,
+        "properties": {
+          "exercise": {
+            "enum": [
+              "quiet_room",
+              "acted_as",
+              "dry_run",
+              "pause",
+              "forgive",
+              "happiness"
+            ],
+            "title": "Exercise",
+            "type": "string"
+          }
+        },
+        "required": [
+          "exercise"
+        ],
+        "title": "ManualExerciseInput",
+        "type": "object"
+      },
+      "PracticeInput": {
+        "additionalProperties": false,
+        "properties": {
+          "kind": {
+            "enum": [
+              "rehearsal",
+              "evidence"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "note": {
+            "anyOf": [
+              {
+                "maxLength": 8192,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Note"
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "title": "PracticeInput",
+        "type": "object"
+      },
+      "PrincipleOutcomeInput": {
+        "additionalProperties": false,
+        "properties": {
+          "note": {
+            "anyOf": [
+              {
+                "maxLength": 8192,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Note"
+          },
+          "worked": {
+            "title": "Worked",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "worked"
+        ],
+        "title": "PrincipleOutcomeInput",
+        "type": "object"
+      },
       "RecordHistory": {
         "properties": {
           "outcomes": {
@@ -911,6 +1095,64 @@
           "status"
         ],
         "title": "RecordInput",
+        "type": "object"
+      },
+      "RecordUpdate": {
+        "additionalProperties": false,
+        "properties": {
+          "data": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/JsonValue"
+            },
+            "title": "Data",
+            "type": "object"
+          },
+          "due_at": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Due At"
+          },
+          "expected_revision": {
+            "minimum": 1.0,
+            "title": "Expected Revision",
+            "type": "integer"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          },
+          "title": {
+            "maxLength": 2048,
+            "minLength": 1,
+            "title": "Title",
+            "type": "string"
+          },
+          "type": {
+            "enum": [
+              "pain",
+              "issue",
+              "principle",
+              "decision",
+              "self_image",
+              "win"
+            ],
+            "title": "Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "title",
+          "status",
+          "expected_revision"
+        ],
+        "title": "RecordUpdate",
         "type": "object"
       },
       "RecordView": {
@@ -1005,6 +1247,56 @@
         "title": "RhythmRule",
         "type": "object"
       },
+      "RhythmSettings": {
+        "additionalProperties": false,
+        "properties": {
+          "rest_days": {
+            "items": {
+              "maximum": 6.0,
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "maxItems": 7,
+            "title": "Rest Days",
+            "type": "array"
+          },
+          "rules": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/RhythmRule"
+            },
+            "propertyNames": {
+              "enum": [
+                "morning",
+                "evening",
+                "reflect",
+                "review",
+                "weekly",
+                "capture",
+                "decide",
+                "principle",
+                "diagnose",
+                "quiet_room",
+                "rehearse",
+                "acted_as",
+                "win",
+                "dry_run",
+                "self_image",
+                "pause",
+                "forgive",
+                "happiness"
+              ]
+            },
+            "title": "Rules",
+            "type": "object"
+          }
+        },
+        "required": [
+          "rules",
+          "rest_days"
+        ],
+        "title": "RhythmSettings",
+        "type": "object"
+      },
       "RhythmState": {
         "additionalProperties": false,
         "properties": {
@@ -1095,6 +1387,29 @@
           "rest_days"
         ],
         "title": "RhythmState",
+        "type": "object"
+      },
+      "SearchJournalBody": {
+        "additionalProperties": false,
+        "properties": {
+          "limit": {
+            "default": 50,
+            "maximum": 100.0,
+            "minimum": 1.0,
+            "title": "Limit",
+            "type": "integer"
+          },
+          "query": {
+            "maxLength": 512,
+            "minLength": 1,
+            "title": "Query",
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "title": "SearchJournalBody",
         "type": "object"
       },
       "SourceEvidence": {
@@ -1372,6 +1687,16 @@
             }
           }
         ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CoachConfirmation"
+              }
+            }
+          },
+          "required": true
+        },
         "responses": {
           "200": {
             "content": {
@@ -1424,6 +1749,16 @@
     "/api/coach/conversation/turns": {
       "post": {
         "operationId": "start_conversation_turn_api_coach_conversation_turns_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CoachTurnInput"
+              }
+            }
+          },
+          "required": true
+        },
         "responses": {
           "200": {
             "content": {
@@ -1434,6 +1769,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
           }
         },
         "summary": "Start Conversation Turn",
@@ -1509,6 +1854,16 @@
             }
           }
         ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EvidenceSourceBody"
+              }
+            }
+          },
+          "required": true
+        },
         "responses": {
           "200": {
             "content": {
@@ -1595,6 +1950,16 @@
       },
       "post": {
         "operationId": "mark_exercise_done_api_coach_journal_activity_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ManualExerciseInput"
+              }
+            }
+          },
+          "required": true
+        },
         "responses": {
           "200": {
             "content": {
@@ -1605,6 +1970,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
           }
         },
         "summary": "Mark Exercise Done",
@@ -1685,6 +2060,16 @@
       },
       "put": {
         "operationId": "set_checkin_preferences_api_coach_journal_checkins_preferences_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CheckinPreferences"
+              }
+            }
+          },
+          "required": true
+        },
         "responses": {
           "200": {
             "content": {
@@ -1695,6 +2080,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
           }
         },
         "summary": "Set Checkin Preferences",
@@ -1787,6 +2182,18 @@
       "post": {
         "description": "Import one operator-selected stand-alone SQLite export.",
         "operationId": "import_keel_api_coach_journal_import_keel_post",
+        "requestBody": {
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "contentMediaType": "application/octet-stream",
+                "title": "Body",
+                "type": "string"
+              }
+            }
+          },
+          "required": true
+        },
         "responses": {
           "200": {
             "content": {
@@ -1797,6 +2204,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
           }
         },
         "summary": "Import Keel",
@@ -1889,6 +2306,16 @@
       },
       "post": {
         "operationId": "create_record_api_coach_journal_records_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RecordInput"
+              }
+            }
+          },
+          "required": true
+        },
         "responses": {
           "200": {
             "content": {
@@ -1899,6 +2326,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
           }
         },
         "summary": "Create Record",
@@ -2063,6 +2500,16 @@
             }
           }
         ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RecordUpdate"
+              }
+            }
+          },
+          "required": true
+        },
         "responses": {
           "200": {
             "content": {
@@ -2151,6 +2598,16 @@
             }
           }
         ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PrincipleOutcomeInput"
+              }
+            }
+          },
+          "required": true
+        },
         "responses": {
           "200": {
             "content": {
@@ -2195,6 +2652,16 @@
             }
           }
         ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PracticeInput"
+              }
+            }
+          },
+          "required": true
+        },
         "responses": {
           "200": {
             "content": {
@@ -2289,6 +2756,16 @@
       },
       "put": {
         "operationId": "set_rhythm_api_coach_journal_rhythm_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RhythmSettings"
+              }
+            }
+          },
+          "required": true
+        },
         "responses": {
           "200": {
             "content": {
@@ -2299,6 +2776,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
           }
         },
         "summary": "Set Rhythm",
@@ -2310,6 +2797,16 @@
     "/api/coach/journal/search": {
       "post": {
         "operationId": "search_journal_api_coach_journal_search_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SearchJournalBody"
+              }
+            }
+          },
+          "required": true
+        },
         "responses": {
           "200": {
             "content": {
@@ -2324,6 +2821,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
           }
         },
         "summary": "Search Journal",
@@ -2406,7 +2913,15 @@
                 }
               }
             },
-            "description": "Successful Response"
+            "description": "Successful Response",
+            "headers": {
+              "X-Coach-Thread-Revision": {
+                "description": "The thread revision the next conversation turn must expect.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
           },
           "422": {
             "content": {

@@ -698,6 +698,9 @@ through the held-message path. The cockpit and paired daemon use one canonical
 handoff slot per kind and day. See the [guide](./12-current-app-guide.md#coach-journal-and-keel-import-1473),
 the [Coach check-in guide](./12-current-app-guide.md#coach-check-ins-1476) and
 [Coach in the cockpit](./12-current-app-guide.md#coach-in-the-cockpit-1475).
+The cockpit's Coach types come from a client generated from the backend
+contract ([#1519](https://github.com/seraph-quest/seraph/issues/1519)), which
+declares every Coach response model and request body.
 Coach work evidence ([#1477](https://github.com/seraph-quest/seraph/issues/1477))
 uses separate default-off switches per source and attaches source-labeled work
 summaries only when a relevant private turn settles. See the

@@ -41,15 +41,24 @@ def _code(code: str) -> dict:
     return {"detail": {"code": code}}
 
 
+def _client(token: str) -> AsyncClient:
+    return AsyncClient(
+        transport=ASGITransport(app=serving_app()), base_url="http://test",
+        headers={"origin": "http://localhost:3001"},
+        cookies={settings.operator_auth_cookie_name: token},
+    )
+
+
 @pytest.fixture
 async def coach_client(coach_owners, monkeypatch):  # noqa: F811 - pytest fixture injection
     monkeypatch.setattr(settings, "operator_auth_secret", "fixture-only")
-    async with AsyncClient(
-        transport=ASGITransport(app=serving_app()), base_url="http://test",
-        headers={"origin": "http://localhost:3001"},
-        cookies={settings.operator_auth_cookie_name: "coach-test-token-0"},
-    ) as client:
+    async with _client("coach-test-token-0") as client:
         yield client
+
+
+async def _anonymous(method: str, path: str, **kwargs):
+    async with _client("not-a-session") as client:
+        return await client.request(method, path, **kwargs)
 
 
 @pytest.mark.parametrize(("method", "path", "limit"), JSON_BODY_ROUTES, ids=_IDS)
@@ -88,17 +97,14 @@ async def test_json_body_routes_check_authentication_and_capability_before_the_b
 ):
     from src.runtime_plugins.coach_seam import coach_seam
 
-    anonymous = await coach_client.request(
-        method, path, content=b" " * (limit + 1), headers={"content-type": "text/plain"},
-        cookies={settings.operator_auth_cookie_name: "not-a-session"},
-    )
+    anonymous = await _anonymous(method, path, content=b" " * (limit + 1), headers={"content-type": "text/plain"})
     assert anonymous.status_code == 401, anonymous.text
 
     monkeypatch.setattr(coach_seam, "_journal_attached", False)
     for content, content_type in ((b"{}", "text/plain"), (b" " * (limit + 1), "application/json"), (b"{", "application/json")):
         unavailable = await coach_client.request(method, path, content=content, headers={"content-type": content_type})
         assert unavailable.status_code == 503, (content_type, unavailable.text)
-        assert unavailable.json()["detail"]["reason"] == "capability_provider_failed"
+        assert unavailable.json()["detail"]["code"] == "capability_provider_failed"
 
 
 async def test_keel_import_keeps_its_binary_body_rule(coach_client, monkeypatch):
@@ -121,12 +127,9 @@ async def test_keel_import_keeps_its_binary_body_rule(coach_client, monkeypatch)
     assert at_limit.status_code == 422, at_limit.text
     assert at_limit.json()["detail"]["code"] != "coach_keel_file_too_large"
 
-    anonymous = await coach_client.post(
-        path, content=b"x", headers={"content-type": "text/plain"},
-        cookies={settings.operator_auth_cookie_name: "not-a-session"},
-    )
+    anonymous = await _anonymous("POST", path, content=b"x", headers={"content-type": "text/plain"})
     assert anonymous.status_code == 401, anonymous.text
     monkeypatch.setattr(coach_seam, "_journal_attached", False)
     unavailable = await coach_client.post(path, content=b"x", headers={"content-type": "text/plain"})
     assert unavailable.status_code == 503, unavailable.text
-    assert unavailable.json()["detail"]["reason"] == "capability_provider_failed"
+    assert unavailable.json()["detail"]["code"] == "capability_provider_failed"

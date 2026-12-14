@@ -84,16 +84,26 @@ async def test_coach_own_server_route_runs_once_and_confirms_exact_proposal(
                     }
                     status = await client.get("/api/coach/conversation/status")
                     assert status.json() == {"available": True, "reason": None, "privacy": "own_server"}, status.text
+                    prefs_path = "/api/coach/evidence/settings/goals"
+                    enabled = await client.put(prefs_path, json={"enabled": True})
+                    assert enabled.status_code == 200 and enabled.json()["goals"] is True
                     response = await client.post("/api/coach/conversation/turns", json=command)
                     assert response.status_code == 200, response.text
                     result = response.json()
                     assert result["reply"] == "Would you like to keep this record?"
                     assert result["revision"] == 1
+                    evidence = result["work_evidence"]
+                    assert evidence["purpose"] == "principle_outcome"
+                    assert [source["source"] for source in evidence["sources"]] == ["goals"]
+
                     assert response.headers["cache-control"] == "no-store"
                     posts = [request for request in server.requests if request.method == "POST"]
                     assert len(posts) == 1
                     sent = json.loads(posts[0].content)
                     assert sent["messages"][-1] == {"role": "user", "content": command["text"]}
+                    assert "Active goals" not in repr(sent)
+                    assert "Programme follow-through done" not in repr(sent)
+
                     assert {tool["function"]["name"] for tool in sent["tools"]} == {
                         "save_pain", "save_issue", "save_principle", "save_decision", "save_self_image", "save_win",
                     }
@@ -108,12 +118,16 @@ async def test_coach_own_server_route_runs_once_and_confirms_exact_proposal(
                         json={"confirmation_digest": proposal["confirmation_digest"]},
                     )
                     assert confirmed.status_code == 200 and confirmed.json()["record"]["confirmed"] == 0
+                    disabled = await client.put(prefs_path, json={"enabled": False})
+                    assert disabled.status_code == 200 and disabled.json()["goals"] is False
+                    assert (await client.get("/api/coach/evidence")).json() == []
                     thread = await client.get("/api/coach/journal/threads/private-coach-thread")
                     assert thread.status_code == 200 and thread.headers["x-coach-thread-revision"] == "1"
                     message_parts = json.loads(thread.json()["messages"])[-1]["parts"]
                     assert message_parts[-1] == {
                         "type": "coach-record", "record_id": confirmed.json()["record"]["id"],
                     }
+                    assert thread.json()["work_evidence"] == {"reply-first-message": evidence}
                     assert "And what else?" not in thread.text
                     assert command["text"] not in (await client.get("/api/sessions")).text
                     for message_id, text, intensity, record_type, confirmed_flag in (

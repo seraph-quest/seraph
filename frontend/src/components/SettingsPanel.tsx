@@ -23,6 +23,7 @@ import { SelectedContextPairing } from "./settings/SelectedContextPairing";
 import { GitHubConnectionPanel } from "./settings/GitHubConnectionPanel";
 import { GitHubActivityPanel } from "./settings/GitHubActivityPanel";
 import { ConnectorAccounts } from "./settings/ConnectorAccounts";
+import { CoachEvidencePanel } from "./settings/CoachEvidencePanel";
 import { MoltbookConnectionPanel } from "./settings/MoltbookConnectionPanel";
 import { ForgejoTitlePanel } from "./settings/ForgejoTitlePanel";
 import { RepoSandboxPanel } from "./settings/RepoSandboxPanel";
@@ -321,6 +322,10 @@ export function SettingsPanel() {
             <ApprovalModeToggle />
           </SettingsGroup>
           </>
+          )}
+
+          {activeSection === "general" && operatorAuth?.session.session_id && (
+            <CoachEvidencePanel key={operatorAuth.session.session_id} />
           )}
 
           {activeSection === "accounts" && (

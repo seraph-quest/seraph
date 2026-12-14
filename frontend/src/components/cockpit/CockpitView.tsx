@@ -1,3 +1,6 @@
+import { CoachPane } from "../coach/CoachPane";
+import { useCoachSection } from "../../hooks/useCoachSection";
+import { useCoachPaletteRecords } from "../../hooks/useCoachPaletteRecords";
 import { RuntimeOwnerBanner } from "./RuntimeOwnerBanner";
 import { lifecycleRuntimeOrUnavailable, normalizeGuardianRuntime, normalizeRuntimeDomains } from "../../lib/cordisRuntime";
 import { HomeMethodInspection } from "./HomeMethodInspection";
@@ -276,7 +279,9 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
   const [libraryCapabilitiesOpen, setLibraryCapabilitiesOpen] = useState(false);
   const windowsMenuRef = useRef<HTMLDivElement | null>(null);
   const activeLayoutId = useCockpitLayoutStore((s) => s.activeLayoutId);
-  const activeSection = useCockpitLayoutStore((s) => s.activeSection);
+  const savedSection = useCockpitLayoutStore((s) => s.activeSection);
+  const coach = useCoachSection({ savedSection, runtimeReceipt: cockpitData.runtimeReceipt, attentionOwnerKey });
+  const { coachAvailable, activeSection, coachPaletteRecord } = coach;
   const paneVisibility = useCockpitLayoutStore((s) => s.paneVisibility);
   const savedPaneVisibility = useCockpitLayoutStore((s) => s.savedPaneVisibility);
   const setLayout = useCockpitLayoutStore((s) => s.setLayout);
@@ -2294,6 +2299,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
     setAdvancedWorkspaceOpen,
     setWindowsMenuOpen,
   });
+  const coachPalette = useCoachPaletteRecords({ coachAvailable, paletteOpen, paletteQuery, attentionOwnerKey });
 
   function interventionsForWorkflow(workflow: WorkflowRunRecord): GuardianContinuityIntervention[] {
     if (!workflow.sessionId || workflow.sessionId !== sessionId) return [];
@@ -2849,9 +2855,10 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
 
       <RuntimeOwnerBanner guardian={cockpitData.runtimeOwners.guardian} domains={cockpitData.runtimeOwners.domains} lifecycle={cockpitData.runtimeOwners.lifecycle} />
 
-      <div className={`cockpit-main-stage ${chatDockOpen ? "cockpit-main-stage--dock-open" : "cockpit-main-stage--dock-closed"}`}>
+      <div className={`cockpit-main-stage ${chatDockOpen && activeSection !== "coach" ? "cockpit-main-stage--dock-open" : "cockpit-main-stage--dock-closed"}`}>
         <CockpitSectionNav
           activeSection={activeSection}
+          coachAvailable={coachAvailable}
           onSelect={selectCockpitSection}
           attention={(
             <section className="cockpit-attention" aria-label="Needs you" data-testid="cockpit-attention">
@@ -2891,6 +2898,11 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
           </button>
         </div>
       ) : null}
+      {activeSection === "coach" && coachAvailable && attentionOwner && <CoachPane
+        active ownerKey={attentionOwner.principalId} sessionKey={attentionOwnerKey!} timeZone={runtimeStatus?.timezone}
+        recordId={coachPaletteRecord?.ownerKey === attentionOwnerKey ? coachPaletteRecord.id : undefined}
+        key={coachPaletteRecord?.ownerKey === attentionOwnerKey ? coachPaletteRecord.selection : 0}
+      />}
       {activeSection === "goals" ? <div className="cockpit-goals-host" ref={setGoalsInlineHost} /> : null}
 
       {currentHomeInspection && activeSection !== "home" ? <button type="button" onClick={() => selectCockpitSection("home")}>Return to Home snapshot</button> : null}
@@ -4368,7 +4380,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
       </WorkspaceDockedContext.Provider>
       ) : null}
         </main>
-        <CockpitConversationDock
+        {activeSection !== "coach" && <CockpitConversationDock
           open={chatDockOpen}
           onToggle={() => setChatDockOpen(!chatDockOpen)}
           sessionTitle={activeSession?.title ?? "New chat"}
@@ -4405,7 +4417,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
               : "Live link offline: messages use the direct chat fallback."
           }
           submitDisabled={submitDisabled}
-        />
+        />}
       </div>
 
       {studio.studioOpen && (
@@ -4433,6 +4445,12 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
           executeRunbook={executeRunbook}
           queueComposerDraft={queueComposerDraft}
           runCapabilityAction={capActions.runCapabilityAction}
+          coachRecords={coachPalette.value}
+          onOpenCoachRecord={(recordId) => {
+            if (!coach.selectCoachRecord(recordId)) return;
+            selectCockpitSection("coach");
+            setPaletteOpen(false);
+          }}
         />
       )}
 

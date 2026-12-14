@@ -20,6 +20,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
+from src.coach.evidence import EvidenceFact, EvidenceReadGrant, SourceEvidence, require_evidence_read
 from src.db.models import (
     GitHubFollowthroughConnection,
     Goal,
@@ -4798,6 +4799,38 @@ class WorkBoardRepository:
         events = list(result.scalars().all())
         maximum = await db.scalar(select(func.max(WorkBoardEvent.event_id)).where(*filters))
         return BoardEventPage(events, int(maximum or after or 0), False)
+
+
+async def coach_work_evidence(db: AsyncSession, grant: EvidenceReadGrant) -> SourceEvidence | None:
+    """Summarize owner-bound Work board runs updated in the last seven days."""
+    if not await require_evidence_read(db, grant, source="work", owner_domain="seraph.dispatch.v1"):
+        return None
+
+    from src.utils.clock import get_clock
+
+    owner = grant.operator
+    count = func.count()
+    rows = await db.execute(select(
+        count.filter(WorkflowRunState.status == "succeeded"),
+        count.filter(WorkflowRunState.status == "blocked"),
+        count.filter(WorkflowRunState.status.in_(("cancelled", "failed"))),
+    ).select_from(WorkBoardTask).join(
+        WorkBoardAttempt, WorkBoardAttempt.task_id == WorkBoardTask.task_id,
+    ).join(
+        WorkflowRunState, WorkflowRunState.run_identity == WorkBoardAttempt.workflow_run_id,
+    ).where(
+        WorkBoardTask.owner_principal_id == owner.principal.principal_id,
+        WorkBoardTask.owner_session_id == owner.session_id,
+        WorkflowRunState.owner_principal_id == owner.principal.principal_id,
+        WorkflowRunState.operator_session_id == owner.session_id,
+        WorkflowRunState.updated_at >= get_clock().now(timezone.utc) - timedelta(days=7),
+    ))
+    done, stuck, stopped = rows.one()
+    return SourceEvidence(source="work", facts=(
+        EvidenceFact(label="Work runs done", count=done),
+        EvidenceFact(label="Work runs stuck", count=stuck),
+        EvidenceFact(label="Work runs stopped", count=stopped),
+    ))
 
 
 __all__ = [

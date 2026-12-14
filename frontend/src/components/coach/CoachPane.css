@@ -1,0 +1,142 @@
+.coach-pane {
+  display: grid;
+  gap: var(--space-4);
+  max-width: 62rem;
+  padding: var(--space-4);
+  min-width: 0;
+  color: var(--cockpit-text);
+  font-family: var(--font-ui);
+  font-size: var(--text-sm);
+}
+
+.coach-pane h2,
+.coach-pane h3 {
+  margin: 0;
+  font-weight: 650;
+  overflow-wrap: anywhere;
+}
+
+.coach-pane h2 { font-size: var(--text-xl); }
+.coach-pane h3 { font-size: var(--text-base); }
+.coach-pane p { margin: 0; overflow-wrap: anywhere; }
+
+.coach-heading,
+.coach-view,
+.coach-detail,
+.coach-form {
+  display: grid;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.coach-heading,
+.coach-detail {
+  padding-bottom: var(--space-3);
+  border-bottom: 1px solid var(--cockpit-border);
+}
+
+.coach-detail { grid-row: auto; }
+
+.coach-tabs,
+.coach-row,
+.coach-toast {
+  display: flex;
+  gap: var(--space-2);
+  align-items: center;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.coach-row--split { justify-content: space-between; }
+.coach-muted { color: var(--cockpit-muted); font-size: var(--text-xs); }
+.coach-alert { color: var(--cockpit-danger); }
+.coach-search .ui-field { flex: 1 1 12rem; }
+
+.coach-list,
+.coach-transcript {
+  display: grid;
+  gap: var(--space-2);
+  padding: 0;
+  margin: 0;
+  list-style: none;
+}
+
+.coach-list > li,
+.coach-transcript > li {
+  border-top: 1px solid var(--cockpit-border);
+  padding: var(--space-2) 0;
+  overflow-wrap: anywhere;
+}
+
+.coach-transcript p { white-space: pre-wrap; }
+
+.coach-record-link {
+  display: flex;
+  gap: var(--space-2);
+  justify-content: space-between;
+  align-items: baseline;
+  padding: var(--space-1);
+  width: 100%;
+  color: var(--cockpit-text);
+  text-align: left;
+}
+
+.coach-record-link:hover,
+.coach-record-link[aria-current="true"] { background: var(--cockpit-state-selected-fill); }
+
+.coach-toast {
+  padding: var(--space-2);
+  border: 1px solid var(--cockpit-border);
+}
+
+.coach-fields {
+  display: grid;
+  gap: var(--space-2);
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.coach-fields dt { font-weight: 600; }
+.coach-fields dd { margin: 0; white-space: pre-wrap; }
+.coach-grid-scroll { overflow-x: auto; min-width: 0; }
+
+.coach-grid {
+  width: 100%;
+  border-collapse: collapse;
+  text-align: center;
+  font-size: var(--text-xs);
+}
+
+.coach-grid :is(th, td) {
+  padding: var(--space-2);
+  border-bottom: 1px solid var(--cockpit-border);
+}
+
+.coach-grid th:first-child { text-align: left; }
+.coach-grid [data-state="Done"] { background: var(--cockpit-state-selected-fill); }
+.coach-grid [data-state="Due"] { color: var(--cockpit-accent); font-weight: 650; }
+.coach-grid [data-state="Missed"] { color: var(--cockpit-danger); }
+
+.coach-journal-reference {
+  margin-top: var(--space-2);
+  padding: var(--space-2);
+  border-left: 2px solid var(--cockpit-border);
+}
+
+.coach-grid-mark,
+.coach-grid-legend { display: none; }
+
+@media (max-width: 640px) {
+  .coach-grid :is(th, td) { padding: var(--space-1); }
+  .coach-grid-state {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+
+  .coach-grid-mark,
+  .coach-grid-legend { display: inline; }
+}

@@ -6,6 +6,7 @@ export const JOURNAL_OPERATIONS = [
   'addPractice', 'addPrincipleOutcome', 'activityBetween', 'markExerciseDone', 'rhythm', 'setRhythm', 'keepDraft', 'moveToTrash',
   'checkinPreferences', 'setCheckinPreferences', 'checkinAnswer', 'morningFocus',
   'listTrash', 'restoreTrash', 'deleteTrashed', 'emptyTrash', 'calibration',
+  'workEvidenceSettings', 'setWorkEvidenceSource', 'workEvidence',
 ] as const;
 
 export interface CoachJournalFacade {

@@ -61,6 +61,7 @@ export interface RuntimeStatus {
   };
   timezone?: string;
   llm_logging_enabled?: boolean;
+  coach_active?: boolean;
   model_fabric?: ModelFabricRuntimeStatus;
 }
 

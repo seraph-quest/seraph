@@ -13,6 +13,7 @@ import type {
   ToolInfo,
 } from "./cockpitViewTypes";
 import type { WorkflowInfo } from "../settings/workflowDraft";
+import type { CoachRecord } from "../../lib/coachContracts";
 
 export interface CommandPaletteProps {
   onClose: () => void;
@@ -30,6 +31,9 @@ export interface CommandPaletteProps {
   executeRunbook: (runbook: RunbookInfo) => Promise<void>;
   queueComposerDraft: (message: string) => void;
   runCapabilityAction: (action: CapabilityAction | null | undefined) => Promise<boolean>;
+  /** Coach records matching the query (#1475); listed above the capability items. */
+  coachRecords?: CoachRecord[];
+  onOpenCoachRecord?: (recordId: string) => void;
 }
 
 export function CommandPalette({
@@ -48,6 +52,8 @@ export function CommandPalette({
   executeRunbook,
   queueComposerDraft,
   runCapabilityAction,
+  coachRecords,
+  onOpenCoachRecord,
 }: CommandPaletteProps) {
     const paletteItems = useMemo(() => {
       const normalizedQuery = query.trim().toLowerCase();
@@ -211,6 +217,12 @@ export function CommandPalette({
                     autoFocus
                   />
                   <div className="cockpit-list cockpit-list--palette">
+                    {coachRecords?.map((record) => (
+                      <div key={record.id} className="cockpit-row">
+                        <div className="cockpit-row-header"><span className="cockpit-role">{record.title}</span><span className="cockpit-row-age">Coach record</span></div>
+                        <button className="cockpit-feedback-button" onClick={() => onOpenCoachRecord?.(record.id)}>Open record</button>
+                      </div>
+                    ))}
                     {paletteItems.map((item) => (
                       <div key={item.id} className="cockpit-row">
                         <div className="cockpit-row-header">
@@ -247,7 +259,7 @@ export function CommandPalette({
                         </div>
                       </div>
                     ))}
-                    {paletteItems.length === 0 && (
+                    {paletteItems.length === 0 && !coachRecords?.length && (
                       <div className="cockpit-empty">No matching capabilities or repair actions.</div>
                     )}
                   </div>

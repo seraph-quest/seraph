@@ -87,6 +87,30 @@ jobs:
     outputs:
       quarantined_files: ${{ steps.quarantine.outputs.files }}
 
+  # Backend type ratchet (#1517): per-module mypy error counts must equal
+  # scripts/typecheck_baseline.json exactly, so counts only go down, mirroring
+  # the determinism ratchet above. mypy is a locked backend dev dependency, so
+  # the same version runs here and locally; the invocation is pinned by
+  # backend/pyproject.toml [tool.mypy] (files = ["src"], non-strict). A full
+  # run over backend/src (~489k lines) took ~64 s on a fast local host.
+  backend-typecheck:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.backend != 'false' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v4
+      - name: Install locked backend dependencies
+        working-directory: backend
+        run: uv sync --locked --group dev --python-preference only-system
+      - name: Type-check against the baseline ratchet
+        working-directory: backend
+        run: uv run python ../scripts/check_backend_types.py
+
   backend-tests:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.backend != 'false' }}

@@ -465,10 +465,9 @@ provider digests, live plugin states, pins, an empty effective patch) is in
 `/api/runtime/status` as `composition`, at `GET /api/runtime/composition/dump`,
 and offline through `./manage.sh -e dev composition dump`. It is built from an
 allow-list of codes and digests and holds no secrets (tested against a
-vault-seeded workspace). Partial because bundles select no code (the named
-profiles and patch layer arrived in #1204, below), the inference, execution guard and
-operator authentication pins are still targets, and the offline dump reports
-no live plugin state. See the
+vault-seeded workspace). Partial because the execution guard and operator
+authentication pins are still targets (the inference pin arrived with #1211), and
+the offline dump reports no live plugin state. See the
 [guide section](./12-current-app-guide.md#pinned-trust-domains-and-composition-dump-1198).
 
 **Pinned credential vault** from
@@ -527,15 +526,13 @@ denied the patch file; a script the agent runs through the process runtime is
 not (the same boundary as `mcp-servers.json`, tracked in #1216).
 
 Partial because:
-- bundles select no code: the Cordis plugin set is still the one fixed reviewed
+- bundles select code only by the profile's bundle list and the opt-in row: the
+  tree composes the booted profile's scope (#1210/#1211), `headless` leaves the
+  `seraph-cockpit` and `seraph-edge` plugins out and the operator patch selects
+  `seraph-coach.v1` (#1471); trust and core bundles are always the one reviewed
   `profile.json`;
-- `headless` drops `seraph-cockpit` routes since
-  [#1208](https://github.com/seraph-quest/seraph/issues/1208) (its interface
-  domains stay inactive), but the Cordis child still composes every plugin;
 - no catalogued row adds a reviewed alternative provider (such rows are refused
   `patch_provider_unreviewed`);
-- the patch file is not a declared workspace state path, so backup and restore
-  do not carry it;
 - only the scheduler row's env base layer is retired; the other four flags are
   deprecated (still honoured, logged and audited at boot) and each removal is
   its own issue ([#1338](https://github.com/seraph-quest/seraph/issues/1338) to
@@ -690,13 +687,21 @@ journal and Keel import ([#1473](https://github.com/seraph-quest/seraph/issues/1
 serve through the selected Coach provider and the authenticated HTTP
 projection. The journal includes private record search, drafts, practice,
 rhythm, activity, calibration and Trash. The import uses canonical Goals and
-ordinary workspace backup and restore. Conversation and cockpit controls remain
-planned under [#1470](https://github.com/seraph-quest/seraph/issues/1470).
-See the [guide](./12-current-app-guide.md#coach-journal-and-keel-import-1473). Coach check-in
-preferences and answers are stored in that same private journal. The managed
-scheduler stages reminders through the held-message path. The cockpit and
-paired daemon use one canonical handoff slot per kind and day. See the
-[Coach check-in guide](./12-current-app-guide.md#coach-check-ins-1476).
+ordinary workspace backup and restore. The cockpit projection
+([#1475](https://github.com/seraph-quest/seraph/issues/1475)) shows Coach only
+while the current runtime reports its reviewed owner active. It exposes private
+journal search, record revisions, draft actions, Trash, readiness-aware
+conversations and seven-day activity. Conversation availability and sealed
+model verification come from the backend. Coach check-in preferences and answers
+are stored in that same private journal. The managed scheduler stages reminders
+through the held-message path. The cockpit and paired daemon use one canonical
+handoff slot per kind and day. See the [guide](./12-current-app-guide.md#coach-journal-and-keel-import-1473),
+the [Coach check-in guide](./12-current-app-guide.md#coach-check-ins-1476) and
+[Coach in the cockpit](./12-current-app-guide.md#coach-in-the-cockpit-1475).
+Coach work evidence ([#1477](https://github.com/seraph-quest/seraph/issues/1477))
+uses separate default-off switches per source and attaches source-labeled work
+summaries only when a relevant private turn settles. See the
+[guide](./12-current-app-guide.md#coach-work-evidence-controls-1477).
 
 **Interface domains** from
 [#1208](https://github.com/seraph-quest/seraph/issues/1208) (A3.3 slice 5 of

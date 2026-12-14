@@ -40,6 +40,11 @@ rest of its changes.
   available through authenticated Coach routes. See
   [Coach journal and Keel import](./12-current-app-guide.md#coach-journal-and-keel-import-1473).
 
+- **Coach in the cockpit ([#1475](https://github.com/seraph-quest/seraph/issues/1475)).**
+  The active Coach bundle adds a private journal, conversation view, review
+  list, draft controls and a seven-day exercise grid. See
+  [Coach in the cockpit](./12-current-app-guide.md#coach-in-the-cockpit-1475).
+
 - **Seraph starts only through `manage.sh` or Compose**
   ([#1211](https://github.com/seraph-quest/seraph/issues/1211)). Loading the
   application no longer starts anything. A backend run by hand, such as

@@ -371,6 +371,33 @@ def test_a_retired_flag_never_changes_behaviour_silently(row_id, monkeypatch):
     assert helper(spec.default) is stale and helper() is stale
 
 
+@pytest.mark.parametrize(("row_id", "turns"), [
+    (SCHEDULER_ROW, "Deleting SCHEDULER_ENABLED without adding the row turns the scheduler back on."),
+    (DELEGATION_ROW, "Deleting USE_DELEGATION without adding the row turns delegation (the orchestrator and "
+                     "specialists) off."),
+    (SCREENSHOT_FOLDER_INGEST_ROW, "Deleting SCREENSHOT_FOLDER_INGEST_ENABLED without adding the row turns "
+                                   "screenshot-folder ingest and analysis back on."),
+    (SCREENSHOT_OBSERVATION_DIGEST_ROW, "Deleting SCREENSHOT_OBSERVATION_DIGEST_ENABLED without adding the row "
+                                        "turns the screenshot observation digest back on."),
+    (END_OF_DAY_REPORT_ROW, "Deleting END_OF_DAY_REPORT_ENABLED without adding the row turns the end-of-day "
+                            "report back on."),
+])
+def test_the_recovery_text_gives_the_exact_row_and_file_shape(row_id, turns):
+    spec = PATCH_ROWS[row_id]
+    keep = json.dumps(not spec.default)
+    text = profiles.recovery_text(CompositionProfileInvalid("env_flag_retired", row_id=row_id))
+    row = f'{{"id": "{row_id}", "value": {keep}}}'
+    # The exact row to write, and the whole document for a new patch file.
+    assert f"add the row {row} to the \"rows\" list of <workspace>/{OPERATOR_PATCH_FILE}" in text
+    assert f'{{"schema": "{PATCH_SCHEMA}", "rows": [{row}]}}' in text
+    document = text[text.index('{"schema"'):text.index("}]}") + 3]
+    assert json.loads(document) == {"schema": PATCH_SCHEMA, "rows": [{"id": row_id, "value": not spec.default}]}
+    assert f"is set to {keep}" in text and REMOVAL_ISSUES[row_id] in text
+    # Deleting the flag is not an equal choice: the text says what deleting it alone changes.
+    assert text.endswith(turns), text
+    assert "or delete" not in text
+
+
 @pytest.mark.parametrize("row_id", RETIRED_ROWS)
 def test_boot_refuses_a_retired_flag_and_accepts_the_patch_row(row_id, tmp_path, monkeypatch):
     """The real boot path: the settings object, the workspace patch file and the row reader."""

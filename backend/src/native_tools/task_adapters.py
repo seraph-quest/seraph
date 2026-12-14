@@ -460,7 +460,6 @@ class ToolRegistry:
         if self._repository_runtime_block_reason(mode) is None:
             repository = repository_work_descriptor()
             entries[repository.tool_id] = (repository, None, False)
-        from config.settings import settings
         from src.runtime_plugins.profiles import delegation_enabled
         if (delegation_enabled() and self.delegation_service is not None
             and self.delegation_service.started and is_tool_allowed("delegate_task", mode)):

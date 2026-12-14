@@ -572,8 +572,11 @@ See the
 **Partial**: `runtime_plugins/inventory.py` accounts for every lifecycle shape
 an AST scan of `backend/src` recognises: start/stop owners, lifespan steps,
 scheduler jobs, routers and WebSocket endpoints, background tasks, threads
-(including executors, timers and `to_thread`), subprocess spawns and process
-hooks. Each finding is in exactly one table. `OWNERS` map a responsibility to an
+(including executors, timers, `to_thread` and the tracked thread helpers),
+subprocess spawns, process hooks and application compositions (#1026: only the
+two serving entries compose; a second `compose_application` in one process is
+refused, and the operator benchmark routes no longer run eval-harness
+scenarios in the serving backend, they report that the proof runs offline). Each finding is in exactly one table. `OWNERS` map a responsibility to an
 existing domain row, its A3.3-1 bundle, its provider and whether it is required.
 `GAPS` list responsibilities with no plugin owner yet, each with its planned
 seam, bundle, reason and owning work. `EXCLUSIONS` hold the composition

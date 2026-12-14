@@ -546,6 +546,12 @@ class CordisTurn:
         self._surface: str | None = None
         # Per-turn key: the child's output_ref never reveals a guessable digest of model text.
         self._ref_key = secrets.token_bytes(32)
+        # #1096: values sealed from sensitive tool arguments, in memory only; a delegated child
+        # shares its root's binding so the whole tree scrubs the same values.
+        from src.tools.sensitive_arguments import SensitiveBinding
+        self.sensitive = parent.sensitive if parent is not None else SensitiveBinding(operator.principal.principal_id)
+        self.conversation_session_id: str | None = parent.conversation_session_id if parent is not None else None
+        self.ingress_message_id: str | None = None
 
     # -------------------------------------------------------- admission
 
@@ -657,6 +663,7 @@ class CordisTurn:
                        jobs=jobs, profile=profile, max_steps=max_steps, deadline=deadline,
                        memory_revision=memory_revision, preset_id=preset_id,
                        coach_ingress_digest=candidate.get("coach_request_digest"))
+            turn.conversation_session_id, turn.ingress_message_id = conversation_session_id, message_id
             try:
                 await turn._write_context(lambda context: None, initial=True)
             except BaseException as exc:
@@ -915,6 +922,41 @@ class CordisTurn:
         return [{"tool_name": (item.get("details") or {}).get("tool_name"), "status": item.get("status")}
                 for item in job["effects"] if item.get("effect_type") == "cordis_turn_tool"]
 
+    # -------------------------------------------------------- sensitive values (#1096)
+
+    async def _scrub_rows(self, db) -> int:
+        """Replace sealed values in this turn's own ingress row (written before the turn ran)."""
+        from src.db.models import Message
+        if self.conversation_session_id is None or self.ingress_message_id is None or not self.sensitive:
+            return 0
+        row = await db.get(Message, self.ingress_message_id, populate_existing=True)
+        if row is None or row.session_id != self.conversation_session_id or not isinstance(row.content, str):
+            return 0
+        scrubbed = self.sensitive.scrub_text(row.content)
+        if scrubbed == row.content:
+            return 0
+        row.content = scrubbed
+        db.add(row)
+        await db.flush()
+        from sqlalchemy import text
+        if (await db.execute(text("SELECT 1 FROM sqlite_master WHERE type = 'table' "
+                                  "AND name = 'session_recall_fts'"))).first() is not None:
+            # The recall index's update trigger re-indexed the row; merge away the old segment.
+            await db.execute(text("INSERT INTO session_recall_fts(session_recall_fts) VALUES('optimize')"))
+        return 1
+
+    async def scrub_transcript(self) -> None:
+        """Committed on its own as soon as a value is sealed: never conditional on settlement."""
+        root = self
+        while root.parent is not None:
+            root = root.parent
+        if not root.sensitive:
+            return
+        async with root.jobs._session() as db:
+            await _writer(db)
+            if await root._scrub_rows(db):
+                await db.commit()
+
     # -------------------------------------------------------- settlement
 
     async def settle(self, outcome: str, *, reason: str | None = None, message: dict | None = None,
@@ -943,6 +985,11 @@ class CordisTurn:
                     ) or (coach and outcome == "succeeded" and coach_adoption is None):
                         raise TurnBlocked("coach_turn_adoption_not_bound")
                     effects = json.loads(run.effect_receipts_json or "[]")
+                    if self.sensitive:
+                        # #1096 backstop: no sealed value is written to, or left in, this turn's rows.
+                        await self._scrub_rows(db)
+                        if message is not None:
+                            message = {**message, "content": self.sensitive.scrub_text(message["content"])}
                     if message is not None:
                         from src.agent.session import MessageIngressConflictError
                         try:
@@ -1205,6 +1252,8 @@ class CordisTurn:
             if blocked is not None and interrupt is None:
                 raise TurnBlocked("agent_turn_child_blocked") from exc
             raise
+        # A sealed value never travels back to the parent in the child's report (#1096).
+        result = self.sensitive.scrub(result)
         settled = self.run_sync(child.settle("succeeded", report_digest=_sha(str(result))))
         self._record_child(child, tool_name, step_index, call_index)
         if not settled:
@@ -1255,8 +1304,10 @@ class CordisTurn:
         Only Seraph's ``ToolCallingAgent`` is accepted: it re-raises approval and
         clarification interrupts out of the loop instead of observing them (#1107).
         """
+        from smolagents.monitoring import LogLevel
         from smolagents.utils import AgentExecutionError, AgentParsingError
         from src.agent.tool_calling_agent import ToolCallingAgent, control_flow_interrupt
+        from src.tools.sensitive_arguments import (SensitiveArgumentRefused, active_binding, argument_sensitivity)
         if not isinstance(agent, ToolCallingAgent):
             raise TurnBlocked("agent_turn_agent_unsupported")
         turn = self
@@ -1274,10 +1325,13 @@ class CordisTurn:
         original_process = agent.process_tool_calls
         original_execute = agent.execute_tool_call
         original_max_steps = agent._handle_max_steps_reached
-        state = {"step": 0, "call": 0}
+        state = {"step": 0, "call": 0, "refusals": {}, "sealed": []}
+        sensitive = turn.sensitive
 
         def step_stream(self, memory_step):
             state["step"], state["call"] = memory_step.step_number, 0
+            # #1096: nothing a call sealed reaches the model again (task, prompt, earlier steps).
+            sensitive.scrub_agent(self)
             turn.run_sync(turn.check_live())
             # Pinned at the first step and compared at every later one.
             turn.run_sync(turn.pin_surface(surface()))
@@ -1289,7 +1343,36 @@ class CordisTurn:
                 turn.run_sync(turn.decide("parse_error", step_index=memory_step.step_number, output_digest=_sha(output)))
                 raise
 
+        def seal(self, chat_message, memory_step) -> int:
+            """#1096 choke point: seal sensitive argument values before smolagents logs, frames,
+            remembers or executes the calls, and before any tool wrapper sees them."""
+            before = sensitive.bound_count()
+            available = {**self.tools, **self.managed_agents}
+            state["refusals"], state["sealed"] = {}, []
+            for call in chat_message.tool_calls or []:
+                function = call.function
+                try:
+                    sealed, reason = sensitive.seal_call(available.get(function.name), function.name,
+                                                         function.arguments)
+                except SensitiveArgumentRefused as exc:
+                    withheld = "[sensitive:withheld]"
+                    sealed = ({key: withheld for key in function.arguments} if isinstance(function.arguments, dict)
+                              else withheld)
+                    reason = exc.reason
+                function.arguments = sealed
+                state["sealed"].append(sealed)  # held so the ids below stay unique for this step
+                if reason is not None:
+                    state["refusals"][id(sealed)] = reason
+            # Same-step echoes: the model's own text and raw provider payload.
+            sensitive._scrub_message(chat_message)
+            if isinstance(memory_step.model_output, str):
+                memory_step.model_output = sensitive.scrub_text(memory_step.model_output)
+            if memory_step.model_output_message is not None and memory_step.model_output_message is not chat_message:
+                sensitive._scrub_message(memory_step.model_output_message)
+            return before
+
         def process_tool_calls(self, chat_message, memory_step):
+            sealed_before = seal(self, chat_message, memory_step)
             calls = list(chat_message.tool_calls or [])
             names = [call.function.name for call in calls]
             only_final = names == ["final_answer"]
@@ -1304,7 +1387,17 @@ class CordisTurn:
                     "Make fewer calls per step.", self.logger)
             turn.run_sync(turn.decide("final_answer" if only_final else "tool_calls", step_index=memory_step.step_number,
                                       call_count=0 if only_final else len(calls), output_digest=output_digest))
-            yield from original_process(chat_message, memory_step)
+            try:
+                yield from original_process(chat_message, memory_step)
+            finally:
+                # Observations and errors of this step, before ws.py frames the ActionStep.
+                sensitive._scrub_step(memory_step)
+                if sensitive.bound_count() != sealed_before:
+                    try:
+                        turn.run_sync(turn.scrub_transcript())
+                    except Exception:
+                        # Settlement scrubs the same row again inside its own transaction.
+                        logger.warning("Turn %s could not scrub its ingress row yet", turn.job_id, exc_info=False)
 
         def execute_tool_call(self, tool_name, arguments):
             if tool_name == "final_answer" or tool_name not in {**self.tools, **self.managed_agents}:
@@ -1319,13 +1412,15 @@ class CordisTurn:
             if tool_name == "delegate_task":
                 # A delegated child never delegates again; a parent delegates only through its specialists.
                 return "Error: Nested delegation is not allowed."
-            if tool_name == "store_secret":
-                # Disclosed regression: the value never enters a Cordis-route effect.
-                return ("store_secret is not available on the Cordis agent loop. "
-                        "Store the secret in Settings -> Vault instead.")
+            # #1096: a call the choke point refused never runs (no intent, no effect).
+            refusal = state["refusals"].get(id(arguments)) or argument_sensitivity(self.tools[tool_name])[1]
+            if refusal is not None:
+                return (f"Error: {tool_name} was not run ({refusal}): a secret-bearing argument is not declared "
+                        "for this tool or cannot be passed to it safely. Nothing was stored or sent.")
             turn.run_sync(turn.tool_intent(step_index=step_index, call_index=call_index, tool_name=tool_name))
             try:
-                result = original_execute(tool_name, arguments)
+                with active_binding(sensitive):
+                    result = original_execute(tool_name, arguments)
             except BaseException as exc:
                 # An approval or clarification pause stops before the tool's effect.
                 no_effect = control_flow_interrupt(exc) is not None
@@ -1339,6 +1434,8 @@ class CordisTurn:
         def handle_max_steps(self, task, *args, **kwargs):
             turn.run_sync(turn.decide("max_steps", step_index=self.max_steps + 1, output_digest=_sha("max_steps")))
             turn.run_sync(turn.check_live())
+            # The final call re-sends the task as a template argument: scrub it too (#1096).
+            task = sensitive.scrub_agent(self, task)
             return original_max_steps(task, *args, **kwargs)
 
         saved = {name: agent.__dict__.get(name) for name in
@@ -1347,8 +1444,13 @@ class CordisTurn:
         agent.process_tool_calls = MethodType(process_tool_calls, agent)
         agent.execute_tool_call = MethodType(execute_tool_call, agent)
         agent._handle_max_steps_reached = MethodType(handle_max_steps, agent)
+        # The smolagents console prints the operator's task and raw tool arguments before any
+        # classification can run; on a Cordis turn it is off (#1096).
+        logger_level = agent.logger.level
+        agent.logger.level = LogLevel.OFF
 
         def restore() -> None:
+            agent.logger.level = logger_level
             # A specialist instance may be delegated to again: each call attaches its own child turn.
             for name, value in saved.items():
                 if value is None:

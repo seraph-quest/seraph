@@ -11,9 +11,8 @@ as their vehicle now run on a live governed text slot:
 - the NEAR TEE text slot, for checks that exist only there (its sealed
   capability proofs): ``tests.near_tee_support.prepare_near_tee_vertical``.
 
-The older ``tests.test_general_task_planner.prepare`` and
-``tests.general_task_test_transport.prepare_literal_planner`` still build the
-retired OpenRouter route for callers that never plan.
+``tests.test_general_task_planner.prepare`` still writes the retired
+OpenRouter route for setup-only callers that never plan through it.
 """
 from __future__ import annotations
 
@@ -131,7 +130,7 @@ async def prepare_own_server_planning(accounting_db, monkeypatch, *, existing_ow
 
 
 async def prepare_own_server_literal_planner(sessions, workspace, monkeypatch, owner, plan):
-    """The own-server counterpart of ``general_task_test_transport.prepare_literal_planner``.
+    """A literal planner on the operator's own server (the retired OpenRouter route cannot plan).
 
     Returns ``(GeneralTaskPlanner(), state)``: ``state["content"]`` is the
     literal reply (initially ``plan``) and ``state["contacts"]`` receives each
@@ -165,14 +164,19 @@ async def prepare_near_tee_planning(accounting_db, monkeypatch, **near_options):
 async def prepare_near_tee_literal_planner(sessions, workspace, monkeypatch, owner, plan, *, cost_nano: int = 0):
     """``prepare_own_server_literal_planner`` on the NEAR TEE text slot.
 
-    For guards whose observable outcome depends on the provider being
-    uncertain-on-error, as the retired OpenRouter route was and the own server
-    is not (ADR-040). The scripted gateway answers ``state["content"]``,
+    For guards whose observable outcome depends on the NEAR slot (an
+    uncertain-on-error provider, as the retired OpenRouter route was, or its
+    sealed precontact gates). The scripted gateway answers ``state["content"]``,
     records each completion body in ``state["contacts"]`` and bills
     ``cost_nano``. Returns ``(GeneralTaskPlanner(), state)``.
+
+    A specialist handoff binds the exact vault state: call
+    ``store_near_tee_planner_key()`` before such a fixture binds it, and the
+    slot preparation here leaves the already stored key untouched.
     """
     from src.model_fabric.near_tee_vertical import near_tee_vertical_route
     from src.model_fabric.remote_inference_admission import RemoteInferenceAdmissionBroker
+    from src.vault.repository import vault_repository
     from src.workflows.job_runtime import DurableJobRepository
     from src.workspace.production import ProductionWorkspace, prepare_lifecycle_directory
     from tests.near_tee_support import prepare_near_tee_vertical, scripted_near_gateway
@@ -184,8 +188,16 @@ async def prepare_near_tee_literal_planner(sessions, workspace, monkeypatch, own
     def answer(body):
         state["contacts"].append(body)
         return state["content"]
-    await prepare_near_tee_vertical(monkeypatch, jobs=DurableJobRepository(),
-        near=scripted_near_gateway(answer, cost_nano=cost_nano))
+    real_store = vault_repository.store
+
+    async def store_once(key, value, *args, **kwargs):
+        if await vault_repository.get(key) == value:
+            return None
+        return await real_store(key, value, *args, **kwargs)
+    with monkeypatch.context() as patched:
+        patched.setattr(vault_repository, "store", store_once)
+        await prepare_near_tee_vertical(monkeypatch, jobs=DurableJobRepository(),
+            near=scripted_near_gateway(answer, cost_nano=cost_nano))
     use_inference_broker(monkeypatch, RemoteInferenceAdmissionBroker(durable_accounting=True))
     operator, _owner = await _operator_owner(monkeypatch, owner)
     await _planning_goal(sessions, operator)
@@ -193,3 +205,11 @@ async def prepare_near_tee_literal_planner(sessions, workspace, monkeypatch, own
     assert route is not None and route.provider_kind == "near_tee", route
     from src.work_board.general_task_planner import GeneralTaskPlanner
     return GeneralTaskPlanner(), state
+
+
+async def store_near_tee_planner_key():
+    """Store the intercepted NEAR key before a fixture binds the vault state
+    (a specialist handoff); ``prepare_near_tee_literal_planner`` keeps it."""
+    from src.vault.repository import vault_repository
+    from tests.near_tee_support import NEAR_TEE_VERTICAL_KEY
+    await vault_repository.store("near_api_key", NEAR_TEE_VERTICAL_KEY)

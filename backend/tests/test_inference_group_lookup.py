@@ -339,13 +339,11 @@ async def test_actual_group_writer_and_append_keep_projection_or_rollback_before
     from src.workspace.production import ProductionWorkspace, lifecycle_receipt_path
     from config.settings import settings
     from pathlib import Path
-    # #1484: the specialist planner runs on the NEAR TEE text slot, not the
-    # retired OpenRouter route the shared fixture's planner transport names.
-    from tests import test_general_task_specialist_planning
-    from tests.near_general_task_planner import prepare_near_literal_planner, store_near_planner_key
-    monkeypatch.setattr(test_general_task_specialist_planning, "prepare_literal_planner", prepare_near_literal_planner)
-    await store_near_planner_key()
-    sessions, dispatcher, planner, transport, owner, group, binding, inputs, descriptors, provenance = await specialist_fixture(task_runtime, monkeypatch)
+    # #1484: the specialist planner runs on the NEAR TEE text slot.
+    from tests.support.live_planning import prepare_near_tee_literal_planner, store_near_tee_planner_key
+    await store_near_tee_planner_key()
+    sessions, dispatcher, planner, transport, owner, group, binding, inputs, descriptors, provenance = await specialist_fixture(
+        task_runtime, monkeypatch, prepare_planner=prepare_near_tee_literal_planner)
     before = await dispatcher.jobs.inference_accounting_snapshot()
     witness_path = lifecycle_receipt_path(ProductionWorkspace(host_root=Path(settings.workspace_dir)))
     before_witness = witness_path.read_bytes()

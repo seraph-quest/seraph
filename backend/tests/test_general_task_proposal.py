@@ -65,12 +65,6 @@ async def test_charged_native_child_publication_uses_bounded_reads_and_preserves
     from src.model_fabric.accounting import bind_accounting_profile
     from tests.test_inference_accounting import request as inference_request
     from tests.test_specialist_parent_synthesis import genuine_mcp_registry, charged_parent
-    # #1484: ``charged_parent`` plans through ``prepare_literal_planner``, which
-    # still builds the retired OpenRouter route; its literal replies come from
-    # the operator's own server instead (a no-op once that helper is ported).
-    import tests.general_task_test_transport as literal_transport
-    from tests.support.live_planning import prepare_own_server_literal_planner
-    monkeypatch.setattr(literal_transport, "prepare_literal_planner", prepare_own_server_literal_planner)
 
     async with genuine_mcp_registry(task_runtime[1], monkeypatch) as (registry, descriptor, received, protocol):
         from src.work_board.general_task import GeneralTaskService

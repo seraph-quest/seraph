@@ -1,4 +1,4 @@
-"""#1519 Coach response contracts: every route declares its model, payloads keep every field.
+"""#1519 Coach contracts: every route declares its response model and its request body.
 
 The structural test pins each /api/coach/* route's declared ``response_model`` to the
 endpoint's own return annotation — exactly the model FastAPI infers as the baseline —
@@ -8,11 +8,21 @@ every body equals ``jsonable_encoder`` of the domain object the journal returns:
 baseline (unfiltered) serialization, so any field a response model omits fails here.
 Conversation turns and proposal confirmation need the Cordis research host; their
 bodies are asserted with intercepted transport by test_coach_conversation_route_1474.
+
+The request-body test fails any /api/coach/* route that takes a body without
+declaring it in the OpenAPI export (the source of the generated frontend client),
+and any handler that reads its raw request body around the declaration. The wire
+behaviour of the declared bodies is pinned by test_coach_request_contracts_1519.
 """
 
 import ast
+import inspect
+import textwrap
+import typing
 from datetime import UTC, date, datetime
 from pathlib import Path
+
+from fastapi import APIRouter, FastAPI, Request
 
 from fastapi.dependencies.utils import get_typed_return_annotation
 from fastapi.encoders import jsonable_encoder
@@ -30,8 +40,56 @@ COACH_ROUTE_COUNT = 37
 _FIXED_START = datetime(2026, 12, 12, 9, 0, tzinfo=UTC).timestamp()
 
 
+# The only /api/coach write routes that take no request body. Every other
+# non-GET route must declare one; a stale entry here fails too.
+BODYLESS_WRITES = {
+    ("POST", "/api/coach/journal/records/{item_key}/discard"),
+    ("POST", "/api/coach/journal/{collection}/{item_key}/trash"),
+    ("POST", "/api/coach/journal/checkins/{kind}/answer"),
+}
+_RAW_BODY_READS = {"stream", "body", "json", "form"}
+
+
 def _coach_routes(app):
     return [route for route in app.routes if getattr(route, "path", "").startswith("/api/coach")]
+
+
+def _raw_body_reads(endpoint) -> list[str]:
+    """Calls in a handler that read the request body around its declaration."""
+    tree = ast.parse(textwrap.dedent(inspect.getsource(endpoint)))
+    reads = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        function = node.func
+        if (isinstance(function, ast.Attribute) and function.attr in _RAW_BODY_READS
+                and isinstance(function.value, ast.Name) and function.value.id == "request"):
+            reads.append(f"request.{function.attr}()")
+        elif isinstance(function, ast.Name) and function.id == "_private_json":
+            reads.append("_private_json()")
+    return reads
+
+
+def undeclared_request_bodies(app, *, prefix="/api/coach", bodyless_writes=frozenset()) -> list[str]:
+    """Every way a route under ``prefix`` can take a body its OpenAPI operation does not declare."""
+    schema = app.openapi()
+    problems = []
+    seen_bodyless = set()
+    for route in app.routes:
+        if not getattr(route, "path", "").startswith(prefix):
+            continue
+        for read in _raw_body_reads(route.endpoint):
+            problems.append(f"{route.path} reads its raw body with {read} instead of a declared body")
+        for method in sorted(route.methods):
+            operation = schema["paths"][route.path][method.lower()]
+            bodyless = method == "GET" or (method, route.path) in bodyless_writes
+            seen_bodyless.update({(method, route.path)} & set(bodyless_writes))
+            if bodyless and "requestBody" in operation:
+                problems.append(f"{method} {route.path} is listed as bodyless but declares a body")
+            if not bodyless and operation.get("requestBody", {}).get("required") is not True:
+                problems.append(f"{method} {route.path} takes a body it does not declare")
+    problems.extend(f"stale bodyless entry {method} {path}" for method, path in sorted(set(bodyless_writes) - seen_bodyless))
+    return problems
 
 
 def test_every_coach_route_declares_its_response_contract():
@@ -55,6 +113,73 @@ def test_every_coach_route_declares_its_response_contract():
         # annotation, so the baseline serialization cannot change.
         assert route.response_model is not None, route.path
         assert route.response_model == get_typed_return_annotation(route.endpoint), route.path
+
+
+def test_every_coach_route_with_a_body_declares_it():
+    from src.api.coach import DeclaredBody, declared_body_model
+
+    app = serving_app()
+    assert undeclared_request_bodies(app, bodyless_writes=BODYLESS_WRITES) == []
+
+    schema = app.openapi()
+    declared = {}
+    for route in _coach_routes(app):
+        model = declared_body_model(route)
+        if model is None:
+            continue
+        # The handler's DeclaredBody[...] type is the model the route documents.
+        hints = typing.get_type_hints(route.endpoint, include_extras=True)
+        handles = [typing.get_args(hint)[0] for hint in hints.values() if typing.get_origin(hint) is typing.Annotated
+                   and typing.get_origin(typing.get_args(hint)[0]) is DeclaredBody]
+        assert [typing.get_args(handle)[0] for handle in handles] == [model], route.path
+        (method,) = route.methods
+        content = schema["paths"][route.path][method.lower()]["requestBody"]["content"]
+        declared[(method, route.path)] = content
+    # The eleven private JSON bodies and the Keel file are the routes that used
+    # to parse their raw request; each now names its model in the contract.
+    expected_json = {
+        ("PUT", "/api/coach/evidence/settings/{source}"): "EvidenceSourceBody",
+        ("POST", "/api/coach/journal/search"): "SearchJournalBody",
+        ("POST", "/api/coach/journal/records"): "RecordInput",
+        ("PUT", "/api/coach/journal/records/{record_id}"): "RecordUpdate",
+        ("POST", "/api/coach/journal/records/{record_id}/practice"): "PracticeInput",
+        ("POST", "/api/coach/journal/records/{record_id}/outcome"): "PrincipleOutcomeInput",
+        ("POST", "/api/coach/journal/activity"): "ManualExerciseInput",
+        ("PUT", "/api/coach/journal/checkins/preferences"): "CheckinPreferences",
+        ("PUT", "/api/coach/journal/rhythm"): "RhythmSettings",
+        ("POST", "/api/coach/conversation/proposals/{proposal_id}/confirm"): "CoachConfirmation",
+        ("POST", "/api/coach/conversation/turns"): "CoachTurnInput",
+    }
+    assert set(declared) == set(expected_json) | {("POST", "/api/coach/journal/import-keel")}
+    for key, model_name in expected_json.items():
+        assert list(declared[key]) == ["application/json"], key
+        reference = declared[key]["application/json"]["schema"]["$ref"].rsplit("/", 1)[1]
+        assert reference.removesuffix("-Input") == model_name, key
+        assert reference in schema["components"]["schemas"], key
+    keel = declared[("POST", "/api/coach/journal/import-keel")]
+    assert list(keel) == ["application/octet-stream"]
+    assert keel["application/octet-stream"]["schema"]["type"] == "string"
+
+
+def test_undeclared_body_check_fails_a_route_that_reads_its_raw_body():
+    router = APIRouter(prefix="/api/coach")
+
+    @router.post("/raw")
+    async def raw(request: Request) -> dict:
+        return await request.json()
+
+    @router.post("/listed")
+    async def listed(body: dict[str, int]) -> dict[str, int]:
+        return body
+
+    app = FastAPI()
+    app.include_router(router)
+    assert undeclared_request_bodies(app, bodyless_writes={("POST", "/api/coach/listed"), ("POST", "/api/coach/gone")}) == [
+        "/api/coach/raw reads its raw body with request.json() instead of a declared body",
+        "POST /api/coach/raw takes a body it does not declare",
+        "POST /api/coach/listed is listed as bodyless but declares a body",
+        "stale bodyless entry POST /api/coach/gone",
+    ]
 
 
 async def test_coach_payloads_keep_every_contract_field(coach_owners, keel_file, keel_tables, monkeypatch):

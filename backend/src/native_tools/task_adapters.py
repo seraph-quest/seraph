@@ -462,7 +462,7 @@ class ToolRegistry:
             entries[repository.tool_id] = (repository, None, False)
         from config.settings import settings
         from src.runtime_plugins.profiles import delegation_enabled
-        if (delegation_enabled(settings.use_delegation) and self.delegation_service is not None
+        if (delegation_enabled() and self.delegation_service is not None
             and self.delegation_service.started and is_tool_allowed("delegate_task", mode)):
             from src.workflows.specialist_delegation import delegation_descriptor
             delegated = delegation_descriptor()

@@ -1364,7 +1364,7 @@ async def get_artifact_storage_settings():
                 **screenshot_pipeline,
             },
             # #1206: the effective value (a patch row, else the environment flag).
-            "auto_ingest_enabled": screenshot_folder_ingest_enabled(settings.screenshot_folder_ingest_enabled),
+            "auto_ingest_enabled": screenshot_folder_ingest_enabled(),
             "auto_ingest_interval_min": settings.screenshot_folder_ingest_interval_min,
             "auto_ingest_limit": settings.screenshot_folder_ingest_limit,
             "scan_endpoint": "/api/observer/screenshot-folder/scan",
@@ -1379,7 +1379,7 @@ async def get_artifact_storage_settings():
             "control_row": {"auto_ingest_enabled": SCREENSHOT_FOLDER_INGEST_ROW},
         },
         "reports": {
-            "enabled": end_of_day_report_enabled(settings.end_of_day_report_enabled),
+            "enabled": end_of_day_report_enabled(),
             "hour": settings.end_of_day_report_hour,
             "analysis_provider": (
                 "llm"

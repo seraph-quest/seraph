@@ -8,8 +8,6 @@ from typing import Any
 
 from smolagents import tool
 
-from config.settings import settings
-
 SPECIALIST_ALIASES: dict[str, str] = {
     "memory": "memory_keeper",
     "memories": "memory_keeper",
@@ -312,7 +310,7 @@ def delegate_task(task: str, specialist: str = "") -> str:
 
     from src.runtime_plugins.profiles import delegation_enabled
 
-    if not delegation_enabled(settings.use_delegation):
+    if not delegation_enabled():
         return "Error: Delegation runtime is disabled."
     from src.approval.runtime import get_current_trust_principal
     principal = get_current_trust_principal()

@@ -66,7 +66,7 @@ def get_base_tools_and_active_skills() -> tuple[list, list[str], str]:
         )
     )
     from src.runtime_plugins.profiles import delegation_enabled
-    if not delegation_enabled(settings.use_delegation):
+    if not delegation_enabled():
         native_tools = [tool for tool in native_tools if tool.name != "delegate_task"]
     # #1329: while the sandbox seam is down the registry withholds the process-starting tools.
     from src.runtime_plugins.sandbox_seam import withhold_spawning_tools
@@ -344,7 +344,7 @@ def build_agent(
     Drop-in replacement for create_agent() at call sites.
     """
     from src.runtime_plugins.profiles import delegation_enabled
-    if delegation_enabled(settings.use_delegation):
+    if delegation_enabled():
         if guardian_state is not None:
             return create_orchestrator(
                 additional_context,

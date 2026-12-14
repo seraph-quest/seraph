@@ -1484,6 +1484,15 @@ Use Enter to send, Shift+Enter for a line break, ⌘Enter to keep a draft,
 ⌘Z to undo a removal, / to focus journal search, and Esc to dismiss a record
 or confirmation. ⌘K stays the cockpit's own search.
 
+The cockpit's Coach request and response types come from one generated client
+([#1519](https://github.com/seraph-quest/seraph/issues/1519)). Every
+`/api/coach/*` route declares its response model, any request body and the
+thread revision header in the backend OpenAPI export. A body route still reads
+and checks its own JSON or Keel file, with the same limits and error codes.
+`npm run generate:coach-contracts` in `frontend/` rewrites
+`coach.schema.json` and `coachApi.generated.ts`, so a contract change shows as
+a committed diff.
+
 ### Coach check-ins (#1476)
 
 With the Coach bundle enabled, the authenticated journal accepts morning and

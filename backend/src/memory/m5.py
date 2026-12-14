@@ -2654,7 +2654,7 @@ async def apply_memory_proposal_action(
             or schema_row.capability_id == "memory.opportunity-preference.v1"
             or _decode_object(schema_row.memory_scope_json).get("schema_version") == "guardian_opportunity_preference.v1"):
             raise ValueError("opportunity_preference_requires_specialized_review")
-    action, normalized_rollback_reason = _normalized_proposal_action(action, reason)
+    action, _ = _normalized_proposal_action(action, reason)
     async with get_session() as db:
         from src.work_board.repository import _begin_sqlite_immediate
 

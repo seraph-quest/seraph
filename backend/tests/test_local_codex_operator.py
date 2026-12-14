@@ -56,6 +56,19 @@ async def test_removed_adapter_never_invokes_subprocess():
     popen.assert_not_called()
 
 
+def _ungoverned_slotless_context(request_id):
+    """A caller-supplied context naming no governed slot (#1484).
+
+    With OpenRouter retired a context built from the runtime principal is a
+    NEAR TEE/own-server slot context and never resolves configured models, so
+    the configured-model guards are reached the only way they still can be:
+    a context that names no slot, as an older or foreign caller would pass.
+    """
+    return SimpleNamespace(request_id=request_id, job_id="", runtime_path="session_title_generation",
+        principal=SimpleNamespace(principal_id="operator:" + request_id), allowed_provider_kinds=(),
+        deadline_at=__import__("time").time() + 30)
+
+
 def test_completion_rejects_legacy_primary_without_transport_or_fallback():
     tokens = set_runtime_context(
         "external-agent-migration-test",
@@ -82,6 +95,7 @@ def test_completion_rejects_legacy_primary_without_transport_or_fallback():
                     temperature=0.2,
                     max_tokens=64,
                     runtime_path="session_title_generation",
+                    request_context=_ungoverned_slotless_context("external-agent-migration-test"),
                 )
     finally:
         reset_runtime_context(tokens)
@@ -118,6 +132,7 @@ def test_completion_rejects_legacy_fallback_before_any_transport():
                     temperature=0.2,
                     max_tokens=64,
                     runtime_path="session_title_generation",
+                    request_context=_ungoverned_slotless_context("external-agent-fallback-test"),
                 )
     finally:
         reset_runtime_context(tokens)

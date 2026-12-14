@@ -16,10 +16,19 @@ from src.workflows.inference_accounting import InferenceAccountingError, _operat
 from src.workflows.inference_group_lookup import (classify_group_lookup, group_reservation_rows,
     assert_group_lookup, scoped_reservation_rows, INDEX_NAME)
 from tests.test_general_task_specialist_accounting import group as original_group, entry as specialist_entry
-from tests.test_inference_accounting import accounting_db, setup_configuration, request
+from tests.test_inference_accounting import accounting_db, request
+from tests.near_tee_support import write_near_tee_text_configuration
 from tests.test_general_task_persistence import task_runtime
 from tests.test_work_board_m6_provider_free_journey import isolated_runtime
 
+
+
+def near_request(operation_id):
+    """A broker request on the NEAR TEE text slot (#1484: the retired
+    OpenRouter vehicle is gone); an answer with no NEAR billing is unpriced."""
+    from src.model_fabric.accounting import bind_accounting_profile
+    bind_accounting_profile(operation_id, "near_tee.text")
+    return request(operation_id)
 
 
 def reservation(group, ordinal=1, *, owner=None, evidence=None):
@@ -295,12 +304,12 @@ async def test_real_canonical_writer_contact_unknown_settlement_and_snapshot_exc
     from src.workflows.job_runtime import DurableJobRepository
     from src.model_fabric.remote_inference_admission import RemoteInferenceAdmissionBroker
     root, engine, factory = accounting_db
-    setup_configuration()
+    write_near_tee_text_configuration()
     owner = DurableJobRepository()
     await owner.ensure_inference_ledger()
     async def scripted_transport():
         return {"id":"gen-private-lookup", "usage":{"prompt_tokens":1}}
-    await RemoteInferenceAdmissionBroker(durable_accounting=True).execute(request("projection-unknown"), scripted_transport)
+    await RemoteInferenceAdmissionBroker(durable_accounting=True).execute(near_request("projection-unknown"), scripted_transport)
     snapshot = await owner.inference_accounting_snapshot()
     operation = snapshot["operations"][0]
     assert operation["state"] == "unknown" and "group_lookup_key" not in operation
@@ -330,6 +339,12 @@ async def test_actual_group_writer_and_append_keep_projection_or_rollback_before
     from src.workspace.production import ProductionWorkspace, lifecycle_receipt_path
     from config.settings import settings
     from pathlib import Path
+    # #1484: the specialist planner runs on the NEAR TEE text slot, not the
+    # retired OpenRouter route the shared fixture's planner transport names.
+    from tests import test_general_task_specialist_planning
+    from tests.near_general_task_planner import prepare_near_literal_planner, store_near_planner_key
+    monkeypatch.setattr(test_general_task_specialist_planning, "prepare_literal_planner", prepare_near_literal_planner)
+    await store_near_planner_key()
     sessions, dispatcher, planner, transport, owner, group, binding, inputs, descriptors, provenance = await specialist_fixture(task_runtime, monkeypatch)
     before = await dispatcher.jobs.inference_accounting_snapshot()
     witness_path = lifecycle_receipt_path(ProductionWorkspace(host_root=Path(settings.workspace_dir)))
@@ -382,12 +397,12 @@ async def test_actual_retention_old_new_columns_preserves_financial_wire_and_blo
     from src.db.engine import _ensure_inference_group_lookup
     from src.workspace.accounting_witness import ledger_record
     root, engine, factory = accounting_db
-    setup_configuration()
+    write_near_tee_text_configuration()
     repository = DurableJobRepository()
     await repository.ensure_inference_ledger()
     async def unknown_transport():
         return {"id":"gen-retained", "usage":{"prompt_tokens":1}}
-    await RemoteInferenceAdmissionBroker(durable_accounting=True).execute(request("retention-private-projection"), unknown_transport)
+    await RemoteInferenceAdmissionBroker(durable_accounting=True).execute(near_request("retention-private-projection"), unknown_transport)
     workspace = ProductionWorkspace(host_root=root)
     expected = read_lifecycle_receipt(workspace)["inference_accounting"]
     witness_before = lifecycle_receipt_path(workspace).read_bytes()
@@ -454,7 +469,7 @@ async def test_actual_interrupted_checkpoint_replay_on_old_and_new_schema_keeps_
     from src.workspace import canonical_workspace_registry
     from src.db.engine import _ensure_inference_group_lookup
     root, engine, factory = accounting_db
-    setup_configuration()
+    write_near_tee_text_configuration()
     repository = DurableJobRepository()
     await repository.ensure_inference_ledger()
     workspace = ProductionWorkspace(host_root=root)
@@ -471,7 +486,7 @@ async def test_actual_interrupted_checkpoint_replay_on_old_and_new_schema_keeps_
     async def forbidden_contact():
         contacts.append(True)
     with pytest.raises(Exception):
-        await RemoteInferenceAdmissionBroker(durable_accounting=True).execute(request("checkpoint-private"), forbidden_contact)
+        await RemoteInferenceAdmissionBroker(durable_accounting=True).execute(near_request("checkpoint-private"), forbidden_contact)
     assert interrupted and contacts == []
     await engine.dispose()
     witness_bytes = lifecycle_receipt_path(workspace).read_bytes()

@@ -12,7 +12,8 @@ from unittest.mock import AsyncMock, MagicMock
 
 from config.settings import settings
 from src.approval.runtime import reset_runtime_context, set_runtime_context
-from src.security.trust_contract import AuthorityGrant, PrincipalType, TrustPrincipal
+from src.model_fabric.configuration import WorkloadPolicy
+from src.security.trust_contract import AuthorityGrant, EgressClass, PrincipalType, TrustPrincipal
 from src.utils.clock import FakeClock, set_clock
 from tests.support.clock import install_clock
 
@@ -119,14 +120,29 @@ async def test_screenshot_folder_analysis_digest_report_and_status_loop(
     async def admitted_screen_llm_decision(runtime_path: str) -> ScreenDerivedLlmDecision:
         return ScreenDerivedLlmDecision(
             allowed=True,
-            reason="test_openrouter_profile_ready",
+            reason="test_near_tee_profile_ready",
             runtime_path=runtime_path,
-            runtime_profile="openrouter",
+            runtime_profile="near_tee.text",
         )
 
-    # The loop uses a deterministic analyzer stub.  Admit the governed route
-    # explicitly so the test does not depend on live OpenRouter credentials or
-    # a persisted proof bundle.
+    def near_tee_route_policy(runtime_path: str) -> WorkloadPolicy:
+        # OpenRouter is retired (#1484): the digest and report summaries run on
+        # the live NEAR TEE text route, so the canonical context binds to it.
+        return WorkloadPolicy(
+            runtime_path,
+            egress_class=EgressClass.CLOUD_ALLOWED_FULL,
+            cloud_egress_acknowledged=True,
+            allowed_provider_kinds=("near_tee",),
+            allowed_profile_ids=("near_tee.text",),
+        )
+
+    # The loop uses a deterministic analyzer stub and a stubbed completion.
+    # Admit the governed NEAR TEE route explicitly so the test does not depend
+    # on a NEAR credential or a persisted proof bundle.
+    monkeypatch.setattr(
+        "src.model_fabric.caller_context.effective_workload_policy",
+        near_tee_route_policy,
+    )
     monkeypatch.setattr(
         "src.observer.screenshot_folder_source.screenshot_semantic_analysis_enabled",
         lambda: True,
@@ -140,11 +156,7 @@ async def test_screenshot_folder_analysis_digest_report_and_status_loop(
         admitted_screen_llm_decision,
     )
     monkeypatch.setenv("SERAPH_SCREENSHOT_FOLDER", str(screenshot_root))
-    monkeypatch.setattr("src.api.settings.settings.screen_analysis_provider", "openrouter")
-    monkeypatch.setattr(
-        "src.api.settings.settings.screen_analysis_model",
-        "openrouter/google/gemini-2.5-flash",
-    )
+    monkeypatch.setattr("src.api.settings.settings.screen_analysis_provider", "near_tee")
     async with async_db() as db:
         db.add(
             Goal(
@@ -244,6 +256,8 @@ async def test_screenshot_folder_analysis_digest_report_and_status_loop(
     assert completion.await_count == 2
     assert completion.await_args_list[0].kwargs["runtime_path"] == "screenshot_observation_digest"
     assert completion.await_args_list[1].kwargs["runtime_path"] == "end_of_day_goal_report"
+    for call in completion.await_args_list:
+        assert call.kwargs["request_context"].allowed_provider_kinds == ("near_tee",)
     report_prompt = completion.await_args_list[1].kwargs["messages"][0]["content"]
     assert digest_episode.content in report_prompt
     assert "screenshot intelligence loop" in report_prompt

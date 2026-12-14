@@ -8,7 +8,7 @@
  * without repeating `components["schemas"][...]` at every use site. Nothing
  * in this module defines or copies a shape.
  */
-import type { components } from "./coachApi.generated";
+import type { components, paths } from "./coachApi.generated";
 
 /** Journal record kinds a record input accepts (the contract's record kinds minus "goal"). */
 export type CoachKind = components["schemas"]["RecordInput"]["type"];
@@ -32,18 +32,36 @@ export type CoachConversationStatus = components["schemas"]["CoachConversationSt
 export type CoachProposal = components["schemas"]["CoachProposal"];
 export type CoachTurnResult = components["schemas"]["CoachTurnResult"];
 
-/**
- * CONTRACT GAP (#1519): the conversation-turns route parses its raw JSON body
- * (start_conversation_turn in backend/src/api/coach.py), so the turn request
- * carries no declared request body in the OpenAPI export and has no generated
- * schema. This is the one request shape the frontend still names locally;
- * extending the contract is tracked separately rather than copied here.
+export type CoachPrincipleOutcome = components["schemas"]["KeelPrincipleOutcome"];
+export type CoachEvidencePreferences = components["schemas"]["EvidencePreferences"];
+/** A work-evidence source the operator can switch on or off. */
+export type CoachEvidenceSource = keyof CoachEvidencePreferences;
+
+/*
+ * Request bodies. Every /api/coach route that takes a body declares it in the
+ * backend contract (#1519), so each request shape is the generated one.
  */
-export type CoachTurnRequest = {
-  thread_id: string;
-  message_id: string;
-  expected_revision: number;
-  text: string;
-  about_record_id?: string;
-  about_record_revision?: number;
-};
+export type CoachRecordInput = components["schemas"]["RecordInput"];
+export type CoachRecordUpdate = components["schemas"]["RecordUpdate"];
+/**
+ * openapi-typescript marks a field with a non-null default as present, which
+ * is right for responses; a request may leave the defaulted `limit` out and
+ * the backend applies its default.
+ */
+export type CoachSearchRequest = Omit<components["schemas"]["SearchJournalBody"], "limit">
+  & Partial<Pick<components["schemas"]["SearchJournalBody"], "limit">>;
+export type CoachKeepRequest = components["schemas"]["RestoreTrashBody"];
+export type CoachRestoreRequest = components["schemas"]["RestoreLinkedTrashBody"];
+export type CoachDeleteRequest = components["schemas"]["DeleteTrashBody"];
+export type CoachEmptyTrashRequest = components["schemas"]["EmptyTrashBody"];
+export type CoachOutcomeRequest = components["schemas"]["PrincipleOutcomeInput"];
+export type CoachExerciseDoneRequest = components["schemas"]["ManualExerciseInput"];
+export type CoachTurnRequest = components["schemas"]["CoachTurnInput"];
+export type CoachConfirmationRequest = components["schemas"]["CoachConfirmation"];
+export type CoachEvidenceSourceRequest = components["schemas"]["EvidenceSourceBody"];
+
+/* Responses the generated client types only through the operation itself. */
+type JsonResponse<P extends keyof paths, M extends keyof paths[P]> =
+  paths[P][M] extends { responses: { 200: { content: { "application/json": infer Body } } } } ? Body : never;
+export type CoachDeleteResult = JsonResponse<"/api/coach/journal/trash/{collection}/{item_key}/delete", "post">;
+export type CoachEmptyTrashResult = JsonResponse<"/api/coach/journal/trash/empty", "post">;

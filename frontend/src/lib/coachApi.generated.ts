@@ -551,6 +551,11 @@ export interface components {
             /** Morning */
             morning?: string | null;
         };
+        /** CoachConfirmation */
+        CoachConfirmation: {
+            /** Confirmation Digest */
+            confirmation_digest: string;
+        };
         /** CoachConversationStatus */
         CoachConversationStatus: {
             /** Available */
@@ -623,6 +628,23 @@ export interface components {
             work_evidence?: {
                 [key: string]: components["schemas"]["TurnWorkEvidence"];
             };
+        };
+        /** CoachTurnInput */
+        CoachTurnInput: {
+            /** About Record Id */
+            about_record_id?: string | null;
+            /** About Record Revision */
+            about_record_revision?: number | null;
+            /** Expected Revision */
+            expected_revision: number;
+            /** Message Id */
+            message_id: string;
+            /** Pain Intensity */
+            pain_intensity?: number | null;
+            /** Text */
+            text: string;
+            /** Thread Id */
+            thread_id: string;
         };
         /** CoachTurnResult */
         CoachTurnResult: {
@@ -709,6 +731,11 @@ export interface components {
              * @default false
              */
             work: boolean;
+        };
+        /** EvidenceSourceBody */
+        EvidenceSourceBody: {
+            /** Enabled */
+            enabled: boolean;
         };
         /** HTTPValidationError */
         HTTPValidationError: {
@@ -817,6 +844,31 @@ export interface components {
             /** Updated At */
             updated_at: number;
         };
+        /** ManualExerciseInput */
+        ManualExerciseInput: {
+            /**
+             * Exercise
+             * @enum {string}
+             */
+            exercise: "quiet_room" | "acted_as" | "dry_run" | "pause" | "forgive" | "happiness";
+        };
+        /** PracticeInput */
+        PracticeInput: {
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "rehearsal" | "evidence";
+            /** Note */
+            note?: string | null;
+        };
+        /** PrincipleOutcomeInput */
+        PrincipleOutcomeInput: {
+            /** Note */
+            note?: string | null;
+            /** Worked */
+            worked: boolean;
+        };
         /** RecordHistory */
         RecordHistory: {
             /** Outcomes */
@@ -832,6 +884,26 @@ export interface components {
             };
             /** Due At */
             due_at?: number | null;
+            /** Status */
+            status: string;
+            /** Title */
+            title: string;
+            /**
+             * Type
+             * @enum {string}
+             */
+            type: "pain" | "issue" | "principle" | "decision" | "self_image" | "win";
+        };
+        /** RecordUpdate */
+        RecordUpdate: {
+            /** Data */
+            data?: {
+                [key: string]: components["schemas"]["JsonValue"];
+            };
+            /** Due At */
+            due_at?: number | null;
+            /** Expected Revision */
+            expected_revision: number;
             /** Status */
             status: string;
             /** Title */
@@ -870,6 +942,15 @@ export interface components {
             /** Times */
             times?: number | null;
         };
+        /** RhythmSettings */
+        RhythmSettings: {
+            /** Rest Days */
+            rest_days: number[];
+            /** Rules */
+            rules: {
+                [key: string]: components["schemas"]["RhythmRule"];
+            };
+        };
         /** RhythmState */
         RhythmState: {
             /** Rest Days */
@@ -884,6 +965,16 @@ export interface components {
             };
             /** Started */
             started?: string | null;
+        };
+        /** SearchJournalBody */
+        SearchJournalBody: {
+            /**
+             * Limit
+             * @default 50
+             */
+            limit: number;
+            /** Query */
+            query: string;
         };
         /** SourceEvidence */
         SourceEvidence: {
@@ -984,7 +1075,11 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CoachConfirmation"];
+            };
+        };
         responses: {
             /** @description Successful Response */
             200: {
@@ -1033,7 +1128,11 @@ export interface operations {
             path?: never;
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CoachTurnInput"];
+            };
+        };
         responses: {
             /** @description Successful Response */
             200: {
@@ -1042,6 +1141,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["CoachTurnResult"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -1095,7 +1203,11 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EvidenceSourceBody"];
+            };
+        };
         responses: {
             /** @description Successful Response */
             200: {
@@ -1156,7 +1268,11 @@ export interface operations {
             path?: never;
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ManualExerciseInput"];
+            };
+        };
         responses: {
             /** @description Successful Response */
             200: {
@@ -1165,6 +1281,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["KeelActivity"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -1236,7 +1361,11 @@ export interface operations {
             path?: never;
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CheckinPreferences"];
+            };
+        };
         responses: {
             /** @description Successful Response */
             200: {
@@ -1245,6 +1374,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["CheckinPreferences"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -1318,7 +1456,11 @@ export interface operations {
             path?: never;
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/octet-stream": string;
+            };
+        };
         responses: {
             /** @description Successful Response */
             200: {
@@ -1327,6 +1469,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["CoachImportReceipt"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -1371,7 +1522,11 @@ export interface operations {
             path?: never;
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RecordInput"];
+            };
+        };
         responses: {
             /** @description Successful Response */
             200: {
@@ -1380,6 +1535,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["RecordView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -1490,7 +1654,11 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RecordUpdate"];
+            };
+        };
         responses: {
             /** @description Successful Response */
             200: {
@@ -1552,7 +1720,11 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PrincipleOutcomeInput"];
+            };
+        };
         responses: {
             /** @description Successful Response */
             200: {
@@ -1583,7 +1755,11 @@ export interface operations {
             };
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PracticeInput"];
+            };
+        };
         responses: {
             /** @description Successful Response */
             200: {
@@ -1663,7 +1839,11 @@ export interface operations {
             path?: never;
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RhythmSettings"];
+            };
+        };
         responses: {
             /** @description Successful Response */
             200: {
@@ -1672,6 +1852,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["RhythmState"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -1683,7 +1872,11 @@ export interface operations {
             path?: never;
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SearchJournalBody"];
+            };
+        };
         responses: {
             /** @description Successful Response */
             200: {
@@ -1692,6 +1885,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["KeelRecord"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

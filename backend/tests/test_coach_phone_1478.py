@@ -429,7 +429,8 @@ async def test_elapsed_time_never_ends_a_phone_pairing(coach_owners, monkeypatch
             answered = await phone.post("/api/coach/journal/checkins/evening/answer")
             assert answered.status_code == 200 and answered.json()["answered"] is True
             activity = await phone.get("/api/coach/journal/activity", params={"start": "2000-01-01", "end": "2100-01-01"})
-            assert [item["exercise"] for item in activity.json()] == ["quiet_room"]
+            # The check-in answer also logs its own exercise, as in the cockpit.
+            assert sorted(item["exercise"] for item in activity.json()) == ["evening", "quiet_room"]
 
             # A later login of the same operator sees the pairing and can revoke it.
             token = "coach-test-token-relogin"

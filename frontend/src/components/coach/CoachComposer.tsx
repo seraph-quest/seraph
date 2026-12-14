@@ -16,6 +16,8 @@ type Props = {
 };
 
 const REFLECTION_DELAY_MS = 24 * 60 * 60 * 1000;
+const NEAR_ATTESTATION_REQUIRED = "coach_near_attestation_required";
+const NEAR_ATTESTATION_COPY = "The sealed model needs verification before Coach can send messages.";
 export const painReflectionDue = () => Date.now() + REFLECTION_DELAY_MS;
 
 export function CoachComposer({ service, status, thread, cue, manualPain, onTurn, onPain, blockedByProposal = false }: Props) {
@@ -75,7 +77,8 @@ export function CoachComposer({ service, status, thread, cue, manualPain, onTurn
           setPending(null);
           setError("This conversation changed. Reopen it before sending again.");
         } else if (error instanceof CoachRequestError && error.status === 503) {
-          setError("The verified Coach connection is unavailable. Try again when it is ready.");
+          setError(error.code === NEAR_ATTESTATION_REQUIRED ? NEAR_ATTESTATION_COPY
+            : "The verified Coach connection is unavailable. Try again when it is ready.");
         } else {
           setError(pain ? "Couldn’t confirm the pain was logged. Check the journal before trying again." : "Couldn’t send the message. Retry sends the same turn.");
         }
@@ -95,6 +98,15 @@ export function CoachComposer({ service, status, thread, cue, manualPain, onTurn
           setPending(null);
         }}
         onKeyDown={(event) => {
+          // As in Keel, Esc leaves the pain scale before it closes anything else.
+          if (event.key === "Escape" && pain && !busy) {
+            event.preventDefault();
+            event.stopPropagation();
+            setPain(false);
+            setError(null);
+            setPending(null);
+            return;
+          }
           if (event.key !== "Enter" || event.shiftKey || event.metaKey || event.ctrlKey || event.nativeEvent.isComposing) return;
           event.preventDefault();
           form.current?.requestSubmit();
@@ -117,7 +129,7 @@ export function CoachComposer({ service, status, thread, cue, manualPain, onTurn
       }}>Pain</Button>}
     </div>
     {!available && !pain && <p className="coach-muted">
-      {status?.reason === "coach_near_attestation_required" ? "The sealed model needs verification before Coach can send messages."
+      {status?.reason === NEAR_ATTESTATION_REQUIRED ? NEAR_ATTESTATION_COPY
         : "Coach can’t send messages until a permitted model connection is ready."}
     </p>}
     {blockedByProposal && <p className="coach-muted">Save or dismiss the suggested entry before continuing.</p>}

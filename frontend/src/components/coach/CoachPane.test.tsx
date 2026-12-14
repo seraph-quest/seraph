@@ -3,7 +3,7 @@ import "@testing-library/jest-dom/vitest";
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-import type { CoachConversationService, CoachJournalService } from "../../lib/coachClient";
+import { CoachRequestError, type CoachConversationService, type CoachJournalService } from "../../lib/coachClient";
 import type { CoachRecordView, CoachTrashItem, CoachTrashSnapshot } from "../../lib/coachContracts";
 import { isCoachActive } from "../../lib/coachRuntime";
 import { CoachPane } from "./CoachPane";
@@ -50,7 +50,7 @@ function serviceFixture() {
     done: vi.fn<CoachJournalService["done"]>(async () => ({ id: "activity1", exercise: "quiet_room", day: "2026-12-11", at: 1700000000000, record_id: null, thread_id: null })),
   };
   const conversation = {
-    status: vi.fn<CoachConversationService["status"]>(async () => ({ available: false, reason: "near_attestation_required", privacy: "unverified" })),
+    status: vi.fn<CoachConversationService["status"]>(async () => ({ available: false, reason: "coach_near_attestation_required", privacy: "unverified" })),
     send: vi.fn<CoachConversationService["send"]>(),
     confirm: vi.fn<CoachConversationService["confirm"]>(),
   };
@@ -193,6 +193,87 @@ describe("CoachPane", () => {
     await click("Keep");
     expect(service.keep).toHaveBeenCalledWith(draft, expect.any(AbortSignal));
   });
+  it("explains a NEAR-only route refusal in plain language and sends nothing (#1474)", async () => {
+    const { service, conversation } = serviceFixture();
+    await act(async () => { render(<CoachPane active ownerKey="private" service={service} conversation={conversation} />); });
+    // The reason code is the one GET /api/coach/conversation/status returns for a NEAR-only text route.
+    expect(await conversation.status.mock.results[0].value).toMatchObject({ available: false, reason: "coach_near_attestation_required" });
+    expect(screen.getByText("The sealed model needs verification before Coach can send messages.")).toBeVisible();
+    expect(screen.queryByText("Coach can’t send messages until a permitted model connection is ready.")).toBeNull();
+    expect(screen.getByText("Sealed model verification unavailable")).toBeVisible();
+    const input = screen.getByRole("textbox", { name: "Message Coach" });
+    expect(input).toHaveAttribute("readonly");
+    fireEvent.change(input, { target: { value: "Help me decide." } });
+    await act(async () => { fireEvent.keyDown(input, { key: "Enter" }); });
+    expect(screen.getByRole("button", { name: "Send message" })).toBeDisabled();
+    expect(conversation.send).not.toHaveBeenCalled();
+  });
+
+  it("names the NEAR verification when the route refuses a turn the status allowed (#1474)", async () => {
+    const { service, conversation } = serviceFixture();
+    conversation.status.mockResolvedValue({ available: true, reason: null, privacy: "own_server" });
+    conversation.send.mockRejectedValueOnce(new CoachRequestError(503, "coach_near_attestation_required"))
+      .mockRejectedValueOnce(new CoachRequestError(503, "coach_turn_timed_out"));
+    await act(async () => { render(<CoachPane active ownerKey="private" service={service} conversation={conversation} />); });
+    const input = screen.getByRole("textbox", { name: "Message Coach" });
+    fireEvent.change(input, { target: { value: "Help me decide." } });
+    await act(async () => { fireEvent.keyDown(input, { key: "Enter" }); });
+    expect(screen.getByRole("alert")).toHaveTextContent("The sealed model needs verification before Coach can send messages.");
+    await click("Retry message");
+    expect(screen.getByRole("alert")).toHaveTextContent("The verified Coach connection is unavailable. Try again when it is ready.");
+  });
+
+  it("uses Esc to step back one level at a time: pain scale, dialog, record, search (#1475)", async () => {
+    const { service, conversation, setTrash } = serviceFixture();
+    setTrash(snapshot);
+    await act(async () => { render(<CoachPane active ownerKey="private" service={service} conversation={conversation} />); });
+    const pane = screen.getByRole("region", { name: "Coach" });
+
+    await click("Pain");
+    const painBox = screen.getByRole("textbox", { name: "What happened?" });
+    fireEvent.keyDown(painBox, { key: "Escape" });
+    expect(screen.getByRole("textbox", { name: "Message Coach" })).toBeVisible();
+    expect(screen.queryByRole("combobox", { name: "Intensity" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Pain" })).toHaveAttribute("aria-pressed", "false");
+
+    await click("Trash");
+    await click("Delete forever");
+    expect(screen.getByRole("alertdialog")).toBeVisible();
+    fireEvent.keyDown(pane, { key: "Escape" });
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(service.delete).not.toHaveBeenCalled();
+
+    await click("Journal");
+    await click("Test assumptions Principles");
+    expect(screen.getByRole("button", { name: "Edit" })).toBeVisible();
+    await act(async () => { fireEvent.keyDown(pane, { key: "Escape" }); });
+    expect(screen.queryByRole("button", { name: "Edit" })).toBeNull();
+
+    fireEvent.change(screen.getByRole("searchbox"), { target: { value: "evidence" } });
+    await click("Search");
+    expect(service.search).toHaveBeenCalledTimes(1);
+    await act(async () => { fireEvent.keyDown(screen.getByRole("searchbox"), { key: "Escape" }); });
+    expect(screen.getByRole("searchbox")).toHaveValue("");
+    expect(screen.getByRole("region", { name: "Coach" })).toBeVisible();
+  });
+
+  it("uses Esc to close an open conversation and keep the list (#1475)", async () => {
+    const { service, conversation } = serviceFixture();
+    service.threads.mockResolvedValue([{ id: "thread1", title: "Private Coach thread", about_record: null, mode: null, created_at: 1700000000000, updated_at: 1700000000000 }]);
+    service.thread.mockResolvedValue({
+      id: "thread1", title: "Private Coach thread", revision: 1, about_record: null,
+      created_at: 1700000000000, updated_at: 1700000000000,
+      messages: JSON.stringify([{ id: "m1", role: "user", parts: [{ type: "text", text: "A private question" }] }]),
+    });
+    await act(async () => { render(<CoachPane active ownerKey="private" service={service} conversation={conversation} />); });
+    await click("Conversations");
+    await click("Private Coach thread");
+    expect(screen.getByText("A private question")).toBeVisible();
+    await act(async () => { fireEvent.keyDown(screen.getByRole("region", { name: "Coach" }), { key: "Escape" }); });
+    expect(screen.queryByText("A private question")).toBeNull();
+    expect(screen.getByRole("button", { name: "Private Coach thread" })).toBeVisible();
+  });
+
   it("binds a conversation about a record to its exact displayed revision", async () => {
     const { service, conversation } = serviceFixture();
     conversation.status.mockResolvedValue({ available: true, reason: null, privacy: "own_server" });

@@ -25,6 +25,9 @@ from typing import Any
 
 from smolagents import ToolCallingAgent as _SmolagentsToolCallingAgent
 from smolagents.utils import AgentToolExecutionError
+# The loop's step data types and prompt templating, for the Cordis step executor (#1108): this module
+# stays the only one that reaches smolagents.agents (smolagents ships no type information).
+from smolagents.agents import ActionOutput, RunResult, ToolOutput, populate_template  # type: ignore[import-untyped]
 
 from src.agent.exceptions import AgentControlFlowInterrupt
 from src.auth.cancellation import RuntimeRevokedError

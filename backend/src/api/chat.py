@@ -1026,7 +1026,10 @@ async def chat(request: ChatRequest, http_request: HttpRequest):
                 await cordis_blocked("agent_turn_profile_changed")
                 raise HTTPException(status_code=503, detail={"code": "agent_turn_profile_changed",
                                                              "message": turn_blocked_message("agent_turn_profile_changed")})
-            cordis_turn.attach(agent)
+            # #1108: the turn's step executor runs the loop; agent.run is never called on this route.
+            runner = cordis_turn.bind(agent)
+        else:
+            runner = agent
 
         revocation_scope = None
         try:
@@ -1049,7 +1052,7 @@ async def chat(request: ChatRequest, http_request: HttpRequest):
             reset_current_llm_request_id(llm_request_token)
             try:
                 result = await asyncio.wait_for(
-                    asyncio.to_thread(run_ctx.run, agent.run, request.message),
+                    asyncio.to_thread(run_ctx.run, runner.run, request.message),
                     timeout=settings.agent_chat_timeout,
                 )
             except Exception as exc:

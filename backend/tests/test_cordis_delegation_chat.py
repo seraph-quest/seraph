@@ -48,11 +48,14 @@ def _children(env):
 
 
 def _run_both(tmp_path, monkeypatch, script, drive):
-    outcomes = {}
+    outcomes, bodies = {}, {}
     for loop in ("legacy", "cordis"):
         with monkeypatch.context() as scoped, chat_env(tmp_path, scoped, script(), loop=loop) as env:
             _delegating(env, scoped, loop)
             outcomes[loop] = drive(env)
+            bodies[loop] = [json.dumps(body, sort_keys=True) for body in env.model.bodies]
+    # #1108: orchestrator and specialist see exactly the same requests on both loops.
+    assert bodies["cordis"] == bodies["legacy"]
     return outcomes["legacy"], outcomes["cordis"]
 
 

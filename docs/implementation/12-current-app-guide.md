@@ -8235,6 +8235,54 @@ unverified.
 
 ## Memory
 
+### Sourced entity facts (#1313)
+
+**Partial (slice 1).** A fact is a typed claim about one entity
+(`memory_entities`): a predicate from a closed list (`role`, `located_in`,
+`works_on`, `member_of`, `prefers`, `committed_to`, `note`) and a value,
+optionally naming a second entity. `role` and `located_in` hold one active
+value per entity; the others may hold several.
+
+- **Never written silently.** `POST /api/memory/fact-proposals` creates or
+  replays a proposal and writes no fact. `POST
+  /api/memory/fact-proposals/{id}/review` with `accept` or `reject` must
+  quote the revision and `preview_digest` the operator saw. A changed proposal
+  is refused with `fact_proposal_changed`. `POST .../revise` stages an edited
+  value as the next revision, which the operator then accepts. Accepting
+  writes the fact and its source row; rejecting records no learning. Each step
+  writes one audit event carrying ids only, never fact text.
+- **One review per claim.** A repeat of the same request, or the same claim
+  (compared after Unicode, spacing and case normalisation) while it is
+  pending, returns the existing proposal, unless the two differ in the fact
+  they correct (`fact_claim_pending`), so a correction is never folded away.
+  A claim that is already an active fact is refused with
+  `fact_claim_already_active`.
+- **Corrections.** A new value for a single-valued predicate is refused with
+  `fact_conflicts_with_active` unless the proposal names the fact it corrects.
+  Accepting a correction marks the old fact `superseded` and links it to the
+  new one; nothing is rewritten in place.
+- **Sources.** Every fact has source rows (`source_kind`, `source_ref`,
+  optional excerpt). Slice 1 enables only operator-stated facts, whose source
+  is the operator's own request id. Message, memory and connector sources copy
+  evidence text, so they arrive with the deletion cascade that removes their
+  facts.
+- **Reading.** `GET /api/memory/entities/{id}/facts` returns the active facts
+  (`include_history=true` adds superseded ones), each with every source, at
+  most 50 per page with a `next_cursor`. `GET /api/memory/fact-proposals` is
+  paged the same way. The entity table is shared, so the response carries
+  only the entity type, and it returns 404 `fact_entity_unavailable` unless
+  the reader has a fact or proposal on that entity. Proposing a fact does
+  reveal whether a shared entity id exists (an unknown id answers 404); entity
+  ids are random, and the entity page slice decides whether to close this.
+- **Ownership and lifetime.** Rows belong to the stable operator identity and
+  survive re-login. A session without proven ownership continuity is refused
+  with 403 `ownership_proof_required`; a revoked or expired session gets 401
+  `authentication_required`, as on the rest of the memory router. Nothing expires and nothing decays; the
+  consolidator, embeddings and memory decay do not touch facts.
+- The in-session cores mirror the Cordis `memory.propose` and
+  `memory.applyReviewed` shapes, so the #1064 memory mutation service can
+  route fact reviews through Cordis with the other memory mutations.
+
 ### Cockpit shell layout (#1172)
 
 The cockpit shell has one fixed hierarchy. Talking to Seraph, what needs the

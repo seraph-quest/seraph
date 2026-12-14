@@ -41,7 +41,7 @@ from contextvars import copy_context
 import hashlib
 import json
 import time
-from typing import Any
+from typing import Any, cast
 
 # smolagents ships no type information (no py.typed); each import is ignored for exactly that code,
 # as the other smolagents importers carry it as baseline errors (#1517 ratchet, this module's baseline is 0).
@@ -370,7 +370,8 @@ You have been provided with these additional arguments, that you can access dire
             raise AgentToolExecutionError(error_msg, agent.logger) from e
         try:
             if is_managed_agent:
-                return child.run_managed(**arguments) if isinstance(arguments, dict) else child.run_managed(arguments)
+                runner = cast(StepExecutor, child)  # not None: an unbound managed call was refused above
+                return runner.run_managed(**arguments) if isinstance(arguments, dict) else runner.run_managed(arguments)
             if isinstance(arguments, dict):
                 return tool(**arguments, sanitize_inputs_outputs=True)
             return tool(arguments, sanitize_inputs_outputs=True)

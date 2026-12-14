@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import ClassVar
 from datetime import datetime, timedelta, timezone
 import base64
 import re
@@ -42,6 +43,10 @@ class AuthenticatedOperator:
     ownership_recovery_action: str | None = field(default=None, compare=False)
     operator_identity_id: str | None = field(default=None, compare=False)
     _continuity_token: str | None = field(default=None, repr=False, compare=False)
+    # A paired Coach phone (#1478) acts on its root login until a real change
+    # ends it (revocation, sign-out, a revoked identity), never because the
+    # browser login idled out or reached its absolute age.
+    root_elapsed_exempt: ClassVar[bool] = False
 
 
 _OWNERSHIP_STABLE = "stable"
@@ -939,7 +944,7 @@ async def drop_ended_login_secret_refs() -> None:
             revoke_owner_secret_refs(principal_id)
 
 
-async def authenticate_principal(principal_id: str, *, db=None) -> AuthenticatedOperator:
+async def authenticate_principal(principal_id: str, *, db=None, elapsed_exempt: bool = False) -> AuthenticatedOperator:
     """Recheck server-bound device authority without adopting role metadata.
 
     Device credentials are separate ingress proofs. They may act only while
@@ -949,13 +954,17 @@ async def authenticate_principal(principal_id: str, *, db=None) -> Authenticated
         return test_bypass_operator()
     if db is None:
         async with get_session() as session:
-            return await authenticate_principal(principal_id, db=session)
+            return await authenticate_principal(principal_id, db=session, elapsed_exempt=elapsed_exempt)
     record = (await db.execute(select(OperatorSession).where(
         OperatorSession.principal_id == principal_id,
         OperatorSession.is_bearer_tombstone.is_(False),
     ).execution_options(populate_existing=True))).scalar_one_or_none()
     now = datetime.now(timezone.utc)
-    if record is None or record.revoked_at is not None or now >= _aware(record.idle_expires_at) or now >= _aware(record.absolute_expires_at):
+    if record is None or record.revoked_at is not None:
+        raise AuthFailure('session_revoked')
+    # ``elapsed_exempt`` is only for a paired Coach phone (#1478): elapsed time
+    # alone never ends its pairing. Revocation and every other check still apply.
+    if not elapsed_exempt and (now >= _aware(record.idle_expires_at) or now >= _aware(record.absolute_expires_at)):
         raise AuthFailure('session_revoked')
     if _is_local_root(record) and not local_no_login_active():
         raise AuthFailure('session_revoked')

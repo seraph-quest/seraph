@@ -288,6 +288,8 @@ async def test_coach_off_fails_closed_before_any_phone_authentication(coach_owne
         async with _phone(transport, pair) as phone:
             assert (await phone.get("/api/coach/journal/rhythm")).status_code == 200
 
+            original_authenticate = coach_phone.authenticate_coach_phone
+
             async def must_not_authenticate(*_args, **_kwargs):
                 raise AssertionError("a phone pairing was read while Coach was off")
 
@@ -298,12 +300,19 @@ async def test_coach_off_fails_closed_before_any_phone_authentication(coach_owne
                 response = await phone.request(method, _sample_path(template))
                 assert response.status_code == 503, (method, template, response.text)
                 assert pair["pairing_id"] not in response.text
-            # Pairing management is unavailable too.
-            assert (await cockpit.get("/api/nodes/pairings/coach-phone")).status_code == 503
+            # No new pairing without Coach, but a lost phone can still be seen and cut off.
             assert (await cockpit.post("/api/nodes/pairings/coach-phone", json={"label": "iPhone"})).status_code == 503
-            assert (await cockpit.post(
-                f"/api/nodes/pairings/coach-phone/{pair['pairing_id']}/revoke",
-            )).status_code == 503
+            listing = await cockpit.get("/api/nodes/pairings/coach-phone")
+            assert listing.status_code == 200
+            assert listing.json() == {"pairings": [{"pairing_id": pair["pairing_id"], "label": "iPhone", "revoked": False}]}
+            revoked = await cockpit.post(f"/api/nodes/pairings/coach-phone/{pair['pairing_id']}/revoke")
+            assert revoked.status_code == 200 and revoked.json()["revoked"] is True
+            assert (await cockpit.get("/api/nodes/pairings/coach-phone")).json()["pairings"][0]["revoked"] is True
+            # Coach back on: the revocation made while it was off holds.
+            monkeypatch.setattr(coach_seam, "_journal_attached", True)
+            monkeypatch.setattr(coach_phone, "authenticate_coach_phone", original_authenticate)
+            refused = await phone.get("/api/coach/journal/rhythm")
+            assert refused.status_code == 401 and refused.json()["detail"]["code"] == "coach_phone_pairing_revoked"
 
 
 async def test_a_phone_answer_stops_that_days_cockpit_and_desktop_checkin(coach_owners, monkeypatch, tmp_path):
@@ -374,3 +383,98 @@ async def test_a_phone_answer_stops_that_days_cockpit_and_desktop_checkin(coach_
                 assert marker is not None and marker.kind == CheckinKind.morning
                 assert marker.day.isoformat() == "2026-12-11"
                 assert (await phone.get("/api/coach/journal/checkins/morning/answer")).json()["answered"] is False
+
+
+async def _end_root_by_elapsed_time(session_id: str) -> None:
+    """Put a root login past both its idle and absolute expiry.
+
+    Login expiry reads the wall clock (``datetime.now`` in ``src.auth.service``),
+    not the clock seam, so the persisted expiry instants are moved into the past.
+    """
+    from datetime import UTC, datetime
+
+    from src.db.engine import get_session
+    from src.db.models import OperatorSession
+
+    async with get_session() as db:
+        root = await db.get(OperatorSession, session_id)
+        root.idle_expires_at = datetime(2000, 1, 1, tzinfo=UTC)
+        root.absolute_expires_at = datetime(2000, 1, 2, tzinfo=UTC)
+        db.add(root)
+
+
+async def test_elapsed_time_never_ends_a_phone_pairing(coach_owners, monkeypatch, tmp_path):
+    import hashlib
+    from datetime import UTC, datetime
+
+    from src.db.engine import get_session
+    from src.db.models import OperatorSession
+
+    operator, _ = coach_owners
+    _tailnet_settings(monkeypatch, tmp_path)
+    transport = ASGITransport(app=serving_app(), client=_TAILNET_PEER)
+    async with _cockpit(transport) as cockpit:
+        pair = (await cockpit.post("/api/nodes/pairings/coach-phone", json={"label": "iPhone"})).json()
+        async with _phone(transport, pair) as phone:
+            assert (await phone.post("/api/coach/journal/activity", json={"exercise": "quiet_room"})).status_code == 200
+            await _end_root_by_elapsed_time(operator.session_id)
+            # The browser login that paired the phone has idled out and passed its absolute age...
+            assert (await cockpit.get("/api/coach/journal/records")).status_code == 401
+            # ...and the phone still reads and writes the same journal.
+            records = await phone.get("/api/coach/journal/records")
+            assert records.status_code == 200, records.text
+            answered = await phone.post("/api/coach/journal/checkins/evening/answer")
+            assert answered.status_code == 200 and answered.json()["answered"] is True
+            activity = await phone.get("/api/coach/journal/activity", params={"start": "2000-01-01", "end": "2100-01-01"})
+            assert [item["exercise"] for item in activity.json()] == ["quiet_room"]
+
+            # A later login of the same operator sees the pairing and can revoke it.
+            token = "coach-test-token-relogin"
+            async with get_session() as db:
+                db.add(OperatorSession(
+                    operator_identity_id=operator.operator_identity_id,
+                    token_hash=hashlib.sha256(token.encode()).hexdigest(),
+                    idle_expires_at=datetime(2099, 1, 1, tzinfo=UTC),
+                    absolute_expires_at=datetime(2099, 1, 1, tzinfo=UTC),
+                ))
+            async with _cockpit(transport, token) as later:
+                listing = await later.get("/api/nodes/pairings/coach-phone")
+                assert listing.status_code == 200, listing.text
+                assert [item["pairing_id"] for item in listing.json()["pairings"]] == [pair["pairing_id"]]
+                revoked = await later.post(f"/api/nodes/pairings/coach-phone/{pair['pairing_id']}/revoke")
+                assert revoked.status_code == 200 and revoked.json()["revoked"] is True
+            refused = await phone.get("/api/coach/journal/records")
+            assert refused.status_code == 401
+            assert refused.json()["detail"]["code"] == "coach_phone_pairing_revoked"
+
+
+async def test_another_operator_cannot_list_or_revoke_a_phone(coach_owners, monkeypatch, tmp_path):
+    _tailnet_settings(monkeypatch, tmp_path)
+    transport = ASGITransport(app=serving_app(), client=_TAILNET_PEER)
+    async with _cockpit(transport) as cockpit, _cockpit(transport, "coach-test-token-1") as other:
+        pair = (await cockpit.post("/api/nodes/pairings/coach-phone", json={"label": "iPhone"})).json()
+        assert (await other.get("/api/nodes/pairings/coach-phone")).json() == {"pairings": []}
+        denied = await other.post(f"/api/nodes/pairings/coach-phone/{pair['pairing_id']}/revoke")
+        assert denied.status_code == 404
+        async with _phone(transport, pair) as phone:
+            assert (await phone.get("/api/coach/journal/records")).status_code == 200
+
+
+async def test_signing_out_the_pairing_login_ends_the_pairing_with_its_own_code(coach_owners, monkeypatch, tmp_path):
+    from src.auth.service import revoke_session
+
+    operator, _ = coach_owners
+    _tailnet_settings(monkeypatch, tmp_path)
+    transport = ASGITransport(app=serving_app(), client=_TAILNET_PEER)
+    async with _cockpit(transport) as cockpit:
+        pair = (await cockpit.post("/api/nodes/pairings/coach-phone", json={"label": "iPhone"})).json()
+        async with _phone(transport, pair) as phone:
+            assert (await phone.get("/api/coach/journal/records")).status_code == 200
+            admitted = await authenticate_coach_phone(pair["pairing_id"], pair["credential"])
+            await revoke_session(operator.session_id)
+            refused = await phone.get("/api/coach/journal/records")
+            assert refused.status_code == 401
+            assert refused.json()["detail"]["code"] == "coach_phone_owner_signed_out"
+            # A request admitted just before the sign-out is refused inside the writer.
+            with pytest.raises(AuthFailure, match="coach_phone_owner_signed_out"):
+                await coach_seam.journal().list_records(admitted)

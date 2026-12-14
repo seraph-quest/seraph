@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import ClassVar
 from ipaddress import ip_address, ip_network
 import json
 import re
@@ -20,6 +21,7 @@ from src.extensions.state import (
     load_extension_state_payload,
     revoke_node_adapter_pairing_entry,
     save_extension_state_payload,
+    set_node_adapter_pairing_entry,
 )
 from src.vault.repository import secret_binding_digest
 
@@ -101,6 +103,19 @@ class CoachPhoneOperator(AuthenticatedOperator):
     """A revalidation ticket accepted by Coach only, never a browser session."""
 
     _phone_proof: CoachPhoneProof | None = field(default=None, repr=False, compare=False)
+    # Elapsed time alone never ends a pairing (#1478): only revoking it, signing
+    # out (revoking) its root login, or revoking the operator identity does.
+    root_elapsed_exempt: ClassVar[bool] = True
+
+
+async def _owner_root(principal_id: str, *, db=None) -> AuthenticatedOperator:
+    """The pairing's root login, live until it is revoked; elapsed time is not a revocation."""
+    try:
+        return await authenticate_principal(principal_id, db=db, elapsed_exempt=True)
+    except AuthFailure as exc:
+        if exc.code == "session_revoked":
+            raise AuthFailure("coach_phone_owner_signed_out") from exc
+        raise
 
 
 def _locator(pairing_id: str) -> dict[str, str]:
@@ -137,11 +152,15 @@ async def authenticate_coach_phone(pairing_id: str, credential: str) -> CoachPho
             entry, state, extension_id=locator["extension_id"], reference=locator["reference"],
             presented_credential=credential,
         )
-        current = await authenticate_principal(entry["owner_principal_id"])
+        current = await _owner_root(entry["owner_principal_id"])
     except (ValueError, KeyError) as exc:
         raise AuthFailure("coach_phone_pairing_invalid") from exc
-    if current.ownership_continuity != "stable" or not current.operator_identity_id:
-        raise AuthFailure("coach_phone_pairing_revoked")
+    if (
+        current.ownership_continuity != "stable"
+        or not current.operator_identity_id
+        or entry.get("owner_identity_id", current.operator_identity_id) != current.operator_identity_id
+    ):
+        raise AuthFailure("coach_phone_owner_signed_out")
     # The phone acts with its root's own grants. Its scope is the closed route
     # list (checked before authentication) and the pairing recheck inside every
     # Coach journal writer. A narrower grant set would differ from the root at
@@ -175,14 +194,14 @@ async def require_current_coach_phone_identity(db, operator: CoachPhoneOperator)
     ).execution_options(populate_existing=True))
     if vault_entry is None or secret_binding_digest(vault_entry) != proof.vault_binding:
         raise AuthFailure("coach_phone_pairing_revoked")
-    current = await authenticate_principal(operator.principal.principal_id, db=db)
+    current = await _owner_root(operator.principal.principal_id, db=db)
     if (
         current.session_id != operator.session_id
         or current.ownership_continuity != "stable"
         or current.operator_identity_id != operator.operator_identity_id
         or not current.operator_identity_id
     ):
-        raise AuthFailure("coach_phone_pairing_revoked")
+        raise AuthFailure("coach_phone_owner_signed_out")
     return current.operator_identity_id
 
 
@@ -191,37 +210,53 @@ def _public(entry: dict) -> dict:
             "revoked": bool(entry.get("revoked"))}
 
 
-def _entries(payload: dict, principal_id: str) -> list[dict]:
+def _owned(entry: dict, principal_id: str, identity_id: str | None) -> bool:
+    """A pairing belongs to the operator identity, so a later login can still see and revoke it."""
+    owner_identity = entry.get("owner_identity_id")
+    if owner_identity and identity_id:
+        return bool(owner_identity == identity_id)
+    return bool(entry.get("owner_principal_id") == principal_id)
+
+
+def _entries(payload: dict, principal_id: str, identity_id: str | None) -> list[dict]:
     state = extension_state_entry(payload, _EXTENSION, create=False) or {}
     pairings = state.get("node_pairings")
     if not isinstance(pairings, dict):
         return []
     return [
         entry for entry in pairings.values()
-        if isinstance(entry, dict) and entry.get("owner_principal_id") == principal_id
+        if isinstance(entry, dict) and _owned(entry, principal_id, identity_id)
         and _PAIR_ID.fullmatch(str(entry.get("pairing_id") or ""))
     ]
 
 
-def list_coach_phone_pairings(principal_id: str) -> list[dict]:
-    return [_public(entry) for entry in _entries(load_extension_state_payload(), principal_id)]
+def list_coach_phone_pairings(operator: AuthenticatedOperator) -> list[dict]:
+    return [_public(entry) for entry in _entries(
+        load_extension_state_payload(), operator.principal.principal_id, operator.operator_identity_id,
+    )]
 
 
 async def pair_coach_phone(operator: AuthenticatedOperator, label: str) -> dict:
     from src.auth.ownership import require_current_operator_identity
 
     async with get_session() as db:
-        await require_current_operator_identity(db, operator)
+        identity = await require_current_operator_identity(db, operator)
     principal = operator.principal.principal_id
     payload = load_extension_state_payload()
-    if sum(not entry.get("revoked") for entry in _entries(payload, principal)) >= 8:
+    if sum(not entry.get("revoked") for entry in _entries(payload, principal, identity.id)) >= 8:
         raise ValueError("coach_phone_pairing_limit")
     pairing_id = f"pairing-{uuid4().hex}"
-    entry, credential, _revision = await create_pairing(
-        payload, **_locator(pairing_id), device_id=f"phone-{uuid4().hex}", pairing_id=pairing_id,
+    locator = _locator(pairing_id)
+    entry, credential, revision = await create_pairing(
+        payload, **locator, device_id=f"phone-{uuid4().hex}", pairing_id=pairing_id,
         owner_principal_id=principal, label=label, capability_scope=_SCOPE, data_purpose=_PURPOSE, policy=_POLICY,
         expected_revision=int(payload.get("revision") or 0),
     )
+    # Bind the pairing to the operator identity as well as its root login, so a
+    # later login of the same operator lists and revokes it.
+    entry = {**entry, "owner_identity_id": identity.id}
+    set_node_adapter_pairing_entry(payload, **locator, pairing=dict(entry))
+    save_extension_state_payload(payload, expected_revision=revision)
     async with get_session() as db:
         db.add(_audit(principal, "coach_phone_paired", "Paired an iPhone for Coach", pairing_id))
     return {**_public(entry), "credential": credential}
@@ -241,11 +276,11 @@ async def revoke_coach_phone(operator: AuthenticatedOperator, pairing_id: str) -
     async with get_session() as db:
         # Journal operations hold this same writer when rechecking the pairing.
         await db.execute(text("BEGIN IMMEDIATE"))
-        await require_current_operator_identity(db, operator)
+        identity = await require_current_operator_identity(db, operator)
         payload = load_extension_state_payload()
         locator = _locator(pairing_id)
         entry, _ = current_pairing(payload, **locator)
-        if entry.get("owner_principal_id") != operator.principal.principal_id:
+        if not entry or not _owned(entry, operator.principal.principal_id, identity.id):
             raise AuthFailure("coach_phone_pairing_invalid")
         if not entry.get("revoked"):
             entry = revoke_node_adapter_pairing_entry(payload, **locator)

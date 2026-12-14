@@ -246,13 +246,17 @@ class CoachPhonePairRequest(BaseModel):
     label: str = Field(default="iPhone", min_length=1, max_length=80)
 
 
-def _require_coach_pairing_operator(request: Request, response: Response) -> AuthenticatedOperator:
+def _require_coach_pairing_operator(
+    request: Request, response: Response, *, coach_active: bool = False,
+) -> AuthenticatedOperator:
+    """Listing and revoking work with Coach off, so a lost phone can always be cut off."""
     from src.api.coach import _journal_errors
     from src.runtime_plugins.coach_seam import coach_seam
 
     response.headers["Cache-Control"] = "no-store"
-    with _journal_errors():
-        coach_seam.journal()
+    if coach_active:
+        with _journal_errors():
+            coach_seam.journal()
     operator = getattr(request.state, "operator", None)
     if not isinstance(operator, AuthenticatedOperator):
         raise HTTPException(status_code=401, detail={"code": "authentication_required"})
@@ -264,14 +268,14 @@ async def list_coach_phones(request: Request, response: Response):
     from src.auth.coach_phone import list_coach_phone_pairings
 
     operator = _require_coach_pairing_operator(request, response)
-    return {"pairings": list_coach_phone_pairings(operator.principal.principal_id)}
+    return {"pairings": list_coach_phone_pairings(operator)}
 
 
 @router.post("/nodes/pairings/coach-phone")
 async def pair_coach_phone(request: Request, response: Response, body: CoachPhonePairRequest):
     from src.auth.coach_phone import pair_coach_phone as pair
 
-    operator = _require_coach_pairing_operator(request, response)
+    operator = _require_coach_pairing_operator(request, response, coach_active=True)
     if (
         not auth_enabled()
         or request.url.scheme != "https"

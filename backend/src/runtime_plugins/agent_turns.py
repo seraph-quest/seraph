@@ -604,7 +604,9 @@ class CordisTurn:
                     await _current_root(db, operator)
                 except AuthFailure as exc:
                     raise TurnBlocked("native_original_root_inactive") from exc
-                current = await authenticate_principal(operator.principal.principal_id, db=db)
+                current = await authenticate_principal(
+                    operator.principal.principal_id, db=db, elapsed_exempt=getattr(operator, "root_elapsed_exempt", False),
+                )
                 if current.session_id != operator.session_id or _grants(current.principal) != _grants(operator.principal):
                     raise TurnBlocked("native_original_policy_changed")
                 if coach:

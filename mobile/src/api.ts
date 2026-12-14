@@ -38,7 +38,14 @@ export function route<P extends ApiPath>(
 }
 
 function failure(status: number, code: string | undefined): ApiError {
-  if (code === "coach_phone_pairing_revoked" || code === "session_revoked" || status === 401) {
+  if (code === "coach_phone_owner_signed_out") {
+    // The login that paired this phone was signed out (or its identity revoked):
+    // that ends the pairing, and only a new pairing from a signed-in cockpit helps.
+    return new ApiError(
+      "You signed out of Seraph on your computer, which ended this iPhone's pairing. " +
+      "Sign in to Seraph, then pair this iPhone again.", 401);
+  }
+  if (status === 401) {
     return new ApiError("This iPhone is no longer paired. Create a new code in Seraph Settings.", 401);
   }
   if (status === 403) return new ApiError("This request is not allowed from the iPhone. Check your Tailscale connection.", 403);

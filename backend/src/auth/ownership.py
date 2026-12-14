@@ -116,8 +116,9 @@ async def _current_root(db, operator):
     root = await db.get(OperatorSession, operator.session_id, populate_existing=True)
     if (
         root is None or root.principal_id != operator.principal.principal_id or root.is_bearer_tombstone or root.revoked_at is not None
-        or _now() >= _aware(root.idle_expires_at)
-        or _now() >= _aware(root.absolute_expires_at)
+        # A paired Coach phone's root does not end by elapsed time alone (#1478).
+        or (not getattr(operator, "root_elapsed_exempt", False) and (
+            _now() >= _aware(root.idle_expires_at) or _now() >= _aware(root.absolute_expires_at)))
         or not operator._token_hash or root.token_hash != operator._token_hash
         # The local no-login root (#1161) carries the root marker as its
         # proof and has authority only while its mode is on.

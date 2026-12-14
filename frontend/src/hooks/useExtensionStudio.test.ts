@@ -1,7 +1,21 @@
 import { act, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { useExtensionStudio, type ExtensionStudioInputs } from "./useExtensionStudio";
+import {
+  useExtensionStudio,
+  useExtensionStudioOpenRefresh,
+  useExtensionStudioSelectionEffects,
+  type ExtensionStudioInputs,
+} from "./useExtensionStudio";
+
+// CockpitView runs the studio's effects through these two hooks (#1529); the hook under test
+// is the same composition, in the same order.
+function useStudioWithEffects(inputs: ExtensionStudioInputs) {
+  const studio = useExtensionStudio(inputs);
+  useExtensionStudioOpenRefresh(studio, inputs.refreshCockpit);
+  useExtensionStudioSelectionEffects(studio);
+  return studio;
+}
 import type {
   ExtensionPackageInfo,
   ExtensionStudioFileInfo,
@@ -131,7 +145,7 @@ afterEach(() => {
 
 describe("useExtensionStudio", () => {
   it("builds studio entries from workflows, skills, MCP servers and extension packages", () => {
-    const { result } = renderHook(() => useExtensionStudio(makeInputs({
+    const { result } = renderHook(() => useStudioWithEffects(makeInputs({
       workflows: [workflowInfo()],
       skills: [skillInfo({ extension_id: "pkg-1" })],
       mcpServers: [mcpServerInfo()],
@@ -163,7 +177,7 @@ describe("useExtensionStudio", () => {
   });
 
   it("selects the first entry when the studio opens and repairs a stale selection", () => {
-    const { result } = renderHook(() => useExtensionStudio(makeInputs({
+    const { result } = renderHook(() => useStudioWithEffects(makeInputs({
       workflows: [workflowInfo()],
       skills: [skillInfo()],
     })));
@@ -188,7 +202,7 @@ describe("useExtensionStudio", () => {
       }
       return Promise.resolve(mockResponse({}));
     });
-    const { result } = renderHook(() => useExtensionStudio(makeInputs({ workflows: [workflowInfo()] })));
+    const { result } = renderHook(() => useStudioWithEffects(makeInputs({ workflows: [workflowInfo()] })));
 
     await act(async () => {
       result.current.setStudioOpen(true);
@@ -209,7 +223,7 @@ describe("useExtensionStudio", () => {
       }
       return Promise.resolve(mockResponse({}));
     });
-    const { result } = renderHook(() => useExtensionStudio(makeInputs({ workflows: [workflowInfo()] })));
+    const { result } = renderHook(() => useStudioWithEffects(makeInputs({ workflows: [workflowInfo()] })));
 
     await act(async () => {
       result.current.setStudioOpen(true);
@@ -236,7 +250,7 @@ describe("useExtensionStudio", () => {
       }
       return Promise.resolve(mockResponse({}));
     });
-    const { result } = renderHook(() => useExtensionStudio(inputs));
+    const { result } = renderHook(() => useStudioWithEffects(inputs));
 
     await act(async () => {
       result.current.setStudioOpen(true);
@@ -251,7 +265,7 @@ describe("useExtensionStudio", () => {
 
   it("routes approval-required lifecycle failures to the approvals pane", async () => {
     const inputs = makeInputs();
-    const { result } = renderHook(() => useExtensionStudio(inputs));
+    const { result } = renderHook(() => useStudioWithEffects(inputs));
 
     let handled = false;
     await act(async () => {
@@ -276,7 +290,7 @@ describe("useExtensionStudio", () => {
 
   it("reports plain lifecycle failures without opening approvals", async () => {
     const inputs = makeInputs();
-    const { result } = renderHook(() => useExtensionStudio(inputs));
+    const { result } = renderHook(() => useStudioWithEffects(inputs));
     const statuses: string[] = [];
 
     let handled = false;
@@ -299,7 +313,7 @@ describe("useExtensionStudio", () => {
   });
 
   it("opens the studio for a matching entity and normalizes an unknown entity selection", () => {
-    const { result } = renderHook(() => useExtensionStudio(makeInputs({ workflows: [workflowInfo()] })));
+    const { result } = renderHook(() => useStudioWithEffects(makeInputs({ workflows: [workflowInfo()] })));
 
     act(() => {
       result.current.openExtensionStudioForEntity({
@@ -332,7 +346,7 @@ describe("useExtensionStudio", () => {
   });
 
   it("marks packaged MCP entries read-only and says so on selection", async () => {
-    const { result } = renderHook(() => useExtensionStudio(makeInputs({
+    const { result } = renderHook(() => useStudioWithEffects(makeInputs({
       mcpServers: [mcpServerInfo({ source: "extension", extension_id: "pkg-1", extension_reference: "mcp/docs.yaml" })],
       extensionPackages: [extensionPackageInfo()],
     })));

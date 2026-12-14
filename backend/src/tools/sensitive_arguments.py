@@ -122,6 +122,20 @@ def argument_sensitivity(tool) -> tuple[frozenset[str], str | None]:
     return frozenset(declared), None
 
 
+def static_refusal(tool) -> str | None:
+    """The refusals that depend on the tool alone (re-checked just before a call runs)."""
+    sensitive, refusal = argument_sensitivity(tool)
+    if refusal is not None:
+        return refusal
+    resolver = has_resolver(tool)
+    if sensitive and not resolver:
+        return "sensitive_argument_no_resolver"
+    if (not _is_mcp(tool) or not resolver) and any(looks_secret_bearing(name) and name not in sensitive
+                                                   for name in _inputs(tool)):
+        return "sensitive_argument_undeclared"
+    return None
+
+
 def _derive_key() -> bytes:
     from cryptography.hazmat.primitives import hashes
     from cryptography.hazmat.primitives.kdf.hkdf import HKDF
@@ -290,13 +304,13 @@ class SensitiveBinding:
             agent.task = self.scrub_text(agent.task)
         return self.scrub_text(task) if isinstance(task, str) else task
 
-    def _scrub_message(self, message) -> None:
+    def _scrub_message(self, message, *, tool_calls: bool = True) -> None:
         if message is None:
             return
         content = getattr(message, "content", None)
         if content is not None:
             message.content = self.scrub(content)
-        for call in getattr(message, "tool_calls", None) or ():
+        for call in (getattr(message, "tool_calls", None) or ()) if tool_calls else ():
             function = getattr(call, "function", None)
             if function is not None:
                 function.arguments = self.scrub(function.arguments)

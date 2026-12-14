@@ -1307,7 +1307,7 @@ class CordisTurn:
         from smolagents.monitoring import LogLevel
         from smolagents.utils import AgentExecutionError, AgentParsingError
         from src.agent.tool_calling_agent import ToolCallingAgent, control_flow_interrupt
-        from src.tools.sensitive_arguments import (SensitiveArgumentRefused, active_binding, argument_sensitivity)
+        from src.tools.sensitive_arguments import SensitiveArgumentRefused, active_binding, static_refusal
         if not isinstance(agent, ToolCallingAgent):
             raise TurnBlocked("agent_turn_agent_unsupported")
         turn = self
@@ -1363,12 +1363,13 @@ class CordisTurn:
                 state["sealed"].append(sealed)  # held so the ids below stay unique for this step
                 if reason is not None:
                     state["refusals"][id(sealed)] = reason
-            # Same-step echoes: the model's own text and raw provider payload.
-            sensitive._scrub_message(chat_message)
+            # Same-step echoes: the model's own text and raw provider payload. The sealed argument
+            # objects stay as they are: the refusals above are keyed by their identity.
+            sensitive._scrub_message(chat_message, tool_calls=False)
             if isinstance(memory_step.model_output, str):
                 memory_step.model_output = sensitive.scrub_text(memory_step.model_output)
             if memory_step.model_output_message is not None and memory_step.model_output_message is not chat_message:
-                sensitive._scrub_message(memory_step.model_output_message)
+                sensitive._scrub_message(memory_step.model_output_message, tool_calls=False)
             return before
 
         def process_tool_calls(self, chat_message, memory_step):
@@ -1413,7 +1414,7 @@ class CordisTurn:
                 # A delegated child never delegates again; a parent delegates only through its specialists.
                 return "Error: Nested delegation is not allowed."
             # #1096: a call the choke point refused never runs (no intent, no effect).
-            refusal = state["refusals"].get(id(arguments)) or argument_sensitivity(self.tools[tool_name])[1]
+            refusal = state["refusals"].get(id(arguments)) or static_refusal(self.tools[tool_name])
             if refusal is not None:
                 return (f"Error: {tool_name} was not run ({refusal}): a secret-bearing argument is not declared "
                         "for this tool or cannot be passed to it safely. Nothing was stored or sent.")

@@ -1124,6 +1124,8 @@ async def _ensure_legacy_columns(conn) -> None:
             "usage_input_tokens": "INTEGER",
             "usage_output_tokens": "INTEGER",
             "usage_total_tokens": "INTEGER",
+            # #1111: content origins of the request; NULL on older receipts.
+            "content_origins_json": "VARCHAR",
         },
     )
     if "runtime_path" in route_columns:

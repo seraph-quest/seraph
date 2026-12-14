@@ -250,6 +250,11 @@ def priority_for_inference_context(context: Any) -> GpuPriority:
     workload = str(workload or "").strip().lower()
     if runtime_path in {"chat_agent", "onboarding_agent", "orchestrator_agent"}:
         return GpuPriority.INTERACTIVE_CHAT
+    from .caller_context import ROUTE_PREDECESSORS
+    if ROUTE_PREDECESSORS.get(runtime_path) == "strategist_agent":
+        # #1111: a route that moved off strategist_agent keeps its admission
+        # priority; only its provenance (origin, workload label) changed.
+        return GpuPriority.ACCEPTED_SCHEDULED_GOAL
     if workload == "interactive":
         return GpuPriority.INTERACTIVE_CHAT
     if workload == "vision" or runtime_path == "screenshot_image_analysis":

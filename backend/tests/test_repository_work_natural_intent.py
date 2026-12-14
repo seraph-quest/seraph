@@ -16,7 +16,7 @@ from src.work_board.general_task_planner import GeneralTaskPlanner
 from src.workflows.repo_repair import RepoWorkInput
 from tests.repository_admission_lifecycle import repository_admission_signer
 from tests.test_general_task_planner import accounting_db, forbid_external_inference
-from tests.near_tee_support import script_repository_iteration
+from tests.near_tee_support import assert_external_route_receipt, script_repository_iteration
 from tests.test_repo_work_task_publication import actual_native_source
 
 
@@ -140,6 +140,8 @@ async def test_natural_bug_request_plans_reviewed_repository_work_and_returns_pa
         principal=operator.principal)
     assert granted["repository_outcome"]["awaiting_repository_wait"] is True
     assert len(contacted) == 1
+    # #1111: the real repository iteration call wrote its receipt on its own route.
+    await assert_external_route_receipt("repository_repair", "interactive")
     # The accepted original cutoff bounds the actual inference request.
     async with factory() as db:
         root = await jobs._fetch(db, root_id)

@@ -489,6 +489,19 @@ export function modelFabricWorkloadTone(runtime: ModelFabricRuntimeStatus | null
   return isSuccessfulModelFabricOutcome(route.last_outcome) && route.persistence === "persisted" ? "good" : "warn";
 }
 
+/** #1111: routes that carry external content, what they declare and which route they replaced. */
+export function modelFabricExternalContentLabel(runtime: ModelFabricRuntimeStatus | null): string {
+  const specs = Object.entries(runtime?.route_specs ?? {})
+    .filter(([, spec]) => spec.content_origin === "external_untrusted")
+    .sort(([left], [right]) => left.localeCompare(right));
+  if (!specs.length) return "no route metadata";
+  return specs.map(([path, spec]) => {
+    const origins = runtime?.runtime_paths[path]?.last_content_origins ?? [];
+    const last = origins.length ? `, last receipt ${origins.join("+")}` : "";
+    return `${path}: ${spec.workload}, untrusted data${spec.replaces ? `, was ${spec.replaces}` : ""}${last}`;
+  }).join(" · ");
+}
+
 export function modelFabricProofLabel(runtime: ModelFabricRuntimeStatus | null): string {
   if (!runtime?.proofs.length) return "no capability proof metadata";
   const counts = runtime.proofs.reduce<Record<string, number>>((summary, proof) => {

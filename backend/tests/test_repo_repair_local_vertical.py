@@ -1057,7 +1057,7 @@ async def test_local_native_repo_repair_api_vertical(client, async_db, tmp_path:
     resumed = await flow["dispatcher"].run_pass()
     assert resumed["claimed"] == 0
     assert len(transport_calls) == 1
-    assert transport_calls[0]["runtime_path"] == "strategist_agent"
+    assert transport_calls[0]["runtime_path"] == "repository_repair"
     assert transport_calls[0]["endpoint"] == "https://cloud-api.near.ai/v1/chat/completions"
 
     pending = await client.get(f"/api/workflows/repo-repair/{job_id}")

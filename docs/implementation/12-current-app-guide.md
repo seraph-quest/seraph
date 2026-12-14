@@ -1079,14 +1079,58 @@ loops:
 
 Both are fixed.
 
+### External-content model routes (#1111)
+
+Every model call that sends content Seraph did not write runs on its own
+registered route, and that route states where the content came from. Before
+#1111 these callers borrowed the guardian's `strategist_agent` route, so their
+receipts and spend rows said the strategist made the call.
+
+| Caller | What it sends | Route | Workload |
+|---|---|---|---|
+| Work Board Mail reply draft | a Gmail message, plus the operator's reply intent | `mail_reply_draft` | interactive |
+| Work Board meeting brief | a Calendar event | `meeting_prep` | interactive |
+| Guardian opportunity assessment | a public web snapshot, plus the Goal | `guardian_opportunity_assessment` | background |
+| Work Board proposals (Specify, Decompose) and Guardian opportunity plans | the card and its evidence excerpts, or public evidence plus the Goal | `work_board_proposal` | interactive |
+| Repository repair (proposal and iterations) | repository source and test diagnostics | `repository_repair` | interactive |
+
+Each of these routes declares the content origin `external_untrusted`, so the
+request treats the content as data and never as instructions. Only the
+guardian's own decision stays on `strategist_agent`. It reads Seraph's state
+(`canonical_memory`) and, when there is one, the observer snapshot: Calendar
+event text, the active window title and up to 500 characters of screen text.
+Seraph did not write that snapshot, so the request records it as a separate
+`external_untrusted` part, and the decision's receipt then shows both origins.
+
+Nothing else about these calls changed. They use the same text slot (NEAR TEE
+or the operator's own server), need the same capability checks, keep the same
+broker priority, and spend from the same ledger with the same owner. Each
+route receipt records the content origins of its request
+(`content_origins`). Settings → Model → **External content** lists each of
+these routes with its workload and the route it replaced, and the origins
+on its last receipt.
+
+Rows recorded before #1111 still say `strategist_agent`, and they still load,
+display and settle: spend reservations, job intents, repository repair
+consents, proposals and checkpoints, Work Board proposals, and Mail and
+Calendar route projections. A new request uses only the new route. When you
+upgrade, two things in flight are refused before any contact and need one
+retry:
+- a repository code-egress consent that was granted but not used yet. Its
+  route digest names the old route, so review the source and consent again.
+- a Work Board proposal still being generated. Generate it again. A proposal
+  that was already generated can still be accepted.
+
 ### Cordis Board worker drafts (#1020, part 3)
 
 The Mail reply draft (`work.mail-reply-draft.v1`) and the meeting brief
 (`calendar.meeting-prep.v1`) are the dispatcher's only inline model calls.
 When the `seraph.board-workers.v1` owner is Cordis, each runs as one worker
 turn under its reviewed preset (`worker.mail_reply_draft`,
-`worker.meeting_prep`: `strategist_agent`, temperature 0.2, 2048 tokens,
-`json_object`, one step, no tools).
+`worker.meeting_prep`: temperature 0.2, 2048 tokens, `json_object`, one step,
+no tools). Since #1111 each runs on its own route, `mail_reply_draft` and
+`meeting_prep`, no longer on `strategist_agent`; see
+[External-content model routes](#external-content-model-routes-1111).
 
 How a worker turn runs:
 1. **Before the first provider contact** (the Gmail or Calendar source read),
@@ -6886,8 +6930,8 @@ mutation is allowed. Artifact reads expose only safe identity, digest, expiry,
 and lifecycle metadata. The server then inspects a private snapshot, pauses
 for explicit code-egress consent (its source preview shows the model and what
 the provider can read, and the consent must name that model; a model changed
-since the preview is refused, #1195), and asks the governed `strategist_agent`
-route for one strict patch proposal. The operator reviews the exact proposal
+since the preview is refused, #1195), and asks the governed `repository_repair`
+route (#1111; `strategist_agent` before) for one strict patch proposal. The operator reviews the exact proposal
 and approval target before the selected executor's staged test/readback path
 can run.
 

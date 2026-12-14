@@ -3447,6 +3447,8 @@ class ModelRouteReceiptRecord(SQLModel, table=True):
     usage_input_tokens: Optional[int] = Field(default=None)
     usage_output_tokens: Optional[int] = Field(default=None)
     usage_total_tokens: Optional[int] = Field(default=None)
+    # #1111: JSON list of the request's content origins; NULL before #1111.
+    content_origins_json: Optional[str] = Field(default=None)
     started_at: datetime = Field(index=True)
     finished_at: datetime = Field(index=True)
     latency_ms: int

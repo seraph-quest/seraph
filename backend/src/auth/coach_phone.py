@@ -1,8 +1,9 @@
 """Non-browser, exact-purpose pairing authority for the private Coach client."""
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from ipaddress import ip_address, ip_network
+import json
 import re
 from uuid import uuid4
 
@@ -10,7 +11,7 @@ from sqlalchemy import select, text
 
 from src.auth.service import AuthenticatedOperator, AuthFailure, authenticate_principal
 from src.db.engine import get_session
-from src.db.models import Secret
+from src.db.models import AuditEvent, Secret
 from src.extensions.node_pairing import NodePairingPolicy, PairingLifecycleState
 from src.extensions.paired_edge import canonical_edge_scope, create_pairing, current_pairing, resolve_pairing_secret
 from src.extensions.state import (
@@ -19,7 +20,6 @@ from src.extensions.state import (
     revoke_node_adapter_pairing_entry,
     save_extension_state_payload,
 )
-from src.security.trust_contract import AuthorityGrant
 from src.vault.repository import secret_binding_digest
 
 _EXTENSION = "seraph.coach-phone"
@@ -30,31 +30,46 @@ _PAIR_ID = re.compile(r"pairing-[0-9a-f]{32}")
 _ITEM = r"[A-Za-z0-9_.:-]{1,128}"
 _TAILNET_V4 = ip_network("100.64.0.0/10")
 _TAILNET_V6 = ip_network("fd7a:115c:a1e0::/48")
-_EXACT_ROUTES = frozenset({
-    ("GET", "records"), ("GET", "threads"), ("GET", "rhythm"),
-    ("GET", "activity"), ("POST", "activity"), ("POST", "search"),
-    ("GET", "checkins/preferences"), ("PUT", "checkins/preferences"),
-})
-_READ_ITEM = re.compile(rf"(?:records/{_ITEM}(?:/version|/history)?|threads/{_ITEM})")
-_RECORD_ACTION = re.compile(rf"records/{_ITEM}/(?:keep|discard|practice|outcome)")
-_CHECKIN_ANSWER = re.compile(r"checkins/(?:morning|evening)/answer")
+# The closed set of Coach routes a phone pairing may call (#1478): exactly the
+# requests the iPhone client makes, as (method, mounted route template). Every
+# other route, including the rest of /api/coach, refuses a phone pairing before
+# authentication. Path parameters match one opaque journal identifier.
+COACH_PHONE_ROUTES: tuple[tuple[str, str], ...] = (
+    ("GET", "/api/coach/conversation/status"),
+    ("POST", "/api/coach/conversation/turns"),
+    ("POST", "/api/coach/conversation/proposals/{proposal_id}/confirm"),
+    ("GET", "/api/coach/journal/records"),
+    ("POST", "/api/coach/journal/records/{item_key}/keep"),
+    ("POST", "/api/coach/journal/records/{item_key}/discard"),
+    ("POST", "/api/coach/journal/search"),
+    ("GET", "/api/coach/journal/threads"),
+    ("GET", "/api/coach/journal/threads/{thread_id}"),
+    ("GET", "/api/coach/journal/activity"),
+    ("POST", "/api/coach/journal/activity"),
+    ("GET", "/api/coach/journal/rhythm"),
+    ("GET", "/api/coach/journal/checkins/morning/focus"),
+    ("GET", "/api/coach/journal/checkins/{kind}/answer"),
+    ("POST", "/api/coach/journal/checkins/{kind}/answer"),
+)
+_PARAMETER = {"kind": "(?:morning|evening)"}
+
+
+def _route_pattern(template: str) -> re.Pattern[str]:
+    parts = re.split(r"\{([a-z_]+)\}", template)
+    pattern = "".join(
+        re.escape(part) if index % 2 == 0 else _PARAMETER.get(part, _ITEM)
+        for index, part in enumerate(parts)
+    )
+    return re.compile(pattern)
+
+
+_ROUTE_PATTERNS = tuple((method, _route_pattern(template)) for method, template in COACH_PHONE_ROUTES)
 
 
 def coach_phone_route_allowed(method: str, path: str) -> bool:
-    if method == "POST" and (
-        path == "/api/coach/conversation/turns"
-        or re.fullmatch(rf"/api/coach/conversation/proposals/{_ITEM}/confirm", path)
-    ):
-        return True
-    prefix = "/api/coach/journal/"
-    if not path.startswith(prefix):
-        return False
-    route = path[len(prefix):]
-    return (
-        (method, route) in _EXACT_ROUTES
-        or (method == "GET" and _READ_ITEM.fullmatch(route) is not None)
-        or (method == "POST" and _RECORD_ACTION.fullmatch(route) is not None)
-        or (method in {"GET", "POST"} and _CHECKIN_ANSWER.fullmatch(route) is not None)
+    return any(
+        method == allowed and pattern.fullmatch(path) is not None
+        for allowed, pattern in _ROUTE_PATTERNS
     )
 
 
@@ -126,13 +141,13 @@ async def authenticate_coach_phone(pairing_id: str, credential: str) -> CoachPho
         raise AuthFailure("coach_phone_pairing_invalid") from exc
     if current.ownership_continuity != "stable" or not current.operator_identity_id:
         raise AuthFailure("coach_phone_pairing_revoked")
-    principal = replace(current.principal, grants=tuple(
-        grant for grant in current.principal.grants
-        if grant in {AuthorityGrant.INGRESS, AuthorityGrant.MODEL_INFERENCE, AuthorityGrant.CAPABILITY_EXECUTE}
-    ))
+    # The phone acts with its root's own grants. Its scope is the closed route
+    # list (checked before authentication) and the pairing recheck inside every
+    # Coach journal writer. A narrower grant set would differ from the root at
+    # Coach turn admission, which refuses any operator whose grants changed.
     return CoachPhoneOperator(
         session_id=current.session_id,
-        principal=principal,
+        principal=current.principal,
         idle_expires_at=current.idle_expires_at,
         absolute_expires_at=current.absolute_expires_at,
         operator_identity_id=current.operator_identity_id,
@@ -206,7 +221,17 @@ async def pair_coach_phone(operator: AuthenticatedOperator, label: str) -> dict:
         owner_principal_id=principal, label=label, capability_scope=_SCOPE, data_purpose=_PURPOSE, policy=_POLICY,
         expected_revision=int(payload.get("revision") or 0),
     )
+    async with get_session() as db:
+        db.add(_audit(principal, "coach_phone_paired", "Paired an iPhone for Coach", pairing_id))
     return {**_public(entry), "credential": credential}
+
+
+def _audit(principal_id: str, event_type: str, summary: str, pairing_id: str) -> AuditEvent:
+    # The pairing id and scope only: never the label, credential or device id.
+    return AuditEvent(
+        actor=principal_id, event_type=event_type, summary=summary,
+        details_json=json.dumps({"pairing_id": pairing_id, "scope": _SCOPE}),
+    )
 
 
 async def revoke_coach_phone(operator: AuthenticatedOperator, pairing_id: str) -> dict:
@@ -224,4 +249,7 @@ async def revoke_coach_phone(operator: AuthenticatedOperator, pairing_id: str) -
         if not entry.get("revoked"):
             entry = revoke_node_adapter_pairing_entry(payload, **locator)
             save_extension_state_payload(payload, expected_revision=int(payload.get("revision") or 0))
+            db.add(_audit(
+                operator.principal.principal_id, "coach_phone_revoked", "Revoked an iPhone's Coach pairing", pairing_id,
+            ))
         return _public(entry)

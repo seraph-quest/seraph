@@ -474,9 +474,18 @@ class OperatorAuthMiddleware(BaseHTTPMiddleware):
             authenticate_coach_phone, coach_phone_route_allowed, is_coach_phone_transport,
         )
 
+        from src.runtime_plugins.capability_seams import CapabilityUnavailable, blocked_body
+        from src.runtime_plugins.coach_seam import coach_seam
+
         path = request.url.path
         if not coach_phone_route_allowed(request.method, path):
             return _auth_failure_response(path, "coach_phone_scope_forbidden", status_code=403)
+        # Coach off (or not ready) fails closed before the pairing is even read:
+        # no phone request is authenticated, and none answers, without Coach.
+        try:
+            coach_seam.journal()
+        except CapabilityUnavailable as error:
+            return JSONResponse(blocked_body(error.block, authenticated=False), status_code=503)
         if (
             not auth_enabled()
             or "cookie" in request.headers

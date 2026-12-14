@@ -271,10 +271,26 @@ def test_auth_kinds_are_closed_and_mcp_auth_belongs_to_mcp_connectors():
     assert _refused(manifest) == "auth_kind_unknown"
     method["kind"] = "mcp_server"
     assert _refused(manifest) == "mcp_auth_mismatch"
-    manifest["provider_kind"] = "mcp"
-    assert validate_manifest(manifest).provider_kind == "mcp"
-    method["kind"] = "api_token"
-    assert _refused(manifest) == "mcp_auth_mismatch"
+    # Slice 6: an MCP manifest has its own closed shape (test_connector_mcp_card_1309.py); its one
+    # auth method is ``mcp_server`` and nothing else.
+    mcp = _mcp_manifest()
+    assert validate_manifest(mcp).provider_kind == "mcp"
+    mcp["auth_methods"][0]["kind"] = "api_token"
+    assert _refused(mcp) == "mcp_auth_mismatch"
+
+
+def _mcp_manifest() -> dict:
+    return {"schema": SCHEMA, "connector_id": "mcp_tools", "version": 1, "display_name": "Tools",
+            "provider_kind": "mcp", "egress": [], "data_classes": ["external_tool_data"],
+            "auth_methods": [{"id": "mcp", "kind": "mcp_server", "scopes": [], "revoke": {"supported": False}}],
+            "capabilities": [{"id": "mcp_tools.search", "kind": "read", "auth_method": "mcp", "scopes": [],
+                              "data_classes": ["external_tool_data"], "tool": "search"}]}
+
+
+def test_a_native_manifest_may_not_name_the_mcp_data_class():
+    manifest = _manifest()
+    manifest["data_classes"].append("external_tool_data")
+    assert _refused(manifest) == "mcp_data_class_native"
 
 
 def test_an_unused_auth_method_is_refused():

@@ -404,6 +404,24 @@ def _requires_authority_gate(tool: Tool, *, is_mcp: bool) -> bool:
     )
 
 
+def _card_send_always_asks(tool: object, tool_name: str, *, is_mcp: bool) -> bool:
+    """#1309 S6: a send tool of an MCP server the Accounts card manages asks every time.
+
+    Read from the server's current config at call time, so a later change to
+    the card's allow list or the pack's classification applies to the next
+    call. A server the card does not manage keeps the approval mode's answer.
+    """
+    if not is_mcp:
+        return False
+    from src.tools.policy import get_tool_source_context
+    context = get_tool_source_context(tool)
+    server = context.get("server_name") if isinstance(context, dict) else None
+    if not isinstance(server, str) or not server:
+        return False
+    from src.tools.mcp_manager import mcp_manager
+    return mcp_manager.tool_always_asks(server, tool_name)
+
+
 class ApprovalTool(Tool):
     """Tool wrapper that pauses high-risk actions pending approval."""
 
@@ -452,7 +470,11 @@ class ApprovalTool(Tool):
             )
             assert_runtime_not_revoked()
 
-            approval_behavior = "always" if self.force_approval else get_tool_approval_behavior(self.name, is_mcp=self.is_mcp)
+            approval_behavior = (
+                "always"
+                if self.force_approval or _card_send_always_asks(self.wrapped_tool, self.name, is_mcp=self.is_mcp)
+                else get_tool_approval_behavior(self.name, is_mcp=self.is_mcp)
+            )
             # #1331: the capability admission of this call (the MCP seam for an MCP
             # tool, or the wrapped tool's own declared check).
             mcp_admission = _admission_for(self.wrapped_tool, arguments, is_mcp=self.is_mcp)

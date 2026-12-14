@@ -561,14 +561,19 @@ def test_store_secret_reaches_only_the_vault_through_the_cordis_loop(tmp_path, m
     # The production log level (INFO). At DEBUG, aiosqlite logs SQL parameters, the operator's
     # own ingress row included, before any classification can run (disclosed in #1096).
     caplog.set_level(logging.INFO)
-    script = [tools(call("store_secret", {"key": "api", "value": SECRET, "description": "api token"}),
+    # The step's first call echoes the value a later call of the same step seals (#1557 review):
+    # it is scrubbed too, and its error text (which quotes its arguments) carries no value.
+    script = [tools(call("read_file", {"file_path": f"missing-{SECRET}.txt"}),
+                    call("store_secret", {"key": "api", "value": SECRET, "description": "api token"}, "call-2"),
                     content=f"Storing {SECRET} in the Vault."),
               final(f"Stored {SECRET} as api.")]
     with chat_env(tmp_path, monkeypatch, script, loop="cordis") as env:
         frames = ws_turn(env, f"please store my api token {SECRET} as api")
         assert frames[-1]["type"] == "final", frames
         session_id = frames[-1]["session_id"]
-        assert env.tool_effects() == [("store_secret", "succeeded")]
+        effects = env.tool_effects()
+        assert ("store_secret", "succeeded") in effects and [name for name, _ in effects] == ["read_file",
+                                                                                              "store_secret"]
 
         async def stored():
             from src.vault.repository import vault_repository
@@ -598,6 +603,16 @@ def test_store_secret_reaches_only_the_vault_through_the_cordis_loop(tmp_path, m
         database = env.workspace / "seraph.db"
     # Not one row of any table (jobs, checkpoints, receipts, audit, approvals, messages, recall index).
     assert SECRET not in _every_text_cell(database)
+    # The episodic-memory copy of the operator's message (indexed for recall) is scrubbed too.
+    import sqlite3
+    with sqlite3.connect(f"file:{database}?mode=ro", uri=True) as connection:
+        episodes = connection.execute("SELECT e.content, e.summary FROM memory_episodes e JOIN messages m "
+                                      "ON e.source_message_id = m.id WHERE m.role = 'user'").fetchall()
+        indexed = connection.execute("SELECT 1 FROM sqlite_master WHERE name = 'session_recall_fts'").fetchone()
+        recall = connection.execute("SELECT count(*) FROM session_recall_fts WHERE session_recall_fts MATCH ?",
+                                    (f'"{SECRET}"',)).fetchone()[0] if indexed else 0
+    assert episodes and all("[sensitive:" in content and "[sensitive:" in summary for content, summary in episodes)
+    assert recall == 0
     captured = capfd.readouterr()
     assert SECRET not in captured.out + captured.err
     assert SECRET not in caplog.text

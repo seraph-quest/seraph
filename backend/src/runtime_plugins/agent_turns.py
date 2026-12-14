@@ -553,7 +553,7 @@ class CordisTurn:
         # #1096: values sealed from sensitive tool arguments, in memory only; a delegated child
         # shares its root's binding so the whole tree scrubs the same values.
         from src.tools.sensitive_arguments import SensitiveBinding
-        self.sensitive = parent.sensitive if parent is not None else SensitiveBinding(operator.principal.principal_id)
+        self.sensitive: SensitiveBinding = parent.sensitive if parent is not None else SensitiveBinding(operator.principal.principal_id)
         self.conversation_session_id: str | None = parent.conversation_session_id if parent is not None else None
         self.ingress_message_id: str | None = None
 

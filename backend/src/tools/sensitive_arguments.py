@@ -90,7 +90,8 @@ def looks_secret_bearing(name: object) -> bool:
 
 
 def _chain(tool) -> list:
-    layers, seen = [], set()
+    layers: list[Any] = []
+    seen: set[int] = set()
     while tool is not None and id(tool) not in seen and len(layers) < 12:
         seen.add(id(tool))
         layers.append(tool)
@@ -266,7 +267,8 @@ class SensitiveBinding:
     def _seal_one(self, pending: _Pending, arguments: Any) -> None:
         tool_obj, name = pending.tool_obj, pending.tool_name
         if tool_obj is None:
-            declared, resolver, native = frozenset(), False, True
+            declared: frozenset[str] = frozenset()
+            resolver, native = False, True
         else:
             declared, refusal = argument_sensitivity(tool_obj)
             if refusal is not None:
@@ -503,7 +505,8 @@ def guard_exception(tool_name: str, live_values: list[str], error: BaseException
     from src.auth.cancellation import RuntimeRevokedError
     if isinstance(error, (AgentControlFlowInterrupt, RuntimeRevokedError)):
         return None
-    current, seen, leaked = error, 0, False
+    current: BaseException | None = error
+    seen, leaked = 0, False
     while current is not None and seen < 8:
         if any(value and value in str(current) for value in live_values):
             leaked = True

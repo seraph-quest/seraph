@@ -157,7 +157,7 @@ def assume_repository_repair_route_available(monkeypatch) -> None:
 
     Those tests pin how the stock selector, native owner and child admission
     behave given a usable repair route, independent of provider setup. Since
-    #1184 the route is the NEAR TEE text slot serving ``strategist_agent``
+    #1184 the route is the NEAR TEE text slot serving ``repository_repair`` (#1111)
     (its journey is pinned in the repository suites, which install
     ``prepare_repository_near_route``). No provider transport is enabled by
     this: model calls stay mocked/forbidden.
@@ -216,7 +216,7 @@ def repository_near_gateway():
 
 async def prepare_repository_near_route(monkeypatch, *, gateway=None, jobs=None, egress_revision: int | None = None,
         configure_accounting: bool = True):
-    """A ready NEAR TEE text slot serving ``strategist_agent``; no inference.
+    """A ready NEAR TEE text slot serving ``repository_repair`` (#1111); no inference.
 
     The repository repair iteration (and the planner) runs on it; when the
     suite configured another route first, this is the next policy revision.

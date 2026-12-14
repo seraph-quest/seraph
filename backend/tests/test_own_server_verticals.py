@@ -145,7 +145,7 @@ async def test_vertical_policy_labels_and_chat_follow_the_own_server_slot(accoun
     from src.model_fabric.effective_policy import own_server_policy_from_configuration
     from src.model_fabric.near_tee_vertical import vertical_inference_policy, vertical_route_block
     from src.model_fabric.own_server_endpoint import OwnServerError
-    from src.work_board.dispatcher import _stable_reason_code, _strategist_model_route_ready
+    from src.work_board.dispatcher import _draft_model_route_ready, _stable_reason_code
     from src.workflows.job_runtime import DurableJobRepository
     server = await own_server_text_slot(monkeypatch, DurableJobRepository())
     configured = read_model_fabric_configuration()
@@ -154,9 +154,11 @@ async def test_vertical_policy_labels_and_chat_follow_the_own_server_slot(accoun
     assert setup.governed_slot and setup.provider_kind == "own_server" and policy_digest == digest
     assert setup.model_id == MODEL and setup.max_output_tokens == 1024
     assert programme_policy_facts(configured) == (configured.egress_revision, digest, None)
-    for runtime_path in ("strategist_agent", "general_task_planner", "readonly_research_child"):
+    for runtime_path in ("strategist_agent", "general_task_planner", "readonly_research_child", "mail_reply_draft",
+                         "meeting_prep", "guardian_opportunity_assessment", "work_board_proposal", "repository_repair"):
         assert vertical_route_block(runtime_path) is None
-    assert _strategist_model_route_ready(effective_workload_policy("strategist_agent")) is True
+    for runtime_path in ("mail_reply_draft", "meeting_prep"):  # #1111
+        assert _draft_model_route_ready(effective_workload_policy(runtime_path)) is True
     # Route-block codes stay stable on the Work Board and name the host.
     assert _stable_reason_code("own_server_not_checked") == "own_server_not_checked"
     assert HOST in retirement.inactive_route_label("own_server_not_checked")
@@ -206,12 +208,12 @@ async def test_repository_repair_consents_to_the_exact_own_server_body_and_targe
         own_server_endpoint_for(configured))
     target = own_server_target(profile_id=profile.id, profile_contract_hash=profile.contract_hash, model_id=MODEL,
         base_url=BASE_URL)
-    assert prepared["route_digest"] == transport_route_digest(target, "strategist_agent")
+    assert prepared["route_digest"] == transport_route_digest(target, "repository_repair")
     assert repository_repair_model(consented_route_digest=prepared["route_digest"]) == MODEL
     # The prepared own-server call is exactly the consented request.
-    context = build_canonical_inference_context("strategist_agent", payload=messages, output_tokens=1024,
+    context = build_canonical_inference_context("repository_repair", payload=messages, output_tokens=1024,
         timeout_seconds=30, principal=operator.principal, session_id=operator.session_id)
-    with bind_near_tee_egress(runtime_path="strategist_agent", body_digest=canonical_digest(prepared["body"]),
+    with bind_near_tee_egress(runtime_path="repository_repair", body_digest=canonical_digest(prepared["body"]),
             route_digest=prepared["route_digest"], refusal_code="repository_iteration_final_transport_changed"):
         call = await prepare_own_server_call(context=context, messages=messages, temperature=0.2, max_tokens=1024,
             response_format=response_format)
@@ -244,7 +246,7 @@ async def _own_server_mail_world(accounting_db, monkeypatch, key):
     await mail._seed(sessions, monkeypatch)
     jobs = DurableJobRepository()
     server = await own_server_text_slot(monkeypatch, jobs)
-    assert retirement.inactive_route_reason("strategist_agent") is None
+    assert retirement.inactive_route_reason("mail_reply_draft") is None
     server.answer = {"role": "assistant", "content": json.dumps(MAIL_OUTPUT)}
     created = await mail.mail_api.create_reply_task(mail._request(mail._reply_body(key)))
     assert created.status_code == 201, created.body
@@ -267,8 +269,8 @@ async def _own_server_mail_world(accounting_db, monkeypatch, key):
     return sessions, jobs, server, task_id, dispatcher
 
 
-def _strategist_rows(snapshot):
-    return [row for row in snapshot["operations"] if row["runtime_path"] == "strategist_agent"]
+def _route_rows(snapshot, runtime_path):
+    return [row for row in snapshot["operations"] if row["runtime_path"] == runtime_path]
 
 
 @pytest.mark.asyncio
@@ -285,7 +287,7 @@ async def test_mail_reply_reaches_own_server_and_settles_at_zero(accounting_db, 
     body = json.loads(sent.content)
     assert body["model"] == MODEL and body["response_format"] == {"type": "json_object"}
     assert "Draft a safe email reply" in body["messages"][0]["content"]
-    rows = _strategist_rows(await jobs.inference_accounting_snapshot())
+    rows = _route_rows(await jobs.inference_accounting_snapshot(), "mail_reply_draft")
     assert len(rows) == 1 and rows[0]["state"] == "settled" and rows[0]["profile_id"] == "own_server.text"
     assert rows[0]["actual_cost_microusd"] == 0
     from src.security.trust_contract import canonical_digest
@@ -322,7 +324,7 @@ async def test_mail_reply_own_server_failure_blocks_the_card_with_its_code(accou
         server.handler = truncated
     await dispatcher.run_pass()
     task = await _task(sessions, task_id)
-    rows = _strategist_rows(await jobs.inference_accounting_snapshot())
+    rows = _route_rows(await jobs.inference_accounting_snapshot(), "mail_reply_draft")
     assert len(rows) == 1 and rows[0]["state"] == "settled" and rows[0]["actual_cost_microusd"] == 0, rows
     assert task.status is WorkBoardStatus.blocked and task.block_reason == code, (task.status, task.block_reason)
     job = await jobs.get_job(rows[0]["job_id"])
@@ -532,7 +534,7 @@ async def test_work_board_card_proposal_reaches_own_server_and_settles_at_zero(a
     operator, owner = await operator_owner(monkeypatch, secret="own-server-proposal-auth")
     jobs = DurableJobRepository()
     server = await own_server_text_slot(monkeypatch, jobs)
-    assert retirement.inactive_route_reason("strategist_agent") is None
+    assert retirement.inactive_route_reason("work_board_proposal") is None
     goal = _goal("goal-card-own-server", "Specify a card on the own server")
     goal.owner_principal_id, goal.owner_session_id = owner.principal_id, owner.session_id
     async with sessions() as db:
@@ -554,7 +556,7 @@ async def test_work_board_card_proposal_reaches_own_server_and_settles_at_zero(a
     assert body["model"] == MODEL and body["max_tokens"] == 1024
     assert "Seraph work-board proposal" in body["messages"][0]["content"]
     snapshot = await jobs.inference_accounting_snapshot()
-    rows = _strategist_rows(snapshot)
+    rows = _route_rows(snapshot, "work_board_proposal")
     assert len(rows) == 1 and rows[0]["state"] == "settled" and rows[0]["profile_id"] == "own_server.text"
     assert rows[0]["actual_cost_microusd"] == 0 and snapshot["unpriced_requests"] == 0
     async with sessions() as db:

@@ -1535,7 +1535,9 @@ def _route_provider(context: Any) -> str:
 # reviewed worker preset before any contact, and the same values build the call (#1144).
 # The call sites spell the route out: the inference inventory test pins it there.
 _BOARD_DRAFT_CALL = {"temperature": 0.2, "max_tokens": 2048}
-# #1111: each draft's own route, by its reviewed worker preset.
+# #1111: each draft's own route, by its reviewed worker preset. A value in
+# ``_BOARD_DRAFT_CALL`` overrides it, so a changed call is still refused by the
+# preset check (``agent_preset_changed``) before contact.
 _BOARD_DRAFT_ROUTES = {"worker.mail_reply_draft": "mail_reply_draft", "worker.meeting_prep": "meeting_prep"}
 
 
@@ -7348,7 +7350,7 @@ class WorkBoardDispatcher:
             parent={"job_id": job_id, "owner": _text(lease.get("owner")),
                     "fence": int(lease.get("fencing_token") or projection.get("fencing_token") or 0),
                     "deadline": deadline},
-            timeout_seconds=float(timeout_seconds), runtime_path=_BOARD_DRAFT_ROUTES[preset_id], **_BOARD_DRAFT_CALL)
+            timeout_seconds=float(timeout_seconds), **{"runtime_path": _BOARD_DRAFT_ROUTES[preset_id], **_BOARD_DRAFT_CALL})
 
     async def _refuse_board_worker(self, job_id: str, exc: BaseException,
                                    projection: Mapping[str, Any]) -> dict[str, Any]:

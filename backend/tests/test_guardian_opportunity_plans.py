@@ -106,7 +106,7 @@ async def test_output_persistence_rechecks_original_owner_in_same_writer(async_d
             provider_contact_started=True, provider_contact_state='started', expires_at=current+timedelta(minutes=5),
             proposal_json=original_json, proposal_digest='a'*64))
         db.add(InferenceCostReservation(operation_id='original-contact', deployment_id='deployment', job_id='original-native',
-            owner_id=principal, goal_id='goal', payload_digest='a'*64, policy_digest='b'*64, runtime_path='strategist_agent',
+            owner_id=principal, goal_id='goal', payload_digest='a'*64, policy_digest='b'*64, runtime_path='work_board_proposal',
             profile_id='profile', period_id='period', settings_revision=1, ceiling_microusd=100, bound_microusd=1,
             sequence=1, priority=50, deadline_at=current+timedelta(minutes=5), state='unknown',
             job_fencing_token=1, contact_started_at=current))
@@ -224,7 +224,7 @@ async def test_daily_slots_use_actual_contact_day_and_exact_goal(async_db, monke
             db.add(proposal)
             db.add(InferenceCostReservation(operation_id=identifier, deployment_id="deployment", job_id=identifier,
                 owner_id="owner", goal_id=goal, payload_digest="a"*64, policy_digest="b"*64,
-                runtime_path="strategist_agent", profile_id="profile", period_id="period", settings_revision=1,
+                runtime_path="work_board_proposal", profile_id="profile", period_id="period", settings_revision=1,
                 ceiling_microusd=100, bound_microusd=1, sequence=1 if identifier=="current" else 2,
                 priority=50, deadline_at=current+timedelta(minutes=4), state="unknown" if contacted else "reserved",
                 job_fencing_token=1, contact_started_at=current if contacted or identifier=="foreign" else None))

@@ -123,3 +123,38 @@ async def test_invalid_model_plan_is_editable_triage_and_cannot_be_accepted(api)
         roots = (await db.execute(select(WorkflowRunState))).scalars().all()
         assert not [row for row in roots if row.job_kind == "agent.task.v1"]
         assert len([row for row in roots if row.job_kind == "model_inference_ephemeral_v1"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_refused_planning_contact_on_the_own_server_is_a_409_with_nothing_sent(api, monkeypatch):
+    """ADR-040 (#1484): the own server is never uncertain-on-error, so a
+    planning contact the canonical accounting writer refuses (here the
+    inference job's fence moved after reservation) used to escape the planner
+    as a raw lease error, an unhandled 500. Nothing was sent: the caller gets
+    the blocked-planning 409 and no card is created."""
+    from sqlalchemy import update
+    from src.db.models import InferenceCostReservation
+    from src.workflows.job_runtime import DurableJobRepository
+    app, service, planner, dispatcher, sessions = api
+    async with sessions() as db:
+        db.add(_goal("goal-1", "Refused planning contact"))
+    original = DurableJobRepository.contact_inference_provider
+
+    async def fence_moved_before_contact(repository, operation_id, **kwargs):
+        async with sessions() as db:
+            row = await db.get(InferenceCostReservation, operation_id)
+            await db.execute(update(WorkflowRunState).where(WorkflowRunState.run_identity == row.job_id)
+                .values(fencing_token=WorkflowRunState.fencing_token + 1))
+        return await original(repository, operation_id, **kwargs)
+    monkeypatch.setattr(DurableJobRepository, "contact_inference_provider", fence_moved_before_contact)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://fixture") as client:
+        refused = await client.post("/api/work-board/general-tasks", json=intent_request())
+    assert refused.status_code == 409, refused.text
+    detail = refused.json()["detail"]
+    assert detail["code"] == "general_task_planning_admission_blocked"
+    assert detail["provider_contact"] == "not_started"
+    assert planner["contacts"] == []
+    async with sessions() as db:
+        assert (await db.execute(select(WorkBoardTask))).scalars().all() == []
+        rows = list((await db.execute(select(InferenceCostReservation))).scalars())
+        assert len(rows) == 1 and rows[0].contact_started_at is None

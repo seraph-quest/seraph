@@ -318,6 +318,9 @@ TOOL_METADATA: dict[str, dict] = {
         "description": "Store an encrypted secret in the vault",
         "policy_modes": ["balanced", "full"],
         "execution_boundaries": ["secret_management"],
+        # #1096: per-argument sensitivity. A sensitive argument's value is sealed at the
+        # agent loop's tool-call choke point and reaches only the tool itself.
+        "sensitive_arguments": ["value"],
     },
     "get_secret": {
         "description": "Legacy raw-secret retrieval stub; returns a scoped-ref migration denial",

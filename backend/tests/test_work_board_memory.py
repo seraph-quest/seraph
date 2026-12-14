@@ -15,7 +15,7 @@ from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
-from sqlalchemy import delete, event
+from sqlalchemy import delete, event, func
 from sqlmodel import select
 
 from src.api import goals as goals_api
@@ -38,6 +38,7 @@ from src.db.models import (
     WorkBoardDecisionReceipt,
     WorkBoardDecisionStatus,
     WorkBoardDecisionReceiptStage,
+    WorkBoardProposal,
     WorkBoardStatus,
     WorkBoardTask,
     WorkflowRunState,
@@ -59,6 +60,8 @@ from src.memory.repository import (
     _recovery_json_hash,
     memory_repository,
 )
+from src.work_board.repository import _begin_sqlite_immediate
+from tests.support.db import install_session_factory
 
 
 OWNER = SimpleNamespace(principal_id="operator:m5-test", session_id="session:m5-test")
@@ -2577,3 +2580,100 @@ async def test_conflicting_accepted_memories_do_not_change_later_candidate(async
     assert result["decision"]["reason"] == "ambiguous_accepted_memory"
     assert result["decision"]["after_selected_capability_id"] == SOURCE_CAPABILITY
     assert result["selected"]["capability_id"] == SOURCE_CAPABILITY
+
+
+async def _m5_persisted_row_counts(async_db) -> dict[str, int]:
+    """Count every row kind the two M5 writers can add, read through the test's own handle."""
+
+    counts: dict[str, int] = {}
+    async with async_db() as db:
+        for model in (MemoryProposal, WorkBoardProposal, WorkBoardDecisionReceipt, Memory, AuditEvent):
+            counts[model.__name__] = (await db.execute(select(func.count()).select_from(model))).scalar_one()
+    return counts
+
+
+@pytest.mark.asyncio
+async def test_m5_cores_use_only_the_callers_transaction(async_db, monkeypatch):
+    """#1064 S2: the session-pure cores write only through the caller's session.
+
+    Each core runs inside a transaction the test owns (writer lock taken, as
+    the public wrapper and the Cordis dispatcher do) and the test rolls it
+    back: nothing may persist, so the core neither committed nor wrote
+    through a session of its own. An instrumented factory behind
+    ``get_session`` counts sessions: the cores open none, ``create`` opens
+    exactly its writer session, and ``apply`` opens its read-only
+    specialised-review pre-check plus exactly one writer session.
+    """
+    async with async_db() as db:
+        goal, source, _later = await _goal_and_tasks(db)
+        attempt = await _verified_attempt(db, source)
+
+    opened: list[int] = []
+
+    def counting_factory():
+        opened.append(len(opened) + 1)
+        return async_db.factory()
+
+    install_session_factory(monkeypatch, counting_factory)
+    create_request = dict(
+        owner_principal_id=OWNER.principal_id,
+        owner_session_id=OWNER.session_id,
+        task_id=source.task_id,
+        expected_task_revision=source.task_revision,
+        attempt_id=attempt.attempt_id,
+        candidate_text="The verified source supports the reviewed research route.",
+        decision_effect=MemoryProposalDecisionEffect.require_operator_confirmation,
+    )
+
+    before_create = await _m5_persisted_row_counts(async_db)
+    async with async_db.factory() as db:
+        await _begin_sqlite_immediate(db)
+        rolled_back_proposal = await m5.create_memory_proposal_in_session(db, **create_request)
+        assert rolled_back_proposal["status"] == MemoryProposalStatus.proposed.value
+        # The core's rows are visible inside the caller's transaction ...
+        assert await db.get(MemoryProposal, rolled_back_proposal["proposal_id"]) is not None
+        await db.rollback()
+    assert opened == []
+    # ... and gone with it: the core committed nothing on its own.
+    assert await _m5_persisted_row_counts(async_db) == before_create
+
+    proposal = await m5.create_memory_proposal(**create_request)
+    assert opened == [1]
+    assert proposal["status"] == MemoryProposalStatus.proposed.value
+    created_counts = await _m5_persisted_row_counts(async_db)
+    assert created_counts["MemoryProposal"] == before_create["MemoryProposal"] + 1
+
+    accept_request = dict(
+        owner_principal_id=OWNER.principal_id,
+        owner_session_id=OWNER.session_id,
+        proposal_id=proposal["proposal_id"],
+        action="accept",
+        expected_revision=proposal["revision"],
+        expected_preview_text_digest=proposal["proposed_text_digest"],
+        expected_task_revision=source.task_revision,
+        expected_goal_revision=goal.revision,
+        decision_effect=MemoryProposalDecisionEffect.require_operator_confirmation,
+        preferred_capability_id=ALTERNATE_CAPABILITY,
+    )
+    opened.clear()
+    async with async_db.factory() as db:
+        await _begin_sqlite_immediate(db)
+        rolled_back_accept = await m5.apply_memory_proposal_action_in_session(db, **accept_request)
+        assert rolled_back_accept["status"] == MemoryProposalStatus.accepted.value
+        assert rolled_back_accept["accepted_memory_id"]
+        assert await db.get(Memory, rolled_back_accept["accepted_memory_id"]) is not None
+        await db.rollback()
+    assert opened == []
+    assert await _m5_persisted_row_counts(async_db) == created_counts
+    async with async_db() as db:
+        stored = await db.get(MemoryProposal, proposal["proposal_id"])
+        assert stored.status is MemoryProposalStatus.proposed
+        assert stored.revision == proposal["revision"]
+        assert stored.accepted_memory_id is None
+        assert await db.get(Memory, rolled_back_accept["accepted_memory_id"]) is None
+
+    accepted = await m5.apply_memory_proposal_action(**accept_request)
+    assert opened == [1, 2]
+    assert accepted["status"] == MemoryProposalStatus.accepted.value
+    async with async_db() as db:
+        assert await db.get(Memory, accepted["accepted_memory_id"]) is not None

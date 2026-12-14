@@ -1,19 +1,22 @@
 import { useEffect, useRef, useState } from "react";
 import { API_URL } from "../../config/constants";
 import { apiFetch } from "../../lib/api";
+import type { CoachEvidencePreferences, CoachEvidenceSource, CoachEvidenceSourceRequest } from "../../lib/coachContracts";
 import { isCoachActive } from "../../lib/coachRuntime";
 import { SettingsGroup } from "./settingsLayout";
 
-const SOURCES = [
-  ["goals", "Goals and programme follow-through"],
-  ["work", "Work board"],
-  ["daily_briefing", "Daily briefing"],
-  ["end_of_day_report", "End-of-day report"],
-  ["calendar", "Calendar busy time"],
-] as const;
+// Labels keyed by the generated contract's sources, so tsc fails when the backend adds or drops one.
+const SOURCE_LABELS: Record<CoachEvidenceSource, string> = {
+  goals: "Goals and programme follow-through",
+  work: "Work board",
+  daily_briefing: "Daily briefing",
+  end_of_day_report: "End-of-day report",
+  calendar: "Calendar busy time",
+};
+const SOURCES = (Object.keys(SOURCE_LABELS) as CoachEvidenceSource[]).map((source) => [source, SOURCE_LABELS[source]] as const);
 
-type Source = typeof SOURCES[number][0];
-type Preferences = Record<Source, boolean>;
+type Source = CoachEvidenceSource;
+type Preferences = CoachEvidencePreferences;
 
 function preferences(value: unknown): Preferences {
   if (typeof value !== "object" || value === null) throw new Error("Missing evidence settings");
@@ -67,7 +70,7 @@ export function CoachEvidencePanel() {
       const response = await apiFetch(`${API_URL}/api/coach/evidence/settings/${source}`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ enabled }),
+        body: JSON.stringify({ enabled } satisfies CoachEvidenceSourceRequest),
         signal: request.signal,
       });
       if (!response.ok) throw new Error("Coach evidence consent unavailable");

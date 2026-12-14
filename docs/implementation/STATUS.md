@@ -1288,7 +1288,9 @@ exact payload the card showed, an operator "check again" readback or audited
 "Not sent." lines, stopping a running read before its next call, and
 manifest `target_fields` that bind a send's target to the grant. Proven on
 fakes only; no provider is reviewed, so the card list is empty and nothing
-changes for the operator yet. See the
+changes for the operator yet. Moving Gmail, Calendar, GitHub and Forgejo
+onto the SDK is **Planned**: the written plan (steps M1 to M5) is the
+[connector SDK migration plan](./connector-sdk-migration-plan.md). See the
 [guide section](./12-current-app-guide.md#connector-sdk-seam-1309).
 
 **Scheduler and dispatcher lifecycle** from

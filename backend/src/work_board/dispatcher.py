@@ -1470,8 +1470,10 @@ _STABLE_REASON_CODES = frozenset(
 # (ADR-035 inactive-route preflight). General tasks are checked by their
 # planner; their accepted native execution makes no model call.
 _CAPABILITY_MODEL_ROUTES = {
-    "work.mail-reply-draft.v1": "strategist_agent",
-    "calendar.meeting-prep.v1": "strategist_agent",
+    # #1111: the drafts read external content (a Gmail message, a Calendar
+    # event) and run on their own routes, no longer on strategist_agent.
+    "work.mail-reply-draft.v1": "mail_reply_draft",
+    "calendar.meeting-prep.v1": "meeting_prep",
     "work.research-dossier.v1": "readonly_research_child",
 }
 
@@ -1532,22 +1534,24 @@ def _route_provider(context: Any) -> str:
 # The one model call of a Mail reply draft and a meeting brief. It is checked against the
 # reviewed worker preset before any contact, and the same values build the call (#1144).
 # The call sites spell the route out: the inference inventory test pins it there.
-_BOARD_DRAFT_CALL = {"runtime_path": "strategist_agent", "temperature": 0.2, "max_tokens": 2048}
+_BOARD_DRAFT_CALL = {"temperature": 0.2, "max_tokens": 2048}
+# #1111: each draft's own route, by its reviewed worker preset.
+_BOARD_DRAFT_ROUTES = {"worker.mail_reply_draft": "mail_reply_draft", "worker.meeting_prep": "meeting_prep"}
 
 
-def _strategist_output_tokens(requested: int) -> int:
+def _draft_output_tokens(runtime_path: str, requested: int) -> int:
     """The output bound a Mail/Calendar request declares (#1159).
 
     On NEAR TEE it never exceeds the text slot's reviewed output bound, so the
     route's capability check admits it; the transport clamps to the same bound.
     """
     from src.model_fabric.near_tee_vertical import near_tee_vertical_route
-    route = near_tee_vertical_route("strategist_agent")
+    route = near_tee_vertical_route(runtime_path)
     return min(int(requested), route.max_output_tokens) if route is not None else int(requested)
 
 
-def _strategist_model_route_ready(policy: Any) -> bool:
-    """Mail/Calendar: the governed strategist route without fallback.
+def _draft_model_route_ready(policy: Any) -> bool:
+    """Mail/Calendar: the governed draft route (#1111) without fallback.
 
     #1159: the NEAR TEE text slot (its sole provider kind) or, in the explicit
     legacy test mode only, the retained OpenRouter route.
@@ -7344,7 +7348,7 @@ class WorkBoardDispatcher:
             parent={"job_id": job_id, "owner": _text(lease.get("owner")),
                     "fence": int(lease.get("fencing_token") or projection.get("fencing_token") or 0),
                     "deadline": deadline},
-            timeout_seconds=float(timeout_seconds), **_BOARD_DRAFT_CALL)
+            timeout_seconds=float(timeout_seconds), runtime_path=_BOARD_DRAFT_ROUTES[preset_id], **_BOARD_DRAFT_CALL)
 
     async def _refuse_board_worker(self, job_id: str, exc: BaseException,
                                    projection: Mapping[str, Any]) -> dict[str, Any]:
@@ -8420,7 +8424,7 @@ class WorkBoardDispatcher:
             from src.model_fabric.near_tee_vertical import vertical_route_block
             from src.model_fabric.retirement import inactive_route_label
 
-            if route_block := vertical_route_block("strategist_agent"):
+            if route_block := vertical_route_block("mail_reply_draft"):
                 # ADR-035: name the cause before any durable admission.
                 raise BoardError(
                     route_block,
@@ -8430,10 +8434,10 @@ class WorkBoardDispatcher:
                     recovery_action="restore_prerequisite",
                     route_block=True,
                 )
-            policy = effective_workload_policy("strategist_agent")
+            policy = effective_workload_policy("mail_reply_draft")
             # Recorded job budget only (ADR-037): no route carries a ceiling.
             ceiling = 0
-            if not _strategist_model_route_ready(policy):
+            if not _draft_model_route_ready(policy):
                 raise BoardError(
                     "mail_model_route_unavailable",
                     "The governed Mail reply model route is unavailable",
@@ -8653,9 +8657,9 @@ class WorkBoardDispatcher:
                     allowed_body_fields=json.loads(consent.allowed_body_fields_json or "[]"),
                 )
                 context = build_canonical_inference_context(
-                    "strategist_agent",
+                    "mail_reply_draft",
                     payload=payload,
-                    output_tokens=_strategist_output_tokens(_BOARD_DRAFT_CALL["max_tokens"]),
+                    output_tokens=_draft_output_tokens("mail_reply_draft", _BOARD_DRAFT_CALL["max_tokens"]),
                     timeout_seconds=MAIL_RUNTIME_SECONDS,
                     principal=principal,
                     session_id=task.owner_session_id,
@@ -8679,9 +8683,9 @@ class WorkBoardDispatcher:
                     group_context = (bind_general_task_accounting(communication_binding.group, role="communication_preparation", preparation_binding=communication_binding)
                         if communication_binding is not None else nullcontext())
                     with bind_remote_inference_receipt(repository=self.jobs, job_id=job_id, owner=lease_owner, fencing_token=fence), group_context:
-                        model_kwargs = build_model_kwargs(temperature=_BOARD_DRAFT_CALL["temperature"], max_tokens=_BOARD_DRAFT_CALL["max_tokens"], runtime_path="strategist_agent")
+                        model_kwargs = build_model_kwargs(temperature=_BOARD_DRAFT_CALL["temperature"], max_tokens=_BOARD_DRAFT_CALL["max_tokens"], runtime_path="mail_reply_draft")
                         route_metadata = {
-                            "runtime_path": "strategist_agent",
+                            "runtime_path": "mail_reply_draft",
                             "provider": _route_provider(context),
                             "model": str(model_kwargs.get("model_id") or "")[:256],
                             "upstream_provider": "unknown",
@@ -8842,7 +8846,7 @@ class WorkBoardDispatcher:
             from src.model_fabric.near_tee_vertical import vertical_route_block
             from src.model_fabric.retirement import inactive_route_label
 
-            if route_block := vertical_route_block("strategist_agent"):
+            if route_block := vertical_route_block("meeting_prep"):
                 # ADR-035: name the cause before any durable admission.
                 raise BoardError(
                     route_block,
@@ -8852,13 +8856,13 @@ class WorkBoardDispatcher:
                     recovery_action="restore_prerequisite",
                     route_block=True,
                 )
-            policy = effective_workload_policy("strategist_agent")
+            policy = effective_workload_policy("meeting_prep")
             # Recorded job budget only (ADR-037): no route carries a ceiling.
             ceiling = 0
-            if not _strategist_model_route_ready(policy):
+            if not _draft_model_route_ready(policy):
                 raise BoardError(
                     "calendar_model_route_unavailable",
-                    "The governed strategist route is unavailable",
+                    "The governed meeting preparation model route is unavailable",
                     status_code=409,
                     reason_code="calendar_model_route_unavailable",
                     recovery_action="restore_prerequisite",
@@ -9400,7 +9404,7 @@ class WorkBoardDispatcher:
                 lease_owner = _text(lease.get("owner")) or self.runner_id
                 principal = TrustPrincipal(principal_id=task.owner_principal_id, principal_type=PrincipalType.OPERATOR, authenticated=True, revoked=False, grants=(AuthorityGrant.MODEL_INFERENCE,), session_id=task.owner_session_id, operator_session_id=task.owner_session_id, job_id=job_id)
                 payload = {"event": event_payload, "capability_id": capability_id, "event_key": event_payload.get("event_key"), "event_revision": event_payload.get("event_revision")}
-                context = build_canonical_inference_context("strategist_agent", payload=payload, output_tokens=_strategist_output_tokens(_BOARD_DRAFT_CALL["max_tokens"]), timeout_seconds=120, principal=principal, session_id=task.owner_session_id, job_id=job_id, request_id=f"calendar:{job_id}", redaction_applied=True)
+                context = build_canonical_inference_context("meeting_prep", payload=payload, output_tokens=_draft_output_tokens("meeting_prep", _BOARD_DRAFT_CALL["max_tokens"]), timeout_seconds=120, principal=principal, session_id=task.owner_session_id, job_id=job_id, request_id=f"calendar:{job_id}", redaction_applied=True)
                 if communication_binding is not None:
                     context = replace(context, deadline_at=min(context.deadline_at,
                         communication_binding.source_deadline_at.timestamp()))
@@ -9411,9 +9415,9 @@ class WorkBoardDispatcher:
                     group_context = (bind_general_task_accounting(communication_binding.group, role="communication_preparation", preparation_binding=communication_binding)
                         if communication_binding is not None else nullcontext())
                     with bind_remote_inference_receipt(repository=self.jobs, job_id=job_id, owner=lease_owner, fencing_token=fence), group_context:
-                        model_kwargs = build_model_kwargs(temperature=_BOARD_DRAFT_CALL["temperature"], max_tokens=_BOARD_DRAFT_CALL["max_tokens"], runtime_path="strategist_agent")
+                        model_kwargs = build_model_kwargs(temperature=_BOARD_DRAFT_CALL["temperature"], max_tokens=_BOARD_DRAFT_CALL["max_tokens"], runtime_path="meeting_prep")
                         route_metadata = {
-                            "runtime_path": "strategist_agent",
+                            "runtime_path": "meeting_prep",
                             "provider": _route_provider(context),
                             "model": str(model_kwargs.get("model_id") or "")[:256],
                             # The governed profile proves the provider class;
@@ -9561,7 +9565,7 @@ class WorkBoardDispatcher:
                         # they are deliberately not copied into the Calendar
                         # operator projection.
                         effective_route = {
-                            "runtime_path": "strategist_agent",
+                            "runtime_path": "meeting_prep",
                             "provider": _route_provider(context),
                             "model": actual_model,
                             "upstream_provider": upstream_provider,

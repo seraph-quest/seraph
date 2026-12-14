@@ -2,8 +2,8 @@
 
 Inference is advisory and produces a reviewable ``WorkBoardProposal`` row.
 Only the explicit acceptance path creates tasks and dependency links.  The
-module uses the governed strategist route (the NEAR TEE text slot, ADR-035)
-and never falls back to a local model or another provider, nor executes a
+module uses the governed proposal route (``work_board_proposal``, #1111; the
+NEAR TEE text slot, ADR-035) and never falls back to a local model or another provider, nor executes a
 proposed capability while staging.
 """
 
@@ -65,9 +65,14 @@ PROPOSAL_TTL = timedelta(minutes=15)
 _SAFE_ID = re.compile(r"^[A-Za-z0-9_.:-]{1,256}$")
 _SAFE_DIGEST = re.compile(r"^[0-9a-f]{64}$")
 _PROPOSAL_KINDS = frozenset({"specify", "decompose"})
-_PROPOSAL_ROUTE = "strategist_agent"
+# #1111: proposals read the task card and its evidence excerpts (and, for a
+# guardian opportunity plan, public web evidence): external content, treated
+# as data. They run on their own route and capability, no longer under the
+# strategist's identity. Rows recorded before #1111 name strategist_agent.
+_PROPOSAL_ROUTE = "work_board_proposal"
 _PROPOSAL_JOB_KIND = "work_board_proposal"
-_PROPOSAL_CAPABILITY = "strategist_agent"
+_PROPOSAL_CAPABILITY = "work_board_proposal"
+_LEGACY_PROPOSAL_CAPABILITY = "strategist_agent"
 _PROPOSAL_RUNNER = "work-board-proposal"
 _PROPOSAL_ATTEMPT_BUDGET_REASON = "proposal_admission_attempt_budget_exhausted"
 _CAPABILITY_AUTHORITY_REQUIREMENTS: dict[str, str] = {
@@ -222,6 +227,17 @@ def _decode_json(value: str | None) -> dict[str, Any]:
     return payload
 
 
+def _stored_proposal_identity(proposal: Any) -> bool:
+    """A stored proposal names the proposal route and capability (#1111).
+
+    A proposal generated before #1111 names ``strategist_agent`` for both and
+    stays acceptable; its authority digest was computed with those values.
+    """
+    from src.model_fabric.caller_context import ROUTE_PREDECESSORS
+    return (proposal.route_id, proposal.capability_id) in {(_PROPOSAL_ROUTE, _PROPOSAL_CAPABILITY),
+        (ROUTE_PREDECESSORS[_PROPOSAL_ROUTE], _LEGACY_PROPOSAL_CAPABILITY)}
+
+
 def _proposal_digest(payload: Mapping[str, Any]) -> str:
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
@@ -291,7 +307,7 @@ def _route_binding() -> tuple[str, str]:
             "Proposals have a backup model set, which Seraph doesn't allow, so nothing was sent. Check Settings → Model.",
             status_code=409,
         )
-    # ``strategist_agent`` is the canonical Seraph route identity used by the
+    # ``work_board_proposal`` is the canonical Seraph route identity used by the
     # model-fabric context.  ``profile_id`` is only the selected provider
     # profile and must not replace that route identity in durable bindings.
     return _PROPOSAL_ROUTE, profile.contract_hash
@@ -488,7 +504,8 @@ def _proposal_effect_id(job_id: str) -> str:
     return f"remote_inference:remote:{job_id}"
 
 
-def _authority_digest(owner: WorkBoardOwner, task: WorkBoardTask, route_id: str, capability_version: str) -> str:
+def _authority_digest(owner: WorkBoardOwner, task: WorkBoardTask, route_id: str, capability_version: str,
+                      *, capability_id: str = _PROPOSAL_CAPABILITY) -> str:
     try:
         policy = effective_workload_policy(route_id)
     except Exception:
@@ -512,7 +529,7 @@ def _authority_digest(owner: WorkBoardOwner, task: WorkBoardTask, route_id: str,
             "goal_id": task.goal_id,
             "goal_revision": int(task.goal_revision),
             "route_id": route_id,
-            "capability_id": _PROPOSAL_CAPABILITY,
+            "capability_id": capability_id,
             "capability_version": capability_version,
             "grant_revision": int(task.goal_revision),
             # Bind the current governed route policy to the durable proposal
@@ -2658,8 +2675,7 @@ async def accept_proposal(
         if proposal.input_digest != _proposal_input_digest(task=parent, kind=proposal.kind):
             raise BoardError("proposal_binding_conflict", "The proposal input binding is stale", status_code=409)
         if (
-            proposal.route_id != _PROPOSAL_ROUTE
-            or proposal.capability_id != _PROPOSAL_CAPABILITY
+            not _stored_proposal_identity(proposal)
             or not proposal.capability_version
             or proposal.grant_revision != parent.goal_revision
             or proposal.authority_digest != _authority_digest(
@@ -2667,6 +2683,7 @@ async def accept_proposal(
                 parent,
                 proposal.route_id,
                 proposal.capability_version,
+                capability_id=proposal.capability_id,
             )
         ):
             raise BoardError("proposal_binding_conflict", "The proposal authority binding is stale", status_code=409)

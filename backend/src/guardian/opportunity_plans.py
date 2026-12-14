@@ -513,7 +513,7 @@ async def _generation_response(db, opportunity, proposal):
 
 
 async def _generate_plan_once(*, operator, opportunity_id, request, server_witness=None):
-    """One bounded strategist invocation; never queue or execute native leaves."""
+    """One bounded proposal-route invocation (#1111); never queue or execute native leaves."""
     from src.work_board import triage
     from src.work_board.repository import WorkBoardRepository, stage_safe_task_text, BoardError
     from src.work_board.contracts import WorkBoardTaskCreate
@@ -728,12 +728,12 @@ async def _invoke_plan_completion(owner, proposal_id, messages, context, binding
         finally:
             _contact_source.reset(token)
             _plan_operator.reset(operator_token)
-    profile_id = llm_runtime.resolve_runtime_profile(runtime_path="strategist_agent", profile=None)
+    profile_id = llm_runtime.resolve_runtime_profile(runtime_path=context.runtime_path, profile=None)
     profile = llm_runtime._provider_profile(profile_id)
     if profile is None:
         raise OpportunityError("profile_unavailable")
     api_key = "" if profile.keyless else profile.api_key
-    target = {"profile": profile_id, "model_id": llm_runtime._resolved_primary_model_id(runtime_path="strategist_agent", profile=profile_id),
+    target = {"profile": profile_id, "model_id": llm_runtime._resolved_primary_model_id(runtime_path=context.runtime_path, profile=profile_id),
         "api_base": llm_runtime._profile_api_base(profile_id), "api_key": api_key,
         "source": "primary", "options": llm_runtime._profile_options(profile_id)}
     body = finalized_openai_compatible_body(model_id=target["model_id"], messages=messages, options=target["options"],

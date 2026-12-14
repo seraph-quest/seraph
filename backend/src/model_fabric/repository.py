@@ -430,6 +430,8 @@ def _route_record(receipt: RouteReceipt) -> ModelRouteReceiptRecord:
         usage_input_tokens=receipt.usage.input_tokens,
         usage_output_tokens=receipt.usage.output_tokens,
         usage_total_tokens=receipt.usage.total_tokens,
+        content_origins_json=(json.dumps(list(receipt.content_origins), separators=(",", ":"))
+            if receipt.content_origins else None),
         started_at=receipt.started_at,
         finished_at=receipt.finished_at,
         latency_ms=receipt.latency_ms,
@@ -545,7 +547,19 @@ def _route_from_record(
         finished_at=_db_aware(record.finished_at),
         latency_ms=record.latency_ms,
         attempts=attempts,
+        content_origins=_content_origins_from_record(record),
     )
+
+
+def _content_origins_from_record(record: ModelRouteReceiptRecord) -> tuple[str, ...]:
+    """#1111: recorded content origins; none on a receipt recorded before them."""
+    raw = getattr(record, "content_origins_json", None)
+    if not raw:
+        return ()
+    value = json.loads(raw)
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        raise ValueError("route receipt content origins are invalid")
+    return tuple(value)
 
 
 def _attempt_from_record(record: ModelRouteAttemptReceiptRecord) -> RouteAttemptReceipt:

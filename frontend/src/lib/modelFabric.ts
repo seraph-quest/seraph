@@ -46,6 +46,17 @@ export interface ModelFabricWorkloadStatus {
   persistence: string;
   persistence_error_code: string | null;
   receipt_persistence_degraded: boolean | null;
+  /** #1111: what the last route receipt recorded about the work and its content. */
+  last_workload?: string | null;
+  last_content_origins?: string[];
+}
+
+/** #1111: what one registered route declares; ``replaces`` names the route a caller moved off. */
+export interface ModelFabricRouteSpec {
+  workload: string;
+  content_origin: string;
+  task_class: string;
+  replaces: string | null;
 }
 
 export interface ModelFabricProofStatus {
@@ -68,6 +79,7 @@ export interface ModelFabricRuntimeStatus {
   topology: { text: string[]; vlm: string[] };
   runtime_paths: Record<string, ModelFabricWorkloadStatus>;
   workloads: Record<string, ModelFabricWorkloadStatus>;
+  route_specs?: Record<string, ModelFabricRouteSpec>;
   openrouter_setup?: OpenRouterSetupStatus | null;
 }
 
@@ -815,7 +827,25 @@ function normalizeWorkload(value: unknown): ModelFabricWorkloadStatus | null {
     receipt_persistence_degraded: typeof record.receipt_persistence_degraded === "boolean"
       ? record.receipt_persistence_degraded
       : null,
+    last_workload: typeof record.last_workload === "string" ? record.last_workload : null,
+    last_content_origins: stringArray(record.last_content_origins),
   };
+}
+
+function normalizeRouteSpecs(value: unknown): Record<string, ModelFabricRouteSpec> {
+  const specs: Record<string, ModelFabricRouteSpec> = {};
+  Object.entries(recordOf(value) ?? {}).forEach(([path, item]) => {
+    const spec = recordOf(item);
+    if (!spec || typeof spec.workload !== "string" || typeof spec.content_origin !== "string"
+      || typeof spec.task_class !== "string") return;
+    specs[path] = {
+      workload: spec.workload,
+      content_origin: spec.content_origin,
+      task_class: spec.task_class,
+      replaces: typeof spec.replaces === "string" ? spec.replaces : null,
+    };
+  });
+  return specs;
 }
 
 export function normalizeModelFabricRuntime(value: unknown): ModelFabricRuntimeStatus | null {
@@ -863,6 +893,7 @@ export function normalizeModelFabricRuntime(value: unknown): ModelFabricRuntimeS
     },
     runtime_paths,
     workloads,
+    route_specs: normalizeRouteSpecs(record.route_specs),
     openrouter_setup: normalizeOpenRouterSetup(record.openrouter_setup),
   };
 }

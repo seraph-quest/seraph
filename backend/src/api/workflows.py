@@ -8188,7 +8188,7 @@ def _repo_repair_route_metadata() -> tuple[str | None, str | None]:
     try:
         from src.workflows.repo_repair import repo_repair_effective_route
 
-        # #1184: the NEAR TEE text slot serving strategist_agent, or none.
+        # #1184: the NEAR TEE text slot serving repository_repair (#1111), or none.
         return repo_repair_effective_route()
     except Exception:
         return None, None
@@ -8548,7 +8548,7 @@ async def get_repo_repair_source_preview(job_id: str, request: Request):
             status_code=409,
             detail={"code": "repair_source_packet_unavailable", "recovery_action": "reconcile_source_packet", "operator_visible": True},
         )
-    from src.workflows.repo_repair import RepoRepairService
+    from src.workflows.repo_repair import REPO_REPAIR_RUNTIME_PATH, RepoRepairService
 
     service = RepoRepairService()
     packet_projection = service._packet_result(packet)
@@ -8592,7 +8592,9 @@ async def get_repo_repair_source_preview(job_id: str, request: Request):
             "revision": int(packet.revision),
         },
         "egress": {
-            "runtime_path": "strategist_agent",
+            # #1111: the consent's own recorded route (``strategist_agent`` before
+            # #1111); a new consent names ``repository_repair``.
+            "runtime_path": consent.runtime_path if consent is not None else REPO_REPAIR_RUNTIME_PATH,
             "effective_profile_id": consent.effective_profile_id if consent is not None else profile,
             "effective_upstream": consent.effective_upstream if consent is not None else upstream,
             **_repo_repair_egress_facts(consent, upstream),
@@ -8697,7 +8699,7 @@ async def grant_repo_repair_code_egress_consent(
         )
 
         # #1184: code egress is consented only to the governed text slot
-        # serving strategist_agent: NEAR TEE or, under ADR-040, the
+        # serving repository_repair (#1111): NEAR TEE or, under ADR-040, the
         # operator's own server (either receives the source as plaintext).
         observed_profile, observed_upstream = _repo_repair_route_metadata()
         if (observed_profile is None or observed_profile != req.expected_profile_id

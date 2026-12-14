@@ -105,6 +105,10 @@ export interface OperatorBenchmarkProofSummary {
   secure_capability_host_benchmark_posture?: string;
   computer_use_benchmark_posture?: string;
   governed_improvement_benchmark_posture?: string;
+  /** #1026: set when the running backend does not run benchmarks (``benchmark_proof_offline_only``). */
+  reason?: string;
+  /** The plain-words instruction, with the command that runs the benchmarks offline. */
+  recovery?: string;
 }
 
 export interface OperatorBenchmarkProofSuite {

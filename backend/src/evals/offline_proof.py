@@ -16,9 +16,10 @@ nothing to it. Importing it starts nothing.
 from __future__ import annotations
 
 OFFLINE_PROOF_REASON = "benchmark_proof_offline_only"
+OFFLINE_PROOF_COMMAND = "cd backend && uv run python -m src.evals.harness --benchmark-suite <suite>"
 OFFLINE_PROOF_RECOVERY = (
-    "Benchmark suites do not run inside the serving backend (they would replace its runtime state). "
-    "Run them offline from backend/: uv run python -m src.evals.harness --benchmark-suite <suite>.")
+    "Benchmarks run offline, not inside the running app (they would replace its runtime state). "
+    f"Run: {OFFLINE_PROOF_COMMAND}")
 
 
 class BenchmarkProofOfflineOnly(RuntimeError):
@@ -43,5 +44,5 @@ def refuse_in_serving_process() -> None:
         raise BenchmarkProofOfflineOnly()
 
 
-__all__ = ["OFFLINE_PROOF_REASON", "OFFLINE_PROOF_RECOVERY", "BenchmarkProofOfflineOnly", "composition_live",
+__all__ = ["OFFLINE_PROOF_COMMAND", "OFFLINE_PROOF_REASON", "OFFLINE_PROOF_RECOVERY", "BenchmarkProofOfflineOnly", "composition_live",
            "refuse_in_serving_process"]

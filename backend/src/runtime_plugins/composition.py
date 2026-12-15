@@ -332,9 +332,12 @@ def validate_connector_providers(providers: Any, *, root: Path) -> dict[str, str
         except OSError as exc:
             raise CompositionBlocked("connector_manifest_missing") from exc
         try:
-            load_manifest(data, connector_id=connector_id)
+            manifest = load_manifest(data, connector_id=connector_id)
         except ConnectorManifestInvalid as exc:
             raise CompositionBlocked("connector_manifest_invalid") from exc
+        if manifest.provider_kind != "native":
+            # An MCP manifest is a generated view of an installed server (#1309 S6), never a reviewed provider.
+            raise CompositionBlocked("connector_manifest_invalid")
         if manifest_digest(data) != digest:
             raise CompositionBlocked("connector_manifest_changed")
     return providers

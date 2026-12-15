@@ -270,7 +270,7 @@ describe("MCP servers card", () => {
   });
 
   it("Add server opens Details on the name field and sends nothing; Save server is what adds", async () => {
-    vi.stubGlobal("fetch", routes(empty, (url, init) => (url.endsWith("/api/mcp/servers") && init.method === "POST" ? ok({}) : undefined)));
+    vi.stubGlobal("fetch", routes(empty, (url, init) => (url.endsWith("/api/connectors/mcp") && init.method === "POST" ? ok({ card: {} }) : undefined)));
     render(<ExtensionsTab />);
     await revealsOnto("MCP servers", "No MCP servers yet.", "Add server", () => document.getElementById(ADD_SERVER_FIELD_ID)!);
     fireEvent.change(screen.getByLabelText("Server name"), { target: { value: "files" } });
@@ -278,8 +278,10 @@ describe("MCP servers card", () => {
     fireEvent.click(screen.getByRole("button", { name: "Save server" }));
     await waitFor(() => expect(writes()).toHaveLength(1));
     const [url, init] = writes()[0];
-    expect(String(url)).toMatch(/\/api\/mcp\/servers$/);
-    expect(JSON.parse(String((init as RequestInit).body))).toMatchObject({ name: "files", url: "http://127.0.0.1:9100/mcp", enabled: true });
+    // #1309 S6: the one cockpit way to add a server is the Accounts card's install: off, with no tool allowed.
+    expect(String(url)).toMatch(/\/api\/connectors\/mcp$/);
+    const body = JSON.parse(String((init as RequestInit).body));
+    expect(body).toEqual({ name: "files", url: "http://127.0.0.1:9100/mcp", description: "" });
   });
 
   it("Set up opens Details on the server's token button", async () => {
@@ -355,7 +357,7 @@ describe("MCP servers card", () => {
   it("a server added after a failed remove clears the mark and the remove's reason", async () => {
     vi.stubGlobal("fetch", routes(
       { ...empty, "/api/mcp/servers": { servers: [server("files")] } },
-      (url, init) => (init.method === "DELETE" ? down() : url.endsWith("/api/mcp/servers") && init.method === "POST" ? ok({}) : undefined),
+      (url, init) => (init.method === "DELETE" ? down() : url.endsWith("/api/connectors/mcp") && init.method === "POST" ? ok({ card: {} }) : undefined),
     ));
     render(<ExtensionsTab />);
     expect(await within(card("MCP servers")).findByText("1 server, 1 connected.")).toBeInTheDocument();

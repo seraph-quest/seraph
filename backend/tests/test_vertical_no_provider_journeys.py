@@ -675,7 +675,10 @@ async def test_specialist_delegation_planning_blocks_with_retired_reason(task_ru
     # #1484/no-evals: the fixture's literal planner runs on the operator's own
     # server; this journey pins the retired OpenRouter world, so the retained
     # historical OpenRouter configuration replaces it before the world is asserted.
-    setup_configuration()
+    # The own-server fixture published its policy at egress_revision 2 and the
+    # publication is monotonic, so the retained configuration is written one
+    # revision higher.
+    setup_configuration(egress_revision=3)
     _assert_world("retained_openrouter")
     service = dispatcher.general_tasks
     service.planner, service.delegation_jobs = planner, dispatcher.jobs

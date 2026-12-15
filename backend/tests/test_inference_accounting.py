@@ -50,12 +50,12 @@ async def test_accounting_db_materializes_all_canonical_model_tables(accounting_
     assert set(SQLModel.metadata.tables).issubset(tables)
 
 
-def setup_configuration(*, ceiling=1000, bound=100):
+def setup_configuration(*, ceiling=1000, bound=100, egress_revision=1):
     setup = OpenRouterSetup(model_ids=("openai/gpt-4o-mini",), capabilities=("text",),
         allowed_upstreams=("openai",), egress_class=EgressClass.CLOUD_ALLOWED_FULL,
         cloud_egress_acknowledged=True, spend_ceiling_microusd=ceiling,
         request_cost_bound_microusd=bound, credential_ref="env:OPENROUTER_API_KEY")
-    configuration = ModelFabricConfiguration(status="ready", openrouter_setup=setup)
+    configuration = ModelFabricConfiguration(status="ready", openrouter_setup=setup, egress_revision=egress_revision)
     write_model_fabric_configuration(configuration)
     return configuration
 

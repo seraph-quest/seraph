@@ -217,6 +217,9 @@ PROCESS_STATE: dict[str, Entry] = {
     "src.api.work_board:repository": Entry("singleton", RESTORE),
     "src.approval.repository:approval_repository": Entry("singleton", RESTORE),
     "src.audit.repository:audit_repository": Entry("singleton", RESTORE),
+    "src.auth.coach_phone:_POLICY": Entry("singleton", Shared(
+        "#1478 the coach phone ingress policy: a frozen dataclass of tuple allow-lists, assigned once "
+        "at import and never mutated, carrying no per-test state")),
     "src.browser.sessions:browser_session_runtime": Entry("singleton", RESTORE),
     "src.browser.sessions:profiled_interaction_sessions": Entry("singleton", RESTORE),
     # The original producer's weak-keyed maps keep each value on its key, so an

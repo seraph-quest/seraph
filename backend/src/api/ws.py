@@ -840,6 +840,9 @@ async def websocket_chat(websocket: WebSocket):
             # back. Readiness, the direct-route preflight and turn admission all precede the
             # user-row reservation, so a refused message is never a duplicate on retry.
             chat_status, chat_loop, legacy_turn_held = await enter_chat_route()
+            if active_cordis_turn is not None:
+                # #1096: the previous turn is over (its resume text is already scrubbed).
+                active_cordis_turn.sensitive.clear()
             active_cordis_turn = None
             if chat_loop == "blocked":
                 active_turn_completed = True
@@ -1587,7 +1590,9 @@ async def websocket_chat(websocket: WebSocket):
                 await _cordis_blocked("approval_required")
                 await approval_repository.merge_details(
                     exc.approval_id,
-                    {"resume_message": ws_msg.message},
+                    # #1096: a value the turn sealed is never stored in the resume text.
+                    {"resume_message": active_cordis_turn.sensitive.scrub_text(ws_msg.message)
+                     if active_cordis_turn is not None else ws_msg.message},
                 )
                 try:
                     approval_row = await approval_repository.get(exc.approval_id)
@@ -1843,6 +1848,9 @@ async def websocket_chat(websocket: WebSocket):
             return
         raise
     finally:
+        if active_cordis_turn is not None:
+            # #1096: the socket's last turn is over: forget its live secret values.
+            active_cordis_turn.sensitive.clear()
         if legacy_turn_held:
             legacy_turns.leave(AGENT_LOOP_DOMAIN)
         if not revocation_task.done():

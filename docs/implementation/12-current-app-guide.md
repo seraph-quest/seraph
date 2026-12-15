@@ -941,9 +941,24 @@ per-turn HMAC of the sealed output, never a guessable digest of model text (the
 key is per turn owner and ephemeral, so refs cannot be re-derived after a
 restart; nothing needs them then, because restart never resumes a turn).
 Any failure between REST admission and settlement (agent build, guardian state,
-ingress logging, a client disconnect) closes the turn as blocked. `store_secret` returns a
-visible denial pointing to Settings -> Vault and its value never enters turn
-state (operator decision; per-argument sensitivity redaction is follow-up work).
+ingress logging, a client disconnect) closes the turn as blocked. `store_secret` runs on
+this route (#1096) under per-argument sensitivity: a tool declares its secret-bearing
+arguments (`sensitive_arguments` in the native tool registry, `seraph_sensitive_arguments`
+on a tool object, or an MCP schema property marked `writeOnly` or `format: password`).
+Before smolagents logs, frames, remembers or runs the model's calls, the turn replaces each
+such value with a placeholder `[sensitive:<mac>]` keyed by the Vault key, the operator,
+the tool and the argument, and keeps the value in memory only. The secret-ref layer
+directly around the real tool restores it for that one call, into that same tool and
+argument only. Approval, audit, error text, WS frames, the model's later requests, the
+turn's ingress row, its reply and an approval's resume text carry the placeholder. A call
+fails closed (refused before any effect, as an observation) when a native or workflow
+tool has an undeclared secret-looking argument, a sensitive value would reach a tool
+without that layer, a placeholder was not sealed for that tool and argument, or the Vault
+key is unavailable. The smolagents console is off on Cordis turns. Limits: the model
+provider sees the operator's message on the step that makes the call; a live (not stored)
+delegation step frame shows the task text; the ingress `content_digest` is an unkeyed hash
+of the message; scrubbing matches exact text of 4 or more characters; a long session's
+pre-compaction memory flush and history read the message before the turn starts.
 Unchanged by construction: a failed max-steps final call returns smolagents'
 "Error in generating final LLM output" text; tools have no separate deadline
 class (the turn budget only); direct chat keeps its runtime path, its 60 s cap

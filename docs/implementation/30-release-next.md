@@ -72,6 +72,12 @@ rest of its changes.
   before anything is sent, so review the source and consent again. A Work Board
   proposal that was still being generated during the update needs one retry.
   See [the guide](./12-current-app-guide.md#external-content-model-routes-1111).
+- **Chat can store Vault secrets again on the Cordis agent loop
+  ([#1096](https://github.com/seraph-quest/seraph/issues/1096)).** `store_secret` is no
+  longer refused there. Its `value` is replaced by a `[sensitive:…]` placeholder everywhere
+  except the Vault, including your stored chat message, and a tool with an undeclared
+  secret-looking argument is refused. See
+  [the guide](./12-current-app-guide.md) (Cordis agent loop section) for the limits.
 - **Optional Coach bundle ([#1471](https://github.com/seraph-quest/seraph/issues/1471)).**
   The bundle defaults to off. The composition dump shows selection and readiness.
   See [the guide](./12-current-app-guide.md#optional-coach-bundle-1471) for the operator

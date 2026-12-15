@@ -549,6 +549,12 @@ class CordisTurn:
         self._surface: str | None = None
         # Per-turn key: the child's output_ref never reveals a guessable digest of model text.
         self._ref_key = secrets.token_bytes(32)
+        # #1096: values sealed from sensitive tool arguments, in memory only; a delegated child
+        # shares its root's binding so the whole tree scrubs the same values.
+        from src.tools.sensitive_arguments import SensitiveBinding
+        self.sensitive: SensitiveBinding = parent.sensitive if parent is not None else SensitiveBinding(operator.principal.principal_id)
+        self.conversation_session_id: str | None = parent.conversation_session_id if parent is not None else None
+        self.ingress_message_id: str | None = None
 
     # -------------------------------------------------------- admission
 
@@ -659,6 +665,7 @@ class CordisTurn:
                        jobs=jobs, profile=profile, max_steps=max_steps, deadline=deadline,
                        memory_revision=memory_revision, preset_id=preset_id,
                        coach_ingress_digest=candidate.get("coach_request_digest"))
+            turn.conversation_session_id, turn.ingress_message_id = conversation_session_id, message_id
             try:
                 await turn._write_context(lambda context: None, initial=True)
             except BaseException as exc:
@@ -921,6 +928,59 @@ class CordisTurn:
         return [{"tool_name": (item.get("details") or {}).get("tool_name"), "status": item.get("status")}
                 for item in job["effects"] if item.get("effect_type") == "cordis_turn_tool"]
 
+    # -------------------------------------------------------- sensitive values (#1096)
+
+    async def _scrub_rows(self, db) -> int:
+        """Replace sealed values in every stored copy of this turn's ingress message (written
+        before the turn ran): its transcript row and the episodic-memory row built from it, then
+        merge the recall index so its old terms are gone."""
+        from sqlalchemy import select, text
+        from src.db.models import MemoryEpisode, Message
+        from src.memory.episodes import build_message_episode
+        if self.conversation_session_id is None or self.ingress_message_id is None or not self.sensitive:
+            return 0
+        row = await db.get(Message, self.ingress_message_id, populate_existing=True)
+        if row is None or row.session_id != self.conversation_session_id or not isinstance(row.content, str):
+            return 0
+        changed = 0
+        scrubbed = self.sensitive.scrub_text(row.content)
+        if scrubbed != row.content:
+            row.content = scrubbed
+            db.add(row)
+            changed += 1
+        episodes = (await db.execute(select(MemoryEpisode).where(
+            MemoryEpisode.source_message_id == row.id).execution_options(populate_existing=True))).scalars().all()
+        for episode in episodes:
+            # Rebuilt from the scrubbed message, so a summary cut through the value keeps no prefix of it.
+            draft = build_message_episode(role=episode.source_role or row.role, content=row.content,
+                                          tool_used=episode.source_tool_name)
+            content = draft.content if draft is not None else self.sensitive.scrub_text(episode.content or "")
+            summary = draft.summary if draft is not None else self.sensitive.scrub_text(episode.summary or "")
+            if (content, summary) != (episode.content, episode.summary):
+                episode.content, episode.summary = content, summary
+                db.add(episode)
+                changed += 1
+        if not changed:
+            return 0
+        await db.flush()
+        if (await db.execute(text("SELECT 1 FROM sqlite_master WHERE type = 'table' "
+                                  "AND name = 'session_recall_fts'"))).first() is not None:
+            # The recall index's update triggers re-indexed both rows; merge away the old segments.
+            await db.execute(text("INSERT INTO session_recall_fts(session_recall_fts) VALUES('optimize')"))
+        return changed
+
+    async def scrub_transcript(self) -> None:
+        """Committed on its own as soon as a value is sealed: never conditional on settlement."""
+        root = self
+        while root.parent is not None:
+            root = root.parent
+        if not root.sensitive:
+            return
+        async with root.jobs._session() as db:
+            await _writer(db)
+            if await root._scrub_rows(db):
+                await db.commit()
+
     # -------------------------------------------------------- settlement
 
     async def settle(self, outcome: str, *, reason: str | None = None, message: dict | None = None,
@@ -949,6 +1009,11 @@ class CordisTurn:
                     ) or (coach and outcome == "succeeded" and coach_adoption is None):
                         raise TurnBlocked("coach_turn_adoption_not_bound")
                     effects = json.loads(run.effect_receipts_json or "[]")
+                    if self.sensitive:
+                        # #1096 backstop: no sealed value is written to, or left in, this turn's rows.
+                        await self._scrub_rows(db)
+                        if message is not None:
+                            message = {**message, "content": self.sensitive.scrub_text(message["content"])}
                     if message is not None:
                         from src.agent.session import MessageIngressConflictError
                         try:
@@ -1211,6 +1276,8 @@ class CordisTurn:
             if blocked is not None and interrupt is None:
                 raise TurnBlocked("agent_turn_child_blocked") from exc
             raise
+        # A sealed value never travels back to the parent in the child's report (#1096).
+        result = self.sensitive.scrub(result)
         settled = self.run_sync(child.settle("succeeded", report_digest=_sha(str(result))))
         self._record_child(child, tool_name, step_index, call_index)
         if not settled:
@@ -1260,8 +1327,13 @@ class CordisTurn:
         is accepted: it re-raises approval and clarification interrupts out of the loop instead of
         observing them (#1107).
         """
+        from smolagents.monitoring import LogLevel  # type: ignore[import-untyped]
         from .step_executor import StepExecutor
-        return StepExecutor(self, agent)
+        runner = StepExecutor(self, agent)
+        # The smolagents console prints the operator's task and raw tool arguments before any
+        # classification can run; on a Cordis turn it is off (#1096).
+        agent.logger.level = LogLevel.OFF
+        return runner
 
     async def decide_direct(self, final_text: str) -> None:
         """Direct chat: one tool-less inference whose sealed output is final by construction."""

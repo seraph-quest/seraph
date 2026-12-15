@@ -1073,7 +1073,9 @@ async def chat(request: ChatRequest, http_request: HttpRequest):
             await ensure_authorized(revocation_scope)
             await approval_repository.merge_details(
                 exc.approval_id,
-                {"resume_message": request.message},
+                # #1096: a value the turn sealed is never stored in the resume text.
+                {"resume_message": cordis_turn.sensitive.scrub_text(request.message)
+                 if cordis_turn is not None else request.message},
             )
             try:
                 approval_row = await approval_repository.get(exc.approval_id)
@@ -1307,6 +1309,9 @@ async def chat(request: ChatRequest, http_request: HttpRequest):
             await asyncio.shield(cordis_blocked("agent_turn_cancelled" if cancelled else "agent_turn_failed"))
         raise
     finally:
+        if cordis_turn is not None:
+            # #1096: the turn is over (settled, refused or failed): forget its live secret values.
+            cordis_turn.sensitive.clear()
         if legacy_turn_held:
             legacy_turns.leave(AGENT_LOOP_DOMAIN)
 

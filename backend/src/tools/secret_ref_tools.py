@@ -24,6 +24,7 @@ from src.tools.policy import (
 from src.tools.vault_tools import _log_secret_event, _run
 from src.vault.refs import _REF_PREFIX
 from src.security.secure_host import redact_secret_values_from_payload
+from src.tools.sensitive_arguments import guard_exception, guard_result, unseal_invocation
 from src.vault.refs import (
     SecretSource,
     issue_secret_ref,
@@ -66,6 +67,9 @@ class SecretRefResolvingTool(Tool):
     def __call__(self, *args, sanitize_inputs_outputs: bool = False, **kwargs):
         session_id = get_current_session_id()
         invocation = self._normalize_invocation(args, kwargs)
+        # #1096: first, before any ref check, restore this tool's own sealed sensitive values.
+        # This is the only place a live value re-enters; every layer above saw the placeholder.
+        invocation, live_values = unseal_invocation(self, invocation)
         has_secret_refs = any(_contains_secret_ref(value) for value in invocation.values())
         principal = get_current_trust_principal()
         if has_secret_refs and (session_id is None or principal is None):
@@ -153,10 +157,17 @@ class SecretRefResolvingTool(Tool):
             else:
                 resolved_invocation[key] = value
 
-        result = self.wrapped_tool(
-            sanitize_inputs_outputs=sanitize_inputs_outputs,
-            **resolved_invocation,
-        )
+        try:
+            result = self.wrapped_tool(
+                sanitize_inputs_outputs=sanitize_inputs_outputs,
+                **resolved_invocation,
+            )
+        except Exception as exc:
+            replacement = guard_exception(self.name, live_values, exc)
+            if replacement is not None:
+                raise replacement from None
+            raise
+        result = guard_result(self.name, live_values, result)
         if resolved_secret_values:
             _redacted, leaked = redact_secret_values_from_payload(result, resolved_secret_values)
             if leaked:

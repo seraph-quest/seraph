@@ -232,10 +232,11 @@ async def _review_target(db, *, principal_id: str, session_id: str, candidate: d
     callback writer any difference since admission is ``native_memory_proposal_changed``:
     the MAC binds the proposal, its revision, its preview digest and the Root.
     """
+    from sqlmodel import col
     from src.db.models import MemoryProposal, MemoryProposalStatus
     row = (await db.execute(select(MemoryProposal).where(
-        MemoryProposal.proposal_id == candidate["proposal_id"], MemoryProposal.owner_principal_id == principal_id,
-        MemoryProposal.owner_session_id == session_id).execution_options(populate_existing=True))).scalars().first()
+        MemoryProposal.proposal_id == candidate["proposal_id"], col(MemoryProposal.owner_principal_id) == principal_id,
+        col(MemoryProposal.owner_session_id) == session_id).execution_options(populate_existing=True))).scalars().first()
     if row is None:
         raise NativeServiceBlocked("native_memory_proposal_owner_mismatch")
     specialised = _specialised_review(row)

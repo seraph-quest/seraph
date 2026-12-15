@@ -51,7 +51,7 @@ class GmailMailProvider:
                                         outer_check=outer_check, seam_admitted=seam_admitted)
 
     async def send_reviewed_reply(self, operator: Any, reply_send_job_id: str, *,
-                                  report: dict, seam_admitted: bool = True) -> Any:
+                                  report: dict, seam_admitted: bool = False) -> Any:
         """The exact reviewed reply send through the existing mail-reply runtime."""
         from src.integrations import mail_reply_runtime as runtime
         return await runtime.execute(operator, reply_send_job_id, report=report, seam_admitted=seam_admitted)
@@ -63,9 +63,11 @@ gmail_mail_provider = GmailMailProvider()
 def consent_as_grant(consent: Any) -> dict[str, Any]:
     """Surface one existing ``MailReadConsent`` as a connector grant.
 
-    Projects the consent's read permission into the grant shape (ids, revisions,
-    state only). No vault key, token, fingerprint or digest value is included; the
-    consent table is unchanged.
+    Projects the consent's read permission into the grant shape: identifiers,
+    revisions, state, and the ``source_read_allowed`` permission flag (not a secret).
+    The grant's ``revision`` is the consent's ``source_revision``, not the model's
+    ``revision`` column. No vault key, token, fingerprint or digest value is
+    included; the consent table is unchanged.
     """
     return {
         "grant_id": consent.consent_id,

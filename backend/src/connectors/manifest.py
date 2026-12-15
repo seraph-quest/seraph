@@ -54,7 +54,7 @@ import json
 import re
 from types import MappingProxyType
 import unicodedata
-from typing import Any, Mapping
+from typing import Any, Mapping, cast
 
 SCHEMA = "seraph-connector-manifest.v1"
 MAX_MANIFEST_BYTES = 64 * 1024
@@ -516,8 +516,9 @@ def _validate_mcp(top: dict, connector_id: str, display_name: str) -> ConnectorM
             _fail("mcp_data_classes_invalid")
         seen_ids.add(capability_id)
         seen_tools.add(tool)
-        capabilities.append(ConnectorCapability(capability_id, kind, method["id"], (), (MCP_DATA_CLASS,), tool=tool,
-                                                approval=MCP_SEND_APPROVAL if kind == "send" else None))
+        # ``kind`` passed the gate above, so it is one of ``MCP_CAPABILITY_KINDS``; the checker cannot narrow it.
+        capabilities.append(ConnectorCapability(capability_id, cast(str, kind), method["id"], (), (MCP_DATA_CLASS,),
+                                                tool=tool, approval=MCP_SEND_APPROVAL if kind == "send" else None))
     auth = ConnectorAuthMethod(method["id"], "mcp_server", (), None, None, False, ())
     return ConnectorManifest(connector_id, top["version"], display_name, "mcp", ("mcp_server",), (),
                              tuple(declared), tuple(capabilities), (auth,))

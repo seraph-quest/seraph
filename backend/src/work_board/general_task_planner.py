@@ -172,7 +172,7 @@ class GeneralTaskPlanner:
         if (any(item.tool_id == "repository_work" for item in descriptors)
                 and (reason := repository_repair_route_block())):
             # #1184: repository repair runs only on the NEAR TEE text slot
-            # serving strategist_agent; without it, refuse planning before any
+            # serving repository_repair (#1111); without it, refuse planning before any
             # group, job, reservation or contact so no planning money is spent
             # on work that cannot run.
             raise BoardError(reason, inactive_route_label(reason), status_code=409, reason_code=reason,

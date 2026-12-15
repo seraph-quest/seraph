@@ -106,7 +106,7 @@ async def test_output_persistence_rechecks_original_owner_in_same_writer(async_d
             provider_contact_started=True, provider_contact_state='started', expires_at=current+timedelta(minutes=5),
             proposal_json=original_json, proposal_digest='a'*64))
         db.add(InferenceCostReservation(operation_id='original-contact', deployment_id='deployment', job_id='original-native',
-            owner_id=principal, goal_id='goal', payload_digest='a'*64, policy_digest='b'*64, runtime_path='strategist_agent',
+            owner_id=principal, goal_id='goal', payload_digest='a'*64, policy_digest='b'*64, runtime_path='work_board_proposal',
             profile_id='profile', period_id='period', settings_revision=1, ceiling_microusd=100, bound_microusd=1,
             sequence=1, priority=50, deadline_at=current+timedelta(minutes=5), state='unknown',
             job_fencing_token=1, contact_started_at=current))
@@ -224,7 +224,7 @@ async def test_daily_slots_use_actual_contact_day_and_exact_goal(async_db, monke
             db.add(proposal)
             db.add(InferenceCostReservation(operation_id=identifier, deployment_id="deployment", job_id=identifier,
                 owner_id="owner", goal_id=goal, payload_digest="a"*64, policy_digest="b"*64,
-                runtime_path="strategist_agent", profile_id="profile", period_id="period", settings_revision=1,
+                runtime_path="work_board_proposal", profile_id="profile", period_id="period", settings_revision=1,
                 ceiling_microusd=100, bound_microusd=1, sequence=1 if identifier=="current" else 2,
                 priority=50, deadline_at=current+timedelta(minutes=4), state="unknown" if contacted else "reserved",
                 job_fencing_token=1, contact_started_at=current if contacted or identifier=="foreign" else None))
@@ -305,6 +305,30 @@ def test_unfinalized_native_output_digest_is_not_public_review_authority(status)
             'generation_output_digest': 'a'*64, 'generation_result_json': '{}'}))
     assert proposal_ref(proposal)['proposal_digest'] is None
     assert proposal.proposal_digest == 'a'*64
+
+
+@pytest.mark.parametrize('stored', ['work_board_proposal', 'strategist_agent', 'chat_agent', 'mixed'])
+def test_plan_resume_binding_accepts_a_pre_1111_strategist_plan(stored):
+    """#1111: a plan proposal recorded on strategist_agent before the upgrade
+    (its result already received and paid for) still binds on resume, so it is
+    adopted instead of stuck as proposal_binding_conflict. Another route, or a
+    route/capability pair no code ever wrote, does not."""
+    from types import SimpleNamespace
+    from src.db.models import WorkBoardProposal
+    from src.guardian.opportunity_plans import plan_route_binding_matches
+    from src.work_board import triage
+    owner = SimpleNamespace(principal_id='owner', session_id='root')
+    card = SimpleNamespace(goal_id='goal', goal_revision=3)
+    route_id = 'work_board_proposal' if stored == 'mixed' else stored
+    capability_id = 'strategist_agent' if stored == 'mixed' else stored
+    proposal = WorkBoardProposal(owner_principal_id='owner', owner_session_id='root', parent_task_id='card',
+        kind='opportunity_plan', idempotency_key='plan', route_id=route_id, capability_id=capability_id,
+        capability_version='contract', grant_revision=3,
+        authority_digest=triage._authority_digest(owner, card, route_id, 'contract', capability_id=capability_id))
+    expected = stored in {'work_board_proposal', 'strategist_agent'}
+    assert plan_route_binding_matches(proposal, owner, card, 'work_board_proposal', 'contract') is expected
+    # A changed contract version is still a conflict, whatever the route.
+    assert plan_route_binding_matches(proposal, owner, card, 'work_board_proposal', 'other-contract') is False
 
 
 async def test_optional_postcommit_auto_stage_root_revocation_has_no_new_effect(async_db, monkeypatch):

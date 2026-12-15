@@ -97,6 +97,46 @@ CANONICAL_ROUTE_SPECS: dict[str, CanonicalRouteSpec] = {
         ContentOrigin.CANONICAL_MEMORY,
         "high",
     ),
+    # #1111: callers whose input is external content have their own routes.
+    # Their spec states the real origin (external content is untrusted data,
+    # never instructions) and the workload of what they do; each keeps the
+    # text slot, capabilities, ledger, owner and broker priority it had on
+    # ``strategist_agent`` (see ``ROUTE_PREDECESSORS``).
+    "mail_reply_draft": CanonicalRouteSpec(
+        InferenceWorkload.INTERACTIVE,
+        (ModelCapability.TEXT, ModelCapability.STRUCTURED_OUTPUT),
+        "report_synthesis",
+        ContentOrigin.EXTERNAL_UNTRUSTED,
+        "high",
+    ),
+    "meeting_prep": CanonicalRouteSpec(
+        InferenceWorkload.INTERACTIVE,
+        (ModelCapability.TEXT, ModelCapability.STRUCTURED_OUTPUT),
+        "report_synthesis",
+        ContentOrigin.EXTERNAL_UNTRUSTED,
+        "high",
+    ),
+    "guardian_opportunity_assessment": CanonicalRouteSpec(
+        InferenceWorkload.BACKGROUND,
+        (ModelCapability.TEXT, ModelCapability.STRUCTURED_OUTPUT),
+        "agent_reasoning",
+        ContentOrigin.EXTERNAL_UNTRUSTED,
+        "high",
+    ),
+    "work_board_proposal": CanonicalRouteSpec(
+        InferenceWorkload.INTERACTIVE,
+        (ModelCapability.TEXT, ModelCapability.STRUCTURED_OUTPUT),
+        "agent_reasoning",
+        ContentOrigin.EXTERNAL_UNTRUSTED,
+        "high",
+    ),
+    "repository_repair": CanonicalRouteSpec(
+        InferenceWorkload.INTERACTIVE,
+        (ModelCapability.TEXT, ModelCapability.STRUCTURED_OUTPUT),
+        "agent_reasoning",
+        ContentOrigin.EXTERNAL_UNTRUSTED,
+        "high",
+    ),
     "session_title_generation": CanonicalRouteSpec(
         InferenceWorkload.BACKGROUND,
         (ModelCapability.TEXT,),
@@ -194,6 +234,31 @@ _SPECIALIST_ROUTE_SPEC = CanonicalRouteSpec(
 CANONICAL_ROUTE_SPECS.update(
     {runtime_path: _SPECIALIST_ROUTE_SPEC for runtime_path in CANONICAL_SPECIALIST_ROUTES}
 )
+
+
+# #1111: each route that took an external-content caller off
+# ``strategist_agent``, mapped to that predecessor. Rows recorded before the
+# move (spend reservations, job intents, consents, proposals, receipts) still
+# name the predecessor; a stored row may name either, a new request only the
+# new route. Spend stays on the same ledger and owner either way.
+ROUTE_PREDECESSORS: dict[str, str] = {
+    "mail_reply_draft": "strategist_agent",
+    "meeting_prep": "strategist_agent",
+    "guardian_opportunity_assessment": "strategist_agent",
+    "work_board_proposal": "strategist_agent",
+    "repository_repair": "strategist_agent",
+}
+
+
+def route_lineage(runtime_path: str) -> tuple[str, ...]:
+    """``runtime_path`` and the route it replaced (#1111), newest first."""
+    predecessor = ROUTE_PREDECESSORS.get(runtime_path)
+    return (runtime_path,) if predecessor is None else (runtime_path, predecessor)
+
+
+def stored_route_matches(stored: object, runtime_path: str) -> bool:
+    """A stored row's route names ``runtime_path`` or, recorded before #1111, its predecessor."""
+    return isinstance(stored, str) and stored in route_lineage(runtime_path)
 
 
 def canonical_route_spec(runtime_path: str) -> CanonicalRouteSpec:

@@ -126,6 +126,11 @@ async def write_world_async(world, monkeypatch):
     return await prepare_near_tee_vertical(monkeypatch)
 
 
+# #1111: the callers that moved off strategist_agent block exactly as it does.
+EXTERNAL_CONTENT_ROUTES = ("mail_reply_draft", "meeting_prep", "guardian_opportunity_assessment",
+                           "work_board_proposal", "repository_repair")
+
+
 def _assert_world(world):
     from src.model_fabric.configuration import effective_workload_policy, read_model_fabric_configuration
     configured = read_model_fabric_configuration()
@@ -133,7 +138,7 @@ def _assert_world(world):
     assert (configured.openrouter_setup is not None) is (world == "retained_openrouter")
     assert (configured.near_tee is not None) is world.startswith("near_")
     near_serves = world == "near_serves_route"
-    for route in ("strategist_agent", "general_task_planner", "readonly_research_child"):
+    for route in ("strategist_agent", "general_task_planner", "readonly_research_child", *EXTERNAL_CONTENT_ROUTES):
         assert effective_workload_policy(route).allowed_provider_kinds == (("near_tee",) if near_serves else ())
         assert retirement.inactive_route_reason(route) == (None if near_serves else EXPECTED[world])
         assert near_tee_vertical.vertical_route_block(route) == EXPECTED[world]
@@ -769,6 +774,6 @@ async def test_settings_and_verticals_share_inference_block_precedence(client, m
         status = await client.get("/api/settings/model-fabric")
     assert status.status_code == 200, status.text
     assert status.json()["inference_block_reason"] == expected
-    for route in ("strategist_agent", "general_task_planner", "readonly_research_child"):
+    for route in ("strategist_agent", "general_task_planner", "readonly_research_child", *EXTERNAL_CONTENT_ROUTES):
         assert retirement.inactive_route_reason(route) == expected
         assert near_tee_vertical.vertical_route_block(route) == expected

@@ -62,9 +62,9 @@ def test_proposal_route_binding_uses_canonical_seraph_route(model_fabric_workspa
     from tests.near_tee_support import write_near_tee_text_configuration
     write_near_tee_text_configuration()
     route_id, contract_hash = triage_service._route_binding()
-    assert route_id == "strategist_agent"
+    assert route_id == "work_board_proposal"  # #1111
     assert len(contract_hash) == 64
-    assert contract_hash == near_tee_vertical_route("strategist_agent").profile_contract_hash
+    assert contract_hash == near_tee_vertical_route("work_board_proposal").profile_contract_hash
 
 
 def _legacy_proposal_route(monkeypatch, *, policy, profile):
@@ -575,13 +575,20 @@ async def test_decompose_requires_a_complete_todo_source(async_db, monkeypatch, 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('async_db', ['file'], indirect=True)
-@pytest.mark.parametrize('producer_readback', ['exact', 'generic'])
+@pytest.mark.parametrize('producer_readback', ['exact', 'generic', 'legacy_route'])
 async def test_accept_specify_applies_to_same_triage_card_without_child_or_link(
     async_db,
     monkeypatch,
     tmp_path,
     producer_readback,
 ):
+    # 'legacy_route': a proposal generated before #1111 names strategist_agent as
+    # its route and capability; it is still accepted exactly like a current one.
+    legacy = producer_readback == 'legacy_route'
+    if legacy:
+        producer_readback = 'exact'
+    proposal_route = "strategist_agent" if legacy else triage_service._PROPOSAL_ROUTE
+    proposal_capability = "strategist_agent" if legacy else triage_service._PROPOSAL_CAPABILITY
     from src.work_board.dispatcher import GOAL_SNAPSHOT_CAPABILITY, REGISTERED_CAPABILITIES, WorkBoardDispatcher, _dispatcher
 
     tmp_path.chmod(0o700)
@@ -668,17 +675,18 @@ async def test_accept_specify_applies_to_same_triage_card_without_child_or_link(
                 kind="specify",
                 idempotency_key=idempotency_key,
             ),
-            capability_id=triage_service._PROPOSAL_CAPABILITY,
+            capability_id=proposal_capability,
             capability_version="1",
             authority_digest=triage_service._authority_digest(
                 OWNER,
                 task,
-                triage_service._PROPOSAL_ROUTE,
+                proposal_route,
                 "1",
+                capability_id=proposal_capability,
             ),
             grant_revision=task.goal_revision,
             input_digest=triage_service._proposal_input_digest(task=task, kind="specify"),
-            route_id=triage_service._PROPOSAL_ROUTE,
+            route_id=proposal_route,
             admission_job_id=job_id,
             effect_id_digest=hashlib.sha256(
                 triage_service._proposal_effect_id(job_id).encode()
@@ -877,12 +885,12 @@ async def test_proposal_prompt_redacts_before_provider_contact_and_binds_transfo
         kind="specify",
         operator=operator,
         job_id="work-board-proposal:redacted-prompt",
-        route_id="strategist_agent",
+        route_id="work_board_proposal",
     )
     serialized = json.dumps(messages)
     assert "sk-live-triage-secret" not in serialized
     assert "[redacted secret]" in serialized
-    assert captured["route_id"] == "strategist_agent"
+    assert captured["route_id"] == "work_board_proposal"
     assert captured["redaction_applied"] is True
     assert captured["transformation_digest"] == transformation_digest
 
@@ -921,7 +929,7 @@ async def test_redaction_unavailable_is_known_no_contact(monkeypatch):
             kind="specify",
             operator=operator,
             job_id="work-board-proposal:redaction-unavailable",
-            route_id="strategist_agent",
+            route_id="work_board_proposal",
         )
     assert failure.value.code == "proposal_redaction_unavailable"
 
@@ -1093,7 +1101,13 @@ async def test_expiry_and_rejection_race_persist_one_expired_revision(async_db):
 
 
 @pytest.mark.asyncio
-async def test_fresh_key_cannot_bypass_unknown_contact_proposal(async_db, monkeypatch):
+@pytest.mark.parametrize("legacy", [False, True], ids=["current", "pre_1111_strategist_route"])
+@pytest.mark.parametrize("contact_state", ["unknown", "started"])
+async def test_fresh_key_cannot_bypass_unknown_contact_proposal(async_db, monkeypatch, legacy, contact_state):
+    # #1111: a proposal from before the upgrade names strategist_agent for its
+    # route and capability; its unresolved contact still blocks a second contact.
+    stored_route = "strategist_agent" if legacy else triage_service._PROPOSAL_ROUTE
+    stored_capability = "strategist_agent" if legacy else triage_service._PROPOSAL_CAPABILITY
     async with async_db() as db:
         goal = Goal(
             id="goal-fresh-key-contact",
@@ -1133,21 +1147,22 @@ async def test_fresh_key_cannot_bypass_unknown_contact_proposal(async_db, monkey
                 kind="specify",
                 idempotency_key="old-key",
             ),
-            capability_id=triage_service._PROPOSAL_CAPABILITY,
+            capability_id=stored_capability,
             capability_version="route-contract",
             authority_digest=triage_service._authority_digest(
                 OWNER,
                 task,
-                triage_service._PROPOSAL_ROUTE,
+                stored_route,
                 "route-contract",
+                capability_id=stored_capability,
             ),
             grant_revision=task.goal_revision,
             input_digest=triage_service._proposal_input_digest(task=task, kind="specify"),
-            route_id=triage_service._PROPOSAL_ROUTE,
+            route_id=stored_route,
             admission_job_id="work-board-proposal:proposal-unknown-contact-existing",
             effect_id_digest="a" * 16,
             provider_contact_started=True,
-            provider_contact_state="unknown",
+            provider_contact_state=contact_state,
             status="pending_inference",
             proposal_json=json.dumps({"proposed_tasks": [], "proposed_links": []}),
             expires_at=_now() + timedelta(minutes=10),
@@ -1155,7 +1170,7 @@ async def test_fresh_key_cannot_bypass_unknown_contact_proposal(async_db, monkey
         db.add(proposal)
         await db.flush()
 
-    monkeypatch.setattr(triage_service, "_route_binding", lambda: ("strategist_agent", "route-contract"))
+    monkeypatch.setattr(triage_service, "_route_binding", lambda: ("work_board_proposal", "route-contract"))
     monkeypatch.setattr(
         triage_service.durable_job_repository,
         "get_job",
@@ -1372,12 +1387,12 @@ async def test_pre_contact_failed_job_uses_one_no_effect_retry_cas(monkeypatch):
         kind="specify",
         idempotency_key="proposal-key-pre-contact-recover",
         request_digest="request-digest",
-        capability_id="strategist_agent",
+        capability_id="work_board_proposal",
         capability_version="route-v1",
         authority_digest="authority-digest",
         grant_revision=1,
         input_digest="input-digest",
-        route_id="strategist_agent",
+        route_id="work_board_proposal",
         admission_job_id="work-board-proposal:proposal-pre-contact-recover",
         effect_id_digest=hashlib.sha256(
             b"remote_inference:remote:work-board-proposal:proposal-pre-contact-recover"
@@ -1473,11 +1488,11 @@ async def test_admit_proposal_job_retries_exact_failed_pre_contact_binding_once(
         goal_revision=task.goal_revision,
         kind="decompose",
         idempotency_key="proposal-injected-key",
-        capability_id="strategist_agent",
+        capability_id="work_board_proposal",
         capability_version="route-v1",
         authority_digest="authority-injected",
         grant_revision=task.goal_revision,
-        route_id="strategist_agent",
+        route_id="work_board_proposal",
         admission_job_id="work-board-proposal:proposal-injected-retry",
         provider_contact_started=False,
         provider_contact_state="not_started",
@@ -2147,7 +2162,7 @@ async def test_pre_contact_proposal_binding_cannot_change_under_same_key(async_d
         current = next(calls)
         if current == "missing":
             raise BoardError("openrouter_route_unavailable", "route unavailable", status_code=409)
-        return "strategist_agent", "new-route-contract"
+        return "work_board_proposal", "new-route-contract"
 
     monkeypatch.setattr(triage_service, "_route_binding", route_binding)
     monkeypatch.setattr(

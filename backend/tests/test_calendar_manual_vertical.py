@@ -450,7 +450,7 @@ async def test_calendar_dispatcher_real_durable_two_reads_model_and_readback(
         "status",
         "cost_microusd",
     }
-    assert effective_route["runtime_path"] == "strategist_agent"
+    assert effective_route["runtime_path"] == "meeting_prep"  # #1111
     assert effective_route["provider"] == "near_tee"
     assert effective_route["status"] == "succeeded"
     assert effective_route["profile_id"] == "near_tee.text"

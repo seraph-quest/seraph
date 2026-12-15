@@ -81,6 +81,7 @@ PROCESS_STATE: dict[str, Entry] = {
     "src.model_fabric.runtime_status:_LATEST_BY_RUNTIME_PATH": Entry("container", RESTORE),
     "src.observer.screenshot_folder_source:_PERSISTENCE_STATS": Entry("container", RESTORE),
     "src.runtime_plugins.agent_turns:_admitting_turns": Entry("container", RESTORE),
+    "src.runtime_plugins.application:_COMPOSING": Entry("container", RESTORE),
     "src.runtime_plugins.bound_adapters:_handoff": Entry("container", RESTORE),
     "src.runtime_plugins.composition:PLUGIN_CONFIG_FIELDS": Entry("container", RESTORE),
     "src.runtime_plugins.cutover:_MANIFEST": Entry("container", RESTORE),
@@ -158,6 +159,7 @@ PROCESS_STATE: dict[str, Entry] = {
     "src.utils.clock:_clock": Entry("rebound", Owned()),
     # ── primitive ─────────────────────────────────────────
     "src.api.calendar:_CALENDAR_CONNECTION_CREATE_LOCK": Entry("primitive", RESTORE),
+    "src.runtime_plugins.application:_COMPOSING_LOCK": Entry("primitive", RESTORE),
     "src.api.calendar:_CALENDAR_CONSENT_CREATE_LOCK": Entry("primitive", RESTORE),
     "src.api.calendar_reschedule:_IMPORT_LOCK": Entry("primitive", RESTORE),
     "src.api.extension_metadata:_lock": Entry("primitive", RESTORE),

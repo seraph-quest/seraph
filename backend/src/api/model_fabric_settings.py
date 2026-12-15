@@ -2726,7 +2726,20 @@ async def model_fabric_runtime_status(active_profile: str | None) -> dict[str, o
         },
         "runtime_paths": runtime_paths,
         "workloads": workloads,
+        "route_specs": _route_spec_payload(),
     }
+
+
+def _route_spec_payload() -> dict[str, dict[str, object]]:
+    """What each registered route declares about its content and work (#1111).
+
+    ``replaces`` names the route a caller moved off (``strategist_agent`` for
+    the external-content callers), so Settings shows the change. Local only.
+    """
+    from src.model_fabric.caller_context import ROUTE_PREDECESSORS
+    return {path: {"workload": spec.workload.value, "content_origin": spec.origin.value,
+                   "task_class": spec.task_class, "replaces": ROUTE_PREDECESSORS.get(path)}
+            for path, spec in CANONICAL_ROUTE_SPECS.items()}
 
 
 def _active_profile_readiness(
@@ -3021,6 +3034,9 @@ def _workload_status(latest, latest_success, persistence_observation=None) -> di
         "attempted": _attempt_summary(attempts[-1]) if attempts else None,
         "attempt_count": len(attempts),
         "last_outcome": latest.outcome if latest is not None else None,
+        # #1111: what the last receipt recorded about the work and its content.
+        "last_workload": latest.workload if latest is not None else None,
+        "last_content_origins": list(latest.content_origins) if latest is not None else [],
         "fallback_used": latest.fallback_used if latest is not None else None,
         "fallback_reason_code": latest.fallback_reason_code if latest is not None else None,
         "degradation_codes": list(latest.degradation_codes) if latest is not None else [],

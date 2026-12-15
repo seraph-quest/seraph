@@ -9,7 +9,7 @@ from fastapi import Request
 from pydantic import BaseModel, ConfigDict, Field
 
 from src.approval.runtime import reset_runtime_context, set_runtime_context
-from src.auth.service import AuthenticatedOperator
+from src.auth.service import is_memory_operator
 from src.db.models import MemoryKind, MemoryStatus
 from src.extensions.capability_execution import CapabilityJournalError
 from src.memory.benchmark import build_guardian_memory_benchmark_report
@@ -42,7 +42,6 @@ from src.memory.task_methods import TaskMethodReview, inspect_method, review_met
 from src.memory.task_method_invocation import TaskMethodInvoke, invoke_method
 from src.memory.task_lessons import ResearchMethodRequest, create_research_method
 from src.guardian.opportunity_preferences import OpportunityPreferenceActionRequest
-from src.security.trust_contract import AuthorityGrant, PrincipalType
 
 router = APIRouter()
 
@@ -131,6 +130,109 @@ async def post_automatic_lesson_policy(http_request: Request, task_id: str, requ
         return await set_automatic_lesson_policy(http_request.state.operator, task_id, request)
     except BoardError as exc:
         raise HTTPException(status_code=exc.status_code, detail={"code": exc.code, "message": str(exc)}) from exc
+
+
+class FactProposalRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    entity_id: str = Field(min_length=1, max_length=64)
+    predicate: str = Field(min_length=1, max_length=32)
+    value_text: str = Field(min_length=1, max_length=2_000)
+    object_entity_id: str | None = Field(default=None, min_length=1, max_length=64)
+    corrects_fact_id: str | None = Field(default=None, min_length=1, max_length=64)
+    # The operator's own request id; the source of an operator-stated fact.
+    request_id: str = Field(min_length=1, max_length=128)
+
+
+class FactRevisionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    expected_revision: int = Field(ge=1)
+    expected_preview_digest: str = Field(min_length=64, max_length=64)
+    value_text: str = Field(min_length=1, max_length=2_000)
+
+
+class FactReviewRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    action: str = Field(min_length=1, max_length=16)
+    expected_revision: int = Field(ge=1)
+    expected_preview_digest: str = Field(min_length=64, max_length=64)
+
+
+@asynccontextmanager
+async def _fact_errors():
+    from src.memory.facts import FactReviewError
+    try:
+        yield
+    except FactReviewError as exc:
+        raise HTTPException(status_code=exc.status_code, detail={"code": exc.code}) from exc
+
+
+@router.post("/memory/fact-proposals", status_code=201)
+async def post_fact_proposal(http_request: Request, request: FactProposalRequest):
+    """Propose one operator-stated fact for review (#1313). Writes no fact."""
+    authenticated_memory_context(http_request)
+    from src.memory.facts import FactCandidate, propose_fact
+    async with _fact_errors():
+        return await propose_fact(http_request.state.operator, FactCandidate(
+            entity_id=request.entity_id, predicate=request.predicate, value_text=request.value_text,
+            object_entity_id=request.object_entity_id, corrects_fact_id=request.corrects_fact_id,
+            source_kind="operator", source_ref=request.request_id, extractor="operator"))
+
+
+@router.get("/memory/fact-proposals")
+async def get_fact_proposals(
+    http_request: Request,
+    entity_id: str | None = Query(default=None, max_length=64),
+    status: str = Query(default="proposed", pattern="^(proposed|accepted|rejected|withdrawn)$"),
+    limit: int = Query(default=50, ge=1, le=50),
+    cursor: str | None = Query(default=None, max_length=512),
+):
+    authenticated_memory_context(http_request)
+    from src.memory.facts import list_fact_proposals
+    async with _fact_errors():
+        return await list_fact_proposals(http_request.state.operator, entity_id=entity_id, status=status,
+                                         limit=limit, cursor=cursor)
+
+
+@router.post("/memory/fact-proposals/{proposal_id}/revise")
+async def post_fact_proposal_revision(http_request: Request, proposal_id: str, request: FactRevisionRequest):
+    """Stage an edited value as the next revision; the operator then reviews that revision."""
+    authenticated_memory_context(http_request)
+    from src.memory.facts import revise_fact_proposal
+    async with _fact_errors():
+        return await revise_fact_proposal(http_request.state.operator, proposal_id,
+                                          expected_revision=request.expected_revision,
+                                          expected_preview_digest=request.expected_preview_digest,
+                                          value_text=request.value_text)
+
+
+@router.post("/memory/fact-proposals/{proposal_id}/review")
+async def post_fact_proposal_review(http_request: Request, proposal_id: str, request: FactReviewRequest):
+    """Accept or reject the exact proposal revision the operator saw."""
+    authenticated_memory_context(http_request)
+    from src.memory.facts import review_fact_proposal
+    async with _fact_errors():
+        return await review_fact_proposal(http_request.state.operator, proposal_id, action=request.action,
+                                          expected_revision=request.expected_revision,
+                                          expected_preview_digest=request.expected_preview_digest)
+
+
+@router.get("/memory/entities/{entity_id}/facts")
+async def get_entity_facts(
+    http_request: Request,
+    entity_id: str,
+    include_history: bool = False,
+    limit: int = Query(default=50, ge=1, le=50),
+    cursor: str | None = Query(default=None, max_length=512),
+):
+    """One entity's facts with every source, paged; 404 unless the reader has a fact or proposal on it."""
+    authenticated_memory_context(http_request)
+    from src.memory.facts import read_entity_facts
+    async with _fact_errors():
+        return await read_entity_facts(http_request.state.operator, entity_id, include_history=include_history,
+                                       limit=limit, cursor=cursor)
 
 
 class MemoryCorrectionRequest(BaseModel):
@@ -244,22 +346,7 @@ def authenticated_memory_context(
     principal = getattr(operator, "principal", None)
     principal_id = str(getattr(principal, "principal_id", "") or "").strip()
     session_id = str(getattr(operator, "session_id", "") or "").strip()
-    principal_type = getattr(getattr(principal, "principal_type", None), "value", None) or str(
-        getattr(principal, "principal_type", "") or ""
-    ).strip()
-    principal_session_id = str(getattr(principal, "session_id", "") or "").strip()
-    grants = {str(getattr(grant, "value", grant)) for grant in getattr(principal, "grants", ())}
-    if (
-        not isinstance(operator, AuthenticatedOperator)
-        or principal is None
-        or principal_type != PrincipalType.OPERATOR.value
-        or not bool(getattr(principal, "authenticated", False))
-        or bool(getattr(principal, "revoked", False))
-        or not principal_id
-        or not session_id
-        or principal_session_id != session_id
-        or AuthorityGrant.CAPABILITY_EXECUTE.value not in grants
-    ):
+    if not is_memory_operator(operator):
         raise HTTPException(status_code=401, detail={"code": "authentication_required"})
     requested_sessions = {
         str(candidate).strip()

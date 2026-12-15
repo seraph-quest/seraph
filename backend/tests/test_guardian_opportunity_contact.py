@@ -41,7 +41,7 @@ async def test_actual_contact_writer_current_permissions(accounting_db, monkeypa
     policy_digest = current_near_tee_policy("text")[1]
     operation_id = "contact-guard:"+row.id
     await durable_job_repository.reserve_inference_cost(operation_id=operation_id, job_id=native["job_id"],
-        owner_id=native["owner"]["principal_id"], payload_digest="b"*64, policy_digest=policy_digest, runtime_path="strategist_agent",
+        owner_id=native["owner"]["principal_id"], payload_digest="b"*64, policy_digest=policy_digest, runtime_path="guardian_opportunity_assessment",
         profile_id=NEAR_TEE_TEXT_PROFILE_ID, priority=2,
         deadline_at=time.time()+60, owner=RUNNER, fencing_token=native["lease"]["fencing_token"])
     async with sessions() as db:

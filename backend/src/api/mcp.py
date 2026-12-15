@@ -348,6 +348,7 @@ async def test_server(name: str, request: Request):
         # seam may close while the handler resolves credentials.
         from src.runtime_plugins.external_adapters import require_http
         require_http()
+        client = None
         try:
             from smolagents import MCPClient
             params: dict = {"url": url, "transport": "streamable-http"}
@@ -356,7 +357,6 @@ async def test_server(name: str, request: Request):
             client = MCPClient(params, structured_output=False)
             tools = client.get_tools()
             tool_names = [t.name for t in tools]
-            client.disconnect()
             await log_integration_event(
                 integration_type="mcp_test",
                 name=name,
@@ -395,5 +395,13 @@ async def test_server(name: str, request: Request):
                 },
             )
             raise HTTPException(status_code=502, detail=f"Connection failed: {e}")
+        finally:
+            # #1026: a probe that failed after connecting still closes its client (as
+            # api/extensions.py does); a disconnect failure never replaces the result.
+            if client is not None:
+                try:
+                    client.disconnect()
+                except Exception:
+                    pass
     finally:
         reset_runtime_context(tokens)

@@ -14,6 +14,9 @@ from src.utils.background import track_task
 
 CAPABILITY = "guardian.opportunity-assess.v1"
 JOB_KIND = "guardian_opportunity_assess"
+# #1111: the assessment reads a public web snapshot (external, untrusted) and
+# runs on its own route, no longer on strategist_agent.
+ASSESSMENT_ROUTE = "guardian_opportunity_assessment"
 PREFIX = "artifacts/work-board/opportunities/"
 EVIDENCE_LIMIT = 16384
 SERVICE_ID = "guardian-opportunity"
@@ -175,7 +178,7 @@ async def admit_assessment(opportunity_id):
         "opportunity_id": row.id, "policy_revision": row.policy_revision,
         "source_digest": row.source_digest, "permissions": ["model_inference", "workspace_write"],
         "budget_grant_id": policy.grant_id}
-    cost_bound = effective_workload_policy("strategist_agent").max_cost_microusd
+    cost_bound = effective_workload_policy(ASSESSMENT_ROUTE).max_cost_microusd
     if cost_bound is not None:
         authority["budget_microusd"] = cost_bound
 
@@ -513,7 +516,7 @@ def assessment_context(row, goal, evidence):
     principal = TrustPrincipal(principal_id=SERVICE_PRINCIPAL, principal_type=PrincipalType.SERVICE,
         grants=(AuthorityGrant.MODEL_INFERENCE,), session_id=row.original_root_id,
         operator_session_id=row.original_root_id, job_id=row.job_id)
-    context = build_canonical_inference_context("strategist_agent", payload=messages, output_tokens=1024,
+    context = build_canonical_inference_context("guardian_opportunity_assessment", payload=messages, output_tokens=1024,
         timeout_seconds=remaining, principal=principal, session_id=row.original_root_id,
         job_id=row.job_id, request_id=f"opportunity:{row.id}", redaction_applied=True)
     context = replace(context, provenance=(
@@ -527,11 +530,12 @@ def assessment_context(row, goal, evidence):
 def assessment_route_block():
     """Why the assessment model step has no usable route, or None (#1159).
 
-    None when the NEAR TEE text slot serves ``strategist_agent`` (or in the
-    explicit legacy test mode); otherwise the shared inference-block reason.
+    None when the NEAR TEE text slot serves ``guardian_opportunity_assessment``
+    (or in the explicit legacy test mode); otherwise the shared inference-block
+    reason.
     """
     from src.model_fabric.near_tee_vertical import vertical_route_block
-    return vertical_route_block("strategist_agent")
+    return vertical_route_block(ASSESSMENT_ROUTE)
 
 
 async def _completion(row, goal, evidence, *, fence):
@@ -585,13 +589,13 @@ async def _completion(row, goal, evidence, *, fence):
             except NearTeeError as exc:
                 # Contact happened; nothing adopted.
                 raise OpportunityError(exc.code) from exc
-    profile_id = llm_runtime.resolve_runtime_profile(runtime_path="strategist_agent", profile=None)
+    profile_id = llm_runtime.resolve_runtime_profile(runtime_path=ASSESSMENT_ROUTE, profile=None)
     profile = llm_runtime._provider_profile(profile_id)
     if profile is None:
         raise OpportunityError("profile_unavailable")
     api_key = "" if profile.keyless else profile.api_key
     target = {"profile": profile_id, "model_id": llm_runtime._resolved_primary_model_id(
-        runtime_path="strategist_agent", profile=profile_id), "api_base": llm_runtime._profile_api_base(profile_id),
+        runtime_path=ASSESSMENT_ROUTE, profile=profile_id), "api_base": llm_runtime._profile_api_base(profile_id),
         "api_key": api_key, "source": "primary", "options": llm_runtime._profile_options(profile_id)}
     body = finalized_openai_compatible_body(model_id=target["model_id"], messages=messages,
         options=target["options"], temperature=0, max_tokens=1024, stream=False,

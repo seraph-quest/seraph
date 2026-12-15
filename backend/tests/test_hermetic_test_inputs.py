@@ -20,7 +20,10 @@ from config.settings import (
     settings,
 )
 import conftest as root_conftest
-from tests.conftest import CAPABILITY_SEAM_MODULES, TABLE_MODEL_MODULES, restore_settings, snapshot_settings
+from tests.conftest import CAPABILITY_SEAM_MODULES, TABLE_MODEL_MODULES
+from tests.support.settings_isolation import restore_settings, snapshot_settings
+
+pytest_plugins = ["pytester"]
 
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
 
@@ -167,35 +170,77 @@ def test_ambient_settings_strip_covers_every_field_except_the_allowlist():
 
 _LEAK_SENTINEL = 987.5
 
+# Two tests that run in order in a pytester subprocess: the first assigns the
+# shared settings directly, without cleanup; the second must see the pre-test
+# values. The leak happens only in that child process, never in this one.
+LEAKY_SETTINGS = f'''
+from config.settings import settings
 
-@pytest.mark.parametrize("phase", ["leak", "observe"])
-def test_direct_settings_assignment_does_not_leak(phase):
-    # Parametrized cases run in order: the first assigns without cleanup,
-    # the second must see the pre-test value restored.
-    if phase == "leak":
-        assert settings.agent_chat_timeout != _LEAK_SENTINEL
-        settings.agent_chat_timeout = _LEAK_SENTINEL
-        settings.repo_sandbox.max_files = -1
-    else:
-        assert settings.agent_chat_timeout != _LEAK_SENTINEL
-        assert settings.repo_sandbox.max_files != -1
+SENTINEL = {_LEAK_SENTINEL!r}
+BEFORE_FIELDS_SET = set(settings.model_fields_set)
+
+
+def test_leak():
+    assert settings.agent_chat_timeout != SENTINEL
+    assert settings.repo_sandbox.max_files != -1
+    settings.agent_chat_timeout = SENTINEL
+    settings.repo_sandbox.max_files = -1
+
+
+def test_observe():
+    assert settings.agent_chat_timeout != SENTINEL
+    assert settings.repo_sandbox.max_files != -1
+    assert set(settings.model_fields_set) == BEFORE_FIELDS_SET
+'''
+
+
+def _run_leaky_settings(pytester: pytest.Pytester, monkeypatch, *plugins: str):
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join([str(BACKEND_ROOT), os.environ.get("PYTHONPATH", "")]))
+    pytester.makepyfile(test_subject=LEAKY_SETTINGS)
+    arguments = ["-p", "no:cacheprovider", "-p", "no:randomly", "-q", "-rA"]
+    for plugin in plugins:
+        arguments += ["-p", plugin]
+    return pytester.runpytest_subprocess(*arguments)
+
+
+def test_direct_settings_assignment_does_not_leak(pytester, monkeypatch):
+    result = _run_leaky_settings(pytester, monkeypatch, "tests.support.settings_isolation")
+    result.assert_outcomes(passed=2)
+
+
+def test_direct_settings_assignment_leaks_without_the_isolation_plugin(pytester, monkeypatch):
+    # The control: without the plugin the same assignment does reach the next
+    # test, so the passing run above is the plugin's doing.
+    result = _run_leaky_settings(pytester, monkeypatch)
+    result.assert_outcomes(passed=1, failed=1)
+    result.stdout.fnmatch_lines(["PASSED test_subject.py::test_leak"])
+    result.stdout.fnmatch_lines(["FAILED test_subject.py::test_observe*"])
+
+
+def test_suite_registers_the_settings_isolation_plugin(pytestconfig):
+    # The leak tests above load the plugin themselves, so this pins that the real suite loads it too.
+    from tests.support import settings_isolation
+    assert pytestconfig.pluginmanager.get_plugin("seraph-settings-isolation") is settings_isolation
 
 
 def test_restore_undoes_direct_and_nested_settings_changes():
-    # Order-independent check of the helpers the teardown hook calls.
-    before_timeout = settings.agent_chat_timeout
-    before_max_files = settings.repo_sandbox.max_files
-    before_fields_set = set(settings.model_fields_set)
-    snapshot = snapshot_settings()
+    # Order-independent check of the helpers the teardown hook calls, run on a
+    # private Settings instance so the shared settings object is never changed.
+    subject = Settings()
+    before_timeout = subject.agent_chat_timeout
+    before_max_files = subject.repo_sandbox.max_files
+    before_fields_set = set(subject.model_fields_set)
+    snapshot = snapshot_settings(subject)
+    subject.agent_chat_timeout = _LEAK_SENTINEL
+    subject.repo_sandbox.max_files = -1
+    subject.__dict__["not_a_field"] = 1
     # The assignment also marks the field as explicitly set, which boot reads (#1337).
-    settings.agent_chat_timeout = _LEAK_SENTINEL
-    settings.repo_sandbox.max_files = -1
-    settings.__dict__["not_a_field"] = 1
-    restore_settings(snapshot)
-    assert settings.agent_chat_timeout == before_timeout
-    assert settings.repo_sandbox.max_files == before_max_files
-    assert "not_a_field" not in settings.__dict__
-    assert set(settings.model_fields_set) == before_fields_set
+    assert "agent_chat_timeout" in subject.model_fields_set
+    restore_settings(snapshot, subject)
+    assert subject.agent_chat_timeout == before_timeout
+    assert subject.repo_sandbox.max_files == before_max_files
+    assert "not_a_field" not in subject.__dict__
+    assert set(subject.model_fields_set) == before_fields_set
 
 
 def _table_model_modules_in_src() -> set[str]:

@@ -35,6 +35,8 @@ TASK_JOB_KIND = "runtime_service_task_v1"
 SUPPORTED_METHODS = frozenset({
     "authority.resolve", "goals.read", "tasks.admit", "tasks.inspect", "tasks.checkpoint", "tasks.cancel",
     "capabilities.list", "capabilities.describe", "connections.inspect", "memory.retrieve",
+    # #1064 S1: the operator-admitted canonical tombstone (memory_mutations.py).
+    "memory.forget",
     "artifacts.stage", "artifacts.adopt", "artifacts.read", "audit.append",
     # #1018 governed executors (CapabilityExecutionHost, model fabric + shared broker).
     "capabilities.invoke", "inference.request", "connections.invokeBoundAdapter"})
@@ -43,7 +45,6 @@ BLOCKED_METHODS = MappingProxyType({
     "tasks.settle": "native_settlement_python_owner_only",
     "memory.propose": "native_memory_mutation_deferred",
     "memory.applyReviewed": "native_memory_mutation_deferred",
-    "memory.forget": "native_memory_mutation_deferred",
     # Cordis owns research planning/execution (#1008); Python originates these
     # calls and never serves them as callbacks.
     "research.buildPlan": "native_research_plan_not_bound",
@@ -63,6 +64,9 @@ BLOCKED_METHODS = MappingProxyType({
     "scheduler.dispatchDue": "native_scheduler_not_bound",
     "source-extraction.extract": "native_research_execution_not_bound",
 })
+# Operator-admitted memory mutations, served by memory_mutations.py (#1064).
+MEMORY_MUTATION_METHODS = frozenset({"memory.forget"})
+assert MEMORY_MUTATION_METHODS <= SUPPORTED_METHODS
 assert SUPPORTED_METHODS | set(BLOCKED_METHODS) == set(METHOD_DOMAINS)
 assert not SUPPORTED_METHODS & set(BLOCKED_METHODS)
 
@@ -464,6 +468,10 @@ class NativeServiceDispatcher:
                 # Any provider this method depends on that is degraded or failed, or a
                 # Cordis-owned facade without this boot's activation (#1024), blocks typed.
                 return blocked(unavailable)
+            if scope.binding.native_branch == "base" and method in MEMORY_MUTATION_METHODS:
+                # #1064: operator-admitted memory mutations have their own owner.
+                from .memory_mutations import dispatch_memory_mutation
+                return await dispatch_memory_mutation(self, frame, payload, scope)
             if scope.binding.native_branch == "governed":
                 from .governed_services import dispatch_governed
                 return await dispatch_governed(self, frame, payload, scope)

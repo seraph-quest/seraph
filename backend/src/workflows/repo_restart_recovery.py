@@ -383,7 +383,9 @@ def _facts_from(service, job_id: str, journal: dict[str, Any], registration: dic
         identity = None if registration is None else registration["ready"].get("directory_identity")
         marker = dispatch_marker_state(directory_path, admission, directory_identity=identity)
     isolated = admission is not None and type(admission.get("isolation")) is dict
-    completion, completion_error, outcome = ("absent", None, None)
+    completion: Completion = "absent"
+    completion_error: str | None = None
+    outcome: str | None = None
     if iteration_id is not None:
         completion, completion_error, outcome = _completion_facts(directory_path, registration, admission)
     producer: Producer = "not_observed"
@@ -411,19 +413,22 @@ async def record_boot_orphans(service) -> frozenset[str]:
     every projection then behaves exactly as before.
     """
     from sqlalchemy import select
+    from sqlmodel import col
     from src.db.models import WorkflowRunState
     if getattr(service, "_restart_orphans", None) is not None:
         raise RuntimeError("repository_restart_orphans_already_recorded")
     if service._iterative_process_callbacks or service._iterative_lanes or service._iterative_model_callbacks:
         raise RuntimeError("repository_restart_orphans_after_launch")
     orphans = set()
-    after = 0
+    # ``id`` is a TEXT column of uuid hex; "" is below every id, so the first
+    # page starts above all rows exactly as the old integer sentinel did.
+    after: str = ""
     async with service.session_factory() as db:
         while True:
             roots = list((await db.execute(select(WorkflowRunState).where(
-                WorkflowRunState.job_kind == ROOT_KIND,
-                WorkflowRunState.idempotency_scope == ROOT_SCOPE,
-                WorkflowRunState.id > after).order_by(WorkflowRunState.id).limit(64))).scalars())
+                col(WorkflowRunState.job_kind) == ROOT_KIND,
+                col(WorkflowRunState.idempotency_scope) == ROOT_SCOPE,
+                col(WorkflowRunState.id) > after).order_by(WorkflowRunState.id).limit(64))).scalars())
             if not roots:
                 break
             for root in roots:

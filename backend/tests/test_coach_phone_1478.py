@@ -559,6 +559,7 @@ async def test_a_phone_turns_authority_survives_the_login_ending_only_with_its_p
     coach_owners, monkeypatch, tmp_path,
 ):
     """M1: every native step rechecks the phone proof the turn's declared authority carries."""
+    from dataclasses import replace
     from types import SimpleNamespace
 
     from fastapi import HTTPException
@@ -603,8 +604,9 @@ async def test_a_phone_turns_authority_survives_the_login_ending_only_with_its_p
             with pytest.raises(AuthFailure):
                 await _current_root(db, operator)
         assert await _token_bound(admitted) is admitted
+        # A browser (WebSocket-shaped, no bearer hash) operator on the ended login is refused.
         with pytest.raises(TurnBlocked, match="native_original_root_inactive"):
-            await _token_bound(operator)
+            await _token_bound(replace(operator, _token_hash=None))
         # A phone operator can never manage phone pairings, even past the route list.
         request = SimpleNamespace(state=SimpleNamespace(operator=admitted))
         with pytest.raises(HTTPException) as denied:

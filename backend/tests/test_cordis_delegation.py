@@ -7,6 +7,7 @@ models; sockets and DNS are denied, so no provider is contacted.
 """
 from __future__ import annotations
 
+from tests.support.composition import set_delegation_default
 import asyncio
 from contextlib import asynccontextmanager
 from datetime import timedelta
@@ -90,7 +91,7 @@ async def delegation_host(jobs):
 @pytest.fixture
 def delegating(monkeypatch):
     from config.settings import settings
-    monkeypatch.setattr(settings, "use_delegation", True)
+    set_delegation_default(monkeypatch, True)
     monkeypatch.setattr(settings, "orchestrator_max_steps", 10)
     deny_sockets(monkeypatch)
 
@@ -326,7 +327,7 @@ async def test_delegation_turns_need_the_delegation_owner_on_cordis(accounting_d
         await transition_domain(DELEGATION, "legacy", host=host, actor="operator:test")
         status = await chat_runtime_status(host)
         assert (status["loop"], status["reason"]) == ("blocked", "delegation_owner_not_ready")
-        assert "use_delegation" in status["recovery"]
+        assert "seraph.delegation.v1#enabled" in status["recovery"] and "USE_DELEGATION is retired" in status["recovery"]
         with pytest.raises(TurnBlocked) as refused:
             await _turn(host, jobs)
         assert refused.value.reason_code == "delegation_owner_not_ready"

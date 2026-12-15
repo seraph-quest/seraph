@@ -4,6 +4,7 @@ Only the fixture origin's DNS and final HTTP transport are simulated. The MCP
 handshake, advertisement, guarded session, typed registry, approval wrapper,
 CPU concatenation, filesystem effects and readbacks remain their actual owners.
 """
+from tests.support.composition import set_delegation_default
 from tests.general_task_method_lifecycle import native_admission_lifecycle
 import asyncio
 from contextlib import asynccontextmanager
@@ -160,7 +161,6 @@ async def test_genuine_mcp_protocol_consumes_actual_workspace_bodies(task_runtim
 
 
 async def charged_parent(task_runtime, monkeypatch, registry, mcp_descriptor):
-    from config.settings import settings
     from src.work_board.contracts import GeneralTaskCreate, GeneralTaskInput, PlanSpec, TaskLimits, WorkBoardOwner, WorkBoardActionRequest
     from src.work_board.general_task import GeneralTaskService
     from src.work_board.dispatcher import WorkBoardDispatcher
@@ -168,7 +168,7 @@ async def charged_parent(task_runtime, monkeypatch, registry, mcp_descriptor):
     from tests.test_work_board_m6_provider_free_journey import OWNER, SESSION
 
     sessions, workspace = task_runtime
-    monkeypatch.setattr(settings, "use_delegation", True)
+    set_delegation_default(monkeypatch, True)
     owner = WorkBoardOwner(principal_id=OWNER, session_id=SESSION)
     service = GeneralTaskService(registry)
     service.start()

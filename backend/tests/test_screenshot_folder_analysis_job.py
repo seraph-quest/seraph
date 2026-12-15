@@ -278,7 +278,6 @@ async def test_screenshot_folder_analysis_job_drains_pending_backlog_with_bounde
         "src.scheduler.jobs.screenshot_folder_analysis.log_scheduler_job_event",
         fake_log_scheduler_job_event,
     )
-    monkeypatch.setattr("src.scheduler.jobs.screenshot_folder_analysis.settings.screenshot_folder_ingest_enabled", True)
     monkeypatch.setattr("src.scheduler.jobs.screenshot_folder_analysis.settings.screenshot_folder_analysis_limit", 999)
     monkeypatch.setattr(
         "src.scheduler.jobs.screenshot_folder_analysis.settings.screenshot_folder_analysis_concurrency",
@@ -337,7 +336,6 @@ async def test_screenshot_folder_analysis_timeout_releases_scheduler_slot(monkey
         fake_log_scheduler_job_event,
     )
     monkeypatch.setattr("src.scheduler.jobs.screenshot_folder_analysis._analysis_job_timeout_seconds", lambda **_: 0.01)
-    monkeypatch.setattr("src.scheduler.jobs.screenshot_folder_analysis.settings.screenshot_folder_ingest_enabled", True)
 
     await asyncio.wait_for(run_screenshot_folder_analysis(), timeout=0.2)
     await asyncio.wait_for(cancel_seen.wait(), timeout=0.2)
@@ -376,7 +374,6 @@ async def test_screenshot_folder_analysis_job_skips_when_vlm_has_no_capacity(mon
         "src.scheduler.jobs.screenshot_folder_analysis.log_scheduler_job_event",
         fake_log_scheduler_job_event,
     )
-    monkeypatch.setattr("src.scheduler.jobs.screenshot_folder_analysis.settings.screenshot_folder_ingest_enabled", True)
 
     await run_screenshot_folder_analysis()
 
@@ -449,7 +446,6 @@ async def test_screenshot_folder_analysis_job_reports_degraded_backlog(monkeypat
         "src.scheduler.jobs.screenshot_folder_analysis.log_scheduler_job_event",
         fake_log_scheduler_job_event,
     )
-    monkeypatch.setattr("src.scheduler.jobs.screenshot_folder_analysis.settings.screenshot_folder_ingest_enabled", True)
     monkeypatch.setattr("src.scheduler.jobs.screenshot_folder_analysis.settings.screenshot_folder_analysis_limit", 1)
     monkeypatch.setattr("src.scheduler.jobs.screenshot_folder_analysis.settings.screenshot_folder_analysis_concurrency", 1)
 
@@ -489,7 +485,6 @@ async def test_screenshot_folder_analysis_job_times_out_stuck_analysis(monkeypat
         "src.scheduler.jobs.screenshot_folder_analysis.log_scheduler_job_event",
         fake_log_scheduler_job_event,
     )
-    monkeypatch.setattr("src.scheduler.jobs.screenshot_folder_analysis.settings.screenshot_folder_ingest_enabled", True)
     monkeypatch.setattr("src.scheduler.jobs.screenshot_folder_analysis.settings.screenshot_folder_analysis_concurrency", 2)
     monkeypatch.setattr(
         "src.scheduler.jobs.screenshot_folder_analysis.settings.screenshot_folder_analysis_job_timeout_seconds",

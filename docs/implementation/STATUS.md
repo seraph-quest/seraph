@@ -327,7 +327,7 @@ Verified with offline backend route tests and frontend component tests.
   cockpit, with no fallback. An operator-owned memory flush whose Root was
   revoked (the operator logged out) is a skipped flush, not a guardian block,
   and sends no notification (#1140).
-- **Delegation (#1020, part 2):** with `use_delegation`, each specialist runs as
+- **Delegation (#1020, part 2):** with the `seraph.delegation.v1#enabled` row on, each specialist runs as
   a durable child turn of the chat turn. It has the same Root, its own reviewed
   preset, depth 1, at most 4 children per turn and the parent's deadline less
   its settlement window. Its receipts are derived into the parent's, and
@@ -538,21 +538,18 @@ Partial because:
   `seraph-coach.v1` (#1471); trust and core bundles are always the one reviewed
   `profile.json`;
 - no catalogued row adds a reviewed alternative provider (such rows are refused
-  `patch_provider_unreviewed`);
-- only the scheduler row's env base layer is retired; the other four flags are
-  deprecated (still honoured, logged and audited at boot) and each removal is
-  its own issue ([#1338](https://github.com/seraph-quest/seraph/issues/1338) to
-  [#1341](https://github.com/seraph-quest/seraph/issues/1341)).
+  `patch_provider_unreviewed`).
 
 **Composition env flags** from
 [#1206](https://github.com/seraph-quest/seraph/issues/1206) (A3.3 slice 3) are
-**Partial**. Every composition flag is a catalogued patch row with a typed
-schema and a removal issue: the scheduler row (its env flag is retired, #1337),
-`USE_DELEGATION`, and the disable-only `SCREENSHOT_FOLDER_INGEST_ENABLED`,
-`SCREENSHOT_OBSERVATION_DIGEST_ENABLED` and `END_OF_DAY_REPORT_ENABLED` (a patch
-can turn them off, never on). Each row's readers use the effective
-value, so a patch row changes the actual jobs, delegation and settings payload,
-and an install without a patch file behaves exactly as its environment says.
+**Shipped**. Every composition flag is a catalogued patch row with a typed
+schema and a removal issue, and every one of those env flags is now retired:
+`SCHEDULER_ENABLED` (#1337), `USE_DELEGATION` (#1338), and the disable-only
+`SCREENSHOT_FOLDER_INGEST_ENABLED` (#1339), `SCREENSHOT_OBSERVATION_DIGEST_ENABLED`
+(#1340) and `END_OF_DAY_REPORT_ENABLED` (#1341) (a patch can turn those three
+off, never on). Each row's readers use only the effective row value (the last
+patch layer, else the row default), so a patch row changes the actual jobs,
+delegation and settings payload, and no environment value is read.
 Every other boolean setting, launcher flag (`DAEMON_ENABLED`, `PROXY_ENABLED`),
 direct environment read in `backend/src` and screen-analysis selector is a
 classified security switch that stays an environment setting, a classified
@@ -560,14 +557,14 @@ non-flag read (credential, path, platform, server process), or a diagnostic. A
 guard test fails on an unclassified name; string selectors stay review-only. The env base layer has a removal path (supported, deprecated, retired).
 A retired flag that would change behaviour refuses boot with the row to add,
 instead of being dropped silently. The composition dump shows the row
-catalogue and each row's env source. The scheduler row's env base layer is
-retired ([#1337](https://github.com/seraph-quest/seraph/issues/1337)): a
-default value is ignored and audited `composition_env_flag_ignored`, and a
-non-default value with no patch row refuses boot with `env_flag_retired`. The
-other four flags are deprecated
-([#1338](https://github.com/seraph-quest/seraph/issues/1338) to
-[#1341](https://github.com/seraph-quest/seraph/issues/1341)). Partial because
-those four are not retired yet.
+catalogue and each row's env source. Every row's env base layer is retired
+([#1337](https://github.com/seraph-quest/seraph/issues/1337),
+[#1338](https://github.com/seraph-quest/seraph/issues/1338) to
+[#1341](https://github.com/seraph-quest/seraph/issues/1341)): a default value is
+ignored and audited `composition_env_flag_ignored`, and a non-default value with
+no patch row refuses boot with `env_flag_retired` and recovery text that gives
+the exact row and patch-file document to write. The deprecated stage stays in
+the mechanism for a future flag.
 
 See the
 [guide section](./12-current-app-guide.md#bundles-named-profiles-and-the-patch-layer-1204).

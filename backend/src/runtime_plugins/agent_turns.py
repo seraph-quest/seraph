@@ -86,9 +86,9 @@ TURN_BLOCKED_MESSAGES = {
     "agent_turn_profile_changed": "Chat settings changed while this turn started. Send the message again.",
     "delegation_owner_not_ready": ("Delegation needs the seraph.delegation.v1 owner on Cordis. Cut it over in "
                                    "Settings (it needs the agent-presets and agent-loop owners on Cordis first), "
-                                   "turn off use_delegation (USE_DELEGATION or the seraph.delegation.v1#enabled "
-                                   "patch row) to "
-                                   "chat without specialists, or, for legacy "
+                                   "turn delegation off (remove the seraph.delegation.v1#enabled patch row from "
+                                   "<workspace>/composition.patch.json and restart; USE_DELEGATION is retired, "
+                                   "#1338) to chat without specialists, or, for legacy "
                                    "specialists, roll chat (seraph.agent-loop.v1) back to the legacy loop "
                                    "(only until the legacy owner retirement, #1211)."),
     "delegation_composition_drift": ("The running Cordis build is not the one the seraph.delegation.v1 owner row "
@@ -237,9 +237,8 @@ async def chat_runtime_status(host=None) -> dict:
         return {"loop": LOOP_NAMES["blocked"], "route": "chat_agent", "owner_epoch": row.epoch, "owner_kind": "cordis",
                 "reason": "agent_loop_composition_drift",
                 "recovery": drift_recovery()}
-    from config.settings import settings
     from .profiles import delegation_enabled
-    if delegation_enabled(settings.use_delegation) and _delegation_denial(rows, host) is not None:
+    if delegation_enabled() and _delegation_denial(rows, host) is not None:
         # Specialists run as durable child turns under their own owner row (#1020 PR2).
         reason = _delegation_denial(rows, host)
         return {"loop": LOOP_NAMES["blocked"], "route": "chat_agent", "owner_epoch": row.epoch, "owner_kind": "cordis",
@@ -561,7 +560,6 @@ class CordisTurn:
 
         A replayed ingress returns ``(None, True)``: the original turn is never re-run.
         """
-        from config.settings import settings
         from src.auth.ownership import _current_root
         from src.auth.service import authenticate_principal
         from src.db.engine import get_session
@@ -584,7 +582,7 @@ class CordisTurn:
         from src.agent.presets import PROFILE_PRESETS, preset_max_steps
         # With delegation on, the chat agent is the orchestrator (#1020 PR2): its own preset.
         from .profiles import delegation_enabled
-        delegating = profile == "agent" and delegation_enabled(settings.use_delegation)
+        delegating = profile == "agent" and delegation_enabled()
         coach = profile == "coach"
         if coach:
             from src.coach.preset import MAX_STEPS, PRESET_ID

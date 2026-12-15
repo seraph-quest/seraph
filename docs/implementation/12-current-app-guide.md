@@ -808,7 +808,7 @@ workspace maintenance fence, and chat stays blocked until then. After the fenced
 (`ready -> draining -> blocked` at a higher epoch with owner `cordis` -> `ready`
 on the running child's boot proof) every chat ingress runs through the Cordis
 agent loop; a Cordis owner that is not ready, a host that is not admitting, or
-`use_delegation=true` without a ready Cordis delegation owner
+the `seraph.delegation.v1#enabled` row on without a ready Cordis delegation owner
 (`delegation_owner_not_ready`, #1020 part 2) blocks chat visibly with the exact
 fix and never falls back to legacy. Rollback is another higher epoch, until the
 [legacy owner retirement](#legacy-owner-retirement-1211) removes legacy as a target.
@@ -1042,7 +1042,8 @@ beside the transport-level dispatch inventory and does not replace it.
 
 ### Cordis orchestrator and delegated specialists (#1020, part 2)
 
-With `use_delegation` on, the chat agent is the orchestrator. On the Cordis
+With delegation on (the `seraph.delegation.v1#enabled` patch row; `USE_DELEGATION`
+is retired, #1338), the chat agent is the orchestrator. On the Cordis
 loop it runs under the reviewed `chat.orchestrator` preset, and its only tools
 are the specialists.
 
@@ -1688,15 +1689,14 @@ catalogues:
   | Row | Env base layer | Values | Default | Env stage | Removal |
   | --- | --- | --- | --- | --- | --- |
   | `seraph.scheduler.v1#enabled` | none (retired, #1337) | `false`, `true` | `true` | retired | #1337 |
-  | `seraph.delegation.v1#enabled` | `USE_DELEGATION` | `false`, `true` | `false` | deprecated | #1338 |
-  | `seraph.scheduler.v1#screenshot_folder_ingest` | `SCREENSHOT_FOLDER_INGEST_ENABLED` | `false` only | `true` | deprecated | #1339 |
-  | `seraph.scheduler.v1#screenshot_observation_digest` | `SCREENSHOT_OBSERVATION_DIGEST_ENABLED` | `false` only | `true` | deprecated | #1340 |
-  | `seraph.scheduler.v1#end_of_day_report` | `END_OF_DAY_REPORT_ENABLED` | `false` only | `true` | deprecated | #1341 |
+  | `seraph.delegation.v1#enabled` | none (`USE_DELEGATION` retired, #1338) | `false`, `true` | `false` | retired | #1338 |
+  | `seraph.scheduler.v1#screenshot_folder_ingest` | none (`SCREENSHOT_FOLDER_INGEST_ENABLED` retired, #1339) | `false` only | `true` | retired | #1339 |
+  | `seraph.scheduler.v1#screenshot_observation_digest` | none (`SCREENSHOT_OBSERVATION_DIGEST_ENABLED` retired, #1340) | `false` only | `true` | retired | #1340 |
+  | `seraph.scheduler.v1#end_of_day_report` | none (`END_OF_DAY_REPORT_ENABLED` retired, #1341) | `false` only | `true` | retired | #1341 |
 
   The two screenshot rows and the end-of-day report row are disable-only: they
   start observation, a screen-derived prompt or a screen-derived report, so a
-  patch may turn them off but never on, and never restores an operator's
-  `false` (ADR-036 §6). The screenshot-folder row gates both the ingest and the
+  patch may turn them off but never on (ADR-036 §6). The screenshot-folder row gates both the ingest and the
   analysis job.
 
 **Boot order.** The lifespan calls `boot_profile()` before the provider worker
@@ -1756,11 +1756,10 @@ id from the file is `redacted`.
 **Effective values.** Each row's reader (`scheduler_enabled()`,
 `delegation_enabled()`, `screenshot_folder_ingest_enabled()`,
 `screenshot_observation_digest_enabled()`, `end_of_day_report_enabled()`)
-returns the last patch layer's value, or the live environment setting when no
-layer set it, except for a retired row, whose catalogue default applies (the
-scheduler row, #1337). With no patch file an install behaves as its
-environment says for every row that is not retired; boot refuses a retired
-flag whose value would change. The readers are:
+returns the last patch layer's value, or the row's catalogue default when no
+layer set it. Every row is retired (#1337, #1338 to #1341), so no reader reads
+an environment value; boot refuses a retired flag whose value would change. The
+readers are:
 - scheduler: the engine (`init_scheduler`), the runtime lifecycle's scheduler
   domain, the background-inference status and the programme digest gate;
 - delegation: the agent factory, the `delegate_task` tool, the native tool
@@ -1772,8 +1771,9 @@ flag whose value would change. The readers are:
 - end-of-day report: the report job and `/api/settings/screen-analysis`
   `reports.enabled`.
 
-The settings payload also names each row in `control_row`, beside the existing
-`control_env`.
+The settings payload names each row in `control_row`; `control_env` no longer
+names the retired `SCREENSHOT_FOLDER_INGEST_ENABLED` or
+`END_OF_DAY_REPORT_ENABLED`, only the settings that are still env settings.
 
 **Removal path for the env base layer (#1206).** Each row's `env_stage` is
 one of:
@@ -1782,18 +1782,24 @@ one of:
   sets the flag logs a warning naming the row and writes one
   `composition_env_flag_deprecated` audit event (also when a patch row overrides
   it: "deprecated; overridden by patch row …"). The row's stage, not where its
-  value came from, chooses the event. `USE_DELEGATION`,
-  `SCREENSHOT_FOLDER_INGEST_ENABLED`, `SCREENSHOT_OBSERVATION_DIGEST_ENABLED`
-  and `END_OF_DAY_REPORT_ENABLED` are deprecated (#1338 to #1341); each can be
-  retired no earlier than the release after the first release that ships it
-  deprecated;
+  value came from, chooses the event. A flag can be retired no earlier than
+  the release after the first release that ships it deprecated. No row is
+  deprecated now; `USE_DELEGATION`, `SCREENSHOT_FOLDER_INGEST_ENABLED`,
+  `SCREENSHOT_OBSERVATION_DIGEST_ENABLED` and `END_OF_DAY_REPORT_ENABLED` were
+  deprecated in v2026.12.2 (#1434) and are retired now;
 - `retired`: the flag is no longer read. A value still set to the default is
   ignored, as is any value a patch row covers (audited
   `composition_env_flag_ignored`). A non-default value with no patch row refuses
-  boot with `env_flag_retired`, and the logged fix names the row to add. The
-  scheduler row is retired (#1337): only the `seraph.scheduler.v1#enabled` row
-  in `<workspace>/composition.patch.json` turns the scheduler off. The
-  inventory lists the old flag as `removed` so a stale value is still handled.
+  boot with `env_flag_retired`. The logged fix gives the exact row to add (the
+  row's non-default value), the whole patch-file document for a new file, and
+  what deleting the flag alone would turn back on or off. Every row is retired:
+  the scheduler (#1337), delegation (#1338), screenshot-folder ingest (#1339),
+  the screenshot digest (#1340) and the end-of-day report (#1341). Only a row in
+  `<workspace>/composition.patch.json` changes them: for example
+  `{"id": "seraph.delegation.v1#enabled", "value": true}` turns delegation on and
+  `{"id": "seraph.scheduler.v1#end_of_day_report", "value": false}` turns the
+  report off. The inventory lists each old flag as `removed` so a stale value is
+  still handled.
 
 "Set" means the environment or the env file supplies the flag (pydantic's
 `model_fields_set`); a default never counts. The audit step runs in the
@@ -2692,7 +2698,7 @@ written:
 | Adapter | Consent source | Inactive reasons |
 | --- | --- | --- |
 | `daemon_ingest` | the paired-edge pairing of the native daemon (extension state) | `adapter_consent_missing`, `_revoked`, `_expired` |
-| `screenshot_folder` | the effective `seraph.scheduler.v1#screenshot_folder_ingest` row (`SCREENSHOT_FOLDER_INGEST_ENABLED`, disable-only); **on by default**, so its "consent" is a default-on toggle the operator can turn off | `adapter_consent_disabled` |
+| `screenshot_folder` | the effective `seraph.scheduler.v1#screenshot_folder_ingest` row (disable-only; `SCREENSHOT_FOLDER_INGEST_ENABLED` is retired, #1339); **on by default**, so its "consent" is a default-on toggle the operator can turn off | `adapter_consent_disabled` |
 | `telegram` | the Telegram pairing and its `telegram_transit` consent, as the transport reports them | `adapter_consent_missing`, `_revoked`, `_expired` |
 
 Every source is durable, so a revocation keeps the adapter inactive across a

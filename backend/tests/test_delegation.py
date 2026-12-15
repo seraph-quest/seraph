@@ -1,8 +1,8 @@
 """Tests for the delegation architecture feature flag and orchestrator."""
 
+from tests.support.composition import delegation_default
 from unittest.mock import MagicMock, patch
 
-from config.settings import settings
 from src.agent.factory import build_agent, create_orchestrator
 from src.api.ws import _format_tool_step
 
@@ -11,7 +11,7 @@ class TestFeatureFlag:
     @patch("src.agent.factory.create_agent")
     def test_flag_off_calls_create_agent(self, mock_create):
         mock_create.return_value = MagicMock()
-        with patch.object(settings, "use_delegation", False):
+        with delegation_default(False):
             agent = build_agent(soul_context="test soul")
         mock_create.assert_called_once_with("", "test soul", "", "")
         assert agent is mock_create.return_value
@@ -19,7 +19,7 @@ class TestFeatureFlag:
     @patch("src.agent.factory.create_orchestrator")
     def test_flag_on_calls_create_orchestrator(self, mock_create_orch):
         mock_create_orch.return_value = MagicMock()
-        with patch.object(settings, "use_delegation", True):
+        with delegation_default(True):
             agent = build_agent(soul_context="test soul")
         mock_create_orch.assert_called_once_with("", "test soul", "", "")
         assert agent is mock_create_orch.return_value

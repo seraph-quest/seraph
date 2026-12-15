@@ -301,7 +301,7 @@ def init_scheduler(*, retention_only: bool = False) -> AsyncIOScheduler | None:
             "id": "screenshot_folder_ingest",
             "name": "Screenshot folder image ingest",
             "next_run_time": _startup_next_run(
-                screenshot_folder_ingest_enabled(settings.screenshot_folder_ingest_enabled)),
+                screenshot_folder_ingest_enabled()),
             "misfire_grace_time": 120,
         },
         {
@@ -312,7 +312,7 @@ def init_scheduler(*, retention_only: bool = False) -> AsyncIOScheduler | None:
             "id": "screenshot_folder_analysis",
             "name": "Screenshot folder semantic analysis",
             "next_run_time": _startup_next_run(
-                screenshot_folder_ingest_enabled(settings.screenshot_folder_ingest_enabled), delay_seconds=10),
+                screenshot_folder_ingest_enabled(), delay_seconds=10),
             "misfire_grace_time": 120,
         },
         {
@@ -323,7 +323,7 @@ def init_scheduler(*, retention_only: bool = False) -> AsyncIOScheduler | None:
             "id": "screenshot_observation_digest",
             "name": "Screenshot observation digest",
             "next_run_time": _startup_next_run(
-                screenshot_observation_digest_enabled(settings.screenshot_observation_digest_enabled)),
+                screenshot_observation_digest_enabled()),
             "misfire_grace_time": 120,
         },
         {

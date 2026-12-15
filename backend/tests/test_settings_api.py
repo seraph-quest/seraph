@@ -462,7 +462,6 @@ async def test_repo_sandbox_settings_loader_rejects_corruption_and_symlink(clien
 async def test_artifact_storage_settings_exposes_safe_operator_posture(client, tmp_path, monkeypatch):
     with (
         patch.object(settings, "report_archive_dir", str(tmp_path / "reports")),
-        patch.object(settings, "end_of_day_report_enabled", True),
         patch.object(settings, "end_of_day_report_hour", 21),
         patch.object(settings, "end_of_day_report_llm_enabled", False),
         patch.object(settings, "email_reports_enabled", True),
@@ -865,8 +864,7 @@ async def test_artifact_storage_exposes_screenshot_folder_status(client, async_d
             )
         )
 
-    with patch.object(settings, "screenshot_folder_ingest_enabled", True):
-        resp = await client.get("/api/settings/artifact-storage")
+    resp = await client.get("/api/settings/artifact-storage")
 
     assert resp.status_code == 200
     data = resp.json()
@@ -905,7 +903,10 @@ async def test_artifact_storage_exposes_screenshot_folder_status(client, async_d
     assert data["screenshot_folder"]["auto_ingest_interval_min"] == settings.screenshot_folder_ingest_interval_min
     assert data["screenshot_folder"]["auto_ingest_limit"] == settings.screenshot_folder_ingest_limit
     assert data["screenshot_folder"]["control_env"]["path"] == "SERAPH_SCREENSHOT_FOLDER"
-    assert data["screenshot_folder"]["control_env"]["auto_ingest_enabled"] == "SCREENSHOT_FOLDER_INGEST_ENABLED"
+    # SCREENSHOT_FOLDER_INGEST_ENABLED is retired (#1339): the patch row is the control, not the env flag.
+    assert "auto_ingest_enabled" not in data["screenshot_folder"]["control_env"]
+    assert data["screenshot_folder"]["control_row"] == {
+        "auto_ingest_enabled": "seraph.scheduler.v1#screenshot_folder_ingest"}
     assert data["screenshot_folder"]["exists"] is True
     assert data["screenshot_folder"]["readable"] is True
     assert data["screenshot_folder"]["scan_endpoint"] == "/api/observer/screenshot-folder/scan"

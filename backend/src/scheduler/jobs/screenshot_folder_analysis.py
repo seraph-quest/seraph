@@ -69,7 +69,7 @@ async def run_screenshot_folder_analysis() -> None:
         logger.info("screenshot_folder_analysis: skipped; previous analysis still running")
         return
     from src.runtime_plugins.profiles import screenshot_folder_ingest_enabled
-    if not screenshot_folder_ingest_enabled(settings.screenshot_folder_ingest_enabled):
+    if not screenshot_folder_ingest_enabled():
         logger.info("screenshot_folder_analysis: skipped; screenshot folder ingest disabled")
         await log_scheduler_job_event(
             job_name="screenshot_folder_analysis",

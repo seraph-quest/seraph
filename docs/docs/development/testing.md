@@ -253,10 +253,11 @@ Jobs:
 - **test-determinism**: the per-file hazard ratchet (`scripts/check_test_determinism.py`) and the quarantine list.
 - **backend-tests**: 16 shards, one pytest process per file, quarantined tests skipped, a JUnit report uploaded per shard; failed nodes are rerun alone only to classify them (the job stays red). The toolchain comes from `.github/actions/backend-test-env`.
 - **stress-changed-tests** (pull requests): the backend test files the change adds or modifies, 20 runs under CPU contention in printed random orders.
+- **stress-changed-frontend-tests** (pull requests): the `frontend/src` test files the change adds or modifies, 20 runs under CPU contention, each a fresh vitest process with no retries, stopping at the first failing run.
 - **quarantine-lane**: quarantined tests only, non-blocking.
 - **daemon-tests**: every test in `daemon/tests`, on Linux with the macOS boundaries patched.
 - **frontend-tests** and **docs-contract**.
 
-`.github/workflows/test-determinism-scheduled.yml` runs daily on `develop`: random order, one process per shard, a UTC+14 pass and the realtime files under contention. The lane, triage and quarantine rules are in `AGENTS.md`.
+`.github/workflows/test-determinism-scheduled.yml` runs daily on `develop`: random order, one process per shard, a UTC+14 pass and the realtime files under contention. A red scheduled run opens (or comments on) the issue titled "Daily determinism run is red"; a later green run comments once, and a person closes it. The lane, triage and quarantine rules are in `AGENTS.md`.
 
 Redundant runs are cancelled automatically via concurrency groups.

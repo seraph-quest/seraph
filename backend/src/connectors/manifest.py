@@ -214,9 +214,16 @@ class ConnectorProviderEntry:
     default_enabled: bool
 
 
-# The closed, reviewed provider registry. Slice 1 reviews no provider; the
-# Cordis mirror is ``CONNECTOR_PROVIDERS`` in runtime/cordis/src/contracts/connectors.ts.
-CONNECTOR_PROVIDERS: Mapping[str, ConnectorProviderEntry] = MappingProxyType({})
+# The closed, reviewed provider registry. #1553 M1 reviews the four migrated
+# connectors; each defaults on (design question 12) and its manifest is pinned in
+# the reviewed profile. The Cordis mirror is ``CONNECTOR_PROVIDERS`` in
+# runtime/cordis/src/contracts/connectors.ts.
+CONNECTOR_PROVIDERS: Mapping[str, ConnectorProviderEntry] = MappingProxyType({
+    "gmail": ConnectorProviderEntry("connectors/gmail.json", True),
+    "google_calendar": ConnectorProviderEntry("connectors/google_calendar.json", True),
+    "github": ConnectorProviderEntry("connectors/github.json", True),
+    "forgejo": ConnectorProviderEntry("connectors/forgejo.json", True),
+})
 
 
 def manifest_digest(data: bytes) -> str:

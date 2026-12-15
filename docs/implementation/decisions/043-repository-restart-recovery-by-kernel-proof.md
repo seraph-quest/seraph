@@ -32,7 +32,7 @@ It does **not** defend the journal against a same-user process that rewrites the
 1. **Recovery never executes.** It may adopt a result the original producer already recorded, remove a worktree whose writers are proven gone, settle request records to `unknown`, release the lane and drive an already requested Stop. It never re-runs a command, model request or remote write.
 2. **Liveness comes from kernel facts; authority comes from the journal.** Releasing the lane depends only on process proofs. Adopting a result depends only on evidence validity.
 3. **No clock is evidence.** Existing limits (the 900 s bound, cutoffs, approval expiry) stay and still deny new effects. They never decide what happened in the past. The recovery modules are listed in `CLOCK_SEAM_MODULES` (`scripts/check_test_determinism.py`), so the ratchet enforces this.
-4. **"Orphaned by restart" is an event, not an age:** a Root with an execution intent and no recorded result when this backend booted. It is computed once at boot and held on the service instance. Every same-boot behaviour and every existing 503 stays as it is.
+4. **"Orphaned by restart" is an event, not an age:** a Root that, when this backend booted, had an execution intent and no recorded result, a model call without a response, or a Stop without a terminal. It is computed once at boot, before this process launches anything, and held on the service instance (`record_boot_orphans`). Every same-boot behaviour and every existing 503 stays as it is.
 5. **Reuse the existing grammar and writers.** No new inventory version, journal identity, table or `*_v5`.
 
 ### Proofs
@@ -44,16 +44,20 @@ Implemented in `backend/src/execution/process_gone.py`. Producer facts come from
 | Kind | Kernel fact |
 | --- | --- |
 | `boot_changed` | The current boot session differs from the recorded one (also covers a workspace moved to another host). |
-| `lane_released` | This process acquires `LOCK_EX\|LOCK_NB` on the lane lock file whose `(st_dev, st_ino)` equals the recorded guard identity. flock follows the open file description, so this proves only that no process holds that description. Because the producer closes its guard before it exits, it counts as gone only when the recorded pid is not also proven alive (same namespace, matching start identity, pidfd not readable); if it is, the lane is given back and the producer is treated as alive. The acquired lane is kept by the caller. |
+| `lane_released` | This process acquires `LOCK_EX\|LOCK_NB` on the lane lock file whose `(st_dev, st_ino)` equals the recorded guard identity. flock follows the open file description. Its only holders are the backend that launched the producer (gone after a restart) and the producer, which inherits it and keeps it until the kernel closes it at process exit (`child_main` does not close it). Repository commands never inherit it. So a free lane proves the producer has exited, also when no pid can be observed (a backend restarted in another pid namespace). As a defence, a recorded pid that is still provably running wins and the lane is given back. The acquired lane is kept by the caller. |
 | `pid_absent` | In the recorded pid namespace, `pidfd_open(pid)` fails with `ESRCH`. |
-| `pid_start_mismatch` | In the recorded pid namespace, the start identity read after `pidfd_open` differs from the record (pid reuse). |
+| `pid_start_mismatch` | In the recorded pid namespace, the start identity read after `pidfd_open` differs from the record (pid reuse), and `/proc/self/fdinfo/<pidfd>` confirms the pidfd names the recorded pid. A `/proc` mounted from another pid namespace shows another number there, and then nothing read from `/proc` counts. |
 | `pid_exited` | The pidfd opened on that pid is readable: the process it names has exited. A zombie counts; exit already closed its descriptors. |
 
-**The producer is alive** when the pidfd is open in the recorded namespace, the start identity matches and the pidfd is not readable, whether the lane is busy or already free (the producer may have closed its guard and still be exiting). The caller then waits on the pidfd exit event (`loop.add_reader`), with no timer, poll or back-off. An operator Stop signals through that same pidfd.
+**The producer is alive** when the pidfd is open in the recorded namespace, the start identity matches and the pidfd is not readable, with the recorded lane busy. The caller then waits on the pidfd exit event (`loop.add_reader`), with no timer, poll or back-off. An operator Stop signals through that same pidfd.
 
-Anything else is **unproven** with a plain reason (`guard_replaced`, `lane_busy_unexplained`, `lane_unavailable`, `guard_unrecognised`, `no_process_facts`, `platform`). Off Linux there is no producer and the answer is always `platform`.
+Anything else is **unproven** with a plain reason (`guard_replaced`, `lane_busy_unexplained`, `lane_unavailable`, `guard_unrecognised`, `no_process_facts`, `lane_not_checked`, `platform`). Off Linux there is no producer and the answer is always `platform`.
 
-**Descendant commands are gone** (needed only when commands may have run) on any one of: a completion that verifies with `process_cleanup.oracle == "linux_subreaper_waitpid_echild"` and `cleanup_proven`; an admission posture `isolation_claim=bwrap_userns` together with a producer-gone proof (`bwrap --die-with-parent` is the pid-namespace init); or `boot_changed`.
+`observe` takes a lane mode. `retain` (the reconciler) keeps an acquired lane. `probe` opens the lock file read-only and takes and drops the flock, writing nothing. `skip` (read-only displays) never touches the lane: only the boot and pid proofs apply, a provably running pid is alive on the pid proof alone, and anything else is `lane_not_checked`.
+
+**Why the guard is no longer closed early.** Before slice 3, `child_main`'s `finally` closed the guard descriptor, so the lane could be free while the producer was still tearing down; `lane_released` then needed a pid check, which is not possible from another pid namespace. Now the kernel releases the flock only at process exit, which happens before the zombie state. Commands must not inherit the descriptor and do not: `run_command`, the Node supervisor and the Python worker all use `Popen` with the default `close_fds=True`, and bwrap is started the same way. A command holding it could keep the lane busy forever, or `LOCK_UN` it for every holder while the producer still runs. The proof therefore covers the producer only; its descendants are covered by the next rule. No test depended on the early close: while the backend lives it holds the same description, so the lane stays locked either way.
+
+**Descendant commands are gone** (needed only when commands may have run) on any one of: a completion that verifies with `process_cleanup.oracle == "linux_subreaper_waitpid_echild"` and `cleanup_proven`; an isolated admission together with a producer-gone proof (`bwrap --die-with-parent` is the pid-namespace init); or `boot_changed`. An admission is isolated when its `admission.json`, bound by the registration's admission digest, carries an `isolation` spec: the producer activates it before any command and fails closed if it cannot.
 
 ### Never evidence
 
@@ -67,7 +71,13 @@ Anything else is **unproven** with a plain reason (`guard_replaced`, `lane_busy_
 
 ### Dispatch marker
 
-The producer writes a signed, write-once `dispatch.json` over `{registration_digest, ready_digest, nonce}` and fsyncs its directory after it validates the backend's acknowledgement and before any command can start. New admissions carry `original_producer.dispatch_marker = "dispatch.json"`. For such admissions, a missing marker together with a producer-gone proof means **zero commands ran**; a marker that is present, even one that cannot be verified, means **possibly dispatched**. Admissions without the key are treated as possibly dispatched.
+The producer writes a signed, write-once `dispatch.json` over `{registration_digest, ready_digest, nonce}` and fsyncs its directory after it validates the backend's acknowledgement and before any command can start. New admissions carry `original_producer.dispatch_marker = "dispatch.json"`. `dispatch_marker_state(directory, admission)` answers `absent`, `present` or `unknown`. It is `absent` only for an admission that asked for the marker, in a trusted, readable directory with the recorded identity, with no `dispatch.json` entry. A pre-marker admission, an unreadable or replaced directory, or any error is `unknown`, never `absent`. Any entry, valid or not, is `present`.
+
+An absent marker together with a producer-gone proof means **zero commands ran only for isolated admissions**: bwrap mounts only the stage, so an isolated command cannot see the producer directory. A command without isolation runs as the backend user and could delete the file, so for those admissions an absent marker proves nothing. A marker that is present, even one that cannot be verified, means **possibly dispatched**.
+
+Without a registration no command can have started, whatever the isolation: the producer waits for the acknowledgement, which follows the registration commit, before it reads the token. That database fact closes the iteration as `not_dispatched` unless a marker is present (a database restored from an older backup) or the marker could not be read while the producer directory exists.
+
+The review of slice 2 asked for a database record "first command authorized", written before the first command acknowledgement, so that a registered producer without isolation could also be classified. That needs a new journal identity, and principle 5 rules that out: the repository inventory is sealed per Root, v4 with three iterations is already at 49 of the 50 fixed ids, and the authorization transaction re-checks the protected rows byte for byte. Until the operator decides that grammar change, a registered producer without isolation whose marker is absent keeps the existing behaviour: held until a reboot proves its commands gone (D2). The residual case is narrow: a database restored from a backup taken before the registration, with a command that deleted its own marker.
 
 ### Clock-free completion verification for restart
 
@@ -86,9 +96,13 @@ Facts: F1 execution intent; F2 registration; F3 `cleanup` + `readback` recorded;
 | Producer not proven gone | Blocked (`lane_busy_unexplained`) |
 | F5 valid | Adopt through the existing `repository:cleanup`/`readback` writer, then the decision table |
 | F5 invalid | Close without result (`evidence_invalid`) if descendants are gone, else blocked |
-| F4 absent, marker-era admission | Close without result (`not_dispatched`) |
-| Descendants gone | Close without result (`interrupted_confined` or `lost_after_reboot`) |
+| No registration (marker not present), or F4 absent for an isolated admission | Close without result (`not_dispatched`) |
+| Descendants gone | Close without result (`interrupted_confined` when isolated, else `lost_after_reboot`) |
 | Otherwise | Blocked (`commands_unproven_outside_sandbox`); classified again at the next boot |
+
+A recorded Stop with no open execution resumes and completes that Stop. `classify` in `backend/src/workflows/repo_restart_recovery.py` is this table as a pure function; `gather_facts` reads the facts and writes nothing. Each outcome carries a plain `restart_*` reason code.
+
+Until the reconciler lands, a boot orphan's operator projection uses only existing states: a provably running producer (pidfd, not an in-memory callback) is `pending_original_producer`, everything else stays `held_unknown`, each with its `restart_*` reason. The projection never touches the lane. Any Root that is not a boot orphan is projected exactly as before.
 
 The decision table after resume or adoption is the one already in `_reconcile_original_repository_cleanup`: a recorded stop-intent completes Stop; a reached automatic limit Stops; `succeeded` finalizes; `failed` with iterations left prepares the next one (continuation still needs the existing session-bound consent); `failed` with none left Stops with `iterations_exhausted`; `held_partial` is Stop-only.
 
@@ -141,4 +155,5 @@ Decided by the lead on 2026-12-14 on the design's recommendations. The operator 
 
 - Slice 1: `backend/tests/test_process_gone.py` exercises each proof against real child processes (lane holder alive; killed and reaped gives `lane_released` with the lane kept; wrong recorded start gives `pid_start_mismatch`; injected boot gives `boot_changed`; replaced lock inode gives `Unproven`; `ESRCH` counts only in the recorded namespace; a zombie gives `pid_exited`; `watch_exit` resolves on a real kill) and checks that the classifier takes no clock input.
 - Slice 2: dispatch marker present at the first command message, absent when the parent closes before the acknowledgement; the restart verifier accepts a completion without `durability.json`, still refuses a body signed after its own cutoffs, and rejects signature, digest, directory-identity, admission and registration tampering; a planted marker stops the producer before any command and a wrong `dispatch_marker` value is refused before READY; existing live-path assertions unchanged.
+- Slice 3: `backend/tests/test_repo_restart_recovery.py` has one table row per crash point of the design (rows 1 to 11, 15 and 16; publication rows 12 to 14 belong to slice 7) through the pure classifier, the dispatch-marker rule for isolated and unisolated admissions, `gather_facts` against real producer directories on Linux, and same-boot projections unchanged. `backend/tests/test_process_gone.py` adds the lane modes, the fdinfo pid confirmation, and the producer keeping its guard until it exits.
 - Adoption to Accepted needs the managed crash/restart receipt of slice 8.

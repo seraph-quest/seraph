@@ -160,6 +160,7 @@ CLOCK_SEAM_MODULES = (
     "connectors/sender.py",
     "connectors/store.py",
     "conversation/identity.py",
+    "execution/crashpoints.py",
     "execution/process_gone.py",
     "integrations/connection_sync.py",
     "integrations/disconnected_reads.py",
@@ -193,6 +194,7 @@ CLOCK_SEAM_MODULES = (
     "work_board/dispatcher.py",
     "work_board/pipelines.py",
     "workflows/repo_repair_source.py",
+    "workflows/repo_restart_recovery.py",
 )
 CLOCK_SEAM_READS = frozenset(
     {f"time.{name}" for name in CLOCK_FUNCTIONS}

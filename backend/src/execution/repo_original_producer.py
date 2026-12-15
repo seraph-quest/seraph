@@ -1231,6 +1231,43 @@ def dispatch_marker_present(directory_path, *, directory_identity=None):
         os.close(directory)
 
 
+def dispatch_marker_state(directory_path, admission, *, directory_identity=None):
+    """``"absent"``, ``"present"`` or ``"unknown"``; never guesses ``absent``.
+
+    ``admission`` is the parsed ``admission.json`` of this producer directory.
+    ``"absent"`` needs an admission that asked for the marker
+    (``original_producer.dispatch_marker == "dispatch.json"``), a trusted,
+    readable directory (with the recorded identity when one is given) and no
+    ``dispatch.json`` entry. A pre-marker admission, an unreadable or replaced
+    directory, or any other error is ``"unknown"``. Any entry, valid or not,
+    is ``"present"``. Absence alone never proves anything about commands that
+    run without isolation: they can delete the file (ADR-043).
+    """
+    from src.execution.repo_sandbox import _open_trusted_directory
+    durable = admission.get("original_producer") if type(admission) is dict else None
+    if type(durable) is not dict or durable.get("dispatch_marker") != DISPATCH_FILE:
+        return "unknown"
+    try:
+        directory = _open_trusted_directory(Path(directory_path))
+    except (OSError, ValueError):
+        return "unknown"
+    try:
+        identity = os.fstat(directory)
+        if (identity.st_uid != os.getuid() or stat.S_IMODE(identity.st_mode) != 0o700
+                or directory_identity is not None
+                and (identity.st_dev, identity.st_ino) != tuple(directory_identity)):
+            return "unknown"
+        try:
+            os.stat(DISPATCH_FILE, dir_fd=directory, follow_symlinks=False)
+        except FileNotFoundError:
+            return "absent"
+        except OSError:
+            return "unknown"
+        return "present"
+    finally:
+        os.close(directory)
+
+
 def verify_dispatch_marker(directory_path, ready, registration_digest):
     """Verify the producer's signed dispatch marker against its registered ready record."""
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
@@ -1368,7 +1405,12 @@ def child_main(request, control_fd, guard_fd):
         controller.no_spawn = True
         control.close()
         os.close(directory)
-        os.close(guard_fd)
+        # guard_fd is deliberately NOT closed here (#1063, ADR-043): the kernel
+        # closes it when this process exits, so a free lane proves the producer
+        # has exited, not merely that it reached this cleanup. Commands never
+        # inherit it (run_command's Popen closes every other descriptor): a
+        # command holding it could keep the lane forever, or LOCK_UN it for
+        # everyone while the producer still runs.
 
 
 if __name__ == "__main__":

@@ -239,10 +239,11 @@ async def test_another_owner_sees_nothing_and_gets_no_existence_hint(fact_owners
 
 async def test_only_enabled_sources_and_closed_vocabulary(fact_owners, ada):
     operator, _ = fact_owners
-    message_source = FactCandidate(entity_id=ada.id, predicate="role", value_text="Mathematician",
-                                   source_kind="conversation_message", source_ref="message-1",
-                                   source_excerpt="Ada is a mathematician", extractor="conversation.v1")
-    assert await _code(propose_fact(operator, message_source)) == "fact_source_kind_not_enabled"
+    # Memory sources wait for the memory tombstone cascade (#1313 slice 2b).
+    memory_source = FactCandidate(entity_id=ada.id, predicate="role", value_text="Mathematician",
+                                  source_kind="memory", source_ref="memory-1",
+                                  source_excerpt="Ada is a mathematician", extractor="conversation.v1")
+    assert await _code(propose_fact(operator, memory_source)) == "fact_source_kind_not_enabled"
     assert await _code(propose_fact(operator, _stated(ada.id, "role", "x", "req-1",
                                                       source_excerpt="copied"))) == "fact_source_excerpt_invalid"
     assert await _code(propose_fact(operator, _stated(ada.id, "age", "36", "req-1"))) == "fact_predicate_unknown"
@@ -267,6 +268,7 @@ async def test_http_propose_review_and_read(fact_owners, ada, monkeypatch):
             "entity_id": ada.id, "predicate": "role", "value_text": "Mathematician", "request_id": "ui-1"})
         assert created.status_code == 201, created.text
         proposal = created.json()
+        # The HTTP route only takes operator statements; it has no source fields.
         bad = await client.post("/api/memory/fact-proposals", json={
             "entity_id": ada.id, "predicate": "role", "value_text": "x", "request_id": "ui-2",
             "source_kind": "conversation_message"})
@@ -401,8 +403,13 @@ def test_facts_have_one_writer():
         if rows:
             writes[path.relative_to(SRC).as_posix()] = rows
     assert set(writes) == {"memory/facts.py"}, writes
-    assert {function for function, _ in writes["memory/facts.py"]} == {"apply_fact_review_in_session"}
-    assert {kind for _, kind in writes["memory/facts.py"]} == {"construct MemoryFact", "construct MemoryFactSource"}
+    # The review is the only writer of facts. The deletion cascade may only hand an
+    # operator-edited fact the operator's own review as its source.
+    assert set(writes["memory/facts.py"]) == {
+        ("apply_fact_review_in_session", "construct MemoryFact"),
+        ("apply_fact_review_in_session", "construct MemoryFactSource"),
+        ("remove_conversation_sources_in_session", "construct MemoryFactSource"),
+    }
 
 
 def test_writer_guard_sees_core_inserts_and_raw_sql():

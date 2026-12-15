@@ -8392,7 +8392,7 @@ unverified.
 
 ### Sourced entity facts (#1313)
 
-**Partial (slice 1).** A fact is a typed claim about one entity
+**Partial (slices 1 and 2a).** A fact is a typed claim about one entity
 (`memory_entities`): a predicate from a closed list (`role`, `located_in`,
 `works_on`, `member_of`, `prefers`, `committed_to`, `note`) and a value,
 optionally naming a second entity. `role` and `located_in` hold one active
@@ -8417,10 +8417,37 @@ value per entity; the others may hold several.
   Accepting a correction marks the old fact `superseded` and links it to the
   new one; nothing is rewritten in place.
 - **Sources.** Every fact has source rows (`source_kind`, `source_ref`,
-  optional excerpt). Slice 1 enables only operator-stated facts, whose source
-  is the operator's own request id. Message, memory and connector sources copy
-  evidence text, so they arrive with the deletion cascade that removes their
-  facts.
+  optional excerpt). Two kinds are enabled. An operator-stated fact's source
+  is the operator's own request id, and nothing is copied. A
+  `conversation_message` source (slice 2a) must be a message whose
+  operator-session lineage belongs to the same operator identity and that is
+  the operator's own user-role message. Its excerpt must be at least 8
+  characters after normalisation and must quote whole words of the message
+  (spacing and case aside): a shorter excerpt, or one found only inside a
+  word, is refused with `fact_source_excerpt_invalid`; an excerpt the message
+  does not contain at all is refused with `fact_source_excerpt_mismatch`. The
+  stored excerpt is the message's own words. Another owner's message, a
+  missing one and one without lineage all answer `fact_source_unavailable`.
+  Accepting checks the source again. The HTTP route takes operator statements
+  only; message sources come from the extractor (a later slice). Memory and
+  connector sources wait for their own deletion cascades.
+- **Deleting a conversation** removes its evidence in the same transaction:
+  - the source rows citing its messages go;
+  - an active fact left with no source is `retracted`, unless the operator
+    edited its value, in which case the operator's review becomes its source;
+    facts that are not active are left alone;
+  - every proposal citing the messages loses its excerpt;
+  - pending proposals are `withdrawn`, and withdrawn and rejected proposals
+    also lose their value: their claim, request-idempotency and preview keys
+    become random `removed:` tokens, so no hash of the deleted text survives;
+    an accepted-after-edit proposal keeps its claim key, but its pre-edit
+    claim key and preview digest are tokenized;
+  - a pending correction of a fact retracted here is `withdrawn` too, since
+    its target is gone and it could never be accepted;
+  - a decided proposal keeps its status and revision, so its review replays.
+
+  Accepted values stay, because the operator reviewed them. One audit event
+  records the counts, including withdrawn corrections.
 - **Reading.** `GET /api/memory/entities/{id}/facts` returns the active facts
   (`include_history=true` adds superseded ones), each with every source, at
   most 50 per page with a `next_cursor`. `GET /api/memory/fact-proposals` is

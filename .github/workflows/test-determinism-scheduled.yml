@@ -85,7 +85,6 @@ jobs:
         # JUnit upload still runs.
         timeout-minutes: 70
         env:
-          OPENROUTER_API_KEY: test-key
           LANE: ${{ matrix.lane }}
           SHARD: ${{ matrix.shard }}
           RUN_ID: ${{ github.run_id }}
@@ -123,7 +122,6 @@ jobs:
       - name: Classify failures (lane stays red)
         if: failure()
         env:
-          OPENROUTER_API_KEY: test-key
           SETUP_OUTCOME: ${{ steps.env.outcome }}
           LANE: ${{ matrix.lane }}
           SHARD: ${{ matrix.shard }}
@@ -162,7 +160,6 @@ jobs:
 
       - name: Repeat the realtime lane under CPU contention
         env:
-          OPENROUTER_API_KEY: test-key
           RUN_ID: ${{ github.run_id }}
         run: |
           files=$(python3 ../scripts/check_test_determinism.py --realtime-files)

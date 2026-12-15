@@ -46,7 +46,7 @@ from tests.test_near_tee_vision_slot import (  # noqa: F401  (fixtures)
     _upload,
     vision_payload,
 )
-from tests.test_openrouter_setup_api import keyless_openrouter, model_fabric_workspace  # noqa: F401
+from tests.model_fabric_support import keyless_openrouter, model_fabric_workspace  # noqa: F401
 
 
 DEEPSEEK = "deepseek-ai/DeepSeek-V4.1-Flash-1017"

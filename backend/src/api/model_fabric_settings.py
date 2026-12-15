@@ -37,6 +37,7 @@ from src.model_fabric import (
     finalized_openai_compatible_embeddings_body,
 )
 from src.model_fabric.caller_context import CANONICAL_ROUTE_SPECS
+from src.model_fabric.caller_context import canonical_route_spec
 from src.model_fabric.configuration import (
     ModelFabricConfiguration,
     OPENROUTER_ENV_CREDENTIAL_REF,
@@ -62,6 +63,14 @@ from src.model_fabric.configuration import (
     near_tee_slot_block_reason,
     near_tee_policy_for_runtime,
     validate_near_tee_setup,
+    NEAR_TEE_PROVIDER_KIND,
+    OWN_SERVER_PROVIDER_KIND,
+    near_tee_profile_id,
+    near_tee_slot,
+    own_server_profile_id,
+    own_server_route_block_reason,
+    route_slot_for_task_class,
+    slot_provider,
     InferenceLaneConfig,
     INFERENCE_LANE_SCHEMA_VERSION,
     effective_inference_lane,
@@ -2664,6 +2673,7 @@ async def model_fabric_runtime_status(active_profile: str | None) -> dict[str, o
     inference_readiness = _active_profile_readiness(
         all_profiles,
         active_profile=active_profile,
+        configured=configured,
     )
     if accounting_reason:
         inference_readiness = {**inference_readiness, "status": "blocked",
@@ -2736,8 +2746,44 @@ def _active_profile_readiness(
     profiles: list[dict[str, object]],
     *,
     active_profile: str | None,
+    configured: ModelFabricConfiguration | None = None,
 ) -> dict[str, object]:
-    """Return explicit active-route readiness without probing the provider."""
+    """Return explicit active-route readiness without probing the provider.
+
+    #1484: reports the route in use. When the stored configuration has a
+    NEAR TEE or own-server text slot, that slot is the chat route and its
+    local (no-contact) truth is the readiness. Only when no current slot
+    serves chat is the stored legacy OpenRouter profile reported, with its
+    stable retirement reason.
+    """
+    route = _configured_chat_route_readiness(
+        read_model_fabric_configuration() if configured is None else configured)
+    if route is not None:
+        route_profile_id, provider, slot_reasons = route
+        profile = next(
+            (
+                item
+                for item in profiles
+                if isinstance(item, dict) and str(item.get("id") or "") == route_profile_id
+            ),
+            None,
+        )
+        route_reasons = list(slot_reasons)
+        if profile is None:
+            route_reasons.append("active_profile_missing")
+        elif profile.get("model_fabric_eligible") is not True:
+            route_reasons.append(
+                "profile_ineligible:" + str(profile.get("model_fabric_exclusion_reason") or "unknown")
+            )
+        deduped_reasons = list(dict.fromkeys(route_reasons))
+        return {
+            "status": "ready" if not deduped_reasons else "blocked",
+            "profile_id": route_profile_id,
+            "provider": provider,
+            "reasons": deduped_reasons,
+        }
+    # No current slot serves chat: the stored route is the retired OpenRouter
+    # profile or nothing. Report it truthfully with the stable reasons.
     profile_id = str(active_profile or "").strip()
     reasons: list[str] = []
     profile = next(
@@ -2763,8 +2809,8 @@ def _active_profile_readiness(
                 reasons.append("profile_not_routable")
 
     if openrouter_retired():
-        # ADR-035: name the cause first so the operator sees "retired", not
-        # a missing-consent puzzle. NEAR TEE slots are not implemented yet.
+        # ADR-035: no slot serves chat; name the retired stored route and
+        # the absent provider first so the operator sees why chat is blocked.
         reasons.insert(0, OPENROUTER_RETIRED_REASON)
         reasons.insert(1, NO_ACTIVE_PROVIDER_REASON)
     policy = effective_workload_policy("chat_agent")
@@ -2772,8 +2818,6 @@ def _active_profile_readiness(
         reasons.append("chat_cloud_egress_not_allowed")
     if not policy.cloud_egress_acknowledged:
         reasons.append("chat_cloud_consent_missing")
-    if set(policy.allowed_provider_kinds) != {"openrouter"}:
-        reasons.append("chat_provider_policy_missing")
 
     deduped_reasons = list(dict.fromkeys(reasons))
     return {
@@ -2782,6 +2826,33 @@ def _active_profile_readiness(
         "provider": None if openrouter_retired() else "openrouter",
         "reasons": deduped_reasons,
     }
+
+
+def _configured_chat_route_readiness(
+        configured: ModelFabricConfiguration,
+) -> tuple[str, str, list[str]] | None:
+    """The stored chat route's local readiness (#1484), or None.
+
+    Mirrors the effective-route determination: the text slot's provider
+    choice (ADR-040 own server, else NEAR TEE) when a ready configuration
+    carries that slot. Returns ``(profile_id, provider, block reasons)``.
+    Local reads only: no catalog read, DNS lookup or provider contact.
+    """
+    if configured.status != "ready":
+        return None
+    try:
+        slot_name = route_slot_for_task_class(canonical_route_spec("chat_agent").task_class)
+    except ValueError:
+        return None
+    own = configured.own_server
+    if own is not None and (own.slot_providers or {}).get(slot_name) == OWN_SERVER_PROVIDER_KIND:
+        reason = own_server_route_block_reason(configured, slot_name)
+        return own_server_profile_id(slot_name), "own_server", [] if reason is None else [reason]
+    near = configured.near_tee
+    if near is not None and near_tee_slot(configured, slot_name) is not None:
+        reason = near_tee_slot_block_reason(configured, slot_name)
+        return near_tee_profile_id(slot_name), "near_tee", [] if reason is None else [reason]
+    return None
 
 
 async def _execute_canary_transport(

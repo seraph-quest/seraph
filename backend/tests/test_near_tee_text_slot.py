@@ -38,7 +38,7 @@ from src.model_fabric.near_tee_catalog import (
     write_catalog_receipts,
 )
 from src.vault.repository import vault_repository
-from tests.test_openrouter_setup_api import keyless_openrouter, model_fabric_workspace  # noqa: F401
+from tests.model_fabric_support import keyless_openrouter, model_fabric_workspace  # noqa: F401
 from tests.support.brokers import use_inference_broker
 from tests.support.http_clients import async_client_with_transport
 

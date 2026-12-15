@@ -17,19 +17,15 @@ import time
 
 import pytest
 
-from src.model_fabric.configuration import (
-    ModelFabricConfiguration, OpenRouterSetup, write_model_fabric_configuration,
-)
+from src.model_fabric.configuration import ModelFabricConfiguration
 from src.model_fabric.remote_inference_admission import (
     RemoteInferenceAdmissionBroker, RemoteInferenceAdmissionRequest, RemoteInferencePriority,
 )
-from src.security.trust_contract import EgressClass
 from src.workflows.job_runtime import DurableJobRepository
 from tests.support.accounting import accounting_db  # noqa: F401
 
-# The intercepted legacy OpenRouter broker path is the provider-free harness
-# for the shared lane and its request records (see test_inference_accounting).
-pytestmark = pytest.mark.openrouter_legacy
+# #1484: the provider-free harness is the NEAR TEE text slot's broker path,
+# settled from fixture NEAR billing evidence (the OpenRouter vehicle is gone).
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -61,29 +57,48 @@ REMOVED_REASON_CODES = (
 
 
 def _no_limit_configuration():
-    """A legacy-mode route that carries no ceiling, no reserve and no lane."""
-    setup = OpenRouterSetup(model_ids=("openai/gpt-4o-mini",), capabilities=("text",),
-        allowed_upstreams=("openai",), egress_class=EgressClass.CLOUD_ALLOWED_FULL,
-        cloud_egress_acknowledged=True, credential_ref="env:OPENROUTER_API_KEY")
-    configuration = ModelFabricConfiguration(status="ready", openrouter_setup=setup)
-    write_model_fabric_configuration(configuration)
-    return configuration
+    """A ready NEAR TEE text slot that carries no ceiling, no reserve and no lane."""
+    from tests.near_tee_support import write_near_tee_text_configuration
+    return write_near_tee_text_configuration()
 
 
 def _request(operation_id, *, owner="service:accounting"):
+    from src.model_fabric.accounting import bind_accounting_profile
+    bind_accounting_profile(operation_id, "near_tee.text")
     return RemoteInferenceAdmissionRequest(operation_id=operation_id, job_id=operation_id,
         owner_id=owner, priority=RemoteInferencePriority.INTERACTIVE_CHAT, deadline_at=time.time() + 120,
         runtime_path="chat_agent", data_digest="a" * 64)
 
 
+def _capture_near_charge(cost_nano_usd):
+    """NEAR billing evidence for the running operation, in NEAR's nanoUSD
+    (recorded rounded up to whole µUSD); fixture identity, no contact."""
+    import uuid
+    from src.model_fabric.accounting import capture_near_billing_evidence, current_near_accounting_operation_id
+    from src.model_fabric.near_text_billing import derive_near_inference_id, parse_near_billing_evidence
+    operation_id = current_near_accounting_operation_id()
+    body_id = f"seraph-accounting-fixture-{operation_id}"
+    capture_near_billing_evidence(parse_near_billing_evidence(
+        response_body=json.dumps({"requests": [{"requestId": str(uuid.uuid5(uuid.NAMESPACE_DNS, body_id)),
+            "costNanoUsd": cost_nano_usd}]}).encode(),
+        original_operation_id=operation_id, inference_identity=derive_near_inference_id(body_id=body_id)))
+
+
 def _charged(cost):
+    """NEAR bills ``cost`` USD for the answered request."""
+    from decimal import Decimal
+    nano = Decimal(cost) * 1_000_000_000
+    assert nano == nano.to_integral_value()
+
     async def transport():
-        return {"id": "gen-fixture", "usage": {"cost": cost}, "choices": [{"message": {"content": "answer"}}]}
+        _capture_near_charge(int(nano))
+        return {"id": "gen-fixture", "choices": [{"message": {"content": "answer"}}]}
     return transport
 
 
 async def _unpriced():
-    return {"id": "gen-unpriced", "usage": {"prompt_tokens": 3}, "choices": [{"message": {"content": "answer"}}]}
+    # Answered; NEAR has no billing record for it yet.
+    return {"id": "gen-unpriced", "choices": [{"message": {"content": "answer"}}]}
 
 
 def test_no_removed_reason_code_survives_in_backend_or_cockpit_sources():

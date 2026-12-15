@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import sys
-import time
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -29,17 +28,6 @@ from src.db.models import (
 from src.goals.contracts import GoalAdmissionBudget
 from src.goals.repository import serialize_admission_budget
 from src.integrations.gmail_read import GmailMessageBody, GmailMessageMetadata, GMAIL_READONLY_SCOPE
-from src.model_fabric.configuration import (
-    ModelFabricConfiguration,
-    OpenRouterSetup,
-    openrouter_profile_for_setup,
-    write_model_fabric_configuration,
-)
-from src.model_fabric.proofs import build_model_route_proof
-from src.model_fabric.receipts import RouteReceipt
-from src.model_fabric.repository import model_fabric_repository
-from src.model_fabric.contracts import EndpointClass
-from src.security.trust_contract import EgressClass
 from src.vault import crypto as vault_crypto
 from src.vault import encrypt
 from src.work_board.contracts import WorkBoardOwner
@@ -49,8 +37,6 @@ from src.workflows.job_runtime import DurableJobRepository
 from tests.test_inference_accounting import accounting_db
 from tests.support.brokers import use_inference_broker
 
-# ADR-035: pins the mail-reply vertical whose model step runs over the intercepted historical OpenRouter route
-pytestmark = pytest.mark.openrouter_legacy
 
 
 OWNER = "operator:single"
@@ -204,77 +190,28 @@ async def _seed(async_db, monkeypatch, *, model_allowed: bool = True):
 
 
 async def _configure_model_route(async_db, monkeypatch, tmp_path):
+    """A ready NEAR TEE text slot (the live route since OpenRouter's
+    retirement, #1484) behind an intercepted gateway; returns the gateway.
+
+    The test decides each answer with ``_route_model``; until then a
+    completion fails the test. OpenRouter and every other host fail it too.
+    """
     monkeypatch.setattr(settings, "workspace_dir", str(tmp_path))
     monkeypatch.setattr(settings, "deployment_environment", "test")
     monkeypatch.setattr(settings, "operator_auth_allow_unauthenticated_tests", False)
     monkeypatch.setattr(settings, "operator_auth_secret", "mail-reply-vertical-auth")
     monkeypatch.setattr(settings, "operator_auth_secret_hash", "")
-    monkeypatch.setattr(settings, "openrouter_provider_only", True)
-    setup = OpenRouterSetup(
-        model_ids=("openrouter/z-ai/glm-5.3-flash",),
-        capabilities=("text", "structured_output"),
-        allowed_upstreams=("z-ai",),
-        egress_class=EgressClass.CLOUD_ALLOWED_FULL,
-        cloud_egress_acknowledged=True,
-        spend_ceiling_microusd=25_000,
-        credential_ref="env:OPENROUTER_API_KEY",
-    )
-    write_model_fabric_configuration(
-        ModelFabricConfiguration(
-            profiles=(openrouter_profile_for_setup(setup),),
-            openrouter_setup=setup,
-            status="ready",
-        )
-    )
-    await DurableJobRepository().ensure_inference_ledger()
     from src.model_fabric.remote_inference_admission import RemoteInferenceAdmissionBroker
+    from tests.near_tee_support import prepare_scripted_near_text_route
 
     broker = RemoteInferenceAdmissionBroker(durable_accounting=True)
     use_inference_broker(monkeypatch, broker)
-    from src.llm_runtime import _provider_profile
+    return await prepare_scripted_near_text_route(monkeypatch, jobs=DurableJobRepository())
 
-    profile = _provider_profile("openrouter")
-    assert profile is not None
-    checked_at = time.time() - 1.0
-    started = datetime.now(timezone.utc) - timedelta(seconds=1)
-    receipt = RouteReceipt(
-        receipt_id="mail-reply-vertical-probe-route",
-        request_id="mail-reply-vertical-probe-request",
-        route_decision_id="mail-reply-vertical-probe-decision",
-        runtime_path="strategist_agent",
-        workload="background",
-        outcome="succeeded",
-        egress_class=setup.egress_class.value,
-        started_at=started,
-        finished_at=started + timedelta(milliseconds=100),
-        latency_ms=100,
-        actual_profile_id=profile.id,
-        actual_model=profile.model,
-        actual_adapter=profile.transport_adapter,
-        destination_class="remote",
-        trust_decision_id="mail-reply-vertical-probe-trust",
-    )
-    assert (await model_fabric_repository.persist_route_receipt(receipt)).persisted is True
-    for capability, proven_value in (
-        ("text", "present"),
-        ("structured_output", "json"),
-        ("health", "healthy"),
-        ("latency_ms", 100),
-    ):
-        proof = build_model_route_proof(
-            profile=profile,
-            endpoint_class=EndpointClass.REMOTE,
-            adapter=profile.transport_adapter,
-            capability=capability,
-            canary_version="mail-reply-vertical-v1",
-            outcome="passed",
-            checked_at=checked_at,
-            expires_at=checked_at + 3600,
-            probe_receipt_id=receipt.receipt_id,
-            probe_receipt_hash=receipt.receipt_hash,
-            proven_value=proven_value,
-        )
-        assert (await model_fabric_repository.persist_capability_proof(proof)).persisted is True
+
+def _route_model(near, governed_transport) -> None:
+    from tests.near_tee_support import route_governed_transport
+    route_governed_transport(near, governed_transport)
 
 
 def _reply_body(key: str) -> dict[str, object]:
@@ -356,7 +293,7 @@ async def test_mail_reply_dispatches_two_reads_one_model_private_readback(accoun
     tmp_path, _engine, factory = accounting_db
     async_db = factory.accounting_sessions
     await _seed(async_db, monkeypatch)
-    await _configure_model_route(async_db, monkeypatch, tmp_path)
+    near = await _configure_model_route(async_db, monkeypatch, tmp_path)
     related_runtime = None
     if related:
         from tests.connected_source_native_fixture import synchronized_related_source
@@ -390,7 +327,7 @@ async def test_mail_reply_dispatches_two_reads_one_model_private_readback(accoun
         return SimpleNamespace(choices=[SimpleNamespace(message=message)]), {"choices": [{"message": {"role": "assistant", "content": content}}], "usage": {"cost": "0.000002"}}
 
     monkeypatch.setattr("src.integrations.gmail_read.GoogleGmailReadonlyAdapter", FakeAdapter)
-    monkeypatch.setattr("src.llm_runtime._governed_openai_chat_completion", governed_transport)
+    _route_model(near, governed_transport)
     dispatcher = WorkBoardDispatcher(repository=repository, jobs=DurableJobRepository(), session_provider=async_db)
     dispatcher.connection_sync_runtime = related_runtime
     result = await dispatcher._admit_execute_direct(claim, inputs, runtime_seconds=120)
@@ -453,7 +390,7 @@ async def test_mail_reply_truncated_source_blocks_before_model_contact(accountin
     tmp_path, _engine, factory = accounting_db
     async_db = factory.accounting_sessions
     await _seed(async_db, monkeypatch)
-    await _configure_model_route(async_db, monkeypatch, tmp_path)
+    near = await _configure_model_route(async_db, monkeypatch, tmp_path)
     repository, _owner, claim, inputs, _created = await _create_claim(async_db, monkeypatch, "reply-truncated-key")
 
     class TruncatedAdapter:
@@ -474,7 +411,7 @@ async def test_mail_reply_truncated_source_blocks_before_model_contact(accountin
         raise AssertionError("a truncated reviewed source must be blocked before model contact")
 
     monkeypatch.setattr("src.integrations.gmail_read.GoogleGmailReadonlyAdapter", TruncatedAdapter)
-    monkeypatch.setattr("src.llm_runtime._governed_openai_chat_completion", governed_transport)
+    _route_model(near, governed_transport)
     dispatcher = WorkBoardDispatcher(repository=repository, jobs=DurableJobRepository(), session_provider=async_db)
     result = await dispatcher._admit_execute_direct(claim, inputs, runtime_seconds=120)
     assert result == {"admitted": True, "blocked": True, "completed": False}
@@ -487,7 +424,7 @@ async def test_mail_reply_oversized_source_blocks_before_model_contact(accountin
     tmp_path, _engine, factory = accounting_db
     async_db = factory.accounting_sessions
     await _seed(async_db, monkeypatch)
-    await _configure_model_route(async_db, monkeypatch, tmp_path)
+    near = await _configure_model_route(async_db, monkeypatch, tmp_path)
     repository, _owner, claim, inputs, _created = await _create_claim(async_db, monkeypatch, "reply-oversized-key")
 
     class OversizedAdapter:
@@ -508,7 +445,7 @@ async def test_mail_reply_oversized_source_blocks_before_model_contact(accountin
         raise AssertionError("an oversized reviewed source must be blocked before model contact")
 
     monkeypatch.setattr("src.integrations.gmail_read.GoogleGmailReadonlyAdapter", OversizedAdapter)
-    monkeypatch.setattr("src.llm_runtime._governed_openai_chat_completion", governed_transport)
+    _route_model(near, governed_transport)
     dispatcher = WorkBoardDispatcher(repository=repository, jobs=DurableJobRepository(), session_provider=async_db)
     result = await dispatcher._admit_execute_direct(claim, inputs, runtime_seconds=120)
     assert result == {"admitted": True, "blocked": True, "completed": False}
@@ -524,7 +461,7 @@ async def test_mail_reply_dispatches_through_normal_work_board_pass(accounting_d
     """The managed dispatcher must execute the canonical Mail task path."""
 
     await _seed(async_db, monkeypatch)
-    await _configure_model_route(async_db, monkeypatch, tmp_path)
+    near = await _configure_model_route(async_db, monkeypatch, tmp_path)
     runtime = None
     related_input = {}
     if related:
@@ -560,7 +497,7 @@ async def test_mail_reply_dispatches_through_normal_work_board_pass(accounting_d
         return SimpleNamespace(choices=[SimpleNamespace(message=message)]), {"choices": [{"message": {"role": "assistant", "content": content}}], "usage": {"cost": "0.000002"}}
 
     monkeypatch.setattr("src.integrations.gmail_read.GoogleGmailReadonlyAdapter", FakeAdapter)
-    monkeypatch.setattr("src.llm_runtime._governed_openai_chat_completion", governed_transport)
+    _route_model(near, governed_transport)
     dispatcher = WorkBoardDispatcher(
         repository=WorkBoardRepository(),
         jobs=DurableJobRepository(),
@@ -590,7 +527,7 @@ async def test_mail_reply_source_drift_after_model_quarantines_without_replay(ac
     tmp_path, _engine, factory = accounting_db
     async_db = factory.accounting_sessions
     await _seed(async_db, monkeypatch)
-    await _configure_model_route(async_db, monkeypatch, tmp_path)
+    near = await _configure_model_route(async_db, monkeypatch, tmp_path)
     repository, _owner, claim, inputs, created = await _create_claim(async_db, monkeypatch, "reply-drift-key")
 
     class DriftAdapter:
@@ -619,7 +556,7 @@ async def test_mail_reply_source_drift_after_model_quarantines_without_replay(ac
         return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(role="assistant", content=content))]), {}
 
     monkeypatch.setattr("src.integrations.gmail_read.GoogleGmailReadonlyAdapter", DriftAdapter)
-    monkeypatch.setattr("src.llm_runtime._governed_openai_chat_completion", governed_transport)
+    _route_model(near, governed_transport)
     dispatcher = WorkBoardDispatcher(repository=repository, jobs=DurableJobRepository(), session_provider=async_db)
     result = await dispatcher._admit_execute_direct(claim, inputs, runtime_seconds=120)
     assert result["blocked"] is True, result
@@ -648,7 +585,7 @@ async def test_mail_reply_consent_revoke_after_first_read_blocks_before_model(ac
     tmp_path, _engine, factory = accounting_db
     async_db = factory.accounting_sessions
     await _seed(async_db, monkeypatch)
-    await _configure_model_route(async_db, monkeypatch, tmp_path)
+    near = await _configure_model_route(async_db, monkeypatch, tmp_path)
     repository, _owner, claim, inputs, created = await _create_claim(async_db, monkeypatch, "reply-revoke-key")
 
     class RevokingAdapter:
@@ -676,7 +613,7 @@ async def test_mail_reply_consent_revoke_after_first_read_blocks_before_model(ac
         raise AssertionError("revoked Mail consent must block before model contact")
 
     monkeypatch.setattr("src.integrations.gmail_read.GoogleGmailReadonlyAdapter", RevokingAdapter)
-    monkeypatch.setattr("src.llm_runtime._governed_openai_chat_completion", governed_transport)
+    _route_model(near, governed_transport)
     dispatcher = WorkBoardDispatcher(repository=repository, jobs=DurableJobRepository(), session_provider=async_db)
     result = await dispatcher._admit_execute_direct(claim, inputs, runtime_seconds=120)
     assert result["blocked"] is True, result

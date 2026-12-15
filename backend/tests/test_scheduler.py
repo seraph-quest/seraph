@@ -8,7 +8,7 @@ from src.models.schemas import WSResponse
 from src.scheduler.connection_manager import BroadcastResult, ConnectionManager
 from src.runtime_plugins.profiles import SCREENSHOT_FOLDER_INGEST_ROW, SCREENSHOT_OBSERVATION_DIGEST_ROW
 from tests.support.composition import set_row_default, set_scheduler_default
-from tests.test_openrouter_setup_api import model_fabric_workspace  # noqa: F401
+from tests.model_fabric_support import model_fabric_workspace  # noqa: F401
 
 
 # ── ConnectionManager ──────────────────────────────────────

@@ -50,7 +50,6 @@ export type SettingsSectionId =
   | "runtime-host"
   | "model-routes"
   | "near-slots"
-  | "openrouter"
   | "near-text"
   | "cost-ledger"
   | "capability-checks";
@@ -93,7 +92,6 @@ export const SETTINGS_SECTION_TARGETS: Readonly<Record<SettingsSectionId, Settin
   "runtime-host": { tab: "diagnostics", anchor: "runtime-host" },
   "model-routes": { tab: "diagnostics", anchor: "model-routes" },
   "near-slots": { tab: "diagnostics", anchor: "near-slots" },
-  openrouter: { tab: "diagnostics", anchor: "openrouter" },
   "near-text": { tab: "diagnostics", anchor: "near-text" },
   "cost-ledger": { tab: "diagnostics", anchor: "cost-ledger" },
   "capability-checks": { tab: "diagnostics", anchor: "capability-checks" },

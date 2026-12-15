@@ -22,7 +22,7 @@ from src.model_fabric.configuration import (
     own_server_profile_for_slot,
 )
 from tests.test_near_tee_vision_slot import _png, analysis_json
-from tests.test_openrouter_setup_api import keyless_openrouter, model_fabric_workspace  # noqa: F401
+from tests.model_fabric_support import keyless_openrouter, model_fabric_workspace  # noqa: F401
 from tests.test_own_server_text_slot import (  # noqa: F401  (fixtures)
     ADDRESS,
     BASE_URL,

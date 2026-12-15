@@ -21,7 +21,6 @@ def active():
         "stop_conditions": ["Stop after the admitted sources"]}}
 
 
-@pytest.mark.openrouter_legacy  # ADR-035: research strategy replay/preflight over the intercepted historical OpenRouter route
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["foreign", "bool", "secret", "missing_vault", "baseline"])
 async def test_original_strategy_denies_before_actual_governed_preflight(accounting_db, monkeypatch, mode):
@@ -30,14 +29,9 @@ async def test_original_strategy_denies_before_actual_governed_preflight(account
     from src.db.models import Goal, Secret
     from src.work_board.contracts import TaskStrategyBinding
     from src.work_board.dispatcher import WorkBoardDispatcher
-    from src.api import model_fabric_settings
-    from src.model_fabric.effective_policy import current_inference_policy
-    from src.model_fabric.configuration import write_model_fabric_configuration
-    jobs, task, attempt, spec, _, _ = await create_kernel(accounting_db, provider="openrouter")
-    configured, _ = current_inference_policy()
-    write_model_fabric_configuration(replace(model_fabric_settings._setup_configuration(
-        replace(configured.openrouter_setup, timeout_seconds=30), profiles=(), policies=()),
-        egress_revision=configured.egress_revision+1))
+    # A newer reviewed setup of the NEAR TEE research slot (#1484: the
+    # retired OpenRouter route is gone).
+    jobs, task, attempt, spec, _, _ = await create_kernel(accounting_db, reviewed_route=True)
     candidate = active()
     if mode == "foreign": candidate["typed_data"]["schema_version"] = "TaskMethod.v1"
     if mode == "bool": candidate["schema_version"] = True
@@ -52,8 +46,10 @@ async def test_original_strategy_denies_before_actual_governed_preflight(account
     calls = []
     async def preflight(*args, **kwargs):
         calls.append(True)
-        return SimpleNamespace(allowed=True), []
-    monkeypatch.setattr("src.llm_runtime._governed_preflight_target_async", preflight)
+        return SimpleNamespace(allowed=True)
+    # The research route is the NEAR TEE text slot, so the governed preflight
+    # is its precontact gate (#1159).
+    monkeypatch.setattr("src.model_fabric.near_tee_vertical.prepare_near_tee_vertical_call", preflight)
     dispatcher = WorkBoardDispatcher(jobs=jobs, session_provider=accounting_db[2].accounting_sessions,
         strategy_resolver=SimpleNamespace(resolve=resolve))
     async with accounting_db[2].accounting_sessions() as db:
@@ -270,7 +266,6 @@ async def test_genuine_pre_injection_legacy_identity_requires_exact_schema1_grou
         assert not binds(task, attempt, run, typed_inputs=inputs())
 
 
-@pytest.mark.openrouter_legacy  # ADR-035: research strategy replay/preflight over the intercepted historical OpenRouter route
 @pytest.mark.asyncio
 async def test_active_original_strategy_actual_authenticated_vertical(accounting_db, monkeypatch, real_auth):
     from tests.test_research_native_vertical import test_authenticated_parent_two_children_real_public_source_and_dossier
@@ -401,7 +396,6 @@ async def test_native_admission_writer_rechecks_original_canonical_snapshot(acco
     assert (await jobs.inference_accounting_snapshot())["operation_count"] == 0
 
 
-@pytest.mark.openrouter_legacy  # ADR-035: research strategy replay/preflight over the intercepted historical OpenRouter route
 @pytest.mark.asyncio
 @pytest.mark.parametrize("resolver_state", ["changed", "blocked", "raising", "removed"])
 async def test_existing_active_replay_and_readiness_never_consult_current_resolver(accounting_db, monkeypatch, resolver_state):
@@ -412,16 +406,16 @@ async def test_existing_active_replay_and_readiness_never_consult_current_resolv
     from src.work_board.dispatcher import WorkBoardDispatcher
     from src.work_board.repository import BoardDispatchClaim
     from src.workflows.research_native import checkpoint
-    jobs, task, attempt, spec, _, creation = await create_kernel(accounting_db, strategy=active(), reviewed_route=True,
-                                                                       provider="openrouter")
+    jobs, task, attempt, spec, _, creation = await create_kernel(accounting_db, strategy=active(), reviewed_route=True)
     calls, probes = [], []
     async def resolve(*args):
         calls.append(True)
         if resolver_state == "raising": raise RuntimeError("current resolver unavailable")
         return TaskStrategyBinding(status="blocked", reason="current rejected") if resolver_state == "blocked" else TaskStrategyBinding(status="none", reason="baseline")
     async def preflight(*args, **kwargs):
-        probes.append(True); return SimpleNamespace(allowed=True), []
-    monkeypatch.setattr("src.llm_runtime._governed_preflight_target_async", preflight)
+        probes.append(True); return SimpleNamespace(allowed=True)
+    # The NEAR TEE research slot's precontact gate is the governed readiness probe (#1159).
+    monkeypatch.setattr("src.model_fabric.near_tee_vertical.prepare_near_tee_vertical_call", preflight)
     dispatcher = WorkBoardDispatcher(jobs=jobs, session_provider=accounting_db[2].accounting_sessions,
         strategy_resolver=None if resolver_state == "removed" else SimpleNamespace(resolve=resolve))
     async def runtime(*args): raise AssertionError("current runtime must not reconstruct replay")

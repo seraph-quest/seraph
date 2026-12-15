@@ -1693,7 +1693,8 @@ export interface CalendarReadReceipt {
 }
 
 export interface CalendarEffectiveRoute {
-  // #1111: meeting_prep; a brief recorded before #1111 names strategist_agent.
+  // #1111: meeting_prep; a brief recorded before #1111 names strategist_agent, and one recorded
+  // before #1484 may name openrouter.
   runtime_path: "meeting_prep" | "strategist_agent";
   provider: "near_tee" | "own_server" | "openrouter";
   model: string;

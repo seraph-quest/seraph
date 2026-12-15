@@ -31,11 +31,11 @@ from sqlalchemy import select
 from config.settings import settings
 from src.model_fabric import near_tee_vertical, retirement
 from src.model_fabric.retirement import NO_ACTIVE_PROVIDER_REASON, OPENROUTER_RETIRED_REASON
-from tests.test_inference_accounting import accounting_db  # noqa: F401
+from tests.test_inference_accounting import accounting_db, setup_configuration  # noqa: F401
 from tests.test_work_board_m6_provider_free_journey import isolated_runtime  # noqa: F401
 from tests.test_general_task_persistence import task_runtime  # noqa: F401
 from tests.general_task_method_lifecycle import native_admission_lifecycle  # noqa: F401
-from tests.test_openrouter_setup_api import model_fabric_workspace  # noqa: F401
+from tests.model_fabric_support import model_fabric_workspace  # noqa: F401
 
 # Retired worlds: retained OpenRouter config, fresh install, a NEAR TEE text
 # slot with its credential missing (the NEAR reason wins, as in Settings), and
@@ -51,10 +51,12 @@ _ACTIVE_RUN_STATES = {"accepted", "queued", "running"}
 
 @contextmanager
 def historical_openrouter():
-    """Scope for writing configuration as a pre-retirement install had it."""
-    with patch.object(retirement, "_OPENROUTER_RETIRED", False):
-        yield
-    assert retirement.openrouter_retired() is True
+    """Scope for writing configuration as a pre-retirement install had it.
+
+    Retirement is constant (#1484 removed the re-enable seam): the stored
+    OpenRouter-era configuration is written directly and read as retired.
+    """
+    yield
 
 
 @contextmanager
@@ -385,7 +387,14 @@ async def test_mail_reply_blocks_with_retired_reason(accounting_db, monkeypatch,
     await mail._seed(sessions, monkeypatch)
     if world == "retained_openrouter":
         with historical_openrouter():
-            await mail._configure_model_route(sessions, monkeypatch, tmp_path)
+            # #1484/no-evals: build the retained historical OpenRouter world
+            # directly. The live route vehicles (NEAR TEE / own server) no longer
+            # build it, and the suite's scenarios are not run here (no eval
+            # campaign). The retired route blocks the reply below.
+            from src.model_fabric.remote_inference_admission import RemoteInferenceAdmissionBroker
+            from tests.support.brokers import use_inference_broker
+            use_inference_broker(monkeypatch, RemoteInferenceAdmissionBroker(durable_accounting=True))
+            setup_configuration()
     write_world(world)
     _assert_world(world)
     created = await mail.mail_api.create_reply_task(mail._request(mail._reply_body("reply-no-provider")))
@@ -663,6 +672,13 @@ async def test_specialist_delegation_planning_blocks_with_retired_reason(task_ru
     with historical_openrouter():
         (sessions, dispatcher, planner, transport, owner, _group, accounting, _inputs, _descriptors,
             _provenance) = await specialist_fixture(task_runtime, monkeypatch)
+    # #1484/no-evals: the fixture's literal planner runs on the operator's own
+    # server; this journey pins the retired OpenRouter world, so the retained
+    # historical OpenRouter configuration replaces it before the world is asserted.
+    # The own-server fixture published its policy at egress_revision 2 and the
+    # publication is monotonic, so the retained configuration is written one
+    # revision higher.
+    setup_configuration(egress_revision=3)
     _assert_world("retained_openrouter")
     service = dispatcher.general_tasks
     service.planner, service.delegation_jobs = planner, dispatcher.jobs

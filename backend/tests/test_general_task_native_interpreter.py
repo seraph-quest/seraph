@@ -12,8 +12,6 @@ from tests.test_general_task_native_guard import running_task
 from tests.test_general_task_persistence import task_runtime
 from tests.test_work_board_m6_provider_free_journey import isolated_runtime
 
-# ADR-035: pins general-task planning/continuation/accounting mechanics whose model step runs over the intercepted historical OpenRouter route
-pytestmark = pytest.mark.openrouter_legacy
 
 
 @pytest.mark.asyncio
@@ -98,7 +96,7 @@ async def test_native_execute_preserves_completed_step_across_restart_and_revisi
 @pytest.mark.parametrize("mode", ["restart", "exhausted", "unknown"])
 async def test_interpreter_governed_continuation_uses_real_result_and_never_egresses_private_bytes(task_runtime, monkeypatch, mode, native_admission_lifecycle):
     import json
-    from tests.general_task_test_transport import prepare_literal_planner
+    from tests.support.live_planning import prepare_own_server_literal_planner
     from src.work_board import general_task_native as native
     registry = Registry()
     creation = request(registry)
@@ -117,7 +115,7 @@ async def test_interpreter_governed_continuation_uses_real_result_and_never_egre
     principal = (await authenticate_session(current["manifest"]["original_root_id"], touch=False)).principal
     operator = WorkBoardOwner(principal_id=principal.principal_id, session_id=principal.operator_session_id)
     revised = second.model_copy(update={"input": {"text": "revised by bounded continuation"}})
-    planner, transport = await prepare_literal_planner(sessions, task_runtime[1], monkeypatch, operator,
+    planner, transport = await prepare_own_server_literal_planner(sessions, task_runtime[1], monkeypatch, operator,
         PlanSpec(revision=2, steps=[revised.model_copy(update={"depends_on": []})]))
     # The returned partial step can refer to a completed predecessor; only the
     # local parser merges original private inputs before PlanSpec validation.

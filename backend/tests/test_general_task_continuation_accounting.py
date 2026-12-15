@@ -14,13 +14,11 @@ from tests.test_general_task_contract import request, Registry
 from tests.test_general_task_native_guard import running_task
 from tests.test_general_task_persistence import task_runtime
 from tests.test_work_board_m6_provider_free_journey import isolated_runtime
-from tests.general_task_test_transport import prepare_literal_planner
-
-# ADR-035: pins general-task planning/continuation/accounting mechanics whose model step runs over the intercepted historical OpenRouter route
-pytestmark = pytest.mark.openrouter_legacy
+from tests.support.live_planning import prepare_near_tee_literal_planner, prepare_own_server_literal_planner
 
 
-async def continuation_fixture(task_runtime, monkeypatch, *, max_calls=2, legacy_cost=None):
+
+async def continuation_fixture(task_runtime, monkeypatch, *, max_calls=2, legacy_cost=None, near_tee=False):
     # ADR-037 (#1284): new tasks carry no dollar field; ``legacy_cost`` models
     # a task created by an old client (recorded, never compared).
     creation = request()
@@ -33,7 +31,11 @@ async def continuation_fixture(task_runtime, monkeypatch, *, max_calls=2, legacy
     sessions, dispatcher, service, envelope, current = await running_task(task_runtime, creation_request=creation)
     owner = WorkBoardOwner(principal_id=current["manifest"]["owner_principal_id"],
         session_id=current["manifest"]["original_root_id"])
-    planner, transport = await prepare_literal_planner(sessions, task_runtime[1], monkeypatch, owner,
+    # #1484: literal replies come from the operator's own server, or from the
+    # NEAR TEE slot where a guard needs an uncertain-on-error provider (as the
+    # retired OpenRouter route was).
+    prepare = prepare_near_tee_literal_planner if near_tee else prepare_own_server_literal_planner
+    planner, transport = await prepare(sessions, task_runtime[1], monkeypatch, owner,
         envelope.plan.model_copy(update={"revision": 2}))
     async with sessions() as db:
         parent = await dispatcher.jobs._fetch(db, current["job"]["job_id"])
@@ -79,7 +81,10 @@ async def test_manual_group_two_continuations_share_original_clock_and_call_ceil
 @pytest.mark.asyncio
 @pytest.mark.parametrize("drift", ["lease", "fence", "deadline"])
 async def test_parent_drift_after_reservation_denies_actual_provider_contact(task_runtime, monkeypatch, drift, native_admission_lifecycle):
-    sessions, dispatcher, planner, transport, owner, parent, task, attempt, manifest, envelope = await continuation_fixture(task_runtime, monkeypatch)
+    # The drifted contact is refused inside the provider lease; on an
+    # uncertain-on-error provider that surfaces as a blocked planning outcome.
+    sessions, dispatcher, planner, transport, owner, parent, task, attempt, manifest, envelope = await continuation_fixture(
+        task_runtime, monkeypatch, near_tee=True)
     from src.workflows.job_runtime import DurableJobRepository
     from datetime import timedelta
     original = DurableJobRepository.contact_inference_provider

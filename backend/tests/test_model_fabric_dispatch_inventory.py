@@ -425,15 +425,6 @@ _REVIEWED_EXCEPTIONS = (
         "Keep behind the channel document ingest owner; reclassify if this leaf ever contacts a model endpoint.",
     ),
     _review(
-        "model_fabric/audio_documentation.py",
-        291,
-        "metadata_get",
-        "client.stream",
-        "non_model_transport",
-        "Fixed-host, public-IP-pinned OpenRouter key/endpoint metadata GET for the optional audio route documentation; byte-bounded, no redirect or retry, and a separate metadata credential. It never submits inference.",
-        "Keep as metadata-only documentation evidence; any audio inference must go through governed model-fabric admission.",
-    ),
-    _review(
         "browser/downloads.py",
         638,
         "OwnedDownloadTransport._fetch",
@@ -453,7 +444,7 @@ _REVIEWED_EXCEPTIONS = (
     ),
     _review(
         "api/model_fabric_settings.py",
-        2793,
+        2864,
         "_execute_canary_transport",
         "client.stream",
         "capability_probe",
@@ -462,7 +453,7 @@ _REVIEWED_EXCEPTIONS = (
     ),
     _review(
         "api/model_fabric_settings.py",
-        2809,
+        2880,
         "_execute_canary_transport",
         "client.post",
         "capability_probe",

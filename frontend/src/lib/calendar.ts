@@ -460,7 +460,8 @@ export function validateCalendarExecution(value: unknown): CalendarExecutionProj
     if (input === null) return null;
     if (!isRecord(input)) return null;
     if (Object.keys(input).sort().join("|") !== ["runtime_path", "provider", "model", "upstream_provider", "profile_id", "admission_digest", "status", "cost_microusd"].sort().join("|")) return null;
-    // #1111: meeting_prep; a brief recorded before #1111 names strategist_agent.
+    // #1111: meeting_prep; a brief recorded before #1111 names strategist_agent, and one recorded
+    // before #1484 may name openrouter.
     if (input.runtime_path !== "meeting_prep" && input.runtime_path !== "strategist_agent") return null;
     if (input.provider !== "near_tee" && input.provider !== "own_server" && input.provider !== "openrouter") return null;
     return {

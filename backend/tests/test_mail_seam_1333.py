@@ -368,7 +368,6 @@ def _sends(google):
 
 
 @pytest.mark.asyncio
-@pytest.mark.openrouter_legacy  # the shared operator flow drafts over the intercepted historical route
 async def test_a_closed_seam_refuses_the_send_at_entry_and_leaves_it_paused_and_approved(
         accounting_db, real_auth, monkeypatch):  # noqa: F811
     from tests.test_mail_reply_operator_vertical import prepared_flow
@@ -394,7 +393,6 @@ async def test_a_closed_seam_refuses_the_send_at_entry_and_leaves_it_paused_and_
 
 
 @pytest.mark.asyncio
-@pytest.mark.openrouter_legacy  # the shared operator flow drafts over the intercepted historical route
 async def test_a_seam_closed_inside_the_admitting_queue_transition_leaves_the_reply_untouched(
         accounting_db, real_auth, monkeypatch):  # noqa: F811
     """The send attempt's admission is its paused -> queued transition. A seam that
@@ -434,7 +432,6 @@ async def test_a_seam_closed_inside_the_admitting_queue_transition_leaves_the_re
 
 
 @pytest.mark.asyncio
-@pytest.mark.openrouter_legacy  # the shared operator flow drafts over the intercepted historical route
 async def test_a_seam_closed_during_the_pre_send_reads_still_sends_exactly_once(
         accounting_db, real_auth, monkeypatch):  # noqa: F811
     """Admitted work runs to the end: the seam closes after the queue transition (here
@@ -465,7 +462,6 @@ async def test_a_seam_closed_during_the_pre_send_reads_still_sends_exactly_once(
 
 
 @pytest.mark.asyncio
-@pytest.mark.openrouter_legacy  # the shared operator flow drafts over the intercepted historical route
 async def test_a_send_admitted_by_its_caller_runs_with_the_seam_closed(accounting_db, real_auth, monkeypatch):  # noqa: F811
     """``seam_admitted=True`` (the Cordis governed job already admitted it) is never re-decided."""
     from config.settings import settings
@@ -486,7 +482,6 @@ async def test_a_send_admitted_by_its_caller_runs_with_the_seam_closed(accountin
 
 
 @pytest.mark.asyncio
-@pytest.mark.openrouter_legacy  # the shared operator flow drafts over the intercepted historical route
 async def test_a_generic_resume_never_queues_an_approved_reply_around_the_seam(
         accounting_db, real_auth, monkeypatch):  # noqa: F811
     """#1386 (parity with #1335): the generic typed workflow control refuses a reply send,

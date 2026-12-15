@@ -16,7 +16,7 @@ from src.tools.process_tools import SessionProcessCleanupError, process_runtime_
 from src.workflows.loader import Workflow, WorkflowStep
 from src.workflows.manager import WorkflowTool
 from tests.near_tee_support import write_near_tee_text_configuration
-from tests.test_openrouter_setup_api import model_fabric_workspace  # noqa: F401
+from tests.model_fabric_support import model_fabric_workspace  # noqa: F401
 
 
 async def test_flush_session_memory_deduplicates_unchanged_session(async_db):

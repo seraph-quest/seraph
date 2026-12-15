@@ -52,6 +52,32 @@ def write_near_tee_text_configuration(*, egress_revision: int = 2, ceiling_micro
     return configuration
 
 
+# ── Fixture NEAR billing evidence for accounting tests (#1484) ─────────
+
+def capture_fixture_near_billing(operation_id: str, cost_microusd: int) -> None:
+    """Capture authoritative NEAR billing evidence for a fixture operation.
+
+    A NEAR TEE slot operation settles from its own billing readback, never
+    OpenRouter-shaped usage (#1484 removed that vehicle). The evidence is a
+    closed fixture identity derived from the operation id; no provider is
+    contacted. Call it inside the broker's provider callback, where the
+    operation's billing context is active. ``cost_microusd`` is the recorded
+    charge in µUSD (NEAR bills nanoUSD; 1 µUSD = 1000 nanoUSD).
+    """
+    import uuid
+
+    from src.model_fabric.accounting import capture_near_billing_evidence
+    from src.model_fabric.near_text_billing import derive_near_inference_id, parse_near_billing_evidence
+
+    body_id = f"seraph-accounting-fixture-{operation_id}"
+    identity = derive_near_inference_id(body_id=body_id)
+    provider = str(uuid.uuid5(uuid.NAMESPACE_DNS, body_id))
+    capture_near_billing_evidence(parse_near_billing_evidence(
+        response_body=json.dumps({"requests": [{"requestId": provider,
+            "costNanoUsd": cost_microusd * 1000}]}).encode(),
+        original_operation_id=operation_id, inference_identity=identity))
+
+
 def assume_assessment_route_available(monkeypatch) -> None:
     """Precondition for guardian tick/recovery mechanics tests (#1156).
 
@@ -343,3 +369,38 @@ def script_repository_iteration(near, egress, output, *, contacted=None, cost_mi
     near.script = answer
     near.cost_nano = cost_microusd * 1000
     return near
+
+
+# ── Scripted NEAR TEE text route for governed-transport verticals (#1484) ──
+
+async def prepare_scripted_near_text_route(monkeypatch, *, jobs=None, cost_nano: int = 2_000):
+    """A ready NEAR TEE text slot behind a scripted gateway; returns the gateway.
+
+    For verticals that used to fake the retired OpenRouter route's governed
+    transport: route each answer with ``route_governed_transport``. Until a
+    test scripts one, any completion fails the test; OpenRouter and every
+    other host fail it too. NEAR bills ``cost_nano`` per completion.
+    """
+    def unexpected(_body):
+        raise AssertionError("unexpected NEAR completion: no answer scripted")
+
+    gateway = scripted_near_gateway(lambda body: gateway.script(body), cost_nano=cost_nano)
+    gateway.script = unexpected
+    return await prepare_near_tee_vertical(monkeypatch, jobs=jobs, near=gateway)
+
+
+def route_governed_transport(near, governed_transport) -> None:
+    """Answer NEAR completions through ``governed_transport(body=...)``.
+
+    The transport sees the exact NEAR request body and returns
+    ``(response, raw)`` as the governed OpenAI-compatible transport did; the
+    response's message content becomes the NEAR answer. Raising fails the
+    request. It runs in a worker thread, as the governed transport did, so a
+    transport that parks on a threading event never blocks the event loop.
+    """
+    import asyncio
+
+    async def answer(body):
+        response, _raw = await asyncio.to_thread(governed_transport, body=body)
+        return response.choices[0].message.content
+    near.script = answer

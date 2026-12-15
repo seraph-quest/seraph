@@ -20,7 +20,7 @@ from config.settings import settings
 from tests.near_tee_support import near_inference_requests, near_settled_rows
 from tests.support.sync import wait_until
 from tests.test_near_tee_text_slot import NearFixture, catalog_record
-from tests.test_openrouter_setup_api import keyless_openrouter, model_fabric_workspace  # noqa: F401
+from tests.model_fabric_support import keyless_openrouter, model_fabric_workspace  # noqa: F401
 from tests.test_near_tee_vertical_journeys import (  # noqa: F401
     PLAN,
     _planner_world,

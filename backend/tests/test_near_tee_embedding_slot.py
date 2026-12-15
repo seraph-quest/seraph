@@ -41,7 +41,7 @@ from tests.test_near_tee_text_slot import (  # noqa: F401
     catalog_record,
     isolated_broker,
 )
-from tests.test_openrouter_setup_api import keyless_openrouter, model_fabric_workspace  # noqa: F401
+from tests.model_fabric_support import keyless_openrouter, model_fabric_workspace  # noqa: F401
 
 
 EMBED_MODEL = "Qwen/Qwen3-Embedding-0.6B"

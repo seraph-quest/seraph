@@ -22,8 +22,6 @@ from src.security.trust_contract import AuthorityGrant, PrincipalType, TrustPrin
 from tests.test_general_task_persistence import task_runtime
 from tests.test_work_board_m6_provider_free_journey import isolated_runtime
 
-# ADR-035: pins specialist delegation Work mechanics whose planner/model steps run over the intercepted historical OpenRouter route
-pytestmark = pytest.mark.openrouter_legacy
 
 
 ORIGIN = "https://specialist-mcp.functional-fixture.example"
@@ -164,7 +162,7 @@ async def charged_parent(task_runtime, monkeypatch, registry, mcp_descriptor):
     from src.work_board.contracts import GeneralTaskCreate, GeneralTaskInput, PlanSpec, TaskLimits, WorkBoardOwner, WorkBoardActionRequest
     from src.work_board.general_task import GeneralTaskService
     from src.work_board.dispatcher import WorkBoardDispatcher
-    from tests.general_task_test_transport import prepare_literal_planner
+    from tests.support.live_planning import prepare_own_server_literal_planner
     from tests.test_work_board_m6_provider_free_journey import OWNER, SESSION
 
     sessions, workspace = task_runtime
@@ -195,7 +193,7 @@ async def charged_parent(task_runtime, monkeypatch, registry, mcp_descriptor):
     child_plans = {which: PlanSpec(revision=1, steps=[step("write-" + which, "write_file",
         {"file_path": "child-" + which + ".txt", "content": content})])
         for which, content in (("A", "physical first\n"), ("B", "distinct second\n"))}
-    planner, transport = await prepare_literal_planner(sessions, workspace, monkeypatch, owner, initial_plan)
+    planner, transport = await prepare_own_server_literal_planner(sessions, workspace, monkeypatch, owner, initial_plan)
     service.planner = planner
     class FinalModelCalls(list):
         def append(self, body):

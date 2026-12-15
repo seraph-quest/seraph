@@ -143,7 +143,6 @@ jobs:
       - name: Run ordinary backend tests (cancelled eval harness excluded)
         id: shard
         env:
-          OPENROUTER_API_KEY: test-key
           # Per-run reports for the cross-area-manifest job (#1493).
           SERAPH_CROSS_AREA_REPORT_DIR: test-results/junit/cross-area
         timeout-minutes: 40
@@ -164,7 +163,6 @@ jobs:
       - name: Classify failures (job stays red)
         if: failure()
         env:
-          OPENROUTER_API_KEY: test-key
           SETUP_OUTCOME: ${{ steps.env.outcome }}
         timeout-minutes: 30
         run: |
@@ -224,7 +222,6 @@ jobs:
         # Backstop above the lane's own 95-minute deadline, below the job's.
         timeout-minutes: 100
         env:
-          OPENROUTER_API_KEY: test-key
           BASE_REF: ${{ github.base_ref }}
         run: uv run python scripts/determinism_lanes.py stress --base "origin/$BASE_REF" --run-timeout-seconds 900 --junit-dir test-results/stress
 
@@ -299,7 +296,6 @@ jobs:
 
       - name: Run quarantined tests (non-blocking)
         env:
-          OPENROUTER_API_KEY: test-key
           QUARANTINED_FILES: ${{ needs.test-determinism.outputs.quarantined_files }}
         # Through the shard runner, so the -k splits and retirement match the
         # blocking lanes.
@@ -377,8 +373,6 @@ jobs:
 
       - name: Run backend tests that read frontend/ or docs/
         id: shard
-        env:
-          OPENROUTER_API_KEY: test-key
         # About 20 minutes of tests on a median runner; room for one twice as slow.
         timeout-minutes: 60
         run: |
@@ -398,7 +392,6 @@ jobs:
       - name: Classify failures (job stays red)
         if: failure()
         env:
-          OPENROUTER_API_KEY: test-key
           SETUP_OUTCOME: ${{ steps.env.outcome }}
         timeout-minutes: 30
         run: |

@@ -1,4 +1,3 @@
-import os
 import logging
 from urllib.parse import urlparse, urlsplit, urlunsplit
 
@@ -8,7 +7,6 @@ from fastapi.middleware.cors import CORSMiddleware
 from config.settings import settings
 from src.llm_runtime import effective_runtime_model_id, provider_profile_statuses, provider_profiles, resolve_runtime_profile
 from src.model_fabric.configuration import (
-    OPENROUTER_VAULT_CREDENTIAL_REF,
     effective_workload_policy,
     read_model_fabric_configuration,
 )
@@ -208,17 +206,14 @@ def _effective_runtime_route_status(runtime: dict[str, str], vlm_status: dict[st
     persisted = read_model_fabric_configuration()
     setup = persisted.openrouter_setup if persisted.status == "ready" else None
     # Once the operator has saved the canonical setup, its controls own the
-    # readiness receipt.  Legacy environment/settings values remain useful for
+    # readiness receipt. Legacy persisted/settings values remain useful for
     # historical readback but cannot make an active persisted route appear
     # ready or blocked.
     provider_only = True if setup is not None else bool(
         getattr(settings, "openrouter_provider_only", True)
     )
-    configured_key = (
-        str(settings.openrouter_api_key or "").strip()
-        if setup is not None and setup.credential_ref == OPENROUTER_VAULT_CREDENTIAL_REF
-        else str(settings.openrouter_api_key or os.getenv("OPENROUTER_API_KEY", "") or "").strip()
-    )
+    # The retired provider's env key is never read (#1484).
+    configured_key = str(settings.openrouter_api_key or "").strip()
     allowed_upstreams = (
         (tuple(setup.routes["text"].allowed_upstreams) if setup.routes and setup.routes.get("text") else tuple(setup.allowed_upstreams))
         if setup is not None
@@ -706,6 +701,15 @@ def create_app() -> FastAPI:
             fabric_status,
         )
         runtime, effective_runtime = _adr035_chat_identity(runtime, effective_runtime)
+        if effective_runtime.get("active_provider_policy") in {"near_tee_only", "own_server_only"}:
+            # Keep the model-fabric projection on the same chat route as the
+            # effective receipt (#1484). The configured profile may be a
+            # retired default; the route in use is the NEAR/own-server slot.
+            readiness = dict(effective_runtime["inference_readiness"])
+            readiness["profile_id"] = effective_runtime.get("configured_profile")
+            fabric_status["inference_readiness"] = readiness
+            if fabric_status["status"] != "degraded":
+                fabric_status["status"] = readiness["status"]
         return {
             "version": app.version,
             "build_id": f"SERAPH_PRIME_v{app.version}",

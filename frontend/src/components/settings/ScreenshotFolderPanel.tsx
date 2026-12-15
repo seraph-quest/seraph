@@ -299,7 +299,6 @@ export function ScreenshotFolderPanel({ storage }: { storage: ArtifactStorageSta
                   >
                     <option value="">off · no screenshot analysis</option>
                     <option value="near_tee">Vision slot (Settings → Model)</option>
-                    <option value="openrouter">openrouter</option>
                   </select>
                 </div>
                 <ArtifactRow label="Folder" value={screenshotFolderDisplayPath(screenshotFolderPath)} tone={screenshotFolderPath ? "normal" : "warn"} />

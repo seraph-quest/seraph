@@ -184,8 +184,8 @@ class GeneralTaskPlanner:
             raise BoardError(reason, inactive_route_label(reason), status_code=409, reason_code=reason,
                 route_block=True, provider_contact="not_started")
         from src.model_fabric.near_tee_vertical import near_tee_vertical_route
-        # #1159: the governed NEAR TEE text slot serves planning. OpenRouter
-        # is reachable only in the explicit legacy test mode; never a fallback.
+        # #1159: the governed NEAR TEE text slot serves planning. OpenRouter is
+        # retired (#1484), so it is never a fallback.
         near_route = near_tee_vertical_route("general_task_planner")
         if near_route is None and openrouter_retired():
             reason = NO_ACTIVE_PROVIDER_REASON
@@ -385,6 +385,19 @@ class GeneralTaskPlanner:
             from src.model_fabric.remote_inference_admission import RemoteInferenceAdmissionError, RemoteInferenceBindingError
             if isinstance(exc, (RemoteInferenceAdmissionError, RemoteInferenceBindingError)):
                 raise BoardError("general_task_planning_admission_blocked", str(exc), status_code=409) from exc
+            from src.model_fabric.near_tee_vertical import is_own_server_context
+            from src.workflows.inference_accounting import InferenceAccountingError
+            from src.workflows.job_runtime import DurableJobLeaseError
+            if (not started and near_call is not None and is_own_server_context(context)
+                    and isinstance(exc, (InferenceAccountingError, DurableJobLeaseError))):
+                # ADR-040: the own server is never uncertain-on-error, so a
+                # contact the canonical accounting writer refused (a changed
+                # lease, fence or group binding) arrives here as the writer's
+                # own error. The provider callback never began and nothing was
+                # sent: a certain blocked-planning outcome, as on NEAR.
+                raise BoardError("general_task_planning_admission_blocked", str(exc), status_code=409,
+                    reason_code=getattr(exc, "code", None) or "provider_contact_refused",
+                    provider_contact="not_started") from exc
             from src.model_fabric.near_tee import NearTeeError
             if isinstance(exc, NearTeeError):
                 # Contact happened; no output is adopted and no task execution

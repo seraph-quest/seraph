@@ -14,8 +14,6 @@ from src.work_board.general_task_proposal import new_group
 from src.work_board.repository import BoardError
 from tests.test_general_task_contract import Registry, request
 
-# ADR-035: pins channel-capture Work mechanics whose model step runs over the intercepted historical OpenRouter route
-pytestmark = pytest.mark.openrouter_legacy
 
 
 def reservation():

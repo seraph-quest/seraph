@@ -13,8 +13,6 @@ from src.work_board.contracts import WorkBoardOwner
 from tests.test_general_task_persistence import task_runtime
 from tests.test_work_board_m6_provider_free_journey import isolated_runtime
 
-# ADR-035: pins general-task planning/continuation/accounting mechanics whose model step runs over the intercepted historical OpenRouter route
-pytestmark = pytest.mark.openrouter_legacy
 
 
 def test_stable_group_identity_and_original_deadline_are_not_mutable_intent_authority():
@@ -64,6 +62,7 @@ async def test_charged_native_child_publication_uses_bounded_reads_and_preserves
     from src.work_board.general_task_proposal import seal_proposal_publication, recheck_proposal_publication
     from src.workflows.inference_accounting import InferenceAccountingError
     from src.model_fabric.remote_inference_admission import RemoteInferenceAdmissionBroker
+    from src.model_fabric.accounting import bind_accounting_profile
     from tests.test_inference_accounting import request as inference_request
     from tests.test_specialist_parent_synthesis import genuine_mcp_registry, charged_parent
 
@@ -119,6 +118,9 @@ async def test_charged_native_child_publication_uses_bounded_reads_and_preserves
                 owner=owner.principal_id if ordinal < 4 else "service:unrelated-history")
             if ordinal < 4:
                 history_request = replace(history_request, session_id=owner.session_id)
+            # #1484: the history calls run on the active own-server text slot
+            # (zero cost); an unbound broker call is the retired OpenRouter route.
+            bind_accounting_profile(history_request.operation_id, "own_server.text")
             await RemoteInferenceAdmissionBroker(durable_accounting=True).execute(history_request, zero_cost_transport)
         assert len(history_contacts) == 8
         async with sessions() as db:

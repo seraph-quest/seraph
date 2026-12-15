@@ -6,9 +6,10 @@ stay readable so contacted liabilities can still be reconciled.
 
 Retirement is a code-level policy, not a setting. No environment variable,
 settings file or API request can re-enable OpenRouter; reactivating any
-provider requires a superseding ADR. The module flag exists only so isolated
-regression tests that pin historical OpenRouter mechanics can opt back in
-through an explicit fixture (``tests/conftest.py::openrouter_legacy_reenabled``).
+provider requires a superseding ADR (#1484 removed the test-only re-enable
+seam). The remaining test seams stub openrouter_retired in the #1280
+legacy-refusal tests to reach the retained refusal messages; they run on
+production-unreachable paths and never contact OpenRouter.
 """
 
 from __future__ import annotations
@@ -31,10 +32,6 @@ NO_GOVERNED_ROUTE_REASON = "no_governed_route"
 NO_GOVERNED_ROUTE_LABEL = ("This request has no model route: only NEAR AI or your own server, "
     "chosen in Settings → Model, can answer it")
 OPENROUTER_RETIRED_LABEL = "Retired (ADR-035) — no new requests; existing costs can still be settled"
-
-# Test-only override seam; production code never assigns this.
-_OPENROUTER_RETIRED = True
-
 
 class ProviderRetiredError(PermissionError):
     """A precontact denial: the selected provider is retired by policy.
@@ -75,7 +72,8 @@ def retired_as_route_error():
 
 
 def openrouter_retired() -> bool:
-    return _OPENROUTER_RETIRED is not False
+    """Always True: OpenRouter is retired (#1484 removed the re-enable seam)."""
+    return True
 
 
 def provider_retirement_reason(provider_kind: object) -> str | None:

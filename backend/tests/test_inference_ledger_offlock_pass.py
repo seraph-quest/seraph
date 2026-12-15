@@ -22,7 +22,6 @@ from tests.test_inference_ledger_bounded_paths import _counted, _lost_contacts, 
 from tests.test_inference_ledger_v2 import (_admission, _assert_sealed_from_content, _history_gaps, _ledger, _revisions,
     _scoped, _seed_rows, _sql)
 
-pytestmark = pytest.mark.openrouter_legacy
 WRITES = 5
 
 

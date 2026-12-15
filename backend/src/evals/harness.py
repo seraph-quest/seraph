@@ -7687,10 +7687,26 @@ async def _eval_memory_provider_writeback_behavior() -> dict[str, Any]:
                 session_id="provider-writeback-session",
             ),
         )
+        def near_tee_route_policy(runtime_path: str) -> WorkloadPolicy:
+            # OpenRouter is retired (#1484): the consolidation call's canonical
+            # context binds to the live NEAR TEE text route. The completion
+            # itself stays mocked, so nothing is contacted.
+            return WorkloadPolicy(
+                runtime_path=runtime_path,
+                egress_class=EgressClass.CLOUD_ALLOWED_FULL,
+                cloud_egress_acknowledged=True,
+                allowed_provider_kinds=("near_tee",),
+                allowed_profile_ids=("near_tee.text",),
+            )
+
         try:
             vector_ids = itertools.count(1)
             with (
                 patch.object(settings, "workspace_dir", workspace_dir),
+                patch(
+                    "src.model_fabric.caller_context.effective_workload_policy",
+                    near_tee_route_policy,
+                ),
                 patch(
                     "src.memory.consolidator.completion_with_fallback",
                     AsyncMock(return_value=mock_resp),

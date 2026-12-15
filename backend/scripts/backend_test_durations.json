@@ -399,7 +399,6 @@
   "tests/test_openrouter_retirement.py": 19.63,
   "tests/test_openrouter_screen_policy.py": 5.55,
   "tests/test_openrouter_screenshot.py": 4.87,
-  "tests/test_openrouter_setup_api.py": 60.52,
   "tests/test_openrouter_setup_regressions.py": 7.74,
   "tests/test_operator_api.py": 364.09,
   "tests/test_operator_auth.py": 19.69,

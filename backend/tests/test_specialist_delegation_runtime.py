@@ -8,7 +8,7 @@ from sqlalchemy import select
 from src.db.models import WorkBoardTask, WorkflowRunState
 from tests.test_general_task_persistence import task_runtime
 from tests.test_work_board_m6_provider_free_journey import isolated_runtime
-from tests.general_task_own_server_transport import own_server_specialist_fixture as specialist_fixture
+from tests.test_general_task_specialist_planning import specialist_fixture
 
 
 
@@ -82,7 +82,7 @@ async def test_actual_parent_adopts_two_original_specialist_children(task_runtim
     from src.work_board.general_task import GeneralTaskService, digest
     from src.work_board.contracts import GeneralTaskCreate, GeneralTaskInput, PlanSpec, TaskLimits, WorkBoardOwner
     from tests.test_general_task_native_guard import running_task
-    from tests.general_task_own_server_transport import prepare_own_server_planner
+    from tests.support.live_planning import prepare_own_server_literal_planner
     from src.auth.service import authenticate_session
     monkeypatch.setattr(settings, "use_delegation", True)
     registry = ToolRegistry()
@@ -114,7 +114,7 @@ async def test_actual_parent_adopts_two_original_specialist_children(task_runtim
         session_id=envelope.proposal_group.owner_session_id)
     child_plan = PlanSpec(revision=1,steps=[{"step_id":"read","tool_id":"read_file",
         "input":{"file_path":"notes.txt"},"output_contract":by_id["read_file"].output_schema}])
-    planner, transport = await prepare_own_server_planner(sessions,task_runtime[1],monkeypatch,owner,child_plan)
+    planner, transport = await prepare_own_server_literal_planner(sessions,task_runtime[1],monkeypatch,owner,child_plan)
     import json
     remaining_parent = creation.plan.model_copy(update={"revision":2,"steps":[creation.plan.steps[1]]})
     class ScriptedContacts(list):

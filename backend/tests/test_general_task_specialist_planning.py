@@ -15,14 +15,13 @@ from src.workflows.inference_accounting import InferenceAccountingError
 from tests.test_general_task_native_guard import running_task
 from tests.test_general_task_persistence import task_runtime
 from tests.test_work_board_m6_provider_free_journey import isolated_runtime
-# #1484: the literal planner runs on the operator's own server (the retired
-# OpenRouter route cannot be contacted). Bound to the old name so callers that
-# patch ``prepare_literal_planner`` here keep working.
-from tests.support.live_planning import prepare_own_server_literal_planner as prepare_literal_planner
+from tests.support.live_planning import prepare_own_server_literal_planner
 
 
 
-async def specialist_fixture(task_runtime, monkeypatch):
+async def specialist_fixture(task_runtime, monkeypatch, *, prepare_planner=prepare_own_server_literal_planner):
+    # #1484: the literal planner runs on the operator's own server by default
+    # (the retired OpenRouter route cannot be contacted).
     monkeypatch.setattr(settings, "use_delegation", True)
     registry = ToolRegistry()
     registry.start()
@@ -75,7 +74,7 @@ async def specialist_fixture(task_runtime, monkeypatch):
             limits=context.envelope.task_input.limits, inference_egress_acknowledged=True)
     plan = PlanSpec(revision=1, steps=[{"step_id":"read", "tool_id":"read_file",
         "input":{"file_path":"notes.txt"}, "output_contract":read.output_schema}])
-    planner, transport = await prepare_literal_planner(sessions, task_runtime[1], monkeypatch, owner, plan)
+    planner, transport = await prepare_planner(sessions, task_runtime[1], monkeypatch, owner, plan)
     return sessions, dispatcher, planner, transport, owner, group, accounting, child_input, [read], context.envelope.proposal_provenance
 
 

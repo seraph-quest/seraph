@@ -10,7 +10,7 @@ from src.work_board.repository import BoardError
 from tests.general_task_method_lifecycle import native_admission_lifecycle
 from tests.test_general_task_persistence import task_runtime
 from tests.test_work_board_m6_provider_free_journey import isolated_runtime
-from tests.near_general_task_planner import prepare_near_literal_planner
+from tests.support.live_planning import prepare_near_tee_literal_planner
 
 # ADR-035 (#1484): pins group accounting over a general-task continuation whose
 # planner runs on the NEAR TEE text slot (the retired OpenRouter planner route
@@ -32,7 +32,7 @@ async def continuation_fixture(task_runtime, monkeypatch, *, max_calls=2):
     sessions, dispatcher, service, envelope, current = await running_task(task_runtime, creation_request=creation)
     owner = WorkBoardOwner(principal_id=current["manifest"]["owner_principal_id"],
         session_id=current["manifest"]["original_root_id"])
-    planner, transport = await prepare_near_literal_planner(sessions, task_runtime[1], monkeypatch, owner,
+    planner, transport = await prepare_near_tee_literal_planner(sessions, task_runtime[1], monkeypatch, owner,
         envelope.plan.model_copy(update={"revision": 2}))
     async with sessions() as db:
         parent = await dispatcher.jobs._fetch(db, current["job"]["job_id"])

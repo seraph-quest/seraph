@@ -23,7 +23,7 @@ async def test_reviewed_parent_method_keeps_two_specialists_narrow(async_db, mon
     from src.memory.task_lessons import LessonRequest, LessonScope, create_task_lesson, eligible_lesson_source
     from src.work_board.review import complete_review
     from tests.test_task_methods import review
-    from tests.general_task_own_server_transport import prepare_own_server_planner
+    from tests.support.live_planning import prepare_own_server_literal_planner
     from src.work_board.repository import BoardError
     workspace=tmp_path/'workspace'; workspace.mkdir(mode=0o700)
     monkeypatch.setattr(settings,'workspace_dir',str(workspace))
@@ -57,7 +57,7 @@ async def test_reviewed_parent_method_keeps_two_specialists_narrow(async_db, mon
             steps.append({'step_id':'read-'+which,'tool_id':'read_file','input':{'file_path':prefix+'-'+which+'.txt'},
                 'depends_on':['delegate-'+which],'output_contract':by_id['read_file'].output_schema})
         return PlanSpec(revision=1,steps=steps)
-    planner,transport=await prepare_own_server_planner(async_db,workspace,monkeypatch,owner,plan('source'))
+    planner,transport=await prepare_own_server_literal_planner(async_db,workspace,monkeypatch,owner,plan('source'))
     service.planner=planner
     class ScriptedCalls(list):
         def append(self,body):

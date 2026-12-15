@@ -1,4 +1,5 @@
 """Actual local evidence producer -> copied specialist tool input, no provider."""
+from tests.support.composition import set_delegation_default
 from tests.general_task_method_lifecycle import native_admission_lifecycle
 from dataclasses import replace
 import json
@@ -12,7 +13,6 @@ from tests.test_work_board_m6_provider_free_journey import isolated_runtime, OWN
 
 async def copied_evidence_fixture(task_runtime, monkeypatch, *, delegate_input_mutator=None,
                                   producer_content="explicit copied bytes"):
-    from config.settings import settings
     from src.native_tools.registry import ToolRegistry
     from src.work_board.general_task import GeneralTaskService, digest
     from src.work_board.dispatcher import WorkBoardDispatcher
@@ -23,7 +23,7 @@ async def copied_evidence_fixture(task_runtime, monkeypatch, *, delegate_input_m
     from tests.support.live_planning import prepare_own_server_literal_planner
     from src.auth.service import authenticate_session
     sessions, workspace = task_runtime
-    monkeypatch.setattr(settings, "use_delegation", True)
+    set_delegation_default(monkeypatch, True)
     owner = WorkBoardOwner(principal_id=OWNER, session_id=SESSION)
     registry = ToolRegistry()
     registry.start()

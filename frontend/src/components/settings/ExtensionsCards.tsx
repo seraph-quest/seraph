@@ -2,6 +2,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 import { API_URL } from "../../config/constants";
 import { apiFetch } from "../../lib/api";
+import { connectorsApi } from "../../lib/connectorsApi";
+import { mcpInstallFailure } from "../../lib/mcpInstall";
 import { useChatStore } from "../../stores/chatStore";
 import {
   AccountCard, cardButton, markLastSeen, markMaybeStale, SettingsGroup, settingsActionClass, useCardDetails, type CardState,
@@ -745,6 +747,11 @@ function TokenConfigForm({
 /**
  * The add-server form, always shown under Details. The card's "Add server"
  * button only opens Details here; "Save server" is what adds it.
+ *
+ * #1309 S6: it adds through the Accounts card's install route, like the
+ * Accounts form: the server starts off with no tool allowed, and a token goes
+ * to the vault through the existing token route. No cockpit path adds a server
+ * that starts with every tool.
  */
 function AddServerForm({ onAdd, onFailed }: { onAdd: () => void; onFailed: () => void }) {
   const [name, setName] = useState("");
@@ -760,36 +767,20 @@ function AddServerForm({ onAdd, onFailed }: { onAdd: () => void; onFailed: () =>
       return;
     }
     setSaving(true);
+    let added = false;
     try {
-      const body: Record<string, unknown> = {
-        name: name.trim(),
-        url: url.trim(),
-        description: description.trim(),
-        enabled: true,
-      };
-      if (authToken.trim()) {
-        body.headers = { Authorization: `Bearer ${authToken.trim()}` };
-      }
-      const res = await apiFetch(`${API_URL}/api/mcp/servers`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-      });
-      if (!res.ok) {
-        const data = await res.json().catch(() => null);
-        setError(detailText(data) ?? "Couldn't add the server.");
-        onFailed();
-        return;
-      }
+      await connectorsApi.installMcp(name.trim(), url.trim(), description.trim());
+      added = true;
+      if (authToken.trim()) await connectorsApi.setMcpToken(name.trim(), authToken.trim());
       setName("");
       setUrl("");
       setDescription("");
       setAuthToken("");
       setError("");
       onAdd();
-    } catch {
-      setError("Couldn't reach Seraph to add the server.");
-      onFailed();
+    } catch (failure) {
+      setError(added ? "Added, but Seraph couldn't save its token. Set the token on the server again." : mcpInstallFailure(failure));
+      if (added) onAdd(); else onFailed();
     } finally {
       setSaving(false);
     }
@@ -803,6 +794,7 @@ function AddServerForm({ onAdd, onFailed }: { onAdd: () => void; onFailed: () =>
       <input type="text" aria-label="Server URL" placeholder="URL (e.g. http://host.docker.internal:9100/mcp)" value={url} onChange={(e) => setUrl(e.target.value)} className={field} />
       <input type="text" aria-label="Server description" placeholder="Description (optional)" value={description} onChange={(e) => setDescription(e.target.value)} className={field} />
       <input type="password" aria-label="Server token" placeholder="Auth token (optional)" value={authToken} onChange={(e) => setAuthToken(e.target.value)} className={field} />
+      <div className="text-[9px] text-retro-text/60">A new server starts off with no tools allowed. Turn it on and choose its tools on its card in Settings → Accounts.</div>
       {error && <div className="text-[9px] text-red-400">{error}</div>}
       <button type="button" onClick={() => void handleSubmit()} disabled={saving} className={settingsActionClass}>
         Save server

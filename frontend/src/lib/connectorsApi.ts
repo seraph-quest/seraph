@@ -77,6 +77,31 @@ export interface ConnectorItem {
   capabilities: ConnectorCapability[];
   connections: ConnectorConnection[];
 }
+/** One tool an installed MCP server listed, as its card shows it (#1309 slice 6). */
+export interface McpCardTool { name: string; kind: "read" | "send"; allowed: boolean }
+/** An installed MCP server as an Accounts card: a view of it, never a new path (#1309 slice 6, design §5). */
+export interface McpCard {
+  /** The server's config key, used only in request paths; never shown. */
+  server: string;
+  connector_id: string;
+  display_name: string;
+  /** `off_in_setup`: turned on, but MCP is off in this setup (the external-adapters seam holds it back). */
+  state: "installed_off" | "on_no_tools" | "on" | "server_down" | "off_in_setup";
+  enabled: boolean;
+  connected: boolean;
+  /** The card manages the allow list; a server without one keeps every tool, as before. */
+  card_managed: boolean;
+  sends_always_ask: boolean;
+  /** Managed by an installed package: changed through the package, not here. */
+  packaged: boolean;
+  package: string | null;
+  /** Tools the agent can use: on a server the card does not manage, every tool it listed. */
+  allowed_count: number;
+  /** Tools left off the card: names listed more than once, and names it can't show plainly. */
+  left_off: { name_collisions: number; unshowable: number };
+  tools: McpCardTool[];
+  manifest: { provider_kind: "mcp"; data_classes: string[]; scopes: string[]; egress: string[] };
+}
 export interface SendReview { send: ConnectorSend; review: { payload: Record<string, unknown>; payload_digest: string } | null }
 
 export class ConnectorRequestError extends Error {
@@ -132,6 +157,17 @@ export const connectorsApi = {
     post<{ send: ConnectorSend }>(`/api/connectors/sends/${enc(jobId)}/check-again`, { request_key: requestKey }),
   verdict: (jobId: string, verdict: "sent" | "not_sent", expectedRevision: number) =>
     post<{ send: ConnectorSend }>(`/api/connectors/sends/${enc(jobId)}/verdict`, { verdict, expected_revision: expectedRevision }),
+  mcpCards: (signal?: AbortSignal) => call<{ cards: McpCard[] }>("/api/connectors/mcp", { signal }),
+  /** Installs the server off, with no tool allowed and no credential: installing grants nothing. */
+  installMcp: (name: string, url: string, description = "") =>
+    post<{ card: McpCard }>("/api/connectors/mcp", { name, url, description }),
+  /** The existing token route: the token goes to the vault; an installed (off) server is not contacted. */
+  setMcpToken: (server: string, token: string) =>
+    call<unknown>(`/api/mcp/servers/${enc(server)}/token`, { method: "POST", body: { token } }),
+  turnOnMcp: (server: string) => post<{ card: McpCard }>(`/api/connectors/mcp/${enc(server)}/turn-on`),
+  chooseMcpTools: (server: string, allowed: string[]) =>
+    post<{ card: McpCard }>(`/api/connectors/mcp/${enc(server)}/tools`, { allowed }),
+  checkMcpAgain: (server: string) => post<{ card: McpCard }>(`/api/connectors/mcp/${enc(server)}/check-again`),
 };
 
 export const CONNECTOR_CALLBACK_PATH = "/connectors/callback";

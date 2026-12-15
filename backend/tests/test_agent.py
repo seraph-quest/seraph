@@ -1,3 +1,4 @@
+from tests.support.composition import delegation_default
 import asyncio
 from unittest.mock import MagicMock, patch
 
@@ -26,7 +27,7 @@ class TestAgentFactory:
     @patch("src.tools.policy.context_manager.get_context", return_value=CurrentContext(tool_policy_mode="full", mcp_policy_mode="full"))
     def test_get_tools_returns_list(self, _mock_context, mock_mcp):
         mock_mcp.get_tools.return_value = []
-        with patch("src.agent.factory.settings.use_delegation", False):
+        with delegation_default(False):
             tools = get_tools()
         assert isinstance(tools, list)
         assert len(tools) >= 10
@@ -40,7 +41,7 @@ class TestAgentFactory:
     @patch("src.tools.policy.context_manager.get_context", return_value=CurrentContext(tool_policy_mode="full", mcp_policy_mode="full"))
     def test_get_tools_includes_delegate_task_when_delegation_is_enabled(self, _mock_context, mock_mcp):
         mock_mcp.get_tools.return_value = []
-        with patch("src.agent.factory.settings.use_delegation", True):
+        with delegation_default(True):
             tools = get_tools()
 
         assert "delegate_task" in {tool.name for tool in tools}

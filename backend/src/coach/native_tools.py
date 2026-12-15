@@ -8,6 +8,7 @@ from contextlib import suppress
 
 from config.settings import settings
 from src.agent.direct_chat import direct_chat_context_timeout
+from src.auth.coach_phone import coach_phone_inference
 from src.auth.service import AuthenticatedOperator
 from src.coach.preset import RUNTIME_PATH
 from src.llm_runtime import _finish_request, _own_server_completion_sync, _register_request
@@ -45,12 +46,15 @@ async def complete_own_server_step(
         return provider_block()
 
     _register_request(context.request_id)
-    worker = track_task(asyncio.to_thread(
-        _own_server_completion_sync, messages=messages, temperature=0.3,
-        max_tokens=output_limit, request_context=context, request_id=context.request_id,
-        runtime_path=RUNTIME_PATH, tools=tools, tool_choice="auto", agent=True,
-        before_provider_contact=before_contact,
-    ), name="coach_own_server_step")
+    # A phone turn's model call is admitted under its pairing proof (#1478); the
+    # worker thread copies this context when it starts.
+    with coach_phone_inference(operator):
+        worker = track_task(asyncio.to_thread(
+            _own_server_completion_sync, messages=messages, temperature=0.3,
+            max_tokens=output_limit, request_context=context, request_id=context.request_id,
+            runtime_path=RUNTIME_PATH, tools=tools, tool_choice="auto", agent=True,
+            before_provider_contact=before_contact,
+        ), name="coach_own_server_step")
     try:
         return await asyncio.shield(worker)
     except asyncio.CancelledError:

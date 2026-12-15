@@ -415,6 +415,14 @@ class _InstrumentedMCPTool:
         return self.wrapped_tool(*args, sanitize_inputs_outputs=sanitize_inputs_outputs, **kwargs)
 
 
+class MCPToolNotAllowed(PermissionError):
+    """#1309 S6: a card-managed server's tool that is not on its allow list (or whose name collides) now."""
+
+    def __init__(self, code: str, server: str, tool_name: str):
+        super().__init__(f"MCP tool '{tool_name}' of server '{server}' is not allowed on its Accounts card ({code}).")
+        self.code = code
+
+
 class MCPManager:
     """Connects to multiple named MCP servers and provides their tools."""
 
@@ -1014,10 +1022,10 @@ class MCPManager:
     # --- Tool access ---
 
     def get_tools(self) -> list:
-        """Return a flat list of tools from all connected servers."""
+        """Return a flat list of the allowed tools of all connected servers."""
         tools: list = []
-        for server_tools in self._tools.values():
-            tools.extend(server_tools)
+        for name in self._tools:
+            tools.extend(self.get_server_tools(name))
         return tools
 
     def task_tool_entries(self, extension_registry, mcp_mode: str) -> list:
@@ -1146,8 +1154,67 @@ class MCPManager:
         return self._task_output_block_reasons.get(server_id, "trusted_typed_contract_or_policy_unavailable")
 
     def get_server_tools(self, name: str) -> list:
-        """Return tools for a specific named server."""
-        return self._tools.get(name, [])
+        """Return the allowed tools of a specific named server.
+
+        #1309 S6: a server the Accounts card manages carries ``allowed_tools``
+        (installing it, or turning it on there, writes an empty list), and only
+        the tools on it reach the agent, specialists, workflows or WorkBoard. A
+        server without the key keeps its tools as before.
+        """
+        tools = self._tools.get(name, [])
+        if self.allowed_tool_names(name) is None:
+            return tools
+        return [tool for tool in tools if self.card_tool_refusal(name, str(getattr(tool, "name", ""))) is None]
+
+    def get_discovered_server_tools(self, name: str) -> list:
+        """Every tool the connected server listed, allowed or not (what the Accounts card offers)."""
+        return list(self._tools.get(name, []))
+
+    def server_config(self, name: str) -> dict | None:
+        """A copy of one server's config entry, or ``None``."""
+        config = self._config.get(name)
+        return json.loads(json.dumps(config)) if isinstance(config, dict) else None
+
+    def allowed_tool_names(self, name: str) -> frozenset[str] | None:
+        """The card's allow list for one server, or ``None`` when the card does not manage it."""
+        config = self._config.get(name)
+        allowed = config.get("allowed_tools") if isinstance(config, dict) else None
+        if not isinstance(allowed, list):
+            return None
+        return frozenset(item for item in allowed if isinstance(item, str))
+
+    def card_tool_refusal(self, name: str, tool_name: str) -> str | None:
+        """Why a card-managed server's tool may not run now, or ``None`` (#1309 S6).
+
+        Read from the current config and tool list on every call: a tool taken
+        off the allow list, or one whose name the server now lists more than
+        once (two tools that sanitise to the same name), is refused from the
+        next call on. A server the card does not manage refuses nothing here.
+        """
+        allowed = self.allowed_tool_names(name)
+        if allowed is None:
+            return None
+        if tool_name not in allowed:
+            return "mcp_tool_not_allowed"
+        listed = sum(1 for tool in self._tools.get(name, []) if str(getattr(tool, "name", "")) == tool_name)
+        if listed > 1:
+            return "mcp_tool_name_collides"
+        return None
+
+    def tool_always_asks(self, name: str, tool_name: str) -> bool:
+        """Every tool of a card-managed server asks every time, whatever the approval mode (#1309 S6).
+
+        Nothing says what an MCP tool does, so each is treated as a send (design question 13).
+        """
+        return self.allowed_tool_names(name) is not None
+
+    def set_allowed_tools(self, name: str, tool_names: list[str]) -> bool:
+        """Replace the card's allow list for one server. Returns False if the server is not found."""
+        if name not in self._config:
+            return False
+        self._config[name]["allowed_tools"] = sorted(set(tool_names))
+        self._save_config()
+        return True
 
     def get_server_names(self) -> list[str]:
         """Return names of all configured servers (connected or not)."""
@@ -1225,7 +1292,8 @@ class MCPManager:
                    extension_id: str | None = None,
                    extension_reference: str | None = None,
                    extension_display_name: str | None = None,
-                   source: str | None = None) -> None:
+                   source: str | None = None,
+                   allowed_tools: list[str] | None = None) -> None:
         """Add a new server to config and optionally connect it."""
         self._raise_for_endpoint_policy(url)
         self._config[name] = {
@@ -1233,6 +1301,8 @@ class MCPManager:
             "enabled": enabled,
             "description": description,
         }
+        if allowed_tools is not None:
+            self._config[name]["allowed_tools"] = sorted(set(allowed_tools))
         if headers:
             self._config[name]["headers"] = headers
         if auth_hint:
@@ -1277,6 +1347,15 @@ class MCPManager:
 
         if "url" in kwargs:
             server["url"] = kwargs["url"]
+            if kwargs["url"] != previous_url and isinstance(server.get("allowed_tools"), list):
+                # #1309 S6: another URL is another server; tools allowed on the old one are not allowed on it.
+                server["allowed_tools"] = []
+                log_integration_event_sync(
+                    integration_type="mcp_connector_card",
+                    name=name,
+                    outcome="allow_list_reset",
+                    details={"reason": "url_changed", "allowed_tools": 0},
+                )
         if "description" in kwargs:
             server["description"] = kwargs["description"]
         if "auth_hint" in kwargs:

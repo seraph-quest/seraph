@@ -113,6 +113,15 @@ async def _write(db):
 
 
 async def _current_root(db, operator):
+    from src.auth.coach_phone import CoachPhoneOperator, require_current_coach_phone_owner
+    if isinstance(operator, CoachPhoneOperator):
+        # A Coach phone is independent of any browser login (#1478): its pairing,
+        # vault credential, sign-in secret and owner identity are rechecked instead.
+        current = await require_current_coach_phone_owner(db, operator)
+        root = await db.get(OperatorSession, current.session_id)
+        if root is None:
+            raise AuthFailure("coach_phone_owner_revoked")
+        return root
     root = await db.get(OperatorSession, operator.session_id, populate_existing=True)
     if (
         root is None or root.principal_id != operator.principal.principal_id or root.is_bearer_tombstone or root.revoked_at is not None
@@ -125,6 +134,15 @@ async def _current_root(db, operator):
     ):
         raise AuthFailure("session_revoked")
     return root
+
+
+async def reauthenticate_operator(db, operator):
+    """The operator's current authority: its live Root, or for a Coach phone its pairing (#1478)."""
+    from src.auth.coach_phone import CoachPhoneOperator, require_current_coach_phone_owner
+    from src.auth.service import authenticate_principal
+    if isinstance(operator, CoachPhoneOperator):
+        return await require_current_coach_phone_owner(db, operator)
+    return await authenticate_principal(operator.principal.principal_id, db=db)
 
 
 async def _identity(db, operator):

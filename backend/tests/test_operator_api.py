@@ -1,3 +1,4 @@
+from tests.support.composition import delegation_default
 import asyncio
 from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
@@ -1032,7 +1033,7 @@ async def test_operator_timeline_uses_persisted_queued_insight_session_id_when_r
 @pytest.mark.asyncio
 async def test_operator_control_plane_synthesizes_governance_usage_runtime_and_handoff(client):
     with (
-        patch("src.api.operator.settings.use_delegation", True),
+        delegation_default(True),
         patch(
             "src.api.operator.context_manager.get_context",
             return_value=SimpleNamespace(

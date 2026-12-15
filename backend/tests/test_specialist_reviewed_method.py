@@ -1,4 +1,5 @@
 """Genuine native delegation source -> reviewed method -> narrowed children."""
+from tests.support.composition import set_delegation_default
 import json
 import pytest
 from sqlalchemy import select
@@ -32,7 +33,7 @@ async def test_reviewed_parent_method_keeps_two_specialists_narrow(async_db, mon
     monkeypatch.setattr(settings,'operator_auth_allow_unauthenticated_tests',False)
     monkeypatch.setattr(settings,'operator_auth_allowed_hosts','test,localhost')
     monkeypatch.setattr(settings,'operator_auth_allowed_origins','http://test')
-    monkeypatch.setattr(settings,'use_delegation',True)
+    set_delegation_default(monkeypatch, True)
     token,operator=await create_session(); await enroll(operator)
     owner=WorkBoardOwner(principal_id=operator.principal.principal_id,session_id=operator.session_id)
     async with async_db() as db:

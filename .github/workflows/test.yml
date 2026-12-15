@@ -234,6 +234,47 @@ jobs:
           if-no-files-found: ignore
           retention-days: 30
 
+  # Changed frontend test stress (#1555), the frontend counterpart of the job
+  # above: the frontend/src test files this pull request adds or changes run 20
+  # times under the same 2x-core CPU contention, each run a fresh vitest
+  # process with no retries. It stops at the first failing run and names it.
+  # Same gate as frontend-tests. No inference call, not an eval.
+  stress-changed-frontend-tests:
+    needs: changes
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && needs.changes.outputs.frontend != 'false' }}
+    runs-on: ubuntu-24.04
+    # Setup (~1 min) + the lane's own 45-minute hard deadline, with margin.
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Stress changed frontend test files
+        # Backstop above the lane's own 45-minute deadline, below the job's.
+        timeout-minutes: 50
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        # The lane script is standard-library Python; no backend install needed.
+        run: python3 ../backend/scripts/determinism_lanes.py stress-frontend --base "origin/$BASE_REF"
+
   # Quarantined tests still run and report on every change (#1220), but this
   # lane never blocks a merge: a red X here is expected while a quarantined
   # test is still intermittent.
@@ -385,6 +426,38 @@ jobs:
 
       - name: Run tests
         run: npm test -- --maxWorkers=1
+
+  # The Coach iPhone client (#1478). It reads the cockpit's generated Coach
+  # contract through type-only imports, so it runs whenever frontend-tests do
+  # (mobile/ is a shared path, which selects every suite). No device, simulator
+  # or network beyond the package install.
+  mobile-tests:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.frontend != 'false' }}
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: mobile
+    env:
+      EXPO_NO_TELEMETRY: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: mobile/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Type-check (tsc --noEmit)
+        run: npm run typecheck
+
+      - name: Run tests
+        run: npm test -- --runInBand
 
   # Every desktop-capture boundary is patched in these tests, so they run on
   # Linux without the macOS-only PyObjC packages. The daemon is never started.

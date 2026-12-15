@@ -1,5 +1,6 @@
 """Tests for tool list filtering by tool policy mode."""
 
+from tests.support.composition import delegation_default
 import pytest
 import pytest_asyncio
 from unittest.mock import patch, MagicMock
@@ -100,7 +101,7 @@ async def test_tools_api_balanced_mode_keeps_delegate_task_available(client):
     ctx = CurrentContext(tool_policy_mode="balanced")
     with (
         patch("src.tools.policy.context_manager.get_context", return_value=ctx),
-        patch("src.agent.factory.settings.use_delegation", True),
+        delegation_default(True),
     ):
         resp = await client.get("/api/tools")
     assert resp.status_code == 200
@@ -135,7 +136,7 @@ async def test_tools_api_hides_delegate_task_when_delegation_is_disabled(client)
     ctx = CurrentContext(tool_policy_mode="full")
     with (
         patch("src.tools.policy.context_manager.get_context", return_value=ctx),
-        patch("src.agent.factory.settings.use_delegation", False),
+        delegation_default(False),
     ):
         resp = await client.get("/api/tools")
     assert resp.status_code == 200
@@ -276,8 +277,7 @@ async def test_tools_api_uses_lightweight_specialist_descriptors_when_delegation
     ]
     with (
         patch("src.tools.policy.context_manager.get_context", return_value=ctx),
-        patch("src.agent.factory.settings.use_delegation", True),
-        patch("src.api.tools.settings.use_delegation", True),
+        delegation_default(True),
         patch("src.api.tools.list_specialist_descriptors", return_value=descriptors) as mock_list,
         patch(
             "src.agent.specialists.build_all_specialists",

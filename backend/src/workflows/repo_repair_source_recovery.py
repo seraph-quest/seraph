@@ -104,6 +104,13 @@ def repository_source_recovery_projection(service, jobs, run):
                 and job.attempt_id == registration["repository_attempt_id"]
                 and job.fencing_token == registration["root_fence"]):
             state, reason = "pending_original_producer", "pending_original_producer"
+        else:
+            # A Root the previous process left open (#1063): classified from
+            # kernel proofs and files, read-only. Any other Root is unchanged.
+            from src.workflows.repo_restart_recovery import restart_projection
+            restarted = restart_projection(service, run)
+            if restarted is not None:
+                state, reason = restarted
     if stop is not None:
         reason = "original_stop_pending"
         if (terminal is not None and terminal.get("schema") == "repository.stop_terminal.v1"

@@ -7,7 +7,6 @@ from datetime import datetime, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from config.settings import settings
 from sqlmodel import select
 
 import src.db.models  # noqa: F401
@@ -19,10 +18,12 @@ pytestmark = pytest.mark.usefixtures("mocked_canonical_inference_context")
 @pytest.fixture(autouse=True)
 def allow_openrouter_screen_llm_for_existing_digest_tests():
     """Exercise digest persistence independently from live cloud proofs."""
+    from src.runtime_plugins.profiles import screenshot_observation_digest_enabled
     from src.scheduler.screen_llm_policy import ScreenDerivedLlmDecision
 
     async def admitted_decision(runtime_path: str) -> ScreenDerivedLlmDecision:
-        if not settings.screenshot_observation_digest_enabled:
+        # The real row reader: SCREENSHOT_OBSERVATION_DIGEST_ENABLED is retired (#1340).
+        if not screenshot_observation_digest_enabled():
             return ScreenDerivedLlmDecision(
                 allowed=False,
                 reason="llm_disabled",

@@ -98,11 +98,12 @@ async def _assert_untouched(memory_id):
 
 # ------------------------------------------------------------------ partition (no child)
 
-def test_forget_is_served_and_the_other_mutations_stay_blocked():
-    assert FORGET in SUPPORTED_METHODS and FORGET not in BLOCKED_METHODS
-    assert memory_mutations.MEMORY_MUTATIONS == MEMORY_MUTATION_METHODS == frozenset({FORGET})
-    assert BLOCKED_METHODS["memory.propose"] == BLOCKED_METHODS["memory.applyReviewed"] == \
-        "native_memory_mutation_deferred"
+def test_forget_and_apply_reviewed_are_served_and_propose_stays_blocked():
+    # S3 (#1064) moved memory.applyReviewed from blocked to served; propose waits for S4.
+    for method in (FORGET, "memory.applyReviewed"):
+        assert method in SUPPORTED_METHODS and method not in BLOCKED_METHODS
+    assert memory_mutations.MEMORY_MUTATIONS == MEMORY_MUTATION_METHODS == frozenset({FORGET, "memory.applyReviewed"})
+    assert BLOCKED_METHODS["memory.propose"] == "native_memory_mutation_deferred"
 
 
 def test_forget_requires_an_explicit_irreversible_acknowledgement_and_a_closed_request():
@@ -221,21 +222,23 @@ async def test_missing_acknowledgement_admits_nothing(service_db):
 
 
 @pytest.mark.asyncio
-async def test_a_memory_callback_without_a_memory_job_is_typed_never_silent(service_db):
-    """Keeps the intent of the core suite's typed-blocked loop now that forget left it."""
+@pytest.mark.parametrize("method", sorted(MEMORY_MUTATION_METHODS))
+async def test_a_memory_callback_without_a_memory_job_is_typed_never_silent(service_db, method):
+    """Keeps the intent of the core suite's typed-blocked loop now that forget
+    (S1) and applyReviewed (S3) left it."""
     dispatcher = NativeServiceDispatcher()
     async with get_session() as db:
-        binding = await bind_invocation(db, method=FORGET, native_branch="base")
+        binding = await bind_invocation(db, method=method, native_branch="base")
     witness = {"invocation_ref": "job-x", "package_digest": "a" * 64, "host_composition_digest": "b" * 64,
                "original_deadline_at": 2_000_000_000_000}
     scope = OriginalServiceInvocation(witness, binding, "c" * 64)
-    called = CalledServiceInvocation(scope, FORGET, binding.epoch_for(FORGET), 1_900_000_000_000, "r-1", "c" * 64)
-    frame = {"method": FORGET, "payload": _payload(FORGET), "invocation_ref": "job-x",
-             "composition_epoch": binding.epoch_for(FORGET), "boot_nonce": "c" * 64,
+    called = CalledServiceInvocation(scope, method, binding.epoch_for(method), 1_900_000_000_000, "r-1", "c" * 64)
+    frame = {"method": method, "payload": _payload(method), "invocation_ref": "job-x",
+             "composition_epoch": binding.epoch_for(method), "boot_nonce": "c" * 64,
              "package_digest": "a" * 64, "composition_digest": "b" * 64, "deadline_at": 1_900_000_000_000}
     result = await dispatcher.dispatch(frame, called_scope=called)
     assert result["status"] == "blocked" and result["memory_status"] == "no_learning"
-    validate_result(FORGET, result)
+    validate_result(method, result)
     forged = await dispatcher.dispatch({**frame, "invocation_ref": "job-y"}, called_scope=called)
     assert forged["reason_code"] == "native_original_frame_changed"
 

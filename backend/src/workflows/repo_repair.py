@@ -1207,6 +1207,9 @@ class RepoRepairService:
         self._iterative_model_callbacks: dict[str, Any] = {}
         self._iterative_process_callbacks: dict[str, Any] = {}
         self._iterative_process_jobs: dict[str, Any] = {}
+        # Roots the previous process left with open work (#1063); computed once
+        # by ``repo_restart_recovery.record_boot_orphans``. None: not computed.
+        self._restart_orphans: frozenset[str] | None = None
 
     async def native_iteration_adapter(self, **kwargs):
         from src.workflows.repo_repair_source import run_repository_iteration

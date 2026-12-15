@@ -487,3 +487,139 @@ async def verdict(job_id: str, body: VerdictBody, request: Request):
         return {"send": await _sender.send_status(owner, job_id)}
     except ConnectorRefused as refused:
         raise _refused(refused) from None
+
+
+# ------------------------------------------------------------------ MCP-backed connector cards (slice 6)
+#
+# A card is a view of an installed MCP server (``src.connectors.mcp_cards``),
+# never a new path: every call stays on the external-adapters seam with its
+# endpoint policy, approvals and audit. Installing writes the server entry only
+# (off, no tool allowed): no grant, approval or vault row and no connection.
+# Turning it on connects through ``MCPManager.connect`` (its own seam admission)
+# and allows nothing; choosing tools writes the allow list. A server a package
+# manages is changed through its package, as on ``/api/mcp/servers``.
+
+_MCP_SERVER_NAME = r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$"
+
+
+class McpInstallBody(_Strict):
+    name: str = Field(pattern=_MCP_SERVER_NAME)
+    url: str = Field(min_length=1, max_length=2048)
+    description: str = Field(default="", max_length=500)
+
+
+class McpToolsBody(_Strict):
+    allowed: list[str] = Field(max_length=256)
+
+
+def _mcp_operator_context(request: Request):
+    """The authenticated operator bound as the runtime principal, as the ``/api/mcp`` routes bind it."""
+    from contextlib import contextmanager
+
+    from src.api.capabilities import _require_authenticated_capability_operator
+    from src.approval.runtime import reset_runtime_context, set_runtime_context
+    from src.auth.service import bind_operator_principal
+    from src.observer.manager import context_manager
+
+    operator = _require_authenticated_capability_operator(request)
+
+    @contextmanager
+    def bound():
+        tokens = set_runtime_context(operator.session_id, context_manager.get_context().approval_mode,
+                                     trust_principal=bind_operator_principal(operator, operator.session_id))
+        try:
+            yield
+        finally:
+            reset_runtime_context(tokens)
+    return bound()
+
+
+def _mcp_manager():
+    from src.tools.mcp_manager import mcp_manager
+    return mcp_manager
+
+
+def _mcp_card(name: str) -> dict[str, Any]:
+    from src.connectors.mcp_cards import build_card
+    return build_card(name, _mcp_manager())
+
+
+def _mcp_server_for_change(name: str) -> dict[str, Any]:
+    config = _mcp_manager().server_config(name)
+    if config is None:
+        raise HTTPException(status_code=404, detail={"code": "mcp_server_not_found"})
+    if config.get("source") == "extension":
+        raise HTTPException(status_code=409, detail={"code": "mcp_server_packaged"})
+    return config
+
+
+async def _mcp_event(name: str, outcome: str, details: dict[str, Any]) -> None:
+    from src.audit.runtime import log_integration_event
+    await log_integration_event(integration_type="mcp_connector_card", name=name, outcome=outcome, details=details)
+
+
+@router.get("/connectors/mcp")
+async def list_mcp_cards(request: Request):
+    _owner(request)
+    from src.connectors.mcp_cards import list_cards
+    return {"cards": list_cards(_mcp_manager())}
+
+
+@router.post("/connectors/mcp")
+async def install_mcp_card(body: McpInstallBody, request: Request):
+    """Install an MCP server as a card: off, no tool allowed, no credential, no contact."""
+    from src.api.mcp import _validate_mcp_endpoint_url
+    manager = _mcp_manager()
+    with _mcp_operator_context(request):
+        if manager.server_config(body.name) is not None:
+            raise HTTPException(status_code=409, detail={"code": "mcp_server_exists"})
+        issues = _validate_mcp_endpoint_url(body.url)
+        if issues:
+            raise HTTPException(status_code=400, detail={"code": "mcp_endpoint_refused", "issues": issues})
+        manager.add_server(name=body.name, url=body.url, description=body.description, enabled=False,
+                           allowed_tools=[])
+        await _mcp_event(body.name, "installed", {"enabled": False, "allowed_tools": 0})
+        return {"card": _mcp_card(body.name)}
+
+
+@router.post("/connectors/mcp/{name}/turn-on")
+async def turn_on_mcp_card(name: str, request: Request):
+    """Turn the server on with no tool allowed; the connection goes through ``MCPManager.connect``'s admission."""
+    manager = _mcp_manager()
+    with _mcp_operator_context(request):
+        config = _mcp_server_for_change(name)
+        if manager.allowed_tool_names(name) is None:
+            # Taking a server into the card starts it with nothing allowed.
+            manager.set_allowed_tools(name, [])
+        if not config.get("enabled", True):
+            manager.update_server(name, enabled=True)
+        await _mcp_event(name, "turned_on", {"connected": manager.is_connected(name)})
+        return {"card": _mcp_card(name)}
+
+
+@router.post("/connectors/mcp/{name}/tools")
+async def choose_mcp_tools(name: str, body: McpToolsBody, request: Request):
+    """Replace the allow list with tools the connected server listed; sends among them ask every time."""
+    manager = _mcp_manager()
+    with _mcp_operator_context(request):
+        _mcp_server_for_change(name)
+        # Only tools the card shows (a name it cannot show plainly is left off it) may be allowed.
+        listed = {tool["name"] for tool in _mcp_card(name)["tools"]}
+        if not set(body.allowed) <= listed:
+            raise HTTPException(status_code=409, detail={"code": "mcp_tool_not_listed"})
+        manager.set_allowed_tools(name, list(body.allowed))
+        await _mcp_event(name, "tools_chosen", {"allowed_tools": sorted(set(body.allowed))})
+        return {"card": _mcp_card(name)}
+
+
+@router.post("/connectors/mcp/{name}/check-again")
+async def check_mcp_card_again(name: str, request: Request):
+    """Reconnect a turned-on server through ``MCPManager.connect``'s admission; nothing is called or sent."""
+    manager = _mcp_manager()
+    with _mcp_operator_context(request):
+        config = _mcp_server_for_change(name)
+        if config.get("enabled", True):
+            manager.disconnect(name)
+            manager.connect(name, config["url"], headers=config.get("headers"))
+        await _mcp_event(name, "checked_again", {"connected": manager.is_connected(name)})
+        return {"card": _mcp_card(name)}

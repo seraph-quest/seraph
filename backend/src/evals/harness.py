@@ -2568,6 +2568,8 @@ async def _eval_context_window_summary_audit() -> dict[str, Any]:
 
 
 def _eval_delegation_secret_boundary_behavior() -> dict[str, Any]:
+    from dataclasses import replace
+    from src.runtime_plugins.profiles import DELEGATION_ROW, PATCH_ROWS
     from src.tools.delegate_task_tool import delegate_task
 
     def _tool(name: str) -> MagicMock:
@@ -2619,7 +2621,8 @@ def _eval_delegation_secret_boundary_behavior() -> dict[str, Any]:
     ]
 
     with (
-        patch("src.tools.delegate_task_tool.settings.use_delegation", True),
+        # USE_DELEGATION is retired (#1338): turn the seraph.delegation.v1#enabled row on for this scenario.
+        patch.dict(PATCH_ROWS, {DELEGATION_ROW: replace(PATCH_ROWS[DELEGATION_ROW], default=True)}),
         patch("src.agent.specialists.build_all_specialists", return_value=routed_specialists),
     ):
         secret_result = delegate_task("Remember this password for later.")

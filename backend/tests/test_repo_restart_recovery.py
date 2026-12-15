@@ -225,8 +225,10 @@ def test_classify_takes_only_facts():
     with pytest.raises(TypeError, match="restart_facts_required"):
         restart.classify({"intent": True})
     fields = set(restart.RestartFacts.__dataclass_fields__)
-    forbidden = ("time", "clock", "now", "deadline", "timeout", "elapsed", "expir", "lease", "ttl")
-    assert not [name for name in fields if any(word in name for word in forbidden)]
+    forbidden = ("time", "clock", "now", "deadline", "timeout", "elapsed", "expir", "lease", "ttl", "age")
+    # Whole name parts, so "settled" or "stage" do not count as "ttl" or "age".
+    assert not [name for name in fields
+        if any(part.startswith(word) for part in name.split("_") for word in forbidden)]
 
 
 def test_the_module_is_held_to_the_clock_seam():

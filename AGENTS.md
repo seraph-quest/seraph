@@ -194,7 +194,13 @@ contention. Files that do not fit its time budget, or runs cut by its hard
 deadline, are named in the job summary as not stressed. A failed node is rerun alone
 only to classify it, as "deterministic" or "intermittent, k of N"; the job
 stays red. A daily scheduled workflow runs random order, one process per
-shard, a non-UTC timezone and the realtime files under contention.
+shard, a non-UTC timezone and the realtime files under contention, all on one
+commit. A red scheduled run opens the issue titled "Daily determinism run is
+red", or comments on the open one, with each failing lane, shard and verdict
+(#1555); a later green run comments once, and a person closes it. A pull
+request's changed `frontend/src` test files run 20 times under the same
+contention (`stress-changed-frontend-tests`), each run a fresh vitest process
+with no retries, stopping at the first failing run.
 
 CI runs only the suites a pull request can affect (#1493). The `changes` job
 passes the changed files to `scripts/ci_changed_areas.py`. Pushes, and pull

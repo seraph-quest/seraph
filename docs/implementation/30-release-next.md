@@ -313,6 +313,18 @@ rest of its changes.
 
 ### Internal
 
+- **A red daily determinism run opens an issue, and frontend tests get a stress
+  lane** ([#1555](https://github.com/seraph-quest/seraph/issues/1555)). When a
+  scheduled run of the daily determinism workflow fails, its last job opens an
+  issue titled "Daily determinism run is red" (or comments on the open one)
+  with the run, the commit, each failing lane and shard, and the verdict of
+  each rerun failed test. A later fully green run comments once that it is
+  green again; a person closes the issue. Every lane of a run now tests the
+  same commit. Pull requests that add or change frontend test files under
+  `frontend/src/` run them 20 times under CPU contention
+  (`stress-changed-frontend-tests`), each run a fresh vitest process with no
+  retries, stopping at the first failing run.
+
 - **CI runs only the suites a pull request can affect**
   ([#1493](https://github.com/seraph-quest/seraph/issues/1493)). A pull
   request into `develop` (or any branch other than `main`) that changes only

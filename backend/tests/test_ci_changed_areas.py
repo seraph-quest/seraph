@@ -135,6 +135,10 @@ def test_workflow_gates_use_only_outputs_the_changes_job_sets():
     for name in ("test-determinism", "backend-tests", "stress-changed-tests", "container-process-sandbox"):
         assert "needs.changes.outputs.backend != 'false'" in gates[name], name
     assert "needs.changes.outputs.frontend != 'false'" in gates["frontend-tests"]
+    # The frontend stress lane (#1555) follows frontend-tests' gate, on pull requests, and blocks.
+    assert "needs.changes.outputs.frontend != 'false'" in gates["stress-changed-frontend-tests"]
+    assert "github.event_name == 'pull_request'" in gates["stress-changed-frontend-tests"]
+    assert "continue-on-error" not in jobs["stress-changed-frontend-tests"]
     assert "needs.changes.outputs.daemon != 'false'" in gates["daemon-tests"]
     assert "needs.changes.outputs.cross_read == 'true'" in gates["backend-cross-read"]
     # docs-contract always runs.

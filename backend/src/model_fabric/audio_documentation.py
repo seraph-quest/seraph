@@ -325,11 +325,3 @@ async def cleanup_settled(repository):
             else: counts['unknown']+=1
         except (DocumentationError,OSError,ValueError): counts['unknown']+=1
     return counts
-
-
-
-
-
-
-
-

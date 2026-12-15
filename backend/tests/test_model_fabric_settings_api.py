@@ -373,6 +373,49 @@ async def test_receipt_persistence_degradation_remains_operator_visible(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("async_db", ["file"], indirect=True)
+async def test_failed_canary_is_visible_as_failed_but_never_routable(
+    client, model_fabric_workspace, monkeypatch,
+):
+    # #1484: the OpenRouter canary vehicle is retired. This failed-proof
+    # visibility guard runs on an operator own-server text slot (ADR-040), a
+    # first-class routable canary slot, so the failed-canary path keeps its teeth:
+    # a failed proof is visible as failed but the profile is never routable.
+    from src.auth.service import authenticate_session
+    from tests.test_own_server_text_slot import OwnServer, _configure, _login
+    server = OwnServer().install(monkeypatch)
+    owner = await _login(client, monkeypatch)
+    await _configure(client, server)
+    server.mode = "error"  # OwnServer failing mode: the pinned server answers 500
+    operator = await authenticate_session(owner["session_id"], touch=False)
+    tokens = set_runtime_context(operator.session_id, "high_risk", trust_principal=operator.principal)
+    try:
+        canary = await client.post(
+            "/api/settings/model-fabric/canary",
+            json={"profile_id": "own_server.text", "capability": "text",
+                  "timeout_seconds": 30, "proof_ttl_seconds": 120},
+        )
+        assert canary.status_code == 200, canary.text
+        assert canary.json()["outcome"] == "failed"
+        assert canary.json()["proof"] is None
+
+        response = await client.get("/api/settings/model-fabric")
+        profile = next(item for item in response.json()["profiles"] if item["id"] == "own_server.text")
+        assert profile["routable"] is False
+        assert "proof_failed:text" in profile["non_routable_reasons"]
+
+        runtime = await client.get("/api/runtime/status")
+        proof_status = next(
+            item for item in runtime.json()["model_fabric"]["proofs"]
+            if item["profile_id"] == "own_server.text" and item["capability"] == "text"
+        )
+        assert proof_status["status"] == "failed"
+        assert proof_status["outcome"] == "failed"
+    finally:
+        reset_runtime_context(tokens)
+
+
+@pytest.mark.asyncio
 async def test_arbitrary_environment_credential_reference_is_rejected_and_not_echoed(
     client,
     model_fabric_workspace,

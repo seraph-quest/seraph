@@ -5,9 +5,11 @@ Retained configuration, credentials, receipts, ledger rows and settlement
 stay readable so contacted liabilities can still be reconciled.
 
 Retirement is a code-level policy, not a setting. No environment variable,
-settings file, API request or test seam can re-enable OpenRouter;
-reactivating any provider requires a superseding ADR (#1484 removed the
-test-only re-enable seam).
+settings file or API request can re-enable OpenRouter; reactivating any
+provider requires a superseding ADR (#1484 removed the test-only re-enable
+seam). The remaining test seams stub openrouter_retired in the #1280
+legacy-refusal tests to reach the retained refusal messages; they run on
+production-unreachable paths and never contact OpenRouter.
 """
 
 from __future__ import annotations

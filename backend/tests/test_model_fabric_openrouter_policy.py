@@ -8,6 +8,7 @@ import pytest
 # ADR-035 retired OpenRouter by policy. This module pins the historical
 # structural OpenRouter contract (still used to validate retained, readable
 # configuration) behind the explicit legacy fixture. Retirement-blocked
+# behavior is asserted in tests/test_openrouter_retirement.py.
 
 from unittest.mock import AsyncMock, patch
 from config.settings import settings

@@ -166,6 +166,10 @@ rest of its changes.
   without failing. To run models on a machine you control, choose **Your own
   server** in Settings → Model. The local runtime card in Settings →
   Diagnostics and the screenshot folder's VLM runtime rows are gone.
+- **OpenRouter is retired in Settings → Model**
+  ([#1484](https://github.com/seraph-quest/seraph/issues/1484)). The OpenRouter
+  setup panel is gone; a configuration you already have stays readable as
+  Retired and cannot be re-enabled. Run text on NEAR TEE or your own server.
 
 ### Details
 

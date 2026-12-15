@@ -184,8 +184,8 @@ class GeneralTaskPlanner:
             raise BoardError(reason, inactive_route_label(reason), status_code=409, reason_code=reason,
                 route_block=True, provider_contact="not_started")
         from src.model_fabric.near_tee_vertical import near_tee_vertical_route
-        # #1159: the governed NEAR TEE text slot serves planning. OpenRouter
-        # is reachable only in the explicit legacy test mode; never a fallback.
+        # #1159: the governed NEAR TEE text slot serves planning. OpenRouter is
+        # retired (#1484), so it is never a fallback.
         near_route = near_tee_vertical_route("general_task_planner")
         if near_route is None and openrouter_retired():
             reason = NO_ACTIVE_PROVIDER_REASON

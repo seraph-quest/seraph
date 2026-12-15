@@ -305,10 +305,11 @@ async def execute(dispatcher, scope, run, candidate) -> tuple[dict, dict]:
     owner = owner_of(run)
     try:
         if operation == "gmail.read_message":
-            from src.api.mail import read_bound_message
-            payload = await read_bound_message(owner, arguments["message_binding_id"],
-                                               _message_read(arguments, request_uuid="cordis:" + run.run_identity),
-                                               outer_check=outer_check, seam_admitted=True)
+            from src.connectors.gmail_provider import gmail_mail_provider
+            payload = await gmail_mail_provider.read_message(
+                owner, arguments["message_binding_id"],
+                _message_read(arguments, request_uuid="cordis:" + run.run_identity),
+                outer_check=outer_check, seam_admitted=True)
             text = await _redacted_value({"subject": payload["subject"], "plain_text": payload["plain_text"]})
             item = _provenance("mail:" + payload["message_key"], text, {
                 "message_key": payload["message_key"], "thread_key": payload["thread_key"],
@@ -348,6 +349,7 @@ async def execute(dispatcher, scope, run, candidate) -> tuple[dict, dict]:
 
 
 async def _send(run, arguments, outer_check) -> tuple[dict, dict]:
+    from src.connectors.gmail_provider import gmail_mail_provider
     from src.integrations import mail_reply_runtime as runtime
     from src.integrations.mail_reply_send import state
     operator = await operator_of(run)
@@ -355,8 +357,8 @@ async def _send(run, arguments, outer_check) -> tuple[dict, dict]:
     report: dict = {}
     await outer_check()
     try:
-        await runtime.run_owned(operator, ident, lambda: runtime.execute(operator, ident, report=report,
-                                                                         seam_admitted=True))
+        await runtime.run_owned(operator, ident, lambda: gmail_mail_provider.send_reviewed_reply(
+            operator, ident, report=report, seam_admitted=True))
     except asyncio.CancelledError as exc:
         # The owner's own cancel (not ours) after the send-once intent is in doubt too.
         task = asyncio.current_task()

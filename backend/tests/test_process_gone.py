@@ -374,8 +374,9 @@ def test_probe_mode_proves_without_keeping_or_writing_the_lane(tmp_path, spawned
     assert gone == process_gone.Gone("lane_released")
     # Probed, not kept: nothing to release, the lane is free, the file untouched.
     assert gone.lane is None
-    assert not _lane_is_busy(workspace)
     assert _lock_bytes(lock_path) == before
+    # (Checked before this contender: taking the lane rewrites its owner marker.)
+    assert not _lane_is_busy(workspace)
     # Without a registration only the lane file is known; the probe still proves it.
     lane_only = process_gone.ProducerFacts.lane_only(workspace)
     assert process_gone.observe(lane_only, lane="probe") == process_gone.Gone("lane_released")

@@ -31,7 +31,7 @@ from sqlalchemy import select
 from config.settings import settings
 from src.model_fabric import near_tee_vertical, retirement
 from src.model_fabric.retirement import NO_ACTIVE_PROVIDER_REASON, OPENROUTER_RETIRED_REASON
-from tests.test_inference_accounting import accounting_db  # noqa: F401
+from tests.test_inference_accounting import accounting_db, setup_configuration  # noqa: F401
 from tests.test_work_board_m6_provider_free_journey import isolated_runtime  # noqa: F401
 from tests.test_general_task_persistence import task_runtime  # noqa: F401
 from tests.general_task_method_lifecycle import native_admission_lifecycle  # noqa: F401
@@ -387,7 +387,14 @@ async def test_mail_reply_blocks_with_retired_reason(accounting_db, monkeypatch,
     await mail._seed(sessions, monkeypatch)
     if world == "retained_openrouter":
         with historical_openrouter():
-            await mail._configure_model_route(sessions, monkeypatch, tmp_path)
+            # #1484/no-evals: build the retained historical OpenRouter world
+            # directly. The live route vehicles (NEAR TEE / own server) no longer
+            # build it, and the suite's scenarios are not run here (no eval
+            # campaign). The retired route blocks the reply below.
+            from src.model_fabric.remote_inference_admission import RemoteInferenceAdmissionBroker
+            from tests.support.brokers import use_inference_broker
+            use_inference_broker(monkeypatch, RemoteInferenceAdmissionBroker(durable_accounting=True))
+            setup_configuration()
     write_world(world)
     _assert_world(world)
     created = await mail.mail_api.create_reply_task(mail._request(mail._reply_body("reply-no-provider")))
@@ -665,6 +672,10 @@ async def test_specialist_delegation_planning_blocks_with_retired_reason(task_ru
     with historical_openrouter():
         (sessions, dispatcher, planner, transport, owner, _group, accounting, _inputs, _descriptors,
             _provenance) = await specialist_fixture(task_runtime, monkeypatch)
+    # #1484/no-evals: the fixture's literal planner runs on the operator's own
+    # server; this journey pins the retired OpenRouter world, so the retained
+    # historical OpenRouter configuration replaces it before the world is asserted.
+    setup_configuration()
     _assert_world("retained_openrouter")
     service = dispatcher.general_tasks
     service.planner, service.delegation_jobs = planner, dispatcher.jobs

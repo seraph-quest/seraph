@@ -220,9 +220,72 @@ the value Python builds from the durable job row, including the checkpoint
 receipt's recorded revision); any difference blocks the job with
 `native_child_result_mismatch`, and only Python-owned values are returned. An
 exact retry reuses the same job and never re-executes; an interrupted stage
-stays visibly unresolved as an `intent` effect. All other methods (`tasks.settle`,
-`memory.propose`,
-`memory.applyReviewed`, `memory.forget`, `research.*`, `conversation.*`,
+stays visibly unresolved as an `intent` effect.
+
+`memory.forget` has a Python owner since #1064 (slice S1):
+`runtime_plugins.memory_mutations.execute_memory_mutation`, with no production
+caller yet; the cockpit forget, archive and delete routes stay native (ADR-003).
+A forget through Cordis is always the irreversible canonical tombstone
+(delete/export semantics, never the reversible archive) and requires
+`acknowledge_irreversible: true`. Admission runs the memory routes' operator
+gate (an authenticated, unrevoked `operator` principal bound to its Root
+session, holding `capability_execute`, source role `operator`) and rechecks
+inside its own writer that the memory exists and belongs to the Root's session
+(`native_memory_unknown`, `memory_owner_session_unbound`,
+`memory_owner_session_forbidden`). It then admits one `runtime_service_memory_v1`
+job on the `base` branch, whose closure is the method alone. The one crossing
+carries only the job reference. The callback re-resolves authority, the lease,
+fence and composition vector, then tombstones through the existing session-pure
+owner in the dispatcher's own writer (a SAVEPOINT), and in the same
+transaction writes the sealed ids-only result, the `cordis-memory:result`
+checkpoint receipt (`effect_committed: true`, `inference: none`) and a
+`memory_forgotten` audit row (`operator_label: delete_permanently`). As with the
+native delete, the tombstone clears every `MemorySnapshot` row. After commit the
+snapshot cache is invalidated and the derived-vector purge runs, reported as
+`derived_vector_purge` `covered` or `pending`. A second callback
+(`native_memory_replay_denied`), a wrong reference
+(`native_memory_reference_not_bound`) and a memory callback under any other job
+kind (`native_memory_candidate_not_bound`) are refused. A child answer that
+differs from the seal blocks the job with `native_child_result_mismatch`, and
+the refusal reports `effect_committed: true`. Completion reads the tombstone
+back (`native_memory_readback_mismatch` otherwise) and does not re-require the
+Root after the effect committed.
+
+`memory.applyReviewed` has the same Python owner since #1064 (slice S3), for
+the `accept` and `reject` review actions only, again with no production caller;
+the cockpit review route keeps every action, and `edit_accept`, `rollback` and
+`recover` stay cockpit-only (`native_memory_review_action_unsupported`). The
+request names the proposal, the action, the proposal, task and goal revisions
+and the preview digest the operator reviewed (missing:
+`native_memory_preview_digest_required`), plus an optional decision effect,
+correction target and preferred capability. The candidate keeps the preview
+digest only as a MAC over the proposal, its revision, the digest and the Root
+session, under a per-install key derived from the vault master key
+(`seraph.cordis-memory-mutation.v1`; unavailable:
+`native_memory_mutation_key_unavailable`, nothing admitted or applied).
+Admission rechecks the proposal inside its own writer with the owner's codes
+(`native_memory_proposal_owner_mismatch`, `native_memory_proposal_not_accepting`,
+the stale revision, task, goal and preview codes, the specialised-review codes)
+and refuses a correction target the proposal carries but the request did not
+name (`native_memory_correction_target_unseen`). The callback rechecks the MAC
+against the current row (`native_memory_proposal_changed`) and then runs the
+session-pure M5 core `apply_memory_proposal_action_in_session` in the
+dispatcher's writer, which writes its own audit row
+(`memory_learning_accepted`, `memory_corrected` or `memory_learning_rejected`).
+Owner refusals map to `native_memory_<code>` from a fixed list, anything else
+to `native_memory_mutation_rejected`. A journal-key outage or an expired
+proposal commits the owner's recorded recovery state and seals the job
+`blocked` (`native_memory_accepted_binding_unavailable`,
+`native_memory_proposal_expired`) with `effect_committed: true`. The result is
+`{record_ref: accepted memory or proposal, receipt_ref: audit event}`
+(`reviewed_update`). Completion reads back an accept (accepted, the same
+acceptance binding by MAC, the memory in the Root's session) or a reject
+(rejected at the sealed revision). Every routed core runs on the callback's
+one session after `BEGIN IMMEDIATE`, so the cores' contract that their caller
+holds SQLite's writer lock holds; a test probes the lock while the core runs.
+
+All other methods (`tasks.settle`,
+`memory.propose`, `research.*`, `conversation.*`,
 `agent-loop.*`, `scheduler.*`, `connections.invokeBoundAdapter`,
 `source-extraction.extract`) return a typed `blocked` reason as Python callbacks
 (`research.*` and `source-extraction.extract` are Cordis-owned since #1008 and
@@ -777,7 +840,7 @@ workspace maintenance fence, and chat stays blocked until then. After the fenced
 (`ready -> draining -> blocked` at a higher epoch with owner `cordis` -> `ready`
 on the running child's boot proof) every chat ingress runs through the Cordis
 agent loop; a Cordis owner that is not ready, a host that is not admitting, or
-`use_delegation=true` without a ready Cordis delegation owner
+the `seraph.delegation.v1#enabled` row on without a ready Cordis delegation owner
 (`delegation_owner_not_ready`, #1020 part 2) blocks chat visibly with the exact
 fix and never falls back to legacy. Rollback is another higher epoch, until the
 [legacy owner retirement](#legacy-owner-retirement-1211) removes legacy as a target.
@@ -859,7 +922,16 @@ memory markers. Turn state persists only digests, step kinds, decisions and
 tool receipts (tool name and outcome); observations, arguments and model text
 stay in the in-memory agent, redacted for WS frames exactly as legacy. The
 turn runs the same agent legacy builds (prompts, `get_model` owner, wrapped
-`get_tools` surface, onboarding surface, approvals and frames). At each step
+`get_tools` surface, onboarding surface, approvals and frames), but not its
+loop (#1108): `CordisTurn.bind(agent)` returns the turn's step executor
+(`runtime_plugins/step_executor.py`), whose `run` replaces `agent.run` on the
+Cordis route for chat, onboarding and delegated specialist turns. smolagents'
+`run`, step, tool-call, managed-agent and max-steps methods are never called
+there; the agent supplies prompts, memory serialization, the model owner and
+wrapped tools, and the executor reproduces smolagents 1.26's observable loop
+(model inputs, stream items, memory, tool order and errors; pinned against
+smolagents' loop by `tests/test_cordis_step_executor_1108.py`). The legacy owner
+still runs smolagents' loop. At each step
 boundary a short `agent-loop.startTurn` invocation on its own step job asks the
 reviewed sequencer for the transition: the child reads only a sealed projection
 (step kind, call count, step index, budget; never text, a tool name or an
@@ -867,7 +939,7 @@ argument) and stages finite decisions (`tool_intent:<n>`, `continue`,
 `settlement`, `final_call`), which Python accepts only when they equal its own
 parse (`native_child_result_mismatch` otherwise). A turn settles only on
 `final_answer`; a reply without a tool call, an unknown tool, invalid arguments
-and a raising tool stay smolagents observations; max-steps exhaustion makes the
+and a raising tool stay observations, as in smolagents; max-steps exhaustion makes the
 same single tool-less final call. Before every step and tool call Python
 rechecks the turn lease, fence and bound epoch, the operator Root, the deadline,
 cancellation and the memory revocation marker, which is read at admission
@@ -901,9 +973,24 @@ per-turn HMAC of the sealed output, never a guessable digest of model text (the
 key is per turn owner and ephemeral, so refs cannot be re-derived after a
 restart; nothing needs them then, because restart never resumes a turn).
 Any failure between REST admission and settlement (agent build, guardian state,
-ingress logging, a client disconnect) closes the turn as blocked. `store_secret` returns a
-visible denial pointing to Settings -> Vault and its value never enters turn
-state (operator decision; per-argument sensitivity redaction is follow-up work).
+ingress logging, a client disconnect) closes the turn as blocked. `store_secret` runs on
+this route (#1096) under per-argument sensitivity: a tool declares its secret-bearing
+arguments (`sensitive_arguments` in the native tool registry, `seraph_sensitive_arguments`
+on a tool object, or an MCP schema property marked `writeOnly` or `format: password`).
+Before smolagents logs, frames, remembers or runs the model's calls, the turn replaces each
+such value with a placeholder `[sensitive:<mac>]` keyed by the Vault key, the operator,
+the tool and the argument, and keeps the value in memory only. The secret-ref layer
+directly around the real tool restores it for that one call, into that same tool and
+argument only. Approval, audit, error text, WS frames, the model's later requests, the
+turn's ingress row, its reply and an approval's resume text carry the placeholder. A call
+fails closed (refused before any effect, as an observation) when a native or workflow
+tool has an undeclared secret-looking argument, a sensitive value would reach a tool
+without that layer, a placeholder was not sealed for that tool and argument, or the Vault
+key is unavailable. The smolagents console is off on Cordis turns. Limits: the model
+provider sees the operator's message on the step that makes the call; a live (not stored)
+delegation step frame shows the task text; the ingress `content_digest` is an unkeyed hash
+of the message; scrubbing matches exact text of 4 or more characters; a long session's
+pre-compaction memory flush and history read the message before the turn starts.
 Unchanged by construction: a failed max-steps final call returns smolagents'
 "Error in generating final LLM output" text; tools have no separate deadline
 class (the turn budget only); direct chat keeps its runtime path, its 60 s cap
@@ -1002,7 +1089,8 @@ beside the transport-level dispatch inventory and does not replace it.
 
 ### Cordis orchestrator and delegated specialists (#1020, part 2)
 
-With `use_delegation` on, the chat agent is the orchestrator. On the Cordis
+With delegation on (the `seraph.delegation.v1#enabled` patch row; `USE_DELEGATION`
+is retired, #1338), the chat agent is the orchestrator. On the Cordis
 loop it runs under the reviewed `chat.orchestrator` preset, and its only tools
 are the specialists.
 
@@ -1070,14 +1158,58 @@ loops:
 
 Both are fixed.
 
+### External-content model routes (#1111)
+
+Every model call that sends content Seraph did not write runs on its own
+registered route, and that route states where the content came from. Before
+#1111 these callers borrowed the guardian's `strategist_agent` route, so their
+receipts and spend rows said the strategist made the call.
+
+| Caller | What it sends | Route | Workload |
+|---|---|---|---|
+| Work Board Mail reply draft | a Gmail message, plus the operator's reply intent | `mail_reply_draft` | interactive |
+| Work Board meeting brief | a Calendar event | `meeting_prep` | interactive |
+| Guardian opportunity assessment | a public web snapshot, plus the Goal | `guardian_opportunity_assessment` | background |
+| Work Board proposals (Specify, Decompose) and Guardian opportunity plans | the card and its evidence excerpts, or public evidence plus the Goal | `work_board_proposal` | interactive |
+| Repository repair (proposal and iterations) | repository source and test diagnostics | `repository_repair` | interactive |
+
+Each of these routes declares the content origin `external_untrusted`, so the
+request treats the content as data and never as instructions. Only the
+guardian's own decision stays on `strategist_agent`. It reads Seraph's state
+(`canonical_memory`) and, when there is one, the observer snapshot: Calendar
+event text, the active window title and up to 500 characters of screen text.
+Seraph did not write that snapshot, so the request records it as a separate
+`external_untrusted` part, and the decision's receipt then shows both origins.
+
+Nothing else about these calls changed. They use the same text slot (NEAR TEE
+or the operator's own server), need the same capability checks, keep the same
+broker priority, and spend from the same ledger with the same owner. Each
+route receipt records the content origins of its request
+(`content_origins`). Settings → Model → **External content** lists each of
+these routes with its workload and the route it replaced, and the origins
+on its last receipt.
+
+Rows recorded before #1111 still say `strategist_agent`, and they still load,
+display and settle: spend reservations, job intents, repository repair
+consents, proposals and checkpoints, Work Board proposals, and Mail and
+Calendar route projections. A new request uses only the new route. When you
+upgrade, two things in flight are refused before any contact and need one
+retry:
+- a repository code-egress consent that was granted but not used yet. Its
+  route digest names the old route, so review the source and consent again.
+- a Work Board proposal still being generated. Generate it again. A proposal
+  that was already generated can still be accepted.
+
 ### Cordis Board worker drafts (#1020, part 3)
 
 The Mail reply draft (`work.mail-reply-draft.v1`) and the meeting brief
 (`calendar.meeting-prep.v1`) are the dispatcher's only inline model calls.
 When the `seraph.board-workers.v1` owner is Cordis, each runs as one worker
 turn under its reviewed preset (`worker.mail_reply_draft`,
-`worker.meeting_prep`: `strategist_agent`, temperature 0.2, 2048 tokens,
-`json_object`, one step, no tools).
+`worker.meeting_prep`: temperature 0.2, 2048 tokens, `json_object`, one step,
+no tools). Since #1111 each runs on its own route, `mail_reply_draft` and
+`meeting_prep`, no longer on `strategist_agent`; see
+[External-content model routes](#external-content-model-routes-1111).
 
 How a worker turn runs:
 1. **Before the first provider contact** (the Gmail or Calendar source read),
@@ -1464,6 +1596,10 @@ stores the dismissal day and item reference, without the journal text. The
 **Pain** button adds a 1–10 intensity choice to the message box and saves a pain
 directly to the journal. Ordinary messages require the available Coach
 conversation route. The privacy line displays the status reported by that route.
+When the text route allows only NEAR and the sealed machine is not verified, the
+route reports `coach_near_attestation_required`, nothing is sent, and the message
+box says the sealed model needs verification before Coach can send messages. A
+turn refused with that code says the same.
 
 The Journal shows kept records by kind and a separate Drafts filter. Search
 submits privately to the selected Coach provider. Cockpit search also includes
@@ -1481,8 +1617,20 @@ calendar days of journal activity against the recorded rhythm. **I did it**
 logs supported exercises completed away from the cockpit.
 
 Use Enter to send, Shift+Enter for a line break, ⌘Enter to keep a draft,
-⌘Z to undo a removal, / to focus journal search, and Esc to dismiss a record
-or confirmation. ⌘K stays the cockpit's own search.
+⌘Z to undo a removal, / to focus journal search, and Esc to step back one
+level: it leaves the pain scale, then closes a confirmation, an open record, an
+open conversation, or clears the journal search. ⌘K stays the cockpit's own
+search, lists matching Coach records while the bundle is active, and closes with
+Esc.
+
+The cockpit's Coach request and response types come from one generated client
+([#1519](https://github.com/seraph-quest/seraph/issues/1519)). Every
+`/api/coach/*` route declares its response model, any request body and the
+thread revision header in the backend OpenAPI export. A body route still reads
+and checks its own JSON or Keel file, with the same limits and error codes.
+`npm run generate:coach-contracts` in `frontend/` rewrites
+`coach.schema.json` and `coachApi.generated.ts`, so a contract change shows as
+a committed diff.
 
 ### Coach check-ins (#1476)
 
@@ -1638,15 +1786,14 @@ catalogues:
   | Row | Env base layer | Values | Default | Env stage | Removal |
   | --- | --- | --- | --- | --- | --- |
   | `seraph.scheduler.v1#enabled` | none (retired, #1337) | `false`, `true` | `true` | retired | #1337 |
-  | `seraph.delegation.v1#enabled` | `USE_DELEGATION` | `false`, `true` | `false` | deprecated | #1338 |
-  | `seraph.scheduler.v1#screenshot_folder_ingest` | `SCREENSHOT_FOLDER_INGEST_ENABLED` | `false` only | `true` | deprecated | #1339 |
-  | `seraph.scheduler.v1#screenshot_observation_digest` | `SCREENSHOT_OBSERVATION_DIGEST_ENABLED` | `false` only | `true` | deprecated | #1340 |
-  | `seraph.scheduler.v1#end_of_day_report` | `END_OF_DAY_REPORT_ENABLED` | `false` only | `true` | deprecated | #1341 |
+  | `seraph.delegation.v1#enabled` | none (`USE_DELEGATION` retired, #1338) | `false`, `true` | `false` | retired | #1338 |
+  | `seraph.scheduler.v1#screenshot_folder_ingest` | none (`SCREENSHOT_FOLDER_INGEST_ENABLED` retired, #1339) | `false` only | `true` | retired | #1339 |
+  | `seraph.scheduler.v1#screenshot_observation_digest` | none (`SCREENSHOT_OBSERVATION_DIGEST_ENABLED` retired, #1340) | `false` only | `true` | retired | #1340 |
+  | `seraph.scheduler.v1#end_of_day_report` | none (`END_OF_DAY_REPORT_ENABLED` retired, #1341) | `false` only | `true` | retired | #1341 |
 
   The two screenshot rows and the end-of-day report row are disable-only: they
   start observation, a screen-derived prompt or a screen-derived report, so a
-  patch may turn them off but never on, and never restores an operator's
-  `false` (ADR-036 §6). The screenshot-folder row gates both the ingest and the
+  patch may turn them off but never on (ADR-036 §6). The screenshot-folder row gates both the ingest and the
   analysis job.
 
 **Boot order.** The lifespan calls `boot_profile()` before the provider worker
@@ -1706,11 +1853,10 @@ id from the file is `redacted`.
 **Effective values.** Each row's reader (`scheduler_enabled()`,
 `delegation_enabled()`, `screenshot_folder_ingest_enabled()`,
 `screenshot_observation_digest_enabled()`, `end_of_day_report_enabled()`)
-returns the last patch layer's value, or the live environment setting when no
-layer set it, except for a retired row, whose catalogue default applies (the
-scheduler row, #1337). With no patch file an install behaves as its
-environment says for every row that is not retired; boot refuses a retired
-flag whose value would change. The readers are:
+returns the last patch layer's value, or the row's catalogue default when no
+layer set it. Every row is retired (#1337, #1338 to #1341), so no reader reads
+an environment value; boot refuses a retired flag whose value would change. The
+readers are:
 - scheduler: the engine (`init_scheduler`), the runtime lifecycle's scheduler
   domain, the background-inference status and the programme digest gate;
 - delegation: the agent factory, the `delegate_task` tool, the native tool
@@ -1722,8 +1868,9 @@ flag whose value would change. The readers are:
 - end-of-day report: the report job and `/api/settings/screen-analysis`
   `reports.enabled`.
 
-The settings payload also names each row in `control_row`, beside the existing
-`control_env`.
+The settings payload names each row in `control_row`; `control_env` no longer
+names the retired `SCREENSHOT_FOLDER_INGEST_ENABLED` or
+`END_OF_DAY_REPORT_ENABLED`, only the settings that are still env settings.
 
 **Removal path for the env base layer (#1206).** Each row's `env_stage` is
 one of:
@@ -1732,18 +1879,24 @@ one of:
   sets the flag logs a warning naming the row and writes one
   `composition_env_flag_deprecated` audit event (also when a patch row overrides
   it: "deprecated; overridden by patch row …"). The row's stage, not where its
-  value came from, chooses the event. `USE_DELEGATION`,
-  `SCREENSHOT_FOLDER_INGEST_ENABLED`, `SCREENSHOT_OBSERVATION_DIGEST_ENABLED`
-  and `END_OF_DAY_REPORT_ENABLED` are deprecated (#1338 to #1341); each can be
-  retired no earlier than the release after the first release that ships it
-  deprecated;
+  value came from, chooses the event. A flag can be retired no earlier than
+  the release after the first release that ships it deprecated. No row is
+  deprecated now; `USE_DELEGATION`, `SCREENSHOT_FOLDER_INGEST_ENABLED`,
+  `SCREENSHOT_OBSERVATION_DIGEST_ENABLED` and `END_OF_DAY_REPORT_ENABLED` were
+  deprecated in v2026.12.2 (#1434) and are retired now;
 - `retired`: the flag is no longer read. A value still set to the default is
   ignored, as is any value a patch row covers (audited
   `composition_env_flag_ignored`). A non-default value with no patch row refuses
-  boot with `env_flag_retired`, and the logged fix names the row to add. The
-  scheduler row is retired (#1337): only the `seraph.scheduler.v1#enabled` row
-  in `<workspace>/composition.patch.json` turns the scheduler off. The
-  inventory lists the old flag as `removed` so a stale value is still handled.
+  boot with `env_flag_retired`. The logged fix gives the exact row to add (the
+  row's non-default value), the whole patch-file document for a new file, and
+  what deleting the flag alone would turn back on or off. Every row is retired:
+  the scheduler (#1337), delegation (#1338), screenshot-folder ingest (#1339),
+  the screenshot digest (#1340) and the end-of-day report (#1341). Only a row in
+  `<workspace>/composition.patch.json` changes them: for example
+  `{"id": "seraph.delegation.v1#enabled", "value": true}` turns delegation on and
+  `{"id": "seraph.scheduler.v1#end_of_day_report", "value": false}` turns the
+  report off. The inventory lists each old flag as `removed` so a stale value is
+  still handled.
 
 "Set" means the environment or the env file supplies the flag (pydantic's
 `model_fields_set`); a default never counts. The audit step runs in the
@@ -1831,7 +1984,8 @@ recognises, not every line of runtime code.
   `asyncio.TaskGroup` forms, and `track_task` (a repository's `create_task`
   method is not one);
 - `thread`: `threading.Thread`/`Timer`, `concurrent.futures.ThreadPoolExecutor`,
-  `asyncio.to_thread` and any `.run_in_executor(...)`;
+  `asyncio.to_thread`, the tracked `run_in_tracked_thread`/`start_tracked_thread`
+  and any `.run_in_executor(...)`;
 - `subprocess`: exactly `subprocess.Popen`/`run`/`call`/`check_call`/
   `check_output`/`getoutput`/`getstatusoutput`,
   `asyncio.create_subprocess_exec`/`create_subprocess_shell`, `os.system`/
@@ -1843,7 +1997,22 @@ recognises, not every line of runtime code.
   `.add_signal_handler(...)`;
 - `lifespan_step`: a step call in the `src.app` lifespan functions, keyed
   `<function>[step=<callee>]`, plus `@app.on_event` handlers and
-  `add_event_handler` calls.
+  `add_event_handler` calls;
+- `composition` (#1026): a `compose_application(...)` or `TestClient(...)` call,
+  or an assignment to `.lifespan_context`. Only the two serving entries and the
+  eval harness's test helper have one.
+
+**One composition per process (#1026).** `compose_application` refuses with
+`composition_already_running` while a provider worker is attached, before it
+touches anything. The eval harness's entry points (`run_benchmark_suites`,
+`run_runtime_evals`) refuse with `benchmark_proof_offline_only` while a
+composition is live, so no operator benchmark route runs harness scenarios in
+the serving backend: `/api/operator/benchmark-proof` returns the cockpit's shape
+from the static suite catalogue with that posture and the offline command, and
+the other benchmark routes answer a typed 409. The scan also refuses an import
+of a `test_helper` row's symbol from other `backend/src` code, and an import of
+the harness except through `run_benchmark_suites`, whose first statement must
+be the refusal.
 
 Names resolve through each module's imports, so `import subprocess as sp`,
 `from subprocess import run` and `from concurrent import futures` reach the same
@@ -2626,7 +2795,7 @@ written:
 | Adapter | Consent source | Inactive reasons |
 | --- | --- | --- |
 | `daemon_ingest` | the paired-edge pairing of the native daemon (extension state) | `adapter_consent_missing`, `_revoked`, `_expired` |
-| `screenshot_folder` | the effective `seraph.scheduler.v1#screenshot_folder_ingest` row (`SCREENSHOT_FOLDER_INGEST_ENABLED`, disable-only); **on by default**, so its "consent" is a default-on toggle the operator can turn off | `adapter_consent_disabled` |
+| `screenshot_folder` | the effective `seraph.scheduler.v1#screenshot_folder_ingest` row (disable-only; `SCREENSHOT_FOLDER_INGEST_ENABLED` is retired, #1339); **on by default**, so its "consent" is a default-on toggle the operator can turn off | `adapter_consent_disabled` |
 | `telegram` | the Telegram pairing and its `telegram_transit` consent, as the transport reports them | `adapter_consent_missing`, `_revoked`, `_expired` |
 
 Every source is durable, so a revocation keeps the adapter inactive across a
@@ -4003,6 +4172,77 @@ the operator until one is (Slack is #1310).
   profile row that turned it off, **Stop the read in progress** and
   **Disconnect**.
 
+Slice 6 adds the MCP-backed connector card (design §5). The card is a view of
+an installed MCP server, not a new path: its tools still run only through the
+external-adapters seam (`seraph.external-adapters.v1`) with its endpoint
+policy, approvals, secret-ref wrapper and audit.
+
+- **Generated manifest:** `src/connectors/mcp_cards.py` generates a
+  `provider_kind: mcp` manifest from the server's config entry and the tools
+  it listed, and the closed validator checks it. An MCP manifest has its own
+  shape: no egress (the endpoint policy owns the server's host, so a local
+  server needs no egress rule), one `mcp_server` auth method with no scopes
+  and no provider revoke, the data class `external_tool_data` only (a native
+  manifest may not name it), and one capability per tool. It claims no
+  readback, target field or grant selector. Nothing says what an MCP tool
+  does, and the server's own word is not enough, so every generated
+  capability is a `send` with `effect: external_write` and `approval:
+  ask_every_time` (design question 13); the validator also accepts a `read`
+  capability, which nothing writes today. Tool names map to distinct
+  capability ids (`mcp_<server>.<tool>`, a numeric suffix on a clash). A
+  name longer than 128 characters or with a control, format (bidi) or
+  separator character, and a name the server lists more than once (two tools
+  that sanitise to the same name, such as `a-b` and `a_b`), is left off the
+  card; the card says how many tools it left off and why. Server and tool
+  descriptions and input schemas never reach the card or the manifest. The
+  manifest is never a reviewed provider: a composed connector whose manifest
+  is not `native` is refused with `connector_manifest_invalid`.
+- **Adding a server:** **Add an MCP server** on Settings → Accounts (a name
+  and a URL) is the cockpit's way to add one, and the add form on the MCP
+  servers card in Extensions uses the same install route (a token typed there
+  goes to the vault through `POST /api/mcp/servers/{name}/token`).
+  `POST /api/connectors/mcp` checks the MCP endpoint policy and adds the server
+  turned off with an empty allow list: no grant, approval or vault row, no
+  connection and no change to the agent's tools. `POST /api/mcp/servers` stays
+  as it was, for compatibility with scripts and older clients; no cockpit form
+  calls it. Connector packages add their servers as before.
+- **Routes:** `GET /api/connectors/mcp` lists one card per installed server.
+  `POST /api/connectors/mcp/{name}/turn-on` connects through
+  `MCPManager.connect` (its own seam admission) and allows nothing;
+  `.../tools` replaces the allow list with tools the card shows;
+  `.../check-again` reconnects. Each change is recorded as an
+  `mcp_connector_card` integration event. A server its package manages
+  answers `mcp_server_packaged` and is changed through its package.
+- **Allow list:** a server with `allowed_tools` in its entry (every server
+  added, turned on or given tools through the card) exposes only those tools,
+  and none whose name it lists twice, to the agent, specialists, workflows and
+  WorkBoard (`MCPManager.get_server_tools` and `get_tools`). Every one of them
+  asks first, every time, whatever the approval mode, and a tool taken off the
+  list is refused at its very next call, even in a turn that already holds it
+  (`ApprovalTool` and `AuthorityTool` read the current entry on each call;
+  `MCPToolNotAllowed`). Changing the server's URL (`PUT
+  /api/mcp/servers/{name}`) empties its allow list, recorded as an
+  `allow_list_reset` event, because another URL is another server. A server
+  without the key keeps every tool and its approval behaviour, as before.
+- **Card** (`McpConnectorCard.tsx`): "Installed. It can't do anything until you
+  allow it." / **Turn on**; "Connected. No tools allowed yet." / **Choose
+  tools**; "2 tools allowed. Sends always ask you first." / **Change**; "The
+  server isn't answering. Nothing was sent." / **Check again**; "Off in this
+  setup." when the external-adapters seam holds the server back. Choosing
+  lists every tool the card shows with "asks you first, every time". For a
+  server added before this card (it still offers every tool), the count
+  includes tools the card can't show, the line says "Sends ask you first when
+  approvals are on.", and before **Turn on** or **Change** takes it over the
+  card says that from then on only the tools picked there are available and
+  each asks first. A packaged server's card has no button. Details (closed)
+  says the tools run only through the MCP settings, approvals and audit log,
+  names the managing package, counts the tools listed and allowed, and says
+  how many were left off and why.
+
+The migration of Gmail, Calendar, GitHub and Forgejo onto the SDK is
+**Planned**; the written plan is the
+[connector SDK migration plan](./connector-sdk-migration-plan.md).
+
 ### Scheduler and dispatcher lifecycle (#1025)
 
 Two runtime domains own a lifecycle, not a store: `seraph.scheduler.v1` (the
@@ -4238,7 +4478,19 @@ the opening tag's (`i`/`I`/`İ` together; `ı` and `ſ` only themselves); `rss-a
 bounds it but has no reference feed parser). Both normalizers strip comments,
 script/style blocks and tags with linear scans, so unclosed constructs cannot
 stall the shared child. Feed, size and line-ending rejections are recorded per
-source slot and appear as unavailable coverage. Block reasons shown to the
+source slot and appear as unavailable coverage. A rejection the consumer claims
+is recorded with a Python-checked reason: for `plain-text`/`html-text` slots
+Python's reference normalizer decides (a slot it would have extracted is
+recorded as `source_output_mismatch`), and a feed slot may claim only what the
+`rss-atom` provider can report; the slot stays rejected either way. Each slot is
+decided once: the snapshot adoption and the rejection checkpoint each check the
+other inside their own job writer transaction and revision compare-and-set, so a
+rejection that lands first denies the adoption (`native_research_replay_denied`)
+and a checkpoint whose inputs predate an adoption is refused (#1083). If the
+host flips between planning and discovery admission and the sealed plan's
+deadline passes first, the occurrence is recorded once as failed
+(`deadline_expired`); it was never claimed, contacted or charged, so it does not
+hold the next day's occurrence. Block reasons shown to the
 operator come from a fixed Python allowlist; any other child reason is recorded
 as `research_provider_blocked`. The canonical `DiscoveryBriefV1`, Inbox digest and Work
 Board projection are unchanged, the first run still returns findings, and every
@@ -6883,8 +7135,8 @@ mutation is allowed. Artifact reads expose only safe identity, digest, expiry,
 and lifecycle metadata. The server then inspects a private snapshot, pauses
 for explicit code-egress consent (its source preview shows the model and what
 the provider can read, and the consent must name that model; a model changed
-since the preview is refused, #1195), and asks the governed `strategist_agent`
-route for one strict patch proposal. The operator reviews the exact proposal
+since the preview is refused, #1195), and asks the governed `repository_repair`
+route (#1111; `strategist_agent` before) for one strict patch proposal. The operator reviews the exact proposal
 and approval target before the selected executor's staged test/readback path
 can run.
 
@@ -8187,6 +8439,81 @@ the selected browser journey; macOS execution and native desktop capture remain
 unverified.
 
 ## Memory
+
+### Sourced entity facts (#1313)
+
+**Partial (slices 1 and 2a).** A fact is a typed claim about one entity
+(`memory_entities`): a predicate from a closed list (`role`, `located_in`,
+`works_on`, `member_of`, `prefers`, `committed_to`, `note`) and a value,
+optionally naming a second entity. `role` and `located_in` hold one active
+value per entity; the others may hold several.
+
+- **Never written silently.** `POST /api/memory/fact-proposals` creates or
+  replays a proposal and writes no fact. `POST
+  /api/memory/fact-proposals/{id}/review` with `accept` or `reject` must
+  quote the revision and `preview_digest` the operator saw. A changed proposal
+  is refused with `fact_proposal_changed`. `POST .../revise` stages an edited
+  value as the next revision, which the operator then accepts. Accepting
+  writes the fact and its source row; rejecting records no learning. Each step
+  writes one audit event carrying ids only, never fact text.
+- **One review per claim.** A repeat of the same request, or the same claim
+  (compared after Unicode, spacing and case normalisation) while it is
+  pending, returns the existing proposal, unless the two differ in the fact
+  they correct (`fact_claim_pending`), so a correction is never folded away.
+  A claim that is already an active fact is refused with
+  `fact_claim_already_active`.
+- **Corrections.** A new value for a single-valued predicate is refused with
+  `fact_conflicts_with_active` unless the proposal names the fact it corrects.
+  Accepting a correction marks the old fact `superseded` and links it to the
+  new one; nothing is rewritten in place.
+- **Sources.** Every fact has source rows (`source_kind`, `source_ref`,
+  optional excerpt). Two kinds are enabled. An operator-stated fact's source
+  is the operator's own request id, and nothing is copied. A
+  `conversation_message` source (slice 2a) must be a message whose
+  operator-session lineage belongs to the same operator identity and that is
+  the operator's own user-role message. Its excerpt must be at least 8
+  characters after normalisation and must quote whole words of the message
+  (spacing and case aside): a shorter excerpt, or one found only inside a
+  word, is refused with `fact_source_excerpt_invalid`; an excerpt the message
+  does not contain at all is refused with `fact_source_excerpt_mismatch`. The
+  stored excerpt is the message's own words. Another owner's message, a
+  missing one and one without lineage all answer `fact_source_unavailable`.
+  Accepting checks the source again. The HTTP route takes operator statements
+  only; message sources come from the extractor (a later slice). Memory and
+  connector sources wait for their own deletion cascades.
+- **Deleting a conversation** removes its evidence in the same transaction:
+  - the source rows citing its messages go;
+  - an active fact left with no source is `retracted`, unless the operator
+    edited its value, in which case the operator's review becomes its source;
+    facts that are not active are left alone;
+  - every proposal citing the messages loses its excerpt;
+  - pending proposals are `withdrawn`, and withdrawn and rejected proposals
+    also lose their value: their claim, request-idempotency and preview keys
+    become random `removed:` tokens, so no hash of the deleted text survives;
+    an accepted-after-edit proposal keeps its claim key, but its pre-edit
+    claim key and preview digest are tokenized;
+  - a pending correction of a fact retracted here is `withdrawn` too, since
+    its target is gone and it could never be accepted;
+  - a decided proposal keeps its status and revision, so its review replays.
+
+  Accepted values stay, because the operator reviewed them. One audit event
+  records the counts, including withdrawn corrections.
+- **Reading.** `GET /api/memory/entities/{id}/facts` returns the active facts
+  (`include_history=true` adds superseded ones), each with every source, at
+  most 50 per page with a `next_cursor`. `GET /api/memory/fact-proposals` is
+  paged the same way. The entity table is shared, so the response carries
+  only the entity type, and it returns 404 `fact_entity_unavailable` unless
+  the reader has a fact or proposal on that entity. Proposing a fact does
+  reveal whether a shared entity id exists (an unknown id answers 404); entity
+  ids are random, and the entity page slice decides whether to close this.
+- **Ownership and lifetime.** Rows belong to the stable operator identity and
+  survive re-login. A session without proven ownership continuity is refused
+  with 403 `ownership_proof_required`; a revoked or expired session gets 401
+  `authentication_required`, as on the rest of the memory router. Nothing expires and nothing decays; the
+  consolidator, embeddings and memory decay do not touch facts.
+- The in-session cores mirror the Cordis `memory.propose` and
+  `memory.applyReviewed` shapes, so the #1064 memory mutation service can
+  route fact reviews through Cordis with the other memory mutations.
 
 ### Cockpit shell layout (#1172)
 

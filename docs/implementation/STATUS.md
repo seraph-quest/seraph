@@ -20,7 +20,9 @@ merged to `develop` with the required validation receipts.
 all-plugin composition target. Parts of it run on `develop` (each entry below
 states its own proof limits): an optional reviewed Cordis child process
 (`runtime/cordis`) hosting typed service facades over Python owners (#1007,
-#1018), guardian research (#1008), the chat agent loop (#1019), and presets,
+#1018), guardian research (#1008), the chat agent loop (#1019; its loop is Seraph's
+step executor, not smolagents' `agent.run`, since #1108's first slice; `store_secret` with
+per-argument sensitivity sealing, #1096), and presets,
 guardian, delegation and Board worker turns (#1020). Each runtime domain
 changes owner only through its fenced `RuntimeCompositionState` epoch. The
 Python/FastAPI backend remains the parent process and the owner of canonical
@@ -326,7 +328,7 @@ Verified with offline backend route tests and frontend component tests.
   cockpit, with no fallback. An operator-owned memory flush whose Root was
   revoked (the operator logged out) is a skipped flush, not a guardian block,
   and sends no notification (#1140).
-- **Delegation (#1020, part 2):** with `use_delegation`, each specialist runs as
+- **Delegation (#1020, part 2):** with the `seraph.delegation.v1#enabled` row on, each specialist runs as
   a durable child turn of the chat turn. It has the same Root, its own reviewed
   preset, depth 1, at most 4 children per turn and the parent's deadline less
   its settlement window. Its receipts are derived into the parent's, and
@@ -390,14 +392,21 @@ macOS and later typed-service/research migration are not proven by it.
 
 The **Cordis typed service bridge core** from
 [#1007](https://github.com/seraph-quest/seraph/issues/1007) is **Partial**: the
-fourteen typed services and 34-method closed inventory exist as forwarding-only
+seventeen typed services and 37-method closed inventory exist as forwarding-only
 providers, with per-domain `RuntimeCompositionState` ownership epochs fencing
-Cordis-bound jobs. Fourteen methods have native Python owners (authority, goal
-read, task admission/inspection/checkpoint/cancel, the four metadata reads and
-the read-artifact-audit journey with explicit `no_learning`); the other twenty,
-including inference, Memory mutations, research, conversation/agent-loop,
-scheduler and bound adapters, return typed `blocked` results. Memory
-composition-snapshot accounting is not shipped. See the
+Cordis-bound jobs. Nineteen methods have native Python owners: authority, goal
+read, task admission/inspection/checkpoint/cancel, the four metadata reads, the
+read-artifact-audit journey with explicit `no_learning`, the three #1018
+governed methods (bound adapters fail closed), and, since
+[#1064](https://github.com/seraph-quest/seraph/issues/1064) S1 and S3,
+`memory.forget` and `memory.applyReviewed`. That forget is an
+operator-admitted, irreversible canonical tombstone sealed with its receipt and
+audit row in one transaction; applyReviewed accepts or rejects an M5 proposal
+through the session-pure M5 core under the same writer. Neither has a
+production caller yet (the cockpit routes stay native). The other eighteen,
+including `memory.propose`, research, conversation/agent-loop
+and scheduler, return typed `blocked` results. Memory composition-snapshot
+accounting is not shipped. See the
 [guide section](./12-current-app-guide.md#cordis-typed-service-bridge-1007).
 
 **Cordis governed capabilities and inference** from
@@ -532,21 +541,18 @@ Partial because:
   `seraph-coach.v1` (#1471); trust and core bundles are always the one reviewed
   `profile.json`;
 - no catalogued row adds a reviewed alternative provider (such rows are refused
-  `patch_provider_unreviewed`);
-- only the scheduler row's env base layer is retired; the other four flags are
-  deprecated (still honoured, logged and audited at boot) and each removal is
-  its own issue ([#1338](https://github.com/seraph-quest/seraph/issues/1338) to
-  [#1341](https://github.com/seraph-quest/seraph/issues/1341)).
+  `patch_provider_unreviewed`).
 
 **Composition env flags** from
 [#1206](https://github.com/seraph-quest/seraph/issues/1206) (A3.3 slice 3) are
-**Partial**. Every composition flag is a catalogued patch row with a typed
-schema and a removal issue: the scheduler row (its env flag is retired, #1337),
-`USE_DELEGATION`, and the disable-only `SCREENSHOT_FOLDER_INGEST_ENABLED`,
-`SCREENSHOT_OBSERVATION_DIGEST_ENABLED` and `END_OF_DAY_REPORT_ENABLED` (a patch
-can turn them off, never on). Each row's readers use the effective
-value, so a patch row changes the actual jobs, delegation and settings payload,
-and an install without a patch file behaves exactly as its environment says.
+**Shipped**. Every composition flag is a catalogued patch row with a typed
+schema and a removal issue, and every one of those env flags is now retired:
+`SCHEDULER_ENABLED` (#1337), `USE_DELEGATION` (#1338), and the disable-only
+`SCREENSHOT_FOLDER_INGEST_ENABLED` (#1339), `SCREENSHOT_OBSERVATION_DIGEST_ENABLED`
+(#1340) and `END_OF_DAY_REPORT_ENABLED` (#1341) (a patch can turn those three
+off, never on). Each row's readers use only the effective row value (the last
+patch layer, else the row default), so a patch row changes the actual jobs,
+delegation and settings payload, and no environment value is read.
 Every other boolean setting, launcher flag (`DAEMON_ENABLED`, `PROXY_ENABLED`),
 direct environment read in `backend/src` and screen-analysis selector is a
 classified security switch that stays an environment setting, a classified
@@ -554,14 +560,14 @@ non-flag read (credential, path, platform, server process), or a diagnostic. A
 guard test fails on an unclassified name; string selectors stay review-only. The env base layer has a removal path (supported, deprecated, retired).
 A retired flag that would change behaviour refuses boot with the row to add,
 instead of being dropped silently. The composition dump shows the row
-catalogue and each row's env source. The scheduler row's env base layer is
-retired ([#1337](https://github.com/seraph-quest/seraph/issues/1337)): a
-default value is ignored and audited `composition_env_flag_ignored`, and a
-non-default value with no patch row refuses boot with `env_flag_retired`. The
-other four flags are deprecated
-([#1338](https://github.com/seraph-quest/seraph/issues/1338) to
-[#1341](https://github.com/seraph-quest/seraph/issues/1341)). Partial because
-those four are not retired yet.
+catalogue and each row's env source. Every row's env base layer is retired
+([#1337](https://github.com/seraph-quest/seraph/issues/1337),
+[#1338](https://github.com/seraph-quest/seraph/issues/1338) to
+[#1341](https://github.com/seraph-quest/seraph/issues/1341)): a default value is
+ignored and audited `composition_env_flag_ignored`, and a non-default value with
+no patch row refuses boot with `env_flag_retired` and recovery text that gives
+the exact row and patch-file document to write. The deprecated stage stays in
+the mechanism for a future flag.
 
 See the
 [guide section](./12-current-app-guide.md#bundles-named-profiles-and-the-patch-layer-1204).
@@ -572,8 +578,11 @@ See the
 **Partial**: `runtime_plugins/inventory.py` accounts for every lifecycle shape
 an AST scan of `backend/src` recognises: start/stop owners, lifespan steps,
 scheduler jobs, routers and WebSocket endpoints, background tasks, threads
-(including executors, timers and `to_thread`), subprocess spawns and process
-hooks. Each finding is in exactly one table. `OWNERS` map a responsibility to an
+(including executors, timers, `to_thread` and the tracked thread helpers),
+subprocess spawns, process hooks and application compositions (#1026: only the
+two serving entries compose; a second `compose_application` in one process is
+refused, and the operator benchmark routes no longer run eval-harness
+scenarios in the serving backend, they report that the proof runs offline). Each finding is in exactly one table. `OWNERS` map a responsibility to an
 existing domain row, its A3.3-1 bundle, its provider and whether it is required.
 `GAPS` list responsibilities with no plugin owner yet, each with its planned
 seam, bundle, reason and owning work. `EXCLUSIONS` hold the composition
@@ -675,6 +684,24 @@ because the journey's native `local_authored_json` step has run only where the
 pinned tool-package profile is supplied, and no operator install has a receipt.
 See the [guide section](./12-current-app-guide.md#legacy-owner-retirement-1211).
 
+**Sourced entity facts** from
+[#1313](https://github.com/seraph-quest/seraph/issues/1313) slice 1 is **Partial**.
+The canonical store has fact proposals, accepted facts and one source row per
+piece of evidence, owned by the stable operator identity. A fact is written
+only when the operator accepts the exact proposal revision and preview they
+saw. An edit is staged as a new revision first. A single-valued predicate
+changes only through an explicit correction, which supersedes the old fact.
+The read API returns one entity's facts with their sources, paged, and answers
+404 to a reader with no fact or proposal on that entity. Proposing a fact does
+reveal whether a shared entity id exists: an unknown id answers 404. Entity
+ids are random, and the entity page slice decides whether to close this.
+Sources can be operator statements or conversation messages (slice 2a). A
+message must belong to the same operator, and its excerpt must quote the
+message. Deleting the conversation removes the copied evidence in the same
+transaction (see the guide). Memory and connector sources, extraction,
+entity pages and daily/weekly rollups are later slices. Nothing calls the
+message-source path yet: extraction (S4) will. No cockpit view yet. See the [guide section](./12-current-app-guide.md#sourced-entity-facts-1313).
+
 **Optional Coach bundle** from
 [#1471](https://github.com/seraph-quest/seraph/issues/1471) is **Partial**.
 The operator patch can select the Cordis service `seraph.coach.v1` on managed
@@ -698,6 +725,9 @@ through the held-message path. The cockpit and paired daemon use one canonical
 handoff slot per kind and day. See the [guide](./12-current-app-guide.md#coach-journal-and-keel-import-1473),
 the [Coach check-in guide](./12-current-app-guide.md#coach-check-ins-1476) and
 [Coach in the cockpit](./12-current-app-guide.md#coach-in-the-cockpit-1475).
+The cockpit's Coach types come from a client generated from the backend
+contract ([#1519](https://github.com/seraph-quest/seraph/issues/1519)), which
+declares every Coach response model and request body.
 Coach work evidence ([#1477](https://github.com/seraph-quest/seraph/issues/1477))
 uses separate default-off switches per source and attaches source-labeled work
 summaries only when a relevant private turn settles. See the
@@ -1263,16 +1293,16 @@ See the
 
 **Connector SDK seam** from
 [#1309](https://github.com/seraph-quest/seraph/issues/1309) (ADR-036 §5) is
-**Partial** (slices 1 to 5 of 7). One optional `seraph-capabilities` owner row,
+**Partial** (slices 1 to 6 of 7). Partial because no native connector
+provider is reviewed yet and the migration of the existing connectors (slice
+7) is Planned. One optional `seraph-capabilities` owner row,
 `seraph.connectors.v1` (additive optional-domain rule, last in the optional
 order), a readiness-only `required: false` Cordis plugin whose closed config
 maps reviewed connector ids to manifest digests, the closed
 `seraph-connector-manifest.v1` validator, the composition refusals
 (`connector_manifest_missing`, `connector_manifest_invalid`,
 `connector_manifest_changed`, and the patch-row refusal for a connector with no
-reviewed manifest) and a secret-free `connectors` dump block. Partial because no
-connector provider is reviewed yet: the seam admits no work, gates no route and
-nothing changes for the operator. Slice 2 adds the `ConnectorConnection` table
+reviewed manifest) and a secret-free `connectors` dump block. Slice 2 adds the `ConnectorConnection` table
 (vault references only), the provider-scoped credential handle (manifest
 egress hosts only; re-checks the connection and reads the credential in one
 transaction before each call), PKCE connect with no timer on the login, and
@@ -1297,8 +1327,23 @@ exact payload the card showed, an operator "check again" readback or audited
 "it was / wasn't sent" verdict for an unknown send (never a resend), plain
 "Not sent." lines, stopping a running read before its next call, and
 manifest `target_fields` that bind a send's target to the grant. Proven on
-fakes only; no provider is reviewed, so the card list is empty and nothing
-changes for the operator yet. See the
+fakes only, including a send that ends `not_sent` when the provider refuses
+the token refresh at dispatch. Slice 6 adds the MCP-backed connector card: an
+installed MCP server shows in Settings → Accounts with a generated
+`provider_kind: mcp` manifest (no egress, scopes or readback; every tool is a
+send). **Add an MCP server** on Accounts, and the Extensions add form, add a
+server off with an empty allow list and nothing else: no grant, approval or
+vault row and no change to the agent's tools. Turning it on and choosing tools
+go through the existing MCP manager; every allowed tool asks first, every
+time, a tool taken off the card is refused at its next call, a URL change
+empties the list, and every call stays on the external-adapters seam with its
+approvals and audit. The allow list lives in the MCP server entry rather than
+in grant rows (a deviation from design §5 the lead accepted; showing it with
+the effective grants is #1553). The generic SDK
+card list stays empty until a native provider is reviewed (Slack #1310,
+Microsoft 365 #1311). Moving Gmail, Calendar, GitHub and Forgejo
+onto the SDK is **Planned**: the written plan (steps M1 to M5) is the
+[connector SDK migration plan](./connector-sdk-migration-plan.md), carried out in [#1553](https://github.com/seraph-quest/seraph/issues/1553). See the
 [guide section](./12-current-app-guide.md#connector-sdk-seam-1309).
 
 **Scheduler and dispatcher lifecycle** from
@@ -2034,7 +2079,8 @@ and Settings says readiness was inferred (this is how
 refreshes it; a missing, failed or rebound receipt blocks the slot (age
 never does). Dispatch also needs current capability-check proofs (operator-triggered
 mechanics only, through the broker and ledger). Structured
-callers (`general_task_planner`, `strategist_agent`, `session_consolidation`)
+callers (`general_task_planner`, `strategist_agent` and the external-content
+routes that left it in #1111, `session_consolidation`)
 need a current `structured_output` proof whatever NEAR's catalog lists; the
 catalog's `structured_outputs` feature is recorded as a fact, not a
 capability, and Settings shows the text slot's structured-output state
@@ -2836,6 +2882,16 @@ they do not establish real-account or production usefulness. See the
 
 ### Core guardian platform
 
+- [x] **External-content model routes (#1111):** Mail reply drafts, meeting
+  briefs, guardian opportunity assessment, Work Board proposals and opportunity
+  plans, and repository repair each run on their own registered route
+  (`mail_reply_draft`, `meeting_prep`, `guardian_opportunity_assessment`,
+  `work_board_proposal`, `repository_repair`), declared `external_untrusted`.
+  Only the guardian decision stays on `strategist_agent`; its request records
+  the observer snapshot (Calendar, window title, screen text) as a separate
+  `external_untrusted` part. The slot, priority
+  and ledger are unchanged. Route receipts record content origins, Settings
+  shows the route change, and rows that name `strategist_agent` still load.
 - [x] browser-based guardian workspace as the only supported browser shell
 - [x] FastAPI backend with chat, WebSocket, goals, tools, observer, settings, audit, approvals, vault, skills, and MCP APIs
 - [x] native macOS observer daemon for screen/window ingest

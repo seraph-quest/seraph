@@ -465,7 +465,6 @@ async def test_scheduled_run_collects_before_building(clock, decision, completio
 
     seed_activity(world)
     await enable(service)
-    monkeypatch.setattr(settings, "end_of_day_report_enabled", True)
     monkeypatch.setattr(settings, "report_archive_dir", str(tmp_path / "archive"))
     monkeypatch.setattr(github_activity, "collect_github_activity_for_report", collect)
     monkeypatch.setattr(report_module, "build_end_of_day_goal_report", build)

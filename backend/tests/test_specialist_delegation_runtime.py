@@ -1,4 +1,5 @@
 """Disposable actual Board children; scripted final inference transport only."""
+from tests.support.composition import set_delegation_default
 from tests.general_task_method_lifecycle import native_admission_lifecycle
 from dataclasses import replace
 
@@ -79,14 +80,13 @@ async def test_actual_specialist_board_child_output_is_read_back(task_runtime, m
 @pytest.mark.asyncio
 @pytest.mark.parametrize("second_failure", [None, "proposal", "tool"])
 async def test_actual_parent_adopts_two_original_specialist_children(task_runtime, monkeypatch, second_failure, native_admission_lifecycle):
-    from config.settings import settings
     from src.native_tools.registry import ToolRegistry
     from src.work_board.general_task import GeneralTaskService, digest
     from src.work_board.contracts import GeneralTaskCreate, GeneralTaskInput, PlanSpec, TaskLimits, WorkBoardOwner
     from tests.test_general_task_native_guard import running_task
     from tests.general_task_test_transport import prepare_literal_planner
     from src.auth.service import authenticate_session
-    monkeypatch.setattr(settings, "use_delegation", True)
+    set_delegation_default(monkeypatch, True)
     registry = ToolRegistry()
     registry.start()
     bootstrap = GeneralTaskService(registry)

@@ -235,10 +235,13 @@ def _format_tool_step(step_name: str, arguments: dict, specialist_names: set[str
     return format_tool_call_summary(step_name, arguments, specialist_names)
 
 
-def _run_agent_to_queue(agent, message: str, queue: asyncio.Queue, loop: asyncio.AbstractEventLoop):
-    """Run agent with streaming, pushing each step into an asyncio queue."""
+def _run_agent_to_queue(runner, message: str, queue: asyncio.Queue, loop: asyncio.AbstractEventLoop):
+    """Run the loop with streaming, pushing each step into an asyncio queue.
+
+    ``runner`` is a Cordis turn's step executor (#1108) or, on the legacy owner, the agent itself.
+    """
     try:
-        for step in agent.run(message, stream=True):
+        for step in runner.run(message, stream=True):
             loop.call_soon_threadsafe(queue.put_nowait, step)
     except Exception as exc:
         # Surface a wrapped route denial as itself so the operator sees the
@@ -837,6 +840,9 @@ async def websocket_chat(websocket: WebSocket):
             # back. Readiness, the direct-route preflight and turn admission all precede the
             # user-row reservation, so a refused message is never a duplicate on retry.
             chat_status, chat_loop, legacy_turn_held = await enter_chat_route()
+            if active_cordis_turn is not None:
+                # #1096: the previous turn is over (its resume text is already scrubbed).
+                active_cordis_turn.sensitive.clear()
             active_cordis_turn = None
             if chat_loop == "blocked":
                 active_turn_completed = True
@@ -1395,7 +1401,10 @@ async def websocket_chat(websocket: WebSocket):
                 if await _cordis_profile_changed({"onboarding" if is_onboarding else "agent"}):
                     active_turn_completed = True
                     continue
-                active_cordis_turn.attach(agent)
+                # #1108: the turn's step executor runs the loop; agent.run is never called on this route.
+                runner = active_cordis_turn.bind(agent)
+            else:
+                runner = agent
             if route_status_line := chat_runtime_status_text(await current_chat_route()):
                 await websocket.send_text(
                     WSResponse(
@@ -1431,7 +1440,7 @@ async def websocket_chat(websocket: WebSocket):
                 run_ctx = contextvars.copy_context()
                 reset_runtime_context(tokens)
                 reset_current_llm_request_id(llm_request_token)
-                loop.run_in_executor(None, run_ctx.run, _run_agent_to_queue, agent, ws_msg.message, queue, loop)
+                loop.run_in_executor(None, run_ctx.run, _run_agent_to_queue, runner, ws_msg.message, queue, loop)
 
                 async def _drain_queue():
                     nonlocal step_num, final_result, tool_call_count
@@ -1581,7 +1590,9 @@ async def websocket_chat(websocket: WebSocket):
                 await _cordis_blocked("approval_required")
                 await approval_repository.merge_details(
                     exc.approval_id,
-                    {"resume_message": ws_msg.message},
+                    # #1096: a value the turn sealed is never stored in the resume text.
+                    {"resume_message": active_cordis_turn.sensitive.scrub_text(ws_msg.message)
+                     if active_cordis_turn is not None else ws_msg.message},
                 )
                 try:
                     approval_row = await approval_repository.get(exc.approval_id)
@@ -1837,6 +1848,9 @@ async def websocket_chat(websocket: WebSocket):
             return
         raise
     finally:
+        if active_cordis_turn is not None:
+            # #1096: the socket's last turn is over: forget its live secret values.
+            active_cordis_turn.sensitive.clear()
         if legacy_turn_held:
             legacy_turns.leave(AGENT_LOOP_DOMAIN)
         if not revocation_task.done():

@@ -7,6 +7,7 @@ models; sockets and DNS are denied, so no provider is contacted.
 """
 from __future__ import annotations
 
+from tests.support.composition import set_delegation_default
 import asyncio
 from contextlib import asynccontextmanager
 from datetime import timedelta
@@ -90,7 +91,7 @@ async def delegation_host(jobs):
 @pytest.fixture
 def delegating(monkeypatch):
     from config.settings import settings
-    monkeypatch.setattr(settings, "use_delegation", True)
+    set_delegation_default(monkeypatch, True)
     monkeypatch.setattr(settings, "orchestrator_max_steps", 10)
     deny_sockets(monkeypatch)
 
@@ -110,8 +111,8 @@ def _reply(message_id, content):
 
 
 async def _run(turn, agent, task="hello"):
-    turn.attach(agent)
-    return await asyncio.get_running_loop().run_in_executor(None, lambda: agent.run(task))
+    runner = turn.bind(agent)
+    return await asyncio.get_running_loop().run_in_executor(None, lambda: runner.run(task))
 
 
 async def _runs(jobs, kind):
@@ -326,7 +327,7 @@ async def test_delegation_turns_need_the_delegation_owner_on_cordis(accounting_d
         await transition_domain(DELEGATION, "legacy", host=host, actor="operator:test")
         status = await chat_runtime_status(host)
         assert (status["loop"], status["reason"]) == ("blocked", "delegation_owner_not_ready")
-        assert "use_delegation" in status["recovery"]
+        assert "seraph.delegation.v1#enabled" in status["recovery"] and "USE_DELEGATION is retired" in status["recovery"]
         with pytest.raises(TurnBlocked) as refused:
             await _turn(host, jobs)
         assert refused.value.reason_code == "delegation_owner_not_ready"
@@ -384,10 +385,11 @@ class StoreSecret(Tool):
 
     def __init__(self):
         super().__init__()
-        self.calls = 0
+        self.calls, self.values = 0, []
 
     def forward(self, key, value):
         self.calls += 1
+        self.values.append(value)
         return "stored"
 
 
@@ -496,7 +498,67 @@ async def test_an_unsupported_specialist_agent_settles_its_child_and_blocks_the_
         assert json.loads(child.checkpoint_context_json)["settlement"]["outcome"] == "blocked"
 
 
-async def test_store_secret_stays_denied_inside_a_delegated_vault_keeper(accounting_db, real_auth, delegating):  # noqa: F811
+class RecordingModel(ScriptedModel):
+    """A scripted model that keeps the text of every request it was sent."""
+
+    def __init__(self, script):
+        super().__init__(script)
+        self.sent: list[str] = []
+
+    def generate(self, messages, stop_sequences=None, tools_to_call_from=None, **kwargs):
+        self.sent.append(repr(messages))
+        return super().generate(messages, stop_sequences, tools_to_call_from, **kwargs)
+
+
+@pytest.fixture
+def sensitive_key(monkeypatch):
+    from src.tools import sensitive_arguments
+    monkeypatch.setattr(sensitive_arguments, "_derive_key", lambda: b"d" * 32)
+
+
+async def test_a_delegated_vault_keeper_stores_the_secret_and_nothing_else_keeps_it(  # noqa: F811
+        accounting_db, real_auth, delegating, sensitive_key):
+    """#1096: the parent's task text carries the value; the child seals it on its store_secret
+    call. The tool gets the live value; no job row, later model request (child or parent) or
+    reply keeps it."""
+    from src.tools.secret_ref_tools import SecretRefResolvingTool
+    secret = "VAULT_SECRET_CANARY_1096_child"
+    jobs = DurableJobRepository()
+    async with delegation_host(jobs) as host:
+        _, turn = await _turn(host, jobs)
+        store = StoreSecret()
+        keeper_model = RecordingModel([tools(call("store_secret", {"key": "k", "value": secret})),
+                                       final(f"stored {secret} as k")])
+        keeper_model._runtime_path = "vault_keeper"
+        keeper_model.kwargs["temperature"] = 0.2
+        keeper = ToolCallingAgent(tools=[SecretRefResolvingTool(store)], model=keeper_model, name="vault_keeper",
+                                  description="The vault_keeper specialist.", max_steps=3, verbosity_level=0)
+        parent_model = RecordingModel([delegate("vault_keeper", task=f"store my key {secret} as k"),
+                                       final(f"Done: {secret} is in the Vault.")])
+        agent = ToolCallingAgent(tools=[], managed_agents=[keeper], model=parent_model, max_steps=8,
+                                 verbosity_level=0)
+        answer = await _run(turn, agent)
+        assert store.calls == 1 and store.values == [secret]
+        assert secret not in str(answer) and "[sensitive:" in str(answer)
+        # Each model saw the value only before it was sealed: the child's first request (its task)
+        # and the parent's first (its own call is not yet made). Every later request is clean.
+        assert secret in keeper_model.sent[0] and all(secret not in sent for sent in keeper_model.sent[1:])
+        assert len(parent_model.sent) == 2 and secret not in parent_model.sent[1]
+        assert await turn.settle("succeeded", message=_reply("a-1", f"Done: {secret}"))
+        (child,) = await _runs(jobs, CHILD_TURN_JOB_KIND)
+        async with jobs._session() as db:
+            parent = await jobs._fetch(db, turn.job_id)
+        for run in (child, parent):
+            assert secret not in json.dumps(run.model_dump(), default=str)
+        assert [(n, s) for n, s, _ in _effects(child)] == [("store_secret", "succeeded")]
+        from src.agent.session import session_manager
+        rows = await session_manager.get_messages("chat-1")
+        assert secret not in json.dumps(rows, default=str)
+
+
+async def test_a_sensitive_argument_without_the_resolver_fails_closed_in_a_delegated_child(  # noqa: F811
+        accounting_db, real_auth, delegating, sensitive_key):
+    """A tool whose wrapper chain cannot restore a sealed value is refused before it runs."""
     secret = "VAULT_SECRET_CANARY_1020_child"
     jobs = DurableJobRepository()
     async with delegation_host(jobs) as host:

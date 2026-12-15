@@ -59,8 +59,8 @@ async def _turn(operator, host, jobs, message_id="m-1", profile="agent", timeout
 
 
 async def _run(turn, agent, task="hello"):
-    turn.attach(agent)
-    return await asyncio.get_running_loop().run_in_executor(None, lambda: agent.run(task))
+    runner = turn.bind(agent)
+    return await asyncio.get_running_loop().run_in_executor(None, lambda: runner.run(task))
 
 
 def _reply(message_id, content):
@@ -168,17 +168,18 @@ async def test_cancellation_revoked_memory_and_stale_epoch_cannot_continue_or_ad
             memory_id = memory.id
         turn = await _turn(operator, host, jobs, message_id="m-mem")
         model = ScriptedModel([tools(call("echo", {"text": "a"})), final("never")])
-        agent = ToolCallingAgent(tools=[Echo()], model=model, max_steps=3, verbosity_level=0)
         forgotten = {"done": False}
-        original = agent.execute_tool_call
 
-        def forget_during_tool(name, arguments):
-            result = original(name, arguments)
-            if not forgotten["done"]:
-                forgotten["done"] = True
-                turn.run_sync(forget_memory(memory_id=memory_id))
-            return result
-        agent.execute_tool_call = forget_during_tool
+        class ForgettingEcho(Echo):
+            # The operator forgets the memory while the tool call runs (#1108: injected through the
+            # tool itself, since the step executor no longer calls an agent method per tool).
+            def forward(self, text):
+                result = super().forward(text)
+                if not forgotten["done"]:
+                    forgotten["done"] = True
+                    turn.run_sync(forget_memory(memory_id=memory_id))
+                return result
+        agent = ToolCallingAgent(tools=[ForgettingEcho()], model=model, max_steps=3, verbosity_level=0)
         with pytest.raises(Exception) as revoked:
             await _run(turn, agent)
         assert turn_failure_reason(revoked.value) == "agent_turn_memory_revoked"
@@ -385,17 +386,18 @@ async def test_over_the_call_bound_is_an_observation_and_the_surface_is_compared
             ("parse_error", ["continue"]), ("final_answer", ["settlement"])]
         # A tool surface that changes mid-turn stops the turn.
         changed = await _turn(operator, host, jobs, message_id="m-surface")
-        agent = ToolCallingAgent(tools=[Echo()], model=ScriptedModel([tools(call("echo", {"text": "x"})), final("no")]),
-                                 max_steps=5, verbosity_level=0)
-        changed.attach(agent)
-        original = agent.process_tool_calls
 
-        def grow(chat_message, memory_step):
-            agent.tools["extra"] = agent.tools["echo"]
-            yield from original(chat_message, memory_step)
-        agent.process_tool_calls = grow
+        class Growing(Echo):
+            # The tool surface grows during step 1, after it was pinned (#1108: injected through the
+            # tool itself, since the step executor no longer calls an agent method per step).
+            def forward(self, text):
+                agent.tools["extra"] = agent.tools["echo"]
+                return super().forward(text)
+        agent = ToolCallingAgent(tools=[Growing()],
+                                 model=ScriptedModel([tools(call("echo", {"text": "x"})), final("no")]),
+                                 max_steps=5, verbosity_level=0)
         with pytest.raises(Exception) as surface:
-            await asyncio.get_running_loop().run_in_executor(None, lambda: agent.run("go"))
+            await _run(changed, agent, "go")
         assert turn_failure_reason(surface.value) == "agent_turn_surface_changed"
 
 
@@ -410,6 +412,6 @@ async def test_only_the_interrupt_aware_agent_can_be_sequenced(accounting_db, re
         plain = SmolagentsToolCallingAgent(tools=[Echo()], model=ScriptedModel([final("never")]), max_steps=3,
                                            verbosity_level=0)
         with pytest.raises(TurnBlocked) as refused:
-            turn.attach(plain)
+            turn.bind(plain)
         assert refused.value.reason_code == "agent_turn_agent_unsupported"
         assert await turn.settle("blocked", reason=refused.value.reason_code)

@@ -124,6 +124,30 @@ def create_strategist_agent(
     )
 
 
+def strategist_request_provenance(request_context, transport_messages, guardian_state: GuardianState | None):
+    """Per-part provenance of one strategist decision request (#1111).
+
+    The decision reads Seraph's own state (canonical memory) and, when present,
+    the observer snapshot: Calendar event text, the active window title and up
+    to 500 characters of screen text, which Seraph did not write. That part is
+    recorded as external, untrusted content, so the route receipt shows both
+    origins; the route stays ``strategist_agent``. Neither part carries
+    instruction authority.
+    """
+    from src.security.trust_contract import ContentOrigin, TrustProvenance, canonical_digest
+    observer = getattr(guardian_state, "observer_context", None) if guardian_state is not None else None
+    external = observer.external_snapshot() if observer is not None else {}
+    if not external:
+        return request_context
+    return replace(request_context, provenance=(
+        TrustProvenance(origin=ContentOrigin.CANONICAL_MEMORY, source_id="guardian_state",
+            data_digest=canonical_digest(transport_messages), egress_class=request_context.egress_class,
+            instruction_authority=False),
+        TrustProvenance(origin=ContentOrigin.EXTERNAL_UNTRUSTED, source_id="observer_snapshot",
+            data_digest=canonical_digest(external), egress_class=request_context.egress_class,
+            instruction_authority=False)))
+
+
 async def run_strategist_decision_completion(
     context_block: str = "",
     *,
@@ -179,6 +203,7 @@ async def run_strategist_decision_completion(
         session_id=principal.session_id if principal is not None else "",
         job_id=principal.job_id if principal is not None else "",
     )
+    request_context = strategist_request_provenance(request_context, transport_messages, guardian_state)
     async def decision_call():
         if durable_job_id is None:
             return await completion_with_fallback(

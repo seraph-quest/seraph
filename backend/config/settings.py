@@ -184,7 +184,10 @@ class Settings(BaseSettings):
     web_search_timeout: int = 15  # DDGS web search per-call
 
     # Phase 4 — Recursive Delegation
-    use_delegation: bool = False             # feature flag: orchestrator + specialists
+    # USE_DELEGATION is retired (#1338): the seraph.delegation.v1#enabled patch
+    # row selects the orchestrator and specialists. The field stays only so boot
+    # can see a stale value and ignore (default) or refuse (non-default) it.
+    use_delegation: bool = False
     delegation_max_depth: int = 1            # 1 = orchestrator → specialists
     orchestrator_max_steps: int = 8          # max delegation steps for orchestrator
 
@@ -219,6 +222,8 @@ class Settings(BaseSettings):
     screen_analysis_max_daily_captures: int = 0
     screen_capture_archive_retention_days: int = 365
     screen_capture_archive_max_mb: int = 0
+    # Retired (#1339): the disable-only seraph.scheduler.v1#screenshot_folder_ingest
+    # row; the field stays only so boot can see a stale value.
     screenshot_folder_ingest_enabled: bool = True
     screenshot_folder_ingest_interval_min: int = 1
     screenshot_folder_ingest_limit: int = 100
@@ -229,6 +234,8 @@ class Settings(BaseSettings):
     # timeout would cancel a queued/active remote request while its provider
     # outcome is still uncertain.
     screenshot_folder_analysis_job_timeout_seconds: int = 120
+    # Retired (#1340): the disable-only seraph.scheduler.v1#screenshot_observation_digest
+    # row; the field stays only so boot can see a stale value.
     screenshot_observation_digest_enabled: bool = True
     screenshot_observation_digest_interval_min: int = 15
     screenshot_observation_digest_window_min: int = 30
@@ -238,6 +245,8 @@ class Settings(BaseSettings):
     screen_analysis_provider: str = ""  # openrouter enables governed semantic screenshot analysis
     screen_analysis_model: str = ""
     report_archive_dir: str = ""
+    # Retired (#1341): the disable-only seraph.scheduler.v1#end_of_day_report
+    # row; the field stays only so boot can see a stale value.
     end_of_day_report_enabled: bool = True
     end_of_day_report_hour: int = 21
     end_of_day_report_llm_enabled: bool = True

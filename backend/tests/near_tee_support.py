@@ -152,12 +152,28 @@ def near_settled_rows(snapshot, runtime_path: str):
     return [row for row in snapshot["operations"] if row["runtime_path"] == runtime_path]
 
 
+async def assert_external_route_receipt(runtime_path: str, workload: str):
+    """#1111: the route receipt the real call wrote names its own route.
+
+    The caller's registered route, its workload and the external content
+    origin, read back from the persisted receipt (hash-checked); nothing of
+    this call is recorded under ``strategist_agent``.
+    """
+    from src.model_fabric.repository import model_fabric_repository
+    receipt = await model_fabric_repository.latest_route(runtime_path=runtime_path, outcome="succeeded")
+    assert receipt is not None, runtime_path
+    assert (receipt.runtime_path, receipt.workload) == (runtime_path, workload)
+    assert "external_untrusted" in receipt.content_origins, receipt.content_origins
+    assert await model_fabric_repository.latest_route(runtime_path="strategist_agent") is None
+    return receipt
+
+
 def assume_repository_repair_route_available(monkeypatch) -> None:
     """Precondition for repository registration/admission mechanics tests.
 
     Those tests pin how the stock selector, native owner and child admission
     behave given a usable repair route, independent of provider setup. Since
-    #1184 the route is the NEAR TEE text slot serving ``strategist_agent``
+    #1184 the route is the NEAR TEE text slot serving ``repository_repair`` (#1111)
     (its journey is pinned in the repository suites, which install
     ``prepare_repository_near_route``). No provider transport is enabled by
     this: model calls stay mocked/forbidden.
@@ -216,7 +232,7 @@ def repository_near_gateway():
 
 async def prepare_repository_near_route(monkeypatch, *, gateway=None, jobs=None, egress_revision: int | None = None,
         configure_accounting: bool = True):
-    """A ready NEAR TEE text slot serving ``strategist_agent``; no inference.
+    """A ready NEAR TEE text slot serving ``repository_repair`` (#1111); no inference.
 
     The repository repair iteration (and the planner) runs on it; when the
     suite configured another route first, this is the next policy revision.

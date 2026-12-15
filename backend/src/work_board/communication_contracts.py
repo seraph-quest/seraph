@@ -13,6 +13,21 @@ TOOL_ID = "communication_prepare"
 PLAN_MAX_BYTES = 65_536
 CIPHERTEXT_MAX_BYTES = 98_304
 METADATA_MAX_BYTES = 16_384
+# #1111: the governed model route of each source step. Both read external
+# content (a Gmail message, a Calendar event) and share the text slot.
+COMMUNICATION_SOURCE_ROUTES = {"work.mail-reply-draft.v1": "mail_reply_draft",
+    "calendar.meeting-prep.v1": "meeting_prep"}
+
+
+def communication_source_route(binding: object) -> str:
+    """The route a communication-preparation request must use (#1111); empty if unknown.
+
+    ``binding`` is a general-task accounting binding whose
+    ``preparation_binding`` names the source capability.
+    """
+    prepared = binding.get("preparation_binding") if isinstance(binding, dict) else None
+    capability_id = getattr(prepared, "capability_id", None)
+    return COMMUNICATION_SOURCE_ROUTES.get(capability_id, "") if isinstance(capability_id, str) else ""
 Digest = str
 
 

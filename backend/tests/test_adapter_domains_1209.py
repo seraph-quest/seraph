@@ -567,9 +567,11 @@ async def test_revoked_telegram_consent_keeps_the_channel_inactive_across_restar
 
 @pytest.mark.asyncio
 async def test_a_turned_off_screenshot_folder_stays_inactive_across_restart(client, db, monkeypatch):
-    from config.settings import settings
+    from src.runtime_plugins.profiles import SCREENSHOT_FOLDER_INGEST_ROW
+    from tests.support.composition import set_row_default
     await _seed()
-    monkeypatch.setattr(settings, "screenshot_folder_ingest_enabled", False)
+    # SCREENSHOT_FOLDER_INGEST_ENABLED is retired (#1339): the row is off for this test.
+    set_row_default(monkeypatch, SCREENSHOT_FOLDER_INGEST_ROW, False)
     for _ in range(2):
         await _restart()
         assert _states(await adapter_gate.status())["screenshot_folder"] == ("inactive", "adapter_consent_disabled")

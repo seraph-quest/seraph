@@ -102,6 +102,8 @@ export interface ArtifactStorageSettings {
     inspection_endpoint: string;
     inspection_visibility: string;
     control_env: Record<string, string>;
+    /** Composition patch rows that control a value; the env flags they replaced are retired. */
+    control_row?: Record<string, string>;
   };
   reports: {
     enabled: boolean;
@@ -116,6 +118,7 @@ export interface ArtifactStorageSettings {
     receipt_count: number;
     last_receipt_at: string | null;
     control_env: Record<string, string>;
+    control_row?: Record<string, string>;
   };
   email: {
     enabled: boolean;
@@ -367,10 +370,11 @@ export function settingsFromScreenAnalysis(screen: ScreenAnalysisSettings): Arti
       inspection_visibility: "localhost_only",
       control_env: {
         path: "SERAPH_SCREENSHOT_FOLDER",
-        auto_ingest_enabled: "SCREENSHOT_FOLDER_INGEST_ENABLED",
         auto_ingest_interval: "SCREENSHOT_FOLDER_INGEST_INTERVAL_MIN",
         auto_ingest_limit: "SCREENSHOT_FOLDER_INGEST_LIMIT",
       },
+      // The retired SCREENSHOT_FOLDER_INGEST_ENABLED (#1339): the patch row in composition.patch.json decides.
+      control_row: { auto_ingest_enabled: "seraph.scheduler.v1#screenshot_folder_ingest" },
     },
     reports: {
       enabled: false,
@@ -386,9 +390,10 @@ export function settingsFromScreenAnalysis(screen: ScreenAnalysisSettings): Arti
       last_receipt_at: null,
       control_env: {
         archive_dir: "REPORT_ARCHIVE_DIR",
-        enabled: "END_OF_DAY_REPORT_ENABLED",
         llm: "END_OF_DAY_REPORT_LLM_ENABLED",
       },
+      // The retired END_OF_DAY_REPORT_ENABLED (#1341): the patch row in composition.patch.json decides.
+      control_row: { enabled: "seraph.scheduler.v1#end_of_day_report" },
     },
     email: {
       enabled: false,
@@ -487,6 +492,19 @@ export function modelFabricWorkloadTone(runtime: ModelFabricRuntimeStatus | null
   if (!route) return "normal";
   if (route.last_outcome === null) return "normal";
   return isSuccessfulModelFabricOutcome(route.last_outcome) && route.persistence === "persisted" ? "good" : "warn";
+}
+
+/** #1111: routes that carry external content, what they declare and which route they replaced. */
+export function modelFabricExternalContentLabel(runtime: ModelFabricRuntimeStatus | null): string {
+  const specs = Object.entries(runtime?.route_specs ?? {})
+    .filter(([, spec]) => spec.content_origin === "external_untrusted")
+    .sort(([left], [right]) => left.localeCompare(right));
+  if (!specs.length) return "no route metadata";
+  return specs.map(([path, spec]) => {
+    const origins = runtime?.runtime_paths[path]?.last_content_origins ?? [];
+    const last = origins.length ? `, last receipt ${origins.join("+")}` : "";
+    return `${path}: ${spec.workload}, untrusted data${spec.replaces ? `, was ${spec.replaces}` : ""}${last}`;
+  }).join(" · ");
 }
 
 export function modelFabricProofLabel(runtime: ModelFabricRuntimeStatus | null): string {

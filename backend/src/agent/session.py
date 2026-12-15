@@ -360,6 +360,9 @@ class SessionManager:
             )
             for episode in episodes.scalars().all():
                 await db.delete(episode)
+            # Facts cited from these messages lose that evidence with them (#1313).
+            from src.memory.facts import remove_conversation_sources_in_session
+            await remove_conversation_sources_in_session(db, message_ids)
             # Delete associated messages first
             for msg in session_messages:
                 await db.delete(msg)

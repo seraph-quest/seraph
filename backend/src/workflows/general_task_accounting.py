@@ -6,6 +6,7 @@ from pydantic import Field, ValidationError, model_validator, field_validator
 from src.work_board.contracts import (TaskProposalGroupV1, ClosedTaskModel,
     TaskDigest, TaskIdentity, NativeInvocationIdentity, GeneralTaskNativeChildBindingV1)
 from src.workflows.inference_accounting import InferenceAccountingError, _utc
+from src.model_fabric.caller_context import stored_route_matches
 
 KIND = "general_task_group_reservation.v1"
 
@@ -209,6 +210,23 @@ def _validate_specialist_limits(members, binding, limits, *, new_call=False):
         raise InferenceAccountingError("general_task_specialist_call_limit")
 
 
+def expected_group_route(role: object, binding: object) -> str:
+    """The route a live request of a task-group role must use (#1111).
+
+    Repository iterations run on ``repository_repair`` and communication
+    sources on their capability's route (``mail_reply_draft`` or
+    ``meeting_prep``); planning roles on ``general_task_planner``. A row
+    reserved before #1111 names ``strategist_agent``; ``stored_route_matches``
+    accepts it for that row only.
+    """
+    if role == "repository_iteration":
+        return "repository_repair"
+    if role == "communication_preparation":
+        from src.work_board.communication_contracts import communication_source_route
+        return communication_source_route(binding)
+    return "general_task_planner"
+
+
 async def reserve_entry(db, run, rows, binding, *, operation_id, bound, runtime_path, deadline_at=None, policy_digest=None, payload_digest=None):
     from src.work_board.general_task import digest
     if not isinstance(binding, dict) or not isinstance(binding.get("group"), TaskProposalGroupV1):
@@ -230,7 +248,7 @@ async def reserve_entry(db, run, rows, binding, *, operation_id, bound, runtime_
     # not block the next call and no dollar amount is compared.
     role = binding.get("role")
     repository = preparation = None
-    expected_route = "strategist_agent" if role in {"repository_iteration", "communication_preparation"} else "general_task_planner"
+    expected_route = expected_group_route(role, binding)
     if runtime_path != expected_route or role not in {"initial_proposal", "continuation", "repository_iteration", "specialist", "communication_preparation"}:
         raise InferenceAccountingError("general_task_group_runtime_invalid")
     initial = next((row for row in members if entry_for(row).get("role") == "initial_proposal"), None)
@@ -325,7 +343,7 @@ async def validate_recovered_entry(db, run, row, rows, binding, *, runtime_path)
         or not isinstance(binding.get("group"), TaskProposalGroupV1)
         or binding["group"].model_dump(mode="json") != entry["group"]):
         raise InferenceAccountingError("general_task_group_binding_invalid")
-    expected_route = "strategist_agent" if entry["role"] in {"repository_iteration", "communication_preparation"} else "general_task_planner"
+    expected_route = expected_group_route(entry["role"], binding)
     if runtime_path != expected_route:
         raise InferenceAccountingError("general_task_group_runtime_invalid")
     if entry["role"] in {"continuation", "specialist"}:
@@ -388,7 +406,8 @@ async def validate_contact(db, run, row, rows, *, binding=None):
             for member in members)):
         raise InferenceAccountingError("general_task_group_conflict")
     if entry.get("role") == "repository_iteration":
-        if row.runtime_path != "strategist_agent":
+        # A row reserved before #1111 names strategist_agent.
+        if not stored_route_matches(row.runtime_path, "repository_repair"):
             raise InferenceAccountingError("general_task_group_runtime_invalid")
         repository = await validate_repository_iteration(db, run, rows, binding,
             operation_id=row.operation_id, payload_digest=row.payload_digest,
@@ -396,7 +415,7 @@ async def validate_contact(db, run, row, rows, *, binding=None):
         if repository != entry["repository_binding"]:
             raise InferenceAccountingError("repository_iteration_witness_invalid")
     elif entry.get("role") == "communication_preparation":
-        if row.runtime_path != "strategist_agent":
+        if not stored_route_matches(row.runtime_path, expected_group_route("communication_preparation", binding)):
             raise InferenceAccountingError("general_task_group_runtime_invalid")
         preparation = await validate_preparation(db, run, group, binding, bound=row.bound_microusd)
         if preparation != entry["preparation"] or _utc(row.deadline_at) > binding["preparation_binding"].source_deadline_at:

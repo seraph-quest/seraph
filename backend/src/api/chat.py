@@ -1026,7 +1026,10 @@ async def chat(request: ChatRequest, http_request: HttpRequest):
                 await cordis_blocked("agent_turn_profile_changed")
                 raise HTTPException(status_code=503, detail={"code": "agent_turn_profile_changed",
                                                              "message": turn_blocked_message("agent_turn_profile_changed")})
-            cordis_turn.attach(agent)
+            # #1108: the turn's step executor runs the loop; agent.run is never called on this route.
+            runner = cordis_turn.bind(agent)
+        else:
+            runner = agent
 
         revocation_scope = None
         try:
@@ -1049,7 +1052,7 @@ async def chat(request: ChatRequest, http_request: HttpRequest):
             reset_current_llm_request_id(llm_request_token)
             try:
                 result = await asyncio.wait_for(
-                    asyncio.to_thread(run_ctx.run, agent.run, request.message),
+                    asyncio.to_thread(run_ctx.run, runner.run, request.message),
                     timeout=settings.agent_chat_timeout,
                 )
             except Exception as exc:
@@ -1070,7 +1073,9 @@ async def chat(request: ChatRequest, http_request: HttpRequest):
             await ensure_authorized(revocation_scope)
             await approval_repository.merge_details(
                 exc.approval_id,
-                {"resume_message": request.message},
+                # #1096: a value the turn sealed is never stored in the resume text.
+                {"resume_message": cordis_turn.sensitive.scrub_text(request.message)
+                 if cordis_turn is not None else request.message},
             )
             try:
                 approval_row = await approval_repository.get(exc.approval_id)
@@ -1304,6 +1309,9 @@ async def chat(request: ChatRequest, http_request: HttpRequest):
             await asyncio.shield(cordis_blocked("agent_turn_cancelled" if cancelled else "agent_turn_failed"))
         raise
     finally:
+        if cordis_turn is not None:
+            # #1096: the turn is over (settled, refused or failed): forget its live secret values.
+            cordis_turn.sensitive.clear()
         if legacy_turn_held:
             legacy_turns.leave(AGENT_LOOP_DOMAIN)
 

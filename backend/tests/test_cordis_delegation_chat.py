@@ -8,11 +8,11 @@ NEAR gateway is scripted, so nothing leaves the process.
 """
 from __future__ import annotations
 
+from tests.support.composition import set_delegation_default
 import asyncio
 import json
 from unittest.mock import patch
 
-from config.settings import settings
 from tests.cordis_agent_loop import call, final, tools
 from tests.cordis_research import needs_cordis
 from tests.support.db import park_query_until_cancelled
@@ -25,7 +25,7 @@ pytestmark = [needs_cordis]
 def _delegating(env, monkeypatch, loop):
     """use_delegation on; specialists use their production model on the same NEAR TEE route; Cordis owns presets and delegation."""
     from src.runtime_plugins.cutover import transition_domain
-    monkeypatch.setattr(settings, "use_delegation", True)
+    set_delegation_default(monkeypatch, True)
     if loop == "cordis":
         for domain in ("seraph.agent-presets.v1", "seraph.delegation.v1"):
             env.run(transition_domain(domain, "cordis", host=env.host, actor="operator:test"))
@@ -48,11 +48,14 @@ def _children(env):
 
 
 def _run_both(tmp_path, monkeypatch, script, drive):
-    outcomes = {}
+    outcomes, bodies = {}, {}
     for loop in ("legacy", "cordis"):
         with monkeypatch.context() as scoped, chat_env(tmp_path, scoped, script(), loop=loop) as env:
             _delegating(env, scoped, loop)
             outcomes[loop] = drive(env)
+            bodies[loop] = [json.dumps(body, sort_keys=True) for body in env.model.bodies]
+    # #1108: orchestrator and specialist see exactly the same requests on both loops.
+    assert bodies["cordis"] == bodies["legacy"]
     return outcomes["legacy"], outcomes["cordis"]
 
 
@@ -134,7 +137,7 @@ def test_ws_close_during_the_session_recheck_leaves_the_database_writable(tmp_pa
 
 def test_delegation_without_a_cordis_delegation_owner_fails_closed_visibly(tmp_path, monkeypatch, real_auth):  # noqa: F811
     with chat_env(tmp_path, monkeypatch, [final("never")], loop="cordis") as env:
-        monkeypatch.setattr(settings, "use_delegation", True)
+        set_delegation_default(monkeypatch, True)
         frames = ws_turn(env, "delegate this research please")
         assert frames[-1]["type"] == "error" and frames[-1]["reason"] == "delegation_owner_not_ready"
         assert env.model.calls == [] and env.turns() == []

@@ -59,6 +59,12 @@ EXPECTED_CANONICAL_ROUTES = {
     "audio_transcription",
     "cordis_interactive_inference",
     "cordis_background_inference",
+    # #1111: the callers of external content, each on its own route.
+    "mail_reply_draft",
+    "meeting_prep",
+    "guardian_opportunity_assessment",
+    "work_board_proposal",
+    "repository_repair",
 }
 
 

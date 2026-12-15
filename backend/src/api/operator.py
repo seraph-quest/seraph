@@ -64,6 +64,7 @@ from src.cockpit.post_dp_operator_debugging_recovery import (
 )
 from src.db.engine import OPERATOR_REQUIRED_TABLES, check_required_tables
 from src.evals.benchmark_catalog import benchmark_suite_report
+from src.evals.offline_proof import OFFLINE_PROOF_REASON, OFFLINE_PROOF_RECOVERY, composition_live
 from src.evals.final_parity_audit import (
     build_final_parity_readiness_report,
     build_final_production_parity_report,
@@ -1401,14 +1402,14 @@ def _control_plane_roles(tool_policy_mode: str, mcp_policy_mode: str, approval_m
             "scope": "bounded_execution",
             "summary": (
                 "Run bounded delegated work under the current workspace approval posture."
-                if delegation_enabled(settings.use_delegation)
+                if delegation_enabled()
                 else "Delegation is disabled for this runtime."
             ),
-            "status": "enabled" if delegation_enabled(settings.use_delegation) else "disabled",
+            "status": "enabled" if delegation_enabled() else "disabled",
             "permissions": [
                 "bounded workflow execution",
                 "specialist planning",
-            ] if delegation_enabled(settings.use_delegation) else [],
+            ] if delegation_enabled() else [],
             "boundaries": ["delegation", tool_policy_mode],
         },
         {
@@ -3455,7 +3456,7 @@ async def get_operator_control_plane(
             "approval_mode": ctx.approval_mode,
             "tool_policy_mode": ctx.tool_policy_mode,
             "mcp_policy_mode": ctx.mcp_policy_mode,
-            "delegation_enabled": delegation_enabled(settings.use_delegation),
+            "delegation_enabled": delegation_enabled(),
             "workspace_dir": settings.workspace_dir,
             "roles": _control_plane_roles(
                 str(ctx.tool_policy_mode),
@@ -3666,7 +3667,68 @@ async def get_operator_production_parity_readiness():
 
 @router.get("/operator/benchmark-proof")
 async def get_operator_benchmark_proof():
+    if composition_live():
+        # #1026: the suites never run inside the serving backend; the pane shows the offline instruction.
+        # Off the event loop, as the full build is: reading the evolution targets touches the filesystem.
+        return await asyncio.to_thread(_operator_benchmark_proof_offline_payload)
     return await asyncio.to_thread(_run_operator_benchmark_proof_sync)
+
+
+def _benchmark_scenario_count(suites: list[dict[str, Any]]) -> int:
+    return len({
+        str(scenario_name)
+        for suite in suites
+        for scenario_name in suite.get("scenario_names", [])
+        if isinstance(scenario_name, str) and scenario_name.strip()
+    })
+
+
+def _evolution_target_types(evolution_targets: list[dict[str, Any]]) -> list[str]:
+    return sorted(
+        {
+            str(target.get("target_type"))
+            for target in evolution_targets
+            if isinstance(target, dict) and target.get("target_type")
+        }
+    )
+
+
+def _required_benchmark_suite_count(gate_policy: dict[str, Any]) -> int:
+    return len({str(name) for name in gate_policy.get("required_benchmark_suites", []) if str(name).strip()})
+
+
+def _operator_benchmark_proof_offline_payload() -> dict[str, Any]:
+    """The benchmark-proof shape the cockpit reads, from the static suite catalogue; no suite runs (#1026).
+
+    Every child report is absent: each one runs harness scenarios, which never run in a serving process.
+    """
+    suites = benchmark_suite_report()
+    evolution_targets = list_evolution_targets()
+    gate_policy = evolution_benchmark_gate_policy()
+    return {
+        "summary": {
+            "suite_count": len(suites),
+            "scenario_count": _benchmark_scenario_count(suites),
+            "benchmark_posture": OFFLINE_PROOF_REASON,
+            "operator_status": OFFLINE_PROOF_REASON,
+            "remaining_gap": "benchmark_suites_run_offline",
+            "governed_improvement_status": OFFLINE_PROOF_REASON,
+            "reason": OFFLINE_PROOF_REASON,
+            "recovery": OFFLINE_PROOF_RECOVERY,
+        },
+        "suites": suites,
+        "governed_improvement": {
+            "target_count": len(evolution_targets),
+            "target_types": _evolution_target_types(evolution_targets),
+            "gate_policy": gate_policy,
+            "required_suite_count": _required_benchmark_suite_count(gate_policy),
+            "summary": None,
+            "failure_report": [],
+            "policy": None,
+            "latest_run": None,
+            "recent_receipts": [],
+        },
+    }
 
 
 async def _benchmark_reports_in_order(*reports):
@@ -3855,11 +3917,7 @@ async def _build_operator_benchmark_proof_payload() -> dict[str, Any]:
         build_post_dx_final_claim_lift_report(),
     )
     evolution_targets = list_evolution_targets()
-    required_suite_names = {
-        str(name)
-        for name in evolution_benchmark_gate_policy().get("required_benchmark_suites", [])
-        if str(name).strip()
-    }
+    gate_policy = evolution_benchmark_gate_policy()
     child_benchmark_postures = [
         str(production_parity_readiness["summary"]["benchmark_posture"]),
         str(memory_benchmark["summary"]["benchmark_posture"]),
@@ -3942,23 +4000,11 @@ async def _build_operator_benchmark_proof_payload() -> dict[str, Any]:
         str(post_dx_final_claim_lift["summary"]["benchmark_posture"]),
     ]
     has_regressions = any("regressions_detected" in posture for posture in child_benchmark_postures)
-    unique_scenarios = {
-        str(scenario_name)
-        for suite in suites
-        for scenario_name in suite.get("scenario_names", [])
-        if isinstance(scenario_name, str) and scenario_name.strip()
-    }
-    target_types = sorted(
-        {
-            str(target.get("target_type"))
-            for target in evolution_targets
-            if isinstance(target, dict) and target.get("target_type")
-        }
-    )
+    target_types = _evolution_target_types(evolution_targets)
     return {
         "summary": {
             "suite_count": len(suites),
-            "scenario_count": len(unique_scenarios),
+            "scenario_count": _benchmark_scenario_count(suites),
             "benchmark_posture": (
                 "deterministic_proof_backed"
                 if not has_regressions
@@ -4306,8 +4352,8 @@ async def _build_operator_benchmark_proof_payload() -> dict[str, Any]:
         "governed_improvement": {
             "target_count": len(evolution_targets),
             "target_types": target_types,
-            "gate_policy": evolution_benchmark_gate_policy(),
-            "required_suite_count": len(required_suite_names),
+            "gate_policy": gate_policy,
+            "required_suite_count": _required_benchmark_suite_count(gate_policy),
             "summary": governed_improvement_benchmark["summary"],
             "failure_report": governed_improvement_benchmark["failure_report"],
             "policy": governed_improvement_benchmark["policy"],

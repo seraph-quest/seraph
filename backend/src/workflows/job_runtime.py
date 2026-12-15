@@ -7846,11 +7846,12 @@ class DurableJobRepository(InferenceAccountingRepositoryMixin):
             if previous is not None:
                 previous_details = previous.get("details")
                 previous_details = previous_details if isinstance(previous_details, Mapping) else {}
-                route_fields = ("runtime_path", "profile_id")
-                if any(
-                    _text(previous_details.get(field_name)) != _text(intent_details[field_name])
-                    for field_name in route_fields
-                ):
+                from src.model_fabric.caller_context import stored_route_matches
+                # #1111: an intent recorded before its caller moved off
+                # strategist_agent still binds the same operation.
+                if (not stored_route_matches(_text(previous_details.get("runtime_path")),
+                        _text(intent_details["runtime_path"]))
+                        or _text(previous_details.get("profile_id")) != _text(intent_details["profile_id"])):
                     raise DurableJobIdempotencyConflict(
                         "remote inference operation identity is bound to a different route/profile"
                     )

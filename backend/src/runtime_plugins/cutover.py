@@ -57,7 +57,7 @@ LEGACY_LOOP_RETIRED_RECOVERY = ("The legacy owner is retired on this workspace (
                                 "to go back to an older release, restore the pre-retirement backup named in Settings.")
 
 
-def legacy_loop_retired_status(owner_epoch: int, **extra) -> dict:
+def legacy_loop_retired_status(owner_epoch: int | None, **extra) -> dict:
     return {"loop": "blocked", "owner_epoch": owner_epoch, "reason": LEGACY_LOOP_RETIRED_REASON,
             "recovery": LEGACY_LOOP_RETIRED_RECOVERY, **extra}
 

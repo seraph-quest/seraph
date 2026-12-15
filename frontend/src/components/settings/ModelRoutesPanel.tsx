@@ -1,6 +1,7 @@
 import type { ModelFabricRuntimeStatus, ModelFabricSettingsStatus } from "../../lib/modelFabric";
 import {
   ArtifactRow,
+  modelFabricExternalContentLabel,
   modelFabricProofLabel,
   modelFabricWorkloadLabel,
   modelFabricWorkloadTone,
@@ -115,6 +116,11 @@ export function ModelRoutesPanel({ settings, modelFabric, modelFabricRuntime, mo
                 label="Text"
                 value={modelFabricWorkloadLabel(modelFabricRuntime, "chat_agent")}
                 tone={modelFabricWorkloadTone(modelFabricRuntime, "chat_agent")}
+              />
+              <ArtifactRow
+                label="External content"
+                value={modelFabricExternalContentLabel(modelFabricRuntime)}
+                tone="normal"
               />
               <ArtifactRow
                 label="VLM"

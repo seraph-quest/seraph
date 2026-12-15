@@ -168,6 +168,21 @@ def test_a_manifest_that_breaks_the_schema_is_invalid_even_when_its_digest_match
     assert caught.value.reason == "connector_manifest_invalid"
 
 
+def test_an_mcp_manifest_is_never_a_reviewed_provider_even_when_valid_and_pinned(package):
+    """#1309 S6: a ``provider_kind: mcp`` manifest is a generated view of an installed server only."""
+    from src.connectors.manifest import validate_manifest
+    from src.connectors.mcp_cards import generate_manifest
+    manifest = generate_manifest("test_connector", {}, ["search"])
+    manifest["connector_id"] = "test_connector"
+    manifest["capabilities"][0]["id"] = "test_connector.search"
+    assert validate_manifest(manifest).provider_kind == "mcp"
+    data = json.dumps(manifest).encode()
+    (package / MANIFEST_PATH).write_bytes(data)
+    with pytest.raises(CompositionBlocked) as caught:
+        validate_profile(_with_providers({"test_connector": manifest_digest(data)}), root=package)
+    assert caught.value.reason == "connector_manifest_invalid"
+
+
 def test_a_tampered_manifest_is_changed(package):
     digest = _digest(package)
     manifest = json.loads(FIXTURE.read_text())

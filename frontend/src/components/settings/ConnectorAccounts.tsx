@@ -1,30 +1,40 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AccountsConnectorCard } from "./AccountsConnectorCard";
-import { connectorsApi, type ConnectorItem } from "../../lib/connectorsApi";
+import { McpConnectorCard } from "./McpConnectorCard";
+import { McpInstallForm } from "./McpInstallForm";
+import { connectorsApi, type ConnectorItem, type McpCard } from "../../lib/connectorsApi";
 
 /**
  * The SDK connectors on Settings → Accounts (#1309 slice 5): one generic card
- * each. With no reviewed connector (today) it renders nothing.
+ * each. With no reviewed connector (today) it renders none. Each installed MCP
+ * server shows as its own card too (slice 6), and "Add an MCP server" is the
+ * cockpit's way to add one: it starts off with no tool allowed.
  */
-export function ConnectorAccounts() {
+export function ConnectorAccounts({ api = connectorsApi }: { api?: typeof connectorsApi } = {}) {
   const [items, setItems] = useState<ConnectorItem[]>([]);
+  const [cards, setCards] = useState<McpCard[]>([]);
   const [failed, setFailed] = useState(false);
   const generation = useRef(0);
   const refresh = useCallback(() => {
     const current = ++generation.current;
-    connectorsApi.list().then((value) => {
-      if (current === generation.current) { setItems(value.connectors); setFailed(false); }
-    }).catch(() => { if (current === generation.current) setFailed(true); });
-  }, []);
+    // Each list refreshes on its own: one failing never hides the other.
+    void Promise.allSettled([api.list(), api.mcpCards()]).then(([value, mcp]) => {
+      if (current !== generation.current) return;
+      if (value.status === "fulfilled") setItems(value.value.connectors);
+      if (mcp.status === "fulfilled") setCards(Array.isArray(mcp.value?.cards) ? mcp.value.cards : []);
+      setFailed(value.status === "rejected" || mcp.status === "rejected");
+    });
+  }, [api]);
   useEffect(() => {
     refresh();
     return () => { ++generation.current; };
   }, [refresh]);
-  if (failed && items.length === 0) return null;
   return (
     <>
       {failed && <p role="status" className="text-[10px] text-retro-text/70">Couldn't refresh connectors. Showing what Seraph last knew.</p>}
       {items.map((item) => <AccountsConnectorCard key={item.connector_id} item={item} onChanged={refresh} />)}
+      {cards.map((card) => <McpConnectorCard key={card.server} card={card} onChanged={refresh} api={api} />)}
+      <McpInstallForm onInstalled={refresh} api={api} />
     </>
   );
 }

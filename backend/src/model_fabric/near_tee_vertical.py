@@ -171,7 +171,8 @@ def vertical_route_block(runtime_path: str) -> str | None:
     return None
 
 
-REPOSITORY_REPAIR_RUNTIME_PATH = "strategist_agent"
+# #1111: repository repair's own route (was strategist_agent).
+REPOSITORY_REPAIR_RUNTIME_PATH = "repository_repair"
 REPOSITORY_REPAIR_NEAR_TEE_UPSTREAM = "near_tee"
 REPOSITORY_REPAIR_OWN_SERVER_UPSTREAM = "own_server"
 
@@ -180,7 +181,7 @@ def repository_repair_route_block() -> str | None:
     """Why repository repair cannot run, or None.
 
     #1184: the repository repair iteration model step (``repo_repair_source``)
-    runs on the governed text slot serving ``strategist_agent`` (NEAR TEE, or
+    runs on the governed text slot serving ``repository_repair`` (NEAR TEE, or
     the operator's own server under ADR-040): its consented exact request
     body is that slot's body, its route digest names that slot's target and
     its code-egress consent names that provider. The shared
@@ -194,7 +195,7 @@ def repository_repair_route_block() -> str | None:
 def repository_repair_route_identity() -> tuple[str, str] | None:
     """``(profile_id, upstream)`` the repository code-egress consent names.
 
-    The governed text slot serving ``strategist_agent`` (local, no contact):
+    The governed text slot serving ``repository_repair`` (local, no contact):
     upstream ``near_tee`` or ``own_server``; None when none serves it:
     repository repair has no other route.
     """
@@ -292,7 +293,7 @@ def repository_iteration_near_transport(messages: list[dict[str, Any]], *, tempe
 
     Pure and provider-free: the body ``prepare_near_tee_call`` (or, on the
     operator's own server, ``prepare_own_server_call``) builds for these
-    messages on the text slot serving ``strategist_agent``. The owner stages
+    messages on the text slot serving ``repository_repair``. The owner stages
     and consents these bytes; the sync path refuses any other body or target
     before contact. Raises ``PermissionError`` when no usable slot serves it.
     """

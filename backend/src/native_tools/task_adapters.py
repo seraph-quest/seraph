@@ -84,7 +84,7 @@ def _repository_work_block_reason(mode):
         return "repository_executor_unsupported"
     from src.model_fabric.near_tee_vertical import repository_repair_route_block
     # #1184: the iteration model step needs the NEAR TEE text slot serving
-    # strategist_agent; never offer it without one.
+    # repository_repair (#1111); never offer it without one.
     return repository_repair_route_block()
 
 
@@ -460,9 +460,8 @@ class ToolRegistry:
         if self._repository_runtime_block_reason(mode) is None:
             repository = repository_work_descriptor()
             entries[repository.tool_id] = (repository, None, False)
-        from config.settings import settings
         from src.runtime_plugins.profiles import delegation_enabled
-        if (delegation_enabled(settings.use_delegation) and self.delegation_service is not None
+        if (delegation_enabled() and self.delegation_service is not None
             and self.delegation_service.started and is_tool_allowed("delegate_task", mode)):
             from src.workflows.specialist_delegation import delegation_descriptor
             delegated = delegation_descriptor()

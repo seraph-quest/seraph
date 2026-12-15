@@ -1,4 +1,4 @@
-import type { CoachActivity, CoachRecordView, CoachRhythm } from "../../lib/coachContracts";
+import type { CoachActivity, CoachExerciseDoneRequest, CoachRecordView, CoachRhythm } from "../../lib/coachContracts";
 
 export const COACH_EXERCISES = [
   ["morning", "Morning check-in", "Rehearse a principle before the day tests it.", "Principles"],
@@ -21,7 +21,19 @@ export const COACH_EXERCISES = [
   ["happiness", "One good thing on purpose", "Choose something to enjoy or appreciate today.", "Psycho-Cybernetics"],
 ] as const;
 
-export const MANUAL_EXERCISES = new Set<string>(["quiet_room", "acted_as", "dry_run", "pause", "forgive", "happiness"]);
+/** An exercise the operator can mark done by hand: the generated contract's ManualExerciseInput values. */
+export type CoachManualExercise = CoachExerciseDoneRequest["exercise"];
+
+// Keyed by the contract's union, so tsc fails when the backend adds or drops a manual exercise.
+const MANUAL_EXERCISE_KEYS: Record<CoachManualExercise, true> = {
+  quiet_room: true, acted_as: true, dry_run: true, pause: true, forgive: true, happiness: true,
+};
+
+export const MANUAL_EXERCISES: ReadonlySet<string> = new Set(Object.keys(MANUAL_EXERCISE_KEYS));
+
+export function isManualExercise(id: string): id is CoachManualExercise {
+  return MANUAL_EXERCISES.has(id);
+}
 
 function dateParts(now: number, timeZone?: string) {
   const format = (zone?: string) => new Intl.DateTimeFormat("en", {

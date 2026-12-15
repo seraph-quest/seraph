@@ -1080,9 +1080,13 @@ class InferenceAccountingRepositoryMixin:
                         if outstanding:
                             raise InferenceAccountingError("near_owner_outstanding_limit")
                     if prior is not None:
+                        # #1111: a row reserved before its caller moved off
+                        # strategist_agent resumes under the caller's new route.
+                        from src.model_fabric.caller_context import stored_route_matches
                         if (prior.state == "reserved" and prior.recovery_reason == "typed_owner_precontact_resume"
                             and prior.job_id == job_id and prior.owner_id == owner_id and prior.payload_digest == payload_digest
-                            and prior.policy_digest == policy_digest and prior.runtime_path == runtime_path and prior.profile_id == profile_id
+                            and prior.policy_digest == policy_digest and stored_route_matches(prior.runtime_path, runtime_path)
+                            and prior.profile_id == profile_id
                             and _utc(prior.deadline_at) > observed):
                             from src.workflows.general_task_accounting import entry_for, validate_recovered_entry
                             prior_entry = entry_for(prior)

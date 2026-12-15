@@ -36,6 +36,7 @@ const sidebars: SidebarsConfig = {
         },
         'docs-contract',
         'screenshot-folder-source',
+        'connector-sdk-migration-plan',
         'release-next',
         'release-2026-12-09',
         'release-2026-12-01',

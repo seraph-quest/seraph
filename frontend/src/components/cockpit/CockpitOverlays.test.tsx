@@ -42,7 +42,6 @@ const artifactStoragePayload = {
     stored_artifacts: ["report_text", "report_json"],
     control_env: {
       archive_dir: "REPORT_ARCHIVE_DIR",
-      enabled: "END_OF_DAY_REPORT_ENABLED",
       llm: "END_OF_DAY_REPORT_LLM_ENABLED",
     },
   },

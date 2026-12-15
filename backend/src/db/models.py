@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session as OrmSession
 from sqlmodel import Field, SQLModel, Relationship
 from src.browser.forgejo_forms import EMPTY_FORM_PROFILES as _FORGEJO_EMPTY_FORM_PROFILES
 from src.db import coach_models as _coach_models  # noqa: F401 - canonical table registration
+from src.db import fact_models as _fact_models  # noqa: F401 - canonical table registration (#1313)
 
 
 # ─── Enums ────────────────────────────────────────────────
@@ -3447,6 +3448,8 @@ class ModelRouteReceiptRecord(SQLModel, table=True):
     usage_input_tokens: Optional[int] = Field(default=None)
     usage_output_tokens: Optional[int] = Field(default=None)
     usage_total_tokens: Optional[int] = Field(default=None)
+    # #1111: JSON list of the request's content origins; NULL before #1111.
+    content_origins_json: Optional[str] = Field(default=None)
     started_at: datetime = Field(index=True)
     finished_at: datetime = Field(index=True)
     latency_ms: int

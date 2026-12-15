@@ -172,6 +172,13 @@ def test_scan_finds_each_planted_shape(tmp_path):
     ("import asyncio", "asyncio.to_thread(print)", "thread"),
     ("from asyncio import to_thread", "to_thread(print)", "thread"),
     ("from threading import Thread as T", "T(target=print)", "thread"),
+    # The tracked thread primitives (#1345, #1026).
+    ("from src.utils.background import start_tracked_thread", "start_tracked_thread(print, name='p')", "thread"),
+    ("from src.utils.background import run_in_tracked_thread", "run_in_tracked_thread(print)", "thread"),
+    # A second application composition (#1026).
+    ("from src.runtime_plugins.application import compose_application", "compose_application(app)", "composition"),
+    ("from starlette.testclient import TestClient", "TestClient(app)", "composition"),
+    ("", "app.router.lifespan_context = print", "composition"),
     # Subprocess aliases and forms.
     ("import subprocess as sp", "sp.run(['true'])", "subprocess"),
     ("from subprocess import run", "run(['true'])", "subprocess"),
@@ -263,3 +270,75 @@ def test_duplicate_keys_are_refused(monkeypatch):
     monkeypatch.setattr(inventory, "EXCLUSIONS", (*inventory.EXCLUSIONS, inventory.EXCLUSIONS[0]))
     with pytest.raises(ValueError, match="listed twice"):
         inventory.rows()
+
+
+# ------------------------------------------------------------------ one composition per process (#1026)
+
+def test_only_the_serving_entries_and_the_harness_compose_an_application(scan):
+    """The operator benchmark routes once reached a second composition through the eval harness."""
+    assert {key for key, shape in scan if shape == "composition"} == {
+        "src.runtime_plugins.managed_serving:serve_application",
+        "src.runtime_plugins.management_serving:serve",
+        "src.evals.harness:_make_sync_client_with_db",
+    }
+    assert inventory.rows()["src.evals.harness:_make_sync_client_with_db"].kind == "test_helper"
+
+
+def test_runtime_code_imports_no_test_helper():
+    refused = inventory.helper_imports()
+    assert not refused, f"runtime modules that import test-helper code (#1026): {refused}"
+    assert "src.evals.harness:_make_sync_client_with_db" in set(inventory.helper_symbols().values())
+
+
+def test_each_harness_entry_point_refuses_in_a_serving_process():
+    assert inventory.unrefused_entry_points() == []
+
+
+_HARNESS = """
+    from src.evals.offline_proof import refuse_in_serving_process
+
+    async def run_benchmark_suites(names=None):
+        \"\"\"Run the suites.\"\"\"
+        refuse_in_serving_process()
+        return names
+
+    def _make_sync_client_with_db():
+        return None
+"""
+
+
+@pytest.mark.parametrize(("importer", "refused"), [
+    # A route that reaches the harness's composing helper, by name, by module or relatively.
+    ("from src.evals.harness import _make_sync_client_with_db", "src.evals.harness:_make_sync_client_with_db"),
+    ("import src.evals.harness", "src.evals.harness:*"),
+    ("from src.evals import harness", "src.evals.harness:*"),
+    ("def lazy():\n    from src.evals.harness import _SessionFactoryScope", "src.evals.harness:_SessionFactoryScope"),
+    ("from ..evals.harness import _make_sync_client_with_db", "src.evals.harness:_make_sync_client_with_db"),
+    # A test_helper row's symbol in a module that is otherwise runtime code.
+    ("from src.utils.clock import FakeClock", "src.utils.clock:FakeClock"),
+    ("from src.runtime_plugins.tree_channel import SpawnedTree", "src.runtime_plugins.tree_channel:SpawnedTree"),
+])
+def test_helper_imports_refuses_a_planted_route_import(tmp_path, importer, refused):
+    root = _tree(tmp_path, {"evals/harness.py": _HARNESS, "api/planted.py": importer + "\n"})
+    assert inventory.helper_imports(root) == [("src.api.planted", refused)]
+
+
+def test_helper_imports_allows_the_refusing_entry_point_and_the_listed_importer(tmp_path):
+    root = _tree(tmp_path, {
+        "evals/harness.py": _HARNESS,
+        "api/planted.py": "from src.evals.harness import run_benchmark_suites\nfrom src.utils.clock import get_clock\n",
+        "runtime_plugins/cli.py": "from .tree_channel import SpawnedTree\n",
+    })
+    assert inventory.helper_imports(root) == []
+    assert inventory.unrefused_entry_points(root) == []
+
+
+@pytest.mark.parametrize("body", [
+    "    return names\n",
+    "    names = list(names)\n    refuse_in_serving_process()\n",
+    "    refuse_in_serving_process(True)\n",
+])
+def test_an_entry_point_that_does_not_refuse_first_is_named(tmp_path, body):
+    harness = "async def run_benchmark_suites(names=None):\n" + body
+    root = _tree(tmp_path, {"evals/harness.py": harness})
+    assert inventory.unrefused_entry_points(root) == ["src.evals.harness:run_benchmark_suites"]

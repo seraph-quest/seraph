@@ -347,6 +347,55 @@ async def test_after_the_retirement_legacy_is_no_target_and_each_legacy_loop_is_
     assert chat_route(await chat_runtime_status(CordisHost())) == "blocked"
 
 
+async def test_after_the_retirement_an_empty_inventory_is_a_typed_block_for_each_loop(leased):
+    """#1026: an emptied inventory (or, for guardian and board workers, no inventory table) is no way back to the
+    legacy in-process loops once the workspace recorded the retirement."""
+    _root, worker = leased
+    await _move_all("cordis")
+    assert (await _retire(worker))["state"] == "retired"
+    from src.runtime_plugins.agent_turns import chat_route, chat_runtime_status, enter_chat_route
+    from src.runtime_plugins.board_worker_turns import board_worker_runtime_status
+    from src.runtime_plugins.bridge import CordisHost
+    from src.runtime_plugins.cutover import legacy_turns
+    from src.runtime_plugins.guardian_turns import guardian_runtime_status
+    async with get_session() as db:
+        await db.execute(RuntimeCompositionState.__table__.delete())
+    async with get_session() as db:
+        assert await inventory(db) == {}
+    statuses = (await chat_runtime_status(CordisHost()), await guardian_runtime_status(CordisHost()),
+                await board_worker_runtime_status(CordisHost()))
+    for status in statuses:
+        assert (status["loop"], status["reason"], status["owner_epoch"]) == ("blocked", LEGACY_LOOP_RETIRED_REASON,
+                                                                             None)
+        assert "pre-retirement backup" in status["recovery"]
+    assert statuses[0]["route"] == "chat_agent" and statuses[0]["owner_kind"] is None
+    assert chat_route(statuses[0]) == "blocked"
+    # Chat admission routes it blocked and holds no legacy drain gate for it.
+    status, route, legacy_gate_held = await enter_chat_route()
+    assert (route, legacy_gate_held, status["reason"]) == ("blocked", False, LEGACY_LOOP_RETIRED_REASON)
+    assert all(legacy_turns.active.get(domain, 0) == 0 for domain in LOOP_DOMAINS)
+    # A database without the inventory table at all: guardian and board workers read it as never cut over,
+    # which after the retirement is the same typed block.
+    async with get_session() as db:
+        await db.execute(text("DROP TABLE runtime_composition_states"))
+    for status in (await guardian_runtime_status(CordisHost()), await board_worker_runtime_status(CordisHost())):
+        assert (status["loop"], status["reason"]) == ("blocked", LEGACY_LOOP_RETIRED_REASON)
+
+
+async def test_before_the_retirement_an_empty_inventory_still_runs_the_legacy_loops(leased):
+    """The pre-retirement reading of an unseeded inventory is unchanged (#1108 decides the legacy arms)."""
+    from src.runtime_plugins import agent_turns, board_worker_turns, guardian_turns
+    from src.runtime_plugins.bridge import CordisHost
+    assert not await legacy_retired()
+    async with get_session() as db:
+        await db.execute(RuntimeCompositionState.__table__.delete())
+    for module, status_of in ((agent_turns, agent_turns.chat_runtime_status),
+                              (guardian_turns, guardian_turns.guardian_runtime_status),
+                              (board_worker_turns, board_worker_turns.board_worker_runtime_status)):
+        status = await status_of(CordisHost())
+        assert (status["loop"], status["reason"]) == (module.LOOP_NAMES["legacy"], None)
+
+
 async def test_a_boot_without_the_retirement_step_still_reports_it_retired(leased):
     """A management-only or lease-less process never runs the retirement; status reads the workspace."""
     _root, worker = leased

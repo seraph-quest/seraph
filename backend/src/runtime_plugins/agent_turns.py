@@ -1,8 +1,9 @@
 """Cordis agent-loop chat turns (#1019).
 
 One durable ``cordis_chat_turn_v1`` job owns each chat ingress on the Cordis
-route. The turn's loop runs in Python exactly as legacy chat does (the same
-smolagents agent, prompts, model owner, wrapped tools, approvals and frames);
+route. The turn's loop is the Python step executor (``step_executor``, #1108),
+driven by this turn: the same agent, prompts, model owner, wrapped tools,
+approvals and frames as legacy chat, but never smolagents' own ``agent.run``;
 at every step boundary a short ``agent-loop.startTurn`` invocation on its own
 step job asks the reviewed Cordis sequencer for the next transition. The child
 sees only a sealed projection of Python's parse (kind and call count, never
@@ -28,14 +29,13 @@ import logging
 import secrets
 from types import MappingProxyType
 import threading
-from types import MethodType
 
 from src.coach.conversation_contracts import CoachTurnAdoption, CoachTurnInput, canonical_digest as coach_request_digest
 
 from sqlalchemy import func, select
 
 from .contracts import succeeded
-from .dispatch import (NativeServiceBlocked, _append_receipt, _canonical, _digest, _run_candidate, _writer, cas_run,
+from .dispatch import (MEMORY_MUTATION_METHODS, NativeServiceBlocked, _append_receipt, _canonical, _digest, _run_candidate, _writer, cas_run,
                        checkpoint_receipt, read_context)
 
 logger = logging.getLogger(__name__)
@@ -86,9 +86,9 @@ TURN_BLOCKED_MESSAGES = {
     "agent_turn_profile_changed": "Chat settings changed while this turn started. Send the message again.",
     "delegation_owner_not_ready": ("Delegation needs the seraph.delegation.v1 owner on Cordis. Cut it over in "
                                    "Settings (it needs the agent-presets and agent-loop owners on Cordis first), "
-                                   "turn off use_delegation (USE_DELEGATION or the seraph.delegation.v1#enabled "
-                                   "patch row) to "
-                                   "chat without specialists, or, for legacy "
+                                   "turn delegation off (remove the seraph.delegation.v1#enabled patch row from "
+                                   "<workspace>/composition.patch.json and restart; USE_DELEGATION is retired, "
+                                   "#1338) to chat without specialists, or, for legacy "
                                    "specialists, roll chat (seraph.agent-loop.v1) back to the legacy loop "
                                    "(only until the legacy owner retirement, #1211)."),
     "delegation_composition_drift": ("The running Cordis build is not the one the seraph.delegation.v1 owner row "
@@ -189,6 +189,10 @@ async def chat_runtime_status(host=None) -> dict:
     if not rows:
         # Only an entirely unseeded inventory has never been cut over; startup seeds
         # every legacy owner row and only a fenced transition writes a Cordis owner.
+        from .cutover import legacy_loop_retired_status, legacy_retired
+        if await legacy_retired():
+            # #1026: an emptied inventory after the retirement (#1211) is no way back to the legacy loop.
+            return legacy_loop_retired_status(None, route="chat_agent", owner_kind=None)
         return {"loop": LOOP_NAMES["legacy"], "route": "chat_agent", "owner_epoch": None, "owner_kind": None, "reason": None,
                 "recovery": None}
     if row is None:
@@ -233,9 +237,8 @@ async def chat_runtime_status(host=None) -> dict:
         return {"loop": LOOP_NAMES["blocked"], "route": "chat_agent", "owner_epoch": row.epoch, "owner_kind": "cordis",
                 "reason": "agent_loop_composition_drift",
                 "recovery": drift_recovery()}
-    from config.settings import settings
     from .profiles import delegation_enabled
-    if delegation_enabled(settings.use_delegation) and _delegation_denial(rows, host) is not None:
+    if delegation_enabled() and _delegation_denial(rows, host) is not None:
         # Specialists run as durable child turns under their own owner row (#1020 PR2).
         reason = _delegation_denial(rows, host)
         return {"loop": LOOP_NAMES["blocked"], "route": "chat_agent", "owner_epoch": row.epoch, "owner_kind": "cordis",
@@ -559,6 +562,12 @@ class CordisTurn:
         self._surface: str | None = None
         # Per-turn key: the child's output_ref never reveals a guessable digest of model text.
         self._ref_key = secrets.token_bytes(32)
+        # #1096: values sealed from sensitive tool arguments, in memory only; a delegated child
+        # shares its root's binding so the whole tree scrubs the same values.
+        from src.tools.sensitive_arguments import SensitiveBinding
+        self.sensitive: SensitiveBinding = parent.sensitive if parent is not None else SensitiveBinding(operator.principal.principal_id)
+        self.conversation_session_id: str | None = parent.conversation_session_id if parent is not None else None
+        self.ingress_message_id: str | None = None
 
     # -------------------------------------------------------- admission
 
@@ -570,7 +579,6 @@ class CordisTurn:
 
         A replayed ingress returns ``(None, True)``: the original turn is never re-run.
         """
-        from config.settings import settings
         from src.auth.ownership import _current_root, reauthenticate_operator
         from src.db.engine import get_session
         from src.workflows.job_runtime import DurableJobIdentity, DurableJobSpec
@@ -595,7 +603,7 @@ class CordisTurn:
         from src.agent.presets import PROFILE_PRESETS, preset_max_steps
         # With delegation on, the chat agent is the orchestrator (#1020 PR2): its own preset.
         from .profiles import delegation_enabled
-        delegating = profile == "agent" and delegation_enabled(settings.use_delegation)
+        delegating = profile == "agent" and delegation_enabled()
         coach = profile == "coach"
         if coach:
             from src.coach.preset import MAX_STEPS, PRESET_ID
@@ -678,6 +686,7 @@ class CordisTurn:
                        jobs=jobs, profile=profile, max_steps=max_steps, deadline=deadline,
                        memory_revision=memory_revision, preset_id=preset_id,
                        coach_ingress_digest=candidate.get("coach_request_digest"))
+            turn.conversation_session_id, turn.ingress_message_id = conversation_session_id, message_id
             try:
                 await turn._write_context(lambda context: None, initial=True)
             except BaseException as exc:
@@ -831,6 +840,10 @@ class CordisTurn:
     async def _sequence(self, *, origin_method: str, native_branch: str, candidate: dict, key: str,
                         expected: list[str], deadline_at: datetime, effect_type: str) -> tuple[list[str], str]:
         """Admit, claim and invoke one sequencer step job; its staged decisions must equal ``expected``."""
+        if origin_method in MEMORY_MUTATION_METHODS:
+            # A turn carries the operator's own identity, so the operator gate
+            # cannot tell it apart; a turn never originates a memory mutation (#1064).
+            raise TurnBlocked("native_memory_mutation_turn_forbidden")
         from .bridge import HostBlocked
         from .service_jobs import _block, admit_service_job, claim_service_job, open_invocation
         try:
@@ -936,6 +949,59 @@ class CordisTurn:
         return [{"tool_name": (item.get("details") or {}).get("tool_name"), "status": item.get("status")}
                 for item in job["effects"] if item.get("effect_type") == "cordis_turn_tool"]
 
+    # -------------------------------------------------------- sensitive values (#1096)
+
+    async def _scrub_rows(self, db) -> int:
+        """Replace sealed values in every stored copy of this turn's ingress message (written
+        before the turn ran): its transcript row and the episodic-memory row built from it, then
+        merge the recall index so its old terms are gone."""
+        from sqlalchemy import select, text
+        from src.db.models import MemoryEpisode, Message
+        from src.memory.episodes import build_message_episode
+        if self.conversation_session_id is None or self.ingress_message_id is None or not self.sensitive:
+            return 0
+        row = await db.get(Message, self.ingress_message_id, populate_existing=True)
+        if row is None or row.session_id != self.conversation_session_id or not isinstance(row.content, str):
+            return 0
+        changed = 0
+        scrubbed = self.sensitive.scrub_text(row.content)
+        if scrubbed != row.content:
+            row.content = scrubbed
+            db.add(row)
+            changed += 1
+        episodes = (await db.execute(select(MemoryEpisode).where(
+            MemoryEpisode.source_message_id == row.id).execution_options(populate_existing=True))).scalars().all()
+        for episode in episodes:
+            # Rebuilt from the scrubbed message, so a summary cut through the value keeps no prefix of it.
+            draft = build_message_episode(role=episode.source_role or row.role, content=row.content,
+                                          tool_used=episode.source_tool_name)
+            content = draft.content if draft is not None else self.sensitive.scrub_text(episode.content or "")
+            summary = draft.summary if draft is not None else self.sensitive.scrub_text(episode.summary or "")
+            if (content, summary) != (episode.content, episode.summary):
+                episode.content, episode.summary = content, summary
+                db.add(episode)
+                changed += 1
+        if not changed:
+            return 0
+        await db.flush()
+        if (await db.execute(text("SELECT 1 FROM sqlite_master WHERE type = 'table' "
+                                  "AND name = 'session_recall_fts'"))).first() is not None:
+            # The recall index's update triggers re-indexed both rows; merge away the old segments.
+            await db.execute(text("INSERT INTO session_recall_fts(session_recall_fts) VALUES('optimize')"))
+        return changed
+
+    async def scrub_transcript(self) -> None:
+        """Committed on its own as soon as a value is sealed: never conditional on settlement."""
+        root = self
+        while root.parent is not None:
+            root = root.parent
+        if not root.sensitive:
+            return
+        async with root.jobs._session() as db:
+            await _writer(db)
+            if await root._scrub_rows(db):
+                await db.commit()
+
     # -------------------------------------------------------- settlement
 
     async def settle(self, outcome: str, *, reason: str | None = None, message: dict | None = None,
@@ -964,6 +1030,11 @@ class CordisTurn:
                     ) or (coach and outcome == "succeeded" and coach_adoption is None):
                         raise TurnBlocked("coach_turn_adoption_not_bound")
                     effects = json.loads(run.effect_receipts_json or "[]")
+                    if self.sensitive:
+                        # #1096 backstop: no sealed value is written to, or left in, this turn's rows.
+                        await self._scrub_rows(db)
+                        if message is not None:
+                            message = {**message, "content": self.sensitive.scrub_text(message["content"])}
                     if message is not None:
                         from src.agent.session import MessageIngressConflictError
                         try:
@@ -1097,6 +1168,7 @@ class CordisTurn:
         with the same Root and authority, its reviewed preset, and this turn's deadline less the
         settlement window it needs to adopt the child's report and reply."""
         from src.agent.presets import preset_digest, preset_max_steps
+        from src.auth.coach_phone import coach_phone_authority
         from src.db.engine import get_session
         from src.workflows.job_runtime import DurableJobIdentity, DurableJobSpec
         from .ownership import CompositionBindingError, bind_invocation
@@ -1155,7 +1227,10 @@ class CordisTurn:
         return child
 
     def delegate(self, agent, tool_name: str, arguments, *, step_index: int, call_index: int, execute):
-        """Run one managed-agent call as a durable child turn (from the agent's worker thread).
+        """Run one managed-agent call as a durable child turn (from the executor's worker thread).
+
+        ``execute(tool_name, arguments, child_executor)`` is the parent executor's tool call, which
+        runs the specialist through ``child_executor`` with its managed-agent task and report framing.
 
         Refusals before admission (nesting, the per-turn cap, no time left) are observations,
         exactly as legacy limits are, and do not count toward the cap; every admitted child does,
@@ -1198,14 +1273,11 @@ class CordisTurn:
         # Admitted: the child counts toward the cap from here, whatever happens next.
         self.children_ran += 1
         self.active_child = child
-        restore = None
         try:
             try:
-                restore = child.attach(managed)
-                result = execute(tool_name, arguments)
+                # The child runs on its own step executor (refused here if the specialist is unsupported).
+                result = execute(tool_name, arguments, child.bind(managed))
             finally:
-                if restore is not None:
-                    restore()
                 self.active_child = None
         except BaseException as exc:
             interrupt = control_flow_interrupt(exc)
@@ -1226,6 +1298,8 @@ class CordisTurn:
             if blocked is not None and interrupt is None:
                 raise TurnBlocked("agent_turn_child_blocked") from exc
             raise
+        # A sealed value never travels back to the parent in the child's report (#1096).
+        result = self.sensitive.scrub(result)
         settled = self.run_sync(child.settle("succeeded", report_digest=_sha(str(result))))
         self._record_child(child, tool_name, step_index, call_index)
         if not settled:
@@ -1265,118 +1339,23 @@ class CordisTurn:
         self.cancel()
         return await self.settle("cancelled", reason="agent_turn_cancelled", message=message)
 
-    # -------------------------------------------------------- the legacy loop, sequenced
+    # -------------------------------------------------------- the step executor (#1108)
 
-    def attach(self, agent) -> None:
-        """Bind the smolagents agent's step boundaries to this turn.
+    def bind(self, agent):
+        """This turn's step executor over ``agent``; its ``run`` replaces ``agent.run`` (#1108).
 
-        Same agent, prompts, model owner and wrapped tools as legacy. Tool calls
-        run sequentially in call order (``max_tool_threads=1``); smolagents
-        already records observations in call-id order, so memory and frames match.
-        Only Seraph's ``ToolCallingAgent`` is accepted: it re-raises approval and
-        clarification interrupts out of the loop instead of observing them (#1107).
+        Same agent, prompts, model owner and wrapped tools as legacy; the loop itself is
+        ``step_executor.StepExecutor``, never smolagents' own. Only Seraph's ``ToolCallingAgent``
+        is accepted: it re-raises approval and clarification interrupts out of the loop instead of
+        observing them (#1107).
         """
-        from smolagents.utils import AgentExecutionError, AgentParsingError
-        from src.agent.tool_calling_agent import ToolCallingAgent, control_flow_interrupt
-        if not isinstance(agent, ToolCallingAgent):
-            raise TurnBlocked("agent_turn_agent_unsupported")
-        turn = self
-        agent.max_tool_threads = 1
-
-        def surface() -> str:
-            # The turn's tool surface (names, schemas, descriptions), instructions (which carry
-            # the onboarding URL allowlist) and temperature: pinned at step 1, compared after.
-            return _sha(json.dumps([sorted(
-                [name, str(getattr(tool, "description", "")), getattr(tool, "inputs", {}),
-                 str(getattr(tool, "output_type", ""))] for name, tool in {**agent.tools, **agent.managed_agents}.items()),
-                _sha(str(getattr(agent, "instructions", "") or "")), str(getattr(agent.model, "temperature", None))],
-                sort_keys=True, default=str))
-        original_step = agent._step_stream
-        original_process = agent.process_tool_calls
-        original_execute = agent.execute_tool_call
-        original_max_steps = agent._handle_max_steps_reached
-        state = {"step": 0, "call": 0}
-
-        def step_stream(self, memory_step):
-            state["step"], state["call"] = memory_step.step_number, 0
-            turn.run_sync(turn.check_live())
-            # Pinned at the first step and compared at every later one.
-            turn.run_sync(turn.pin_surface(surface()))
-            try:
-                yield from original_step(memory_step)
-            except AgentParsingError:
-                # A reply without a parsable tool call is an observation; the loop continues.
-                output = memory_step.model_output or ""
-                turn.run_sync(turn.decide("parse_error", step_index=memory_step.step_number, output_digest=_sha(output)))
-                raise
-
-        def process_tool_calls(self, chat_message, memory_step):
-            calls = list(chat_message.tool_calls or [])
-            names = [call.function.name for call in calls]
-            only_final = names == ["final_answer"]
-            output_digest = _digest([[call.function.name, call.function.arguments] for call in calls]
-                                    + [str(chat_message.content or "")])
-            if len(calls) > MAX_TOOL_CALLS:
-                # Over the per-step bound: nothing runs, and the model sees why (an observation).
-                turn.run_sync(turn.decide("parse_error", step_index=memory_step.step_number,
-                                          output_digest=output_digest))
-                raise AgentExecutionError(
-                    f"You requested {len(calls)} tool calls in one step; at most {MAX_TOOL_CALLS} are allowed. "
-                    "Make fewer calls per step.", self.logger)
-            turn.run_sync(turn.decide("final_answer" if only_final else "tool_calls", step_index=memory_step.step_number,
-                                      call_count=0 if only_final else len(calls), output_digest=output_digest))
-            yield from original_process(chat_message, memory_step)
-
-        def execute_tool_call(self, tool_name, arguments):
-            if tool_name == "final_answer" or tool_name not in {**self.tools, **self.managed_agents}:
-                # final_answer settles; an unknown tool fails before any effect (an observation).
-                return original_execute(tool_name, arguments)
-            step_index, call_index = state["step"], state["call"]
-            state["call"] += 1
-            if tool_name in self.managed_agents:
-                # A specialist runs as a durable child turn of this one (#1020 PR2).
-                return turn.delegate(self, tool_name, arguments, step_index=step_index, call_index=call_index,
-                                     execute=original_execute)
-            if tool_name == "delegate_task":
-                # A delegated child never delegates again; a parent delegates only through its specialists.
-                return "Error: Nested delegation is not allowed."
-            if tool_name == "store_secret":
-                # Disclosed regression: the value never enters a Cordis-route effect.
-                return ("store_secret is not available on the Cordis agent loop. "
-                        "Store the secret in Settings -> Vault instead.")
-            turn.run_sync(turn.tool_intent(step_index=step_index, call_index=call_index, tool_name=tool_name))
-            try:
-                result = original_execute(tool_name, arguments)
-            except BaseException as exc:
-                # An approval or clarification pause stops before the tool's effect.
-                no_effect = control_flow_interrupt(exc) is not None
-                turn.run_sync(turn.tool_outcome(step_index=step_index, call_index=call_index, tool_name=tool_name,
-                                                outcome="no_effect" if no_effect else "failed"))
-                raise
-            turn.run_sync(turn.tool_outcome(step_index=step_index, call_index=call_index, tool_name=tool_name,
-                                            outcome="succeeded"))
-            return result
-
-        def handle_max_steps(self, task, *args, **kwargs):
-            turn.run_sync(turn.decide("max_steps", step_index=self.max_steps + 1, output_digest=_sha("max_steps")))
-            turn.run_sync(turn.check_live())
-            return original_max_steps(task, *args, **kwargs)
-
-        saved = {name: agent.__dict__.get(name) for name in
-                 ("_step_stream", "process_tool_calls", "execute_tool_call", "_handle_max_steps_reached")}
-        agent._step_stream = MethodType(step_stream, agent)
-        agent.process_tool_calls = MethodType(process_tool_calls, agent)
-        agent.execute_tool_call = MethodType(execute_tool_call, agent)
-        agent._handle_max_steps_reached = MethodType(handle_max_steps, agent)
-
-        def restore() -> None:
-            # A specialist instance may be delegated to again: each call attaches its own child turn.
-            for name, value in saved.items():
-                if value is None:
-                    agent.__dict__.pop(name, None)
-                else:
-                    agent.__dict__[name] = value
-        return restore
+        from smolagents.monitoring import LogLevel  # type: ignore[import-untyped]
+        from .step_executor import StepExecutor
+        runner = StepExecutor(self, agent)
+        # The smolagents console prints the operator's task and raw tool arguments before any
+        # classification can run; on a Cordis turn it is off (#1096).
+        agent.logger.level = LogLevel.OFF
+        return runner
 
     async def decide_direct(self, final_text: str) -> None:
         """Direct chat: one tool-less inference whose sealed output is final by construction."""

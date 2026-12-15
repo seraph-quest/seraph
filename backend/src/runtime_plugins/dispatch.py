@@ -35,8 +35,9 @@ TASK_JOB_KIND = "runtime_service_task_v1"
 SUPPORTED_METHODS = frozenset({
     "authority.resolve", "goals.read", "tasks.admit", "tasks.inspect", "tasks.checkpoint", "tasks.cancel",
     "capabilities.list", "capabilities.describe", "connections.inspect", "memory.retrieve",
-    # #1064 S1: the operator-admitted canonical tombstone (memory_mutations.py).
-    "memory.forget",
+    # #1064 S1: the operator-admitted canonical tombstone; S3: reviewed accept
+    # and reject of an M5 proposal (both in memory_mutations.py).
+    "memory.forget", "memory.applyReviewed",
     "artifacts.stage", "artifacts.adopt", "artifacts.read", "audit.append",
     # #1018 governed executors (CapabilityExecutionHost, model fabric + shared broker).
     "capabilities.invoke", "inference.request", "connections.invokeBoundAdapter"})
@@ -44,7 +45,6 @@ SUPPORTED_METHODS = frozenset({
 BLOCKED_METHODS = MappingProxyType({
     "tasks.settle": "native_settlement_python_owner_only",
     "memory.propose": "native_memory_mutation_deferred",
-    "memory.applyReviewed": "native_memory_mutation_deferred",
     # Cordis owns research planning/execution (#1008); Python originates these
     # calls and never serves them as callbacks.
     "research.buildPlan": "native_research_plan_not_bound",
@@ -65,7 +65,7 @@ BLOCKED_METHODS = MappingProxyType({
     "source-extraction.extract": "native_research_execution_not_bound",
 })
 # Operator-admitted memory mutations, served by memory_mutations.py (#1064).
-MEMORY_MUTATION_METHODS = frozenset({"memory.forget"})
+MEMORY_MUTATION_METHODS = frozenset({"memory.forget", "memory.applyReviewed"})
 assert MEMORY_MUTATION_METHODS <= SUPPORTED_METHODS
 assert SUPPORTED_METHODS | set(BLOCKED_METHODS) == set(METHOD_DOMAINS)
 assert not SUPPORTED_METHODS & set(BLOCKED_METHODS)
@@ -192,11 +192,12 @@ def read_context(run) -> dict:
         raise NativeServiceBlocked("native_private_context_changed") from exc
 
 
-def read_result_key() -> bytes:
-    """Per-install MAC key for read-result digests that outlive a forget.
+def service_mac_key(info: bytes, *, unavailable: str) -> bytes:
+    """Per-install MAC key for one bridge use, named by its HKDF ``info`` label.
 
     Derived from the vault master key, which backups never archive, so a
-    retained digest cannot be used to confirm a guessed forgotten summary.
+    retained MAC cannot be used to confirm a guessed private value. A missing
+    key refuses with the caller's typed ``unavailable`` code.
     """
     from cryptography.hazmat.primitives import hashes
     from cryptography.hazmat.primitives.kdf.hkdf import HKDF
@@ -204,8 +205,13 @@ def read_result_key() -> bytes:
         from src.vault.crypto import vault_key_material
         material = vault_key_material()
     except (OSError, RuntimeError, TypeError, ValueError) as exc:
-        raise NativeServiceBlocked("native_read_result_key_unavailable") from exc
-    return HKDF(algorithm=hashes.SHA256(), length=32, salt=None, info=b"seraph.cordis-read-result.v1").derive(material)
+        raise NativeServiceBlocked(unavailable) from exc
+    return HKDF(algorithm=hashes.SHA256(), length=32, salt=None, info=info).derive(material)
+
+
+def read_result_key() -> bytes:
+    """MAC key for read-result digests that outlive a forget."""
+    return service_mac_key(b"seraph.cordis-read-result.v1", unavailable="native_read_result_key_unavailable")
 
 
 def sealed_read_digest(result: dict, *, key: bytes | None = None) -> str:

@@ -369,6 +369,13 @@ def _is_process_lifetime(thread: threading.Thread) -> bool:
 # connection and who had it last. Read only when a leak is reported.
 
 _BACKEND_ROOT = str(Path(__file__).resolve().parents[2]) + os.sep
+_STDLIB = os.path.dirname(os.__file__) + os.sep
+_CALL_SITE_FRAMES = 8
+
+
+def _own_code(filename: str) -> bool:
+    """Test or product code: not an installed package, the standard library or this module."""
+    return not ("site-packages" in filename or filename.startswith((_STDLIB, "<")) or filename == __file__)
 _OPENED_BY, _HELD_BY, _LAST_EVENT = "_seraph_opened_by", "_seraph_held_by", "_seraph_last_event"
 # Registered once per process, on the Pool class, so every engine a test builds is covered.
 _OWNER_LISTENERS: list[tuple[str, object]] = []
@@ -381,12 +388,13 @@ def _call_site() -> str:
 
     frames: list[str] = []
     current = greenlet.getcurrent()
-    while current is not None and len(frames) < 5:
+    while current is not None and len(frames) < _CALL_SITE_FRAMES:
         frame = sys._getframe() if current is greenlet.getcurrent() else current.gr_frame  # noqa: SLF001
-        while frame is not None and len(frames) < 5:
+        while frame is not None and len(frames) < _CALL_SITE_FRAMES:
             name = frame.f_code.co_filename
-            if name.startswith(_BACKEND_ROOT) and "site-packages" not in name and name != __file__:
-                frames.append(f"{name[len(_BACKEND_ROOT):]}:{frame.f_lineno}:{frame.f_code.co_name}")
+            if _own_code(name):
+                shown = name[len(_BACKEND_ROOT):] if name.startswith(_BACKEND_ROOT) else Path(name).name
+                frames.append(f"{shown}:{frame.f_lineno}:{frame.f_code.co_name}")
             frame = frame.f_back
         current = current.parent
     try:
@@ -394,7 +402,7 @@ def _call_site() -> str:
     except RuntimeError:
         task = None
     owner = f"task {task.get_name()!r}" if task is not None else f"thread {threading.current_thread().name!r}"
-    return f"{owner} at {' <- '.join(frames) or 'no repo frame'}"
+    return f"{owner} at {' <- '.join(frames) or 'no test or product frame'}"
 
 
 def _worker_thread(dbapi_connection) -> threading.Thread | None:

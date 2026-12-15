@@ -297,6 +297,51 @@ def test_clock_compare_follows_names_in_scope(tmp_path: Path) -> None:
     assert found == {"backend/tests/test_a.py": {"clock-compare": 4}}
 
 
+def test_short_deadline_counts_a_deadline_just_ahead_of_the_real_clock(tmp_path: Path) -> None:
+    """A deadline a few seconds ahead of the real clock is one a busy machine uses up (#1555)."""
+    found = counts(tmp_path, {"test_a.py": """
+        import asyncio
+        import time
+        from datetime import datetime, timedelta, timezone
+
+        def test_counted():
+            a = time.time() + 0.5
+            started = time.monotonic()
+            b = 5 + started
+            c = datetime.now(timezone.utc) + timedelta(seconds=3)
+            d = datetime.utcnow() + timedelta(milliseconds=500)
+            e = asyncio.get_running_loop().time() + 2
+            f = datetime.now() + timedelta(0, 30)
+
+        def test_not_counted(clock, value, span):
+            a = time.time() + 60            # a minute or more
+            b = time.time() - 0.5           # the past is not a deadline
+            c = datetime.now(timezone.utc) + timedelta(minutes=5)
+            d = clock.time() + 0.5          # a fake clock's own time
+            e = value + 0.5                 # not a clock value
+            f = time.time() + span          # not a literal span: nothing is claimed
+            g = time.time_ns() + 5          # nanoseconds
+            h = datetime.now() + timedelta(seconds=span)
+            i = time.time() + 0
+    """})
+    assert found == {"backend/tests/test_a.py": {"short-deadline": 6}}
+
+
+def test_short_deadline_is_exempt_only_under_a_realtime_marker(tmp_path: Path) -> None:
+    found = counts(tmp_path, {"test_a.py": """
+        import time
+        import pytest
+
+        @pytest.mark.realtime(reason="the kernel enforces this cutoff with its own clock")
+        def test_marked():
+            return time.time() + 0.5
+
+        def test_unmarked():
+            return time.time() + 0.5
+    """})
+    assert found == {"backend/tests/test_a.py": {"short-deadline": 1, "realtime": 1}}
+
+
 def test_isolation_and_process_rules(tmp_path: Path) -> None:
     found = counts(tmp_path, {
         "test_a.py": """

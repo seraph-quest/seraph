@@ -138,12 +138,13 @@ fixtures to make a check pass. Do not run tests against an operator workspace.
 
 Backend tests are held to a determinism ratchet (#1217, #1218).
 `scripts/check_test_determinism.py` counts sleeps, elapsed-time comparisons,
-skips on timeout, direct `settings`/`os.environ` assignment, `get_session`
+deadlines less than a minute ahead of the real clock (#1555: a busy machine
+uses them up; put the deadline on the fake clock), skips on timeout, direct `settings`/`os.environ` assignment, `get_session`
 patches and raw `Popen` per file. Each count must equal
 `scripts/test_determinism_baseline.json`, so counts only go down. Synchronise
 on a cause (an event, gate or notification) instead. The only exemption is
 `@pytest.mark.realtime(reason=...)` for real kernel, SQLite or browser timing;
-it covers sleeps and clock comparisons only, and each marker is itself counted,
+it covers sleeps, clock comparisons and short deadlines only, and each marker is itself counted,
 so adding one is a reviewed baseline edit. Use `--rename OLD NEW` for a renamed
 test file.
 Production time is an input (#1225): modules listed in `CLOCK_SEAM_MODULES` in

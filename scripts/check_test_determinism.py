@@ -13,6 +13,13 @@ code inside child-script strings is not counted) and counts these hazards:
     This covers elapsed-time asserts and ``while now < deadline`` polls, and
     ``self.assertLess``-style methods or ``math.isclose`` given a clock value.
     ``is`` / ``is not`` checks are not comparisons of time.
+``short-deadline``
+    A deadline less than a minute ahead of the real clock: ``+`` between a
+    clock-valued expression (as for ``clock-compare``, or ``datetime.now()`` /
+    ``utcnow()``) and a number below 60 or a literal ``timedelta`` below a
+    minute. A loaded machine uses such a deadline up before the code under
+    test reads it, so the test then checks "already expired" instead of what
+    it meant to (#1555). Clock reads in ``*_ns`` units are not counted.
 ``timeout-skip``
     ``pytest.skip(...)`` inside an ``except`` handler for a timeout.
 ``settings-assign``
@@ -92,6 +99,7 @@ SUPPORT_PACKAGE = "support"
 CATEGORIES = (
     "sleep",
     "clock-compare",
+    "short-deadline",
     "timeout-skip",
     "settings-assign",
     "environ-assign",
@@ -102,12 +110,21 @@ CATEGORIES = (
 SUPPORT_EXEMPT = frozenset({"get-session-patch", "popen"})
 # The browser runtime's lookup of one of its own browser sessions (#1241).
 NOT_THE_DATABASE = frozenset({"src.api.browser.browser_session_runtime.get_session"})
-REALTIME_EXEMPT = frozenset({"sleep", "clock-compare"})
+REALTIME_EXEMPT = frozenset({"sleep", "clock-compare", "short-deadline"})
+# Below this many seconds ahead of the real clock, a deadline is one a busy machine can use up.
+SHORT_DEADLINE_SECONDS = 60
+TIMEDELTA_SECONDS = {"weeks": 604800.0, "days": 86400.0, "hours": 3600.0, "minutes": 60.0, "seconds": 1.0,
+                     "milliseconds": 0.001, "microseconds": 0.000001}
+# ``timedelta``'s positional order.
+TIMEDELTA_POSITIONAL = ("days", "seconds", "microseconds", "milliseconds", "minutes", "hours", "weeks")
 _REAL_TIME = ("Synchronise on a cause (event, gate, notification) instead, or mark a test that must "
               "use real time with @pytest.mark.realtime(reason=...).")
 REMEDY = {
     "sleep": _REAL_TIME,
     "clock-compare": "Assert the outcome or causal order, not elapsed time. " + _REAL_TIME,
+    "short-deadline": ("Put the deadline on a fake clock (tests.support.clock.use_fake_clock) so no machine "
+                       "can use it up, or mark a test that must use real time with "
+                       "@pytest.mark.realtime(reason=...)."),
     "timeout-skip": "A slow host must not turn a proof into a skip; fail with a diagnostic instead.",
     "settings-assign": "Use monkeypatch.setattr so the setting is restored.",
     "environ-assign": "Use monkeypatch.setenv / delenv so the environment is restored.",
@@ -676,6 +693,48 @@ class Scanner(ast.NodeVisitor):
         if isinstance(node, ast.Call) and dotted(node.func) in CLOCK_WRAPPERS:
             return any(self.reads_clock(argument, tainted) for argument in node.args)
         return False
+
+    def _is_wall_now(self, node: ast.AST) -> bool:
+        if not isinstance(node, ast.Call):
+            return False
+        name = self.imports.name_of(node.func) or ""
+        return name in {"datetime.datetime.now", "datetime.datetime.utcnow"}
+
+    def _reads_ns_clock(self, node: ast.AST) -> bool:
+        return any(isinstance(child, ast.Call) and (self.imports.name_of(child.func) or "").endswith("_ns")
+                   for child in ast.walk(node))
+
+    def _short_span(self, node: ast.AST) -> bool:
+        """A positive literal number below a minute, or a literal ``timedelta`` below a minute."""
+        if isinstance(node, ast.Constant):
+            return (type(node.value) in (int, float)) and 0 < node.value < SHORT_DEADLINE_SECONDS
+        if not isinstance(node, ast.Call) or self.imports.name_of(node.func) != "datetime.timedelta":
+            return False
+        if len(node.args) > len(TIMEDELTA_POSITIONAL):
+            return False
+        parts = [*zip(TIMEDELTA_POSITIONAL, node.args), *((keyword.arg, keyword.value) for keyword in node.keywords)]
+        total = 0.0
+        for unit, value in parts:
+            if unit not in TIMEDELTA_SECONDS or not isinstance(value, ast.Constant) \
+                    or type(value.value) not in (int, float):
+                return False  # not a literal span: nothing is claimed about it
+            total += TIMEDELTA_SECONDS[unit] * value.value
+        return bool(parts) and 0 < total < SHORT_DEADLINE_SECONDS
+
+    def visit_BinOp(self, node: ast.BinOp) -> None:
+        if isinstance(node.op, ast.Add):
+            for clock, span in ((node.left, node.right), (node.right, node.left)):
+                if not self._short_span(span):
+                    continue
+                if isinstance(span, ast.Constant):
+                    # A bare number is seconds only next to a seconds clock.
+                    real = self.reads_clock(clock, self.tainted_stack[-1]) and not self._reads_ns_clock(clock)
+                else:
+                    real = self._is_wall_now(clock)
+                if real:
+                    self.record(node, "short-deadline")
+                    break
+        self.generic_visit(node)
 
     def _tainted(self, body: list[ast.stmt], inherited: set[str] | None = None) -> set[str]:
         """Names assigned (directly or transitively) from a clock read in this scope."""

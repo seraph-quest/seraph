@@ -4383,7 +4383,10 @@ async def revoke_github_connection(req: ConnectionRevokeRequest, request: Reques
 async def prepare_github_followthrough(req: PrepareRequest, request: Request):
     try:
         operator = _operator(request)
-        return await github_followthrough_service.prepare(
+        # M4 (#1553): the work-admitting entry point delegates through the connector
+        # provider wrapper, which resolves this module's service at call time.
+        from src.connectors.github_provider import github_provider
+        return await github_provider.prepare(
             owner_principal_id=_principal_id(operator),
             owner_session_id=_session_id(operator),
             external_mutation_granted=_has_grant(operator, AuthorityGrant.EXTERNAL_MUTATION),
@@ -4426,7 +4429,10 @@ async def execute_github_followthrough_job(job_id: str, request: Request):
     try:
         operator = _operator(request)
         await _require_job_session(job_id, operator)
-        return await github_followthrough_service.execute(
+        # M4 (#1553): the work-admitting entry point delegates through the connector
+        # provider wrapper, which resolves this module's service at call time.
+        from src.connectors.github_provider import github_provider
+        return await github_provider.execute(
             owner_principal_id=_principal_id(operator),
             job_id=job_id,
             owner_session_id=_session_id(operator),

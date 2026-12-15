@@ -251,9 +251,41 @@ the refusal reports `effect_committed: true`. Completion reads the tombstone
 back (`native_memory_readback_mismatch` otherwise) and does not re-require the
 Root after the effect committed.
 
+`memory.applyReviewed` has the same Python owner since #1064 (slice S3), for
+the `accept` and `reject` review actions only, again with no production caller;
+the cockpit review route keeps every action, and `edit_accept`, `rollback` and
+`recover` stay cockpit-only (`native_memory_review_action_unsupported`). The
+request names the proposal, the action, the proposal, task and goal revisions
+and the preview digest the operator reviewed (missing:
+`native_memory_preview_digest_required`), plus an optional decision effect,
+correction target and preferred capability. The candidate keeps the preview
+digest only as a MAC over the proposal, its revision, the digest and the Root
+session, under a per-install key derived from the vault master key
+(`seraph.cordis-memory-mutation.v1`; unavailable:
+`native_memory_mutation_key_unavailable`, nothing admitted or applied).
+Admission rechecks the proposal inside its own writer with the owner's codes
+(`native_memory_proposal_owner_mismatch`, `native_memory_proposal_not_accepting`,
+the stale revision, task, goal and preview codes, the specialised-review codes)
+and refuses a correction target the proposal carries but the request did not
+name (`native_memory_correction_target_unseen`). The callback rechecks the MAC
+against the current row (`native_memory_proposal_changed`) and then runs the
+session-pure M5 core `apply_memory_proposal_action_in_session` in the
+dispatcher's writer, which writes its own audit row
+(`memory_learning_accepted`, `memory_corrected` or `memory_learning_rejected`).
+Owner refusals map to `native_memory_<code>` from a fixed list, anything else
+to `native_memory_mutation_rejected`. A journal-key outage or an expired
+proposal commits the owner's recorded recovery state and seals the job
+`blocked` (`native_memory_accepted_binding_unavailable`,
+`native_memory_proposal_expired`) with `effect_committed: true`. The result is
+`{record_ref: accepted memory or proposal, receipt_ref: audit event}`
+(`reviewed_update`). Completion reads back an accept (accepted, the same
+acceptance binding by MAC, the memory in the Root's session) or a reject
+(rejected at the sealed revision). Every routed core runs on the callback's
+one session after `BEGIN IMMEDIATE`, so the cores' contract that their caller
+holds SQLite's writer lock holds; a test probes the lock while the core runs.
+
 All other methods (`tasks.settle`,
-`memory.propose`,
-`memory.applyReviewed`, `research.*`, `conversation.*`,
+`memory.propose`, `research.*`, `conversation.*`,
 `agent-loop.*`, `scheduler.*`, `connections.invokeBoundAdapter`,
 `source-extraction.extract`) return a typed `blocked` reason as Python callbacks
 (`research.*` and `source-extraction.extract` are Cordis-owned since #1008 and

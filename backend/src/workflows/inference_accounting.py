@@ -1199,7 +1199,15 @@ class InferenceAccountingRepositoryMixin:
                         operation_id=operation_id, payload_digest=row.payload_digest), discovery_rows)
                     if run.owner_kind == "user":
                         from src.auth.service import authenticate_principal
-                        await authenticate_principal(row.owner_id, db=db)
+                        authority = json.loads(run.declared_authority_json or "{}")
+                        if isinstance(authority, dict) and "coach_phone" in authority:
+                            # A Coach phone's turn (#1478): its pairing proof, sealed in the job's
+                            # digest-covered authority, stands in for the paired login.
+                            from src.auth.coach_phone import current_coach_phone_authority
+                            await current_coach_phone_authority(db, authority, principal_id=row.owner_id,
+                                                                session_id=run.operator_session_id)
+                        else:
+                            await authenticate_principal(row.owner_id, db=db)
                     now = datetime.now(timezone.utc).replace(tzinfo=None)
                     if run.status != "running" or row.job_fencing_token != fencing_token or _utc(row.deadline_at) <= _utc(now):
                         raise InferenceAccountingError("accounting_contact_fence_invalid")

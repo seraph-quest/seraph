@@ -9,21 +9,25 @@ Only kernel facts count:
 * ``boot_changed``: the current boot session differs from the recorded one.
 * ``lane_released``: this process acquires ``LOCK_EX|LOCK_NB`` on the lane
   lock file whose ``(st_dev, st_ino)`` equals the recorded guard identity.
-  flock follows the open file description, so no process still holds the
-  producer's inherited descriptor. That alone does not prove the producer
-  exited (it closes the guard before it exits), so when the recorded pid is
-  still alive with its start identity the lane is given back and the result
-  is ``Alive``. Otherwise the acquired lane is returned and kept.
+  flock follows the open file description. The only holders of the
+  producer's description are the old backend (gone after a restart) and the
+  producer itself, which keeps its guard descriptor until the kernel closes
+  it at process exit; repository commands never inherit it. So a free lane
+  means the producer has exited, even when no pid can be observed (a backend
+  restarted in another pid namespace). As a defence, a recorded pid that is
+  still provably running wins: the lane is given back and the result is
+  ``Alive``. Otherwise the acquired lane is returned and kept.
 * ``pid_absent``: in the same pid namespace, ``pidfd_open(pid)`` fails with
   ``ESRCH``.
 * ``pid_start_mismatch``: in the same pid namespace, the start identity read
   after ``pidfd_open`` differs from the recorded one (the pid was reused).
+  It counts only when ``/proc/self/fdinfo/<pidfd>`` confirms the pidfd names
+  that pid, so a ``/proc`` from another pid namespace cannot fake it.
 * ``pid_exited``: the pidfd opened on that pid is readable, so the process
   it names has exited (a zombie counts: exit already closed its descriptors).
 
 ``Alive`` needs all of: same pid namespace, an open pidfd, a matching start
-identity and the pidfd not readable; with the lane busy, or free (the
-producer may have closed its guard and still be exiting). Everything else is
+identity and the pidfd not readable. Everything else is
 ``Unproven`` with a plain reason. Elapsed time, deadlines, a bare pid,
 ``kill(pid, 0)`` and a pid absent in another namespace are never evidence:
 there is no clock input anywhere in this module, and it is listed in
@@ -40,9 +44,11 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
+import fcntl
 import os
 from pathlib import Path
 import select
+import stat
 import sys
 from typing import Any, Callable, Literal, Mapping
 
@@ -61,8 +67,10 @@ UnprovenReason = Literal[
     "guard_unrecognised",
     "lane_busy_unexplained",
     "lane_unavailable",
+    "lane_not_checked",
     "no_process_facts",
 ]
+LaneMode = Literal["retain", "probe", "skip"]
 
 BOOT_ID_PATH = "/proc/sys/kernel/random/boot_id"
 PID_NAMESPACE_PATH = "/proc/self/ns/pid"
@@ -208,6 +216,58 @@ def _acquire_recorded_lane(facts: ProducerFacts) -> tuple[str, RepoRepairCapacit
     return "replaced", None
 
 
+def _probe_recorded_lane(facts: ProducerFacts) -> str:
+    """Read-only lane check: take and drop the flock once; write nothing.
+
+    Used where the caller must not keep the lane (a read-only classification).
+    The lock file is opened read-only, so its owner marker is left untouched.
+    """
+    if facts.guard_path is None:
+        return "absent"
+    path = Path(facts.guard_path)
+    if path.name != REPO_REPAIR_EXECUTION_LANE_LOCK_NAME or not path.is_absolute():
+        return "unrecognised"
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return "replaced"
+    except OSError:
+        return "unavailable"
+    try:
+        metadata = os.fstat(descriptor)
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid():
+            return "unavailable"
+        if facts.guard_identity is not None and (metadata.st_dev, metadata.st_ino) != facts.guard_identity:
+            return "replaced"
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return "busy"
+        except OSError:
+            return "unavailable"
+        fcntl.flock(descriptor, fcntl.LOCK_UN)
+        return "released"
+    finally:
+        os.close(descriptor)
+
+
+def _pidfd_target(pidfd: int) -> int | None:
+    """The pid this pidfd names, from ``/proc/self/fdinfo`` (-1 once reaped)."""
+    try:
+        with open(f"/proc/self/fdinfo/{pidfd}", encoding="ascii") as source:
+            lines = source.read(4096).splitlines()
+    except (OSError, UnicodeError):
+        return None
+    for line in lines:
+        name, _, value = line.partition(":")
+        if name == "Pid":
+            try:
+                return int(value.strip())
+            except ValueError:
+                return None
+    return None
+
+
 def _pidfd_exited(pidfd: int) -> bool:
     probe = select.poll()
     probe.register(pidfd, select.POLLIN)
@@ -227,10 +287,19 @@ def _observe_pid(facts: ProducerFacts) -> Gone | Alive | None:
     except (OSError, ValueError):
         return None
     try:
+        # The kernel's own view of which process the pidfd names. A /proc
+        # mounted from another pid namespace would show a different number (or
+        # 0); then /proc identities describe someone else and prove nothing.
+        target = _pidfd_target(pidfd)
+        if target == -1:
+            return Gone("pid_exited")
+        if target is not None and target != facts.pid:
+            return None
         # Read after the open: the pidfd pins the process this identity names.
         current = start_identity(facts.pid)
         if current is not None and current != facts.start_identity:
-            return Gone("pid_start_mismatch")
+            # Without the fdinfo confirmation a mismatch is not trusted.
+            return Gone("pid_start_mismatch") if target == facts.pid else None
         if _pidfd_exited(pidfd):
             return Gone("pid_exited")
         if current is None:
@@ -255,31 +324,52 @@ def _lane_reason(lane_state: str) -> UnprovenReason:
     return "lane_unavailable"
 
 
-def observe(facts: ProducerFacts, *, boot_reader: Callable[[], str | None] = current_boot_id) -> Observation:
+def observe(facts: ProducerFacts, *, boot_reader: Callable[[], str | None] = current_boot_id,
+            lane: LaneMode = "retain") -> Observation:
     """Classify the recorded producer as ``Gone``, ``Alive`` or ``Unproven``.
 
-    Side effects: on ``Gone("lane_released")`` the lane is acquired and
-    returned for the caller to keep; on ``Alive`` the caller owns the pidfd
-    and no lane is held.
+    ``lane`` says what may be done with the recorded lane:
+
+    * ``"retain"`` (the default): ``Gone("lane_released")`` carries the
+      acquired lane for the caller to keep.
+    * ``"probe"``: the lock file is opened read-only and the flock taken and
+      dropped at once; nothing is written and ``Gone.lane`` is None.
+    * ``"skip"``: the lane is not touched. Only the boot and pid proofs
+      apply; a pid that is provably running is ``Alive`` on the pid proof
+      alone, and anything else unproven is ``Unproven("lane_not_checked")``.
+      For read-only displays that must not contend for the lane.
+
+    On ``Alive`` the caller owns the pidfd and no lane is held.
     """
     if type(facts) is not ProducerFacts:
         raise TypeError("process_gone_facts_required")
+    if lane not in ("retain", "probe", "skip"):
+        raise ValueError("process_gone_lane_mode")
     if _host_platform() != "linux":
         return Unproven("platform")
     if facts.boot_id is not None:
         current = boot_reader()
         if current is not None and current != facts.boot_id:
             return Gone("boot_changed")
-    lane_state, lane = _acquire_recorded_lane(facts)
-    process = _observe_pid(facts)
-    if lane is not None:
-        if isinstance(process, Alive):
-            # A free lane proves only that no process holds the description:
-            # the producer closes its guard before it exits, and may still be
-            # tearing down. Give the lane back and wait for the exit event.
-            lane.release()
+    if lane == "skip":
+        process = _observe_pid(facts)
+        if process is not None:
             return process
-        return Gone("lane_released", lane)
+        return Unproven("lane_not_checked")
+    if lane == "retain":
+        lane_state, held = _acquire_recorded_lane(facts)
+    else:
+        lane_state, held = _probe_recorded_lane(facts), None
+    process = _observe_pid(facts)
+    if lane_state == "released":
+        if isinstance(process, Alive):
+            # Defensive: the producer keeps its guard until it exits, so a free
+            # lane with the recorded process still running is not expected.
+            # Give the lane back and let the caller wait for the exit event.
+            if held is not None:
+                held.release()
+            return process
+        return Gone("lane_released", held)
     if isinstance(process, Gone):
         return process
     if isinstance(process, Alive):
@@ -318,6 +408,7 @@ __all__ = [
     "Alive",
     "Gone",
     "GoneKind",
+    "LaneMode",
     "Observation",
     "ProducerFacts",
     "Unproven",

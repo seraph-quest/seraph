@@ -106,8 +106,73 @@ def project(row: Any) -> dict[str, Any]:
             "login_pending": row.login_state_digest is not None, "provider_revoke": row.provider_revoke or None}
 
 
+# ------------------------------------------------- existing-row projection (#1553 M2)
+#
+# The pre-SDK connection rows are wrapped, not rewritten: the directory projects
+# them into one list of connector, connection, account label, state and revision.
+# Every projection names fixed fields only, so a vault key, credential fingerprint
+# or binding column can never leave the backend through this seam.
+
+
+def _existing_google(row: Any) -> dict[str, Any]:
+    connector = "gmail" if row.service == "gmail_readonly" else "calendar"
+    return {"connector": connector, "connection": row.connection_id, "account_label": row.label,
+            "state": row.state, "revision": row.revision}
+
+
+def _existing_github_followthrough(row: Any) -> dict[str, Any]:
+    return {"connector": "github", "connection": row.id, "account_label": row.repository,
+            "state": row.mode, "revision": row.revision}
+
+
+def _existing_github_activity(row: Any) -> dict[str, Any]:
+    return {"connector": "github", "connection": row.id, "account_label": row.identity_login,
+            "state": row.state, "revision": row.revision}
+
+
+def _existing_forgejo(row: Any) -> dict[str, Any]:
+    return {"connector": "forgejo", "connection": row.id, "account_label": row.provider_login,
+            "state": row.state, "revision": row.revision}
+
+
 class ConnectionDirectory:
     """Read-only list of an owner's SDK connections, projected (design §4.3 M2 adds the existing rows)."""
+
+    async def list_existing(self, owner: ConnectorOwner, *, github_identity_id: str | None = None) -> \
+            list[dict[str, Any]]:
+        """Project the existing (pre-SDK) connection rows and the GitHub activity source (#1553 M2).
+
+        One list of connector, connection, account label, state and revision. The rows
+        themselves are unchanged; this only wraps them. The GitHub activity source belongs
+        to the operator identity (``owner_identity_id``), which survives logins, so it is
+        projected only when the caller supplies that identity; the principal-owned rows are
+        projected for the owner's principal. No vault key, credential fingerprint or binding
+        column is ever surfaced.
+        """
+        from sqlalchemy import select
+        from sqlmodel import col
+        from src.db.engine import get_session
+        from src.db.models import (ForgejoConnection, GitHubActivitySource, GitHubFollowthroughConnection,
+                                   GoogleServiceConnection)
+        async with get_session() as db:
+            google = (await db.execute(select(GoogleServiceConnection).where(
+                col(GoogleServiceConnection.owner_principal_id) == owner.principal_id).order_by(
+                GoogleServiceConnection.connection_id))).scalars().all()
+            followthrough = (await db.execute(select(GitHubFollowthroughConnection).where(
+                col(GitHubFollowthroughConnection.owner_principal_id) == owner.principal_id).order_by(
+                GitHubFollowthroughConnection.id))).scalars().all()
+            forgejo = (await db.execute(select(ForgejoConnection).where(
+                col(ForgejoConnection.owner_principal_id) == owner.principal_id).order_by(
+                ForgejoConnection.id))).scalars().all()
+            projected: list[dict[str, Any]] = [_existing_google(row) for row in google]
+            projected += [_existing_github_followthrough(row) for row in followthrough]
+            if github_identity_id is not None:
+                activity = (await db.execute(select(GitHubActivitySource).where(
+                    col(GitHubActivitySource.owner_identity_id) == github_identity_id).order_by(
+                    GitHubActivitySource.id))).scalars().all()
+                projected += [_existing_github_activity(row) for row in activity]
+            projected += [_existing_forgejo(row) for row in forgejo]
+            return projected
 
     async def list(self, owner: ConnectorOwner) -> list[dict[str, Any]]:
         from sqlalchemy import select

@@ -274,8 +274,11 @@ def coach_phone_authority(operator) -> dict:
     proof = getattr(operator, "_phone_proof", None) if isinstance(operator, CoachPhoneOperator) else None
     if proof is None:
         return {}
+    # ``pairing_ref`` is the pairing's vault reference (a digest, never the credential).
+    # The key avoids the durable-job redaction of "credential"-named fields, which
+    # would otherwise store a placeholder that no recheck could match.
     return {"coach_phone": {"pairing_id": proof.pairing_id, "generation": proof.generation,
-                            "credential_ref": proof.credential_ref, "vault_binding": proof.vault_binding}}
+                            "pairing_ref": proof.credential_ref, "vault_binding": proof.vault_binding}}
 
 
 async def current_coach_phone_authority(
@@ -289,14 +292,14 @@ async def current_coach_phone_authority(
     raw = authority.get("coach_phone")
     if (
         not isinstance(raw, dict)
-        or set(raw) != {"pairing_id", "generation", "credential_ref", "vault_binding"}
+        or set(raw) != {"pairing_id", "generation", "pairing_ref", "vault_binding"}
         or type(raw["generation"]) is not int
-        or not all(isinstance(raw[key], str) and raw[key] for key in ("pairing_id", "credential_ref", "vault_binding"))
+        or not all(isinstance(raw[key], str) and raw[key] for key in ("pairing_id", "pairing_ref", "vault_binding"))
         or authority.get("principal") != principal_id
         or (session_id is not None and authority.get("session_id") != session_id)
     ):
         raise AuthFailure("coach_phone_pairing_invalid")
-    proof = CoachPhoneProof(raw["pairing_id"], raw["generation"], raw["credential_ref"], raw["vault_binding"])
+    proof = CoachPhoneProof(raw["pairing_id"], raw["generation"], raw["pairing_ref"], raw["vault_binding"])
     return await _recheck(db, proof, principal_id=principal_id, session_id=session_id)
 
 

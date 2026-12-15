@@ -582,7 +582,10 @@ async def test_a_phone_turns_authority_survives_the_login_ending_only_with_its_p
         base = {"principal": admitted.principal.principal_id, "owner_kind": "user",
                 "session_id": admitted.session_id, "grants": grants}
         phone_authority = {**base, **coach_phone_authority(admitted)}
-        assert set(phone_authority["coach_phone"]) == {"pairing_id", "generation", "credential_ref", "vault_binding"}
+        assert set(phone_authority["coach_phone"]) == {"pairing_id", "generation", "pairing_ref", "vault_binding"}
+        # Stored as admitted: no field of the proof is redacted by the durable job store.
+        from src.workflows.job_runtime import _safe_durable_authority
+        assert _safe_durable_authority(phone_authority) == phone_authority
         # A browser operator never carries a proof.
         assert coach_phone_authority(operator) == {}
         run = SimpleNamespace(owner_principal_id=admitted.principal.principal_id,

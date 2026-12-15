@@ -1708,6 +1708,56 @@ and journal proposal inputs, and no record or outcome is ever saved from
 evidence alone: the operator chooses whether to record an outcome or a
 reflection.
 
+### Coach on iPhone (#1478)
+
+The iPhone app in `mobile/` is a Coach client. It connects only to Seraph's
+Tailscale HTTPS address. When the Coach bundle is active and the cockpit is
+open at its `ts.net` address, **Settings → Accounts → Coach on iPhone** creates
+a pairing through the node pairing store (`/api/nodes/pairings/coach-phone`,
+scope `coach.use`) and shows its one-time code. **Revoke** ends it. Pairing and
+revocation each write an audit event that names only the pairing.
+
+A phone request carries `X-Seraph-Coach-Pairing` and its bearer credential.
+It is accepted only for the closed list of Coach routes the app uses
+(`COACH_PHONE_ROUTES` in `backend/src/auth/coach_phone.py`): journal records
+and drafts, keep and discard, search, threads, activity, rhythm, the morning
+focus, check-in answers, conversation status, turns and proposal confirmation.
+Every other route refuses it with `403 coach_phone_scope_forbidden` before
+authentication. A request with a cookie or an `Origin`, from a non-Tailscale
+peer, or over plain HTTP is refused with `403 coach_phone_transport_denied`.
+The credential is not a session: without its pairing header it is an unknown
+token, and a desktop daemon's credential cannot pass as a phone. With Coach off
+or not ready, every phone request answers the typed `503` before the pairing is
+read; listing and revoking pairings still work, so a lost phone can always be
+cut off.
+
+A phone pairing is independent of any browser login. Signing out of the
+cockpit, or a cockpit login idling out or reaching its absolute age, never ends
+it, and a later login of the same operator still lists and revokes it. It ends
+only when:
+
+1. the operator revokes it in **Settings → Accounts → Coach on iPhone**
+   (`401 coach_phone_pairing_revoked`);
+2. the operator identity is revoked or gone (`401 coach_phone_owner_revoked`);
+3. the configured sign-in secret changes (`401 coach_phone_sign_in_changed`).
+   The pairing stores a keyed digest of the secret, never the secret itself;
+4. a workspace restore invalidates its vault credential
+   (`401 coach_phone_pairing_invalid` or `coach_phone_pairing_revoked`).
+
+A request admitted just before any of these is refused again inside the Coach
+journal writer. A Coach turn started from the phone carries the pairing's proof
+in its declared authority, and its admission and every native step recheck
+that proof in place of the login's state, so a phone turn keeps running after
+the cockpit login has ended while a browser turn on that ended login is refused.
+
+Reminders are local notifications on the phone; there is no push server. A
+check-in answered on the phone is the same journal answer the cockpit records,
+so that day's held check-in is never delivered to the cockpit or the paired
+desktop. The phone reads every API shape from the generated Coach contract
+(`frontend/src/lib/coachApi.generated.ts`). The
+[iPhone app README](https://github.com/seraph-quest/seraph/blob/develop/mobile/README.md) has the Xcode and SideStore install
+steps. The physical iPhone check is still open.
+
 ### Bundles, named profiles and the patch layer (#1204)
 
 This is A3.3 slice 1 (#1026) of ADR-036 §4/§6. It is part of the composition

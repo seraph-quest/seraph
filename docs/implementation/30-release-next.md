@@ -93,6 +93,13 @@ rest of its changes.
   list, draft controls and a seven-day exercise grid. See
   [Coach in the cockpit](./12-current-app-guide.md#coach-in-the-cockpit-1475).
 
+- **Coach on iPhone ([#1478](https://github.com/seraph-quest/seraph/issues/1478)).**
+  Keel's iPhone app now talks to Seraph's Coach over Tailscale. Pair it from
+  Settings → Accounts → Coach on iPhone and revoke it there. The pairing reaches
+  Coach and nothing else. It stays paired when you sign out of the cockpit; it
+  ends when you revoke it, your operator access is revoked, or the sign-in
+  secret changes. Build and install steps are in `mobile/README.md`.
+
 - **Seraph starts only through `manage.sh` or Compose**
   ([#1211](https://github.com/seraph-quest/seraph/issues/1211)). Loading the
   application no longer starts anything. A backend run by hand, such as

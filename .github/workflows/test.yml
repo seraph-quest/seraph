@@ -434,6 +434,38 @@ jobs:
       - name: Run tests
         run: npm test -- --maxWorkers=1
 
+  # The Coach iPhone client (#1478). It reads the cockpit's generated Coach
+  # contract through type-only imports, so it runs whenever frontend-tests do
+  # (mobile/ is a shared path, which selects every suite). No device, simulator
+  # or network beyond the package install.
+  mobile-tests:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.frontend != 'false' }}
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: mobile
+    env:
+      EXPO_NO_TELEMETRY: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: mobile/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Type-check (tsc --noEmit)
+        run: npm run typecheck
+
+      - name: Run tests
+        run: npm test -- --runInBand
+
   # Every desktop-capture boundary is patched in these tests, so they run on
   # Linux without the macOS-only PyObjC packages. The daemon is never started.
   daemon-tests:

@@ -306,9 +306,28 @@ def _append_receipt(raw: str | None, receipt: dict, *, key: str) -> str:
 # ---------------------------------------------------------------- dispatcher
 
 async def current_operator_root(db, run, authority: dict) -> None:
-    """A user-owned job's original operator Root is live, current and holds the same grants."""
+    """A user-owned job's original operator Root is live, current and holds the same grants.
+
+    A Coach phone's job (#1478) carries its pairing proof in the declared
+    authority (covered by the authority digest). Only then are the login's
+    sign-out and expiry replaced by the same pairing recheck the phone's
+    requests get: pairing generation, vault credential, sign-in secret and
+    live owner identity.
+    """
     from src.auth.service import AuthFailure, authenticate_principal
     from src.db.models import OperatorSession
+    if "coach_phone" in authority:
+        from src.auth.coach_phone import current_coach_phone_authority
+        if run.operator_session_id != run.session_id:
+            raise NativeServiceBlocked("native_original_root_inactive")
+        try:
+            current = await current_coach_phone_authority(
+                db, authority, principal_id=run.owner_principal_id, session_id=run.operator_session_id)
+        except AuthFailure as exc:
+            raise NativeServiceBlocked("native_original_root_inactive") from exc
+        if authority.get("grants") != sorted(str(getattr(grant, "value", grant)) for grant in current.principal.grants):
+            raise NativeServiceBlocked("native_original_policy_changed")
+        return
     now = datetime.now(timezone.utc)
     root = await db.scalar(select(OperatorSession).where(
         OperatorSession.id == run.operator_session_id,

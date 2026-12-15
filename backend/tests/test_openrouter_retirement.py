@@ -488,13 +488,12 @@ async def test_screen_analysis_refuses_openrouter_and_tells_daemon_no_cloud_prov
 
 @pytest.mark.asyncio
 async def test_audio_documentation_metadata_reads_never_contact_openrouter(client):
-    from src.model_fabric.audio_documentation import DocumentationError, metadata_get, stage
+    from src.model_fabric import audio_documentation
+    # #1484 removed the retired OpenRouter metadata producer: no reader or
+    # stager remains that could contact OpenRouter.
+    assert not any(hasattr(audio_documentation, name) for name in
+        ("metadata_get", "stage", "select_metadata", "current_access", "review"))
     with _no_provider_contact():
-        with pytest.raises(DocumentationError) as raised:
-            await metadata_get("https://openrouter.ai/api/v1/key", "sk-management-fixture", 16384)
-        assert raised.value.code == OPENROUTER_RETIRED_REASON and raised.value.status == 409
-        with pytest.raises(DocumentationError, match=OPENROUTER_RETIRED_REASON):
-            await stage(None, None, None)
         # #1179 removed the audio documentation endpoint with voice input.
         response = await client.post("/api/settings/model-fabric/audio-documentation", json={
             "action": "acquire_selected_profile_metadata", "expected_egress_revision": 1,

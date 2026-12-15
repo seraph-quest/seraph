@@ -5239,10 +5239,12 @@ is **Partial**:
   `audio_transcription_v1` run can be admitted or contacted. Telegram voice notes
   keep their existing metadata-only, always-degraded handoff record.
 - Audio documentation source objects under `.model-fabric/` (historical; the
-  acquisition endpoints were removed by #1179) are declared cache workspace
-  state: backups and restores succeed with or without them, and they are never
-  archived. Their canonical attestation rows stay in `seraph.db`, and startup
-  still reconciles settled private staging.
+  acquisition endpoints were removed by #1179, and #1484 removed the retired
+  OpenRouter metadata reader, staging and review code behind them) are declared
+  cache workspace state: backups and restores succeed with or without them, and
+  they are never archived. Their canonical attestation rows stay in `seraph.db`,
+  and startup still reconciles settled private staging; that cleanup is the only
+  audio documentation code left.
 - **Channel signing.** Capture origins and cockpit output links are HMAC-signed
   with a key derived (HKDF, `seraph.channel-capture.v1`) from the workspace vault
   key, so a stock production deployment with only `OPERATOR_AUTH_SECRET_HASH`

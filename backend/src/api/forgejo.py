@@ -5,6 +5,7 @@ from typing import Literal
 
 from src.api.work_board import _operator, _owner
 from src.browser.forgejo_issue_title import ForgejoError
+from src.connectors.forgejo_provider import forgejo_provider
 from src.integrations.forgejo_controls import forgejo_service
 from src.security.trust_contract import AuthorityGrant
 from src.work_board.contracts import WorkBoardOwner
@@ -111,7 +112,7 @@ async def read_consent(request: Request, body: ReadConsent):
 
 @router.post("/jobs")
 async def prepare(request: Request, body: Prepare):
-    return await response(forgejo_service.native.prepare(owner(request),**body.model_dump()))
+    return await response(forgejo_provider.prepare(owner(request),**body.model_dump()))
 
 
 @router.put("/connection/form-profiles")
@@ -142,12 +143,12 @@ async def output(request: Request, job_id: str):
 
 @router.post("/jobs/{job_id}/approve")
 async def approve(request: Request, job_id: str, body: Approve):
-    return await response(forgejo_service.native.approve(owner(request),job_id,**body.model_dump()))
+    return await response(forgejo_provider.approve(owner(request),job_id,**body.model_dump()))
 
 
 @router.post("/jobs/{job_id}/execute")
 async def execute(request: Request, job_id: str, body: Execute):
-    return await response(forgejo_service.native.execute(owner(request),job_id,**body.model_dump()))
+    return await response(forgejo_provider.execute(owner(request),job_id,**body.model_dump()))
 
 
 @router.post("/jobs/{job_id}/cancel")

@@ -320,12 +320,13 @@ async def execute(dispatcher, scope, run, candidate) -> tuple[dict, dict]:
             result = {"operation": operation, "items": [item], "truncated": bool(payload["truncated"]),
                       "consent_id": arguments["mail_consent_id"], "inner_job_id": payload["control_job_id"]}
         else:
-            from src.api.calendar import read_consented_events
-            payload = await read_consented_events(owner, connection_id=arguments["connection_ref"],
-                                                  consent_id=arguments["calendar_consent_id"],
-                                                  max_events=arguments["max_events"], publish_selection=False,
-                                                  outer_check=outer_check,
-                                                  expected_consent_revision=arguments["expected_consent_revision"])
+            from src.connectors.calendar_provider import calendar_provider
+            payload = await calendar_provider.read_events(
+                owner, connection_id=arguments["connection_ref"],
+                consent_id=arguments["calendar_consent_id"],
+                max_events=arguments["max_events"],
+                outer_check=outer_check,
+                expected_consent_revision=arguments["expected_consent_revision"])
             events, capped = cap_events(await _redacted_value(payload["events"]))
             items = [_provenance("calendar:" + event["event_key"], event, {
                 **event, "prompt_injection": _injection(" ".join(str(event.get(name) or "") for name in _TEXT_FIELDS))})

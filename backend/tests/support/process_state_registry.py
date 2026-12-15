@@ -223,6 +223,7 @@ PROCESS_STATE: dict[str, Entry] = {
     "src.browser.sessions:browser_session_runtime": Entry("singleton", RESTORE),
     "src.browser.sessions:profiled_interaction_sessions": Entry("singleton", RESTORE),
     "src.connectors.gmail_provider:gmail_mail_provider": Entry("singleton", RESTORE),
+    "src.connectors.calendar_provider:calendar_provider": Entry("singleton", RESTORE),
     # The original producer's weak-keyed maps keep each value on its key, so an
     # entry dies with its key and a cycle through values is ordinary garbage.
     # They no longer need the per-test reset #1457 added: a regression is

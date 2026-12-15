@@ -263,7 +263,7 @@
     "src/work_board/authored_packages.py": 1,
     "src/work_board/channel_capture.py": 2,
     "src/work_board/contracts.py": 10,
-    "src/work_board/dispatcher.py": 563,
+    "src/work_board/dispatcher.py": 561,
     "src/work_board/document_build_contracts.py": 1,
     "src/work_board/document_build_renderer.py": 6,
     "src/work_board/document_build_storage.py": 2,

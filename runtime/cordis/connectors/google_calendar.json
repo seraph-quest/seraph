@@ -1,0 +1,60 @@
+{
+  "schema": "seraph-connector-manifest.v1",
+  "connector_id": "google_calendar",
+  "version": 1,
+  "display_name": "Google Calendar",
+  "provider_kind": "native",
+  "auth_methods": [
+    {
+      "id": "google",
+      "kind": "oauth2_imported",
+      "scopes": [
+        {"scope": "https://www.googleapis.com/auth/calendar.readonly", "why": "Read the calendar events you select."},
+        {"scope": "https://www.googleapis.com/auth/calendar.events.owned", "why": "Reschedule the exact event you approve."}
+      ],
+      "revoke": {"supported": true}
+    }
+  ],
+  "egress": ["www.googleapis.com"],
+  "data_classes": ["calendar_event"],
+  "capabilities": [
+    {
+      "id": "calendar.events.read",
+      "kind": "read",
+      "auth_method": "google",
+      "scopes": ["https://www.googleapis.com/auth/calendar.readonly"],
+      "data_classes": ["calendar_event"],
+      "grant_selectors": ["calendar"]
+    },
+    {
+      "id": "calendar.sync",
+      "kind": "read",
+      "auth_method": "google",
+      "scopes": ["https://www.googleapis.com/auth/calendar.readonly"],
+      "data_classes": ["calendar_event"],
+      "grant_selectors": ["calendar", "how_far_back"]
+    },
+    {
+      "id": "calendar.event.reschedule",
+      "kind": "write",
+      "auth_method": "google",
+      "scopes": ["https://www.googleapis.com/auth/calendar.events.owned"],
+      "data_classes": ["calendar_event"],
+      "effect": "external_write",
+      "approval": "exact",
+      "at_most_once": true,
+      "readback": "calendar.event.observe",
+      "payload_fields": ["calendar", "start_time", "end_time"],
+      "target_fields": ["calendar"]
+    },
+    {
+      "id": "calendar.event.observe",
+      "kind": "read",
+      "auth_method": "google",
+      "scopes": ["https://www.googleapis.com/auth/calendar.readonly"],
+      "data_classes": ["calendar_event"],
+      "grant_selectors": ["calendar"],
+      "effect_readback": true
+    }
+  ]
+}

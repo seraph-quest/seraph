@@ -117,6 +117,11 @@ BUILD_FILES = (
     'src/plugins/github/index.ts',
     'src/contracts/connectors.ts',
     'src/plugins/connectors/index.ts',
+    # #1553 M1: each reviewed connector's manifest (``connectors/<id>.json`); JSON has no compiled twin.
+    'connectors/gmail.json',
+    'connectors/google_calendar.json',
+    'connectors/github.json',
+    'connectors/forgejo.json',
     'dist/src/bootstrap.js',
     'dist/src/managed.js',
     'dist/src/worker_host.js',
@@ -253,8 +258,9 @@ EXTRA_PLUGIN_FILES = {
                                     "src/plugins/source_extraction/rss-atom.ts"),
     "seraph.goal-plan.v1": ("src/providers/goal-plan.ts", "src/contracts/research.ts"),
     "seraph.guardian-research.v1": ("src/plugins/research/guardian.ts", "src/contracts/research.ts"),
-    # #1309: each reviewed connector's manifest (``connectors/<id>.json``); JSON has no compiled twin.
-    CONNECTORS_PLUGIN: (),
+    # #1309/#1553 M1: each reviewed connector's manifest (``connectors/<id>.json``); JSON has no compiled twin.
+    CONNECTORS_PLUGIN: ("connectors/gmail.json", "connectors/google_calendar.json", "connectors/github.json",
+                        "connectors/forgejo.json"),
 }
 
 

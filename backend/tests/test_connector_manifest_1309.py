@@ -15,7 +15,8 @@ import socket
 import pytest
 
 from src.connectors.manifest import (CONNECTOR_PROVIDERS, DATA_CLASSES, LOCAL_CLI_CONNECTORS, SCHEMA,
-                                     ConnectorManifestInvalid, load_manifest, manifest_digest, validate_manifest)
+                                     ConnectorManifestInvalid, ConnectorProviderEntry, load_manifest, manifest_digest,
+                                     validate_manifest)
 from tests.support.network import SocketDenied, deny_sockets  # noqa: F401 - fixture
 
 FIXTURE = Path(__file__).parent / "fixtures" / "connectors" / "test_connector.json"
@@ -55,9 +56,21 @@ def test_the_test_manifest_passes_and_summarises_fixed_names_only():
     assert manifest_digest(data) == __import__("hashlib").sha256(data).hexdigest()
 
 
-def test_slice_one_reviews_no_provider_and_mirrors_the_cordis_list():
+def test_m1_reviews_the_four_migrated_connectors_and_mirrors_the_cordis_list():
     import re
-    assert dict(CONNECTOR_PROVIDERS) == {} and LOCAL_CLI_CONNECTORS == frozenset({"github"})
+    # #1553 M1: Gmail, Calendar, GitHub and Forgejo are reviewed and default on (design question 12).
+    assert dict(CONNECTOR_PROVIDERS) == {
+        "gmail": ConnectorProviderEntry("connectors/gmail.json", True),
+        "google_calendar": ConnectorProviderEntry("connectors/google_calendar.json", True),
+        "github": ConnectorProviderEntry("connectors/github.json", True),
+        "forgejo": ConnectorProviderEntry("connectors/forgejo.json", True),
+    }
+    assert LOCAL_CLI_CONNECTORS == frozenset({"github"})
+    # Every reviewed manifest is present, valid and names its own connector.
+    root = Path(__file__).parents[2] / "runtime/cordis"
+    for connector_id, entry in CONNECTOR_PROVIDERS.items():
+        manifest = load_manifest((root / entry.manifest_path).read_bytes(), connector_id=connector_id)
+        assert manifest.connector_id == connector_id and entry.default_enabled is True
     contract = (Path(__file__).parents[2] / "runtime/cordis/src/contracts/connectors.ts").read_text()
     listed = re.search(r"CONNECTOR_PROVIDERS: readonly string\[\] = Object\.freeze\(\[(.*?)\]\)", contract, re.S)
     assert listed is not None and tuple(re.findall(r"'([a-z0-9_]+)'", listed.group(1))) == tuple(sorted(CONNECTOR_PROVIDERS))

@@ -15,7 +15,7 @@
       "revoke": {"supported": true}
     }
   ],
-  "egress": ["calendar.googleapis.com"],
+  "egress": ["www.googleapis.com"],
   "data_classes": ["calendar_event"],
   "capabilities": [
     {

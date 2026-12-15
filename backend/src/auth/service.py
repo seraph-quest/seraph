@@ -1154,3 +1154,31 @@ async def reconcile_local_operator_root() -> dict:
             db.add(record)
             status["local_root_retired"] = record.id
     return status
+
+
+def is_memory_operator(operator) -> bool:
+    """The one operator gate for memory mutations (#1064).
+
+    An authenticated, unrevoked ``operator`` principal bound to its own Root
+    session and holding ``capability_execute``. The memory HTTP routes and the
+    Cordis memory-mutation admission both call this predicate.
+    """
+    principal = getattr(operator, "principal", None)
+    principal_id = str(getattr(principal, "principal_id", "") or "").strip()
+    session_id = str(getattr(operator, "session_id", "") or "").strip()
+    principal_type = getattr(getattr(principal, "principal_type", None), "value", None) or str(
+        getattr(principal, "principal_type", "") or ""
+    ).strip()
+    principal_session_id = str(getattr(principal, "session_id", "") or "").strip()
+    grants = {str(getattr(grant, "value", grant)) for grant in getattr(principal, "grants", ())}
+    return not (
+        not isinstance(operator, AuthenticatedOperator)
+        or principal is None
+        or principal_type != PrincipalType.OPERATOR.value
+        or not bool(getattr(principal, "authenticated", False))
+        or bool(getattr(principal, "revoked", False))
+        or not principal_id
+        or not session_id
+        or principal_session_id != session_id
+        or AuthorityGrant.CAPABILITY_EXECUTE.value not in grants
+    )

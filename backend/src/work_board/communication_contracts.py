@@ -26,7 +26,8 @@ def communication_source_route(binding: object) -> str:
     ``preparation_binding`` names the source capability.
     """
     prepared = binding.get("preparation_binding") if isinstance(binding, dict) else None
-    return COMMUNICATION_SOURCE_ROUTES.get(getattr(prepared, "capability_id", None), "")
+    capability_id = getattr(prepared, "capability_id", None)
+    return COMMUNICATION_SOURCE_ROUTES.get(capability_id, "") if isinstance(capability_id, str) else ""
 Digest = str
 
 

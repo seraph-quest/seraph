@@ -85,6 +85,11 @@ class StepExecutor:
         self.turn, self.agent = turn, agent
         self._step = 0
         self._call = 0
+        # #1096: the turn tree's sealed values, and this step's refusals keyed by the identity of
+        # the sealed argument objects (held in ``_sealed`` so the ids stay unique for the step).
+        self.sensitive = turn.sensitive
+        self._refusals: dict[int, str] = {}
+        self._sealed: list[Any] = []
 
     # -------------------------------------------------------- entry
 
@@ -140,6 +145,7 @@ You have been provided with these additional arguments, that you can access dire
         while not returned_final_answer and agent.step_number <= max_steps:
             if agent.interrupt_switch:
                 raise AgentError("Agent interrupted.", agent.logger)
+            bound_before = self.sensitive.bound_count()
             action_step = ActionStep(step_number=agent.step_number, timing=Timing(start_time=time.time()),
                                      observations_images=images)
             agent.logger.log_rule(f"Step {agent.step_number}", level=LogLevel.INFO)
@@ -158,6 +164,11 @@ You have been provided with these additional arguments, that you can access dire
                 # A model mistake (parse, tool or call error) is an observation; the loop goes on.
                 action_step.error = error
             finally:
+                # #1096: the step (observations, errors, calls) carries no sealed value before it is
+                # recorded, framed or replayed; a newly sealed value leaves the stored ingress at once.
+                self.sensitive.scrub_step(action_step)
+                if self.sensitive.bound_count() != bound_before:
+                    self._scrub_transcript()
                 self._finalize(action_step)
                 agent.memory.steps.append(action_step)
                 yield action_step
@@ -173,6 +184,8 @@ You have been provided with these additional arguments, that you can access dire
         """One step: boundary checks, one model call, the sequencer's decision, then the tool step."""
         turn, agent = self.turn, self.agent
         self._step, self._call = memory_step.step_number, 0
+        # #1096: nothing a call sealed reaches the model again (task, prompt, earlier steps).
+        self.sensitive.scrub_agent(agent)
         turn.run_sync(turn.check_live())
         # Pinned at the first step and compared at every later one.
         turn.run_sync(turn.pin_surface(self.surface()))
@@ -219,16 +232,55 @@ You have been provided with these additional arguments, that you can access dire
                 # Closing the tool step runs the step's remaining calls before the error leaves.
                 tool_step.close()
             yield ActionOutput(output=final_answer, is_final_answer=got_final_answer)
-        except AgentParsingError:
+        except AgentParsingError as exc:
             # A reply without a parsable tool call is an observation; the loop continues.
             output = memory_step.model_output or ""
             turn.run_sync(turn.decide("parse_error", step_index=memory_step.step_number, output_digest=_sha(output)))
+            # Its error text and the model output it quotes carry no bound value (#1096).
+            self.sensitive.scrub_exception(exc)
+            self.sensitive.scrub_step(memory_step)
             raise
+        except BaseException as exc:
+            self.sensitive.scrub_exception(exc)
+            raise
+
+    def _seal(self, chat_message: ChatMessage, memory_step: ActionStep) -> None:
+        """#1096 choke point: seal the sensitive argument values of every call of the step before
+        anything logs, digests, frames, remembers or executes them, and before any tool wrapper
+        sees them. Every call is sealed first, then every call is re-scrubbed with the values the
+        whole step sealed, so an earlier call cannot carry a value a later call seals."""
+        agent = self.agent
+        available = {**agent.tools, **agent.managed_agents}
+        calls = list(chat_message.tool_calls or [])
+        results = self.sensitive.seal_calls([(available.get(item.function.name), item.function.name,
+                                              item.function.arguments) for item in calls])
+        self._refusals, self._sealed = {}, []
+        for item, (sealed, refusal) in zip(calls, results):
+            item.function.arguments = sealed
+            self._sealed.append(sealed)
+            if refusal is not None:
+                self._refusals[id(sealed)] = refusal
+        # Same-step echoes: the model's own text and raw provider payload. The sealed argument
+        # objects stay as they are: the refusals above are keyed by their identity.
+        self.sensitive.scrub_message(chat_message, tool_calls=False)
+        if isinstance(memory_step.model_output, str):
+            memory_step.model_output = self.sensitive.scrub_text(memory_step.model_output)
+        if memory_step.model_output_message is not None and memory_step.model_output_message is not chat_message:
+            self.sensitive.scrub_message(memory_step.model_output_message, tool_calls=False)
+
+    def _scrub_transcript(self) -> None:
+        try:
+            self.turn.run_sync(self.turn.scrub_transcript())
+        except Exception:
+            # Settlement scrubs the same rows again inside its own transaction.
+            import logging
+            logging.getLogger(__name__).warning("Turn %s could not scrub its ingress row yet", self.turn.job_id)
 
     def _process_tool_calls(self, chat_message: ChatMessage, memory_step: ActionStep):
         from .agent_turns import MAX_TOOL_CALLS
         from .dispatch import _digest
         turn, agent = self.turn, self.agent
+        self._seal(chat_message, memory_step)
         calls = list(chat_message.tool_calls or [])
         only_final = [item.function.name for item in calls] == ["final_answer"]
         output_digest = _digest([[item.function.name, item.function.arguments] for item in calls]
@@ -312,6 +364,13 @@ You have been provided with these additional arguments, that you can access dire
             return self._call_tool(tool_name, arguments)
         step_index, call_index = self._step, self._call
         self._call += 1
+        # #1096: a call the choke point refused never runs (no intent, no effect), a specialist
+        # included; the model is told exactly why.
+        from src.tools.sensitive_arguments import static_refusal
+        target = agent.managed_agents.get(tool_name) or agent.tools.get(tool_name)
+        refusal = self._refusals.get(id(arguments)) or static_refusal(target)
+        if refusal is not None:
+            return refusal
         if tool_name in agent.managed_agents:
             # A specialist runs as a durable child turn of this one on its own executor (#1020 PR2).
             return turn.delegate(agent, tool_name, arguments, step_index=step_index, call_index=call_index,
@@ -319,13 +378,12 @@ You have been provided with these additional arguments, that you can access dire
         if tool_name == "delegate_task":
             # A delegated child never delegates again; a parent delegates only through its specialists.
             return "Error: Nested delegation is not allowed."
-        if tool_name == "store_secret":
-            # Disclosed regression: the value never enters a Cordis-route effect.
-            return ("store_secret is not available on the Cordis agent loop. "
-                    "Store the secret in Settings -> Vault instead.")
         turn.run_sync(turn.tool_intent(step_index=step_index, call_index=call_index, tool_name=tool_name))
+        from src.tools.sensitive_arguments import active_binding
         try:
-            result = self._call_tool(tool_name, arguments)
+            # The resolver directly around the real tool restores this call's sealed values only.
+            with active_binding(self.sensitive):
+                result = self._call_tool(tool_name, arguments)
         except BaseException as exc:
             # An approval or clarification pause stops before the tool's effect.
             no_effect = control_flow_interrupt(exc) is not None
@@ -403,6 +461,8 @@ You have been provided with these additional arguments, that you can access dire
         turn, agent = self.turn, self.agent
         turn.run_sync(turn.decide("max_steps", step_index=agent.max_steps + 1, output_digest=_sha("max_steps")))
         turn.run_sync(turn.check_live())
+        # The final call re-sends the task as a template argument (#1096).
+        task = self.sensitive.scrub_agent(agent, task)
         started = time.time()
         final_answer = self._final_answer_message(task)
         final_memory_step = ActionStep(step_number=agent.step_number,
@@ -416,6 +476,7 @@ You have been provided with these additional arguments, that you can access dire
 
     def _final_answer_message(self, task: str) -> ChatMessage:
         agent = self.agent
+        task = self.sensitive.scrub_agent(agent, task)
         messages = [ChatMessage(role=MessageRole.SYSTEM, content=[
             {"type": "text", "text": agent.prompt_templates["final_answer"]["pre_messages"]}])]
         messages += agent.write_memory_to_messages()[1:]

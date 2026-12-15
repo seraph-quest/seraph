@@ -204,7 +204,7 @@ Recursive delegation is an experimental feature where the agent delegates to spe
 
 | Variable | Default | Description |
 |---|---|---|
-| `USE_DELEGATION` | `false` | Enable orchestrator + specialist agents mode. Deprecated (#1338): prefer the patch row `seraph.delegation.v1#enabled` in `<workspace>/composition.patch.json` |
+| `USE_DELEGATION` | removed | Retired (#1338); do not set it. Turn the orchestrator + specialist agents mode on with the patch row `{"id": "seraph.delegation.v1#enabled", "value": true}` in `<workspace>/composition.patch.json`. Set to `false` it is ignored with a notice; `true` refuses boot (`env_flag_retired`) |
 | `DELEGATION_MAX_DEPTH` | `1` | Max nesting depth (1 = orchestrator → specialists) |
 | `ORCHESTRATOR_MAX_STEPS` | `8` | Max delegation steps for orchestrator |
 

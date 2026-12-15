@@ -102,6 +102,8 @@ export interface ArtifactStorageSettings {
     inspection_endpoint: string;
     inspection_visibility: string;
     control_env: Record<string, string>;
+    /** Composition patch rows that control a value; the env flags they replaced are retired. */
+    control_row?: Record<string, string>;
   };
   reports: {
     enabled: boolean;
@@ -116,6 +118,7 @@ export interface ArtifactStorageSettings {
     receipt_count: number;
     last_receipt_at: string | null;
     control_env: Record<string, string>;
+    control_row?: Record<string, string>;
   };
   email: {
     enabled: boolean;
@@ -367,10 +370,11 @@ export function settingsFromScreenAnalysis(screen: ScreenAnalysisSettings): Arti
       inspection_visibility: "localhost_only",
       control_env: {
         path: "SERAPH_SCREENSHOT_FOLDER",
-        auto_ingest_enabled: "SCREENSHOT_FOLDER_INGEST_ENABLED",
         auto_ingest_interval: "SCREENSHOT_FOLDER_INGEST_INTERVAL_MIN",
         auto_ingest_limit: "SCREENSHOT_FOLDER_INGEST_LIMIT",
       },
+      // The retired SCREENSHOT_FOLDER_INGEST_ENABLED (#1339): the patch row in composition.patch.json decides.
+      control_row: { auto_ingest_enabled: "seraph.scheduler.v1#screenshot_folder_ingest" },
     },
     reports: {
       enabled: false,
@@ -386,9 +390,10 @@ export function settingsFromScreenAnalysis(screen: ScreenAnalysisSettings): Arti
       last_receipt_at: null,
       control_env: {
         archive_dir: "REPORT_ARCHIVE_DIR",
-        enabled: "END_OF_DAY_REPORT_ENABLED",
         llm: "END_OF_DAY_REPORT_LLM_ENABLED",
       },
+      // The retired END_OF_DAY_REPORT_ENABLED (#1341): the patch row in composition.patch.json decides.
+      control_row: { enabled: "seraph.scheduler.v1#end_of_day_report" },
     },
     email: {
       enabled: false,

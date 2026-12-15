@@ -1,4 +1,5 @@
 """Actual native delegate claim/reservation and literal governed planning."""
+from tests.support.composition import set_delegation_default
 from tests.general_task_method_lifecycle import native_admission_lifecycle
 import json
 
@@ -22,7 +23,7 @@ pytestmark = pytest.mark.openrouter_legacy
 
 
 async def specialist_fixture(task_runtime, monkeypatch):
-    monkeypatch.setattr(settings, "use_delegation", True)
+    set_delegation_default(monkeypatch, True)
     registry = ToolRegistry()
     registry.start()
     # The production service attaches itself before exposing the descriptor.

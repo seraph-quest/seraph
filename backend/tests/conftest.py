@@ -255,6 +255,31 @@ def test_scheduler_default(request, monkeypatch):
         "use tests.support.composition.set_scheduler_default instead")
 
 
+@pytest.fixture
+def assigns_retired_env_settings():
+    """Opt a test that proves a retired setting is never read out of the guard below."""
+
+
+@pytest.fixture(autouse=True)
+def retired_env_settings_untouched(request):
+    """Fail a test that assigns a retired row's setting (#1338-#1341).
+
+    The value is never read, so the assignment would change nothing but boot's
+    check; use ``tests.support.composition.set_row_default`` instead.
+    """
+    from tests.support.composition import RETIRED_ROW_SETTINGS
+    if "assigns_retired_env_settings" in request.fixturenames:
+        yield
+        return
+    before = {name for name in RETIRED_ROW_SETTINGS.values() if name in settings.model_fields_set}
+    yield
+    assigned = sorted(name for name in RETIRED_ROW_SETTINGS.values()
+                      if name in settings.model_fields_set and name not in before)
+    assert not assigned, (
+        f"this test assigned {assigned}; those env flags are retired (#1338-#1341), "
+        "use tests.support.composition.set_row_default instead")
+
+
 @pytest_asyncio.fixture
 async def client(app, async_db, monkeypatch):
     """Async HTTP test client backed by the test's own database (``db``).

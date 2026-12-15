@@ -1363,8 +1363,8 @@ async def get_artifact_storage_settings():
                 "base_url_configured": bool(settings.openrouter_api_key.strip()),
                 **screenshot_pipeline,
             },
-            # #1206: the effective value (a patch row, else the environment flag).
-            "auto_ingest_enabled": screenshot_folder_ingest_enabled(settings.screenshot_folder_ingest_enabled),
+            # #1206: the effective row value; SCREENSHOT_FOLDER_INGEST_ENABLED is retired (#1339).
+            "auto_ingest_enabled": screenshot_folder_ingest_enabled(),
             "auto_ingest_interval_min": settings.screenshot_folder_ingest_interval_min,
             "auto_ingest_limit": settings.screenshot_folder_ingest_limit,
             "scan_endpoint": "/api/observer/screenshot-folder/scan",
@@ -1372,14 +1372,13 @@ async def get_artifact_storage_settings():
             "inspection_visibility": "localhost_only",
             "control_env": {
                 "path": _SCREENSHOT_FOLDER_ENV,
-                "auto_ingest_enabled": "SCREENSHOT_FOLDER_INGEST_ENABLED",
                 "auto_ingest_interval": "SCREENSHOT_FOLDER_INGEST_INTERVAL_MIN",
                 "auto_ingest_limit": "SCREENSHOT_FOLDER_INGEST_LIMIT",
             },
             "control_row": {"auto_ingest_enabled": SCREENSHOT_FOLDER_INGEST_ROW},
         },
         "reports": {
-            "enabled": end_of_day_report_enabled(settings.end_of_day_report_enabled),
+            "enabled": end_of_day_report_enabled(),
             "hour": settings.end_of_day_report_hour,
             "analysis_provider": (
                 "llm"
@@ -1395,7 +1394,6 @@ async def get_artifact_storage_settings():
             "last_receipt_at": report_receipts["last_receipt_at"],
             "control_env": {
                 "archive_dir": "REPORT_ARCHIVE_DIR",
-                "enabled": "END_OF_DAY_REPORT_ENABLED",
                 "llm": "END_OF_DAY_REPORT_LLM_ENABLED",
             },
             "control_row": {"enabled": END_OF_DAY_REPORT_ROW},

@@ -161,7 +161,6 @@ function settingsFromScreenAnalysisFixture(screen: {
       inspection_visibility: "localhost_only",
       control_env: {
         path: "SERAPH_SCREENSHOT_FOLDER",
-        auto_ingest_enabled: "SCREENSHOT_FOLDER_INGEST_ENABLED",
         auto_ingest_interval: "SCREENSHOT_FOLDER_INGEST_INTERVAL_MIN",
         auto_ingest_limit: "SCREENSHOT_FOLDER_INGEST_LIMIT",
       },
@@ -180,7 +179,6 @@ function settingsFromScreenAnalysisFixture(screen: {
       last_receipt_at: null,
       control_env: {
         archive_dir: "REPORT_ARCHIVE_DIR",
-        enabled: "END_OF_DAY_REPORT_ENABLED",
         llm: "END_OF_DAY_REPORT_LLM_ENABLED",
       },
     },
@@ -702,7 +700,6 @@ describe("Panels moved out of the old first tab (#1280 PR 3)", () => {
           inspection_visibility: "localhost_only",
           control_env: {
             path: "SERAPH_SCREENSHOT_FOLDER",
-            auto_ingest_enabled: "SCREENSHOT_FOLDER_INGEST_ENABLED",
             auto_ingest_interval: "SCREENSHOT_FOLDER_INGEST_INTERVAL_MIN",
             auto_ingest_limit: "SCREENSHOT_FOLDER_INGEST_LIMIT",
           },
@@ -719,7 +716,6 @@ describe("Panels moved out of the old first tab (#1280 PR 3)", () => {
           stored_artifacts: ["report_text", "report_json"],
           control_env: {
             archive_dir: "REPORT_ARCHIVE_DIR",
-            enabled: "END_OF_DAY_REPORT_ENABLED",
             llm: "END_OF_DAY_REPORT_LLM_ENABLED",
           },
         },
@@ -877,7 +873,6 @@ describe("Panels moved out of the old first tab (#1280 PR 3)", () => {
         inspection_visibility: "localhost_only",
         control_env: {
           path: "SERAPH_SCREENSHOT_FOLDER",
-          auto_ingest_enabled: "SCREENSHOT_FOLDER_INGEST_ENABLED",
           auto_ingest_interval: "SCREENSHOT_FOLDER_INGEST_INTERVAL_MIN",
           auto_ingest_limit: "SCREENSHOT_FOLDER_INGEST_LIMIT",
         },
@@ -1144,7 +1139,6 @@ describe("Panels moved out of the old first tab (#1280 PR 3)", () => {
         stored_artifacts: ["report_text", "report_json"],
         control_env: {
           archive_dir: "REPORT_ARCHIVE_DIR",
-          enabled: "END_OF_DAY_REPORT_ENABLED",
           llm: "END_OF_DAY_REPORT_LLM_ENABLED",
         },
       },

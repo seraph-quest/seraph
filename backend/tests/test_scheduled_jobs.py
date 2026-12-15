@@ -362,7 +362,8 @@ async def test_update_scheduled_job_backfills_new_session_reference(async_db):
 @pytest.mark.asyncio
 async def test_sync_scheduled_jobs_skips_invalid_rows_and_keeps_valid_jobs(async_db, monkeypatch):
     from src.scheduler.engine import init_scheduler, shutdown_scheduler, sync_scheduled_jobs
-    from tests.support.composition import set_scheduler_default
+    from src.runtime_plugins.profiles import SCREENSHOT_FOLDER_INGEST_ROW, SCREENSHOT_OBSERVATION_DIGEST_ROW
+    from tests.support.composition import set_row_default, set_scheduler_default
 
     set_scheduler_default(monkeypatch, True)
     with patch("src.scheduler.engine.settings") as mock_settings:
@@ -375,12 +376,13 @@ async def test_sync_scheduled_jobs_skips_invalid_rows_and_keeps_valid_jobs(async
         mock_settings.activity_digest_hour = 20
         mock_settings.weekly_review_hour = 18
         mock_settings.user_timezone = "UTC"
-        # #1361: these gates arm an immediate startup run (no delay). A MagicMock
-        # attribute is truthy, so the digest/ingest jobs fired on this test's loop
-        # and were still pending (an aiosqlite connect) when it closed. The jobs
-        # this test checks never depend on them, so they stay unarmed here.
-        mock_settings.screenshot_folder_ingest_enabled = False
-        mock_settings.screenshot_observation_digest_enabled = False
+        # #1361: these gates arm an immediate startup run (no delay), so the
+        # digest/ingest jobs fired on this test's loop and were still pending (an
+        # aiosqlite connect) when it closed. The jobs this test checks never depend
+        # on them, so they stay unarmed here. Their env flags are retired
+        # (#1339, #1340): the rows decide, so the rows are off for this test.
+        set_row_default(monkeypatch, SCREENSHOT_FOLDER_INGEST_ROW, False)
+        set_row_default(monkeypatch, SCREENSHOT_OBSERVATION_DIGEST_ROW, False)
 
         scheduler = init_scheduler()
         assert scheduler is not None

@@ -17,7 +17,7 @@ from types import MappingProxyType
 from sqlalchemy import select
 from sqlalchemy.exc import OperationalError, TimeoutError as PoolTimeoutError
 
-from .dispatch import (CONTEXT_TAG, READ_JOB_KIND, TASK_JOB_KIND, WITNESS_PREFIX, NativeServiceBlocked,
+from .dispatch import (CONTEXT_TAG, MEMORY_MUTATION_METHODS, READ_JOB_KIND, TASK_JOB_KIND, WITNESS_PREFIX, NativeServiceBlocked,
                        NativeServiceDispatcher, OriginalServiceInvocation, _canonical, _checked_witness, _digest,
                        _ms, _stored_witness, _writer, cas_run, checkpoint_receipt, transient_storage_error)
 from .ownership import RuntimeCompositionBinding, bind_invocation
@@ -85,6 +85,15 @@ async def admit_service_job(*, operator, origin_method: str, native_branch: str,
         if candidate["method"] != origin_method:
             raise NativeServiceBlocked("native_turn_candidate_changed")
         job_kind = DELEGATION_STEP_JOB_KIND
+    elif native_branch == "base" and origin_method in MEMORY_MUTATION_METHODS:
+        # #1064: the operator gate runs here, inside admission, and the branch
+        # installs its own current-row recheck in admit_job's insert writer.
+        from .memory_mutations import MEMORY_JOB_KIND, memory_admission
+        if (admission_authority_check is not None or extra_authority or goal_id is not None
+                or goal_revision is not None or deadline_at is not None):
+            raise NativeServiceBlocked("native_memory_admission_invalid")
+        candidate, admission_authority_check = memory_admission(operator, origin_method, candidate)
+        job_kind = MEMORY_JOB_KIND
     else:
         raise NativeServiceBlocked("native_branch_unsupported")
     job_id = "cordis-svc:" + _digest({"root": operator.session_id, "kind": job_kind, "key": idempotency_key})

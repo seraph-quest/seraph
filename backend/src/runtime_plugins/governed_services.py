@@ -50,6 +50,14 @@ _JSON_TYPES = {"string": str, "integer": int, "number": (int, float), "boolean":
 
 # ---------------------------------------------------------------- descriptors
 
+
+def _secret_bearing(tool) -> bool:
+    """A tool with a declared or secret-looking argument (the #1096 classifier)."""
+    from src.tools.sensitive_arguments import argument_sensitivity, looks_secret_bearing
+    sensitive, refusal = argument_sensitivity(tool)
+    inputs = getattr(tool, "inputs", None) or {}
+    return bool(sensitive) or refusal is not None or any(looks_secret_bearing(name) for name in inputs)
+
 def _effect_class(name: str) -> str:
     if name in READ_ONLY_CAPABILITIES:
         return "read_only"
@@ -87,6 +95,8 @@ def capability_descriptors() -> dict[str, dict]:
                 risk_level=metadata.get("risk_level", "low"), execution_boundaries=list(metadata.get("execution_boundaries", [])),
                 availability="ready", blocked_reason=None, execution=metadata.get("execution"))["version"]
             reason = ("vault_secret_tool_denied" if name in SECRET_TOOLS
+                      # #1096: this path checkpoints raw arguments, so a secret-bearing one is never governed here.
+                      else "sensitive_argument_denied" if _secret_bearing(tool)
                       else "native_tool_not_governed" if name not in _ADOPTED_CAPABILITIES
                       else "capability_requires_approval" if name not in READ_ONLY_CAPABILITIES else None)
         inputs = {key: {"type": str(spec.get("type", "any")), "nullable": bool(spec.get("nullable", False))}

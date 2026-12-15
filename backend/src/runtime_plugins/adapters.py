@@ -44,7 +44,7 @@ rule, so nothing new decides it:
   (``extensions.paired_edge``); a revoked or expired pairing leaves it
   inactive. Each request is still authenticated against that pairing.
 * ``screenshot_folder``: the effective ``seraph.scheduler.v1#screenshot_folder_ingest``
-  row (``SCREENSHOT_FOLDER_INGEST_ENABLED``, disable-only, ADR-036 §6). It is
+  row (disable-only, ADR-036 §6; ``SCREENSHOT_FOLDER_INGEST_ENABLED`` is retired, #1339). It is
   **on by default**, so this adapter's "consent" is a default-on toggle: it is
   inactive only once the operator turns it off.
 * ``telegram``: the Telegram pairing is ``active`` and its ``telegram_transit``
@@ -151,10 +151,9 @@ ADAPTERS: tuple[Adapter, ...] = (
             "Pair the native screen daemon from Settings (paired devices); a revoked or expired pairing stays "
             "inactive until you pair it again."),
     Adapter("screenshot_folder", OBSERVER_DOMAIN, "Screenshot-folder ingest and analysis",
-            "Screenshot-folder ingest is turned off (SCREENSHOT_FOLDER_INGEST_ENABLED or the "
-            "seraph.scheduler.v1#screenshot_folder_ingest patch row). Remove that row from "
-            "<workspace>/composition.patch.json, or SCREENSHOT_FOLDER_INGEST_ENABLED=false from the environment "
-            "file, whichever turned it off, and restart; a patch can only turn it off."),
+            "Screenshot-folder ingest is turned off by the seraph.scheduler.v1#screenshot_folder_ingest patch "
+            "row. Remove that row from <workspace>/composition.patch.json and restart; a patch can only turn it "
+            "off (SCREENSHOT_FOLDER_INGEST_ENABLED is retired, #1339)."),
     Adapter("telegram", CHANNELS_DOMAIN, "Telegram channel",
             "Pair Telegram and grant the telegram_transit consent from Settings (channels); a revoked pairing or "
             "consent stays inactive until you grant it again."),
@@ -281,9 +280,8 @@ async def _daemon_ingest_consent() -> Consent:
 
 
 async def _screenshot_folder_consent() -> Consent:
-    from config.settings import settings
     from .profiles import screenshot_folder_ingest_enabled
-    if screenshot_folder_ingest_enabled(settings.screenshot_folder_ingest_enabled):
+    if screenshot_folder_ingest_enabled():
         return Consent(True)
     return Consent(False, "adapter_consent_disabled")
 

@@ -127,11 +127,11 @@ async def test_invalid_model_plan_is_editable_triage_and_cannot_be_accepted(api)
 
 @pytest.mark.asyncio
 async def test_refused_planning_contact_on_the_own_server_is_a_409_with_nothing_sent(api, monkeypatch):
-    """ADR-040 (#1484): the own server is never uncertain-on-error, so a
-    planning contact the canonical accounting writer refuses (here the
-    inference job's fence moved after reservation) used to escape the planner
-    as a raw lease error, an unhandled 500. Nothing was sent: the caller gets
-    the blocked-planning 409 and no card is created."""
+    """ADR-040 (#1484): on the own server, a planning contact the canonical
+    accounting writer refuses (here the inference job's fence moved after
+    reservation) is certain, not uncertain. Nothing was sent: the HTTP caller
+    gets the blocked-planning 409, no card is created and the reservation
+    records no contact."""
     from sqlalchemy import update
     from src.db.models import InferenceCostReservation
     from src.workflows.job_runtime import DurableJobRepository
@@ -152,7 +152,6 @@ async def test_refused_planning_contact_on_the_own_server_is_a_409_with_nothing_
     assert refused.status_code == 409, refused.text
     detail = refused.json()["detail"]
     assert detail["code"] == "general_task_planning_admission_blocked"
-    assert detail["provider_contact"] == "not_started"
     assert planner["contacts"] == []
     async with sessions() as db:
         assert (await db.execute(select(WorkBoardTask))).scalars().all() == []

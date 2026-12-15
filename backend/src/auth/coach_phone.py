@@ -1,6 +1,8 @@
 """Non-browser, exact-purpose pairing authority for the private Coach client."""
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from ipaddress import ip_address, ip_network
 import hashlib
@@ -223,7 +225,7 @@ async def authenticate_coach_phone(pairing_id: str, credential: str) -> CoachPho
     )
 
 
-async def _recheck(db, proof: CoachPhoneProof, *, principal_id: str, session_id: str) -> AuthenticatedOperator:
+async def _recheck(db, proof: CoachPhoneProof, *, principal_id: str, session_id: str | None) -> AuthenticatedOperator:
     """The exact pairing generation, its vault credential, sign-in secret and owner are all current."""
     entry, state = _current(load_extension_state_payload(), proof.pairing_id)
     if (
@@ -241,7 +243,7 @@ async def _recheck(db, proof: CoachPhoneProof, *, principal_id: str, session_id:
         raise AuthFailure("coach_phone_pairing_revoked")
     _require_sign_in_unchanged(entry)
     current = await _owner(db, entry)
-    if current.session_id != session_id or current.principal.principal_id != principal_id:
+    if (session_id is not None and current.session_id != session_id) or current.principal.principal_id != principal_id:
         raise AuthFailure("coach_phone_owner_revoked")
     return current
 
@@ -276,19 +278,52 @@ def coach_phone_authority(operator) -> dict:
                             "credential_ref": proof.credential_ref, "vault_binding": proof.vault_binding}}
 
 
-async def current_coach_phone_authority(db, authority: dict, *, principal_id: str, session_id: str) -> AuthenticatedOperator:
-    """Recheck the phone proof a job's declared authority carries, in place of its login checks."""
+async def current_coach_phone_authority(
+    db, authority: dict, *, principal_id: str, session_id: str | None,
+) -> AuthenticatedOperator:
+    """Recheck the phone proof a job's declared authority carries, in place of its login checks.
+
+    ``session_id`` is the job's operator root when it records one; a phone
+    turn's inference job records only its principal, which names that root.
+    """
     raw = authority.get("coach_phone")
     if (
         not isinstance(raw, dict)
         or set(raw) != {"pairing_id", "generation", "credential_ref", "vault_binding"}
         or type(raw["generation"]) is not int
         or not all(isinstance(raw[key], str) and raw[key] for key in ("pairing_id", "credential_ref", "vault_binding"))
-        or authority.get("principal") != principal_id or authority.get("session_id") != session_id
+        or authority.get("principal") != principal_id
+        or (session_id is not None and authority.get("session_id") != session_id)
     ):
         raise AuthFailure("coach_phone_pairing_invalid")
     proof = CoachPhoneProof(raw["pairing_id"], raw["generation"], raw["credential_ref"], raw["vault_binding"])
     return await _recheck(db, proof, principal_id=principal_id, session_id=session_id)
+
+
+# The proof of the phone Coach turn whose model step is running, for the
+# inference job that model call admits (#1478). Set only from a
+# ``CoachPhoneOperator`` by the Coach model step; read where that job is admitted.
+_INFERENCE_PROOF: ContextVar[dict | None] = ContextVar("coach_phone_inference_proof", default=None)
+
+
+@contextmanager
+def coach_phone_inference(operator):
+    """Bind a phone turn's proof to the model call made inside this block."""
+    proof = coach_phone_authority(operator)
+    token = _INFERENCE_PROOF.set(
+        {"principal": operator.principal.principal_id, **proof} if proof else None)
+    try:
+        yield
+    finally:
+        _INFERENCE_PROOF.reset(token)
+
+
+def coach_phone_inference_authority(owner_id: str) -> dict:
+    """The phone proof for an inference job admitted for ``owner_id`` inside ``coach_phone_inference``."""
+    bound = _INFERENCE_PROOF.get()
+    if not bound or bound.get("principal") != owner_id:
+        return {}
+    return {"coach_phone": dict(bound["coach_phone"])}
 
 
 def _public(entry: dict) -> dict:

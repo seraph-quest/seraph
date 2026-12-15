@@ -148,12 +148,12 @@ async def test_paired_phone_runs_and_confirms_a_private_coach_turn(
                         json={"revision": listed.json()[0]["revision"]},
                     )
                     assert kept.status_code == 200 and kept.json()["confirmed"] == 1, kept.text
-                    # Every job of the phone turn (the turn and its sequencer steps) carries the proof.
+                    # Every job of the phone turn (the turn, its sequencer steps and its model call) carries the proof.
                     async with get_session() as db:
                         runs = (await db.execute(select(WorkflowRunState).where(
                             WorkflowRunState.owner_principal_id == operator.principal.principal_id))).scalars().all()
                     authorities = [json.loads(run.declared_authority_json or "{}") for run in runs
-                                   if run.run_identity.startswith(("cordis-turn:", "cordis-svc:"))]
+                                   if run.run_identity.startswith(("cordis-turn:", "cordis-svc:", "inference:"))]
                     assert authorities and all(
                         item.get("coach_phone", {}).get("pairing_id") == pair["pairing_id"] for item in authorities)
                     # A general route stays closed to the same pairing.

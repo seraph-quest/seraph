@@ -1205,7 +1205,7 @@ class InferenceAccountingRepositoryMixin:
                             # digest-covered authority, stands in for the paired login.
                             from src.auth.coach_phone import current_coach_phone_authority
                             await current_coach_phone_authority(db, authority, principal_id=row.owner_id,
-                                                                session_id=run.operator_session_id)
+                                                                session_id=run.operator_session_id or None)
                         else:
                             await authenticate_principal(row.owner_id, db=db)
                     now = datetime.now(timezone.utc).replace(tzinfo=None)

@@ -531,6 +531,7 @@ class DurableInferenceBrokerMixin:
                 job_id = "inference:" + hashlib.sha256(request.operation_id.encode()).hexdigest()[:40]
                 owner = "model-fabric:" + hashlib.sha256(request.operation_id.encode()).hexdigest()[:24]
                 owner_kind = "user" if request.owner_id.startswith("operator:") else "service"
+                from src.auth.coach_phone import coach_phone_inference_authority
                 spec = DurableJobSpec(
                     identity=DurableJobIdentity(job_id=job_id, owner_kind=owner_kind,
                         owner_principal_id=request.owner_id, job_kind="model_inference_ephemeral_v1",
@@ -541,7 +542,9 @@ class DurableInferenceBrokerMixin:
                     operator_session_id=request.session_id if task_binding else None,
                     goal_id=task_binding["group"].goal_id if task_binding else None,
                     goal_revision=task_binding["group"].goal_revision if task_binding else None,
-                    declared_authority={"principal": request.owner_id, **({"service_id": request.owner_id} if owner_kind == "service" else {})},
+                    declared_authority={"principal": request.owner_id, **({"service_id": request.owner_id} if owner_kind == "service" else {}),
+                                        # A phone Coach turn's pairing proof (#1478), digest-covered with the job.
+                                        **(coach_phone_inference_authority(request.owner_id) if owner_kind == "user" else {})},
                     service_id=request.owner_id if owner_kind == "service" else None,
                     deadline_at=datetime.fromtimestamp(request.deadline_at, timezone.utc),
                     resource_claims=("remote_inference",), max_attempts=1,
@@ -640,7 +643,18 @@ class DurableInferenceBrokerMixin:
                 if handle.request.runtime_path == "audio_transcription":
                     # #1179: a retired audio route can never adopt a result.
                     raise InferenceAccountingError("audio_route_retired")
-                operator = await authenticate_session(root_id, touch=False)
+                job = await handle.repository.get_job(handle.job_id) if handle.ephemeral else None
+                authority = (job or {}).get("declared_authority") or {}
+                if isinstance(authority, dict) and "coach_phone" in authority:
+                    # A phone Coach turn (#1478): the pairing proof sealed in the job stands in
+                    # for the paired login, which may have ended.
+                    from src.auth.coach_phone import current_coach_phone_authority
+                    from src.db.engine import get_session
+                    async with get_session() as db:
+                        operator = await current_coach_phone_authority(
+                            db, authority, principal_id=handle.request.owner_id, session_id=None)
+                else:
+                    operator = await authenticate_session(root_id, touch=False)
                 adoption_allowed = adoption_allowed and operator.principal.principal_id == handle.request.owner_id
         except Exception:
             adoption_allowed = False

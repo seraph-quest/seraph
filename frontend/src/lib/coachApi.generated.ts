@@ -194,26 +194,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/coach/journal/import-keel": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Import Keel
-         * @description Import one operator-selected stand-alone SQLite export.
-         */
-        post: operations["import_keel_api_coach_journal_import_keel_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/coach/journal/records": {
         parameters: {
             query?: never;
@@ -568,18 +548,6 @@ export interface components {
             privacy: "own_server" | "unverified";
             /** Reason */
             reason: string | null;
-        };
-        /** CoachImportReceipt */
-        CoachImportReceipt: {
-            /** Counts */
-            counts: {
-                [key: string]: number;
-            };
-            /**
-             * Disposition
-             * @enum {string}
-             */
-            disposition: "imported" | "already_imported";
         };
         /**
          * CoachMode
@@ -1436,39 +1404,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["CheckinAnswer"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    import_keel_api_coach_journal_import_keel_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/octet-stream": string;
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["CoachImportReceipt"];
                 };
             };
             /** @description Validation Error */

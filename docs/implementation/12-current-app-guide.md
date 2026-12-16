@@ -1531,33 +1531,15 @@ owner epoch in place. The readiness seam refuses access while off, during
 management-only startup, or if the reviewed plugin or canonical state provider
 is unavailable. See [ADR-041](./decisions/041-opt-in-bundles-and-coach-service.md).
 
-### Coach journal and Keel import (#1473)
+### Coach journal (#1473, #1598) {#coach-journal-1473}
 
 The selected Cordis Coach service attaches a retained Python journal provider.
 The HTTP routes project that service. The provider rechecks the exact owner
 epoch and current operator credential inside the canonical transaction at every
 read or effect. When Coach is off, the journal has no serving path. The
 canonical database and its ordinary backup and restore retain the journal.
-
-Import takes one standalone SQLite export. A raw WAL-mode database can omit
-rows that still live in its write-ahead log. Make an export with SQLite
-`VACUUM INTO` from a read-only source connection. Keep the export private.
-Send its bytes to the authenticated
-`POST /api/coach/journal/import-keel` endpoint as
-`application/octet-stream`. The response counts imported rows by kind. The
-same logical export replays as a no-op, leaving any later journal edits intact.
-The import refuses a different export for the same owner. It opens
-the input in memory and never writes to the Keel file.
-
-| Keel table | Canonical destination and field mapping |
-| --- | --- |
-| `threads` | Private thread retains `id`, `title`, the original messages JSON text, `created_at`, `updated_at`, `mode`, `about_record` and `deleted_at`. |
-| `records` | Private record retains `id`, `type`, `title`, `status`, the original data JSON text, `confirmed`, `thread_id`, `due_at`, `created_at`, `updated_at` and `deleted_at`. A `goal` is created through Goals with the same title, dates and projected status, with proactive execution off. Its original fields remain private import metadata on a link to that Goal. A deleted source Goal imports as abandoned. |
-| `principle_outcomes` | Private outcome retains `id`, `principle_id`, `worked`, `note`, `thread_id` and `created_at`. |
-| `practice` | Private practice retains `id`, `record_id`, `kind`, `note`, `thread_id` and `created_at`. |
-| `activity` | Private activity retains `id`, `exercise`, `day`, `at`, `record_id` and `thread_id`. |
-| `kv` | Private settings retain each `key` and original `value`, including rhythms, rest days, snoozes, check-in marks, weekly completion and the stored speech vocabulary. The vocabulary has no runtime use. |
-| `records_fts` | Derived search rows are rebuilt in the private Coach index from live journal records. |
+The standalone Keel SQLite import route (`POST /api/coach/journal/import-keel`)
+was removed (#1598); Coach stores and serves its journal natively in Seraph.
 
 A private full-text search takes its query in a POST body and returns only
 active records owned by the current operator. The journal keeps manual records,
@@ -1568,8 +1550,8 @@ kept. Calibration counts kept and reviewed decisions with a recorded
 confidence and outcome, and shows the score after ten such reviews.
 
 Trashing or discarding a record keeps it available for undo. Restore and
-permanent deletion apply only to the exact Trash revision. Restoring a deleted
-imported Goal uses the Goals service and refuses an independently changed Goal.
+permanent deletion apply only to the exact Trash revision. Restoring a linked
+Goal uses the Goals service and refuses an independently changed Goal.
 For an earlier login root, explicitly select the historical Goal in the
 ownership recovery flow and create fresh work. Supply that recovery receipt
 when restoring the journal link. The new current Goal receives the link, and
@@ -1606,7 +1588,7 @@ submits privately to the selected Coach provider. Cockpit search also includes
 matching Coach records while the bundle is active. Open a record to edit its
 current revision or record whether a kept principle helped. Record and
 conversation removal moves the entry to Trash and offers **Undo**. **Delete
-forever** and **Empty Trash** ask for confirmation. Restoring an imported Goal
+forever** and **Empty Trash** ask for confirmation. Restoring a linked Goal
 to a later login root uses the existing confirmed fresh-work journal ID.
 
 The conversation view reads the saved Coach transcript and uses its current
@@ -1627,7 +1609,7 @@ The cockpit's Coach request and response types come from one generated client
 ([#1519](https://github.com/seraph-quest/seraph/issues/1519)). Every
 `/api/coach/*` route declares its response model, any request body and the
 thread revision header in the backend OpenAPI export. A body route still reads
-and checks its own JSON or Keel file, with the same limits and error codes.
+and checks its own JSON body, with the same limits and error codes.
 `npm run generate:coach-contracts` in `frontend/` rewrites
 `coach.schema.json` and `coachApi.generated.ts`, so a contract change shows as
 a committed diff.
@@ -1647,16 +1629,16 @@ decision:
   journal already accepts each on an open record, and the cockpit uses those
   routes.
 - `save_goal` writes ordinary Seraph Goals through the Goals service (#1473).
-  Goal creation already exists in the cockpit's Goals surface and the Keel
-  import; conversation proposals confirm into the journal only.
+  Goal creation already exists in the cockpit's Goals surface; conversation
+  proposals confirm into the journal only.
 - `log_exercise` and `set_rhythm` are not journal records. The cockpit already
   logs a completed exercise with the operator's explicit **I did it** action,
   and the journal already accepts rhythm through `PUT /api/coach/journal/rhythm`.
 - `search_records` is a read tool: one coach turn makes exactly one governed
   model call, with no tool-result loop. Journal search is already offered to
   the operator through the cockpit's journal search and ⌘K palette.
-- `complete_weekly_review` has no Seraph surface to wire to; Keel's weekly-done
-  flag imports as inert metadata.
+- `complete_weekly_review` has no Seraph surface to wire to. Offering it would
+  invent a new weekly-completion surface instead of wiring an existing one.
 
 The reply is trimmed after arrival, not while streaming. A coach turn is one
 bounded, non-streaming model call: the whole reply arrives first, the reply
@@ -1709,7 +1691,7 @@ confirmed principle that was rehearsed least recently, favoring principles
 used more often when equally recent. If none is eligible, it offers the
 latest kept self-image. To mark a check-in answered, send an authenticated
 `POST /api/coach/journal/checkins/{kind}/answer`. An evening answer before
-04:00 belongs to the previous day, including an answer imported from Keel.
+04:00 belongs to the previous day.
 The same day can be marked answered more than once without duplicating
 activity. Coach reminders use their own preferences and stay separate from
 the existing daily briefing, evening review and weekly review.

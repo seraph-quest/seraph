@@ -10,7 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
 
 from src.coach.checkins import CheckinKind
 from src.coach.evidence import TurnWorkEvidence
-from src.coach.keel_import import KeelPractice, KeelPrincipleOutcome, KeelRecord, KeelThread
+from src.coach.journal_models import KeelPractice, KeelPrincipleOutcome, KeelRecord, KeelThread
 
 
 JournalRecordKind = Literal["pain", "issue", "principle", "decision", "self_image", "win"]

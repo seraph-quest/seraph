@@ -18,7 +18,7 @@ from tests.cordis_research import needs_cordis, research_host
 from tests.support.accounting import accounting_db  # noqa:F401
 from tests.support.application import serving_app
 from tests.support.brokers import use_inference_broker
-from tests.test_coach_keel_import import coach_owners  # noqa:F401
+from tests.test_coach_journal import coach_owners  # noqa:F401
 from tests.test_own_server_text_slot import OwnServer, no_real_network  # noqa:F401
 from tests.test_own_server_verticals import own_server_text_slot
 

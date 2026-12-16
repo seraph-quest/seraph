@@ -2,20 +2,17 @@
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import hmac
 import json
 import re
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from uuid import uuid4
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
-from threading import Event
 from typing import Literal, get_args
 
-from pydantic import BaseModel, ConfigDict
 from sqlalchemy import delete, func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased, load_only
@@ -43,21 +40,19 @@ from src.coach.journal_contracts import (
     CheckinAnswer, CheckinPreferences, CoachExercise, CoachMorningFocus, JournalRecordKind, ManualExerciseInput, PracticeInput, PrincipleOutcomeInput, RecordHistory, RecordInput,
     RecordUpdate, RecordView, RhythmRule, RhythmSettings, RhythmState, ThreadSummary, ThreadView,
 )
-from src.coach.keel_import import (
-    KeelActivity, KeelImportInputError, KeelPractice, KeelPrincipleOutcome, KeelRecord,
-    KeelSnapshot, KeelThread, decode_keel_file,
+from src.coach.journal_models import (
+    KeelActivity, KeelPractice, KeelPrincipleOutcome, KeelRecord, KeelThread,
 )
-from src.db.coach_models import CoachJournalItem, CoachKeelImport
+from src.db.coach_models import CoachJournalItem
 from src.db.engine import get_session
 from src.db.models import AuditEvent, OperatorIdentity
-from src.goals.contracts import CoachGoalRestoreGrant, CoachGoalWriteGrant, CoachImportedGoal
+from src.goals.contracts import CoachGoalRestoreGrant
 from src.goals.repository import goal_repository
 from src.runtime_plugins.capability_seams import SeamActivation
 from src.runtime_plugins.coach_seam import coach_seam, require_current
 from src.runtime_plugins.lifecycle import LifecycleBlocked, assert_tick_fence, current_tick
 from src.runtime_plugins.ownership import SCHEDULER_DOMAIN
 from src.security.trust_contract import AuthorityGrant, PrincipalType
-from src.utils.background import track_task
 from src.utils.clock import get_clock
 
 class CoachJournalAccessDenied(PermissionError):
@@ -66,13 +61,6 @@ class CoachJournalAccessDenied(PermissionError):
 
 class CoachImportConflict(ValueError):
     pass
-
-
-class CoachImportReceipt(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    disposition: Literal["imported", "already_imported"]
-    counts: dict[str, int]
 
 
 async def _current_owner(db: AsyncSession, operator: AuthenticatedOperator) -> str:
@@ -132,98 +120,6 @@ class CoachJournalProvider:
         coach_seam.require()
         if not coach_seam.owns_journal(self):
             raise CoachImportConflict("coach_owner_changed")
-
-    async def import_keel_file(self, operator: AuthenticatedOperator, payload: bytes) -> CoachImportReceipt:
-        self._require_active()
-        # This is read-only CPU work. A cancelled request never reaches a
-        # canonical writer after the private snapshot has been parsed.
-        cancellation = Event()
-        worker = track_task(
-            asyncio.to_thread(decode_keel_file, payload, cancelled=cancellation.is_set),
-            name="coach_keel_decode",
-        )
-        try:
-            snapshot = await asyncio.shield(worker)
-        except asyncio.CancelledError:
-            cancellation.set()
-            with suppress(KeelImportInputError):
-                await worker
-            raise
-        return await self.import_keel_snapshot(operator, snapshot)
-
-    async def import_keel_snapshot(
-        self,
-        operator: AuthenticatedOperator,
-        snapshot: KeelSnapshot,
-    ) -> CoachImportReceipt:
-        """Import one reviewed snapshot atomically, through Coach and the Goals owner."""
-        self._require_active()
-        fingerprint = snapshot.fingerprint()
-        counts = snapshot.import_counts()
-        async with get_session() as db:
-            # Owner, credential, existing receipt and effects share the same writer.
-            # Taking it before checks serializes against revocation and cutover.
-            await db.execute(text("BEGIN IMMEDIATE"))
-            activation = await require_current(db)
-            owner = await _current_owner(db, operator)
-            original = await db.get(CoachKeelImport, owner)
-            if original is not None:
-                if original.source_fingerprint != fingerprint:
-                    raise CoachImportConflict("coach_keel_different_source_already_imported")
-                return CoachImportReceipt(
-                    disposition="already_imported",
-                    counts=json.loads(original.counts_json),
-                )
-
-            goals = tuple(
-                CoachImportedGoal(
-                    source_id=row.id,
-                    title=row.title,
-                    status="abandoned" if row.deleted_at is not None else "completed" if row.status == "done" else "active",
-                    due_at=row.due_at,
-                    created_at=row.created_at,
-                    updated_at=row.updated_at,
-                )
-                for row in snapshot.records if row.type == "goal"
-            )
-            goal_links = await goal_repository.import_coach_goals(db, operator, CoachGoalWriteGrant(
-                owner_identity_id=owner,
-                principal_id=operator.principal.principal_id,
-                operator_session_id=operator.session_id,
-                goals=goals,
-            )) if goals else {}
-
-            for collection in ("threads", "records", "principle_outcomes", "practice", "activity", "kv"):
-                for row in getattr(snapshot, collection):
-                    item_key = row.key if collection == "kv" else row.id
-                    goal_id = goal_links.get(item_key) if collection == "records" else None
-                    db.add(CoachJournalItem(
-                        owner_identity_id=owner,
-                        collection="goal_import_links" if goal_id else collection,
-                        item_key=item_key,
-                        document_json=row.model_dump_json(),
-                        deleted_at=getattr(row, "deleted_at", None),
-                        goal_id=goal_id,
-                        goal_revision=1 if goal_id else None,
-                    ))
-
-            db.add(CoachKeelImport(
-                owner_identity_id=owner,
-                source_fingerprint=fingerprint,
-                counts_json=json.dumps(counts),
-            ))
-            db.add(AuditEvent(
-                actor=operator.principal.principal_id,
-                event_type="coach_keel_imported",
-                summary="Imported the operator's Keel journal",
-                details_json=json.dumps({"counts": counts}),
-            ))
-            await db.flush()
-            # The in-process seam can drain while the owner row is writer-fenced.
-            self._require_active()
-            if await require_current(db) != activation:
-                raise CoachImportConflict("coach_owner_changed")
-            return CoachImportReceipt(disposition="imported", counts=counts)
 
 
     async def read_record(
@@ -1420,7 +1316,7 @@ def _journal_zone() -> ZoneInfo:
 
 
 async def _current_rhythm(db: AsyncSession, owner: str, current: CoachJournalItem | None) -> RhythmState:
-    from src.coach.keel_import import KeelSetting
+    from src.coach.journal_models import KeelSetting
 
     if current is not None:
         return RhythmState.model_validate_json(current.document_json)

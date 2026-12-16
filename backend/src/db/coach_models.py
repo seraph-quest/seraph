@@ -22,6 +22,8 @@ class CoachJournalItem(SQLModel, table=True):
 
 
 class CoachKeelImport(SQLModel, table=True):
+    """Historical table from the retired Keel SQLite import; kept inert for additive schema parity."""
+
     __tablename__ = "coach_keel_imports"
 
     owner_identity_id: str = Field(primary_key=True, foreign_key="operator_identities.id")

@@ -82,11 +82,11 @@ rest of its changes.
   The bundle defaults to off. The composition dump shows selection and readiness.
   See [the guide](./12-current-app-guide.md#optional-coach-bundle-1471) for the operator
   patch row and restart path.
-- **Private Coach journal ([#1473](https://github.com/seraph-quest/seraph/issues/1473)).**
-  The selected bundle can import a standalone Keel database export. The
-  journal keeps records, practice and rhythm in canonical state and makes them
-  available through authenticated Coach routes. See
-  [Coach journal and Keel import](./12-current-app-guide.md#coach-journal-and-keel-import-1473).
+- **Private Coach journal ([#1473](https://github.com/seraph-quest/seraph/issues/1473), [#1598](https://github.com/seraph-quest/seraph/issues/1598)).**
+  The selected bundle keeps Coach records, practice, outcomes and rhythm in
+  canonical state and serves them through authenticated Coach routes (Keel
+  SQLite import was removed before release in #1598). See
+  [Coach journal](./12-current-app-guide.md#coach-journal-1473).
 
 - **Coach in the cockpit ([#1475](https://github.com/seraph-quest/seraph/issues/1475)).**
   The active Coach bundle adds a private journal, conversation view, review

@@ -14,7 +14,7 @@ from src.extensions.paired_edge import create_pairing
 from src.extensions.state import load_extension_state_payload
 from src.runtime_plugins.coach_seam import coach_seam
 from tests.support.application import serving_app
-from tests.test_coach_keel_import import coach_owners
+from tests.test_coach_journal import coach_owners
 
 
 # These ASGI tests never launch agent processes. Exercise unpatched sandbox

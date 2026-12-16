@@ -26,7 +26,7 @@ from src.db.models import (
     StrategyDelta,
     WorkflowRunState,
 )
-from src.goals.contracts import CoachGoalRestoreGrant, CoachGoalWriteGrant, GoalAdmissionBudget, GoalSuccessCriterion
+from src.goals.contracts import CoachGoalRestoreGrant, GoalAdmissionBudget, GoalSuccessCriterion
 
 logger = logging.getLogger(__name__)
 
@@ -247,7 +247,7 @@ class GoalRepository:
 
     async def _require_coach_goals(
         self, db: AsyncSession, operator: AuthenticatedOperator,
-        grant: CoachGoalWriteGrant | CoachGoalRestoreGrant,
+        grant: CoachGoalRestoreGrant,
     ) -> None:
         from src.auth.ownership import require_current_operator_identity
         from src.runtime_plugins.ownership import inventory
@@ -267,37 +267,6 @@ class GoalRepository:
             or AuthorityGrant.CAPABILITY_EXECUTE not in operator.principal.grants
         ):
             raise GoalOwnershipConflict("coach_goal_write_grant_not_current")
-
-    async def import_coach_goals(
-        self, db: AsyncSession, operator: AuthenticatedOperator, grant: CoachGoalWriteGrant,
-    ) -> dict[str, str]:
-        """Write only the exact Goal batch authorized for this local Coach import."""
-        await self._require_coach_goals(db, operator, grant)
-        epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
-
-        def from_milliseconds(value: int) -> datetime:
-            try:
-                return epoch + timedelta(milliseconds=value)
-            except OverflowError:
-                raise GoalOwnershipConflict("coach_keel_goal_timestamp_invalid") from None
-
-        links = {}
-        for source in grant.goals:
-            if source.source_id in links:
-                raise GoalOwnershipConflict("coach_goal_write_grant_duplicate")
-            due_date = from_milliseconds(source.due_at) if source.due_at is not None else None
-            goal = await self.create(
-                title=source.title,
-                due_date=due_date,
-                owner_principal_id=grant.principal_id,
-                owner_session_id=grant.operator_session_id,
-                db=db,
-            )
-            goal.status = source.status
-            goal.created_at = from_milliseconds(source.created_at)
-            goal.updated_at = from_milliseconds(source.updated_at)
-            links[source.source_id] = goal.id
-        return links
 
     async def restore_coach_goal(
         self, db: AsyncSession, operator: AuthenticatedOperator, grant: CoachGoalRestoreGrant,

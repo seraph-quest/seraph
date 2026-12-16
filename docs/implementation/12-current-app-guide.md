@@ -8090,7 +8090,13 @@ returns `analysis_available: false`), `/image` and `/provider-output` return
 `source_missing` and leaves digests and reports. `GET
 /api/settings/artifact-storage` reports `screenshot_folder.capture_store`
 (bytes, file count, cap, retention), shown read-only in the cockpit as
-"Stored captures". Existing archive files are removed only by these rules.
+"Stored captures". Existing archive files are removed only by these rules, and
+by `delete_after_analysis` (default on, configurable in **Settings → Automation →
+Screenshot folder** as **Remove screenshots after analysis**, #1599), which
+unlinks non-symlink image files inside the screenshot folder after semantic
+analysis succeeds (and deletes suppressed duplicate copies during folder scans)
+while retaining failed/blocked images and leaving stored `ScreenObservation`
+analysis, digests, and end-of-day reports intact.
 
 **Daemon context post ([#1248](https://github.com/seraph-quest/seraph/issues/1248), Partial):**
 the daemon's window-context post `POST /api/observer/context` uses the same

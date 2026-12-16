@@ -85,6 +85,7 @@ class ScreenAnalysisSettingsRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     enabled: bool | None = None
+    delete_after_analysis: bool | None = None
     provider: str | None = None
     model: str | None = None
     # The legacy capture fields (LEGACY_CAPTURE_SETTINGS_FIELDS) are not
@@ -1097,6 +1098,8 @@ async def set_screen_analysis_settings(body: ScreenAnalysisSettingsRequest):
         _raise_screen_analysis_settings_unreadable()
     if body.enabled is not None:
         payload["enabled"] = body.enabled
+    if body.delete_after_analysis is not None:
+        payload["delete_after_analysis"] = body.delete_after_analysis
     if body.provider is not None:
         from src.model_fabric.retirement import OPENROUTER_RETIRED_REASON
         from src.observer.screen_analysis_settings import selectable_screen_analysis_providers
@@ -1326,15 +1329,20 @@ async def get_artifact_storage_settings():
             else "configuration_required"
         ),
     }
+    effective_delete = not bool(screen_analysis.get("settings_unreadable")) and bool(
+        screen_analysis.get("delete_after_analysis", False)
+    )
     return {
         "inference": inference_policy,
         "screen": {
             "analysis_enabled": screen_analysis["enabled"],
+            "delete_after_analysis": effective_delete,
             "provider": screen_analysis["provider"],
             "model": screen_analysis["model"],
         },
         "screenshot_folder": {
             "enabled": True,
+            "delete_after_analysis": effective_delete,
             "provider": "screenshot_folder",
             "path": str(screenshot_folder),
             "path_source": screenshot_folder_source,

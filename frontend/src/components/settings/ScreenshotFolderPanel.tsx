@@ -289,6 +289,29 @@ export function ScreenshotFolderPanel({ storage }: { storage: ArtifactStorageSta
                     {boolLabel(settings.screen.analysis_enabled)}
                   </button>
                 </div>
+                <div className="flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="text-[10px] text-retro-text">Remove screenshots after analysis</div>
+                    <div className="text-[9px] text-retro-text/40 truncate">
+                      deletes raw images after analysis is saved; failed or blocked files stay
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    aria-label="Remove screenshots after analysis"
+                    disabled={saving}
+                    onClick={() => void updateScreenAnalysis({
+                      delete_after_analysis: !(settings.screen.delete_after_analysis ?? screenshotFolderSource.delete_after_analysis ?? true),
+                    })}
+                    className={`border px-2 py-1 text-[9px] uppercase tracking-wider ${
+                      (settings.screen.delete_after_analysis ?? screenshotFolderSource.delete_after_analysis ?? true)
+                        ? "border-green-400 text-green-400"
+                        : "border-retro-text/20 text-retro-text/40"
+                    }`}
+                  >
+                    {boolLabel(settings.screen.delete_after_analysis ?? screenshotFolderSource.delete_after_analysis ?? true)}
+                  </button>
+                </div>
                 <div className="grid grid-cols-[92px_minmax(0,1fr)] gap-2 text-[9px]">
                   <div className="text-retro-text/30 uppercase tracking-wider">Provider</div>
                   <select

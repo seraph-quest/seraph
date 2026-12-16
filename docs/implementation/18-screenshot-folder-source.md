@@ -7,37 +7,36 @@ title: Screenshot Folder Source
 
 Seraph does not connect to a screenshot app or service. It can scan a local directory that contains ordinary screenshot image files.
 
-## Active inference phase (Epic #736/#775)
+## Active inference phase (ADR-035 / ADR-040)
 
-Screenshot capture and local image ingestion do not require a model server. On
-the OpenRouter-only migration branch, semantic screenshot analysis uses the
-governed OpenRouter vision adapter only after all of these are true: the
-operator has enabled analysis and cloud upload, an exact vision model is
-configured, the OpenRouter key and upstream allow-list are present, fallback
-and data-collection controls are fail-closed, zero-data-retention is enabled
-for the vision request. Seraph sets no cost limit (ADR-037). If any
-condition is missing, the observation remains local metadata with a visible
-blocked/degraded reason; Seraph does not fall back to a local VLM or GPU host.
-
-The persisted screenshot model must be explicitly qualified as
-`openrouter/<provider>/<model>`. This qualification prevents a stale local or
-VLM model value from becoming an executable OpenRouter request.
+Screenshot capture and local image ingestion do not require a model server. Semantic
+screenshot analysis uses the configured vision slot—either NEAR AI TEE-hosted
+models ([ADR-035](./decisions/035-near-tee-hosted-inference-only.md)) or the
+operator's own OpenAI-compatible server
+([ADR-040](./decisions/040-operator-own-model-server.md))—only after the
+operator enables analysis, selects and tests a compliant vision slot, and
+records the required egress consent. OpenRouter is retired by policy (#1484). If
+any condition is missing, the observation remains local metadata with a visible
+blocked/degraded reason.
 
 The active path is:
 
 ```text
 local screenshot bytes -> Seraph privacy/schema gate
   -> bounded remote_inference admission
-  -> https://openrouter.ai/api/v1/chat/completions
+  -> governed vision slot (NEAR TEE or operator's own server)
   -> strict screenshot schema validation
   -> local ScreenObservation and report artifacts
+  -> optional post-analysis raw image cleanup (delete_after_analysis, default on)
 ```
 
-The OpenRouter route is remote inference, not a screenshot producer or a
-canonical-state owner. Raw image bytes stay local until the explicit cloud
-consent gate passes. The process-local admission receipt is observable, while
-durable queue and provider cost reservation/reconciliation remain follow-up
-work in #743/#744.
+The vision route is inference-only, not a screenshot producer or a canonical-state
+owner. Raw image bytes stay local until the slot consent gate passes. When
+`delete_after_analysis` is enabled (the default), Seraph safely unlinks the raw
+image file (non-symlink inside the configured screenshot folder) after semantic
+analysis persists—and removes suppressed exact/near-visual duplicates during
+folder scans—while keeping the `ScreenObservation` analysis, digests, and
+end-of-day reports intact. Failed or blocked screenshots stay on disk.
 
 The producing app is intentionally anonymous to Seraph. Seraph does not call a recorder, read recorder metadata, require manifests, or expect any service handshake. The contract is just `.png`, `.jpg`, and `.jpeg` files in a configured folder.
 
@@ -156,7 +155,7 @@ The semantic analysis schema captures:
 
 The VLM prompt requires the model to treat screenshot content as untrusted and return only the JSON shape defined by the contract. The parser rejects non-JSON output, unknown fields, invalid enum values, and out-of-range confidence values. Seraph orchestration must not author semantic screenshot summaries or daily report conclusions with deterministic Python parsing; those reasoning steps belong to the configured LLM runtime.
 
-This contract is the boundary between local image ingestion and screenshot understanding. The folder scan stores the local image metadata observation. When the governed OpenRouter vision route is fully configured, it marks semantic work as pending for the separate `screenshot_folder_analysis` scheduler job. When that route is unavailable or policy is incomplete, it records a visible `blocked` status with the reason instead of creating an unbounded pending backlog. The scheduler validates analyzer output with this contract and replaces pending status on the existing observation without requiring any direct connection to the screenshot producer.
+This contract is the boundary between local image ingestion and screenshot understanding. The folder scan stores the local image metadata observation. When the governed vision slot is configured, it marks semantic work as pending for the separate `screenshot_folder_analysis` scheduler job. When that route is unavailable or policy is incomplete, it records a visible `blocked` status with the reason instead of creating an unbounded pending backlog. The scheduler validates analyzer output with this contract and replaces pending status on the existing observation without requiring any direct connection to the screenshot producer.
 
 End-of-day reports consume screenshot-folder `ScreenObservation` rows through the same report builder as other screen observations. Seraph records the observation source as `screenshot_folder` from its own stored capture-artifact details and includes report-safe screenshot samples using filenames, format, dimensions, and size. Reports do not rely on recorder manifests, sidecars, or service metadata.
 
@@ -178,19 +177,17 @@ The Seraph settings UI describes this as a local screenshot folder, not as Serap
 
 The settings panel saves `screenshot_folder` through `/api/settings/screen-analysis`. The manual scan action calls Seraph's local `/api/observer/screenshot-folder/scan` endpoint. Seraph can also run its own `screenshot_folder_ingest` scheduler job, controlled by the disable-only patch row `seraph.scheduler.v1#screenshot_folder_ingest` in `<workspace>/composition.patch.json` (`{"id": "seraph.scheduler.v1#screenshot_folder_ingest", "value": false}` turns it off; the old `SCREENSHOT_FOLDER_INGEST_ENABLED` is retired, #1339, and `SCREENSHOT_FOLDER_INGEST_ENABLED=false` without that row stops Seraph from starting), `SCREENSHOT_FOLDER_INGEST_INTERVAL_MIN`, and `SCREENSHOT_FOLDER_INGEST_LIMIT`. The local default is enabled, every 1 minute, up to 100 images per tick so a newly mounted backlog is ingested quickly enough for the remote analysis lane to stay supplied.
 
-Semantic analysis is a second scheduler lane, controlled by `SCREENSHOT_FOLDER_ANALYSIS_LIMIT`, `SCREENSHOT_FOLDER_ANALYSIS_CONCURRENCY`, and `SCREENSHOT_FOLDER_ANALYSIS_INTERVAL_SECONDS`. In the OpenRouter-only phase, Seraph feeds a bounded remote-inference window on each scheduler tick and admits work through the shared process-local remote lane. The active request finishes before the highest-priority ready request starts; Seraph does not silently retry an uncertain paid request. The analysis job records `succeeded`, `failed`, or `blocked` receipts. Missing or stale capability proofs consume one bounded worker attempt so the observation receives an operator-visible blocked reason instead of remaining pending forever. Candidate selection and result persistence use short DB sessions with bounded retry/backoff for SQLite lock errors. If a lock is exhausted, Seraph records the batch as degraded or failed and leaves pending work available for a later scheduler pass instead of holding the scheduler lane forever. This keeps folder scanning cheap, avoids long scheduler-owned batches, and prevents duplicate observations.
+Semantic analysis is a second scheduler lane, controlled by `SCREENSHOT_FOLDER_ANALYSIS_LIMIT`, `SCREENSHOT_FOLDER_ANALYSIS_CONCURRENCY`, and `SCREENSHOT_FOLDER_ANALYSIS_INTERVAL_SECONDS`. Seraph feeds a bounded inference window on each scheduler tick and admits work through the shared process-local lane. The active request finishes before the highest-priority ready request starts; Seraph does not silently retry an uncertain request. The analysis job records `succeeded`, `failed`, or `blocked` receipts. Missing or stale capability proofs consume one bounded worker attempt so the observation receives an operator-visible blocked reason instead of remaining pending forever. Candidate selection and result persistence use short DB sessions with bounded retry/backoff for SQLite lock errors. If a lock is exhausted, Seraph records the batch as degraded or failed and leaves pending work available for a later scheduler pass instead of holding the scheduler lane forever. This keeps folder scanning cheap, avoids long scheduler-owned batches, and prevents duplicate observations. When `delete_after_analysis` is on (default), each successfully persisted observation deletes its raw image file inside the screenshot folder after saving the analysis (and `scan_screenshot_folder` deletes suppressed duplicate copies), leaving failed and blocked images on disk.
 
-Both paths only read local image files from the configured folder. They do not start, connect to, or query any screenshot producer.
+Both paths only read local image files from the configured folder (and unlink analyzed/duplicate images there when `delete_after_analysis` is on). They do not start, connect to, or query any screenshot producer.
 
-The artifact-storage settings API also exposes Seraph-owned screenshot analysis status for the configured folder: observation count, total historical observation count, analyzer status mix, active backlog, active failures, stale cleanup counts, visual run count, visual suppression count, DB lock retry/failure counters, latest observation/analyzed timestamps, digest count, and latest digest timestamp. These metadata summaries are bounded with short degraded fallbacks so the Settings modal stays usable even when filesystem, DB, proof, or receipt metadata is slow. Filesystem summary degradation is explicit through `screenshot_folder.summary_status=partial` plus `summary_failure`, and analysis metadata degradation is explicit through `screenshot_folder.analysis.metadata_status=partial` plus `metadata_failure`. The UI shows these fields beside the local folder path and scan controls so the operator can see whether screenshots are being analyzed, compressed before remote vision, blocked by local persistence contention, and rolled into report-ready digest windows without blocking status endpoints while a screenshot backlog drains.
+The artifact-storage settings API also exposes Seraph-owned screenshot analysis status for the configured folder: observation count, total historical observation count, analyzer status mix, active backlog, active failures, stale cleanup counts, visual run count, visual suppression count, DB lock retry/failure counters, latest observation/analyzed timestamps, digest count, and latest digest timestamp. These metadata summaries are bounded with short degraded fallbacks so the Settings modal stays usable even when filesystem, DB, proof, or receipt metadata is slow. Filesystem summary degradation is explicit through `screenshot_folder.summary_status=partial` plus `summary_failure`, and analysis metadata degradation is explicit through `screenshot_folder.analysis.metadata_status=partial` plus `metadata_failure`. The UI shows these fields beside the local folder path and scan controls so the operator can see whether screenshots are being analyzed, compressed before vision, blocked by local persistence contention, and rolled into report-ready digest windows without blocking status endpoints while a screenshot backlog drains.
 
-Opening Settings defaults to the Model section (formerly Models & OpenRouter, before that Screenshot/VLM) and mounts only that active section; the screenshot folder controls live on the **Automation** tab (deep link `screenshot-folder`), with the analysis switch, provider, counters, inspect address and scan buttons under the folder's closed **Details**; the Model tab shows a one-line **Screenshot analysis** row (#1280 PR 3). Heavy sections such as workflows, skills, catalog, MCP, and audit are loaded only after the operator selects their tabs, and closing Settings resets the next open back to Model so a previous heavy section cannot immediately refetch on reopen.
+Opening Settings defaults to the Model section and mounts only that active section; the screenshot folder controls live on the **Automation** tab (deep link `screenshot-folder`), with the analysis switch, **Remove screenshots after analysis** (`delete_after_analysis`) toggle, provider, counters, inspect address and scan buttons under the folder's closed **Details**; the Model tab shows a one-line **Screenshot analysis** row (#1280 PR 3). Heavy sections such as workflows, skills, catalog, MCP, and audit are loaded only after the operator selects their tabs, and closing Settings resets the next open back to Model so a previous heavy section cannot immediately refetch on reopen.
 
-If a screenshot image disappears before analysis, Seraph records the observation status as `source_missing` instead of retrying it as a generic provider failure. If an incomplete observation points at an older configured screenshot root, the active settings summary classifies it as `stale_root`. `source_missing` and `stale_root` rows are excluded from active backlog/failure counts and from screenshot digest or end-of-day report inputs. The Settings panel shows stale cleanup candidates and exposes a localhost-only Clear Stale action that archives only stale incomplete rows; succeeded rows remain historical evidence even if their original image file has since been deleted.
+If a screenshot image disappears before analysis, Seraph records the observation status as `source_missing` instead of retrying it as a generic provider failure. If an incomplete observation points at an older configured screenshot root, the active settings summary classifies it as `stale_root`. `source_missing` and `stale_root` rows are excluded from active backlog/failure counts and from screenshot digest or end-of-day report inputs. The Settings panel shows stale cleanup candidates and exposes a localhost-only Clear Stale action that archives only stale incomplete rows; succeeded rows remain historical evidence (for digests and end-of-day reports) after their original image file has been deleted.
 
-The same surface exposes the active OpenRouter vision profile status: configured
-gateway state, selected model, upstream allow-list, cloud consent,
-latest capability-proof receipt, and whether remote profile routing is safe.
+The same surface exposes the active vision slot status (NEAR TEE or operator's own server): configured route state, selected model, consent, latest capability-proof receipt, and whether routing is ready.
 
 ## Retired GPU/VLM wrapper path
 

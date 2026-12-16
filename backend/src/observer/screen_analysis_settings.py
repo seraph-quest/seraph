@@ -182,6 +182,7 @@ def read_screen_analysis_settings() -> dict[str, object]:
                 "max_daily_captures",
                 "archive_retention_days",
                 "archive_max_mb",
+                "delete_after_analysis",
                 "screenshot_folder",
                 "screenshot_folder_source",
             ):
@@ -204,6 +205,12 @@ def read_screen_analysis_settings() -> dict[str, object]:
     selected_near = provider in SLOT_SCREEN_ANALYSIS_PROVIDERS
     payload["provider"] = provider
     payload["enabled"] = bool(payload.get("enabled"))
+    raw_delete_after_analysis = payload.get("delete_after_analysis", True)
+    payload["delete_after_analysis"] = (
+        False
+        if payload["settings_unreadable"]
+        else (raw_delete_after_analysis if isinstance(raw_delete_after_analysis, bool) else False)
+    )
     payload["preserve_captures"] = bool(payload.get("preserve_captures"))
     payload["model"] = normalize_openrouter_model_identifier(payload.get("model"))
     v2, route = _saved_vision_route()
@@ -348,6 +355,18 @@ def effective_screen_analysis_enabled() -> bool:
     return bool(read_screen_analysis_settings().get("enabled"))
 
 
+def effective_delete_after_analysis() -> bool:
+    """Return whether raw screenshot files are removed after analysis succeeds.
+
+    If ``screen-analysis-settings.json`` is unreadable, fail safe to ``False``
+    so destructive file deletion never acts on an unreadable settings file.
+    """
+    current = read_screen_analysis_settings()
+    if current.get("settings_unreadable"):
+        return False
+    return bool(current.get("delete_after_analysis", True))
+
+
 def effective_screen_analysis_model() -> str:
     """Return the model label Seraph should send/report for screenshot semantic analysis."""
     current = read_screen_analysis_settings()
@@ -375,6 +394,7 @@ def _default_screen_analysis_settings() -> dict[str, object]:
     env_screenshot_folder = os.environ.get(SCREENSHOT_FOLDER_ENV, "").strip()
     payload: dict[str, object] = {
         "enabled": _env_enabled("SERAPH_SCREEN_ANALYSIS_ENABLED", True),
+        "delete_after_analysis": True,
         "provider": provider,
         "model": model,
         "preserve_captures": _env_enabled("SERAPH_PRESERVE_SCREEN_CAPTURES", True),

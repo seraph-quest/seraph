@@ -1,5 +1,5 @@
 {
-  "description": "Per-file test-determinism hazard counts for scripts/check_test_determinism.py (#1218). Counts may only go down: lower them with --update after removing a hazard. The only exemption is @pytest.mark.realtime(reason=...).",
+  "description": "Per-file test-determinism hazard counts for scripts/check_test_determinism.py (#1218). Counts may only go down: lower them with --update after removing a hazard. The only exemption is @pytest.mark.realtime(reason=...). The scan covers backend/tests and the conftest.py files pytest loads outside it, starting at backend/ (#1587).",
   "categories": [
     "sleep",
     "clock-compare",
@@ -11,6 +11,9 @@
     "realtime"
   ],
   "files": {
+    "backend/conftest.py": {
+      "environ-assign": 8
+    },
     "backend/tests/conftest.py": {
       "environ-assign": 3
     },

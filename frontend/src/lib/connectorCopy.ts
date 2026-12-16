@@ -249,9 +249,10 @@ export const MCP_TAKE_OVER =
 /** Plain lines for tools left off the card; empty when none were. */
 export function mcpLeftOffLines(card: McpCard): string[] {
   const lines: string[] = [];
-  const { name_collisions: collided, unshowable } = card.left_off ?? { name_collisions: 0, unshowable: 0 };
+  const { name_collisions: collided, unshowable, look_alike } = card.left_off ?? { name_collisions: 0, unshowable: 0, look_alike: 0 };
   const tools = (count: number) => `${count} ${count === 1 ? "tool" : "tools"}`;
   if (collided) lines.push(`${tools(collided)} left off because their names collide. ${card.card_managed ? "They can't be allowed." : "They are still available until you choose tools here."}`);
   if (unshowable) lines.push(`${tools(unshowable)} left off because their names can't be shown plainly. ${card.card_managed ? "They can't be allowed." : "They are still available until you choose tools here."}`);
+  if (look_alike) lines.push(`${tools(look_alike)} left off because their names can pass for letters of another script. ${card.card_managed ? "They can't be allowed." : "They are still available until you choose tools here."}`);
   return lines;
 }

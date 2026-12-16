@@ -16,6 +16,11 @@ native connectors. The card is a view, not a new path:
   lists more than once (two tools that sanitise to the same name), is left off
   the card, can never be allowed and, on a card-managed server, never reaches
   the agent;
+* a tool whose name can pass for letters of another script (confusable, e.g.
+  a Cyrillic а drawn like the Latin a, #1553 carry-over) is left off the card
+  like a collided name: the card cannot show it faithfully, so it is counted
+  in ``left_off.look_alike`` and, if the config allows it anyway, refused at
+  its next call (``tools.mcp_manager.card_tool_refusal``);
 * installing a card writes the server entry only, turned off and with an empty
   allow list: no grant, approval or vault row, no connection and no change to
   the agent's tools;
@@ -41,6 +46,7 @@ from src.connectors.manifest import (MAX_DISPLAY_NAME, MAX_MCP_TOOLS, MAX_MCP_TO
                                      MCP_SEND_APPROVAL, SCHEMA, ConnectorManifest, ConnectorManifestInvalid,
                                      validate_manifest)
 from src.connectors.manifest import _REFUSED_TEXT_CATEGORIES
+from src.connectors.sender import _look_alike
 
 AUTH_METHOD = "mcp"
 # Card states, in the design §5 order.
@@ -85,12 +91,13 @@ def shown_plainly(tool: str) -> bool:
 
 
 def card_tool_names(tool_names: list[str]) -> list[str]:
-    """The names the card shows: shown plainly and listed exactly once, sorted."""
+    """The names the card shows: shown plainly, not confusable, and listed exactly once, sorted."""
     counts: dict[str, int] = {}
     for name in tool_names:
         if isinstance(name, str):
             counts[name] = counts.get(name, 0) + 1
-    return sorted(name for name, count in counts.items() if count == 1 and shown_plainly(name))[:MAX_MCP_TOOLS]
+    return sorted(name for name, count in counts.items()
+                  if count == 1 and shown_plainly(name) and not _look_alike(name))[:MAX_MCP_TOOLS]
 
 
 def generate_manifest(server_name: str, config: dict[str, Any] | None, tool_names: list[str]) -> dict[str, Any]:
@@ -142,9 +149,12 @@ def build_card(server_name: str, manager: Any) -> dict[str, Any]:
     counts: dict[str, int] = {}
     for name in discovered:
         counts[name] = counts.get(name, 0) + 1
-    # Left off the card: tools whose names collide (listed more than once) and tools the card can't show plainly.
+    # Left off the card: tools whose names collide (listed more than once), tools the card can't show plainly,
+    # and tools whose names can pass for letters of another script (#1553 carry-over: confusable names).
     collided = sum(count for count in counts.values() if count > 1)
-    unshown = len(discovered) - len(shown) - collided
+    confusable = sum(1 for name, count in counts.items()
+                     if count == 1 and shown_plainly(name) and _look_alike(name))
+    unshown = len(discovered) - len(shown) - collided - confusable
     # What the agent can use: a card-managed server exposes only allowed tools on the card; a server the card
     # does not manage still exposes every tool it listed, shown on the card or not.
     allowed_count = sum(1 for tool in tools if tool["allowed"]) if managed else (len(discovered) if connected else 0)
@@ -163,7 +173,7 @@ def build_card(server_name: str, manager: Any) -> dict[str, Any]:
         "packaged": config.get("source") == "extension",
         "package": config.get("extension_display_name") if config.get("source") == "extension" else None,
         "allowed_count": allowed_count,
-        "left_off": {"name_collisions": collided, "unshowable": unshown},
+        "left_off": {"name_collisions": collided, "unshowable": unshown, "look_alike": confusable},
         "tools": tools,
         "manifest": manifest.summary(),
     }

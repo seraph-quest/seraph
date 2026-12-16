@@ -10,7 +10,7 @@ function card(overrides: Partial<McpCard> = {}): McpCard {
   return {
     server: SERVER, connector_id: "mcp_tracker_7f3a", display_name: "Issue Tracker", state: "installed_off",
     enabled: false, connected: false, card_managed: true, sends_always_ask: true, packaged: false, package: null,
-    allowed_count: 0, left_off: { name_collisions: 0, unshowable: 0 }, tools: [],
+    allowed_count: 0, left_off: { name_collisions: 0, unshowable: 0, look_alike: 0 }, tools: [],
     manifest: { provider_kind: "mcp", data_classes: [], scopes: [], egress: [] }, ...overrides,
   };
 }
@@ -176,7 +176,7 @@ describe("McpConnectorCard taking over a server added elsewhere", () => {
 
   it("counts tools left off the card and says they are still available until tools are chosen", () => {
     const { container } = render(<McpConnectorCard card={legacy({ state: "on", enabled: true, connected: true, allowed_count: 4,
-      left_off: { name_collisions: 2, unshowable: 1 }, tools: [{ ...TOOLS[1], allowed: true }] })} onChanged={() => {}} api={fakeApi()} />);
+      left_off: { name_collisions: 2, unshowable: 1, look_alike: 0 }, tools: [{ ...TOOLS[1], allowed: true }] })} onChanged={() => {}} api={fakeApi()} />);
     expect(screen.getByRole("status").textContent).toBe("4 tools allowed. Sends ask you first when approvals are on.");
     const details = (container.querySelector("details") as HTMLElement).textContent;
     expect(details).toContain("2 tools left off because their names collide. They are still available until you choose tools here.");
@@ -185,9 +185,16 @@ describe("McpConnectorCard taking over a server added elsewhere", () => {
 
   it("on a card-managed server, tools left off can't be allowed", () => {
     const { container } = render(<McpConnectorCard card={card({ state: "on_no_tools", enabled: true, connected: true,
-      left_off: { name_collisions: 2, unshowable: 0 } })} onChanged={() => {}} api={fakeApi()} />);
+      left_off: { name_collisions: 2, unshowable: 0, look_alike: 0 } })} onChanged={() => {}} api={fakeApi()} />);
     expect((container.querySelector("details") as HTMLElement).textContent)
       .toContain("2 tools left off because their names collide. They can't be allowed.");
+  });
+
+  it("says a confusable name is left off because it can pass for letters of another script", () => {
+    const { container } = render(<McpConnectorCard card={card({ state: "on_no_tools", enabled: true, connected: true,
+      left_off: { name_collisions: 0, unshowable: 0, look_alike: 1 } })} onChanged={() => {}} api={fakeApi()} />);
+    expect((container.querySelector("details") as HTMLElement).textContent)
+      .toContain("1 tool left off because their names can pass for letters of another script. They can't be allowed.");
   });
 });
 

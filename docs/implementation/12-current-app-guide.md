@@ -1664,10 +1664,13 @@ limiter validates it and keeps at most the first unquoted question with its two
 preceding sentences, and an oversized or invalid reply becomes the fixed
 question. Only that trimmed reply is stored in the transcript and displayed.
 
-A saved Coach section survives a reload when the coach is on. The cockpit keeps
-the saved section while the runtime status is still pending, and falls back to
-Home only once the live runtime status has arrived and confirmed Coach is off.
-A previously saved runtime status still does not activate the pane.
+A saved Coach section deliberately does not persist across a reload: the
+cockpit layout store normalizes the Coach section to Home when it persists and
+when it migrates, so a reload always starts from Home. Within a session, a
+saved Coach section is kept while the runtime status is still pending or
+degrades to a retained receipt, instead of being evicted to Home, and it falls
+back to Home only once the live runtime status has arrived and confirmed Coach
+is off. A previously saved runtime status still does not activate the pane.
 
 ### Coach check-ins (#1476)
 

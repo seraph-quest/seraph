@@ -111,6 +111,28 @@ describe("cockpitLayoutStore", () => {
     expect(migrated?.savedPaneVisibility.focus?.inspector_pane).toBe(false);
   });
 
+  it("deliberately does not persist a Coach section across a reload (#1543)", async () => {
+    useCockpitLayoutStore.getState().setActiveSection("coach");
+    expect(useCockpitLayoutStore.getState().activeSection).toBe("coach");
+
+    // The persisted snapshot normalizes the Coach section to Home.
+    const raw = localStorageMock.getItem("seraph_cockpit_layout");
+    expect(raw).not.toBeNull();
+    const persisted = JSON.parse(raw ?? "{}") as { state?: { activeSection?: string } };
+    expect(persisted.state?.activeSection).toBe("home");
+
+    // A reload rehydrates Home, never Coach.
+    await useCockpitLayoutStore.persist.rehydrate();
+    expect(useCockpitLayoutStore.getState().activeSection).toBe("home");
+
+    // Migration normalizes a legacy Coach value to Home as well.
+    const migrate = useCockpitLayoutStore.persist.getOptions().migrate;
+    const migrated = (await migrate?.({ activeSection: "coach", activeLayoutId: "default" }, 0)) as {
+      activeSection: string;
+    };
+    expect(migrated.activeSection).toBe("home");
+  });
+
   it("resets to the default layout with inspector visible", () => {
     useCockpitLayoutStore.setState({
       activeLayoutId: "focus",

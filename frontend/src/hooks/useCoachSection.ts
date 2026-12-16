@@ -1,10 +1,12 @@
 // Coach cockpit section gating (#1475, #1516): moved out of CockpitView with the
 // split. The Coach section is offered only while the runtime reports Coach
-// active and an operator owner is known. A saved "coach" section survives a
-// reload until the live runtime status has actually arrived and confirmed
-// Coach is off; only then does it fall back to Home (#1543). While the status
-// is still pending, the pane is not offered and Home is shown, but the saved
-// section is kept so the live status can restore Coach.
+// active and an operator owner is known. The layout store deliberately does not
+// persist a "coach" section, so a reload starts from Home; this hook only keeps
+// the section in-session (#1543). While the runtime status is still pending or
+// degrades to a retained receipt, a saved "coach" section is kept instead of
+// being evicted to Home, and falls back to Home only once the live status has
+// arrived and confirmed Coach is off. While the status is pending, the pane is
+// not offered and Home is shown.
 import { useEffect, useState } from "react";
 
 import type { RuntimeReceipt } from "../components/cockpit/cockpitViewTypes";

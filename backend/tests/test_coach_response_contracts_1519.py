@@ -32,11 +32,11 @@ from config.settings import settings
 from src.coach.checkins import CheckinKind
 from tests.support.application import serving_app
 from tests.support.clock import use_fake_clock
-from tests.test_coach_keel_import import coach_owners, keel_file, keel_tables  # noqa: F401 - shared fixtures
+from tests.test_coach_journal import coach_owners  # noqa: F401 - shared fixture
 
 # The route-count cross-check the ticket asks for: the app surface must equal the
 # decorator count in src/api/coach.py and this pinned total.
-COACH_ROUTE_COUNT = 37
+COACH_ROUTE_COUNT = 36
 _FIXED_START = datetime(2026, 12, 12, 9, 0, tzinfo=UTC).timestamp()
 
 
@@ -135,8 +135,8 @@ def test_every_coach_route_with_a_body_declares_it():
         (method,) = route.methods
         content = schema["paths"][route.path][method.lower()]["requestBody"]["content"]
         declared[(method, route.path)] = content
-    # The eleven private JSON bodies and the Keel file are the routes that used
-    # to parse their raw request; each now names its model in the contract.
+    # The eleven private JSON bodies are the routes that used to parse their
+    # raw request; each now names its model in the contract.
     expected_json = {
         ("PUT", "/api/coach/evidence/settings/{source}"): "EvidenceSourceBody",
         ("POST", "/api/coach/journal/search"): "SearchJournalBody",
@@ -150,15 +150,12 @@ def test_every_coach_route_with_a_body_declares_it():
         ("POST", "/api/coach/conversation/proposals/{proposal_id}/confirm"): "CoachConfirmation",
         ("POST", "/api/coach/conversation/turns"): "CoachTurnInput",
     }
-    assert set(declared) == set(expected_json) | {("POST", "/api/coach/journal/import-keel")}
+    assert set(declared) == set(expected_json)
     for key, model_name in expected_json.items():
         assert list(declared[key]) == ["application/json"], key
         reference = declared[key]["application/json"]["schema"]["$ref"].rsplit("/", 1)[1]
         assert reference.removesuffix("-Input") == model_name, key
         assert reference in schema["components"]["schemas"], key
-    keel = declared[("POST", "/api/coach/journal/import-keel")]
-    assert list(keel) == ["application/octet-stream"]
-    assert keel["application/octet-stream"]["schema"]["type"] == "string"
 
     # The thread revision the composer reads from a header is in the contract too.
     thread_read = schema["paths"]["/api/coach/journal/threads/{thread_id}"]["get"]["responses"]["200"]
@@ -186,15 +183,37 @@ def test_undeclared_body_check_fails_a_route_that_reads_its_raw_body():
     ]
 
 
-async def test_coach_payloads_keep_every_contract_field(coach_owners, keel_file, keel_tables, monkeypatch):
+async def test_coach_payloads_keep_every_contract_field(coach_owners, monkeypatch):
     from src.api.coach import CoachThreadRead
     from src.coach.conversation import conversation_status
-    from src.coach.journal import CoachImportReceipt
-    from src.coach.keel_import import decode_keel_snapshot
+    from src.coach.journal_contracts import RecordInput
+    from src.coach.journal_models import KeelThread
+    from src.db.coach_models import CoachJournalItem
+    from src.db.engine import get_session
     from src.runtime_plugins.coach_seam import coach_seam
 
     operator, _ = coach_owners
     journal = coach_seam.journal()
+    # Seed records and one trashed thread directly through the journal / DB.
+    pn_1 = (await journal.create_record(operator, RecordInput(type="pain", title="Missed the train", status="reflected"))).record.id
+    dc_1 = (await journal.create_record(operator, RecordInput(type="decision", title="decision note", status="reviewed"))).record.id
+    si_1 = (await journal.create_record(operator, RecordInput(type="self_image", title="Calm self", status="living"))).record.id
+    wn_1 = (await journal.create_record(operator, RecordInput(type="win", title="Shipped", status="logged"))).record.id
+    pr_1 = (await journal.create_record(operator, RecordInput(type="principle", title="Protect time", status="active"))).record.id
+    await journal.keep_draft(operator, pr_1, expected_revision=1)
+    assert dc_1
+    async with get_session() as session:
+        session.add(CoachJournalItem(
+            owner_identity_id=operator.operator_identity_id,
+            collection="threads",
+            item_key="th_1",
+            document_json=KeelThread(
+                id="th_1", title="My thread", messages="[]", created_at=20, updated_at=25,
+                mode="reflect", about_record=pn_1, deleted_at=42,
+            ).model_dump_json(),
+            deleted_at=42,
+        ))
+
     monkeypatch.setattr(settings, "operator_auth_secret", "fixture-only")
     with use_fake_clock(start=_FIXED_START):
         async with AsyncClient(
@@ -210,15 +229,7 @@ async def test_coach_payloads_keep_every_contract_field(coach_owners, keel_file,
             async def matches(path, method, expected, **kwargs):
                 assert await body_of(method, path, **kwargs) == jsonable_encoder(expected), path
 
-            imported = await body_of(
-                "POST", "/api/coach/journal/import-keel",
-                content=keel_file.read_bytes(), headers={"content-type": "application/octet-stream"},
-            )
-            assert imported == jsonable_encoder(
-                CoachImportReceipt(disposition="imported", counts=decode_keel_snapshot(keel_tables).import_counts()),
-            )
-
-            await matches("/api/coach/journal/records/pn_1", "GET", await journal.read_record(operator, "pn_1"))
+            await matches(f"/api/coach/journal/records/{pn_1}", "GET", await journal.read_record(operator, pn_1))
 
             created = await body_of(
                 "POST", "/api/coach/journal/records",
@@ -235,14 +246,14 @@ async def test_coach_payloads_keep_every_contract_field(coach_owners, keel_file,
             )
             discardable_id = discardable["record"]["id"]
             discarded = await body_of("POST", f"/api/coach/journal/records/{discardable_id}/discard")
-            moved = await body_of("POST", "/api/coach/journal/records/si_1/trash")
+            moved = await body_of("POST", f"/api/coach/journal/records/{si_1}/trash")
 
             snapshot = await body_of("GET", "/api/coach/journal/trash")
             expected_snapshot = await journal.list_trash(operator)
             assert snapshot == jsonable_encoder(expected_snapshot)
             by_document = {item.document.id: item for item in expected_snapshot.items}
             assert discarded == jsonable_encoder(by_document[discardable_id])
-            assert moved == jsonable_encoder(by_document["si_1"])
+            assert moved == jsonable_encoder(by_document[si_1])
 
             thread_item = next(item for item in expected_snapshot.items if item.collection == "threads")
             restored = await body_of(
@@ -253,7 +264,7 @@ async def test_coach_payloads_keep_every_contract_field(coach_owners, keel_file,
             assert restored == jsonable_encoder(thread_view.thread)
 
             deleted = await body_of(
-                "POST", "/api/coach/journal/trash/records/si_1/delete", json={"revision": 2, "confirmed": True},
+                "POST", f"/api/coach/journal/trash/records/{si_1}/delete", json={"revision": 2, "confirmed": True},
             )
             assert deleted == {"deleted": True}
             remaining = await body_of("GET", "/api/coach/journal/trash")
@@ -270,26 +281,26 @@ async def test_coach_payloads_keep_every_contract_field(coach_owners, keel_file,
             )
             await matches("/api/coach/journal/records", "GET", await journal.list_records(operator))
 
-            version = await body_of("GET", "/api/coach/journal/records/wn_1/version")
-            assert version == jsonable_encoder(await journal.record_view(operator, "wn_1"))
+            version = await body_of("GET", f"/api/coach/journal/records/{wn_1}/version")
+            assert version == jsonable_encoder(await journal.record_view(operator, wn_1))
             updated = await body_of(
-                "PUT", "/api/coach/journal/records/wn_1",
+                "PUT", f"/api/coach/journal/records/{wn_1}",
                 json={"type": "win", "title": "Renamed win", "status": "logged",
                       "expected_revision": version["revision"]},
             )
-            assert updated == jsonable_encoder(await journal.record_view(operator, "wn_1"))
-            history = await body_of("GET", "/api/coach/journal/records/wn_1/history")
-            assert history == jsonable_encoder(await journal.record_history(operator, "wn_1"))
+            assert updated == jsonable_encoder(await journal.record_view(operator, wn_1))
+            history = await body_of("GET", f"/api/coach/journal/records/{wn_1}/history")
+            assert history == jsonable_encoder(await journal.record_history(operator, wn_1))
 
             practice = await body_of(
-                "POST", "/api/coach/journal/records/pr_1/practice",
+                "POST", f"/api/coach/journal/records/{pr_1}/practice",
                 json={"kind": "rehearsal", "note": "Rehearsed the rule"},
             )
             outcome = await body_of(
-                "POST", "/api/coach/journal/records/pr_1/outcome",
+                "POST", f"/api/coach/journal/records/{pr_1}/outcome",
                 json={"worked": True, "note": "Held the hour"},
             )
-            pr_1_history = await journal.record_history(operator, "pr_1")
+            pr_1_history = await journal.record_history(operator, pr_1)
             assert practice == jsonable_encoder(next(row for row in pr_1_history.practice if row.id == practice["id"]))
             assert outcome == jsonable_encoder(next(row for row in pr_1_history.outcomes if row.id == outcome["id"]))
 

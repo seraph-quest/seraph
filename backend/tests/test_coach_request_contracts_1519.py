@@ -1,14 +1,14 @@
 """#1519 Coach request bodies: the wire behaviour every body-reading route keeps.
 
 These pins were written against the handlers that parsed their own raw request
-(``_private_json`` and the Keel file stream) before the bodies were declared in
-the contract, and they must keep passing unchanged afterwards. They fix what a
-client observes for a refused body: the exact status and ``detail`` code, the
-media-type rule (only ``application/json``, parameters allowed; no ``+json``
-suffix types), the inclusive byte limit of each route, private validation errors
-that echo no input, and the order of the checks (authentication, then the Coach
-capability, then the body). No body here is valid, so no route reaches the
-journal writer or the conversation runner, and no inference transport is used.
+(``_private_json``) before the bodies were declared in the contract, and they
+must keep passing unchanged afterwards. They fix what a client observes for a
+refused body: the exact status and ``detail`` code, the media-type rule (only
+``application/json``, parameters allowed; no ``+json`` suffix types), the
+inclusive byte limit of each route, private validation errors that echo no
+input, and the order of the checks (authentication, then the Coach capability,
+then the body). No body here is valid, so no route reaches the journal writer
+or the conversation runner, and no inference transport is used.
 """
 
 import pytest
@@ -16,7 +16,7 @@ from httpx import ASGITransport, AsyncClient
 
 from config.settings import settings
 from tests.support.application import serving_app
-from tests.test_coach_keel_import import coach_owners  # noqa: F401 - shared fixture
+from tests.test_coach_journal import coach_owners  # noqa: F401 - shared fixture
 
 # Every JSON body route, its byte limit as the handlers enforce it today, and one
 # well-formed body of the right media type that fails validation.
@@ -33,7 +33,6 @@ JSON_BODY_ROUTES = [
     ("POST", "/api/coach/conversation/proposals/pp_1/confirm", 512),
     ("POST", "/api/coach/conversation/turns", 64_000),
 ]
-KEEL_FILE_LIMIT = 32 * 1024 * 1024
 _IDS = [f"{method} {path}" for method, path, _ in JSON_BODY_ROUTES]
 
 
@@ -107,29 +106,10 @@ async def test_json_body_routes_check_authentication_and_capability_before_the_b
         assert unavailable.json()["detail"]["code"] == "capability_provider_failed"
 
 
-async def test_keel_import_keeps_its_binary_body_rule(coach_client, monkeypatch):
-    from src.runtime_plugins.coach_seam import coach_seam
-
-    path = "/api/coach/journal/import-keel"
-    for content_type in (None, "application/json", "text/plain", "multipart/form-data"):
-        headers = {} if content_type is None else {"content-type": content_type}
-        refused = await coach_client.post(path, content=b"SQLite format 3\x00", headers=headers)
-        assert (refused.status_code, refused.json()) == (415, _code("coach_keel_binary_file_required")), content_type
-
-    too_large = await coach_client.post(
-        path, content=b"\x00" * (KEEL_FILE_LIMIT + 1), headers={"content-type": "application/octet-stream; x=1"},
+async def test_keel_import_endpoint_is_removed(coach_client):
+    removed = await coach_client.post(
+        "/api/coach/journal/import-keel",
+        content=b"SQLite format 3\x00",
+        headers={"content-type": "application/octet-stream"},
     )
-    assert (too_large.status_code, too_large.json()) == (413, _code("coach_keel_file_too_large"))
-    # Exactly the limit is read and handed to the importer, which refuses a non-SQLite file.
-    at_limit = await coach_client.post(
-        path, content=b"\x00" * KEEL_FILE_LIMIT, headers={"content-type": "Application/Octet-Stream"},
-    )
-    assert at_limit.status_code == 422, at_limit.text
-    assert at_limit.json()["detail"]["code"] != "coach_keel_file_too_large"
-
-    anonymous = await _anonymous("POST", path, content=b"x", headers={"content-type": "text/plain"})
-    assert anonymous.status_code == 401, anonymous.text
-    monkeypatch.setattr(coach_seam, "_journal_attached", False)
-    unavailable = await coach_client.post(path, content=b"x", headers={"content-type": "text/plain"})
-    assert unavailable.status_code == 503, unavailable.text
-    assert unavailable.json()["detail"]["code"] == "capability_provider_failed"
+    assert removed.status_code == 404

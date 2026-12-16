@@ -112,32 +112,6 @@
         "title": "CoachConversationStatus",
         "type": "object"
       },
-      "CoachImportReceipt": {
-        "additionalProperties": false,
-        "properties": {
-          "counts": {
-            "additionalProperties": {
-              "type": "integer"
-            },
-            "title": "Counts",
-            "type": "object"
-          },
-          "disposition": {
-            "enum": [
-              "imported",
-              "already_imported"
-            ],
-            "title": "Disposition",
-            "type": "string"
-          }
-        },
-        "required": [
-          "disposition",
-          "counts"
-        ],
-        "title": "CoachImportReceipt",
-        "type": "object"
-      },
       "CoachMode": {
         "enum": [
           "auto",
@@ -2173,50 +2147,6 @@
           }
         },
         "summary": "Record Checkin Answer",
-        "tags": [
-          "coach"
-        ]
-      }
-    },
-    "/api/coach/journal/import-keel": {
-      "post": {
-        "description": "Import one operator-selected stand-alone SQLite export.",
-        "operationId": "import_keel_api_coach_journal_import_keel_post",
-        "requestBody": {
-          "content": {
-            "application/octet-stream": {
-              "schema": {
-                "contentMediaType": "application/octet-stream",
-                "title": "Body",
-                "type": "string"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/CoachImportReceipt"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Import Keel",
         "tags": [
           "coach"
         ]

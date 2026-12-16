@@ -79,7 +79,7 @@ NOT_OFFERED_TOOLS: Final[tuple[tuple[str, str], ...]] = (
     (
         "save_goal",
         "Goals are ordinary Seraph Goals owned by the Goals service, not journal records (#1473). "
-        "Goal creation already exists in the cockpit's Goals surface and the Keel import; "
+        "Goal creation already exists in the cockpit's Goals surface; "
         "conversation proposals confirm into the journal only.",
     ),
     (
@@ -108,8 +108,8 @@ NOT_OFFERED_TOOLS: Final[tuple[tuple[str, str], ...]] = (
     ),
     (
         "complete_weekly_review",
-        "No Seraph surface marks a weekly review complete; Keel's weekly-done flag imports as inert "
-        "metadata. Offering it would invent a new weekly-completion surface instead of wiring an "
+        "No Seraph surface marks a weekly review complete. "
+        "Offering it would invent a new weekly-completion surface instead of wiring an "
         "existing one.",
     ),
 )

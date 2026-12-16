@@ -1,148 +1,14 @@
-"""Fixture schema and values use Keel b3fbfe8's logical journal columns."""
+"""Core private Coach journal, Trash, check-in, and handoff tests."""
 
 import json
 import sqlite3
 from contextlib import closing
 
 import pytest
-from pydantic import ValidationError
 
-from src.coach.keel_import import decode_keel_snapshot
 from tests.support.clock import fake_clock  # noqa: F401 - fixture
 from tests.support import managed_entry_1210 as managed_support
 from tests.support.processes import spawned  # noqa: F401 - fixture
-
-
-@pytest.fixture
-def keel_file(tmp_path):
-    path = tmp_path / "keel-fixture.db"
-    with closing(sqlite3.connect(path)) as source:
-        source.row_factory = sqlite3.Row
-        source.executescript(
-            """
-            CREATE TABLE threads (
-                id TEXT PRIMARY KEY, title TEXT NOT NULL, messages TEXT NOT NULL,
-                created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
-                mode TEXT, about_record TEXT, deleted_at INTEGER
-            );
-            CREATE TABLE records (
-                id TEXT PRIMARY KEY, type TEXT NOT NULL, title TEXT NOT NULL,
-                status TEXT NOT NULL, data TEXT NOT NULL, confirmed INTEGER NOT NULL,
-                thread_id TEXT, due_at INTEGER, created_at INTEGER NOT NULL,
-                updated_at INTEGER NOT NULL, deleted_at INTEGER
-            );
-            CREATE TABLE principle_outcomes (
-                id TEXT PRIMARY KEY, principle_id TEXT NOT NULL, worked INTEGER NOT NULL,
-                note TEXT, thread_id TEXT, created_at INTEGER NOT NULL
-            );
-            CREATE TABLE practice (
-                id TEXT PRIMARY KEY, record_id TEXT NOT NULL, kind TEXT NOT NULL,
-                note TEXT, thread_id TEXT, created_at INTEGER NOT NULL
-            );
-            CREATE TABLE activity (
-                id TEXT PRIMARY KEY, exercise TEXT NOT NULL, day TEXT NOT NULL,
-                at INTEGER NOT NULL, record_id TEXT, thread_id TEXT
-            );
-            CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-            INSERT INTO threads VALUES (
-                'th_1', 'My thread', '[{"role": "user", "parts": [{"type": "future", "v": 1}]}]',
-                20, 25, 'reflect', 'pn_1', 42
-            );
-            INSERT INTO principle_outcomes VALUES ('oc_1', 'pr_1', 0, 'note', 'th_1', 35);
-            INSERT INTO practice VALUES ('pc_1', 'si_1', 'evidence', NULL, 'th_1', 36);
-            INSERT INTO activity VALUES ('ac_1', 'acted_as', '2026-12-10', 36, 'si_1', 'th_1');
-            INSERT INTO kv VALUES ('stt:vocabulary', '[{"term":"Keel","heardAs":[]}]');
-            INSERT INTO kv VALUES ('snooze:review', '60');
-            INSERT INTO kv VALUES ('checkin:morning:2026-12-10', '21');
-            INSERT INTO kv VALUES ('weekly_review_at', '24');
-            INSERT INTO kv VALUES ('rest_days', '[0,6]');
-            INSERT INTO kv VALUES ('rhythm:morning', '5');
-            """
-        )
-        source.executemany(
-            "INSERT INTO records VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            [
-                (record_id, kind, kind, status, '{ "future_field": [1, null] }', confirmed,
-                 "th_1", 50, 20, 30, deleted_at)
-                for record_id, kind, status, confirmed, deleted_at in (
-                    ("pn_1", "pain", "reflected", 1, None),
-                    ("is_1", "issue", "open", 1, None),
-                    ("pr_1", "principle", "active", 1, None),
-                    ("dc_1", "decision", "reviewed", 0, None),
-                    ("gl_1", "goal", "done", 1, 44),
-                    ("si_1", "self_image", "living", 1, None),
-                    ("wn_1", "win", "logged", 1, None),
-                )
-            ],
-        )
-        source.commit()
-    return path
-
-
-@pytest.fixture
-def keel_tables(keel_file):
-    with closing(sqlite3.connect(keel_file)) as source:
-        source.row_factory = sqlite3.Row
-        return {
-            table: [dict(row) for row in source.execute(f"SELECT * FROM {table}")]
-            for table in ("threads", "records", "principle_outcomes", "practice", "activity", "kv")
-        }
-
-
-def test_all_keel_table_fields_round_trip_without_normalizing_source(keel_tables):
-    snapshot = decode_keel_snapshot(keel_tables)
-
-    assert snapshot.model_dump(mode="json") == keel_tables
-    assert snapshot.import_counts() == {
-        "threads": 1,
-        "principle_outcomes": 1,
-        "practice": 1,
-        "activity": 1,
-        "settings": 6,
-        "pain": 1,
-        "issue": 1,
-        "principle": 1,
-        "decision": 1,
-        "goal": 1,
-        "self_image": 1,
-        "win": 1,
-    }
-    reordered = {table: list(reversed(rows)) for table, rows in keel_tables.items()}
-    assert decode_keel_snapshot(reordered).fingerprint() == snapshot.fingerprint()
-    reordered["records"][0]["updated_at"] += 1
-    assert decode_keel_snapshot(reordered).fingerprint() != snapshot.fingerprint()
-
-
-def test_additive_legacy_source_columns_default_without_inventing_data(keel_tables):
-    for column in ("mode", "about_record", "deleted_at"):
-        del keel_tables["threads"][0][column]
-    for row in keel_tables["records"]:
-        del row["deleted_at"]
-    del keel_tables["practice"], keel_tables["activity"]
-
-    snapshot = decode_keel_snapshot(keel_tables)
-
-    assert snapshot.threads[0].mode is None
-    assert snapshot.threads[0].about_record is None
-    assert snapshot.threads[0].deleted_at is None
-    assert all(record.deleted_at is None for record in snapshot.records)
-    assert snapshot.practice == snapshot.activity == ()
-
-
-def test_refuses_unknown_source_fields_without_exposing_private_values(keel_tables):
-    keel_tables["threads"][0]["future_field"] = "private content"
-
-    with pytest.raises(ValidationError, match="future_field") as exc:
-        decode_keel_snapshot(keel_tables)
-
-    assert "private content" not in str(exc.value)
-
-
-def test_refuses_duplicate_source_identity(keel_tables):
-    keel_tables["records"].append(keel_tables["records"][0])
-
-    with pytest.raises(ValidationError, match="duplicate ids"):
-        decode_keel_snapshot(keel_tables)
 
 
 @pytest.fixture
@@ -197,64 +63,7 @@ async def coach_owners(db, monkeypatch):
     return tuple([await authenticate_token(token, touch=False) for token in tokens])
 
 
-async def test_import_replay_and_read_respect_private_owner_and_link_one_goal(keel_tables, coach_owners):
-    from sqlalchemy import select
-
-    from src.runtime_plugins.coach_seam import coach_seam
-    from src.db.coach_models import CoachJournalItem
-    from src.db.engine import get_session
-    from src.db.models import Goal
-
-    operator, other = coach_owners
-    snapshot = decode_keel_snapshot(keel_tables)
-    assert (await coach_seam.journal().import_keel_snapshot(operator, snapshot)).disposition == "imported"
-    replay = await coach_seam.journal().import_keel_snapshot(operator, snapshot)
-    assert replay.disposition == "already_imported"
-    assert replay.counts == snapshot.import_counts()
-
-    assert await coach_seam.journal().read_record(operator, "dc_1") == snapshot.records[3]
-    assert await coach_seam.journal().read_record(other, "dc_1") is None
-    assert await coach_seam.journal().read_record(operator, "gl_1") is None
-    async with get_session() as session:
-        goals = list((await session.execute(select(Goal))).scalars())
-        assert len(goals) == 1
-        assert goals[0].owner_principal_id == operator.principal.principal_id
-        assert goals[0].status == "abandoned"
-        link = await session.get(CoachJournalItem, (operator.operator_identity_id, "goal_import_links", "gl_1"))
-        assert link.goal_id == goals[0].id and link.deleted_at == 44
-        rows = list((await session.execute(select(CoachJournalItem))).scalars())
-        restored = {name: [] for name in keel_tables}
-        for row in rows:
-            table = "records" if row.collection == "goal_import_links" else row.collection
-            restored[table].append(json.loads(row.document_json))
-        for table, records in restored.items():
-            key = "key" if table == "kv" else "id"
-            assert sorted(records, key=lambda row: row[key]) == sorted(keel_tables[table], key=lambda row: row[key])
-
-
-async def test_goal_provider_failure_leaves_no_partial_import(keel_tables, coach_owners):
-    from sqlalchemy import select
-
-    from src.runtime_plugins.coach_seam import coach_seam
-    from src.db.coach_models import CoachJournalItem, CoachKeelImport
-    from src.db.engine import get_session
-    from src.db.models import Goal, RuntimeCompositionState
-    from src.goals.repository import GoalOwnershipConflict
-
-    operator, _ = coach_owners
-    async with get_session() as session:
-        row = await session.get(RuntimeCompositionState, "seraph.goals.v1")
-        row.state = "draining"
-
-    with pytest.raises(GoalOwnershipConflict, match="coach_goal_provider_unavailable"):
-        await coach_seam.journal().import_keel_snapshot(operator, decode_keel_snapshot(keel_tables))
-    async with get_session() as session:
-        assert await session.scalar(select(Goal)) is None
-        assert await session.scalar(select(CoachJournalItem)) is None
-        assert await session.scalar(select(CoachKeelImport)) is None
-
-
-async def test_import_does_not_read_the_store_when_coach_is_off():
+async def test_journal_does_not_read_the_store_when_coach_is_off():
     from src.runtime_plugins.capability_seams import CapabilityUnavailable
     from src.runtime_plugins.coach_seam import coach_seam
 
@@ -262,53 +71,26 @@ async def test_import_does_not_read_the_store_when_coach_is_off():
         coach_seam.journal()
 
 
-def test_standalone_backup_reads_losslessly_without_writing_source(keel_file, keel_tables):
-    from src.coach.keel_import import decode_keel_file
-
-    payload = keel_file.read_bytes()
-    assert decode_keel_file(payload).model_dump(mode="json") == keel_tables
-    assert keel_file.read_bytes() == payload
-
-
-def test_wal_main_file_is_refused_to_avoid_losing_uncheckpointed_rows(keel_file):
-    from src.coach.keel_import import KeelImportInputError, decode_keel_file
-
-    with closing(sqlite3.connect(keel_file)) as source:
-        assert source.execute("PRAGMA journal_mode = WAL").fetchone() == ("wal",)
-        source.execute("INSERT INTO kv VALUES ('uncheckpointed', 'value')")
-        source.commit()
-        with pytest.raises(KeelImportInputError, match="coach_keel_standalone_export_required"):
-            decode_keel_file(keel_file.read_bytes())
-
-
-def test_unsupported_source_shape_is_rejected_without_querying_views(keel_file):
-    from src.coach.keel_import import KeelImportInputError, decode_keel_file
-
-    with closing(sqlite3.connect(keel_file)) as source:
-        source.execute("DROP TABLE kv")
-        source.execute("CREATE VIEW kv AS SELECT 'anything' AS key, 'unsafe' AS value")
-        source.commit()
-
-    with pytest.raises(KeelImportInputError, match="coach_keel_unsupported_source_schema"):
-        decode_keel_file(keel_file.read_bytes())
-
-
-async def test_private_full_text_search(keel_tables, coach_owners):
+async def test_private_full_text_search(coach_owners):
+    from src.coach.journal_contracts import RecordInput
     from src.runtime_plugins.coach_seam import coach_seam
 
     operator, other = coach_owners
     journal = coach_seam.journal()
-    await journal.import_keel_snapshot(operator, decode_keel_snapshot(keel_tables))
+    created = await journal.create_record(
+        operator, RecordInput(type="decision", title="decision note", status="reviewed"),
+    )
 
-    assert [row.id for row in await journal.search_records(operator, "decision")] == ["dc_1"]
+    assert [row.id for row in await journal.search_records(operator, "decision")] == [created.record.id]
     assert await journal.search_records(other, "decision") == []
-    assert await journal.search_records(operator, "goal") == []
+    assert await journal.search_records(operator, "unmatched") == []
 
 
-async def test_stale_retained_provider_cannot_reuse_later_epoch(keel_tables, coach_owners, monkeypatch):
+async def test_stale_retained_provider_cannot_reuse_later_epoch(coach_owners, monkeypatch):
     from dataclasses import replace
 
     from src.coach.journal import CoachImportConflict
+    from src.coach.journal_contracts import RecordInput
     from src.runtime_plugins.coach_seam import coach_seam
 
     operator, _ = coach_owners
@@ -316,18 +98,38 @@ async def test_stale_retained_provider_cannot_reuse_later_epoch(keel_tables, coa
     monkeypatch.setattr(coach_seam, "activation", replace(stale.activation, epoch=stale.activation.epoch + 1))
 
     with pytest.raises(CoachImportConflict, match="coach_owner_changed"):
-        await stale.import_keel_snapshot(operator, decode_keel_snapshot(keel_tables))
+        await stale.create_record(operator, RecordInput(type="pain", title="Missed", status="unreflected"))
     assert coach_seam.journal() is not stale
 
 
-async def test_http_import_search_and_revocation(keel_file, coach_owners, monkeypatch):
+async def test_http_search_trash_restore_and_revocation(coach_owners, monkeypatch):
     from httpx import ASGITransport, AsyncClient
 
     from config.settings import settings
     from src.auth.service import revoke_session
+    from src.coach.journal_contracts import RecordInput
+    from src.coach.journal_models import KeelThread
+    from src.db.coach_models import CoachJournalItem
+    from src.db.engine import get_session
+    from src.runtime_plugins.coach_seam import coach_seam
     from tests.support.application import serving_app
 
     operator, _ = coach_owners
+    journal = coach_seam.journal()
+    dc = (await journal.create_record(
+        operator, RecordInput(type="decision", title="decision note", status="reviewed"),
+    )).record.id
+    async with get_session() as session:
+        session.add(CoachJournalItem(
+            owner_identity_id=operator.operator_identity_id,
+            collection="threads",
+            item_key="th_1",
+            document_json=KeelThread(
+                id="th_1", title="My thread", messages='[{"role": "user", "parts": [{"type": "future", "v": 1}]}]',
+                created_at=20, updated_at=25, mode="reflect", about_record=dc, deleted_at=42,
+            ).model_dump_json(),
+            deleted_at=42,
+        ))
     monkeypatch.setattr(settings, "operator_auth_secret", "fixture-only")
     async with AsyncClient(
         transport=ASGITransport(app=serving_app()),
@@ -335,17 +137,10 @@ async def test_http_import_search_and_revocation(keel_file, coach_owners, monkey
         headers={"origin": "http://localhost:3001"},
         cookies={settings.operator_auth_cookie_name: "coach-test-token-0"},
     ) as client:
-        imported = await client.post(
-            "/api/coach/journal/import-keel",
-            content=keel_file.read_bytes(),
-            headers={"content-type": "application/octet-stream"},
-        )
-        assert imported.status_code == 200, imported.text
-        assert imported.json()["disposition"] == "imported"
         found = await client.post("/api/coach/journal/search", json={"query": "decision"})
         assert found.status_code == 200, found.text
         assert found.headers["cache-control"] == "no-store"
-        assert [row["id"] for row in found.json()] == ["dc_1"]
+        assert [row["id"] for row in found.json()] == [dc]
         assert (await client.get("/api/coach/journal/threads/th_1")).status_code == 404
         trash = (await client.get("/api/coach/journal/trash")).json()
         thread_row = next(item for item in trash["items"] if item["collection"] == "threads")
@@ -356,36 +151,19 @@ async def test_http_import_search_and_revocation(keel_file, coach_owners, monkey
         thread = await client.get("/api/coach/journal/threads/th_1")
         assert thread.status_code == 200 and thread.json()["messages"] == recovered.json()["messages"]
         await revoke_session(operator.session_id)
-        refused = await client.get("/api/coach/journal/records/dc_1")
+        refused = await client.get(f"/api/coach/journal/records/{dc}")
         assert refused.status_code == 401
-        assert "future_field" not in refused.text
+        assert "decision note" not in refused.text
 
 
-async def test_invalid_goal_timestamp_keeps_import_atomic(keel_tables, coach_owners):
-    from sqlalchemy import select
-
-    from src.db.coach_models import CoachJournalItem
-    from src.db.engine import get_session
-    from src.db.models import Goal
-    from src.goals.repository import GoalOwnershipConflict
-    from src.runtime_plugins.coach_seam import coach_seam
-
-    operator, _ = coach_owners
-    next(row for row in keel_tables["records"] if row["type"] == "goal")["updated_at"] = 2 ** 63 - 1
-    with pytest.raises(GoalOwnershipConflict, match="coach_keel_goal_timestamp_invalid"):
-        await coach_seam.journal().import_keel_snapshot(operator, decode_keel_snapshot(keel_tables))
-    async with get_session() as session:
-        assert await session.scalar(select(Goal)) is None
-        assert await session.scalar(select(CoachJournalItem)) is None
-
-
-async def test_read_already_admitted_to_http_refuses_after_concurrent_logout_commit(keel_tables, coach_owners, db):
+async def test_read_already_admitted_to_http_refuses_after_concurrent_logout_commit(coach_owners, db):
     import asyncio
     from datetime import UTC, datetime
 
     from sqlalchemy import event, text
 
     from src.auth.service import AuthFailure
+    from src.coach.journal_contracts import RecordInput
     from src.db.engine import get_session
     from src.db.models import OperatorSession
     from src.runtime_plugins.coach_seam import coach_seam
@@ -393,7 +171,9 @@ async def test_read_already_admitted_to_http_refuses_after_concurrent_logout_com
 
     operator, _ = coach_owners
     journal = coach_seam.journal()
-    await journal.import_keel_snapshot(operator, decode_keel_snapshot(keel_tables))
+    dc = (await journal.create_record(
+        operator, RecordInput(type="decision", title="decision note", status="reviewed"),
+    )).record.id
     read_writer_attempt = Signal("Coach read reached the canonical writer")
 
     def notice_writer_attempt(_conn, _cursor, statement, _params, _context, _executemany):
@@ -402,7 +182,7 @@ async def test_read_already_admitted_to_http_refuses_after_concurrent_logout_com
 
     async def read_after_logout():
         with pytest.raises(AuthFailure, match="session_revoked"):
-            await journal.read_record(operator, "dc_1")
+            await journal.read_record(operator, dc)
 
     async with asyncio.TaskGroup() as tasks:
         async with get_session() as session:
@@ -419,63 +199,74 @@ async def test_read_already_admitted_to_http_refuses_after_concurrent_logout_com
                 event.remove(target, "before_cursor_execute", notice_writer_attempt)
 
 
-async def test_trash_undo_reindexes_and_cleanup_cascades(keel_tables, coach_owners, fake_clock):
+async def test_trash_undo_reindexes_and_cleanup_cascades(coach_owners, fake_clock):
     from src.coach.journal import CoachImportConflict
+    from src.coach.journal_contracts import PracticeInput, PrincipleOutcomeInput, RecordInput
     from src.db.coach_models import CoachJournalItem
     from src.db.engine import get_session
     from src.runtime_plugins.coach_seam import coach_seam
 
     operator, other = coach_owners
     journal = coach_seam.journal()
-    await journal.import_keel_snapshot(operator, decode_keel_snapshot(keel_tables))
-    put_in_trash = await journal.move_to_trash(operator, "records", "pr_1")
+    pr = (await journal.create_record(operator, RecordInput(type="principle", title="principle rule", status="active"))).record.id
+    await journal.keep_draft(operator, pr, expected_revision=1)
+    si = (await journal.create_record(operator, RecordInput(type="self_image", title="calm self", status="living"))).record.id
+    await journal.keep_draft(operator, si, expected_revision=1)
+    oc = (await journal.add_principle_outcome(operator, pr, PrincipleOutcomeInput(worked=False, note="note"))).id
+    pc = (await journal.add_practice(operator, si, PracticeInput(kind="evidence"))).id
+
+    put_in_trash = await journal.move_to_trash(operator, "records", pr)
     assert put_in_trash.deleted_at == int(fake_clock.time() * 1000)
     assert await journal.search_records(operator, "principle") == []
     assert (await journal.list_trash(other)).items == []
-    assert await journal.restore_trash(operator, "records", "pr_1", revision=put_in_trash.revision + 1) is None
-    restored = await journal.restore_trash(operator, "records", "pr_1", revision=put_in_trash.revision)
-    assert restored.id == "pr_1" and restored.deleted_at is None
-    assert [row.id for row in await journal.search_records(operator, "principle")] == ["pr_1"]
+    assert await journal.restore_trash(operator, "records", pr, revision=put_in_trash.revision + 1) is None
+    restored = await journal.restore_trash(operator, "records", pr, revision=put_in_trash.revision)
+    assert restored.id == pr and restored.deleted_at is None
+    assert [row.id for row in await journal.search_records(operator, "principle")] == [pr]
     with pytest.raises(CoachImportConflict, match="coach_record_is_not_draft"):
-        await journal.move_to_trash(operator, "records", "pr_1", discard_draft=True)
+        await journal.move_to_trash(operator, "records", pr, discard_draft=True)
 
-    again = await journal.move_to_trash(operator, "records", "pr_1")
+    again = await journal.move_to_trash(operator, "records", pr)
     assert again.deleted_at == put_in_trash.deleted_at
-    assert not await journal.delete_trashed(operator, "records", "pr_1", revision=put_in_trash.revision)
-    assert await journal.delete_trashed(operator, "records", "pr_1", revision=again.revision)
+    assert not await journal.delete_trashed(operator, "records", pr, revision=put_in_trash.revision)
+    assert await journal.delete_trashed(operator, "records", pr, revision=again.revision)
     async with get_session() as session:
-        assert await session.get(CoachJournalItem, (operator.operator_identity_id, "principle_outcomes", "oc_1")) is None
-        assert await session.get(CoachJournalItem, (operator.operator_identity_id, "practice", "pc_1")) is not None
+        assert await session.get(CoachJournalItem, (operator.operator_identity_id, "principle_outcomes", oc)) is None
+        assert await session.get(CoachJournalItem, (operator.operator_identity_id, "practice", pc)) is not None
 
 
-async def test_calibration_requires_ten_kept_reviews_and_ignores_trash(keel_tables, coach_owners):
+async def test_calibration_requires_ten_kept_reviews_and_ignores_trash(coach_owners):
+    from src.coach.journal_contracts import RecordInput
     from src.runtime_plugins.coach_seam import coach_seam
 
     operator, _ = coach_owners
-    source = next(row for row in keel_tables["records"] if row["type"] == "decision")
-    source["data"] = '{"prediction_came_true": true, "confidence_pct": 75}'
-    keel_tables["records"].extend(
-        dict(source, id=f"dc_fixture_{index}", confirmed=1)
-        for index in range(9)
-    )
     journal = coach_seam.journal()
-    await journal.import_keel_snapshot(operator, decode_keel_snapshot(keel_tables))
+    data = {"prediction_came_true": True, "confidence_pct": 75}
+    for index in range(9):
+        created = await journal.create_record(
+            operator, RecordInput(type="decision", title=f"decision {index}", status="reviewed", data=data),
+        )
+        await journal.keep_draft(operator, created.record.id, expected_revision=created.revision)
+    draft = await journal.create_record(
+        operator, RecordInput(type="decision", title="decision draft", status="reviewed", data=data),
+    )
     calibration = await journal.calibration(operator)
     assert (calibration.total, calibration.reviewed, calibration.brier) == (9, 9, None)
 
-    assert (await journal.keep_draft(operator, "dc_1", expected_revision=1)).confirmed == 1
+    assert (await journal.keep_draft(operator, draft.record.id, expected_revision=1)).confirmed == 1
     calibration = await journal.calibration(operator)
     assert (calibration.total, calibration.reviewed, calibration.brier) == (10, 10, 0.0625)
 
-    await journal.move_to_trash(operator, "records", "dc_1")
+    await journal.move_to_trash(operator, "records", draft.record.id)
     calibration = await journal.calibration(operator)
     assert (calibration.total, calibration.reviewed, calibration.brier) == (9, 9, None)
 
 
-async def test_trash_retention_uses_clock_and_never_setting(keel_tables, coach_owners, fake_clock):
+async def test_trash_retention_uses_clock_and_never_setting(coach_owners, fake_clock):
     from dataclasses import replace
 
     from src.coach.journal import DAY_MS
+    from src.coach.journal_contracts import RecordInput
     from src.db.engine import get_session
     from src.db.models import RuntimeCompositionState
     from src.runtime_plugins.coach_seam import coach_seam
@@ -483,19 +274,13 @@ async def test_trash_retention_uses_clock_and_never_setting(keel_tables, coach_o
     from src.runtime_plugins.ownership import DOMAIN_PROVIDERS, SCHEDULER_DOMAIN, legacy_composition_digest
 
     operator, other = coach_owners
-    # The source contains an old deleted thread. Clear its deleted-at in this
-    # fixture so this assertion covers exactly the two deliberate trash events.
-    keel_tables["threads"][0]["deleted_at"] = None
-    for row in keel_tables["records"]:
-        row["deleted_at"] = None
     journal = coach_seam.journal()
-    snapshot = decode_keel_snapshot(keel_tables)
-    await journal.import_keel_snapshot(operator, snapshot)
-    await journal.import_keel_snapshot(other, snapshot)
+    si_op = (await journal.create_record(operator, RecordInput(type="self_image", title="op", status="living"))).record.id
+    si_other = (await journal.create_record(other, RecordInput(type="self_image", title="other", status="living"))).record.id
     assert await journal.trash_retention(operator) == 30
     assert await journal.set_trash_retention(other, None) is None
-    await journal.move_to_trash(operator, "records", "si_1")
-    await journal.move_to_trash(other, "records", "si_1")
+    await journal.move_to_trash(operator, "records", si_op)
+    await journal.move_to_trash(other, "records", si_other)
     activation = Activation(
         SCHEDULER_DOMAIN, "legacy", 1, legacy_composition_digest(SCHEDULER_DOMAIN), None, "test",
     )
@@ -528,11 +313,11 @@ async def test_trash_retention_uses_clock_and_never_setting(keel_tables, coach_o
     finally:
         _TICK.reset(current)
     assert (await journal.list_trash(operator)).items == []
-    assert [item.document.id for item in (await journal.list_trash(other)).items] == ["si_1"]
+    assert [item.document.id for item in (await journal.list_trash(other)).items] == [si_other]
 
 
 @pytest.mark.skipif(not managed_support.AVAILABLE, reason="the reviewed Cordis package is not built here")
-def test_imported_journal_survives_managed_off_on_without_access_while_off(tmp_path, keel_file, spawned):
+def test_journal_survives_managed_off_on_without_access_while_off(tmp_path, spawned):
     import json
     import signal
 
@@ -553,6 +338,7 @@ def test_imported_journal_survives_managed_off_on_without_access_while_off(tmp_p
         patch.chmod(0o600)
 
     expected = None
+    record_id = None
     checkin_path = "/api/coach/journal/checkins/preferences"
     checkin_times = {"morning": "07:45:00", "evening": "20:15:00"}
     for boot, enabled in enumerate((True, False, True)):
@@ -562,25 +348,23 @@ def test_imported_journal_survives_managed_off_on_without_access_while_off(tmp_p
         origin = f"http://127.0.0.1:{server.port}"
         with httpx.Client(base_url=origin, headers={"origin": origin}, trust_env=False, timeout=60) as client:
             if boot == 0:
-                receipt = client.post(
-                    "/api/coach/journal/import-keel",
-                    content=keel_file.read_bytes(),
-                    headers={"content-type": "application/octet-stream"},
+                created = client.post(
+                    "/api/coach/journal/records",
+                    json={"type": "decision", "title": "Private coach decision", "status": "open"},
                 )
-                assert receipt.status_code == 200, receipt.text
-                assert receipt.json()["disposition"] == "imported"
+                assert created.status_code == 200, created.text
+                record_id = created.json()["record"]["id"]
                 saved = client.put(checkin_path, json=checkin_times)
                 assert saved.status_code == 200 and saved.json() == checkin_times
-                # A Coach thread/message and its document JSON never become
-                # normal chat history/search or canonical recall records.
+                # A Coach record never becomes normal chat history/search or canonical recall records.
                 for path in (
-                    "/api/sessions", "/api/sessions/search?q=future_field", "/api/memory/records",
+                    "/api/sessions", "/api/sessions/search?q=Private%20coach", "/api/memory/records",
                     "/api/memory/task-proposals", "/api/reports/end-of-day",
                 ):
                     general = client.get(path)
                     assert general.status_code == 200, general.text
-                    assert "My thread" not in general.text and "future_field" not in general.text
-            record = client.get("/api/coach/journal/records/dc_1")
+                    assert "Private coach decision" not in general.text
+            record = client.get(f"/api/coach/journal/records/{record_id}")
             preferences = client.get(checkin_path)
             if enabled:
                 assert preferences.status_code == 200 and preferences.json() == checkin_times
@@ -593,22 +377,53 @@ def test_imported_journal_survives_managed_off_on_without_access_while_off(tmp_p
                 assert preferences.json()["detail"]["code"] == "coach_bundle_not_selected"
                 assert record.status_code == 503
                 assert record.json()["detail"]["code"] == "coach_bundle_not_selected"
-                assert "future_field" not in record.text
+                assert "Private coach decision" not in record.text
         server.process.send_signal(signal.SIGTERM)
         assert server.wait_exit() == 0, server.text()[-4000:]
 
 
-async def test_imported_deleted_goal_restores_canonical_goal_and_preserves_audit(keel_tables, coach_owners):
+async def test_linked_deleted_goal_restores_canonical_goal_and_preserves_audit(coach_owners):
     from sqlalchemy import select
 
     from src.coach.journal import CoachImportConflict
+    from src.coach.journal_models import KeelRecord, KeelThread
+    from src.db.coach_models import CoachJournalItem
     from src.db.engine import get_session
     from src.db.models import AuditEvent, Goal
+    from src.goals.repository import goal_repository
     from src.runtime_plugins.coach_seam import coach_seam
 
     operator, _ = coach_owners
     journal = coach_seam.journal()
-    await journal.import_keel_snapshot(operator, decode_keel_snapshot(keel_tables))
+    async with get_session() as session:
+        goal = await goal_repository.create(
+            title="Ship Coach",
+            owner_principal_id=operator.principal.principal_id,
+            owner_session_id=operator.session_id,
+            db=session,
+        )
+        goal.status = "abandoned"
+        session.add(CoachJournalItem(
+            owner_identity_id=operator.operator_identity_id,
+            collection="threads",
+            item_key="th_1",
+            document_json=KeelThread(
+                id="th_1", title="Old thread", messages="[]", created_at=20, updated_at=25, deleted_at=42,
+            ).model_dump_json(),
+            deleted_at=42,
+        ))
+        session.add(CoachJournalItem(
+            owner_identity_id=operator.operator_identity_id,
+            collection="goal_import_links",
+            item_key="gl_1",
+            document_json=KeelRecord(
+                id="gl_1", type="goal", title="Ship Coach", status="done", data="{}",
+                confirmed=1, thread_id=None, due_at=None, created_at=20, updated_at=30, deleted_at=44,
+            ).model_dump_json(),
+            deleted_at=44,
+            goal_id=goal.id,
+            goal_revision=1,
+        ))
     snapshot = await journal.list_trash(operator)
     goal_link = next(item for item in snapshot.items if item.collection == "goal_import_links")
     assert goal_link.deleted_at == 44
@@ -674,9 +489,10 @@ async def test_coach_retention_job_exists_only_during_attachment_and_uses_schedu
     assert scheduler.jobs == {}
 
 
-async def test_canonical_backup_and_restore_preserve_coach_journal(keel_tables, coach_owners, db, tmp_path):
+async def test_canonical_backup_and_restore_preserve_coach_journal(coach_owners, db, tmp_path):
     from pathlib import Path
 
+    from src.coach.journal_contracts import RecordInput
     from src.runtime_plugins.coach_seam import coach_seam
     from src.workspace import backup_workspace, canonical_workspace_registry, restore_workspace
     from src.workspace.production import ProductionWorkspace, maintenance_fence, reconcile_production_restore
@@ -684,8 +500,9 @@ async def test_canonical_backup_and_restore_preserve_coach_journal(keel_tables, 
 
     operator, _ = coach_owners
     journal = coach_seam.journal()
-    snapshot = decode_keel_snapshot(keel_tables)
-    await journal.import_keel_snapshot(operator, snapshot)
+    created = await journal.create_record(
+        operator, RecordInput(type="decision", title="decision note", status="reviewed"),
+    )
 
     root = _workspace(tmp_path)
     workspace_db = root / "seraph.db"
@@ -711,10 +528,10 @@ async def test_canonical_backup_and_restore_preserve_coach_journal(keel_tables, 
         count = restored.execute("SELECT COUNT(*) FROM coach_journal_items").fetchone()[0]
         record = restored.execute(
             "SELECT document_json FROM coach_journal_items WHERE collection = ? AND item_key = ?",
-            ("records", "dc_1"),
+            ("records", created.record.id),
         ).fetchone()[0]
-        assert count == sum(snapshot.import_counts().values())
-        assert record == snapshot.records[3].model_dump_json()
+        assert count == 1
+        assert record == created.record.model_dump_json()
 
 
 async def test_manual_kept_records_practice_and_private_activity(coach_owners, fake_clock):
@@ -756,17 +573,16 @@ async def test_manual_kept_records_practice_and_private_activity(coach_owners, f
     assert await journal.activity_between(operator, today - timedelta(days=1), today + timedelta(days=1)) == []
 
 
-async def test_rhythm_overrides_keep_the_original_imported_keys(keel_tables, coach_owners, fake_clock):
+async def test_rhythm_updates_preserve_started_and_since_dates(coach_owners, fake_clock):
     from src.coach.journal_contracts import RhythmRule, RhythmSettings
-    from src.db.coach_models import CoachJournalItem
-    from src.db.engine import get_session
     from src.runtime_plugins.coach_seam import coach_seam
 
     operator, other = coach_owners
     journal = coach_seam.journal()
-    await journal.import_keel_snapshot(operator, decode_keel_snapshot(keel_tables))
-    imported = await journal.rhythm(operator)
-    assert (imported.rest_days, imported.rules["morning"].per) == ((0, 6), "day")
+    initial = await journal.set_rhythm(
+        operator, RhythmSettings(rules={"morning": RhythmRule(per="day")}, rest_days=(0, 6)),
+    )
+    assert (initial.rest_days, initial.rules["morning"].per) == ((0, 6), "day")
     assert (await journal.rhythm(other)).rest_days == ()
     override = RhythmSettings(rules={"morning": RhythmRule(per="week", times=7)}, rest_days=(5, 6))
     saved = await journal.set_rhythm(operator, override)
@@ -779,12 +595,9 @@ async def test_rhythm_overrides_keep_the_original_imported_keys(keel_tables, coa
     }, rest_days=(5, 6)))
     assert updated.started == saved.started and updated.since["morning"] == saved.since["morning"]
     assert updated.since["weekly"] > saved.since["weekly"]
-    async with get_session() as session:
-        raw = await session.get(CoachJournalItem, (operator.operator_identity_id, "kv", "rest_days"))
-        assert raw.document_json == '{"key":"rest_days","value":"[0,6]"}'
 
 
-async def test_imported_goal_restore_uses_existing_fresh_work_without_rebinding_history(keel_tables, coach_owners):
+async def test_linked_goal_restore_uses_existing_fresh_work_without_rebinding_history(coach_owners):
     import hashlib
     from datetime import UTC, datetime
 
@@ -792,14 +605,36 @@ async def test_imported_goal_restore_uses_existing_fresh_work_without_rebinding_
 
     from src.auth import ownership
     from src.auth.service import authenticate_token, revoke_session
+    from src.coach.journal_models import KeelRecord
+    from src.db.coach_models import CoachJournalItem
     from src.db.engine import get_session
     from src.db.models import AuditEvent, Goal, OperatorRecoveryJournal, OperatorSession
-    from src.goals.repository import GoalOwnershipConflict
+    from src.goals.repository import GoalOwnershipConflict, goal_repository
     from src.runtime_plugins.coach_seam import coach_seam
 
     original, other = coach_owners
     journal = coach_seam.journal()
-    await journal.import_keel_snapshot(original, decode_keel_snapshot(keel_tables))
+    async with get_session() as session:
+        goal = await goal_repository.create(
+            title="Ship Coach",
+            owner_principal_id=original.principal.principal_id,
+            owner_session_id=original.session_id,
+            db=session,
+        )
+        goal.status = "abandoned"
+        session.add(CoachJournalItem(
+            owner_identity_id=original.operator_identity_id,
+            collection="goal_import_links",
+            item_key="gl_1",
+            document_json=KeelRecord(
+                id="gl_1", type="goal", title="Ship Coach", status="done", data="{}",
+                confirmed=1, thread_id=None, due_at=None, created_at=20, updated_at=30, deleted_at=44,
+            ).model_dump_json(),
+            deleted_at=44,
+            goal_id=goal.id,
+            goal_revision=1,
+        ))
+        original_goal_id = goal.id
     token = "new-root-with-same-operator-proof"
     async with get_session() as session:
         new = OperatorSession(
@@ -809,7 +644,6 @@ async def test_imported_goal_restore_uses_existing_fresh_work_without_rebinding_
             absolute_expires_at=datetime(2099, 1, 1, tzinfo=UTC),
         )
         session.add(new)
-        original_goal_id = (await session.scalar(select(Goal))).id
     current = await authenticate_token(token, touch=False)
     trashed = next(item for item in (await journal.list_trash(current)).items if item.collection == "goal_import_links")
     assert await journal.restore_trash(other, trashed.collection, trashed.document.id, revision=trashed.revision) is None
@@ -878,14 +712,29 @@ async def test_imported_goal_restore_uses_existing_fresh_work_without_rebinding_
         assert json.loads(audit.details_json) == {"source_goal_id": original_goal_id, "goal_id": current_goal_id}
 
 
-async def test_import_never_supplies_sessions_to_consolidation_or_strategist_context(keel_tables, coach_owners, monkeypatch):
+async def test_coach_journal_never_supplies_sessions_to_consolidation_or_strategist_context(coach_owners, monkeypatch):
+    from src.coach.journal_contracts import RecordInput
+    from src.coach.journal_models import KeelThread
+    from src.db.coach_models import CoachJournalItem
+    from src.db.engine import get_session
     from src.guardian.state import build_guardian_state
     from src.observer.sources.goal_source import STRATEGIST_SERVICE_ID
     from src.runtime_plugins.coach_seam import coach_seam
     from src.scheduler.jobs import memory_consolidation
 
     operator, _ = coach_owners
-    await coach_seam.journal().import_keel_snapshot(operator, decode_keel_snapshot(keel_tables))
+    journal = coach_seam.journal()
+    await journal.create_record(operator, RecordInput(type="pain", title="Private reflection", status="unreflected"))
+    async with get_session() as session:
+        session.add(CoachJournalItem(
+            owner_identity_id=operator.operator_identity_id,
+            collection="threads",
+            item_key="th_1",
+            document_json=KeelThread(
+                id="th_1", title="My thread", messages='[{"role": "user", "text": "private"}]',
+                created_at=20, updated_at=25,
+            ).model_dump_json(),
+        ))
     visits = []
 
     async def record_visit(session_id):
@@ -897,7 +746,7 @@ async def test_import_never_supplies_sessions_to_consolidation_or_strategist_con
     assert visits == []
     state = await build_guardian_state(service_id=STRATEGIST_SERVICE_ID)
     projected = repr(state)
-    assert "My thread" not in projected and "future_field" not in projected
+    assert "My thread" not in projected and "Private reflection" not in projected
 
 
 async def test_coach_turn_validation_confirmation_and_replay_stay_in_private_journal(coach_owners, real_process_sandbox_gate):
@@ -1032,20 +881,19 @@ async def test_coach_record_opening_owner_and_exact_revision(
     assert thread is not None and thread.about_record == record.record.id
 
 
-async def test_checkin_preferences_and_answers_reuse_the_private_journal_writer(keel_tables, coach_owners, monkeypatch):
+async def test_checkin_preferences_and_answers_reuse_the_private_journal_writer(coach_owners, monkeypatch):
     import asyncio
     from datetime import UTC, date, datetime, time
 
     from config.settings import settings
     from src.coach.checkins import CheckinKind
-    from src.coach.journal_contracts import CheckinPreferences
+    from src.coach.journal_contracts import CheckinPreferences, ManualExerciseInput
     from src.runtime_plugins.coach_seam import coach_seam
     from tests.support.clock import use_fake_clock
 
     monkeypatch.setattr(settings, "user_timezone", "UTC")
     operator, other = coach_owners
     journal = coach_seam.journal()
-    await journal.import_keel_snapshot(operator, decode_keel_snapshot(keel_tables))
     preferences = CheckinPreferences(morning=time(8, 15), evening=time(19))
     assert await journal.set_checkin_preferences(operator, preferences) == preferences
     assert await coach_seam.journal().checkin_preferences(operator) == preferences
@@ -1053,9 +901,12 @@ async def test_checkin_preferences_and_answers_reuse_the_private_journal_writer(
 
     start = datetime(2026, 12, 10, 23, 55, tzinfo=UTC).timestamp()
     with use_fake_clock(start=start) as clock:
+        await journal.mark_exercise_done(operator, ManualExerciseInput(exercise="acted_as"))
+        clock.advance(1)
         morning = await journal.checkin_answer(operator, CheckinKind.morning, record=True)
         assert morning.answered and morning.day == date(2026, 12, 10)
-        assert [item.exercise for item in await journal.activity_between(operator, morning.day, morning.day)] == ["acted_as"]
+        assert await journal.checkin_answer(operator, CheckinKind.morning, record=True) == morning
+        assert [item.exercise for item in await journal.activity_between(operator, morning.day, morning.day)] == ["morning", "acted_as"]
 
         clock.advance(10 * 60)
         first, second = await asyncio.gather(
@@ -1064,7 +915,7 @@ async def test_checkin_preferences_and_answers_reuse_the_private_journal_writer(
         )
         assert first == second and first.answered and first.day == date(2026, 12, 10)
         activities = await coach_seam.journal().activity_between(operator, first.day, first.day)
-        assert [activity.exercise for activity in activities] == ["evening", "acted_as"]
+        assert [activity.exercise for activity in activities] == ["evening", "morning", "acted_as"]
         assert not (await journal.checkin_answer(other, CheckinKind.evening)).answered
 
         clock.advance(4 * 3600)

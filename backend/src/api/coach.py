@@ -20,7 +20,6 @@ from src.coach.journal import (
     DecisionCalibration,
     MAX_TRASH_RETENTION_DAYS,
     CoachImportConflict,
-    CoachImportReceipt,
     CoachJournalAccessDenied,
     TrashCollection,
     TrashItem,
@@ -30,8 +29,8 @@ from src.coach.journal_contracts import (
     CheckinAnswer, CheckinPreferences, CoachMorningFocus, JournalRecordKind, ManualExerciseInput, PracticeInput, PrincipleOutcomeInput, RecordHistory, RecordInput,
     RecordUpdate, RecordView, RhythmSettings, RhythmState, ThreadSummary,
 )
-from src.coach.keel_import import (
-    MAX_KEEL_FILE_BYTES, KeelActivity, KeelImportInputError, KeelPractice, KeelPrincipleOutcome, KeelRecord, KeelThread,
+from src.coach.journal_models import (
+    KeelActivity, KeelPractice, KeelPrincipleOutcome, KeelRecord, KeelThread,
 )
 from src.goals.repository import GoalOwnershipConflict
 from src.runtime_plugins.capability_seams import CapabilityUnavailable, blocked_body
@@ -135,44 +134,8 @@ def _journal_errors():
         raise HTTPException(status_code=403, detail={"code": str(error)}) from None
     except (CoachImportConflict, GoalOwnershipConflict) as error:
         code = str(error)
-        status = 422 if code == "coach_keel_goal_timestamp_invalid" else 503 if code == "coach_goal_provider_unavailable" else 409
+        status = 503 if code == "coach_goal_provider_unavailable" else 409
         raise HTTPException(status_code=status, detail={"code": code}) from None
-    except KeelImportInputError as error:
-        code = str(error)
-        detail = {"code": code}
-        if code == "coach_keel_standalone_export_required":
-            detail["recovery"] = "Create a standalone SQLite export of the Keel journal, then select that file."
-        raise HTTPException(
-            status_code=413 if code == "coach_keel_file_too_large" else 422,
-            detail=detail,
-        ) from None
-
-
-async def _keel_file(request: Request) -> bytes:
-    if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/octet-stream":
-        raise HTTPException(status_code=415, detail={"code": "coach_keel_binary_file_required"})
-    data = bytearray()
-    async with aclosing(request.stream()) as body:
-        async for chunk in body:
-            if len(data) + len(chunk) > MAX_KEEL_FILE_BYTES:
-                raise KeelImportInputError("coach_keel_file_too_large")
-            data.extend(chunk)
-    return bytes(data)
-
-
-KeelFileBody = Annotated[
-    DeclaredBody[bytes], Depends(_BodyDeclaration(bytes, "application/octet-stream", _keel_file)),
-]
-
-
-@router.post("/journal/import-keel", response_model=CoachImportReceipt)
-async def import_keel(request: Request, response: Response, body: KeelFileBody) -> CoachImportReceipt:
-    """Import one operator-selected stand-alone SQLite export."""
-    operator = _operator(request)
-    response.headers["Cache-Control"] = "no-store"
-    with _journal_errors():
-        journal = coach_seam.journal()
-        return await journal.import_keel_file(operator, await body.read())
 
 
 @router.get("/journal/records/{record_id}", response_model=KeelRecord)

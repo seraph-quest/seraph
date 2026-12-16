@@ -26,7 +26,7 @@ from src.runtime_plugins.coach_seam import coach_seam
 from src.runtime_plugins.ownership import DOMAIN_PROVIDERS, legacy_composition_digest
 from src.utils.clock import get_clock
 from tests.support.application import serving_app
-from tests.test_coach_keel_import import coach_owners  # noqa: F401 - shared isolated fixture
+from tests.test_coach_journal import coach_owners  # noqa: F401 - shared isolated fixture
 
 # These tests prove local data boundaries and do not depend on host process sandboxing.
 pytestmark = pytest.mark.usefixtures("real_process_sandbox_gate")

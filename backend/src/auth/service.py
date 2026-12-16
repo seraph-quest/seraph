@@ -17,6 +17,8 @@ import weakref
 from sqlalchemy import select, update
 from sqlalchemy.exc import OperationalError
 
+from fastapi import HTTPException, Request
+
 from config.settings import settings
 from src.db.engine import bound_lock_wait, get_session, is_database_locked
 from src.db.models import OperatorSession
@@ -1194,12 +1196,13 @@ async def reconcile_local_operator_root() -> dict:
     return status
 
 
-def is_memory_operator(operator) -> bool:
-    """The one operator gate for memory mutations (#1064).
+def _operator_bound(operator, *, required_grant: str | None = None) -> bool:
+    """The shared middleware-bound operator predicate (#1587).
 
-    An authenticated, unrevoked ``operator`` principal bound to its own Root
-    session and holding ``capability_execute``. The memory HTTP routes and the
-    Cordis memory-mutation admission both call this predicate.
+    An ``AuthenticatedOperator`` holding an authenticated, unrevoked
+    ``operator`` principal bound to its own session, optionally holding one
+    more named grant.  HTTP gates raise their own typed 401 around this
+    predicate; the Cordis memory-mutation admission uses it directly.
     """
     principal = getattr(operator, "principal", None)
     principal_id = str(getattr(principal, "principal_id", "") or "").strip()
@@ -1218,5 +1221,31 @@ def is_memory_operator(operator) -> bool:
         or not principal_id
         or not session_id
         or principal_session_id != session_id
-        or AuthorityGrant.CAPABILITY_EXECUTE.value not in grants
+        or (required_grant is not None and required_grant not in grants)
     )
+
+
+def is_memory_operator(operator) -> bool:
+    """The one operator gate for memory mutations (#1064).
+
+    An authenticated, unrevoked ``operator`` principal bound to its own Root
+    session and holding ``capability_execute``. The memory HTTP routes and the
+    Cordis memory-mutation admission both call this predicate.
+    """
+    return _operator_bound(operator, required_grant=AuthorityGrant.CAPABILITY_EXECUTE.value)
+
+
+def require_authenticated_operator(request: Request, *, required_grant: str | None = None) -> AuthenticatedOperator:
+    """One public operator-auth gate for HTTP routes (#1587).
+
+    ``request.state.operator`` must be an authenticated, unrevoked ``operator``
+    principal bound to its own session; ``required_grant`` adds one grant the
+    principal must also hold.  Failure is the typed 401
+    ``{"code": "authentication_required"}``.  Stricter per-endpoint predicates
+    (two-stage session-binding codes, weaker owner reads) stay verbatim in
+    their own modules; new code calls this gate.
+    """
+    operator = getattr(request.state, "operator", None)
+    if not _operator_bound(operator, required_grant=required_grant):
+        raise HTTPException(status_code=401, detail={"code": "authentication_required"})
+    return operator

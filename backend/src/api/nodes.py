@@ -25,6 +25,7 @@ from src.extensions.node_adapters import NodeAdapterInventoryEntry, list_node_ad
 from src.extensions.paired_edge import (
     DEFAULT_NODE_EXTENSION_ID,
     DEFAULT_NODE_REFERENCE,
+    PairingLifecycleState,
     artifact_metadata,
     authenticate_edge_request,
     content_hash,
@@ -309,6 +310,219 @@ async def revoke_coach_phone(request: Request, response: Response, pairing_id: s
         if exc.code != "coach_phone_pairing_invalid":
             raise
         raise HTTPException(status_code=404, detail={"code": "node_pairing_not_found"}) from exc
+
+
+class DesktopDaemonPairRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    label: str = Field(default="Mac", max_length=160)
+
+
+class DesktopDaemonRevokeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    pairing_id: str | None = Field(default=None, min_length=1, max_length=128)
+
+
+def _require_desktop_pairing_operator(
+    request: Request,
+    response: Response,
+) -> tuple[AuthenticatedOperator, str]:
+    from src.auth.coach_phone import CoachPhoneOperator
+
+    response.headers["Cache-Control"] = "no-store"
+    operator = getattr(request.state, "operator", None)
+    if isinstance(operator, CoachPhoneOperator):
+        raise HTTPException(status_code=403, detail={"code": "coach_phone_scope_forbidden"})
+    if not isinstance(operator, AuthenticatedOperator):
+        raise HTTPException(status_code=401, detail={"code": "authentication_required"})
+    return operator, _operator_principal_id(request)
+
+
+async def _ensure_desktop_bridge_adapter(
+    state_payload: dict[str, Any],
+) -> tuple[dict[str, Any], NodeAdapterInventoryEntry]:
+    try:
+        adapter = _find_adapter(
+            _node_inventory(state_payload),
+            extension_id=DEFAULT_NODE_EXTENSION_ID,
+            reference=DEFAULT_NODE_REFERENCE,
+        )
+        return state_payload, adapter
+    except HTTPException as exc:
+        if exc.status_code != 404:
+            raise
+
+    from src.api.catalog import install_catalog_item_by_name
+
+    # Authenticated cockpit click on Pair a Mac authorizes installing the
+    # bundled local bridge pack without a separate approval round-trip.
+    result = install_catalog_item_by_name(DEFAULT_NODE_EXTENSION_ID)
+    if not result.get("ok") and result.get("status") != "already_installed":
+        raise HTTPException(
+            status_code=500,
+            detail={
+                "code": "desktop_bridge_install_failed",
+                "status": str(result.get("status") or "install_failed"),
+            },
+        )
+    refreshed_payload = load_extension_state_payload()
+    adapter = _find_adapter(
+        _node_inventory(refreshed_payload),
+        extension_id=DEFAULT_NODE_EXTENSION_ID,
+        reference=DEFAULT_NODE_REFERENCE,
+    )
+    return refreshed_payload, adapter
+
+
+@router.get("/nodes/pairings/desktop-daemon")
+async def list_desktop_daemon_pairings(request: Request, response: Response):
+    _, owner_principal_id = _require_desktop_pairing_operator(request, response)
+    state_payload = load_extension_state_payload()
+    try:
+        adapter = _find_adapter(
+            _node_inventory(state_payload),
+            extension_id=DEFAULT_NODE_EXTENSION_ID,
+            reference=DEFAULT_NODE_REFERENCE,
+        )
+    except HTTPException as exc:
+        if exc.status_code == 404:
+            return {"pairings": []}
+        raise
+    entry, state = current_pairing(
+        state_payload,
+        extension_id=adapter.extension_id,
+        reference=adapter.reference,
+        name=adapter.name,
+    )
+    if (
+        not entry
+        or str(entry.get("owner_principal_id") or "").strip() != owner_principal_id
+        or state.lifecycle is not PairingLifecycleState.PAIRED
+    ):
+        return {"pairings": []}
+    return {
+        "pairings": [
+            {
+                "extension_id": adapter.extension_id,
+                "reference": adapter.reference,
+                "device_id": state.device_id,
+                "pairing_id": state.pairing_id,
+                "label": str(entry.get("label") or "Mac"),
+                "paired_at": str(entry.get("paired_at") or ""),
+                "revoked": False,
+            }
+        ]
+    }
+
+
+@router.post("/nodes/pairings/desktop-daemon")
+async def pair_desktop_daemon(
+    request: Request,
+    response: Response,
+    body: DesktopDaemonPairRequest | None = None,
+):
+    """Auto-install the local bridge if needed and pair a Mac desktop daemon in one click."""
+    _, owner_principal_id = _require_desktop_pairing_operator(request, response)
+    request_body = body or DesktopDaemonPairRequest()
+    state_payload = load_extension_state_payload()
+    state_payload, adapter = await _ensure_desktop_bridge_adapter(state_payload)
+    existing, _ = current_pairing(
+        state_payload,
+        extension_id=adapter.extension_id,
+        reference=adapter.reference,
+        name=adapter.name,
+    )
+    if existing and str(existing.get("owner_principal_id") or "").strip() != owner_principal_id:
+        raise HTTPException(status_code=404, detail={"code": "node_pairing_not_found"})
+
+    label = request_body.label.strip() or "Mac"
+    device_id = f"mac-{uuid4().hex[:12]}"
+    pairing_id = f"pairing-{uuid4().hex[:16]}"
+    expected_revision = int(state_payload.get("revision") or 0)
+    try:
+        entry, credential, revision = await create_pairing(
+            state_payload,
+            extension_id=adapter.extension_id,
+            reference=adapter.reference,
+            name=adapter.name,
+            device_id=device_id,
+            pairing_id=pairing_id,
+            owner_principal_id=owner_principal_id,
+            label=label,
+            capability_scope="media.ingest",
+            data_purpose="screen_capture",
+            expected_revision=expected_revision,
+        )
+    except ExtensionStateRevisionConflict as exc:
+        raise HTTPException(status_code=409, detail={"code": "revision_conflict"}) from exc
+
+    return {
+        "extension_id": adapter.extension_id,
+        "reference": adapter.reference,
+        "device_id": device_id,
+        "pairing_id": pairing_id,
+        "label": str(entry.get("label") or label),
+        "paired_at": str(entry.get("paired_at") or ""),
+        "revoked": False,
+        "revision": revision,
+        "credential": credential,
+    }
+
+
+@router.post("/nodes/pairings/desktop-daemon/revoke")
+async def revoke_desktop_daemon(
+    request: Request,
+    response: Response,
+    body: DesktopDaemonRevokeRequest | None = None,
+):
+    """Revoke the active Mac desktop daemon pairing for this operator."""
+    _, owner_principal_id = _require_desktop_pairing_operator(request, response)
+    state_payload = load_extension_state_payload()
+    try:
+        adapter = _find_adapter(
+            _node_inventory(state_payload),
+            extension_id=DEFAULT_NODE_EXTENSION_ID,
+            reference=DEFAULT_NODE_REFERENCE,
+        )
+    except HTTPException as exc:
+        if exc.status_code == 404:
+            raise HTTPException(status_code=404, detail={"code": "node_pairing_not_found"}) from exc
+        raise
+    _require_pairing_owner(state_payload, adapter, owner_principal_id)
+    entry, state = current_pairing(
+        state_payload,
+        extension_id=adapter.extension_id,
+        reference=adapter.reference,
+        name=adapter.name,
+    )
+    if state.lifecycle is not PairingLifecycleState.PAIRED:
+        raise HTTPException(status_code=404, detail={"code": "node_pairing_not_found"})
+    if body and body.pairing_id and body.pairing_id != state.pairing_id:
+        raise HTTPException(status_code=404, detail={"code": "node_pairing_not_found"})
+
+    revoke_node_adapter_pairing_entry(
+        state_payload,
+        extension_id=adapter.extension_id,
+        reference=adapter.reference,
+        name=adapter.name,
+        reason="desktop_daemon_revoked",
+        revoked_at=datetime.now(timezone.utc).isoformat(),
+    )
+    try:
+        revision = save_extension_state_payload(
+            state_payload,
+            expected_revision=int(state_payload.get("revision") or 0),
+        )
+    except ExtensionStateRevisionConflict as exc:
+        raise HTTPException(status_code=409, detail={"code": "revision_conflict"}) from exc
+    return {
+        "extension_id": adapter.extension_id,
+        "reference": adapter.reference,
+        "device_id": state.device_id,
+        "pairing_id": state.pairing_id,
+        "label": str(entry.get("label") or "Mac"),
+        "revoked": True,
+        "revision": revision,
+    }
 
 
 @router.post("/nodes/pairings/pair")

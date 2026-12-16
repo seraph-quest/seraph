@@ -487,3 +487,222 @@ async def test_daemon_and_phone_pairings_stay_strictly_scoped_over_tailscale(tai
         }
         assert (await client.get("/api/coach/journal/records", headers=daemon_as_phone)).status_code == 401
         assert (await client.get("/api/coach/journal/records", headers=daemon_headers)).status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_one_click_desktop_daemon_pairing_installs_bridge_and_authenticates_tailscale_upload(
+    tmp_path, monkeypatch, async_db,
+):
+    from src.extensions.node_pairing import NodePairingPolicy
+    from src.extensions.paired_edge import create_pairing
+    from src.extensions.state import load_extension_state_payload
+
+    workspace = tmp_path / "clean-workspace"
+    workspace.mkdir(parents=True)
+    shots = tmp_path / "shots"
+    monkeypatch.setattr(settings, "workspace_dir", str(workspace))
+    monkeypatch.setattr(settings, "deployment_environment", "test")
+    monkeypatch.setattr(settings, "operator_auth_allow_unauthenticated_tests", False)
+    monkeypatch.setattr(settings, "operator_auth_local_no_login", False)
+    monkeypatch.setattr(settings, "operator_auth_secret", "tailscale-edge-test-secret")
+    monkeypatch.setattr(settings, "operator_auth_secret_hash", "")
+    monkeypatch.setattr(settings, "operator_auth_allowed_hosts", f"test,localhost,{TS_HOST}")
+    monkeypatch.setattr(settings, "operator_auth_allowed_origins", f"https://test,{TS_ORIGIN}")
+    monkeypatch.setenv("SERAPH_SCREENSHOT_FOLDER", str(shots))
+    local_capture_upload.upload_rate_limiter.reset()
+
+    token1, operator1 = await create_session()
+    token2, _operator2 = await create_session()
+    app = FastAPI()
+    app.add_middleware(OperatorAuthMiddleware)
+    app.include_router(nodes.router, prefix="/api")
+    app.include_router(observer.router, prefix="/api")
+    app.include_router(settings_api.router, prefix="/api")
+
+    loopback_transport = httpx.ASGITransport(app=app, client=("127.0.0.1", 44321))
+    try:
+        async with httpx.AsyncClient(transport=loopback_transport, base_url="https://test") as op1_client:
+            op1_client.cookies.set(settings.operator_auth_cookie_name, token1)
+            empty_list = await op1_client.get("/api/nodes/pairings/desktop-daemon")
+            assert empty_list.status_code == 200, empty_list.text
+            assert empty_list.headers.get("cache-control") == "no-store"
+            assert empty_list.json() == {"pairings": []}
+
+            pair_resp = await op1_client.post(
+                "/api/nodes/pairings/desktop-daemon",
+                headers={"Origin": "https://test"},
+                json={"label": "Pawel Mac"},
+            )
+            assert pair_resp.status_code == 200, pair_resp.text
+            assert pair_resp.headers.get("cache-control") == "no-store"
+            paired = pair_resp.json()
+            assert paired["extension_id"] == "seraph.openclaw-device-bridge"
+            assert paired["reference"] == "connectors/nodes/device.yaml"
+            assert paired["device_id"].startswith("mac-")
+            assert paired["pairing_id"].startswith("pairing-")
+            assert paired["label"] == "Pawel Mac"
+            assert paired["revoked"] is False
+            credential = paired["credential"]
+            assert isinstance(credential, str) and len(credential) >= 16
+
+            listed = await op1_client.get("/api/nodes/pairings/desktop-daemon")
+            assert listed.status_code == 200
+            assert listed.headers.get("cache-control") == "no-store"
+            listed_items = listed.json()["pairings"]
+            assert len(listed_items) == 1
+            assert listed_items[0]["device_id"] == paired["device_id"]
+            assert listed_items[0]["pairing_id"] == paired["pairing_id"]
+            assert "credential" not in listed_items[0]
+
+        daemon_transport = httpx.ASGITransport(app=app, client=("100.64.1.10", 51234))
+        daemon_headers = {
+            "Authorization": f"Bearer {credential}",
+            "X-Seraph-Node-Device": paired["device_id"],
+            "X-Seraph-Node-Pairing": paired["pairing_id"],
+            "X-Seraph-Daemon-Id": WORKER,
+        }
+        async with httpx.AsyncClient(transport=daemon_transport, base_url=TS_ORIGIN) as daemon:
+            ctx = await daemon.post(
+                "/api/observer/context",
+                headers=daemon_headers,
+                json={"active_window": "Terminal — zsh", "user_present": True},
+            )
+            assert ctx.status_code == 200, ctx.text
+
+        # Another operator cannot see, hijack, or revoke operator1's pairing.
+        async with httpx.AsyncClient(transport=loopback_transport, base_url="https://test") as op2_client:
+            op2_client.cookies.set(settings.operator_auth_cookie_name, token2)
+            op2_list = await op2_client.get("/api/nodes/pairings/desktop-daemon")
+            assert op2_list.status_code == 200
+            assert op2_list.json() == {"pairings": []}
+            op2_pair = await op2_client.post(
+                "/api/nodes/pairings/desktop-daemon",
+                headers={"Origin": "https://test"},
+                json={},
+            )
+            assert op2_pair.status_code == 404
+            op2_revoke = await op2_client.post(
+                "/api/nodes/pairings/desktop-daemon/revoke",
+                headers={"Origin": "https://test"},
+                json={"pairing_id": paired["pairing_id"]},
+            )
+            assert op2_revoke.status_code == 404
+
+        # Coach phone credential cannot list, create, or revoke desktop pairings.
+        phone_pairing_id = "pairing-fedcba9876543210fedcba9876543210"
+        phone_device_id = "phone-fedcba9876543210fedcba9876543210"
+        payload = load_extension_state_payload()
+        _, phone_secret, _ = await create_pairing(
+            payload,
+            extension_id="seraph.coach-phone",
+            reference=f"coach-phone/{phone_pairing_id}",
+            name=phone_pairing_id,
+            device_id=phone_device_id,
+            pairing_id=phone_pairing_id,
+            owner_principal_id=operator1.principal.principal_id,
+            label="Test iPhone",
+            capability_scope="coach.use",
+            data_purpose="coach_private",
+            policy=NodePairingPolicy(allowed_capabilities=("coach.use",), allowed_data_purposes=("coach_private",)),
+            expected_revision=int(payload.get("revision") or 0),
+        )
+        phone_headers = {
+            "x-seraph-coach-pairing": phone_pairing_id,
+            "authorization": f"Bearer {phone_secret}",
+        }
+        async with httpx.AsyncClient(transport=daemon_transport, base_url=TS_ORIGIN) as phone_client:
+            assert (await phone_client.get("/api/nodes/pairings/desktop-daemon", headers=phone_headers)).status_code == 403
+            assert (
+                await phone_client.post(
+                    "/api/nodes/pairings/desktop-daemon",
+                    headers={**phone_headers, "Origin": TS_ORIGIN},
+                    json={},
+                )
+            ).status_code == 403
+            assert (
+                await phone_client.post(
+                    "/api/nodes/pairings/desktop-daemon/revoke",
+                    headers={**phone_headers, "Origin": TS_ORIGIN},
+                    json={"pairing_id": paired["pairing_id"]},
+                )
+            ).status_code == 403
+
+        # Revoking with a mismatched pairing_id fails closed; revoking the active pairing blocks further daemon uploads.
+        async with httpx.AsyncClient(transport=loopback_transport, base_url="https://test") as op1_client:
+            op1_client.cookies.set(settings.operator_auth_cookie_name, token1)
+            wrong_revoke = await op1_client.post(
+                "/api/nodes/pairings/desktop-daemon/revoke",
+                headers={"Origin": "https://test"},
+                json={"pairing_id": "pairing-doesnotexist"},
+            )
+            assert wrong_revoke.status_code == 404
+
+            # Re-pairing rotates the credential and invalidates the previous pairing.
+            re_pair = await op1_client.post(
+                "/api/nodes/pairings/desktop-daemon",
+                headers={"Origin": "https://test"},
+                json={"label": "Pawel Mac Pro"},
+            )
+            assert re_pair.status_code == 200, re_pair.text
+            re_paired = re_pair.json()
+            assert re_paired["pairing_id"] != paired["pairing_id"]
+
+        async with httpx.AsyncClient(transport=daemon_transport, base_url=TS_ORIGIN) as daemon:
+            old_cred_resp = await daemon.post(
+                "/api/observer/context",
+                headers=daemon_headers,
+                json={"active_window": "Terminal — zsh", "user_present": True},
+            )
+            assert old_cred_resp.status_code in {401, 403}
+
+        new_daemon_headers = {
+            "Authorization": f"Bearer {re_paired['credential']}",
+            "X-Seraph-Node-Device": re_paired["device_id"],
+            "X-Seraph-Node-Pairing": re_paired["pairing_id"],
+            "X-Seraph-Daemon-Id": WORKER,
+        }
+        async with httpx.AsyncClient(transport=daemon_transport, base_url=TS_ORIGIN) as daemon:
+            ctx2 = await daemon.post(
+                "/api/observer/context",
+                headers=new_daemon_headers,
+                json={"active_window": "Terminal — zsh", "user_present": True},
+            )
+            assert ctx2.status_code == 200, ctx2.text
+
+        async with httpx.AsyncClient(transport=loopback_transport, base_url="https://test") as op1_client:
+            op1_client.cookies.set(settings.operator_auth_cookie_name, token1)
+            from src.extensions.state import ExtensionStateRevisionConflict
+
+            with monkeypatch.context() as mp:
+                def _conflict(*_args, **_kwargs):
+                    raise ExtensionStateRevisionConflict(expected=1, actual=2)
+
+                mp.setattr(nodes, "save_extension_state_payload", _conflict)
+                conflict = await op1_client.post(
+                    "/api/nodes/pairings/desktop-daemon/revoke",
+                    headers={"Origin": "https://test"},
+                    json={"pairing_id": re_paired["pairing_id"]},
+                )
+                assert conflict.status_code == 409
+
+            revoked = await op1_client.post(
+                "/api/nodes/pairings/desktop-daemon/revoke",
+                headers={"Origin": "https://test"},
+                json={"pairing_id": re_paired["pairing_id"]},
+            )
+            assert revoked.status_code == 200, revoked.text
+            assert revoked.headers.get("cache-control") == "no-store"
+            assert revoked.json()["revoked"] is True
+            after_list = await op1_client.get("/api/nodes/pairings/desktop-daemon")
+            assert after_list.status_code == 200
+            assert after_list.json() == {"pairings": []}
+
+        async with httpx.AsyncClient(transport=daemon_transport, base_url=TS_ORIGIN) as daemon:
+            blocked = await daemon.post(
+                "/api/observer/context",
+                headers=new_daemon_headers,
+                json={"active_window": "Terminal — zsh", "user_present": True},
+            )
+            assert blocked.status_code == 403
+    finally:
+        local_capture_upload.upload_rate_limiter.reset()

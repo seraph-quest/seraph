@@ -29,7 +29,6 @@ PROCESS_STATE: dict[str, Entry] = {
     # ── container ─────────────────────────────────────────
     "src.agent.context_window:_summary_cache": Entry("container", RESTORE),
     "src.agent.specialists:DOMAIN_TOOLS": Entry("container", RESTORE),
-    "src.api.auth:_LOGIN_ATTEMPTS": Entry("container", RESTORE),
     "src.api.observer:_empty_poll_audited_at": Entry("container", RESTORE),
     "src.api.workflows:_REPO_CHANGE_INFLIGHT_TASKS": Entry("container", RESTORE),
     "src.approval.runtime:_CAPABILITY_APPROVAL_RECEIPTS": Entry("container", RESTORE),
@@ -37,6 +36,7 @@ PROCESS_STATE: dict[str, Entry] = {
     "src.audit.runtime:_integration_timeout_state": Entry("container", RESTORE),
     "src.auth.service:_AUTH_TOUCH_LOCKS": Entry("container", RESTORE),
     "src.auth.service:_LOCAL_ROOT_LOCKS": Entry("container", RESTORE),
+    "src.auth.service:_LOGIN_ATTEMPTS": Entry("container", RESTORE),
     "src.browser.task_lane:_QUARANTINED_LANES": Entry("container", RESTORE),
     "src.connectors.credentials:_REFRESH_LOCKS": Entry("container", RESTORE),
     "src.db.engine:_STATE_GATE": Entry("container", RESTORE),

@@ -8,10 +8,12 @@ from fastapi.routing import APIRoute
 from fastapi.responses import JSONResponse
 from sqlalchemy import select
 from src.auth.service import AuthenticatedOperator, AuthFailure
-from src.db.models import WorkflowRunState, WorkBoardTask
+from src.db.models import WorkflowRunState
 from src.extensions.state import load_extension_state_payload
 from src.extensions.node_adapters import list_node_adapter_inventory
 from src.api.nodes import _node_inventory_for_owner
+from src.work_board.contracts import WorkBoardOwner
+from src.work_board.repository import WorkBoardRepository
 from src.workflows import selected_context_runtime as runtime
 from src.workflows.job_runtime import DurableJobError
 from src.workflows.selected_context_contract import (
@@ -60,8 +62,11 @@ async def body(request, schema):
 
 async def owned_task(db, owner, task_id):
     await runtime.assert_root(db, runtime.OwnerProof(owner))
-    row = await db.scalar(select(WorkBoardTask).where(WorkBoardTask.task_id == task_id))
-    if row is None or (row.owner_principal_id, row.owner_session_id) != (owner.principal.principal_id, owner.session_id):
+    # The owning repository does the owned fetch (#1587); this edge keeps its
+    # own typed denial for absent or foreign tasks.
+    row = await WorkBoardRepository().find_owned_task(
+        db, WorkBoardOwner(principal_id=owner.principal.principal_id, session_id=owner.session_id), task_id)
+    if row is None:
         deny("selected_context_task_unavailable", 404)
     return row
 

@@ -900,7 +900,11 @@ visible `background_job_status` block that the next admitted run clears), and
 the calendar source contacts Google only while the calendar seam admits it.
 The screen retention job (it only deletes existing data) and the lifespan's
 policy-mode loading (skipping it would widen policy to the defaults) are owned
-but deliberately not gated. The Gmail and Calendar watchers (governed mail
+but deliberately not gated; `delete_after_analysis` ([#1599](https://github.com/seraph-quest/seraph/issues/1599),
+default `true`, fail-safe `false` on unreadable settings) unlinks non-symlink
+raw image files inside the screenshot folder only after semantic analysis is
+persisted (and on suppressed folder scan duplicates), keeping observations,
+digests, and end-of-day reports intact. The Gmail and Calendar watchers (governed mail
 watches and `calendar_scan`) are by design not adapters of `seraph.channels.v1`:
 the mail and calendar capability seams admit them. Under `headless` the Cordis
 child does not compose the observer plugin (#1210).

@@ -298,6 +298,15 @@ rest of its changes.
   plain label that says whether text goes unencrypted or over HTTPS to your
   host. Test sends one fixed request on your click. The Model card shows when
   chat runs on your own server, and why it is blocked when it is not.
+- **Screenshots are deleted after analysis by default
+  ([#1599](https://github.com/seraph-quest/seraph/issues/1599)).**
+  Once semantic screenshot analysis is saved (or a duplicate copy is suppressed
+  during a folder scan), Seraph removes the raw image file from disk while
+  keeping the observation analysis, digests, and end-of-day reports. Failed or
+  blocked screenshots stay on disk, and you can turn cleanup off in
+  **Settings → Automation → Screenshot folder → Details** (**Remove screenshots
+  after analysis**).
+
 - **Screenshots and memory search can run on your own server** ([ADR-040](./decisions/040-operator-own-model-server.md), [#1452](https://github.com/seraph-quest/seraph/issues/1452)).
   Settings → Model now offers your own server for screenshots and memory
   search too. Memory search waits for one Test, which measures the size of

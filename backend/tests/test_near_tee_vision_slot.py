@@ -510,6 +510,8 @@ async def test_large_capture_is_downscaled_for_near_and_stored_unchanged(client,
 
     near = VisionFixture().install(monkeypatch)
     operator = await _ready_vision(client, monkeypatch, near)
+    keep = await client.put("/api/settings/screen-analysis", json={"delete_after_analysis": False})
+    assert keep.status_code == 200 and keep.json()["delete_after_analysis"] is False
     observation_id = await _upload(tmp_path / "shots", monkeypatch, size=(5120, 2880), capture_id="cap-vision-0020",
         color=(120, 30, 60))
     # 5120x2880 would need 183*103+64 image tokens, over the 16,384 limit.

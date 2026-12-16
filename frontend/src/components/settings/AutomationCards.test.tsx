@@ -704,6 +704,22 @@ describe("Screenshot folder and Reports after a partial read", () => {
     expect(screen.getByRole("button", { name: "Try again for Screenshot folder" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Try again for Reports" })).toBeInTheDocument();
   });
+
+  it("toggles delete_after_analysis via PUT /api/settings/screen-analysis", async () => {
+    const fetchMock = routes({ "/api/settings/artifact-storage": storage({ delete_after_analysis: true }) });
+    vi.stubGlobal("fetch", fetchMock);
+    render(<ArtifactStorageScope>{(value) => <ScreenshotFolderPanel storage={value} />}</ArtifactStorageScope>);
+    const toggle = await screen.findByRole("button", { name: "Remove screenshots after analysis" });
+    expect(toggle).toHaveTextContent("On");
+    await waitFor(() => expect(toggle).toBeEnabled());
+    fireEvent.click(toggle);
+    await waitFor(() => {
+      const putCall = fetchMock.mock.calls.find(([url, init]) =>
+        String(url).endsWith("/api/settings/screen-analysis") && (init as RequestInit | undefined)?.method === "PUT");
+      expect(putCall).toBeTruthy();
+      expect(JSON.parse(String((putCall![1] as RequestInit).body))).toEqual({ delete_after_analysis: false });
+    });
+  });
 });
 
 // --------------------------------------------------------------- Deep links

@@ -48,11 +48,13 @@ export interface ArtifactStorageSettings {
   };
   screen: {
     analysis_enabled: boolean;
+    delete_after_analysis?: boolean;
     provider: string;
     model: string;
   };
   screenshot_folder?: {
     enabled: boolean;
+    delete_after_analysis?: boolean;
     provider: string;
     path: string | null;
     path_source: string;
@@ -133,6 +135,7 @@ export interface ArtifactStorageSettings {
 
 export interface ScreenAnalysisSettings {
   enabled: boolean;
+  delete_after_analysis?: boolean;
   provider: string;
   model: string;
   screenshot_folder?: string;
@@ -320,11 +323,13 @@ export function settingsFromScreenAnalysis(screen: ScreenAnalysisSettings): Arti
   return {
     screen: {
       analysis_enabled: screen.enabled,
+      delete_after_analysis: screen.delete_after_analysis ?? true,
       provider: screen.provider,
       model: screen.model,
     },
     screenshot_folder: {
       enabled: true,
+      delete_after_analysis: screen.delete_after_analysis ?? true,
       provider: "screenshot_folder",
       path: screen.screenshot_folder ?? null,
       path_source: screen.screenshot_folder_source ?? (screen.screenshot_folder ? "screen-analysis-settings" : "not_loaded"),

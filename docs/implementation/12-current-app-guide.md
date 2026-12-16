@@ -1632,6 +1632,46 @@ and checks its own JSON or Keel file, with the same limits and error codes.
 `coach.schema.json` and `coachApi.generated.ts`, so a contract change shows as
 a committed diff.
 
+### Coach conversation tools (#1543)
+
+A Coach conversation turn offers the model the six reviewed record tools
+(`save_pain`, `save_issue`, `save_principle`, `save_decision`,
+`save_self_image` and `save_win`), each a guarded proposal that the operator
+confirms before it is saved. The preset's remaining eight Keel tools are
+deliberately not offered in a conversation. Each is recorded with its reason in
+`backend/src/coach/record_tools.py` (`NOT_OFFERED_TOOLS`), and a test pins the
+decision:
+
+- `record_principle_outcome`, `review_decision` and `log_practice` act on one
+  existing record and need its id, which a conversation turn never carries. The
+  journal already accepts each on an open record, and the cockpit uses those
+  routes.
+- `save_goal` writes ordinary Seraph Goals through the Goals service (#1473).
+  Goal creation already exists in the cockpit's Goals surface and the Keel
+  import; conversation proposals confirm into the journal only.
+- `log_exercise` and `set_rhythm` are not journal records. The cockpit already
+  logs a completed exercise with the operator's explicit **I did it** action,
+  and the journal already accepts rhythm through `PUT /api/coach/journal/rhythm`.
+- `search_records` is a read tool: one coach turn makes exactly one governed
+  model call, with no tool-result loop. Journal search is already offered to
+  the operator through the cockpit's journal search and ⌘K palette.
+- `complete_weekly_review` has no Seraph surface to wire to; Keel's weekly-done
+  flag imports as inert metadata.
+
+The reply is trimmed after arrival, not while streaming. A coach turn is one
+bounded, non-streaming model call: the whole reply arrives first, the reply
+limiter validates it and keeps at most the first unquoted question with its two
+preceding sentences, and an oversized or invalid reply becomes the fixed
+question. Only that trimmed reply is stored in the transcript and displayed.
+
+A saved Coach section deliberately does not persist across a reload: the
+cockpit layout store normalizes the Coach section to Home when it persists and
+when it migrates, so a reload always starts from Home. Within a session, a
+saved Coach section is kept while the runtime status is still pending or
+degrades to a retained receipt, instead of being evicted to Home, and it falls
+back to Home only once the live runtime status has arrived and confirmed Coach
+is off. A previously saved runtime status still does not activate the pane.
+
 ### Coach check-ins (#1476)
 
 With the Coach bundle enabled, the authenticated journal accepts morning and

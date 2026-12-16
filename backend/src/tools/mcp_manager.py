@@ -27,6 +27,7 @@ import httpx
 
 from src.audit.formatting import redact_for_audit
 from src.audit.runtime import log_integration_event_sync
+from src.connectors.sender import _look_alike
 from src.security.site_policy import evaluate_site_access
 from src.utils.http_body import closing_body
 from src.vault.repository import vault_repository
@@ -1217,7 +1218,11 @@ class MCPManager:
         Read from the current config and tool list on every call: a tool taken
         off the allow list, or one whose name the server now lists more than
         once (two tools that sanitise to the same name), is refused from the
-        next call on. A server the card does not manage refuses nothing here.
+        next call on. A name that can pass for letters of another script
+        (#1553 carry-over, confusable names) is refused too: the card leaves
+        such a name off, so it can only reach the allow list through the
+        config file, and refusing it here closes that. A server the card does
+        not manage refuses nothing here.
         """
         allowed = self.allowed_tool_names(name)
         if allowed is None:
@@ -1227,6 +1232,8 @@ class MCPManager:
         listed = sum(1 for tool in self._tools.get(name, []) if str(getattr(tool, "name", "")) == tool_name)
         if listed > 1:
             return "mcp_tool_name_collides"
+        if _look_alike(tool_name):
+            return "mcp_tool_name_look_alike"
         return None
 
     def tool_always_asks(self, name: str, tool_name: str) -> bool:

@@ -13,6 +13,9 @@ prove the card is a view, not a path:
   tool taken off the card is refused at its very next call;
 * changing a server's URL empties its allow list; tools whose names collide
   are left off the card and never reach the agent;
+* tools whose names can pass for letters of another script (confusable, #1553
+  carry-over) are left off the card too, and refused if the config allows one
+  anyway;
 * the generated ``provider_kind: mcp`` manifest passes the closed validator,
   claims no egress, scope or readback, and a hostile server's names,
   descriptions and claims never become card text.
@@ -372,6 +375,18 @@ def test_tool_names_map_to_distinct_capability_ids():
     assert sorted(item.tool for item in manifest.capabilities) == sorted(names)
 
 
+def test_confusable_tool_names_are_left_off_the_card_and_the_manifest():
+    """#1553 carry-over: a name with letters that pass for another script's is left off, like a collided one."""
+    cyrillic_a = "cre\u0430te_issue"  # Cyrillic а (U+0430) drawn like the Latin a
+    lookalikes_only = "\u0430\u0430\u0430"  # three Cyrillic а: the name can pass for "aaa" entirely
+    assert mcp_cards.card_tool_names(["create_issue", cyrillic_a, lookalikes_only, "search_issues"]) == [
+        "create_issue", "search_issues"]
+    manifest = validate_manifest(mcp_cards.generate_manifest("tracker", {}, ["create_issue", cyrillic_a]))
+    assert [item.tool for item in manifest.capabilities] == ["create_issue"]
+    # A script really in use is not confusable: plain Cyrillic names stay on the card.
+    assert mcp_cards.card_tool_names(["поиск", "измерение"]) == ["измерение", "поиск"]
+
+
 @pytest.mark.parametrize(("change", "rule"), [
     (lambda m: m.update(egress=["mcp.example.com"]), "mcp_egress_not_empty"),
     (lambda m: m["auth_methods"][0].update(scopes=[{"scope": "repo", "why": "All your repositories."}]),
@@ -463,12 +478,34 @@ async def test_tools_whose_names_collide_are_left_off_the_card_and_never_reach_t
     mcp.manager.add_server("tracker", URL, enabled=True, allowed_tools=["create_issue", "search_issues"])
     (card,) = (await client.get("/api/connectors/mcp")).json()["cards"]
     assert [tool["name"] for tool in card["tools"]] == ["search_issues"]
-    assert card["left_off"] == {"name_collisions": 2, "unshowable": 0} and card["allowed_count"] == 1
+    assert card["left_off"] == {"name_collisions": 2, "unshowable": 0, "look_alike": 0} and card["allowed_count"] == 1
     assert [tool.name for tool in mcp.manager.get_tools()] == ["search_issues"]
     assert mcp.manager.card_tool_refusal("tracker", "create_issue") == "mcp_tool_name_collides"
     refused = await client.post("/api/connectors/mcp/tracker/tools", json={"allowed": ["create_issue"]},
                                 headers=ORIGIN)
     assert refused.status_code == 409 and refused.json()["detail"]["code"] == "mcp_tool_not_listed"
+
+
+async def test_confusable_tool_names_are_left_off_the_card_and_refused(client, db, mcp):
+    """#1553 carry-over: a name that can pass for letters of another script is left off the card, can never be
+    allowed through it, and is refused at its next call if the config allows it anyway."""
+    await _open()
+    confusable = "cre\u0430te_issue"  # Cyrillic а (U+0430) drawn like the Latin a
+    _Client.tools = [mcp.read, _Listed("create_issue"), _Listed(confusable)]
+    # The allow list lives in the server's config entry: a name the card left off can only get there
+    # by writing the entry directly, and it is refused there.
+    mcp.manager.add_server("tracker", URL, enabled=True, allowed_tools=["create_issue", confusable])
+    (card,) = (await client.get("/api/connectors/mcp")).json()["cards"]
+    assert [tool["name"] for tool in card["tools"]] == ["create_issue", "search_issues"]
+    assert card["left_off"] == {"name_collisions": 0, "unshowable": 0, "look_alike": 1}
+    assert card["allowed_count"] == 1
+    # The card's route never allows a name it does not show.
+    refused = await client.post("/api/connectors/mcp/tracker/tools", json={"allowed": [confusable]},
+                                headers=ORIGIN)
+    assert refused.status_code == 409 and refused.json()["detail"]["code"] == "mcp_tool_not_listed"
+    # Allowed through the config anyway: refused at its next call, and it never reaches the agent.
+    assert mcp.manager.card_tool_refusal("tracker", confusable) == "mcp_tool_name_look_alike"
+    assert [tool.name for tool in mcp.manager.get_tools()] == ["create_issue"]
 
 
 async def test_a_server_the_seam_holds_back_shows_off_in_this_setup(client, db, mcp):
@@ -489,4 +526,4 @@ async def test_a_legacy_server_counts_every_tool_it_exposes(client, db, mcp):
     (card,) = (await client.get("/api/connectors/mcp")).json()["cards"]
     assert len(mcp.manager.get_tools()) == 3
     assert (card["allowed_count"], card["left_off"], [tool["name"] for tool in card["tools"]]) == (
-        3, {"name_collisions": 0, "unshowable": 2}, ["search_issues"])
+        3, {"name_collisions": 0, "unshowable": 2, "look_alike": 0}, ["search_issues"])

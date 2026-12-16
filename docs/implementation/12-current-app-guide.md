@@ -4191,8 +4191,10 @@ policy, approvals, secret-ref wrapper and audit.
   capability, which nothing writes today. Tool names map to distinct
   capability ids (`mcp_<server>.<tool>`, a numeric suffix on a clash). A
   name longer than 128 characters or with a control, format (bidi) or
-  separator character, and a name the server lists more than once (two tools
-  that sanitise to the same name, such as `a-b` and `a_b`), is left off the
+  separator character, a name the server lists more than once (two tools
+  that sanitise to the same name, such as `a-b` and `a_b`), or a name whose
+  letters can pass for letters of another script (a confusable name, such as
+  a Cyrillic а drawn like the Latin a, #1553 carry-over), is left off the
   card; the card says how many tools it left off and why. Server and tool
   descriptions and input schemas never reach the card or the manifest. The
   manifest is never a reviewed provider: a composed connector whose manifest
@@ -4215,7 +4217,8 @@ policy, approvals, secret-ref wrapper and audit.
   answers `mcp_server_packaged` and is changed through its package.
 - **Allow list:** a server with `allowed_tools` in its entry (every server
   added, turned on or given tools through the card) exposes only those tools,
-  and none whose name it lists twice, to the agent, specialists, workflows and
+  and none whose name it lists twice or whose letters can pass for letters of
+  another script, to the agent, specialists, workflows and
   WorkBoard (`MCPManager.get_server_tools` and `get_tools`). Every one of them
   asks first, every time, whatever the approval mode, and a tool taken off the
   list is refused at its very next call, even in a turn that already holds it

@@ -355,7 +355,7 @@ New v4 admission does not improve historical authority or forgive held debt.
 Selected Source recovery remains blocked until the implementation and its required
 provider-free acceptance exist; this ADR changes no endpoint, runtime or stored row.
 
-## Acceptance And Evidence Limits
+## Verification And Evidence Limits
 
 Implementation acceptance must exercise actual provider-free same-database managed
 backend kill/restart and authenticated recovery, preserving one lane, original

@@ -655,3 +655,45 @@ def test_clock_seam_modules_have_no_direct_clock_reads_or_timers(tmp_path: Path)
     assert all("use src.utils.clock.get_clock()" in error for error in errors)
     missing = checker.scan_clock_seam(tmp_path / "src", tmp_path, modules=("gone.py",))
     assert len(missing) == 1 and "missing" in missing[0]
+
+
+def test_conftest_outside_tests_is_scanned_with_its_own_baseline_entry(tmp_path: Path) -> None:
+    """#1587: the backend root conftest runs before every test module and writes
+    ambient state directly; it is ratcheted with its own entries, not exempt by
+    the tests-only path filter."""
+    tests, baseline = make_tree(tmp_path, {"test_a.py": "def test_a():\n    assert True\n"})
+    conftest = tmp_path / "backend/conftest.py"
+    conftest.write_text("import os\n\nos.environ['X'] = '1'\n", encoding="utf-8")
+    result = checker.scan(tests, tmp_path)
+    assert result.errors == []
+    assert result.counts() == {"backend/conftest.py": {"environ-assign": 1}}
+
+    # The first entry is a reviewed hand edit: --update never raises a count, so
+    # it cannot introduce a nonzero entry; from there the ratchet holds it.
+    baseline.write_text(
+        json.dumps({"files": {"backend/conftest.py": {"environ-assign": 1}}}), encoding="utf-8")
+    assert run_tree(tests, tmp_path, baseline).returncode == 0
+
+    conftest.write_text("import os\n\nos.environ['X'] = '1'\nos.environ['Y'] = '2'\n", encoding="utf-8")
+    above = run_tree(tests, tmp_path, baseline)
+    assert above.returncode == 1
+    assert "backend/conftest.py: environ-assign count 2 is above the baseline 1" in above.stderr
+    assert run_tree(tests, tmp_path, baseline, "--update").returncode == 1
+
+    conftest.write_text("import os\n", encoding="utf-8")
+    below = run_tree(tests, tmp_path, baseline)
+    assert below.returncode == 1
+    assert "backend/conftest.py: environ-assign count 0 is below the baseline 1" in below.stderr
+    assert run_tree(tests, tmp_path, baseline, "--update").returncode == 0
+    assert json.loads(baseline.read_text())["files"] == {}
+
+
+def test_conftests_under_hidden_directories_are_not_scanned(tmp_path: Path) -> None:
+    """Installed packages under backend/.venv are not test sources (#1587)."""
+    tests, _ = make_tree(tmp_path, {"test_a.py": "def test_a():\n    assert True\n"})
+    installed = tmp_path / "backend/.venv/lib/python3.12/site-packages/pkg/conftest.py"
+    installed.parent.mkdir(parents=True)
+    installed.write_text("import os\n\nos.environ['X'] = '1'\n", encoding="utf-8")
+    result = checker.scan(tests, tmp_path)
+    assert result.errors == []
+    assert result.counts() == {}

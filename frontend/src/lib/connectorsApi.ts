@@ -97,8 +97,9 @@ export interface McpCard {
   package: string | null;
   /** Tools the agent can use: on a server the card does not manage, every tool it listed. */
   allowed_count: number;
-  /** Tools left off the card: names listed more than once, and names it can't show plainly. */
-  left_off: { name_collisions: number; unshowable: number };
+  /** Tools left off the card: names listed more than once, names it can't show plainly, and names that can
+   * pass for letters of another script (#1553 carry-over, confusable names). */
+  left_off: { name_collisions: number; unshowable: number; look_alike: number };
   tools: McpCardTool[];
   manifest: { provider_kind: "mcp"; data_classes: string[]; scopes: string[]; egress: string[] };
 }

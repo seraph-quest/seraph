@@ -822,7 +822,7 @@
     "state": "retired",
     "reason_code": "openrouter_retired",
     "decision": "ADR-035",
-    "label": "Retired (ADR-035) — no new requests; existing costs can still be settled",
+    "label": "Retired (ADR-035) \u2014 no new requests; existing costs can still be settled",
     "new_requests_allowed": false,
     "settlement_available": true,
     "route_revoke": {
@@ -2072,5 +2072,14 @@
   "mode": "local_no_login",
   "local_no_login": true,
   "login_required": false
+ },
+ "capability_runtime": {
+  "seams": [
+   {
+    "domain": "seraph.coach.v1",
+    "owner_kind": "cordis",
+    "state": "active"
+   }
+  ]
  }
 }

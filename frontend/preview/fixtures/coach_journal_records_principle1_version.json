@@ -1,0 +1,15 @@
+{
+ "revision": 1,
+ "record": {
+  "id": "principle1",
+  "title": "Ask for evidence first",
+  "confirmed": 1,
+  "type": "principle",
+  "status": "active",
+  "data": "{\"if_trigger\": \"a claim sounds certain\", \"then_action\": \"ask for evidence\"}",
+  "thread_id": null,
+  "due_at": null,
+  "created_at": 1796896800000,
+  "updated_at": 1797066000000
+ }
+}

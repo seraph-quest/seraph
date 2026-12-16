@@ -87,8 +87,17 @@ it("shows the Coach section with the NEAR refusal reason in plain language (#147
   await act(async () => { fireEvent.click(entry[0]); });
   const pane = await screen.findByRole("region", { name: "Coach" });
   expect(await within(pane).findByText("The sealed model needs verification before Coach can send messages.")).toBeVisible();
-  expect(within(pane).getByRole("button", { name: "Send message" })).toBeDisabled();
   expect(coachRequests().some(([url]) => String(url).includes("/api/coach/conversation/status"))).toBe(true);
+  // The refusal must actually block a message, not just show an idle button: the
+  // box is read-only, and with text typed and Enter pressed nothing is sent —
+  // Send stays disabled, the text is untouched and no /turns request is made.
+  const input = within(pane).getByRole("textbox", { name: "Message Coach" });
+  expect(input).toHaveAttribute("readonly");
+  fireEvent.change(input, { target: { value: "Help me decide." } });
+  expect(input).toHaveValue("Help me decide.");
+  await act(async () => { fireEvent.keyDown(input, { key: "Enter" }); });
+  expect(within(pane).getByRole("button", { name: "Send message" })).toBeDisabled();
+  expect(input).toHaveValue("Help me decide.");
   expect(coachRequests().some(([url]) => String(url).includes("/api/coach/conversation/turns"))).toBe(false);
 });
 
@@ -120,6 +129,11 @@ it("with the coach off, has no Coach entry, section or palette rows and makes no
   useCockpitLayoutStore.setState({ activeSection: "coach" });
   const nav = await renderCockpit();
   await waitFor(() => expect(fetch.mock.calls.some(([url]) => String(url).includes("/api/runtime/status"))).toBe(true));
+  // The absence assertions below only prove Coach is off once the runtime status
+  // answer has been applied; before it lands the cockpit has not learned either
+  // way, so the test would pass even with the coach on. The status trigger
+  // headline flips from "Not reported yet" to the applied receipt's route.
+  await waitFor(() => expect(screen.getByRole("button", { name: /Route not reported/ })).toBeVisible());
   await waitFor(() => expect(useCockpitLayoutStore.getState().activeSection).toBe("home"));
   expect(within(nav).getAllByRole("button", { name: "Home" }).length).toBeGreaterThan(0);
   expect(within(nav).queryAllByRole("button", { name: "Coach" })).toEqual([]);

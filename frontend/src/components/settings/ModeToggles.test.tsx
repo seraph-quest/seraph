@@ -2,6 +2,7 @@ import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { API_URL } from "../../config/constants";
 import { ApprovalModeToggle } from "./ApprovalModeToggle";
 import { InterruptionModeToggle } from "./InterruptionModeToggle";
 import { McpPolicyModeToggle } from "./McpPolicyModeToggle";
@@ -38,5 +39,20 @@ describe("mode toggles", () => {
     await screen.findByRole("status");
     await userEvent.click(screen.getByText("Off"));
     await waitFor(() => expect(screen.queryByRole("status")).toBeNull());
+  });
+
+  it.each([
+    ["tool", ToolPolicyModeToggle, "/api/settings/tool-policy-mode", "full", "Safe", "safe"],
+    ["MCP", McpPolicyModeToggle, "/api/settings/mcp-policy-mode", "full", "Ask First", "approval"],
+    ["approval", ApprovalModeToggle, "/api/settings/approval-mode", "high_risk", "Off", "off"],
+    ["interruption", InterruptionModeToggle, "/api/settings/interruption-mode", "balanced", "Active", "active"],
+  ])("puts the chosen %s mode to its own endpoint", async (_name, Toggle, endpoint, current, label, mode) => {
+    fetchMock.mockResolvedValue({ ok: true, json: async () => ({ mode: current }) });
+    render(<Toggle />);
+    await userEvent.click(screen.getByText(label));
+    await waitFor(() => expect(fetchMock.mock.calls.some(([, init]) => init?.method === "PUT")).toBe(true));
+    const put = fetchMock.mock.calls.find(([, init]) => init?.method === "PUT");
+    expect(put?.[0]).toBe(`${API_URL}${endpoint}`);
+    expect(JSON.parse(String(put?.[1]?.body))).toEqual({ mode });
   });
 });

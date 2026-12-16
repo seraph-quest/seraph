@@ -130,5 +130,5 @@ export const SETTINGS_MODEL_CARD_ID = "settings-model-card";
 export function openSettingsSection(section: SettingsSectionId, focus?: SettingsFocusTarget): void {
   // "model" always brings the Model card into view.
   const target = focus ?? (section === "model" ? "model-card" : undefined);
-  appEventBus.emit<SettingsOpenSectionEvent>(SETTINGS_OPEN_SECTION_EVENT, target ? { section, focus: target } : { section });
+  appEventBus.emit(SETTINGS_OPEN_SECTION_EVENT, target ? { section, focus: target } : { section });
 }

@@ -409,7 +409,11 @@ export function ModelCard({ settings, route, stale, onSave, onSettings, onRefres
       second = <label className="flex flex-col gap-1 text-[10px]">Paste your NEAR key. It is stored locally and never shown again.
         <input className={inputClass} type="password" autoComplete="new-password" aria-label="NEAR API key"
           value={keyDraft} disabled={disabled} onChange={event => setKeyDraft(event.target.value)} /></label>;
-      action = <button type="button" className={buttonClass} disabled={disabled || !keyDraft.trim()} onClick={saveKey}>Save key</button>;
+      action = <div className="flex flex-wrap items-center gap-3">
+        <button type="button" className={buttonClass} disabled={disabled || !keyDraft.trim()} onClick={saveKey}>Save key</button>
+        {onOpenOwnServer && <button type="button" className="text-[10px] underline text-retro-text/75 hover:text-retro-highlight"
+          onClick={onOpenOwnServer}>Or use your own server</button>}
+      </div>;
       break;
     case "not_set_up": {
       status = "Chat is off. Pick a model to turn it on.";

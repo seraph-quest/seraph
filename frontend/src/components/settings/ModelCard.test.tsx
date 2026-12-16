@@ -270,6 +270,14 @@ describe("Model card", () => {
     expect(screen.getByRole("button", { name: "Allow and turn on chat" })).toBeDisabled();
   });
 
+  it("missing NEAR key offers a shortcut to configure your own server when available", () => {
+    const onOpenOwnServer = vi.fn();
+    renderCard(settingsOf(raw({ near: { key_present: false }, slot: null })), READY, { onOpenOwnServer });
+    expect(statusLine()).toHaveTextContent("Chat is off. Seraph needs a NEAR API key.");
+    fireEvent.click(screen.getByRole("button", { name: "Or use your own server" }));
+    expect(onOpenOwnServer).toHaveBeenCalledTimes(1);
+  });
+
   it("a refused optional structured output check does not mark NEAR down", async () => {
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       if (String(input).includes("catalog-check")) return json(afterCatalogCheck({ chat_capabilities: { streaming: "proof_missing:streaming", tool_use: "ready" },

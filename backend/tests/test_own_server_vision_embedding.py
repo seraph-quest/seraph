@@ -414,7 +414,7 @@ async def test_screenshots_on_own_server_use_json_schema_only_after_a_passing_ch
     assert body["messages"][0]["content"][1]["image_url"]["url"].startswith("data:image/png;base64,")
     analysis, status = await _details(first)
     assert analysis["summary"] == "Editing on your own server." and status["profile_id"] == "own_server.vision"
-    assert HOST in status["own_server_label"]
+    assert status["own_server_label"] == f"Your own server — screenshots are sent unencrypted to {HOST}"
 
     # A passing check of this exact profile switches requests to json_schema.
     assert (await _test(client, "vision", "vision"))["outcome"] == "passed"

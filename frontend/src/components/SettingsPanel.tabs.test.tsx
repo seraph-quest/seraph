@@ -114,12 +114,14 @@ const scrollIntoView = vi.fn();
 const original = Element.prototype.scrollIntoView;
 
 beforeEach(() => {
+  window.localStorage.clear();
   useChatStore.setState({ settingsPanelOpen: false });
   scrollIntoView.mockReset();
   Element.prototype.scrollIntoView = scrollIntoView;
   vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, json: async () => ({}) }));
 });
 afterEach(() => {
+  window.localStorage.clear();
   Element.prototype.scrollIntoView = original;
   vi.unstubAllGlobals();
   operator.value = null;
@@ -134,13 +136,59 @@ function tabBar(): HTMLElement {
 }
 
 describe("Settings tabs (#1280 PR 2)", () => {
-  it("shows six tabs in order and opens on Model", () => {
+  it("shows four everyday tabs by default and reveals Extensions and Diagnostics with Show advanced", () => {
     useChatStore.setState({ settingsPanelOpen: true });
     render(<SettingsPanel />);
-    const tabs = within(tabBar()).getAllByRole("button").map((button) => button.textContent);
-    expect(tabs).toEqual(["Model", "General", "Accounts", "Automation", "Extensions", "Diagnostics"]);
+    const simpleTabs = within(tabBar()).getAllByRole("button").map((button) => button.textContent);
+    expect(simpleTabs).toEqual(["Model", "General", "Accounts", "Automation"]);
     expect(screen.getByRole("button", { name: "Model" })).toHaveAttribute("aria-pressed", "true");
     expect(screen.getByTestId("panel-model-tab")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("settings-advanced-toggle"));
+    const allTabs = within(tabBar()).getAllByRole("button").map((button) => button.textContent);
+    expect(allTabs).toEqual(["Model", "General", "Accounts", "Automation", "Extensions", "Diagnostics"]);
+    expect(window.localStorage.getItem("seraph.settings.advanced")).toBe("1");
+  });
+
+  it("folds geek sections by default and surfaces Coach/Desktop/Screenshots/Reports first", () => {
+    useChatStore.setState({ settingsPanelOpen: true });
+    render(<SettingsPanel />);
+
+    fireEvent.click(screen.getByRole("button", { name: "General" }));
+    expect((screen.getByTestId("settings-advanced-permissions") as HTMLDetailsElement).open).toBe(false);
+
+    fireEvent.click(screen.getByRole("button", { name: "Accounts" }));
+    const otherAccounts = screen.getByTestId("settings-other-accounts") as HTMLDetailsElement;
+    expect(otherAccounts.open).toBe(false);
+    const desktopAnchor = document.getElementById(settingsAnchorId("native"))!;
+    expect(desktopAnchor.compareDocumentPosition(otherAccounts) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Automation" }));
+    const advAutomation = screen.getByTestId("settings-advanced-automation") as HTMLDetailsElement;
+    expect(advAutomation.open).toBe(false);
+    const screenshotsAnchor = document.getElementById(settingsAnchorId("screenshot-folder"))!;
+    const reportsAnchor = document.getElementById(settingsAnchorId("reports"))!;
+    expect(screenshotsAnchor.compareDocumentPosition(advAutomation) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(reportsAnchor.compareDocumentPosition(advAutomation) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it("opens folded sections on deep links and re-opens after manual collapse on repeat deep links", () => {
+    render(<SettingsPanel />);
+    act(() => openSettingsSection("policies"));
+    expect((screen.getByTestId("settings-advanced-permissions") as HTMLDetailsElement).open).toBe(true);
+
+    act(() => openSettingsSection("workflows"));
+    expect((screen.getByTestId("settings-advanced-automation") as HTMLDetailsElement).open).toBe(true);
+
+    act(() => openSettingsSection("mail"));
+    const otherAccounts = screen.getByTestId("settings-other-accounts") as HTMLDetailsElement;
+    expect(otherAccounts.open).toBe(true);
+
+    fireEvent.click(otherAccounts.querySelector("summary")!);
+    expect(otherAccounts.open).toBe(false);
+
+    act(() => openSettingsSection("github"));
+    expect((screen.getByTestId("settings-other-accounts") as HTMLDetailsElement).open).toBe(true);
   });
 
   it("uses Accounts, not Connections, because the cockpit already has a Connections page", () => {
@@ -156,6 +204,7 @@ describe("Settings tabs (#1280 PR 2)", () => {
   ])("%s holds every panel it absorbs", (label, panels) => {
     useChatStore.setState({ settingsPanelOpen: true });
     render(<SettingsPanel />);
+    fireEvent.click(screen.getByTestId("settings-advanced-toggle"));
     fireEvent.click(screen.getByRole("button", { name: label }));
     for (const panel of panels) {
       expect(document.querySelector(`[data-testid="${panel}"], #${panel}`)).not.toBeNull();
@@ -174,6 +223,7 @@ describe("Settings tabs (#1280 PR 2)", () => {
   it("opens Diagnostics with every fold closed and nothing inside mounted", () => {
     useChatStore.setState({ settingsPanelOpen: true });
     render(<SettingsPanel />);
+    fireEvent.click(screen.getByTestId("settings-advanced-toggle"));
     fireEvent.click(screen.getByRole("button", { name: "Diagnostics" }));
     for (const fold of DIAGNOSTICS_FOLDS) {
       const element = document.getElementById(settingsAnchorId(fold))!;
@@ -293,6 +343,7 @@ describe("Settings tabs (#1280 PR 2)", () => {
     (label) => {
       useChatStore.setState({ settingsPanelOpen: true });
       render(<SettingsPanel />);
+      fireEvent.click(screen.getByTestId("settings-advanced-toggle"));
       fireEvent.click(screen.getByRole("button", { name: label }));
       const urls = vi.mocked(fetch).mock.calls.map(([input]) => String(input));
       expect(urls.filter((url) => /\/api\/(skills|catalog|mcp\/servers)/.test(url))).toEqual([]);
@@ -302,6 +353,7 @@ describe("Settings tabs (#1280 PR 2)", () => {
   it("fetches skills, catalog and MCP servers once Extensions opens", async () => {
     useChatStore.setState({ settingsPanelOpen: true });
     render(<SettingsPanel />);
+    fireEvent.click(screen.getByTestId("settings-advanced-toggle"));
     fireEvent.click(screen.getByRole("button", { name: "Extensions" }));
     expect(await screen.findByText("No MCP servers yet.")).toBeInTheDocument();
     const urls = vi.mocked(fetch).mock.calls.map(([input]) => String(input));
@@ -322,6 +374,7 @@ describe("Settings tabs (#1280 PR 2)", () => {
   it("scrolls a narrow tab bar sideways to the active tab, never the body", () => {
     useChatStore.setState({ settingsPanelOpen: true });
     render(<SettingsPanel />);
+    fireEvent.click(screen.getByTestId("settings-advanced-toggle"));
     const bar = tabBar();
     // A 300px bar holding 600px of tabs; each tab is 100px wide.
     Object.defineProperty(bar, "scrollWidth", { configurable: true, value: 600 });
@@ -352,6 +405,7 @@ describe("Settings tabs (#1280 PR 2)", () => {
     });
     useChatStore.setState({ settingsPanelOpen: true });
     render(<SettingsPanel />);
+    fireEvent.click(screen.getByTestId("settings-advanced-toggle"));
     const bar = tabBar();
     let width = 600;
     Object.defineProperty(bar, "scrollWidth", { configurable: true, value: 600 });

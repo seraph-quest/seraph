@@ -1,4 +1,6 @@
 import { useState, useEffect, useLayoutEffect, useRef } from "react";
+import type React from "react";
+import { Button, Fold } from "./ui";
 import { useChatStore } from "../stores/chatStore";
 import { InterruptionModeToggle } from "./settings/InterruptionModeToggle";
 import { DaemonStatus } from "./settings/DaemonStatus";
@@ -46,6 +48,44 @@ import { appEventBus } from "../lib/appEventBus";
 import { SERAPH_RELEASE_VERSION } from "../config/release";
 
 type OperatorAuth = NonNullable<ReturnType<typeof useOptionalOperatorAuth>>;
+
+const ADVANCED_MODE_STORAGE_KEY = "seraph.settings.advanced";
+const SIMPLE_SETTINGS_TABS: ReadonlySet<SettingsTabId> = new Set(["model", "general", "accounts", "automation"]);
+const OTHER_ACCOUNT_ANCHORS: ReadonlySet<string> = new Set(["telegram", "calendar", "mail", "github", "forgejo", "moltbook", "connectors"]);
+const ADVANCED_AUTOMATION_ANCHORS: ReadonlySet<string> = new Set(["background-jobs", "workflows", "guardian", "repo-sandbox", "agent-network"]);
+
+function readAdvancedMode(): boolean {
+  try { return typeof window !== "undefined" && window.localStorage.getItem(ADVANCED_MODE_STORAGE_KEY) === "1"; }
+  catch { return false; }
+}
+
+function SettingsFoldGroup({ testId, summary, forceOpen, forceOpenKey, children }: {
+  testId: string;
+  summary: string;
+  forceOpen: boolean;
+  forceOpenKey: number;
+  children: React.ReactNode;
+}) {
+  const [open, setOpen] = useState(forceOpen);
+  useEffect(() => {
+    setOpen(forceOpen);
+  }, [forceOpen]);
+  useEffect(() => {
+    if (forceOpen && forceOpenKey > 0) setOpen(true);
+  }, [forceOpen, forceOpenKey]);
+  return (
+    <Fold
+      data-testid={testId}
+      framed
+      summary={summary}
+      open={open}
+      onOpenChange={setOpen}
+      bodyClassName="mt-2 flex flex-col gap-4"
+    >
+      {children}
+    </Fold>
+  );
+}
 
 /**
  * The operator session sits under a closed Details on the General tab
@@ -118,6 +158,8 @@ export function SettingsPanel() {
   const operatorAuth = useOptionalOperatorAuth();
 
   const [activeSection, setActiveSection] = useState<SettingsTabId>("model");
+  const [advancedMode, setAdvancedMode] = useState<boolean>(readAdvancedMode);
+  const [activeAnchorName, setActiveAnchorName] = useState<string | null>(null);
   const accountingSessionRef = useRef(operatorAuth?.session);
   accountingSessionRef.current = operatorAuth?.session;
   useEffect(() => {
@@ -151,6 +193,7 @@ export function SettingsPanel() {
       const target = resolveSettingsSection(section);
       requestedSectionRef.current = target.tab;
       setActiveSection(target.tab);
+      setActiveAnchorName(target.anchor ?? null);
       setSettingsPanelOpen(true);
       const elementId = event?.focus === "model-card"
         ? SETTINGS_MODEL_CARD_ID
@@ -168,6 +211,7 @@ export function SettingsPanel() {
     } else if (!settingsPanelOpen && wasOpenRef.current) {
       setActiveSection("model");
       setAnchor(null);
+      setActiveAnchorName(null);
     }
     requestedSectionRef.current = null;
     wasOpenRef.current = settingsPanelOpen;
@@ -210,6 +254,16 @@ export function SettingsPanel() {
 
   if (!settingsPanelOpen) return null;
 
+  const visibleTabs = advancedMode
+    ? SETTINGS_TABS
+    : SETTINGS_TABS.filter((tab) => SIMPLE_SETTINGS_TABS.has(tab.id) || tab.id === activeSection);
+
+  const toggleAdvancedMode = () => {
+    const next = !advancedMode;
+    setAdvancedMode(next);
+    try { window.localStorage.setItem(ADVANCED_MODE_STORAGE_KEY, next ? "1" : "0"); } catch { /* ignore storage errors */ }
+  };
+
   return (
     <div className="cockpit-modal-shell">
       <button
@@ -222,21 +276,32 @@ export function SettingsPanel() {
         <div className="cockpit-modal-header">
           <div>
             <div className="cockpit-card-title">Settings</div>
-            <div className="cockpit-card-meta">system controls</div>
+            <div className="cockpit-card-meta">AI, devices &amp; preferences</div>
           </div>
-          <button
-            type="button"
-            className="cockpit-modal-close"
-            aria-label="Close settings"
-            title="Close settings"
-            onClick={() => setSettingsPanelOpen(false)}
-          >
-            x
-          </button>
+          <div className="flex items-center gap-2">
+            <Button
+              variant="quiet"
+              size="compact"
+              data-testid="settings-advanced-toggle"
+              aria-pressed={advancedMode}
+              onClick={toggleAdvancedMode}
+            >
+              {advancedMode ? "Hide advanced" : "Show advanced"}
+            </Button>
+            <button
+              type="button"
+              className="cockpit-modal-close"
+              aria-label="Close settings"
+              title="Close settings"
+              onClick={() => setSettingsPanelOpen(false)}
+            >
+              x
+            </button>
+          </div>
         </div>
         <div ref={bodyRef} className="cockpit-modal-body cockpit-tone-scope cockpit-settings-scope flex flex-col gap-4">
           <div ref={tabBarRef} className="cockpit-settings-tabbar flex flex-wrap gap-1 px-1">
-            {SETTINGS_TABS.map((section) => (
+            {visibleTabs.map((section) => (
               <button
                 key={section.id}
                 type="button"
@@ -246,7 +311,7 @@ export function SettingsPanel() {
                     : "border-retro-text/15 text-retro-text/45 hover:text-retro-text"
                 }`}
                 aria-pressed={activeSection === section.id}
-                onClick={() => { setAnchor(null); setActiveSection(section.id); }}
+                onClick={() => { setAnchor(null); setActiveAnchorName(null); setActiveSection(section.id); }}
               >
                 {section.label}
               </button>
@@ -316,69 +381,27 @@ export function SettingsPanel() {
             <InterruptionModeToggle />
             {operatorAuth && <OperatorSessionDetails operatorAuth={operatorAuth} />}
           </SettingsGroup>
-          {/* "Permissions" was "Policies" (#1280); the "policies" deep link still lands here. */}
-          <SettingsGroup anchor="policies" title="Permissions">
-            <ToolPolicyModeToggle />
-            <McpPolicyModeToggle />
-            <ApprovalModeToggle />
-          </SettingsGroup>
-          </>
-          )}
-
-          {activeSection === "general" && operatorAuth?.session.session_id && (
+          {operatorAuth?.session.session_id && (
             <CoachEvidencePanel key={operatorAuth.session.session_id} />
+          )}
+          {/* "Permissions" was "Policies" (#1280); the "policies" deep link still lands here. */}
+          <SettingsFoldGroup
+            testId="settings-advanced-permissions"
+            summary="Advanced permissions"
+            forceOpen={advancedMode || activeAnchorName === "policies"}
+            forceOpenKey={anchor?.count ?? 0}
+          >
+            <SettingsGroup anchor="policies" title="Permissions">
+              <ToolPolicyModeToggle />
+              <McpPolicyModeToggle />
+              <ApprovalModeToggle />
+            </SettingsGroup>
+          </SettingsFoldGroup>
+          </>
           )}
 
           {activeSection === "accounts" && (
           <>
-          {/* One card per account (#1280 PR 4): a status line, at most one button, a closed Details. */}
-          <SettingsGroup anchor="telegram">
-            <TelegramPairingPanel />
-          </SettingsGroup>
-          <SettingsGroup anchor="calendar">
-            <CalendarConnectionPanel
-              service="calendar_readonly"
-              ownerPrincipalId={operatorAuth?.session.principal_id ?? null}
-              ownerSessionId={operatorAuth?.session.session_id ?? null}
-            >
-              <CalendarRescheduleProfiles
-                ownerPrincipalId={operatorAuth?.session.principal_id ?? null}
-                ownerSessionId={operatorAuth?.session.session_id ?? null}
-              />
-            </CalendarConnectionPanel>
-          </SettingsGroup>
-          <SettingsGroup anchor="mail">
-            <MailConnectionPanel
-              ownerPrincipalId={operatorAuth?.session.principal_id ?? null}
-              ownerSessionId={operatorAuth?.session.session_id ?? null}
-            />
-          </SettingsGroup>
-          <SettingsGroup anchor="github">
-            <GitHubConnectionPanel
-              ownerPrincipalId={operatorAuth?.session.principal_id ?? null}
-              ownerSessionId={operatorAuth?.session.session_id ?? null}
-            >
-              <GitHubActivityPanel
-                ownerPrincipalId={operatorAuth?.session.principal_id ?? null}
-                ownerSessionId={operatorAuth?.session.session_id ?? null}
-              />
-            </GitHubConnectionPanel>
-          </SettingsGroup>
-          <SettingsGroup anchor="forgejo">
-            <ForgejoTitlePanel
-              ownerPrincipalId={operatorAuth?.session.principal_id ?? null}
-              ownerSessionId={operatorAuth?.session.session_id ?? null}
-            />
-          </SettingsGroup>
-          <SettingsGroup anchor="moltbook">
-            <MoltbookConnectionPanel
-              ownerPrincipalId={operatorAuth?.session.principal_id ?? null}
-              ownerSessionId={operatorAuth?.session.session_id ?? null}
-            />
-          </SettingsGroup>
-          <SettingsGroup anchor="connectors">
-            <ConnectorAccounts />
-          </SettingsGroup>
           {operatorAuth && !isLocalNoLoginSession(operatorAuth.session) &&
             <CoachPhonePairing key={operatorAuth.session.session_id} ownerSessionId={operatorAuth.session.session_id} />}
           <SettingsGroup anchor="native">
@@ -386,6 +409,61 @@ export function SettingsPanel() {
               <SelectedContextPairing ownerPrincipalId={operatorAuth?.session.principal_id} ownerSessionId={operatorAuth?.session.session_id}/>
             </DaemonStatus>
           </SettingsGroup>
+          <SettingsFoldGroup
+            testId="settings-other-accounts"
+            summary="Other connected services (Telegram, Calendar, Mail, GitHub…)"
+            forceOpen={advancedMode || OTHER_ACCOUNT_ANCHORS.has(activeAnchorName ?? "")}
+            forceOpenKey={anchor?.count ?? 0}
+          >
+            {/* One card per account (#1280 PR 4): a status line, at most one button, a closed Details. */}
+            <SettingsGroup anchor="telegram">
+              <TelegramPairingPanel />
+            </SettingsGroup>
+            <SettingsGroup anchor="calendar">
+              <CalendarConnectionPanel
+                service="calendar_readonly"
+                ownerPrincipalId={operatorAuth?.session.principal_id ?? null}
+                ownerSessionId={operatorAuth?.session.session_id ?? null}
+              >
+                <CalendarRescheduleProfiles
+                  ownerPrincipalId={operatorAuth?.session.principal_id ?? null}
+                  ownerSessionId={operatorAuth?.session.session_id ?? null}
+                />
+              </CalendarConnectionPanel>
+            </SettingsGroup>
+            <SettingsGroup anchor="mail">
+              <MailConnectionPanel
+                ownerPrincipalId={operatorAuth?.session.principal_id ?? null}
+                ownerSessionId={operatorAuth?.session.session_id ?? null}
+              />
+            </SettingsGroup>
+            <SettingsGroup anchor="github">
+              <GitHubConnectionPanel
+                ownerPrincipalId={operatorAuth?.session.principal_id ?? null}
+                ownerSessionId={operatorAuth?.session.session_id ?? null}
+              >
+                <GitHubActivityPanel
+                  ownerPrincipalId={operatorAuth?.session.principal_id ?? null}
+                  ownerSessionId={operatorAuth?.session.session_id ?? null}
+                />
+              </GitHubConnectionPanel>
+            </SettingsGroup>
+            <SettingsGroup anchor="forgejo">
+              <ForgejoTitlePanel
+                ownerPrincipalId={operatorAuth?.session.principal_id ?? null}
+                ownerSessionId={operatorAuth?.session.session_id ?? null}
+              />
+            </SettingsGroup>
+            <SettingsGroup anchor="moltbook">
+              <MoltbookConnectionPanel
+                ownerPrincipalId={operatorAuth?.session.principal_id ?? null}
+                ownerSessionId={operatorAuth?.session.session_id ?? null}
+              />
+            </SettingsGroup>
+            <SettingsGroup anchor="connectors">
+              <ConnectorAccounts />
+            </SettingsGroup>
+          </SettingsFoldGroup>
           </>
           )}
 
@@ -393,32 +471,39 @@ export function SettingsPanel() {
 
           {activeSection === "automation" && (
           <>
-          <SettingsGroup anchor="workflows">
-            <WorkflowPanel />
-          </SettingsGroup>
-          <SettingsGroup anchor="guardian">
-            <SourceWatchPanel />
-          </SettingsGroup>
-          <SettingsGroup anchor="repo-sandbox">
-            <RepoSandboxPanel />
-          </SettingsGroup>
-          <SettingsGroup anchor="agent-network">
-            <AgentNetworkAllowListPanel />
-          </SettingsGroup>
           {/* The screenshot folder and reports share one artifact-storage read (#1280 PR 3). */}
           <ArtifactStorageScope>{(storage) => (
           <>
           <SettingsGroup anchor="screenshot-folder">
             <ScreenshotFolderPanel storage={storage} />
           </SettingsGroup>
-          <SettingsGroup anchor="background-jobs">
-            <BackgroundInferencePanel />
-          </SettingsGroup>
           <SettingsGroup anchor="reports">
             <ReportDeliveryPanel storage={storage} />
           </SettingsGroup>
           </>
           )}</ArtifactStorageScope>
+          <SettingsFoldGroup
+            testId="settings-advanced-automation"
+            summary="Advanced automation & developer sandboxes"
+            forceOpen={advancedMode || ADVANCED_AUTOMATION_ANCHORS.has(activeAnchorName ?? "")}
+            forceOpenKey={anchor?.count ?? 0}
+          >
+            <SettingsGroup anchor="background-jobs">
+              <BackgroundInferencePanel />
+            </SettingsGroup>
+            <SettingsGroup anchor="workflows">
+              <WorkflowPanel />
+            </SettingsGroup>
+            <SettingsGroup anchor="guardian">
+              <SourceWatchPanel />
+            </SettingsGroup>
+            <SettingsGroup anchor="repo-sandbox">
+              <RepoSandboxPanel />
+            </SettingsGroup>
+            <SettingsGroup anchor="agent-network">
+              <AgentNetworkAllowListPanel />
+            </SettingsGroup>
+          </SettingsFoldGroup>
           </>
           )}
 

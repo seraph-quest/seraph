@@ -1497,11 +1497,13 @@ class WorkBoardRepository:
 
         ``None`` when the task is absent or owned by another operator session:
         no board error, no goal validation.  The filter compares the raw
-        ``task_id`` without stripping, so an edge that maps ``None`` to its
-        own denial code keeps its exact 404 semantics.
+        ``task_id`` identity (the canonical ``_find_task`` fetch may strip, and
+        the re-check refuses a stripped match), so an edge that maps ``None``
+        to its own denial code keeps its exact 404 semantics.  Stored ids are
+        uuid hex, so the strip can never match a different row.
         """
-        task = await db.scalar(select(WorkBoardTask).where(WorkBoardTask.task_id == task_id))
-        if task is None:
+        task = await self._find_task(db, task_id)
+        if task is None or task.task_id != task_id:
             return None
         if (task.owner_principal_id, task.owner_session_id) != (owner.principal_id, owner.session_id):
             return None

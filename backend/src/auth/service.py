@@ -13,6 +13,7 @@ import time
 import logging
 import threading
 import weakref
+from typing import cast
 
 from sqlalchemy import select, update
 from sqlalchemy.exc import OperationalError
@@ -1248,4 +1249,5 @@ def require_authenticated_operator(request: Request, *, required_grant: str | No
     operator = getattr(request.state, "operator", None)
     if not _operator_bound(operator, required_grant=required_grant):
         raise HTTPException(status_code=401, detail={"code": "authentication_required"})
-    return operator
+    # The predicate above guarantees the bound operator type.
+    return cast(AuthenticatedOperator, operator)

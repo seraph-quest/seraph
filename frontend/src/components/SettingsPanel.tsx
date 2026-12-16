@@ -23,6 +23,7 @@ import { ExtensionsTab } from "./settings/ExtensionsCards";
 import { CalendarRescheduleProfiles } from "./settings/CalendarRescheduleProfiles";
 import { SelectedContextPairing } from "./settings/SelectedContextPairing";
 import { CoachPhonePairing } from "./settings/CoachPhonePairing";
+import { DesktopDaemonPairing } from "./settings/DesktopDaemonPairing";
 import { GitHubConnectionPanel } from "./settings/GitHubConnectionPanel";
 import { GitHubActivityPanel } from "./settings/GitHubActivityPanel";
 import { ConnectorAccounts } from "./settings/ConnectorAccounts";
@@ -404,6 +405,12 @@ export function SettingsPanel() {
           <>
           {operatorAuth && !isLocalNoLoginSession(operatorAuth.session) &&
             <CoachPhonePairing key={operatorAuth.session.session_id} ownerSessionId={operatorAuth.session.session_id} />}
+          {operatorAuth?.session.session_id && (
+            <DesktopDaemonPairing
+              key={operatorAuth.session.session_id}
+              ownerSessionId={operatorAuth.session.session_id}
+            />
+          )}
           <SettingsGroup anchor="native">
             <DaemonStatus>
               <SelectedContextPairing ownerPrincipalId={operatorAuth?.session.principal_id} ownerSessionId={operatorAuth?.session.session_id}/>

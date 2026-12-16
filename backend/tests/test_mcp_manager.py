@@ -646,3 +646,54 @@ class TestMCPManager:
             and event["details"]["error"] == "Connection refused"
             for event in events
         )
+
+    def test_allow_list_revision_persists_in_the_config_entry(self, tmp_path):
+        """#1553: the revision lives in the JSON entry, so it survives restarts, and
+        every edit that changes the stored list bumps it."""
+        import json
+        path = tmp_path / "mcp.json"
+        path.write_text(json.dumps({"mcpServers": {"tracker": {"url": "https://mcp.example.com/mcp",
+                                                               "enabled": False, "allowed_tools": []}}}))
+        mgr = MCPManager()
+        mgr.load_config(str(path))
+        assert mgr.allow_list_revision("tracker") == 0  # installed, never edited
+        assert mgr.set_allowed_tools("tracker", ["search_issues"])
+        assert mgr.allow_list_revision("tracker") == 1
+        assert json.loads(path.read_text())["mcpServers"]["tracker"]["allowed_tools_revision"] == 1
+        # A restart reads the persisted revision; the next edit bumps it again.
+        restarted = MCPManager()
+        restarted.load_config(str(path))
+        assert restarted.allow_list_revision("tracker") == 1
+        assert restarted.set_allowed_tools("tracker", ["search_issues", "create_issue"])
+        assert restarted.allow_list_revision("tracker") == 2
+        # Saving the same list again is not an edit: the state version does not move.
+        restarted.set_allowed_tools("tracker", ["create_issue", "search_issues"])
+        assert restarted.allow_list_revision("tracker") == 2
+
+    def test_a_malformed_stored_revision_reads_as_none_and_the_next_edit_heals_it(self, tmp_path):
+        import json
+        path = tmp_path / "mcp.json"
+        path.write_text(json.dumps({"mcpServers": {"tracker": {"url": "https://mcp.example.com/mcp",
+                                                               "enabled": False, "allowed_tools": ["search_issues"],
+                                                               "allowed_tools_revision": "garbage"}}}))
+        mgr = MCPManager()
+        mgr.load_config(str(path))
+        assert mgr.allow_list_revision("tracker") is None
+        assert mgr.set_allowed_tools("tracker", ["create_issue"])
+        assert mgr.allow_list_revision("tracker") == 1
+
+    def test_changing_the_url_bumps_the_persisted_revision(self):
+        """The #1309 S6 reset is an edit of the allow list; a description edit is not."""
+        mgr = MCPManager()
+        mgr._config["tracker"] = {"url": "https://mcp.example.com/mcp", "enabled": False,
+                                  "allowed_tools": ["search_issues"]}
+        assert mgr.allow_list_revision("tracker") == 0
+        assert mgr.update_server("tracker", description="Issues")
+        assert mgr.allowed_tool_names("tracker") == frozenset({"search_issues"})
+        assert mgr.allow_list_revision("tracker") == 0
+        assert mgr.update_server("tracker", url="https://other.example.com/mcp")
+        assert mgr.allowed_tool_names("tracker") == frozenset()
+        assert mgr.allow_list_revision("tracker") == 1
+        # A reset over an already empty list changes nothing: the revision does not move.
+        assert mgr.update_server("tracker", url="https://third.example.com/mcp")
+        assert mgr.allow_list_revision("tracker") == 1

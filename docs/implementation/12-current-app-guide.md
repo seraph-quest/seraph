@@ -4223,7 +4223,11 @@ policy, approvals, secret-ref wrapper and audit.
   asks first, every time, whatever the approval mode, and a tool taken off the
   list is refused at its very next call, even in a turn that already holds it
   (`ApprovalTool` and `AuthorityTool` read the current entry on each call;
-  `MCPToolNotAllowed`). Changing the server's URL (`PUT
+  `MCPToolNotAllowed`). Every edit that changes the stored list bumps a
+  persisted revision (`allowed_tools_revision` in the entry, so it survives
+  restarts; a URL change that empties the list is such an edit, saving the same
+  list again is not), and the Permissions view shows the allow list with it
+  (#1553). Changing the server's URL (`PUT
   /api/mcp/servers/{name}`) empties its allow list, recorded as an
   `allow_list_reset` event, because another URL is another server. A server
   without the key keeps every tool and its approval behaviour, as before.
@@ -8363,6 +8367,20 @@ number. The cockpit checks the whole inventory against that rule and shows
   NEAR TEE egress revoke, and every other grant are still returned. If the
   provider owner itself fails, its exception type is logged and no provider
   row is returned.
+- **MCP server rows (#1553).** Each MCP server whose Accounts card manages an
+  allow list shows as a `mcp_server` row: the joined tool names
+  (`limits.allowed_tools`, bounded to the panel's 2048-character text bound,
+  with a count of the tools left off), the exact `allowed_tool_count`, whether
+  the server is enabled and connected, and the allow list's persisted revision
+  — `0` when never edited, bumped by every edit that changes the stored list,
+  stored in the server's JSON config entry so it survives restarts. The row has
+  no revoke control: its allow list is edited on the Accounts card. Like the
+  provider rows, each MCP row is checked on its own: a row that breaks the
+  panel's bounds (a malformed stored revision, a server name too long to show)
+  is left out with a logged warning naming the row and the failed check, and
+  `mcp_server` is listed under `unavailable`, while the other rows are still
+  returned. If the MCP owner itself fails, its exception type is logged and no
+  MCP row is returned.
 - **Waiting (#1368 follow-up).** The panel sets no time limit on a request:
   a read on a busy host may be slow and still right. While a request is open
   it shows "Loading grants…" (for the first read) and a **Stop waiting**

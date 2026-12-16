@@ -1184,6 +1184,34 @@ class MCPManager:
             return None
         return frozenset(item for item in allowed if isinstance(item, str))
 
+    def allow_list_revision(self, name: str) -> int | None:
+        """The allow list's persisted revision for one server (#1553).
+
+        The revision lives in the JSON config entry (``allowed_tools_revision``),
+        so it survives restarts. ``0`` means never edited; ``None`` means the
+        entry stores a malformed revision (the effective-grants inventory then
+        leaves the row off, #1368) and the next edit rewrites it.
+        """
+        config = self._config.get(name)
+        if not isinstance(config, dict):
+            return None
+        revision = config.get("allowed_tools_revision")
+        if revision is None:
+            return 0
+        if isinstance(revision, bool) or not isinstance(revision, int) or revision < 0:
+            return None
+        return revision
+
+    def _record_allow_list_edit(self, server: dict) -> None:
+        """Bump the persisted allow-list revision on an edit that changes the stored list.
+
+        A malformed stored value restarts at 0, so the next edit heals it.
+        """
+        revision = server.get("allowed_tools_revision")
+        server["allowed_tools_revision"] = (
+            revision if isinstance(revision, int) and not isinstance(revision, bool) and revision >= 0 else 0
+        ) + 1
+
     def card_tool_refusal(self, name: str, tool_name: str) -> str | None:
         """Why a card-managed server's tool may not run now, or ``None`` (#1309 S6).
 
@@ -1219,7 +1247,13 @@ class MCPManager:
         """Replace the card's allow list for one server. Returns False if the server is not found."""
         if name not in self._config:
             return False
-        self._config[name]["allowed_tools"] = sorted(set(tool_names))
+        server = self._config[name]
+        allowed = sorted(set(tool_names))
+        # #1553: an edit that changes the stored list bumps its persisted revision;
+        # saving the same list again leaves the revision (the state version) alone.
+        if server.get("allowed_tools") != allowed:
+            self._record_allow_list_edit(server)
+        server["allowed_tools"] = allowed
         self._save_config()
         return True
 
@@ -1356,6 +1390,9 @@ class MCPManager:
             server["url"] = kwargs["url"]
             if kwargs["url"] != previous_url and isinstance(server.get("allowed_tools"), list):
                 # #1309 S6: another URL is another server; tools allowed on the old one are not allowed on it.
+                # #1553: the reset is an edit of the allow list, so it bumps the persisted revision.
+                if server["allowed_tools"] != []:
+                    self._record_allow_list_edit(server)
                 server["allowed_tools"] = []
                 log_integration_event_sync(
                     integration_type="mcp_connector_card",

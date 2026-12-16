@@ -253,4 +253,31 @@ describe("Effective grant bindings", () => {
     await screen.findByText(/Its stored results are deleted\. Its saved credential may still be stored/);
     expect(screen.queryByText(/Local revocation confirmed/)).toBeNull();
   });
+  it("shows each MCP server's allow list with its revision and no revoke control (#1553)", async () => {
+    // The row shape from backend/src/extensions/effective_grants.py.
+    const mcp = { kind: "mcp_server", grant_id: "mcp_server:tracker", record_id: "tracker", boundary: "external_mutation",
+      capability_id: "mcp_server", purpose: "connector_card_allow_list", source: "mcp_server", destination: "external_service", state: "active",
+      revision: 2, expires_at: null, origin: "current_authenticated_root", affected_jobs: [], controls: [],
+      limits: { allowed_tools: "create_issue, search_issues", allowed_tool_count: 2, server_enabled: true, server_connected: false } };
+    vi.mocked(apiFetch).mockResolvedValueOnce(response({ ...inventory, grants: [grant, mcp] }));
+    render(<EffectiveGrantsPanel sessionId="root-a" />);
+    const row = (await screen.findByText("Record reference: tracker · Grant: mcp_server:tracker")).closest("article")!;
+    expect(row).toHaveTextContent("Tools allowed on this server: create_issue, search_issues. Each one asks you first, every time.");
+    expect(row).toHaveTextContent("mcp_server · connector card allow list · active · revision 2");
+    expect(row).toHaveTextContent("allowed tool count: 2");
+    expect(row).not.toHaveTextContent("allowed tools: create_issue");
+    expect(within(row).queryByRole("button")).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+  it("says none yet for an MCP server with an empty allow list (#1553)", async () => {
+    const mcp = { kind: "mcp_server", grant_id: "mcp_server:tracker", record_id: "tracker", boundary: "external_mutation",
+      capability_id: "mcp_server", purpose: "connector_card_allow_list", source: "mcp_server", destination: "external_service", state: "active",
+      revision: 0, expires_at: null, origin: "current_authenticated_root", affected_jobs: [], controls: [],
+      limits: { allowed_tools: "", allowed_tool_count: 0, server_enabled: false, server_connected: false } };
+    vi.mocked(apiFetch).mockResolvedValueOnce(response({ ...inventory, grants: [mcp] }));
+    render(<EffectiveGrantsPanel sessionId="root-a" />);
+    const row = (await screen.findByText("Record reference: tracker · Grant: mcp_server:tracker")).closest("article")!;
+    expect(row).toHaveTextContent("Tools allowed on this server: none yet. Each one asks you first, every time.");
+    expect(row).toHaveTextContent("revision 0");
+  });
 });

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { ModelCard, dollars, modelName } from "./ModelCard";
 import { OWN_SERVER_EMBEDDING_TEST_CODES, OwnServerPanel, scrollToOwnServerPanel } from "./OwnServerPanel";
-import { NEAR_TEE_VISION_MODELS, ownServerCodeText } from "../../lib/modelFabric";
+import { NEAR_TEE_VISION_MODELS, isConfigurationUnreadable, ownServerCodeText } from "../../lib/modelFabric";
 import type { ModelFabricSettingsStatus, NearTeeSlotStatus, OwnServerSlotStatus } from "../../lib/modelFabric";
 import {
   NearTeeRequestError, nearTeeSlotFields, nearTeeSlotSavePayload, postNearTeeCapabilityCheck, postNearTeeCatalogCheck,
@@ -56,15 +56,14 @@ export function screenshotRowState(
   if (!screen || source === "fallback" || !settings) return "loading";
   if (settings.own_server_metadata_unavailable) return "unreadable";
   if (visionOnOwnServer(settings)) {
-    if (settings.configuration_status != null && settings.configuration_status !== "ready") return "unreadable";
+    if (isConfigurationUnreadable(settings.configuration_status)) return "unreadable";
     // Stored "near_tee" or "own_server" both mean "analyse on the vision slot"; the projection names the slot's provider.
     if (!(screen.analysis_enabled && (screen.provider === "own_server" || screen.provider === "near_tee"))) return "off";
     const slot = settings.own_server?.slots.vision ?? null;
     if (!slot || !slot.enabled || !slot.consent_current || settings.egress_revoked) return "needs_ok";
     return slot.status === "ready" ? "on" : "blocked";
   }
-  if (settings.near_tee_metadata_unavailable
-    || (settings.configuration_status != null && settings.configuration_status !== "ready")) return "unreadable";
+  if (settings.near_tee_metadata_unavailable || isConfigurationUnreadable(settings.configuration_status)) return "unreadable";
   if (!(screen.analysis_enabled && screen.provider === "near_tee")) return "off";
   if (!settings.near_tee?.key_present) return "missing_key";
   const slot = settings.near_tee.slots.vision ?? null;
@@ -386,7 +385,7 @@ export function memoryRowState(settings: ModelFabricSettingsStatus | null): Memo
   if (!settings) return "loading";
   if (settings.own_server_metadata_unavailable) return "unreadable";
   if (embeddingOnOwnServer(settings)) {
-    if (settings.configuration_status != null && settings.configuration_status !== "ready") return "unreadable";
+    if (isConfigurationUnreadable(settings.configuration_status)) return "unreadable";
     const slot = settings.own_server?.slots.embedding ?? null;
     if (!slot || !slot.enabled || !slot.consent_current || settings.egress_revoked) return "needs_ok";
     if (OWN_SERVER_EMBEDDING_TEST_CODES.has(slot.reason_code ?? "")) return "needs_test";

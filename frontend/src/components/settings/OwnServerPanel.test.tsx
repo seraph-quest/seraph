@@ -443,6 +443,16 @@ describe("Saved own server", () => {
     expect(screen.queryByRole("button", { name: "Test" })).toBeNull();
   });
 
+  it("treats a missing configuration on a fresh workspace as configurable, not unreadable", () => {
+    renderPanel(settingsOf(raw(NOT_CONFIGURED, { configuration_status: "missing", egress_revision: 1 })));
+    expect(statusLine()).toHaveTextContent("Text, screenshots and memory search use NEAR AI.");
+    expect(panel()).not.toHaveTextContent("Seraph can't read where its models run.");
+    expect(screen.getByRole("radio", { name: "Text: NEAR AI" })).toBeChecked();
+    expect(screen.getByRole("radio", { name: "Text: Your own server" })).toBeEnabled();
+    expect(screen.getByRole("radio", { name: "Screenshots: Your own server" })).toBeEnabled();
+    expect(screen.getByRole("radio", { name: "Memory search: Your own server" })).toBeEnabled();
+  });
+
   it("an unreadable own-server block is reported, not guessed", () => {
     renderPanel(settingsOf(raw({ ...ownReady(), slot_providers: { text: "somewhere" } })));
     expect(statusLine()).toHaveTextContent("Seraph can't read where its models run.");

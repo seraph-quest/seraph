@@ -64,6 +64,7 @@ describe("modelCardState (appendix B)", () => {
   it.each([
     ["unreadable", raw({ top: { configuration_status: "degraded" } }), READY],
     ["unreadable", raw({ top: { error_code: "provider_policy_continuity_unavailable" } }), READY],
+    ["missing_key", raw({ top: { configuration_status: "missing" }, near: { key_present: false }, slot: null }), READY],
     ["missing_key", raw({ near: { key_present: false } }), READY],
     ["missing_key", raw(), BLOCKED("near_tee_credential_required")],
     // First-time order is key, then model and OK, then test: there is no budget step.

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
-import { NEAR_TEE_TEXT_MODELS, ownServerCodeText } from "../../lib/modelFabric";
+import { NEAR_TEE_TEXT_MODELS, isConfigurationUnreadable, ownServerCodeText } from "../../lib/modelFabric";
 import type { ModelFabricSettingsStatus, NearTeeSlotStatus } from "../../lib/modelFabric";
 import {
   NearTeeRequestError, isNearUnavailable, nearTeeKeySavePayload, nearTeeSlotFields, nearTeeSlotSavePayload,
@@ -108,7 +108,7 @@ export function modelCardState(settings: ModelFabricSettingsStatus | null, route
   const reasons = blockReasons(settings, route);
   const near = settings.near_tee;
   const slot = near?.slots.text ?? null;
-  if ((settings.configuration_status != null && settings.configuration_status !== "ready")
+  if (isConfigurationUnreadable(settings.configuration_status)
     || UNREADABLE_CODES.has(settings.error_code ?? "") || settings.near_tee_metadata_unavailable
     || settings.own_server_metadata_unavailable) return "unreadable";
   if (textOnOwnServer(settings)) {

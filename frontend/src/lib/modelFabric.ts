@@ -295,7 +295,7 @@ export interface ModelFabricSettingsStatus {
   schema_version: string;
   status: string;
   error_code: string | null;
-  /** Whether the stored configuration itself could be read ("ready"); absent on older payloads. */
+  /** Whether the stored configuration itself could be read ("ready") or has not been created yet ("missing"); absent on older payloads. */
   configuration_status?: string | null;
   updated_at: string | null;
   profiles: ModelFabricProfileStatus[];
@@ -742,6 +742,11 @@ export function normalizeModelFabricRuntime(value: unknown): ModelFabricRuntimeS
     workloads,
     route_specs: normalizeRouteSpecs(record.route_specs),
   };
+}
+
+/** True when model-fabric configuration cannot be read (e.g. "degraded"); "missing" is a clean fresh workspace. */
+export function isConfigurationUnreadable(status: string | null | undefined): boolean {
+  return status != null && status !== "ready" && status !== "missing";
 }
 
 export function normalizeModelFabricSettings(value: unknown): ModelFabricSettingsStatus | null {

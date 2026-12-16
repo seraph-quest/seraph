@@ -56,6 +56,7 @@ describe("screenshotRowState", () => {
     ["loading", null, ON, "full"],
     ["loading", raw(), ON, "fallback"],
     ["unreadable", raw({ top: { configuration_status: "degraded" } }), ON, "full"],
+    ["off", raw({ top: { configuration_status: "missing" }, near: { key_present: false }, vision: null }), OFF, "full"],
     ["off", raw(), OFF, "full"],
     ["off", raw(), { analysis_enabled: true, provider: "openrouter" }, "screen"],
     ["missing_key", raw({ near: { key_present: false } }), ON, "full"],
@@ -264,6 +265,12 @@ describe("Rows for slots on your own server", () => {
     ["unreadable", withOwn({ top: { configuration_status: "degraded" } }), OWN_ON],
   ] as const)("screenshot state %s", (expected, value, screenSettings) => {
     expect(screenshotRowState(screenSettings, "full", settingsOf(value))).toBe(expected);
+  });
+
+  it("treats configuration_status='missing' on a fresh workspace as unconfigured, not unreadable", () => {
+    const fresh = settingsOf(raw({ top: { configuration_status: "missing" }, near: { key_present: false }, vision: null }));
+    expect(screenshotRowState(OFF, "full", fresh)).toBe("off");
+    expect(memoryRowState(fresh)).toBe("no_model");
   });
 
   it("turns screenshot analysis on for the own server without any NEAR consent or check", async () => {

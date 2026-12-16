@@ -1,4 +1,5 @@
 import logging
+from collections.abc import Awaitable, Callable
 from urllib.parse import urlparse, urlsplit, urlunsplit
 
 from fastapi import FastAPI, HTTPException
@@ -29,14 +30,52 @@ def _management_only_loop(status: dict) -> dict:
     return {**status, "loop": "blocked", "reason": management["reason"], "recovery": management["recovery"]}
 
 
+_RUNTIME_INVENTORY_RECOVERY = "Restart Seraph; the runtime inventory is unreadable."
+
+
+async def _owner_status_or_unavailable(
+    awaitable_factory: Callable[[], Awaitable[dict]],
+    *,
+    reason: str | None = None,
+    log_message: str,
+    shape_extras: dict[str, object],
+    recovery: str | None = None,
+    management_only: bool = False,
+) -> dict:
+    """One owner-status row read that never fails the status read (#1587).
+
+    ``awaitable_factory`` is called inside the guard, so an owner whose lazy
+    import fails still answers the fixed unavailable payload. ``shape_extras``
+    is the row's fixed key set — the agent-loop rows carry ``loop``, the
+    state-shape rows carry ``state`` — and ``reason``/``recovery`` fold in
+    after it, keeping the payload's key order. ``management_only`` folds the
+    management-only boot block (#1210) into the row like the loop owners.
+    """
+    try:
+        status = await awaitable_factory()
+        if management_only:
+            status = _management_only_loop(status)
+        return status
+    except Exception:
+        logging.getLogger(__name__).warning(log_message, exc_info=True)
+        payload = dict(shape_extras)
+        if reason is not None:
+            payload["reason"] = reason
+        if recovery is not None:
+            payload["recovery"] = recovery
+        return payload
+
+
 async def _chat_runtime_or_unavailable() -> dict:
     """Runtime status never fails because the composition inventory is unreadable."""
-    try:
-        return _management_only_loop(await chat_runtime_status(cordis_host))
-    except Exception:
-        logging.getLogger(__name__).warning("Chat runtime status unavailable", exc_info=True)
-        return {"loop": "blocked", "route": "chat_agent", "owner_epoch": None, "owner_kind": None,
-                "reason": "chat_runtime_status_unavailable", "recovery": "Restart Seraph; the runtime inventory is unreadable."}
+    return await _owner_status_or_unavailable(
+        lambda: chat_runtime_status(cordis_host),
+        reason="chat_runtime_status_unavailable",
+        log_message="Chat runtime status unavailable",
+        shape_extras={"loop": "blocked", "route": "chat_agent", "owner_epoch": None, "owner_kind": None},
+        recovery=_RUNTIME_INVENTORY_RECOVERY,
+        management_only=True,
+    )
 from src.runtime_plugins.guardian_turns import guardian_runtime_status, runtime_domains_status
 from src.runtime_plugins.board_worker_turns import board_worker_runtime_status
 from src.runtime_plugins.management_only import management_only_status
@@ -44,22 +83,26 @@ from src.runtime_plugins.management_only import management_only_status
 
 async def _guardian_runtime_or_unavailable() -> dict:
     """Runtime status never fails because guardian routing cannot read its owner rows (#1020)."""
-    try:
-        return _management_only_loop(await guardian_runtime_status(cordis_host))
-    except Exception:
-        logging.getLogger(__name__).warning("Guardian runtime status unavailable", exc_info=True)
-        return {"loop": "blocked", "owner_epoch": None, "reason": "guardian_runtime_status_unavailable",
-                "recovery": "Restart Seraph; the runtime inventory is unreadable."}
+    return await _owner_status_or_unavailable(
+        lambda: guardian_runtime_status(cordis_host),
+        reason="guardian_runtime_status_unavailable",
+        log_message="Guardian runtime status unavailable",
+        shape_extras={"loop": "blocked", "owner_epoch": None},
+        recovery=_RUNTIME_INVENTORY_RECOVERY,
+        management_only=True,
+    )
 
 
 async def _board_worker_runtime_or_unavailable() -> dict:
     """Runtime status never fails because draft routing cannot read its owner rows (#1144)."""
-    try:
-        return _management_only_loop(await board_worker_runtime_status(cordis_host))
-    except Exception:
-        logging.getLogger(__name__).warning("Board worker runtime status unavailable", exc_info=True)
-        return {"loop": "blocked", "owner_epoch": None, "reason": "board_worker_runtime_status_unavailable",
-                "recovery": "Restart Seraph; the runtime inventory is unreadable."}
+    return await _owner_status_or_unavailable(
+        lambda: board_worker_runtime_status(cordis_host),
+        reason="board_worker_runtime_status_unavailable",
+        log_message="Board worker runtime status unavailable",
+        shape_extras={"loop": "blocked", "owner_epoch": None},
+        recovery=_RUNTIME_INVENTORY_RECOVERY,
+        management_only=True,
+    )
 
 
 async def _legacy_retirement_status() -> dict:
@@ -68,6 +111,7 @@ async def _legacy_retirement_status() -> dict:
 
 
 async def _runtime_domains_or_unavailable() -> list[dict]:
+    """Every runtime domain owner row; the fallback stays a per-domain list (#1587)."""
     try:
         return await runtime_domains_status(cordis_host)
     except Exception:
@@ -75,31 +119,39 @@ async def _runtime_domains_or_unavailable() -> list[dict]:
         from src.runtime_plugins.ownership import DOMAINS
         return [{"domain": domain, "owner_kind": None, "epoch": None, "state": "unavailable",
                  "reason": "runtime_domains_status_unavailable",
-                 "recovery": "Restart Seraph; the runtime inventory is unreadable."} for domain in DOMAINS]
+                 "recovery": _RUNTIME_INVENTORY_RECOVERY} for domain in DOMAINS]
 from src.runtime_plugins.bridge import cordis_host
+
+
+async def _composition_dump_owner_status() -> dict:
+    from src.runtime_plugins.composition_dump import live_composition_dump
+    return await live_composition_dump(cordis_host)
 
 
 async def _composition_dump_or_unavailable() -> dict:
     """The read-only, secret-free composition dump (ADR-036, #1198); never fails the status read."""
-    try:
-        from src.runtime_plugins.composition_dump import live_composition_dump
-        return await live_composition_dump(cordis_host)
-    except Exception:
-        logging.getLogger(__name__).warning("Composition dump unavailable", exc_info=True)
-        return {"schema": "seraph-composition-dump.v1", "source": "live",
-                "inventory": {"state": "unavailable", "reason": "composition_dump_unavailable"}}
+    return await _owner_status_or_unavailable(
+        _composition_dump_owner_status,
+        log_message="Composition dump unavailable",
+        shape_extras={"schema": "seraph-composition-dump.v1", "source": "live",
+                      "inventory": {"state": "unavailable", "reason": "composition_dump_unavailable"}},
+    )
+
+
+async def _lifecycle_owner_status(domain: str) -> dict:
+    from src.runtime_plugins.lifecycle import lifecycle_runtime_status
+    return await lifecycle_runtime_status(domain)
 
 
 async def _lifecycle_runtime_or_unavailable(domain: str) -> dict:
     """Scheduler/dispatch lifecycle owner and state (#1025); never fails the status read."""
-    try:
-        from src.runtime_plugins.lifecycle import lifecycle_runtime_status
-        return await lifecycle_runtime_status(domain)
-    except Exception:
-        logging.getLogger(__name__).warning("Lifecycle runtime status unavailable", exc_info=True)
-        return {"domain": domain, "state": "unavailable", "owner": None, "owner_epoch": None,
-                "reason": "lifecycle_runtime_status_unavailable",
-                "recovery": "Restart Seraph; the runtime inventory is unreadable."}
+    return await _owner_status_or_unavailable(
+        lambda: _lifecycle_owner_status(domain),
+        reason="lifecycle_runtime_status_unavailable",
+        log_message="Lifecycle runtime status unavailable",
+        shape_extras={"domain": domain, "state": "unavailable", "owner": None, "owner_epoch": None},
+        recovery=_RUNTIME_INVENTORY_RECOVERY,
+    )
 from src.security.trust_contract import EgressClass
 from src.auth.middleware import OperatorAuthMiddleware, auth_failure_handler
 from src.auth.service import AuthFailure, auth_mode_status, validate_auth_configuration
@@ -518,46 +570,59 @@ def _augment_near_tee_readiness(route_status: dict[str, object], fabric_status: 
     return route_status
 
 
+async def _capability_owner_status() -> dict:
+    from src.runtime_plugins.browser_seam import browser_seam  # noqa: F401 - registers the seam
+    from src.runtime_plugins.documents import documents_seam  # noqa: F401 - registers the seam
+    from src.runtime_plugins.sandbox_seam import sandbox_seam  # noqa: F401 - registers the seam (#1329)
+    from src.runtime_plugins.repository_seam import repository_seam  # noqa: F401 - #1328
+    from src.runtime_plugins.external_adapters import external_adapters_seam  # noqa: F401 - registers the seam
+    from src.runtime_plugins.mail_seam import mail_seam  # noqa: F401 - registers the seam (#1333)
+    from src.runtime_plugins.calendar_seam import calendar_seam  # noqa: F401 - registers the seam (#1334)
+    from src.runtime_plugins.github_seam import github_seam  # noqa: F401 - registers the seam (#1335)
+    from src.runtime_plugins.connectors_seam import connectors_seam  # noqa: F401 - registers the seam (#1309)
+    from src.runtime_plugins.coach_seam import coach_seam  # noqa: F401 - registers the seam (#1471)
+    from src.runtime_plugins.capability_seams import capability_runtime_status
+    return await capability_runtime_status()
+
+
 async def _capability_runtime_or_unavailable() -> dict:
     """Capability seam activation (#1327, #1330, #1331, #1333, #1334, #1335, #1309); never fails the status read."""
-    try:
-        from src.runtime_plugins.browser_seam import browser_seam  # noqa: F401 - registers the seam
-        from src.runtime_plugins.documents import documents_seam  # noqa: F401 - registers the seam
-        from src.runtime_plugins.sandbox_seam import sandbox_seam  # noqa: F401 - registers the seam (#1329)
-        from src.runtime_plugins.repository_seam import repository_seam  # noqa: F401 - #1328
-        from src.runtime_plugins.external_adapters import external_adapters_seam  # noqa: F401 - registers the seam
-        from src.runtime_plugins.mail_seam import mail_seam  # noqa: F401 - registers the seam (#1333)
-        from src.runtime_plugins.calendar_seam import calendar_seam  # noqa: F401 - registers the seam (#1334)
-        from src.runtime_plugins.github_seam import github_seam  # noqa: F401 - registers the seam (#1335)
-        from src.runtime_plugins.connectors_seam import connectors_seam  # noqa: F401 - registers the seam (#1309)
-        from src.runtime_plugins.coach_seam import coach_seam  # noqa: F401 - registers the seam (#1471)
-        from src.runtime_plugins.capability_seams import capability_runtime_status
-        return await capability_runtime_status()
-    except Exception:
-        logging.getLogger(__name__).warning("Capability runtime status unavailable", exc_info=True)
-        return {"seams": [], "reason": "capability_runtime_status_unavailable"}
+    return await _owner_status_or_unavailable(
+        _capability_owner_status,
+        reason="capability_runtime_status_unavailable",
+        log_message="Capability runtime status unavailable",
+        shape_extras={"seams": []},
+    )
+
+
+async def _interface_owner_status() -> dict:
+    from src.runtime_plugins.interfaces import interface_runtime_status
+    return await interface_runtime_status()
 
 
 async def _interface_runtime_or_unavailable() -> dict:
     """Interface domain activation (#1208); never fails the status read."""
-    try:
-        from src.runtime_plugins.interfaces import interface_runtime_status
-        return await interface_runtime_status()
-    except Exception:
-        logging.getLogger(__name__).warning("Interface runtime status unavailable", exc_info=True)
-        return {"managed": None, "cockpit_selected": None, "python_host": None, "domains": [],
-                "reason": "interface_runtime_status_unavailable"}
+    return await _owner_status_or_unavailable(
+        _interface_owner_status,
+        reason="interface_runtime_status_unavailable",
+        log_message="Interface runtime status unavailable",
+        shape_extras={"managed": None, "cockpit_selected": None, "python_host": None, "domains": []},
+    )
+
+
+async def _adapter_owner_status() -> dict:
+    from src.runtime_plugins.adapters import adapter_runtime_status
+    return await adapter_runtime_status()
 
 
 async def _adapter_runtime_or_unavailable() -> dict:
     """Optional observer and channel adapter activation (#1209); never fails the status read."""
-    try:
-        from src.runtime_plugins.adapters import adapter_runtime_status
-        return await adapter_runtime_status()
-    except Exception:
-        logging.getLogger(__name__).warning("Adapter runtime status unavailable", exc_info=True)
-        return {"managed": None, "degraded": None, "domains": [], "adapters": [],
-                "reason": "adapter_runtime_status_unavailable"}
+    return await _owner_status_or_unavailable(
+        _adapter_owner_status,
+        reason="adapter_runtime_status_unavailable",
+        log_message="Adapter runtime status unavailable",
+        shape_extras={"managed": None, "degraded": None, "domains": [], "adapters": []},
+    )
 
 
 

@@ -1492,6 +1492,23 @@ class WorkBoardRepository:
     async def get_task(self, db: AsyncSession, owner: WorkBoardOwner, task_id: str) -> WorkBoardTask:
         return await self._owned_task(db, owner, task_id)
 
+    async def find_owned_task(self, db: AsyncSession, owner: WorkBoardOwner, task_id: str) -> WorkBoardTask | None:
+        """The owned task read for edges that answer their own typed denial (#1587).
+
+        ``None`` when the task is absent or owned by another operator session:
+        no board error, no goal validation.  The filter compares the raw
+        ``task_id`` identity (the canonical ``_find_task`` fetch may strip, and
+        the re-check refuses a stripped match), so an edge that maps ``None``
+        to its own denial code keeps its exact 404 semantics.  Stored ids are
+        uuid hex, so the strip can never match a different row.
+        """
+        task = await self._find_task(db, task_id)
+        if task is None or task.task_id != task_id:
+            return None
+        if (task.owner_principal_id, task.owner_session_id) != (owner.principal_id, owner.session_id):
+            return None
+        return task
+
     async def read_context_task(self, db, owner: WorkBoardOwner, task_id: str, operator=None):
         """Resolve exact current or selected historical read scope; never execution."""
         task = await self._find_task(db, task_id)

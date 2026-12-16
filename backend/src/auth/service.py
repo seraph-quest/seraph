@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import base64
+from collections import OrderedDict
 import re
 import hashlib
 import hmac
@@ -12,9 +13,12 @@ import time
 import logging
 import threading
 import weakref
+from typing import cast
 
 from sqlalchemy import select, update
 from sqlalchemy.exc import OperationalError
+
+from fastapi import HTTPException, Request
 
 from config.settings import settings
 from src.db.engine import bound_lock_wait, get_session, is_database_locked
@@ -365,6 +369,43 @@ async def verify_secret(value: str) -> bool:
     require_auth_configured()
     async with _VERIFY_LIMIT:
         return await asyncio.to_thread(_verify_secret_sync, value)
+
+
+# Login throttle (#1587): the auth owner holds the attempt window; the
+# transport edge turns a full window into its own typed 429.  Window, limit,
+# bucket bound and monotonic timing are unchanged from the previous
+# api/auth.py module state, moved here so the owner holds its own state.
+_LOGIN_ATTEMPTS: OrderedDict[str, list[float]] = OrderedDict()
+_LOGIN_WINDOW_SECONDS = 60.0
+_LOGIN_LIMIT = 5
+_LOGIN_BUCKET_LIMIT = 1024
+
+
+def consume_login_attempt(source: str) -> bool:
+    """Record one login attempt for ``source`` inside the window.
+
+    Returns ``False`` when the source already spent its attempts in the
+    window; the caller decides the denial.  The bucket is bounded
+    oldest-first so an unbounded source set cannot grow without limit.
+    """
+    now = time.monotonic()
+    attempts = [
+        value for value in _LOGIN_ATTEMPTS.pop(source, [])
+        if now - value < _LOGIN_WINDOW_SECONDS
+    ]
+    if len(attempts) >= _LOGIN_LIMIT:
+        _LOGIN_ATTEMPTS[source] = attempts
+        return False
+    attempts.append(now)
+    _LOGIN_ATTEMPTS[source] = attempts
+    while len(_LOGIN_ATTEMPTS) > _LOGIN_BUCKET_LIMIT:
+        _LOGIN_ATTEMPTS.popitem(last=False)
+    return True
+
+
+def reset_login_throttle_for_tests() -> None:
+    """Clear the whole attempt window (test isolation only)."""
+    _LOGIN_ATTEMPTS.clear()
 
 
 def _token_hash(token: str) -> str:
@@ -1156,12 +1197,13 @@ async def reconcile_local_operator_root() -> dict:
     return status
 
 
-def is_memory_operator(operator) -> bool:
-    """The one operator gate for memory mutations (#1064).
+def _operator_bound(operator, *, required_grant: str | None = None) -> bool:
+    """The shared middleware-bound operator predicate (#1587).
 
-    An authenticated, unrevoked ``operator`` principal bound to its own Root
-    session and holding ``capability_execute``. The memory HTTP routes and the
-    Cordis memory-mutation admission both call this predicate.
+    An ``AuthenticatedOperator`` holding an authenticated, unrevoked
+    ``operator`` principal bound to its own session, optionally holding one
+    more named grant.  HTTP gates raise their own typed 401 around this
+    predicate; the Cordis memory-mutation admission uses it directly.
     """
     principal = getattr(operator, "principal", None)
     principal_id = str(getattr(principal, "principal_id", "") or "").strip()
@@ -1180,5 +1222,32 @@ def is_memory_operator(operator) -> bool:
         or not principal_id
         or not session_id
         or principal_session_id != session_id
-        or AuthorityGrant.CAPABILITY_EXECUTE.value not in grants
+        or (required_grant is not None and required_grant not in grants)
     )
+
+
+def is_memory_operator(operator) -> bool:
+    """The one operator gate for memory mutations (#1064).
+
+    An authenticated, unrevoked ``operator`` principal bound to its own Root
+    session and holding ``capability_execute``. The memory HTTP routes and the
+    Cordis memory-mutation admission both call this predicate.
+    """
+    return _operator_bound(operator, required_grant=AuthorityGrant.CAPABILITY_EXECUTE.value)
+
+
+def require_authenticated_operator(request: Request, *, required_grant: str | None = None) -> AuthenticatedOperator:
+    """One public operator-auth gate for HTTP routes (#1587).
+
+    ``request.state.operator`` must be an authenticated, unrevoked ``operator``
+    principal bound to its own session; ``required_grant`` adds one grant the
+    principal must also hold.  Failure is the typed 401
+    ``{"code": "authentication_required"}``.  Stricter per-endpoint predicates
+    (two-stage session-binding codes, weaker owner reads) stay verbatim in
+    their own modules; new code calls this gate.
+    """
+    operator = getattr(request.state, "operator", None)
+    if not _operator_bound(operator, required_grant=required_grant):
+        raise HTTPException(status_code=401, detail={"code": "authentication_required"})
+    # The predicate above guarantees the bound operator type.
+    return cast(AuthenticatedOperator, operator)

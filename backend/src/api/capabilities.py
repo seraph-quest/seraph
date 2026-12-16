@@ -27,7 +27,7 @@ from src.api.catalog import (
     load_catalog_items,
     require_catalog_install_approval,
 )
-from src.auth.service import AuthenticatedOperator, bind_operator_principal
+from src.auth.service import AuthenticatedOperator, bind_operator_principal, require_authenticated_operator
 from src.audit.runtime import log_integration_event
 from src.db.engine import get_session as get_db
 from src.db.models import UserProfile
@@ -175,28 +175,9 @@ class WorkflowDraftRequest(BaseModel):
 
 def _require_authenticated_capability_operator(request: Request) -> AuthenticatedOperator:
     """Require middleware-bound operator authority for capability execution."""
-    operator = getattr(request.state, "operator", None)
-    principal = getattr(operator, "principal", None)
-    principal_id = str(getattr(principal, "principal_id", "") or "").strip()
-    session_id = str(getattr(operator, "session_id", "") or "").strip()
-    principal_type = getattr(getattr(principal, "principal_type", None), "value", None) or str(
-        getattr(principal, "principal_type", "") or ""
-    ).strip()
-    principal_session_id = str(getattr(principal, "session_id", "") or "").strip()
-    grants = {str(getattr(grant, "value", grant)) for grant in getattr(principal, "grants", ())}
-    if (
-        not isinstance(operator, AuthenticatedOperator)
-        or principal is None
-        or principal_type != PrincipalType.OPERATOR.value
-        or not bool(getattr(principal, "authenticated", False))
-        or bool(getattr(principal, "revoked", False))
-        or not principal_id
-        or not session_id
-        or principal_session_id != session_id
-        or AuthorityGrant.CAPABILITY_EXECUTE.value not in grants
-    ):
-        raise HTTPException(status_code=401, detail={"code": "authentication_required"})
-    return operator
+    # The auth owner holds the shared gate (#1587); this endpoint keeps its
+    # capability-execute grant requirement verbatim.
+    return require_authenticated_operator(request, required_grant=AuthorityGrant.CAPABILITY_EXECUTE.value)
 
 
 @router.post("/capabilities/source-evidence")

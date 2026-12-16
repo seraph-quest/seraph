@@ -53,8 +53,24 @@ def require_operation_seam(operation: str) -> None:
 
 
 def _operation_seam(operation: str):
+    """The seam module declaring ``operation``, or None; fail closed on wiring drift (#1587).
+
+    The declaring seam is derived from the seams' own ``ADAPTER_OPERATIONS``
+    declarations over the reviewed bound-adapter seam modules. An operation listed
+    in ``OPERATIONS`` that zero seams declare, or that two declare, is a wiring
+    defect and is refused with a typed block — it never runs without a capability-
+    seam gate. An operation outside ``OPERATIONS`` has no seam here and yields
+    None; its own validation refused it earlier. The invariant that every
+    ``OPERATIONS`` key resolves to exactly one declaring seam is pinned by
+    ``tests/test_bound_adapter_seam_1587.py``.
+    """
     from . import calendar_seam, mail_seam
-    return next((module for module in (mail_seam, calendar_seam) if operation in module.ADAPTER_OPERATIONS), None)
+    declaring = tuple(module for module in (mail_seam, calendar_seam) if operation in module.ADAPTER_OPERATIONS)
+    if len(declaring) > 1:
+        raise NativeServiceBlocked("native_adapter_seam_ambiguous")
+    if not declaring and operation in OPERATIONS:
+        raise NativeServiceBlocked("native_adapter_seam_unregistered")
+    return declaring[0] if declaring else None
 
 
 def operation_admission_check(operation: str):
@@ -118,9 +134,15 @@ def validate_arguments(operation: str, arguments) -> dict:
                 or not _positive(arguments["expected_consent_revision"])
                 or type(arguments["max_events"]) is not int or not 1 <= arguments["max_events"] <= 50):
             raise NativeServiceBlocked("native_adapter_arguments_invalid")
-    elif (set(arguments) != {"reply_send_job_id", "expected_reply_send_revision"}
-          or not _text(arguments["reply_send_job_id"]) or not _positive(arguments["expected_reply_send_revision"])):
-        raise NativeServiceBlocked("native_adapter_arguments_invalid")
+    elif operation == SEND_OPERATION:
+        if (set(arguments) != {"reply_send_job_id", "expected_reply_send_revision"}
+                or not _text(arguments["reply_send_job_id"]) or not _positive(arguments["expected_reply_send_revision"])):
+            raise NativeServiceBlocked("native_adapter_arguments_invalid")
+    else:
+        # #1587: a future operation added to ``OPERATIONS`` carries its own branch
+        # above; without one it fails loudly here instead of being silently
+        # validated as a send.
+        raise NativeServiceBlocked("native_adapter_operation_unknown")
     return dict(arguments)
 
 

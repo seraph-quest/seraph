@@ -106,3 +106,30 @@ def test_reviewed_memory_result_cannot_claim_no_learning_or_invent_output():
                     {"value": {"record_ref": "memory:123", "revision": 1, "text": "private"}}):
         with pytest.raises(ProtocolError):
             validate_result("memory.applyReviewed", {**result, **changes})
+
+
+def test_the_hello_has_its_own_start_up_bound_and_other_controls_keep_theirs():
+    """The hello starts every plugin before it answers, so it is not held to the bound of a quick control
+    message: on a busy machine that bound blocked a working start (#1555)."""
+    from src.runtime_plugins.protocol import BOOT_TIMEOUT, CONTROL_METHODS, CONTROL_TIMEOUT, rpc_deadline
+    now = 1_000
+    assert rpc_deadline("bootstrap.hello", now=now) == now + int(BOOT_TIMEOUT * 1000)
+    for method in sorted(CONTROL_METHODS - {"bootstrap.hello"}):
+        assert rpc_deadline(method, now=now) == now + int(CONTROL_TIMEOUT * 1000), method
+    # An earlier original cutoff still wins for every control message, the hello included.
+    assert rpc_deadline("bootstrap.hello", now=now, original_deadline=now + 10) == now + 10
+    assert rpc_deadline("runtime.shutdown", now=now, original_deadline=now + 10) == now + 10
+    assert BOOT_TIMEOUT > CONTROL_TIMEOUT
+
+
+def test_the_tree_and_the_worker_agree_on_every_deadline_bound():
+    """Each side refuses a deadline the other may mint only if the two tables differ."""
+    import re
+    from pathlib import Path
+    from src.runtime_plugins import protocol
+    source = (Path(__file__).resolve().parents[2] / "runtime/cordis/src/protocol.ts").read_text()
+    node = {name: int(value.replace("_", "")) for name, value in
+            re.findall(r"^export const (\w+_TIMEOUT_MS) = ([0-9_]+);$", source, flags=re.M)}
+    assert node == {"CONTROL_TIMEOUT_MS": int(protocol.CONTROL_TIMEOUT * 1000),
+                    "ORDINARY_TIMEOUT_MS": int(protocol.ORDINARY_TIMEOUT * 1000),
+                    "BOOT_TIMEOUT_MS": int(protocol.BOOT_TIMEOUT * 1000)}

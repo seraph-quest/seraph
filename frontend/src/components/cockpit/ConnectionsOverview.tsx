@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { Button, EmptyState, LoadState, Pill } from "../ui";
 import {
   CONNECTION_SOURCES,
@@ -90,8 +90,7 @@ export function ConnectionsOverview({ desktop, onRefresh, sources = CONNECTION_S
     });
   }, [sources]);
 
-  // Declared before the focus effect below: when the sources change, load() must drop a pending
-  // retry before that effect sees the alert go, or focus would move unprompted.
+  // When the sources change, load() starts their read and drops a retry still in flight.
   useEffect(() => {
     if (waiting) return;
     load();
@@ -123,12 +122,17 @@ export function ConnectionsOverview({ desktop, onRefresh, sources = CONNECTION_S
   const reading = checking || states.some((value) => value.busy);
 
   // Try again lives in the all-failed alert. When answers land and the alert goes,
-  // focus that fell to the page moves to Refresh rather than being lost.
-  useEffect(() => {
+  // focus that fell to the page moves to Refresh rather than being lost. A layout effect,
+  // so the move is part of the same commit that removes the alert: focus is never seen on
+  // the page in between, by assistive technology or by a test.
+  useLayoutEffect(() => {
     if (allFailed || retryRequestRef.current === null) return;
+    // The alert went because the sources changed, not because the retry recovered: the read
+    // effect above is about to drop that retry, and focus must not move unprompted.
+    if (readSourcesRef.current !== sources) return;
     retryRequestRef.current = null;
     if (!document.activeElement || document.activeElement === document.body) refreshButtonRef.current?.focus();
-  }, [allFailed]);
+  }, [allFailed, sources]);
   // Decided only from rows that have answered: never "nothing" while one is still checking.
   const empty = !allFailed && !checking && !rows.some(shows);
 

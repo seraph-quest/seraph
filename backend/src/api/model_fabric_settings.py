@@ -1568,7 +1568,7 @@ async def run_own_server_check(body: OwnServerCheckInput, request: Request):
     typed_key = _own_server_key_input(body.api_key)
     async with configuration_mutation_lock:
         configured = read_model_fabric_configuration()
-        if configured.status != "ready" or body.expected_policy_revision != configured.egress_revision:
+        if configured.status == "degraded" or body.expected_policy_revision != configured.egress_revision:
             raise HTTPException(status_code=409, detail="provider_policy_revision_changed")
         setup = configured.own_server
         raw_url = body.base_url if body.base_url is not None else (setup.base_url if setup is not None else None)
@@ -1597,7 +1597,7 @@ async def run_own_server_check(body: OwnServerCheckInput, request: Request):
                     default="Seraph could not check {server}.")}) from None
         latency_ms = max(int((time.monotonic() - started) * 1000), 0)
         current = read_model_fabric_configuration()
-        if current.egress_revision != configured.egress_revision:
+        if current.status == "degraded" or current.egress_revision != configured.egress_revision:
             raise HTTPException(status_code=409, detail="provider_policy_revision_changed")
         # A check of an address other than the saved one is a candidate: it
         # never replaces the record a working saved slot uses; the save

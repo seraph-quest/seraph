@@ -350,6 +350,38 @@ async def _rows(runtime_path):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("async_db", ["file"], indirect=True)
+async def test_fresh_workspace_check_and_save_before_first_settings_file(client, model_fabric_workspace,
+        keyless_openrouter, monkeypatch):
+    server = OwnServer().install(monkeypatch)
+    await _login(client, monkeypatch)
+    settings_path = model_fabric_workspace / "model-fabric-settings.json"
+    assert not settings_path.exists()
+    initial = (await client.get("/api/settings/model-fabric")).json()
+    assert initial["configuration_status"] == "missing" and initial["egress_revision"] == 1
+    assert initial["own_server"]["status"] == "not_configured"
+
+    checked = await _check(client, 1, base_url=BASE_URL)
+    assert checked.status_code == 200, checked.text
+    assert checked.json()["own_server_check"]["models"] == [MODEL, OTHER_MODEL]
+
+    saved = await client.put("/api/settings/model-fabric", json={
+        "expected_policy_revision": 1,
+        "own_server": {"base_url": BASE_URL, "slot_providers": {"text": "own_server"}, "slots": {"text": slot_payload()}},
+    })
+    assert saved.status_code == 200, saved.text
+    payload = saved.json()
+    assert payload["configuration_status"] == "ready" and payload["own_server"]["status"] == "ready"
+    assert payload["own_server"]["slots"]["text"]["model_id"] == MODEL
+
+    # Degraded/corrupt configuration continues to fail closed on check.
+    settings_path.write_text("{not-json", encoding="utf-8")
+    degraded = await _check(client, 1, base_url=BASE_URL)
+    assert degraded.status_code == 409 and degraded.json()["detail"] == "provider_policy_revision_changed"
+    assert len(server.requests) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_db", ["file"], indirect=True)
 async def test_existing_settings_file_reads_back_unchanged(client, model_fabric_workspace, keyless_openrouter):
     lane = await client.put("/api/settings/model-fabric", json={"expected_policy_revision": 1, "inference_lane": {}})
     assert lane.status_code == 200, lane.text

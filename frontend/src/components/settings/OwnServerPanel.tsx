@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import {
   OWN_SERVER_IMPLEMENTED_SLOTS, OWN_SERVER_LIMITS, OWN_SERVER_SLOTS, OWN_SERVER_TEST_MAX_SECONDS, OWN_SERVER_WORDED_CODES,
-  ownServerCodeText, ownServerErrorCode, ownServerSavePayload, ownServerSlotLabelFrom,
+  isConfigurationUnreadable, ownServerCodeText, ownServerErrorCode, ownServerSavePayload, ownServerSlotLabelFrom,
 } from "../../lib/modelFabric";
 import type {
   ModelFabricSettingsStatus, OwnServerCheckResult, OwnServerProviderChoice, OwnServerSetupStatus, OwnServerSlotFields,
@@ -152,7 +152,7 @@ export function OwnServerPanel({ settings, stale, onSave, onSettings, onRefresh,
   const savedSlot = own?.slots.text ?? null;
   const savedUrl = own?.base_url ?? null;
   const unreadable = Boolean(settings?.own_server_metadata_unavailable
-    || (settings?.configuration_status != null && settings.configuration_status !== "ready"));
+    || isConfigurationUnreadable(settings?.configuration_status));
 
   const [choices, setChoices] = useState<Record<OwnServerSlotName, OwnServerProviderChoice>>(savedProviders);
   const [url, setUrl] = useState(savedUrl ?? "");

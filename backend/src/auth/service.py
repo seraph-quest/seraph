@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import base64
+from collections import OrderedDict
 import re
 import hashlib
 import hmac
@@ -365,6 +366,43 @@ async def verify_secret(value: str) -> bool:
     require_auth_configured()
     async with _VERIFY_LIMIT:
         return await asyncio.to_thread(_verify_secret_sync, value)
+
+
+# Login throttle (#1587): the auth owner holds the attempt window; the
+# transport edge turns a full window into its own typed 429.  Window, limit,
+# bucket bound and monotonic timing are unchanged from the previous
+# api/auth.py module state, moved here so the owner holds its own state.
+_LOGIN_ATTEMPTS: OrderedDict[str, list[float]] = OrderedDict()
+_LOGIN_WINDOW_SECONDS = 60.0
+_LOGIN_LIMIT = 5
+_LOGIN_BUCKET_LIMIT = 1024
+
+
+def consume_login_attempt(source: str) -> bool:
+    """Record one login attempt for ``source`` inside the window.
+
+    Returns ``False`` when the source already spent its attempts in the
+    window; the caller decides the denial.  The bucket is bounded
+    oldest-first so an unbounded source set cannot grow without limit.
+    """
+    now = time.monotonic()
+    attempts = [
+        value for value in _LOGIN_ATTEMPTS.pop(source, [])
+        if now - value < _LOGIN_WINDOW_SECONDS
+    ]
+    if len(attempts) >= _LOGIN_LIMIT:
+        _LOGIN_ATTEMPTS[source] = attempts
+        return False
+    attempts.append(now)
+    _LOGIN_ATTEMPTS[source] = attempts
+    while len(_LOGIN_ATTEMPTS) > _LOGIN_BUCKET_LIMIT:
+        _LOGIN_ATTEMPTS.popitem(last=False)
+    return True
+
+
+def reset_login_throttle_for_tests() -> None:
+    """Clear the whole attempt window (test isolation only)."""
+    _LOGIN_ATTEMPTS.clear()
 
 
 def _token_hash(token: str) -> str:

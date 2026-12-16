@@ -1031,7 +1031,7 @@ export interface OwnServerTestResult {
   structured_mode?: "json_schema" | "prompt_json" | null;
 }
 
-const OWN_SERVER_LABEL = /^Your own server — (text|screenshots|memory text) is sent (unencrypted|over HTTPS) to (\S+)$/;
+const OWN_SERVER_LABEL = /^Your own server — (?:(text|memory text) is|(screenshots) (?:is|are)) sent (unencrypted|over HTTPS) to (\S+)$/;
 const OWN_SERVER_SLOT_WORD: Record<OwnServerSlotName, string> = { text: "text", vision: "screenshots", embedding: "memory text" };
 
 function schemeOf(baseUrl: string | null | undefined): "http" | "https" | null {
@@ -1048,12 +1048,13 @@ function schemeOf(baseUrl: string | null | undefined): "http" | "https" | null {
 export function honestOwnServerLabel(value: unknown, baseUrl: string | null | undefined, slot: OwnServerSlotName = "text"): string | null {
   if (typeof value !== "string") return null;
   const match = OWN_SERVER_LABEL.exec(value);
-  if (!match || match[1] !== OWN_SERVER_SLOT_WORD[slot]) return null;
+  const word = match?.[1] ?? match?.[2];
+  if (!match || word !== OWN_SERVER_SLOT_WORD[slot]) return null;
   const scheme = schemeOf(baseUrl);
-  if (scheme === null || (match[2] === "over HTTPS") !== (scheme === "https")) return null;
+  if (scheme === null || (match[3] === "over HTTPS") !== (scheme === "https")) return null;
   // The label must name the host the base URL points at (IPv6 without brackets).
   const host = ownServerUrlHost(baseUrl);
-  if (host === null || match[3].replace(/^\[|\]$/g, "").toLowerCase() !== host) return null;
+  if (host === null || match[4].replace(/^\[|\]$/g, "").toLowerCase() !== host) return null;
   return value;
 }
 
@@ -1065,7 +1066,8 @@ export function honestOwnServerLabel(value: unknown, baseUrl: string | null | un
 export function ownServerSlotLabelFrom(textLabel: string | null | undefined, baseUrl: string | null | undefined, slot: OwnServerSlotName): string | null {
   const honest = honestOwnServerLabel(textLabel, baseUrl, "text");
   if (honest === null) return null;
-  return honestOwnServerLabel(honest.replace(/^Your own server — text is/, `Your own server — ${OWN_SERVER_SLOT_WORD[slot]} is`), baseUrl, slot);
+  const verb = slot === "vision" ? "are" : "is";
+  return honestOwnServerLabel(honest.replace(/^Your own server — text is/, `Your own server — ${OWN_SERVER_SLOT_WORD[slot]} ${verb}`), baseUrl, slot);
 }
 
 /** The host of a base URL, lower-case and without IPv6 brackets; null when it does not parse. */

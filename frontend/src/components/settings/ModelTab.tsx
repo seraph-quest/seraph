@@ -508,7 +508,14 @@ export function ModelTab() {
         onScreenPatch={artifacts.updateScreenAnalysis}
         onRefresh={async () => { await Promise.all([fabric.refresh(), artifacts.fetchSettings()]); }}
       />
-      <MemorySearchRow settings={fabric.modelFabric} />
+      {memoryRowState(fabric.modelFabric) === "no_model" ? (
+        <details className="text-[10px]" data-testid="model-tab-memory-optional">
+          <summary className="cursor-pointer text-retro-text/60">Optional: Semantic memory search (off — keyword search is active)</summary>
+          <div className="mt-2"><MemorySearchRow settings={fabric.modelFabric} /></div>
+        </details>
+      ) : (
+        <MemorySearchRow settings={fabric.modelFabric} />
+      )}
       <button type="button" className={settingsLinkClass + " w-fit"} onClick={() => openSettingsSection("diagnostics")}>
         Raw model output and advanced settings are on the Diagnostics tab.
       </button>

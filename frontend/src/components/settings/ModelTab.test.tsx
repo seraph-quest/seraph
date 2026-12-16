@@ -211,6 +211,8 @@ describe("ModelTab", () => {
     await act(async () => { render(<ModelTab />); });
     expect(screen.getByRole("region", { name: "Model card" })).toBeInTheDocument();
     expect(row("Screenshot analysis")).toBeInTheDocument();
+    const memoryOptional = screen.getByTestId("model-tab-memory-optional") as HTMLDetailsElement;
+    expect(memoryOptional.open).toBe(false);
     expect(row("Memory search")).toBeInTheDocument();
     // ADR-040: "Where models run" sits on the Model tab, NEAR AI by default.
     expect(row("Where models run")).toBeInTheDocument();
@@ -227,7 +229,7 @@ describe("ModelTab", () => {
 
 // ADR-040 PR 4: the rows follow the slot when it runs on the operator's own server.
 describe("Rows for slots on your own server", () => {
-  const SHOT_LABEL = "Your own server — screenshots is sent unencrypted to gpu-host";
+  const SHOT_LABEL = "Your own server — screenshots are sent unencrypted to gpu-host";
   const MEMORY_LABEL = "Your own server — memory text is sent unencrypted to gpu-host";
   const ownSlot = (overrides: Raw = {}): Raw => ({
     model_id: "qwen3-vl", max_input_tokens: 16384, max_output_tokens: 2048, enabled: true, timeout_seconds: 120, temperature: null,

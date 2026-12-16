@@ -168,8 +168,14 @@ describe("cockpit overlays", () => {
       return Promise.resolve(mockResponse({}));
     });
 
+    if (typeof window.localStorage?.removeItem === "function") {
+      window.localStorage.removeItem("seraph.settings.advanced");
+    }
     useChatStore.setState({ settingsPanelOpen: true });
     render(<SettingsPanel />);
+    if (screen.queryByRole("button", { name: "Extensions" }) === null) {
+      fireEvent.click(screen.getByTestId("settings-advanced-toggle"));
+    }
     fireEvent.click(await screen.findByRole("button", { name: "Extensions" }));
     await waitFor(() => {
       expect(fetchMock.mock.calls.some(([input]) => String(input).includes("/api/mcp/servers"))).toBe(true);

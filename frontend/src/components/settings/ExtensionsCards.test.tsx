@@ -423,8 +423,10 @@ describe("Deep links into Extensions cards", () => {
 describe("Extensions reads wait for the tab", () => {
   it("reads no skills, catalog or MCP servers until the Extensions tab is shown", async () => {
     vi.stubGlobal("fetch", routes(empty));
+    window.localStorage.clear();
     useChatStore.setState({ settingsPanelOpen: true });
     render(<SettingsPanel />);
+    fireEvent.click(screen.getByTestId("settings-advanced-toggle"));
     for (const label of ["Model", "General", "Accounts", "Automation", "Diagnostics"]) {
       fireEvent.click(screen.getByRole("button", { name: label }));
     }

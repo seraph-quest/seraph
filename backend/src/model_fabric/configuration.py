@@ -1220,8 +1220,9 @@ def own_server_label(base_url: str | None, slot_name: str = "text") -> str | Non
     from .own_server_endpoint import parse_base_url
     base = parse_base_url(base_url)
     what = {"vision": "screenshots", "embedding": "memory text"}.get(slot_name, "text")
+    verb = "are" if slot_name == "vision" else "is"
     how = "over HTTPS" if base.scheme == "https" else "unencrypted"
-    return f"Your own server — {what} is sent {how} to {base.host}"
+    return f"Your own server — {what} {verb} sent {how} to {base.host}"
 
 
 def own_server_profiles(configuration: "ModelFabricConfiguration") -> tuple[ProviderProfile, ...]:

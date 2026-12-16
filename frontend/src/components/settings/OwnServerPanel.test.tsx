@@ -209,6 +209,21 @@ describe("Where models run", () => {
     fireEvent.click(screen.getByRole("checkbox", { name: CONSENT }));
     expect(save).toBeEnabled();
   });
+
+  it("collapses advanced limits & optional memory search by default, opens advanced on invalid limits, and shows an unsaved draft hint", () => {
+    const fetch = vi.fn(); vi.stubGlobal("fetch", fetch);
+    renderPanel(settingsOf(raw()));
+    const memDetails = screen.getByTestId("own-server-memory-optional") as HTMLDetailsElement;
+    expect(memDetails.open).toBe(false);
+    fireEvent.click(screen.getByRole("radio", { name: "Text: Your own server" }));
+    expect(screen.getByTestId("own-server-unsaved-hint")).toHaveTextContent("Not saved yet");
+    const advDetails = screen.getByTestId("own-server-advanced") as HTMLDetailsElement;
+    expect(advDetails.open).toBe(false);
+    fireEvent.change(screen.getByLabelText("Timeout (seconds)"), { target: { value: "601" } });
+    expect(advDetails.open).toBe(true);
+    fireEvent.change(screen.getByLabelText("Timeout (seconds)"), { target: { value: "600" } });
+    expect(advDetails.open).toBe(true);
+  });
 });
 
 const OWN_ROUTE = { inference_ready: true, reasons: [], policy: "own_server_only", reason_label: null };
@@ -462,7 +477,7 @@ describe("Saved own server", () => {
 
 // ---- ADR-040 PR 4: screenshots and memory search on the operator's own server.
 
-const SHOT_LABEL = "Your own server — screenshots is sent unencrypted to gpu-host";
+const SHOT_LABEL = "Your own server — screenshots are sent unencrypted to gpu-host";
 const MEMORY_LABEL = "Your own server — memory text is sent unencrypted to gpu-host";
 const SHOT_CONSENT = `${SHOT_LABEL}. I allow this for screenshots.`;
 const MEMORY_CONSENT = `${MEMORY_LABEL}. I allow this for memory search.`;

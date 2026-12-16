@@ -166,6 +166,14 @@ export function OwnServerPanel({ settings, stale, onSave, onSettings, onRefresh,
   const [runs, setRuns] = useState(0);
   /** Checks and saves: a slot's last Test result is cleared when either happens. */
   const [resets, setResets] = useState(0);
+  const [memoryOptionalOpen, setMemoryOptionalOpen] = useState(
+    () => savedProviders.embedding === "own_server" || choices.embedding === "own_server",
+  );
+  useEffect(() => {
+    if (savedProviders.embedding === "own_server" || choices.embedding === "own_server") {
+      setMemoryOptionalOpen(true);
+    }
+  }, [savedProviders.embedding, choices.embedding]);
   const mounted = useRef(true);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
 
@@ -391,7 +399,13 @@ export function OwnServerPanel({ settings, stale, onSave, onSettings, onRefresh,
       <SettingsRow label="Where models run" status={status} detail={detail} tone={tone}>
         {settings && !unreadable && (
           <div className="flex flex-col gap-2">
-            {OWN_SERVER_SLOTS.map(slotChoice)}
+            {slotChoice("text")}
+            {slotChoice("vision")}
+            <details className="text-[10px]" data-testid="own-server-memory-optional"
+              open={memoryOptionalOpen} onToggle={event => setMemoryOptionalOpen(event.currentTarget.open)}>
+              <summary className="cursor-pointer text-retro-text/60">Optional: Semantic memory search (requires an embedding model)</summary>
+              <div className="mt-1">{slotChoice("embedding")}</div>
+            </details>
             {OWN_SERVER_SLOTS.filter(name => choices[name] === "near_tee" && savedProviders[name] === "own_server").map(name => (
               <div key={name} className="flex flex-col gap-1 text-[10px]" data-testid={slotId(name, "back-to-near")}>
                 <p>{SLOT_BACK_TO_NEAR[name]}</p>
@@ -400,6 +414,11 @@ export function OwnServerPanel({ settings, stale, onSave, onSettings, onRefresh,
             ))}
             {editing.length > 0 && (
               <div className="flex flex-col gap-3 border-t border-retro-text/10 pt-2 text-[10px]" data-testid="own-server-editor">
+                {choices.text === "own_server" && savedProvider !== "own_server" && (
+                  <p className="text-yellow-300" data-testid="own-server-unsaved-hint">
+                    Not saved yet — enter your server address, click Check server, pick a model, and click Save below to turn on chat.
+                  </p>
+                )}
                 {server}
                 {editing.map(name => (
                   <OwnServerSlotEditor key={name} name={name} settings={settings} own={own} label={labelFor(name)} models={models}
@@ -471,6 +490,7 @@ function OwnServerSlotEditor({
   const [ackFor, setAckFor] = useState<string | null>(null);
   const [test, setTest] = useState<OwnServerTestResult | null>(null);
   const [structured, setStructured] = useState<OwnServerTestResult | null>(null);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
   const mounted = useRef(true);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
 
@@ -497,6 +517,7 @@ function OwnServerSlotEditor({
   };
   const fieldsValid = fields.maxInput !== null && fields.maxOutput !== null && fields.timeout !== null && fields.temperature !== undefined
     && (!embedding || fields.batch !== null);
+  useEffect(() => { if (!fieldsValid) setAdvancedOpen(true); }, [fieldsValid]);
   /**
    * Whether this save needs a new OK. The backend keeps consent only for an
    * identical slot (carry_own_server_consents), so any slot setting counts:
@@ -600,33 +621,39 @@ function OwnServerSlotEditor({
       </label>
       {model && !modelListed && models.length > 0 && <p className="text-yellow-300">{ownServerCodeText("own_server_model_not_listed", host)}</p>}
 
-      <div className="grid grid-cols-[minmax(0,12rem)_minmax(0,8rem)] items-center gap-x-2 gap-y-1">
-        <label htmlFor={slotId(name, "max-input")}>{fieldLabel(name, "max input tokens")}</label>
-        <input id={slotId(name, "max-input")} className={inputClass} inputMode="numeric" value={maxInput} disabled={disabled}
-          onChange={event => setMaxInput(event.target.value)} aria-invalid={fields.maxInput === null} />
-        {!embedding && (<>
-          <label htmlFor={slotId(name, "max-output")}>{fieldLabel(name, "max output tokens")}</label>
-          <input id={slotId(name, "max-output")} className={inputClass} inputMode="numeric" value={maxOutput} disabled={disabled}
-            onChange={event => setMaxOutput(event.target.value)} aria-invalid={fields.maxOutput === null} />
-        </>)}
-        {embedding && (<>
-          <label htmlFor={slotId(name, "batch")}>{fieldLabel(name, "inputs per request (1–64)")}</label>
-          <input id={slotId(name, "batch")} className={inputClass} inputMode="numeric" value={batch} disabled={disabled}
-            onChange={event => setBatch(event.target.value)} aria-invalid={fields.batch === null} />
-        </>)}
-        <label htmlFor={slotId(name, "timeout")}>{fieldLabel(name, "timeout (seconds)")}</label>
-        <input id={slotId(name, "timeout")} className={inputClass} inputMode="decimal" value={timeout} disabled={disabled}
-          onChange={event => setTimeoutText(event.target.value)} aria-invalid={fields.timeout === null} />
-        {!embedding && (<>
-          <label htmlFor={slotId(name, "temperature")}>{fieldLabel(name, "temperature (optional, 0–2)")}</label>
-          <input id={slotId(name, "temperature")} className={inputClass} inputMode="decimal" value={temperature} disabled={disabled}
-            onChange={event => setTemperature(event.target.value)} aria-invalid={fields.temperature === undefined} />
-        </>)}
-      </div>
-      <p className="text-retro-text/60" data-testid={slotId(name, "timeout-note")}>{OWN_SERVER_TIMEOUT_NOTE}</p>
-      {!fieldsValid && <p className="text-yellow-300">{embedding
-        ? `Input tokens 1–${OWN_SERVER_LIMITS.maxInputTokens.toLocaleString("en-US")}, inputs per request 1–${OWN_SERVER_LIMITS.maxBatchSize}, timeout 1–600 seconds.`
-        : `Input tokens 1–${OWN_SERVER_LIMITS.maxInputTokens.toLocaleString("en-US")}, output tokens 1–${OWN_SERVER_LIMITS.maxOutputTokens.toLocaleString("en-US")}, timeout 1–600 seconds, temperature empty or 0–2.`}</p>}
+      <details className="text-[10px]" data-testid={slotId(name, "advanced")} open={advancedOpen}
+        onToggle={event => setAdvancedOpen(event.currentTarget.open)}>
+        <summary className="cursor-pointer text-retro-text/60">Advanced limits & timeout</summary>
+        <div className="mt-2 flex flex-col gap-2">
+          <div className="grid grid-cols-[minmax(0,12rem)_minmax(0,8rem)] items-center gap-x-2 gap-y-1">
+            <label htmlFor={slotId(name, "max-input")}>{fieldLabel(name, "max input tokens")}</label>
+            <input id={slotId(name, "max-input")} className={inputClass} inputMode="numeric" value={maxInput} disabled={disabled}
+              onChange={event => setMaxInput(event.target.value)} aria-invalid={fields.maxInput === null} />
+            {!embedding && (<>
+              <label htmlFor={slotId(name, "max-output")}>{fieldLabel(name, "max output tokens")}</label>
+              <input id={slotId(name, "max-output")} className={inputClass} inputMode="numeric" value={maxOutput} disabled={disabled}
+                onChange={event => setMaxOutput(event.target.value)} aria-invalid={fields.maxOutput === null} />
+            </>)}
+            {embedding && (<>
+              <label htmlFor={slotId(name, "batch")}>{fieldLabel(name, "inputs per request (1–64)")}</label>
+              <input id={slotId(name, "batch")} className={inputClass} inputMode="numeric" value={batch} disabled={disabled}
+                onChange={event => setBatch(event.target.value)} aria-invalid={fields.batch === null} />
+            </>)}
+            <label htmlFor={slotId(name, "timeout")}>{fieldLabel(name, "timeout (seconds)")}</label>
+            <input id={slotId(name, "timeout")} className={inputClass} inputMode="decimal" value={timeout} disabled={disabled}
+              onChange={event => setTimeoutText(event.target.value)} aria-invalid={fields.timeout === null} />
+            {!embedding && (<>
+              <label htmlFor={slotId(name, "temperature")}>{fieldLabel(name, "temperature (optional, 0–2)")}</label>
+              <input id={slotId(name, "temperature")} className={inputClass} inputMode="decimal" value={temperature} disabled={disabled}
+                onChange={event => setTemperature(event.target.value)} aria-invalid={fields.temperature === undefined} />
+            </>)}
+          </div>
+          <p className="text-retro-text/60" data-testid={slotId(name, "timeout-note")}>{OWN_SERVER_TIMEOUT_NOTE}</p>
+          {!fieldsValid && <p className="text-yellow-300">{embedding
+            ? `Input tokens 1–${OWN_SERVER_LIMITS.maxInputTokens.toLocaleString("en-US")}, inputs per request 1–${OWN_SERVER_LIMITS.maxBatchSize}, timeout 1–600 seconds.`
+            : `Input tokens 1–${OWN_SERVER_LIMITS.maxInputTokens.toLocaleString("en-US")}, output tokens 1–${OWN_SERVER_LIMITS.maxOutputTokens.toLocaleString("en-US")}, timeout 1–600 seconds, temperature empty or 0–2.`}</p>}
+        </div>
+      </details>
 
       {needsConsent && (label ? (
         <label className="flex items-start gap-2" data-testid={slotId(name, "consent")}>

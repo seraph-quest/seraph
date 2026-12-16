@@ -62,6 +62,8 @@ describe("own server settings mirror", () => {
       expect(honestOwnServerLabel(`${HTTP_LABEL} (${word})`, "http://gpu-host/v1")).toBeNull();
     }
     expect(honestOwnServerLabel("Your own server — screenshots is sent unencrypted to gpu-host", "http://gpu-host/v1", "text")).toBeNull();
+    expect(honestOwnServerLabel("Your own server — screenshots are sent unencrypted to gpu-host", "http://gpu-host/v1", "text")).toBeNull();
+    expect(honestOwnServerLabel("Your own server — text are sent unencrypted to gpu-host", "http://gpu-host/v1", "text")).toBeNull();
     // The host must be the base URL's host.
     expect(honestOwnServerLabel(HTTP_LABEL, "http://other-host:18081/v1")).toBeNull();
     expect(honestOwnServerLabel("Your own server — text is sent unencrypted to GPU-Host", "http://gpu-host/v1")).not.toBeNull();
@@ -134,7 +136,7 @@ describe("own server settings mirror", () => {
 
 // ADR-040 PR 4: the vision and embedding slots, the embedding Test and the own-server re-index.
 
-const SHOT_LABEL = "Your own server — screenshots is sent unencrypted to gpu-host";
+const SHOT_LABEL = "Your own server — screenshots are sent unencrypted to gpu-host";
 const MEMORY_LABEL = "Your own server — memory text is sent unencrypted to gpu-host";
 const visionSlot = (overrides: Raw = {}): Raw => slot({ model_id: "qwen3-vl", profile_id: "own_server.vision", label: SHOT_LABEL,
   max_batch_size: null, test: null, test_required: false,

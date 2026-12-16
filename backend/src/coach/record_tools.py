@@ -1,4 +1,15 @@
-"""Finite provider tool schemas for new private Coach record proposals."""
+"""Finite provider tool schemas for new private Coach record proposals.
+
+One Coach conversation turn offers the model the record tools in ``_TOOLS`` and
+at most one of them per turn; every proposal is guarded and needs the
+operator's confirmation before it is saved. The preset's remaining eight Keel
+tools are deliberately not offered in a conversation. Each is recorded in
+``NOT_OFFERED_TOOLS`` with its reason (#1543): they act on one existing record
+and need its id (which a conversation turn never carries), act on a setting or
+Goal instead of a journal record, or are read tools that need a tool-result
+loop this single-call turn does not have. Their owning surfaces (journal
+routes, the cockpit and Seraph Goals) remain.
+"""
 
 from __future__ import annotations
 
@@ -47,6 +58,60 @@ _TOOLS: Final[tuple[tuple[str, _ToolKind, str, type[_Input], str], ...]] = (
     ("save_decision", "decision", "open", DecisionInput, "Propose a decision with the operator's prediction and confidence."),
     ("save_self_image", "self_image", "forming", SelfImageInput, "Propose the operator's own self-image statement."),
     ("save_win", "win", "logged", EventInput, "Propose a success the operator described in their own words."),
+)
+
+# The reviewed preset vocabulary (preset.TOOL_NAMES) minus the offered record
+# tools. Each name is deliberately not offered in a conversation, with the
+# reason it stays on its owning surface (#1543). A name recorded here never
+# runs from a tool call: record_from_tool only matches _TOOLS.
+NOT_OFFERED_TOOLS: Final[tuple[tuple[str, str], ...]] = (
+    (
+        "record_principle_outcome",
+        "Needs the id of a kept principle record; a conversation turn never carries record ids. "
+        "The journal already records an outcome on an open record through "
+        "POST /api/coach/journal/records/{record_id}/outcome, which is how the cockpit does it.",
+    ),
+    (
+        "review_decision",
+        "Needs the id of an open decision record; a conversation turn never carries record ids. "
+        "The journal already reviews a decision through the record update the cockpit record editor uses.",
+    ),
+    (
+        "save_goal",
+        "Goals are ordinary Seraph Goals owned by the Goals service, not journal records (#1473). "
+        "Goal creation already exists in the cockpit's Goals surface and the Keel import; "
+        "conversation proposals confirm into the journal only.",
+    ),
+    (
+        "log_practice",
+        "Attaches a rehearsal or evidence note to a kept principle or self-image record; "
+        "a conversation turn never carries record ids. The journal already accepts practice through "
+        "POST /api/coach/journal/records/{record_id}/practice.",
+    ),
+    (
+        "log_exercise",
+        "The cockpit already logs a completed exercise with the operator's explicit I-did-it action "
+        "(POST /api/coach/journal/activity). A model-proposed exercise log would need an effect "
+        "proposal the record-shaped conversation pipeline does not have.",
+    ),
+    (
+        "set_rhythm",
+        "Rhythm is an operator setting in the journal settings store, not a record. Changing it from "
+        "a conversation would need an effect proposal the pipeline does not have; the journal already "
+        "accepts it through PUT /api/coach/journal/rhythm.",
+    ),
+    (
+        "search_records",
+        "A read tool needs its results fed back into a second model call; one coach turn makes exactly "
+        "one governed model call. Journal search is already offered to the operator through the "
+        "cockpit's journal search and ⌘K palette (POST /api/coach/journal/search).",
+    ),
+    (
+        "complete_weekly_review",
+        "No Seraph surface marks a weekly review complete; Keel's weekly-done flag imports as inert "
+        "metadata. Offering it would invent a new weekly-completion surface instead of wiring an "
+        "existing one.",
+    ),
 )
 
 

@@ -5,6 +5,10 @@ from src.coach.conversation_contracts import canonical_digest
 PRESET_ID = "coach.conversation"
 MAX_STEPS = 4
 RUNTIME_PATH = "chat_agent"
+# The reviewed Coach tool vocabulary. A conversation turn offers only the
+# record tools registered in record_tools._TOOLS; the other eight are
+# deliberately not offered in a conversation, each with its recorded reason in
+# record_tools.NOT_OFFERED_TOOLS (#1543).
 TOOL_NAMES = (
     "save_pain", "save_issue", "save_principle", "record_principle_outcome",
     "save_decision", "review_decision", "save_goal", "save_self_image",

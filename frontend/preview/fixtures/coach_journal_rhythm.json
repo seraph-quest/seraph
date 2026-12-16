@@ -1,0 +1,23 @@
+{
+ "rules": {
+  "morning": {
+   "per": "day",
+   "times": null
+  },
+  "evening": {
+   "per": "day",
+   "times": null
+  },
+  "weekly": {
+   "per": "week",
+   "times": 1
+  },
+  "quiet_room": {
+   "per": "day",
+   "times": null
+  }
+ },
+ "rest_days": [],
+ "started": "2026-12-10",
+ "since": {}
+}

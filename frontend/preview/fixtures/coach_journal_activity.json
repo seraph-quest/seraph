@@ -1,0 +1,66 @@
+[
+ {
+  "id": "a1",
+  "exercise": "morning",
+  "day": "2026-12-13",
+  "at": 1797163200000,
+  "record_id": null,
+  "thread_id": null
+ },
+ {
+  "id": "a2",
+  "exercise": "evening",
+  "day": "2026-12-13",
+  "at": 1797163200000,
+  "record_id": null,
+  "thread_id": null
+ },
+ {
+  "id": "a3",
+  "exercise": "morning",
+  "day": "2026-12-14",
+  "at": 1797249600000,
+  "record_id": null,
+  "thread_id": null
+ },
+ {
+  "id": "a4",
+  "exercise": "evening",
+  "day": "2026-12-14",
+  "at": 1797249600000,
+  "record_id": null,
+  "thread_id": null
+ },
+ {
+  "id": "a5",
+  "exercise": "weekly",
+  "day": "2026-12-14",
+  "at": 1797249600000,
+  "record_id": null,
+  "thread_id": null
+ },
+ {
+  "id": "a6",
+  "exercise": "morning",
+  "day": "2026-12-15",
+  "at": 1797336000000,
+  "record_id": null,
+  "thread_id": null
+ },
+ {
+  "id": "a7",
+  "exercise": "evening",
+  "day": "2026-12-15",
+  "at": 1797336000000,
+  "record_id": null,
+  "thread_id": null
+ },
+ {
+  "id": "a8",
+  "exercise": "quiet_room",
+  "day": "2026-12-15",
+  "at": 1797336000000,
+  "record_id": null,
+  "thread_id": null
+ }
+]

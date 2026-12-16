@@ -1,0 +1,17 @@
+[
+ {
+  "revision": 1,
+  "record": {
+   "id": "draft1",
+   "title": "If a claim sounds certain, ask for evidence",
+   "confirmed": 0,
+   "type": "principle",
+   "status": "draft",
+   "data": "{\"if_trigger\": \"a claim sounds certain\", \"then_action\": \"ask for evidence\"}",
+   "thread_id": null,
+   "due_at": null,
+   "created_at": 1797328800000,
+   "updated_at": 1797328800000
+  }
+ }
+]

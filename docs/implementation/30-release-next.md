@@ -431,7 +431,7 @@ rest of its changes.
   and notification receipts using its scoped paired-edge credential without cookies or `Origin`. Plain HTTP or
   non-tailnet peers are refused with `daemon_edge_transport_denied`. See
   [Current App Guide](./12-current-app-guide.md#screen-awareness-and-reports)
-  and [daemon README](../../daemon/README.md).
+  and `daemon/README.md`.
 
 ### Decisions
 

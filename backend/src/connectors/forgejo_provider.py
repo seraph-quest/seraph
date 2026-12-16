@@ -21,6 +21,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from .grants import grant_projection
+
 
 class ForgejoProvider:
     """The connector-facing Forgejo provider; every method delegates to an existing owner."""
@@ -67,15 +69,11 @@ def consent_as_grant(connection: Any) -> dict[str, Any]:
     ``session_vault_key``, the credential/session bindings and any digest are never
     included; no secret leaves the backend and the connection row is unchanged.
     """
-    return {
-        "grant_id": f"forgejo.read-consent.{connection.id}",
-        "connector_id": "forgejo",
-        "connection_id": connection.id,
-        "connection_revision": connection.revision,
-        "read_consent_revision": connection.read_consent_revision,
-        "state": ("active" if connection.state != "revoked"
-                  and connection.read_consent_granted_at is not None else "revoked"),
-    }
+    return grant_projection(ForgejoProvider.connector_id, grant_id=f"forgejo.read-consent.{connection.id}",
+                            connection_id=connection.id, connection_revision=connection.revision,
+                            state=("active" if connection.state != "revoked"
+                                   and connection.read_consent_granted_at is not None else "revoked"),
+                            read_consent_revision=connection.read_consent_revision)
 
 
 __all__ = ["ForgejoProvider", "consent_as_grant", "forgejo_provider"]

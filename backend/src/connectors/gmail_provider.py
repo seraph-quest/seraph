@@ -36,6 +36,8 @@ from __future__ import annotations
 
 from typing import Any, Awaitable, Callable
 
+from .grants import grant_projection
+
 
 class GmailMailProvider:
     """The connector-facing Gmail provider; every method delegates to an existing owner."""
@@ -69,15 +71,10 @@ def consent_as_grant(consent: Any) -> dict[str, Any]:
     ``revision`` column. No vault key, token, fingerprint or digest value is
     included; the consent table is unchanged.
     """
-    return {
-        "grant_id": consent.consent_id,
-        "connector_id": "gmail",
-        "connection_id": consent.connection_id,
-        "connection_revision": consent.connection_revision,
-        "state": consent.state,
-        "source_read_allowed": consent.source_read_allowed,
-        "revision": consent.source_revision,
-    }
+    return grant_projection(GmailMailProvider.connector_id, grant_id=consent.consent_id,
+                            connection_id=consent.connection_id,
+                            connection_revision=consent.connection_revision, state=consent.state,
+                            source_read_allowed=consent.source_read_allowed, revision=consent.source_revision)
 
 
 __all__ = ["GmailMailProvider", "consent_as_grant", "gmail_mail_provider"]

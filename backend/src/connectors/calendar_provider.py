@@ -38,6 +38,8 @@ from __future__ import annotations
 
 from typing import Any, Awaitable, Callable
 
+from .grants import grant_projection
+
 
 class CalendarProvider:
     """The connector-facing Calendar provider; every method delegates to an existing owner."""
@@ -67,15 +69,10 @@ def consent_as_grant(consent: Any) -> dict[str, Any]:
     ``calendar_id`` and the ``consent_digest`` are never included. No vault key,
     token, fingerprint or digest value is included; the consent table is unchanged.
     """
-    return {
-        "grant_id": consent.consent_id,
-        "connector_id": "google_calendar",
-        "connection_id": consent.connection_id,
-        "connection_revision": consent.connection_revision,
-        "state": consent.state,
-        "allow_remote_model": consent.allow_remote_model,
-        "revision": consent.revision,
-    }
+    return grant_projection(CalendarProvider.connector_id, grant_id=consent.consent_id,
+                            connection_id=consent.connection_id,
+                            connection_revision=consent.connection_revision, state=consent.state,
+                            allow_remote_model=consent.allow_remote_model, revision=consent.revision)
 
 
 __all__ = ["CalendarProvider", "consent_as_grant", "calendar_provider"]

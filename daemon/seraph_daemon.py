@@ -351,10 +351,16 @@ def show_notification(title: str, body: str) -> bool:
 # ─── Capture mode helper ─────────────────────────────────
 
 
-async def fetch_capture_mode(client: httpx.AsyncClient, url: str) -> str:
+async def fetch_capture_mode(
+    client: httpx.AsyncClient,
+    url: str,
+    *,
+    edge_headers: Mapping[str, str] | None = None,
+) -> str:
     """Fetch capture mode setting from backend. Returns 'on_switch' on error."""
     try:
-        r = await client.get(f"{url}/api/settings/capture-mode")
+        endpoint = f"{url}/api/settings/capture-mode"
+        r = await (client.get(endpoint, headers=dict(edge_headers)) if edge_headers else client.get(endpoint))
         if r.status_code == 200:
             return r.json().get("mode", "on_switch")
     except Exception:
@@ -362,10 +368,16 @@ async def fetch_capture_mode(client: httpx.AsyncClient, url: str) -> str:
     return "on_switch"
 
 
-async def fetch_screen_analysis_settings(client: httpx.AsyncClient, url: str) -> dict | None:
+async def fetch_screen_analysis_settings(
+    client: httpx.AsyncClient,
+    url: str,
+    *,
+    edge_headers: Mapping[str, str] | None = None,
+) -> dict | None:
     """Fetch screen-analysis runtime settings from backend."""
     try:
-        r = await client.get(f"{url}/api/settings/screen-analysis")
+        endpoint = f"{url}/api/settings/screen-analysis"
+        r = await (client.get(endpoint, headers=dict(edge_headers)) if edge_headers else client.get(endpoint))
         if r.status_code != 200:
             return None
         payload = r.json()
@@ -558,7 +570,13 @@ class ScreenAnalysisRuntime:
         if not force and now - self._last_refresh < 30:
             return
         self._last_refresh = now
-        fetched = await fetch_screen_analysis_settings(client, url)
+        target_url = self.uploader.origin if self.uploader is not None else url
+        edge_headers = (
+            self.uploader.edge_headers()
+            if self.uploader is not None and hasattr(self.uploader, "edge_headers")
+            else None
+        )
+        fetched = await fetch_screen_analysis_settings(client, target_url, edge_headers=edge_headers)
         payload = fetched or self._fallback
         enabled = bool(payload.get("enabled", self._fallback["enabled"]))
         provider_name = str(payload.get("provider") or self._fallback["provider"])
@@ -982,9 +1000,9 @@ async def poll_loop(
     # credential, only to the uploader's validated loopback origin (#1258).
     edge = context_poster.uploader
     receipt_url = edge.origin if edge is not None else url
-    receipt_headers = edge.edge_headers() if edge is not None else None
+    receipt_headers = edge.edge_headers() if edge is not None and hasattr(edge, "edge_headers") else None
 
-    async with httpx.AsyncClient(timeout=10.0) as client:
+    async with httpx.AsyncClient(timeout=10.0, follow_redirects=False) as client:
         if screen_runtime is not None:
             await screen_runtime.refresh(client, url, force=True)
         while True:
@@ -1347,8 +1365,9 @@ async def periodic_capture_loop(
     check_interval = 10  # check timer every 10s
     if context_poster is None:
         context_poster = ContextPoster(url, getattr(screen_runtime, "uploader", None))
+    edge = context_poster.uploader
 
-    async with httpx.AsyncClient(timeout=10.0) as client:
+    async with httpx.AsyncClient(timeout=10.0, follow_redirects=False) as client:
         if screen_runtime is not None:
             await screen_runtime.refresh(client, url, force=True)
         last_mode_poll = 0.0
@@ -1360,7 +1379,15 @@ async def periodic_capture_loop(
 
                 # Poll capture mode from backend every 60s
                 if now - last_mode_poll >= mode_poll_interval:
-                    capture_mode = await fetch_capture_mode(client, url)
+                    capture_mode = await fetch_capture_mode(
+                        client,
+                        edge.origin if edge is not None else url,
+                        edge_headers=(
+                            edge.edge_headers()
+                            if edge is not None and hasattr(edge, "edge_headers")
+                            else None
+                        ),
+                    )
                     last_mode_poll = now
 
                 # Nothing to do in on_switch mode

@@ -4,7 +4,6 @@ from __future__ import annotations
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from ipaddress import ip_address, ip_network
 import hashlib
 import hmac
 import json
@@ -15,6 +14,7 @@ from sqlalchemy import select, text
 from sqlmodel import col
 
 from src.auth.service import AuthenticatedOperator, AuthFailure, _operator_for_record, _ownership_metadata
+from src.auth.tailscale_transport import is_tailscale_https_transport
 from src.db.engine import get_session
 from src.db.models import AuditEvent, OperatorIdentity, OperatorSession, Secret
 from src.extensions.node_pairing import NodePairingPolicy, PairingLifecycleState
@@ -33,8 +33,6 @@ _PURPOSE = "coach_private"
 _POLICY = NodePairingPolicy(allowed_capabilities=(_SCOPE,), allowed_data_purposes=(_PURPOSE,))
 _PAIR_ID = re.compile(r"pairing-[0-9a-f]{32}")
 _ITEM = r"[A-Za-z0-9_.:-]{1,128}"
-_TAILNET_V4 = ip_network("100.64.0.0/10")
-_TAILNET_V6 = ip_network("fd7a:115c:a1e0::/48")
 # The closed set of Coach routes a phone pairing may call (#1478): exactly the
 # requests the iPhone client makes, as (method, mounted route template). Every
 # other route, including the rest of /api/coach, refuses a phone pairing before
@@ -79,17 +77,7 @@ def coach_phone_route_allowed(method: str, path: str) -> bool:
 
 
 def is_coach_phone_transport(*, scheme: str, host: str, peer: str | None) -> bool:
-    if scheme != "https" or not host.endswith(".ts.net"):
-        return False
-    try:
-        address = ip_address(peer or "")
-    except ValueError:
-        return False
-    if address.version == 4:
-        return address in _TAILNET_V4
-    return address in _TAILNET_V6 or (
-        address.ipv4_mapped is not None and address.ipv4_mapped in _TAILNET_V4
-    )
+    return is_tailscale_https_transport(scheme=scheme, host=host, peer=peer)
 
 
 @dataclass(frozen=True)

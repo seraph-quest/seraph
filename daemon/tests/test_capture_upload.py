@@ -187,13 +187,43 @@ async def test_settings_codex_local_falls_back_to_apple_vision_without_subproces
 
 @pytest.mark.parametrize(
     "url",
-    ["https://openrouter.ai", "http://example.com:8004", "http://10.0.0.5:8004", "http://user:pw@localhost:8004"],
+    [
+        "https://openrouter.ai",
+        "http://example.com:8004",
+        "http://10.0.0.5:8004",
+        "http://user:pw@localhost:8004",
+        "https://:@jupyter.tail123.ts.net",
+        "http://jupyter.tail123.ts.net:8004",
+        "https://jupyter.ts.net",
+        "https://login.ts.net",
+        "https://jupyter.tail123.ts.net..",
+        "https://ts.net",
+        "https://.ts.net",
+        "https://evil-ts.net",
+        "https://jupyter.tail123.ts.net/api",
+    ],
 )
-def test_uploader_only_targets_loopback_backend(url):
+def test_uploader_only_targets_loopback_or_tailscale_https_backend(url):
     with pytest.raises(ValueError):
         validate_local_backend_origin(url)
     with pytest.raises(ValueError):
         _uploader(backend_url=url)
+
+
+@pytest.mark.parametrize(
+    ("url", "expected_origin", "expected_transport"),
+    [
+        ("http://localhost:8004", "http://localhost:8004", "authenticated_local_http"),
+        ("http://127.0.0.1:8004/", "http://127.0.0.1:8004", "authenticated_local_http"),
+        ("https://jupyter.tail123.ts.net", "https://jupyter.tail123.ts.net", "authenticated_tailscale_https"),
+        ("https://jupyter.tail123.ts.net:8443/", "https://jupyter.tail123.ts.net:8443", "authenticated_tailscale_https"),
+    ],
+)
+def test_uploader_accepts_loopback_and_tailscale_https_backends(url, expected_origin, expected_transport):
+    assert validate_local_backend_origin(url) == expected_origin
+    uploader = _uploader(backend_url=url)
+    assert uploader.origin == expected_origin
+    assert uploader.status()["transport"] == expected_transport
 
 
 def test_uploader_requires_credential_and_pairing_identity(monkeypatch):
@@ -625,3 +655,107 @@ async def test_unpaired_notification_receipts_carry_no_credential(tmp_path):
         assert receipt.headers["x-seraph-daemon-id"] == "test-worker"
         for name in (*_EDGE_HEADERS, "origin", "cookie"):
             assert name not in receipt.headers
+
+
+@pytest.mark.asyncio
+async def test_paired_tailscale_https_daemon_sends_edge_headers_on_settings_context_and_receipts(tmp_path):
+    tailscale_url = "https://jupyter.tail123.ts.net"
+    seen: list[httpx.Request] = []
+    claims = [{"id": "notif-ts-1", "title": "Seraph", "body": "Hi", "fencing_token": 7}]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.scheme == "https"
+        assert request.url.host == "jupyter.tail123.ts.net"
+        seen.append(request)
+        path = request.url.path
+        if path == "/api/settings/screen-analysis":
+            return httpx.Response(
+                200,
+                json={"enabled": True, "provider": "own_server", "model": "qwen4-35b-a3b"},
+            )
+        if path == "/api/observer/notifications/next":
+            return httpx.Response(200, json={"notification": claims.pop(0) if claims else None})
+        if path.startswith("/api/observer/notifications/notif-ts-1/"):
+            if path.endswith("/display-attempted"):
+                return httpx.Response(200, json={"display_attempted": True})
+            return httpx.Response(200, json={"acked": True})
+        if path == "/api/observer/captures":
+            return httpx.Response(
+                201,
+                json={"status": "accepted", "reason_code": "capture_accepted", "observation_id": "obs-ts-1"},
+            )
+        if path == "/api/observer/context":
+            raise asyncio.CancelledError()
+        return httpx.Response(404)
+
+    def factory(*args, **kwargs):
+        kwargs.pop("transport", None)
+        return _REAL_ASYNC_CLIENT(*args, transport=httpx.MockTransport(handler), **kwargs)
+
+    uploader = _uploader(backend_url=tailscale_url)
+    runtime = _runtime(tmp_path, uploader)
+    with patch("httpx.AsyncClient", side_effect=factory), \
+         patch("ocr.create_provider", return_value=_FakeAppleVision()), \
+         patch("blocklist.load_blocklist", return_value=set()), \
+         patch("seraph_daemon.show_notification", return_value=True), \
+         patch("seraph_daemon.get_idle_seconds", return_value=0.0), \
+         patch("seraph_daemon.get_frontmost_app_name", return_value="Code"), \
+         patch("seraph_daemon.get_window_title", return_value="main.py"), \
+         patch("ocr.screenshot.capture_screen_png", return_value=b"\x89PNG\r\n\x1a\nscreen"), \
+         patch("seraph_daemon.asyncio.sleep", side_effect=asyncio.CancelledError()):
+        with pytest.raises(asyncio.CancelledError):
+            await poll_loop(
+                tailscale_url,
+                interval=0.01,
+                idle_timeout=300,
+                verbose=False,
+                screen_runtime=runtime,
+                worker_id="ts-worker",
+            )
+
+    paths = [request.url.path for request in seen]
+    assert "/api/settings/screen-analysis" in paths
+    assert "/api/observer/notifications/next" in paths
+    assert "/api/observer/notifications/notif-ts-1/display-attempted" in paths
+    assert "/api/observer/notifications/notif-ts-1/ack" in paths
+    assert "/api/observer/captures" in paths
+    assert "/api/observer/context" in paths
+    for request in seen:
+        assert "origin" not in request.headers
+        assert "cookie" not in request.headers
+        for name in _EDGE_HEADERS:
+            assert request.headers[name]
+    from seraph_daemon import fetch_capture_mode
+
+    mode_seen: list[httpx.Request] = []
+
+    def mode_handler(request: httpx.Request) -> httpx.Response:
+        mode_seen.append(request)
+        return httpx.Response(200, json={"mode": "balanced"})
+
+    async with _REAL_ASYNC_CLIENT(transport=httpx.MockTransport(mode_handler)) as client:
+        assert await fetch_capture_mode(client, uploader.origin, edge_headers=uploader.edge_headers()) == "balanced"
+    assert [r.url.path for r in mode_seen] == ["/api/settings/capture-mode"]
+    for name in _EDGE_HEADERS:
+        assert mode_seen[0].headers[name]
+
+
+@pytest.mark.asyncio
+async def test_daemon_clients_do_not_follow_redirects_over_tailscale(tmp_path):
+    uploader = _uploader(backend_url="https://jupyter.tail123.ts.net")
+
+    def redirect_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/observer/notifications/next":
+            return httpx.Response(302, headers={"Location": "https://attacker.example/steal"})
+        return httpx.Response(404)
+
+    async with _REAL_ASYNC_CLIENT(
+        transport=httpx.MockTransport(redirect_handler),
+        follow_redirects=False,
+    ) as client:
+        from seraph_daemon import fetch_next_notification
+
+        result = await fetch_next_notification(
+            client, uploader.origin, "worker-1", edge_headers=uploader.edge_headers()
+        )
+    assert result is None

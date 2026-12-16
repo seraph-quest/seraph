@@ -194,7 +194,7 @@ to the reviewed package/profile digests. Missing providers are typed blocks,
 never a fallback. Details are in the
 [current app guide](../12-current-app-guide.md#cordis-guardian-research-1008).
 
-## Verification And Consequences
+## Verification
 
 This decision requires source/path/link and contradiction checks, both docs
 contract scripts, documentation typecheck/build and an independent review of the
@@ -214,6 +214,8 @@ admission; durable jobs/artifacts/audit; no replay after uncertain effects;
 readback, memory/no-learning and operator-visible recovery. Verify platform
 claims on their actual hosts. Retain state and unresolved liabilities across
 restart/rollback; do not weaken checks to make the new composition pass.
+
+## Consequences
 
 Composition makes extension ownership explicit but adds dependency/lifecycle and
 trusted-code supply-chain risks. The selected framework does not reduce Seraph's

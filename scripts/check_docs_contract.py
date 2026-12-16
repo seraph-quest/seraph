@@ -12,6 +12,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 IMPLEMENTATION = ROOT / "docs/implementation"
 CONSTITUTION = IMPLEMENTATION / "00-project-constitution.md"
+SIDEBAR_IMPLEMENTATION = ROOT / "docs/sidebars.implementation.ts"
+DECISIONS_DIR = IMPLEMENTATION / "decisions"
+ADR_NUMBER_PREFIX = re.compile(r"^(\d+)-")
 ENTRY_POINTS = [
     ROOT / "README.md",
     ROOT / "docs/README.md",
@@ -145,12 +148,25 @@ def resolve_sidebar_documents(sidebar: Path, source_root: Path) -> tuple[list[Pa
 
 def active_sidebar_documents() -> tuple[list[Path], list[str]]:
     implementation_docs, implementation_errors = resolve_sidebar_documents(
-        ROOT / "docs/sidebars.implementation.ts", IMPLEMENTATION
+        SIDEBAR_IMPLEMENTATION, IMPLEMENTATION
     )
     research_docs, research_errors = resolve_sidebar_documents(
         ROOT / "docs/sidebars.research.ts", ROOT / "docs/research"
     )
     return implementation_docs + research_docs, implementation_errors + research_errors
+
+
+def sidebar_decision_documents() -> list[Path]:
+    """The ADR files the implementation sidebar exposes, in sidebar order (#1587).
+
+    The docs site owns which decisions are exposed as accepted direction, so
+    the contract check covers exactly those ADRs instead of a hardcoded list.
+    ADR-001..005 stay pinned by the required-files and sidebar-membership
+    checks, so deriving the list cannot silently shrink coverage. Unresolved
+    sidebar ids are reported through active_sidebar_documents().
+    """
+    resolved, _errors = resolve_sidebar_documents(SIDEBAR_IMPLEMENTATION, IMPLEMENTATION)
+    return [path for path in resolved if path.parent == DECISIONS_DIR]
 
 
 def extract_use_cases(text: str) -> tuple[str, ...]:
@@ -190,7 +206,7 @@ def check_structure() -> list[str]:
     errors: list[str] = []
     required = OWNERSHIP_SURFACES + ADRS + ARCHIVED_STUBS + [
         ROOT / "AGENTS.md",
-        ROOT / "docs/sidebars.implementation.ts",
+        SIDEBAR_IMPLEMENTATION,
         ROOT / "docs/research/00-synthesis.md",
     ]
     for path in required:
@@ -227,16 +243,26 @@ def check_structure() -> list[str]:
     _, sidebar_resolution_errors = active_sidebar_documents()
     errors.extend(sidebar_resolution_errors)
 
-    for index, path in enumerate(ADRS, start=1):
+    decisions = sidebar_decision_documents()
+    if not decisions:
+        errors.append(
+            f"{display(SIDEBAR_IMPLEMENTATION)} exposes no decision documents; the ADR "
+            "contract check would silently cover nothing"
+        )
+    for path in decisions:
+        number = ADR_NUMBER_PREFIX.match(path.name)
+        if number is None:
+            errors.append(f"{display(path)}: sidebar-exposed decision document has no ADR number prefix")
+            continue
         text = read(path)
-        expected = f"ADR-{index:03d}"
-        for marker in (expected, "**Status:** Accepted", "## Context", "## Decision", "## Consequences", "## Verification"):
+        for marker in (f"ADR-{int(number.group(1)):03d}", "**Status:** Accepted",
+                       "## Context", "## Decision", "## Consequences", "## Verification"):
             if marker not in text:
                 errors.append(f"{display(path)} missing ADR marker {marker!r}")
         if path.name not in constitution:
             errors.append(f"{display(CONSTITUTION)} does not link {path.name}")
 
-    sidebar = read(ROOT / "docs/sidebars.implementation.ts")
+    sidebar = read(SIDEBAR_IMPLEMENTATION)
     adr_doc_ids = (f"decisions/{re.sub(r'^[0-9]+-', '', path.stem)}" for path in ADRS)
     for doc_id in ("project-constitution", *adr_doc_ids):
         if f"'{doc_id}'" not in sidebar:
@@ -277,7 +303,7 @@ def check_structure() -> list[str]:
     for path in ARCHIVED_STUBS:
         errors.extend(check_archive_stub(path))
 
-    implementation_sidebar = read(ROOT / "docs/sidebars.implementation.ts")
+    implementation_sidebar = read(SIDEBAR_IMPLEMENTATION)
     research_sidebar = read(ROOT / "docs/sidebars.research.ts")
     for stale_id, sidebar_text in (
         ("agent-parity-execution-roadmap", implementation_sidebar),

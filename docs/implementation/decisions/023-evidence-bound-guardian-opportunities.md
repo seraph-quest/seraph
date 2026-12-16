@@ -27,6 +27,22 @@ ADRs 003/006/008/010/012/014/015 remain controlling. This adds a separate
 opportunity schema; it does not expand research children, procedure grammar,
 private-artifact egress, effect approvals or the three-consumer evidence set.
 
+## Decision
+
+Add an evidence-bound guardian opportunity contract over the existing four
+layers, extending the current owners — source watches, goals, intervention
+policy, the actionable inbox, reviewed Work proposals, finite research, public
+evidence pipelines, native durable jobs and signed memory — instead of adding
+an agent framework, graph database, vector store, workflow engine, queue
+service, dashboard or external memory. Three milestones carry the decision:
+M2 fresh goals and semantic opportunities, M3 review of an executable plan for
+an opportunity, and M4 review of usefulness and reduction of unwanted
+interventions. Every admission, precontact, proposal acceptance, source use
+and result adoption passes the shared authority and evidence contract below;
+model output and source prose remain data and can never grant a tool, create a
+URL, pick a credential, change a budget or priority, remove a verifier, expand
+scope or write memory.
+
 ## Shared authority and evidence contract
 
 The [strategy claim ledger](/research/strategy-claim-ledger) governs
@@ -346,6 +362,16 @@ explicit adoption. Disable policy first on rollback, cancel/quiesce pending work
 through existing controls, preserve known/Unknown effects, feedback and memory
 tombstones. Revert application code only after additive columns are safe for
 old readers; retain DB data and signed history. No reset/destructive migration.
+
+## Consequences
+
+The schema is additive: new goal policy off by default per Goal, new feedback
+lineage nullable, no historical data adoption or backfill. M3 auto-staging
+stays off and M4 stays suggestion-only until explicit adoption. Accepted
+native jobs remain their own execution truth; no mirrored job states become
+guardian authority. Deterministic transport tests never establish task-quality,
+attention-benefit, memory-benefit or competitor-superiority claims, and the
+comparative study remains explicitly unrun.
 
 ## Verification
 

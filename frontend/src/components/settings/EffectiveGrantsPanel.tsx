@@ -70,6 +70,10 @@ async function request(path: string, controller: AbortController, init?: Request
 // A disconnected account is listed with this limit only while its reads still have files on disk.
 const hasStoredResults = (grant: Grant) => grant.limits.stored_results_remaining !== undefined;
 
+// The MCP row's allow list, as the backend bounded it (limits.allowed_tools).
+const allowedTools = (grant: Grant) => typeof grant.limits.allowed_tools === "string" && grant.limits.allowed_tools
+  ? grant.limits.allowed_tools : "none yet";
+
 export function EffectiveGrantsPanel({ sessionId }: { sessionId: string | null }) {
   const [inventory, setInventory] = useState<Inventory | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -151,10 +155,11 @@ export function EffectiveGrantsPanel({ sessionId }: { sessionId: string | null }
       <p>Record reference: {grant.record_id} · Grant: {grant.grant_id}</p>
       <strong>{grant.boundary.replace(/_/g, " ")} · {grant.source} → {grant.destination}</strong>
       <p>{grant.capability_id} · {grant.purpose.replace(/_/g, " ")} · {grant.state} · revision {grant.revision}</p>
+      {grant.kind === "mcp_server" && <p>Tools allowed on this server: {allowedTools(grant)}. Each one asks you first, every time.</p>}
       {grant.blocked_reason && <p>Blocked: {grant.blocked_reason.replace(/_/g, " ")} · stored state {grant.stored_state}</p>}
       <p>{grant.expires_at ? `Expires ${grant.expires_at}` : "No separate expiry; finite login and owner policy still apply"} · {grant.origin.replace(/_/g, " ")}</p>
       <p>Related work: {grant.affected_jobs.length ? grant.affected_jobs.map(job => `${job.kind} ${job.job_id}: ${job.state}`).join(" · ") : "none listed"}</p>
-      {!!Object.keys(grant.limits).length && <p>Limits: {Object.entries(grant.limits).filter(([, value]) => ["string", "number", "boolean"].includes(typeof value)).map(([name, value]) => `${name.replace(/_/g, " ")}: ${String(value)}`).join(" · ")}</p>}
+      {!!Object.keys(grant.limits).length && <p>Limits: {Object.entries(grant.limits).filter(([name, value]) => !(grant.kind === "mcp_server" && name === "allowed_tools") && ["string", "number", "boolean"].includes(typeof value)).map(([name, value]) => `${name.replace(/_/g, " ")}: ${String(value)}`).join(" · ")}</p>}
       {grant.kind === "approval" && grant.state === "consumed" && <p>Spent one-action receipt. Effect/readback is unconfirmed in this inventory; inspect its owning capability. Revocation cannot undo the action.</p>}
       {grant.controls.includes("host_local_reset") && <p>Host-local reset required before fresh pairing. Stop services and run scripts/reset-node-pairing.py for this adapter and exact revision {grant.revision}; no browser takeover is available.</p>}
       {grant.state === "blocked_configuration" && !grant.controls.includes("revoke") && <p>No revoke here: this policy's configuration is not ready, so there is nothing active to revoke. Fix it in Settings → Model.</p>}

@@ -1338,8 +1338,10 @@ go through the existing MCP manager; every allowed tool asks first, every
 time, a tool taken off the card is refused at its next call, a URL change
 empties the list, and every call stays on the external-adapters seam with its
 approvals and audit. The allow list lives in the MCP server entry rather than
-in grant rows (a deviation from design §5 the lead accepted; showing it with
-the effective grants is #1553). The generic SDK
+in grant rows (a deviation from design §5 the lead accepted); #1553 shows each
+card-managed server's allow list and its persisted revision in the Permissions
+view, the revision stored in the server's JSON config entry so it survives
+restarts. The generic SDK
 card list stays empty until a native provider is reviewed (Slack #1310,
 Microsoft 365 #1311). Moving Gmail, Calendar, GitHub and Forgejo
 onto the SDK is **Planned**: the written plan (steps M1 to M5) is the

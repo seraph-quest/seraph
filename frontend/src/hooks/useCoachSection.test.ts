@@ -35,10 +35,11 @@ describe("useCoachSection", () => {
 
   it("keeps a saved Coach section until the live runtime status arrives (#1543)", () => {
     useCockpitLayoutStore.setState({ activeSection: "coach" });
+    const initialProps: { receipt: RuntimeReceipt | null } = { receipt: receipt(true, "retained") };
     const { result, rerender } = renderHook(
       ({ receipt: pending }: { receipt: RuntimeReceipt | null }) =>
         useCoachSection(inputs({ savedSection: "coach", runtimeReceipt: pending })),
-      { initialProps: { receipt: receipt(true, "retained") } },
+      { initialProps },
     );
     // A retained receipt does not confirm Coach, so the saved section survives.
     expect(result.current.coachAvailable).toBe(false);
@@ -52,10 +53,11 @@ describe("useCoachSection", () => {
 
   it("falls a saved Coach section back to Home only once the live status confirms Coach is off (#1543)", () => {
     useCockpitLayoutStore.setState({ activeSection: "coach" });
+    const initialProps: { receipt: RuntimeReceipt | null } = { receipt: null };
     const { rerender } = renderHook(
       ({ receipt: pending }: { receipt: RuntimeReceipt | null }) =>
         useCoachSection(inputs({ savedSection: "coach", runtimeReceipt: pending })),
-      { initialProps: { receipt: null } },
+      { initialProps },
     );
     // Before any status arrives, the saved section is kept.
     expect(useCockpitLayoutStore.getState().activeSection).toBe("coach");

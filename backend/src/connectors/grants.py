@@ -101,6 +101,41 @@ def project(row: Any) -> dict[str, Any]:
             "model_egress_allowed": bool(row.model_egress_allowed), "state": row.state, "revision": row.revision}
 
 
+def grant_projection(connector_id: str, *, grant_id: str, connection_id: str, connection_revision: int,
+                     state: str, **extras: Any) -> dict[str, Any]:
+    """Build one consent-as-grant projection (#1587): the one shape every provider emits.
+
+    Each provider's ``consent_as_grant`` surfaces an existing consent row as a
+    grant through this builder, so the shared identity keys (``grant_id``,
+    ``connector_id``, ``connection_id``, ``connection_revision``, ``state``) cannot
+    drift between providers. The provider passes its own permission extras (Gmail's
+    ``source_read_allowed``, Calendar's ``allow_remote_model``, GitHub's
+    ``permitted_actions``, Forgejo's ``read_consent_revision``) and ``revision`` when
+    its projection governs one. The shared keys cannot be overwritten by ``extras``
+    (a duplicate keyword is a ``TypeError`` at the call).
+
+    Documented derivation rules (#1587):
+
+    * ``grant_id`` is the consent's own stable id where the consent table has one
+      (Gmail and Calendar ``consent_id``, GitHub ``consent_id``). Forgejo's read
+      consent is columns on the connection row with no id of its own, so its grant
+      id is synthesized from the connection id (``forgejo.read-consent.<id>``).
+    * ``revision`` is the revision the grant governs: Gmail's consent
+      ``source_revision`` and Calendar's consent ``revision``. GitHub's consent
+      carries no separate grant revision (its state follows ``consent_revoked_at``);
+      Forgejo names its governed revision ``read_consent_revision`` instead.
+    * Secrets never enter a projection: no vault key, token, binding, fingerprint
+      or digest. Each provider's exact-dict test (#1553 M3/M4/M5) pins its full
+      key set, and ``tests/test_connector_grant_projection_1587.py`` pins the
+      shared core across all four.
+    """
+    projection: dict[str, Any] = {"grant_id": grant_id, "connector_id": connector_id,
+                                  "connection_id": connection_id, "connection_revision": connection_revision,
+                                  "state": state}
+    projection.update(extras)
+    return projection
+
+
 def snapshot(row: Any) -> GrantSnapshot:
     return GrantSnapshot(row.grant_id, row.revision, row.capability_id, json.loads(row.selectors_json),
                          tuple(json.loads(row.data_classes_json)), bool(row.model_egress_allowed))
@@ -290,6 +325,6 @@ async def list_grants(owner: ConnectorOwner, connection_id: str) -> list[dict[st
         return [project(row) for row in rows]
 
 
-__all__ = ["GrantSnapshot", "canonical_selectors", "create_grant", "grant_refusal", "list_grants", "load_grant",
-           "project", "replace_grants", "revoke_connection_grants_in", "revoke_grant", "selectors_json", "snapshot",
-           "within"]
+__all__ = ["GrantSnapshot", "canonical_selectors", "create_grant", "grant_projection", "grant_refusal", "list_grants",
+           "load_grant", "project", "replace_grants", "revoke_connection_grants_in", "revoke_grant", "selectors_json",
+           "snapshot", "within"]

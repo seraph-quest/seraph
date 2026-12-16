@@ -48,6 +48,8 @@ from __future__ import annotations
 import json
 from typing import Any, Literal
 
+from .grants import grant_projection
+
 
 class GitHubProvider:
     """The connector-facing GitHub provider; every method delegates to an existing owner."""
@@ -129,14 +131,11 @@ def consent_as_grant(connection: Any) -> dict[str, Any]:
     vault key, token, fingerprint or digest value leaves the backend and the connection row
     is unchanged.
     """
-    return {
-        "grant_id": connection.consent_id,
-        "connector_id": "github",
-        "connection_id": connection.id,
-        "connection_revision": connection.consent_connection_revision,
-        "state": "revoked" if connection.consent_revoked_at is not None else "active",
-        "permitted_actions": sorted(json.loads(connection.consent_actions_json or "[]")),
-    }
+    return grant_projection(GitHubProvider.connector_id, grant_id=connection.consent_id,
+                            connection_id=connection.id,
+                            connection_revision=connection.consent_connection_revision,
+                            state="revoked" if connection.consent_revoked_at is not None else "active",
+                            permitted_actions=sorted(json.loads(connection.consent_actions_json or "[]")))
 
 
 __all__ = ["GitHubProvider", "consent_as_grant", "github_provider"]

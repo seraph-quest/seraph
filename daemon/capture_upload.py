@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import os
+import re
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -38,27 +39,49 @@ _LOCAL_PROVIDERS = frozenset({"apple-vision"})
 DEFAULT_EXTENSION_ID = "seraph.openclaw-device-bridge"
 DEFAULT_REFERENCE = "connectors/nodes/device.yaml"
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+_HOST_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 _MAX_ATTEMPTS = 2
 _RETRY_DELAY_SECONDS = 0.5
 _COOLDOWN_BASE_SECONDS = 30.0
 _COOLDOWN_MAX_SECONDS = 600.0
 
 
-def validate_local_backend_origin(url: str) -> str:
-    """Return ``scheme://host[:port]`` for a loopback backend, else raise.
+def _is_tailscale_hostname(host: str) -> bool:
+    normalized = str(host or "").strip().lower()
+    if normalized.endswith("."):
+        normalized = normalized[:-1]
+    if not normalized or len(normalized) > 253:
+        return False
+    labels = normalized.split(".")
+    if len(labels) < 4 or labels[-2:] != ["ts", "net"]:
+        return False
+    return all(_HOST_LABEL.fullmatch(label) for label in labels[:-2])
 
-    Uploads carry raw screen pixels; they may only go to this Mac's backend.
-    """
+
+def validate_local_backend_origin(url: str) -> str:
+    """Return ``scheme://host[:port]`` for loopback or Tailscale HTTPS (``*.ts.net``)."""
     parsed = urlsplit(str(url or "").strip())
-    host = (parsed.hostname or "").strip().rstrip(".").lower()
-    if parsed.scheme not in {"http", "https"} or host not in _LOOPBACK_HOSTS:
-        raise ValueError("capture_upload_requires_loopback_backend")
-    if parsed.username or parsed.password or parsed.query or parsed.fragment or parsed.path not in {"", "/"}:
+    raw_host = (parsed.hostname or "").strip().lower()
+    host = raw_host[:-1] if raw_host.endswith(".") else raw_host
+    is_loopback = parsed.scheme in {"http", "https"} and host in _LOOPBACK_HOSTS
+    is_tailscale_https = parsed.scheme == "https" and _is_tailscale_hostname(raw_host)
+    if not (is_loopback or is_tailscale_https):
+        raise ValueError("capture_upload_requires_loopback_or_tailscale_https")
+    if (
+        parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+        or parsed.path not in {"", "/"}
+    ):
         raise ValueError("capture_upload_backend_url_invalid")
     netloc = f"[{host}]" if ":" in host else host
     if parsed.port is not None:
         netloc = f"{netloc}:{parsed.port}"
     return f"{parsed.scheme}://{netloc}"
+
+
+validate_daemon_backend_origin = validate_local_backend_origin
 
 
 def _read_credential(credential: str | None, credential_file: str | None) -> str | None:
@@ -137,6 +160,7 @@ class LocalCaptureUploader:
         clock=time.monotonic,
     ) -> None:
         self.origin = validate_local_backend_origin(backend_url)
+        self.is_tailscale_https = _is_tailscale_hostname(urlsplit(self.origin).hostname or "")
         if not credential:
             raise ValueError("capture_upload_credential_required")
         if not device_id or not pairing_id:
@@ -310,8 +334,9 @@ class LocalCaptureUploader:
         return self._record_failure(last, retry_after=retry_after)
 
     def status(self) -> dict[str, object]:
+        transport = "authenticated_tailscale_https" if self.is_tailscale_https else "authenticated_local_http"
         return {
-            "transport": "authenticated_local_http",
+            "transport": transport,
             "endpoint": CAPTURE_UPLOAD_PATH,
             "device_id": self.device_id,
             "pairing_id": self.pairing_id,
@@ -328,5 +353,6 @@ __all__ = [
     "CaptureUploadResult",
     "LocalCaptureUploader",
     "bounded_local_analysis",
+    "validate_daemon_backend_origin",
     "validate_local_backend_origin",
 ]

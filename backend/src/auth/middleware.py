@@ -4,7 +4,7 @@ from contextlib import nullcontext
 
 import re
 
-from fastapi import Request
+from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
@@ -23,6 +23,7 @@ from src.auth.service import (
     local_no_login_active,
     test_bypass_operator,
 )
+from src.auth.tailscale_transport import is_tailscale_https_transport
 
 
 _SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
@@ -31,9 +32,6 @@ _PAIRED_EDGE_INGRESS_PATHS = {
     "/api/nodes/edge/heartbeat",
     "/api/nodes/edge/upload",
     "/api/nodes/edge/ingest",
-    # Daemon local capture upload (ADR-035): the handler authenticates the
-    # same scoped paired-edge credential before reading any bytes.
-    "/api/observer/captures",
 }
 # Native-client ingress that may omit Origin. Mirrors the PAIRED_PATHS
 # precedent: only when the request carries neither Origin nor a cookie, so no
@@ -44,7 +42,7 @@ _NATIVE_NO_ORIGIN_PATHS = {"/api/observer/captures", "/api/observer/context"}
 # With an Origin they keep the browser origin and operator-session path; on
 # the no-Origin native path the middleware skips the operator session and
 # marks the request so the handler requires the paired-edge credential.
-_NATIVE_EDGE_AUTH_PATHS = {"/api/observer/context"}
+_NATIVE_EDGE_AUTH_PATHS = {"/api/observer/captures", "/api/observer/context"}
 # The daemon's notification receipts (#1258): ack, fail and display-attempted
 # for one notification id. Matched as an exact template, so no other
 # notification route (dismiss, dismiss-all, test, reconcile, recovery) gains a
@@ -58,6 +56,47 @@ _NATIVE_NOTIFICATION_RECEIPT_PATH = re.compile(
 
 def _is_native_notification_receipt_path(path: str) -> bool:
     return _NATIVE_NOTIFICATION_RECEIPT_PATH.fullmatch(path) is not None
+
+
+_DAEMON_EDGE_GET_PATHS = frozenset({
+    "/api/settings/screen-analysis",
+    "/api/observer/notifications/next",
+})
+_DAEMON_SINGLE_VALUE_HEADERS = (
+    "host",
+    "authorization",
+    "x-seraph-node-credential",
+    "x-seraph-node-device",
+    "x-seraph-node-pairing",
+    "x-seraph-node-extension",
+    "x-seraph-node-reference",
+    "x-seraph-daemon-id",
+)
+
+
+def _has_smuggled_daemon_headers(request: Request) -> bool:
+    for name in _DAEMON_SINGLE_VALUE_HEADERS:
+        values = _header_values(request.headers, name)
+        if len(values) > 1 or (name == "host" and len(values) != 1):
+            return True
+    return "authorization" in request.headers and "x-seraph-node-credential" in request.headers
+
+
+def _is_daemon_edge_transport_allowed(request: Request) -> bool:
+    peer = request.client.host if request.client else None
+    if is_loopback_host(peer):
+        forwarded: list[str] = []
+        for value in _header_values(request.headers, "x-forwarded-for"):
+            forwarded.extend(item.strip() for item in value.split(","))
+        forwarded.extend(item.strip() for item in _header_values(request.headers, "x-real-ip"))
+        for value in _header_values(request.headers, "forwarded"):
+            forwarded.extend(_forwarded_for_hosts(value))
+        return not any(not is_loopback_host(item) for item in forwarded)
+    return is_tailscale_https_transport(
+        scheme=request.url.scheme,
+        host=_hostname(request.headers.get("host", "")),
+        peer=peer,
+    )
 
 
 def _csv(value: str) -> set[str]:
@@ -410,14 +449,14 @@ class OperatorAuthMiddleware(BaseHTTPMiddleware):
             if boundary_error or request.headers.get("origin") != COMPANION_ORIGIN or "cookie" in request.headers:
                 return JSONResponse({"detail": {"code": "selected_context_transport_denied"}}, status_code=403)
             return await call_next(request)
+        daemon_no_origin = "origin" not in request.headers and "cookie" not in request.headers
         native_no_origin = (
             request.method == "POST"
             and (
                 request.url.path in _NATIVE_NO_ORIGIN_PATHS
                 or _is_native_notification_receipt_path(request.url.path)
             )
-            and "origin" not in request.headers
-            and "cookie" not in request.headers
+            and daemon_no_origin
         )
         boundary_error = validate_request_boundary(
             host=request.headers.get("host", ""),
@@ -428,6 +467,43 @@ class OperatorAuthMiddleware(BaseHTTPMiddleware):
         )
         if boundary_error:
             return JSONResponse({"detail": {"code": boundary_error}}, status_code=403)
+        is_daemon_get = (
+            not local
+            and request.method == "GET"
+            and request.url.path in _DAEMON_EDGE_GET_PATHS
+            and daemon_no_origin
+            and "x-seraph-node-pairing" in request.headers
+        )
+        if not local and (native_no_origin or is_daemon_get):
+            if _has_smuggled_daemon_headers(request) or not _is_daemon_edge_transport_allowed(request):
+                return JSONResponse({"detail": {"code": "daemon_edge_transport_denied"}}, status_code=403)
+            if is_daemon_get or (
+                native_no_origin
+                and _is_native_notification_receipt_path(request.url.path)
+                and "x-seraph-node-pairing" in request.headers
+            ):
+                from src.api.observer import authenticate_paired_daemon_operator
+
+                try:
+                    _uploader, operator = await authenticate_paired_daemon_operator(request)
+                except HTTPException as exc:
+                    content = (
+                        {"detail": exc.detail}
+                        if not isinstance(exc.detail, dict) or "detail" not in exc.detail
+                        else exc.detail
+                    )
+                    return JSONResponse(status_code=exc.status_code, content=content, headers=exc.headers)
+                except AuthFailure as exc:
+                    return _auth_failure_response(request.url.path, exc.code, status_code=401)
+                except StateProviderUnavailable as exc:
+                    return state_provider_unavailable_response(exc.reason_code)
+                except (OperationalError, SQLAlchemyTimeoutError) as exc:
+                    if not is_auth_storage_busy(exc):
+                        raise
+                    return _auth_failure_response(request.url.path, "auth_storage_busy", status_code=503)
+                request.state.native_edge_ingress = True
+                request.state.operator = operator
+                return await call_next(request)
         if native_no_origin and request.url.path in _NATIVE_EDGE_AUTH_PATHS:
             # No operator session is established here; the handler must
             # verify the paired-edge credential before acting (#1248).

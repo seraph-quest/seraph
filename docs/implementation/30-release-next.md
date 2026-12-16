@@ -432,6 +432,15 @@ rest of its changes.
   of the Work Board capability registry (`backend/src/work_board/task_types.py`)
   for the cockpit's **New task** menu. It writes nothing and contacts no
   provider.
+- **Paired Mac daemon over Tailscale Serve HTTPS** ([#1600](https://github.com/seraph-quest/seraph/issues/1600)):
+  in password-auth mode (`auth_enabled()`), the paired macOS daemon can target
+  `https://<node>.<tailnet>.ts.net` (loopback remains supported; local no-login
+  mode stays strictly loopback-only) for capture upload, window context,
+  `GET /api/settings/screen-analysis`, `GET /api/observer/notifications/next`,
+  and notification receipts using its scoped paired-edge credential without cookies or `Origin`. Plain HTTP or
+  non-tailnet peers are refused with `daemon_edge_transport_denied`. See
+  [Current App Guide](./12-current-app-guide.md#screen-awareness-and-reports)
+  and `daemon/README.md`.
 
 ### Decisions
 

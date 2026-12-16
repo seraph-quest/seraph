@@ -8024,7 +8024,9 @@ no cloud model call; its OpenRouter OCR provider is removed and Apple Vision
 OCR stays on-device as the daemon's only OCR provider (the cloud-backed
 `codex-local` provider was removed by operator decision on 2026-11-13; a
 `codex-local` setting falls back to Apple Vision and the CLI refuses it). When screen analysis is enabled and this
-Mac is paired, the daemon uploads each allowed capture to the loopback backend
+Mac is paired, the daemon uploads each allowed capture to the validated loopback
+or Tailscale Serve HTTPS (`https://<node>.<tailnet>.ts.net`,
+[#1600](https://github.com/seraph-quest/seraph/issues/1600)) backend
 at `POST /api/observer/captures`, authenticated with the scoped paired-edge
 credential and its stored pairing policy (not a browser cookie; the daemon
 sends no Origin). The backend rejects built-in blocklisted apps, non-PNG/JPEG
@@ -8059,10 +8061,8 @@ size when the limits received from the backend change, and at UTC day
 rollover. It deletes only under limits received from the backend in that
 process, nothing before the first successful settings fetch, and keeps the
 last received limits through a backend outage; its last result is in
-`daemon-status.json` as `capture_budget.archive_prune`. The daemon reads
-the limits from `GET /api/settings/screen-analysis` without an operator
-session, so unless local no-login mode is on that read returns 401 and the
-daemon never receives limits: its archive is then never pruned. A 200 that
+`daemon-status.json` as `capture_budget.archive_prune`. The daemon reads the limits from `GET /api/settings/screen-analysis` with its paired-edge headers when paired (in both local loopback and authenticated Tailscale HTTPS modes, [#1600](https://github.com/seraph-quest/seraph/issues/1600)); without a pairing in authenticated mode that read returns 401 and the
+daemon keeps its fallback/last received limits without pruning its local archive. A 200 that
 lacks either limit, or a backend whose `screen-analysis-settings.json` is
 unreadable (the GET then omits both limits), also leaves the last received
 limits in force; the backend skips its own pruning with `settings_unreadable`
@@ -8098,9 +8098,9 @@ analysis succeeds (and deletes suppressed duplicate copies during folder scans)
 while retaining failed/blocked images and leaving stored `ScreenObservation`
 analysis, digests, and end-of-day reports intact.
 
-**Daemon context post ([#1248](https://github.com/seraph-quest/seraph/issues/1248), Partial):**
+**Daemon context post ([#1248](https://github.com/seraph-quest/seraph/issues/1248), [#1600](https://github.com/seraph-quest/seraph/issues/1600), Partial):**
 the daemon's window-context post `POST /api/observer/context` uses the same
-native ingress as the capture upload. A request with neither an Origin nor a
+native ingress as the capture upload (loopback or authenticated Tailscale Serve HTTPS `https://*.ts.net` from a tailnet peer IP; plain HTTP or non-tailnet peers are refused with `daemon_edge_transport_denied`). A request with neither an Origin nor a
 cookie skips the Origin requirement (the host allow-list still applies, and
 in local no-login mode so does the loopback-peer rule), gets no operator
 session, and must present the paired-edge
@@ -8117,21 +8117,17 @@ capturing locally (if screen capture is enabled); a paired daemon logs a refused
 change, and `last_context_post_at` in daemon status records only accepted
 posts.
 
-**Daemon notification receipts ([#1258](https://github.com/seraph-quest/seraph/issues/1258), Partial):**
-the daemon's receipts `POST /api/observer/notifications/{id}/ack`, `/fail`
+**Daemon notification receipts ([#1258](https://github.com/seraph-quest/seraph/issues/1258), [#1600](https://github.com/seraph-quest/seraph/issues/1600), Partial):**
+the daemon's poll `GET /api/observer/notifications/next` and receipts `POST /api/observer/notifications/{id}/ack`, `/fail`
 and `/display-attempted` were refused with `mutation_origin_required`, because
-the daemon sends no Origin. A request to exactly one of those three paths
-(one id segment, no trailing slash) with neither an Origin nor a cookie now
-skips the Origin requirement (host allow-list and, in local no-login mode, the
-loopback-peer rule still apply). Unlike the context post it still resolves
-the operator session, because a receipt is fenced to the claim made under that
-session, and the handler additionally requires the paired-edge credential,
-owned by that operator, before reading the body (bounded to 4 KiB). A
+the daemon sends no Origin. A request to exactly one of those routes
+with neither an Origin nor a cookie, over loopback or Tailscale Serve HTTPS (`https://*.ts.net` from a tailnet peer IP in password-auth mode), skips the Origin/cookie requirement (host allow-list still applies, and local no-login mode remains strictly loopback-only). The middleware authenticates the paired-edge credential and resolves
+its live owner operator (`authenticate_principal`), so the claim and receipt stay fenced to the owning principal, and notification handlers additionally check the paired-edge credential before reading the body (bounded to 4 KiB). A
 missing, invalid or revoked credential is refused, and the
 `X-Seraph-Daemon-Id` header must still match the receipt's `worker_id`. No
 other notification route (dismiss, dismiss-all, test, reconcile) gains a
-no-Origin pass. A paired daemon sends its paired-edge headers on these receipts
-only to its validated loopback backend; an unpaired daemon's receipts are
+no-Origin pass. A paired daemon sends its paired-edge headers on these routes
+only to its validated loopback or Tailscale HTTPS backend; an unpaired daemon's receipts are
 still refused.
 
 The optional [selected-text companion](https://github.com/seraph-quest/seraph/issues/926)

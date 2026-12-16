@@ -721,6 +721,15 @@ async def _authenticate_paired_daemon(request: Request):
     )
 
 
+async def authenticate_paired_daemon_operator(request: Request) -> tuple[dict[str, str], AuthenticatedOperator]:
+    """Authenticate the paired daemon credential and resolve its live owner operator."""
+    from src.auth.service import authenticate_principal
+
+    uploader, _policy = await _authenticate_paired_daemon(request)
+    operator = await authenticate_principal(uploader["owner_principal_id"])
+    return uploader, operator
+
+
 @contextlib.asynccontextmanager
 async def _coach_paired_handoff(request: Request, owner: str):
     from src.extensions.state import ExtensionStateBusy, held_extension_state_lock
@@ -775,7 +784,9 @@ async def upload_local_capture(request: Request):
     )
     from src.observer.screen_analysis_settings import effective_screen_analysis_enabled
 
-    # Authenticate before reading or parsing any bytes.
+    # Authenticate before reading or parsing any bytes; native captures never accept Origin or Cookie.
+    if "origin" in request.headers or "cookie" in request.headers:
+        raise HTTPException(status_code=401, detail={"code": "native_capture_ingress_required"})
     uploader, policy = await _authenticate_paired_daemon(request)
     if not effective_screen_analysis_enabled():
         raise HTTPException(status_code=403, detail={"code": "screen_capture_disabled"})

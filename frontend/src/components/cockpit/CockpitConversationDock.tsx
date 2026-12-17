@@ -1,13 +1,10 @@
-import { useEffect, useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode, type RefObject } from "react";
+import { useEffect, useLayoutEffect, useRef, type FormEvent, type KeyboardEvent, type ReactNode, type RefObject } from "react";
 
-import type { CoachConversationService, CoachJournalService } from "../../lib/coachClient";
-import type { ChatDockMode } from "../../stores/coachDockStore";
 import type { CockpitSection } from "../../stores/cockpitLayoutStore";
 import { Markdown } from "../chat/Markdown";
 import { OpenSettingsButton } from "../chat/OpenSettingsButton";
 import { Button, buttonClassName, Field, Pill, Select, Textarea, ToneDot } from "../ui";
 import type { ChatMessage } from "../../types";
-import { CoachDockPanel } from "./CoachDockPanel";
 import { COCKPIT_SECTION_LABELS } from "./cockpitConstants";
 
 export interface ConversationActivity {
@@ -39,13 +36,7 @@ export interface CockpitConversationDockProps {
   inputRef: RefObject<HTMLTextAreaElement | null>;
   placeholder: string;
   submitDisabled: boolean;
-  coachAvailable?: boolean;
-  chatMode?: ChatDockMode;
-  onChatModeChange?: (mode: ChatDockMode) => void;
   activeSection?: string;
-  onOpenCoachRecord?: (recordId: string) => void;
-  coachService?: CoachJournalService;
-  coachConversation?: CoachConversationService;
 }
 
 /** Starters for an empty thread. Choosing one fills the composer; nothing is sent until the operator sends it. */
@@ -106,16 +97,8 @@ export function CockpitConversationDock(props: CockpitConversationDockProps) {
     open, onToggle, sessionTitle, sessions, currentSessionId, onSwitchSession, onNewSession,
     messages, isAgentBusy, activity, roleLabel, ageLabel, onOpenApprovals, onboarding,
     composerValue, onComposerChange, onSubmit, inputRef, placeholder, submitDisabled,
-    coachAvailable = false, chatMode: chatModeProp, onChatModeChange, activeSection,
-    onOpenCoachRecord, coachService, coachConversation,
+    activeSection,
   } = props;
-  const [uncontrolledMode, setUncontrolledMode] = useState<ChatDockMode>("assistant");
-  const effectiveMode = chatModeProp ?? uncontrolledMode;
-  const isCoachMode = effectiveMode === "coach" && coachAvailable;
-  const handleModeChange = (next: ChatDockMode) => {
-    if (chatModeProp === undefined) setUncontrolledMode(next);
-    onChatModeChange?.(next);
-  };
   const contextLabel = activeSection && activeSection !== "home" && activeSection !== "today"
     ? COCKPIT_SECTION_LABELS[activeSection as CockpitSection]
       ?? `${activeSection.charAt(0).toUpperCase()}${activeSection.slice(1)}`
@@ -125,19 +108,19 @@ export function CockpitConversationDock(props: CockpitConversationDockProps) {
 
   useEffect(() => {
     const feed = feedRef.current;
-    if (!feed || !open || isCoachMode) return;
+    if (!feed || !open) return;
     feed.scrollTop = feed.scrollHeight;
-  }, [lastMessageId, isAgentBusy, open, isCoachMode]);
+  }, [lastMessageId, isAgentBusy, open]);
 
   // The composer grows with what is typed, up to a limit, then scrolls.
   useLayoutEffect(() => {
     const field = inputRef.current;
-    if (!field || !open || isCoachMode) return;
+    if (!field || !open) return;
     field.style.height = "";
     if (!composerValue) return; // Empty: the stylesheet's one-line height applies.
     field.style.height = "auto";
     if (field.scrollHeight > 0) field.style.height = `${Math.min(field.scrollHeight, COMPOSER_MAX_HEIGHT)}px`;
-  }, [composerValue, open, isCoachMode, inputRef]);
+  }, [composerValue, open, inputRef]);
 
   // Enter sends; Shift+Enter (or Enter while an input method is composing) adds a line.
   // Safari reports the Enter that confirms a composition with isComposing
@@ -181,11 +164,9 @@ export function CockpitConversationDock(props: CockpitConversationDockProps) {
         <div className="cockpit-dock-title-row">
           <h2 className="cockpit-dock-title">Conversation</h2>
           <div className="cockpit-dock-actions">
-            {!isCoachMode ? (
-              <Button size="compact" onClick={onNewSession} title="Start a blank thread. Earlier threads stay in the list.">
-                New thread
-              </Button>
-            ) : null}
+            <Button size="compact" onClick={onNewSession} title="Start a blank thread. Earlier threads stay in the list.">
+              New thread
+            </Button>
             <Button
               variant="quiet"
               size="compact"
@@ -198,78 +179,43 @@ export function CockpitConversationDock(props: CockpitConversationDockProps) {
             </Button>
           </div>
         </div>
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="inline-flex items-center gap-1" role="group" aria-label="Chat mode" data-testid="chat-mode-switch">
-            <Button
-              size="compact"
-              variant={!isCoachMode ? "primary" : "quiet"}
-              aria-pressed={!isCoachMode}
-              data-testid="chat-mode-assistant"
-              onClick={() => handleModeChange("assistant")}
-            >
-              Assistant
-            </Button>
-            {coachAvailable ? (
-              <Button
-                size="compact"
-                variant={isCoachMode ? "primary" : "quiet"}
-                aria-pressed={isCoachMode}
-                data-testid="chat-mode-coach"
-                onClick={() => handleModeChange("coach")}
-              >
-                Coach
-              </Button>
-            ) : null}
-          </div>
-          {!isCoachMode && contextLabel ? (
+        {contextLabel ? (
+          <div className="flex flex-wrap items-center justify-end gap-2">
             <Pill tone="info" data-testid="cockpit-dock-context-pill">
               Viewing: {contextLabel}
             </Pill>
-          ) : null}
-        </div>
-        {!isCoachMode ? (
-          <>
-            <Field label="Thread" hideLabel className="cockpit-dock-thread">
-              <Select
-                value={currentSessionId ?? ""}
-                onChange={(event) => {
-                  if (event.target.value) onSwitchSession(event.target.value);
-                }}
-              >
-                {currentSessionId === null || !sessions.some((session) => session.id === currentSessionId) ? (
-                  <option value="">{sessionTitle}</option>
-                ) : null}
-                {sessions.slice(0, 20).map((session) => (
-                  <option key={session.id} value={session.id}>{threadLabel(session)}</option>
-                ))}
-              </Select>
-            </Field>
-            {quietActivity ? (
-              <div className="cockpit-dock-activity cockpit-dock-activity--quiet" role="status" aria-live="polite" data-testid="cockpit-seraph-activity" title={`${activity.label}: ${activity.detail}`}>
-                <ToneDot tone="good" />
-                <span className="cockpit-dock-activity-label">Seraph is ready</span>
-                <span className="sr-only">{`${activity.label}: ${activity.detail}`}</span>
-              </div>
-            ) : (
-              <div className={`cockpit-dock-activity cockpit-dock-activity--${activity.tone}`} role="status" aria-live="polite" data-testid="cockpit-seraph-activity">
-                <span className="cockpit-dock-activity-label">Seraph · {activity.label}</span>
-                <span className="cockpit-dock-activity-detail">{activity.detail}</span>
-              </div>
-            )}
-          </>
+          </div>
         ) : null}
+        <Field label="Thread" hideLabel className="cockpit-dock-thread">
+          <Select
+            value={currentSessionId ?? ""}
+            onChange={(event) => {
+              if (event.target.value) onSwitchSession(event.target.value);
+            }}
+          >
+            {currentSessionId === null || !sessions.some((session) => session.id === currentSessionId) ? (
+              <option value="">{sessionTitle}</option>
+            ) : null}
+            {sessions.slice(0, 20).map((session) => (
+              <option key={session.id} value={session.id}>{threadLabel(session)}</option>
+            ))}
+          </Select>
+        </Field>
+        {quietActivity ? (
+          <div className="cockpit-dock-activity cockpit-dock-activity--quiet" role="status" aria-live="polite" data-testid="cockpit-seraph-activity" title={`${activity.label}: ${activity.detail}`}>
+            <ToneDot tone="good" />
+            <span className="cockpit-dock-activity-label">Seraph is ready</span>
+            <span className="sr-only">{`${activity.label}: ${activity.detail}`}</span>
+          </div>
+        ) : (
+          <div className={`cockpit-dock-activity cockpit-dock-activity--${activity.tone}`} role="status" aria-live="polite" data-testid="cockpit-seraph-activity">
+            <span className="cockpit-dock-activity-label">Seraph · {activity.label}</span>
+            <span className="cockpit-dock-activity-detail">{activity.detail}</span>
+          </div>
+        )}
       </header>
 
-      {isCoachMode ? (
-        <CoachDockPanel
-          active={open && coachAvailable}
-          service={coachService}
-          conversation={coachConversation}
-          onOpenCoachRecord={onOpenCoachRecord}
-        />
-      ) : (
-        <>
-          {onboarding}
+      {onboarding}
 
           <div className="cockpit-dock-feed retro-scrollbar" ref={feedRef} role="log" aria-label="Messages" tabIndex={0}>
             {messages.map((message) => (
@@ -355,9 +301,7 @@ export function CockpitConversationDock(props: CockpitConversationDockProps) {
                 </Button>
               </div>
             </Field>
-          </form>
-        </>
-      )}
+      </form>
     </aside>
   );
 }

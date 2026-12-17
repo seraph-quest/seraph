@@ -10,6 +10,7 @@ import {
   parseInterfaceDomainBlock,
 } from "../lib/interfaceDomainBlock";
 import { useChatStore } from "../stores/chatStore";
+import { useCoachDockStore } from "../stores/coachDockStore";
 import { detectToolFromStep } from "../lib/toolParser";
 import { getIdleState, getThinkingState } from "../lib/animationStateMachine";
 import { appEventBus } from "../lib/appEventBus";
@@ -204,6 +205,7 @@ export function useWebSocket() {
   const blockedRef = useRef(false);
   const pendingResumeRef = useRef<{ sessionId: string | null; message: string } | null>(null);
   const streamingMessageRef = useRef<StreamingMessageState>(null);
+  const pendingCoachJournalRefreshRef = useRef(false);
   const onboardingSkipResolverRef = useRef<((completed: boolean) => void) | null>(null);
   const onboardingSkipTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -347,6 +349,7 @@ export function useWebSocket() {
 
       try {
         setAgentBusy(true);
+        pendingCoachJournalRefreshRef.current = false;
         onThinking();
 
         if (echoUser) {
@@ -578,9 +581,19 @@ export function useWebSocket() {
           };
           addMessage(statusMsg);
         } else if (data.type === "step") {
+          clearStreamingMessage();
           const tool = detectToolFromStep(data.content);
           if (tool) {
             onToolDetectedRef.current(tool, data.content);
+          }
+          const isMutatingCoachCall = (tool && /^coach_(?:save_|keep_|log_)/.test(tool))
+            || /\bcoach_(?:save_|keep_|log_)/i.test(data.content);
+          const isMutatingCoachObservation = /^(?:Coach (?:pain|issue|win|principle|decision|self_image) (?:saved|draft):|Logged Coach exercise |Kept Coach )/i.test(data.content);
+          if (isMutatingCoachCall) {
+            pendingCoachJournalRefreshRef.current = true;
+          } else if (pendingCoachJournalRefreshRef.current && isMutatingCoachObservation) {
+            pendingCoachJournalRefreshRef.current = false;
+            useCoachDockStore.getState().bumpJournalVersion();
           }
 
           const stepMsg: ChatMessage = {
@@ -598,6 +611,10 @@ export function useWebSocket() {
         } else if (data.type === "final") {
           clearResponseTimeout();
           setAgentBusy(false);
+          if (pendingCoachJournalRefreshRef.current) {
+            pendingCoachJournalRefreshRef.current = false;
+            useCoachDockStore.getState().bumpJournalVersion();
+          }
           onFinalAnswerRef.current(data.content);
 
           if (isOnboardingSkipAcknowledgement(data)) {
@@ -631,6 +648,7 @@ export function useWebSocket() {
         } else if (data.type === "error") {
           clearResponseTimeout();
           setAgentBusy(false);
+          pendingCoachJournalRefreshRef.current = false;
           clearStreamingMessage();
 
           const errorMsg = buildWsErrorMessage(data, makeId(), Date.now());
@@ -638,6 +656,7 @@ export function useWebSocket() {
         } else if (data.type === "approval_required") {
           clearResponseTimeout();
           setAgentBusy(false);
+          pendingCoachJournalRefreshRef.current = false;
           clearStreamingMessage();
 
           const approvalMsg: ChatMessage = {

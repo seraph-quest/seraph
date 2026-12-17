@@ -3201,6 +3201,8 @@ def _own_server_completion_sync(
     stop: list[str] | None = None,
     response_format: dict[str, Any] | None = None,
     agent: bool = False,
+    stream: bool = False,
+    on_delta=None,
     before_provider_contact=None,
 ) -> Any:
     """ADR-040 own-server text slot through the existing governed sync path.
@@ -3214,16 +3216,23 @@ def _own_server_completion_sync(
     from src.model_fabric.accounting import bind_precontact_guard
     from src.model_fabric.execution import _run_awaitable_sync
     from src.model_fabric.own_server import (
-        OwnServerDenied, OwnServerError, own_server_precontact_reason, own_server_transport, prepare_own_server_call,
+        OwnServerDenied,
+        OwnServerError,
+        own_server_precontact_reason,
+        own_server_tool_stream_transport,
+        own_server_transport,
+        prepare_own_server_call,
     )
 
     from src.model_fabric.near_tee_egress import slot_egress_reason
 
     assert_runtime_not_revoked()
+    use_stream = bool(stream and on_delta is not None)
     receipt_session = _new_route_receipt_session(request_context)
     try:
         call = _run_receipt_hook_sync(prepare_own_server_call(
             context=request_context, messages=messages, temperature=temperature, max_tokens=max_tokens,
+            stream=use_stream, allow_tool_streaming=use_stream,
             tools=tools, tool_choice=tool_choice, stop=stop, response_format=response_format))
         if reason := slot_egress_reason(call):
             # #1184: consented code egress leaves only as its exact body to
@@ -3248,6 +3257,8 @@ def _own_server_completion_sync(
         receipt_session.attempt_started(call.decision, capability_proof_hashes=call.proof_hashes)
         started = True
         _note_provider_contact()
+        if use_stream:
+            return _run_awaitable_sync(own_server_tool_stream_transport(call, on_delta=on_delta))
         return _run_awaitable_sync(own_server_transport(call))
 
     def precontact():
@@ -4014,11 +4025,21 @@ class FallbackLiteLLMModel(BaseLiteLLMModel):
                 principal = get_current_trust_principal()
                 if principal is None:
                     raise PermissionError("canonical agent inference requires explicit runtime principal")
+                from src.model_fabric.own_server_stream_tools import get_own_server_stream_delta_callback
+
+                is_root_stream_route = runtime_path in {"chat_agent", "onboarding_agent", "orchestrator_agent"}
+                stream_cb = (
+                get_own_server_stream_delta_callback()
+                if runtime_path in {"chat_agent", "onboarding_agent", "orchestrator_agent"}
+                else None
+            ) if (own_controls and is_root_stream_route) else None
                 extra_capabilities = []
                 if tools_to_call_from:
                     extra_capabilities.append(ModelCapability.TOOL_USE)
                 if response_format is not None:
                     extra_capabilities.append(ModelCapability.STRUCTURED_OUTPUT)
+                if stream_cb is not None:
+                    extra_capabilities.append(ModelCapability.STREAMING)
                 from src.model_fabric.retirement import retired_as_route_error
                 with retired_as_route_error():
                     request_context = build_canonical_inference_context(
@@ -4050,8 +4071,19 @@ class FallbackLiteLLMModel(BaseLiteLLMModel):
         if _own_server_context(request_context):
             # ADR-040: the chat agent's tool turns on the operator's own
             # server; no other provider, slot or model is consulted.
+            from src.model_fabric.contracts import ModelCapability
+            from src.model_fabric.own_server_stream_tools import get_own_server_stream_delta_callback
+
             temperature = kwargs.get("temperature", dict(getattr(self, "kwargs", {}) or {}).get("temperature"))
             tools = _transport_json_value(tools_to_call_from) if tools_to_call_from else None
+            stream_cb = (
+                get_own_server_stream_delta_callback()
+                if runtime_path in {"chat_agent", "onboarding_agent", "orchestrator_agent"}
+                else None
+            )
+            has_streaming_cap = ModelCapability.STREAMING.value in set(
+                getattr(getattr(request_context, "requirements", None), "capabilities", ()) or ()
+            )
             return _own_server_completion_sync(
                 messages=self._provider_messages(messages),
                 temperature=float(settings.model_temperature if temperature is None else temperature),
@@ -4064,6 +4096,8 @@ class FallbackLiteLLMModel(BaseLiteLLMModel):
                 stop=list(stop_sequences) if stop_sequences else None,
                 response_format=_transport_json_value(response_format) if response_format is not None else None,
                 agent=True,
+                stream=bool(stream_cb is not None and has_streaming_cap),
+                on_delta=stream_cb if has_streaming_cap else None,
             )
         if _near_tee_context(request_context):
             # ADR-035 PR3c: the chat agent's tool turns use the NEAR TEE text

@@ -213,14 +213,7 @@ function ActiveCoachPane({ ownerKey, timeZone, recordId, service, conversation, 
   }
 
   function keep(item: CoachRecordView) {
-    mutate(signal => service.keep(item, signal), (record) => {
-      const dockStore = useCoachDockStore.getState();
-      if (dockStore.inlineRecord?.view.record.id === record.id) {
-        dockStore.setInlineRecord({
-          ...dockStore.inlineRecord,
-          view: { record, revision: dockStore.inlineRecord.view.revision + 1 },
-        });
-      }
+    mutate(signal => service.keep(item, signal), () => {
       setNotice("Draft kept.");
     });
   }
@@ -229,13 +222,6 @@ function ActiveCoachPane({ ownerKey, timeZone, recordId, service, conversation, 
     mutate(signal => service.move(collection, id, signal, discard), (item) => {
       setUndo(item);
       setSelectedId(null);
-      const dockStore = useCoachDockStore.getState();
-      if (collection === "records" && dockStore.inlineRecord?.view.record.id === id) {
-        dockStore.setInlineRecord(null);
-      }
-      if (collection === "threads" && dockStore.activeThreadId === id) {
-        dockStore.openCoachThread(null);
-      }
     });
   }
 
@@ -275,10 +261,10 @@ function ActiveCoachPane({ ownerKey, timeZone, recordId, service, conversation, 
   }
 
   function startCoaching(text: string, record?: CoachRecordView) {
-    useCoachDockStore.getState().startCoachCue(
-      text,
-      record ? { id: record.record.id, revision: record.revision, title: record.record.title } : undefined,
-    );
+    const prompt = record
+      ? `${text} Record (${record.record.type}): "${record.record.title}" (id=${record.record.id}).`
+      : text;
+    useCoachDockStore.getState().queueCoachPrompt(prompt);
     openChatDock();
   }
 
@@ -333,13 +319,13 @@ function ActiveCoachPane({ ownerKey, timeZone, recordId, service, conversation, 
           <h3>Coach in Chat</h3>
           <p className="coach-muted">
             {status?.available
-              ? "Private Coach conversations now live in the persistent chat dock."
+              ? "Coach reflections and check-ins now run inside Seraph’s single unified chat."
               : status?.reason === NEAR_ATTESTATION_REQUIRED
                 ? NEAR_ATTESTATION_COPY
                 : "Coach conversations wait for a permitted model connection. You can still log pain entries here offline."}
           </p>
           <div className="coach-row">
-            <Button variant="primary" onClick={() => { useCoachDockStore.getState().setChatMode("coach"); openChatDock(); }}>
+            <Button variant="primary" onClick={() => { useCoachDockStore.getState().queueCoachPrompt("Let’s do a quick Coach check-in."); openChatDock(); }}>
               Open Coach in Chat
             </Button>
             <Button variant="quiet" aria-expanded={painOpen} onClick={() => { setPainOpen((current) => !current); setMutationError(null); }}>
@@ -424,7 +410,7 @@ function ActiveCoachPane({ ownerKey, timeZone, recordId, service, conversation, 
           ? "empty" : threads.status} empty="No saved conversations." onRetry={reload} error="Couldn’t load Coach conversations.">
           <ul className="coach-list">{threads.value?.filter(item => !aboutRecord || item.about_record === aboutRecord).map(item => (
             <li key={item.id} className="coach-row coach-row--split">
-              <button type="button" className="coach-record-link flex-1" onClick={() => { useCoachDockStore.getState().openCoachThread(item.id); openChatDock(); }}>
+              <button type="button" className="coach-record-link flex-1" onClick={() => { startCoaching(`Continue my Coach reflection from "${item.title}" — search my Coach journal if needed.`); }}>
                 <span>{item.title}</span>
               </button>
               <Button size="compact" variant="quiet" disabled={busy} onClick={() => move("threads", item.id)}>Move to Trash</Button>
@@ -478,12 +464,10 @@ function ActiveCoachPane({ ownerKey, timeZone, recordId, service, conversation, 
           onTrash={(discard) => move("records", selected.value.record.id, discard)}
           onOutcome={(worked) => mutate(signal => service.outcome(selected.value.record.id, worked, signal), () => setNotice("Outcome recorded."))}
           onThread={() => {
-            if (selected.value?.record.thread_id) {
-              useCoachDockStore.getState().openCoachThread(selected.value.record.thread_id);
-              openChatDock();
+            if (selected.value) {
+              startCoaching("Continue reflecting on this Coach journal entry.", selected.value);
             } else {
               go("conversations");
-              setAboutRecord(selected.value?.record.id ?? null);
             }
           }}
           onStart={status?.available && !selected.value.record.thread_id

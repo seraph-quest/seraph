@@ -160,6 +160,51 @@ TOOL_METADATA: dict[str, dict] = {
         "policy_modes": ["safe", "balanced", "full"],
         "execution_boundaries": ["guardian_state_read"],
     },
+    "coach_search_records": {
+        "description": "Search the user's saved Coach journal records",
+        "policy_modes": ["safe", "balanced", "full"],
+        "execution_boundaries": ["guardian_state_read"],
+    },
+    "coach_save_pain": {
+        "description": "Save a Coach pain reflection entry",
+        "policy_modes": ["safe", "balanced", "full"],
+        "execution_boundaries": ["guardian_state_write"],
+    },
+    "coach_save_issue": {
+        "description": "Log an open issue in the Coach Issue Log",
+        "policy_modes": ["safe", "balanced", "full"],
+        "execution_boundaries": ["guardian_state_write"],
+    },
+    "coach_save_principle": {
+        "description": "Draft an if-then principle in the Coach journal",
+        "policy_modes": ["safe", "balanced", "full"],
+        "execution_boundaries": ["guardian_state_write"],
+    },
+    "coach_save_decision": {
+        "description": "Draft a falsifiable decision with confidence % in the Coach journal",
+        "policy_modes": ["safe", "balanced", "full"],
+        "execution_boundaries": ["guardian_state_write"],
+    },
+    "coach_save_self_image": {
+        "description": "Draft a self-image statement in the Coach journal",
+        "policy_modes": ["safe", "balanced", "full"],
+        "execution_boundaries": ["guardian_state_write"],
+    },
+    "coach_save_win": {
+        "description": "Save a concrete win as Coach evidence",
+        "policy_modes": ["safe", "balanced", "full"],
+        "execution_boundaries": ["guardian_state_write"],
+    },
+    "coach_log_exercise": {
+        "description": "Log a daily Coach mental or reflection exercise",
+        "policy_modes": ["safe", "balanced", "full"],
+        "execution_boundaries": ["guardian_state_write"],
+    },
+    "coach_keep_draft": {
+        "description": "Confirm and keep a drafted Coach principle, decision, or self-image",
+        "policy_modes": ["safe", "balanced", "full"],
+        "execution_boundaries": ["guardian_state_write"],
+    },
     # Phase 2 tools
     "execute_code": {
         "description": "Execute bounded code in a sandboxed environment",

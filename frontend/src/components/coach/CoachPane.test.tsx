@@ -152,7 +152,7 @@ describe("CoachPane", () => {
     expect(screen.queryByText(draft.record.title)).toBeNull();
   });
 
-  it("retires CoachComposer and hands off Home, Weekly review, and Conversations to the Coach dock", async () => {
+  it("retires CoachComposer and hands off Home, Weekly review, and Conversations to the single unified chat dock", async () => {
     const { service, conversation } = serviceFixture();
     const onOpenChatDock = vi.fn();
     conversation.status.mockResolvedValue({ available: true, reason: null, privacy: "own_server" });
@@ -177,23 +177,21 @@ describe("CoachPane", () => {
     expect(screen.getByText("Your model server")).toBeVisible();
 
     await click("Open Coach in Chat");
-    expect(useCoachDockStore.getState().chatMode).toBe("coach");
+    expect(useCoachDockStore.getState().pendingPrompt).toBe("Let’s do a quick Coach check-in.");
     expect(onOpenChatDock).toHaveBeenCalledTimes(1);
 
     await click("Weekly review");
-    expect(useCoachDockStore.getState().cue).toMatchObject({ text: "Let’s do my weekly review." });
+    expect(useCoachDockStore.getState().pendingPrompt).toBe("Let’s do my weekly review.");
     expect(onOpenChatDock).toHaveBeenCalledTimes(2);
 
     await click("Conversations");
     expect(screen.queryByRole("textbox", { name: "Message Coach" })).toBeNull();
     await click("Private Coach thread");
-    expect(useCoachDockStore.getState().chatMode).toBe("coach");
-    expect(useCoachDockStore.getState().activeThreadId).toBe("thread1");
+    expect(useCoachDockStore.getState().pendingPrompt).toContain("Private Coach thread");
     expect(onOpenChatDock).toHaveBeenCalledTimes(3);
 
     await click("Move to Trash");
     expect(service.move).toHaveBeenCalledWith("threads", "thread1", expect.any(AbortSignal), false);
-    expect(useCoachDockStore.getState().activeThreadId).toBeNull();
   });
 
   it("supports quick offline Log pain from Home while Coach conversation is unavailable", async () => {
@@ -235,7 +233,7 @@ describe("CoachPane", () => {
     expect(screen.getByRole("region", { name: "Coach" })).toBeVisible();
   });
 
-  it("hands off a record conversation cue with exact displayed revision to the Coach dock", async () => {
+  it("hands off a record conversation prompt into the single unified chat dock", async () => {
     const { service, conversation } = serviceFixture();
     const onOpenChatDock = vi.fn();
     conversation.status.mockResolvedValue({ available: true, reason: null, privacy: "own_server" });
@@ -253,14 +251,8 @@ describe("CoachPane", () => {
     });
     expect(screen.getByText("Your model server")).toBeVisible();
     await click("Start a conversation");
-    expect(useCoachDockStore.getState()).toMatchObject({
-      chatMode: "coach",
-      activeThreadId: null,
-      cue: {
-        text: "Help me think through this journal entry.",
-        about: { id: kept.record.id, revision: kept.revision, title: kept.record.title },
-      },
-    });
+    expect(useCoachDockStore.getState().pendingPrompt).toContain(kept.record.id);
+    expect(useCoachDockStore.getState().pendingPrompt).toContain(kept.record.title);
     expect(onOpenChatDock).toHaveBeenCalledOnce();
   });
 

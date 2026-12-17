@@ -15,7 +15,8 @@ Epic #736 foundation. Some implementations remain transitional while macOS and
 Linux remain peer core-host targets. New capabilities remain **Planned** until
 merged to `develop` with the required validation receipts.
 
-**Cordis runtime migration: Partial.**
+**Cordis runtime migration: Partial (Node child-process expansion frozen under [#1622](https://github.com/seraph-quest/seraph/issues/1622)).**
+Per Roadmap Epic [#1622](https://github.com/seraph-quest/seraph/issues/1622) and Phase 0 [#1623](https://github.com/seraph-quest/seraph/issues/1623), Seraph preserves the Cordis typed-plugin + core-trust-boundary contract while **freezing any new Node.js `runtime/cordis` / `backend/src/runtime_plugins` IPC wrapper expansion** as edge/client/MCP-host capabilities pivot incrementally to Rust (`seraph-rs`) over two clean runtime tiers (Python brain + Rust edge/shell).
 [ADR-026](./decisions/026-all-plugin-cordis-architecture.md) records the accepted
 all-plugin composition target. Parts of it run on `develop` (each entry below
 states its own proof limits): an optional reviewed Cordis child process

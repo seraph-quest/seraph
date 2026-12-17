@@ -1276,7 +1276,16 @@ class CordisTurn:
         try:
             try:
                 # The child runs on its own step executor (refused here if the specialist is unsupported).
-                result = execute(tool_name, arguments, child.bind(managed))
+                from src.model_fabric.own_server_stream_tools import (
+                    reset_own_server_stream_delta_callback,
+                    set_own_server_stream_delta_callback,
+                )
+
+                child_stream_token = set_own_server_stream_delta_callback(None)
+                try:
+                    result = execute(tool_name, arguments, child.bind(managed))
+                finally:
+                    reset_own_server_stream_delta_callback(child_stream_token)
             finally:
                 self.active_child = None
         except BaseException as exc:

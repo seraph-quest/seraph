@@ -149,6 +149,7 @@ async def prepare_own_server_call(
     max_tokens: int,
     now: float | None = None,
     stream: bool = False,
+    allow_tool_streaming: bool = False,
     tools: list[dict[str, object]] | None = None,
     tool_choice: object = None,
     stop: list[str] | None = None,
@@ -180,7 +181,7 @@ async def prepare_own_server_call(
         raise OwnServerDenied("own_server_streaming_mismatch")
     if (ModelCapability.TOOL_USE.value in capabilities) != bool(tools):
         raise OwnServerDenied("own_server_tool_use_mismatch")
-    if stream and tools:
+    if stream and tools and not allow_tool_streaming:
         raise OwnServerDenied("own_server_streaming_tools_unsupported")
     try:
         configured, _digest = current_own_server_policy(slot_name)
@@ -322,6 +323,67 @@ async def own_server_transport(call: OwnServerCall) -> OwnServerOutcome:
     if failure is None and near_tee_finish_reason(payload) == "length" and "response_format" in call.body:
         failure = "own_server_output_truncated"
     del raw, payload
+    if failure is not None:
+        text = message = None
+    return OwnServerOutcome(text=text, failure_code=failure, response_model=response_model, message=message)
+
+
+async def own_server_tool_stream_transport(call: OwnServerCall, *, on_delta=None) -> OwnServerOutcome:
+    """Stream an own-server agent/direct completion, emitting live deltas and returning the assembled outcome."""
+    from .near_tee import near_tee_finish_reason
+    from .own_server_endpoint import own_server_http_client, stream_pinned_events
+    from .own_server_stream_tools import OwnServerToolStreamReader
+
+    if not call.stream or call.body.get("stream") is not True:
+        raise OwnServerError("own_server_stream_request_invalid")
+    target = await _pinned(
+        call.base,
+        call.addresses,
+        call.endpoint_revision,
+        deadline=min(call.context.deadline_at, get_clock().time() + call.inference_timeout_seconds),
+    )
+    encoded = json.dumps(call.body, ensure_ascii=False, separators=(",", ":")).encode()
+    model = str(call.body["model"])
+    stream_seconds = _window(call)
+    stream_deadline = get_clock().monotonic() + stream_seconds
+    reader = OwnServerToolStreamReader(model, expect_tools=bool(call.tool_names), on_delta=on_delta)
+    opened: list = []
+    failure: str | None = None
+    async with own_server_http_client() as client:
+        async with aclosing(
+            stream_pinned_events(
+                client,
+                target,
+                "/chat/completions",
+                body=encoded,
+                key=call.key,
+                stream_deadline=stream_deadline,
+                cap=OWN_SERVER_STREAM_CAP,
+                on_open=opened.append,
+            )
+        ) as events:
+            async for event in events:
+                failure = reader.feed_event(event)
+                if failure is not None:
+                    break
+    if failure is not None:
+        return OwnServerOutcome(
+            text=None,
+            failure_code=failure,
+            response_model=reader.response_model,
+            message=None,
+        )
+    payload = reader.build_payload()
+    message = None
+    if call.tool_names:
+        message, failure, response_model = own_server_agent_message(
+            payload, model, tool_names=call.tool_names, tool_choice=call.tool_choice
+        )
+        text = message.get("content") if message is not None else None
+    else:
+        text, failure, response_model = own_server_answer(payload, model)
+    if failure is None and near_tee_finish_reason(payload) == "length" and "response_format" in call.body:
+        failure = "own_server_output_truncated"
     if failure is not None:
         text = message = None
     return OwnServerOutcome(text=text, failure_code=failure, response_model=response_model, message=message)

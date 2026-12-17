@@ -16,6 +16,7 @@ from src.approval.runtime import get_current_approval_mode, reset_runtime_contex
 from src.auth.cancellation import RuntimeRevokedError, reset_revocation_guard, set_revocation_guard
 from src.agent.exceptions import ClarificationRequired
 from src.agent.direct_chat import (
+    append_ui_context_instructions,
     direct_chat_turn_timeout,
     own_server_failure_fields,
     route_block_frame_fields,
@@ -1136,6 +1137,7 @@ async def websocket_chat(websocket: WebSocket):
                             runtime_path=direct_runtime_path,
                             is_onboarding=direct_is_onboarding,
                             session_id=session.id,
+                            **({"ui_context": ws_msg.ui_context} if ws_msg.ui_context is not None else {}),
                         )) as direct_stream:
                             async for delta in direct_stream:
                                 streamed_parts.append(delta)
@@ -1397,6 +1399,8 @@ async def websocket_chat(websocket: WebSocket):
                 owner_session_id=operator.session_id,
                 trust_principal=chat_principal,
             )
+            if not is_onboarding:
+                append_ui_context_instructions(agent, ws_msg.ui_context)
             if active_cordis_turn is not None:
                 if await _cordis_profile_changed({"onboarding" if is_onboarding else "agent"}):
                     active_turn_completed = True

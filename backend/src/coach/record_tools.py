@@ -51,6 +51,13 @@ class SelfImageInput(_Input):
 
 
 _ToolKind = Literal["pain", "issue", "principle", "decision", "self_image", "win"]
+SEARCH_RECORDS_TOOL_NAME: Final[str] = "search_records"
+
+
+class SearchRecordsInput(_Input):
+    query: Annotated[str, Field(min_length=1, max_length=256)]
+    kind: _ToolKind | None = None
+    limit: int = Field(default=5, ge=1, le=10)
 _TOOLS: Final[tuple[tuple[str, _ToolKind, str, type[_Input], str], ...]] = (
     ("save_pain", "pain", "unreflected", EventInput, "Propose a new pain using the operator's own words."),
     ("save_issue", "issue", "open", IssueInput, "Propose a new issue the operator stated."),
@@ -101,18 +108,26 @@ NOT_OFFERED_TOOLS: Final[tuple[tuple[str, str], ...]] = (
         "accepts it through PUT /api/coach/journal/rhythm.",
     ),
     (
-        "search_records",
-        "A read tool needs its results fed back into a second model call; one coach turn makes exactly "
-        "one governed model call. Journal search is already offered to the operator through the "
-        "cockpit's journal search and ⌘K palette (POST /api/coach/journal/search).",
-    ),
-    (
         "complete_weekly_review",
         "No Seraph surface marks a weekly review complete. "
         "Offering it would invent a new weekly-completion surface instead of wiring an "
         "existing one.",
     ),
 )
+
+
+def search_records_tool_schema() -> dict:
+    """Return the provider tool schema for read-only Coach journal search."""
+    return {
+        "type": "function",
+        "function": {
+            "name": SEARCH_RECORDS_TOOL_NAME,
+            "description": (
+                "Search the operator's private Coach journal records by keywords and optional record kind."
+            ),
+            "parameters": SearchRecordsInput.model_json_schema(),
+        },
+    }
 
 
 def record_tool_schemas() -> list[dict]:
@@ -122,6 +137,17 @@ def record_tool_schemas() -> list[dict]:
         }}
         for name, _, _, model, description in _TOOLS
     ]
+
+
+def conversation_tool_schemas(*, allow_search: bool = True) -> list[dict]:
+    """Return the Coach conversation tool surface for a turn step."""
+    proposals = record_tool_schemas()
+    return [search_records_tool_schema(), *proposals] if allow_search else proposals
+
+
+def parse_search_records_args(arguments: dict) -> SearchRecordsInput:
+    """Validate and parse strict arguments for ``search_records``."""
+    return SearchRecordsInput.model_validate(arguments)
 
 
 def record_from_tool(name: str, arguments: dict) -> RecordInput | None:

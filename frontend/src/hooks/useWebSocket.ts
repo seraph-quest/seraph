@@ -14,7 +14,7 @@ import { detectToolFromStep } from "../lib/toolParser";
 import { getIdleState, getThinkingState } from "../lib/animationStateMachine";
 import { appEventBus } from "../lib/appEventBus";
 import { settingsSectionFrom } from "../lib/settingsNavigation";
-import type { AmbientState, ChatMessage, ConnectionStatus, SessionContinuityState, WSResponse } from "../types";
+import type { AmbientState, ChatMessage, ChatUIContext, ConnectionStatus, SessionContinuityState, WSResponse } from "../types";
 
 function makeId(): string {
   return Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
@@ -340,7 +340,8 @@ export function useWebSocket() {
       message: string,
       sessionId: string | null,
       echoUser: boolean,
-      messageType: "message" | "resume_message" = "message"
+      messageType: "message" | "resume_message" = "message",
+      uiContext?: ChatUIContext,
     ) => {
       if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return false;
 
@@ -357,6 +358,7 @@ export function useWebSocket() {
             type: messageType,
             message,
             session_id: sessionId,
+            ...(uiContext !== undefined ? { ui_context: uiContext } : {}),
           })
         );
         clearResponseTimeout();
@@ -386,7 +388,7 @@ export function useWebSocket() {
     sendSocketMessageRef.current = sendSocketMessage;
   }, [sendSocketMessage]);
 
-  const sendRestMessage = useCallback(async (message: string, sessionId: string | null) => {
+  const sendRestMessage = useCallback(async (message: string, sessionId: string | null, uiContext?: ChatUIContext) => {
     setAgentBusy(true);
     onThinking();
     addMessage(buildUserMessage(message));
@@ -401,6 +403,7 @@ export function useWebSocket() {
         body: JSON.stringify({
           message,
           session_id: sessionId,
+          ...(uiContext !== undefined ? { ui_context: uiContext } : {}),
         }),
       });
 
@@ -765,16 +768,16 @@ export function useWebSocket() {
   }, [fallbackPendingOnboardingSkip, settleOnboardingSkip]);
 
   const sendMessage = useCallback(
-    async (message: string) => {
+    async (message: string, uiContext?: ChatUIContext) => {
       const sessionId = useChatStore.getState().sessionId;
       if (useChatStore.getState().connectionStatus !== "connected") {
-        return sendRestMessage(message, sessionId);
+        return sendRestMessage(message, sessionId, uiContext);
       }
-      if (sendSocketMessage(message, sessionId, true)) {
+      if (sendSocketMessage(message, sessionId, true, "message", uiContext)) {
         return true;
       }
 
-      return sendRestMessage(message, sessionId);
+      return sendRestMessage(message, sessionId, uiContext);
     },
     [sendRestMessage, sendSocketMessage]
   );

@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import re
 from collections.abc import AsyncIterator
-from typing import Any
+from typing import Any, get_args
 
 from config.settings import settings
 from src.llm_runtime import (
@@ -15,6 +15,7 @@ from src.llm_runtime import (
 )
 from src.model_fabric.caller_context import build_canonical_inference_context
 from src.model_fabric.contracts import NoCompliantModelRouteError
+from src.models.schemas import ChatUIContext, ChatUISection
 
 
 CHAT_ROUTE_BLOCKED_MESSAGE = "Chat is blocked. Nothing was sent."
@@ -356,7 +357,37 @@ def should_use_direct_local_chat(message: str, *, runtime_path: str, is_onboardi
     )
 
 
-def _direct_local_chat_messages(message: str, *, is_onboarding: bool) -> list[dict[str, str]]:
+_ALLOWED_UI_SECTIONS = frozenset(get_args(ChatUISection))
+
+
+def format_ui_context_hint(ui_context: ChatUIContext | None) -> str | None:
+    """Return a sanitized 1-line UI context hint for regular chat prompts."""
+    if ui_context is None or ui_context.active_section is None:
+        return None
+    section = ui_context.active_section.strip()
+    if section not in _ALLOWED_UI_SECTIONS:
+        return None
+    return f"UI context: operator is currently viewing the '{section}' section."
+
+
+def append_ui_context_instructions(agent: Any, ui_context: ChatUIContext | None) -> None:
+    """Append a sanitized 1-line UI hint to an agent's system instructions."""
+    hint = format_ui_context_hint(ui_context)
+    if not hint:
+        return
+    existing = getattr(agent, "instructions", None)
+    if isinstance(existing, str):
+        agent.instructions = f"{existing}\n\n{hint}" if existing.strip() else hint
+    elif existing is None:
+        agent.instructions = hint
+
+
+def _direct_local_chat_messages(
+    message: str,
+    *,
+    is_onboarding: bool,
+    ui_context: ChatUIContext | None = None,
+) -> list[dict[str, str]]:
     if is_onboarding:
         system_prompt = (
             "You are Seraph in onboarding mode. Reply naturally and briefly. "
@@ -368,6 +399,8 @@ def _direct_local_chat_messages(message: str, *, is_onboarding: bool) -> list[di
             "You are Seraph. Reply naturally, briefly, and directly. "
             "This is a lightweight conversational turn. Do not claim that tools were used."
         )
+        if hint := format_ui_context_hint(ui_context):
+            system_prompt = f"{system_prompt}\n\n{hint}"
 
     return [
         {"role": "system", "content": system_prompt},
@@ -382,9 +415,14 @@ async def run_direct_local_chat(
     is_onboarding: bool,
     session_id: str = "",
     request_id: str | None = None,
+    ui_context: ChatUIContext | None = None,
 ) -> str:
     """Run one bounded governed completion without invoking the tool loop."""
-    messages = _direct_local_chat_messages(message, is_onboarding=is_onboarding)
+    messages = _direct_local_chat_messages(
+        message,
+        is_onboarding=is_onboarding,
+        ui_context=ui_context,
+    )
     from src.agent.session import session_manager
     task_context = await session_manager.get_task_continuity_context(session_id)
     if task_context:
@@ -415,6 +453,7 @@ async def stream_direct_local_chat(
     runtime_path: str,
     is_onboarding: bool,
     session_id: str = "",
+    ui_context: ChatUIContext | None = None,
 ) -> AsyncIterator[str]:
     """Yield governed OpenRouter token deltas for a lightweight turn."""
     if not _uses_openrouter_profile(runtime_path):
@@ -422,7 +461,11 @@ async def stream_direct_local_chat(
             f"Runtime path '{runtime_path}' is not configured for the active OpenRouter chat profile"
         )
 
-    messages = _direct_local_chat_messages(message, is_onboarding=is_onboarding)
+    messages = _direct_local_chat_messages(
+        message,
+        is_onboarding=is_onboarding,
+        ui_context=ui_context,
+    )
     from src.agent.session import session_manager
     task_context = await session_manager.get_task_continuity_context(session_id)
     if task_context:

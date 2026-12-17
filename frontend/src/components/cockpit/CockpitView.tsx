@@ -19,12 +19,14 @@ import { useCockpitData } from "../../hooks/useCockpitData";
 import { useAttentionNavigation } from "../../hooks/useAttentionNavigation";
 import { useMoreMenuItems } from "../../hooks/useMoreMenuItems";
 import { useChatStore } from "../../stores/chatStore";
+import { useCoachDockStore } from "../../stores/coachDockStore";
 import { useQuestStore } from "../../stores/questStore";
 import { useCockpitLayoutStore } from "../../stores/cockpitLayoutStore";
 import type { CockpitSection } from "../../stores/cockpitLayoutStore";
 import { usePanelLayoutStore } from "../../stores/panelLayoutStore";
 import type {
   CanonicalMemoryLink,
+  ChatUIContext,
   GuardianInboxItem,
   WorkBoardTask,
 } from "../../types";
@@ -110,7 +112,7 @@ import { useOperatorTriageActions } from "./hooks/useOperatorTriageActions";
 import { useDeepLoadRenderers, useGuardianStateCallbacks, useOperatorSurfaceCallbacks, useWorkflowTimelineCallbacks } from "./hooks/usePaneCallbacks";
 
 interface CockpitViewProps {
-  onSend: (message: string) => boolean | void | Promise<boolean | void>;
+  onSend: (message: string, uiContext?: ChatUIContext) => boolean | void | Promise<boolean | void>;
   onSkipOnboarding?: () => void | boolean | Promise<boolean | void>;
 }
 
@@ -212,6 +214,25 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
   const setActiveSection = useCockpitLayoutStore((s) => s.setActiveSection);
   const chatDockOpen = useCockpitLayoutStore((s) => s.chatDockOpen);
   const setChatDockOpen = useCockpitLayoutStore((s) => s.setChatDockOpen);
+  const chatMode = useCoachDockStore((s) => s.chatMode);
+  const setChatMode = useCoachDockStore((s) => s.setChatMode);
+  const coachDockThreadId = useCoachDockStore((s) => s.activeThreadId);
+  const coachDockCueKey = useCoachDockStore((s) => s.cue?.key ?? 0);
+  useEffect(() => {
+    useCoachDockStore.getState().bindOwner(attentionOwnerKey);
+  }, [attentionOwnerKey]);
+  const prevCoachSignalRef = useRef({ chatMode, threadId: coachDockThreadId, cueKey: coachDockCueKey });
+  useEffect(() => {
+    const prev = prevCoachSignalRef.current;
+    prevCoachSignalRef.current = { chatMode, threadId: coachDockThreadId, cueKey: coachDockCueKey };
+    if (!coachAvailable) return;
+    const switchedToCoach = prev.chatMode !== "coach" && chatMode === "coach";
+    const openedThreadOrCue = chatMode === "coach"
+      && (prev.threadId !== coachDockThreadId || prev.cueKey !== coachDockCueKey);
+    if ((switchedToCoach || openedThreadOrCue) && !chatDockOpen) {
+      setChatDockOpen(true);
+    }
+  }, [chatDockOpen, chatMode, coachAvailable, coachDockCueKey, coachDockThreadId, setChatDockOpen]);
   const setGoalsInlineHost = useGoalsInlineHost((s) => s.setHost);
 
   const legacyWorkspaceVisible = advancedWorkspaceOpen
@@ -234,7 +255,11 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
   const clearSessionContinuity = useChatStore((s) => s.clearSessionContinuity);
   const setQuestPanelOpen = useChatStore((s) => s.setQuestPanelOpen);
   const setSettingsPanelOpen = useChatStore((s) => s.setSettingsPanelOpen);
-  const commands = useCockpitCommands({ cockpitData, onSend, isAgentBusy, switchSession, setOperatorStatus });
+  const sendWithSectionContext = useCallback(
+    (message: string) => onSend(message, { active_section: activeSection }),
+    [onSend, activeSection],
+  );
+  const commands = useCockpitCommands({ cockpitData, onSend: sendWithSectionContext, isAgentBusy, switchSession, setOperatorStatus });
   const {
     inputRef, composer, setComposer, feedbackState, doctorPlans, submitDisabled, appendOperatorFeed,
     rememberDoctorPlan, sendFeedback, handleSubmit, queueComposerDraft, dismissDesktopNotification,
@@ -828,7 +853,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
 
       <RuntimeOwnerBanner guardian={cockpitData.runtimeOwners.guardian} domains={cockpitData.runtimeOwners.domains} lifecycle={cockpitData.runtimeOwners.lifecycle} />
 
-      <div className={`cockpit-main-stage ${chatDockOpen && activeSection !== "coach" ? "cockpit-main-stage--dock-open" : "cockpit-main-stage--dock-closed"}`}>
+      <div className={`cockpit-main-stage ${chatDockOpen ? "cockpit-main-stage--dock-open" : "cockpit-main-stage--dock-closed"}`}>
         <CockpitSectionNav
           activeSection={activeSection}
           coachAvailable={coachAvailable}
@@ -875,6 +900,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
         active ownerKey={attentionOwner.principalId} sessionKey={attentionOwnerKey!} timeZone={runtimeStatus?.timezone}
         recordId={coachPaletteRecord?.ownerKey === attentionOwnerKey ? coachPaletteRecord.id : undefined}
         key={coachPaletteRecord?.ownerKey === attentionOwnerKey ? coachPaletteRecord.selection : 0}
+        onOpenChatDock={() => setChatDockOpen(true)}
       />}
       {activeSection === "goals" ? <div className="cockpit-goals-host" ref={setGoalsInlineHost} /> : null}
 
@@ -1554,9 +1580,18 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
       </WorkspaceDockedContext.Provider>
       ) : null}
         </main>
-        {activeSection !== "coach" && <CockpitConversationDock
+        <CockpitConversationDock
           open={chatDockOpen}
           onToggle={() => setChatDockOpen(!chatDockOpen)}
+          coachAvailable={coachAvailable}
+          chatMode={chatMode}
+          onChatModeChange={setChatMode}
+          activeSection={activeSection}
+          onOpenCoachRecord={(recordId) => {
+            if (coach.selectCoachRecord(recordId)) {
+              selectCockpitSection("coach");
+            }
+          }}
           sessionTitle={activeSession?.title ?? "New chat"}
           sessions={sessions}
           currentSessionId={sessionId}
@@ -1591,7 +1626,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
               : "Live link offline: messages use the direct chat fallback."
           }
           submitDisabled={submitDisabled}
-        />}
+        />
       </div>
 
       {studio.studioOpen && (

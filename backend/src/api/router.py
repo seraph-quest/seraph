@@ -36,6 +36,7 @@ from src.api.observer import router as observer_router
 from src.api.settings import router as settings_router
 from src.api.skills import router as skills_router
 from src.api.tools import router as tools_router
+from src.api.voice import router as voice_router, ws_router as voice_ws_router
 from src.api.telegram import router as telegram_router
 from src.api.vault import router as vault_router
 from src.api.work_board import router as work_board_router
@@ -70,6 +71,7 @@ api_router.include_router(guardian_inbox_router, prefix="/api", tags=["guardian-
 api_router.include_router(profile_router, prefix="/api", tags=["profile"])
 api_router.include_router(reports_router, prefix="/api", tags=["reports"])
 api_router.include_router(tools_router, prefix="/api", tags=["tools"])
+api_router.include_router(voice_router, prefix="/api", tags=["voice"])
 api_router.include_router(telegram_router, prefix="/api", tags=["telegram"])
 api_router.include_router(mcp_router, prefix="/api", tags=["mcp"])
 api_router.include_router(memory_router, prefix="/api", tags=["memory"])
@@ -87,4 +89,5 @@ api_router.include_router(settings_router, prefix="/api", tags=["settings"])
 api_router.include_router(vault_router, prefix="/api", tags=["vault"])
 api_router.include_router(work_board_router, prefix="/api", tags=["work-board"])
 api_router.include_router(ws_router, prefix="/ws", tags=["websocket"])
+api_router.include_router(voice_ws_router, prefix="/ws", tags=["voice"])
 api_router.include_router(runtime_composition_router, prefix="/api", tags=["runtime"])

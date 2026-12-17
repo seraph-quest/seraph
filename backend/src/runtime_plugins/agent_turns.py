@@ -597,7 +597,7 @@ class CordisTurn:
         if not host.admitting or host.reviewed is None:
             raise TurnBlocked("agent_turn_host_unavailable")
         from src.auth.coach_phone import CoachPhoneOperator, coach_phone_authority
-        if isinstance(operator, CoachPhoneOperator) and profile != "coach":
+        if isinstance(operator, CoachPhoneOperator) and profile not in {"coach", "direct", "agent", "onboarding"}:
             raise TurnBlocked("coach_phone_scope_forbidden")
         operator = await _token_bound(operator)
         from src.agent.presets import PROFILE_PRESETS, preset_max_steps

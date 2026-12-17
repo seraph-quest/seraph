@@ -37,6 +37,7 @@ export interface CockpitConversationDockProps {
   placeholder: string;
   submitDisabled: boolean;
   activeSection?: string;
+  voiceControls?: ReactNode;
 }
 
 /** Starters for an empty thread. Choosing one fills the composer; nothing is sent until the operator sends it. */
@@ -97,7 +98,7 @@ export function CockpitConversationDock(props: CockpitConversationDockProps) {
     open, onToggle, sessionTitle, sessions, currentSessionId, onSwitchSession, onNewSession,
     messages, isAgentBusy, activity, roleLabel, ageLabel, onOpenApprovals, onboarding,
     composerValue, onComposerChange, onSubmit, inputRef, placeholder, submitDisabled,
-    activeSection,
+    activeSection, voiceControls,
   } = props;
   const contextLabel = activeSection && activeSection !== "home" && activeSection !== "today"
     ? COCKPIT_SECTION_LABELS[activeSection as CockpitSection]
@@ -285,6 +286,7 @@ export function CockpitConversationDock(props: CockpitConversationDockProps) {
                   disabled={isAgentBusy}
                   autoComplete="off"
                 />
+                {voiceControls}
                 <Button type="submit" variant="primary" className="cockpit-dock-send" disabled={submitDisabled}>
                   {isAgentBusy ? (
                     <>

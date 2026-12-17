@@ -35,6 +35,7 @@ from .own_server_endpoint import OwnServerError
 VISION_SLOT = "vision"
 VISION_RUNTIME_PATH = "screenshot_image_analysis"
 OWN_SERVER_VISION_REQUEST_CAP = 8 * 1024 * 1024
+BACKGROUND_SCREENSHOT_MAX_OUTPUT_TOKENS = 250
 
 
 def _denied(code: str, context=None, decision=None) -> OwnServerDenied:
@@ -52,6 +53,7 @@ async def prepare_own_server_vision_call(
     height: int,
     response_schema: dict[str, object],
     max_timeout_seconds: float | None = None,
+    max_output_tokens_cap: int | None = BACKGROUND_SCREENSHOT_MAX_OUTPUT_TOKENS,
     now: float | None = None,
 ) -> tuple[OwnServerCall, bool]:
     """All precontact gates; returns the call and whether it is structured.
@@ -88,6 +90,9 @@ async def prepare_own_server_vision_call(
         raise _denied("own_server_vision_image_dimensions_invalid") from None
     if estimate > slot.max_input_tokens:
         raise _denied("own_server_input_too_large")
+    effective_max_tokens = int(slot.max_output_tokens)
+    if max_output_tokens_cap is not None:
+        effective_max_tokens = max(1, min(effective_max_tokens, int(max_output_tokens_cap)))
     data_url = f"data:{media_type};base64,{base64.b64encode(image_bytes).decode('ascii')}"
     body: dict[str, object] = {
         "model": slot.model_id,
@@ -95,7 +100,7 @@ async def prepare_own_server_vision_call(
             {"type": "text", "text": prompt},
             {"type": "image_url", "image_url": {"url": data_url}},
         ]}],
-        "max_tokens": slot.max_output_tokens,
+        "max_tokens": effective_max_tokens,
         "temperature": float(slot.temperature if slot.temperature is not None else 0.0),
         "n": 1,
         "stream": False,
@@ -116,7 +121,7 @@ async def prepare_own_server_vision_call(
     if max_timeout_seconds is not None:
         timeout = min(timeout, float(max_timeout_seconds))
     context = build_canonical_inference_context(VISION_RUNTIME_PATH, payload=body,
-        output_tokens=slot.max_output_tokens, timeout_seconds=timeout)
+        output_tokens=effective_max_tokens, timeout_seconds=timeout)
     # The image-aware estimate replaces the byte-length proxy (base64 is not text).
     context = replace(context, requirements=replace(context.requirements, context_tokens=estimate))
     context = bind_final_inference_payload(context, body)

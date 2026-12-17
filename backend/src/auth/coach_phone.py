@@ -54,6 +54,18 @@ COACH_PHONE_ROUTES: tuple[tuple[str, str], ...] = (
     ("GET", "/api/coach/journal/checkins/{kind}/answer"),
     ("POST", "/api/coach/journal/checkins/{kind}/answer"),
 )
+# Closed set of unified Seraph + Voice HTTP routes reachable by a paired iPhone
+# over Tailscale HTTPS without a browser cookie (#1624).
+MOBILE_SERAPH_ROUTES: tuple[tuple[str, str], ...] = (
+    ("GET", "/api/voice/status"),
+    ("POST", "/api/voice/stt"),
+    ("POST", "/api/voice/tts"),
+    ("GET", "/api/sessions"),
+    ("GET", "/api/sessions/search"),
+    ("GET", "/api/sessions/{session_id}/messages"),
+)
+PHONE_ALLOWED_ROUTES: tuple[tuple[str, str], ...] = COACH_PHONE_ROUTES + MOBILE_SERAPH_ROUTES
+PHONE_WS_ROUTES: frozenset[str] = frozenset({"/ws/chat", "/ws/voice"})
 _PARAMETER = {"kind": "(?:morning|evening)"}
 
 
@@ -66,18 +78,28 @@ def _route_pattern(template: str) -> re.Pattern[str]:
     return re.compile(pattern)
 
 
-_ROUTE_PATTERNS = tuple((method, _route_pattern(template)) for method, template in COACH_PHONE_ROUTES)
+_ROUTE_PATTERNS = tuple((method, _route_pattern(template)) for method, template in PHONE_ALLOWED_ROUTES)
 
 
 def coach_phone_route_allowed(method: str, path: str) -> bool:
+    if any(seg in {".", ".."} for seg in path.split("/")):
+        return False
     return any(
         method == allowed and pattern.fullmatch(path) is not None
         for allowed, pattern in _ROUTE_PATTERNS
     )
 
 
+def coach_phone_ws_route_allowed(path: str) -> bool:
+    return path in PHONE_WS_ROUTES
+
+
 def is_coach_phone_transport(*, scheme: str, host: str, peer: str | None) -> bool:
     return is_tailscale_https_transport(scheme=scheme, host=host, peer=peer)
+
+
+def is_coach_phone_ws_transport(*, scheme: str, host: str, peer: str | None) -> bool:
+    return scheme == "wss" and is_tailscale_https_transport(scheme="https", host=host, peer=peer)
 
 
 @dataclass(frozen=True)

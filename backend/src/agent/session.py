@@ -152,6 +152,8 @@ class SessionManager:
 
     async def context_principal(self, session_id: str | None, *, trust_principal: TrustPrincipal | None = None) -> TrustPrincipal | None:
         """Current chat transcript authority, never recovered task read scope."""
+        from src.approval.runtime import get_current_operator
+        from src.auth.coach_phone import CoachPhoneOperator, require_current_coach_phone_owner
         from src.auth.service import AuthFailure, authenticate_session
         from src.security.trust_contract import AuthorityGrant, PrincipalType
 
@@ -162,7 +164,12 @@ class SessionManager:
             or AuthorityGrant.MODEL_INFERENCE not in principal.grants):
             return None
         try:
-            operator = await authenticate_session(principal.operator_session_id, touch=False)
+            runtime_op = get_current_operator()
+            if isinstance(runtime_op, CoachPhoneOperator) and runtime_op.principal.principal_id == principal.principal_id:
+                async with get_session() as db:
+                    operator = await require_current_coach_phone_owner(db, runtime_op)
+            else:
+                operator = await authenticate_session(principal.operator_session_id, touch=False)
             if operator.principal.principal_id != principal.principal_id:
                 return None
             conversation = await self.get(session_id, owner_principal_id=principal.principal_id)

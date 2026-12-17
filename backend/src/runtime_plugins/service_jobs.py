@@ -96,8 +96,8 @@ async def admit_service_job(*, operator, origin_method: str, native_branch: str,
         job_kind = MEMORY_JOB_KIND
     else:
         raise NativeServiceBlocked("native_branch_unsupported")
-    if isinstance(operator, CoachPhoneOperator) and native_branch != "coach_turn":
-        # A Coach phone pairing (#1478) admits only its own Coach turn's steps.
+    if isinstance(operator, CoachPhoneOperator) and native_branch not in {"coach_turn", "agent_loop", "delegation"}:
+        # A paired phone (#1478, #1624) admits only its Coach or interactive chat/delegation steps.
         raise NativeServiceBlocked("coach_phone_scope_forbidden")
     job_id = "cordis-svc:" + _digest({"root": operator.session_id, "kind": job_kind, "key": idempotency_key})
     for attempt in range(2):

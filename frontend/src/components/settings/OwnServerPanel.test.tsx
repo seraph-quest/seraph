@@ -399,6 +399,10 @@ describe("OwnServerPanel single-Apply UX", () => {
     expect(await screen.findByText(/Found 2 models/)).toBeInTheDocument();
     expect(screen.getByText(/Server capabilities: tools, vision, reasoning/)).toBeInTheDocument();
 
+    // Non-embedding model capabilities disable checking Memory search while still allowing unchecking.
+    expect(screen.getByLabelText("qwen4-35b-a3b: Memory search")).toBeDisabled();
+    expect(screen.getByText("(not supported by this model)")).toBeInTheDocument();
+
     // If screen patch returns false on Apply, surface an explicit error instead of "Settings applied.".
     const failingScreenPatch = vi.fn(async () => false);
     rerender(
@@ -412,5 +416,42 @@ describe("OwnServerPanel single-Apply UX", () => {
     expect(await screen.findByTestId("own-server-failure")).toHaveTextContent(
       "Server settings saved, but screenshot analysis could not be updated.",
     );
+  });
+
+  it("allows unchecking a previously saved non-embedding model on Memory search", () => {
+    const base = ownReady();
+    const baseEndpoint = base.endpoint as Raw;
+    renderPanel(
+      settingsOf(
+        raw(
+          ownReady({
+            slot_providers: { text: "own_server", vision: "own_server", embedding: "own_server" },
+            slots: {
+              ...(base.slots as Raw),
+              embedding: ownSlot({
+                profile_id: "own_server.embedding",
+                max_input_tokens: 8192,
+                max_output_tokens: 1,
+                max_batch_size: 16,
+              }),
+            },
+            endpoint: {
+              ...baseEndpoint,
+              model_metadata: {
+                "qwen4-35b-a3b": {
+                  context_length: 524288,
+                  max_completion_tokens: 32768,
+                  capabilities: ["tools", "vision", "reasoning"],
+                  status: "up",
+                },
+              },
+            },
+          }),
+        ),
+      ),
+    );
+    const staleToggle = screen.getByLabelText("qwen4-35b-a3b: Memory search");
+    expect(staleToggle).toBeChecked();
+    expect(staleToggle).toBeEnabled();
   });
 });

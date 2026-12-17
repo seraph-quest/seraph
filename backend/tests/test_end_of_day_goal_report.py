@@ -1117,3 +1117,85 @@ async def test_a_guardian_blocked_report_records_blocked_and_sends_no_email(asyn
         assert result["status"] == "blocked"
         assert result["email"] == {"status": "blocked", "reason": "guardian_blocked", "recipient_hash": None}
         assert result["receipt"]["status"] == "blocked"
+
+
+@pytest.mark.asyncio
+async def test_build_end_of_day_goal_report_populates_structured_goal_alignment_and_own_server_label(async_db):
+    from src.db.models import Goal, GoalDomain, GoalLevel, GoalStatus
+    from src.integrations.github_activity import REPORT_FIXED_SENTENCES
+    from src.scheduler.jobs.end_of_day_goal_report import _report_llm_label, build_end_of_day_goal_report
+
+    async with async_db() as db:
+        db.add(
+            Goal(
+                id="goal-align-1",
+                title="Ship Seraph companion loop",
+                level=GoalLevel.weekly,
+                domain=GoalDomain.productivity,
+                status=GoalStatus.active,
+            )
+        )
+        db.add(
+            Goal(
+                id="goal-done-2",
+                title="Fix screenshot queue",
+                level=GoalLevel.daily,
+                domain=GoalDomain.productivity,
+                status=GoalStatus.completed,
+                completed_at=datetime(2026, 6, 20, 14, 0, tzinfo=timezone.utc),
+                updated_at=datetime(2026, 6, 20, 14, 0, tzinfo=timezone.utc),
+            )
+        )
+
+    fake_github = {
+        "status": "complete",
+        "message": REPORT_FIXED_SENTENCES["complete"],
+        "reason_code": None,
+        "limitations": [],
+        "run_id": "run-1",
+        "collected_until": "2026-06-20T23:00:00+00:00",
+        "identity_login": "pawel",
+        "model_context_allowed": True,
+        "counts": {"commit": 1},
+        "repositories": ["seraph-quest/seraph"],
+        "items": [
+            {
+                "ref": "G1",
+                "repository": "seraph-quest/seraph",
+                "kind": "commit",
+                "number": None,
+                "short_sha": "abc1234",
+                "title": "Fix core companion loop",
+                "url": "https://github.com/seraph-quest/seraph/commit/abc1234",
+                "occurred_at": "2026-06-20T15:00:00+00:00",
+                "same_title_count": 1,
+            }
+        ],
+        "items_total": 1,
+    }
+    llm_body = (
+        "## Goals vs day\nShipped the core loop [G1].\n\n"
+        "<goal_evidence>\n"
+        "A1: G1, SCREEN\n"
+        "</goal_evidence>"
+    )
+    fake_profile = MagicMock(model="qwen4-35b-a3b")
+
+    with (
+        patch.object(settings, "user_timezone", "UTC"),
+        patch("src.integrations.github_activity.github_activity_for_report", new=AsyncMock(return_value=fake_github)),
+        patch("src.scheduler.jobs.end_of_day_goal_report.provider_profiles", return_value={"own_server.text": fake_profile}),
+        patch(
+            "src.scheduler.jobs.end_of_day_goal_report.completion_with_fallback",
+            new=AsyncMock(return_value=_llm_response(llm_body)),
+        ),
+    ):
+        assert _report_llm_label("own_server.text") == "own_server.text:qwen4-35b-a3b"
+        report = await build_end_of_day_goal_report(date(2026, 6, 20))
+
+    alignment = {row["goal_id"]: row for row in report["goal_alignment"]}
+    assert alignment["goal-align-1"]["status"] == "aligned"
+    assert alignment["goal-align-1"]["github_refs"] == ["G1"]
+    assert alignment["goal-align-1"]["screen_evidence"] is True
+    assert alignment["goal-done-2"]["status"] == "completed"
+    assert alignment["goal-done-2"]["completed"] is True

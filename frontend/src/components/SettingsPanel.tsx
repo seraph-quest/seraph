@@ -22,6 +22,7 @@ import { SettingsAnchorTargetContext, SettingsDetails, SettingsGroup } from "./s
 import { ExtensionsTab } from "./settings/ExtensionsCards";
 import { CalendarRescheduleProfiles } from "./settings/CalendarRescheduleProfiles";
 import { SelectedContextPairing } from "./settings/SelectedContextPairing";
+import { MemorySettingsPanel } from "./settings/MemorySettingsPanel";
 import { CoachPhonePairing } from "./settings/CoachPhonePairing";
 import { DesktopDaemonPairing } from "./settings/DesktopDaemonPairing";
 import { GitHubConnectionPanel } from "./settings/GitHubConnectionPanel";
@@ -52,7 +53,7 @@ type OperatorAuth = NonNullable<ReturnType<typeof useOptionalOperatorAuth>>;
 
 const ADVANCED_MODE_STORAGE_KEY = "seraph.settings.advanced";
 const SIMPLE_SETTINGS_TABS: ReadonlySet<SettingsTabId> = new Set(["model", "general", "accounts", "automation"]);
-const OTHER_ACCOUNT_ANCHORS: ReadonlySet<string> = new Set(["telegram", "calendar", "mail", "github", "forgejo", "moltbook", "connectors"]);
+const OTHER_ACCOUNT_ANCHORS: ReadonlySet<string> = new Set(["telegram", "calendar", "mail", "forgejo", "moltbook", "connectors"]);
 const ADVANCED_AUTOMATION_ANCHORS: ReadonlySet<string> = new Set(["background-jobs", "workflows", "guardian", "repo-sandbox", "agent-network"]);
 
 function readAdvancedMode(): boolean {
@@ -385,6 +386,9 @@ export function SettingsPanel() {
           {operatorAuth?.session.session_id && (
             <CoachEvidencePanel key={operatorAuth.session.session_id} />
           )}
+          <SettingsGroup anchor="memory">
+            <MemorySettingsPanel />
+          </SettingsGroup>
           {/* "Permissions" was "Policies" (#1280); the "policies" deep link still lands here. */}
           <SettingsFoldGroup
             testId="settings-advanced-permissions"
@@ -416,9 +420,20 @@ export function SettingsPanel() {
               <SelectedContextPairing ownerPrincipalId={operatorAuth?.session.principal_id} ownerSessionId={operatorAuth?.session.session_id}/>
             </DaemonStatus>
           </SettingsGroup>
+          <SettingsGroup anchor="github">
+            <GitHubConnectionPanel
+              ownerPrincipalId={operatorAuth?.session.principal_id ?? null}
+              ownerSessionId={operatorAuth?.session.session_id ?? null}
+            >
+              <GitHubActivityPanel
+                ownerPrincipalId={operatorAuth?.session.principal_id ?? null}
+                ownerSessionId={operatorAuth?.session.session_id ?? null}
+              />
+            </GitHubConnectionPanel>
+          </SettingsGroup>
           <SettingsFoldGroup
             testId="settings-other-accounts"
-            summary="Other connected services (Telegram, Calendar, Mail, GitHub…)"
+            summary="Other connected services (Telegram, Calendar, Mail…)"
             forceOpen={advancedMode || OTHER_ACCOUNT_ANCHORS.has(activeAnchorName ?? "")}
             forceOpenKey={anchor?.count ?? 0}
           >
@@ -443,17 +458,6 @@ export function SettingsPanel() {
                 ownerPrincipalId={operatorAuth?.session.principal_id ?? null}
                 ownerSessionId={operatorAuth?.session.session_id ?? null}
               />
-            </SettingsGroup>
-            <SettingsGroup anchor="github">
-              <GitHubConnectionPanel
-                ownerPrincipalId={operatorAuth?.session.principal_id ?? null}
-                ownerSessionId={operatorAuth?.session.session_id ?? null}
-              >
-                <GitHubActivityPanel
-                  ownerPrincipalId={operatorAuth?.session.principal_id ?? null}
-                  ownerSessionId={operatorAuth?.session.session_id ?? null}
-                />
-              </GitHubConnectionPanel>
             </SettingsGroup>
             <SettingsGroup anchor="forgejo">
               <ForgejoTitlePanel

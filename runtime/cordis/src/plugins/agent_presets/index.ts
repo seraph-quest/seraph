@@ -56,7 +56,7 @@ export const PRESETS: Readonly<Record<string, Preset>> = Object.freeze({
   'guardian.evening_review': guardian('guardian.evening_review', 'evening_review', '0.6', '512'),
   'guardian.activity_digest': guardian('guardian.activity_digest', 'activity_digest', '0.6', '768'),
   'guardian.weekly_activity_review': guardian('guardian.weekly_activity_review', 'weekly_activity_review', '0.6', '1024'),
-  'guardian.end_of_day_goal_report': guardian('guardian.end_of_day_goal_report', 'end_of_day_goal_report', '0.4', '900'),
+  'guardian.end_of_day_goal_report': guardian('guardian.end_of_day_goal_report', 'end_of_day_goal_report', '0.4', '2048'),
   'guardian.screenshot_observation_digest': guardian('guardian.screenshot_observation_digest', 'screenshot_observation_digest', '0.2', '800'),
   'guardian.memory_consolidation': guardian('guardian.memory_consolidation', 'session_consolidation', '0.3', '1024', 'memory'),
   'worker.mail_reply_draft': worker('worker.mail_reply_draft', 'mail_reply_draft'),

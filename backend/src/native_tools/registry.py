@@ -251,6 +251,16 @@ TOOL_METADATA: dict[str, dict] = {
         "policy_modes": ["safe", "balanced", "full"],
         "execution_boundaries": ["external_read"],
     },
+    "github_recent_activity": {
+        "description": "Read recent GitHub commits, pull requests, reviews, and issues from the operator's connected GitHub Activity source",
+        "policy_modes": ["safe", "balanced", "full"],
+        "execution_boundaries": ["external_read"],
+    },
+    "github_repo_summary": {
+        "description": "Summarize recently active GitHub repositories and activity counts for the connected operator",
+        "policy_modes": ["safe", "balanced", "full"],
+        "execution_boundaries": ["external_read"],
+    },
     "collect_source_evidence": {
         "description": "Collect normalized evidence through provider-neutral source contracts",
         "policy_modes": ["safe", "balanced", "full"],

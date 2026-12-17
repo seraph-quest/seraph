@@ -61,6 +61,7 @@ vi.mock("./settings/DaemonStatus", async () => {
   };
 });
 vi.mock("./settings/SelectedContextPairing", () => ({ SelectedContextPairing: stub("selected-context") }));
+vi.mock("./settings/MemorySettingsPanel", () => ({ MemorySettingsPanel: stub("memory-settings") }));
 vi.mock("./settings/WorkflowPanel", () => ({ WorkflowPanel: stub("workflows") }));
 vi.mock("./settings/SourceWatchPanel", () => ({ SourceWatchPanel: stub("guardian") }));
 vi.mock("./settings/RepoSandboxPanel", () => ({ RepoSandboxPanel: stub("repo-sandbox") }));
@@ -188,6 +189,10 @@ describe("Settings tabs (#1280 PR 2)", () => {
     expect(otherAccounts.open).toBe(false);
 
     act(() => openSettingsSection("github"));
+    expect(screen.getByTestId("panel-github")).toBeInTheDocument();
+    expect((screen.getByTestId("settings-other-accounts") as HTMLDetailsElement).open).toBe(false);
+
+    act(() => openSettingsSection("mail"));
     expect((screen.getByTestId("settings-other-accounts") as HTMLDetailsElement).open).toBe(true);
   });
 
@@ -196,7 +201,7 @@ describe("Settings tabs (#1280 PR 2)", () => {
   });
 
   it.each([
-    ["General", ["panel-interruption", "panel-tool-policy", "panel-mcp-policy", "panel-approval"]],
+    ["General", ["panel-interruption", "panel-memory-settings", "panel-tool-policy", "panel-mcp-policy", "panel-approval"]],
     ["Accounts", ["panel-telegram", "panel-calendar", "panel-calendar-reschedule", "panel-mail", "panel-github", "panel-github-activity", "panel-forgejo", "panel-moltbook", "panel-native", "panel-selected-context"]],
     ["Automation", ["panel-workflows", "panel-guardian", "panel-repo-sandbox", "panel-agent-network", "panel-screenshot-folder", "panel-background-jobs", "panel-reports"]],
     ["Extensions", ["settings-section-skills", "settings-section-discover", "settings-section-mcp"]],

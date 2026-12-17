@@ -1881,6 +1881,11 @@ async def _ensure_guardian_inbox_columns(conn) -> None:
 
 
 async def _ensure_search_indexes(conn) -> None:
+    memories_exists = (
+        await conn.exec_driver_sql(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'memories' LIMIT 1"
+        )
+    ).first() is not None
     await conn.exec_driver_sql(
         """
         CREATE VIRTUAL TABLE IF NOT EXISTS session_recall_fts USING fts5(
@@ -1894,7 +1899,50 @@ async def _ensure_search_indexes(conn) -> None:
         """
     )
 
-    trigger_statements = (
+    if memories_exists:
+        await conn.exec_driver_sql(
+            """
+            CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
+                memory_id UNINDEXED,
+                summary,
+                content
+            )
+            """
+        )
+
+    trigger_statements: list[str] = []
+    if memories_exists:
+        trigger_statements.extend(
+            (
+                """
+                CREATE TRIGGER IF NOT EXISTS memory_fts_ai
+                AFTER INSERT ON memories
+                WHEN NEW.status = 'active'
+                BEGIN
+                    INSERT INTO memory_fts (memory_id, summary, content)
+                    VALUES (NEW.id, COALESCE(NEW.summary, ''), COALESCE(NEW.content, ''));
+                END
+                """,
+                """
+                CREATE TRIGGER IF NOT EXISTS memory_fts_au
+                AFTER UPDATE OF summary, content, status ON memories
+                BEGIN
+                    DELETE FROM memory_fts WHERE memory_id = OLD.id;
+                    INSERT INTO memory_fts (memory_id, summary, content)
+                    SELECT NEW.id, COALESCE(NEW.summary, ''), COALESCE(NEW.content, '')
+                    WHERE NEW.status = 'active';
+                END
+                """,
+                """
+                CREATE TRIGGER IF NOT EXISTS memory_fts_ad
+                AFTER DELETE ON memories
+                BEGIN
+                    DELETE FROM memory_fts WHERE memory_id = OLD.id;
+                END
+                """,
+            )
+        )
+    trigger_statements.extend((
         """
         CREATE TRIGGER IF NOT EXISTS session_recall_sessions_ai
         AFTER INSERT ON sessions
@@ -1984,7 +2032,7 @@ async def _ensure_search_indexes(conn) -> None:
             DELETE FROM session_recall_fts WHERE entry_key = 'episode:' || OLD.id;
         END
         """,
-    )
+    ))
     for statement in trigger_statements:
         await conn.exec_driver_sql(statement)
 
@@ -2031,6 +2079,19 @@ async def _ensure_search_indexes(conn) -> None:
           AND episode_type != 'conversation'
         """
     )
+    if memories_exists:
+        await conn.exec_driver_sql("DELETE FROM memory_fts")
+        await conn.exec_driver_sql(
+            """
+            INSERT INTO memory_fts (memory_id, summary, content)
+            SELECT
+                id,
+                COALESCE(summary, ''),
+                COALESCE(content, '')
+            FROM memories
+            WHERE status = 'active'
+            """
+        )
 
 
 async def _ensure_memory_indexes(conn) -> None:

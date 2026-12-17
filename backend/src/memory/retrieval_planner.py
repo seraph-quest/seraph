@@ -805,6 +805,8 @@ async def plan_memory_retrieval(
     *,
     query: str,
     active_projects: tuple[str, ...] = (),
+    trust_principal: Any | None = None,
+    owner_identity_id: str | None = None,
 ) -> MemoryRetrievalPlanResult:
     try:
         tombstone_reconciliation = await memory_repository.reconcile_memory_tombstones()
@@ -859,6 +861,8 @@ async def plan_memory_retrieval(
                 query=normalized_query,
                 active_projects=active_projects,
                 limit=8,
+                owner_identity_id=owner_identity_id,
+                trust_principal=trust_principal,
             )
         except asyncio.CancelledError:
             raise

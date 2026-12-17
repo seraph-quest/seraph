@@ -813,6 +813,10 @@ export function OwnServerPanel({
                     const usesText = owners.text === modelId;
                     const usesVision = owners.vision === modelId;
                     const usesEmbedding = owners.embedding === modelId;
+                    const supportsEmbedding =
+                      !meta?.capabilities?.length ||
+                      meta.capabilities.some((cap) => cap.toLowerCase().includes("embed"));
+                    const embeddingToggleDisabled = Boolean(busy) || stale || (!supportsEmbedding && !usesEmbedding);
                     const isOpen = expanded === modelId;
                     const badges: string[] = [];
                     if (usesText) badges.push("Text");
@@ -936,10 +940,15 @@ export function OwnServerPanel({
                                     type="checkbox"
                                     aria-label={`${modelId}: Memory search`}
                                     checked={usesEmbedding}
-                                    disabled={Boolean(busy) || stale}
+                                    disabled={embeddingToggleDisabled}
                                     onChange={(e) => toggleCapability(modelId, "embedding", e.target.checked)}
                                   />
-                                  <span>Memory search</span>
+                                  <span>
+                                    Memory search
+                                    {!supportsEmbedding && (
+                                      <span className="ml-1 text-retro-text/60">(not supported by this model)</span>
+                                    )}
+                                  </span>
                                 </label>
                               </div>
                             </div>

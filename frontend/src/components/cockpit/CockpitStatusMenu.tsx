@@ -16,6 +16,8 @@ export interface CockpitStatusMenuProps {
   /** One-line identity shown on the trigger, e.g. the chat model. */
   headline: string;
   onAction: (action: ShellStatusAction) => void;
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
 }
 
 /**
@@ -23,8 +25,14 @@ export interface CockpitStatusMenuProps {
  * shows the chat model and an overall tone; every non-ready item in the
  * popover explains why and offers the action that resolves it.
  */
-export function CockpitStatusMenu({ items, summary, headline, onAction }: CockpitStatusMenuProps) {
-  const [open, setOpen] = useState(false);
+export function CockpitStatusMenu({ items, summary, headline, onAction, open: openProp, onOpenChange }: CockpitStatusMenuProps) {
+  const [uncontrolledOpen, setUncontrolledOpen] = useState(false);
+  const open = openProp ?? uncontrolledOpen;
+  const setOpen = (next: boolean | ((current: boolean) => boolean)) => {
+    const resolved = typeof next === "function" ? next(open) : next;
+    if (openProp === undefined) setUncontrolledOpen(resolved);
+    onOpenChange?.(resolved);
+  };
   const rootRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const panelRef = useRef<HTMLElement | null>(null);
@@ -40,6 +48,8 @@ export function CockpitStatusMenu({ items, summary, headline, onAction }: Cockpi
     // Move focus into the dialog so keyboard users land on its content.
     panelRef.current?.focus();
     const onPointer = (event: PointerEvent) => {
+      const target = event.target as Element | null;
+      if (target?.closest?.("[data-hud-status-trigger]")) return;
       if (rootRef.current && !rootRef.current.contains(event.target as Node)) setOpen(false);
     };
     // Escape belongs to this popover only while it is open and no other

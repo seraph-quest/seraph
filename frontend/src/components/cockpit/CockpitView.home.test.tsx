@@ -47,6 +47,7 @@ it("uses a Home focus request once, so later visits to Home do not move focus (#
   (document.activeElement as HTMLElement).blur();
   const reads = () => fetch.mock.calls.filter(([url]) => String(url).includes("/api/operator/continuation?")).length;
   const before = reads();
+  fireEvent.click(screen.getByTestId("cockpit-operator-console-toggle"));
   fireEvent.click(screen.getByTestId("cockpit-section-inbox"));
   fireEvent.click(screen.getByTestId("cockpit-section-home"));
   await waitFor(() => expect(reads()).toBe(before + 1));

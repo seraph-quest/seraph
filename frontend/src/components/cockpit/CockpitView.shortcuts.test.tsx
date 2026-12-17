@@ -88,6 +88,10 @@ async function openWindowsDrawer() {
 
 async function renderCockpit(windows: readonly CockpitPaneId[]) {
   await act(async () => { render(<CockpitView onSend={() => {}} />); });
+  const consoleToggle = screen.getByTestId("cockpit-operator-console-toggle");
+  if (consoleToggle.getAttribute("aria-expanded") !== "true") {
+    await act(async () => { fireEvent.click(consoleToggle); });
+  }
   await act(async () => { fireEvent.click(screen.getByTestId("cockpit-section-work")); });
   const drawer = await openWindowsDrawer();
   await act(async () => { fireEvent.click(within(drawer).getByRole("button", { name: "Show all" })); });

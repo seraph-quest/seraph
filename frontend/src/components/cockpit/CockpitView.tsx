@@ -41,7 +41,8 @@ import {
   type CockpitPaneId,
 } from "./layouts";
 import { GuardianInboxPanel, type GuardianInboxPanelHandle } from "./GuardianInboxPanel";
-import { CockpitSectionNav } from "./CockpitSectionNav";
+import { CockpitSectionNav, isAutoExpandOperatorSection } from "./CockpitSectionNav";
+import { RpgHudBar } from "./RpgHudBar";
 import { CockpitHome } from "./CockpitHome";
 import { ReportsPanel } from "./ReportsPanel";
 import { GuardianCandidateInspector } from "./GuardianCandidateInspector";
@@ -191,13 +192,17 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
   // The section view is intentionally quiet. The existing draggable windows
   // remain available through the explicit Windows control for operators who
   // need the full diagnostic workspace.
-  const [advancedWorkspaceOpen, setAdvancedWorkspaceOpen] = useState(false);
-  const [libraryCapabilitiesOpen, setLibraryCapabilitiesOpen] = useState(false);
-  const windowsMenuRef = useRef<HTMLDivElement | null>(null);
-  const activeLayoutId = useCockpitLayoutStore((s) => s.activeLayoutId);
   const savedSection = useCockpitLayoutStore((s) => s.activeSection);
   const coach = useCoachSection({ savedSection, runtimeReceipt: cockpitData.runtimeReceipt, attentionOwnerKey });
   const { coachAvailable, activeSection, coachPaletteRecord } = coach;
+  const [advancedWorkspaceOpen, setAdvancedWorkspaceOpen] = useState(false);
+  const [operatorConsoleOpen, setOperatorConsoleOpen] = useState(() =>
+    isAutoExpandOperatorSection(savedSection, false),
+  );
+  const [statusMenuOpen, setStatusMenuOpen] = useState(false);
+  const [libraryCapabilitiesOpen, setLibraryCapabilitiesOpen] = useState(false);
+  const windowsMenuRef = useRef<HTMLDivElement | null>(null);
+  const activeLayoutId = useCockpitLayoutStore((s) => s.activeLayoutId);
   const paneVisibility = useCockpitLayoutStore((s) => s.paneVisibility);
   const savedPaneVisibility = useCockpitLayoutStore((s) => s.savedPaneVisibility);
   const setLayout = useCockpitLayoutStore((s) => s.setLayout);
@@ -254,6 +259,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
   const newSession = useChatStore((s) => s.newSession);
   const clearSessionContinuity = useChatStore((s) => s.clearSessionContinuity);
   const setQuestPanelOpen = useChatStore((s) => s.setQuestPanelOpen);
+  const settingsPanelOpen = useChatStore((s) => s.settingsPanelOpen);
   const setSettingsPanelOpen = useChatStore((s) => s.setSettingsPanelOpen);
   const sendWithSectionContext = useCallback(
     (message: string) => onSend(message, { active_section: activeSection }),
@@ -330,6 +336,11 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
     setLibraryInspectorOpen(false);
     setLibraryCapabilitiesOpen(false);
     setActiveSection(section);
+    if (section === "inbox" || section === "work" || section === "goals" || section === "connections") {
+      setOperatorConsoleOpen(true);
+    } else if (section === "home" || section === "reports" || section === "coach") {
+      setOperatorConsoleOpen(false);
+    }
     if (section === "work") focusPane("work_board_pane");
     // Goals renders inline in the canvas (#1172). The overlay flag is not
     // persisted, so relying on it left a reloaded Goals section empty.
@@ -749,7 +760,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
   );
 
   return (
-    <div className="cockpit-shell">
+    <div className="cockpit-shell" data-hud="rpg">
       <ChannelTaskReview handle={channelReviewHandle} ownerPrincipalId={cockpitData.operatorAuth.principalId}
         ownerSessionId={cockpitData.operatorAuth.sessionId}
         goalScope={JSON.stringify(activeGoalsForCockpit.map(goal => [goal.id, goal.revision, goal.owner_session_id, goal.status]))}
@@ -807,6 +818,8 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
             summary={shellStatusSummary}
             headline={chatRuntimeIdentity.model ?? chatRuntimeIdentity.label}
             onAction={handleShellStatusAction}
+            open={statusMenuOpen}
+            onOpenChange={setStatusMenuOpen}
           />
           <button
             type="button"
@@ -817,14 +830,6 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
           >
             <span className="cockpit-shell-button-label">Commands</span>
             <kbd className="cockpit-kbd" aria-hidden="true">⌘K</kbd>
-          </button>
-          <button
-            type="button"
-            className="cockpit-shell-button"
-            onClick={() => setSettingsPanelOpen(true)}
-            title="Settings (Shift+S)"
-          >
-            Settings
           </button>
           <CockpitMoreMenu items={moreMenuItems} />
         </div>
@@ -853,11 +858,36 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
 
       <RuntimeOwnerBanner guardian={cockpitData.runtimeOwners.guardian} domains={cockpitData.runtimeOwners.domains} lifecycle={cockpitData.runtimeOwners.lifecycle} />
 
+      <RpgHudBar
+        presenceState={seraphActivity.state}
+        activityLabel={seraphActivity.label}
+        activityDetail={seraphActivity.detail}
+        routeLabel={chatRuntimeIdentity.model ?? chatRuntimeIdentity.label}
+        dashboard={dashboard}
+        fallbackActiveCount={activeGoalsForCockpit.length}
+        pendingApprovalsCount={cockpitData.approvalLoadState === "ready" ? cockpitData.pendingApprovals.length : 0}
+        onOpenStatus={() => setStatusMenuOpen((current) => !current)}
+        onOpenGoals={() => {
+          setOperatorConsoleOpen(true);
+          selectCockpitSection("goals");
+        }}
+        onOpenApprovals={() => approvals.openApprovalsPane()}
+      />
+
       <div className={`cockpit-main-stage ${chatDockOpen ? "cockpit-main-stage--dock-open" : "cockpit-main-stage--dock-closed"}`}>
         <CockpitSectionNav
           activeSection={activeSection}
           coachAvailable={coachAvailable}
           onSelect={selectCockpitSection}
+          settingsOpen={settingsPanelOpen}
+          onOpenSettings={() => setSettingsPanelOpen(true)}
+          operatorConsoleOpen={operatorConsoleOpen}
+          onToggleOperatorConsole={() => setOperatorConsoleOpen((current) => !current)}
+          onOpenWorkspaceWindows={() => {
+            setOperatorConsoleOpen(true);
+            setAdvancedWorkspaceOpen(true);
+            setWindowsMenuOpen(true);
+          }}
           attention={(
             <section className="cockpit-attention" aria-label="Needs you" data-testid="cockpit-attention">
               <h2 className="cockpit-attention-title">Needs you</h2>
@@ -895,6 +925,26 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
             Close windows
           </button>
         </div>
+      ) : null}
+      {coachAvailable && (activeSection === "coach" || activeSection === "library") ? (
+        <nav className="cockpit-journal-subnav" aria-label="Journal views" data-testid="cockpit-journal-subnav">
+          <button
+            type="button"
+            className={`cockpit-journal-subnav-tab ${activeSection === "coach" ? "active" : ""}`}
+            aria-current={activeSection === "coach" ? "page" : undefined}
+            onClick={() => selectCockpitSection("coach")}
+          >
+            Coach Journal
+          </button>
+          <button
+            type="button"
+            className={`cockpit-journal-subnav-tab ${activeSection === "library" ? "active" : ""}`}
+            aria-current={activeSection === "library" ? "page" : undefined}
+            onClick={() => selectCockpitSection("library")}
+          >
+            Memory Library
+          </button>
+        </nav>
       ) : null}
       {activeSection === "coach" && coachAvailable && attentionOwner && <CoachPane
         active ownerKey={attentionOwner.principalId} sessionKey={attentionOwnerKey!} timeZone={runtimeStatus?.timezone}

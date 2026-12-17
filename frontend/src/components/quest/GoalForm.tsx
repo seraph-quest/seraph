@@ -292,7 +292,7 @@ export function GoalForm({ goal, onClose }: Props) {
   }, [onClose]);
 
   return (
-    <div className="cockpit-modal-shell cockpit-modal-shell--raised">
+    <div className="cockpit-modal-shell cockpit-modal-shell--raised" data-hud="rpg">
       <button
         type="button"
         className="cockpit-modal-backdrop"

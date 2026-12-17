@@ -283,6 +283,10 @@ it.each(["success", "http failure", "missing artifact", "wrong digest", "wrong s
   vi.stubGlobal("fetch", transport); vi.mocked(apiFetch).mockImplementation(transport);
   vi.stubGlobal("WebSocket", class { readyState = 0; close() {} send() {} });
   await act(async () => { render(<CockpitView onSend={() => {}} />); });
+  const consoleToggle = screen.getByTestId("cockpit-operator-console-toggle");
+  if (consoleToggle.getAttribute("aria-expanded") !== "true") {
+    await act(async () => { fireEvent.click(consoleToggle); });
+  }
   await act(async () => { fireEvent.click(screen.getByTestId("cockpit-section-work")); });
   // #1172: the Windows manager moved into More → Workspace windows.
   await act(async () => { fireEvent.click(screen.getByRole("button", { name: "More actions" })); });

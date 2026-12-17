@@ -193,6 +193,10 @@ async function renderLegacyCockpit(ui: Parameters<typeof render>[0], windows?: r
   await act(async () => { result = render(ui); });
   // Navigate only after the initial mocked GETs and auth updates settle.
   // Each operator action commits before the next control is queried.
+  const consoleToggle = screen.getByTestId("cockpit-operator-console-toggle");
+  if (consoleToggle.getAttribute("aria-expanded") !== "true") {
+    await act(async () => { fireEvent.click(consoleToggle); });
+  }
   await act(async () => { fireEvent.click(screen.getByTestId("cockpit-section-work")); });
   // #1172: the Windows manager moved into More → Workspace windows.
   // The shell header and the windows dialog are small, so their controls are
@@ -702,6 +706,7 @@ describe("CockpitView", () => {
     await waitFor(() => expect(fetchMock.mock.calls.some(([input]) => String(input).includes("/api/runtime/status"))).toBe(true));
     const homeUrls = fetchMock.mock.calls.map(([input]) => String(input));
     expect(homeUrls.some((url) => ["/api/audit/events", "/api/capabilities/overview", "/api/extensions", "/api/workflows/runs"].some((endpoint) => url.includes(endpoint)) || url.includes("/api/operator/") && !url.includes("/api/operator/continuation?") )).toBe(false);
+    fireEvent.click(screen.getByTestId("cockpit-operator-console-toggle"));
     fireEvent.click(screen.getByTestId("cockpit-section-inbox"));
     expect(await screen.findByRole("heading", { name: "Decisions" })).toBeInTheDocument();
     expect(screen.getAllByTestId("guardian-inbox-panel")).toHaveLength(1);
@@ -753,6 +758,7 @@ describe("CockpitView", () => {
     });
     useCockpitLayoutStore.setState({ activeSection: "home" });
     render(<CockpitView onSend={() => {}} />);
+    fireEvent.click(screen.getByTestId("cockpit-operator-console-toggle"));
     fireEvent.click(screen.getByTestId("cockpit-section-connections"));
 
     const heading = await screen.findByRole("heading", { name: "What's connected" });
@@ -804,6 +810,7 @@ describe("CockpitView", () => {
     });
     useCockpitLayoutStore.setState({ activeSection: "home" });
     render(<CockpitView onSend={() => {}} />);
+    fireEvent.click(screen.getByTestId("cockpit-operator-console-toggle"));
     fireEvent.click(screen.getByTestId("cockpit-section-connections"));
     expect(await screen.findByText("Desktop app and Telegram capture")).toBeInTheDocument();
 
@@ -1056,6 +1063,7 @@ describe("CockpitView", () => {
     useCockpitLayoutStore.setState({ activeSection: "home" });
 
     render(<CockpitView onSend={() => {}} />);
+    fireEvent.click(screen.getByTestId("cockpit-operator-console-toggle"));
     fireEvent.click(screen.getByTestId("cockpit-section-connections"));
     // #1368 slice 7: the presence pane is folded under the Connections list.
     fireEvent.click(await screen.findByText("Seraph's presence"));
@@ -1113,6 +1121,7 @@ describe("CockpitView", () => {
     useCockpitLayoutStore.setState({ activeSection: "home" });
 
     render(<CockpitView onSend={() => {}} />);
+    fireEvent.click(screen.getByTestId("cockpit-operator-console-toggle"));
     fireEvent.click(screen.getByTestId("cockpit-section-connections"));
     // #1368 slice 7: the presence pane is folded under the Connections list.
     fireEvent.click(await screen.findByText("Seraph's presence"));
@@ -1190,6 +1199,7 @@ describe("CockpitView", () => {
     await waitFor(() => expect(fetchMock.mock.calls.some(([input]) => String(input).includes("/api/runtime/status"))).toBe(true));
     expect(fetchMock.mock.calls.filter(([input]) => String(input).includes("/api/capabilities/overview"))).toHaveLength(0);
 
+    fireEvent.click(screen.getByTestId("cockpit-operator-console-toggle"));
     fireEvent.click(screen.getByTestId("cockpit-section-library"));
     expect(await screen.findByRole("heading", { name: "Memory" })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Capabilities and procedures" }));

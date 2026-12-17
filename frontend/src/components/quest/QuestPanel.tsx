@@ -211,7 +211,7 @@ export function QuestPanel() {
 
   return (
     <>
-      <div className="cockpit-modal-shell">
+      <div className="cockpit-modal-shell" data-hud="rpg">
         <button
           type="button"
           className="cockpit-modal-backdrop"

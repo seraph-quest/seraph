@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from sqlalchemy import or_, update
+from sqlalchemy import and_, case, not_, or_, update
 from sqlalchemy.exc import OperationalError
 from sqlmodel import col, select
 
@@ -372,13 +372,17 @@ async def _select_analysis_candidates_with_retry(*, limit: int | None) -> list[S
     for attempt in range(_DB_LOCK_RETRY_ATTEMPTS):
         try:
             async with get_session() as db:
+                status_priority = case(
+                    (_pending_or_reanalysis_status_filter(), 0),
+                    else_=1,
+                )
                 statement = (
                     select(ScreenObservation)
                     .where(screenshot_pipeline_filter())
                     .where(col(ScreenObservation.details_json).contains("capture_artifacts:"))
                     .where(col(ScreenObservation.details_json).contains(SCREENSHOT_FOLDER_PROVIDER))
                     .where(_analysis_candidate_status_filter())
-                    .order_by(col(ScreenObservation.timestamp).asc())
+                    .order_by(status_priority.asc(), col(ScreenObservation.timestamp).asc())
                 )
                 if limit is not None:
                     statement = statement.limit(limit)
@@ -913,20 +917,56 @@ def _analysis_candidate_ready(details: list[str], *, now: datetime | None = None
     return (now or datetime.now(timezone.utc)) - recorded_at >= _FAILED_ANALYSIS_RETRY_AFTER
 
 
+def _pending_or_reanalysis_status_filter():
+    details = col(ScreenObservation.details_json)
+    return or_(
+        details.contains('"status":"pending"'),
+        details.contains('"status": "pending"'),
+        details.contains('\\"status\\":\\"pending\\"'),
+        details.contains('\\"status\\": \\"pending\\"'),
+        details.contains('"status":"needs_reanalysis"'),
+        details.contains('"status": "needs_reanalysis"'),
+        details.contains('\\"status\\":\\"needs_reanalysis\\"'),
+        details.contains('\\"status\\": \\"needs_reanalysis\\"'),
+    )
+
+
+def _retryable_failed_status_filter():
+    details = col(ScreenObservation.details_json)
+    failed_status = or_(
+        details.contains('"status":"failed"'),
+        details.contains('"status": "failed"'),
+        details.contains('\\"status\\":\\"failed\\"'),
+        details.contains('\\"status\\": \\"failed\\"'),
+    )
+    attempts_clauses = [
+        not_(
+            or_(
+                details.contains('"attempts":'),
+                details.contains('\\"attempts\\":'),
+            )
+        )
+    ]
+    for attempt in range(_MAX_ANALYSIS_ATTEMPTS):
+        attempts_clauses.extend(
+            [
+                details.contains(f'"attempts":{attempt},'),
+                details.contains(f'"attempts":{attempt}}}'),
+                details.contains(f'"attempts": {attempt},'),
+                details.contains(f'"attempts": {attempt}}}'),
+                details.contains(f'\\"attempts\\":{attempt},'),
+                details.contains(f'\\"attempts\\":{attempt}}}'),
+                details.contains(f'\\"attempts\\": {attempt},'),
+                details.contains(f'\\"attempts\\": {attempt}}}'),
+            ]
+        )
+    return and_(failed_status, or_(*attempts_clauses))
+
+
 def _analysis_candidate_status_filter():
     return or_(
-        col(ScreenObservation.details_json).contains('"status":"pending"'),
-        col(ScreenObservation.details_json).contains('"status": "pending"'),
-        col(ScreenObservation.details_json).contains('\\"status\\":\\"pending\\"'),
-        col(ScreenObservation.details_json).contains('\\"status\\": \\"pending\\"'),
-        col(ScreenObservation.details_json).contains('"status":"needs_reanalysis"'),
-        col(ScreenObservation.details_json).contains('"status": "needs_reanalysis"'),
-        col(ScreenObservation.details_json).contains('\\"status\\":\\"needs_reanalysis\\"'),
-        col(ScreenObservation.details_json).contains('\\"status\\": \\"needs_reanalysis\\"'),
-        col(ScreenObservation.details_json).contains('"status":"failed"'),
-        col(ScreenObservation.details_json).contains('"status": "failed"'),
-        col(ScreenObservation.details_json).contains('\\"status\\":\\"failed\\"'),
-        col(ScreenObservation.details_json).contains('\\"status\\": \\"failed\\"'),
+        _pending_or_reanalysis_status_filter(),
+        _retryable_failed_status_filter(),
     )
 
 

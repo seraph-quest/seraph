@@ -1018,6 +1018,7 @@ async def _build_guardian_state(
     retrieval = await plan_memory_retrieval(
         query=query,
         active_projects=active_projects,
+        trust_principal=trust_principal,
     )
     memory_context = retrieval.semantic_context
     episodic_memory_context = retrieval.episodic_context

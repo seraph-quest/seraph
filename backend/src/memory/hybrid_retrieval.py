@@ -7,12 +7,15 @@ import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
-from sqlalchemy import func, or_
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy import func, or_, text
+from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from sqlmodel import col, select
 
+from src.approval.runtime import get_current_trust_principal
 from src.db.engine import get_session
-from src.db.models import Memory, MemoryEpisode, MemoryStatus
+from src.db.fact_models import MemoryFact
+from src.db.models import Memory, MemoryEntity, MemoryEpisode, MemoryStatus, OperatorIdentity, OperatorSession
+from src.security.trust_contract import PrincipalType
 from src.memory.repository import (
     _canonical_memory_deletion_marker,
     _canonical_memory_without_tombstone_clause,
@@ -325,6 +328,8 @@ async def retrieve_hybrid_memory(
     query: str,
     active_projects: tuple[str, ...] = (),
     limit: int = 8,
+    owner_identity_id: str | None = None,
+    trust_principal: object | None = None,
 ) -> HybridMemoryRetrievalResult:
     """Retrieve canonical memory with a fail-closed database boundary."""
 
@@ -333,6 +338,8 @@ async def retrieve_hybrid_memory(
             query=query,
             active_projects=active_projects,
             limit=limit,
+            owner_identity_id=owner_identity_id,
+            trust_principal=trust_principal,
         )
     except asyncio.CancelledError:
         raise
@@ -346,11 +353,100 @@ async def retrieve_hybrid_memory(
         return _degraded_canonical_retrieval_result()
 
 
+def _fts_match_query(terms: tuple[str, ...]) -> str:
+    """Build a safe FTS5 prefix-OR query from sanitized alphanumeric terms."""
+    clean = [re.sub(r"[^a-z0-9]", "", term.lower()) for term in terms]
+    tokens = [f'"{token}"*' for token in clean if token]
+    return " OR ".join(tokens)
+
+
+async def _search_memories_fts(db, *, terms: tuple[str, ...], limit: int) -> list[Memory] | None:
+    match_expr = _fts_match_query(terms)
+    if not match_expr:
+        return None
+    try:
+        rows = (
+            await db.execute(
+                text(
+                    "SELECT memory_id FROM memory_fts "
+                    "WHERE memory_fts MATCH :query "
+                    "ORDER BY bm25(memory_fts) ASC "
+                    "LIMIT :limit"
+                ),
+                {"query": match_expr, "limit": limit},
+            )
+        ).all()
+    except OperationalError:
+        return None
+    memory_ids = [str(row[0]).strip() for row in rows if row and row[0]]
+    if not memory_ids:
+        return []
+    result = await db.execute(
+        select(Memory)
+        .where(Memory.status == MemoryStatus.active)
+        .where(_canonical_memory_without_tombstone_clause())
+        .where(_ordinary_model_memory_clause())
+        .where(col(Memory.id).in_(memory_ids))
+    )
+    by_id = {memory.id: memory for memory in result.scalars().all()}
+    return [by_id[mid] for mid in memory_ids if mid in by_id]
+
+
+async def _resolve_owner_identity_id(
+    db,
+    explicit_owner_identity_id: str | None,
+    trust_principal: object | None = None,
+) -> str | None:
+    if explicit_owner_identity_id and explicit_owner_identity_id.strip():
+        return explicit_owner_identity_id.strip()
+    principal = trust_principal if trust_principal is not None else get_current_trust_principal()
+    if principal is None:
+        return None
+    principal_type = getattr(principal, "principal_type", None)
+    is_operator = (
+        principal_type is PrincipalType.OPERATOR
+        if isinstance(principal_type, PrincipalType)
+        else str(principal_type or "").lower() == PrincipalType.OPERATOR.value
+    )
+    if (
+        not is_operator
+        or not bool(getattr(principal, "authenticated", True))
+        or bool(getattr(principal, "revoked", False))
+    ):
+        return None
+    principal_id = str(getattr(principal, "principal_id", "") or "").strip()
+    if not principal_id:
+        return None
+    operator_session_id = str(getattr(principal, "operator_session_id", "") or "").strip()
+    stmt = (
+        select(OperatorSession.operator_identity_id)
+        .join(
+            OperatorIdentity,
+            col(OperatorSession.operator_identity_id) == col(OperatorIdentity.id),
+        )
+        .where(col(OperatorSession.principal_id) == principal_id)
+        .where(col(OperatorSession.revoked_at).is_(None))
+        .where(col(OperatorSession.is_bearer_tombstone) == False)  # noqa: E712
+        .where(col(OperatorSession.operator_identity_id).is_not(None))
+        .where(col(OperatorIdentity.revoked_at).is_(None))
+    )
+    if operator_session_id:
+        stmt = stmt.where(col(OperatorSession.id) == operator_session_id)
+    else:
+        stmt = stmt.order_by(col(OperatorSession.created_at).desc())
+    row = (await db.execute(stmt.limit(1))).first()
+    if row and row[0]:
+        return str(row[0]).strip()
+    return None
+
+
 async def _retrieve_hybrid_memory(
     *,
     query: str,
     active_projects: tuple[str, ...] = (),
     limit: int = 8,
+    owner_identity_id: str | None = None,
+    trust_principal: object | None = None,
 ) -> HybridMemoryRetrievalResult:
     normalized_query = _normalize_text(query)
     try:
@@ -412,28 +508,69 @@ async def _retrieve_hybrid_memory(
             func.coalesce(MemoryEpisode.summary, "") + " " + func.coalesce(MemoryEpisode.content, "")
         )
 
-        semantic_stmt = (
-            select(Memory)
-            .where(Memory.status == MemoryStatus.active)
-            .where(_canonical_memory_without_tombstone_clause())
-            .where(_ordinary_model_memory_clause())
-            .order_by(
-                col(Memory.importance).desc(),
-                col(Memory.last_confirmed_at).desc(),
-                col(Memory.created_at).desc(),
+        semantic_memories: list[Memory] = []
+        fts_hits = await _search_memories_fts(db, terms=terms, limit=max(limit * 6, 24)) if terms else None
+        if fts_hits:
+            semantic_memories = [
+                memory
+                for memory in fts_hits
+                if _canonical_memory_deletion_marker(memory) is None
+            ]
+        else:
+            semantic_stmt = (
+                select(Memory)
+                .where(Memory.status == MemoryStatus.active)
+                .where(_canonical_memory_without_tombstone_clause())
+                .where(_ordinary_model_memory_clause())
+                .order_by(
+                    col(Memory.importance).desc(),
+                    col(Memory.last_confirmed_at).desc(),
+                    col(Memory.created_at).desc(),
+                )
+                .limit(max(limit * 6, 24))
             )
-            .limit(max(limit * 6, 24))
+            if query_term_patterns:
+                semantic_stmt = semantic_stmt.where(
+                    or_(*[memory_text.like(pattern) for pattern in query_term_patterns])
+                )
+            semantic_result = await db.execute(semantic_stmt)
+            semantic_memories = [
+                memory
+                for memory in semantic_result.scalars().all()
+                if _canonical_memory_deletion_marker(memory) is None
+            ]
+
+        fact_hits: list[tuple[MemoryFact, str]] = []
+        resolved_owner_id = await _resolve_owner_identity_id(
+            db,
+            owner_identity_id,
+            trust_principal=trust_principal,
         )
-        if query_term_patterns:
-            semantic_stmt = semantic_stmt.where(
-                or_(*[memory_text.like(pattern) for pattern in query_term_patterns])
+        if resolved_owner_id and (query_term_patterns or project_entity_ids):
+            fact_text = func.lower(
+                func.coalesce(MemoryEntity.canonical_name, "")
+                + " "
+                + func.coalesce(MemoryFact.predicate, "")
+                + " "
+                + func.coalesce(MemoryFact.value_text, "")
             )
-        semantic_result = await db.execute(semantic_stmt)
-        semantic_memories = [
-            memory
-            for memory in semantic_result.scalars().all()
-            if _canonical_memory_deletion_marker(memory) is None
-        ]
+            fact_predicates = []
+            if query_term_patterns:
+                fact_predicates.extend(fact_text.like(pattern) for pattern in query_term_patterns)
+            if project_entity_ids:
+                fact_predicates.append(col(MemoryFact.entity_id).in_(project_entity_ids))
+            fact_rows = (
+                await db.execute(
+                    select(MemoryFact, MemoryEntity.canonical_name)
+                    .join(MemoryEntity, col(MemoryFact.entity_id) == col(MemoryEntity.id))
+                    .where(col(MemoryFact.owner_identity_id) == resolved_owner_id)
+                    .where(col(MemoryFact.status) == "active")
+                    .where(or_(*fact_predicates))
+                    .order_by(col(MemoryFact.updated_at).desc(), col(MemoryFact.created_at).desc())
+                    .limit(max(limit * 3, 12))
+                )
+            ).all()
+            fact_hits = [(fact, str(entity_name or "")) for fact, entity_name in fact_rows]
 
         linked_memories: list[Memory] = []
         if project_entity_ids:
@@ -559,6 +696,28 @@ async def _retrieve_hybrid_memory(
                 source="semantic",
                 score=score,
                 created_at=memory.last_confirmed_at or memory.created_at,
+            )
+        )
+
+    for fact, entity_name in fact_hits:
+        fact_label = _normalize_text(f"{entity_name} ({fact.predicate}): {fact.value_text}")
+        if not fact_label:
+            continue
+        score = (
+            (_term_overlap_score(fact_label, terms) * 3.2)
+            + 1.6
+            + _recency_boost(fact.updated_at or fact.created_at, now=now)
+        )
+        if fact.entity_id in project_entity_ids:
+            score += 0.7
+        score += _active_project_name_boost(fact_label, active_projects)
+        combined_hits.append(
+            HybridMemoryHit(
+                text=fact_label,
+                bucket="fact",
+                source="entity_fact",
+                score=score,
+                created_at=fact.updated_at or fact.created_at,
             )
         )
 

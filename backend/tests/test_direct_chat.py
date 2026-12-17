@@ -16,24 +16,24 @@ from src.agent.direct_chat import (
 )
 
 
-def test_direct_chat_handles_onboarding_when_openrouter_configured():
+def test_direct_chat_never_bypasses_onboarding_agent_tools():
     with (
         patch.object(settings, "openrouter_provider_only", True),
         patch.object(settings, "runtime_profile_preferences", "onboarding_agent=openrouter"),
     ):
-        assert should_use_direct_local_chat(
+        assert not should_use_direct_local_chat(
             "Hello",
             runtime_path="onboarding_agent",
             is_onboarding=True,
         )
 
 
-def test_direct_chat_ignores_stale_local_preference_in_openrouter_only_mode():
+def test_direct_chat_never_bypasses_onboarding_even_without_url_or_tool_keywords():
     with (
         patch.object(settings, "openrouter_provider_only", True),
     ):
-        assert should_use_direct_local_chat(
-            "Hello",
+        assert not should_use_direct_local_chat(
+            "Hello, my goal is to create AGI",
             runtime_path="onboarding_agent",
             is_onboarding=True,
         )

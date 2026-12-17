@@ -337,10 +337,10 @@ def should_use_direct_local_chat(message: str, *, runtime_path: str, is_onboardi
     """
     if not _uses_openrouter_profile(runtime_path):
         return False
+    if is_onboarding:
+        return False
     if looks_like_tool_or_web_request(message):
         return False
-    if is_onboarding:
-        return True
 
     normalized = _normalize_lightweight_chat_text(message)
     if len(normalized) > 160:

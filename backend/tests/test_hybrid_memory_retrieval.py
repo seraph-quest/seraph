@@ -335,3 +335,104 @@ async def test_hybrid_retrieval_returns_empty_degraded_result_for_malformed_vect
         "reason": "canonical_vector_score_invalid",
         "status": "degraded_no_learning",
     }
+
+
+@pytest.mark.asyncio
+async def test_hybrid_memory_fts_and_owner_scoped_facts_work_without_vectors(async_db):
+    from datetime import datetime, timedelta, timezone
+    from sqlalchemy import text
+    from src.db.fact_models import MemoryFact
+    from src.db.models import Memory, MemoryCategory, MemoryEntity, MemoryKind, MemoryStatus, OperatorIdentity, OperatorSession
+    from src.memory.retrieval_planner import plan_memory_retrieval
+    from src.security.trust_contract import AuthorityGrant, PrincipalType, TrustPrincipal
+
+    future = datetime.now(timezone.utc) + timedelta(hours=1)
+    async with async_db() as db:
+        await db.execute(
+            text(
+                "CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5("
+                "memory_id UNINDEXED, summary, content)"
+            )
+        )
+        db.add(OperatorIdentity(id="owner-a", kind="local", display_name="Owner A"))
+        db.add(OperatorIdentity(id="owner-b", kind="local", display_name="Owner B"))
+        db.add(
+            OperatorSession(
+                id="sess-owner-a",
+                token_hash="hash-owner-a",
+                principal_id="op-owner-a",
+                operator_identity_id="owner-a",
+                idle_expires_at=future,
+                absolute_expires_at=future,
+            )
+        )
+        db.add(
+            MemoryEntity(
+                id="entity-seraph",
+                canonical_key="project:seraph",
+                canonical_name="Seraph",
+                entity_type="project",
+            )
+        )
+        mem = Memory(
+            id="mem-agi-1",
+            content="User wants to become a prolific AI researcher building AGI.",
+            summary="Long-term AGI research goal",
+            category=MemoryCategory.goal,
+            kind=MemoryKind.goal,
+            status=MemoryStatus.active,
+            importance=0.9,
+            confidence=0.95,
+        )
+        db.add(mem)
+        await db.flush()
+        await db.execute(
+            text(
+                "INSERT INTO memory_fts (memory_id, summary, content) "
+                "VALUES (:mid, :summary, :content)"
+            ),
+            {"mid": mem.id, "summary": mem.summary, "content": mem.content},
+        )
+        db.add(
+            MemoryFact(
+                fact_id="fact-a-1",
+                owner_identity_id="owner-a",
+                entity_id="entity-seraph",
+                predicate="works_on",
+                value_text="Builds autonomous memory and RPG HUD workflows in Seraph",
+                claim_key="entity-seraph|works_on|builds-rpg-hud",
+                origin_proposal_id="prop-a-1",
+                status="active",
+            )
+        )
+        db.add(
+            MemoryFact(
+                fact_id="fact-b-1",
+                owner_identity_id="owner-b",
+                entity_id="entity-seraph",
+                predicate="works_on",
+                value_text="Secret other-owner Seraph workflow",
+                claim_key="entity-seraph|works_on|secret-other-owner",
+                origin_proposal_id="prop-b-1",
+                status="active",
+            )
+        )
+
+    principal_a = TrustPrincipal(
+        principal_id="op-owner-a",
+        principal_type=PrincipalType.OPERATOR,
+        grants=(AuthorityGrant.MODEL_INFERENCE,),
+        operator_session_id="sess-owner-a",
+    )
+    with patch(
+        "src.memory.hybrid_retrieval.search_with_status",
+        return_value=([], True),
+    ):
+        planned = await plan_memory_retrieval(
+            query="researcher Seraph workflows",
+            trust_principal=principal_a,
+        )
+
+    assert "Long-term AGI research goal" in planned.semantic_context
+    assert "Seraph (works_on): Builds autonomous memory and RPG HUD workflows in Seraph" in planned.semantic_context
+    assert "Secret other-owner Seraph workflow" not in planned.semantic_context

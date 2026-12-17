@@ -81,7 +81,7 @@ PRESETS = MappingProxyType({item["preset_id"]: item for item in (
     _guardian("guardian.evening_review", "evening_review", "0.6", "512"),
     _guardian("guardian.activity_digest", "activity_digest", "0.6", "768"),
     _guardian("guardian.weekly_activity_review", "weekly_activity_review", "0.6", "1024"),
-    _guardian("guardian.end_of_day_goal_report", "end_of_day_goal_report", "0.4", "900"),
+    _guardian("guardian.end_of_day_goal_report", "end_of_day_goal_report", "0.4", "2048"),
     _guardian("guardian.screenshot_observation_digest", "screenshot_observation_digest", "0.2", "800"),
     _guardian("guardian.memory_consolidation", "session_consolidation", "0.3", "1024", "memory"),
     # The WorkBoard drafts keep today's parameters; since #1111 each runs on its own

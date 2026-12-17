@@ -25,6 +25,7 @@ from src.approval.runtime import (
 from src.agent.exceptions import ClarificationRequired
 from config.settings import settings
 from src.agent.direct_chat import (
+    append_ui_context_instructions,
     direct_chat_turn_timeout,
     openrouter_route_block_reason,
     openrouter_route_block_recovery,
@@ -865,6 +866,7 @@ async def chat(request: ChatRequest, http_request: HttpRequest):
                         is_onboarding=is_onboarding,
                         session_id=session.id,
                         request_id=llm_request_id,
+                        **({"ui_context": request.ui_context} if request.ui_context is not None else {}),
                     ),
                     timeout=direct_chat_turn_timeout(),
                 )
@@ -1021,6 +1023,7 @@ async def chat(request: ChatRequest, http_request: HttpRequest):
                     exc_info=True,
                 )
                 agent = build_agent()
+            append_ui_context_instructions(agent, request.ui_context)
         if cordis_turn is not None:
             if cordis_turn.profile != ("onboarding" if is_onboarding else "agent"):
                 await cordis_blocked("agent_turn_profile_changed")

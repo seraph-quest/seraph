@@ -105,7 +105,7 @@ async def test_coach_own_server_route_runs_once_and_confirms_exact_proposal(
                     assert "Programme follow-through done" not in repr(sent)
 
                     assert {tool["function"]["name"] for tool in sent["tools"]} == {
-                        "save_pain", "save_issue", "save_principle", "save_decision", "save_self_image", "save_win",
+                        "search_records", "save_pain", "save_issue", "save_principle", "save_decision", "save_self_image", "save_win",
                     }
                     assert sent["tool_choice"] == "auto" and sent["stream"] is False
                     assert (await client.post("/api/coach/conversation/turns", json=command)).json() == result

@@ -29,10 +29,28 @@ export interface ChatMessage {
   settingsSection?: SettingsSectionId;
 }
 
+export type ChatUISection =
+  | "home"
+  | "inbox"
+  | "today"
+  | "work"
+  | "goals"
+  | "library"
+  | "reports"
+  | "coach"
+  | "settings"
+  | "connections"
+  | "approvals";
+
+export interface ChatUIContext {
+  active_section?: ChatUISection;
+}
+
 export interface WSMessage {
   type: "message" | "resume_message" | "ping" | "skip_onboarding";
   message: string;
   session_id: string | null;
+  ui_context?: ChatUIContext;
 }
 
 export interface WSResponse {

@@ -215,7 +215,7 @@ describe("cockpit shell (#1172)", () => {
     const input = screen.getByLabelText("Message Seraph");
     fireEvent.change(input, { target: { value: "Plan my afternoon" } });
     await act(async () => { fireEvent.click(within(screen.getByTestId("cockpit-conversation-dock")).getByRole("button", { name: "Send" })); });
-    expect(onSend).toHaveBeenCalledWith("Plan my afternoon");
+    expect(onSend).toHaveBeenCalledWith("Plan my afternoon", { active_section: "goals" });
   });
 
   it("collapses and restores the conversation dock", async () => {

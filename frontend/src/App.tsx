@@ -6,6 +6,7 @@ import { useKeyboardShortcuts } from "./hooks/useKeyboardShortcuts";
 import { CockpitView } from "./components/cockpit/CockpitView";
 import { applyThemePreference } from "./lib/theme";
 import { useChatStore } from "./stores/chatStore";
+import { useCoachDockStore } from "./stores/coachDockStore";
 import { OperatorAuthGate } from "./components/auth/OperatorAuthGate";
 import { InterfaceDomainBlockBanner } from "./components/InterfaceDomainBlockBanner";
 import { handleConnectorCallback } from "./lib/connectorCallback";
@@ -18,6 +19,10 @@ function AuthenticatedApp() {
   useEffect(() => {
     // #1309: a connector's sign-in comes back to /connectors/callback once.
     if (typeof window !== "undefined") void handleConnectorCallback();
+  }, []);
+
+  useEffect(() => () => {
+    useCoachDockStore.getState().reset();
   }, []);
 
   useEffect(() => {

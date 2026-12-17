@@ -963,3 +963,36 @@ async def get_memory_recovery_status(http_request: Request, owner_session_id: st
         raise
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail={"code": "memory_authority_forbidden", "reason": str(exc)}) from exc
+
+
+@router.get("/memory/dreaming/status")
+async def get_memory_dreaming_status(http_request: Request):
+    """Return the latest owner-scoped cross-source dreaming receipt."""
+    context = authenticated_memory_context(http_request)
+    from src.memory.dreaming import latest_dreaming_status
+
+    return await latest_dreaming_status(owner_session_id=context.session_id)
+
+
+@router.post("/memory/dreaming/run")
+async def post_memory_dreaming_run(http_request: Request):
+    """Trigger cross-source dreaming synthesis on demand for the authenticated operator."""
+    context = authenticated_memory_context(http_request)
+    from src.memory.dreaming import run_dreaming_synthesis
+
+    result = await run_dreaming_synthesis(
+        owner_session_id=context.session_id,
+        trigger="operator_manual",
+        force=True,
+        root_principal=http_request.state.operator.principal,
+    )
+    if result.outcome == "blocked":
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": result.reason or "dreaming_blocked",
+                "outcome": result.outcome,
+                "reason": result.reason,
+            },
+        )
+    return result.to_dict()

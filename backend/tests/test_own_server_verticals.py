@@ -232,6 +232,80 @@ async def test_repository_repair_consents_to_the_exact_own_server_body_and_targe
     assert server.requests == []
 
 
+@pytest.mark.asyncio
+async def test_repository_repair_digest_matches_reasoning_effort_and_hangar_defaults(accounting_db, monkeypatch):
+    from dataclasses import replace
+    from src.model_fabric.caller_context import build_canonical_inference_context
+    from src.model_fabric.configuration import (
+        read_own_server_endpoint,
+        write_own_server_endpoint,
+    )
+    from src.model_fabric.near_tee_egress import bind_near_tee_egress, slot_egress_reason
+    from src.model_fabric.near_tee_vertical import repository_iteration_near_transport
+    from src.model_fabric.own_server import own_server_precontact_reason, prepare_own_server_call
+    from src.security.trust_contract import canonical_digest
+    from src.workflows.job_runtime import DurableJobRepository
+
+    operator, _owner = await operator_owner(monkeypatch, secret="own-server-repair-reasoning")
+    await own_server_text_slot(monkeypatch, DurableJobRepository())
+    configured = read_model_fabric_configuration()
+    record = read_own_server_endpoint()
+    assert record is not None
+    updated_endpoint = replace(
+        record,
+        revision=record.revision + 1,
+        last_revision=record.last_revision + 1,
+        model_metadata={
+            MODEL: {
+                "default_parameters": {"temperature": 1.0, "top_p": 0.95, "presence_penalty": 0.0},
+            }
+        },
+    )
+    write_own_server_endpoint(updated_endpoint)
+    text_slot = replace(
+        configured.own_server.slots["text"],
+        reasoning_effort="high",
+        consent_endpoint_revision=updated_endpoint.revision,
+        purpose_consent_revision=configured.egress_revision + 1,
+    )
+    write_model_fabric_configuration(
+        replace(
+            configured,
+            own_server=replace(
+                configured.own_server,
+                slots={**configured.own_server.slots, "text": text_slot},
+                endpoint_revision_floor=updated_endpoint.last_revision,
+            ),
+            egress_revision=configured.egress_revision + 1,
+        ),
+        expected_revision=configured.egress_revision,
+    )
+    messages = [{"role": "system", "content": "Repair."}, {"role": "user", "content": "source"}]
+    response_format = {"type": "json_object"}
+    prepared = repository_iteration_near_transport(
+        messages, temperature=0.2, max_tokens=1024, response_format=response_format,
+    )
+    assert prepared["body"]["reasoning_effort"] == "high"
+    assert prepared["body"]["temperature"] == 1.0
+    assert prepared["body"]["top_p"] == 0.95
+    context = build_canonical_inference_context(
+        "repository_repair", payload=messages, output_tokens=1024,
+        timeout_seconds=30, principal=operator.principal, session_id=operator.session_id,
+    )
+    with bind_near_tee_egress(
+        runtime_path="repository_repair",
+        body_digest=canonical_digest(prepared["body"]),
+        route_digest=prepared["route_digest"],
+        refusal_code="repository_iteration_final_transport_changed",
+    ):
+        call = await prepare_own_server_call(
+            context=context, messages=messages, temperature=0.2, max_tokens=1024,
+            response_format=response_format,
+        )
+        assert call.body == prepared["body"]
+        assert slot_egress_reason(call) is None and own_server_precontact_reason(call) is None
+
+
 # ── Mail reply draft ─────────────────────────────────────────────
 
 

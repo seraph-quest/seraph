@@ -297,9 +297,10 @@ def repository_iteration_near_transport(messages: list[dict[str, Any]], *, tempe
     and consents these bytes; the sync path refuses any other body or target
     before contact. Raises ``PermissionError`` when no usable slot serves it.
     """
-    from .configuration import near_tee_slot, own_server_slot, read_model_fabric_configuration
+    from .configuration import near_tee_slot, own_server_endpoint_for, own_server_slot, read_model_fabric_configuration
     from .near_tee import NearTeeDenied, near_tee_text_body
     from .near_tee_egress import transport_route_digest
+    from .own_server import apply_own_server_text_options
     configured = read_model_fabric_configuration()
     route = near_tee_vertical_route(REPOSITORY_REPAIR_RUNTIME_PATH, configured)
     if route is None or configured.egress_revoked:
@@ -312,6 +313,8 @@ def repository_iteration_near_transport(messages: list[dict[str, Any]], *, tempe
     except NearTeeDenied as denied:
         code = denied.code
         raise PermissionError("own_server_" + code.removeprefix("near_tee_") if own else code) from None
+    if own:
+        apply_own_server_text_options(body, slot=slot, record=own_server_endpoint_for(configured))
     target = _repository_route_target(route, configured)
     return {"body": body, "route_digest": transport_route_digest(target, REPOSITORY_REPAIR_RUNTIME_PATH),
         "profile_id": route.profile_id}

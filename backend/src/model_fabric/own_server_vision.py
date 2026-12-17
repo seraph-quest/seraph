@@ -28,7 +28,7 @@ import json
 from src.utils.clock import get_clock
 
 from .contracts import OWN_SERVER_PROVIDER_KIND, bind_final_inference_payload
-from .own_server import OwnServerCall, OwnServerDenied
+from .own_server import OwnServerCall, OwnServerDenied, apply_own_server_sampling_defaults
 from .own_server_endpoint import OwnServerError
 
 
@@ -99,10 +99,17 @@ async def prepare_own_server_vision_call(
         "temperature": float(slot.temperature if slot.temperature is not None else 0.0),
         "n": 1,
         "stream": False,
+        "reasoning_effort": slot.reasoning_effort if slot.reasoning_effort is not None else "none",
     }
     if structured:
         body["response_format"] = {"type": "json_schema", "json_schema": {"name": STRUCTURED_SCHEMA_NAME,
             "strict": True, "schema": response_schema}}
+    apply_own_server_sampling_defaults(
+        body,
+        slot=slot,
+        record=record,
+        effective_reasoning_effort=str(body["reasoning_effort"]),
+    )
     if len(json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode()) > OWN_SERVER_VISION_REQUEST_CAP:
         raise _denied("own_server_request_too_large")
     timeout = float(slot.timeout_seconds)

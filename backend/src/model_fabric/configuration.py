@@ -800,6 +800,7 @@ OWN_SERVER_TESTS_SCHEMA_VERSION = "seraph.own_server.tests.v1"
 OWN_SERVER_MAX_INPUT_TOKENS = 2_097_152
 OWN_SERVER_MAX_OUTPUT_TOKENS = 131_072
 OWN_SERVER_MAX_TIMEOUT_SECONDS = 600.0
+OWN_SERVER_REASONING_EFFORTS = frozenset({"none", "low", "medium", "high"})
 from .receipts import OWN_SERVER_COST_SOURCE, OWN_SERVER_PRICING_BASIS  # noqa: E402,F401  (one definition)
 
 
@@ -823,6 +824,8 @@ class OwnServerSlot:
     consent_endpoint_revision: int | None = None
     # Embedding slot only: inputs per ``/embeddings`` request (None: the default).
     max_batch_size: int | None = None
+    # Non-embedding slots: optional OpenAI reasoning_effort hint (e.g. "none", "high").
+    reasoning_effort: str | None = None
 
 
 @dataclass(frozen=True)
@@ -866,6 +869,8 @@ class OwnServerEndpoint:
     # Set when a request found another address set; cleared only by a check.
     address_changed: bool = False
     schema_version: str = OWN_SERVER_ENDPOINT_SCHEMA_VERSION
+    # Optional per-model metadata discovered from Hangar GET /v1/models.
+    model_metadata: dict[str, dict[str, object]] | None = None
 
 
 def own_server_profile_id(slot: str) -> str:
@@ -928,6 +933,11 @@ def validate_own_server_slot(slot_name: str, slot: OwnServerSlot) -> None:
             raise ValueError("invalid own server max_batch_size")
     elif batch is not None:
         raise ValueError("max_batch_size is embedding-only")
+    if slot.reasoning_effort is not None:
+        if slot_name == "embedding":
+            raise ValueError("reasoning_effort is not supported for embedding")
+        if type(slot.reasoning_effort) is not str or slot.reasoning_effort not in OWN_SERVER_REASONING_EFFORTS:
+            raise ValueError("invalid own server reasoning_effort")
 
 
 def own_server_batch_size(slot: OwnServerSlot) -> int:
@@ -1012,6 +1022,8 @@ def _own_server_slot_payload(slot: OwnServerSlot) -> dict[str, object]:
         # Absent unless set, so a stored text slot (and its policy digest)
         # reads back exactly as before PR 4.
         payload.pop("max_batch_size", None)
+    if payload.get("reasoning_effort") is None:
+        payload.pop("reasoning_effort", None)
     return payload
 
 
@@ -1020,7 +1032,7 @@ def own_server_endpoint_path() -> Path:
 
 
 def _endpoint_from_payload(payload: object) -> OwnServerEndpoint | None:
-    from .own_server_endpoint import OwnServerError, bounded_model_id, parse_base_url, sorted_addresses
+    from .own_server_endpoint import OwnServerError, _sanitize_model_metadata, bounded_model_id, parse_base_url, sorted_addresses
     if not isinstance(payload, dict) or set(payload) - set(OwnServerEndpoint.__dataclass_fields__):
         return None
     try:
@@ -1039,6 +1051,17 @@ def _endpoint_from_payload(payload: object) -> OwnServerEndpoint | None:
             or type(record.address_changed) is not bool or not isinstance(record.checked_at, str)
             or len(record.models) > 256 or any(bounded_model_id(model) != model for model in record.models)):
         return None
+    if record.model_metadata is not None:
+        if (not isinstance(record.model_metadata, dict) or len(record.model_metadata) > 256
+                or any(
+                    not isinstance(k, str)
+                    or k not in record.models
+                    or not isinstance(v, dict)
+                    or not v
+                    or v != _sanitize_model_metadata(v)
+                    for k, v in record.model_metadata.items()
+                )):
+            return None
     try:
         if not record.addresses or sorted_addresses(record.addresses) != record.addresses:
             return None
@@ -1145,6 +1168,8 @@ def _endpoint_payload(record: OwnServerEndpoint) -> dict[str, object]:
     payload = asdict(record)
     payload["addresses"] = list(record.addresses)
     payload["models"] = list(record.models)
+    if payload.get("model_metadata") is None:
+        payload.pop("model_metadata", None)
     return payload
 
 
@@ -1198,6 +1223,8 @@ def own_server_profile_for_slot(slot_name: str, slot: OwnServerSlot, setup: OwnS
         "endpoint_revision": endpoint.revision if endpoint is not None else None}
     if embedding:
         controls["max_batch_size"] = own_server_batch_size(slot)
+    elif slot.reasoning_effort is not None:
+        controls["reasoning_effort"] = slot.reasoning_effort
     if slot_name == "vision":
         controls["max_images_per_request"] = NEAR_TEE_VISION_MAX_IMAGES_PER_REQUEST
     keyed = setup.credential_fingerprint is not None

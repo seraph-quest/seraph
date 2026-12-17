@@ -18,6 +18,7 @@ import { useApprovals } from "../../hooks/useApprovals";
 import { useCockpitData } from "../../hooks/useCockpitData";
 import { useAttentionNavigation } from "../../hooks/useAttentionNavigation";
 import { useMoreMenuItems } from "../../hooks/useMoreMenuItems";
+import { useVoiceMode } from "../../hooks/useVoiceMode";
 import { useChatStore } from "../../stores/chatStore";
 import { useCoachDockStore } from "../../stores/coachDockStore";
 import { useQuestStore } from "../../stores/questStore";
@@ -57,7 +58,7 @@ import { CockpitMoreMenu } from "./CockpitMoreMenu";
 import { CockpitConversationDock, conversationWindowMeta } from "./CockpitConversationDock";
 import { OnboardingDock } from "./OnboardingDock";
 import { ExtensionStudioOverlay } from "./ExtensionStudioOverlay";
-import { Fold } from "../ui";
+import { Button, Fold } from "../ui";
 import { ConnectionsOverview } from "./ConnectionsOverview";
 import { useGoalsInlineHost } from "../quest/QuestPanel";
 import { openSettingsSection } from "../../lib/settingsNavigation";
@@ -252,6 +253,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
     [onSend, activeSection],
   );
   const commands = useCockpitCommands({ cockpitData, onSend: sendWithSectionContext, isAgentBusy, switchSession, setOperatorStatus });
+  const voiceMode = useVoiceMode();
   const {
     inputRef, composer, setComposer, feedbackState, doctorPlans, submitDisabled, appendOperatorFeed,
     rememberDoctorPlan, sendFeedback, handleSubmit, queueComposerDraft, dismissDesktopNotification,
@@ -1666,6 +1668,42 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
               : "Live link offline: messages use the direct chat fallback."
           }
           submitDisabled={submitDisabled}
+          voiceControls={
+            <div className="cockpit-voice-controls" role="group" aria-label="Voice controls">
+              <Button
+                type="button"
+                size="compact"
+                className={`cockpit-voice-btn cockpit-voice-btn--${voiceMode.voiceState}`}
+                onClick={voiceMode.toggleMic}
+                aria-label={
+                  voiceMode.voiceState === "listening"
+                    ? "Stop recording"
+                    : voiceMode.voiceState === "speaking" || voiceMode.voiceState === "thinking"
+                      ? "Interrupt Seraph"
+                      : "Speak to Seraph"
+                }
+                title={voiceMode.voiceError || undefined}
+              >
+                {voiceMode.voiceState === "listening"
+                  ? "Stop"
+                  : voiceMode.voiceState === "speaking" || voiceMode.voiceState === "thinking"
+                    ? "Interrupt"
+                    : voiceMode.voiceState === "transcribing"
+                      ? "STT…"
+                      : "Mic"}
+              </Button>
+              <Button
+                type="button"
+                size="compact"
+                className="cockpit-voice-speaker"
+                onClick={voiceMode.toggleSpeak}
+                aria-pressed={voiceMode.speakEnabled}
+                aria-label={voiceMode.speakEnabled ? "Mute spoken replies" : "Unmute spoken replies"}
+              >
+                {voiceMode.speakEnabled ? "Voice On" : "Muted"}
+              </Button>
+            </div>
+          }
         />
       </div>
 

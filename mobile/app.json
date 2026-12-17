@@ -11,7 +11,9 @@
       "bundleIdentifier": "quest.seraph.coach",
       "supportsTablet": false,
       "infoPlist": {
-        "ITSAppUsesNonExemptEncryption": false
+        "ITSAppUsesNonExemptEncryption": false,
+        "NSMicrophoneUsageDescription": "Seraph uses the microphone so you can talk to your assistant.",
+        "NSSpeechRecognitionUsageDescription": "Seraph uses on-device speech recognition for fast voice interaction."
       }
     },
     "updates": { "enabled": false },

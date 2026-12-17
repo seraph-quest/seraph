@@ -151,15 +151,16 @@ def _mounted_http_routes(app):
 def test_phone_scope_is_exactly_the_listed_mounted_coach_routes():
     from starlette.routing import Match
 
-    from src.auth.coach_phone import COACH_PHONE_ROUTES
+    from src.auth.coach_phone import COACH_PHONE_ROUTES, MOBILE_SERAPH_ROUTES, PHONE_ALLOWED_ROUTES
 
     app = serving_app()
     mounted = list(_mounted_http_routes(app))
     templates = {(method, route.path) for method, route in mounted}
-    # Every listed phone route is a real mounted Coach route: no phantom grants.
-    assert set(COACH_PHONE_ROUTES) <= templates
-    assert len(set(COACH_PHONE_ROUTES)) == len(COACH_PHONE_ROUTES)
+    # Every listed phone route is a real mounted Seraph/Coach route: no phantom grants.
+    assert set(PHONE_ALLOWED_ROUTES) <= templates
+    assert len(set(PHONE_ALLOWED_ROUTES)) == len(PHONE_ALLOWED_ROUTES)
     assert all(path.startswith("/api/coach/") for _, path in COACH_PHONE_ROUTES)
+    assert all(path.startswith(("/api/voice/", "/api/sessions")) for _, path in MOBILE_SERAPH_ROUTES)
     allowed = []
     for method, route in mounted:
         path = _sample_path(route.path)
@@ -172,7 +173,7 @@ def test_phone_scope_is_exactly_the_listed_mounted_coach_routes():
                 if candidate.matches(scope)[0] is Match.FULL
             )
             assert first is route, (method, path)
-    assert sorted(allowed) == sorted(COACH_PHONE_ROUTES)
+    assert sorted(allowed) == sorted(PHONE_ALLOWED_ROUTES)
     # Neither pairing management nor any other node, settings or Coach route is in scope.
     for method, path in (
         ("GET", "/api/nodes/pairings/coach-phone"),
@@ -183,12 +184,13 @@ def test_phone_scope_is_exactly_the_listed_mounted_coach_routes():
         ("GET", "/api/coach/journal/trash"),
         ("GET", "/api/coach/evidence"),
         ("POST", "/api/coach/journal/checkins/weekly/answer"),
+        ("DELETE", "/api/sessions/sample-1"),
     ):
         assert not coach_phone_route_allowed(method, path), (method, path)
 
 
 async def test_a_phone_pairing_is_refused_on_every_other_route(coach_owners, monkeypatch, tmp_path):
-    from src.auth.coach_phone import COACH_PHONE_ROUTES
+    from src.auth.coach_phone import PHONE_ALLOWED_ROUTES
 
     _tailnet_settings(monkeypatch, tmp_path)
     app = serving_app()
@@ -198,7 +200,7 @@ async def test_a_phone_pairing_is_refused_on_every_other_route(coach_owners, mon
         async with _phone(transport, pair) as phone:
             refused = 0
             for method, route in _mounted_http_routes(app):
-                if (method, route.path) in COACH_PHONE_ROUTES:
+                if (method, route.path) in PHONE_ALLOWED_ROUTES:
                     continue
                 response = await phone.request(method, _sample_path(route.path))
                 assert response.status_code == 403, (method, route.path, response.text)
@@ -207,6 +209,7 @@ async def test_a_phone_pairing_is_refused_on_every_other_route(coach_owners, mon
             assert refused > 100
             # The pairing still works for its own scope after the sweep.
             assert (await phone.get("/api/coach/journal/records")).status_code == 200
+            assert (await phone.get("/api/sessions")).status_code == 200
 
 
 async def test_phone_credential_is_not_a_session_or_a_daemon_credential(coach_owners, monkeypatch, tmp_path):

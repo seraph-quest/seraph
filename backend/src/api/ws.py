@@ -4,7 +4,7 @@ import json
 import uuid
 import logging
 from threading import Event
-from contextlib import aclosing, suppress
+from contextlib import aclosing, contextmanager, suppress
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from smolagents import ActionStep, ToolCall, FinalAnswerStep
@@ -64,6 +64,7 @@ from src.api.chat import (
 )
 from src.conversation.identity import ConversationIdentityError
 from src.auth.middleware import authenticate_websocket, is_auth_storage_busy
+from src.auth.coach_phone import CoachPhoneOperator, coach_phone_inference, require_current_coach_phone_owner
 from src.auth.service import (
     AuthFailure,
     auth_enabled,
@@ -219,6 +220,43 @@ async def watch_operator_session(
             with suppress(Exception):
                 await websocket.close(code=1011, reason="auth_state_unavailable")
             return
+
+
+async def watch_coach_phone_pairing(
+    websocket,
+    operator: CoachPhoneOperator,
+    revoked_event: asyncio.Event,
+    revocation_guard: Event,
+) -> None:
+    """Poll the paired iPhone authority independently of browser login expiry."""
+    poll_seconds = max(float(settings.operator_auth_revocation_poll_seconds), 0.25)
+    while True:
+        await get_clock().sleep(poll_seconds)
+        try:
+            async with get_session() as db:
+                await require_current_coach_phone_owner(db, operator)
+        except AuthFailure as exc:
+            revoked_event.set()
+            revocation_guard.set()
+            with suppress(Exception):
+                await websocket.close(code=4401, reason=exc.code)
+            return
+        except Exception:
+            logger.exception("WebSocket phone-pairing validation failed; closing fail-closed")
+            revoked_event.set()
+            revocation_guard.set()
+            with suppress(Exception):
+                await websocket.close(code=1011, reason="auth_state_unavailable")
+            return
+
+
+@contextmanager
+def _ws_inference_ctx(operator):
+    if isinstance(operator, CoachPhoneOperator):
+        with coach_phone_inference(operator):
+            yield
+    else:
+        yield
 
 
 async def _authorized_with_timeout(
@@ -597,7 +635,9 @@ async def websocket_chat(websocket: WebSocket):
     auth_session_id = operator.session_id if (auth_enabled() or local_no_login_active()) else None
 
     revocation_task = asyncio.create_task(
-        watch_operator_session(websocket, auth_session_id, auth_revoked, revocation_guard),
+        watch_coach_phone_pairing(websocket, operator, auth_revoked, revocation_guard)
+        if isinstance(operator, CoachPhoneOperator)
+        else watch_operator_session(websocket, auth_session_id, auth_revoked, revocation_guard),
         name=f"ws-auth-watch:{operator.session_id[:8]}",
     )
     _seq = 0
@@ -679,7 +719,20 @@ async def websocket_chat(websocket: WebSocket):
                 legacy_turn_held = False
             await _ensure_operator_active()
             raw = await websocket.receive_text()
-            if auth_session_id:
+            if isinstance(operator, CoachPhoneOperator):
+                try:
+                    async with get_session() as db:
+                        await require_current_coach_phone_owner(db, operator)
+                except AuthFailure:
+                    auth_revoked.set()
+                    revocation_guard.set()
+                    raise _OperatorSessionRevoked
+                except Exception:
+                    logger.exception("WebSocket phone-pairing refresh failed; closing fail-closed")
+                    auth_revoked.set()
+                    revocation_guard.set()
+                    raise _OperatorSessionRevoked
+            elif auth_session_id:
                 try:
                     operator = await authenticate_websocket_session(operator.session_id, touch=True)
                 except AuthFailure:
@@ -1123,6 +1176,7 @@ async def websocket_chat(websocket: WebSocket):
                     get_current_approval_mode(),
                     trust_principal=chat_principal,
                 )
+                direct_operator_token = set_runtime_operator(operator)
                 revocation_guard_token = set_revocation_guard(revocation_guard)
                 try:
                     if route_status_line := chat_runtime_status_text(await current_chat_route()):
@@ -1143,29 +1197,30 @@ async def websocket_chat(websocket: WebSocket):
                         # aclosing: a cancelled or disconnected turn closes the
                         # provider stream in this task, so a NEAR TEE stream
                         # still reads its billing back inside the lease.
-                        async with aclosing(stream_direct_local_chat(
-                            ws_msg.message,
-                            runtime_path=direct_runtime_path,
-                            is_onboarding=direct_is_onboarding,
-                            session_id=session.id,
-                            **({"ui_context": ws_msg.ui_context} if ws_msg.ui_context is not None else {}),
-                        )) as direct_stream:
-                            async for delta in direct_stream:
-                                streamed_parts.append(delta)
-                                safe_delta, emitted_safe_chars = await redact_secrets_for_streaming_snapshot(
-                                    "".join(streamed_parts),
-                                    emitted_safe_chars,
-                                )
-                                if safe_delta:
-                                    await websocket.send_text(
-                                        WSResponse(
-                                            type="delta",
-                                            content=safe_delta,
-                                            session_id=session.id,
-                                            **_ws_lineage_kwargs(session.id, operator, ingress),
-                                            seq=_next_seq(),
-                                        ).model_dump_json()
+                        with _ws_inference_ctx(operator):
+                            async with aclosing(stream_direct_local_chat(
+                                ws_msg.message,
+                                runtime_path=direct_runtime_path,
+                                is_onboarding=direct_is_onboarding,
+                                session_id=session.id,
+                                **({"ui_context": ws_msg.ui_context} if ws_msg.ui_context is not None else {}),
+                            )) as direct_stream:
+                                async for delta in direct_stream:
+                                    streamed_parts.append(delta)
+                                    safe_delta, emitted_safe_chars = await redact_secrets_for_streaming_snapshot(
+                                        "".join(streamed_parts),
+                                        emitted_safe_chars,
                                     )
+                                    if safe_delta:
+                                        await websocket.send_text(
+                                            WSResponse(
+                                                type="delta",
+                                                content=safe_delta,
+                                                session_id=session.id,
+                                                **_ws_lineage_kwargs(session.id, operator, ingress),
+                                                seq=_next_seq(),
+                                            ).model_dump_json()
+                                        )
                         return "".join(streamed_parts).strip()
 
                     try:
@@ -1321,6 +1376,7 @@ async def websocket_chat(websocket: WebSocket):
                     if revocation_guard_token is not None:
                         reset_revocation_guard(revocation_guard_token)
                         revocation_guard_token = None
+                    reset_runtime_operator(direct_operator_token)
                     reset_runtime_context(auth_tokens)
                     _finish_request(llm_request_id)
 
@@ -1403,13 +1459,17 @@ async def websocket_chat(websocket: WebSocket):
                     seq=_next_seq(),
                 ).model_dump_json()
             )
-            agent, is_onboarding, specialist_names = await _build_agent(
-                session.id,
-                ws_msg.message,
-                owner_principal_id=operator.principal.principal_id,
-                owner_session_id=operator.session_id,
-                trust_principal=chat_principal,
-            )
+            build_op_token = set_runtime_operator(operator)
+            try:
+                agent, is_onboarding, specialist_names = await _build_agent(
+                    session.id,
+                    ws_msg.message,
+                    owner_principal_id=operator.principal.principal_id,
+                    owner_session_id=operator.session_id,
+                    trust_principal=chat_principal,
+                )
+            finally:
+                reset_runtime_operator(build_op_token)
             if not is_onboarding:
                 append_ui_context_instructions(agent, ws_msg.ui_context)
             if active_cordis_turn is not None:
@@ -1461,7 +1521,8 @@ async def websocket_chat(websocket: WebSocket):
                             loop.call_soon_threadsafe(queue.put_nowait, (_DELTA, chunk))
 
                 stream_delta_token = set_own_server_stream_delta_callback(_emit_stream_delta)
-                run_ctx = contextvars.copy_context()
+                with _ws_inference_ctx(operator):
+                    run_ctx = contextvars.copy_context()
                 reset_own_server_stream_delta_callback(stream_delta_token)
                 reset_runtime_operator(operator_token)
                 reset_runtime_context(tokens)

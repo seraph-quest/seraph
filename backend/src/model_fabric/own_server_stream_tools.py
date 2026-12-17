@@ -4,11 +4,16 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from contextvars import ContextVar, Token
+from threading import Event
 
 from .own_server_endpoint import bounded_model_id
 
 _current_stream_delta_callback: ContextVar[Callable[[str], None] | None] = ContextVar(
     "own_server_stream_delta_callback",
+    default=None,
+)
+_current_stream_cancel_event: ContextVar[Event | None] = ContextVar(
+    "own_server_stream_cancel_event",
     default=None,
 )
 
@@ -24,6 +29,19 @@ def reset_own_server_stream_delta_callback(token: Token) -> None:
 
 def get_own_server_stream_delta_callback() -> Callable[[str], None] | None:
     return _current_stream_delta_callback.get()
+
+
+def set_own_server_stream_cancel_event(cancel_event: Event | None) -> Token:
+    """Bind a thread-safe cancellation event to abort an active own-server SSE stream on barge-in."""
+    return _current_stream_cancel_event.set(cancel_event)
+
+
+def reset_own_server_stream_cancel_event(token: Token) -> None:
+    _current_stream_cancel_event.reset(token)
+
+
+def get_own_server_stream_cancel_event() -> Event | None:
+    return _current_stream_cancel_event.get()
 
 
 _SIMPLE_ESCAPES = {

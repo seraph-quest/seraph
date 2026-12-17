@@ -356,8 +356,37 @@ async def authenticate_websocket(websocket) -> AuthenticatedOperator:
     """Authenticate a WebSocket before accepting it.
 
     WebSockets do not pass through Starlette's HTTP middleware stack, so the
-    handshake must enforce the same host/origin and session-cookie boundary.
+    handshake must enforce the same host/origin and session-cookie (or paired
+    Tailscale phone) boundary.
     """
+    if "x-seraph-coach-pairing" in websocket.headers:
+        from src.auth.coach_phone import (
+            authenticate_coach_phone,
+            coach_phone_ws_route_allowed,
+            is_coach_phone_ws_transport,
+        )
+
+        if not coach_phone_ws_route_allowed(websocket.url.path):
+            raise AuthFailure("coach_phone_scope_forbidden")
+        if (
+            not auth_enabled()
+            or "cookie" in websocket.headers
+            or "origin" in websocket.headers
+            or len(_header_values(websocket.headers, "x-seraph-coach-pairing")) != 1
+            or len(_header_values(websocket.headers, "authorization")) != 1
+            or validate_request_boundary(host=websocket.headers.get("host", ""), origin=None, method="GET") is not None
+            or not is_coach_phone_ws_transport(
+                scheme=websocket.url.scheme,
+                host=_hostname(websocket.headers.get("host", "")),
+                peer=websocket.client.host if websocket.client else None,
+            )
+        ):
+            raise AuthFailure("coach_phone_transport_denied")
+        scheme, _, credential = websocket.headers["authorization"].partition(" ")
+        if scheme != "Bearer":
+            raise AuthFailure("coach_phone_pairing_invalid")
+        return await authenticate_coach_phone(websocket.headers["x-seraph-coach-pairing"], credential)
+
     local = False
     if not auth_enabled():
         if test_bypass_enabled():
@@ -557,12 +586,13 @@ class OperatorAuthMiddleware(BaseHTTPMiddleware):
         path = request.url.path
         if not coach_phone_route_allowed(request.method, path):
             return _auth_failure_response(path, "coach_phone_scope_forbidden", status_code=403)
-        # Coach off (or not ready) fails closed before the pairing is even read:
-        # no phone request is authenticated, and none answers, without Coach.
-        try:
-            coach_seam.journal()
-        except CapabilityUnavailable as error:
-            return JSONResponse(blocked_body(error.block, authenticated=False), status_code=503)
+        # Coach off (or not ready) fails closed for Coach routes, while allowing
+        # paired phone requests to unified Seraph /api/voice/* and /api/sessions*.
+        if path.startswith("/api/coach/"):
+            try:
+                coach_seam.journal()
+            except CapabilityUnavailable as error:
+                return JSONResponse(blocked_body(error.block, authenticated=False), status_code=503)
         if (
             not auth_enabled()
             or "cookie" in request.headers

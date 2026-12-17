@@ -798,6 +798,25 @@
   flex-shrink: 0;
 }
 
+.cockpit-dock .cockpit-voice-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.cockpit-dock .cockpit-voice-btn,
+.cockpit-dock .cockpit-voice-speaker {
+  min-height: 42px;
+  white-space: nowrap;
+}
+
+.cockpit-dock .cockpit-voice-btn--listening,
+.cockpit-dock .cockpit-voice-btn--speaking {
+  border-color: var(--cockpit-accent, #5cd198);
+  color: var(--cockpit-accent, #5cd198);
+}
+
 .cockpit-dock .cockpit-composer .ui-field-help {
   margin-top: 2px;
 }

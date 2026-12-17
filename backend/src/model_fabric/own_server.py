@@ -330,12 +330,16 @@ async def own_server_transport(call: OwnServerCall) -> OwnServerOutcome:
 
 async def own_server_tool_stream_transport(call: OwnServerCall, *, on_delta=None) -> OwnServerOutcome:
     """Stream an own-server agent/direct completion, emitting live deltas and returning the assembled outcome."""
+    from contextlib import suppress
     from .near_tee import near_tee_finish_reason
     from .own_server_endpoint import own_server_http_client, stream_pinned_events
-    from .own_server_stream_tools import OwnServerToolStreamReader
+    from .own_server_stream_tools import OwnServerToolStreamReader, get_own_server_stream_cancel_event
 
     if not call.stream or call.body.get("stream") is not True:
         raise OwnServerError("own_server_stream_request_invalid")
+    cancel_event = get_own_server_stream_cancel_event()
+    if cancel_event is not None and cancel_event.is_set():
+        return OwnServerOutcome(text=None, failure_code="own_server_stream_cancelled", response_model=None, message=None)
     target = await _pinned(
         call.base,
         call.addresses,
@@ -349,23 +353,57 @@ async def own_server_tool_stream_transport(call: OwnServerCall, *, on_delta=None
     reader = OwnServerToolStreamReader(model, expect_tools=bool(call.tool_names), on_delta=on_delta)
     opened: list = []
     failure: str | None = None
-    async with own_server_http_client() as client:
-        async with aclosing(
-            stream_pinned_events(
-                client,
-                target,
-                "/chat/completions",
-                body=encoded,
-                key=call.key,
-                stream_deadline=stream_deadline,
-                cap=OWN_SERVER_STREAM_CAP,
-                on_open=opened.append,
-            )
-        ) as events:
-            async for event in events:
-                failure = reader.feed_event(event)
-                if failure is not None:
-                    break
+
+    async def _pump_stream() -> str | None:
+        async with own_server_http_client() as client:
+            async with aclosing(
+                stream_pinned_events(
+                    client,
+                    target,
+                    "/chat/completions",
+                    body=encoded,
+                    key=call.key,
+                    stream_deadline=stream_deadline,
+                    cap=OWN_SERVER_STREAM_CAP,
+                    on_open=opened.append,
+                )
+            ) as events:
+                async for event in events:
+                    if cancel_event is not None and cancel_event.is_set():
+                        return "own_server_stream_cancelled"
+                    err = reader.feed_event(event)
+                    if err is not None:
+                        return err
+                    if cancel_event is not None and cancel_event.is_set():
+                        return "own_server_stream_cancelled"
+        return None
+
+    if cancel_event is not None:
+        pump_task = asyncio.create_task(_pump_stream())
+
+        async def _watch_cancel():
+            while not cancel_event.is_set():
+                await asyncio.sleep(0.03)
+            pump_task.cancel()
+
+        watch_task = asyncio.create_task(_watch_cancel())
+        try:
+            failure = await pump_task
+        except asyncio.CancelledError:
+            if not cancel_event.is_set():
+                raise
+            failure = "own_server_stream_cancelled"
+        finally:
+            if not watch_task.done():
+                watch_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await watch_task
+            if not pump_task.done():
+                pump_task.cancel()
+                with suppress(asyncio.CancelledError, Exception):
+                    await pump_task
+    else:
+        failure = await _pump_stream()
     if failure is not None:
         return OwnServerOutcome(
             text=None,
@@ -436,9 +474,13 @@ async def own_server_stream_transport(call: OwnServerCall, state: OwnServerStrea
     reading ends the server stream at the next delta.
     """
     from .own_server_endpoint import own_server_http_client
+    from .own_server_stream_tools import get_own_server_stream_cancel_event
 
     if not call.stream or call.tool_names or call.body.get("stream") is not True:
         raise OwnServerError("own_server_stream_request_invalid")
+    cancel_event = get_own_server_stream_cancel_event()
+    if cancel_event is not None and cancel_event.is_set():
+        raise OwnServerError("own_server_stream_cancelled")
     target = await _pinned(call.base, call.addresses, call.endpoint_revision,
         deadline=min(call.context.deadline_at, get_clock().time() + call.inference_timeout_seconds))
     reader = _OwnServerStreamReader(str(call.body["model"]))
@@ -450,9 +492,12 @@ async def own_server_stream_transport(call: OwnServerCall, state: OwnServerStrea
             async with aclosing(_own_server_stream_deltas(client, target, body=call.body, key=call.key,
                     stream_seconds=stream_seconds, reader=reader, opened=opened)) as deltas:
                 async for text in deltas:
+                    if cancel_event is not None and cancel_event.is_set():
+                        failure = "own_server_stream_cancelled"
+                        break
                     state.delivered = True
                     yield text
-                    if state.stop_requested:
+                    if state.stop_requested or (cancel_event is not None and cancel_event.is_set()):
                         failure = "own_server_stream_cancelled"
                         break
         except OwnServerError as exc:

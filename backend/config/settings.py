@@ -265,6 +265,10 @@ class Settings(BaseSettings):
     resend_api_url: str = "https://api.resend.com/emails"
     resend_template_id: str = ""
 
+    # Local CPU-only Voice Sidecar (Phase 1 #1624)
+    voice_service_url: str = "http://127.0.0.1:7221"
+    voice_default_tts_voice: str = "af_heart"
+
     # Vault
     vault_encryption_key: str = ""  # Fernet key; auto-generates key file when empty
 

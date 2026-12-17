@@ -290,7 +290,7 @@ def _coerce_string_list(value: Any) -> list[str]:
 
 
 def _strip_json_fence(value: str) -> str:
-    text = value.strip()
+    text = re.sub(r"^\s*<think>.*?</think>\s*", "", value, flags=re.IGNORECASE | re.DOTALL).strip()
     if text.startswith("```"):
         lines = text.splitlines()
         if lines and lines[0].strip().startswith("```"):

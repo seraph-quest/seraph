@@ -145,3 +145,12 @@ def test_parse_screenshot_analysis_output_rejects_invalid_activity_type():
 
     with pytest.raises(ScreenshotAnalysisContractError, match="schema validation"):
         parse_screenshot_analysis_output(payload)
+
+
+def test_parse_screenshot_analysis_output_strips_leading_think_block():
+    import json
+
+    raw = "<think>\nAnalyzing the terminal window...\n</think>\n```json\n" + json.dumps(_valid_payload()) + "\n```"
+    analysis = parse_screenshot_analysis_output(raw)
+    assert analysis.summary == "The user is reviewing a Seraph pull request and watching CI finish."
+    assert analysis.activity_type == "reviewing"

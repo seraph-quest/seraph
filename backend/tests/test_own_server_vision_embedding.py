@@ -120,9 +120,11 @@ def test_profiles_and_test_bodies_are_per_slot():
     seen = own_server_test_body(vision, max_tokens=16, capability="vision")
     assert seen["messages"][0]["content"][0]["text"] == "Reply with the single word: ready"
     assert seen["messages"][0]["content"][1]["type"] == "image_url" and "response_format" not in seen
+    assert seen["reasoning_effort"] == "none"
     structured = own_server_test_body(vision, max_tokens=64, capability="structured_output")
     assert structured["response_format"]["type"] == "json_schema"
     assert structured["response_format"]["json_schema"]["strict"] is True
+    assert structured["reasoning_effort"] == "none"
 
 
 def test_embedding_vectors_record_the_model_and_check_shape():
@@ -584,3 +586,277 @@ async def test_own_server_reindex_never_names_near(client, model_fabric_workspac
             "own_server_memory_egress_destination_changed"):
         label = own_server_reason_label(code, base_url=BASE_URL)
         assert label and not _NEAR_WORDING.search(label), (code, label)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_db", ["file"], indirect=True)
+async def test_own_server_reasoning_effort_forwarding_and_validation(client, model_fabric_workspace,
+        keyless_openrouter, monkeypatch, tmp_path, isolated_broker):
+    server = SlotServer()
+    monkeypatch.setattr("tests.test_own_server_text_slot.OwnServer", lambda: server)
+    server, operator, payload = await _ready(client, monkeypatch)
+
+    # Embedding rejects reasoning_effort (422); invalid value rejects (422).
+    bad_embed = await client.put(
+        "/api/settings/model-fabric",
+        json={
+            "expected_policy_revision": payload["egress_revision"],
+            "own_server": {
+                "base_url": BASE_URL,
+                "slot_providers": {"embedding": "own_server"},
+                "slots": {"embedding": slot_payload(max_output_tokens=1, reasoning_effort="none")},
+            },
+        },
+    )
+    assert bad_embed.status_code == 422
+    assert bad_embed.json()["detail"] == "own_server_embedding_reasoning_unsupported"
+
+    bad_value = await client.put(
+        "/api/settings/model-fabric",
+        json={
+            "expected_policy_revision": payload["egress_revision"],
+            "own_server": {
+                "base_url": BASE_URL,
+                "slot_providers": {"text": "own_server"},
+                "slots": {"text": slot_payload(reasoning_effort="ultra")},
+            },
+        },
+    )
+    assert bad_value.status_code == 422
+
+    # Vision defaults reasoning_effort="none" when unset; text forwards explicit "high" cleanly.
+    saved = await client.put(
+        "/api/settings/model-fabric",
+        json={
+            "expected_policy_revision": payload["egress_revision"],
+            "own_server": {
+                "base_url": BASE_URL,
+                "slot_providers": {"text": "own_server", "vision": "own_server"},
+                "slots": {
+                    "text": slot_payload(max_input_tokens=524288, max_output_tokens=65536, reasoning_effort="high"),
+                    "vision": slot_payload(max_input_tokens=524288, max_output_tokens=65536),
+                },
+            },
+        },
+    )
+    assert saved.status_code == 200, saved.text
+    saved_json = saved.json()
+    assert saved_json["own_server"]["slots"]["text"]["reasoning_effort"] == "high"
+    assert saved_json["own_server"]["slots"]["vision"]["reasoning_effort"] is None
+
+    assert (await client.put("/api/settings/screen-analysis", json={"provider": "own_server"})).status_code == 200
+    shots = tmp_path / "shots"
+    await _upload(shots, monkeypatch, capture_id="cap-own-reason-1", color=(15, 25, 35))
+    assert (await _analyze(operator)).analyzed == 1
+    vision_body = json.loads(server.posts("/v1/chat/completions")[-1].content)
+    assert vision_body["reasoning_effort"] == "none"
+
+    from src.approval.runtime import reset_runtime_context
+    from tests.test_own_server_text_slot import _report
+
+    tokens = _bind(operator)
+    try:
+        before = len(server.posts("/v1/chat/completions"))
+        text_resp = await _report(operator)()
+        assert text_resp is not None
+        chat_body = json.loads(server.posts("/v1/chat/completions")[before].content)
+        assert chat_body["reasoning_effort"] == "high"
+    finally:
+        reset_runtime_context(tokens)
+
+    # Own-server test probe uses max_tokens=64 and reasoning_effort="none".
+    test_res = await _test(client, "text", "text")
+    assert test_res["outcome"] == "passed"
+    probe_body = json.loads(server.posts("/v1/chat/completions")[-1].content)
+    assert probe_body["max_tokens"] == 64
+    assert probe_body["reasoning_effort"] == "none"
+
+
+def test_parse_models_with_metadata_sanitizes_hangar_fields():
+    from src.model_fabric.own_server_endpoint import parse_models_with_metadata
+
+    raw = json.dumps({
+        "object": "list",
+        "data": [
+            {
+                "id": "qwen4-35b-a3b",
+                "status": "up",
+                "context_length": 524288,
+                "max_completion_tokens": 32768,
+                "capabilities": ["tools", "vision", "reasoning", "ignored_cap"],
+                "default_parameters": {
+                    "temperature": 1.0,
+                    "top_p": 0.95,
+                    "top_k": 20,
+                    "presence_penalty": 0.0,
+                    "bogus": 999,
+                },
+                "mode_parameters": {
+                    "non_thinking": {
+                        "temperature": 0.7,
+                        "top_p": 0.8,
+                        "presence_penalty": 1.5,
+                        "min_p": -1.0,  # out of range -> dropped
+                    }
+                },
+            },
+            {"id": "bad\x01id"},
+        ],
+    }).encode("utf-8")
+    models, dropped, metadata = parse_models_with_metadata(raw)
+    assert models == ("qwen4-35b-a3b",)
+    assert dropped == 1
+    assert metadata == {
+        "qwen4-35b-a3b": {
+            "context_length": 524288,
+            "max_completion_tokens": 32768,
+            "capabilities": ["tools", "vision", "reasoning"],
+            "status": "up",
+            "default_parameters": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "presence_penalty": 0.0},
+            "mode_parameters": {
+                "non_thinking": {"temperature": 0.7, "top_p": 0.8, "presence_penalty": 1.5}
+            },
+        }
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_db", ["file"], indirect=True)
+async def test_hangar_models_metadata_persisted_and_applied(
+    client, model_fabric_workspace, keyless_openrouter, monkeypatch, tmp_path, isolated_broker,
+):
+    from src.approval.runtime import reset_runtime_context
+    from tests.test_own_server_text_slot import _report
+
+    server = SlotServer()
+    server.models = [
+        {
+            "id": MODEL,
+            "status": "up",
+            "context_length": 524288,
+            "max_completion_tokens": 32768,
+            "capabilities": ["tools", "vision", "reasoning"],
+            "default_parameters": {"temperature": 1.0, "top_p": 0.95, "presence_penalty": 0.0},
+            "mode_parameters": {
+                "non_thinking": {"temperature": 0.7, "top_p": 0.8, "presence_penalty": 1.5},
+            },
+        }
+    ]
+    monkeypatch.setattr("tests.test_own_server_text_slot.OwnServer", lambda: server)
+    server, operator, payload = await _ready(client, monkeypatch)
+
+    # /check returns and persists Hangar metadata.
+    checked = await client.post(
+        "/api/settings/model-fabric/own-server/check",
+        json={"expected_policy_revision": payload["egress_revision"], "base_url": BASE_URL},
+    )
+    assert checked.status_code == 200, checked.text
+    check_meta = checked.json()["own_server_check"]["model_metadata"][MODEL]
+    assert check_meta["context_length"] == 524288
+    assert check_meta["max_completion_tokens"] == 32768
+    settings_json = (await client.get("/api/settings/model-fabric")).json()
+    assert settings_json["own_server"]["endpoint"]["model_metadata"][MODEL] == check_meta
+
+    # Text slot with reasoning_effort="high" and temperature=None applies default_parameters.
+    saved = await client.put(
+        "/api/settings/model-fabric",
+        json={
+            "expected_policy_revision": settings_json["egress_revision"],
+            "own_server": {
+                "base_url": BASE_URL,
+                "slot_providers": {"text": "own_server", "vision": "own_server"},
+                "slots": {
+                    "text": slot_payload(max_input_tokens=524288, max_output_tokens=32768, reasoning_effort="high"),
+                    "vision": slot_payload(max_input_tokens=524288, max_output_tokens=32768),
+                },
+            },
+        },
+    )
+    assert saved.status_code == 200, saved.text
+
+    tokens = _bind(operator)
+    try:
+        before = len(server.posts("/v1/chat/completions"))
+        await _report(operator)()
+        text_body = json.loads(server.posts("/v1/chat/completions")[before].content)
+        assert text_body["temperature"] == 1.0
+        assert text_body["top_p"] == 0.95
+        assert text_body["presence_penalty"] == 0.0
+    finally:
+        reset_runtime_context(tokens)
+
+    # Vision slot with reasoning_effort="none" and temperature=None uses mode_parameters.non_thinking.
+    assert (await client.put("/api/settings/screen-analysis", json={"provider": "own_server"})).status_code == 200
+    shots = tmp_path / "shots"
+    await _upload(shots, monkeypatch, capture_id="cap-hangar-meta-1", color=(20, 40, 60))
+    assert (await _analyze(operator)).analyzed == 1
+    vision_body = json.loads(server.posts("/v1/chat/completions")[-1].content)
+    assert vision_body["reasoning_effort"] == "none"
+    assert vision_body["temperature"] == 0.7
+    assert vision_body["top_p"] == 0.8
+    assert vision_body["presence_penalty"] == 1.5
+
+    # Explicit user temperature overrides default_parameters.temperature.
+    settings_after = (await client.get("/api/settings/model-fabric")).json()
+    resaved = await client.put(
+        "/api/settings/model-fabric",
+        json={
+            "expected_policy_revision": settings_after["egress_revision"],
+            "own_server": {
+                "base_url": BASE_URL,
+                "slot_providers": {"text": "own_server"},
+                "slots": {
+                    "text": slot_payload(
+                        max_input_tokens=524288,
+                        max_output_tokens=32768,
+                        temperature=0.2,
+                        reasoning_effort="high",
+                    ),
+                },
+            },
+        },
+    )
+    assert resaved.status_code == 200, resaved.text
+    tokens = _bind(operator)
+    try:
+        before = len(server.posts("/v1/chat/completions"))
+        await _report(operator)()
+        override_body = json.loads(server.posts("/v1/chat/completions")[before].content)
+        assert override_body["temperature"] == 0.2
+        assert override_body["top_p"] == 0.95
+    finally:
+        reset_runtime_context(tokens)
+
+
+def test_endpoint_from_payload_rejects_unsanitized_model_metadata():
+    from src.model_fabric.configuration import OWN_SERVER_ENDPOINT_SCHEMA_VERSION, _endpoint_from_payload
+
+    valid = {
+        "schema_version": OWN_SERVER_ENDPOINT_SCHEMA_VERSION,
+        "base_url": BASE_URL,
+        "scheme": "http",
+        "host": HOST,
+        "port": 18081,
+        "path": "/v1",
+        "addresses": [ADDRESS],
+        "checked_at": "2026-12-17T09:00:00+00:00",
+        "revision": 1,
+        "last_revision": 1,
+        "models": [MODEL],
+        "models_dropped": 0,
+        "address_changed": False,
+        "model_metadata": {MODEL: {"context_length": 524288, "default_parameters": {"temperature": 1.0}}},
+    }
+    assert _endpoint_from_payload(valid) is not None
+
+    bad_range = {
+        **valid,
+        "model_metadata": {MODEL: {"default_parameters": {"top_p": 999}}},
+    }
+    assert _endpoint_from_payload(bad_range) is None
+
+    bad_extra = {
+        **valid,
+        "model_metadata": {MODEL: {"context_length": 524288, "unexpected": "x"}},
+    }
+    assert _endpoint_from_payload(bad_extra) is None

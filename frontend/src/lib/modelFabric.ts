@@ -904,6 +904,8 @@ export function catalogBasisText(slot: NearTeeSlotStatus | null | undefined): st
 
 export type OwnServerSlotName = "text" | "vision" | "embedding";
 export type OwnServerProviderChoice = "near_tee" | "own_server";
+export type OwnServerReasoningEffort = "none" | "low" | "medium" | "high";
+export const OWN_SERVER_REASONING_EFFORTS: readonly OwnServerReasoningEffort[] = ["none", "low", "medium", "high"];
 export const OWN_SERVER_SLOTS: readonly OwnServerSlotName[] = ["text", "vision", "embedding"];
 /** Slots the backend can move to the operator's server today (`OWN_SERVER_IMPLEMENTED_SLOTS`). */
 export const OWN_SERVER_IMPLEMENTED_SLOTS: readonly OwnServerSlotName[] = ["text", "vision", "embedding"];
@@ -943,6 +945,8 @@ export interface OwnServerSlotStatus {
   test_required: boolean;
   /** Vision slot: how structured answers are asked for; null for the other slots. */
   structured_output: OwnServerStructuredOutput | null;
+  /** Optional OpenAI reasoning_effort hint for text/vision slots; null if unset. */
+  reasoning_effort?: OwnServerReasoningEffort | null;
 }
 
 export interface OwnServerSlotTest {
@@ -975,6 +979,17 @@ export interface OwnServerEmbeddingIndexStatus extends NearTeeEmbeddingIndexStat
   destination: OwnServerEmbeddingDestination | null;
 }
 
+export interface OwnServerModelMetadata {
+  context_length?: number;
+  max_completion_tokens?: number;
+  capabilities?: string[];
+  status?: "up" | "parked";
+  default_parameters?: Record<string, number>;
+  mode_parameters?: {
+    non_thinking?: Record<string, number>;
+  };
+}
+
 export interface OwnServerEndpointStatus {
   revision: number;
   checked_at: string;
@@ -982,6 +997,7 @@ export interface OwnServerEndpointStatus {
   models: string[];
   models_dropped: number;
   address_changed: boolean;
+  model_metadata?: Record<string, OwnServerModelMetadata>;
 }
 
 export interface OwnServerSetupStatus {
@@ -1015,6 +1031,7 @@ export interface OwnServerCheckResult {
   models_dropped: number;
   latency_ms: number;
   label: string | null;
+  model_metadata?: Record<string, OwnServerModelMetadata>;
 }
 
 /** `own_server_test` in the canary reply. */
@@ -1117,6 +1134,10 @@ function normalizeOwnServerSlot(value: unknown, name: OwnServerSlotName, baseUrl
     // Fail closed: an embedding slot without a readable answer needs a Test.
     test_required: name === "embedding" ? row.test_required !== false : row.test_required === true,
     structured_output: name === "vision" ? normalizeStructuredOutput(row.structured_output) : null,
+    reasoning_effort: typeof row.reasoning_effort === "string"
+      && OWN_SERVER_REASONING_EFFORTS.includes(row.reasoning_effort as OwnServerReasoningEffort)
+      ? (row.reasoning_effort as OwnServerReasoningEffort)
+      : null,
   };
 }
 
@@ -1161,15 +1182,74 @@ function normalizeOwnServerEmbeddingIndex(value: unknown, baseUrl: string | null
   return { ...base, provider: "own_server", destination };
 }
 
+const KNOWN_CAPABILITY_NAMES = new Set(["tools", "vision", "reasoning", "embedding"]);
+
+function normalizeSamplingDict(value: unknown): Record<string, number> | undefined {
+  const row = recordOf(value);
+  if (!row) return undefined;
+  const out: Record<string, number> = {};
+  const check = (key: string, low: number, high: number, minInc = true, intOnly = false) => {
+    const v = row[key];
+    if (typeof v !== "number" || !Number.isFinite(v)) return;
+    if (intOnly && !Number.isInteger(v)) return;
+    if ((minInc ? v < low : v <= low) || v > high) return;
+    out[key] = v;
+  };
+  check("temperature", 0, 2);
+  check("top_p", 0, 1, false);
+  check("top_k", 1, 1000, true, true);
+  check("min_p", 0, 1);
+  check("presence_penalty", -2, 2);
+  check("repetition_penalty", 0, 5, false);
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function normalizeModelMetadataMap(value: unknown): Record<string, OwnServerModelMetadata> | undefined {
+  const raw = recordOf(value);
+  if (!raw) return undefined;
+  const out: Record<string, OwnServerModelMetadata> = {};
+  let count = 0;
+  for (const [modelId, item] of Object.entries(raw)) {
+    if (count >= 256) break;
+    if (!boundedOwnServerModelId(modelId)) continue;
+    const row = recordOf(item);
+    if (!row) continue;
+    const entry: OwnServerModelMetadata = {};
+    if (safeInt(row.context_length, 1, OWN_SERVER_LIMITS.maxInputTokens)) entry.context_length = row.context_length;
+    if (safeInt(row.max_completion_tokens, 1, OWN_SERVER_LIMITS.maxOutputTokens)) {
+      entry.max_completion_tokens = row.max_completion_tokens;
+    }
+    if (Array.isArray(row.capabilities)) {
+      const caps = Array.from(
+        new Set(row.capabilities.filter((c): c is string => typeof c === "string" && KNOWN_CAPABILITY_NAMES.has(c))),
+      );
+      if (caps.length > 0) entry.capabilities = caps;
+    }
+    if (row.status === "up" || row.status === "parked") entry.status = row.status;
+    const defaults = normalizeSamplingDict(row.default_parameters);
+    if (defaults) entry.default_parameters = defaults;
+    const modeRow = recordOf(row.mode_parameters);
+    const nonThinking = modeRow ? normalizeSamplingDict(modeRow.non_thinking) : undefined;
+    if (nonThinking) entry.mode_parameters = { non_thinking: nonThinking };
+    if (Object.keys(entry).length > 0) {
+      out[modelId] = entry;
+      count += 1;
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 function normalizeOwnServerEndpoint(value: unknown): OwnServerEndpointStatus | null {
   const row = recordOf(value);
   if (!row || !safeInt(row.revision, 1, Number.MAX_SAFE_INTEGER) || typeof row.checked_at !== "string"
     || !Array.isArray(row.models) || typeof row.address_changed !== "boolean") return null;
+  const model_metadata = normalizeModelMetadataMap(row.model_metadata);
   return {
     revision: row.revision, checked_at: row.checked_at, addresses: stringArray(row.addresses),
     models: ownServerModels(row.models),
     models_dropped: safeInt(row.models_dropped, 0, Number.MAX_SAFE_INTEGER) ? row.models_dropped : 0,
     address_changed: row.address_changed,
+    ...(model_metadata ? { model_metadata } : {}),
   };
 }
 
@@ -1215,12 +1295,14 @@ export function normalizeOwnServerCheck(value: unknown): OwnServerCheckResult | 
   if (!row || row.outcome !== "passed" || typeof row.base_url !== "string"
     || !safeInt(row.endpoint_revision, 1, Number.MAX_SAFE_INTEGER) || !Array.isArray(row.models)
     || typeof row.saved !== "boolean") return null;
+  const model_metadata = normalizeModelMetadataMap(row.model_metadata);
   return {
     outcome: "passed", base_url: row.base_url, endpoint_revision: row.endpoint_revision,
     revision_changed: row.revision_changed === true, models: ownServerModels(row.models), saved: row.saved,
     models_dropped: safeInt(row.models_dropped, 0, Number.MAX_SAFE_INTEGER) ? row.models_dropped : 0,
     latency_ms: safeInt(row.latency_ms, 0, Number.MAX_SAFE_INTEGER) ? row.latency_ms : 0,
     label: honestOwnServerLabel(row.label, row.base_url),
+    ...(model_metadata ? { model_metadata } : {}),
   };
 }
 
@@ -1356,8 +1438,31 @@ export interface OwnServerSlotFields {
   max_output_tokens: number;
   timeout_seconds: number;
   temperature?: number | null;
+  /** Optional reasoning effort hint for text/vision slots. */
+  reasoning_effort?: OwnServerReasoningEffort | null;
   /** Embedding slot only. */
   max_batch_size?: number;
+}
+
+/** Parse exact integer or shorthand token count (`512K` -> 524288, `1M` -> 1048576). */
+export function parseTokenLimit(raw: string, max: number): number | null {
+  const match = /^\s*(\d+(?:\.\d+)?)\s*([km]?)\s*$/i.exec(raw);
+  if (!match) return null;
+  const base = Number(match[1]);
+  if (!Number.isFinite(base) || base <= 0) return null;
+  const suffix = match[2].toLowerCase();
+  if (suffix === "" && !Number.isInteger(base)) return null;
+  const multiplier = suffix === "m" ? 1_048_576 : suffix === "k" ? 1024 : 1;
+  const value = Math.round(base * multiplier);
+  return Number.isSafeInteger(value) && value >= 1 && value <= max ? value : null;
+}
+
+/** Format binary-round token counts cleanly (`524288` -> `512K`, `65536` -> `64K`). */
+export function formatTokenLimit(tokens: number): string {
+  if (!Number.isFinite(tokens) || tokens < 1) return "0";
+  if (tokens >= 1_048_576 && tokens % 1_048_576 === 0) return `${tokens / 1_048_576}M`;
+  if (tokens >= 1024 && tokens % 1024 === 0) return `${tokens / 1024}K`;
+  return String(tokens);
 }
 
 export interface OwnServerSaveOptions {
@@ -1399,6 +1504,7 @@ export function ownServerSavePayload({ revision, base_url, providers, text, slot
       max_input_tokens: fields.max_input_tokens, max_output_tokens: fields.max_output_tokens,
       timeout_seconds: fields.timeout_seconds,
       ...(fields.temperature != null ? { temperature: fields.temperature } : {}),
+      ...(fields.reasoning_effort ? { reasoning_effort: fields.reasoning_effort } : {}),
       data_egress_acknowledged: Boolean(fields.enabled && acknowledged === true),
     };
   }

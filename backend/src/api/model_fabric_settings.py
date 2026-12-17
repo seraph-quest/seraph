@@ -394,6 +394,8 @@ class OwnServerSlotInput(BaseModel):
     temperature: float | None = Field(default=None, ge=0, le=2, allow_inf_nan=False)
     # Embedding slot only (ADR-040 PR 4): inputs per /embeddings request.
     max_batch_size: int | None = Field(default=None, strict=True, ge=1, le=64)
+    # Optional OpenAI-compatible reasoning_effort for text/vision slots.
+    reasoning_effort: Literal["none", "low", "medium", "high"] | None = None
     # The explicit acknowledgement: this slot's data goes to the operator's
     # server as sent (plain HTTP or HTTPS, as the label says).
     data_egress_acknowledged: bool = Field(default=False, strict=True)
@@ -949,6 +951,8 @@ async def _put_own_server(body, persisted):
             raise HTTPException(status_code=422, detail="own_server_embedding_temperature_unsupported")
         if name != "embedding" and slot_input.max_batch_size is not None:
             raise HTTPException(status_code=422, detail="own_server_batch_size_embedding_only")
+        if name == "embedding" and slot_input.reasoning_effort is not None:
+            raise HTTPException(status_code=422, detail="own_server_embedding_reasoning_unsupported")
         prior_slot = slots.get(name)
         fields = slot_input.model_dump(exclude={"data_egress_acknowledged"})
         slots[name] = OwnServerSlot(**fields,
@@ -1556,7 +1560,7 @@ async def run_own_server_check(body: OwnServerCheckInput, request: Request):
     from src.model_fabric.configuration import (OwnServerEndpoint, capture_own_server_credential,
         own_server_last_revision, read_own_server_candidate, read_own_server_endpoint, write_own_server_endpoint)
     from src.model_fabric.effective_policy import configuration_mutation_lock
-    from src.model_fabric.own_server import check_own_server
+    from src.model_fabric.own_server import check_own_server_with_metadata
     from src.model_fabric.own_server_endpoint import OwnServerError, parse_base_url
     from src.model_fabric.retirement import own_server_reason_label
     if not _is_local_request(request):
@@ -1588,8 +1592,9 @@ async def run_own_server_check(body: OwnServerCheckInput, request: Request):
                 raise HTTPException(status_code=409, detail=str(exc) or "own_server_credential_unavailable") from None
         started = time.monotonic()
         try:
-            base, addresses, models, dropped = await check_own_server(base.base_url, key=key,
-                timeout=_OWN_SERVER_CHECK_TIMEOUT_SECONDS)
+            base, addresses, models, dropped, model_metadata = await check_own_server_with_metadata(
+                base.base_url, key=key, timeout=_OWN_SERVER_CHECK_TIMEOUT_SECONDS,
+            )
         except OwnServerError as exc:
             status = 422 if exc.code.startswith(("own_server_address", "own_server_url")) else 502
             raise HTTPException(status_code=status, detail={"code": exc.code,
@@ -1613,7 +1618,8 @@ async def run_own_server_check(body: OwnServerCheckInput, request: Request):
         endpoint_revision = prior.revision if same else last
         record = OwnServerEndpoint(base_url=base.base_url, scheme=base.scheme, host=base.host, port=base.port,
             path=base.path, addresses=addresses, checked_at=datetime.now(timezone.utc).isoformat(),
-            revision=endpoint_revision, models=models, models_dropped=dropped, last_revision=last)
+            revision=endpoint_revision, models=models, models_dropped=dropped, last_revision=last,
+            model_metadata=model_metadata or None)
         try:
             write_own_server_endpoint(record, candidate=candidate)
         except (OSError, ValueError) as exc:
@@ -1622,7 +1628,8 @@ async def run_own_server_check(body: OwnServerCheckInput, request: Request):
     payload["own_server_check"] = {"outcome": "passed", "base_url": base.base_url,
         "endpoint_revision": endpoint_revision, "revision_changed": not same, "models": list(models),
         "saved": not candidate,
-        "models_dropped": dropped, "latency_ms": latency_ms, "label": _own_server_label(base.base_url)}
+        "models_dropped": dropped, "latency_ms": latency_ms, "label": _own_server_label(base.base_url),
+        "model_metadata": model_metadata}
     return payload
 
 
@@ -1717,7 +1724,8 @@ async def _own_server_setup_status(configured, *, read_key: bool = True) -> dict
         "slot_providers": providers, "slots": slots,
         "endpoint": None if matching is None else {"revision": matching.revision, "checked_at": matching.checked_at,
             "addresses": list(matching.addresses), "models": list(matching.models),
-            "models_dropped": matching.models_dropped, "address_changed": matching.address_changed},
+            "models_dropped": matching.models_dropped, "address_changed": matching.address_changed,
+            "model_metadata": matching.model_metadata or {}},
         "cost_label": "No charge — this is your own server.",
         "check_endpoint": "/api/settings/model-fabric/own-server/check"}
 
@@ -2138,8 +2146,7 @@ async def run_model_fabric_canary(body: CapabilityCanaryRequest, request: Reques
         raise HTTPException(status_code=422, detail={"non_routable_reasons": static_reasons})
     if profile.provider_kind == "own_server":
         from src.model_fabric.own_server import own_server_test_body
-        payload = own_server_test_body(profile, max_tokens=64 if body.capability == "structured_output" else 16,
-            capability=body.capability)
+        payload = own_server_test_body(profile, max_tokens=64, capability=body.capability)
         fixture = {"json": payload, "digest_payload": payload, "output_tokens": payload.get("max_tokens", 1)}
     else:
         fixture = _canary_fixture(profile, body.capability, vision_structured=vision_structured,

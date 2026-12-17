@@ -211,6 +211,7 @@ async def prepare_own_server_call(
             if ModelCapability.STRUCTURED_OUTPUT.value not in capabilities:
                 raise OwnServerDenied("own_server_request_invalid")
             body["response_format"] = near_tee_response_format(response_format)
+        apply_own_server_text_options(body, slot=slot, record=record)
     except NearTeeDenied as denied:
         raise OwnServerDenied(_own_code(denied.code)) from None
     if stop:
@@ -433,7 +434,12 @@ def own_server_test_body(profile, *, max_tokens: int, capability: str = "text") 
     else:
         body = {"model": profile.model, "messages": [{"role": "user", "content": OWN_SERVER_TEST_PROMPT}],
             "max_tokens": tokens}
-    body.update({"temperature": float(0.0 if temperature is None else temperature), "n": 1, "stream": False})
+    body.update({
+        "temperature": float(0.0 if temperature is None else temperature),
+        "n": 1,
+        "stream": False,
+        "reasoning_effort": "none",
+    })
     return body
 
 
@@ -560,14 +566,14 @@ def record_own_server_test_result(profile, capability: str, *, passed: bool, obs
     record_own_server_test(key, entry)
 
 
-async def check_own_server(base_url: str, *, key: str | None, timeout: float = 30.0):
+async def check_own_server_with_metadata(base_url: str, *, key: str | None, timeout: float = 30.0):
     """"Check server": resolve, judge every address, read ``GET <base>/models``.
 
     No inference and no operator content; returns
-    ``(base, addresses, models, dropped)`` or raises ``OwnServerError``.
+    ``(base, addresses, models, dropped, model_metadata)`` or raises ``OwnServerError``.
     """
-    from .own_server_endpoint import (MODELS_RESPONSE_CAP, own_server_http_client, parse_base_url, parse_models,
-        pinned_target, read_pinned_response, resolve_addresses)
+    from .own_server_endpoint import (MODELS_RESPONSE_CAP, own_server_http_client, parse_base_url,
+        parse_models_with_metadata, pinned_target, read_pinned_response, resolve_addresses)
     base = parse_base_url(base_url)
     deadline = get_clock().time() + timeout
     addresses = await resolve_addresses(base, deadline=deadline)
@@ -578,8 +584,58 @@ async def check_own_server(base_url: str, *, key: str | None, timeout: float = 3
     async with own_server_http_client() as client:
         raw = await read_pinned_response(client, target, "/models", body=None, key=key, timeout=timeout,
             cap=MODELS_RESPONSE_CAP, method="GET")
-    models, dropped = parse_models(raw)
+    models, dropped, model_metadata = parse_models_with_metadata(raw)
+    return base, addresses, models, dropped, model_metadata
+
+
+async def check_own_server(base_url: str, *, key: str | None, timeout: float = 30.0):
+    """"Check server": resolve, judge every address, read ``GET <base>/models``."""
+    base, addresses, models, dropped, _ = await check_own_server_with_metadata(
+        base_url, key=key, timeout=timeout,
+    )
     return base, addresses, models, dropped
+
+
+def apply_own_server_sampling_defaults(
+    body: dict[str, object],
+    *,
+    slot,
+    record,
+    effective_reasoning_effort: str | None,
+) -> None:
+    """Apply Hangar ``GET /models`` recommended defaults without overriding explicit slot settings."""
+    from .own_server_endpoint import _sanitize_sampling_params
+
+    metadata_map = getattr(record, "model_metadata", None) if record is not None else None
+    if not isinstance(metadata_map, dict):
+        return
+    model_meta = metadata_map.get(getattr(slot, "model_id", ""))
+    if not isinstance(model_meta, dict):
+        return
+    defaults = _sanitize_sampling_params(model_meta.get("default_parameters"))
+    merged: dict[str, float | int] = dict(defaults)
+    if effective_reasoning_effort == "none":
+        mode_params = model_meta.get("mode_parameters")
+        if isinstance(mode_params, dict):
+            merged.update(_sanitize_sampling_params(mode_params.get("non_thinking")))
+    if getattr(slot, "temperature", None) is None and "temperature" in merged:
+        body["temperature"] = float(merged["temperature"])
+    for key in ("top_p", "presence_penalty"):
+        if key in merged:
+            body[key] = float(merged[key])
+
+
+def apply_own_server_text_options(body: dict[str, object], *, slot, record) -> None:
+    """Apply own-server reasoning_effort and Hangar sampling defaults to a text body."""
+    reasoning_effort = getattr(slot, "reasoning_effort", None)
+    if reasoning_effort is not None:
+        body["reasoning_effort"] = reasoning_effort
+    apply_own_server_sampling_defaults(
+        body,
+        slot=slot,
+        record=record,
+        effective_reasoning_effort=reasoning_effort,
+    )
 
 
 def own_server_chat_route_status(vlm_status: dict[str, object]) -> dict[str, object] | None:

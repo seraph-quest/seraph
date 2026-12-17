@@ -27,6 +27,7 @@ import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass
 import ipaddress
+import math
 import re
 from typing import Any
 from urllib.parse import urlsplit
@@ -467,13 +468,66 @@ def bounded_model_id(value: object) -> str | None:
     return value
 
 
-def parse_models(raw: bytes) -> tuple[tuple[str, ...], int]:
-    """``data[].id`` of a ``GET /models`` body: (listed ids, dropped count).
+_CAPABILITY_NAMES = frozenset({"tools", "vision", "reasoning", "embedding"})
+_SAMPLING_BOUNDS: dict[str, tuple[float, float, bool, bool]] = {
+    # key: (min, max, min_inclusive, int_only)
+    "temperature": (0.0, 2.0, True, False),
+    "top_p": (0.0, 1.0, False, False),
+    "top_k": (1.0, 1000.0, True, True),
+    "min_p": (0.0, 1.0, True, False),
+    "presence_penalty": (-2.0, 2.0, True, False),
+    "repetition_penalty": (0.0, 5.0, False, False),
+}
 
-    At most 256 ids of at most 256 printable ASCII characters without
-    whitespace are kept, in server order without duplicates; every other
-    entry is dropped and counted. Parked (not loaded) models are listed.
-    """
+
+def _sanitize_sampling_params(raw: object) -> dict[str, float | int]:
+    if not isinstance(raw, dict):
+        return {}
+    cleaned: dict[str, float | int] = {}
+    for key, (low, high, min_inc, int_only) in _SAMPLING_BOUNDS.items():
+        val = raw.get(key)
+        if type(val) is bool or type(val) not in (int, float) or not math.isfinite(val):
+            continue
+        if int_only and type(val) is not int:
+            continue
+        if (val < low if min_inc else val <= low) or val > high:
+            continue
+        cleaned[key] = int(val) if int_only else float(val)
+    return cleaned
+
+
+def _sanitize_model_metadata(entry: dict[object, object]) -> dict[str, Any]:
+    meta: dict[str, Any] = {}
+    ctx = entry.get("context_length") if entry.get("context_length") is not None else entry.get("max_model_len")
+    if type(ctx) is int and 1 <= ctx <= 2_097_152:
+        meta["context_length"] = ctx
+    out = entry.get("max_completion_tokens") if entry.get("max_completion_tokens") is not None else entry.get("max_output_tokens")
+    if type(out) is int and 1 <= out <= 131_072:
+        meta["max_completion_tokens"] = out
+    caps = entry.get("capabilities")
+    if isinstance(caps, list):
+        kept_caps: list[str] = []
+        for cap in caps:
+            if isinstance(cap, str) and cap in _CAPABILITY_NAMES and cap not in kept_caps:
+                kept_caps.append(cap)
+        if kept_caps:
+            meta["capabilities"] = kept_caps
+    status = entry.get("status")
+    if isinstance(status, str) and status in {"up", "parked"}:
+        meta["status"] = status
+    default_params = _sanitize_sampling_params(entry.get("default_parameters"))
+    if default_params:
+        meta["default_parameters"] = default_params
+    mode_params = entry.get("mode_parameters")
+    if isinstance(mode_params, dict):
+        non_thinking = _sanitize_sampling_params(mode_params.get("non_thinking"))
+        if non_thinking:
+            meta["mode_parameters"] = {"non_thinking": non_thinking}
+    return meta
+
+
+def parse_models_with_metadata(raw: bytes) -> tuple[tuple[str, ...], int, dict[str, dict[str, Any]]]:
+    """Parse ``GET /models`` returning ``(model_ids, dropped_count, model_metadata)``."""
     from .near_client import strict_json_object
     try:
         payload = strict_json_object(raw)
@@ -483,6 +537,7 @@ def parse_models(raw: bytes) -> tuple[tuple[str, ...], int]:
     if not isinstance(data, list):
         raise OwnServerError("own_server_models_invalid")
     listed: list[str] = []
+    metadata: dict[str, dict[str, Any]] = {}
     dropped = 0
     for entry in data:
         model = bounded_model_id(entry.get("id") if isinstance(entry, dict) else None)
@@ -490,4 +545,19 @@ def parse_models(raw: bytes) -> tuple[tuple[str, ...], int]:
             dropped += 1
             continue
         listed.append(model)
-    return tuple(listed), dropped
+        if isinstance(entry, dict):
+            model_meta = _sanitize_model_metadata(entry)
+            if model_meta:
+                metadata[model] = model_meta
+    return tuple(listed), dropped, metadata
+
+
+def parse_models(raw: bytes) -> tuple[tuple[str, ...], int]:
+    """``data[].id`` of a ``GET /models`` body: (listed ids, dropped count).
+
+    At most 256 ids of at most 256 printable ASCII characters without
+    whitespace are kept, in server order without duplicates; every other
+    entry is dropped and counted. Parked (not loaded) models are listed.
+    """
+    listed, dropped, _ = parse_models_with_metadata(raw)
+    return listed, dropped

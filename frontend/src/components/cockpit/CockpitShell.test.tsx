@@ -208,7 +208,10 @@ describe("cockpit shell (#1172)", () => {
     renderShell();
     const dock = await screen.findByTestId("cockpit-conversation-dock");
     expect(within(dock).getByText("Review the open approval first.")).toBeInTheDocument();
-    for (const section of ["inbox", "library", "reports", "goals"] as const) {
+    await act(async () => { fireEvent.click(screen.getByTestId("cockpit-section-reports")); });
+    expect(screen.getByTestId("cockpit-conversation-dock")).toBeInTheDocument();
+    await act(async () => { fireEvent.click(screen.getByTestId("cockpit-operator-console-toggle")); });
+    for (const section of ["inbox", "library", "goals"] as const) {
       await act(async () => { fireEvent.click(screen.getByTestId(`cockpit-section-${section}`)); });
       expect(screen.getByTestId("cockpit-conversation-dock")).toBeInTheDocument();
     }

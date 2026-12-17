@@ -85,8 +85,9 @@ async function searchPalette(query: string) {
 
 it("shows the Coach section with the NEAR refusal reason in plain language (#1474, #1475)", async () => {
   const nav = await renderCockpit();
-  const entry = await within(nav).findAllByRole("button", { name: "Coach" });
-  await act(async () => { fireEvent.click(entry[0]); });
+  await waitFor(() => expect(screen.getByRole("button", { name: /Route not reported/ })).toBeVisible());
+  const entry = within(nav).getByTestId("cockpit-section-journal");
+  await act(async () => { fireEvent.click(entry); });
   const pane = await screen.findByRole("region", { name: "Coach" });
   await act(async () => { fireEvent.click(await within(pane).findByRole("button", { name: "Open Coach in Chat" })); });
   const dock = await screen.findByTestId("cockpit-conversation-dock");
@@ -107,7 +108,8 @@ it("shows the Coach section with the NEAR refusal reason in plain language (#147
 
 it("lists Coach records in the cockpit's ⌘K search and opens the chosen one in the Coach section (#1475)", async () => {
   const nav = await renderCockpit();
-  await within(nav).findAllByRole("button", { name: "Coach" });
+  await waitFor(() => expect(screen.getByRole("button", { name: /Route not reported/ })).toBeVisible());
+  expect(within(nav).getByRole("button", { name: "Journal" })).toBeVisible();
   const palette = await searchPalette("evidence");
   expect(await within(palette).findByText("Ask for evidence first")).toBeVisible();
   expect(within(palette).getByText("Coach record")).toBeVisible();
@@ -139,12 +141,18 @@ it("with the coach off, has no Coach entry, section or palette rows and makes no
   // headline flips from "Not reported yet" to the applied receipt's route.
   await waitFor(() => expect(screen.getByRole("button", { name: /Route not reported/ })).toBeVisible());
   await waitFor(() => expect(useCockpitLayoutStore.getState().activeSection).toBe("home"));
-  expect(within(nav).getAllByRole("button", { name: "Home" }).length).toBeGreaterThan(0);
-  expect(within(nav).queryAllByRole("button", { name: "Coach" })).toEqual([]);
-  await act(async () => { fireEvent.click(within(nav).getByRole("button", { name: "More" })); });
-  expect(within(nav).getByRole("menuitem", { name: "Reports" })).toBeVisible();
-  expect(within(nav).queryByRole("menuitem", { name: "Coach" })).toBeNull();
+  expect(within(nav).getByRole("button", { name: "Today" })).toBeVisible();
+  expect(within(nav).getByRole("button", { name: "Journal" })).toBeVisible();
+  expect(within(nav).getByRole("button", { name: "Reports" })).toBeVisible();
+  expect(within(nav).queryAllByRole("button", { name: /Coach/i })).toEqual([]);
+  expect(within(nav).queryAllByRole("menuitem", { name: /Coach/i })).toEqual([]);
+  expect(within(nav).queryByText(/Coach/i)).toBeNull();
+  await act(async () => { fireEvent.click(within(nav).getByTestId("cockpit-operator-console-toggle")); });
+  expect(within(nav).getByRole("button", { name: "Inbox" })).toBeVisible();
+  expect(within(nav).queryAllByRole("button", { name: /Coach/i })).toEqual([]);
+  expect(within(nav).queryAllByRole("menuitem", { name: /Coach/i })).toEqual([]);
   expect(screen.queryByRole("region", { name: "Coach" })).toBeNull();
+  expect(screen.queryByText(/Coach/i)).toBeNull();
 
   const palette = await searchPalette("evidence");
   expect(within(palette).queryByText("Coach record")).toBeNull();
@@ -194,4 +202,29 @@ it("clears in-memory Coach dock state across unmount and re-login as another ope
       session_id: "root",
     };
   }
+});
+
+it("switches between Coach Journal and Memory Library via Journal subnav and auto-expands persisted operator sections (#1618)", async () => {
+  await renderCockpit();
+  const journalBtn = await screen.findByTestId("cockpit-section-journal");
+  await act(async () => { fireEvent.click(journalBtn); });
+
+  const subnav = await screen.findByTestId("cockpit-journal-subnav");
+  const coachTab = within(subnav).getByRole("button", { name: "Coach Journal" });
+  const libraryTab = within(subnav).getByRole("button", { name: "Memory Library" });
+  expect(coachTab).toHaveAttribute("aria-current", "page");
+  expect(libraryTab).not.toHaveAttribute("aria-current");
+
+  await act(async () => { fireEvent.click(libraryTab); });
+  expect(useCockpitLayoutStore.getState().activeSection).toBe("library");
+  expect(libraryTab).toHaveAttribute("aria-current", "page");
+
+  await act(async () => { fireEvent.click(coachTab); });
+  expect(useCockpitLayoutStore.getState().activeSection).toBe("coach");
+  expect(coachTab).toHaveAttribute("aria-current", "page");
+
+  useCockpitLayoutStore.setState({ activeSection: "work" });
+  await act(async () => { render(<CockpitView onSend={() => {}} />); });
+  const toggles = screen.getAllByTestId("cockpit-operator-console-toggle");
+  expect(toggles[toggles.length - 1]).toHaveAttribute("aria-expanded", "true");
 });

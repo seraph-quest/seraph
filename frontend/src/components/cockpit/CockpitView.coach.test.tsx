@@ -83,26 +83,21 @@ async function searchPalette(query: string) {
   return palette;
 }
 
-it("shows the Coach section with the NEAR refusal reason in plain language (#1474, #1475)", async () => {
+it("routes Coach actions into the single unified conversation dock without a second Coach chat mode (#1623)", async () => {
   const nav = await renderCockpit();
   await waitFor(() => expect(screen.getByRole("button", { name: /Route not reported/ })).toBeVisible());
   const entry = within(nav).getByTestId("cockpit-section-journal");
   await act(async () => { fireEvent.click(entry); });
   const pane = await screen.findByRole("region", { name: "Coach" });
+  expect(screen.queryByTestId("chat-mode-switch")).toBeNull();
+  expect(screen.queryByTestId("chat-mode-coach")).toBeNull();
   await act(async () => { fireEvent.click(await within(pane).findByRole("button", { name: "Open Coach in Chat" })); });
   const dock = await screen.findByTestId("cockpit-conversation-dock");
-  expect(await within(dock).findByText("The sealed model needs verification before Coach can send messages.")).toBeVisible();
-  expect(coachRequests().some(([url]) => String(url).includes("/api/coach/conversation/status"))).toBe(true);
-  // The refusal must actually block a message, not just show an idle button: the
-  // box is read-only, and with text typed and Enter pressed nothing is sent —
-  // Send stays disabled, the text is untouched and no /turns request is made.
-  const input = within(dock).getByRole("textbox", { name: "Message Coach" });
-  expect(input).toHaveAttribute("readonly");
-  fireEvent.change(input, { target: { value: "Help me decide." } });
-  expect(input).toHaveValue("Help me decide.");
-  await act(async () => { fireEvent.keyDown(input, { key: "Enter" }); });
-  expect(within(dock).getByRole("button", { name: "Send message" })).toBeDisabled();
-  expect(input).toHaveValue("Help me decide.");
+  expect(within(dock).queryByTestId("chat-mode-switch")).toBeNull();
+  expect(within(dock).queryByTestId("coach-dock-panel")).toBeNull();
+  expect(within(dock).queryByRole("textbox", { name: "Message Coach" })).toBeNull();
+  const input = within(dock).getByRole("textbox", { name: "Message Seraph" });
+  expect(input).toHaveValue("Let’s do a quick Coach check-in.");
   expect(coachRequests().some(([url]) => String(url).includes("/api/coach/conversation/turns"))).toBe(false);
 });
 
@@ -168,15 +163,8 @@ it("clears in-memory Coach dock state across unmount and re-login as another ope
   await waitFor(() => expect(useCoachDockStore.getState().ownerKey).toBe("operator:root"));
 
   await act(async () => {
-    useCoachDockStore.getState().openCoachThread("thread-op-a");
-    useCoachDockStore.getState().setLatestTurn({
-      thread_id: "thread-op-a",
-      message_id: "msg-a",
-      revision: 1,
-      mode: "reflect",
-      reply: "Private reply for operator A",
-      proposal: null,
-    });
+    useCoachDockStore.getState().queueCoachPrompt("Private cue for operator A");
+    useCoachDockStore.getState().bumpJournalVersion();
   });
 
   // Simulate OperatorAuthGate unmounting CockpitView on logout and remounting with Operator B
@@ -192,9 +180,9 @@ it("clears in-memory Coach dock state across unmount and re-login as another ope
     });
 
     await waitFor(() => expect(useCoachDockStore.getState().ownerKey).toBe("operator-b:root-b"));
-    expect(useCoachDockStore.getState().chatMode).toBe("assistant");
-    expect(useCoachDockStore.getState().activeThreadId).toBeNull();
-    expect(useCoachDockStore.getState().latestTurn).toBeNull();
+    expect(useCoachDockStore.getState().pendingPrompt).toBeNull();
+    expect(useCoachDockStore.getState().pendingPromptKey).toBe(0);
+    expect(useCoachDockStore.getState().journalVersion).toBe(0);
   } finally {
     context.session = {
       ...context.session,

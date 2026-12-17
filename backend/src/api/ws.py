@@ -12,7 +12,17 @@ from smolagents import ActionStep, ToolCall, FinalAnswerStep
 from config.settings import settings
 from src.approval.exceptions import ApprovalRequired
 from src.approval.repository import approval_repository
-from src.approval.runtime import get_current_approval_mode, reset_runtime_context, set_runtime_context
+from src.approval.runtime import (
+    get_current_approval_mode,
+    reset_runtime_context,
+    reset_runtime_operator,
+    set_runtime_context,
+    set_runtime_operator,
+)
+from src.model_fabric.own_server_stream_tools import (
+    reset_own_server_stream_delta_callback,
+    set_own_server_stream_delta_callback,
+)
 from src.auth.cancellation import RuntimeRevokedError, reset_revocation_guard, set_revocation_guard
 from src.agent.exceptions import ClarificationRequired
 from src.agent.direct_chat import (
@@ -93,6 +103,7 @@ router = APIRouter()
 
 
 _DONE = object()  # sentinel for queue completion
+_DELTA = object()  # sentinel for live streamed text delta
 _INTERRUPTED_TURN_MESSAGE = (
     "Response interrupted because the browser connection closed before Seraph could finish. "
     "Please send that turn again."
@@ -1441,13 +1452,26 @@ async def websocket_chat(websocket: WebSocket):
                 )
                 revocation_guard_token = set_revocation_guard(revocation_guard)
                 llm_request_token = set_current_llm_request_id(llm_request_id)
+                operator_token = set_runtime_operator(operator)
+                stream_closed = Event()
+
+                def _emit_stream_delta(chunk: str) -> None:
+                    if chunk and not auth_revoked.is_set() and not stream_closed.is_set():
+                        with suppress(RuntimeError):
+                            loop.call_soon_threadsafe(queue.put_nowait, (_DELTA, chunk))
+
+                stream_delta_token = set_own_server_stream_delta_callback(_emit_stream_delta)
                 run_ctx = contextvars.copy_context()
+                reset_own_server_stream_delta_callback(stream_delta_token)
+                reset_runtime_operator(operator_token)
                 reset_runtime_context(tokens)
                 reset_current_llm_request_id(llm_request_token)
                 loop.run_in_executor(None, run_ctx.run, _run_agent_to_queue, runner, ws_msg.message, queue, loop)
 
                 async def _drain_queue():
                     nonlocal step_num, final_result, tool_call_count
+                    agent_streamed_parts: list[str] = []
+                    agent_emitted_chars = 0
                     while True:
                         step = await queue.get()
                         if step is _DONE:
@@ -1455,9 +1479,32 @@ async def websocket_chat(websocket: WebSocket):
                         if isinstance(step, Exception):
                             raise step
 
+                        if isinstance(step, tuple) and len(step) == 2 and step[0] is _DELTA:
+                            agent_streamed_parts.append(str(step[1]))
+                            snapshot = "".join(agent_streamed_parts)
+                            if active_cordis_turn is not None:
+                                snapshot = active_cordis_turn.sensitive.scrub(snapshot)
+                            safe_delta, agent_emitted_chars = await redact_secrets_for_streaming_snapshot(
+                                snapshot,
+                                agent_emitted_chars,
+                            )
+                            if safe_delta:
+                                await websocket.send_text(
+                                    WSResponse(
+                                        type="delta",
+                                        content=safe_delta,
+                                        session_id=session.id,
+                                        **_ws_lineage_kwargs(session.id, operator, ingress),
+                                        seq=_next_seq(),
+                                    ).model_dump_json()
+                                )
+                            continue
+
                         if isinstance(step, ToolCall):
                             if step.name == "final_answer":
                                 continue
+                            agent_streamed_parts.clear()
+                            agent_emitted_chars = 0
                             tool_call_count += 1
                             step_num += 1
                             content = _format_tool_step(step.name, step.arguments, specialist_names)
@@ -1474,6 +1521,8 @@ async def websocket_chat(websocket: WebSocket):
 
                         elif isinstance(step, ActionStep):
                             if step.observations and not step.is_final_answer:
+                                agent_streamed_parts.clear()
+                                agent_emitted_chars = 0
                                 safe_observations = await redact_secrets_in_text(step.observations)
                                 step_num += 1
                                 await websocket.send_text(
@@ -1488,7 +1537,10 @@ async def websocket_chat(websocket: WebSocket):
                                 )
 
                         elif isinstance(step, FinalAnswerStep):
-                            final_result = await redact_secrets_in_text(str(step.output))
+                            raw_final = str(step.output)
+                            if active_cordis_turn is not None:
+                                raw_final = active_cordis_turn.sensitive.scrub(raw_final)
+                            final_result = await redact_secrets_in_text(raw_final, fail_closed=True)
 
                 drain_task = asyncio.create_task(
                     _drain_queue(),
@@ -1506,6 +1558,8 @@ async def websocket_chat(websocket: WebSocket):
                         with suppress(asyncio.CancelledError):
                             await drain_task
                     raise
+                finally:
+                    stream_closed.set()
 
             except _OperatorSessionRevoked:
                 active_turn_completed = True

@@ -20,7 +20,9 @@ from src.approval.runtime import (
     get_current_approval_mode,
     get_current_trust_principal,
     reset_runtime_context,
+    reset_runtime_operator,
     set_runtime_context,
+    set_runtime_operator,
 )
 from src.agent.exceptions import ClarificationRequired
 from config.settings import settings
@@ -1050,7 +1052,9 @@ async def chat(request: ChatRequest, http_request: HttpRequest):
                 trust_principal=chat_principal,
             )
             llm_request_token = set_current_llm_request_id(llm_request_id)
+            operator_token = set_runtime_operator(operator)
             run_ctx = contextvars.copy_context()
+            reset_runtime_operator(operator_token)
             reset_runtime_context(tokens)
             reset_current_llm_request_id(llm_request_token)
             try:

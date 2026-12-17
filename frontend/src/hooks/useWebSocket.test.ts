@@ -525,3 +525,78 @@ describe("chat refused because Cordis is not available", () => {
     expect(buildCordisUnavailableMessage(503, { detail: "busy" }, base)).toBeNull();
   });
 });
+
+describe("Coach journal refresh timing on WS turns (#1623)", () => {
+  it("defers journalVersion bump from pre-execution ToolCall until post-commit observation or final", async () => {
+    const instances: MockWebSocket[] = [];
+    class MockWebSocket {
+      static OPEN = 1;
+      static CLOSED = 3;
+      readyState = MockWebSocket.OPEN;
+      onopen: (() => void) | null = null;
+      onmessage: ((event: { data: string }) => void) | null = null;
+      onclose: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      constructor(_url: string) {
+        instances.push(this);
+      }
+      send() {}
+      close() {
+        this.readyState = MockWebSocket.CLOSED;
+      }
+    }
+
+    const { useChatStore } = await import("../stores/chatStore");
+    const { useCoachDockStore } = await import("../stores/coachDockStore");
+    const originalChat = useChatStore.getState();
+    useChatStore.setState({
+      sessionId: "sess-coach-refresh",
+      fetchProfile: vi.fn(async () => {}),
+      fetchToolRegistry: vi.fn(async () => {}),
+      restoreLastSession: vi.fn(async () => {}),
+      loadSessions: vi.fn(async () => {}),
+    });
+    useCoachDockStore.getState().reset();
+    vi.stubGlobal("WebSocket", MockWebSocket);
+
+    const { unmount } = renderHook(() => useWebSocket());
+    try {
+      const socket = instances[0];
+      expect(socket).toBeDefined();
+      await act(async () => {
+        socket.onopen?.();
+      });
+
+      const v0 = useCoachDockStore.getState().journalVersion;
+      await act(async () => {
+        socket.onmessage?.({
+          data: JSON.stringify({
+            type: "step",
+            content: "Calling tool: coach_save_pain({'what_happened': 'rushed'})",
+            session_id: "sess-coach-refresh",
+            step: 1,
+          }),
+        });
+      });
+      // ToolCall is yielded BEFORE execution — must NOT bump prematurely
+      expect(useCoachDockStore.getState().journalVersion).toBe(v0);
+
+      await act(async () => {
+        socket.onmessage?.({
+          data: JSON.stringify({
+            type: "step",
+            content: "Coach pain saved: 'rushed' (id=coach_abc, status=unreflected).",
+            session_id: "sess-coach-refresh",
+            step: 2,
+          }),
+        });
+      });
+      expect(useCoachDockStore.getState().journalVersion).toBe(v0 + 1);
+    } finally {
+      unmount();
+      useChatStore.setState(originalChat);
+      useCoachDockStore.getState().reset();
+      vi.unstubAllGlobals();
+    }
+  });
+});

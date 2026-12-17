@@ -219,25 +219,11 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
   const setActiveSection = useCockpitLayoutStore((s) => s.setActiveSection);
   const chatDockOpen = useCockpitLayoutStore((s) => s.chatDockOpen);
   const setChatDockOpen = useCockpitLayoutStore((s) => s.setChatDockOpen);
-  const chatMode = useCoachDockStore((s) => s.chatMode);
-  const setChatMode = useCoachDockStore((s) => s.setChatMode);
-  const coachDockThreadId = useCoachDockStore((s) => s.activeThreadId);
-  const coachDockCueKey = useCoachDockStore((s) => s.cue?.key ?? 0);
+  const pendingCoachPrompt = useCoachDockStore((s) => s.pendingPrompt);
+  const pendingCoachPromptKey = useCoachDockStore((s) => s.pendingPromptKey);
   useEffect(() => {
     useCoachDockStore.getState().bindOwner(attentionOwnerKey);
   }, [attentionOwnerKey]);
-  const prevCoachSignalRef = useRef({ chatMode, threadId: coachDockThreadId, cueKey: coachDockCueKey });
-  useEffect(() => {
-    const prev = prevCoachSignalRef.current;
-    prevCoachSignalRef.current = { chatMode, threadId: coachDockThreadId, cueKey: coachDockCueKey };
-    if (!coachAvailable) return;
-    const switchedToCoach = prev.chatMode !== "coach" && chatMode === "coach";
-    const openedThreadOrCue = chatMode === "coach"
-      && (prev.threadId !== coachDockThreadId || prev.cueKey !== coachDockCueKey);
-    if ((switchedToCoach || openedThreadOrCue) && !chatDockOpen) {
-      setChatDockOpen(true);
-    }
-  }, [chatDockOpen, chatMode, coachAvailable, coachDockCueKey, coachDockThreadId, setChatDockOpen]);
   const setGoalsInlineHost = useGoalsInlineHost((s) => s.setHost);
 
   const legacyWorkspaceVisible = advancedWorkspaceOpen
@@ -272,6 +258,18 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
     dismissAllDesktopNotifications, queueArtifactWorkflowDraft, activateStarterPack, openThread, queueThreadDraft,
     preflightCapability, bootstrapCapability,
   } = commands;
+
+  useEffect(() => {
+    if (!coachAvailable || pendingCoachPromptKey <= 0 || pendingCoachPrompt === null) return;
+    setChatDockOpen(true);
+    if (pendingCoachPrompt) {
+      queueComposerDraft(pendingCoachPrompt);
+    }
+    useCoachDockStore.getState().consumeCoachPrompt();
+    if (typeof window !== "undefined") {
+      window.requestAnimationFrame(() => inputRef.current?.focus());
+    }
+  }, [coachAvailable, inputRef, pendingCoachPrompt, pendingCoachPromptKey, queueComposerDraft, setChatDockOpen]);
 
   const handleSkipOnboarding = useCallback(async () => {
     if (!onSkipOnboarding) return;
@@ -1633,15 +1631,7 @@ export function CockpitView({ onSend, onSkipOnboarding }: CockpitViewProps) {
         <CockpitConversationDock
           open={chatDockOpen}
           onToggle={() => setChatDockOpen(!chatDockOpen)}
-          coachAvailable={coachAvailable}
-          chatMode={chatMode}
-          onChatModeChange={setChatMode}
           activeSection={activeSection}
-          onOpenCoachRecord={(recordId) => {
-            if (coach.selectCoachRecord(recordId)) {
-              selectCockpitSection("coach");
-            }
-          }}
           sessionTitle={activeSession?.title ?? "New chat"}
           sessions={sessions}
           currentSessionId={sessionId}

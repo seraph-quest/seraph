@@ -38,6 +38,14 @@ function Harness({ onSend, ...overrides }: Partial<CockpitConversationDockProps>
 }
 
 describe("CockpitConversationDock composer", () => {
+  it("renders only one unified composer with no mode switch or Coach dock", () => {
+    render(<Harness />);
+    expect(screen.queryByTestId("chat-mode-switch")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("chat-mode-coach")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("coach-dock-panel")).not.toBeInTheDocument();
+    expect(screen.getAllByRole("textbox")).toHaveLength(1);
+  });
+
   it("is a multi-line field: Enter sends, Shift+Enter does not", () => {
     const onSend = vi.fn();
     render(<Harness onSend={onSend} />);

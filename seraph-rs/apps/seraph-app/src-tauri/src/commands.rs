@@ -156,6 +156,7 @@ pub async fn save_desktop_config(
     state
         .stt_mode_code
         .store(stt_mode_to_code(validated.stt_mode), Ordering::Relaxed);
+    #[cfg(target_os = "macos")]
     let saved_hotkey = validated.hotkey.clone();
     *cfg_guard = validated;
     drop(cfg_guard);

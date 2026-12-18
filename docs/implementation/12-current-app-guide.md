@@ -9621,3 +9621,32 @@ disposable local Forgejo 15.0.9. Production Codeberg remains blocked.
 [ADR-021](./decisions/021-exact-forgejo-issue-title.md) accepts one ordinary-issue title edit through the real Forgejo v15.0.9 editor, using backend-only session secrets and an exact separately approved title. The bounded profile has actual signed local Forgejo, Chromium, canonical job and cockpit evidence; availability requires the installed reviewed program revision. Live Codeberg is mechanically blocked pending a separate reviewed account/site/version activation path. Providing a key cannot enable live execution. Provider title history and notifications remain; the provider offers no atomic revision CAS or idempotency key. A lost response stays Unknown, read-only observation never resubmits, and reversal requires a new exact approval. Configuration grants neither Goal budget nor mutation permission.
 
 In Settings → Accounts → Forgejo → Details, select an owned Vault credential and active Goal, explicitly grant read consent (it lasts until you revoke it, change the connection or log in again), and run the bounded backend session job. The title preview shows exact old/new titles and numeric repository/issue identity before a separate unchecked approval and one Save. Jobs retain their original deadlines and exact request identities across reload and restart. An exact historical retry returns the original receipt without another provider contact. A separate acknowledged GET-only recovery reports the observed title while retaining the original Unknown and reservation; equality cannot establish attribution. The live original Root may explicitly withdraw an accepted job with a protected never-started journal, zero attempts/fence and no lease, execution request, contacts, effects or output, even after provider READ revocation, credential rotation or an owned Goal correction. This SQL-only withdrawal grants no execution and cannot release a started Unknown job. Revocation invalidates usable session authority and current private reads, and clears the fetched output display. Every outcome records `no_learning`; local mechanism evidence makes no live-account or quality claim.
+
+### Ground-up `@seraph/pixel-ui` console and Tauri 2 desktop (`#1626`) {#pixel-ui-and-tauri-desktop}
+
+Under Epic [#1622](https://github.com/seraph-quest/seraph/issues/1622) Phase 3
+([#1626](https://github.com/seraph-quest/seraph/issues/1626)), the shared
+`packages/pixel-ui` (`@seraph/pixel-ui`) package renders both the web cockpit
+(`frontend/src/App.tsx` via `frontend/src/lib/pixelWebBridge.ts`, retiring
+`CockpitView.tsx`) and the Tauri 2 desktop application (`seraph-rs/apps/seraph-app`
+via `src/tauriBridge.ts`):
+
+- **Four views and compact HUD:** `Sanctum` (true single-chat stream, pending
+  approvals, tool-stream cards, push-to-talk + barge-in composer), `Quest Log`
+  (goals tree, guardian opportunities, and Coach check-in launcher targeting
+  Sanctum), `Codex` (canonical memory, fact proposals, and end-of-day reports),
+  `Armory` (MCP servers, `seraph.plugins.yaml`, progressive skills, native voice/
+  `vocabulary.json`, theme switch, and `SettingsPanel`), plus `FloatingHudView`
+  (`?mode=hud`).
+- **Native audio and macOS `NSPanel` bridge:** `seraph-rs/crates/seraph-core`
+  manages `DesktopConfig`, `VocabularyConfig`, PCM16 WAV framing/RMS calculation,
+  the `/ws/voice` Rust client, and embedded `seraph-daemon` / edge `mcp-bridge`
+  lifecycle. On macOS, `src-tauri/swift/SeraphMacBridge/` configures a pre-warmed
+  `[.nonactivatingPanel, .borderless]` `.statusBar` `.canJoinAllSpaces` `NSPanel`
+  with Carbon `HotkeyMonitor` (`Option+Space` default) and native `AVAudioEngine`
+  capture/playback (`WhisperKit` ANE CLI or on-device `SFSpeechRecognizer` with
+  `vocabulary.json`, falling back to `jupyter` CPU-only `/ws/voice`). On Linux,
+  `platform_linux.rs` uses `cpal` and `tauri-plugin-global-shortcut`. Status:
+  **Partial** (verified via TypeScript, Vitest, Rust workspace/clippy, and
+  offline preview checks; live `NSPanel` GUI latency and Linux desktop execution
+  remain operator-verified).

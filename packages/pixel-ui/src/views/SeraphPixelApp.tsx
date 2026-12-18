@@ -1,0 +1,150 @@
+import { useEffect, useMemo, useState } from "react";
+import { PIXEL_NAV_ICONS } from "../assets";
+import type { ChatSnapshot, SeraphHostBridge } from "../runtime/hostBridge";
+import {
+  BadgeTone,
+  ButtonVariant,
+  PixelIconName,
+  RpgView,
+  ThemeMode,
+} from "../types";
+import {
+  PixelBadge,
+  PixelButton,
+  PixelIcon,
+  PixelTabs,
+  type PixelTabItem,
+} from "../components/primitives";
+import { ArmoryView } from "./ArmoryView";
+import { CodexView } from "./CodexView";
+import { FloatingHudView } from "./FloatingHudView";
+import { QuestLogView } from "./QuestLogView";
+import { SanctumView } from "./SanctumView";
+
+export interface SeraphPixelAppProps {
+  bridge: SeraphHostBridge;
+  mode?: "console" | "hud";
+  initialView?: RpgView;
+}
+
+export function SeraphPixelApp({
+  bridge,
+  mode = "console",
+  initialView = RpgView.Sanctum,
+}: SeraphPixelAppProps) {
+  const [snapshot, setSnapshot] = useState<ChatSnapshot>(() => bridge.getSnapshot());
+  const [activeView, setActiveView] = useState<RpgView>(initialView);
+
+  useEffect(() => {
+    setSnapshot(bridge.getSnapshot());
+    return bridge.subscribe(() => {
+      setSnapshot(bridge.getSnapshot());
+    });
+  }, [bridge]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (mode === "hud" && event.key === "Escape") {
+        void bridge.hideHud?.();
+        return;
+      }
+      if (event.altKey) {
+        if (event.key === "1") setActiveView(RpgView.Sanctum);
+        else if (event.key === "2") setActiveView(RpgView.QuestLog);
+        else if (event.key === "3") setActiveView(RpgView.Codex);
+        else if (event.key === "4") setActiveView(RpgView.Armory);
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [bridge, mode]);
+
+  const tabs: ReadonlyArray<PixelTabItem<RpgView>> = useMemo(
+    () => [
+      {
+        id: RpgView.Sanctum,
+        label: "Sanctum",
+        icon: <img src={PIXEL_NAV_ICONS.sanctum} alt="" width={16} height={16} className="px-sprite" />,
+      },
+      {
+        id: RpgView.QuestLog,
+        label: "Quest Log",
+        icon: <img src={PIXEL_NAV_ICONS.questLog} alt="" width={16} height={16} className="px-sprite" />,
+      },
+      {
+        id: RpgView.Codex,
+        label: "Codex",
+        icon: <img src={PIXEL_NAV_ICONS.codex} alt="" width={16} height={16} className="px-sprite" />,
+      },
+      {
+        id: RpgView.Armory,
+        label: "Armory",
+        icon: <img src={PIXEL_NAV_ICONS.armory} alt="" width={16} height={16} className="px-sprite" />,
+      },
+    ],
+    [],
+  );
+
+  if (mode === "hud") {
+    return (
+      <div className="px-root px-root--hud">
+        <FloatingHudView bridge={bridge} snapshot={snapshot} />
+      </div>
+    );
+  }
+
+  const nextTheme = snapshot.theme === ThemeMode.Paper ? ThemeMode.Night : ThemeMode.Paper;
+
+  return (
+    <div className="px-root px-shell" data-testid="seraph-pixel-app">
+      <header className="px-topbar">
+        <div className="px-brand">
+          <span className="px-brand-wordmark">SERAPH</span>
+          <PixelBadge tone={snapshot.runtimeStatus.ready ? BadgeTone.Ready : BadgeTone.NeedsYou}>
+            {snapshot.runtimeStatus.label}
+          </PixelBadge>
+        </div>
+
+        <PixelTabs tabs={tabs} active={activeView} onSelect={setActiveView} />
+
+        <div className="px-topbar-actions">
+          <PixelButton
+            variant={ButtonVariant.Ghost}
+            onClick={() => bridge.setTheme(nextTheme)}
+          >
+            <span>{snapshot.theme === ThemeMode.Paper ? "Night" : "Paper"}</span>
+          </PixelButton>
+          {bridge.openSettings ? (
+            <PixelButton
+              variant={ButtonVariant.Secondary}
+              onClick={() => bridge.openSettings?.()}
+            >
+              <PixelIcon name={PixelIconName.Settings} />
+              <span>Settings</span>
+            </PixelButton>
+          ) : null}
+        </div>
+      </header>
+
+      <main className="px-main">
+        {activeView === RpgView.Sanctum ? (
+          <SanctumView bridge={bridge} snapshot={snapshot} />
+        ) : null}
+        {activeView === RpgView.QuestLog ? (
+          <QuestLogView
+            bridge={bridge}
+            onStartCheckInInSanctum={async (prompt) => {
+              setActiveView(RpgView.Sanctum);
+              await bridge.sendMessage(prompt);
+            }}
+          />
+        ) : null}
+        {activeView === RpgView.Codex ? <CodexView bridge={bridge} /> : null}
+        {activeView === RpgView.Armory ? (
+          <ArmoryView bridge={bridge} currentTheme={snapshot.theme} />
+        ) : null}
+      </main>
+    </div>
+  );
+}

@@ -1,0 +1,91 @@
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import App from "./App";
+import { useChatStore } from "./stores/chatStore";
+
+vi.mock("./hooks/useWebSocket", () => ({
+  useWebSocket: () => ({
+    sendMessage: vi.fn(async () => true),
+    skipOnboarding: vi.fn(async () => true),
+  }),
+  resolveWebSocketUrl: (url: string) => url,
+}));
+
+vi.mock("./hooks/useVoiceMode", () => ({
+  useVoiceMode: () => ({
+    voiceState: "idle",
+    speakEnabled: true,
+    voiceError: null,
+    micSupported: false,
+    isPlayingAudio: false,
+    toggleSpeak: vi.fn(),
+    toggleMic: vi.fn(),
+    bargeIn: vi.fn(),
+  }),
+}));
+
+vi.mock("./components/auth/OperatorAuthGate", () => ({
+  OperatorAuthGate: ({ children }: { children: React.ReactNode }) => <>{children}</>,
+  useOptionalOperatorAuth: () => null,
+  isLocalNoLoginSession: () => false,
+  LocalNoLoginBadge: () => null,
+}));
+
+vi.mock("./components/SettingsPanel", () => ({
+  SettingsPanel: () => {
+    const open = useChatStore((s) => s.settingsPanelOpen);
+    return open ? <div data-testid="mock-settings-panel">Settings Open</div> : null;
+  },
+}));
+
+describe("Consolidated Pixel-UI Web App", () => {
+  beforeEach(() => {
+    useChatStore.setState({
+      messages: [],
+      sessionId: null,
+      sessions: [],
+      connectionStatus: "connected",
+      isAgentBusy: false,
+      settingsPanelOpen: false,
+      themePreference: "dark",
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes("/api/sessions")) {
+          return new Response(JSON.stringify([]), { status: 200 });
+        }
+        return new Response(JSON.stringify({ ready: true }), { status: 200 });
+      }),
+    );
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    window.history.replaceState({}, "", "/");
+  });
+
+  it("renders @seraph/pixel-ui 4-view console with single chat and Settings trigger", async () => {
+    render(<App />);
+    expect(screen.getByTestId("seraph-pixel-app")).toBeInTheDocument();
+    expect(screen.getByTestId("sanctum-view")).toBeInTheDocument();
+    expect(screen.getAllByRole("textbox")).toHaveLength(1);
+
+    expect(screen.getByRole("tab", { name: /Sanctum/i })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /Quest Log/i })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /Codex/i })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /Armory/i })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /Settings/i }));
+    await waitFor(() => {
+      expect(screen.getByTestId("mock-settings-panel")).toBeInTheDocument();
+    });
+  });
+
+  it("renders FloatingHudView when ?mode=hud is set", () => {
+    window.history.replaceState({}, "", "/?mode=hud");
+    render(<App />);
+    expect(screen.getByTestId("floating-hud-view")).toBeInTheDocument();
+  });
+});

@@ -1,0 +1,311 @@
+/* Responsive 4-View RPG Console + Translucent Floating HUD Layout */
+
+.px-shell {
+  min-height: 100vh;
+  display: grid;
+  grid-template-rows: auto 1fr;
+  background-color: var(--px-bg-0);
+  color: var(--px-ink);
+}
+
+.px-topbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--px-space-3);
+  padding: var(--px-space-2) var(--px-space-4);
+  background-color: var(--px-bg-1);
+  border-bottom: 2px solid var(--px-line-strong);
+}
+
+.px-brand {
+  display: flex;
+  align-items: center;
+  gap: var(--px-space-3);
+}
+
+.px-brand-wordmark {
+  font-family: var(--px-font-display);
+  font-size: var(--px-text-lg);
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  font-weight: 800;
+  color: var(--px-gold);
+}
+
+.px-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--px-space-2);
+}
+
+.px-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  padding: 6px 12px;
+  border: 2px solid var(--px-line);
+  background-color: var(--px-bg-2);
+  color: var(--px-ink-2);
+  font-family: var(--px-font-display);
+  font-size: var(--px-text-xs);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.px-tab[aria-selected="true"] {
+  border-color: var(--px-gold);
+  color: var(--px-ink);
+  box-shadow: 2px 2px 0 var(--px-shadow);
+}
+
+.px-topbar-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--px-space-2);
+}
+
+.px-main {
+  padding: var(--px-space-4);
+  max-width: 1320px;
+  width: 100%;
+  margin: 0 auto;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: var(--px-space-4);
+}
+
+.px-sanctum-grid {
+  display: grid;
+  grid-template-columns: 280px 1fr;
+  gap: var(--px-space-4);
+  min-height: calc(100vh - 110px);
+}
+
+@media (max-width: 860px) {
+  .px-sanctum-grid {
+    grid-template-columns: 1fr;
+    min-height: auto;
+  }
+}
+
+.px-sidebar-stack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--px-space-3);
+}
+
+.px-companion-plaque {
+  padding: var(--px-space-3);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--px-space-2);
+  text-align: center;
+}
+
+.px-chat-column {
+  display: grid;
+  grid-template-rows: auto 1fr auto;
+  gap: var(--px-space-3);
+  min-height: 480px;
+}
+
+.px-chat-stream {
+  padding: var(--px-space-4);
+  overflow-y: auto;
+  max-height: 62vh;
+  display: flex;
+  flex-direction: column;
+  gap: var(--px-space-3);
+}
+
+.px-msg {
+  padding: var(--px-space-3);
+  border: 2px solid var(--px-line);
+  background-color: var(--px-bg-2);
+  display: flex;
+  flex-direction: column;
+  gap: var(--px-space-1);
+}
+
+.px-msg--user {
+  border-color: var(--px-accent);
+  align-self: flex-end;
+  max-width: 85%;
+}
+
+.px-msg--agent {
+  border-color: var(--px-gold);
+  align-self: flex-start;
+  max-width: 92%;
+}
+
+.px-msg--error {
+  border-color: var(--px-bad);
+}
+
+.px-msg-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--px-space-2);
+  color: var(--px-ink-3);
+}
+
+.px-msg-body {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: var(--px-text-md);
+  line-height: 1.55;
+}
+
+.px-tool-card {
+  border: 2px solid var(--px-line-strong);
+  background-color: var(--px-bg-0);
+  padding: var(--px-space-2) var(--px-space-3);
+}
+
+.px-tool-card-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--px-space-2);
+  cursor: pointer;
+}
+
+.px-composer {
+  padding: var(--px-space-3);
+  display: flex;
+  flex-direction: column;
+  gap: var(--px-space-2);
+}
+
+.px-composer-row {
+  display: flex;
+  align-items: stretch;
+  gap: var(--px-space-2);
+}
+
+.px-input,
+.px-select,
+.px-textarea {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 8px 10px;
+  border: 2px solid var(--px-line-strong);
+  background-color: var(--px-bg-0);
+  color: var(--px-ink);
+  font-family: var(--px-font-body);
+  font-size: var(--px-text-md);
+  line-height: 1.45;
+}
+
+.px-panel-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  gap: var(--px-space-4);
+}
+
+.px-card {
+  padding: var(--px-space-4);
+  display: flex;
+  flex-direction: column;
+  gap: var(--px-space-3);
+}
+
+.px-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--px-space-2);
+}
+
+.px-list-item {
+  padding: var(--px-space-2) var(--px-space-3);
+  border: 2px solid var(--px-line);
+  background-color: var(--px-bg-2);
+  display: flex;
+  flex-direction: column;
+  gap: var(--px-space-1);
+}
+
+.px-row-between {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--px-space-2);
+  flex-wrap: wrap;
+}
+
+.px-row-gap {
+  display: flex;
+  align-items: center;
+  gap: var(--px-space-2);
+  flex-wrap: wrap;
+}
+
+.px-muted {
+  color: var(--px-ink-2);
+  font-size: var(--px-text-sm);
+}
+
+/* Floating NSPanel HUD Mode */
+.px-hud-shell {
+  padding: var(--px-space-2);
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 100vh;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  background-color: transparent;
+}
+
+.px-hud-panel {
+  width: 100%;
+  max-width: 600px;
+  padding: var(--px-space-3);
+  display: flex;
+  flex-direction: column;
+  gap: var(--px-space-2);
+}
+
+.px-hud-stage {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: center;
+  gap: var(--px-space-3);
+}
+
+.px-hud-telemetry {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.px-hud-controls {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 6px;
+}
+
+.px-hud-response {
+  max-height: 160px;
+  overflow-y: auto;
+  padding: var(--px-space-2);
+  border: 2px solid var(--px-line);
+  background-color: var(--px-bg-0);
+  font-size: var(--px-text-sm);
+  line-height: 1.5;
+}

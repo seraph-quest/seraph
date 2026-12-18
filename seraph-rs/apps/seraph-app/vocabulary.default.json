@@ -1,0 +1,24 @@
+{
+  "terms": [
+    "Seraph",
+    "Hangar",
+    "Tailscale",
+    "Cordis",
+    "NSPanel",
+    "WhisperKit",
+    "Sanctum",
+    "Quest Log",
+    "Codex",
+    "Armory",
+    "seraph-mcp-host",
+    "qwen4-35b-a3b"
+  ],
+  "replacements": {
+    "sarah": "Seraph",
+    "saraf": "Seraph",
+    "seraf": "Seraph",
+    "hanger": "Hangar",
+    "tail scale": "Tailscale",
+    "cordes": "Cordis"
+  }
+}

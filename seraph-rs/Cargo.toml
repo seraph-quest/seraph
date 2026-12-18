@@ -4,6 +4,8 @@ members = [
     "crates/seraph-protocol",
     "crates/seraph-mcp-host",
     "crates/seraph-daemon",
+    "crates/seraph-core",
+    "apps/seraph-app/src-tauri",
 ]
 
 [workspace.package]

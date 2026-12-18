@@ -1,0 +1,273 @@
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
+import {
+  AudioOwnership,
+  CompanionState,
+  HostPlatform,
+  MessageKind,
+  RpgView,
+  SeraphPixelApp,
+  SttBackendMode,
+  ThemeMode,
+  type ChatSnapshot,
+  type SeraphHostBridge,
+} from "../index";
+
+function createMockBridge(overrides: Partial<SeraphHostBridge> = {}): {
+  bridge: SeraphHostBridge;
+  snapshot: ChatSnapshot;
+  sendMessage: ReturnType<typeof vi.fn>;
+  startVoiceInput: ReturnType<typeof vi.fn>;
+  stopVoiceInput: ReturnType<typeof vi.fn>;
+  bargeIn: ReturnType<typeof vi.fn>;
+  expandToConsole: ReturnType<typeof vi.fn>;
+} {
+  const sendMessage = vi.fn(async () => {});
+  const startVoiceInput = vi.fn(async () => {});
+  const stopVoiceInput = vi.fn(async () => {});
+  const bargeIn = vi.fn(async () => {});
+  const expandToConsole = vi.fn(async () => {});
+
+  const snapshot: ChatSnapshot = {
+    messages: [
+      {
+        id: "m1",
+        kind: MessageKind.User,
+        content: "Plan my sprint",
+        timestamp: 1_700_000_000_000,
+      },
+      {
+        id: "t1",
+        kind: MessageKind.Tool,
+        content: "Loaded 2 active goals",
+        timestamp: 1_700_000_001_000,
+        toolCard: {
+          id: "tc1",
+          toolName: "get_goals",
+          summary: "2 active quests",
+          status: "done",
+        },
+      },
+      {
+        id: "m2",
+        kind: MessageKind.Agent,
+        content: "Here is your focused sprint plan.",
+        timestamp: 1_700_000_002_000,
+      },
+    ],
+    sessions: [{ id: "s1", title: "Sprint Session", updated_at: "2026-12-18", last_message: null }],
+    sessionId: "s1",
+    connected: true,
+    busy: false,
+    runtimeStatus: { ready: true, label: "Hangar Ready" },
+    theme: ThemeMode.Night,
+    speakEnabled: true,
+    voiceState: CompanionState.Idle,
+    voiceRms: 0.25,
+    partialTranscript: "",
+    voiceError: null,
+  };
+
+  const apiFetch = vi.fn(async (path: string) => {
+    if (path.startsWith("/api/approvals/pending")) {
+      return new Response(
+        JSON.stringify([
+          {
+            id: "apr-1",
+            tool_name: "shell_execute",
+            risk_level: "medium",
+            summary: "Run cargo test",
+          },
+        ]),
+        { status: 200 },
+      );
+    }
+    if (path.startsWith("/api/approvals/apr-1/approve")) {
+      return new Response(JSON.stringify({ status: "approved" }), { status: 200 });
+    }
+    if (path.startsWith("/api/goals/tree")) {
+      return new Response(
+        JSON.stringify([
+          {
+            id: "g1",
+            title: "Ship Phase 3 Pixel UI",
+            level: "short_term",
+            domain: "work",
+            status: "active",
+            progress: 75,
+            children: [],
+          },
+        ]),
+        { status: 200 },
+      );
+    }
+    if (path.startsWith("/api/goals/dashboard")) {
+      return new Response(JSON.stringify({ active_count: 1, completed_count: 0 }), { status: 200 });
+    }
+    if (path.startsWith("/api/guardian/opportunities")) {
+      return new Response(JSON.stringify([]), { status: 200 });
+    }
+    if (path.startsWith("/api/coach/journal/rhythm")) {
+      return new Response(JSON.stringify({ paused: false, morning_checkin_time: "09:00" }), { status: 200 });
+    }
+    if (path.startsWith("/api/coach/journal/checkins/morning/focus")) {
+      return new Response(JSON.stringify({ headline: "Finish Tauri NSPanel HUD" }), { status: 200 });
+    }
+    if (path.startsWith("/api/memory/records")) {
+      return new Response(
+        JSON.stringify({
+          records: [{ id: "mem-1", kind: "fact", content: "Hangar runs qwen4-35b-a3b on jupyter", status: "active" }],
+        }),
+        { status: 200 },
+      );
+    }
+    if (path.startsWith("/api/memory/fact-proposals")) {
+      return new Response(
+        JSON.stringify([
+          {
+            id: "fp-1",
+            entity_name: "Seraph",
+            predicate: "hotkey",
+            value_text: "Option+Space",
+            revision: 1,
+            preview_digest: "abc",
+            status: "proposed",
+          },
+        ]),
+        { status: 200 },
+      );
+    }
+    if (path.startsWith("/api/coach/journal/records")) {
+      return new Response(JSON.stringify([]), { status: 200 });
+    }
+    if (path.startsWith("/api/reports/end-of-day")) {
+      return new Response(JSON.stringify({ items: [{ episode_id: "ep-1", title: "2026-12-17 EOD" }] }), { status: 200 });
+    }
+    if (path.startsWith("/api/mcp/servers")) {
+      return new Response(
+        JSON.stringify({ servers: { github: { enabled: true, connected: true, tool_count: 12 } } }),
+        { status: 200 },
+      );
+    }
+    if (path.startsWith("/api/mcp/plugins-config")) {
+      return new Response(
+        JSON.stringify({ exists: true, config: { plugins: [{ name: "linear", location: "hub", enabled: true }] } }),
+        { status: 200 },
+      );
+    }
+    if (path.startsWith("/api/skills")) {
+      return new Response(JSON.stringify([{ name: "coach", enabled: true, description: "Coach skill" }]), { status: 200 });
+    }
+    return new Response(JSON.stringify({}), { status: 200 });
+  });
+
+  const bridge: SeraphHostBridge = {
+    platform: HostPlatform.TauriMacos,
+    audioOwnership: AudioOwnership.Native,
+    apiFetch,
+    getSnapshot: () => snapshot,
+    subscribe: () => () => {},
+    sendMessage,
+    selectSession: vi.fn(async () => {}),
+    newSession: vi.fn(),
+    refreshRuntimeStatus: vi.fn(async () => {}),
+    setTheme: vi.fn(),
+    startVoiceInput,
+    stopVoiceInput,
+    bargeIn,
+    setSpeakEnabled: vi.fn(async () => {}),
+    expandToConsole,
+    hideHud: vi.fn(async () => {}),
+    getEdgeStatus: vi.fn(async () => ({
+      platform: HostPlatform.TauriMacos,
+      audioOwnership: AudioOwnership.Native,
+      sttMode: SttBackendMode.WhisperKitAne,
+      whisperkitAvailable: true,
+      appleSpeechAvailable: true,
+      edgePaired: true,
+      edgeDaemonRunning: true,
+      mcpBridgeRunning: true,
+      backendOrigin: "https://jupyter.tailc2cf6a.ts.net",
+      hotkey: "Option+Space",
+      lastHudPopMs: 4.2,
+    })),
+    getVocabulary: vi.fn(async () => ({ terms: ["Seraph", "Hangar"], replacements: {} })),
+    saveVocabulary: vi.fn(async (vocab) => vocab),
+    openSettings: vi.fn(),
+    ...overrides,
+  };
+
+  return { bridge, snapshot, sendMessage, startVoiceInput, stopVoiceInput, bargeIn, expandToConsole };
+}
+
+describe("SeraphPixelApp 4-view RPG console and Floating HUD", () => {
+  it("enforces true single chat in Sanctum without any Coach dual input or WebView getUserMedia", async () => {
+    const getUserMediaSpy = vi.fn();
+    Object.defineProperty(globalThis.navigator, "mediaDevices", {
+      configurable: true,
+      value: { getUserMedia: getUserMediaSpy },
+    });
+
+    const { bridge, sendMessage, startVoiceInput } = createMockBridge();
+    render(<SeraphPixelApp bridge={bridge} />);
+
+    expect(screen.getByTestId("sanctum-view")).toBeInTheDocument();
+    // Single chat invariant: exactly one message textbox in Sanctum.
+    const textboxes = screen.getAllByRole("textbox");
+    expect(textboxes).toHaveLength(1);
+    expect(screen.getByTestId("tool-stream-card")).toHaveTextContent("[get_goals] 2 active quests");
+
+    await waitFor(() => {
+      expect(screen.getByTestId("pending-approvals-bar")).toHaveTextContent("shell_execute");
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Push to Talk" }));
+    expect(startVoiceInput).toHaveBeenCalledTimes(1);
+    expect(getUserMediaSpy).not.toHaveBeenCalled();
+
+    fireEvent.change(textboxes[0], { target: { value: "Check my goals" } });
+    fireEvent.submit(textboxes[0].closest("form")!);
+    await waitFor(() => {
+      expect(sendMessage).toHaveBeenCalledWith("Check my goals");
+    });
+  });
+
+  it("navigates across Quest Log, Codex, and Armory views and starts check-in in Sanctum", async () => {
+    const { bridge, sendMessage } = createMockBridge();
+    render(<SeraphPixelApp bridge={bridge} initialView={RpgView.QuestLog} />);
+
+    await waitFor(() => {
+      expect(screen.getByText("Ship Phase 3 Pixel UI")).toBeInTheDocument();
+    });
+    expect(screen.getByText("Finish Tauri NSPanel HUD")).toBeInTheDocument();
+
+    // Clicking Start Check-In routes to Sanctum single chat rather than opening a second input.
+    fireEvent.click(screen.getByRole("button", { name: /Start Check-In in Sanctum/i }));
+    await waitFor(() => {
+      expect(screen.getByTestId("sanctum-view")).toBeInTheDocument();
+    });
+    expect(sendMessage).toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("tab", { name: /Codex/i }));
+    await waitFor(() => {
+      expect(screen.getByText("Hangar runs qwen4-35b-a3b on jupyter")).toBeInTheDocument();
+    });
+    expect(screen.getByText("Option+Space")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("tab", { name: /Armory/i }));
+    await waitFor(() => {
+      expect(screen.getByText("linear")).toBeInTheDocument();
+    });
+    expect(screen.getByTestId("native-edge-panel")).toHaveTextContent("Last HUD pop: 4.2ms");
+  });
+
+  it("renders FloatingHudView with compact controls and Expand to Full RPG Console", () => {
+    const { bridge, expandToConsole } = createMockBridge();
+    render(<SeraphPixelApp bridge={bridge} mode="hud" />);
+
+    expect(screen.getByTestId("floating-hud-view")).toBeInTheDocument();
+    expect(screen.getByText("Here is your focused sprint plan.")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /Expand to Full RPG Console/i }));
+    expect(expandToConsole).toHaveBeenCalledTimes(1);
+  });
+});

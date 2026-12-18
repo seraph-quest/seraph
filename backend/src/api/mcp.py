@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from urllib.parse import urlparse
 
@@ -156,6 +157,11 @@ async def reload_mcp_host(request: Request):
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"seraph-mcp-host reload failed: {exc}") from exc
     servers = mcp_manager.apply_mcp_host_snapshot(client, raw_servers, raw_tools)
+    try:
+        from src.memory.mcp_provider import sync_mcp_memory_providers
+        sync_mcp_memory_providers(client)
+    except Exception:
+        logging.getLogger(__name__).warning("Failed syncing MCP memory providers after reload", exc_info=True)
     return {"reloaded": True, "servers": servers}
 
 

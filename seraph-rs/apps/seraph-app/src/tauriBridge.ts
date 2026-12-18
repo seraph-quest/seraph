@@ -38,6 +38,9 @@ interface DesktopStatusPayload {
   hotkey: string;
   last_hud_pop_ms: number | null;
   auto_speak: boolean;
+  tts_voice: string;
+  tts_speed: number;
+  voice_language: string;
 }
 
 function parsePlatform(raw: string): HostPlatform {
@@ -97,6 +100,13 @@ function readSavedTheme(): ThemeMode {
   return ThemeMode.Paper;
 }
 
+function makeClientMsgId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `msg-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
 export function createTauriHostBridge(): {
   bridge: SeraphHostBridge;
   dispose: () => void;
@@ -105,7 +115,7 @@ export function createTauriHostBridge(): {
   const navListeners = new Set<(view: RpgView) => void>();
   const actionButtonListeners = new Set<() => void>();
   let streamingId: string | null = null;
-  let lastLocalSentText: string | null = null;
+  const localClientMsgIds = new Set<string>();
   let refreshInFlight: Promise<void> | null = null;
   let refreshPending = false;
   let unlistenFns: Array<() => void> = [];
@@ -130,6 +140,52 @@ export function createTauriHostBridge(): {
     partialTranscript: "",
     voiceError: null,
     vpnStatus: null,
+    ttsVoice: "af_heart",
+    ttsSpeed: 1.0,
+    voiceLanguage: "auto",
+  };
+
+  const trackLocalClientMsgId = (id: string) => {
+    localClientMsgIds.add(id);
+    if (localClientMsgIds.size > 64) {
+      const oldest = localClientMsgIds.values().next().value;
+      if (oldest) localClientMsgIds.delete(oldest);
+    }
+  };
+
+  const mapEdgeStatus = (status: DesktopStatusPayload): EdgeRuntimeStatus => ({
+    platform: parsePlatform(status.platform),
+    audioOwnership: AudioOwnership.Native,
+    sttMode: parseSttMode(status.stt_mode),
+    whisperkitAvailable: status.whisperkit_available,
+    appleSpeechAvailable: status.apple_speech_available,
+    edgePaired: status.edge_paired,
+    edgeDaemonRunning: status.edge_daemon_running,
+    mcpBridgeRunning: status.mcp_bridge_running,
+    backendOrigin: status.backend_origin,
+    hotkey: status.hotkey,
+    lastHudPopMs: status.last_hud_pop_ms,
+    ttsVoice: status.tts_voice,
+    ttsSpeed: status.tts_speed,
+    voiceLanguage: status.voice_language,
+  });
+
+  const voicePatchFromStatus = (status: DesktopStatusPayload | null): Partial<ChatSnapshot> => {
+    if (!status) return {};
+    const patch: Partial<ChatSnapshot> = {};
+    if (typeof status.tts_voice === "string" && status.tts_voice && status.tts_voice !== state.ttsVoice) {
+      patch.ttsVoice = status.tts_voice;
+    }
+    if (typeof status.tts_speed === "number" && Number.isFinite(status.tts_speed) && status.tts_speed !== state.ttsSpeed) {
+      patch.ttsSpeed = status.tts_speed;
+    }
+    if (typeof status.voice_language === "string" && status.voice_language && status.voice_language !== state.voiceLanguage) {
+      patch.voiceLanguage = status.voice_language;
+    }
+    if (typeof status.auto_speak === "boolean" && status.auto_speak !== state.speakEnabled) {
+      patch.speakEnabled = status.auto_speak;
+    }
+    return patch;
   };
 
   const emit = () => {
@@ -246,19 +302,48 @@ export function createTauriHostBridge(): {
     }
   };
 
+  const loadSessionMessages = async (sessionId: string) => {
+    const resp = await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}/messages?limit=100`);
+    if (!resp.ok || disposed) return;
+    const rows = (await resp.json()) as Array<{ id?: string; role?: string; content?: string; created_at?: string }>;
+    if (disposed) return;
+    const mapped: PixelMessage[] = Array.isArray(rows)
+      ? rows.map((row, idx) => {
+          let kind = MessageKind.Agent;
+          if (row.role === "user") kind = MessageKind.User;
+          else if (row.role === "tool") kind = MessageKind.Tool;
+          else if (row.role === "error") kind = MessageKind.Error;
+          return {
+            id: row.id || `hist-${idx}`,
+            kind,
+            content: row.content || "",
+            timestamp: row.created_at ? Date.parse(row.created_at) : Date.now(),
+            sessionId,
+          };
+        })
+      : [];
+    streamingId = null;
+    updateState({ sessionId, messages: mapped });
+  };
+
   const runSingleRuntimeRefresh = async (): Promise<void> => {
+    if (disposed) return;
     try {
       const [status, pairing] = await Promise.all([
         invoke<DesktopStatusPayload>("get_desktop_status").catch(() => null),
         invoke<MobilePairingSummary>("get_mobile_pairing_status").catch(() => null),
       ]);
+      if (disposed) return;
+      const voicePatch = voicePatchFromStatus(status);
       const platform = status ? parsePlatform(status.platform) : HostPlatform.Web;
 
       if (pairing?.configured) {
         const resp = await apiFetch("/api/voice/status");
+        if (disposed) return;
         if (!resp.ok) {
           const authError = resp.status === 401 || resp.status === 403;
           updateState({
+            ...voicePatch,
             connected: false,
             runtimeStatus: {
               ready: false,
@@ -271,6 +356,7 @@ export function createTauriHostBridge(): {
           return;
         }
         updateState({
+          ...voicePatch,
           connected: true,
           runtimeStatus: {
             ready: true,
@@ -283,6 +369,7 @@ export function createTauriHostBridge(): {
 
       if (platform === HostPlatform.TauriIos) {
         updateState({
+          ...voicePatch,
           connected: false,
           runtimeStatus: {
             ready: false,
@@ -294,9 +381,11 @@ export function createTauriHostBridge(): {
       }
 
       const resp = await apiFetch("/api/runtime/status");
+      if (disposed) return;
       if (!resp.ok) {
         const authRequired = resp.status === 401 || resp.status === 403;
         updateState({
+          ...voicePatch,
           connected: false,
           runtimeStatus: {
             ready: false,
@@ -321,11 +410,13 @@ export function createTauriHostBridge(): {
         chat_runtime?: { loop?: string };
         management_only?: { active?: boolean };
       };
+      if (disposed) return;
       const eff = data.effective_runtime;
       const managementOnly = data.management_only?.active === true;
       const chatBlocked = data.chat_runtime?.loop === "blocked";
       const ready = eff?.inference_ready === true && !managementOnly && !chatBlocked;
       updateState({
+        ...voicePatch,
         connected: true,
         runtimeStatus: {
           ready,
@@ -334,6 +425,7 @@ export function createTauriHostBridge(): {
         },
       });
     } catch {
+      if (disposed) return;
       updateState({
         connected: false,
         runtimeStatus: { ready: false, label: "Backend Offline" },
@@ -342,6 +434,7 @@ export function createTauriHostBridge(): {
   };
 
   const refreshRuntimeStatus = async () => {
+    if (disposed) return;
     if (refreshInFlight) {
       refreshPending = true;
       return refreshInFlight;
@@ -353,6 +446,7 @@ export function createTauriHostBridge(): {
           await runSingleRuntimeRefresh();
         } while (refreshPending && !disposed);
       } finally {
+        refreshPending = false;
         refreshInFlight = null;
       }
     })();
@@ -390,11 +484,12 @@ export function createTauriHostBridge(): {
       listen<{ text: string }>("seraph://voice-partial", (ev) => {
         updateState({ partialTranscript: ev.payload?.text ?? "" });
       }),
-      listen<{ text: string }>("seraph://voice-transcript", (ev) => {
+      listen<{ text: string; client_msg_id?: string | null }>("seraph://voice-transcript", (ev) => {
         const text = (ev.payload?.text ?? "").trim();
         if (!text) return;
-        if (lastLocalSentText === text) {
-          lastLocalSentText = null;
+        const clientMsgId = ev.payload?.client_msg_id;
+        if (clientMsgId && localClientMsgIds.has(clientMsgId)) {
+          localClientMsgIds.delete(clientMsgId);
           updateState({ voiceError: null });
           return;
         }
@@ -413,6 +508,33 @@ export function createTauriHostBridge(): {
             },
           ],
         });
+      }),
+      listen<string | null>("seraph://session-changed", (ev) => {
+        const nextSessionId = typeof ev.payload === "string" && ev.payload.trim() ? ev.payload.trim() : null;
+        if (nextSessionId === null) {
+          if (state.sessionId !== null || state.messages.length > 0) {
+            streamingId = null;
+            updateState({ sessionId: null, messages: [] });
+          }
+          return;
+        }
+        if (nextSessionId !== state.sessionId) {
+          streamingId = null;
+          void loadSessionMessages(nextSessionId);
+        }
+      }),
+      listen<boolean>("seraph://speak-changed", (ev) => {
+        if (typeof ev.payload === "boolean" && ev.payload !== state.speakEnabled) {
+          updateState({ speakEnabled: ev.payload });
+        }
+      }),
+      listen("seraph://voice-error-cleared", () => {
+        if (state.voiceError !== null || state.voiceState === CompanionState.Alert) {
+          updateState({
+            voiceError: null,
+            voiceState: state.voiceState === CompanionState.Alert ? CompanionState.Idle : state.voiceState,
+          });
+        }
       }),
       listen<{ content: string; session_id?: string | null }>("seraph://voice-delta", (ev) => {
         appendOrUpdateDelta(ev.payload?.content ?? "", ev.payload?.session_id);
@@ -516,7 +638,8 @@ export function createTauriHostBridge(): {
       const trimmed = text.trim();
       if (!trimmed) return;
       streamingId = null;
-      lastLocalSentText = trimmed;
+      const clientMsgId = makeClientMsgId();
+      trackLocalClientMsgId(clientMsgId);
       updateState({
         busy: true,
         voiceError: null,
@@ -536,11 +659,10 @@ export function createTauriHostBridge(): {
           text: trimmed,
           sessionId: state.sessionId,
           speak: state.speakEnabled,
+          clientMsgId,
         });
       } catch (err) {
-        if (lastLocalSentText === trimmed) {
-          lastLocalSentText = null;
-        }
+        localClientMsgIds.delete(clientMsgId);
         updateState({
           busy: false,
           voiceError: err instanceof Error ? err.message : "Failed sending message.",
@@ -548,29 +670,13 @@ export function createTauriHostBridge(): {
       }
     },
     selectSession: async (sessionId: string) => {
-      const resp = await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}/messages?limit=100`);
-      if (!resp.ok) return;
-      const rows = (await resp.json()) as Array<{ id?: string; role?: string; content?: string; created_at?: string }>;
-      const mapped: PixelMessage[] = Array.isArray(rows)
-        ? rows.map((row, idx) => {
-            let kind = MessageKind.Agent;
-            if (row.role === "user") kind = MessageKind.User;
-            else if (row.role === "tool") kind = MessageKind.Tool;
-            else if (row.role === "error") kind = MessageKind.Error;
-            return {
-              id: row.id || `hist-${idx}`,
-              kind,
-              content: row.content || "",
-              timestamp: row.created_at ? Date.parse(row.created_at) : Date.now(),
-              sessionId,
-            };
-          })
-        : [];
-      updateState({ sessionId, messages: mapped });
+      await loadSessionMessages(sessionId);
+      void invoke("set_active_session", { sessionId }).catch(() => {});
     },
     newSession: () => {
       streamingId = null;
       updateState({ sessionId: null, messages: [] });
+      void invoke("set_active_session", { sessionId: null }).catch(() => {});
     },
     refreshRuntimeStatus,
     setTheme: (theme: ThemeMode) => {
@@ -599,10 +705,18 @@ export function createTauriHostBridge(): {
         voiceError: null,
         voiceState: state.voiceState === CompanionState.Alert ? CompanionState.Idle : state.voiceState,
       });
+      void invoke("clear_voice_error").catch(() => {});
     },
     setSpeakEnabled: async (enabled: boolean) => {
       updateState({ speakEnabled: enabled });
       await invoke("set_speak_enabled", { enabled });
+    },
+    setVoiceSettings: async (settings: { ttsVoice?: string; ttsSpeed?: number; voiceLanguage?: string }) => {
+      await bridge.updateHudConfig?.({
+        ttsVoice: settings.ttsVoice,
+        ttsSpeed: settings.ttsSpeed,
+        voiceLanguage: settings.voiceLanguage,
+      });
     },
     onNavigateView: (listener) => {
       navListeners.add(listener);
@@ -618,19 +732,11 @@ export function createTauriHostBridge(): {
     },
     getEdgeStatus: async (): Promise<EdgeRuntimeStatus> => {
       const status = await invoke<DesktopStatusPayload>("get_desktop_status");
-      return {
-        platform: parsePlatform(status.platform),
-        audioOwnership: AudioOwnership.Native,
-        sttMode: parseSttMode(status.stt_mode),
-        whisperkitAvailable: status.whisperkit_available,
-        appleSpeechAvailable: status.apple_speech_available,
-        edgePaired: status.edge_paired,
-        edgeDaemonRunning: status.edge_daemon_running,
-        mcpBridgeRunning: status.mcp_bridge_running,
-        backendOrigin: status.backend_origin,
-        hotkey: status.hotkey,
-        lastHudPopMs: status.last_hud_pop_ms,
-      };
+      const patch = voicePatchFromStatus(status);
+      if (Object.keys(patch).length > 0) {
+        updateState(patch);
+      }
+      return mapEdgeStatus(status);
     },
     updateHudConfig: async (cfg: Partial<HudConfig>): Promise<EdgeRuntimeStatus> => {
       const status = await invoke<DesktopStatusPayload>("save_desktop_config", {
@@ -639,21 +745,16 @@ export function createTauriHostBridge(): {
           stt_mode: cfg.sttMode,
           auto_speak: cfg.autoSpeak,
           backend_origin: cfg.backendOrigin,
+          tts_voice: cfg.ttsVoice,
+          tts_speed: cfg.ttsSpeed,
+          voice_language: cfg.voiceLanguage,
         },
       });
-      return {
-        platform: parsePlatform(status.platform),
-        audioOwnership: AudioOwnership.Native,
-        sttMode: parseSttMode(status.stt_mode),
-        whisperkitAvailable: status.whisperkit_available,
-        appleSpeechAvailable: status.apple_speech_available,
-        edgePaired: status.edge_paired,
-        edgeDaemonRunning: status.edge_daemon_running,
-        mcpBridgeRunning: status.mcp_bridge_running,
-        backendOrigin: status.backend_origin,
-        hotkey: status.hotkey,
-        lastHudPopMs: status.last_hud_pop_ms,
-      };
+      const patch = voicePatchFromStatus(status);
+      if (Object.keys(patch).length > 0) {
+        updateState(patch);
+      }
+      return mapEdgeStatus(status);
     },
     getVocabulary: async (): Promise<VocabularyConfig> => {
       return invoke<VocabularyConfig>("get_vocabulary");

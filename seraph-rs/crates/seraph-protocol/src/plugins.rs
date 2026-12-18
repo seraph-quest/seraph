@@ -22,6 +22,25 @@ pub enum McpLocation {
     Edge,
 }
 
+const VALID_MEMORY_CAPABILITIES: &[&str] = &["retrieval", "user_model", "consolidation"];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryProviderConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub retrieve_tool: String,
+    #[serde(default)]
+    pub writeback_tool: Option<String>,
+    #[serde(default = "default_query_arg")]
+    pub query_arg: String,
+    #[serde(default = "default_limit_arg")]
+    pub limit_arg: String,
+    #[serde(default = "default_content_arg")]
+    pub content_arg: String,
+    #[serde(default = "default_memory_capabilities")]
+    pub capabilities: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpServerEntry {
     #[serde(default = "default_true")]
@@ -50,10 +69,28 @@ pub struct McpServerEntry {
     pub max_output_bytes: usize,
     #[serde(default)]
     pub allow_loopback_edge: bool,
+    #[serde(default)]
+    pub memory_provider: Option<MemoryProviderConfig>,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_query_arg() -> String {
+    "query".to_string()
+}
+
+fn default_limit_arg() -> String {
+    "limit".to_string()
+}
+
+fn default_content_arg() -> String {
+    "content".to_string()
+}
+
+fn default_memory_capabilities() -> Vec<String> {
+    vec!["retrieval".to_string()]
 }
 
 fn default_timeout_secs() -> u64 {
@@ -151,6 +188,7 @@ impl SeraphPluginsConfig {
                     timeout_secs: default_timeout_secs(),
                     max_output_bytes: default_max_output_bytes(),
                     allow_loopback_edge: false,
+                    memory_provider: None,
                 },
             );
         }
@@ -183,6 +221,20 @@ impl SeraphPluginsConfig {
                     if url.is_empty() {
                         return Err(ProtocolError::InvalidConfig(format!(
                             "streamable-http MCP server '{name}' requires non-empty url"
+                        )));
+                    }
+                }
+            }
+            if let Some(mp) = &entry.memory_provider {
+                if mp.retrieve_tool.trim().is_empty() {
+                    return Err(ProtocolError::InvalidConfig(format!(
+                        "MCP server '{name}' memory_provider requires non-empty retrieve_tool"
+                    )));
+                }
+                for cap in &mp.capabilities {
+                    if !VALID_MEMORY_CAPABILITIES.contains(&cap.as_str()) {
+                        return Err(ProtocolError::InvalidConfig(format!(
+                            "MCP server '{name}' memory_provider has unsupported capability '{cap}'"
                         )));
                     }
                 }
@@ -271,5 +323,57 @@ mcp_servers:
     transport: stdio
 "#;
         assert!(SeraphPluginsConfig::from_yaml_str(yaml).is_err());
+    }
+
+    #[test]
+    fn parses_and_validates_memory_provider_config() {
+        let valid_yaml = r#"
+version: 1
+mcp_servers:
+  hermes_mem:
+    enabled: true
+    transport: streamable-http
+    url: http://127.0.0.1:8080/mcp
+    memory_provider:
+      enabled: true
+      retrieve_tool: search_memories
+      writeback_tool: add_memory
+      capabilities: [retrieval, consolidation]
+"#;
+        let cfg = SeraphPluginsConfig::from_yaml_str(valid_yaml).expect("valid memory provider");
+        let mp = cfg.mcp_servers["hermes_mem"]
+            .memory_provider
+            .as_ref()
+            .expect("memory_provider present");
+        assert!(mp.enabled);
+        assert_eq!(mp.retrieve_tool, "search_memories");
+        assert_eq!(mp.writeback_tool.as_deref(), Some("add_memory"));
+        assert_eq!(mp.query_arg, "query");
+        assert_eq!(mp.limit_arg, "limit");
+        assert_eq!(mp.content_arg, "content");
+        assert_eq!(mp.capabilities, vec!["retrieval", "consolidation"]);
+
+        let bad_cap_yaml = r#"
+version: 1
+mcp_servers:
+  hermes_mem:
+    transport: streamable-http
+    url: http://127.0.0.1:8080/mcp
+    memory_provider:
+      retrieve_tool: search_memories
+      capabilities: [super_brain]
+"#;
+        assert!(SeraphPluginsConfig::from_yaml_str(bad_cap_yaml).is_err());
+
+        let blank_tool_yaml = r#"
+version: 1
+mcp_servers:
+  hermes_mem:
+    transport: streamable-http
+    url: http://127.0.0.1:8080/mcp
+    memory_provider:
+      retrieve_tool: "   "
+"#;
+        assert!(SeraphPluginsConfig::from_yaml_str(blank_tool_yaml).is_err());
     }
 }

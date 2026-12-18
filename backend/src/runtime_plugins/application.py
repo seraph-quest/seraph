@@ -556,9 +556,13 @@ async def _full_services(app: FastAPI):
         mcp_manager.load_config(mcp_config)
         if settings.mcp_host_url.strip():
             from src.tools.plugins_config import McpHostClient
-            mcp_manager.configure_mcp_host(
-                McpHostClient(settings.mcp_host_url, settings.mcp_host_token)
-            )
+            from src.memory.mcp_provider import sync_mcp_memory_providers
+            mcp_host_client = McpHostClient(settings.mcp_host_url, settings.mcp_host_token)
+            mcp_manager.configure_mcp_host(mcp_host_client)
+            try:
+                sync_mcp_memory_providers(mcp_host_client)
+            except Exception:
+                logging.getLogger(__name__).warning("Failed syncing MCP memory providers from seraph.plugins.yaml", exc_info=True)
         manifest_roots = default_manifest_roots_for_workspace(settings.workspace_dir)
         skills_dir = os.path.join(settings.workspace_dir, "skills")
         skill_manager.init(skills_dir, manifest_roots=manifest_roots)

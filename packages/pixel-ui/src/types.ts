@@ -328,6 +328,9 @@ export interface EdgeRuntimeStatus {
   backendOrigin: string;
   hotkey: string;
   lastHudPopMs: number | null;
+  ttsVoice?: string;
+  ttsSpeed?: number;
+  voiceLanguage?: string;
 }
 
 export interface HudConfig {
@@ -335,6 +338,9 @@ export interface HudConfig {
   sttMode: SttBackendMode;
   autoSpeak: boolean;
   backendOrigin: string;
+  ttsVoice?: string;
+  ttsSpeed?: number;
+  voiceLanguage?: string;
 }
 
 export interface VocabularyConfig {

@@ -74,6 +74,7 @@ from src.runtime_plugins.agent_turns import (
 )
 from src.runtime_plugins.cutover import legacy_turns
 from src.tools.policy import get_current_tool_policy_mode
+from src.utils.background import track_task
 from src.utils.clock import get_clock
 from src.vault.redaction import redact_secrets_for_streaming_snapshot, redact_secrets_in_text
 from src.voice.client import MAX_STT_AUDIO_BYTES, MAX_TTS_TEXT_CHARS, VoiceServiceError, voice_service_client
@@ -96,6 +97,16 @@ class VoiceTtsRequest(BaseModel):
     text: str = Field(..., min_length=1, max_length=MAX_TTS_TEXT_CHARS)
     voice: str | None = Field(default=None, max_length=40)
     speed: float = Field(default=1.0, ge=0.5, le=2.0)
+    language: str | None = Field(default=None, max_length=16)
+
+
+def _normalize_voice_language(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()[:16]
+    if not cleaned or cleaned.lower() == "auto":
+        return None
+    return cleaned
 
 
 def _require_operator_owner(request: Request) -> tuple[Any, str]:
@@ -159,6 +170,7 @@ async def post_voice_tts(request: Request, body: VoiceTtsRequest) -> Response:
             body.text,
             voice=body.voice,
             speed=body.speed,
+            language=_normalize_voice_language(body.language),
         )
     except VoiceServiceError as exc:
         raise HTTPException(status_code=exc.status_code, detail={"code": exc.code, "message": exc.message}) from exc
@@ -340,6 +352,7 @@ async def websocket_voice(websocket: WebSocket):
         voice: str | None,
         speed: float,
         speak: bool,
+        language: str | None = None,
         cancel_event: Event,
         turn_operator: Any,
     ) -> None:
@@ -350,6 +363,14 @@ async def websocket_voice(websocket: WebSocket):
         llm_request_id: str | None = None
         legacy_turn_held = False
         agent_future: asyncio.Future[Any] | None = None
+        effective_language: str | None = _normalize_voice_language(language)
+
+        def _drain_tts_queue() -> None:
+            while True:
+                try:
+                    tts_queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
 
         async def _block_turn(reason: str) -> None:
             nonlocal settled_or_blocked
@@ -369,6 +390,7 @@ async def websocket_voice(websocket: WebSocket):
                         sentence,
                         voice=voice,
                         speed=speed,
+                        language=effective_language,
                     )
                 except VoiceServiceError as exc:
                     if not cancel_event.is_set() and not auth_revoked.is_set():
@@ -419,6 +441,8 @@ async def websocket_voice(websocket: WebSocket):
                 if cancel_event.is_set() or auth_revoked.is_set():
                     return
                 user_text = str(stt_result.get("text") or "").strip()
+                if effective_language is None:
+                    effective_language = _normalize_voice_language(stt_result.get("language"))
                 await _send_frame({
                     "type": "voice.transcript",
                     "turn_id": turn_id,
@@ -548,7 +572,7 @@ async def websocket_voice(websocket: WebSocket):
                 context_manager.update_last_interaction()
 
             if speak:
-                tts_worker_task = asyncio.create_task(_tts_worker(), name=f"voice-tts:{turn_id[:8]}")
+                tts_worker_task = track_task(_tts_worker(), name=f"voice-tts:{turn_id[:8]}")
             await _send_frame({"type": "voice.status", "state": "thinking", "turn_id": turn_id, "session_id": session.id})
 
             sentence_buffer = ""
@@ -679,11 +703,13 @@ async def websocket_voice(websocket: WebSocket):
                                 agent_emitted_chars = 0
                                 sentence_buffer = ""
                                 queued_sentences.clear()
+                                _drain_tts_queue()
                             elif isinstance(step, ActionStep) and step.observations and not step.is_final_answer:
                                 agent_streamed_parts.clear()
                                 agent_emitted_chars = 0
                                 sentence_buffer = ""
                                 queued_sentences.clear()
+                                _drain_tts_queue()
                             elif isinstance(step, FinalAnswerStep):
                                 raw_final = str(step.output)
                                 if active_cordis_turn is not None:
@@ -921,6 +947,7 @@ async def websocket_voice(websocket: WebSocket):
                 except (TypeError, ValueError):
                     speed = 1.0
                 speak = bool(frame.get("speak", True))
+                language = _normalize_voice_language(frame.get("language"))
 
                 initial_text: str | None = None
                 audio_payload: dict[str, Any] | None = None
@@ -938,7 +965,6 @@ async def websocket_voice(websocket: WebSocket):
                         await _send_frame({"type": "voice.error", "turn_id": turn_id, "code": "voice_audio_invalid", "message": "Audio frame is empty or exceeds 10 MB WS limit."})
                         continue
                     mime_type = frame.get("mime_type") if isinstance(frame.get("mime_type"), str) else "audio/webm"
-                    language = frame.get("language") if isinstance(frame.get("language"), str) else None
                     audio_payload = {
                         "audio_bytes": audio_bytes,
                         "filename": _mime_extension(mime_type),
@@ -964,6 +990,7 @@ async def websocket_voice(websocket: WebSocket):
                         voice=voice,
                         speed=speed,
                         speak=speak,
+                        language=language,
                         cancel_event=cancel_event,
                         turn_operator=operator,
                     ),

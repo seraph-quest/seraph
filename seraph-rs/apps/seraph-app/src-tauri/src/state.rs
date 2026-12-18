@@ -29,6 +29,9 @@ pub struct DesktopStatusPayload {
     pub hotkey: String,
     pub last_hud_pop_ms: Option<f64>,
     pub auto_speak: bool,
+    pub tts_voice: String,
+    pub tts_speed: f32,
+    pub voice_language: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -44,6 +47,8 @@ pub struct StateEventPayload {
 #[derive(Debug, Clone, Serialize)]
 pub struct TextEventPayload {
     pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_msg_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -306,7 +311,7 @@ pub async fn barge_in_active_voice_turn(state: &Arc<AppState>) {
 pub fn dispatch_voice_frame(
     app: AppHandle,
     state: Arc<AppState>,
-    frame: VoiceClientFrame,
+    mut frame: VoiceClientFrame,
     play_audio: fn(&[u8]),
 ) {
     tauri::async_runtime::spawn(async move {
@@ -314,6 +319,49 @@ pub fn dispatch_voice_frame(
 
         let turn_seq = state.voice_turn_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let (barge_tx, barge_rx) = oneshot::channel::<()>();
+
+        let cfg = state.config.read().await.clone();
+        let configured_lang = if cfg.voice_language == "auto" {
+            None
+        } else {
+            Some(cfg.voice_language.clone())
+        };
+        let configured_speed = if cfg.tts_speed.is_finite() {
+            cfg.tts_speed.clamp(0.5, 2.0)
+        } else {
+            1.0
+        };
+        match &mut frame {
+            VoiceClientFrame::Turn {
+                voice,
+                speed,
+                language,
+                ..
+            } => {
+                if voice.is_none() {
+                    *voice = Some(cfg.tts_voice.clone());
+                }
+                *speed = configured_speed;
+                if language.is_none() {
+                    *language = configured_lang.clone();
+                }
+            }
+            VoiceClientFrame::Audio {
+                voice,
+                speed,
+                language,
+                ..
+            } => {
+                if voice.is_none() {
+                    *voice = Some(cfg.tts_voice.clone());
+                }
+                *speed = configured_speed;
+                if language.is_none() {
+                    *language = configured_lang.clone();
+                }
+            }
+            VoiceClientFrame::BargeIn | VoiceClientFrame::Ping => {}
+        }
 
         let origin = state.effective_backend_origin().await;
         let auth_mode = match state.voice_auth_mode(&origin).await {
@@ -367,7 +415,10 @@ pub fn dispatch_voice_frame(
                             let corrected = apply_vocabulary_corrections(&text, &vocab);
                             let _ = app_clone.emit(
                                 "seraph://voice-transcript",
-                                TextEventPayload { text: corrected },
+                                TextEventPayload {
+                                    text: corrected,
+                                    client_msg_id: None,
+                                },
                             );
                         }
                         VoiceWireEvent::Delta { content, session_id, .. } => {

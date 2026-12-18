@@ -57,6 +57,7 @@ extern "C" {
         playback: extern "C" fn(bool),
     );
     fn seraph_mac_set_vocabulary_json(json_ptr: *const c_char);
+    fn seraph_mac_set_voice_language(lang_ptr: *const c_char);
     fn seraph_mac_whisperkit_available() -> bool;
     fn seraph_mac_apple_speech_available() -> bool;
     fn seraph_mac_audio_start_capture(stt_mode: *const c_char) -> bool;
@@ -187,7 +188,13 @@ extern "C" fn on_transcript(text_ptr: *const c_char, is_final: bool) {
         return;
     };
     if !is_final {
-        let _ = app.emit("seraph://voice-partial", TextEventPayload { text: raw });
+        let _ = app.emit(
+            "seraph://voice-partial",
+            TextEventPayload {
+                text: raw,
+                client_msg_id: None,
+            },
+        );
         return;
     }
 
@@ -207,6 +214,7 @@ extern "C" fn on_transcript(text_ptr: *const c_char, is_final: bool) {
             "seraph://voice-transcript",
             TextEventPayload {
                 text: corrected.clone(),
+                client_msg_id: None,
             },
         );
         let session_id = state.active_session_id.read().await.clone();
@@ -220,6 +228,7 @@ extern "C" fn on_transcript(text_ptr: *const c_char, is_final: bool) {
                 speak,
                 voice: None,
                 speed: 1.0,
+                language: None,
             },
             play_wav_bytes,
         );
@@ -340,7 +349,13 @@ extern "C" fn on_status_bar_action(action_code: i32, arg_ptr: *const c_char) {
     }
 }
 
-pub fn init_macos_bridge(app: &AppHandle, state: Arc<AppState>, hotkey: &str, vocab: &VocabularyConfig) {
+pub fn init_macos_bridge(
+    app: &AppHandle,
+    state: Arc<AppState>,
+    hotkey: &str,
+    vocab: &VocabularyConfig,
+    voice_language: &str,
+) {
     let _ = APP_HANDLE.set(app.clone());
     let _ = APP_STATE.set(state);
 
@@ -354,6 +369,7 @@ pub fn init_macos_bridge(app: &AppHandle, state: Arc<AppState>, hotkey: &str, vo
         );
     }
     push_vocabulary(vocab);
+    set_voice_language(voice_language);
 
     if let Some(hud_win) = app.get_webview_window("hud") {
         if let Ok(ns_win) = hud_win.ns_window() {
@@ -494,6 +510,14 @@ pub fn push_vocabulary(vocab: &VocabularyConfig) {
             unsafe {
                 seraph_mac_set_vocabulary_json(c_json.as_ptr());
             }
+        }
+    }
+}
+
+pub fn set_voice_language(lang: &str) {
+    if let Ok(c_lang) = CString::new(lang.trim()) {
+        unsafe {
+            seraph_mac_set_voice_language(c_lang.as_ptr());
         }
     }
 }

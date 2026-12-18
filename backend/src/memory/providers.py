@@ -880,6 +880,74 @@ def list_memory_provider_inventory() -> dict[str, Any]:
             )
         )
 
+    from src.memory.mcp_provider import MCP_MEMORY_PROVIDER_KIND, load_mcp_memory_provider_descriptors
+
+    seen_names = {item.name for item in providers}
+    for desc in load_mcp_memory_provider_descriptors():
+        if desc.server_name in seen_names:
+            continue
+        adapter = get_memory_provider_adapter(desc.server_name)
+        declared_capabilities = desc.capabilities
+        notes = [
+            "Canonical guardian memory remains authoritative; external providers are additive only.",
+        ]
+        if not desc.enabled:
+            runtime_state = "disabled"
+        elif adapter is None:
+            runtime_state = "no_adapter"
+            notes.append("No runtime adapter is registered for this configured MCP memory server.")
+        else:
+            try:
+                health = adapter.health() if callable(getattr(adapter, "health", None)) else {}
+            except Exception:
+                logger.debug("MCP memory provider health check failed", exc_info=True)
+                runtime_state = "unavailable"
+                notes.append("Provider health check failed; guardian memory remains authoritative.")
+            else:
+                status = str(health.get("status") or "ready")
+                runtime_state = status if status in {"ready", "degraded", "unavailable"} else "ready"
+                summary = str(health.get("summary") or "").strip()
+                if summary:
+                    notes.append(summary)
+        capability_states = {
+            capability: _capability_runtime_state(
+                capability=capability,
+                declared_capabilities=declared_capabilities,
+                base_runtime_state=runtime_state,
+                adapter=adapter,
+            )
+            for capability in _SUPPORTED_MEMORY_PROVIDER_CAPABILITIES
+            if capability in declared_capabilities
+        }
+        providers.append(
+            MemoryProviderInventoryItem(
+                name=desc.server_name,
+                provider_kind=MCP_MEMORY_PROVIDER_KIND,
+                description=desc.description,
+                enabled=desc.enabled,
+                configured=desc.enabled,
+                runtime_state=runtime_state,
+                capabilities=declared_capabilities,
+                canonical_memory_owner="seraph",
+                canonical_write_mode="additive_only",
+                quality_declaration={
+                    "provenance": _PROVENANCE_EXTERNAL_ADVISORY,
+                    "confidence": "adapter_reported_or_default",
+                    "privacy_boundary": "standard",
+                    "freshness": "timestamped",
+                    "conflict_behavior": _CONFLICT_POLICY,
+                    "suppression_rules": [
+                        "stale_provider_evidence",
+                        "irrelevant_provider_evidence",
+                    ],
+                },
+                extension_id="seraph.plugins.yaml",
+                reference=f"mcp_servers.{desc.server_name}",
+                notes=tuple(notes + ([f"Capability states: {capability_states}."] if capability_states else [])),
+            )
+        )
+        seen_names.add(desc.server_name)
+
     capability_summary = {
         f"{capability}_ready_count": 0
         for capability in _SUPPORTED_MEMORY_PROVIDER_CAPABILITIES

@@ -35,6 +35,9 @@ export interface ChatSnapshot {
   partialTranscript: string;
   voiceError: string | null;
   vpnStatus?: VpnConnectivityStatus | null;
+  ttsVoice?: string;
+  ttsSpeed?: number;
+  voiceLanguage?: string;
 }
 
 export interface SeraphHostBridge {
@@ -57,6 +60,7 @@ export interface SeraphHostBridge {
   bargeIn: () => Promise<void>;
   clearVoiceError?: () => void;
   setSpeakEnabled: (enabled: boolean) => Promise<void>;
+  setVoiceSettings?: (settings: { ttsVoice?: string; ttsSpeed?: number; voiceLanguage?: string }) => Promise<void>;
   onVoiceEvent?: (listener: (event: VoiceEventPayload) => void) => () => void;
   onNavigateView?: (listener: (view: RpgView) => void) => () => void;
 

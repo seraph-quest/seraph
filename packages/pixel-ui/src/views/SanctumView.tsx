@@ -53,6 +53,39 @@ function stateBadgeTone(state: CompanionState): BadgeTone {
   }
 }
 
+const FALLBACK_TTS_VOICES = [
+  "af_heart",
+  "bm_george",
+  "ff_siwis",
+  "ef_dora",
+  "em_alex",
+  "if_sara",
+  "pf_dora",
+  "jf_alpha",
+  "zf_xiaobei",
+];
+
+const TTS_SPEED_OPTIONS: ReadonlyArray<{ value: number; label: string }> = [
+  { value: 0.75, label: "0.75×" },
+  { value: 0.9, label: "0.9×" },
+  { value: 1.0, label: "1.0×" },
+  { value: 1.15, label: "1.15×" },
+  { value: 1.3, label: "1.3×" },
+  { value: 1.5, label: "1.5×" },
+  { value: 1.75, label: "1.75×" },
+  { value: 2.0, label: "2.0×" },
+];
+
+const VOICE_LANGUAGE_OPTIONS: ReadonlyArray<{ value: string; label: string }> = [
+  { value: "auto", label: "Auto" },
+  { value: "en", label: "EN" },
+  { value: "fr", label: "FR" },
+  { value: "pl", label: "PL" },
+  { value: "es", label: "ES" },
+  { value: "de", label: "DE" },
+  { value: "it", label: "IT" },
+];
+
 export function SanctumView({ bridge, snapshot, onOpenArmory }: SanctumViewProps) {
   const [draft, setDraft] = useState("");
   const [approvals, setApprovals] = useState<PendingApprovalItem[]>([]);
@@ -63,7 +96,64 @@ export function SanctumView({ bridge, snapshot, onOpenArmory }: SanctumViewProps
   const [inlineAuthBusy, setInlineAuthBusy] = useState(false);
   const [inlineAuthMessage, setInlineAuthMessage] = useState<string | null>(null);
   const [retryingConnection, setRetryingConnection] = useState(false);
+  const [availableVoices, setAvailableVoices] = useState<string[]>(FALLBACK_TTS_VOICES);
   const errorBoxRef = useRef<HTMLDivElement | null>(null);
+
+  const supportsVoiceSettings = Boolean(bridge.setVoiceSettings || bridge.updateHudConfig);
+  const selectedTtsVoice = snapshot.ttsVoice || "af_heart";
+  const selectedTtsSpeed =
+    typeof snapshot.ttsSpeed === "number" && Number.isFinite(snapshot.ttsSpeed)
+      ? snapshot.ttsSpeed
+      : 1.0;
+  const selectedVoiceLanguage = snapshot.voiceLanguage || "auto";
+
+  const voiceOptions = useMemo(() => {
+    if (availableVoices.includes(selectedTtsVoice)) {
+      return availableVoices;
+    }
+    return [selectedTtsVoice, ...availableVoices];
+  }, [availableVoices, selectedTtsVoice]);
+
+  useEffect(() => {
+    if (!supportsVoiceSettings) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const resp = await bridge.apiFetch("/api/voice/status", { cache: "no-store" });
+        if (!resp.ok || cancelled) return;
+        const payload = (await resp.json().catch(() => null)) as { voices?: unknown } | null;
+        if (cancelled || !payload || !Array.isArray(payload.voices)) return;
+        const filtered = payload.voices.filter(
+          (item): item is string => typeof item === "string" && item.trim().length > 0,
+        );
+        if (filtered.length > 0) {
+          setAvailableVoices(filtered);
+        }
+      } catch {
+        // Keep fallback voice list when status endpoint is unavailable.
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [bridge, supportsVoiceSettings]);
+
+  const applyVoiceSettings = async (patch: {
+    ttsVoice?: string;
+    ttsSpeed?: number;
+    voiceLanguage?: string;
+  }) => {
+    setActionError(null);
+    try {
+      if (bridge.setVoiceSettings) {
+        await bridge.setVoiceSettings(patch);
+      } else if (bridge.updateHudConfig) {
+        await bridge.updateHudConfig(patch);
+      }
+    } catch {
+      setActionError("Could not update voice settings.");
+    }
+  };
 
   const companionState = useMemo(() => deriveCompanionState(snapshot), [snapshot]);
   const effectiveCompanionState =
@@ -594,6 +684,66 @@ export function SanctumView({ bridge, snapshot, onOpenArmory }: SanctumViewProps
               <span>Send</span>
             </PixelButton>
           </form>
+          {supportsVoiceSettings ? (
+            <div className="px-voice-settings-row" data-testid="voice-settings-row">
+              <label className="px-voice-setting">
+                <span className="px-label">Voice</span>
+                <select
+                  className="px-select px-select--compact"
+                  aria-label="Voice"
+                  value={selectedTtsVoice}
+                  onChange={(e) => void applyVoiceSettings({ ttsVoice: e.target.value })}
+                >
+                  {voiceOptions.map((voiceId) => (
+                    <option key={voiceId} value={voiceId}>
+                      {voiceId}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="px-voice-setting">
+                <span className="px-label">Speed</span>
+                <select
+                  className="px-select px-select--compact"
+                  aria-label="Voice Speed"
+                  value={String(selectedTtsSpeed)}
+                  onChange={(e) => {
+                    const parsed = Number.parseFloat(e.target.value);
+                    if (Number.isFinite(parsed)) {
+                      void applyVoiceSettings({ ttsSpeed: parsed });
+                    }
+                  }}
+                >
+                  {!TTS_SPEED_OPTIONS.some((opt) => opt.value === selectedTtsSpeed) ? (
+                    <option value={String(selectedTtsSpeed)}>{selectedTtsSpeed.toFixed(2)}×</option>
+                  ) : null}
+                  {TTS_SPEED_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={String(opt.value)}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="px-voice-setting">
+                <span className="px-label">Lang</span>
+                <select
+                  className="px-select px-select--compact"
+                  aria-label="Voice Language"
+                  value={selectedVoiceLanguage}
+                  onChange={(e) => void applyVoiceSettings({ voiceLanguage: e.target.value })}
+                >
+                  {!VOICE_LANGUAGE_OPTIONS.some((opt) => opt.value === selectedVoiceLanguage) ? (
+                    <option value={selectedVoiceLanguage}>{selectedVoiceLanguage.toUpperCase()}</option>
+                  ) : null}
+                  {VOICE_LANGUAGE_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+          ) : null}
         </PixelFrame>
       </section>
     </div>

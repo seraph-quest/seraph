@@ -60,7 +60,13 @@ extern "C" fn on_transcript(text_ptr: *const c_char, is_final: bool) {
         return;
     };
     if !is_final {
-        let _ = app.emit("seraph://voice-partial", TextEventPayload { text: raw });
+        let _ = app.emit(
+            "seraph://voice-partial",
+            TextEventPayload {
+                text: raw,
+                client_msg_id: None,
+            },
+        );
         return;
     }
 
@@ -80,6 +86,7 @@ extern "C" fn on_transcript(text_ptr: *const c_char, is_final: bool) {
             "seraph://voice-transcript",
             TextEventPayload {
                 text: corrected.clone(),
+                client_msg_id: None,
             },
         );
         let session_id = state.active_session_id.read().await.clone();
@@ -93,6 +100,7 @@ extern "C" fn on_transcript(text_ptr: *const c_char, is_final: bool) {
                 speak,
                 voice: None,
                 speed: 1.0,
+                language: None,
             },
             play_wav_bytes,
         );

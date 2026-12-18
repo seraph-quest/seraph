@@ -78,7 +78,10 @@ async def test_paired_phone_can_use_voice_and_sessions_without_cookies(coach_own
         assert len(audio_bytes) > 0
         return {"text": "Check my tasks", "language": language or "en", "duration_ms": 42}
 
-    async def fake_synthesize(text, *, voice=None, speed=1.0):
+    captured_tts_languages: list[str | None] = []
+
+    async def fake_synthesize(text, *, voice=None, speed=1.0, language=None):
+        captured_tts_languages.append(language)
         return b"RIFFfakewav:" + text.encode("utf-8")
 
     from src.voice import client as voice_client_mod
@@ -111,10 +114,11 @@ async def test_paired_phone_can_use_voice_and_sessions_without_cookies(coach_own
         assert stt.status_code == 200
         assert stt.json()["text"] == "Check my tasks"
 
-        tts = await phone.post("/api/voice/tts", json={"text": "Hello Pawel"})
+        tts = await phone.post("/api/voice/tts", json={"text": "Hello Pawel", "language": "fr"})
         assert tts.status_code == 200
         assert tts.headers["content-type"].startswith("audio/wav")
         assert tts.content.startswith(b"RIFFfakewav:Hello Pawel")
+        assert captured_tts_languages == ["fr"]
 
         sessions = await phone.get("/api/sessions")
         assert sessions.status_code == 200
@@ -214,7 +218,7 @@ async def test_ws_voice_streams_sentence_chunks_and_barge_in_cancels_immediately
 
     synthesized: list[str] = []
 
-    async def fake_synthesize(text, *, voice=None, speed=1.0):
+    async def fake_synthesize(text, *, voice=None, speed=1.0, language=None):
         synthesized.append(text)
         return b"WAV:" + text.encode("utf-8")
 
@@ -324,7 +328,7 @@ async def test_ws_voice_mid_turn_revocation_aborts_and_blocks_persistence(coach_
         "authorization": f"Bearer {pair['credential']}",
     }
 
-    async def fake_synthesize(text, *, voice=None, speed=1.0):
+    async def fake_synthesize(text, *, voice=None, speed=1.0, language=None):
         return b"WAV:" + text.encode("utf-8")
 
     monkeypatch.setattr(voice_client_mod.voice_service_client, "synthesize", fake_synthesize)
@@ -431,7 +435,7 @@ async def test_ws_voice_non_direct_agent_turn_resets_pretool_prose_and_completes
 
     synthesized: list[str] = []
 
-    async def fake_synthesize(text, *, voice=None, speed=1.0):
+    async def fake_synthesize(text, *, voice=None, speed=1.0, language=None):
         synthesized.append(text)
         return b"WAV:" + text.encode("utf-8")
 

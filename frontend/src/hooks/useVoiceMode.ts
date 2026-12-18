@@ -6,15 +6,74 @@ import { reduceAssistantDelta, resolveWebSocketUrl, type StreamingMessageState }
 
 export type VoiceModeState = "idle" | "listening" | "transcribing" | "thinking" | "speaking";
 
+export interface VoiceSettingsPatch {
+  ttsVoice?: string;
+  ttsSpeed?: number;
+  voiceLanguage?: string;
+}
+
 export interface UseVoiceModeResult {
   voiceState: VoiceModeState;
   speakEnabled: boolean;
+  ttsVoice: string;
+  ttsSpeed: number;
+  voiceLanguage: string;
   voiceError: string | null;
   micSupported: boolean;
   isPlayingAudio: boolean;
   toggleSpeak: () => void;
+  setVoiceSettings: (patch: VoiceSettingsPatch) => void;
   toggleMic: () => void;
   bargeIn: () => void;
+}
+
+const STORAGE_TTS_VOICE_KEY = "seraph_tts_voice";
+const STORAGE_TTS_SPEED_KEY = "seraph_tts_speed";
+const STORAGE_VOICE_LANGUAGE_KEY = "seraph_voice_language";
+
+function sanitizeVoiceId(raw: string | null | undefined): string {
+  const cleaned = (raw ?? "").trim();
+  if (/^[A-Za-z0-9_-]{1,40}$/.test(cleaned)) {
+    return cleaned;
+  }
+  return "af_heart";
+}
+
+function sanitizeVoiceSpeed(raw: number | string | null | undefined): number {
+  const parsed = typeof raw === "number" ? raw : Number.parseFloat(String(raw ?? ""));
+  if (!Number.isFinite(parsed)) {
+    return 1.0;
+  }
+  return Math.min(2.0, Math.max(0.5, parsed));
+}
+
+function sanitizeVoiceLanguage(raw: string | null | undefined): string {
+  const cleaned = (raw ?? "").trim().toLowerCase();
+  if (!cleaned || cleaned === "auto") {
+    return "auto";
+  }
+  if (/^[a-z]{2}(?:-[a-z0-9]{2,4})?$/.test(cleaned) && cleaned.length <= 8) {
+    return cleaned;
+  }
+  return "auto";
+}
+
+function readLocalStorageValue(key: string): string | null {
+  if (typeof window === "undefined") return null;
+  try {
+    return window.localStorage?.getItem(key) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function writeLocalStorageValue(key: string, value: string): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage?.setItem(key, value);
+  } catch {
+    // Ignore storage write restrictions.
+  }
 }
 
 function resolveVoiceWebSocketUrl(): string {
@@ -48,6 +107,11 @@ function makeMessageId(): string {
 export function useVoiceMode(): UseVoiceModeResult {
   const [voiceState, setVoiceState] = useState<VoiceModeState>("idle");
   const [speakEnabled, setSpeakEnabled] = useState(true);
+  const [ttsVoice, setTtsVoice] = useState(() => sanitizeVoiceId(readLocalStorageValue(STORAGE_TTS_VOICE_KEY)));
+  const [ttsSpeed, setTtsSpeed] = useState(() => sanitizeVoiceSpeed(readLocalStorageValue(STORAGE_TTS_SPEED_KEY)));
+  const [voiceLanguage, setVoiceLanguage] = useState(() =>
+    sanitizeVoiceLanguage(readLocalStorageValue(STORAGE_VOICE_LANGUAGE_KEY)),
+  );
   const [voiceError, setVoiceError] = useState<string | null>(null);
   const [isPlayingAudio, setIsPlayingAudio] = useState(false);
 
@@ -64,6 +128,12 @@ export function useVoiceMode(): UseVoiceModeResult {
   voiceStateRef.current = voiceState;
   const speakEnabledRef = useRef(speakEnabled);
   speakEnabledRef.current = speakEnabled;
+  const ttsVoiceRef = useRef(ttsVoice);
+  ttsVoiceRef.current = ttsVoice;
+  const ttsSpeedRef = useRef(ttsSpeed);
+  ttsSpeedRef.current = ttsSpeed;
+  const voiceLanguageRef = useRef(voiceLanguage);
+  voiceLanguageRef.current = voiceLanguage;
 
   const updateVoiceState = useCallback((next: VoiceModeState | ((prev: VoiceModeState) => VoiceModeState)) => {
     const resolved = typeof next === "function" ? next(voiceStateRef.current) : next;
@@ -357,6 +427,27 @@ export function useVoiceMode(): UseVoiceModeResult {
     }
   }, []);
 
+  const setVoiceSettings = useCallback((patch: VoiceSettingsPatch) => {
+    if (patch.ttsVoice !== undefined) {
+      const nextVoice = sanitizeVoiceId(patch.ttsVoice);
+      ttsVoiceRef.current = nextVoice;
+      setTtsVoice(nextVoice);
+      writeLocalStorageValue(STORAGE_TTS_VOICE_KEY, nextVoice);
+    }
+    if (patch.ttsSpeed !== undefined) {
+      const nextSpeed = sanitizeVoiceSpeed(patch.ttsSpeed);
+      ttsSpeedRef.current = nextSpeed;
+      setTtsSpeed(nextSpeed);
+      writeLocalStorageValue(STORAGE_TTS_SPEED_KEY, String(nextSpeed));
+    }
+    if (patch.voiceLanguage !== undefined) {
+      const nextLanguage = sanitizeVoiceLanguage(patch.voiceLanguage);
+      voiceLanguageRef.current = nextLanguage;
+      setVoiceLanguage(nextLanguage);
+      writeLocalStorageValue(STORAGE_VOICE_LANGUAGE_KEY, nextLanguage);
+    }
+  }, []);
+
   const stopRecordingAndSend = useCallback(() => {
     const recorder = recorderRef.current;
     if (!recorder || recorder.state === "inactive") return;
@@ -415,13 +506,19 @@ export function useVoiceMode(): UseVoiceModeResult {
               updateVoiceState("idle");
               return;
             }
-            ws.send(JSON.stringify({
+            const payload: Record<string, unknown> = {
               type: "voice.audio",
               audio_base64: audioBase64,
               mime_type: recordedType,
               session_id: useChatStore.getState().sessionId,
               speak: speakEnabledRef.current,
-            }));
+              voice: ttsVoiceRef.current,
+              speed: ttsSpeedRef.current,
+            };
+            if (voiceLanguageRef.current !== "auto") {
+              payload.language = voiceLanguageRef.current;
+            }
+            ws.send(JSON.stringify(payload));
           }).catch(() => {
             setVoiceError("Could not read recorded audio.");
             updateVoiceState("idle");
@@ -446,10 +543,14 @@ export function useVoiceMode(): UseVoiceModeResult {
   return {
     voiceState,
     speakEnabled,
+    ttsVoice,
+    ttsSpeed,
+    voiceLanguage,
     voiceError,
     micSupported,
     isPlayingAudio,
     toggleSpeak,
+    setVoiceSettings,
     toggleMic,
     bargeIn,
   };

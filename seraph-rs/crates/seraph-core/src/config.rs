@@ -40,13 +40,61 @@ impl Default for SttMode {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+fn default_tts_voice() -> String {
+    "af_heart".to_string()
+}
+
+fn default_tts_speed() -> f32 {
+    1.0
+}
+
+fn default_voice_language() -> String {
+    "auto".to_string()
+}
+
+fn sanitize_tts_voice(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 40
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return default_tts_voice();
+    }
+    trimmed.to_string()
+}
+
+fn sanitize_voice_language(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower == "auto" {
+        return default_voice_language();
+    }
+    let valid_chars = lower.bytes().all(|b| b.is_ascii_lowercase() || b == b'-');
+    if (2..=8).contains(&lower.len())
+        && valid_chars
+        && !lower.starts_with('-')
+        && !lower.ends_with('-')
+    {
+        lower
+    } else {
+        default_voice_language()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct DesktopConfig {
     pub backend_origin: String,
     pub hotkey: String,
     pub stt_mode: SttMode,
     pub auto_speak: bool,
+    #[serde(default = "default_tts_voice")]
+    pub tts_voice: String,
+    #[serde(default = "default_tts_speed")]
+    pub tts_speed: f32,
+    #[serde(default = "default_voice_language")]
+    pub voice_language: String,
     pub hud_width: u32,
     pub hud_height: u32,
     pub edge_daemon_enabled: bool,
@@ -65,6 +113,9 @@ impl Default for DesktopConfig {
             },
             stt_mode: SttMode::default(),
             auto_speak: true,
+            tts_voice: default_tts_voice(),
+            tts_speed: default_tts_speed(),
+            voice_language: default_voice_language(),
             hud_width: 580,
             hud_height: 220,
             edge_daemon_enabled: true,
@@ -82,6 +133,13 @@ impl DesktopConfig {
         if self.hotkey.trim().is_empty() {
             self.hotkey = DesktopConfig::default().hotkey;
         }
+        self.tts_voice = sanitize_tts_voice(&self.tts_voice);
+        self.tts_speed = if self.tts_speed.is_finite() {
+            self.tts_speed.clamp(0.5, 2.0)
+        } else {
+            default_tts_speed()
+        };
+        self.voice_language = sanitize_voice_language(&self.voice_language);
         self.hud_width = self.hud_width.clamp(420, 960);
         self.hud_height = self.hud_height.clamp(140, 640);
         Ok(self)
@@ -183,28 +241,57 @@ pub fn apply_vocabulary_corrections(transcript: &str, vocab: &VocabularyConfig) 
 }
 
 fn replace_case_insensitive_word(haystack: &str, needle: &str, replacement: &str) -> String {
-    let lower_haystack = haystack.to_ascii_lowercase();
-    let lower_needle = needle.to_ascii_lowercase();
-    if lower_needle.is_empty() || !lower_haystack.is_ascii() || !lower_needle.is_ascii() {
+    let needle_lower: Vec<char> = needle.chars().flat_map(char::to_lowercase).collect();
+    if needle_lower.is_empty() {
         return haystack.to_string();
     }
-    let bytes = haystack.as_bytes();
+    let hay_chars: Vec<(usize, char)> = haystack.char_indices().collect();
     let mut result = String::with_capacity(haystack.len());
-    let mut cursor = 0;
-    while let Some(pos) = lower_haystack[cursor..].find(&lower_needle) {
-        let start = cursor + pos;
-        let end = start + lower_needle.len();
-        let left_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
-        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
-        if left_ok && right_ok {
-            result.push_str(&haystack[cursor..start]);
-            result.push_str(replacement);
-        } else {
-            result.push_str(&haystack[cursor..end]);
+    let mut i = 0;
+    let mut last_byte = 0;
+
+    while i < hay_chars.len() {
+        let left_ok = i == 0 || !hay_chars[i - 1].1.is_alphanumeric();
+        if left_ok {
+            let mut h_idx = i;
+            let mut n_idx = 0;
+            let mut matched = true;
+            while n_idx < needle_lower.len() {
+                let Some(&(_, ch)) = hay_chars.get(h_idx) else {
+                    matched = false;
+                    break;
+                };
+                for lc in ch.to_lowercase() {
+                    if needle_lower.get(n_idx) != Some(&lc) {
+                        matched = false;
+                        break;
+                    }
+                    n_idx += 1;
+                }
+                if !matched {
+                    break;
+                }
+                h_idx += 1;
+            }
+            let right_ok =
+                matched && (h_idx == hay_chars.len() || !hay_chars[h_idx].1.is_alphanumeric());
+            if matched && n_idx == needle_lower.len() && right_ok {
+                let start_byte = hay_chars[i].0;
+                let end_byte = if h_idx < hay_chars.len() {
+                    hay_chars[h_idx].0
+                } else {
+                    haystack.len()
+                };
+                result.push_str(&haystack[last_byte..start_byte]);
+                result.push_str(replacement);
+                last_byte = end_byte;
+                i = h_idx;
+                continue;
+            }
         }
-        cursor = end;
+        i += 1;
     }
-    result.push_str(&haystack[cursor..]);
+    result.push_str(&haystack[last_byte..]);
     result
 }
 
@@ -254,6 +341,51 @@ mod tests {
             &vocab,
         );
         assert_eq!(corrected, "Hey Seraph, check Hangar status over Tailscale");
+    }
+
+    #[test]
+    fn applies_vocabulary_replacements_on_unicode_word_boundaries() {
+        let vocab = VocabularyConfig::default();
+        assert_eq!(
+            apply_vocabulary_corrections("Écoute sarah, ça marche très bien!", &vocab),
+            "Écoute Seraph, ça marche très bien!"
+        );
+        assert_eq!(
+            apply_vocabulary_corrections("Cześć saraf, żółć i hanger.", &vocab),
+            "Cześć Seraph, żółć i Hangar."
+        );
+        // Should not match inside a word with Unicode neighbors.
+        assert_eq!(
+            apply_vocabulary_corrections("ésarafé stays untouched", &vocab),
+            "ésarafé stays untouched"
+        );
+    }
+
+    #[test]
+    fn validates_voice_speed_and_language_settings() {
+        let nan_cfg = DesktopConfig {
+            tts_voice: "invalid voice!".to_string(),
+            tts_speed: f32::NAN,
+            voice_language: "bad_lang_123".to_string(),
+            ..DesktopConfig::default()
+        }
+        .validated()
+        .expect("defaults recover invalid voice settings");
+        assert_eq!(nan_cfg.tts_voice, "af_heart");
+        assert_eq!(nan_cfg.tts_speed, 1.0);
+        assert_eq!(nan_cfg.voice_language, "auto");
+
+        let clamped = DesktopConfig {
+            tts_voice: "ff_siwis".to_string(),
+            tts_speed: 9.5,
+            voice_language: "FR".to_string(),
+            ..DesktopConfig::default()
+        }
+        .validated()
+        .expect("valid french voice");
+        assert_eq!(clamped.tts_voice, "ff_siwis");
+        assert_eq!(clamped.tts_speed, 2.0);
+        assert_eq!(clamped.voice_language, "fr");
     }
 
     #[test]

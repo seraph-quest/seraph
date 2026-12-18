@@ -30,6 +30,38 @@ class McpLocation(StrEnum):
     EDGE = "edge"
 
 
+class MemoryProviderCapability(StrEnum):
+    RETRIEVAL = "retrieval"
+    USER_MODEL = "user_model"
+    CONSOLIDATION = "consolidation"
+
+
+class MemoryProviderYamlConfig(BaseModel):
+    enabled: bool = True
+    retrieve_tool: str
+    writeback_tool: str | None = None
+    query_arg: str = "query"
+    limit_arg: str = "limit"
+    content_arg: str = "content"
+    capabilities: list[MemoryProviderCapability] = Field(
+        default_factory=lambda: [MemoryProviderCapability.RETRIEVAL]
+    )
+
+    @model_validator(mode="after")
+    def _validate_tool_fields(self) -> "MemoryProviderYamlConfig":
+        if not self.retrieve_tool.strip():
+            raise ValueError("memory_provider.retrieve_tool must be non-empty")
+        if self.writeback_tool is not None and not self.writeback_tool.strip():
+            self.writeback_tool = None
+        if not self.query_arg.strip():
+            raise ValueError("memory_provider.query_arg must be non-empty")
+        if not self.limit_arg.strip():
+            raise ValueError("memory_provider.limit_arg must be non-empty")
+        if not self.content_arg.strip():
+            raise ValueError("memory_provider.content_arg must be non-empty")
+        return self
+
+
 class McpServerYamlEntry(BaseModel):
     enabled: bool = True
     transport: McpTransport = McpTransport.STREAMABLE_HTTP
@@ -44,6 +76,7 @@ class McpServerYamlEntry(BaseModel):
     timeout_secs: int = Field(default=30, ge=1, le=300)
     max_output_bytes: int = Field(default=64 * 1024, ge=1024, le=64 * 1024)
     allow_loopback_edge: bool = False
+    memory_provider: MemoryProviderYamlConfig | None = None
 
     @model_validator(mode="after")
     def _validate_transport_fields(self) -> "McpServerYamlEntry":
@@ -145,6 +178,11 @@ def redact_plugins_config(cfg: SeraphPluginsConfig) -> dict[str, Any]:
             "env": _redact_mapping(entry.env),
             "timeout_secs": entry.timeout_secs,
             "max_output_bytes": entry.max_output_bytes,
+            "memory_provider": (
+                entry.memory_provider.model_dump(mode="json")
+                if entry.memory_provider is not None
+                else None
+            ),
         }
     return {
         "version": cfg.version,

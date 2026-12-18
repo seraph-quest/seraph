@@ -565,7 +565,7 @@ def test_daemon_and_proxy_are_known_by_one_path_also_through_a_symbolic_link(tmp
     script = f"export SERAPH_MANAGE_SOURCE_ONLY=true; source {shlex.quote(str(link / 'manage.sh'))}; echo $DAEMON_DIR; echo $PROXY_DIR"
     result = subprocess.run(["bash", "-c", script], text=True, capture_output=True, check=True)
     real = ROOT.resolve()
-    assert result.stdout.splitlines()[-2:] == [str(real / "daemon"), str(real / "mcp-servers/stdio-proxy")]
+    assert result.stdout.splitlines()[-2:] == [str(real / "daemon"), str(real / "seraph-rs")]
 
 
 @POSIX_ONLY

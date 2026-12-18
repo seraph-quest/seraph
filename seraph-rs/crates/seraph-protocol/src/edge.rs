@@ -1,0 +1,279 @@
+//! Paired-edge transport validation, credentials, sensitive-app blocklist, and daemon HTTP payloads.
+
+use std::collections::BTreeSet;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use url::Url;
+
+use crate::ProtocolError;
+
+pub const DEFAULT_EXTENSION_ID: &str = "seraph.openclaw-device-bridge";
+pub const DEFAULT_REFERENCE: &str = "connectors/nodes/device.yaml";
+pub const MAX_CAPTURE_UPLOAD_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_LOCAL_TEXT_CHARS: usize = 8 * 1024;
+
+pub const DEFAULT_SENSITIVE_APPS: &[&str] = &[
+    "1password",
+    "1password 7",
+    "bitwarden",
+    "dashlane",
+    "enpass",
+    "keepassxc",
+    "keychain access",
+    "lastpass",
+    "proton pass",
+    "passwords",
+    "signal",
+    "tor browser",
+    "system settings",
+    "system preferences",
+    "securityagent",
+    "autoupdate",
+];
+
+pub fn is_tailscale_hostname(host: &str) -> bool {
+    let normalized = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if normalized.is_empty() || normalized.len() > 253 {
+        return false;
+    }
+    let labels: Vec<&str> = normalized.split('.').collect();
+    if labels.len() < 4 || labels[labels.len() - 2..] != ["ts", "net"] {
+        return false;
+    }
+    labels[..labels.len() - 2].iter().all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+    })
+}
+
+/// Validate that the daemon only talks to loopback or a Tailscale Serve HTTPS (`https://*.ts.net`) origin.
+pub fn validate_backend_origin(raw: &str) -> Result<(String, bool), ProtocolError> {
+    let trimmed = raw.trim();
+    let parsed = Url::parse(trimmed)
+        .map_err(|e| ProtocolError::InvalidOrigin(format!("invalid url: {e}")))?;
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || !matches!(parsed.path(), "" | "/")
+    {
+        return Err(ProtocolError::InvalidOrigin(
+            "origin must not include credentials, path, query, or fragment".into(),
+        ));
+    }
+    let raw_host = parsed
+        .host_str()
+        .ok_or_else(|| ProtocolError::InvalidOrigin("missing hostname".into()))?;
+    let host = raw_host.trim_matches(['[', ']']).trim_end_matches('.').to_ascii_lowercase();
+    let is_loopback = matches!(parsed.scheme(), "http" | "https")
+        && matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1");
+    let is_tailscale_https = parsed.scheme() == "https" && is_tailscale_hostname(&host);
+    if !is_loopback && !is_tailscale_https {
+        return Err(ProtocolError::InvalidOrigin(
+            "capture_upload_requires_loopback_or_tailscale_https".into(),
+        ));
+    }
+    let formatted_host = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host
+    };
+    let origin = match parsed.port() {
+        Some(port) => format!("{}://{formatted_host}:{port}", parsed.scheme()),
+        None => format!("{}://{formatted_host}", parsed.scheme()),
+    };
+    Ok((origin, is_tailscale_https))
+}
+
+pub fn default_blocklist() -> BTreeSet<String> {
+    DEFAULT_SENSITIVE_APPS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
+}
+
+pub fn is_sensitive_app_blocked(app_name: &str, blocklist: &BTreeSet<String>) -> bool {
+    let lower = app_name.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    blocklist
+        .iter()
+        .any(|blocked| !blocked.is_empty() && (lower == *blocked || lower.contains(blocked)))
+        || DEFAULT_SENSITIVE_APPS
+            .iter()
+            .any(|blocked| lower == *blocked || lower.contains(blocked))
+}
+
+#[derive(Debug, Clone)]
+pub struct PairedEdgeCredentials {
+    pub device_id: String,
+    pub pairing_id: String,
+    pub extension_id: String,
+    pub reference: String,
+    credential: String,
+}
+
+impl PairedEdgeCredentials {
+    pub fn load_from_env(credential_file_override: Option<&Path>) -> Result<Option<Self>, ProtocolError> {
+        let device_id = std::env::var("SERAPH_EDGE_DEVICE_ID").unwrap_or_default().trim().to_string();
+        let pairing_id = std::env::var("SERAPH_EDGE_PAIRING_ID").unwrap_or_default().trim().to_string();
+        let cred_env = std::env::var("SERAPH_EDGE_CREDENTIAL").ok();
+        let cred_file_env = std::env::var("SERAPH_EDGE_CREDENTIAL_FILE").ok();
+
+        let credential = if let Some(val) = cred_env.filter(|v| !v.trim().is_empty()) {
+            val.trim().to_string()
+        } else if let Some(path) = credential_file_override
+            .map(|p| p.to_path_buf())
+            .or_else(|| cred_file_env.map(|s| expand_tilde(&s)))
+        {
+            std::fs::read_to_string(&path)
+                .map_err(|e| ProtocolError::Credential(format!("failed reading {}: {e}", path.display())))?
+                .trim()
+                .to_string()
+        } else {
+            return Ok(None);
+        };
+
+        if credential.is_empty() || device_id.is_empty() || pairing_id.is_empty() {
+            return Ok(None);
+        }
+
+        let extension_id = std::env::var("SERAPH_EDGE_EXTENSION_ID")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| DEFAULT_EXTENSION_ID.to_string());
+        let reference = std::env::var("SERAPH_EDGE_REFERENCE")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| DEFAULT_REFERENCE.to_string());
+
+        Ok(Some(Self {
+            device_id,
+            pairing_id,
+            extension_id,
+            reference,
+            credential,
+        }))
+    }
+
+    pub fn from_parts(
+        device_id: impl Into<String>,
+        pairing_id: impl Into<String>,
+        credential: impl Into<String>,
+    ) -> Self {
+        Self {
+            device_id: device_id.into(),
+            pairing_id: pairing_id.into(),
+            extension_id: DEFAULT_EXTENSION_ID.to_string(),
+            reference: DEFAULT_REFERENCE.to_string(),
+            credential: credential.into(),
+        }
+    }
+
+    pub fn bearer_header_value(&self) -> String {
+        format!("Bearer {}", self.credential)
+    }
+}
+
+fn expand_tilde(raw: &str) -> std::path::PathBuf {
+    if let Some(rest) = raw.strip_prefix("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            return Path::new(&home).join(rest);
+        }
+    }
+    Path::new(raw).to_path_buf()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ObserverContextPayload {
+    pub active_window: String,
+    pub user_present: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub switch_timestamp: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CaptureUploadPayload {
+    pub capture_id: String,
+    pub app_name: String,
+    pub window_title: String,
+    pub captured_at: String,
+    pub content_base64: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ScreenAnalysisSettings {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub blocked_apps: Vec<String>,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub preserve_captures: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NativeNotificationItem {
+    pub id: String,
+    pub title: String,
+    pub body: String,
+    #[serde(default)]
+    pub fencing_token: Option<u64>,
+    #[serde(default)]
+    pub target_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct NotificationPollResponse {
+    #[serde(default)]
+    pub notification: Option<NativeNotificationItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NotificationReceiptPayload {
+    pub worker_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fencing_token: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_loopback_and_tailscale_origins_only() {
+        let (o1, ts1) = validate_backend_origin("http://127.0.0.1:7220/").unwrap();
+        assert_eq!(o1, "http://127.0.0.1:7220");
+        assert!(!ts1);
+
+        let (o2, ts2) = validate_backend_origin("https://jupyter.tailc2cf6a.ts.net").unwrap();
+        assert_eq!(o2, "https://jupyter.tailc2cf6a.ts.net");
+        assert!(ts2);
+
+        assert!(validate_backend_origin("http://jupyter.tailc2cf6a.ts.net").is_err());
+        assert!(validate_backend_origin("http://192.168.1.26:7220").is_err());
+        assert!(validate_backend_origin("https://user:pass@jupyter.tailc2cf6a.ts.net").is_err());
+        assert!(validate_backend_origin("https://evil.com").is_err());
+    }
+
+    #[test]
+    fn matches_sensitive_apps() {
+        let bl = default_blocklist();
+        assert!(is_sensitive_app_blocked("1Password", &bl));
+        assert!(is_sensitive_app_blocked("Keychain Access", &bl));
+        assert!(is_sensitive_app_blocked("Signal", &bl));
+        assert!(!is_sensitive_app_blocked("iTerm2", &bl));
+    }
+}

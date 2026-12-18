@@ -11,6 +11,7 @@ import asyncio
 import concurrent.futures
 import hashlib
 import json
+import keyword
 import logging
 import os
 import re
@@ -439,6 +440,9 @@ class MCPManager:
         # #1331: enabled servers whose connection the MCP external-adapter seam
         # did not admit (insertion order); connected once the seam serves again.
         self._seam_deferred: dict[str, None] = {}
+        self._host_synced_servers: set[str] = set()
+        self._host_sync_deferred: bool = False
+        self._mcp_host_client: object | None = None
         # Each: {"status": "connected"|"disconnected"|"auth_required"|"error", "error": str|None}
 
     # --- Config loading ---
@@ -465,7 +469,12 @@ class MCPManager:
             return
         path = Path(self._config_path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        data = {"mcpServers": self._config}
+        persisted = {
+            name: server
+            for name, server in self._config.items()
+            if server.get("source") != "seraph_mcp_host"
+        }
+        data = {"mcpServers": persisted}
         with open(path, "w") as f:
             json.dump(data, f, indent=2)
             f.write("\n")
@@ -980,10 +989,16 @@ class MCPManager:
                 continue
             attempted.append(name)
             self.connect(name, server["url"], headers=server.get("headers"))
+        if self._mcp_host_client is not None:
+            self._host_sync_deferred = False
+            try:
+                self.sync_from_mcp_host(self._mcp_host_client)
+            except Exception:
+                logger.warning("Deferred sync from seraph-mcp-host failed", exc_info=True)
         return attempted
 
     def has_seam_deferred(self) -> bool:
-        return bool(self._seam_deferred)
+        return bool(self._seam_deferred) or self._host_sync_deferred
 
     def is_seam_deferred(self, name: str) -> bool:
         """Whether the MCP external-adapter seam deferred this server's connection."""
@@ -1263,13 +1278,15 @@ class MCPManager:
 
     def is_connected(self, name: str) -> bool:
         """Check if a server is currently connected."""
-        return name in self._clients
+        if name in self._clients:
+            return True
+        return name in self._host_synced_servers and self._status.get(name, {}).get("status") == "connected"
 
     def get_config(self) -> list[dict]:
         """Return current server states for the API."""
         result = []
         for name, server in self._config.items():
-            connected = name in self._clients
+            connected = self.is_connected(name)
             tool_count = len(self._tools.get(name, []))
             status_info = self._status.get(name, {"status": "disconnected", "error": None})
             entry: dict = {
@@ -1452,6 +1469,194 @@ class MCPManager:
         del self._config[name]
         self._save_config()
         return True
+
+    def configure_mcp_host(self, client: object) -> list[dict]:
+        """Register the Rust `seraph-mcp-host` client and sync immediately if seam allows."""
+        self._mcp_host_client = client
+        try:
+            return self.sync_from_mcp_host(client)
+        except Exception:
+            logger.warning("Initial sync from seraph-mcp-host skipped; sidecar unreachable", exc_info=True)
+            return []
+
+    def sync_from_mcp_host(self, client: object) -> list[dict]:
+        """Populate tools and statuses from the native Rust `seraph-mcp-host` sidecar."""
+        from src.runtime_plugins.external_adapters import agent_tools_available, evaluate as seam_block
+
+        self._mcp_host_client = client
+        block = seam_block()
+        if block is not None or not agent_tools_available():
+            self._host_sync_deferred = True
+            logger.info("MCP host sync deferred while external adapter seam is closed")
+            return []
+
+        self._host_sync_deferred = False
+        servers = client.list_servers()
+        remote_tools = client.list_tools()
+        return self.apply_mcp_host_snapshot(client, servers, remote_tools)
+
+    def apply_mcp_host_snapshot(
+        self,
+        client: object,
+        servers: list[dict],
+        remote_tools: list[dict],
+    ) -> list[dict]:
+        """Apply fetched `seraph-mcp-host` server/tool metadata on the owning event loop."""
+        from src.runtime_plugins.external_adapters import agent_tools_available, evaluate as seam_block
+
+        self._mcp_host_client = client
+        block = seam_block()
+        if block is not None or not agent_tools_available():
+            self._host_sync_deferred = True
+            logger.info("MCP host snapshot sync deferred while external adapter seam is closed")
+            return []
+
+        self._host_sync_deferred = False
+
+        srv_by_name: dict[str, dict] = {}
+        for srv in servers:
+            if isinstance(srv, dict) and str(srv.get("name") or "").strip():
+                sname = str(srv["name"]).strip()
+                existing_cfg = self._config.get(sname)
+                if isinstance(existing_cfg, dict) and existing_cfg.get("source") != "seraph_mcp_host":
+                    logger.warning(
+                        "Skipping seraph-mcp-host server '%s' because a %s server with that name already exists",
+                        sname,
+                        existing_cfg.get("source") or "manual",
+                    )
+                    continue
+                srv_by_name[sname] = srv
+
+        used_tool_names: set[str] = set()
+        by_server: dict[str, list] = {}
+        for spec in remote_tools:
+            if not isinstance(spec, dict):
+                continue
+            server_name = str(spec.get("server") or "").strip()
+            tool_name = str(spec.get("name") or "").strip()
+            if not server_name or not tool_name or server_name not in srv_by_name:
+                continue
+            srv_meta = srv_by_name.get(server_name, {})
+            cred_sources = [
+                str(s) for s in (srv_meta.get("credential_sources") or []) if isinstance(s, str) and s
+            ]
+            has_creds = bool(srv_meta.get("has_credentials")) or bool(cred_sources)
+            source_context = self._build_source_context(
+                name=server_name,
+                url=f"mcp-host://{server_name}",
+                source="seraph_mcp_host",
+                used_headers=has_creds,
+                credential_sources=cred_sources,
+            )
+            raw_qualified = str(spec.get("qualified_name") or f"{server_name}_{tool_name}")
+            safe_name = _sanitize_tool_identifier(raw_qualified, used_tool_names)
+            wrapped = self._instrument_mcp_tool(
+                _build_remote_mcp_tool(client, spec, safe_name=safe_name),
+                source_context,
+            )
+            by_server.setdefault(server_name, []).append(wrapped)
+
+        next_host_servers = set(srv_by_name.keys())
+        for stale_name in list(self._host_synced_servers - next_host_servers):
+            self._tools.pop(stale_name, None)
+            self._status.pop(stale_name, None)
+            if self._config.get(stale_name, {}).get("source") == "seraph_mcp_host":
+                self._config.pop(stale_name, None)
+
+        for name, srv in srv_by_name.items():
+            self._connection_revisions[name] = self._connection_revisions.get(name, 0) + 1
+            self._status[name] = {
+                "status": str(srv.get("status") or "disconnected"),
+                "error": srv.get("error"),
+                "tool_count": int(srv.get("tool_count") or 0),
+                "transport": str(srv.get("transport") or "streamable-http"),
+                "location": str(srv.get("location") or "core"),
+            }
+            self._tools[name] = by_server.get(name, [])
+            if name not in self._config or self._config[name].get("source") == "seraph_mcp_host":
+                self._config[name] = {
+                    "url": f"mcp-host://{name}",
+                    "enabled": bool(srv.get("enabled", True)),
+                    "description": f"{srv.get('transport', 'streamable-http')} ({srv.get('location', 'core')})",
+                    "source": "seraph_mcp_host",
+                }
+
+        self._host_synced_servers = next_host_servers
+        return list(servers)
+
+
+def _map_json_schema_inputs(input_schema: dict | None) -> dict[str, dict]:
+    if not isinstance(input_schema, dict):
+        return {}
+    props = input_schema.get("properties")
+    if not isinstance(props, dict):
+        return {}
+    required = set(input_schema.get("required") or []) if isinstance(input_schema.get("required"), list) else set()
+    allowed_types = {"string", "integer", "number", "boolean", "array", "object"}
+    mapped: dict[str, dict] = {}
+    for prop_name, prop_spec in props.items():
+        if not isinstance(prop_name, str) or not isinstance(prop_spec, dict):
+            continue
+        raw_type = prop_spec.get("type", "string")
+        if isinstance(raw_type, list):
+            raw_type = next((t for t in raw_type if t != "null"), "string")
+        norm_type = raw_type if raw_type in allowed_types else "string"
+        entry = {
+            "type": norm_type,
+            "description": str(prop_spec.get("description") or prop_name),
+        }
+        if prop_name not in required:
+            entry["nullable"] = True
+        mapped[prop_name] = entry
+    return mapped
+
+
+def _sanitize_tool_identifier(raw_name: str, used: set[str]) -> str:
+    candidate = re.sub(r"[^A-Za-z0-9_]", "_", raw_name)
+    if not candidate or candidate[0].isdigit():
+        candidate = f"mcp_{candidate}"
+    if keyword.iskeyword(candidate):
+        candidate = f"{candidate}_tool"
+    unique = candidate
+    suffix = 2
+    while unique in used:
+        unique = f"{candidate}_{suffix}"
+        suffix += 1
+    used.add(unique)
+    return unique
+
+
+def _build_remote_mcp_tool(client: object, spec: dict[str, object], *, safe_name: str | None = None):
+    from smolagents import Tool
+
+    server_name = str(spec["server"])
+    remote_name = str(spec["name"])
+    qualified = safe_name or str(spec.get("qualified_name") or f"{server_name}_{remote_name}")
+    desc = str(spec.get("description") or f"MCP tool {remote_name} from {server_name}")
+    raw_schema = spec.get("input_schema") if isinstance(spec.get("input_schema"), dict) else {}
+    mapped_inputs = _map_json_schema_inputs(raw_schema)
+
+    class _RemoteMcpHostTool(Tool):
+        name = qualified
+        description = desc
+        inputs = mapped_inputs
+        output_type = "string"
+        skip_forward_signature_validation = True
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.seraph_advertised_input_schema = raw_schema
+            self.seraph_mcp_server = server_name
+            self.seraph_mcp_tool = remote_name
+
+        def forward(self, **kwargs) -> str:
+            res = client.call_tool(server_name, remote_name, kwargs)
+            content = res.get("content")
+            if isinstance(content, str):
+                return content
+            return json.dumps(content if content is not None else res)
+
+    return _RemoteMcpHostTool()
 
 
 mcp_manager = MCPManager()

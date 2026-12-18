@@ -43,6 +43,13 @@ def _packaged_server_detail(name: str, config: dict[str, object], *, action: str
     )
 
 
+def _managed_host_server_detail(name: str, action: str) -> str:
+    return (
+        f"Server '{name}' is managed by seraph.plugins.yaml / seraph-mcp-host; "
+        f"edit seraph.plugins.yaml and use POST /api/mcp/reload instead of raw MCP {action}."
+    )
+
+
 class AddServerRequest(BaseModel):
     name: str
     url: str
@@ -104,6 +111,52 @@ def _validate_mcp_endpoint_url(url: str) -> list[str]:
 async def list_servers():
     """List all configured MCP servers with status."""
     return {"servers": mcp_manager.get_config()}
+
+
+@router.get("/mcp/plugins-config")
+async def get_plugins_config(request: Request):
+    """Return the canonical redacted `seraph.plugins.yaml` configuration."""
+    import os
+    from pathlib import Path
+    from config.settings import settings
+    from src.tools.plugins_config import load_plugins_yaml, redact_plugins_config
+
+    _require_authenticated_capability_operator(request)
+    cfg_path = Path(
+        settings.plugins_config_path.strip()
+        or os.path.join(settings.workspace_dir, "seraph.plugins.yaml")
+    )
+    if not cfg_path.is_file():
+        return {"exists": False, "path": str(cfg_path), "config": None}
+    try:
+        cfg = load_plugins_yaml(cfg_path)
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=f"Invalid seraph.plugins.yaml: {exc}") from exc
+    return {"exists": True, "path": str(cfg_path), "config": redact_plugins_config(cfg)}
+
+
+@router.post("/mcp/reload")
+async def reload_mcp_host(request: Request):
+    """Reload `seraph-mcp-host` from `seraph.plugins.yaml` and refresh tools."""
+    import asyncio
+    from config.settings import settings
+    from src.tools.plugins_config import McpHostClient
+
+    _require_authenticated_capability_operator(request)
+    if not settings.mcp_host_url.strip():
+        return {"reloaded": False, "detail": "mcp_host_url is not configured", "servers": []}
+    client = McpHostClient(settings.mcp_host_url, settings.mcp_host_token)
+
+    def _fetch_reload() -> tuple[list[dict], list[dict]]:
+        client.reload()
+        return client.list_servers(), client.list_tools()
+
+    try:
+        raw_servers, raw_tools = await asyncio.to_thread(_fetch_reload)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"seraph-mcp-host reload failed: {exc}") from exc
+    servers = mcp_manager.apply_mcp_host_snapshot(client, raw_servers, raw_tools)
+    return {"reloaded": True, "servers": servers}
 
 
 @router.post("/mcp/servers/validate")
@@ -208,6 +261,8 @@ async def update_server(name: str, req: UpdateServerRequest, request: Request):
         config = mcp_manager._config.get(name)
         if isinstance(config, dict) and config.get("source") == "extension":
             raise HTTPException(status_code=409, detail=_packaged_server_detail(name, config, action="updates"))
+        if isinstance(config, dict) and config.get("source") == "seraph_mcp_host":
+            raise HTTPException(status_code=409, detail=_managed_host_server_detail(name, action="updates"))
         updates = req.model_dump(exclude_none=True)
         header_issues = _validate_header_credentials(
             updates.get("headers") if isinstance(updates.get("headers"), dict) else updates.get("headers")
@@ -237,6 +292,8 @@ async def remove_server(name: str, request: Request):
         config = mcp_manager._config.get(name)
         if isinstance(config, dict) and config.get("source") == "extension":
             raise HTTPException(status_code=409, detail=_packaged_server_detail(name, config, action="removal"))
+        if isinstance(config, dict) and config.get("source") == "seraph_mcp_host":
+            raise HTTPException(status_code=409, detail=_managed_host_server_detail(name, action="removal"))
         if not mcp_manager.remove_server(name):
             raise HTTPException(status_code=404, detail=f"Server '{name}' not found")
         return {"status": "removed", "name": name}
@@ -258,6 +315,8 @@ async def set_server_token(name: str, req: SetTokenRequest, request: Request):
         config = mcp_manager._config.get(name)
         if isinstance(config, dict) and config.get("source") == "extension":
             raise HTTPException(status_code=409, detail=_packaged_server_detail(name, config, action="token updates"))
+        if isinstance(config, dict) and config.get("source") == "seraph_mcp_host":
+            raise HTTPException(status_code=409, detail=_managed_host_server_detail(name, action="token updates"))
         if not mcp_manager.set_token(name, req.token):
             raise HTTPException(status_code=404, detail=f"Server '{name}' not found")
         configs = mcp_manager.get_config()
@@ -283,6 +342,8 @@ async def test_server(name: str, request: Request):
             raise HTTPException(status_code=404, detail=f"Server '{name}' not found")
         if config.get("source") == "extension":
             raise HTTPException(status_code=409, detail=_packaged_server_detail(name, config, action="tests"))
+        if config.get("source") == "seraph_mcp_host":
+            raise HTTPException(status_code=409, detail=_managed_host_server_detail(name, action="tests"))
         url = config["url"]
         endpoint_issues = _validate_mcp_endpoint_url(str(url))
         if endpoint_issues:

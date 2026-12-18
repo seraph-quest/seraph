@@ -550,6 +550,8 @@ def _mcp_server_for_change(name: str) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail={"code": "mcp_server_not_found"})
     if config.get("source") == "extension":
         raise HTTPException(status_code=409, detail={"code": "mcp_server_packaged"})
+    if config.get("source") == "seraph_mcp_host":
+        raise HTTPException(status_code=409, detail={"code": "mcp_server_managed_by_plugins_yaml"})
     return config
 
 

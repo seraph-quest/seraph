@@ -554,6 +554,11 @@ async def _full_services(app: FastAPI):
         from src.runtime_plugins.external_adapters import external_adapters_seam
         external_adapters_seam.begin()
         mcp_manager.load_config(mcp_config)
+        if settings.mcp_host_url.strip():
+            from src.tools.plugins_config import McpHostClient
+            mcp_manager.configure_mcp_host(
+                McpHostClient(settings.mcp_host_url, settings.mcp_host_token)
+            )
         manifest_roots = default_manifest_roots_for_workspace(settings.workspace_dir)
         skills_dir = os.path.join(settings.workspace_dir, "skills")
         skill_manager.init(skills_dir, manifest_roots=manifest_roots)

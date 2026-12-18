@@ -35,8 +35,8 @@ pub fn run() {
 
             #[cfg(target_os = "ios")]
             {
-                let _ = (&hotkey, &voice_language);
-                platform_ios::init_ios_bridge(&handle, state_clone, &vocab);
+                let _ = &hotkey;
+                platform_ios::init_ios_bridge(&handle, state_clone, &vocab, &voice_language);
             }
 
             #[cfg(all(not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
@@ -61,6 +61,14 @@ pub fn run() {
                     _ => {}
                 }
             }
+            #[cfg(all(not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+            if _window.label() == "main" {
+                if let tauri::WindowEvent::Focused(true) = _event {
+                    use tauri::Emitter;
+                    platform_linux::hide_hud(_window.app_handle());
+                    let _ = _window.app_handle().emit("seraph://hud-visibility", false);
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_desktop_status,
@@ -69,6 +77,7 @@ pub fn run() {
             commands::desktop_login,
             commands::toggle_hud,
             commands::hide_hud,
+            commands::set_hud_height,
             commands::expand_to_console,
             commands::start_voice_input,
             commands::stop_voice_input,

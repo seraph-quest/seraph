@@ -28,6 +28,8 @@ export function FloatingHudView({ bridge, snapshot }: FloatingHudViewProps) {
   const [draft, setDraft] = useState("");
   const [dismissedMsgId, setDismissedMsgId] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const stackRef = useRef<HTMLDivElement | null>(null);
+  const lastHudHeightRef = useRef<number>(0);
 
   const companionState = useMemo(() => deriveCompanionState(snapshot), [snapshot]);
   const isVoiceCapturing = snapshot.voiceState === CompanionState.Listening;
@@ -61,6 +63,31 @@ export function FloatingHudView({ bridge, snapshot }: FloatingHudViewProps) {
       inputRef.current?.focus();
     }
   }, [composerOpen]);
+
+  useEffect(() => {
+    const el = stackRef.current;
+    const setHudHeight = bridge.setHudHeight;
+    if (!el || !setHudHeight || typeof ResizeObserver === "undefined") {
+      return;
+    }
+    const reportHeight = (rawHeight: number) => {
+      if (!Number.isFinite(rawHeight) || rawHeight <= 0) return;
+      const next = Math.ceil(rawHeight) + 40;
+      if (Math.abs(next - lastHudHeightRef.current) >= 4) {
+        lastHudHeightRef.current = next;
+        void setHudHeight(next).catch(() => {});
+      }
+    };
+    reportHeight(el.getBoundingClientRect().height);
+    const observer = new ResizeObserver((entries) => {
+      const entry = entries[0];
+      if (!entry) return;
+      const height = entry.contentRect?.height || el.getBoundingClientRect().height;
+      reportHeight(height);
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [bridge.setHudHeight]);
 
   const [localError, setLocalError] = useState<string | null>(null);
   const [dismissedErrorText, setDismissedErrorText] = useState<string | null>(null);
@@ -133,7 +160,7 @@ export function FloatingHudView({ bridge, snapshot }: FloatingHudViewProps) {
 
   return (
     <div className="px-hud-shell" data-testid="floating-hud-view">
-      <div className="px-hud-stack px-hud-pop">
+      <div ref={stackRef} className="px-hud-stack px-hud-pop">
         {/* Perched Utter-inspired radiant Fantasy RPG stage + walking companion sprite */}
         <div className="px-hud-stage">
           <button
@@ -150,6 +177,7 @@ export function FloatingHudView({ bridge, snapshot }: FloatingHudViewProps) {
                 rms={snapshot.voiceRms}
                 size={64}
                 walkRangePx={56}
+                paused={snapshot.hudVisible === false}
                 showHalo
               />
             </span>

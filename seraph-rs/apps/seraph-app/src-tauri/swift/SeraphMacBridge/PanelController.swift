@@ -55,7 +55,7 @@ public func seraph_mac_prepare_hud_panel(_ hudWindowPtr: UnsafeMutableRawPointer
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = false
-        panel.isMovableByWindowBackground = true
+        panel.isMovableByWindowBackground = false
 
         if let contentView = shellWindow.contentView {
             let bounds = NSRect(x: 0, y: 0, width: frame.width, height: frame.height)
@@ -191,30 +191,6 @@ private func animateHidePanel(_ panel: NSPanel) {
     })
 }
 
-@_cdecl("seraph_mac_toggle_hud_panel")
-public func seraph_mac_toggle_hud_panel() -> Double {
-    return runOnMainSync {
-        PanelState.shared.lock.lock()
-        let panel = PanelState.shared.hudPanel
-        let showing = PanelState.shared.isShowing
-        PanelState.shared.lock.unlock()
-        guard let panel = panel else {
-            return -1.0
-        }
-        let start = CFAbsoluteTimeGetCurrent()
-        if showing && panel.isVisible {
-            animateHidePanel(panel)
-        } else {
-            animateShowPanel(panel)
-        }
-        let elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
-        PanelState.shared.lock.lock()
-        PanelState.shared.lastToggleMs = elapsedMs
-        PanelState.shared.lock.unlock()
-        return elapsedMs
-    }
-}
-
 @_cdecl("seraph_mac_show_hud_panel")
 public func seraph_mac_show_hud_panel() -> Double {
     return runOnMainSync {
@@ -242,6 +218,52 @@ public func seraph_mac_hide_hud_panel() {
         PanelState.shared.lock.unlock()
         guard let panel = panel else { return }
         animateHidePanel(panel)
+    }
+}
+
+@_cdecl("seraph_mac_hide_hud_panel_immediate")
+public func seraph_mac_hide_hud_panel_immediate() {
+    runOnMainSync {
+        PanelState.shared.lock.lock()
+        PanelState.shared.transitionToken &+= 1
+        PanelState.shared.isShowing = false
+        let panel = PanelState.shared.hudPanel
+        PanelState.shared.lock.unlock()
+        guard let panel = panel else { return }
+        panel.orderOut(nil)
+        panel.alphaValue = 1.0
+    }
+}
+
+@_cdecl("seraph_mac_set_hud_height")
+public func seraph_mac_set_hud_height(_ height: Double) {
+    let clamped = min(520.0, max(120.0, height.isFinite ? height : 420.0))
+    runOnMainSync {
+        PanelState.shared.lock.lock()
+        let panel = PanelState.shared.hudPanel
+        let showing = PanelState.shared.isShowing
+        PanelState.shared.lock.unlock()
+        guard let panel = panel else { return }
+        var frame = panel.frame
+        if abs(frame.size.height - clamped) < 1.0 {
+            return
+        }
+        frame.size.height = clamped
+        if let target = targetTopCenterOrigin(panel) {
+            frame.origin.x = target.x
+            frame.origin.y = target.y + (panel.frame.size.height - clamped)
+        } else {
+            let topEdge = frame.origin.y + panel.frame.size.height
+            frame.origin.y = topEdge - clamped
+        }
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.0
+            if showing {
+                panel.animator().alphaValue = 1.0
+            }
+            panel.animator().setFrame(frame, display: true)
+        }
+        panel.setFrame(frame, display: true, animate: false)
     }
 }
 

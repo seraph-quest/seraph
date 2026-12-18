@@ -34,6 +34,7 @@ extern "C" {
     fn seraph_ios_audio_play_wav(ptr: *const u8, len: i32);
     fn seraph_ios_audio_barge_in();
     fn seraph_ios_set_vocabulary_json(json_ptr: *const c_char);
+    fn seraph_ios_set_voice_language(lang_ptr: *const c_char);
     fn seraph_ios_probe_vpn_state() -> i32;
     fn seraph_ios_schedule_local_reminder(hour: i32, minute: i32, enabled: bool) -> bool;
     fn seraph_ios_keychain_save(value_ptr: *const c_char) -> bool;
@@ -168,7 +169,12 @@ extern "C" fn on_action_button_triggered() {
     }
 }
 
-pub fn init_ios_bridge(app: &AppHandle, state: Arc<AppState>, vocab: &VocabularyConfig) {
+pub fn init_ios_bridge(
+    app: &AppHandle,
+    state: Arc<AppState>,
+    vocab: &VocabularyConfig,
+    voice_language: &str,
+) {
     let _ = IOS_APP.set(app.clone());
     let _ = IOS_STATE.set(state);
     unsafe {
@@ -182,8 +188,15 @@ pub fn init_ios_bridge(app: &AppHandle, state: Arc<AppState>, vocab: &Vocabulary
         );
     }
     push_vocabulary(vocab);
+    set_voice_language(voice_language);
     if unsafe { seraph_ios_consume_pending_action_voice() } {
         on_action_button_triggered();
+    }
+}
+
+pub fn set_voice_language(lang: &str) {
+    if let Ok(c_lang) = CString::new(lang.trim()) {
+        unsafe { seraph_ios_set_voice_language(c_lang.as_ptr()) };
     }
 }
 

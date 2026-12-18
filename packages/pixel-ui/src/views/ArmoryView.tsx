@@ -129,6 +129,7 @@ export function ArmoryView({ bridge, currentTheme }: ArmoryViewProps) {
   const [pairingJsonDraft, setPairingJsonDraft] = useState("");
   const [vpnStatus, setVpnStatus] = useState<VpnConnectivityStatus | null>(null);
   const [reminderEnabled, setReminderEnabled] = useState(false);
+  const [isMobilePaired, setIsMobilePaired] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
   const loadArmory = useCallback(async () => {
@@ -142,16 +143,17 @@ export function ArmoryView({ bridge, currentTheme }: ArmoryViewProps) {
         // Non-fatal local edge status read failure.
       }
     }
-    let isMobilePaired = false;
+    let pairedNow = false;
     if (bridge.getMobilePairingStatus) {
       try {
         const pairing = await bridge.getMobilePairingStatus();
         setPairingSummary(pairing);
-        isMobilePaired = Boolean(pairing?.configured);
+        pairedNow = Boolean(pairing?.configured);
       } catch {
         // Non-fatal pairing status read failure.
       }
     }
+    setIsMobilePaired(pairedNow);
     if (bridge.refreshVpnConnectivity) {
       try {
         const vpn = await bridge.refreshVpnConnectivity();
@@ -169,7 +171,7 @@ export function ArmoryView({ bridge, currentTheme }: ArmoryViewProps) {
         // Non-fatal local vocabulary read failure.
       }
     }
-    if (isMobilePaired) {
+    if (pairedNow) {
       setStatusMessage(
         "MCP server and skill management are available on desktop/web; mobile pairing and voice settings are active below.",
       );
@@ -380,6 +382,7 @@ export function ArmoryView({ bridge, currentTheme }: ArmoryViewProps) {
     try {
       const saved = await bridge.saveMobilePairing(raw);
       setPairingSummary(saved);
+      setIsMobilePaired(Boolean(saved?.configured));
       setPairingJsonDraft("");
       setStatusMessage(`Paired with ${saved.origin ?? "Seraph host"}.`);
       await bridge.refreshVpnConnectivity?.();
@@ -394,6 +397,7 @@ export function ArmoryView({ bridge, currentTheme }: ArmoryViewProps) {
     try {
       await bridge.clearMobilePairing();
       setPairingSummary({ configured: false, origin: null, pairing_id_prefix: null });
+      setIsMobilePaired(false);
       setStatusMessage("Cleared Tailscale mobile pairing.");
     } catch {
       setStatusMessage("Failed clearing Tailscale mobile pairing.");
@@ -427,7 +431,7 @@ export function ArmoryView({ bridge, currentTheme }: ArmoryViewProps) {
         <div className="px-row-between">
           <h2 className="px-title">Armory · MCP & Plugins</h2>
           <div className="px-row-gap">
-            <PixelButton variant={ButtonVariant.Secondary} onClick={() => void handleReloadMcp()}>
+            <PixelButton variant={ButtonVariant.Secondary} disabled={isMobilePaired} onClick={() => void handleReloadMcp()}>
               <PixelIcon name={PixelIconName.Refresh} />
               <span>Reload MCP</span>
             </PixelButton>
@@ -500,7 +504,7 @@ export function ArmoryView({ bridge, currentTheme }: ArmoryViewProps) {
         <PixelFrame className="px-card">
           <div className="px-row-between">
             <h3 className="px-title">Progressive Skills ({skills.length})</h3>
-            <PixelButton variant={ButtonVariant.Ghost} onClick={() => void handleReloadSkills()}>
+            <PixelButton variant={ButtonVariant.Ghost} disabled={isMobilePaired} onClick={() => void handleReloadSkills()}>
               <PixelIcon name={PixelIconName.Refresh} />
               <span>Reload</span>
             </PixelButton>
@@ -624,7 +628,9 @@ export function ArmoryView({ bridge, currentTheme }: ArmoryViewProps) {
                 value={edgeStatus.sttMode}
                 onChange={(e) => void handleSttModeChange(e.target.value as SttBackendMode)}
               >
-                <option value={SttBackendMode.WhisperKitAne}>WhisperKit ANE (Local Mac)</option>
+                {bridge.platform !== HostPlatform.TauriIos && edgeStatus.platform !== HostPlatform.TauriIos ? (
+                  <option value={SttBackendMode.WhisperKitAne}>WhisperKit ANE (Local Mac)</option>
+                ) : null}
                 <option value={SttBackendMode.AppleSpeechOnDevice}>SFSpeechRecognizer (On-Device)</option>
                 <option value={SttBackendMode.JupyterRemoteWs}>jupyter /ws/voice (CPU Sidecar)</option>
               </select>

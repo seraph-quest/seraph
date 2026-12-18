@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { isMobilePairingActive, type SeraphHostBridge } from "../runtime/hostBridge";
 import {
   BadgeTone,
@@ -67,8 +67,15 @@ export function CodexView({ bridge }: CodexViewProps) {
         if (journalRes.status === "fulfilled" && journalRes.value.ok) {
           const jData: unknown = await journalRes.value.json();
           setJournal(Array.isArray(jData) ? (jData as CoachJournalItem[]) : []);
-        } else if (journalRes.status === "rejected") {
-          setError("Could not refresh Coach journal on paired mobile.");
+        } else {
+          const authFailed =
+            journalRes.status === "fulfilled"
+            && (journalRes.value.status === 401 || journalRes.value.status === 403);
+          setError(
+            authFailed
+              ? "Tailscale pairing expired or rejected when loading Coach journal."
+              : "Could not refresh Coach journal on paired mobile.",
+          );
         }
         return;
       }
@@ -85,9 +92,16 @@ export function CodexView({ bridge }: CodexViewProps) {
       ]);
 
       const [profileRes, memRes, propRes, journalRes, providersRes, reportRes] = results;
-      const anyFulfilled = results.some((r) => r.status === "fulfilled");
-      if (!anyFulfilled) {
-        setError("Could not refresh Memory, profile, and reports.");
+      const allFailed = results.every((r) => r.status === "rejected" || !r.value.ok);
+      if (allFailed) {
+        const authFailed = results.some(
+          (r) => r.status === "fulfilled" && (r.value.status === 401 || r.value.status === 403),
+        );
+        setError(
+          authFailed
+            ? "Operator sign-in required to load Memory, profile, and reports."
+            : "Could not refresh Memory, profile, and reports.",
+        );
         return;
       }
 
@@ -234,11 +248,18 @@ export function CodexView({ bridge }: CodexViewProps) {
               </PixelButton>
             ) : null}
           </div>
+          {error ? <div className="px-muted" role="alert">{error}</div> : null}
           {mobileScopeNote ? (
             <div className="px-muted" data-testid="memory-mobile-scope-note">{mobileScopeNote}</div>
           ) : (
             <>
-              <div className="px-composer-row">
+              <form
+                className="px-composer-row"
+                onSubmit={(e: FormEvent) => {
+                  e.preventDefault();
+                  void loadCodex(query);
+                }}
+              >
                 <input
                   type="search"
                   className="px-input"
@@ -247,11 +268,10 @@ export function CodexView({ bridge }: CodexViewProps) {
                   value={query}
                   onChange={(e) => setQuery(e.target.value)}
                 />
-                <PixelButton variant={ButtonVariant.Secondary} onClick={() => void loadCodex(query)}>
+                <PixelButton type="submit" variant={ButtonVariant.Secondary}>
                   <span>Search</span>
                 </PixelButton>
-              </div>
-              {error ? <div className="px-muted">{error}</div> : null}
+              </form>
               {records.length === 0 ? (
                 <div className="px-muted">No memory records matched.</div>
               ) : (

@@ -114,10 +114,8 @@ def _extract_raw_entries(result: Any) -> list[Any]:
     if not isinstance(result, dict):
         return []
     structured = result.get("structured_content")
-    if structured is not None:
-        structured_entries = _extract_raw_entries(structured)
-        if structured_entries:
-            return structured_entries
+    if isinstance(structured, (dict, list)):
+        return _extract_raw_entries(structured)
     for key in ("hits", "items", "memories"):
         val = result.get(key)
         if isinstance(val, list):

@@ -291,6 +291,7 @@ PROCESS_STATE: dict[str, Entry] = {
     "src.tools.scheduled_job_tools:manage_scheduled_job": Entry("singleton", RESTORE),
     "src.tools.todo_tool:todo": Entry("singleton", RESTORE),
     "src.vault.repository:vault_repository": Entry("singleton", RESTORE),
+    "src.voice.client:voice_service_client": Entry("singleton", RESTORE),
     "src.work_board.dispatcher:_dispatcher": Entry("singleton", RESTORE),
     "src.work_board.historical_method:historical_method_service": Entry("singleton", RESTORE),
     "src.workflows.durable_state:workflow_state_repository": Entry("singleton", RESTORE),

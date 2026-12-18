@@ -95,13 +95,20 @@ pub fn resolve_desktop_request_origin(raw_origin: &str) -> Result<String, String
 
 pub fn validate_proxy_request_target(path: &str) -> Result<&str, String> {
     if !path.starts_with("/api/")
-        || path.starts_with("//")
-        || path.contains("..")
-        || path.contains('\r')
-        || path.contains('\n')
-        || path.contains('\0')
+        || path.contains('\\')
+        || path.contains('#')
+        || path.contains("//")
+        || path.bytes().any(|b| b < 0x20 || b == 0x7f)
     {
         return Err("proxy path must target an /api/ route without traversal or control characters".into());
+    }
+    let lower = path.to_ascii_lowercase();
+    if lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") {
+        return Err("proxy path must not contain encoded traversal or separator sequences".into());
+    }
+    let path_only = path.split('?').next().unwrap_or(path);
+    if path_only.contains(' ') || path_only.split('/').any(|seg| seg == ".." || seg == ".") {
+        return Err("proxy path must not contain spaces or dot segments".into());
     }
     Ok(path)
 }
@@ -226,6 +233,16 @@ mod tests {
         assert!(validate_proxy_request_target("/api/../secret").is_err());
         assert!(validate_proxy_request_target("https://evil.test/foo").is_err());
         assert!(validate_proxy_request_target("//evil.test/foo").is_err());
+        assert!(validate_proxy_request_target("/api//evil").is_err());
+        assert!(validate_proxy_request_target("/api/foo\\bar").is_err());
+        assert!(validate_proxy_request_target("/api/foo#frag").is_err());
+        assert!(validate_proxy_request_target("/api/%2e%2e/secret").is_err());
+        assert!(validate_proxy_request_target("/api/a%2fb").is_err());
+        assert!(validate_proxy_request_target("/api/a%5cb").is_err());
+        assert!(validate_proxy_request_target("/api/./sessions").is_err());
+        assert!(validate_proxy_request_target("/api/coach/.\t./health").is_err());
+        assert!(validate_proxy_request_target("/api/a\tuth/login").is_err());
+        assert!(validate_proxy_request_target("/api/foo bar").is_err());
         assert!(validate_proxy_request_target("/api/test\r\nHost: evil").is_err());
     }
 

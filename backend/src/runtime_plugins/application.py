@@ -906,6 +906,11 @@ async def _full_services(app: FastAPI):
                             _dispatcher.connection_sync_runtime = None
                     finally:
                         shutdown_scheduler()
+                        try:
+                            from src.voice.client import voice_service_client
+                            await voice_service_client.aclose()
+                        except Exception:
+                            logging.getLogger(__name__).exception("Voice client shutdown failed")
 
 
 # ---------------------------------------------------------------- an application served without composition

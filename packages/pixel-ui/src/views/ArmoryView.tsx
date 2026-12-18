@@ -142,10 +142,12 @@ export function ArmoryView({ bridge, currentTheme }: ArmoryViewProps) {
         // Non-fatal local edge status read failure.
       }
     }
+    let isMobilePaired = false;
     if (bridge.getMobilePairingStatus) {
       try {
         const pairing = await bridge.getMobilePairingStatus();
         setPairingSummary(pairing);
+        isMobilePaired = Boolean(pairing?.configured);
       } catch {
         // Non-fatal pairing status read failure.
       }
@@ -167,31 +169,46 @@ export function ArmoryView({ bridge, currentTheme }: ArmoryViewProps) {
         // Non-fatal local vocabulary read failure.
       }
     }
-    try {
-      const [srvResp, cfgResp, skillsResp] = await Promise.all([
-        bridge.apiFetch("/api/mcp/servers", { cache: "no-store" }),
-        bridge.apiFetch("/api/mcp/plugins-config", { cache: "no-store" }),
-        bridge.apiFetch("/api/skills", { cache: "no-store" }),
-      ]);
-      if (srvResp.status === 401 || srvResp.status === 403 || cfgResp.status === 401 || cfgResp.status === 403) {
-        setStatusMessage("Operator sign-in required for remote backend.");
-      } else if (srvResp.ok) {
-        const data = (await srvResp.json()) as { servers?: Record<string, McpServerStatus> };
-        setServers(data.servers ?? {});
-      }
-      if (cfgResp.ok) {
-        setPluginsConfig((await cfgResp.json()) as PluginsConfigStatus);
-      }
-      if (skillsResp.ok) {
-        const data: unknown = await skillsResp.json();
-        if (Array.isArray(data)) {
-          setSkills(data as SkillSummary[]);
-        } else if (data && typeof data === "object" && Array.isArray((data as { skills?: unknown }).skills)) {
-          setSkills((data as { skills: SkillSummary[] }).skills);
-        }
-      }
-    } catch {
+    if (isMobilePaired) {
+      setStatusMessage(
+        "MCP server and skill management are available on desktop/web; mobile pairing and voice settings are active below.",
+      );
+      return;
+    }
+    const results = await Promise.allSettled([
+      bridge.apiFetch("/api/mcp/servers", { cache: "no-store" }),
+      bridge.apiFetch("/api/mcp/plugins-config", { cache: "no-store" }),
+      bridge.apiFetch("/api/skills", { cache: "no-store" }),
+    ]);
+    const [srvRes, cfgRes, skillsRes] = results;
+    if (results.every((r) => r.status === "rejected")) {
       setStatusMessage("Remote backend MCP status unavailable (sign in or check host connection).");
+      return;
+    }
+    const srvResp = srvRes.status === "fulfilled" ? srvRes.value : null;
+    const cfgResp = cfgRes.status === "fulfilled" ? cfgRes.value : null;
+    const skillsResp = skillsRes.status === "fulfilled" ? skillsRes.value : null;
+    if (
+      srvResp?.status === 401
+      || srvResp?.status === 403
+      || cfgResp?.status === 401
+      || cfgResp?.status === 403
+    ) {
+      setStatusMessage("Operator sign-in required for remote backend.");
+    } else if (srvResp?.ok) {
+      const data = (await srvResp.json()) as { servers?: Record<string, McpServerStatus> };
+      setServers(data.servers ?? {});
+    }
+    if (cfgResp?.ok) {
+      setPluginsConfig((await cfgResp.json()) as PluginsConfigStatus);
+    }
+    if (skillsResp?.ok) {
+      const data: unknown = await skillsResp.json();
+      if (Array.isArray(data)) {
+        setSkills(data as SkillSummary[]);
+      } else if (data && typeof data === "object" && Array.isArray((data as { skills?: unknown }).skills)) {
+        setSkills((data as { skills: SkillSummary[] }).skills);
+      }
     }
   }, [bridge]);
 

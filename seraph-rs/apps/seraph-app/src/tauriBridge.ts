@@ -106,6 +106,7 @@ export function createTauriHostBridge(): {
   const actionButtonListeners = new Set<() => void>();
   let streamingId: string | null = null;
   let lastLocalSentText: string | null = null;
+  let refreshInFlight: Promise<void> | null = null;
   let unlistenFns: Array<() => void> = [];
   let disposed = false;
   let nextMsgSeq = 0;
@@ -153,17 +154,20 @@ export function createTauriHostBridge(): {
         timestamp: Date.now(),
         sessionId: sessionId ?? state.sessionId,
       };
-      updateState({ messages: [...state.messages, msg] });
+      updateState({ messages: [...state.messages, msg], voiceError: null });
       return;
     }
     const nextMessages = state.messages.map((msg) =>
       msg.id === streamingId ? { ...msg, content: msg.content + delta } : msg,
     );
-    updateState({ messages: nextMessages });
+    updateState({ messages: nextMessages, voiceError: null });
   };
 
   const finalizeAnswer = (content: string, sessionId?: string | null) => {
     const resolvedSessionId = sessionId ?? state.sessionId;
+    const isNewSession = Boolean(
+      resolvedSessionId && !state.sessions.some((s) => s.id === resolvedSessionId),
+    );
     if (streamingId) {
       const id = streamingId;
       streamingId = null;
@@ -175,7 +179,11 @@ export function createTauriHostBridge(): {
         sessionId: resolvedSessionId,
         busy: false,
         voiceState: CompanionState.Idle,
+        voiceError: null,
       });
+      if (isNewSession) {
+        void loadSessions();
+      }
       return;
     }
     if (content) {
@@ -193,9 +201,13 @@ export function createTauriHostBridge(): {
         sessionId: resolvedSessionId,
         busy: false,
         voiceState: CompanionState.Idle,
+        voiceError: null,
       });
+      if (isNewSession) {
+        void loadSessions();
+      }
     } else {
-      updateState({ busy: false, voiceState: CompanionState.Idle });
+      updateState({ busy: false, voiceState: CompanionState.Idle, voiceError: null });
     }
   };
 
@@ -234,98 +246,106 @@ export function createTauriHostBridge(): {
   };
 
   const refreshRuntimeStatus = async () => {
-    try {
-      const [status, pairing] = await Promise.all([
-        invoke<DesktopStatusPayload>("get_desktop_status").catch(() => null),
-        invoke<MobilePairingSummary>("get_mobile_pairing_status").catch(() => null),
-      ]);
-      const platform = status ? parsePlatform(status.platform) : HostPlatform.Web;
+    if (refreshInFlight) {
+      return refreshInFlight;
+    }
+    refreshInFlight = (async () => {
+      try {
+        const [status, pairing] = await Promise.all([
+          invoke<DesktopStatusPayload>("get_desktop_status").catch(() => null),
+          invoke<MobilePairingSummary>("get_mobile_pairing_status").catch(() => null),
+        ]);
+        const platform = status ? parsePlatform(status.platform) : HostPlatform.Web;
 
-      if (pairing?.configured) {
-        const resp = await apiFetch("/api/voice/status");
-        if (!resp.ok) {
-          const authError = resp.status === 401 || resp.status === 403;
+        if (pairing?.configured) {
+          const resp = await apiFetch("/api/voice/status");
+          if (!resp.ok) {
+            const authError = resp.status === 401 || resp.status === 403;
+            updateState({
+              connected: false,
+              runtimeStatus: {
+                ready: false,
+                label: authError ? "Pairing Expired" : `Backend ${resp.status}`,
+                detail: authError
+                  ? "Open Armory and paste a fresh Tailscale Pairing code from Seraph Settings."
+                  : undefined,
+              },
+            });
+            return;
+          }
+          updateState({
+            connected: true,
+            runtimeStatus: {
+              ready: true,
+              label: "Tailscale Paired",
+              detail: pairing.origin ?? undefined,
+            },
+          });
+          return;
+        }
+
+        if (platform === HostPlatform.TauriIos) {
           updateState({
             connected: false,
             runtimeStatus: {
               ready: false,
-              label: authError ? "Pairing Expired" : `Backend ${resp.status}`,
-              detail: authError
-                ? "Open Armory and paste a fresh Tailscale Pairing code from Seraph Settings."
+              label: "Pairing Needed",
+              detail: "Open Armory and paste a Tailscale Pairing code from Seraph Settings.",
+            },
+          });
+          return;
+        }
+
+        const resp = await apiFetch("/api/runtime/status");
+        if (!resp.ok) {
+          const authRequired = resp.status === 401 || resp.status === 403;
+          updateState({
+            connected: false,
+            runtimeStatus: {
+              ready: false,
+              label: authRequired ? "Sign In Needed" : `Backend ${resp.status}`,
+              detail: authRequired
+                ? "Open Armory and enter your Operator Password to sign in."
                 : undefined,
             },
           });
           return;
         }
+        const data = (await resp.json()) as {
+          effective_runtime?: {
+            inference_ready?: boolean;
+            model?: string;
+            model_label?: string;
+            inference_readiness?: {
+              status?: string;
+              reasons?: string[];
+            };
+          };
+          chat_runtime?: { loop?: string };
+          management_only?: { active?: boolean };
+        };
+        const eff = data.effective_runtime;
+        const managementOnly = data.management_only?.active === true;
+        const chatBlocked = data.chat_runtime?.loop === "blocked";
+        const ready = eff?.inference_ready === true && !managementOnly && !chatBlocked;
         updateState({
           connected: true,
           runtimeStatus: {
-            ready: true,
-            label: "Tailscale Paired",
-            detail: pairing.origin ?? undefined,
+            ready,
+            label: managementOnly ? "Management Only" : ready ? "Seraph Ready" : "Setup Needed",
+            detail: eff?.model_label || eff?.model || eff?.inference_readiness?.reasons?.[0],
           },
         });
-        return;
-      }
-
-      if (platform === HostPlatform.TauriIos) {
+      } catch {
         updateState({
           connected: false,
-          runtimeStatus: {
-            ready: false,
-            label: "Pairing Needed",
-            detail: "Open Armory and paste a Tailscale Pairing code from Seraph Settings.",
-          },
+          runtimeStatus: { ready: false, label: "Backend Offline" },
         });
-        return;
+      } finally {
+        refreshInFlight = null;
       }
-
-      const resp = await apiFetch("/api/runtime/status");
-      if (!resp.ok) {
-        const authRequired = resp.status === 401 || resp.status === 403;
-        updateState({
-          connected: false,
-          runtimeStatus: {
-            ready: false,
-            label: authRequired ? "Sign In Needed" : `Backend ${resp.status}`,
-            detail: authRequired
-              ? "Open Armory and enter your Operator Password to sign in."
-              : undefined,
-          },
-        });
-        return;
-      }
-      const data = (await resp.json()) as {
-        effective_runtime?: {
-          inference_ready?: boolean;
-          model?: string;
-          model_label?: string;
-          inference_readiness?: {
-            status?: string;
-            reasons?: string[];
-          };
-        };
-        chat_runtime?: { loop?: string };
-        management_only?: { active?: boolean };
-      };
-      const eff = data.effective_runtime;
-      const managementOnly = data.management_only?.active === true;
-      const chatBlocked = data.chat_runtime?.loop === "blocked";
-      const ready = eff?.inference_ready === true && !managementOnly && !chatBlocked;
-      updateState({
-        connected: true,
-        runtimeStatus: {
-          ready,
-          label: managementOnly ? "Management Only" : ready ? "Seraph Ready" : "Setup Needed",
-          detail: eff?.model_label || eff?.model || eff?.inference_readiness?.reasons?.[0],
-        },
-      });
-    } catch {
-      updateState({
-        connected: false,
-        runtimeStatus: { ready: false, label: "Backend Offline" },
-      });
-    }
+    })();
+    return refreshInFlight;
   };
 
   const handleStorageSync = (ev: StorageEvent) => {
@@ -345,7 +365,16 @@ export function createTauriHostBridge(): {
         updateState({ voiceRms: ev.payload?.rms ?? 0 });
       }),
       listen<{ state: string }>("seraph://voice-state", (ev) => {
-        updateState({ voiceState: parseCompanionState(ev.payload?.state ?? "idle") });
+        const nextState = parseCompanionState(ev.payload?.state ?? "idle");
+        if (
+          nextState === CompanionState.Listening
+          || nextState === CompanionState.Thinking
+          || nextState === CompanionState.Speaking
+        ) {
+          updateState({ voiceState: nextState, voiceError: null });
+        } else {
+          updateState({ voiceState: nextState });
+        }
       }),
       listen<{ text: string }>("seraph://voice-partial", (ev) => {
         updateState({ partialTranscript: ev.payload?.text ?? "" });
@@ -355,11 +384,13 @@ export function createTauriHostBridge(): {
         if (!text) return;
         if (lastLocalSentText === text) {
           lastLocalSentText = null;
+          updateState({ voiceError: null });
           return;
         }
         updateState({
           partialTranscript: "",
           busy: true,
+          voiceError: null,
           messages: [
             ...state.messages,
             {
@@ -397,8 +428,23 @@ export function createTauriHostBridge(): {
         updateState({ theme: nextTheme });
       }),
       listen("seraph://config-changed", () => {
+        updateState({
+          voiceError: null,
+          voiceState: state.voiceState === CompanionState.Alert ? CompanionState.Idle : state.voiceState,
+        });
+        void refreshRuntimeStatus();
         if (typeof window !== "undefined") {
           window.dispatchEvent(new CustomEvent("seraph:config-changed"));
+        }
+      }),
+      listen<boolean>("seraph://auth-changed", (ev) => {
+        if (ev.payload) {
+          updateState({
+            voiceError: null,
+            voiceState: state.voiceState === CompanionState.Alert ? CompanionState.Idle : state.voiceState,
+          });
+          void refreshRuntimeStatus();
+          void loadSessions();
         }
       }),
       listen<string>("seraph://navigate-view", (ev) => {
@@ -608,12 +654,7 @@ export function createTauriHostBridge(): {
       await invoke("reload_edge_mcp_bridge");
     },
     desktopLogin: async (password: string): Promise<boolean> => {
-      const ok = await invoke<boolean>("desktop_login", { password });
-      if (ok) {
-        void refreshRuntimeStatus();
-        void loadSessions();
-      }
-      return ok;
+      return invoke<boolean>("desktop_login", { password });
     },
     refreshVpnConnectivity: async (): Promise<VpnConnectivityStatus> => {
       try {

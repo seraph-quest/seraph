@@ -143,6 +143,7 @@ html.px-console-document #root > :not(.px-shell) {
   display: flex;
   flex-direction: column;
   gap: var(--px-space-3);
+  min-width: 0;
 }
 
 .px-companion-plaque {
@@ -199,11 +200,14 @@ html.px-console-document #root > :not(.px-shell) {
   flex-direction: column;
   gap: var(--px-space-3);
   min-height: 480px;
+  min-width: 0;
 }
 
 .px-chat-stream {
   flex: 1 1 auto;
   min-height: 260px;
+  min-width: 0;
+  box-sizing: border-box;
   padding: var(--px-space-4);
   overflow-y: auto;
   max-height: 62vh;
@@ -213,6 +217,8 @@ html.px-console-document #root > :not(.px-shell) {
 }
 
 .px-msg {
+  min-width: 0;
+  box-sizing: border-box;
   padding: var(--px-space-3);
   border: 2px solid var(--px-line);
   background-color: var(--px-bg-2);
@@ -252,8 +258,84 @@ html.px-console-document #root > :not(.px-shell) {
   margin: 0;
   white-space: pre-wrap;
   word-break: break-word;
+  overflow-wrap: anywhere;
   font-size: var(--px-text-md);
   line-height: 1.55;
+}
+
+.px-md {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  white-space: normal;
+  min-width: 0;
+}
+
+.px-md-p {
+  margin: 0;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.px-md-heading {
+  font-family: var(--px-font-display);
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: var(--px-gold);
+  margin-top: 2px;
+}
+
+.px-md-h1 {
+  font-size: var(--px-text-lg);
+}
+
+.px-md-h2 {
+  font-size: var(--px-text-md);
+}
+
+.px-md-h3 {
+  font-size: var(--px-text-sm);
+  text-transform: uppercase;
+}
+
+.px-md-list {
+  margin: 0;
+  padding-left: 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.px-md-code {
+  font-family: var(--px-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 0.9em;
+  padding: 1px 5px;
+  border: 1px solid var(--px-line);
+  background-color: var(--px-bg-0);
+}
+
+.px-md-pre {
+  margin: 0;
+  padding: 10px 12px;
+  max-width: 100%;
+  box-sizing: border-box;
+  overflow-x: auto;
+  border: 2px solid var(--px-line);
+  background-color: var(--px-bg-0);
+  font-family: var(--px-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: var(--px-text-sm);
+  line-height: 1.45;
+  white-space: pre;
+}
+
+.px-md-link {
+  color: var(--px-accent);
+  text-decoration: underline;
+  word-break: break-word;
+}
+
+.px-md-link:hover {
+  color: var(--px-gold);
 }
 
 .px-tool-card {
@@ -271,6 +353,8 @@ html.px-console-document #root > :not(.px-shell) {
 }
 
 .px-composer {
+  min-width: 0;
+  box-sizing: border-box;
   padding: var(--px-space-3);
   display: flex;
   flex-direction: column;
@@ -281,6 +365,13 @@ html.px-console-document #root > :not(.px-shell) {
   display: flex;
   align-items: stretch;
   gap: var(--px-space-2);
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.px-composer-row > .px-input {
+  flex: 1 1 200px;
+  min-width: 0;
 }
 
 .px-input,

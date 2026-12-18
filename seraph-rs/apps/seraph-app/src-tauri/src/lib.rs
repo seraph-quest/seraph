@@ -5,6 +5,8 @@ pub mod platform_macos;
 pub mod state;
 
 use std::sync::Arc;
+#[cfg(target_os = "macos")]
+use tauri::Manager;
 
 use crate::state::{AppState, barge_in_active_voice_turn};
 
@@ -48,9 +50,15 @@ pub fn run() {
         .on_window_event(|_window, _event| {
             #[cfg(target_os = "macos")]
             if _window.label() == "main" {
-                if let tauri::WindowEvent::CloseRequested { api, .. } = _event {
-                    api.prevent_close();
-                    platform_macos::hide_main_window(_window);
+                match _event {
+                    tauri::WindowEvent::CloseRequested { api, .. } => {
+                        api.prevent_close();
+                        platform_macos::hide_main_window(_window);
+                    }
+                    tauri::WindowEvent::Focused(true) => {
+                        platform_macos::hide_hud_if_visible(_window.app_handle());
+                    }
+                    _ => {}
                 }
             }
         })

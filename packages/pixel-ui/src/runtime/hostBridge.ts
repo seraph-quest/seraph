@@ -77,6 +77,18 @@ export interface SeraphHostBridge {
   openSettings?: (section?: string) => void;
 }
 
+export async function isMobilePairingActive(bridge: SeraphHostBridge): Promise<boolean> {
+  if (!bridge.getMobilePairingStatus) {
+    return false;
+  }
+  try {
+    const summary = await bridge.getMobilePairingStatus();
+    return Boolean(summary?.configured);
+  } catch {
+    return false;
+  }
+}
+
 export const DEFAULT_EDGE_STATUS: EdgeRuntimeStatus = {
   platform: HostPlatform.Web,
   audioOwnership: AudioOwnership.WebFallback,

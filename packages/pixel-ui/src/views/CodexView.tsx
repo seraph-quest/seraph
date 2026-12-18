@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import type { SeraphHostBridge } from "../runtime/hostBridge";
+import { isMobilePairingActive, type SeraphHostBridge } from "../runtime/hostBridge";
 import {
   BadgeTone,
   ButtonVariant,
@@ -8,39 +8,100 @@ import {
   type CoachJournalItem,
   type EndOfDayReportItem,
   type FactProposalItem,
+  type MemoryProviderSummaryItem,
   type MemoryRecordItem,
+  type UserProfileSnapshot,
 } from "../types";
-import { PixelBadge, PixelButton, PixelFrame, PixelIcon } from "../components/primitives";
+import {
+  PixelBadge,
+  PixelButton,
+  PixelFrame,
+  PixelIcon,
+  PixelMarkdown,
+} from "../components/primitives";
 
 export interface CodexViewProps {
   bridge: SeraphHostBridge;
 }
 
+function normalizeProviderTone(state?: string): BadgeTone {
+  switch ((state || "").toLowerCase()) {
+    case "ready":
+      return BadgeTone.Ready;
+    case "degraded":
+      return BadgeTone.NeedsYou;
+    case "blocked":
+    case "unavailable":
+      return BadgeTone.Blocked;
+    default:
+      return BadgeTone.Off;
+  }
+}
+
 export function CodexView({ bridge }: CodexViewProps) {
   const [query, setQuery] = useState("");
+  const [profile, setProfile] = useState<UserProfileSnapshot | null>(null);
   const [records, setRecords] = useState<MemoryRecordItem[]>([]);
   const [proposals, setProposals] = useState<FactProposalItem[]>([]);
   const [journal, setJournal] = useState<CoachJournalItem[]>([]);
+  const [providers, setProviders] = useState<MemoryProviderSummaryItem[]>([]);
   const [reports, setReports] = useState<EndOfDayReportItem[]>([]);
+  const [reportsRestricted, setReportsRestricted] = useState(false);
   const [selectedReport, setSelectedReport] = useState<EndOfDayReportItem | null>(null);
+  const [mobileScopeNote, setMobileScopeNote] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const loadCodex = useCallback(async (searchQuery: string) => {
-    setError(null);
-    const qParam = searchQuery.trim() ? `&q=${encodeURIComponent(searchQuery.trim())}` : "";
-    try {
-      const [memResp, propResp, journalResp, reportResp] = await Promise.all([
+  const loadCodex = useCallback(
+    async (searchQuery: string) => {
+      setError(null);
+      setReportsRestricted(false);
+      const mobilePaired = await isMobilePairingActive(bridge);
+
+      if (mobilePaired) {
+        setMobileScopeNote(
+          "Full profile (soul.md), canonical memory search, and plugin status are available on desktop/web; Coach journal is active on paired mobile.",
+        );
+        const [journalRes] = await Promise.allSettled([
+          bridge.apiFetch("/api/coach/journal/records", { cache: "no-store" }),
+        ]);
+        if (journalRes.status === "fulfilled" && journalRes.value.ok) {
+          const jData: unknown = await journalRes.value.json();
+          setJournal(Array.isArray(jData) ? (jData as CoachJournalItem[]) : []);
+        } else if (journalRes.status === "rejected") {
+          setError("Could not refresh Coach journal on paired mobile.");
+        }
+        return;
+      }
+
+      setMobileScopeNote(null);
+      const qParam = searchQuery.trim() ? `&q=${encodeURIComponent(searchQuery.trim())}` : "";
+      const results = await Promise.allSettled([
+        bridge.apiFetch("/api/user/profile", { cache: "no-store" }),
         bridge.apiFetch(`/api/memory/records?limit=20${qParam}`, { cache: "no-store" }),
         bridge.apiFetch("/api/memory/fact-proposals?status=proposed&limit=20", { cache: "no-store" }),
         bridge.apiFetch("/api/coach/journal/records", { cache: "no-store" }),
+        bridge.apiFetch("/api/memory/providers", { cache: "no-store" }),
         bridge.apiFetch("/api/reports/end-of-day?limit=10", { cache: "no-store" }),
       ]);
-      if (memResp.ok) {
-        const memData = (await memResp.json()) as { records?: MemoryRecordItem[] };
+
+      const [profileRes, memRes, propRes, journalRes, providersRes, reportRes] = results;
+      const anyFulfilled = results.some((r) => r.status === "fulfilled");
+      if (!anyFulfilled) {
+        setError("Could not refresh Memory, profile, and reports.");
+        return;
+      }
+
+      if (profileRes.status === "fulfilled" && profileRes.value.ok) {
+        setProfile((await profileRes.value.json()) as UserProfileSnapshot);
+      }
+
+      if (memRes.status === "fulfilled" && memRes.value.ok) {
+        const memData = (await memRes.value.json()) as { records?: MemoryRecordItem[] };
         setRecords(Array.isArray(memData.records) ? memData.records : []);
       }
-      if (propResp.ok) {
-        const propData: unknown = await propResp.json();
+
+      if (propRes.status === "fulfilled" && propRes.value.ok) {
+        const propData: unknown = await propRes.value.json();
         if (Array.isArray(propData)) {
           setProposals(propData as FactProposalItem[]);
         } else if (propData && typeof propData === "object") {
@@ -53,18 +114,31 @@ export function CodexView({ bridge }: CodexViewProps) {
           setProposals(list as FactProposalItem[]);
         }
       }
-      if (journalResp.ok) {
-        const jData: unknown = await journalResp.json();
+
+      if (journalRes.status === "fulfilled" && journalRes.value.ok) {
+        const jData: unknown = await journalRes.value.json();
         setJournal(Array.isArray(jData) ? (jData as CoachJournalItem[]) : []);
       }
-      if (reportResp.ok) {
-        const rData = (await reportResp.json()) as { items?: EndOfDayReportItem[] };
-        setReports(Array.isArray(rData.items) ? rData.items : []);
+
+      if (providersRes.status === "fulfilled" && providersRes.value.ok) {
+        const pData = (await providersRes.value.json()) as {
+          providers?: MemoryProviderSummaryItem[];
+        };
+        setProviders(Array.isArray(pData.providers) ? pData.providers : []);
       }
-    } catch {
-      setError("Could not refresh Codex memory and reports.");
-    }
-  }, [bridge]);
+
+      if (reportRes.status === "fulfilled") {
+        if (reportRes.value.status === 403) {
+          setReportsRestricted(true);
+          setReports([]);
+        } else if (reportRes.value.ok) {
+          const rData = (await reportRes.value.json()) as { items?: EndOfDayReportItem[] };
+          setReports(Array.isArray(rData.items) ? rData.items : []);
+        }
+      }
+    },
+    [bridge],
+  );
 
   useEffect(() => {
     void loadCodex("");
@@ -114,53 +188,130 @@ export function CodexView({ bridge }: CodexViewProps) {
     }
   };
 
+  const soulEntries = Object.entries(profile?.soul_sections ?? {}).filter(
+    ([, val]) => typeof val === "string" && val.trim().length > 0,
+  );
+
   return (
     <div className="px-panel-grid" data-testid="codex-view">
-      <PixelFrame variant={FrameVariant.Gold} className="px-card">
-        <div className="px-row-between">
-          <h2 className="px-title">Canonical Memory</h2>
-          <PixelButton variant={ButtonVariant.Ghost} onClick={() => void loadCodex(query)}>
-            <PixelIcon name={PixelIconName.Refresh} />
-            <span>Refresh</span>
-          </PixelButton>
-        </div>
-        <div className="px-composer-row">
-          <input
-            type="search"
-            className="px-input"
-            aria-label="Filter memory records"
-            placeholder="Filter memory records..."
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-          />
-          <PixelButton variant={ButtonVariant.Secondary} onClick={() => void loadCodex(query)}>
-            <span>Search</span>
-          </PixelButton>
-        </div>
-        {error ? <div className="px-muted">{error}</div> : null}
-        {records.length === 0 ? (
-          <div className="px-muted">No canonical memory records matched.</div>
-        ) : (
-          <ul className="px-list">
-            {records.map((rec) => (
-              <li key={rec.id} className="px-list-item">
-                <div className="px-row-between">
-                  <span className="px-label">{rec.kind}</span>
-                  <PixelBadge tone={BadgeTone.Ready}>{rec.status}</PixelBadge>
-                </div>
-                <div>{rec.content}</div>
-              </li>
-            ))}
-          </ul>
-        )}
-      </PixelFrame>
+      <div className="px-sidebar-stack">
+        {!mobileScopeNote ? (
+          <PixelFrame variant={FrameVariant.Gold} className="px-card" data-testid="memory-soul-card">
+            <div className="px-row-between">
+              <h2 className="px-title">What Seraph Knows (soul.md)</h2>
+              <PixelButton variant={ButtonVariant.Ghost} onClick={() => void loadCodex(query)}>
+                <PixelIcon name={PixelIconName.Refresh} />
+                <span>Refresh</span>
+              </PixelButton>
+            </div>
+            {profile?.name ? (
+              <div className="px-muted">Operator: {profile.name}</div>
+            ) : null}
+            {soulEntries.length === 0 ? (
+              <div className="px-muted">
+                No curated profile notes recorded yet. Tell Seraph what matters to you in chat.
+              </div>
+            ) : (
+              <ul className="px-list">
+                {soulEntries.map(([section, body]) => (
+                  <li key={section} className="px-list-item">
+                    <div className="px-label">{section}</div>
+                    <PixelMarkdown content={body} className="px-msg-body" />
+                  </li>
+                ))}
+              </ul>
+            )}
+          </PixelFrame>
+        ) : null}
+
+        <PixelFrame variant={FrameVariant.Gold} className="px-card">
+          <div className="px-row-between">
+            <h2 className="px-title">Memories</h2>
+            {mobileScopeNote ? (
+              <PixelButton variant={ButtonVariant.Ghost} onClick={() => void loadCodex(query)}>
+                <PixelIcon name={PixelIconName.Refresh} />
+                <span>Refresh</span>
+              </PixelButton>
+            ) : null}
+          </div>
+          {mobileScopeNote ? (
+            <div className="px-muted" data-testid="memory-mobile-scope-note">{mobileScopeNote}</div>
+          ) : (
+            <>
+              <div className="px-composer-row">
+                <input
+                  type="search"
+                  className="px-input"
+                  aria-label="Filter memory records"
+                  placeholder="Search memories..."
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                />
+                <PixelButton variant={ButtonVariant.Secondary} onClick={() => void loadCodex(query)}>
+                  <span>Search</span>
+                </PixelButton>
+              </div>
+              {error ? <div className="px-muted">{error}</div> : null}
+              {records.length === 0 ? (
+                <div className="px-muted">No memory records matched.</div>
+              ) : (
+                <ul className="px-list">
+                  {records.map((rec) => {
+                    const preview = rec.summary?.trim() || rec.content?.trim() || "(no preview)";
+                    return (
+                      <li key={rec.id} className="px-list-item">
+                        <div className="px-row-between">
+                          <span className="px-label">{rec.kind}</span>
+                          <PixelBadge tone={BadgeTone.Ready}>{rec.status}</PixelBadge>
+                        </div>
+                        <PixelMarkdown content={preview} className="px-msg-body" />
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </>
+          )}
+        </PixelFrame>
+      </div>
 
       <div className="px-sidebar-stack">
-        <PixelFrame className="px-card">
-          <h3 className="px-title">Fact Proposals ({proposals.length})</h3>
-          {proposals.length === 0 ? (
-            <div className="px-muted">No proposed facts waiting for review.</div>
-          ) : (
+        {!mobileScopeNote ? (
+          <PixelFrame className="px-card" data-testid="memory-plugins-card">
+            <h3 className="px-title">Memory Plugins</h3>
+            <ul className="px-list">
+              <li className="px-list-item">
+                <div className="px-row-between">
+                  <strong>Built-in Guardian Memory (Canonical)</strong>
+                  <PixelBadge tone={BadgeTone.Ready}>Ready</PixelBadge>
+                </div>
+                <div className="px-muted">
+                  Owns soul.md, SQLite memory records, and session recall. External plugins augment recall with guardian_wins.
+                </div>
+              </li>
+              {providers.map((provider) => (
+                <li key={provider.name} className="px-list-item">
+                  <div className="px-row-between">
+                    <strong>{provider.name}</strong>
+                    <PixelBadge tone={normalizeProviderTone(provider.runtime_state)}>
+                      {provider.runtime_state || (provider.configured ? "configured" : "off")}
+                    </PixelBadge>
+                  </div>
+                  <div className="px-muted">
+                    {provider.provider_kind}
+                    {provider.capabilities && provider.capabilities.length > 0
+                      ? ` · ${provider.capabilities.join(", ")}`
+                      : ""}
+                  </div>
+                </li>
+              ))}
+            </ul>
+          </PixelFrame>
+        ) : null}
+
+        {proposals.length > 0 ? (
+          <PixelFrame className="px-card" data-testid="memory-proposals-card">
+            <h3 className="px-title">Pending Memory Reviews ({proposals.length})</h3>
             <ul className="px-list">
               {proposals.map((prop) => (
                 <li key={prop.id} className="px-list-item">
@@ -187,49 +338,69 @@ export function CodexView({ bridge }: CodexViewProps) {
                 </li>
               ))}
             </ul>
-          )}
-        </PixelFrame>
+          </PixelFrame>
+        ) : null}
 
-        <PixelFrame className="px-card">
-          <h3 className="px-title">End-of-Day Reports & Journal</h3>
-          {reports.length === 0 ? (
-            <div className="px-muted">No end-of-day reports recorded yet.</div>
+        <PixelFrame className="px-card" data-testid="memory-journal-card">
+          <h3 className="px-title">Coach Journal ({journal.length})</h3>
+          {journal.length === 0 ? (
+            <div className="px-muted">No coach journal entries recorded yet.</div>
           ) : (
             <ul className="px-list">
-              {reports.map((report) => (
-                <li key={report.episode_id} className="px-list-item">
+              {journal.map((entry) => (
+                <li key={entry.record.id} className="px-list-item">
                   <div className="px-row-between">
-                    <span>{report.title || report.date || report.report_date || report.episode_id}</span>
-                    <PixelButton
-                      variant={ButtonVariant.Secondary}
-                      onClick={() => void handleInspectReport(report.episode_id)}
-                    >
-                      <span>Open</span>
-                    </PixelButton>
+                    <strong>{entry.record.title || entry.record.id}</strong>
+                    <PixelBadge tone={BadgeTone.Working}>{entry.record.status}</PixelBadge>
                   </div>
+                  <div className="px-muted">{entry.record.type}</div>
                 </li>
               ))}
             </ul>
           )}
-          {selectedReport ? (
-            <PixelFrame variant={FrameVariant.Recessed} className="px-card">
-              <div className="px-row-between">
-                <span className="px-label">
-                  {selectedReport.title || selectedReport.date || selectedReport.report_date || selectedReport.episode_id}
-                </span>
-                <PixelButton variant={ButtonVariant.Ghost} onClick={() => setSelectedReport(null)}>
-                  <PixelIcon name={PixelIconName.Close} />
-                </PixelButton>
-              </div>
-              <pre className="px-msg-body">{selectedReport.body || "(empty report)"}</pre>
-            </PixelFrame>
-          ) : null}
-          {journal.length > 0 ? (
-            <div className="px-muted">
-              Coach journal entries loaded: {journal.length}
-            </div>
-          ) : null}
         </PixelFrame>
+
+        {!mobileScopeNote ? (
+          <PixelFrame className="px-card" data-testid="memory-reports-card">
+            <h3 className="px-title">End-of-Day Reports</h3>
+            {reportsRestricted ? (
+              <div className="px-muted">
+                End-of-day reports are restricted to local host sessions.
+              </div>
+            ) : reports.length === 0 ? (
+              <div className="px-muted">No end-of-day reports recorded yet.</div>
+            ) : (
+              <ul className="px-list">
+                {reports.map((report) => (
+                  <li key={report.episode_id} className="px-list-item">
+                    <div className="px-row-between">
+                      <span>{report.title || report.date || report.report_date || report.episode_id}</span>
+                      <PixelButton
+                        variant={ButtonVariant.Secondary}
+                        onClick={() => void handleInspectReport(report.episode_id)}
+                      >
+                        <span>Open</span>
+                      </PixelButton>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            )}
+            {selectedReport ? (
+              <PixelFrame variant={FrameVariant.Recessed} className="px-card">
+                <div className="px-row-between">
+                  <span className="px-label">
+                    {selectedReport.title || selectedReport.date || selectedReport.report_date || selectedReport.episode_id}
+                  </span>
+                  <PixelButton variant={ButtonVariant.Ghost} onClick={() => setSelectedReport(null)}>
+                    <PixelIcon name={PixelIconName.Close} />
+                  </PixelButton>
+                </div>
+                <pre className="px-msg-body">{selectedReport.body || "(empty report)"}</pre>
+              </PixelFrame>
+            ) : null}
+          </PixelFrame>
+        ) : null}
       </div>
     </div>
   );

@@ -20,6 +20,7 @@ static APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
 static APP_STATE: OnceLock<Arc<AppState>> = OnceLock::new();
 static HOTKEY_PRESS_AT: Mutex<Option<Instant>> = Mutex::new(None);
 static HUD_WAS_VISIBLE_ON_PRESS: AtomicBool = AtomicBool::new(false);
+static HOTKEY_TARGETED_MAIN: AtomicBool = AtomicBool::new(false);
 static HOTKEY_PRESS_GEN: AtomicU64 = AtomicU64::new(0);
 static HOTKEY_CAPTURE_STARTED: AtomicBool = AtomicBool::new(false);
 
@@ -32,6 +33,9 @@ extern "C" {
     fn seraph_mac_last_hud_pop_ms() -> f64;
     fn seraph_mac_expand_main_window(main_window_ptr: *mut std::ffi::c_void);
     fn seraph_mac_hide_main_window(main_window_ptr: *mut std::ffi::c_void);
+    fn seraph_mac_register_main_window(main_window_ptr: *mut std::ffi::c_void);
+    fn seraph_mac_is_main_window_open() -> bool;
+    fn seraph_mac_bring_main_window_to_front() -> bool;
 
     fn seraph_mac_register_hotkey(spec: *const c_char, callback: extern "C" fn(bool)) -> bool;
     fn seraph_mac_unregister_hotkey();
@@ -77,21 +81,32 @@ extern "C" fn on_hotkey_triggered(pressed: bool) {
         if let Ok(mut guard) = HOTKEY_PRESS_AT.lock() {
             *guard = Some(Instant::now());
         }
-        let was_visible = unsafe { seraph_mac_is_hud_visible() };
-        HUD_WAS_VISIBLE_ON_PRESS.store(was_visible, Ordering::SeqCst);
+        let main_open = unsafe { seraph_mac_is_main_window_open() };
+        HOTKEY_TARGETED_MAIN.store(main_open, Ordering::SeqCst);
 
-        if !was_visible {
-            let elapsed_ms = unsafe { seraph_mac_show_hud_panel() };
-            if elapsed_ms >= 0.0 {
-                let state_ms = Arc::clone(&state);
-                tauri::async_runtime::spawn(async move {
-                    *state_ms.last_hud_pop_ms.write().await = Some(elapsed_ms);
-                });
+        if main_open {
+            HUD_WAS_VISIBLE_ON_PRESS.store(false, Ordering::SeqCst);
+            unsafe {
+                seraph_mac_bring_main_window_to_front();
             }
-            let _ = app.emit("seraph://hud-visibility", true);
+            let _ = app.emit("seraph://hud-visibility", false);
+        } else {
+            let was_visible = unsafe { seraph_mac_is_hud_visible() };
+            HUD_WAS_VISIBLE_ON_PRESS.store(was_visible, Ordering::SeqCst);
+
+            if !was_visible {
+                let elapsed_ms = unsafe { seraph_mac_show_hud_panel() };
+                if elapsed_ms >= 0.0 {
+                    let state_ms = Arc::clone(&state);
+                    tauri::async_runtime::spawn(async move {
+                        *state_ms.last_hud_pop_ms.write().await = Some(elapsed_ms);
+                    });
+                }
+                let _ = app.emit("seraph://hud-visibility", true);
+            }
         }
 
-        // Utter-style push-to-talk: wait 140ms before opening AVAudioEngine so quick taps toggle HUD without flickering the orange mic indicator.
+        // Utter-style push-to-talk: wait 140ms before opening AVAudioEngine so quick taps toggle HUD / focus Main without flickering the orange mic indicator.
         tauri::async_runtime::spawn(async move {
             tokio::time::sleep(Duration::from_millis(140)).await;
             if HOTKEY_PRESS_GEN.load(Ordering::SeqCst) != gen {
@@ -125,6 +140,7 @@ extern "C" fn on_hotkey_triggered(pressed: bool) {
         .map(|start| start.elapsed())
         .unwrap_or_default();
     let was_visible = HUD_WAS_VISIBLE_ON_PRESS.load(Ordering::SeqCst);
+    let targeted_main = HOTKEY_TARGETED_MAIN.swap(false, Ordering::SeqCst);
     let did_start_capture = HOTKEY_CAPTURE_STARTED.swap(false, Ordering::SeqCst);
 
     if did_start_capture && held >= Duration::from_millis(250) {
@@ -139,7 +155,7 @@ extern "C" fn on_hotkey_triggered(pressed: bool) {
         if did_start_capture {
             unsafe { seraph_mac_audio_cancel_capture() };
         }
-        if was_visible {
+        if !targeted_main && was_visible {
             barge_in_audio();
             hide_hud();
             let _ = app.emit("seraph://hud-visibility", false);
@@ -347,6 +363,13 @@ pub fn init_macos_bridge(app: &AppHandle, state: Arc<AppState>, hotkey: &str, vo
             }
         }
     }
+    if let Some(main_win) = app.get_webview_window("main") {
+        if let Ok(ns_win) = main_win.ns_window() {
+            unsafe {
+                seraph_mac_register_main_window(ns_win);
+            }
+        }
+    }
 
     if !register_hotkey(hotkey) {
         eprintln!("seraph: failed registering startup hotkey {hotkey}");
@@ -432,6 +455,13 @@ pub fn hide_hud() {
     }
 }
 
+pub fn hide_hud_if_visible(app: &AppHandle) {
+    if unsafe { seraph_mac_is_hud_visible() } {
+        hide_hud();
+        let _ = app.emit("seraph://hud-visibility", false);
+    }
+}
+
 pub fn last_hud_pop_ms() -> Option<f64> {
     let ms = unsafe { seraph_mac_last_hud_pop_ms() };
     if ms > 0.0 { Some(ms) } else { None }
@@ -448,12 +478,14 @@ pub fn expand_to_console(app: &AppHandle) {
             unsafe {
                 seraph_mac_expand_main_window(ns_win);
             }
+            let _ = app.emit("seraph://hud-visibility", false);
             return;
         }
         let _ = main_win.show();
         let _ = main_win.set_focus();
     }
     hide_hud();
+    let _ = app.emit("seraph://hud-visibility", false);
 }
 
 pub fn push_vocabulary(vocab: &VocabularyConfig) {

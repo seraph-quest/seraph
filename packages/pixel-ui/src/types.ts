@@ -224,10 +224,26 @@ export interface CoachMorningFocus {
 export interface MemoryRecordItem {
   id: string;
   kind: string;
-  content: string;
+  summary?: string | null;
+  content?: string;
   status: string;
   confidence?: number;
   updated_at?: string;
+}
+
+export interface UserProfileSnapshot {
+  name?: string | null;
+  onboarding_completed?: boolean;
+  soul_sections?: Record<string, string>;
+  soul_text?: string;
+}
+
+export interface MemoryProviderSummaryItem {
+  name: string;
+  provider_kind: string;
+  runtime_state?: string;
+  capabilities?: string[];
+  configured?: boolean;
 }
 
 export interface FactProposalItem {

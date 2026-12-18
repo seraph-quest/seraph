@@ -28,7 +28,7 @@
         "title": "Seraph HUD",
         "url": "index.html?mode=hud",
         "width": 480,
-        "height": 320,
+        "height": 420,
         "decorations": false,
         "transparent": true,
         "alwaysOnTop": true,

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { PIXEL_BANNERS } from "../assets";
-import type { ChatSnapshot, SeraphHostBridge } from "../runtime/hostBridge";
+import { isMobilePairingActive, type ChatSnapshot, type SeraphHostBridge } from "../runtime/hostBridge";
 import {
   BadgeTone,
   ButtonVariant,
@@ -17,6 +17,7 @@ import {
   PixelButton,
   PixelFrame,
   PixelIcon,
+  PixelMarkdown,
   PixelRmsMeter,
 } from "../components/primitives";
 
@@ -65,6 +66,10 @@ export function SanctumView({ bridge, snapshot, onOpenArmory }: SanctumViewProps
   const errorBoxRef = useRef<HTMLDivElement | null>(null);
 
   const companionState = useMemo(() => deriveCompanionState(snapshot), [snapshot]);
+  const effectiveCompanionState =
+    approvals.length > 0 && companionState === CompanionState.Idle
+      ? CompanionState.Alert
+      : companionState;
   const isVoiceCapturing = snapshot.voiceState === CompanionState.Listening;
   const isVoiceActive =
     snapshot.voiceState === CompanionState.Listening
@@ -73,6 +78,10 @@ export function SanctumView({ bridge, snapshot, onOpenArmory }: SanctumViewProps
 
   const loadApprovals = useCallback(async () => {
     try {
+      if (await isMobilePairingActive(bridge)) {
+        setApprovals([]);
+        return;
+      }
       const resp = await bridge.apiFetch("/api/approvals/pending?limit=10", {
         cache: "no-store",
       });
@@ -136,18 +145,28 @@ export function SanctumView({ bridge, snapshot, onOpenArmory }: SanctumViewProps
     }
   };
 
-  const handleVoiceToggle = async () => {
+  const handleSpeakClick = async () => {
     setActionError(null);
     try {
-      if (isVoiceCapturing) {
-        await bridge.stopVoiceInput();
-        return;
-      }
-      if (isVoiceActive) {
-        await bridge.bargeIn();
-        return;
-      }
       await bridge.startVoiceInput();
+    } catch {
+      setActionError("Voice control failed.");
+    }
+  };
+
+  const handleSendVoiceClick = async () => {
+    setActionError(null);
+    try {
+      await bridge.stopVoiceInput();
+    } catch {
+      setActionError("Voice control failed.");
+    }
+  };
+
+  const handleStopOrCancel = async () => {
+    setActionError(null);
+    try {
+      await bridge.bargeIn();
     } catch {
       setActionError("Voice control failed.");
     }
@@ -204,7 +223,7 @@ export function SanctumView({ bridge, snapshot, onOpenArmory }: SanctumViewProps
             />
             <div className="px-shrine-guardian">
               <CompanionPortrait
-                state={approvals.length > 0 && companionState === CompanionState.Idle ? CompanionState.Alert : companionState}
+                state={effectiveCompanionState}
                 rms={snapshot.voiceRms}
                 size={96}
                 walkRangePx={68}
@@ -214,7 +233,7 @@ export function SanctumView({ bridge, snapshot, onOpenArmory }: SanctumViewProps
           </div>
           <div className="px-title">Seraph</div>
           <div className="px-row-gap">
-            {companionState === CompanionState.Alert ? (
+            {effectiveCompanionState === CompanionState.Alert ? (
               <button
                 type="button"
                 className="px-badge-btn"
@@ -227,33 +246,35 @@ export function SanctumView({ bridge, snapshot, onOpenArmory }: SanctumViewProps
                   errorBoxRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
                 }}
               >
-                <PixelBadge tone={stateBadgeTone(companionState)}>
-                  {COMPANION_STATE_LABELS[companionState]}
+                <PixelBadge tone={stateBadgeTone(effectiveCompanionState)}>
+                  {COMPANION_STATE_LABELS[effectiveCompanionState]}
                 </PixelBadge>
               </button>
             ) : (
-              <PixelBadge tone={stateBadgeTone(companionState)}>
-                {COMPANION_STATE_LABELS[companionState]}
+              <PixelBadge tone={stateBadgeTone(effectiveCompanionState)}>
+                {COMPANION_STATE_LABELS[effectiveCompanionState]}
               </PixelBadge>
             )}
             {isVoiceActive ? <PixelRmsMeter rms={snapshot.voiceRms} active /> : null}
           </div>
-          {!snapshot.runtimeStatus.ready && onOpenArmory ? (
-            <button
-              type="button"
-              className="px-badge-btn"
-              title="Open Armory to sign in or configure backend host"
-              onClick={onOpenArmory}
-            >
+          {!snapshot.runtimeStatus.ready ? (
+            onOpenArmory ? (
+              <button
+                type="button"
+                className="px-badge-btn"
+                title="Open Armory to sign in or configure backend host"
+                onClick={onOpenArmory}
+              >
+                <PixelBadge tone={BadgeTone.NeedsYou}>
+                  {snapshot.runtimeStatus.label}
+                </PixelBadge>
+              </button>
+            ) : (
               <PixelBadge tone={BadgeTone.NeedsYou}>
                 {snapshot.runtimeStatus.label}
               </PixelBadge>
-            </button>
-          ) : (
-            <PixelBadge tone={snapshot.runtimeStatus.ready ? BadgeTone.Ready : BadgeTone.NeedsYou}>
-              {snapshot.runtimeStatus.label}
-            </PixelBadge>
-          )}
+            )
+          ) : null}
           {snapshot.runtimeStatus.detail ? (
             <div className="px-muted">{snapshot.runtimeStatus.detail}</div>
           ) : null}
@@ -460,7 +481,7 @@ export function SanctumView({ bridge, snapshot, onOpenArmory }: SanctumViewProps
                         {msg.toolCard.status}
                       </PixelBadge>
                     </summary>
-                    {msg.content ? <p className="px-msg-body">{msg.content}</p> : null}
+                    {msg.content ? <PixelMarkdown content={msg.content} className="px-msg-body" /> : null}
                   </details>
                 );
               }
@@ -476,7 +497,7 @@ export function SanctumView({ bridge, snapshot, onOpenArmory }: SanctumViewProps
                     <span>{msg.kind === MessageKind.User ? "Operator" : msg.kind === MessageKind.Error ? "Blocked" : "Seraph"}</span>
                     <span>{new Date(msg.timestamp).toLocaleTimeString()}</span>
                   </header>
-                  <p className="px-msg-body">{msg.content}</p>
+                  <PixelMarkdown content={msg.content} className="px-msg-body" />
                   {msg.kind === MessageKind.Error && msg.settingsSection && bridge.openSettings ? (
                     <div>
                       <PixelButton
@@ -501,7 +522,7 @@ export function SanctumView({ bridge, snapshot, onOpenArmory }: SanctumViewProps
             </div>
           ) : isVoiceCapturing ? (
             <div className="px-muted" data-testid="voice-listening-cue">
-              Listening… speak now, then release hotkey or press Stop to send.
+              Listening… speak now, then press Send Voice or release your talk key.
             </div>
           ) : null}
           {snapshot.voiceError || actionError ? (
@@ -510,35 +531,61 @@ export function SanctumView({ bridge, snapshot, onOpenArmory }: SanctumViewProps
             </div>
           ) : null}
           <form onSubmit={(e) => void handleSubmit(e)} className="px-composer-row">
-            <PixelButton
-              variant={isVoiceCapturing ? ButtonVariant.Danger : ButtonVariant.Secondary}
-              aria-label={isVoiceCapturing ? "Stop Listening" : "Push to Talk"}
-              onClick={() => void handleVoiceToggle()}
-            >
-              <PixelIcon name={isVoiceCapturing ? PixelIconName.MicOff : PixelIconName.Mic} />
-              <span>{isVoiceCapturing ? "Stop" : "Voice"}</span>
-            </PixelButton>
+            {isVoiceCapturing ? (
+              <>
+                <PixelButton
+                  variant={ButtonVariant.Primary}
+                  aria-label="Send Voice"
+                  onClick={() => void handleSendVoiceClick()}
+                >
+                  <PixelIcon name={PixelIconName.Send} />
+                  <span>Send Voice</span>
+                </PixelButton>
+                <PixelButton
+                  variant={ButtonVariant.Danger}
+                  aria-label="Cancel Voice"
+                  onClick={() => void handleStopOrCancel()}
+                >
+                  <PixelIcon name={PixelIconName.Close} />
+                  <span>Cancel</span>
+                </PixelButton>
+              </>
+            ) : (
+              <>
+                <PixelButton
+                  variant={ButtonVariant.Secondary}
+                  aria-label="Speak"
+                  onClick={() => void handleSpeakClick()}
+                >
+                  <PixelIcon name={PixelIconName.Mic} />
+                  <span>Speak</span>
+                </PixelButton>
+                {isVoiceActive || snapshot.busy ? (
+                  <PixelButton
+                    variant={ButtonVariant.Danger}
+                    aria-label="Stop"
+                    onClick={() => void handleStopOrCancel()}
+                  >
+                    <PixelIcon name={PixelIconName.Stop} />
+                    <span>{snapshot.voiceState === CompanionState.Speaking ? "Stop Audio" : "Stop"}</span>
+                  </PixelButton>
+                ) : null}
+              </>
+            )}
             <PixelButton
               variant={ButtonVariant.Ghost}
               aria-label={snapshot.speakEnabled ? "Mute Speech Output" : "Enable Speech Output"}
+              aria-pressed={snapshot.speakEnabled}
               onClick={() => void bridge.setSpeakEnabled(!snapshot.speakEnabled)}
             >
               <PixelIcon name={snapshot.speakEnabled ? PixelIconName.Speaker : PixelIconName.SpeakerOff} />
+              <span>{snapshot.speakEnabled ? "Speak: ON" : "Speak: OFF"}</span>
             </PixelButton>
-            {isVoiceActive || snapshot.busy ? (
-              <PixelButton
-                variant={ButtonVariant.Danger}
-                aria-label="Barge In"
-                onClick={() => void bridge.bargeIn()}
-              >
-                <PixelIcon name={PixelIconName.Stop} />
-              </PixelButton>
-            ) : null}
             <input
               type="text"
               className="px-input"
               aria-label="Message Seraph"
-              placeholder="Ask Seraph or press Voice..."
+              placeholder="Ask Seraph or press Speak..."
               value={draft}
               onChange={(e) => setDraft(e.target.value)}
             />

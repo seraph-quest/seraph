@@ -139,10 +139,38 @@ function createMockBridge(overrides: Partial<SeraphHostBridge> = {}): {
     if (path.startsWith("/api/coach/journal/checkins/morning/focus")) {
       return new Response(JSON.stringify({ headline: "Finish Tauri NSPanel HUD" }), { status: 200 });
     }
+    if (path.startsWith("/api/user/profile")) {
+      return new Response(
+        JSON.stringify({
+          name: "Nat",
+          onboarding_completed: true,
+          soul_sections: {
+            Identity: "- Name: Nat\n- Focus: **AI Research**",
+            Values: "Clarity and autonomy",
+          },
+        }),
+        { status: 200 },
+      );
+    }
     if (path.startsWith("/api/memory/records")) {
       return new Response(
         JSON.stringify({
-          records: [{ id: "mem-1", kind: "fact", content: "Hangar runs qwen4-35b-a3b on jupyter", status: "active" }],
+          records: [{ id: "mem-1", kind: "fact", summary: "Hangar runs qwen4-35b-a3b on jupyter", status: "active" }],
+        }),
+        { status: 200 },
+      );
+    }
+    if (path.startsWith("/api/memory/providers")) {
+      return new Response(
+        JSON.stringify({
+          providers: [
+            {
+              name: "obsidian_vault",
+              provider_kind: "mcp_memory",
+              runtime_state: "ready",
+              capabilities: ["retrieval"],
+            },
+          ],
         }),
         { status: 200 },
       );
@@ -167,7 +195,19 @@ function createMockBridge(overrides: Partial<SeraphHostBridge> = {}): {
       );
     }
     if (path.startsWith("/api/coach/journal/records")) {
-      return new Response(JSON.stringify([]), { status: 200 });
+      return new Response(
+        JSON.stringify([
+          {
+            record: {
+              id: "jr-1",
+              type: "reflection",
+              title: "Weekly Focus Check-In",
+              status: "active",
+            },
+          },
+        ]),
+        { status: 200 },
+      );
     }
     if (path.startsWith("/api/reports/end-of-day")) {
       return new Response(JSON.stringify({ items: [{ episode_id: "ep-1", date: "2026-12-17" }] }), { status: 200 });
@@ -263,9 +303,13 @@ describe("SeraphPixelApp 4-view RPG console and Floating HUD", () => {
       expect(sendMessage).toHaveBeenCalledWith("Continue cargo check");
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "Push to Talk" }));
+    // Single ready badge in topbar only (no duplicate Hangar Ready badge in Sanctum sidebar).
+    expect(screen.getAllByText("Hangar Ready")).toHaveLength(1);
+
+    fireEvent.click(screen.getByRole("button", { name: "Speak" }));
     expect(startVoiceInput).toHaveBeenCalledTimes(1);
     expect(getUserMediaSpy).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "Mute Speech Output" })).toHaveTextContent("Speak: ON");
 
     fireEvent.change(textboxes[0], { target: { value: "Check my goals" } });
     fireEvent.submit(textboxes[0].closest("form")!);
@@ -291,10 +335,14 @@ describe("SeraphPixelApp 4-view RPG console and Floating HUD", () => {
     });
     expect(sendMessage).toHaveBeenCalled();
 
-    fireEvent.click(screen.getByRole("tab", { name: /Codex/i }));
+    fireEvent.click(screen.getByRole("tab", { name: /Memory/i }));
     await waitFor(() => {
       expect(screen.getByText("Hangar runs qwen4-35b-a3b on jupyter")).toBeInTheDocument();
     });
+    expect(screen.getByTestId("memory-soul-card")).toHaveTextContent("AI Research");
+    expect(screen.getByTestId("memory-plugins-card")).toHaveTextContent("Built-in Guardian Memory (Canonical)");
+    expect(screen.getByTestId("memory-plugins-card")).toHaveTextContent("obsidian_vault");
+    expect(screen.getByTestId("memory-journal-card")).toHaveTextContent("Weekly Focus Check-In");
     expect(screen.getByText("Option+Space")).toBeInTheDocument();
     expect(screen.getByText("2026-12-17")).toBeInTheDocument();
 
@@ -428,11 +476,73 @@ describe("SeraphPixelApp 4-view RPG console and Floating HUD", () => {
     expect(openArmory).toHaveBeenCalledWith(RpgView.Armory);
     authRender.unmount();
 
-    const { bridge: sanctumBridge, snapshot: sanctumSnap } = createMockBridge();
+    const { bridge: sanctumBridge, snapshot: sanctumSnap, stopVoiceInput: sanctumStop, bargeIn: sanctumBarge } = createMockBridge();
     sanctumSnap.voiceState = CompanionState.Listening;
     sanctumSnap.partialTranscript = "";
-    render(<SeraphPixelApp bridge={sanctumBridge} />);
+    const listenRender = render(<SeraphPixelApp bridge={sanctumBridge} />);
     expect(screen.getByTestId("voice-listening-cue")).toHaveTextContent("Listening");
+    fireEvent.click(screen.getByRole("button", { name: "Send Voice" }));
+    expect(sanctumStop).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: "Cancel Voice" }));
+    expect(sanctumBarge).toHaveBeenCalledTimes(1);
+    listenRender.unmount();
+
+    const { bridge: speakBridge, snapshot: speakSnap, bargeIn: speakStop } = createMockBridge();
+    speakSnap.voiceState = CompanionState.Speaking;
+    render(<SeraphPixelApp bridge={speakBridge} />);
+    fireEvent.click(screen.getByRole("button", { name: "Stop" }));
+    expect(speakStop).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", { name: "Stop" })).toHaveTextContent("Stop Audio");
+  });
+
+  it("gates disallowed desktop-only routes cleanly when mobile pairing is active", async () => {
+    const calledPaths: string[] = [];
+    const { bridge } = createMockBridge({
+      getMobilePairingStatus: vi.fn(async () => ({
+        configured: true,
+        origin: "https://jupyter.tailc2cf6a.ts.net",
+        pairing_id_prefix: "pairing-12345678",
+      })),
+      apiFetch: vi.fn(async (path: string) => {
+        calledPaths.push(path);
+        if (path.startsWith("/api/coach/journal/rhythm")) {
+          return new Response(JSON.stringify({ paused: false, morning_checkin_time: "08:30" }), { status: 200 });
+        }
+        if (path.startsWith("/api/coach/journal/checkins/morning/focus")) {
+          return new Response(JSON.stringify({ headline: "Mobile focus ready" }), { status: 200 });
+        }
+        if (path.startsWith("/api/coach/journal/records")) {
+          return new Response(
+            JSON.stringify([{ record: { id: "jr-m1", type: "checkin", title: "Phone Entry", status: "active" } }]),
+            { status: 200 },
+          );
+        }
+        throw new Error(`Unexpected disallowed route called: ${path}`);
+      }),
+    });
+
+    render(<SeraphPixelApp bridge={bridge} initialView={RpgView.QuestLog} />);
+    await waitFor(() => {
+      expect(screen.getByTestId("quest-mobile-scope-note")).toBeInTheDocument();
+      expect(screen.getByText("Mobile focus ready")).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole("tab", { name: /Memory/i }));
+    await waitFor(() => {
+      expect(screen.getByTestId("memory-mobile-scope-note")).toBeInTheDocument();
+      expect(screen.getByText("Phone Entry")).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole("tab", { name: /Armory/i }));
+    await waitFor(() => {
+      expect(screen.getByTestId("armory-view")).toHaveTextContent("mobile pairing and voice settings are active below");
+    });
+
+    expect(calledPaths.some((p) => p.startsWith("/api/goals/"))).toBe(false);
+    expect(calledPaths.some((p) => p.startsWith("/api/memory/"))).toBe(false);
+    expect(calledPaths.some((p) => p.startsWith("/api/mcp/"))).toBe(false);
+    expect(calledPaths.some((p) => p.startsWith("/api/skills"))).toBe(false);
+    expect(calledPaths.some((p) => p.startsWith("/api/approvals/"))).toBe(false);
   });
 
   it("renders Tailscale/SideStore VPN displacement banner and iOS Action Button + SideStore controls in Armory", async () => {

@@ -18,3 +18,8 @@ export {
   VpnConnectivityBanner,
   type VpnConnectivityBannerProps,
 } from "./VpnConnectivityBanner";
+export {
+  PixelMarkdown,
+  stripInlineMarkdown,
+  type PixelMarkdownProps,
+} from "./PixelMarkdown";

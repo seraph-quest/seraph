@@ -97,7 +97,7 @@ export function SeraphPixelApp({
       },
       {
         id: RpgView.Codex,
-        label: "Codex",
+        label: "Memory",
         icon: <img src={PIXEL_NAV_ICONS.codex} alt="" width={16} height={16} className="px-sprite" />,
       },
       {

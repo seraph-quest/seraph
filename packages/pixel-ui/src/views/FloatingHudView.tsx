@@ -14,6 +14,7 @@ import {
   PixelIcon,
   PixelWaveform,
   VpnConnectivityBanner,
+  stripInlineMarkdown,
 } from "../components/primitives";
 import { deriveCompanionState } from "./SanctumView";
 
@@ -236,7 +237,7 @@ export function FloatingHudView({ bridge, snapshot }: FloatingHudViewProps) {
 
         {visibleReply ? (
           <div className="px-hud-bubble px-hud-bubble--reply" role="status">
-            <div className="px-hud-bubble-text">{visibleReply.content}</div>
+            <div className="px-hud-bubble-text">{stripInlineMarkdown(visibleReply.content)}</div>
             <button
               type="button"
               className="px-hud-mini-btn"

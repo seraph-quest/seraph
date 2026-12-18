@@ -187,6 +187,7 @@ pub async fn save_desktop_config(
 
 #[tauri::command]
 pub async fn desktop_login(
+    app: AppHandle,
     state: State<'_, Arc<AppState>>,
     password: String,
 ) -> Result<bool, String> {
@@ -205,10 +206,12 @@ pub async fn desktop_login(
         .map_err(|e| e.to_string())?;
 
     if resp.status().is_success() {
-        if let Some(cookie) = extract_cookie_header(resp.headers()) {
-            persist_operator_cookie(&state.config_dir, &origin, Some(&cookie));
-            *state.operator_cookie.write().await = Some(cookie);
-        }
+        let Some(cookie) = extract_cookie_header(resp.headers()) else {
+            return Err("Server accepted login but did not return a session cookie.".to_string());
+        };
+        persist_operator_cookie(&state.config_dir, &origin, Some(&cookie));
+        *state.operator_cookie.write().await = Some(cookie);
+        let _ = app.emit("seraph://auth-changed", true);
         return Ok(true);
     }
     if resp.status().as_u16() == 401 || resp.status().as_u16() == 403 {

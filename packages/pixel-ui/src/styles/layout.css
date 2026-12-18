@@ -1,14 +1,35 @@
+/* Global viewport lock for Console mode so .px-main scrolls reliably inside WKWebView */
+html,
+body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+}
+
+html:not(.px-hud-document),
+body:not(.px-hud-document) {
+  background-color: var(--px-bg-0);
+  overflow: hidden;
+}
+
+html:not(.px-hud-document) #root {
+  height: 100%;
+}
+
 /* Responsive 4-View RPG Console + Panoramic Kingdom Shrine + Theme-Aware Floating HUD */
 
 .px-shell {
-  min-height: 100vh;
-  display: grid;
-  grid-template-rows: auto 1fr;
+  height: 100vh;
+  height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
   background-color: var(--px-bg-0);
   color: var(--px-ink);
 }
 
 .px-topbar {
+  flex: 0 0 auto;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -79,7 +100,18 @@
 }
 
 .px-main {
-  padding: var(--px-space-4);
+  flex: 1 1 0;
+  min-height: 0;
+  width: 100%;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  box-sizing: border-box;
+}
+
+.px-main-inner {
+  padding: var(--px-space-4) var(--px-space-4) var(--px-space-8);
   max-width: 1320px;
   width: 100%;
   margin: 0 auto;
@@ -93,7 +125,8 @@
   display: grid;
   grid-template-columns: 300px 1fr;
   gap: var(--px-space-4);
-  min-height: calc(100vh - 110px);
+  min-height: 0;
+  align-items: start;
 }
 
 @media (max-width: 860px) {
@@ -264,6 +297,7 @@
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
   gap: var(--px-space-4);
+  align-items: start;
 }
 
 .px-card {
@@ -329,7 +363,8 @@
   align-items: center;
   gap: 0;
   width: 100%;
-  max-width: 420px;
+  max-width: 444px;
+  box-sizing: border-box;
 }
 
 .px-hud-pill-body {
@@ -394,7 +429,8 @@
 .px-hud-bubble {
   margin-top: 8px;
   width: 100%;
-  max-width: 390px;
+  max-width: 428px;
+  box-sizing: border-box;
   padding: 8px 12px;
   border: 2px solid var(--px-line-strong);
   border-radius: 12px;
@@ -402,6 +438,7 @@
   color: var(--px-ink);
   font-size: var(--px-text-sm);
   line-height: 1.45;
+  overflow-wrap: anywhere;
   box-shadow: 0 8px 22px var(--px-shadow);
 }
 
@@ -414,12 +451,19 @@
 }
 
 .px-hud-bubble-text {
+  min-width: 0;
+  flex: 1 1 auto;
   max-height: 120px;
   overflow-y: auto;
+  overflow-wrap: anywhere;
   word-break: break-word;
 }
 
 .px-hud-bubble--error {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
   border-color: var(--px-bad);
   color: var(--px-bad);
 }
@@ -427,7 +471,8 @@
 .px-hud-drawer {
   margin-top: 8px;
   width: 100%;
-  max-width: 380px;
+  max-width: 420px;
+  box-sizing: border-box;
   display: flex;
   align-items: center;
   gap: 6px;

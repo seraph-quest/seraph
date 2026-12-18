@@ -34,6 +34,7 @@ private final class AudioSpeechBridge {
     private var isCapturing = false
     private var awaitingSpeechFinal = false
     private var didEmitFinalTranscript = false
+    private var captureGeneration: UInt64 = 0
 
     private var playbackEngine: AVAudioEngine?
     private var playerNode: AVAudioPlayerNode?
@@ -152,6 +153,8 @@ private final class AudioSpeechBridge {
         }
 
         lock.lock()
+        captureGeneration &+= 1
+        let gen = captureGeneration
         activeSttMode = sttMode
         capturedSamples.removeAll(keepingCapacity: true)
         captureSampleRate = format.sampleRate
@@ -174,20 +177,31 @@ private final class AudioSpeechBridge {
                 }
                 let task = rec.recognitionTask(with: req) { [weak self] result, error in
                     guard let self = self else { return }
+                    self.lock.lock()
+                    let isCurrent = (self.captureGeneration == gen)
+                    self.lock.unlock()
+                    guard isCurrent else { return }
+
                     if let result = result {
                         let text = result.bestTranscription.formattedString
                         if result.isFinal {
                             self.lock.lock()
                             self.awaitingSpeechFinal = false
                             self.didEmitFinalTranscript = true
+                            self.recognitionTask = nil
+                            self.speechRecognizer = nil
                             self.lock.unlock()
                         }
                         self.emitTranscript(text, isFinal: result.isFinal)
                     }
                     if let error = error {
                         self.lock.lock()
-                        let shouldReport = (self.isCapturing || self.awaitingSpeechFinal) && !self.didEmitFinalTranscript
+                        let shouldReport = (self.captureGeneration == gen)
+                            && (self.isCapturing || self.awaitingSpeechFinal)
+                            && !self.didEmitFinalTranscript
                         self.awaitingSpeechFinal = false
+                        self.recognitionTask = nil
+                        self.speechRecognizer = nil
                         self.lock.unlock()
                         if shouldReport {
                             self.emitError("Speech recognition error: \(error.localizedDescription)")
@@ -263,6 +277,10 @@ private final class AudioSpeechBridge {
 
     private func stopCaptureInternal(emitResult: Bool) {
         lock.lock()
+        if !emitResult {
+            captureGeneration &+= 1
+        }
+        let gen = captureGeneration
         let engine = captureEngine
         let req = recognitionRequest
         let task = recognitionTask
@@ -288,10 +306,28 @@ private final class AudioSpeechBridge {
         if let engine = engine {
             engine.inputNode.removeTap(onBus: 0)
             engine.stop()
+            engine.reset()
         }
         req?.endAudio()
         if !emitResult {
             task?.cancel()
+        } else if req != nil {
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 4.0) { [weak self] in
+                guard let self = self else { return }
+                self.lock.lock()
+                let stillWaiting = (self.captureGeneration == gen) && self.awaitingSpeechFinal && !self.didEmitFinalTranscript
+                let orphanTask = stillWaiting ? self.recognitionTask : nil
+                if stillWaiting {
+                    self.awaitingSpeechFinal = false
+                    self.recognitionTask = nil
+                    self.speechRecognizer = nil
+                }
+                self.lock.unlock()
+                if stillWaiting {
+                    orphanTask?.finish()
+                    self.emitTranscript("", isFinal: true)
+                }
+            }
         }
         emitRms(0.0)
 
@@ -459,6 +495,7 @@ private final class AudioSpeechBridge {
     }
 
     func bargeIn() {
+        stopCaptureInternal(emitResult: false)
         audioQueue.async { [weak self] in
             guard let self = self else { return }
             self.lock.lock()

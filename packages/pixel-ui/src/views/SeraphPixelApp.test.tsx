@@ -29,8 +29,10 @@ function createMockBridge(overrides: Partial<SeraphHostBridge> = {}): {
   const bargeIn = vi.fn(async () => {});
   const expandToConsole = vi.fn(async () => {});
   let currentHotkey = "Option+Space";
-  const updateHudConfig = vi.fn(async (cfg: { hotkey?: string }) => {
+  let currentOrigin = "https://jupyter.tailc2cf6a.ts.net";
+  const updateHudConfig = vi.fn(async (cfg: { hotkey?: string; backendOrigin?: string }) => {
     if (cfg.hotkey) currentHotkey = cfg.hotkey;
+    if (cfg.backendOrigin) currentOrigin = cfg.backendOrigin;
     return {
       platform: HostPlatform.TauriMacos,
       audioOwnership: AudioOwnership.Native,
@@ -40,7 +42,7 @@ function createMockBridge(overrides: Partial<SeraphHostBridge> = {}): {
       edgePaired: true,
       edgeDaemonRunning: true,
       mcpBridgeRunning: true,
-      backendOrigin: "https://jupyter.tailc2cf6a.ts.net",
+      backendOrigin: currentOrigin,
       hotkey: currentHotkey,
       lastHudPopMs: 4.2,
     };
@@ -314,6 +316,13 @@ describe("SeraphPixelApp 4-view RPG console and Floating HUD", () => {
       expect(updateHudConfig).toHaveBeenCalledWith({ hotkey: "Ctrl+K" });
     });
     expect(screen.getByTestId("active-talk-key")).toHaveTextContent("Ctrl+K");
+
+    const hostInput = screen.getByLabelText("Backend Host URL");
+    fireEvent.change(hostInput, { target: { value: "https://mac-mini.tail123.ts.net" } });
+    fireEvent.submit(hostInput.closest("form")!);
+    await waitFor(() => {
+      expect(updateHudConfig).toHaveBeenCalledWith({ backendOrigin: "https://mac-mini.tail123.ts.net" });
+    });
 
     fireEvent.click(screen.getByRole("button", { name: "Save Vocabulary" }));
     await waitFor(() => {

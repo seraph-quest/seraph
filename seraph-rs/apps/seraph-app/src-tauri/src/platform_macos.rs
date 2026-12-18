@@ -3,7 +3,7 @@
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use seraph_core::config::{SttMode, VocabularyConfig, apply_vocabulary_corrections};
@@ -15,14 +15,16 @@ use crate::state::{
     code_to_stt_mode, dispatch_voice_frame,
 };
 
+static STATUS_BAR_ICON_PNG: &[u8] = include_bytes!("../icons/statusbar-template@2x.png");
 static APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
 static APP_STATE: OnceLock<Arc<AppState>> = OnceLock::new();
 static HOTKEY_PRESS_AT: Mutex<Option<Instant>> = Mutex::new(None);
 static HUD_WAS_VISIBLE_ON_PRESS: AtomicBool = AtomicBool::new(false);
+static HOTKEY_PRESS_GEN: AtomicU64 = AtomicU64::new(0);
+static HOTKEY_CAPTURE_STARTED: AtomicBool = AtomicBool::new(false);
 
 extern "C" {
     fn seraph_mac_prepare_hud_panel(hud_window_ptr: *mut std::ffi::c_void) -> bool;
-    fn seraph_mac_toggle_hud_panel() -> f64;
     fn seraph_mac_show_hud_panel() -> f64;
     fn seraph_mac_show_hud_after_launch();
     fn seraph_mac_hide_hud_panel();
@@ -36,6 +38,8 @@ extern "C" {
 
     fn seraph_mac_setup_status_bar(
         hotkey_ptr: *const c_char,
+        icon_ptr: *const u8,
+        icon_len: i32,
         callback: extern "C" fn(i32, *const c_char),
     );
     fn seraph_mac_update_status_bar_hotkey(hotkey_ptr: *const c_char);
@@ -67,6 +71,9 @@ extern "C" fn on_hotkey_triggered(pressed: bool) {
     };
 
     if pressed {
+        let gen = HOTKEY_PRESS_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+        HOTKEY_CAPTURE_STARTED.store(false, Ordering::SeqCst);
+
         if let Ok(mut guard) = HOTKEY_PRESS_AT.lock() {
             *guard = Some(Instant::now());
         }
@@ -84,18 +91,33 @@ extern "C" fn on_hotkey_triggered(pressed: bool) {
             let _ = app.emit("seraph://hud-visibility", true);
         }
 
-        let stt_mode = code_to_stt_mode(state.stt_mode_code.load(Ordering::Acquire));
-        if start_voice_capture(stt_mode) {
-            let _ = app.emit(
-                "seraph://voice-state",
-                StateEventPayload {
-                    state: "listening".to_string(),
-                },
-            );
-        }
+        // Utter-style push-to-talk: wait 140ms before opening AVAudioEngine so quick taps toggle HUD without flickering the orange mic indicator.
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(140)).await;
+            if HOTKEY_PRESS_GEN.load(Ordering::SeqCst) != gen {
+                return;
+            }
+            let stt_mode = code_to_stt_mode(state.stt_mode_code.load(Ordering::Acquire));
+            if start_voice_capture(stt_mode) {
+                HOTKEY_CAPTURE_STARTED.store(true, Ordering::SeqCst);
+                if HOTKEY_PRESS_GEN.load(Ordering::SeqCst) != gen {
+                    if HOTKEY_CAPTURE_STARTED.swap(false, Ordering::SeqCst) {
+                        unsafe { seraph_mac_audio_cancel_capture() };
+                    }
+                    return;
+                }
+                let _ = app.emit(
+                    "seraph://voice-state",
+                    StateEventPayload {
+                        state: "listening".to_string(),
+                    },
+                );
+            }
+        });
         return;
     }
 
+    HOTKEY_PRESS_GEN.fetch_add(1, Ordering::SeqCst);
     let held = HOTKEY_PRESS_AT
         .lock()
         .ok()
@@ -103,8 +125,9 @@ extern "C" fn on_hotkey_triggered(pressed: bool) {
         .map(|start| start.elapsed())
         .unwrap_or_default();
     let was_visible = HUD_WAS_VISIBLE_ON_PRESS.load(Ordering::SeqCst);
+    let did_start_capture = HOTKEY_CAPTURE_STARTED.swap(false, Ordering::SeqCst);
 
-    if held >= Duration::from_millis(300) {
+    if did_start_capture && held >= Duration::from_millis(250) {
         stop_voice_capture();
         let _ = app.emit(
             "seraph://voice-state",
@@ -113,7 +136,9 @@ extern "C" fn on_hotkey_triggered(pressed: bool) {
             },
         );
     } else {
-        unsafe { seraph_mac_audio_cancel_capture() };
+        if did_start_capture {
+            unsafe { seraph_mac_audio_cancel_capture() };
+        }
         if was_visible {
             barge_in_audio();
             hide_hud();
@@ -342,7 +367,14 @@ pub fn register_hotkey(spec: &str) -> bool {
 
 pub fn setup_status_bar(hotkey: &str) {
     if let Ok(c_spec) = CString::new(hotkey) {
-        unsafe { seraph_mac_setup_status_bar(c_spec.as_ptr(), on_status_bar_action) }
+        unsafe {
+            seraph_mac_setup_status_bar(
+                c_spec.as_ptr(),
+                STATUS_BAR_ICON_PNG.as_ptr(),
+                STATUS_BAR_ICON_PNG.len() as i32,
+                on_status_bar_action,
+            )
+        }
     }
 }
 
@@ -371,7 +403,20 @@ pub fn shutdown_macos_bridge() {
 }
 
 pub fn toggle_hud() -> f64 {
-    unsafe { seraph_mac_toggle_hud_panel() }
+    if unsafe { seraph_mac_is_hud_visible() } {
+        hide_hud();
+        if let Some(app) = APP_HANDLE.get() {
+            let _ = app.emit(
+                "seraph://voice-state",
+                StateEventPayload {
+                    state: "idle".to_string(),
+                },
+            );
+        }
+        0.0
+    } else {
+        show_hud()
+    }
 }
 
 pub fn show_hud() -> f64 {
@@ -379,7 +424,12 @@ pub fn show_hud() -> f64 {
 }
 
 pub fn hide_hud() {
-    unsafe { seraph_mac_hide_hud_panel() }
+    HOTKEY_PRESS_GEN.fetch_add(1, Ordering::SeqCst);
+    HOTKEY_CAPTURE_STARTED.store(false, Ordering::SeqCst);
+    unsafe {
+        seraph_mac_audio_cancel_capture();
+        seraph_mac_hide_hud_panel();
+    }
 }
 
 pub fn last_hud_pop_ms() -> Option<f64> {
@@ -388,6 +438,11 @@ pub fn last_hud_pop_ms() -> Option<f64> {
 }
 
 pub fn expand_to_console(app: &AppHandle) {
+    HOTKEY_PRESS_GEN.fetch_add(1, Ordering::SeqCst);
+    HOTKEY_CAPTURE_STARTED.store(false, Ordering::SeqCst);
+    unsafe {
+        seraph_mac_audio_cancel_capture();
+    }
     if let Some(main_win) = app.get_webview_window("main") {
         if let Ok(ns_win) = main_win.ns_window() {
             unsafe {

@@ -216,38 +216,13 @@
   color: var(--px-ink-3);
 }
 
-/* Stepped companion sprite animations */
-@keyframes px-companion-idle {
-  0%, 100% { transform: translateY(0px); }
-  50% { transform: translateY(-2px); }
-}
-
-@keyframes px-companion-thinking {
-  0%, 100% { transform: translateY(0px) scale(1); }
-  50% { transform: translateY(-4px) scale(1.03); }
-}
-
-@keyframes px-companion-alert {
-  0%, 100% { transform: translateX(0px); }
-  25% { transform: translateX(-2px); }
-  75% { transform: translateX(2px); }
-}
-
-.px-portrait-motion--idle {
-  animation: px-companion-idle 1.6s steps(2, end) infinite;
-}
-
+/* Frame-by-frame sprite animation lives inside AnimatedPixelSeraph; avoid static image jitter. */
+.px-portrait-motion--idle,
 .px-portrait-motion--listening,
-.px-portrait-motion--thinking {
-  animation: px-companion-thinking 0.6s steps(2, end) infinite;
-}
-
-.px-portrait-motion--speaking {
-  animation: px-companion-idle 0.32s steps(2, end) infinite;
-}
-
+.px-portrait-motion--thinking,
+.px-portrait-motion--speaking,
 .px-portrait-motion--alert {
-  animation: px-companion-alert 0.36s steps(2, end) infinite;
+  will-change: transform;
 }
 
 /* 8-bar stepped pixel RMS VU meter */

@@ -115,6 +115,7 @@ export function ArmoryView({ bridge, currentTheme }: ArmoryViewProps) {
   const [edgeStatus, setEdgeStatus] = useState<EdgeRuntimeStatus>(DEFAULT_EDGE_STATUS);
   const [vocabText, setVocabText] = useState("");
   const [vocabReplacements, setVocabReplacements] = useState<Record<string, string>>({});
+  const [backendOriginDraft, setBackendOriginDraft] = useState("");
   const [loginPassword, setLoginPassword] = useState("");
   const [recordingHotkey, setRecordingHotkey] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
@@ -123,7 +124,9 @@ export function ArmoryView({ bridge, currentTheme }: ArmoryViewProps) {
     setStatusMessage(null);
     if (bridge.getEdgeStatus) {
       try {
-        setEdgeStatus(await bridge.getEdgeStatus());
+        const status = await bridge.getEdgeStatus();
+        setEdgeStatus(status);
+        setBackendOriginDraft(status.backendOrigin ?? "");
       } catch {
         // Non-fatal local edge status read failure.
       }
@@ -143,7 +146,9 @@ export function ArmoryView({ bridge, currentTheme }: ArmoryViewProps) {
         bridge.apiFetch("/api/mcp/plugins-config", { cache: "no-store" }),
         bridge.apiFetch("/api/skills", { cache: "no-store" }),
       ]);
-      if (srvResp.ok) {
+      if (srvResp.status === 401 || srvResp.status === 403 || cfgResp.status === 401 || cfgResp.status === 403) {
+        setStatusMessage("Operator sign-in required for remote backend.");
+      } else if (srvResp.ok) {
         const data = (await srvResp.json()) as { servers?: Record<string, McpServerStatus> };
         setServers(data.servers ?? {});
       }
@@ -176,6 +181,10 @@ export function ArmoryView({ bridge, currentTheme }: ArmoryViewProps) {
     window.addEventListener("seraph:config-changed", onConfigChanged);
     return () => window.removeEventListener("seraph:config-changed", onConfigChanged);
   }, [bridge, loadArmory]);
+
+  useEffect(() => {
+    setBackendOriginDraft(edgeStatus.backendOrigin ?? "");
+  }, [edgeStatus.backendOrigin]);
 
   const handleReloadMcp = async () => {
     setStatusMessage(null);
@@ -282,6 +291,23 @@ export function ArmoryView({ bridge, currentTheme }: ArmoryViewProps) {
       setStatusMessage("Restarted local edge MCP bridge.");
     } catch {
       setStatusMessage("Failed to restart edge MCP bridge.");
+    }
+  };
+
+  const handleBackendOriginSave = async (event: FormEvent) => {
+    event.preventDefault();
+    const trimmed = backendOriginDraft.trim();
+    if (!bridge.updateHudConfig || !trimmed) return;
+    setStatusMessage(null);
+    try {
+      const updated = await bridge.updateHudConfig({ backendOrigin: trimmed });
+      setEdgeStatus(updated);
+      setBackendOriginDraft(updated.backendOrigin);
+      await bridge.refreshRuntimeStatus();
+      await loadArmory();
+      setStatusMessage(`Backend host updated to ${updated.backendOrigin}.`);
+    } catch (err) {
+      setStatusMessage(err instanceof Error ? err.message : "Failed to save backend host URL.");
     }
   };
 
@@ -468,6 +494,21 @@ export function ArmoryView({ bridge, currentTheme }: ArmoryViewProps) {
                     <span>{recordingHotkey ? "Press combo… (Esc)" : "Record Key"}</span>
                   </PixelButton>
                 </div>
+              ) : null}
+              {bridge.updateHudConfig ? (
+                <form onSubmit={(e) => void handleBackendOriginSave(e)} className="px-composer-row">
+                  <input
+                    type="url"
+                    className="px-input"
+                    aria-label="Backend Host URL"
+                    placeholder="https://jupyter.tailc2cf6a.ts.net"
+                    value={backendOriginDraft}
+                    onChange={(e) => setBackendOriginDraft(e.target.value)}
+                  />
+                  <PixelButton type="submit" variant={ButtonVariant.Secondary} disabled={!backendOriginDraft.trim()}>
+                    <span>Save Host</span>
+                  </PixelButton>
+                </form>
               ) : null}
               {bridge.desktopLogin ? (
                 <form onSubmit={(e) => void handleDesktopLogin(e)} className="px-composer-row">

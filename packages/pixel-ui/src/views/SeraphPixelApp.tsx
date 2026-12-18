@@ -144,22 +144,24 @@ export function SeraphPixelApp({
       </header>
 
       <main className="px-main">
-        {activeView === RpgView.Sanctum ? (
-          <SanctumView bridge={bridge} snapshot={snapshot} />
-        ) : null}
-        {activeView === RpgView.QuestLog ? (
-          <QuestLogView
-            bridge={bridge}
-            onStartCheckInInSanctum={async (prompt) => {
-              setActiveView(RpgView.Sanctum);
-              await bridge.sendMessage(prompt);
-            }}
-          />
-        ) : null}
-        {activeView === RpgView.Codex ? <CodexView bridge={bridge} /> : null}
-        {activeView === RpgView.Armory ? (
-          <ArmoryView bridge={bridge} currentTheme={snapshot.theme} />
-        ) : null}
+        <div className="px-main-inner">
+          {activeView === RpgView.Sanctum ? (
+            <SanctumView bridge={bridge} snapshot={snapshot} />
+          ) : null}
+          {activeView === RpgView.QuestLog ? (
+            <QuestLogView
+              bridge={bridge}
+              onStartCheckInInSanctum={async (prompt) => {
+                setActiveView(RpgView.Sanctum);
+                await bridge.sendMessage(prompt);
+              }}
+            />
+          ) : null}
+          {activeView === RpgView.Codex ? <CodexView bridge={bridge} /> : null}
+          {activeView === RpgView.Armory ? (
+            <ArmoryView bridge={bridge} currentTheme={snapshot.theme} />
+          ) : null}
+        </div>
       </main>
     </div>
   );

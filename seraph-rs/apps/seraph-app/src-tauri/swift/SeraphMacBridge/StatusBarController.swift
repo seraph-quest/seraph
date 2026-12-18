@@ -97,15 +97,25 @@ private func refreshMenuHotkey(_ hotkey: String) {
 @_cdecl("seraph_mac_setup_status_bar")
 public func seraph_mac_setup_status_bar(
     _ hotkeyPtr: UnsafePointer<CChar>?,
+    _ iconPtr: UnsafePointer<UInt8>?,
+    _ iconLen: Int32,
     _ callback: SeraphStatusActionCallback?
 ) {
     let hotkey = hotkeyPtr.map { String(cString: $0) } ?? "Option+Space"
+    let iconData: Data? = (iconPtr != nil && iconLen > 0)
+        ? Data(bytes: iconPtr!, count: Int(iconLen))
+        : nil
     runOnMainSync {
         StatusBarState.shared.callback = callback
         if StatusBarState.shared.statusItem == nil {
             let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
             if let button = item.button {
-                if let symbol = NSImage(
+                if let data = iconData, let customIcon = NSImage(data: data) {
+                    customIcon.size = NSSize(width: 18, height: 18)
+                    customIcon.isTemplate = true
+                    button.image = customIcon
+                    button.imagePosition = .imageLeading
+                } else if let symbol = NSImage(
                     systemSymbolName: "sparkles",
                     accessibilityDescription: "Seraph"
                 ) {

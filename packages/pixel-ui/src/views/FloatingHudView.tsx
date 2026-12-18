@@ -60,6 +60,9 @@ export function FloatingHudView({ bridge, snapshot }: FloatingHudViewProps) {
   }, [composerOpen]);
 
   const [localError, setLocalError] = useState<string | null>(null);
+  const [dismissedErrorText, setDismissedErrorText] = useState<string | null>(null);
+  const activeError = snapshot.voiceError || localError;
+  const visibleError = activeError && activeError !== dismissedErrorText ? activeError : null;
 
   const handleSubmit = async (event: FormEvent) => {
     event.preventDefault();
@@ -208,9 +211,17 @@ export function FloatingHudView({ bridge, snapshot }: FloatingHudViewProps) {
           </div>
         ) : null}
 
-        {snapshot.voiceError || localError ? (
+        {visibleError ? (
           <div className="px-hud-bubble px-hud-bubble--error" role="alert">
-            {snapshot.voiceError || localError}
+            <div className="px-hud-bubble-text">{visibleError}</div>
+            <button
+              type="button"
+              className="px-hud-mini-btn"
+              aria-label="Dismiss error"
+              onClick={() => setDismissedErrorText(visibleError)}
+            >
+              <PixelIcon name={PixelIconName.Close} size={16} />
+            </button>
           </div>
         ) : null}
 

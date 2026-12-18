@@ -38,7 +38,7 @@ public func seraph_mac_prepare_hud_panel(_ hudWindowPtr: UnsafeMutableRawPointer
 
         let frame = shellWindow.frame.width > 0
             ? shellWindow.frame
-            : NSRect(x: 0, y: 0, width: 440, height: 280)
+            : NSRect(x: 0, y: 0, width: 480, height: 320)
 
         let panel = SeraphHudPanel(
             contentRect: frame,

@@ -1,5 +1,5 @@
-import { render, screen } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { act, render, screen } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
 import { AnimatedPixelSeraph, CompanionPortrait, PixelRmsMeter, PixelWaveform } from "./index";
 import { CompanionState } from "../../types";
 
@@ -34,6 +34,36 @@ describe("AnimatedPixelSeraph, CompanionPortrait, PixelRmsMeter, and PixelWavefo
 
     rerender(<AnimatedPixelSeraph state={CompanionState.Alert} rms={0} size={48} />);
     expect(screen.getByRole("img")).toHaveAttribute("data-pixel-state", CompanionState.Alert);
+  });
+
+  it("cycles through multiple distinct living pixel frames per companion state", () => {
+    vi.useFakeTimers();
+    try {
+      const states: Array<[CompanionState, number]> = [
+        [CompanionState.Idle, 450],
+        [CompanionState.Listening, 200],
+        [CompanionState.Thinking, 240],
+        [CompanionState.Speaking, 190],
+        [CompanionState.Alert, 280],
+      ];
+      const { rerender } = render(<AnimatedPixelSeraph state={CompanionState.Idle} size={64} />);
+
+      for (const [state, stepMs] of states) {
+        rerender(<AnimatedPixelSeraph state={state} size={64} />);
+        const img = screen.getByRole("img").querySelector("image");
+        const firstHref = img?.getAttribute("href");
+        expect(firstHref).toBeTruthy();
+
+        act(() => {
+          vi.advanceTimersByTime(stepMs);
+        });
+        const secondHref = img?.getAttribute("href");
+        expect(secondHref).toBeTruthy();
+        expect(secondHref).not.toBe(firstHref);
+      }
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("renders 8 stepped RMS meter bars synced to audio level", () => {

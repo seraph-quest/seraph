@@ -230,9 +230,13 @@ export function createTauriHostBridge(): {
     try {
       const resp = await apiFetch("/api/runtime/status");
       if (!resp.ok) {
+        const authRequired = resp.status === 401 || resp.status === 403;
         updateState({
-          connected: false,
-          runtimeStatus: { ready: false, label: `Backend ${resp.status}` },
+          connected: authRequired,
+          runtimeStatus: {
+            ready: false,
+            label: authRequired ? "Sign In Needed" : `Backend ${resp.status}`,
+          },
         });
         return;
       }
@@ -520,7 +524,12 @@ export function createTauriHostBridge(): {
       await invoke("reload_edge_mcp_bridge");
     },
     desktopLogin: async (password: string): Promise<boolean> => {
-      return invoke<boolean>("desktop_login", { password });
+      const ok = await invoke<boolean>("desktop_login", { password });
+      if (ok) {
+        void refreshRuntimeStatus();
+        void loadSessions();
+      }
+      return ok;
     },
   };
 

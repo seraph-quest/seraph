@@ -6372,7 +6372,7 @@ readback. [API recovery tests](../../backend/tests/test_general_task_native_disp
 cover paused full-Plan edits, original-child restart, held-callback cancellation,
 original returned-readback cleanup after a workspace settings change,
 full reserved history and corrupt-evidence recovery;
-[UI tests](../../frontend/src/components/cockpit/GeneralTaskPanel.test.tsx)
+UI tests (`GeneralTaskPanel.test.tsx`, retired in #1627)
 cover exact control bindings and truthful cancellation states. These isolated
 Linux receipts make no external provider call or quality claim. The contract is
 OS-agnostic; native macOS execution remains unverified.
@@ -6723,7 +6723,7 @@ The [native composition journey](../../backend/tests/test_communication_native.p
 uses actual isolated authenticated tasks, source callbacks, encrypted physical
 readback, separate native Mail/Calendar effects and literal provider readbacks,
 with scripted inference only at its owned transport. The
-[communication UI tests](../../frontend/src/components/cockpit/CommunicationPlanPanel.test.tsx)
+communication UI tests (`CommunicationPlanPanel.test.tsx`, retired in #1627)
 cover independent selection, stale authority, response loss and cleanup states.
 Current Linux validation still retains unresolved native process crashes
 (ordinary exit 139 and guarded exit 245); one debugger run passing 24 tests does

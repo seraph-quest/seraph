@@ -1,0 +1,468 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use serde::{Deserialize, Serialize};
+use seraph_core::config::{DesktopConfig, SttMode, VocabularyConfig};
+use seraph_core::edge::{
+    EdgeSnapshot, is_disallowed_proxy_header, probe_edge_snapshot, resolve_desktop_request_origin,
+    show_edge_notification, spawn_edge_mcp_bridge, validate_proxy_request_target,
+};
+use seraph_core::voice_ws::VoiceClientFrame;
+use seraph_protocol::edge::validate_backend_origin;
+use tauri::{AppHandle, Emitter, State};
+
+use crate::state::{
+    AppState, DesktopStatusPayload, StateEventPayload, TextEventPayload, barge_in_active_voice_turn,
+    dispatch_voice_frame, stt_mode_to_code,
+};
+
+#[derive(Debug, Deserialize)]
+pub struct DesktopConfigPatch {
+    pub hotkey: Option<String>,
+    pub stt_mode: Option<SttMode>,
+    pub auto_speak: Option<bool>,
+    pub backend_origin: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ProxyResponsePayload {
+    pub status: u16,
+    pub body: String,
+    #[serde(rename = "contentType")]
+    pub content_type: Option<String>,
+}
+
+fn play_native_audio(wav: &[u8]) {
+    #[cfg(target_os = "macos")]
+    crate::platform_macos::play_wav_bytes(wav);
+    #[cfg(not(target_os = "macos"))]
+    crate::platform_linux::play_wav_bytes(wav);
+}
+
+fn current_platform_name() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "tauri-macos"
+    } else {
+        "tauri-linux"
+    }
+}
+
+fn extract_cookie_header(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    let pairs: Vec<String> = headers
+        .get_all(reqwest::header::SET_COOKIE)
+        .iter()
+        .filter_map(|val| val.to_str().ok())
+        .filter_map(|raw| raw.split(';').next().map(str::trim))
+        .filter(|pair| !pair.is_empty() && pair.contains('='))
+        .map(str::to_string)
+        .collect();
+    if pairs.is_empty() {
+        None
+    } else {
+        Some(pairs.join("; "))
+    }
+}
+
+#[tauri::command]
+pub async fn get_desktop_status(state: State<'_, Arc<AppState>>) -> Result<DesktopStatusPayload, String> {
+    let cfg = state.config.read().await.clone();
+    let creds = state.credentials.read().await.clone();
+    #[cfg(target_os = "macos")]
+    let pop_ms = crate::platform_macos::last_hud_pop_ms().or(*state.last_hud_pop_ms.read().await);
+    #[cfg(not(target_os = "macos"))]
+    let pop_ms = *state.last_hud_pop_ms.read().await;
+
+    #[cfg(target_os = "macos")]
+    let (wk, apple) = (
+        crate::platform_macos::whisperkit_available(),
+        crate::platform_macos::apple_speech_available(),
+    );
+    #[cfg(not(target_os = "macos"))]
+    let (wk, apple) = (false, false);
+
+    Ok(DesktopStatusPayload {
+        platform: current_platform_name().to_string(),
+        stt_mode: cfg.stt_mode,
+        whisperkit_available: wk,
+        apple_speech_available: apple,
+        edge_paired: creds.is_some(),
+        edge_daemon_running: state.edge_daemon_running.load(Ordering::Relaxed),
+        mcp_bridge_running: state.mcp_bridge_running.load(Ordering::Relaxed),
+        backend_origin: cfg.backend_origin,
+        hotkey: cfg.hotkey,
+        last_hud_pop_ms: pop_ms,
+        auto_speak: state.speak_enabled.load(Ordering::Relaxed),
+    })
+}
+
+#[tauri::command]
+pub async fn get_desktop_config(state: State<'_, Arc<AppState>>) -> Result<DesktopConfig, String> {
+    Ok(state.config.read().await.clone())
+}
+
+#[tauri::command]
+pub async fn save_desktop_config(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    patch: DesktopConfigPatch,
+) -> Result<DesktopStatusPayload, String> {
+    let mut cfg_guard = state.config.write().await;
+    let current = cfg_guard.clone();
+    let mut candidate = current.clone();
+    if let Some(hotkey) = patch.hotkey {
+        candidate.hotkey = hotkey;
+    }
+    if let Some(stt_mode) = patch.stt_mode {
+        candidate.stt_mode = stt_mode;
+    }
+    if let Some(auto_speak) = patch.auto_speak {
+        candidate.auto_speak = auto_speak;
+    }
+    if let Some(origin) = patch.backend_origin {
+        candidate.backend_origin = origin;
+    }
+    let validated = candidate.validated().map_err(|e| e.to_string())?;
+
+    let hotkey_changed = validated.hotkey != current.hotkey;
+    if hotkey_changed {
+        #[cfg(target_os = "macos")]
+        let registered = crate::platform_macos::register_hotkey(&validated.hotkey);
+        #[cfg(not(target_os = "macos"))]
+        let registered = crate::platform_linux::register_hotkey(&app, &validated.hotkey);
+        if !registered {
+            return Err(format!("Unsupported or unavailable hotkey: {}", validated.hotkey));
+        }
+    }
+
+    if let Err(err) = validated.save_to_path(&state.config_path()) {
+        if hotkey_changed {
+            #[cfg(target_os = "macos")]
+            {
+                let _ = crate::platform_macos::register_hotkey(&current.hotkey);
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = crate::platform_linux::register_hotkey(&app, &current.hotkey);
+            }
+        }
+        return Err(err.to_string());
+    }
+
+    if validated.backend_origin != current.backend_origin {
+        *state.operator_cookie.write().await = None;
+    }
+    state.speak_enabled.store(validated.auto_speak, Ordering::Relaxed);
+    state
+        .stt_mode_code
+        .store(stt_mode_to_code(validated.stt_mode), Ordering::Relaxed);
+    #[cfg(target_os = "macos")]
+    let saved_hotkey = validated.hotkey.clone();
+    *cfg_guard = validated;
+    drop(cfg_guard);
+
+    #[cfg(target_os = "macos")]
+    crate::platform_macos::update_status_bar_hotkey(&saved_hotkey);
+    let _ = app.emit("seraph://config-changed", ());
+
+    get_desktop_status(state).await
+}
+
+#[tauri::command]
+pub async fn desktop_login(
+    state: State<'_, Arc<AppState>>,
+    password: String,
+) -> Result<bool, String> {
+    let raw_origin = state.config.read().await.backend_origin.clone();
+    let (origin, _) = validate_backend_origin(&raw_origin).map_err(|e| e.to_string())?;
+    let req_origin = resolve_desktop_request_origin(&raw_origin)?;
+    let url = format!("{origin}/api/auth/login");
+
+    let resp = state
+        .http
+        .post(&url)
+        .header("origin", &req_origin)
+        .json(&serde_json::json!({ "password": password }))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+
+    if resp.status().is_success() {
+        if let Some(cookie) = extract_cookie_header(resp.headers()) {
+            *state.operator_cookie.write().await = Some(cookie);
+        }
+        return Ok(true);
+    }
+    if resp.status().as_u16() == 401 || resp.status().as_u16() == 403 {
+        return Ok(false);
+    }
+    Err(format!("Login failed ({})", resp.status().as_u16()))
+}
+
+#[tauri::command]
+pub async fn toggle_hud(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<f64, String> {
+    #[cfg(target_os = "macos")]
+    let ms = {
+        let _ = &app;
+        crate::platform_macos::toggle_hud()
+    };
+    #[cfg(not(target_os = "macos"))]
+    let ms = crate::platform_linux::toggle_hud(&app);
+
+    if ms >= 0.0 {
+        *state.last_hud_pop_ms.write().await = Some(ms);
+    }
+    Ok(ms)
+}
+
+#[tauri::command]
+pub async fn hide_hud(app: AppHandle) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = &app;
+        crate::platform_macos::hide_hud();
+    }
+    #[cfg(not(target_os = "macos"))]
+    crate::platform_linux::hide_hud(&app);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn expand_to_console(app: AppHandle) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    crate::platform_macos::expand_to_console(&app);
+    #[cfg(not(target_os = "macos"))]
+    crate::platform_linux::expand_to_console(&app);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn start_voice_input(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<bool, String> {
+    let stt_mode = state.config.read().await.stt_mode;
+    let _ = app.emit(
+        "seraph://voice-state",
+        StateEventPayload {
+            state: "listening".to_string(),
+        },
+    );
+    #[cfg(target_os = "macos")]
+    let started = crate::platform_macos::start_voice_capture(stt_mode);
+    #[cfg(not(target_os = "macos"))]
+    let started = crate::platform_linux::start_voice_capture(stt_mode);
+
+    if !started {
+        let _ = app.emit(
+            "seraph://voice-state",
+            StateEventPayload {
+                state: "alert".to_string(),
+            },
+        );
+    }
+    Ok(started)
+}
+
+#[tauri::command]
+pub async fn stop_voice_input(app: AppHandle) -> Result<(), String> {
+    let _ = app.emit(
+        "seraph://voice-state",
+        StateEventPayload {
+            state: "thinking".to_string(),
+        },
+    );
+    #[cfg(target_os = "macos")]
+    crate::platform_macos::stop_voice_capture();
+    #[cfg(not(target_os = "macos"))]
+    crate::platform_linux::stop_voice_capture();
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn voice_barge_in(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    crate::platform_macos::barge_in_audio();
+    #[cfg(not(target_os = "macos"))]
+    crate::platform_linux::barge_in_audio();
+
+    barge_in_active_voice_turn(&state).await;
+
+    let _ = app.emit(
+        "seraph://voice-state",
+        StateEventPayload {
+            state: "idle".to_string(),
+        },
+    );
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn set_speak_enabled(
+    state: State<'_, Arc<AppState>>,
+    enabled: bool,
+) -> Result<(), String> {
+    state.speak_enabled.store(enabled, Ordering::Relaxed);
+    if !enabled {
+        #[cfg(target_os = "macos")]
+        crate::platform_macos::barge_in_audio();
+        #[cfg(not(target_os = "macos"))]
+        crate::platform_linux::barge_in_audio();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn send_voice_text(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    text: String,
+    session_id: Option<String>,
+    speak: bool,
+) -> Result<(), String> {
+    let trimmed = text.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("Message must not be empty".to_string());
+    }
+    if let Some(ref sid) = session_id {
+        *state.active_session_id.write().await = Some(sid.clone());
+    }
+    state.speak_enabled.store(speak, Ordering::Relaxed);
+    let _ = app.emit(
+        "seraph://voice-transcript",
+        TextEventPayload {
+            text: trimmed.clone(),
+        },
+    );
+    dispatch_voice_frame(
+        app,
+        Arc::clone(&state),
+        VoiceClientFrame::Turn {
+            text: trimmed,
+            session_id,
+            speak,
+            voice: None,
+            speed: 1.0,
+        },
+        play_native_audio,
+    );
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn get_vocabulary(state: State<'_, Arc<AppState>>) -> Result<VocabularyConfig, String> {
+    Ok(state.vocabulary.read().await.clone())
+}
+
+#[tauri::command]
+pub async fn save_vocabulary(
+    state: State<'_, Arc<AppState>>,
+    vocab: VocabularyConfig,
+) -> Result<VocabularyConfig, String> {
+    vocab
+        .save_to_path(&state.vocabulary_path())
+        .map_err(|e| e.to_string())?;
+    *state.vocabulary.write().await = vocab.clone();
+    #[cfg(target_os = "macos")]
+    crate::platform_macos::push_vocabulary(&vocab);
+    #[cfg(not(target_os = "macos"))]
+    crate::platform_linux::push_vocabulary(&vocab);
+    Ok(vocab)
+}
+
+#[tauri::command]
+pub async fn get_edge_status(state: State<'_, Arc<AppState>>) -> Result<EdgeSnapshot, String> {
+    let origin = state.config.read().await.backend_origin.clone();
+    let creds = state.credentials.read().await.clone();
+    Ok(probe_edge_snapshot(&origin, "seraph-desktop", creds).await)
+}
+
+#[tauri::command]
+pub async fn trigger_edge_notification(title: String, body: String) -> Result<(), String> {
+    show_edge_notification(&title, &body)
+}
+
+#[tauri::command]
+pub async fn reload_edge_mcp_bridge(state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    let plugins_yaml = state.config_dir.join("seraph.plugins.yaml");
+    let token_path = state.config_dir.join("edge-mcp-bridge.token");
+    let port = state.config.read().await.edge_mcp_bridge_port;
+
+    let mut guard = state.mcp_bridge_task.lock().await;
+    if let Some(prev) = guard.take() {
+        prev.stop().await;
+        state.mcp_bridge_running.store(false, Ordering::Relaxed);
+    }
+    match spawn_edge_mcp_bridge(port, plugins_yaml, token_path).await {
+        Ok(handle) => {
+            *guard = Some(handle);
+            state.mcp_bridge_running.store(true, Ordering::Relaxed);
+            Ok(())
+        }
+        Err(err) => {
+            state.mcp_bridge_running.store(false, Ordering::Relaxed);
+            Err(err)
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn backend_proxy_request(
+    state: State<'_, Arc<AppState>>,
+    path: String,
+    method: String,
+    headers: Option<HashMap<String, String>>,
+    body: Option<String>,
+) -> Result<ProxyResponsePayload, String> {
+    let safe_path = validate_proxy_request_target(&path)?;
+    let raw_origin = state.config.read().await.backend_origin.clone();
+    let (origin, _) = validate_backend_origin(&raw_origin).map_err(|e| e.to_string())?;
+    let req_origin = resolve_desktop_request_origin(&raw_origin)?;
+    let url = format!("{origin}{safe_path}");
+    let req_method = reqwest::Method::from_bytes(method.as_bytes()).map_err(|e| e.to_string())?;
+
+    let mut req = state
+        .http
+        .request(req_method, &url)
+        .header("origin", &req_origin);
+    if let Some(cookie) = state.operator_cookie.read().await.clone() {
+        req = req.header("cookie", cookie);
+    }
+    if let Some(map) = headers {
+        for (k, v) in map {
+            if !is_disallowed_proxy_header(&k) {
+                req = req.header(k, v);
+            }
+        }
+    }
+    if let Some(raw_body) = body {
+        req = req.body(raw_body);
+    }
+
+    let resp = req.send().await.map_err(|e| e.to_string())?;
+    let status = resp.status().as_u16();
+    if let Some(cookie) = extract_cookie_header(resp.headers()) {
+        *state.operator_cookie.write().await = Some(cookie);
+    }
+    if status == 401 || safe_path.starts_with("/api/auth/logout") {
+        *state.operator_cookie.write().await = None;
+    }
+
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let text = resp.text().await.map_err(|e| e.to_string())?;
+    Ok(ProxyResponsePayload {
+        status,
+        body: text,
+        content_type,
+    })
+}

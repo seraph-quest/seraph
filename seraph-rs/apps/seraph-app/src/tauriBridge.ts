@@ -1,0 +1,564 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import {
+  AudioOwnership,
+  CompanionState,
+  HostPlatform,
+  MessageKind,
+  RpgView,
+  SttBackendMode,
+  ThemeMode,
+  type ChatSnapshot,
+  type EdgeRuntimeStatus,
+  type HudConfig,
+  type PixelMessage,
+  type SeraphHostBridge,
+  type SessionSummary,
+  type VocabularyConfig,
+} from "@seraph/pixel-ui";
+
+interface ProxyResponsePayload {
+  status: number;
+  body: string;
+  contentType?: string;
+}
+
+interface DesktopStatusPayload {
+  platform: string;
+  stt_mode: string;
+  whisperkit_available: boolean;
+  apple_speech_available: boolean;
+  edge_paired: boolean;
+  edge_daemon_running: boolean;
+  mcp_bridge_running: boolean;
+  backend_origin: string;
+  hotkey: string;
+  last_hud_pop_ms: number | null;
+  auto_speak: boolean;
+}
+
+function parsePlatform(raw: string): HostPlatform {
+  if (raw === "tauri-macos") return HostPlatform.TauriMacos;
+  if (raw === "tauri-linux") return HostPlatform.TauriLinux;
+  return HostPlatform.Web;
+}
+
+function parseSttMode(raw: string): SttBackendMode {
+  if (raw === "whisperkit_ane") return SttBackendMode.WhisperKitAne;
+  if (raw === "apple_speech_on_device") return SttBackendMode.AppleSpeechOnDevice;
+  return SttBackendMode.JupyterRemoteWs;
+}
+
+function parseCompanionState(raw: string): CompanionState {
+  switch (raw) {
+    case "listening":
+      return CompanionState.Listening;
+    case "thinking":
+      return CompanionState.Thinking;
+    case "speaking":
+      return CompanionState.Speaking;
+    case "alert":
+      return CompanionState.Alert;
+    case "idle":
+    default:
+      return CompanionState.Idle;
+  }
+}
+
+function applyThemeToDom(mode: ThemeMode): void {
+  if (typeof document === "undefined") return;
+  const root = document.documentElement;
+  if (mode === ThemeMode.Paper) {
+    root.setAttribute("data-theme", "light");
+  } else if (mode === ThemeMode.Night) {
+    root.setAttribute("data-theme", "dark");
+  } else {
+    const prefersLight =
+      typeof window !== "undefined"
+      && typeof window.matchMedia === "function"
+      && window.matchMedia("(prefers-color-scheme: light)").matches;
+    root.setAttribute("data-theme", prefersLight ? "light" : "dark");
+  }
+}
+
+function readSavedTheme(): ThemeMode {
+  if (typeof window === "undefined") return ThemeMode.Paper;
+  try {
+    const raw = window.localStorage?.getItem("seraph_desktop_theme");
+    if (raw === ThemeMode.Night) return ThemeMode.Night;
+    if (raw === ThemeMode.System) return ThemeMode.System;
+  } catch {
+    // Ignore storage read restrictions.
+  }
+  return ThemeMode.Paper;
+}
+
+export function createTauriHostBridge(): {
+  bridge: SeraphHostBridge;
+  dispose: () => void;
+} {
+  const listeners = new Set<() => void>();
+  const navListeners = new Set<(view: RpgView) => void>();
+  let streamingId: string | null = null;
+  let lastLocalSentText: string | null = null;
+  let unlistenFns: Array<() => void> = [];
+  let disposed = false;
+  let nextMsgSeq = 0;
+  const nextId = (prefix: string) => `${prefix}-${++nextMsgSeq}`;
+
+  const initialTheme = readSavedTheme();
+  applyThemeToDom(initialTheme);
+
+  let state: ChatSnapshot = {
+    messages: [],
+    sessions: [],
+    sessionId: null,
+    connected: false,
+    busy: false,
+    runtimeStatus: { ready: false, label: "Connecting..." },
+    theme: initialTheme,
+    speakEnabled: true,
+    voiceState: CompanionState.Idle,
+    voiceRms: 0,
+    partialTranscript: "",
+    voiceError: null,
+  };
+
+  const emit = () => {
+    for (const listener of listeners) {
+      listener();
+    }
+  };
+
+  const updateState = (patch: Partial<ChatSnapshot>) => {
+    state = { ...state, ...patch };
+    emit();
+  };
+
+  const appendOrUpdateDelta = (delta: string, sessionId?: string | null) => {
+    if (!delta) return;
+    if (!streamingId) {
+      const id = nextId("tauri-msg");
+      streamingId = id;
+      const msg: PixelMessage = {
+        id,
+        kind: MessageKind.Agent,
+        content: delta,
+        timestamp: Date.now(),
+        sessionId: sessionId ?? state.sessionId,
+      };
+      updateState({ messages: [...state.messages, msg] });
+      return;
+    }
+    const nextMessages = state.messages.map((msg) =>
+      msg.id === streamingId ? { ...msg, content: msg.content + delta } : msg,
+    );
+    updateState({ messages: nextMessages });
+  };
+
+  const finalizeAnswer = (content: string, sessionId?: string | null) => {
+    const resolvedSessionId = sessionId ?? state.sessionId;
+    if (streamingId) {
+      const id = streamingId;
+      streamingId = null;
+      const nextMessages = state.messages.map((msg) =>
+        msg.id === id ? { ...msg, content, sessionId: resolvedSessionId } : msg,
+      );
+      updateState({
+        messages: nextMessages,
+        sessionId: resolvedSessionId,
+        busy: false,
+        voiceState: CompanionState.Idle,
+      });
+      return;
+    }
+    if (content) {
+      updateState({
+        messages: [
+          ...state.messages,
+          {
+            id: nextId("tauri-msg"),
+            kind: MessageKind.Agent,
+            content,
+            timestamp: Date.now(),
+            sessionId: resolvedSessionId,
+          },
+        ],
+        sessionId: resolvedSessionId,
+        busy: false,
+        voiceState: CompanionState.Idle,
+      });
+    } else {
+      updateState({ busy: false, voiceState: CompanionState.Idle });
+    }
+  };
+
+  const apiFetch = async (path: string, init?: RequestInit): Promise<Response> => {
+    const method = (init?.method || "GET").toUpperCase();
+    const headers: Record<string, string> = {};
+    if (init?.headers && !(init.headers instanceof Headers) && !Array.isArray(init.headers)) {
+      Object.assign(headers, init.headers);
+    }
+    const body = typeof init?.body === "string" ? init.body : null;
+    const result = await invoke<ProxyResponsePayload>("backend_proxy_request", {
+      path,
+      method,
+      headers,
+      body,
+    });
+    return new Response(result.body, {
+      status: result.status,
+      headers: {
+        "Content-Type": result.contentType || "application/json",
+      },
+    });
+  };
+
+  const loadSessions = async () => {
+    try {
+      const resp = await apiFetch("/api/sessions");
+      if (!resp.ok) return;
+      const list = (await resp.json()) as SessionSummary[];
+      if (Array.isArray(list)) {
+        updateState({ sessions: list });
+      }
+    } catch {
+      // Non-fatal startup session list failure.
+    }
+  };
+
+  const refreshRuntimeStatus = async () => {
+    try {
+      const resp = await apiFetch("/api/runtime/status");
+      if (!resp.ok) {
+        const authRequired = resp.status === 401 || resp.status === 403;
+        updateState({
+          connected: false,
+          runtimeStatus: {
+            ready: false,
+            label: authRequired ? "Sign In Needed" : `Backend ${resp.status}`,
+            detail: authRequired
+              ? "Open Armory and enter your Operator Password to sign in."
+              : undefined,
+          },
+        });
+        return;
+      }
+      const data = (await resp.json()) as {
+        effective_runtime?: {
+          inference_ready?: boolean;
+          model?: string;
+          model_label?: string;
+          inference_readiness?: {
+            status?: string;
+            reasons?: string[];
+          };
+        };
+        chat_runtime?: { loop?: string };
+        management_only?: { active?: boolean };
+      };
+      const eff = data.effective_runtime;
+      const managementOnly = data.management_only?.active === true;
+      const chatBlocked = data.chat_runtime?.loop === "blocked";
+      const ready = eff?.inference_ready === true && !managementOnly && !chatBlocked;
+      updateState({
+        connected: true,
+        runtimeStatus: {
+          ready,
+          label: managementOnly ? "Management Only" : ready ? "Seraph Ready" : "Setup Needed",
+          detail: eff?.model_label || eff?.model || eff?.inference_readiness?.reasons?.[0],
+        },
+      });
+    } catch {
+      updateState({
+        connected: false,
+        runtimeStatus: { ready: false, label: "Backend Offline" },
+      });
+    }
+  };
+
+  const handleStorageSync = (ev: StorageEvent) => {
+    if (ev.key === "seraph_desktop_theme") {
+      const synced = readSavedTheme();
+      applyThemeToDom(synced);
+      updateState({ theme: synced });
+    }
+  };
+  if (typeof window !== "undefined") {
+    window.addEventListener("storage", handleStorageSync);
+  }
+
+  void (async () => {
+    const subs = await Promise.all([
+      listen<{ rms: number }>("seraph://voice-rms", (ev) => {
+        updateState({ voiceRms: ev.payload?.rms ?? 0 });
+      }),
+      listen<{ state: string }>("seraph://voice-state", (ev) => {
+        updateState({ voiceState: parseCompanionState(ev.payload?.state ?? "idle") });
+      }),
+      listen<{ text: string }>("seraph://voice-partial", (ev) => {
+        updateState({ partialTranscript: ev.payload?.text ?? "" });
+      }),
+      listen<{ text: string }>("seraph://voice-transcript", (ev) => {
+        const text = (ev.payload?.text ?? "").trim();
+        if (!text) return;
+        if (lastLocalSentText === text) {
+          lastLocalSentText = null;
+          return;
+        }
+        updateState({
+          partialTranscript: "",
+          busy: true,
+          messages: [
+            ...state.messages,
+            {
+              id: nextId("tauri-usr"),
+              kind: MessageKind.User,
+              content: text,
+              timestamp: Date.now(),
+              sessionId: state.sessionId,
+            },
+          ],
+        });
+      }),
+      listen<{ content: string; session_id?: string | null }>("seraph://voice-delta", (ev) => {
+        appendOrUpdateDelta(ev.payload?.content ?? "", ev.payload?.session_id);
+      }),
+      listen<{ content: string; session_id?: string | null }>("seraph://voice-final", (ev) => {
+        finalizeAnswer(ev.payload?.content ?? "", ev.payload?.session_id);
+      }),
+      listen<{ message: string }>("seraph://voice-error", (ev) => {
+        streamingId = null;
+        updateState({
+          busy: false,
+          voiceState: CompanionState.Alert,
+          voiceError: ev.payload?.message || "Voice error",
+        });
+      }),
+      listen<string>("seraph://theme-changed", (ev) => {
+        const nextTheme = ev.payload === ThemeMode.Night ? ThemeMode.Night : ThemeMode.Paper;
+        applyThemeToDom(nextTheme);
+        try {
+          window.localStorage?.setItem("seraph_desktop_theme", nextTheme);
+        } catch {
+          // Ignore storage write restrictions.
+        }
+        updateState({ theme: nextTheme });
+      }),
+      listen("seraph://config-changed", () => {
+        if (typeof window !== "undefined") {
+          window.dispatchEvent(new CustomEvent("seraph:config-changed"));
+        }
+      }),
+      listen<string>("seraph://navigate-view", (ev) => {
+        const raw = ev.payload;
+        if (
+          raw === RpgView.Sanctum
+          || raw === RpgView.QuestLog
+          || raw === RpgView.Codex
+          || raw === RpgView.Armory
+        ) {
+          for (const listener of navListeners) {
+            listener(raw);
+          }
+        }
+      }),
+    ]);
+    if (disposed) {
+      for (const unlisten of subs) {
+        unlisten();
+      }
+      return;
+    }
+    unlistenFns = subs;
+    void refreshRuntimeStatus();
+    void loadSessions();
+  })();
+
+  const bridge: SeraphHostBridge = {
+    platform:
+      typeof navigator !== "undefined" && navigator.userAgent.includes("Mac")
+        ? HostPlatform.TauriMacos
+        : HostPlatform.TauriLinux,
+    audioOwnership: AudioOwnership.Native,
+    apiFetch,
+    getSnapshot: () => state,
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    sendMessage: async (text: string) => {
+      const trimmed = text.trim();
+      if (!trimmed) return;
+      streamingId = null;
+      lastLocalSentText = trimmed;
+      updateState({
+        busy: true,
+        voiceError: null,
+        messages: [
+          ...state.messages,
+          {
+            id: nextId("tauri-usr"),
+            kind: MessageKind.User,
+            content: trimmed,
+            timestamp: Date.now(),
+            sessionId: state.sessionId,
+          },
+        ],
+      });
+      try {
+        await invoke("send_voice_text", {
+          text: trimmed,
+          sessionId: state.sessionId,
+          speak: state.speakEnabled,
+        });
+      } catch (err) {
+        updateState({
+          busy: false,
+          voiceError: err instanceof Error ? err.message : "Failed sending message.",
+        });
+      }
+    },
+    selectSession: async (sessionId: string) => {
+      const resp = await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}/messages?limit=100`);
+      if (!resp.ok) return;
+      const rows = (await resp.json()) as Array<{ id?: string; role?: string; content?: string; created_at?: string }>;
+      const mapped: PixelMessage[] = Array.isArray(rows)
+        ? rows.map((row, idx) => {
+            let kind = MessageKind.Agent;
+            if (row.role === "user") kind = MessageKind.User;
+            else if (row.role === "tool") kind = MessageKind.Tool;
+            else if (row.role === "error") kind = MessageKind.Error;
+            return {
+              id: row.id || `hist-${idx}`,
+              kind,
+              content: row.content || "",
+              timestamp: row.created_at ? Date.parse(row.created_at) : Date.now(),
+              sessionId,
+            };
+          })
+        : [];
+      updateState({ sessionId, messages: mapped });
+    },
+    newSession: () => {
+      streamingId = null;
+      updateState({ sessionId: null, messages: [] });
+    },
+    refreshRuntimeStatus,
+    setTheme: (theme: ThemeMode) => {
+      applyThemeToDom(theme);
+      try {
+        window.localStorage?.setItem("seraph_desktop_theme", theme);
+      } catch {
+        // Ignore storage write restrictions.
+      }
+      updateState({ theme });
+    },
+    startVoiceInput: async () => {
+      updateState({ voiceError: null, partialTranscript: "" });
+      await invoke("start_voice_input");
+    },
+    stopVoiceInput: async () => {
+      await invoke("stop_voice_input");
+    },
+    bargeIn: async () => {
+      streamingId = null;
+      updateState({ busy: false, voiceState: CompanionState.Idle, partialTranscript: "", voiceError: null });
+      await invoke("voice_barge_in");
+    },
+    clearVoiceError: () => {
+      updateState({
+        voiceError: null,
+        voiceState: state.voiceState === CompanionState.Alert ? CompanionState.Idle : state.voiceState,
+      });
+    },
+    setSpeakEnabled: async (enabled: boolean) => {
+      updateState({ speakEnabled: enabled });
+      await invoke("set_speak_enabled", { enabled });
+    },
+    onNavigateView: (listener) => {
+      navListeners.add(listener);
+      return () => {
+        navListeners.delete(listener);
+      };
+    },
+    expandToConsole: async () => {
+      await invoke("expand_to_console");
+    },
+    hideHud: async () => {
+      await invoke("hide_hud");
+    },
+    getEdgeStatus: async (): Promise<EdgeRuntimeStatus> => {
+      const status = await invoke<DesktopStatusPayload>("get_desktop_status");
+      return {
+        platform: parsePlatform(status.platform),
+        audioOwnership: AudioOwnership.Native,
+        sttMode: parseSttMode(status.stt_mode),
+        whisperkitAvailable: status.whisperkit_available,
+        appleSpeechAvailable: status.apple_speech_available,
+        edgePaired: status.edge_paired,
+        edgeDaemonRunning: status.edge_daemon_running,
+        mcpBridgeRunning: status.mcp_bridge_running,
+        backendOrigin: status.backend_origin,
+        hotkey: status.hotkey,
+        lastHudPopMs: status.last_hud_pop_ms,
+      };
+    },
+    updateHudConfig: async (cfg: Partial<HudConfig>): Promise<EdgeRuntimeStatus> => {
+      const status = await invoke<DesktopStatusPayload>("save_desktop_config", {
+        patch: {
+          hotkey: cfg.hotkey,
+          stt_mode: cfg.sttMode,
+          auto_speak: cfg.autoSpeak,
+          backend_origin: cfg.backendOrigin,
+        },
+      });
+      return {
+        platform: parsePlatform(status.platform),
+        audioOwnership: AudioOwnership.Native,
+        sttMode: parseSttMode(status.stt_mode),
+        whisperkitAvailable: status.whisperkit_available,
+        appleSpeechAvailable: status.apple_speech_available,
+        edgePaired: status.edge_paired,
+        edgeDaemonRunning: status.edge_daemon_running,
+        mcpBridgeRunning: status.mcp_bridge_running,
+        backendOrigin: status.backend_origin,
+        hotkey: status.hotkey,
+        lastHudPopMs: status.last_hud_pop_ms,
+      };
+    },
+    getVocabulary: async (): Promise<VocabularyConfig> => {
+      return invoke<VocabularyConfig>("get_vocabulary");
+    },
+    saveVocabulary: async (vocab: VocabularyConfig): Promise<VocabularyConfig> => {
+      return invoke<VocabularyConfig>("save_vocabulary", { vocab });
+    },
+    reloadEdgeMcpBridge: async () => {
+      await invoke("reload_edge_mcp_bridge");
+    },
+    desktopLogin: async (password: string): Promise<boolean> => {
+      const ok = await invoke<boolean>("desktop_login", { password });
+      if (ok) {
+        void refreshRuntimeStatus();
+        void loadSessions();
+      }
+      return ok;
+    },
+  };
+
+  return {
+    bridge,
+    dispose: () => {
+      disposed = true;
+      if (typeof window !== "undefined") {
+        window.removeEventListener("storage", handleStorageSync);
+      }
+      for (const unlisten of unlistenFns) {
+        unlisten();
+      }
+      unlistenFns = [];
+    },
+  };
+}

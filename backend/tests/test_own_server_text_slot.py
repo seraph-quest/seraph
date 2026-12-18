@@ -1115,3 +1115,22 @@ def test_job_runtime_imports_first_in_a_fresh_process():
     completed = subprocess.run([sys.executable, "-c", "import src.workflows.job_runtime"],
         cwd=backend, capture_output=True, text=True, timeout=120)
     assert completed.returncode == 0, completed.stderr[-2000:]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_db", ["file"], indirect=True)
+async def test_canonical_chat_prefers_configured_own_server_without_openrouter_key(
+    client,
+    model_fabric_workspace,
+    monkeypatch,
+):
+    from src.llm_runtime import build_model_kwargs, resolve_runtime_profile
+
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.setattr(settings, "openrouter_api_key", "")
+    await _ready(client, monkeypatch)
+
+    assert resolve_runtime_profile(runtime_path="chat_agent") == "own_server.text"
+    kwargs = build_model_kwargs(temperature=0.2, max_tokens=256, runtime_path="chat_agent")
+    assert kwargs["runtime_profile"] == "own_server.text"
+    assert kwargs["model_id"] == MODEL

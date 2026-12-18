@@ -1,0 +1,504 @@
+#![cfg(target_os = "macos")]
+
+use std::ffi::{CStr, CString};
+use std::os::raw::c_char;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use seraph_core::config::{SttMode, VocabularyConfig, apply_vocabulary_corrections};
+use seraph_core::voice_ws::{VoiceClientFrame, encode_audio_frame};
+use tauri::{AppHandle, Emitter, Manager};
+
+use crate::state::{
+    AppState, RmsEventPayload, StateEventPayload, TextEventPayload, VoiceErrorPayload,
+    code_to_stt_mode, dispatch_voice_frame,
+};
+
+static STATUS_BAR_ICON_PNG: &[u8] = include_bytes!("../icons/statusbar-template@2x.png");
+static APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
+static APP_STATE: OnceLock<Arc<AppState>> = OnceLock::new();
+static HOTKEY_PRESS_AT: Mutex<Option<Instant>> = Mutex::new(None);
+static HUD_WAS_VISIBLE_ON_PRESS: AtomicBool = AtomicBool::new(false);
+static HOTKEY_PRESS_GEN: AtomicU64 = AtomicU64::new(0);
+static HOTKEY_CAPTURE_STARTED: AtomicBool = AtomicBool::new(false);
+
+extern "C" {
+    fn seraph_mac_prepare_hud_panel(hud_window_ptr: *mut std::ffi::c_void) -> bool;
+    fn seraph_mac_show_hud_panel() -> f64;
+    fn seraph_mac_show_hud_after_launch();
+    fn seraph_mac_hide_hud_panel();
+    fn seraph_mac_is_hud_visible() -> bool;
+    fn seraph_mac_last_hud_pop_ms() -> f64;
+    fn seraph_mac_expand_main_window(main_window_ptr: *mut std::ffi::c_void);
+    fn seraph_mac_hide_main_window(main_window_ptr: *mut std::ffi::c_void);
+
+    fn seraph_mac_register_hotkey(spec: *const c_char, callback: extern "C" fn(bool)) -> bool;
+    fn seraph_mac_unregister_hotkey();
+
+    fn seraph_mac_setup_status_bar(
+        hotkey_ptr: *const c_char,
+        icon_ptr: *const u8,
+        icon_len: i32,
+        callback: extern "C" fn(i32, *const c_char),
+    );
+    fn seraph_mac_update_status_bar_hotkey(hotkey_ptr: *const c_char);
+    fn seraph_mac_teardown_status_bar();
+
+    fn seraph_mac_audio_configure(
+        rms: extern "C" fn(f32),
+        transcript: extern "C" fn(*const c_char, bool),
+        audio_ready: extern "C" fn(*const u8, i32),
+        error: extern "C" fn(*const c_char),
+        playback: extern "C" fn(bool),
+    );
+    fn seraph_mac_set_vocabulary_json(json_ptr: *const c_char);
+    fn seraph_mac_whisperkit_available() -> bool;
+    fn seraph_mac_apple_speech_available() -> bool;
+    fn seraph_mac_audio_start_capture(stt_mode: *const c_char) -> bool;
+    fn seraph_mac_audio_stop_capture();
+    fn seraph_mac_audio_cancel_capture();
+    fn seraph_mac_audio_play_wav(ptr: *const u8, len: i32);
+    fn seraph_mac_audio_barge_in();
+}
+
+extern "C" fn on_hotkey_triggered(pressed: bool) {
+    let Some(app) = APP_HANDLE.get().cloned() else {
+        return;
+    };
+    let Some(state) = APP_STATE.get().cloned() else {
+        return;
+    };
+
+    if pressed {
+        let gen = HOTKEY_PRESS_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+        HOTKEY_CAPTURE_STARTED.store(false, Ordering::SeqCst);
+
+        if let Ok(mut guard) = HOTKEY_PRESS_AT.lock() {
+            *guard = Some(Instant::now());
+        }
+        let was_visible = unsafe { seraph_mac_is_hud_visible() };
+        HUD_WAS_VISIBLE_ON_PRESS.store(was_visible, Ordering::SeqCst);
+
+        if !was_visible {
+            let elapsed_ms = unsafe { seraph_mac_show_hud_panel() };
+            if elapsed_ms >= 0.0 {
+                let state_ms = Arc::clone(&state);
+                tauri::async_runtime::spawn(async move {
+                    *state_ms.last_hud_pop_ms.write().await = Some(elapsed_ms);
+                });
+            }
+            let _ = app.emit("seraph://hud-visibility", true);
+        }
+
+        // Utter-style push-to-talk: wait 140ms before opening AVAudioEngine so quick taps toggle HUD without flickering the orange mic indicator.
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(140)).await;
+            if HOTKEY_PRESS_GEN.load(Ordering::SeqCst) != gen {
+                return;
+            }
+            let stt_mode = code_to_stt_mode(state.stt_mode_code.load(Ordering::Acquire));
+            if start_voice_capture(stt_mode) {
+                HOTKEY_CAPTURE_STARTED.store(true, Ordering::SeqCst);
+                if HOTKEY_PRESS_GEN.load(Ordering::SeqCst) != gen {
+                    if HOTKEY_CAPTURE_STARTED.swap(false, Ordering::SeqCst) {
+                        unsafe { seraph_mac_audio_cancel_capture() };
+                    }
+                    return;
+                }
+                let _ = app.emit(
+                    "seraph://voice-state",
+                    StateEventPayload {
+                        state: "listening".to_string(),
+                    },
+                );
+            }
+        });
+        return;
+    }
+
+    HOTKEY_PRESS_GEN.fetch_add(1, Ordering::SeqCst);
+    let held = HOTKEY_PRESS_AT
+        .lock()
+        .ok()
+        .and_then(|mut g| g.take())
+        .map(|start| start.elapsed())
+        .unwrap_or_default();
+    let was_visible = HUD_WAS_VISIBLE_ON_PRESS.load(Ordering::SeqCst);
+    let did_start_capture = HOTKEY_CAPTURE_STARTED.swap(false, Ordering::SeqCst);
+
+    if did_start_capture && held >= Duration::from_millis(250) {
+        stop_voice_capture();
+        let _ = app.emit(
+            "seraph://voice-state",
+            StateEventPayload {
+                state: "thinking".to_string(),
+            },
+        );
+    } else {
+        if did_start_capture {
+            unsafe { seraph_mac_audio_cancel_capture() };
+        }
+        if was_visible {
+            barge_in_audio();
+            hide_hud();
+            let _ = app.emit("seraph://hud-visibility", false);
+        }
+        let _ = app.emit(
+            "seraph://voice-state",
+            StateEventPayload {
+                state: "idle".to_string(),
+            },
+        );
+    }
+}
+
+extern "C" fn on_rms(rms: f32) {
+    if let Some(app) = APP_HANDLE.get() {
+        let _ = app.emit("seraph://voice-rms", RmsEventPayload { rms });
+    }
+}
+
+extern "C" fn on_transcript(text_ptr: *const c_char, is_final: bool) {
+    if text_ptr.is_null() {
+        return;
+    }
+    let raw = unsafe { CStr::from_ptr(text_ptr) }.to_string_lossy().into_owned();
+    let Some(app) = APP_HANDLE.get().cloned() else {
+        return;
+    };
+    let Some(state) = APP_STATE.get().cloned() else {
+        return;
+    };
+    if !is_final {
+        let _ = app.emit("seraph://voice-partial", TextEventPayload { text: raw });
+        return;
+    }
+
+    tauri::async_runtime::spawn(async move {
+        let vocab = state.vocabulary.read().await.clone();
+        let corrected = apply_vocabulary_corrections(&raw, &vocab);
+        if corrected.trim().is_empty() {
+            let _ = app.emit(
+                "seraph://voice-state",
+                StateEventPayload {
+                    state: "idle".to_string(),
+                },
+            );
+            return;
+        }
+        let _ = app.emit(
+            "seraph://voice-transcript",
+            TextEventPayload {
+                text: corrected.clone(),
+            },
+        );
+        let session_id = state.active_session_id.read().await.clone();
+        let speak = state.speak_enabled.load(Ordering::Relaxed);
+        dispatch_voice_frame(
+            app,
+            state,
+            VoiceClientFrame::Turn {
+                text: corrected,
+                session_id,
+                speak,
+                voice: None,
+                speed: 1.0,
+            },
+            play_wav_bytes,
+        );
+    });
+}
+
+extern "C" fn on_audio_ready(ptr: *const u8, len: i32) {
+    if ptr.is_null() || len <= 0 {
+        return;
+    }
+    let wav = unsafe { std::slice::from_raw_parts(ptr, len as usize) }.to_vec();
+    let Some(app) = APP_HANDLE.get().cloned() else {
+        return;
+    };
+    let Some(state) = APP_STATE.get().cloned() else {
+        return;
+    };
+    tauri::async_runtime::spawn(async move {
+        let session_id = state.active_session_id.read().await.clone();
+        let speak = state.speak_enabled.load(Ordering::Relaxed);
+        let frame = encode_audio_frame(&wav, session_id, speak);
+        dispatch_voice_frame(app, state, frame, play_wav_bytes);
+    });
+}
+
+extern "C" fn on_voice_error(msg_ptr: *const c_char) {
+    if msg_ptr.is_null() {
+        return;
+    }
+    let msg = unsafe { CStr::from_ptr(msg_ptr) }.to_string_lossy().into_owned();
+    if let Some(app) = APP_HANDLE.get() {
+        let _ = app.emit("seraph://voice-error", VoiceErrorPayload { message: msg });
+        let _ = app.emit(
+            "seraph://voice-state",
+            StateEventPayload {
+                state: "alert".to_string(),
+            },
+        );
+    }
+}
+
+extern "C" fn on_playback_state(playing: bool) {
+    if let Some(app) = APP_HANDLE.get() {
+        let _ = app.emit(
+            "seraph://voice-state",
+            StateEventPayload {
+                state: if playing { "speaking" } else { "idle" }.to_string(),
+            },
+        );
+    }
+}
+
+extern "C" fn on_status_bar_action(action_code: i32, arg_ptr: *const c_char) {
+    let Some(app) = APP_HANDLE.get().cloned() else {
+        return;
+    };
+    let Some(state) = APP_STATE.get().cloned() else {
+        return;
+    };
+    let arg = if arg_ptr.is_null() {
+        None
+    } else {
+        Some(unsafe { CStr::from_ptr(arg_ptr) }.to_string_lossy().into_owned())
+    };
+
+    match action_code {
+        0 => {
+            let was_visible = unsafe { seraph_mac_is_hud_visible() };
+            let _ = toggle_hud();
+            let _ = app.emit("seraph://hud-visibility", !was_visible);
+        }
+        1 => {
+            expand_to_console(&app);
+        }
+        2 => {
+            expand_to_console(&app);
+            let _ = app.emit("seraph://navigate-view", "armory");
+        }
+        3 => {
+            let Some(spec) = arg.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
+                return;
+            };
+            tauri::async_runtime::spawn(async move {
+                let mut cfg_guard = state.config.write().await;
+                let prev = cfg_guard.clone();
+                let mut candidate = prev.clone();
+                candidate.hotkey = spec;
+                let Ok(validated) = candidate.validated() else {
+                    return;
+                };
+                let changed = validated.hotkey != prev.hotkey;
+                if changed && !register_hotkey(&validated.hotkey) {
+                    eprintln!("seraph: failed registering preset hotkey {}", validated.hotkey);
+                    return;
+                }
+                if let Err(err) = validated.save_to_path(&state.config_path()) {
+                    eprintln!("seraph: failed saving preset hotkey: {err}");
+                    if changed {
+                        let _ = register_hotkey(&prev.hotkey);
+                    }
+                    return;
+                }
+                let saved_hotkey = validated.hotkey.clone();
+                *cfg_guard = validated;
+                drop(cfg_guard);
+
+                update_status_bar_hotkey(&saved_hotkey);
+                let _ = app.emit("seraph://config-changed", ());
+            });
+        }
+        4 => {
+            let Some(theme) = arg else {
+                return;
+            };
+            let _ = app.emit("seraph://theme-changed", theme);
+        }
+        _ => {}
+    }
+}
+
+pub fn init_macos_bridge(app: &AppHandle, state: Arc<AppState>, hotkey: &str, vocab: &VocabularyConfig) {
+    let _ = APP_HANDLE.set(app.clone());
+    let _ = APP_STATE.set(state);
+
+    unsafe {
+        seraph_mac_audio_configure(
+            on_rms,
+            on_transcript,
+            on_audio_ready,
+            on_voice_error,
+            on_playback_state,
+        );
+    }
+    push_vocabulary(vocab);
+
+    if let Some(hud_win) = app.get_webview_window("hud") {
+        if let Ok(ns_win) = hud_win.ns_window() {
+            let prepared = unsafe { seraph_mac_prepare_hud_panel(ns_win) };
+            if !prepared {
+                eprintln!("seraph: failed preparing NSPanel HUD container");
+            }
+        }
+    }
+
+    if !register_hotkey(hotkey) {
+        eprintln!("seraph: failed registering startup hotkey {hotkey}");
+    }
+    setup_status_bar(hotkey);
+    unsafe {
+        seraph_mac_show_hud_after_launch();
+    }
+    let _ = app.emit("seraph://hud-visibility", true);
+}
+
+pub fn register_hotkey(spec: &str) -> bool {
+    let Ok(c_spec) = CString::new(spec) else {
+        return false;
+    };
+    unsafe { seraph_mac_register_hotkey(c_spec.as_ptr(), on_hotkey_triggered) }
+}
+
+pub fn setup_status_bar(hotkey: &str) {
+    if let Ok(c_spec) = CString::new(hotkey) {
+        unsafe {
+            seraph_mac_setup_status_bar(
+                c_spec.as_ptr(),
+                STATUS_BAR_ICON_PNG.as_ptr(),
+                STATUS_BAR_ICON_PNG.len() as i32,
+                on_status_bar_action,
+            )
+        }
+    }
+}
+
+pub fn update_status_bar_hotkey(hotkey: &str) {
+    if let Ok(c_spec) = CString::new(hotkey) {
+        unsafe { seraph_mac_update_status_bar_hotkey(c_spec.as_ptr()) }
+    }
+}
+
+pub fn hide_main_window(main_win: &tauri::Window) {
+    if let Ok(ns_win) = main_win.ns_window() {
+        unsafe {
+            seraph_mac_hide_main_window(ns_win);
+        }
+        return;
+    }
+    let _ = main_win.hide();
+}
+
+pub fn shutdown_macos_bridge() {
+    unsafe {
+        seraph_mac_unregister_hotkey();
+        seraph_mac_teardown_status_bar();
+        seraph_mac_audio_barge_in();
+    }
+}
+
+pub fn toggle_hud() -> f64 {
+    if unsafe { seraph_mac_is_hud_visible() } {
+        hide_hud();
+        if let Some(app) = APP_HANDLE.get() {
+            let _ = app.emit(
+                "seraph://voice-state",
+                StateEventPayload {
+                    state: "idle".to_string(),
+                },
+            );
+        }
+        0.0
+    } else {
+        show_hud()
+    }
+}
+
+pub fn show_hud() -> f64 {
+    unsafe { seraph_mac_show_hud_panel() }
+}
+
+pub fn hide_hud() {
+    HOTKEY_PRESS_GEN.fetch_add(1, Ordering::SeqCst);
+    HOTKEY_CAPTURE_STARTED.store(false, Ordering::SeqCst);
+    unsafe {
+        seraph_mac_audio_cancel_capture();
+        seraph_mac_hide_hud_panel();
+    }
+}
+
+pub fn last_hud_pop_ms() -> Option<f64> {
+    let ms = unsafe { seraph_mac_last_hud_pop_ms() };
+    if ms > 0.0 { Some(ms) } else { None }
+}
+
+pub fn expand_to_console(app: &AppHandle) {
+    HOTKEY_PRESS_GEN.fetch_add(1, Ordering::SeqCst);
+    HOTKEY_CAPTURE_STARTED.store(false, Ordering::SeqCst);
+    unsafe {
+        seraph_mac_audio_cancel_capture();
+    }
+    if let Some(main_win) = app.get_webview_window("main") {
+        if let Ok(ns_win) = main_win.ns_window() {
+            unsafe {
+                seraph_mac_expand_main_window(ns_win);
+            }
+            return;
+        }
+        let _ = main_win.show();
+        let _ = main_win.set_focus();
+    }
+    hide_hud();
+}
+
+pub fn push_vocabulary(vocab: &VocabularyConfig) {
+    if let Ok(json) = serde_json::to_string(vocab) {
+        if let Ok(c_json) = CString::new(json) {
+            unsafe {
+                seraph_mac_set_vocabulary_json(c_json.as_ptr());
+            }
+        }
+    }
+}
+
+pub fn whisperkit_available() -> bool {
+    unsafe { seraph_mac_whisperkit_available() }
+}
+
+pub fn apple_speech_available() -> bool {
+    unsafe { seraph_mac_apple_speech_available() }
+}
+
+pub fn start_voice_capture(stt_mode: SttMode) -> bool {
+    let mode_str = match stt_mode {
+        SttMode::WhisperkitAne => "whisperkit_ane",
+        SttMode::AppleSpeechOnDevice => "apple_speech_on_device",
+        SttMode::JupyterRemoteWs => "jupyter_remote_ws",
+    };
+    let Ok(c_mode) = CString::new(mode_str) else {
+        return false;
+    };
+    unsafe { seraph_mac_audio_start_capture(c_mode.as_ptr()) }
+}
+
+pub fn stop_voice_capture() {
+    unsafe { seraph_mac_audio_stop_capture() }
+}
+
+pub fn play_wav_bytes(wav: &[u8]) {
+    if wav.is_empty() {
+        return;
+    }
+    unsafe {
+        seraph_mac_audio_play_wav(wav.as_ptr(), wav.len() as i32);
+    }
+}
+
+pub fn barge_in_audio() {
+    unsafe { seraph_mac_audio_barge_in() }
+}

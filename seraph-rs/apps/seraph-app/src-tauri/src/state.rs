@@ -1,0 +1,335 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use seraph_core::config::{
+    DesktopConfig, SttMode, VocabularyConfig, apply_vocabulary_corrections, default_config_dir,
+};
+use seraph_core::edge::{EdgeMcpBridgeHandle, resolve_desktop_request_origin};
+use seraph_core::voice_ws::{VoiceAuthMode, VoiceClientFrame, VoiceWireEvent, send_single_voice_frame};
+use seraph_protocol::edge::PairedEdgeCredentials;
+use tauri::{AppHandle, Emitter};
+use tokio::sync::{RwLock, mpsc, oneshot};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DesktopStatusPayload {
+    pub platform: String,
+    pub stt_mode: SttMode,
+    pub whisperkit_available: bool,
+    pub apple_speech_available: bool,
+    pub edge_paired: bool,
+    pub edge_daemon_running: bool,
+    pub mcp_bridge_running: bool,
+    pub backend_origin: String,
+    pub hotkey: String,
+    pub last_hud_pop_ms: Option<f64>,
+    pub auto_speak: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RmsEventPayload {
+    pub rms: f32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StateEventPayload {
+    pub state: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TextEventPayload {
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct VoiceContentPayload {
+    pub content: String,
+    pub session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct VoiceErrorPayload {
+    pub message: String,
+}
+
+pub struct ActiveVoiceTurn {
+    pub turn_seq: u64,
+    pub barge_in_tx: Option<oneshot::Sender<()>>,
+    pub task: tokio::task::JoinHandle<()>,
+}
+
+pub fn stt_mode_to_code(mode: SttMode) -> u8 {
+    match mode {
+        SttMode::WhisperkitAne => 0,
+        SttMode::AppleSpeechOnDevice => 1,
+        SttMode::JupyterRemoteWs => 2,
+    }
+}
+
+pub fn code_to_stt_mode(code: u8) -> SttMode {
+    match code {
+        1 => SttMode::AppleSpeechOnDevice,
+        2 => SttMode::JupyterRemoteWs,
+        _ => SttMode::WhisperkitAne,
+    }
+}
+
+pub struct AppState {
+    pub config_dir: PathBuf,
+    pub config: RwLock<DesktopConfig>,
+    pub vocabulary: RwLock<VocabularyConfig>,
+    pub credentials: RwLock<Option<PairedEdgeCredentials>>,
+    pub operator_cookie: RwLock<Option<String>>,
+    pub active_session_id: RwLock<Option<String>>,
+    pub speak_enabled: AtomicBool,
+    pub stt_mode_code: AtomicU8,
+    pub last_hud_pop_ms: RwLock<Option<f64>>,
+    pub edge_daemon_running: AtomicBool,
+    pub mcp_bridge_running: AtomicBool,
+    pub mcp_bridge_task: tokio::sync::Mutex<Option<EdgeMcpBridgeHandle>>,
+    pub active_voice_turn: tokio::sync::Mutex<Option<ActiveVoiceTurn>>,
+    pub voice_turn_seq: AtomicU64,
+    pub http: reqwest::Client,
+}
+
+impl AppState {
+    pub fn load_or_default() -> Self {
+        let config_dir = default_config_dir();
+        let config_path = config_dir.join("desktop.json");
+        let vocab_path = config_dir.join("vocabulary.json");
+
+        let config = DesktopConfig::load_from_path(&config_path).unwrap_or_default();
+        let vocabulary = VocabularyConfig::load_or_default(&vocab_path).unwrap_or_default();
+        let credentials = PairedEdgeCredentials::load_from_env(None).ok().flatten();
+
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .build()
+            .expect("reqwest client");
+
+        let auto_speak = config.auto_speak;
+        let stt_code = stt_mode_to_code(config.stt_mode);
+        Self {
+            config_dir,
+            config: RwLock::new(config),
+            vocabulary: RwLock::new(vocabulary),
+            credentials: RwLock::new(credentials),
+            operator_cookie: RwLock::new(None),
+            active_session_id: RwLock::new(None),
+            speak_enabled: AtomicBool::new(auto_speak),
+            stt_mode_code: AtomicU8::new(stt_code),
+            last_hud_pop_ms: RwLock::new(None),
+            edge_daemon_running: AtomicBool::new(false),
+            mcp_bridge_running: AtomicBool::new(false),
+            mcp_bridge_task: tokio::sync::Mutex::new(None),
+            active_voice_turn: tokio::sync::Mutex::new(None),
+            voice_turn_seq: AtomicU64::new(0),
+            http,
+        }
+    }
+
+    pub fn config_path(&self) -> PathBuf {
+        self.config_dir.join("desktop.json")
+    }
+
+    pub fn vocabulary_path(&self) -> PathBuf {
+        self.config_dir.join("vocabulary.json")
+    }
+
+    pub async fn voice_auth_mode(&self, backend_origin: &str) -> Result<VoiceAuthMode, String> {
+        let req_origin = resolve_desktop_request_origin(backend_origin)?;
+        if let Some(cookie) = self.operator_cookie.read().await.clone() {
+            return Ok(VoiceAuthMode::OperatorSessionCookie {
+                origin: req_origin,
+                cookie_header: cookie,
+            });
+        }
+        Ok(VoiceAuthMode::LoopbackLocal { origin: req_origin })
+    }
+}
+
+pub async fn barge_in_active_voice_turn(state: &Arc<AppState>) {
+    let prev = { state.active_voice_turn.lock().await.take() };
+    if let Some(mut turn) = prev {
+        if let Some(tx) = turn.barge_in_tx.take() {
+            let _ = tx.send(());
+        }
+        let mut handle = turn.task;
+        if tokio::time::timeout(Duration::from_millis(800), &mut handle)
+            .await
+            .is_err()
+        {
+            handle.abort();
+        }
+    }
+}
+
+pub fn dispatch_voice_frame(
+    app: AppHandle,
+    state: Arc<AppState>,
+    frame: VoiceClientFrame,
+    play_audio: fn(&[u8]),
+) {
+    tauri::async_runtime::spawn(async move {
+        barge_in_active_voice_turn(&state).await;
+
+        let turn_seq = state.voice_turn_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let (barge_tx, barge_rx) = oneshot::channel::<()>();
+
+        let origin = { state.config.read().await.backend_origin.clone() };
+        let auth_mode = match state.voice_auth_mode(&origin).await {
+            Ok(m) => m,
+            Err(err) => {
+                let _ = app.emit(
+                    "seraph://voice-error",
+                    VoiceErrorPayload {
+                        message: format!("Invalid backend origin: {err}"),
+                    },
+                );
+                let _ = app.emit(
+                    "seraph://voice-state",
+                    StateEventPayload {
+                        state: "alert".to_string(),
+                    },
+                );
+                return;
+            }
+        };
+        let vocab = { state.vocabulary.read().await.clone() };
+
+        let _ = app.emit(
+            "seraph://voice-state",
+            StateEventPayload {
+                state: "thinking".to_string(),
+            },
+        );
+
+        let app_for_task = app.clone();
+        let state_for_task = Arc::clone(&state);
+
+        let task = tokio::spawn(async move {
+            let (tx, mut rx) = mpsc::unbounded_channel::<VoiceWireEvent>();
+            let app_clone = app_for_task.clone();
+            let state_clone = Arc::clone(&state_for_task);
+
+            let pump = tokio::spawn(async move {
+                while let Some(ev) = rx.recv().await {
+                    if state_clone.voice_turn_seq.load(Ordering::SeqCst) != turn_seq {
+                        break;
+                    }
+                    match ev {
+                        VoiceWireEvent::Status { state: st, .. } => {
+                            let _ = app_clone.emit("seraph://voice-state", StateEventPayload { state: st });
+                        }
+                        VoiceWireEvent::Transcript { text, session_id, .. } => {
+                            if let Some(sid) = session_id {
+                                *state_clone.active_session_id.write().await = Some(sid);
+                            }
+                            let corrected = apply_vocabulary_corrections(&text, &vocab);
+                            let _ = app_clone.emit(
+                                "seraph://voice-transcript",
+                                TextEventPayload { text: corrected },
+                            );
+                        }
+                        VoiceWireEvent::Delta { content, session_id, .. } => {
+                            let _ = app_clone.emit(
+                                "seraph://voice-delta",
+                                VoiceContentPayload {
+                                    content,
+                                    session_id,
+                                },
+                            );
+                        }
+                        VoiceWireEvent::AudioChunk { wav_bytes, .. } => {
+                            if state_clone.speak_enabled.load(Ordering::Relaxed) {
+                                let _ = app_clone.emit(
+                                    "seraph://voice-state",
+                                    StateEventPayload {
+                                        state: "speaking".to_string(),
+                                    },
+                                );
+                                play_audio(&wav_bytes);
+                            }
+                        }
+                        VoiceWireEvent::Final { content, session_id, .. } => {
+                            if let Some(ref sid) = session_id {
+                                *state_clone.active_session_id.write().await = Some(sid.clone());
+                            }
+                            let _ = app_clone.emit(
+                                "seraph://voice-final",
+                                VoiceContentPayload {
+                                    content,
+                                    session_id,
+                                },
+                            );
+                            let _ = app_clone.emit(
+                                "seraph://voice-state",
+                                StateEventPayload {
+                                    state: "idle".to_string(),
+                                },
+                            );
+                        }
+                        VoiceWireEvent::Interrupted { .. } => {
+                            let _ = app_clone.emit(
+                                "seraph://voice-state",
+                                StateEventPayload {
+                                    state: "idle".to_string(),
+                                },
+                            );
+                        }
+                        VoiceWireEvent::Error { message, .. } => {
+                            let _ = app_clone.emit("seraph://voice-error", VoiceErrorPayload { message });
+                            let _ = app_clone.emit(
+                                "seraph://voice-state",
+                                StateEventPayload {
+                                    state: "alert".to_string(),
+                                },
+                            );
+                        }
+                        VoiceWireEvent::Pong => {}
+                    }
+                }
+            });
+
+            if let Err(err) =
+                send_single_voice_frame(&origin, Some(&auth_mode), frame, tx, Some(barge_rx)).await
+            {
+                if state_for_task.voice_turn_seq.load(Ordering::SeqCst) == turn_seq {
+                    let _ = app_for_task.emit(
+                        "seraph://voice-error",
+                        VoiceErrorPayload {
+                            message: format!("Voice socket failed: {err}"),
+                        },
+                    );
+                    let _ = app_for_task.emit(
+                        "seraph://voice-state",
+                        StateEventPayload {
+                            state: "alert".to_string(),
+                        },
+                    );
+                }
+            }
+            let _ = pump.await;
+
+            let mut guard = state_for_task.active_voice_turn.lock().await;
+            if guard.as_ref().is_some_and(|t| t.turn_seq == turn_seq) {
+                guard.take();
+            }
+        });
+
+        let mut guard = state.active_voice_turn.lock().await;
+        if state.voice_turn_seq.load(Ordering::SeqCst) == turn_seq {
+            *guard = Some(ActiveVoiceTurn {
+                turn_seq,
+                barge_in_tx: Some(barge_tx),
+                task,
+            });
+        } else {
+            task.abort();
+        }
+    });
+}

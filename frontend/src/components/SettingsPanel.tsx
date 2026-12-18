@@ -218,6 +218,17 @@ export function SettingsPanel() {
     requestedSectionRef.current = null;
     wasOpenRef.current = settingsPanelOpen;
   }, [settingsPanelOpen]);
+
+  useEffect(() => {
+    if (!settingsPanelOpen || typeof window === "undefined") return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setSettingsPanelOpen(false);
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [settingsPanelOpen, setSettingsPanelOpen]);
   // On a narrow screen the tab bar scrolls sideways (#1280): keep the active
   // tab in view when the tab changes and when the bar resizes.
   useEffect(() => {

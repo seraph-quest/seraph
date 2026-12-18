@@ -33,6 +33,25 @@ scheduler and dispatcher lifecycle decision to the owner rows, Shipped). Without
 built package only Cordis-dependent work blocks. Existing extension and
 capability-pack support is separate from this migration.
 
+**Ground-up `@seraph/pixel-ui` cockpit and Tauri 2 desktop client (`#1626`): Partial.**
+Per Epic [#1622](https://github.com/seraph-quest/seraph/issues/1622) Phase 3
+([#1626](https://github.com/seraph-quest/seraph/issues/1626)), `packages/pixel-ui`
+provides a shared 4-view RPG console (`Sanctum`, `Quest Log`, `Codex`, `Armory`)
+plus `FloatingHudView` with CSS 9-slice stepped pixel borders, integer-scaled
+companion sprites synced to audio RMS, sans-serif body typography, and a true
+single-chat thread (`WS /ws/chat` + `WS /ws/voice`). `frontend/` mounts
+`@seraph/pixel-ui` via `frontend/src/lib/pixelWebBridge.ts`, retiring
+`CockpitView.tsx` while keeping `SettingsPanel` and operator auth intact. Under
+`seraph-rs/`, `crates/seraph-core` and `apps/seraph-app` package `@seraph/pixel-ui`
+in Tauri 2 for macOS (Swift `SeraphMacBridge` non-activating `NSPanel` floating
+HUD, Carbon `HotkeyMonitor`, `AVAudioEngine`/`AVAudioPlayerNode`, `WhisperKit`
+ANE CLI / `SFSpeechRecognizer` + `vocabulary.json`, and Rust `/ws/voice` fallback)
+and Linux (`cpal` native audio + `tauri-plugin-global-shortcut`), keeping audio
+hardware I/O out of WebView. Package, frontend, Rust unit/clippy, and offline
+browser screenshot checks cover local mechanics; live interactive `NSPanel`
+windowing, Linux desktop GUI execution, and live voice/model turns remain
+unverified until operator GUI testing.
+
 **Bounded iterative repository work: Partial; original-producer crash recovery: Planned.**
 [ADR-030](./decisions/030-bounded-iterative-repository-work.md) (#1009) ships one
 `repository_work` Task per bug or change request, whether the operator supplies the

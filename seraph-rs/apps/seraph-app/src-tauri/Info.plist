@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>LSUIElement</key>
+  <true/>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Seraph needs microphone access for push-to-talk voice turns in the floating HUD and console.</string>
+  <key>NSSpeechRecognitionUsageDescription</key>
+  <string>Seraph uses on-device Apple Speech recognition when selected or when whisperkit-cli is unavailable.</string>
+</dict>
+</plist>

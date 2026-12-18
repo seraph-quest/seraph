@@ -1,0 +1,313 @@
+export enum RpgView {
+  Sanctum = "sanctum",
+  QuestLog = "quest_log",
+  Codex = "codex",
+  Armory = "armory",
+}
+
+export enum CompanionState {
+  Idle = "idle",
+  Listening = "listening",
+  Thinking = "thinking",
+  Speaking = "speaking",
+  Alert = "alert",
+}
+
+export enum FrameVariant {
+  Primary = "primary",
+  Recessed = "recessed",
+  Gold = "gold",
+  Alert = "alert",
+  Hud = "hud",
+}
+
+export enum ButtonVariant {
+  Primary = "primary",
+  Secondary = "secondary",
+  Danger = "danger",
+  Ghost = "ghost",
+}
+
+export enum BadgeTone {
+  Ready = "ready",
+  Working = "working",
+  NeedsYou = "needs_you",
+  Blocked = "blocked",
+  Off = "off",
+}
+
+export enum PixelIconName {
+  Sanctum = "sanctum",
+  QuestLog = "quest_log",
+  Codex = "codex",
+  Armory = "armory",
+  Mic = "mic",
+  MicOff = "mic_off",
+  Speaker = "speaker",
+  SpeakerOff = "speaker_off",
+  Send = "send",
+  Stop = "stop",
+  Expand = "expand",
+  Settings = "settings",
+  Plug = "plug",
+  Spark = "spark",
+  Shield = "shield",
+  Refresh = "refresh",
+  Plus = "plus",
+  Check = "check",
+  Close = "close",
+  Alert = "alert",
+  Keyboard = "keyboard",
+}
+
+export enum SttBackendMode {
+  WhisperKitAne = "whisperkit_ane",
+  AppleSpeechOnDevice = "apple_speech_on_device",
+  JupyterRemoteWs = "jupyter_remote_ws",
+}
+
+export enum TalkKeyPreset {
+  OptionSpace = "Option+Space",
+  OptionS = "Option+S",
+  OptionD = "Option+D",
+  CtrlSpace = "Ctrl+Space",
+  CmdShiftSpace = "Cmd+Shift+Space",
+  F5 = "F5",
+}
+
+export enum GoalLevel {
+  Vision = "vision",
+  Annual = "annual",
+  Quarterly = "quarterly",
+  Monthly = "monthly",
+  Weekly = "weekly",
+  Daily = "daily",
+}
+
+export enum GoalDomain {
+  Productivity = "productivity",
+  Performance = "performance",
+  Health = "health",
+  Influence = "influence",
+  Growth = "growth",
+}
+
+export enum ThemeMode {
+  Night = "dark",
+  Paper = "light",
+  System = "system",
+}
+
+export enum HostPlatform {
+  Web = "web",
+  TauriMacos = "tauri-macos",
+  TauriLinux = "tauri-linux",
+}
+
+export enum AudioOwnership {
+  Native = "native",
+  WebFallback = "web-fallback",
+}
+
+export enum MessageKind {
+  User = "user",
+  Agent = "agent",
+  Tool = "tool",
+  Status = "status",
+  Proactive = "proactive",
+  Approval = "approval",
+  Clarification = "clarification",
+  Error = "error",
+}
+
+export interface ToolStreamCard {
+  id: string;
+  toolName: string;
+  summary: string;
+  stepNumber?: number;
+  status: "running" | "done" | "error";
+}
+
+export interface PixelMessage {
+  id: string;
+  kind: MessageKind;
+  content: string;
+  timestamp: number;
+  sessionId?: string | null;
+  toolCard?: ToolStreamCard;
+  approvalId?: string;
+  riskLevel?: string;
+  requiredPermissions?: string[];
+  code?: string;
+  recoveryAction?: string;
+  settingsSection?: string;
+}
+
+export interface PendingApprovalItem {
+  id: string;
+  tool_name: string;
+  risk_level: string;
+  summary?: string | null;
+  session_id?: string | null;
+  required_permissions?: string[];
+}
+
+export interface SessionSummary {
+  id: string;
+  title: string;
+  updated_at: string;
+  last_message: string | null;
+}
+
+export interface GoalNode {
+  id: string;
+  title: string;
+  level: string;
+  domain: string;
+  status: string;
+  progress?: number;
+  revision?: number;
+  children?: GoalNode[];
+}
+
+export interface GoalDashboardStats {
+  active_count?: number;
+  completed_count?: number;
+  by_domain?: Record<string, number>;
+}
+
+export interface GuardianOpportunity {
+  id: string;
+  title?: string;
+  summary?: string;
+  status: string;
+  goal_id?: string | null;
+  revision?: number;
+  goal_revision?: number;
+  created_at?: string;
+}
+
+export interface CoachRhythmSnapshot {
+  morning_checkin_time?: string | null;
+  evening_checkin_time?: string | null;
+  paused?: boolean;
+}
+
+export interface CoachMorningFocus {
+  headline?: string;
+  focus?: string;
+  summary?: string;
+}
+
+export interface MemoryRecordItem {
+  id: string;
+  kind: string;
+  content: string;
+  status: string;
+  confidence?: number;
+  updated_at?: string;
+}
+
+export interface FactProposalItem {
+  id: string;
+  entity_name?: string;
+  predicate: string;
+  value_text: string;
+  revision: number;
+  preview_digest: string;
+  status: string;
+}
+
+export interface CoachJournalItem {
+  record: {
+    id: string;
+    type: string;
+    title: string;
+    status: string;
+    updated_at?: number;
+  };
+}
+
+export interface EndOfDayReportItem {
+  episode_id: string;
+  title?: string;
+  date?: string;
+  report_date?: string;
+  created_at?: string;
+  body?: string;
+  summary?: Record<string, unknown>;
+}
+
+export interface McpServerStatus {
+  url?: string;
+  description?: string;
+  enabled: boolean;
+  connected?: boolean;
+  tool_count?: number;
+  managed_by_mcp_host?: boolean;
+}
+
+export interface PluginsConfigStatus {
+  exists: boolean;
+  path?: string;
+  config?: {
+    plugins?: Array<{
+      name: string;
+      location?: string;
+      enabled?: boolean;
+      transport?: string;
+    }>;
+    mcp_servers?: Record<
+      string,
+      {
+        enabled?: boolean;
+        location?: string;
+        transport?: string;
+        description?: string;
+        url?: string;
+        command?: string;
+      }
+    >;
+  } | null;
+}
+
+export interface SkillSummary {
+  name: string;
+  description?: string;
+  enabled: boolean;
+  file_path?: string;
+}
+
+export interface EdgeRuntimeStatus {
+  platform: HostPlatform;
+  audioOwnership: AudioOwnership;
+  sttMode: SttBackendMode;
+  whisperkitAvailable: boolean;
+  appleSpeechAvailable: boolean;
+  edgePaired: boolean;
+  edgeDaemonRunning: boolean;
+  mcpBridgeRunning: boolean;
+  backendOrigin: string;
+  hotkey: string;
+  lastHudPopMs: number | null;
+}
+
+export interface HudConfig {
+  hotkey: string;
+  sttMode: SttBackendMode;
+  autoSpeak: boolean;
+  backendOrigin: string;
+}
+
+export interface VocabularyConfig {
+  terms: string[];
+  replacements: Record<string, string>;
+}
+
+export interface VoiceEventPayload {
+  state: CompanionState;
+  rms: number;
+  partialTranscript?: string | null;
+  finalTranscript?: string | null;
+  error?: string | null;
+}

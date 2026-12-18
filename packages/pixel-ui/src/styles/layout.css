@@ -1,0 +1,521 @@
+/* Viewport lock scoped strictly to active Console mode (never overrides OperatorAuthGate or other pages) */
+html.px-console-document,
+body.px-console-document {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  background-color: var(--px-bg-0);
+  overflow: hidden;
+}
+
+html.px-console-document #root {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+html.px-console-document #root > :not(.px-shell) {
+  flex: 0 0 auto;
+}
+
+/* Responsive 4-View RPG Console + Panoramic Kingdom Shrine + Theme-Aware Floating HUD */
+
+.px-shell {
+  flex: 1 1 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background-color: var(--px-bg-0);
+  color: var(--px-ink);
+}
+
+.px-topbar {
+  flex: 0 0 auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--px-space-3);
+  padding: var(--px-space-2) var(--px-space-4);
+  background: linear-gradient(180deg, var(--px-bg-1) 0%, var(--px-bg-2) 100%);
+  border-top: 3px solid var(--px-gold-fill);
+  border-bottom: 3px solid var(--px-line-strong);
+  box-shadow: 0 3px 0 var(--px-shadow);
+}
+
+.px-brand {
+  display: flex;
+  align-items: center;
+  gap: var(--px-space-3);
+}
+
+.px-brand-wordmark {
+  font-family: var(--px-font-display);
+  font-size: var(--px-text-lg);
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  font-weight: 800;
+  color: var(--px-gold);
+  text-shadow: 1px 1px 0 var(--px-bevel-dark);
+}
+
+.px-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--px-space-2);
+}
+
+.px-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  padding: 6px 12px;
+  border: 2px solid var(--px-line);
+  background-color: var(--px-bg-1);
+  color: var(--px-ink-2);
+  font-family: var(--px-font-display);
+  font-size: var(--px-text-xs);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.px-tab:hover:not([aria-selected="true"]) {
+  border-color: var(--px-accent);
+  color: var(--px-ink);
+}
+
+.px-tab[aria-selected="true"] {
+  border-color: var(--px-line-strong);
+  background-color: var(--px-gold-fill);
+  color: var(--px-btn-primary-ink);
+  box-shadow: inset 1px 1px 0 var(--px-bevel-light), 2px 2px 0 var(--px-shadow);
+}
+
+.px-topbar-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--px-space-2);
+}
+
+.px-main {
+  flex: 1 1 0;
+  min-height: 0;
+  width: 100%;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+  box-sizing: border-box;
+}
+
+.px-main-inner {
+  padding: var(--px-space-4) var(--px-space-4) var(--px-space-8);
+  max-width: 1320px;
+  width: 100%;
+  margin: 0 auto;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: var(--px-space-4);
+}
+
+.px-sanctum-grid {
+  display: grid;
+  grid-template-columns: 300px 1fr;
+  gap: var(--px-space-4);
+  min-height: 0;
+  align-items: start;
+}
+
+@media (max-width: 860px) {
+  .px-sanctum-grid {
+    grid-template-columns: 1fr;
+    min-height: auto;
+  }
+}
+
+.px-sidebar-stack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--px-space-3);
+}
+
+.px-companion-plaque {
+  padding: var(--px-space-3);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--px-space-2);
+  text-align: center;
+}
+
+.px-companion-shrine {
+  position: relative;
+  width: 100%;
+  height: 156px;
+  border: 2px solid var(--px-gold-fill);
+  background-color: var(--px-bg-2);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-end;
+  padding: 0 0 10px 0;
+  box-shadow: inset 0 0 0 2px var(--px-bevel-dark);
+}
+
+.px-shrine-banner {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center bottom;
+  image-rendering: pixelated;
+  opacity: 1;
+}
+
+:root[data-theme="dark"] .px-shrine-banner--sunlit {
+  display: none;
+}
+
+:root:not([data-theme="dark"]) .px-shrine-banner--starlight {
+  display: none;
+}
+
+.px-shrine-guardian {
+  position: relative;
+  z-index: 1;
+  filter: drop-shadow(0 4px 8px var(--px-shadow));
+}
+
+.px-chat-column {
+  display: flex;
+  flex-direction: column;
+  gap: var(--px-space-3);
+  min-height: 480px;
+}
+
+.px-chat-stream {
+  flex: 1 1 auto;
+  min-height: 260px;
+  padding: var(--px-space-4);
+  overflow-y: auto;
+  max-height: 62vh;
+  display: flex;
+  flex-direction: column;
+  gap: var(--px-space-3);
+}
+
+.px-msg {
+  padding: var(--px-space-3);
+  border: 2px solid var(--px-line);
+  background-color: var(--px-bg-2);
+  display: flex;
+  flex-direction: column;
+  gap: var(--px-space-1);
+  box-shadow: 2px 2px 0 var(--px-shadow);
+}
+
+.px-msg--user {
+  border-color: var(--px-accent);
+  background-color: var(--px-user-scroll);
+  align-self: flex-end;
+  max-width: 85%;
+}
+
+.px-msg--agent {
+  border-color: var(--px-gold);
+  background-color: var(--px-agent-scroll);
+  align-self: flex-start;
+  max-width: 92%;
+}
+
+.px-msg--error {
+  border-color: var(--px-bad);
+}
+
+.px-msg-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--px-space-2);
+  color: var(--px-ink-3);
+}
+
+.px-msg-body {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: var(--px-text-md);
+  line-height: 1.55;
+}
+
+.px-tool-card {
+  border: 2px solid var(--px-line-strong);
+  background-color: var(--px-bg-0);
+  padding: var(--px-space-2) var(--px-space-3);
+}
+
+.px-tool-card-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--px-space-2);
+  cursor: pointer;
+}
+
+.px-composer {
+  padding: var(--px-space-3);
+  display: flex;
+  flex-direction: column;
+  gap: var(--px-space-2);
+}
+
+.px-composer-row {
+  display: flex;
+  align-items: stretch;
+  gap: var(--px-space-2);
+}
+
+.px-input,
+.px-select,
+.px-textarea {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 8px 10px;
+  border: 2px solid var(--px-line-strong);
+  background-color: var(--px-bg-0);
+  color: var(--px-ink);
+  font-family: var(--px-font-body);
+  font-size: var(--px-text-md);
+  line-height: 1.45;
+}
+
+.px-panel-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  gap: var(--px-space-4);
+  align-items: start;
+}
+
+.px-card {
+  padding: var(--px-space-4);
+  display: flex;
+  flex-direction: column;
+  gap: var(--px-space-3);
+}
+
+.px-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--px-space-2);
+}
+
+.px-list-item {
+  padding: var(--px-space-2) var(--px-space-3);
+  border: 2px solid var(--px-line);
+  background-color: var(--px-bg-2);
+  display: flex;
+  flex-direction: column;
+  gap: var(--px-space-1);
+}
+
+.px-row-between {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--px-space-2);
+  flex-wrap: wrap;
+}
+
+.px-row-gap {
+  display: flex;
+  align-items: center;
+  gap: var(--px-space-2);
+  flex-wrap: wrap;
+}
+
+.px-muted {
+  color: var(--px-ink-2);
+  font-size: var(--px-text-sm);
+}
+
+/* Floating NSPanel HUD Mode (Utter-inspired top-center perched emblem + theme-aware pill + downward scrolls) */
+.px-hud-shell {
+  padding: 14px 12px 14px;
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 100vh;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  background-color: transparent;
+}
+
+.px-hud-stack {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0;
+  width: 100%;
+  max-width: 444px;
+  box-sizing: border-box;
+}
+
+.px-hud-pill-body {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 0;
+  overflow: hidden;
+  flex: 0 1 auto;
+}
+
+.px-hud-divider {
+  width: 1px;
+  height: 18px;
+  background: var(--px-line);
+  opacity: 0.7;
+  flex-shrink: 0;
+}
+
+.px-hud-caption-inline {
+  font-family: var(--px-font-body);
+  font-size: var(--px-text-sm);
+  font-weight: 500;
+  color: var(--px-ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 220px;
+}
+
+.px-hud-wave-slot {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+}
+
+.px-hud-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 3px;
+}
+
+.px-hud-tools {
+  margin-top: 8px;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 4px;
+}
+
+.px-hud-chip {
+  padding: 3px 10px;
+  border: 2px solid var(--px-line-strong);
+  border-radius: 9999px;
+  background: var(--px-hud-bg);
+  color: var(--px-accent);
+  box-shadow: 0 3px 10px var(--px-shadow);
+}
+
+.px-hud-bubble {
+  margin-top: 8px;
+  width: 100%;
+  max-width: 428px;
+  box-sizing: border-box;
+  padding: 10px 12px;
+  border: 2px solid var(--px-line-strong);
+  border-radius: 12px;
+  background: var(--px-bg-1);
+  color: var(--px-ink);
+  font-size: var(--px-text-sm);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  box-shadow: 0 10px 26px var(--px-shadow);
+}
+
+.px-hud-bubble--reply {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  border-color: var(--px-gold-fill);
+}
+
+.px-hud-bubble-text {
+  min-width: 0;
+  flex: 1 1 auto;
+  max-height: 120px;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.px-hud-bubble--error {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border-color: var(--px-bad);
+  color: var(--px-bad);
+}
+
+.px-hud-bubble-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+}
+
+.px-hud-bubble-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  width: 100%;
+  flex-wrap: nowrap;
+}
+
+.px-hud-action-btn {
+  min-height: 28px;
+  padding: 4px 10px;
+  font-size: 11px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.px-hud-drawer {
+  margin-top: 8px;
+  width: 100%;
+  max-width: 420px;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border: 2px solid var(--px-accent);
+  border-radius: 14px;
+  background: var(--px-hud-bg);
+  color: var(--px-ink);
+  box-shadow: 0 8px 22px var(--px-shadow);
+}
+
+.px-hud-input {
+  padding: 6px 8px;
+  font-size: var(--px-text-sm);
+  background-color: var(--px-bg-0);
+  color: var(--px-ink);
+  border-color: var(--px-line-strong);
+}

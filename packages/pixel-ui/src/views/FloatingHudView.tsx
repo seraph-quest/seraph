@@ -1,0 +1,320 @@
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import type { ChatSnapshot, SeraphHostBridge } from "../runtime/hostBridge";
+import {
+  ButtonVariant,
+  CompanionState,
+  MessageKind,
+  PixelIconName,
+} from "../types";
+import {
+  COMPANION_STATE_LABELS,
+  CompanionPortrait,
+  PixelButton,
+  PixelIcon,
+  PixelWaveform,
+} from "../components/primitives";
+import { deriveCompanionState } from "./SanctumView";
+
+export interface FloatingHudViewProps {
+  bridge: SeraphHostBridge;
+  snapshot: ChatSnapshot;
+}
+
+export function FloatingHudView({ bridge, snapshot }: FloatingHudViewProps) {
+  const [composerOpen, setComposerOpen] = useState(false);
+  const [draft, setDraft] = useState("");
+  const [dismissedMsgId, setDismissedMsgId] = useState<string | null>(null);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+
+  const companionState = useMemo(() => deriveCompanionState(snapshot), [snapshot]);
+  const isVoiceCapturing = snapshot.voiceState === CompanionState.Listening;
+  const isVoiceActive =
+    snapshot.voiceState === CompanionState.Listening
+    || snapshot.voiceState === CompanionState.Thinking
+    || snapshot.voiceState === CompanionState.Speaking;
+
+  const latestAgentMessage = useMemo(() => {
+    for (let i = snapshot.messages.length - 1; i >= 0; i -= 1) {
+      const msg = snapshot.messages[i];
+      if (msg.kind === MessageKind.Agent || msg.kind === MessageKind.Error) {
+        return msg;
+      }
+    }
+    return null;
+  }, [snapshot.messages]);
+
+  const visibleReply =
+    latestAgentMessage && latestAgentMessage.id !== dismissedMsgId
+      ? latestAgentMessage
+      : null;
+
+  const recentTools = useMemo(
+    () => snapshot.messages.filter((msg) => msg.kind === MessageKind.Tool && msg.toolCard).slice(-2),
+    [snapshot.messages],
+  );
+
+  useEffect(() => {
+    if (composerOpen) {
+      inputRef.current?.focus();
+    }
+  }, [composerOpen]);
+
+  const [localError, setLocalError] = useState<string | null>(null);
+  const [dismissedErrorText, setDismissedErrorText] = useState<string | null>(null);
+  const activeError = snapshot.voiceError || localError;
+  const visibleError = activeError && activeError !== dismissedErrorText ? activeError : null;
+  const canRetryVoiceError = Boolean(
+    visibleError && /(microphone|speech|voice|audio|capture)/i.test(visibleError),
+  );
+  const needsConsoleAction = Boolean(
+    visibleError
+    && bridge.expandToConsole
+    && /(401|403|sign in|connection refused|offline|unreachable|timed out|model slot|provider profile|openrouter)/i.test(visibleError),
+  );
+
+  useEffect(() => {
+    if (!activeError) {
+      setDismissedErrorText(null);
+    }
+  }, [activeError]);
+
+  const handleSubmit = async (event: FormEvent) => {
+    event.preventDefault();
+    const trimmed = draft.trim();
+    if (!trimmed) return;
+    setDraft("");
+    setComposerOpen(false);
+    setLocalError(null);
+    setDismissedErrorText(null);
+    try {
+      await bridge.sendMessage(trimmed);
+    } catch {
+      setLocalError("Could not send message.");
+    }
+  };
+
+  const handleVoiceToggle = async () => {
+    setLocalError(null);
+    setDismissedErrorText(null);
+    try {
+      if (isVoiceCapturing) {
+        await bridge.stopVoiceInput();
+        return;
+      }
+      if (isVoiceActive) {
+        await bridge.bargeIn();
+        return;
+      }
+      await bridge.startVoiceInput();
+    } catch {
+      setLocalError("Voice action failed.");
+    }
+  };
+
+  const voiceAriaLabel = isVoiceCapturing
+    ? "Stop Voice"
+    : isVoiceActive
+      ? "Barge In"
+      : "Push to Talk";
+
+  const handleDismissError = () => {
+    if (activeError) {
+      setDismissedErrorText(activeError);
+    }
+    setLocalError(null);
+    bridge.clearVoiceError?.();
+  };
+
+  return (
+    <div className="px-hud-shell" data-testid="floating-hud-view">
+      <div className="px-hud-stack px-hud-pop">
+        {/* Perched Utter-inspired radiant Fantasy RPG stage + walking companion sprite */}
+        <div className="px-hud-stage">
+          <button
+            type="button"
+            className={`px-hud-emblem px-hud-emblem--${companionState}`}
+            aria-label={voiceAriaLabel}
+            aria-pressed={isVoiceCapturing}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => void handleVoiceToggle()}
+          >
+            <span className="px-hud-emblem-sprite">
+              <CompanionPortrait
+                state={companionState}
+                rms={snapshot.voiceRms}
+                size={64}
+                walkRangePx={56}
+                showHalo
+              />
+            </span>
+          </button>
+        </div>
+
+        {/* Centered Fantasy RPG medallion pill directly below the perched emblem */}
+        <div className={`px-hud-pill px-hud-pill--${companionState}`}>
+          <div className="px-hud-pill-body">
+            {snapshot.partialTranscript ? (
+              <div className="px-hud-caption-inline" data-testid="hud-partial-transcript">
+                <span>{snapshot.partialTranscript}</span>
+                <span className="px-hud-cursor" aria-hidden="true">▌</span>
+              </div>
+            ) : (
+              <div className="px-hud-wave-slot">
+                <PixelWaveform rms={snapshot.voiceRms} state={companionState} />
+                {companionState !== CompanionState.Idle ? (
+                  <span className={`px-hud-micro-state px-hud-micro-state--${companionState}`}>
+                    {COMPANION_STATE_LABELS[companionState]}
+                  </span>
+                ) : null}
+              </div>
+            )}
+          </div>
+
+          <span className="px-hud-divider" aria-hidden="true" />
+
+          <div className="px-hud-actions">
+            <button
+              type="button"
+              className={`px-hud-mini-btn${composerOpen ? " px-hud-mini-btn--active" : ""}`}
+              aria-label="Type to Seraph"
+              aria-expanded={composerOpen}
+              onClick={() => setComposerOpen((open) => !open)}
+            >
+              <PixelIcon name={PixelIconName.Keyboard} />
+            </button>
+
+            {bridge.expandToConsole ? (
+              <button
+                type="button"
+                className="px-hud-mini-btn"
+                aria-label="Expand to Full RPG Console"
+                onClick={() => void bridge.expandToConsole?.()}
+              >
+                <PixelIcon name={PixelIconName.Expand} />
+              </button>
+            ) : null}
+
+            {isVoiceActive || snapshot.busy ? (
+              <button
+                type="button"
+                className="px-hud-stop-orb"
+                aria-label="Barge In"
+                onClick={() => void bridge.bargeIn()}
+              >
+                <span className="px-hud-stop-square" aria-hidden="true" />
+              </button>
+            ) : bridge.hideHud ? (
+              <button
+                type="button"
+                className="px-hud-mini-btn"
+                aria-label="Hide HUD"
+                onClick={() => void bridge.hideHud?.()}
+              >
+                <PixelIcon name={PixelIconName.Close} />
+              </button>
+            ) : null}
+          </div>
+        </div>
+
+        {/* Downward-expanding Fantasy RPG parchment scrolls (only when live content exists) */}
+        {recentTools.length > 0 ? (
+          <div className="px-hud-tools">
+            {recentTools.map((toolMsg) => (
+              <div key={toolMsg.id} className="px-hud-chip">
+                <span className="px-label">
+                  [{toolMsg.toolCard?.toolName}] {toolMsg.toolCard?.summary}
+                </span>
+              </div>
+            ))}
+          </div>
+        ) : null}
+
+        {visibleReply ? (
+          <div className="px-hud-bubble px-hud-bubble--reply" role="status">
+            <div className="px-hud-bubble-text">{visibleReply.content}</div>
+            <button
+              type="button"
+              className="px-hud-mini-btn"
+              aria-label="Dismiss reply"
+              onClick={() => setDismissedMsgId(visibleReply.id)}
+            >
+              <PixelIcon name={PixelIconName.Close} size={16} />
+            </button>
+          </div>
+        ) : null}
+
+        {visibleError ? (
+          <div className="px-hud-bubble px-hud-bubble--error" role="alert">
+            <div className="px-hud-bubble-head">
+              <div className="px-hud-bubble-text">{visibleError}</div>
+              <button
+                type="button"
+                className="px-hud-mini-btn"
+                aria-label="Dismiss error"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={handleDismissError}
+              >
+                <PixelIcon name={PixelIconName.Close} size={16} />
+              </button>
+            </div>
+            {canRetryVoiceError || needsConsoleAction ? (
+              <div className="px-hud-bubble-actions">
+                {canRetryVoiceError ? (
+                  <PixelButton
+                    variant={ButtonVariant.Secondary}
+                    className="px-hud-action-btn"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => void handleVoiceToggle()}
+                  >
+                    <span>Try Again</span>
+                  </PixelButton>
+                ) : null}
+                {needsConsoleAction ? (
+                  <PixelButton
+                    variant={ButtonVariant.Ghost}
+                    className="px-hud-action-btn"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => void bridge.expandToConsole?.()}
+                  >
+                    <span>Open Console</span>
+                  </PixelButton>
+                ) : null}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+
+        {composerOpen ? (
+          <form
+            onSubmit={(e) => void handleSubmit(e)}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") {
+                e.stopPropagation();
+                setComposerOpen(false);
+              }
+            }}
+            className="px-hud-drawer"
+          >
+            <input
+              ref={inputRef}
+              type="text"
+              className="px-input px-hud-input"
+              aria-label="Ask Seraph from HUD"
+              placeholder="Write to Seraph..."
+              value={draft}
+              onChange={(e) => setDraft(e.target.value)}
+            />
+            <PixelButton
+              type="submit"
+              variant={ButtonVariant.Primary}
+              aria-label="Send HUD Message"
+              disabled={!draft.trim()}
+            >
+              <PixelIcon name={PixelIconName.Send} />
+            </PixelButton>
+          </form>
+        ) : null}
+      </div>
+    </div>
+  );
+}

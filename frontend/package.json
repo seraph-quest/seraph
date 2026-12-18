@@ -13,6 +13,7 @@
     "test:coverage": "NODE_OPTIONS=--experimental-require-module vitest run --coverage"
   },
   "dependencies": {
+    "@seraph/pixel-ui": "file:../packages/pixel-ui",
     "motion": "^12.38.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",

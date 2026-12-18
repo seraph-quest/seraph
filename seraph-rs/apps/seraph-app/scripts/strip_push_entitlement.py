@@ -43,6 +43,14 @@ def strip_push_entitlement(path: Path) -> bool:
     return removed
 
 
+def _url_type_key(entry: dict) -> tuple[str, tuple[str, ...]]:
+    schemes = entry.get("CFBundleURLSchemes") or []
+    return (
+        str(entry.get("CFBundleURLName") or ""),
+        tuple(str(s) for s in schemes if isinstance(s, str)),
+    )
+
+
 def merge_ios_plist(src_plist: Path, dst_plist: Path) -> list[str]:
     """Merge extra iOS Info.plist keys from `src_plist` into `dst_plist` cleanly."""
     with src_plist.open("rb") as fh:
@@ -56,14 +64,15 @@ def merge_ios_plist(src_plist: Path, dst_plist: Path) -> list[str]:
     for key, val in src.items():
         if key == "CFBundleURLTypes" and isinstance(val, list) and isinstance(dst.get(key), list):
             existing = {
-                item.get("CFBundleURLName"): item
+                _url_type_key(item)
                 for item in dst[key]
-                if isinstance(item, dict) and item.get("CFBundleURLName")
+                if isinstance(item, dict)
             }
             combined = list(dst[key])
             for entry in val:
-                if isinstance(entry, dict) and entry.get("CFBundleURLName") not in existing:
+                if isinstance(entry, dict) and _url_type_key(entry) not in existing:
                     combined.append(entry)
+                    existing.add(_url_type_key(entry))
             dst[key] = combined
         else:
             dst[key] = val
@@ -88,7 +97,11 @@ def verify_ios_app(app_dir: Path) -> None:
         raise AssertionError(f"Info.plist missing required keys: {', '.join(missing)}")
 
     for candidate in sorted(list(app_dir.glob("*.entitlements")) + list(app_dir.glob("*.xcent"))):
-        strip_push_entitlement(candidate)
+        with candidate.open("rb") as fh:
+            ent = plistlib.load(fh)
+        text = candidate.read_text(encoding="utf-8", errors="replace")
+        if (isinstance(ent, dict) and "aps-environment" in ent) or "aps-environment" in text:
+            raise AssertionError(f"aps-environment present in {candidate}")
 
 
 def main(argv: list[str]) -> int:

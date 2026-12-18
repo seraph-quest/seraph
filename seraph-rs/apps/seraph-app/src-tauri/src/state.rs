@@ -122,39 +122,73 @@ fn load_initial_mobile_pairing(config_dir: &Path) -> Option<MobilePairing> {
     }
 }
 
-fn load_initial_operator_cookie(config_dir: &Path) -> Option<String> {
+#[cfg(not(target_os = "ios"))]
+#[derive(Serialize, Deserialize)]
+struct PersistedOperatorCookie {
+    origin: String,
+    cookie: String,
+}
+
+#[cfg(not(target_os = "ios"))]
+fn normalize_cookie_origin(origin: &str) -> String {
+    origin.trim().trim_end_matches('/').to_ascii_lowercase()
+}
+
+fn load_initial_operator_cookie(config_dir: &Path, expected_origin: &str) -> Option<String> {
     #[cfg(target_os = "ios")]
     {
-        let _ = config_dir;
+        let _ = (config_dir, expected_origin);
         None
     }
     #[cfg(not(target_os = "ios"))]
     {
         let path = config_dir.join("operator_session.cookie");
-        std::fs::read_to_string(path)
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            return None;
+        };
+        let Ok(parsed) = serde_json::from_str::<PersistedOperatorCookie>(raw.trim()) else {
+            let _ = std::fs::remove_file(&path);
+            return None;
+        };
+        let expected = normalize_cookie_origin(expected_origin);
+        let stored = normalize_cookie_origin(&parsed.origin);
+        let cookie = parsed.cookie.trim();
+        if expected.is_empty() || stored != expected || cookie.is_empty() {
+            let _ = std::fs::remove_file(&path);
+            return None;
+        }
+        Some(cookie.to_string())
     }
 }
 
-pub fn persist_operator_cookie(config_dir: &Path, cookie: Option<&str>) {
+pub fn persist_operator_cookie(config_dir: &Path, origin: &str, cookie: Option<&str>) {
     #[cfg(target_os = "ios")]
     {
-        let _ = (config_dir, cookie);
+        let _ = (config_dir, origin, cookie);
     }
     #[cfg(not(target_os = "ios"))]
     {
         let path = config_dir.join("operator_session.cookie");
-        match cookie.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(val) => {
+        let normalized_origin = normalize_cookie_origin(origin);
+        match (
+            normalized_origin.is_empty(),
+            cookie.map(str::trim).filter(|s| !s.is_empty()),
+        ) {
+            (false, Some(val)) => {
                 if let Some(parent) = path.parent() {
                     let _ = std::fs::create_dir_all(parent);
                 }
+                let payload = PersistedOperatorCookie {
+                    origin: normalized_origin,
+                    cookie: val.to_string(),
+                };
+                let Ok(serialized) = serde_json::to_string(&payload) else {
+                    return;
+                };
                 #[cfg(unix)]
                 {
                     use std::io::Write;
-                    use std::os::unix::fs::OpenOptionsExt;
+                    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
                     if let Ok(mut file) = std::fs::OpenOptions::new()
                         .create(true)
                         .write(true)
@@ -162,15 +196,16 @@ pub fn persist_operator_cookie(config_dir: &Path, cookie: Option<&str>) {
                         .mode(0o600)
                         .open(&path)
                     {
-                        let _ = file.write_all(val.as_bytes());
+                        let _ = file.write_all(serialized.as_bytes());
+                        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
                     }
                 }
                 #[cfg(not(unix))]
                 {
-                    let _ = std::fs::write(&path, val.as_bytes());
+                    let _ = std::fs::write(&path, serialized.as_bytes());
                 }
             }
-            None => {
+            _ => {
                 let _ = std::fs::remove_file(path);
             }
         }
@@ -187,7 +222,7 @@ impl AppState {
         let vocabulary = VocabularyConfig::load_or_default(&vocab_path).unwrap_or_default();
         let credentials = PairedEdgeCredentials::load_from_env(None).ok().flatten();
         let mobile_pairing = load_initial_mobile_pairing(&config_dir);
-        let operator_cookie = load_initial_operator_cookie(&config_dir);
+        let operator_cookie = load_initial_operator_cookie(&config_dir, &config.backend_origin);
 
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
@@ -399,16 +434,19 @@ pub fn dispatch_voice_frame(
                 send_single_voice_frame(&origin, Some(&auth_mode), frame, tx, Some(barge_rx)).await
             {
                 if state_for_task.voice_turn_seq.load(Ordering::SeqCst) == turn_seq {
-                    let raw_err = err.to_string();
-                    let message = if raw_err.contains("401") || raw_err.contains("403") {
-                        if state_for_task.mobile_pairing.read().await.is_none() {
+                    let is_auth_rejection = matches!(err.http_status_code(), Some(401 | 403));
+                    let message = if is_auth_rejection {
+                        if state_for_task.mobile_pairing.read().await.is_some() {
+                            "Tailscale pairing expired or rejected — open Armory and paste a fresh pairing code."
+                                .to_string()
+                        } else {
                             *state_for_task.operator_cookie.write().await = None;
-                            persist_operator_cookie(&state_for_task.config_dir, None);
+                            persist_operator_cookie(&state_for_task.config_dir, &origin, None);
+                            "Sign in required — click Open Armory and enter your Operator Password."
+                                .to_string()
                         }
-                        "Sign in required — click Open Armory and enter your Operator Password."
-                            .to_string()
                     } else {
-                        format!("Voice socket failed: {raw_err}")
+                        format!("Voice socket failed: {err}")
                     };
                     let _ = app_for_task.emit(
                         "seraph://voice-error",

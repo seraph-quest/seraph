@@ -167,6 +167,7 @@ pub async fn save_desktop_config(
 
     if validated.backend_origin != current.backend_origin {
         *state.operator_cookie.write().await = None;
+        persist_operator_cookie(&state.config_dir, &validated.backend_origin, None);
     }
     state.speak_enabled.store(validated.auto_speak, Ordering::Relaxed);
     state
@@ -205,7 +206,7 @@ pub async fn desktop_login(
 
     if resp.status().is_success() {
         if let Some(cookie) = extract_cookie_header(resp.headers()) {
-            persist_operator_cookie(&state.config_dir, Some(&cookie));
+            persist_operator_cookie(&state.config_dir, &origin, Some(&cookie));
             *state.operator_cookie.write().await = Some(cookie);
         }
         return Ok(true);
@@ -564,7 +565,7 @@ pub async fn save_mobile_pairing(
         #[cfg(unix)]
         {
             use std::io::Write;
-            use std::os::unix::fs::OpenOptionsExt;
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
             let mut file = std::fs::OpenOptions::new()
                 .create(true)
                 .write(true)
@@ -573,6 +574,8 @@ pub async fn save_mobile_pairing(
                 .open(&path)
                 .map_err(|e| e.to_string())?;
             file.write_all(normalized_json.as_bytes())
+                .map_err(|e| e.to_string())?;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
                 .map_err(|e| e.to_string())?;
         }
         #[cfg(not(unix))]
@@ -583,7 +586,7 @@ pub async fn save_mobile_pairing(
     let summary = MobilePairingSummary::from(Some(&pairing));
     *state.mobile_pairing.write().await = Some(pairing);
     *state.operator_cookie.write().await = None;
-    persist_operator_cookie(&state.config_dir, None);
+    persist_operator_cookie(&state.config_dir, "", None);
     *state.active_session_id.write().await = None;
     let _ = app.emit("seraph://config-changed", ());
     Ok(summary)
@@ -611,7 +614,7 @@ pub async fn clear_mobile_pairing(
     }
     *state.mobile_pairing.write().await = None;
     *state.operator_cookie.write().await = None;
-    persist_operator_cookie(&state.config_dir, None);
+    persist_operator_cookie(&state.config_dir, "", None);
     *state.active_session_id.write().await = None;
     let _ = app.emit("seraph://config-changed", ());
     Ok(())
@@ -712,12 +715,12 @@ pub async fn backend_proxy_request(
     let status = resp.status().as_u16();
     if pairing.is_none() {
         if let Some(cookie) = extract_cookie_header(resp.headers()) {
-            persist_operator_cookie(&state.config_dir, Some(&cookie));
+            persist_operator_cookie(&state.config_dir, &origin, Some(&cookie));
             *state.operator_cookie.write().await = Some(cookie);
         }
         if status == 401 || safe_path.starts_with("/api/auth/logout") {
             *state.operator_cookie.write().await = None;
-            persist_operator_cookie(&state.config_dir, None);
+            persist_operator_cookie(&state.config_dir, &origin, None);
         }
     }
 

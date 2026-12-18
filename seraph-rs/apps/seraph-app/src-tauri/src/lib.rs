@@ -34,14 +34,12 @@ pub fn run() {
 
             Ok(())
         })
-        .on_window_event(|window, event| {
-            if window.label() == "main" {
-                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+        .on_window_event(|_window, _event| {
+            #[cfg(target_os = "macos")]
+            if _window.label() == "main" {
+                if let tauri::WindowEvent::CloseRequested { api, .. } = _event {
                     api.prevent_close();
-                    #[cfg(target_os = "macos")]
-                    platform_macos::hide_main_window(window);
-                    #[cfg(not(target_os = "macos"))]
-                    let _ = window.hide();
+                    platform_macos::hide_main_window(_window);
                 }
             }
         })

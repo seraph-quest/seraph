@@ -332,16 +332,21 @@
   max-width: 420px;
 }
 
-.px-hud-spacer {
-  min-width: 80px;
-}
-
 .px-hud-pill-body {
   display: flex;
   align-items: center;
   justify-content: center;
-  min-width: 140px;
-  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  flex: 0 1 auto;
+}
+
+.px-hud-divider {
+  width: 1px;
+  height: 18px;
+  background: var(--px-line);
+  opacity: 0.7;
+  flex-shrink: 0;
 }
 
 .px-hud-caption-inline {

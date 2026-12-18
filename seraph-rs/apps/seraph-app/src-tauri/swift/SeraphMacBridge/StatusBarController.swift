@@ -222,6 +222,8 @@ public func seraph_mac_teardown_status_bar() {
             NSStatusBar.system.removeStatusItem(item)
             StatusBarState.shared.statusItem = nil
         }
+        StatusBarState.shared.toggleHudItem = nil
+        StatusBarState.shared.presetItems = []
         StatusBarState.shared.callback = nil
     }
 }

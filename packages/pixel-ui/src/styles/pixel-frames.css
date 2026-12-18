@@ -375,13 +375,14 @@ html.px-hud-document #root {
 .px-hud-pill {
   position: relative;
   z-index: 1;
-  display: grid;
-  grid-template-columns: 80px 1fr 80px;
+  display: inline-flex;
   align-items: center;
-  gap: 6px;
-  min-width: 340px;
-  max-width: 420px;
-  padding: 10px 14px;
+  justify-content: center;
+  gap: 10px;
+  width: auto;
+  min-width: 0;
+  max-width: 400px;
+  padding: 8px 10px 8px 14px;
   background: var(--px-hud-bg);
   border: 2px solid var(--px-line-strong);
   border-radius: 9999px;

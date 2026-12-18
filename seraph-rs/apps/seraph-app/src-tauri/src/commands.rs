@@ -103,11 +103,12 @@ pub async fn get_desktop_config(state: State<'_, Arc<AppState>>) -> Result<Deskt
 
 #[tauri::command]
 pub async fn save_desktop_config(
-    #[allow(unused_variables)] app: AppHandle,
+    app: AppHandle,
     state: State<'_, Arc<AppState>>,
     patch: DesktopConfigPatch,
 ) -> Result<DesktopStatusPayload, String> {
-    let current = state.config.read().await.clone();
+    let mut cfg_guard = state.config.write().await;
+    let current = cfg_guard.clone();
     let mut candidate = current.clone();
     if let Some(hotkey) = patch.hotkey {
         candidate.hotkey = hotkey;
@@ -123,7 +124,8 @@ pub async fn save_desktop_config(
     }
     let validated = candidate.validated().map_err(|e| e.to_string())?;
 
-    if validated.hotkey != current.hotkey {
+    let hotkey_changed = validated.hotkey != current.hotkey;
+    if hotkey_changed {
         #[cfg(target_os = "macos")]
         let registered = crate::platform_macos::register_hotkey(&validated.hotkey);
         #[cfg(not(target_os = "macos"))]
@@ -133,13 +135,19 @@ pub async fn save_desktop_config(
         }
     }
 
-    validated
-        .save_to_path(&state.config_path())
-        .map_err(|e| e.to_string())?;
-
-    #[cfg(target_os = "macos")]
-    crate::platform_macos::update_status_bar_hotkey(&validated.hotkey);
-    let _ = app.emit("seraph://config-changed", ());
+    if let Err(err) = validated.save_to_path(&state.config_path()) {
+        if hotkey_changed {
+            #[cfg(target_os = "macos")]
+            {
+                let _ = crate::platform_macos::register_hotkey(&current.hotkey);
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = crate::platform_linux::register_hotkey(&app, &current.hotkey);
+            }
+        }
+        return Err(err.to_string());
+    }
 
     if validated.backend_origin != current.backend_origin {
         *state.operator_cookie.write().await = None;
@@ -148,7 +156,13 @@ pub async fn save_desktop_config(
     state
         .stt_mode_code
         .store(stt_mode_to_code(validated.stt_mode), Ordering::Relaxed);
-    *state.config.write().await = validated;
+    let saved_hotkey = validated.hotkey.clone();
+    *cfg_guard = validated;
+    drop(cfg_guard);
+
+    #[cfg(target_os = "macos")]
+    crate::platform_macos::update_status_bar_hotkey(&saved_hotkey);
+    let _ = app.emit("seraph://config-changed", ());
 
     get_desktop_status(state).await
 }

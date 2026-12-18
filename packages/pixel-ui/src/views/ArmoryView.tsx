@@ -64,7 +64,9 @@ function formatRecordedHotkey(event: KeyboardEvent): { spec?: string; error?: st
   }
 
   if (!keyToken) {
-    return { error: `Unsupported key "${event.code}". Use Space, A-Z, 0-9, or F1-F12.` };
+    return {
+      error: `Unsupported key "${event.code}". Use Space, Tab, A-Z, 0-9, F1-F12, or punctuation keys.`,
+    };
   }
 
   const modifiers: string[] = [];
@@ -165,11 +167,15 @@ export function ArmoryView({ bridge, currentTheme }: ArmoryViewProps) {
     void loadArmory();
     if (typeof window === "undefined") return;
     const onConfigChanged = () => {
-      void loadArmory();
+      if (!bridge.getEdgeStatus) return;
+      void bridge.getEdgeStatus().then(
+        (status) => setEdgeStatus(status),
+        () => {},
+      );
     };
     window.addEventListener("seraph:config-changed", onConfigChanged);
     return () => window.removeEventListener("seraph:config-changed", onConfigChanged);
-  }, [loadArmory]);
+  }, [bridge, loadArmory]);
 
   const handleReloadMcp = async () => {
     setStatusMessage(null);

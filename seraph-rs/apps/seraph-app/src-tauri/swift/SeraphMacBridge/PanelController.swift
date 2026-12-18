@@ -214,11 +214,16 @@ public func seraph_mac_last_hud_pop_ms() -> Double {
 
 @_cdecl("seraph_mac_show_hud_after_launch")
 public func seraph_mac_show_hud_after_launch() {
+    PanelState.shared.lock.lock()
+    let expectedToken = PanelState.shared.transitionToken
+    PanelState.shared.lock.unlock()
+
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
         PanelState.shared.lock.lock()
+        let matches = PanelState.shared.transitionToken == expectedToken
         let panel = PanelState.shared.hudPanel
         PanelState.shared.lock.unlock()
-        guard let panel = panel else { return }
+        guard matches, let panel = panel else { return }
         animateShowPanel(panel)
     }
 }

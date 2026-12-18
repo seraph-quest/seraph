@@ -28,5 +28,4 @@ cpal = "0.15"
 tauri-plugin-global-shortcut = "2"
 
 [features]
-default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]

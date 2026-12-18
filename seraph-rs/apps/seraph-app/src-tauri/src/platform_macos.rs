@@ -261,20 +261,32 @@ extern "C" fn on_status_bar_action(action_code: i32, arg_ptr: *const c_char) {
             let Some(spec) = arg.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
                 return;
             };
-            if !register_hotkey(&spec) {
-                eprintln!("seraph: failed registering preset hotkey {spec}");
-                return;
-            }
-            update_status_bar_hotkey(&spec);
             tauri::async_runtime::spawn(async move {
-                let mut cfg = state.config.read().await.clone();
-                cfg.hotkey = spec;
-                if let Ok(validated) = cfg.validated() {
-                    if validated.save_to_path(&state.config_path()).is_ok() {
-                        *state.config.write().await = validated;
-                        let _ = app.emit("seraph://config-changed", ());
-                    }
+                let mut cfg_guard = state.config.write().await;
+                let prev = cfg_guard.clone();
+                let mut candidate = prev.clone();
+                candidate.hotkey = spec;
+                let Ok(validated) = candidate.validated() else {
+                    return;
+                };
+                let changed = validated.hotkey != prev.hotkey;
+                if changed && !register_hotkey(&validated.hotkey) {
+                    eprintln!("seraph: failed registering preset hotkey {}", validated.hotkey);
+                    return;
                 }
+                if let Err(err) = validated.save_to_path(&state.config_path()) {
+                    eprintln!("seraph: failed saving preset hotkey: {err}");
+                    if changed {
+                        let _ = register_hotkey(&prev.hotkey);
+                    }
+                    return;
+                }
+                let saved_hotkey = validated.hotkey.clone();
+                *cfg_guard = validated;
+                drop(cfg_guard);
+
+                update_status_bar_hotkey(&saved_hotkey);
+                let _ = app.emit("seraph://config-changed", ());
             });
         }
         4 => {

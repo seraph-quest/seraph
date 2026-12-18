@@ -583,7 +583,7 @@ export function ArmoryView({ bridge, currentTheme }: ArmoryViewProps) {
                   </PixelButton>
                 </form>
               ) : null}
-              {bridge.desktopLogin ? (
+              {bridge.desktopLogin && edgeStatus.platform !== HostPlatform.TauriIos ? (
                 <form onSubmit={(e) => void handleDesktopLogin(e)} className="px-composer-row">
                   <input
                     type="password"
@@ -642,7 +642,7 @@ export function ArmoryView({ bridge, currentTheme }: ArmoryViewProps) {
             </div>
           )}
 
-          {edgeStatus.platform === HostPlatform.TauriIos || bridge.saveMobilePairing ? (
+          {edgeStatus.platform === HostPlatform.TauriIos ? (
             <div className="px-list-item" data-testid="ios-sidestore-controls">
               <div className="px-row-between">
                 <strong>iPhone Action Button &amp; SideStore</strong>

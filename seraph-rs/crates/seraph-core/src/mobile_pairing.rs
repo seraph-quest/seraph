@@ -1,14 +1,27 @@
 //! Mobile Tailscale pairing contract and SideStore/Tailscale VPN connectivity classification.
 
+use std::fmt;
+
 use serde::{Deserialize, Serialize};
 use seraph_protocol::edge::is_tailscale_hostname;
 use url::Url;
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct MobilePairing {
     pub origin: String,
     pub pairing_id: String,
     pub credential: String,
+}
+
+impl fmt::Debug for MobilePairing {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MobilePairing")
+            .field("origin", &self.origin)
+            .field("pairing_id", &self.pairing_id)
+            .field("credential", &"[REDACTED]")
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -71,11 +84,20 @@ pub fn validate_tailnet_origin(raw: &str) -> Result<String, String> {
     let host = parsed
         .host_str()
         .ok_or_else(|| "Enter your Seraph Tailscale HTTPS address, ending in .ts.net.".to_string())?
+        .trim_end_matches('.')
         .to_ascii_lowercase();
     if !is_tailscale_hostname(&host) {
         return Err("Enter your Seraph Tailscale HTTPS address, ending in .ts.net.".to_string());
     }
     Ok(format!("https://{host}"))
+}
+
+/// Return true if a URL/origin string parses to a valid `.ts.net` hostname.
+pub fn origin_has_tailscale_host(raw: &str) -> bool {
+    Url::parse(raw.trim())
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.trim_end_matches('.').to_ascii_lowercase()))
+        .is_some_and(|host| is_tailscale_hostname(&host))
 }
 
 fn is_valid_pairing_id(value: &str) -> bool {
@@ -107,26 +129,39 @@ pub fn parse_mobile_pairing_json(raw: &str) -> Result<MobilePairing, String> {
     })
 }
 
-/// Restrict paired iPhone HTTP proxy routes to the closed Seraph mobile allowlist without traversal.
+/// Restrict paired iPhone HTTP proxy routes to backend `PHONE_ALLOWED_ROUTES` without traversal.
 pub fn is_allowed_mobile_http_path(path: &str) -> bool {
-    if path.contains('\\') || path.contains('#') || path.contains('\r') || path.contains('\n') || path.contains('\0') {
+    if !path.starts_with('/')
+        || path.contains('\\')
+        || path.contains('#')
+        || path.contains('\r')
+        || path.contains('\n')
+        || path.contains('\0')
+        || path.contains("//")
+    {
+        return false;
+    }
+    let lower = path.to_ascii_lowercase();
+    if lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") {
         return false;
     }
     let path_only = path.split('?').next().unwrap_or(path);
     if path_only.split('/').any(|seg| seg == ".." || seg == ".") {
         return false;
     }
-    path.starts_with("/api/coach/")
-        || path.starts_with("/api/voice/")
-        || path == "/api/sessions"
-        || path.starts_with("/api/sessions/")
-        || path.starts_with("/api/sessions?")
-        || path == "/api/runtime/status"
-        || path.starts_with("/api/goals/")
-        || path.starts_with("/api/memory/")
-        || path.starts_with("/api/approvals/")
-        || path == "/api/skills"
-        || path.starts_with("/api/mcp/")
+    if path_only.starts_with("/api/coach/conversation/")
+        || path_only.starts_with("/api/coach/journal/")
+        || matches!(path_only, "/api/voice/status" | "/api/voice/stt" | "/api/voice/tts")
+        || matches!(path_only, "/api/sessions" | "/api/sessions/search")
+    {
+        return true;
+    }
+    if let Some(rest) = path_only.strip_prefix("/api/sessions/") {
+        if let Some(session_id) = rest.strip_suffix("/messages") {
+            return !session_id.is_empty() && !session_id.contains('/');
+        }
+    }
+    false
 }
 
 /// Classify iOS/mobile VPN connectivity so SideStore's 7-day local VPN displacement surfaces loudly.
@@ -195,6 +230,12 @@ mod tests {
             validate_tailnet_origin("https://Jupyter.TailC2cf6a.ts.net/").expect("valid"),
             "https://jupyter.tailc2cf6a.ts.net"
         );
+        assert_eq!(
+            validate_tailnet_origin("https://jupyter.tailc2cf6a.ts.net./").expect("trailing dot"),
+            "https://jupyter.tailc2cf6a.ts.net"
+        );
+        assert!(origin_has_tailscale_host("https://jupyter.tailc2cf6a.ts.net"));
+        assert!(!origin_has_tailscale_host("https://example.com"));
         assert!(validate_tailnet_origin("http://jupyter.tailc2cf6a.ts.net").is_err());
         assert!(validate_tailnet_origin("https://jupyter.tailc2cf6a.ts.net:8443").is_err());
         assert!(validate_tailnet_origin("https://jupyter.tailc2cf6a.ts.net/api").is_err());
@@ -202,12 +243,16 @@ mod tests {
     }
 
     #[test]
-    fn parses_pairing_and_redacts_credential_in_summary() {
+    fn parses_pairing_and_redacts_credential_in_summary_and_debug() {
         let valid_cred = "A".repeat(43);
         let raw = format!(
             r#"{{"origin":"https://jupyter.tailc2cf6a.ts.net/","pairing_id":"pairing-0123456789abcdef0123456789abcdef","credential":"{valid_cred}"}}"#
         );
         let pairing = parse_mobile_pairing_json(&raw).expect("valid pairing");
+        let debug_str = format!("{pairing:?}");
+        assert!(!debug_str.contains(&valid_cred));
+        assert!(debug_str.contains("[REDACTED]"));
+
         let summary = MobilePairingSummary::from(Some(&pairing));
         assert!(summary.configured);
         assert_eq!(summary.origin.as_deref(), Some("https://jupyter.tailc2cf6a.ts.net"));
@@ -228,15 +273,25 @@ mod tests {
             r#"{"origin":"https://jupyter.tailc2cf6a.ts.net","pairing_id":"pairing-0123456789abcdef0123456789abcdef","credential":"short"}"#
         )
         .is_err());
+        assert!(parse_mobile_pairing_json(&format!(
+            r#"{{"origin":"https://jupyter.tailc2cf6a.ts.net","pairing_id":"pairing-0123456789abcdef0123456789abcdef","credential":"{valid_cred}","extra":1}}"#
+        ))
+        .is_err());
     }
 
     #[test]
     fn allows_closed_mobile_paths_and_blocks_traversal() {
         assert!(is_allowed_mobile_http_path("/api/coach/journal/rhythm"));
+        assert!(is_allowed_mobile_http_path("/api/coach/conversation/status"));
+        assert!(is_allowed_mobile_http_path("/api/voice/status"));
+        assert!(is_allowed_mobile_http_path("/api/sessions?limit=20"));
         assert!(is_allowed_mobile_http_path("/api/sessions/abc/messages?limit=50"));
-        assert!(is_allowed_mobile_http_path("/api/runtime/status"));
-        assert!(!is_allowed_mobile_http_path("/api/admin/secrets"));
+        assert!(!is_allowed_mobile_http_path("/api/runtime/status"));
+        assert!(!is_allowed_mobile_http_path("/api/goals/1"));
+        assert!(!is_allowed_mobile_http_path("/api/auth/login"));
         assert!(!is_allowed_mobile_http_path("/api/coach/../secrets"));
+        assert!(!is_allowed_mobile_http_path("/api/coach/%2e%2e/secrets"));
+        assert!(!is_allowed_mobile_http_path("/api//sessions"));
         assert!(!is_allowed_mobile_http_path("/api/sessions\\foo"));
     }
 

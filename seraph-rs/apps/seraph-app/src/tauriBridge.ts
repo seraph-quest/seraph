@@ -235,6 +235,51 @@ export function createTauriHostBridge(): {
 
   const refreshRuntimeStatus = async () => {
     try {
+      const [status, pairing] = await Promise.all([
+        invoke<DesktopStatusPayload>("get_desktop_status").catch(() => null),
+        invoke<MobilePairingSummary>("get_mobile_pairing_status").catch(() => null),
+      ]);
+      const platform = status ? parsePlatform(status.platform) : HostPlatform.Web;
+
+      if (pairing?.configured) {
+        const resp = await apiFetch("/api/voice/status");
+        if (!resp.ok) {
+          const authError = resp.status === 401 || resp.status === 403;
+          updateState({
+            connected: false,
+            runtimeStatus: {
+              ready: false,
+              label: authError ? "Pairing Expired" : `Backend ${resp.status}`,
+              detail: authError
+                ? "Open Armory and paste a fresh Tailscale Pairing code from Seraph Settings."
+                : undefined,
+            },
+          });
+          return;
+        }
+        updateState({
+          connected: true,
+          runtimeStatus: {
+            ready: true,
+            label: "Tailscale Paired",
+            detail: pairing.origin ?? undefined,
+          },
+        });
+        return;
+      }
+
+      if (platform === HostPlatform.TauriIos) {
+        updateState({
+          connected: false,
+          runtimeStatus: {
+            ready: false,
+            label: "Pairing Needed",
+            detail: "Open Armory and paste a Tailscale Pairing code from Seraph Settings.",
+          },
+        });
+        return;
+      }
+
       const resp = await apiFetch("/api/runtime/status");
       if (!resp.ok) {
         const authRequired = resp.status === 401 || resp.status === 403;
@@ -508,8 +553,8 @@ export function createTauriHostBridge(): {
         navListeners.delete(listener);
       };
     },
-    expandToConsole: async () => {
-      await invoke("expand_to_console");
+    expandToConsole: async (view?: RpgView) => {
+      await invoke("expand_to_console", { view: view ?? null });
     },
     hideHud: async () => {
       await invoke("hide_hud");

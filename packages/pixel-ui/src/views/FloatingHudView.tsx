@@ -5,6 +5,7 @@ import {
   CompanionState,
   MessageKind,
   PixelIconName,
+  RpgView,
 } from "../types";
 import {
   COMPANION_STATE_LABELS,
@@ -67,10 +68,13 @@ export function FloatingHudView({ bridge, snapshot }: FloatingHudViewProps) {
   const canRetryVoiceError = Boolean(
     visibleError && /(microphone|speech|voice|audio|capture)/i.test(visibleError),
   );
+  const isAuthError = Boolean(
+    visibleError && /(401|403|sign in|armory)/i.test(visibleError),
+  );
   const needsConsoleAction = Boolean(
     visibleError
     && bridge.expandToConsole
-    && /(401|403|sign in|connection refused|offline|unreachable|timed out|model slot|provider profile|openrouter)/i.test(visibleError),
+    && /(401|403|502|503|bad gateway|sign in|armory|connection refused|offline|unreachable|timed out|model slot|provider profile|openrouter)/i.test(visibleError),
   );
 
   useEffect(() => {
@@ -275,9 +279,9 @@ export function FloatingHudView({ bridge, snapshot }: FloatingHudViewProps) {
                     variant={ButtonVariant.Ghost}
                     className="px-hud-action-btn"
                     onMouseDown={(e) => e.preventDefault()}
-                    onClick={() => void bridge.expandToConsole?.()}
+                    onClick={() => void bridge.expandToConsole?.(isAuthError ? RpgView.Armory : undefined)}
                   >
-                    <span>Open Console</span>
+                    <span>{isAuthError ? "Open Armory" : "Open Console"}</span>
                   </PixelButton>
                 ) : null}
               </div>

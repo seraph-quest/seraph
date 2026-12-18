@@ -75,7 +75,6 @@ export function SeraphPixelApp({
     });
     const unlistenActionButton = bridge.onActionButtonVoice?.(() => {
       setActiveView(RpgView.Sanctum);
-      void bridge.startVoiceInput();
     });
     return () => {
       window.removeEventListener("keydown", handleKeyDown);

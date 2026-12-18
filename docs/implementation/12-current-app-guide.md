@@ -1744,12 +1744,13 @@ scope `coach.use`) and shows its one-time code. **Revoke** ends it. Pairing and
 revocation each write an audit event that names only the pairing.
 
 A phone request carries `X-Seraph-Coach-Pairing` and its bearer credential.
-It is accepted only for the closed list of Coach routes the app uses
-(`COACH_PHONE_ROUTES` in `backend/src/auth/coach_phone.py`): journal records
-and drafts, keep and discard, search, threads, activity, rhythm, the morning
-focus, check-in answers, conversation status, turns and proposal confirmation.
-Every other route refuses it with `403 coach_phone_scope_forbidden` before
-authentication. A request with a cookie or an `Origin`, from a non-Tailscale
+It is accepted only for the closed list of phone routes the app uses
+(`PHONE_ALLOWED_ROUTES = COACH_PHONE_ROUTES + MOBILE_SERAPH_ROUTES` in
+`backend/src/auth/coach_phone.py`): journal records and drafts, keep and
+discard, search, threads, activity, rhythm, morning focus, check-in answers,
+conversation status, turns, proposal confirmation, `/api/voice/{status,stt,tts}`,
+and session listing/search/messages. Every other route refuses it with
+`403 coach_phone_scope_forbidden` before authentication. A request with a cookie or an `Origin`, from a non-Tailscale
 peer, or over plain HTTP is refused with `403 coach_phone_transport_denied`.
 The credential is not a session: without its pairing header it is an unknown
 token, and a desktop daemon's credential cannot pass as a phone. With Coach off

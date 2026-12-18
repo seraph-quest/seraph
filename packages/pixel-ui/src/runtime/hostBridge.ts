@@ -60,7 +60,7 @@ export interface SeraphHostBridge {
   onVoiceEvent?: (listener: (event: VoiceEventPayload) => void) => () => void;
   onNavigateView?: (listener: (view: RpgView) => void) => () => void;
 
-  expandToConsole?: () => Promise<void>;
+  expandToConsole?: (view?: RpgView) => Promise<void>;
   hideHud?: () => Promise<void>;
   getEdgeStatus?: () => Promise<EdgeRuntimeStatus>;
   updateHudConfig?: (config: Partial<HudConfig>) => Promise<EdgeRuntimeStatus>;

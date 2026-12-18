@@ -122,6 +122,61 @@ fn load_initial_mobile_pairing(config_dir: &Path) -> Option<MobilePairing> {
     }
 }
 
+fn load_initial_operator_cookie(config_dir: &Path) -> Option<String> {
+    #[cfg(target_os = "ios")]
+    {
+        let _ = config_dir;
+        None
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        let path = config_dir.join("operator_session.cookie");
+        std::fs::read_to_string(path)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+}
+
+pub fn persist_operator_cookie(config_dir: &Path, cookie: Option<&str>) {
+    #[cfg(target_os = "ios")]
+    {
+        let _ = (config_dir, cookie);
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        let path = config_dir.join("operator_session.cookie");
+        match cookie.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(val) => {
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                #[cfg(unix)]
+                {
+                    use std::io::Write;
+                    use std::os::unix::fs::OpenOptionsExt;
+                    if let Ok(mut file) = std::fs::OpenOptions::new()
+                        .create(true)
+                        .write(true)
+                        .truncate(true)
+                        .mode(0o600)
+                        .open(&path)
+                    {
+                        let _ = file.write_all(val.as_bytes());
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = std::fs::write(&path, val.as_bytes());
+                }
+            }
+            None => {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+}
+
 impl AppState {
     pub fn load_or_default() -> Self {
         let config_dir = default_config_dir();
@@ -132,6 +187,7 @@ impl AppState {
         let vocabulary = VocabularyConfig::load_or_default(&vocab_path).unwrap_or_default();
         let credentials = PairedEdgeCredentials::load_from_env(None).ok().flatten();
         let mobile_pairing = load_initial_mobile_pairing(&config_dir);
+        let operator_cookie = load_initial_operator_cookie(&config_dir);
 
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
@@ -148,7 +204,7 @@ impl AppState {
             vocabulary: RwLock::new(vocabulary),
             credentials: RwLock::new(credentials),
             mobile_pairing: RwLock::new(mobile_pairing),
-            operator_cookie: RwLock::new(None),
+            operator_cookie: RwLock::new(operator_cookie),
             active_session_id: RwLock::new(None),
             speak_enabled: AtomicBool::new(auto_speak),
             stt_mode_code: AtomicU8::new(stt_code),
@@ -343,11 +399,20 @@ pub fn dispatch_voice_frame(
                 send_single_voice_frame(&origin, Some(&auth_mode), frame, tx, Some(barge_rx)).await
             {
                 if state_for_task.voice_turn_seq.load(Ordering::SeqCst) == turn_seq {
+                    let raw_err = err.to_string();
+                    let message = if raw_err.contains("401") || raw_err.contains("403") {
+                        if state_for_task.mobile_pairing.read().await.is_none() {
+                            *state_for_task.operator_cookie.write().await = None;
+                            persist_operator_cookie(&state_for_task.config_dir, None);
+                        }
+                        "Sign in required — click Open Armory and enter your Operator Password."
+                            .to_string()
+                    } else {
+                        format!("Voice socket failed: {raw_err}")
+                    };
                     let _ = app_for_task.emit(
                         "seraph://voice-error",
-                        VoiceErrorPayload {
-                            message: format!("Voice socket failed: {err}"),
-                        },
+                        VoiceErrorPayload { message },
                     );
                     let _ = app_for_task.emit(
                         "seraph://voice-state",

@@ -87,7 +87,7 @@ private final class IosBridgeCore {
     }
 
     func startCapture() -> Bool {
-        bargeIn()
+        bargeIn(emitIdle: false)
         stopCaptureInternal(emitResult: false)
 
         let session = AVAudioSession.sharedInstance()
@@ -231,7 +231,11 @@ private final class IosBridgeCore {
                     pcm.append(Int16(max(-1.0, min(1.0, ch[i])) * 32767.0))
                 }
                 self.lock.lock()
-                self.capturedSamples.append(contentsOf: pcm)
+                let maxSamples = max(16000 * 120, Int(self.captureSampleRate) * 120)
+                if self.capturedSamples.count < maxSamples {
+                    let remaining = maxSamples - self.capturedSamples.count
+                    self.capturedSamples.append(contentsOf: pcm.prefix(remaining))
+                }
                 self.lock.unlock()
             }
             if useSpeech {
@@ -253,6 +257,17 @@ private final class IosBridgeCore {
         } catch {
             inputNode.removeTap(onBus: 0)
             engine.stop()
+            lock.lock()
+            let failedTask = recognitionTask
+            let failedReq = recognitionRequest
+            recognitionTask = nil
+            recognitionRequest = nil
+            speechRecognizer = nil
+            isCapturing = false
+            capturedSamples = []
+            lock.unlock()
+            failedReq?.endAudio()
+            failedTask?.cancel()
             emitError("Failed starting iOS microphone: \(error.localizedDescription)")
             return false
         }
@@ -340,16 +355,32 @@ private final class IosBridgeCore {
     }
 
     func playWav(_ wavData: Data) {
+        lock.lock()
+        let expectedGen = playbackGeneration
+        lock.unlock()
+
         audioQueue.async { [weak self] in
             guard let self = self else { return }
+            self.lock.lock()
+            let activeBeforeRead = (self.playbackGeneration == expectedGen)
+            self.lock.unlock()
+            guard activeBeforeRead else { return }
+
             let url = FileManager.default.temporaryDirectory.appendingPathComponent("seraph-ios-\(UUID().uuidString).wav")
             defer { try? FileManager.default.removeItem(at: url) }
             do {
-                try wavData.write(to: url)
+                try wavData.write(to: url, options: .completeFileProtection)
                 let file = try AVAudioFile(forReading: url)
+                guard file.length > 0 else { return }
                 guard let buf = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(file.length)) else { return }
                 try file.read(into: buf)
+                try? FileManager.default.removeItem(at: url)
+
                 self.lock.lock()
+                guard self.playbackGeneration == expectedGen else {
+                    self.lock.unlock()
+                    return
+                }
                 if self.playbackEngine == nil { self.playbackEngine = AVAudioEngine() }
                 if self.playerNode == nil {
                     let node = AVAudioPlayerNode()
@@ -371,6 +402,7 @@ private final class IosBridgeCore {
                 let gen = self.playbackGeneration
                 let cb = self.playbackCallback
                 self.lock.unlock()
+
                 cb?(true)
                 node.scheduleBuffer(buf, completionCallbackType: .dataPlayedBack) { [weak self] _ in
                     guard let self = self else { return }
@@ -392,17 +424,41 @@ private final class IosBridgeCore {
         }
     }
 
-    func bargeIn() {
+    func bargeIn(emitIdle: Bool = true) {
         lock.lock()
         playbackGeneration &+= 1
         scheduledChunks = 0
-        let node = playerNode
-        let engine = playbackEngine
-        let cb = playbackCallback
         lock.unlock()
-        node?.stop()
-        engine?.stop()
-        cb?(false)
+
+        audioQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.lock.lock()
+            let node = self.playerNode
+            let engine = self.playbackEngine
+            let cb = emitIdle ? self.playbackCallback : nil
+            self.lock.unlock()
+            node?.stop()
+            engine?.stop()
+            cb?(false)
+        }
+    }
+
+    func configureCallbacks(
+        rms: SeraphIosRmsCallback?,
+        transcript: SeraphIosTranscriptCallback?,
+        audioReady: SeraphIosAudioReadyCallback?,
+        error: SeraphIosVoiceErrorCallback?,
+        playback: SeraphIosPlaybackCallback?,
+        actionBtn: SeraphIosActionButtonCallback?
+    ) {
+        lock.lock()
+        rmsCallback = rms
+        transcriptCallback = transcript
+        audioReadyCallback = audioReady
+        errorCallback = error
+        playbackCallback = playback
+        actionButtonCallback = actionBtn
+        lock.unlock()
     }
 
     private func emitRms(_ rms: Float) {
@@ -421,6 +477,10 @@ private final class IosBridgeCore {
     }
 
     private func emitAudioReady(_ wav: Data) {
+        guard wav.count <= Int(Int32.max) else {
+            emitError("Captured audio exceeds maximum frame size.")
+            return
+        }
         lock.lock(); let cb = audioReadyCallback; lock.unlock()
         wav.withUnsafeBytes { raw in
             if let base = raw.bindMemory(to: UInt8.self).baseAddress { cb?(base, Int32(wav.count)) }
@@ -489,13 +549,14 @@ public func seraph_ios_audio_configure(
     _ playback: SeraphIosPlaybackCallback?,
     _ actionBtn: SeraphIosActionButtonCallback?
 ) {
-    let b = IosBridgeCore.shared
-    b.rmsCallback = rms
-    b.transcriptCallback = transcript
-    b.audioReadyCallback = audioReady
-    b.errorCallback = error
-    b.playbackCallback = playback
-    b.actionButtonCallback = actionBtn
+    IosBridgeCore.shared.configureCallbacks(
+        rms: rms,
+        transcript: transcript,
+        audioReady: audioReady,
+        error: error,
+        playback: playback,
+        actionBtn: actionBtn
+    )
 }
 
 @_cdecl("seraph_ios_consume_pending_action_voice")
@@ -534,14 +595,15 @@ public func seraph_ios_probe_vpn_state() -> Int32 {
     var cur: UnsafeMutablePointer<ifaddrs>? = first
     while let p = cur {
         defer { cur = p.pointee.ifa_next }
+        guard let ifaName = p.pointee.ifa_name else { continue }
         let flags = Int32(p.pointee.ifa_flags)
-        let name = String(cString: p.pointee.ifa_name)
+        let name = String(cString: ifaName)
         guard (flags & IFF_UP) != 0, name.hasPrefix("utun"), let sa = p.pointee.ifa_addr else { continue }
-        if sa.pointee.sa_family == UInt8(AF_INET) {
+        if sa.pointee.sa_family == UInt8(AF_INET) && Int(sa.pointee.sa_len) >= MemoryLayout<sockaddr_in>.size {
             let sin = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
             let ip = UInt32(bigEndian: sin.sin_addr.s_addr)
             if (ip & 0xFFC0_0000) == 0x6440_0000 { tailscaleUp = true } else { otherUtun = true }
-        } else if sa.pointee.sa_family == UInt8(AF_INET6) {
+        } else if sa.pointee.sa_family == UInt8(AF_INET6) && Int(sa.pointee.sa_len) >= MemoryLayout<sockaddr_in6>.size {
             let sin6 = sa.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee }
             let b = withUnsafeBytes(of: sin6.sin6_addr) { Array($0) }
             if b.count >= 6 && b[0] == 0xFD && b[1] == 0x7A && b[2] == 0x11 && b[3] == 0x5C && b[4] == 0xA1 && b[5] == 0xE0 {
@@ -582,12 +644,23 @@ public func seraph_ios_keychain_save(_ valuePtr: UnsafePointer<CChar>?) -> Bool 
         kSecClass as String: kSecClassGenericPassword,
         kSecAttrService as String: keychainService,
         kSecAttrAccount as String: keychainAccount,
+        kSecAttrSynchronizable as String: kCFBooleanFalse as Any,
     ]
-    SecItemDelete(baseQuery as CFDictionary)
     var addQuery = baseQuery
     addQuery[kSecValueData as String] = data
     addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-    return SecItemAdd(addQuery as CFDictionary, nil) == errSecSuccess
+    let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
+    if addStatus == errSecSuccess {
+        return true
+    }
+    if addStatus == errSecDuplicateItem {
+        let updateAttrs: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        ]
+        return SecItemUpdate(baseQuery as CFDictionary, updateAttrs as CFDictionary) == errSecSuccess
+    }
+    return false
 }
 
 @_cdecl("seraph_ios_keychain_load")
@@ -596,6 +669,7 @@ public func seraph_ios_keychain_load() -> UnsafeMutablePointer<CChar>? {
         kSecClass as String: kSecClassGenericPassword,
         kSecAttrService as String: keychainService,
         kSecAttrAccount as String: keychainAccount,
+        kSecAttrSynchronizable as String: kCFBooleanFalse as Any,
         kSecReturnData as String: true,
         kSecMatchLimit as String: kSecMatchLimitOne,
     ]
@@ -617,6 +691,7 @@ public func seraph_ios_keychain_delete() -> Bool {
         kSecClass as String: kSecClassGenericPassword,
         kSecAttrService as String: keychainService,
         kSecAttrAccount as String: keychainAccount,
+        kSecAttrSynchronizable as String: kCFBooleanFalse as Any,
     ]
     let status = SecItemDelete(query as CFDictionary)
     return status == errSecSuccess || status == errSecItemNotFound

@@ -11,15 +11,15 @@ use seraph_core::edge::{
 };
 use seraph_core::mobile_pairing::{
     MobilePairingSummary, VpnConnectivitySnapshot, classify_vpn_connectivity,
-    is_allowed_mobile_http_path, parse_mobile_pairing_json,
+    is_allowed_mobile_http_path, origin_has_tailscale_host, parse_mobile_pairing_json,
 };
 use seraph_core::voice_ws::VoiceClientFrame;
-use seraph_protocol::edge::{is_tailscale_hostname, validate_backend_origin};
+use seraph_protocol::edge::validate_backend_origin;
 use tauri::{AppHandle, Emitter, State};
 
 use crate::state::{
     AppState, DesktopStatusPayload, StateEventPayload, TextEventPayload, barge_in_active_voice_turn,
-    dispatch_voice_frame, stt_mode_to_code,
+    dispatch_voice_frame, persist_operator_cookie, stt_mode_to_code,
 };
 
 #[derive(Debug, Deserialize)]
@@ -205,6 +205,7 @@ pub async fn desktop_login(
 
     if resp.status().is_success() {
         if let Some(cookie) = extract_cookie_header(resp.headers()) {
+            persist_operator_cookie(&state.config_dir, Some(&cookie));
             *state.operator_cookie.write().await = Some(cookie);
         }
         return Ok(true);
@@ -256,7 +257,7 @@ pub async fn hide_hud(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub async fn expand_to_console(app: AppHandle) -> Result<(), String> {
+pub async fn expand_to_console(app: AppHandle, view: Option<String>) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     crate::platform_macos::expand_to_console(&app);
     #[cfg(target_os = "ios")]
@@ -265,6 +266,9 @@ pub async fn expand_to_console(app: AppHandle) -> Result<(), String> {
     }
     #[cfg(all(not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     crate::platform_linux::expand_to_console(&app);
+    if let Some(target) = view.filter(|v| !v.trim().is_empty()) {
+        let _ = app.emit("seraph://navigate-view", target);
+    }
     Ok(())
 }
 
@@ -274,12 +278,6 @@ pub async fn start_voice_input(
     state: State<'_, Arc<AppState>>,
 ) -> Result<bool, String> {
     let stt_mode = state.config.read().await.stt_mode;
-    let _ = app.emit(
-        "seraph://voice-state",
-        StateEventPayload {
-            state: "listening".to_string(),
-        },
-    );
     #[cfg(target_os = "macos")]
     let started = crate::platform_macos::start_voice_capture(stt_mode);
     #[cfg(target_os = "ios")]
@@ -290,14 +288,12 @@ pub async fn start_voice_input(
     #[cfg(all(not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     let started = crate::platform_linux::start_voice_capture(stt_mode);
 
-    if !started {
-        let _ = app.emit(
-            "seraph://voice-state",
-            StateEventPayload {
-                state: "alert".to_string(),
-            },
-        );
-    }
+    let _ = app.emit(
+        "seraph://voice-state",
+        StateEventPayload {
+            state: if started { "listening" } else { "alert" }.to_string(),
+        },
+    );
     Ok(started)
 }
 
@@ -512,7 +508,7 @@ pub async fn get_vpn_connectivity_status(
     let raw_origin = state.effective_backend_origin().await;
     let is_tailnet = validate_backend_origin(&raw_origin)
         .map(|(_, ts)| ts)
-        .unwrap_or_else(|_| is_tailscale_hostname(&raw_origin));
+        .unwrap_or_else(|_| origin_has_tailscale_host(&raw_origin));
 
     #[cfg(target_os = "ios")]
     let (tailscale_up, other_vpn_active) = crate::platform_ios::probe_vpn_interfaces();
@@ -522,7 +518,7 @@ pub async fn get_vpn_connectivity_status(
     let backend_reachable = if !is_tailnet || !tailscale_up {
         if !is_tailnet { Some(true) } else { Some(false) }
     } else {
-        let probe_url = format!("{}/api/health", raw_origin.trim_end_matches('/'));
+        let probe_url = format!("{}/health", raw_origin.trim_end_matches('/'));
         match state
             .http
             .get(&probe_url)
@@ -530,10 +526,7 @@ pub async fn get_vpn_connectivity_status(
             .send()
             .await
         {
-            Ok(resp) => {
-                let code = resp.status().as_u16();
-                Some(code < 500 || code == 401 || code == 403)
-            }
+            Ok(resp) => Some(resp.status().is_success()),
             Err(_) => Some(false),
         }
     };
@@ -555,9 +548,10 @@ pub async fn save_mobile_pairing(
     pairing_json: String,
 ) -> Result<MobilePairingSummary, String> {
     let pairing = parse_mobile_pairing_json(&pairing_json)?;
+    let normalized_json = serde_json::to_string_pretty(&pairing).map_err(|e| e.to_string())?;
     #[cfg(target_os = "ios")]
     {
-        if !crate::platform_ios::save_pairing_keychain(&pairing_json) {
+        if !crate::platform_ios::save_pairing_keychain(&normalized_json) {
             return Err("Failed storing pairing in iOS Keychain".to_string());
         }
     }
@@ -565,14 +559,32 @@ pub async fn save_mobile_pairing(
     {
         let path = state.config_dir.join("mobile_pairing.json");
         if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        std::fs::write(&path, serde_json::to_string_pretty(&pairing).map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&path)
+                .map_err(|e| e.to_string())?;
+            file.write_all(normalized_json.as_bytes())
+                .map_err(|e| e.to_string())?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::write(&path, normalized_json.as_bytes()).map_err(|e| e.to_string())?;
+        }
     }
     let summary = MobilePairingSummary::from(Some(&pairing));
     *state.mobile_pairing.write().await = Some(pairing);
     *state.operator_cookie.write().await = None;
+    persist_operator_cookie(&state.config_dir, None);
+    *state.active_session_id.write().await = None;
     let _ = app.emit("seraph://config-changed", ());
     Ok(summary)
 }
@@ -584,14 +596,23 @@ pub async fn clear_mobile_pairing(
 ) -> Result<(), String> {
     #[cfg(target_os = "ios")]
     {
-        let _ = crate::platform_ios::delete_pairing_keychain();
+        if !crate::platform_ios::delete_pairing_keychain() {
+            return Err("Failed clearing pairing from iOS Keychain".to_string());
+        }
     }
     #[cfg(not(target_os = "ios"))]
     {
         let path = state.config_dir.join("mobile_pairing.json");
-        let _ = std::fs::remove_file(path);
+        if let Err(err) = std::fs::remove_file(path) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                return Err(err.to_string());
+            }
+        }
     }
     *state.mobile_pairing.write().await = None;
+    *state.operator_cookie.write().await = None;
+    persist_operator_cookie(&state.config_dir, None);
+    *state.active_session_id.write().await = None;
     let _ = app.emit("seraph://config-changed", ());
     Ok(())
 }
@@ -623,13 +644,21 @@ pub async fn schedule_local_reminder(hour: u8, minute: u8, enabled: bool) -> Res
 
 #[tauri::command]
 pub async fn trigger_action_button_voice(app: AppHandle) -> Result<bool, String> {
-    let _ = app.emit("seraph://action-button-voice", ());
     #[cfg(target_os = "ios")]
     {
-        return Ok(crate::platform_ios::start_voice_capture());
+        let started = crate::platform_ios::start_voice_capture();
+        let _ = app.emit(
+            "seraph://voice-state",
+            StateEventPayload {
+                state: if started { "listening" } else { "alert" }.to_string(),
+            },
+        );
+        let _ = app.emit("seraph://action-button-voice", ());
+        return Ok(started);
     }
     #[cfg(not(target_os = "ios"))]
     {
+        let _ = &app;
         Ok(false)
     }
 }
@@ -681,11 +710,15 @@ pub async fn backend_proxy_request(
 
     let resp = req.send().await.map_err(|e| e.to_string())?;
     let status = resp.status().as_u16();
-    if let Some(cookie) = extract_cookie_header(resp.headers()) {
-        *state.operator_cookie.write().await = Some(cookie);
-    }
-    if status == 401 || safe_path.starts_with("/api/auth/logout") {
-        *state.operator_cookie.write().await = None;
+    if pairing.is_none() {
+        if let Some(cookie) = extract_cookie_header(resp.headers()) {
+            persist_operator_cookie(&state.config_dir, Some(&cookie));
+            *state.operator_cookie.write().await = Some(cookie);
+        }
+        if status == 401 || safe_path.starts_with("/api/auth/logout") {
+            *state.operator_cookie.write().await = None;
+            persist_operator_cookie(&state.config_dir, None);
+        }
     }
 
     let content_type = resp

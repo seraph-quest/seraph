@@ -242,7 +242,7 @@ plain HTTP `local` stack is development-only.
 
 | Task | Start here |
 | --- | --- |
-| Chat, turns and streaming | `backend/src/api/chat.py`, `backend/src/api/ws.py`, `backend/src/agent/`, `frontend/src/hooks/useWebSocket.ts`, `frontend/src/components/chat/` |
+| Chat, turns and streaming | `backend/src/api/chat.py`, `backend/src/api/ws.py`, `backend/src/agent/`, `packages/pixel-ui/src/`, `frontend/src/hooks/useWebSocket.ts` |
 | Governed inference, routes and accounting | `backend/src/model_fabric/`, `backend/src/llm_runtime.py`, `backend/src/api/model_fabric_settings.py`, `backend/config/settings.py` |
 | Durable tasks, scheduling and intervention | `backend/src/work_board/`, `backend/src/scheduler/`, `backend/src/guardian/`, `backend/src/workflows/` |
 | Goals, canonical memory and persistence | `backend/src/goals/`, `backend/src/memory/`, `backend/src/db/`, `backend/src/workspace/`, `backend/src/artifacts/` |

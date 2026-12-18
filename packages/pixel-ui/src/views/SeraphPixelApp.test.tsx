@@ -303,6 +303,7 @@ describe("SeraphPixelApp 4-view RPG console and Floating HUD", () => {
       expect(screen.getByText("linear")).toBeInTheDocument();
     });
     expect(screen.getByTestId("native-edge-panel")).toHaveTextContent("Last HUD pop: 4.2ms");
+    expect(screen.queryByTestId("ios-sidestore-controls")).not.toBeInTheDocument();
     expect(screen.getByTestId("active-talk-key")).toHaveTextContent("Option+Space");
 
     fireEvent.change(screen.getByLabelText("Talk Key Preset"), { target: { value: "Option+S" } });
@@ -420,6 +421,13 @@ describe("SeraphPixelApp 4-view RPG console and Floating HUD", () => {
     expect(expandToConsole).toHaveBeenCalledTimes(1);
     sockRender.unmount();
 
+    const { bridge: authBridge, snapshot: authSnap, expandToConsole: openArmory } = createMockBridge();
+    authSnap.voiceError = "Sign in required — click Open Armory and enter your Operator Password.";
+    const authRender = render(<SeraphPixelApp bridge={authBridge} mode="hud" />);
+    fireEvent.click(screen.getByRole("button", { name: "Open Armory" }));
+    expect(openArmory).toHaveBeenCalledWith(RpgView.Armory);
+    authRender.unmount();
+
     const { bridge: sanctumBridge, snapshot: sanctumSnap } = createMockBridge();
     sanctumSnap.voiceState = CompanionState.Listening;
     sanctumSnap.partialTranscript = "";
@@ -446,6 +454,8 @@ describe("SeraphPixelApp 4-view RPG console and Floating HUD", () => {
       pairing_id_prefix: null,
     }));
     const scheduleLocalReminder = vi.fn(async () => true);
+    const startVoiceInput = vi.fn(async () => {});
+    const actionListeners: Array<() => void> = [];
 
     const { bridge, snapshot } = createMockBridge({
       platform: HostPlatform.TauriIos,
@@ -453,6 +463,14 @@ describe("SeraphPixelApp 4-view RPG console and Floating HUD", () => {
       getMobilePairingStatus,
       saveMobilePairing,
       scheduleLocalReminder,
+      startVoiceInput,
+      onActionButtonVoice: (listener) => {
+        actionListeners.push(listener);
+        return () => {
+          const idx = actionListeners.indexOf(listener);
+          if (idx >= 0) actionListeners.splice(idx, 1);
+        };
+      },
       getEdgeStatus: vi.fn(async () => ({
         platform: HostPlatform.TauriIos,
         audioOwnership: AudioOwnership.Native,
@@ -503,5 +521,12 @@ describe("SeraphPixelApp 4-view RPG console and Floating HUD", () => {
     await waitFor(() => {
       expect(scheduleLocalReminder).toHaveBeenCalledWith(9, 0, true);
     });
+
+    // Action Button event switches to Sanctum without double-starting native voice capture.
+    for (const listener of actionListeners) listener();
+    await waitFor(() => {
+      expect(screen.getByTestId("sanctum-view")).toBeInTheDocument();
+    });
+    expect(startVoiceInput).not.toHaveBeenCalled();
   });
 });

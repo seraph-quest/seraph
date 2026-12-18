@@ -146,10 +146,16 @@ extern "C" fn on_playback_state(playing: bool) {
 }
 
 extern "C" fn on_action_button_triggered() {
+    let started = start_voice_capture();
     if let Some(app) = IOS_APP.get() {
+        let _ = app.emit(
+            "seraph://voice-state",
+            StateEventPayload {
+                state: if started { "listening" } else { "alert" }.to_string(),
+            },
+        );
         let _ = app.emit("seraph://action-button-voice", ());
     }
-    let _ = start_voice_capture();
 }
 
 pub fn init_ios_bridge(app: &AppHandle, state: Arc<AppState>, vocab: &VocabularyConfig) {
@@ -188,7 +194,7 @@ pub fn cancel_voice_capture() {
 }
 
 pub fn play_wav_bytes(wav: &[u8]) {
-    if wav.is_empty() {
+    if wav.is_empty() || wav.len() > i32::MAX as usize {
         return;
     }
     unsafe { seraph_ios_audio_play_wav(wav.as_ptr(), wav.len() as i32) };

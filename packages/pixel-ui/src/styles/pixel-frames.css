@@ -355,7 +355,7 @@ html.px-hud-document #root {
 }
 
 .px-hud-emblem:focus-visible .px-hud-emblem-halo {
-  transform: scale(1.1);
+  transform: scale(1.03);
   filter: brightness(1.22);
   box-shadow: 0 0 0 2px var(--px-gold-fill);
 }
@@ -368,7 +368,7 @@ html.px-hud-document #root {
 
 .px-hud-emblem-halo {
   position: absolute;
-  inset: -9px;
+  inset: -6px;
   z-index: 0;
   pointer-events: none;
   border-radius: 9999px;

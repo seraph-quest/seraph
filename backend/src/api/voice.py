@@ -24,10 +24,17 @@ from src.agent.direct_chat import (
     should_use_direct_local_chat,
     stream_direct_local_chat,
 )
-from src.agent.session import SessionNotFoundError, SessionOwnerMismatchError, session_manager
+from src.agent.exceptions import ClarificationRequired
+from src.agent.session import (
+    MessageIngressConflictError,
+    SessionNotFoundError,
+    SessionOwnerMismatchError,
+    session_manager,
+)
 from src.api.chat import (
     ChatAuthorityError,
     ChatIngressValidationError,
+    _approval_transport_metadata,
     _bind_chat_principal,
     assistant_message_id_for_ingress,
     build_chat_ingress_envelope,
@@ -37,6 +44,8 @@ from src.api.chat import (
     validate_chat_message,
 )
 from src.api.profile import get_or_create_profile
+from src.approval.exceptions import ApprovalRequired
+from src.approval.repository import approval_repository
 from src.approval.runtime import (
     get_current_approval_mode,
     reset_runtime_context,
@@ -44,6 +53,8 @@ from src.approval.runtime import (
     set_runtime_context,
     set_runtime_operator,
 )
+from src.audit.formatting import format_tool_call_summary
+from src.audit.repository import audit_repository
 from src.auth.cancellation import RuntimeRevokedError, reset_revocation_guard, set_revocation_guard
 from src.auth.coach_phone import CoachPhoneOperator, coach_phone_inference, require_current_coach_phone_owner
 from src.auth.middleware import authenticate_websocket, is_auth_storage_busy
@@ -74,6 +85,7 @@ from src.runtime_plugins.agent_turns import (
     turn_failure_reason,
 )
 from src.runtime_plugins.cutover import legacy_turns
+from src.scheduler.connection_manager import ws_manager
 from src.tools.policy import get_current_tool_policy_mode
 from src.utils.background import track_task
 from src.utils.clock import get_clock
@@ -90,6 +102,80 @@ ws_router = APIRouter()
 _VOICE_DELTA = object()
 _MAX_WS_RAW_AUDIO_BYTES = 10 * 1024 * 1024
 _MAX_WS_B64_AUDIO_LEN = ((_MAX_WS_RAW_AUDIO_BYTES + 2) // 3) * 4 + 64
+_MAX_CLIENT_MSG_ID_LEN = 128
+
+
+def _normalize_client_msg_id(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > _MAX_CLIENT_MSG_ID_LEN:
+        raise ChatIngressValidationError(
+            f"client_msg_id must not exceed {_MAX_CLIENT_MSG_ID_LEN} characters.",
+            code="voice_frame_invalid",
+        )
+    return cleaned
+
+
+async def _scrub_voice_text(
+    text: str,
+    active_cordis_turn: CordisTurn | None,
+    *,
+    max_len: int | None = None,
+) -> str:
+    cleaned = str(text or "")
+    if active_cordis_turn is not None:
+        cleaned = active_cordis_turn.sensitive.scrub_text(cleaned)
+    safe = await redact_secrets_in_text(cleaned, fail_closed=True)
+    if max_len is not None and len(safe) > max_len:
+        return safe[:max_len] + "..."
+    return safe
+
+
+class _VoiceProactiveAdapter:
+    """Forwards ConnectionManager proactive broadcasts onto /ws/voice as scrubbed voice.proactive frames."""
+
+    def __init__(
+        self,
+        *,
+        websocket: WebSocket,
+        send_lock: asyncio.Lock,
+        auth_revoked: asyncio.Event,
+        active_cordis_turn_ref: list[CordisTurn | None],
+    ) -> None:
+        self._websocket = websocket
+        self._send_lock = send_lock
+        self._auth_revoked = auth_revoked
+        self._active_cordis_turn_ref = active_cordis_turn_ref
+
+    async def send_text(self, raw_payload: str) -> None:
+        if self._auth_revoked.is_set():
+            raise RuntimeError("voice_socket_revoked")
+        try:
+            data = json.loads(raw_payload)
+        except ValueError:
+            return
+        if not isinstance(data, dict) or data.get("type") != "proactive":
+            return
+        safe_content = await _scrub_voice_text(
+            str(data.get("content") or ""),
+            self._active_cordis_turn_ref[0],
+            max_len=2000,
+        )
+        if self._auth_revoked.is_set():
+            raise RuntimeError("voice_socket_revoked")
+        frame = {
+            "type": "voice.proactive",
+            "content": safe_content,
+            "session_id": data.get("session_id") or data.get("conversation_id") or None,
+            "category": str(data.get("intervention_type") or data.get("category") or "proactive"),
+        }
+        async with self._send_lock:
+            if self._auth_revoked.is_set():
+                raise RuntimeError("voice_socket_revoked")
+            await self._websocket.send_text(json.dumps(frame))
 
 
 class VoiceTtsRequest(BaseModel):
@@ -278,7 +364,15 @@ def _mime_extension(mime_type: str | None) -> str:
 @ws_router.websocket("/voice")
 async def websocket_voice(websocket: WebSocket):
     """Bidirectional voice WebSocket: streaming Hangar text + sentence-chunked Kokoro TTS + <50ms barge-in."""
-    from src.api.ws import _DONE, _OperatorSessionRevoked, _authorized_with_timeout, _build_agent, _run_agent_to_queue, _settle_cordis_reply
+    from src.api.ws import (
+        _DONE,
+        _OperatorSessionRevoked,
+        _authorized_with_timeout,
+        _build_agent,
+        _run_agent_to_queue,
+        _settle_cordis_clarification,
+        _settle_cordis_reply,
+    )
 
     try:
         operator = await authenticate_websocket(websocket)
@@ -321,11 +415,28 @@ async def websocket_voice(websocket: WebSocket):
     )
 
     async def _send_frame(payload: dict[str, Any]) -> None:
-        if auth_revoked.is_set() and payload.get("type") == "voice.final":
+        if auth_revoked.is_set():
             return
         async with send_lock:
+            if auth_revoked.is_set():
+                return
             with suppress(Exception):
                 await websocket.send_text(json.dumps(payload))
+
+    proactive_adapter: _VoiceProactiveAdapter | None = None
+    if not isinstance(operator, CoachPhoneOperator):
+        proactive_adapter = _VoiceProactiveAdapter(
+            websocket=websocket,
+            send_lock=send_lock,
+            auth_revoked=auth_revoked,
+            active_cordis_turn_ref=active_cordis_turn_ref,
+        )
+        ws_manager.connect(
+            proactive_adapter,
+            owner_principal_id=operator.principal.principal_id,
+            operator_session_id=operator.session_id,
+            allowed_types=frozenset({"proactive"}),
+        )
 
     async def _cancel_active_turn(*, notify: bool = True, reason: str = "barge_in") -> None:
         nonlocal active_turn_id, active_turn_task, active_cancel_event
@@ -350,6 +461,7 @@ async def websocket_voice(websocket: WebSocket):
         initial_text: str | None,
         audio_payload: dict[str, Any] | None,
         session_id: str | None,
+        client_msg_id: str | None = None,
         voice: str | None,
         speed: float,
         speak: bool,
@@ -359,6 +471,9 @@ async def websocket_voice(websocket: WebSocket):
     ) -> None:
         active_cordis_turn: CordisTurn | None = None
         settled_or_blocked = False
+        session: Any = None
+        ingress: Any = None
+        user_text = ""
         tts_queue: asyncio.Queue[tuple[int, str] | None] = asyncio.Queue(maxsize=64)
         tts_worker_task: asyncio.Task[None] | None = None
         llm_request_id: str | None = None
@@ -401,11 +516,16 @@ async def websocket_voice(websocket: WebSocket):
                     )
                 except VoiceServiceError as exc:
                     if item_epoch == tts_epoch and not cancel_event.is_set() and not auth_revoked.is_set():
+                        safe_tts_err = await _scrub_voice_text(
+                            exc.message,
+                            active_cordis_turn,
+                            max_len=500,
+                        )
                         await _send_frame({
                             "type": "voice.tts_error",
                             "turn_id": turn_id,
                             "code": exc.code,
-                            "message": exc.message,
+                            "message": safe_tts_err,
                         })
                     continue
                 if cancel_event.is_set() or auth_revoked.is_set():
@@ -452,18 +572,28 @@ async def websocket_voice(websocket: WebSocket):
                 user_text = str(stt_result.get("text") or "").strip()
                 if effective_language is None:
                     effective_language = _normalize_voice_language(stt_result.get("language"))
-                await _send_frame({
+                transcript_frame: dict[str, Any] = {
                     "type": "voice.transcript",
                     "turn_id": turn_id,
                     "session_id": session_id,
                     "text": user_text,
                     "language": stt_result.get("language") or "en",
-                })
+                }
+                if client_msg_id is not None:
+                    transcript_frame["client_msg_id"] = client_msg_id
+                await _send_frame(transcript_frame)
                 if not user_text:
-                    await _send_frame({"type": "voice.final", "turn_id": turn_id, "session_id": session_id, "content": ""})
+                    empty_final: dict[str, Any] = {
+                        "type": "voice.final",
+                        "turn_id": turn_id,
+                        "session_id": session_id,
+                        "content": "",
+                    }
+                    if client_msg_id is not None:
+                        empty_final["client_msg_id"] = client_msg_id
+                    await _send_frame(empty_final)
                     await _send_frame({"type": "voice.status", "state": "idle", "turn_id": turn_id})
                     return
-
             try:
                 validate_chat_message(user_text)
             except ChatIngressValidationError as exc:
@@ -480,6 +610,8 @@ async def websocket_voice(websocket: WebSocket):
                 session_id,
                 owner_principal_id=turn_operator.principal.principal_id,
             )
+            if proactive_adapter is not None:
+                ws_manager.bind_conversation(proactive_adapter, session.id)
             chat_principal = _bind_chat_principal(
                 session.id,
                 principal=bind_operator_principal(turn_operator, session.id),
@@ -495,15 +627,26 @@ async def websocket_voice(websocket: WebSocket):
                 })
                 return
 
-            ingress = build_chat_ingress_envelope(
-                message=user_text,
-                session_id=session.id,
-                principal=chat_principal,
-                operator_session_id=turn_operator.session_id,
-                transport="websocket",
-                client_message_id=None,
-                idempotency_key=f"voice:{turn_id}",
-            )
+            try:
+                ingress = build_chat_ingress_envelope(
+                    message=user_text,
+                    session_id=session.id,
+                    principal=chat_principal,
+                    operator_session_id=turn_operator.session_id,
+                    transport="websocket",
+                    client_message_id=client_msg_id,
+                    idempotency_key=None if client_msg_id is not None else f"voice:{turn_id}",
+                )
+            except ChatIngressValidationError as exc:
+                await _send_frame({
+                    "type": "voice.error",
+                    "turn_id": turn_id,
+                    "session_id": session.id,
+                    "code": exc.code,
+                    "message": exc.message,
+                })
+                await _send_frame({"type": "voice.status", "state": "idle", "turn_id": turn_id})
+                return
             profile = await get_or_create_profile()
             is_onboarding = not profile.onboarding_completed
             runtime_path = "onboarding_agent" if is_onboarding else "chat_agent"
@@ -544,12 +687,47 @@ async def websocket_voice(websocket: WebSocket):
                     })
                     return
 
-                _, duplicate = await session_manager.reserve_ingress_message(
-                    session.id,
-                    user_text,
-                    message_id=ingress.message_id,
-                    metadata_json=chat_ingress_metadata(ingress),
-                )
+                if active_cordis_turn is None:
+                    is_dup = await replayed_ingress_is_duplicate(
+                        operator=turn_operator,
+                        conversation_session_id=session.id,
+                        message_id=ingress.message_id,
+                        metadata_json=chat_ingress_metadata(ingress),
+                    )
+                    code = "chat_message_duplicate" if is_dup else "agent_turn_replayed"
+                    msg = (
+                        "This message was already accepted for this session."
+                        if is_dup
+                        else turn_blocked_message("agent_turn_replayed")
+                    )
+                    await _send_frame({
+                        "type": "voice.error",
+                        "turn_id": turn_id,
+                        "session_id": session.id,
+                        "code": code,
+                        "message": msg,
+                    })
+                    await _send_frame({"type": "voice.status", "state": "idle", "turn_id": turn_id})
+                    return
+
+                try:
+                    _, duplicate = await session_manager.reserve_ingress_message(
+                        session.id,
+                        user_text,
+                        message_id=ingress.message_id,
+                        metadata_json=chat_ingress_metadata(ingress),
+                    )
+                except MessageIngressConflictError:
+                    await _block_turn("chat_message_identity_conflict")
+                    await _send_frame({
+                        "type": "voice.error",
+                        "turn_id": turn_id,
+                        "session_id": session.id,
+                        "code": "chat_message_identity_conflict",
+                        "message": "This message ID was already used with different content.",
+                    })
+                    await _send_frame({"type": "voice.status", "state": "idle", "turn_id": turn_id})
+                    return
                 if duplicate:
                     await _block_turn("chat_message_duplicate")
                     await _send_frame({
@@ -559,24 +737,45 @@ async def websocket_voice(websocket: WebSocket):
                         "code": "chat_message_duplicate",
                         "message": "This message was already accepted for this session.",
                     })
+                    await _send_frame({"type": "voice.status", "state": "idle", "turn_id": turn_id})
                     return
-                if active_cordis_turn is None:
+            else:
+                try:
+                    _, duplicate = await session_manager.reserve_ingress_message(
+                        session.id,
+                        user_text,
+                        message_id=ingress.message_id,
+                        metadata_json=chat_ingress_metadata(ingress),
+                    )
+                except MessageIngressConflictError:
                     await _send_frame({
                         "type": "voice.error",
                         "turn_id": turn_id,
                         "session_id": session.id,
-                        "code": "agent_turn_replayed",
-                        "message": turn_blocked_message("agent_turn_replayed"),
+                        "code": "chat_message_identity_conflict",
+                        "message": "This message ID was already used with different content.",
                     })
+                    await _send_frame({"type": "voice.status", "state": "idle", "turn_id": turn_id})
                     return
-            else:
-                await session_manager.reserve_ingress_message(
-                    session.id,
-                    user_text,
-                    message_id=ingress.message_id,
-                    metadata_json=chat_ingress_metadata(ingress),
-                )
+                if duplicate:
+                    await _send_frame({
+                        "type": "voice.error",
+                        "turn_id": turn_id,
+                        "session_id": session.id,
+                        "code": "chat_message_duplicate",
+                        "message": "This message was already accepted for this session.",
+                    })
+                    await _send_frame({"type": "voice.status", "state": "idle", "turn_id": turn_id})
+                    return
             await log_chat_ingress_event(session_id=session.id, envelope=ingress, status="accepted")
+            if audio_payload is None and client_msg_id is not None:
+                await _send_frame({
+                    "type": "voice.transcript",
+                    "turn_id": turn_id,
+                    "session_id": session.id,
+                    "text": user_text,
+                    "client_msg_id": client_msg_id,
+                })
             with suppress(Exception):
                 context_manager.update_last_interaction()
 
@@ -651,13 +850,15 @@ async def websocket_voice(websocket: WebSocket):
                         timeout=direct_chat_turn_timeout(),
                     )
                 else:
-                    agent, built_onboarding, _ = await _build_agent(
+                    agent, built_onboarding, specialist_names = await _build_agent(
                         session.id,
                         user_text,
                         owner_principal_id=turn_operator.principal.principal_id,
                         owner_session_id=turn_operator.session_id,
                         trust_principal=chat_principal,
                     )
+                    if not isinstance(specialist_names, set):
+                        specialist_names = set(specialist_names or ())
                     if active_cordis_turn is not None and active_cordis_turn.profile != ("onboarding" if built_onboarding else "agent"):
                         await _block_turn("agent_turn_profile_changed")
                         await _send_frame({
@@ -689,6 +890,7 @@ async def websocket_voice(websocket: WebSocket):
                         agent_streamed_parts: list[str] = []
                         agent_emitted_chars = 0
                         collected_final = ""
+                        step_num = 0
                         while True:
                             if cancel_event.is_set() or auth_revoked.is_set():
                                 break
@@ -713,12 +915,49 @@ async def websocket_voice(websocket: WebSocket):
                                 sentence_buffer = ""
                                 queued_sentences.clear()
                                 _drain_tts_queue()
+                                step_num += 1
+                                raw_summary = format_tool_call_summary(
+                                    str(step.name),
+                                    step.arguments if isinstance(step.arguments, dict) else {},
+                                    specialist_names,
+                                )
+                                safe_summary = await _scrub_voice_text(
+                                    raw_summary,
+                                    active_cordis_turn,
+                                    max_len=1000,
+                                )
+                                if not auth_revoked.is_set() and not cancel_event.is_set():
+                                    await _send_frame({
+                                        "type": "voice.tool_call",
+                                        "turn_id": turn_id,
+                                        "session_id": session.id,
+                                        "tool_name": str(step.name),
+                                        "summary": safe_summary,
+                                        "step": step_num,
+                                    })
                             elif isinstance(step, ActionStep) and step.observations and not step.is_final_answer:
                                 agent_streamed_parts.clear()
                                 agent_emitted_chars = 0
                                 sentence_buffer = ""
                                 queued_sentences.clear()
                                 _drain_tts_queue()
+                                step_num += 1
+                                tool_calls = getattr(step, "tool_calls", None) or ()
+                                tool_name = str(getattr(tool_calls[-1], "name", "") or "") if tool_calls else ""
+                                safe_obs = await _scrub_voice_text(
+                                    str(step.observations),
+                                    active_cordis_turn,
+                                    max_len=1500,
+                                )
+                                if not auth_revoked.is_set() and not cancel_event.is_set():
+                                    await _send_frame({
+                                        "type": "voice.tool_result",
+                                        "turn_id": turn_id,
+                                        "session_id": session.id,
+                                        "tool_name": tool_name,
+                                        "content": safe_obs,
+                                        "step": step_num,
+                                    })
                             elif isinstance(step, FinalAnswerStep):
                                 raw_final = str(step.output)
                                 if active_cordis_turn is not None:
@@ -804,12 +1043,15 @@ async def websocket_voice(websocket: WebSocket):
                     message_id=assistant_msg_id,
                 )
 
-            await _send_frame({
+            final_frame: dict[str, Any] = {
                 "type": "voice.final",
                 "turn_id": turn_id,
                 "session_id": session.id,
                 "content": final_result,
-            })
+            }
+            if client_msg_id is not None:
+                final_frame["client_msg_id"] = client_msg_id
+            await _send_frame(final_frame)
             await _send_frame({"type": "voice.status", "state": "idle", "turn_id": turn_id})
         except _OperatorSessionRevoked:
             await _block_turn("native_original_root_inactive")
@@ -842,6 +1084,127 @@ async def websocket_voice(websocket: WebSocket):
                 "code": getattr(exc, "code", "voice_session_error"),
                 "message": str(exc),
             })
+        except ApprovalRequired as exc:
+            await _block_turn("approval_required")
+            resume_text = await _scrub_voice_text(user_text, active_cordis_turn)
+            safe_summary = await _scrub_voice_text(exc.summary, active_cordis_turn, max_len=1000)
+            safe_content = await _scrub_voice_text(
+                f"{exc.summary}\n\nThis is a high-risk action. Approve it in chat to continue automatically.",
+                active_cordis_turn,
+                max_len=1500,
+            )
+            await approval_repository.merge_details(
+                exc.approval_id,
+                {"resume_message": resume_text},
+            )
+            try:
+                approval_row = await approval_repository.get(exc.approval_id)
+            except Exception:
+                approval_row = None
+            approval_metadata = _approval_transport_metadata(exc, approval_row)
+            await audit_repository.log_event(
+                session_id=exc.session_id,
+                actor="agent",
+                event_type="approval_requested",
+                tool_name=exc.tool_name,
+                risk_level=exc.risk_level,
+                policy_mode=get_current_tool_policy_mode(),
+                summary=safe_summary,
+            )
+            if not auth_revoked.is_set() and not cancel_event.is_set():
+                await _send_frame({
+                    "type": "voice.approval_requested",
+                    "turn_id": turn_id,
+                    "session_id": session.id if session is not None else exc.session_id,
+                    "approval_id": exc.approval_id,
+                    "tool_name": exc.tool_name,
+                    "risk_level": exc.risk_level,
+                    "summary": safe_summary,
+                    "content": safe_content,
+                    **approval_metadata,
+                })
+                await _send_frame({"type": "voice.status", "state": "idle", "turn_id": turn_id})
+        except ClarificationRequired as exc:
+            if auth_revoked.is_set() or cancel_event.is_set():
+                await _block_turn("native_original_root_inactive" if auth_revoked.is_set() else "voice_barge_in")
+                return
+            rendered = await _scrub_voice_text(exc.render_message(), active_cordis_turn)
+            safe_question = await _scrub_voice_text(exc.question, active_cordis_turn)
+            safe_reason = await _scrub_voice_text(exc.reason, active_cordis_turn) if exc.reason else None
+            safe_options = (
+                [await _scrub_voice_text(str(opt), active_cordis_turn) for opt in exc.options]
+                if exc.options
+                else None
+            )
+            if auth_revoked.is_set() or cancel_event.is_set():
+                await _block_turn("native_original_root_inactive" if auth_revoked.is_set() else "voice_barge_in")
+                return
+            target_session_id = session.id if session is not None else session_id
+            clarification_message_id = (
+                assistant_message_id_for_ingress(ingress, suffix="clarification")
+                if ingress is not None
+                else None
+            )
+            meta_json = (
+                chat_assistant_metadata(
+                    ingress,
+                    message_id=clarification_message_id,
+                    display_role="clarification",
+                    extra={
+                        "question": safe_question,
+                        "reason": safe_reason,
+                        "options": safe_options,
+                    },
+                )
+                if ingress is not None and clarification_message_id is not None
+                else json.dumps({
+                    "display_role": "clarification",
+                    "question": safe_question,
+                    "reason": safe_reason,
+                    "options": safe_options,
+                })
+            )
+            if active_cordis_turn is not None:
+                settled_or_blocked = True
+                await _settle_cordis_clarification(active_cordis_turn)(
+                    target_session_id,
+                    "assistant",
+                    rendered,
+                    metadata_json=meta_json,
+                    message_id=clarification_message_id,
+                )
+            elif target_session_id is not None:
+                await session_manager.add_message(
+                    target_session_id,
+                    "assistant",
+                    rendered,
+                    metadata_json=meta_json,
+                    message_id=clarification_message_id,
+                )
+            await audit_repository.log_event(
+                session_id=target_session_id,
+                actor="agent",
+                event_type="clarification_requested",
+                tool_name="clarify",
+                risk_level="low",
+                policy_mode=get_current_tool_policy_mode(),
+                summary=safe_question,
+                details={
+                    "reason": safe_reason,
+                    "options": safe_options,
+                },
+            )
+            if not auth_revoked.is_set():
+                await _send_frame({
+                    "type": "voice.clarification_requested",
+                    "turn_id": turn_id,
+                    "session_id": target_session_id,
+                    "content": rendered,
+                    "question": safe_question,
+                    "reason": safe_reason,
+                    "options": safe_options,
+                })
+                await _send_frame({"type": "voice.status", "state": "idle", "turn_id": turn_id})
         except Exception as exc:
             turn_reason = turn_failure_reason(exc) if active_cordis_turn is not None else None
             await _block_turn(turn_reason or "agent_turn_failed")
@@ -908,6 +1271,12 @@ async def websocket_voice(websocket: WebSocket):
                 break
             try:
                 operator = await _refresh_voice_operator(operator, auth_session_id)
+                if proactive_adapter is not None:
+                    ws_manager.bind_operator(
+                        proactive_adapter,
+                        owner_principal_id=operator.principal.principal_id,
+                        operator_session_id=operator.session_id,
+                    )
             except AuthFailure as exc:
                 auth_revoked.set()
                 revocation_guard.set()
@@ -939,6 +1308,13 @@ async def websocket_voice(websocket: WebSocket):
                 continue
 
             if msg_type == "voice.barge_in":
+                requested_turn_id = frame.get("turn_id")
+                if (
+                    isinstance(requested_turn_id, str)
+                    and requested_turn_id.strip()
+                    and requested_turn_id.strip() != active_turn_id
+                ):
+                    continue
                 await _cancel_active_turn(notify=True, reason="barge_in")
                 continue
 
@@ -950,6 +1326,16 @@ async def websocket_voice(websocket: WebSocket):
                     session_id = session_id.strip() or None
                 else:
                     session_id = None
+                try:
+                    client_msg_id = _normalize_client_msg_id(frame.get("client_msg_id"))
+                except ChatIngressValidationError as exc:
+                    await _send_frame({
+                        "type": "voice.error",
+                        "turn_id": turn_id,
+                        "code": exc.code,
+                        "message": exc.message,
+                    })
+                    continue
                 voice = frame.get("voice") if isinstance(frame.get("voice"), str) else None
                 try:
                     speed = float(frame.get("speed", 1.0))
@@ -998,6 +1384,7 @@ async def websocket_voice(websocket: WebSocket):
                         initial_text=initial_text,
                         audio_payload=audio_payload,
                         session_id=session_id,
+                        client_msg_id=client_msg_id,
                         voice=voice,
                         speed=speed,
                         speak=speak,
@@ -1013,6 +1400,8 @@ async def websocket_voice(websocket: WebSocket):
     except WebSocketDisconnect:
         pass
     finally:
+        if proactive_adapter is not None:
+            ws_manager.disconnect(proactive_adapter)
         await _cancel_active_turn(notify=False, reason="disconnect")
         if not watcher_task.done():
             watcher_task.cancel()

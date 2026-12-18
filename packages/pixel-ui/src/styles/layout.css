@@ -717,3 +717,62 @@ html.px-console-document #root > :not(.px-shell) {
   border-color: var(--px-warn);
   background: var(--px-bg-1);
 }
+
+.px-tts-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--px-space-2);
+  padding: var(--px-space-2) var(--px-space-3);
+  border: 2px solid var(--px-warn);
+  background-color: var(--px-bg-1);
+  color: var(--px-ink);
+  font-size: var(--px-text-sm);
+}
+
+.px-msg--proactive {
+  border-color: var(--px-accent);
+  background-color: var(--px-bg-1);
+  align-self: flex-start;
+  max-width: 92%;
+}
+
+.px-msg--clarification {
+  border-color: var(--px-warn);
+  background-color: var(--px-bg-1);
+  align-self: flex-start;
+  max-width: 92%;
+}
+
+.px-msg--approval {
+  border-color: var(--px-bad);
+  background-color: var(--px-bg-1);
+  align-self: flex-start;
+  max-width: 92%;
+}
+
+.px-clarification-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--px-space-2);
+  margin-top: var(--px-space-2);
+}
+
+.px-msg-edit-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--px-space-2);
+  margin-top: var(--px-space-1);
+}
+
+.px-hud-tts-toast {
+  border-color: var(--px-warn);
+}
+
+.px-hud-approval {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  border-color: var(--px-gold-fill);
+}

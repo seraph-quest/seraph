@@ -24,6 +24,7 @@ class _ConnectionBinding:
     owner_principal_id: str | None = None
     operator_session_id: str | None = None
     conversation_id: str | None = None
+    allowed_types: frozenset[str] | None = None
 
 
 class ConnectionManager:
@@ -48,6 +49,7 @@ class ConnectionManager:
         owner_principal_id: str | None = None,
         operator_session_id: str | None = None,
         conversation_id: str | None = None,
+        allowed_types: frozenset[str] | None = None,
     ) -> None:
         self._connections.add(ws)
         self.connects += 1
@@ -55,6 +57,7 @@ class ConnectionManager:
             owner_principal_id=str(owner_principal_id or "").strip() or None,
             operator_session_id=str(operator_session_id or "").strip() or None,
             conversation_id=str(conversation_id or "").strip() or None,
+            allowed_types=allowed_types,
         )
         logger.debug("WS registered (%d active)", self.active_count)
 
@@ -192,6 +195,12 @@ class ConnectionManager:
         eligible: list[WebSocket] = []
         for ws in self._connections:
             binding = self._bindings.get(ws)
+            if (
+                binding is not None
+                and binding.allowed_types is not None
+                and message.type not in binding.allowed_types
+            ):
+                continue
             if not bound_message:
                 eligible.append(ws)
                 continue

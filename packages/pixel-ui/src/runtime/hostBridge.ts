@@ -34,6 +34,7 @@ export interface ChatSnapshot {
   voiceRms: number;
   partialTranscript: string;
   voiceError: string | null;
+  ttsWarning?: string | null;
   hudVisible?: boolean;
   vpnStatus?: VpnConnectivityStatus | null;
   ttsVoice?: string;
@@ -60,6 +61,7 @@ export interface SeraphHostBridge {
   stopVoiceInput: () => Promise<void>;
   bargeIn: () => Promise<void>;
   clearVoiceError?: () => void;
+  clearTtsWarning?: () => void;
   setSpeakEnabled: (enabled: boolean) => Promise<void>;
   setVoiceSettings?: (settings: { ttsVoice?: string; ttsSpeed?: number; voiceLanguage?: string }) => Promise<void>;
   onVoiceEvent?: (listener: (event: VoiceEventPayload) => void) => () => void;
@@ -91,7 +93,7 @@ export async function isMobilePairingActive(bridge: SeraphHostBridge): Promise<b
     const summary = await bridge.getMobilePairingStatus();
     return Boolean(summary?.configured);
   } catch {
-    return false;
+    return bridge.platform !== HostPlatform.Web;
   }
 }
 

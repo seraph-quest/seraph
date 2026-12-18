@@ -93,6 +93,10 @@ const VOICE_LANGUAGE_OPTIONS: ReadonlyArray<{ value: string; label: string }> = 
 export function SanctumView({ bridge, snapshot, onOpenArmory, onNavigateView }: SanctumViewProps) {
   const [draft, setDraft] = useState("");
   const [approvals, setApprovals] = useState<PendingApprovalItem[]>([]);
+  const [resolvedApprovalIds, setResolvedApprovalIds] = useState<Set<string>>(() => new Set());
+  const [mobilePaired, setMobilePaired] = useState<boolean>(() =>
+    Boolean(bridge.getMobilePairingStatus),
+  );
   const [approvalBusyId, setApprovalBusyId] = useState<string | null>(null);
   const [approvalError, setApprovalError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -101,6 +105,8 @@ export function SanctumView({ bridge, snapshot, onOpenArmory, onNavigateView }: 
   const [inlineAuthMessage, setInlineAuthMessage] = useState<string | null>(null);
   const [retryingConnection, setRetryingConnection] = useState(false);
   const [availableVoices, setAvailableVoices] = useState<string[]>(FALLBACK_TTS_VOICES);
+  const [editingMsgId, setEditingMsgId] = useState<string | null>(null);
+  const [editingDraft, setEditingDraft] = useState("");
   const errorBoxRef = useRef<HTMLDivElement | null>(null);
   const composerInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -173,7 +179,9 @@ export function SanctumView({ bridge, snapshot, onOpenArmory, onNavigateView }: 
 
   const loadApprovals = useCallback(async () => {
     try {
-      if (await isMobilePairingActive(bridge)) {
+      const paired = await isMobilePairingActive(bridge);
+      setMobilePaired(paired);
+      if (paired) {
         setApprovals([]);
         return;
       }
@@ -194,6 +202,13 @@ export function SanctumView({ bridge, snapshot, onOpenArmory, onNavigateView }: 
     void loadApprovals();
   }, [loadApprovals, snapshot.messages.length]);
 
+  useEffect(() => {
+    if (snapshot.busy || isVoiceActive) {
+      setEditingMsgId(null);
+      setEditingDraft("");
+    }
+  }, [isVoiceActive, snapshot.busy]);
+
   const handleApprovalDecision = async (approvalId: string, decision: "approve" | "deny") => {
     setApprovalBusyId(approvalId);
     setApprovalError(null);
@@ -211,6 +226,11 @@ export function SanctumView({ bridge, snapshot, onOpenArmory, onNavigateView }: 
         return;
       }
       const payload = (await resp.json().catch(() => null)) as { resume_message?: unknown } | null;
+      setResolvedApprovalIds((prev) => {
+        const next = new Set(prev);
+        next.add(approvalId);
+        return next;
+      });
       await loadApprovals();
       if (
         decision === "approve"
@@ -579,19 +599,175 @@ export function SanctumView({ bridge, snapshot, onOpenArmory, onNavigateView }: 
                   </details>
                 );
               }
+              if (msg.kind === MessageKind.Proactive) {
+                return (
+                  <article key={msg.id} className="px-msg px-msg--proactive" data-testid="proactive-card">
+                    <header className="px-msg-meta px-label">
+                      <PixelBadge tone={BadgeTone.Working}>{msg.category || "Proactive"}</PixelBadge>
+                      <span>{new Date(msg.timestamp).toLocaleTimeString()}</span>
+                    </header>
+                    <PixelMarkdown content={msg.content} className="px-msg-body" />
+                  </article>
+                );
+              }
+              if (msg.kind === MessageKind.Clarification) {
+                return (
+                  <article key={msg.id} className="px-msg px-msg--clarification" data-testid="clarification-card">
+                    <header className="px-msg-meta px-label">
+                      <PixelBadge tone={BadgeTone.NeedsYou}>Clarification</PixelBadge>
+                      <span>{new Date(msg.timestamp).toLocaleTimeString()}</span>
+                    </header>
+                    <PixelMarkdown content={msg.question || msg.content} className="px-msg-body" />
+                    {msg.reason ? <div className="px-muted">{msg.reason}</div> : null}
+                    {msg.options && msg.options.length > 0 ? (
+                      <div className="px-clarification-options">
+                        {msg.options.map((opt) => (
+                          <PixelButton
+                            key={opt}
+                            variant={ButtonVariant.Secondary}
+                            disabled={snapshot.busy}
+                            onClick={() => void bridge.sendMessage(opt)}
+                          >
+                            <span>{opt}</span>
+                          </PixelButton>
+                        ))}
+                      </div>
+                    ) : null}
+                  </article>
+                );
+              }
+              if (msg.kind === MessageKind.Approval && msg.approvalId) {
+                if (
+                  resolvedApprovalIds.has(msg.approvalId)
+                  || approvals.some((item) => item.id === msg.approvalId)
+                ) {
+                  return null;
+                }
+                const isSettingsOnly =
+                  mobilePaired
+                  || msg.toolName === "connector.send"
+                  || msg.toolName === "browser.forgejo-forms.v1";
+                return (
+                  <article key={msg.id} className="px-msg px-msg--approval" data-testid="inline-approval-card">
+                    <header className="px-msg-meta px-label">
+                      <strong>{msg.toolName || "Approval"}</strong>
+                      <PixelBadge tone={BadgeTone.NeedsYou}>{msg.riskLevel || "approval"}</PixelBadge>
+                    </header>
+                    <PixelMarkdown content={msg.content} className="px-msg-body" />
+                    <div className="px-row-gap">
+                      {isSettingsOnly ? (
+                        <PixelButton
+                          variant={ButtonVariant.Primary}
+                          onClick={() => {
+                            if (bridge.openSettings && !mobilePaired) {
+                              bridge.openSettings(
+                                msg.toolName === "connector.send" ? "connectors" : "integrations",
+                              );
+                            } else {
+                              onOpenArmory?.();
+                            }
+                          }}
+                        >
+                          <PixelIcon name={PixelIconName.Settings} />
+                          <span>Review in Settings</span>
+                        </PixelButton>
+                      ) : (
+                        <PixelButton
+                          variant={ButtonVariant.Primary}
+                          disabled={approvalBusyId === msg.approvalId}
+                          onClick={() => void handleApprovalDecision(msg.approvalId!, "approve")}
+                        >
+                          <PixelIcon name={PixelIconName.Check} />
+                          <span>Approve</span>
+                        </PixelButton>
+                      )}
+                      {!mobilePaired ? (
+                        <PixelButton
+                          variant={ButtonVariant.Danger}
+                          disabled={approvalBusyId === msg.approvalId}
+                          onClick={() => void handleApprovalDecision(msg.approvalId!, "deny")}
+                        >
+                          <PixelIcon name={PixelIconName.Close} />
+                          <span>Deny</span>
+                        </PixelButton>
+                      ) : null}
+                    </div>
+                  </article>
+                );
+              }
               const msgClass =
                 msg.kind === MessageKind.User
                   ? "px-msg px-msg--user"
                   : msg.kind === MessageKind.Error
                     ? "px-msg px-msg--error"
                     : "px-msg px-msg--agent";
+              const isEditingThis =
+                msg.kind === MessageKind.User
+                && editingMsgId === msg.id
+                && !snapshot.busy
+                && !isVoiceActive;
               return (
                 <article key={msg.id} className={msgClass}>
                   <header className="px-msg-meta px-label">
                     <span>{msg.kind === MessageKind.User ? "Operator" : msg.kind === MessageKind.Error ? "Blocked" : "Seraph"}</span>
-                    <span>{new Date(msg.timestamp).toLocaleTimeString()}</span>
+                    <div className="px-row-gap">
+                      {msg.kind === MessageKind.User && !snapshot.busy && !isVoiceActive && !isEditingThis ? (
+                        <PixelButton
+                          variant={ButtonVariant.Ghost}
+                          aria-label="Edit message"
+                          onClick={() => {
+                            setEditingMsgId(msg.id);
+                            setEditingDraft(msg.content);
+                          }}
+                        >
+                          <span>Edit</span>
+                        </PixelButton>
+                      ) : null}
+                      <span>{new Date(msg.timestamp).toLocaleTimeString()}</span>
+                    </div>
                   </header>
-                  <PixelMarkdown content={msg.content} className="px-msg-body" />
+                  {isEditingThis ? (
+                    <form
+                      className="px-msg-edit-row"
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        const trimmed = editingDraft.trim();
+                        if (!trimmed) return;
+                        setEditingMsgId(null);
+                        setEditingDraft("");
+                        void bridge.sendMessage(trimmed);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Escape") {
+                          e.stopPropagation();
+                          setEditingMsgId(null);
+                          setEditingDraft("");
+                        }
+                      }}
+                    >
+                      <input
+                        type="text"
+                        className="px-input"
+                        aria-label="Edit user message"
+                        value={editingDraft}
+                        onChange={(e) => setEditingDraft(e.target.value)}
+                      />
+                      <PixelButton type="submit" variant={ButtonVariant.Primary} disabled={!editingDraft.trim()}>
+                        <span>Send</span>
+                      </PixelButton>
+                      <PixelButton
+                        variant={ButtonVariant.Ghost}
+                        onClick={() => {
+                          setEditingMsgId(null);
+                          setEditingDraft("");
+                        }}
+                      >
+                        <span>Cancel</span>
+                      </PixelButton>
+                    </form>
+                  ) : (
+                    <PixelMarkdown content={msg.content} className="px-msg-body" />
+                  )}
                   {msg.kind === MessageKind.Error && msg.settingsSection && bridge.openSettings ? (
                     <div>
                       <PixelButton
@@ -608,6 +784,15 @@ export function SanctumView({ bridge, snapshot, onOpenArmory, onNavigateView }: 
             })
           )}
         </PixelFrame>
+
+        {snapshot.ttsWarning ? (
+          <div className="px-tts-banner" data-testid="sanctum-tts-warning" role="status">
+            <span>{snapshot.ttsWarning}</span>
+            <PixelButton variant={ButtonVariant.Ghost} onClick={() => bridge.clearTtsWarning?.()}>
+              <span>Dismiss</span>
+            </PixelButton>
+          </div>
+        ) : null}
 
         <PixelFrame className="px-composer">
           {snapshot.partialTranscript ? (

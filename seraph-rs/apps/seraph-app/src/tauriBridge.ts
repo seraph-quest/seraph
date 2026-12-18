@@ -116,6 +116,7 @@ export function createTauriHostBridge(): {
   const actionButtonListeners = new Set<() => void>();
   let streamingId: string | null = null;
   const localClientMsgIds = new Set<string>();
+  const seenTranscriptIds = new Set<string>();
   let sessionLoadSeq = 0;
   let lastSessionSeq = 0;
   let refreshInFlight: Promise<void> | null = null;
@@ -141,6 +142,7 @@ export function createTauriHostBridge(): {
     voiceRms: 0,
     partialTranscript: "",
     voiceError: null,
+    ttsWarning: null,
     hudVisible: true,
     vpnStatus: null,
     ttsVoice: "af_heart",
@@ -148,12 +150,31 @@ export function createTauriHostBridge(): {
     voiceLanguage: "auto",
   };
 
-  const trackLocalClientMsgId = (id: string) => {
-    localClientMsgIds.add(id);
-    if (localClientMsgIds.size > 64) {
-      const oldest = localClientMsgIds.values().next().value;
-      if (oldest) localClientMsgIds.delete(oldest);
+  const trackBoundedId = (set: Set<string>, id: string) => {
+    set.add(id);
+    if (set.size > 64) {
+      const oldest = set.values().next().value;
+      if (oldest) set.delete(oldest);
     }
+  };
+
+  const trackLocalClientMsgId = (id: string) => {
+    trackBoundedId(localClientMsgIds, id);
+  };
+
+  const settleRunningTools = (
+    messages: PixelMessage[],
+    nextStatus: "done" | "error",
+  ): PixelMessage[] => {
+    let changed = false;
+    const out = messages.map((msg) => {
+      if (msg.kind === MessageKind.Tool && msg.toolCard?.status === "running") {
+        changed = true;
+        return { ...msg, toolCard: { ...msg.toolCard, status: nextStatus } };
+      }
+      return msg;
+    });
+    return changed ? out : messages;
   };
 
   const mapEdgeStatus = (status: DesktopStatusPayload): EdgeRuntimeStatus => ({
@@ -482,6 +503,13 @@ export function createTauriHostBridge(): {
           || nextState === CompanionState.Speaking
         ) {
           updateState({ voiceState: nextState, voiceError: null });
+        } else if (nextState === CompanionState.Idle && state.busy) {
+          streamingId = null;
+          updateState({
+            voiceState: nextState,
+            busy: false,
+            messages: settleRunningTools(state.messages, "done"),
+          });
         } else {
           updateState({ voiceState: nextState });
         }
@@ -495,10 +523,12 @@ export function createTauriHostBridge(): {
           const text = (ev.payload?.text ?? "").trim();
           if (!text) return;
           const clientMsgId = ev.payload?.client_msg_id;
-          if (clientMsgId && localClientMsgIds.has(clientMsgId)) {
-            localClientMsgIds.delete(clientMsgId);
-            updateState({ voiceError: null });
-            return;
+          if (clientMsgId) {
+            if (localClientMsgIds.has(clientMsgId) || seenTranscriptIds.has(clientMsgId)) {
+              updateState({ voiceError: null });
+              return;
+            }
+            trackBoundedId(seenTranscriptIds, clientMsgId);
           }
           const rawSid = ev.payload?.session_id;
           const incomingSessionId = typeof rawSid === "string" && rawSid.trim() ? rawSid.trim() : null;
@@ -512,6 +542,7 @@ export function createTauriHostBridge(): {
             partialTranscript: "",
             busy: true,
             voiceError: null,
+            ttsWarning: null,
             messages: [
               ...state.messages,
               {
@@ -552,18 +583,200 @@ export function createTauriHostBridge(): {
         }
       }),
       listen("seraph://voice-error-cleared", () => {
-        if (state.voiceError !== null || state.voiceState === CompanionState.Alert) {
+        if (
+          state.voiceError !== null
+          || state.ttsWarning !== null
+          || state.voiceState === CompanionState.Alert
+        ) {
           updateState({
             voiceError: null,
+            ttsWarning: null,
             voiceState: state.voiceState === CompanionState.Alert ? CompanionState.Idle : state.voiceState,
           });
         }
       }),
+      listen<{
+        phase?: string;
+        turn_id?: string | null;
+        session_id?: string | null;
+        tool_name?: string;
+        summary?: string;
+        content?: string;
+        step?: number;
+      }>("seraph://voice-tool", (ev) => {
+        const p = ev.payload;
+        if (!p) return;
+        if (p.phase !== "result" && !p.tool_name) return;
+        const toolName = p.tool_name || "tool";
+        const turnId = p.turn_id ?? null;
+        const incomingSid = p.session_id ?? state.sessionId;
+        if (p.phase === "result") {
+          let updated = false;
+          const nextMessages = [...state.messages];
+          for (let i = nextMessages.length - 1; i >= 0; i -= 1) {
+            const msg = nextMessages[i];
+            if (
+              msg.kind === MessageKind.Tool
+              && msg.toolCard?.status === "running"
+              && (!p.tool_name || msg.toolCard.toolName === toolName)
+              && (!turnId || !msg.turnId || msg.turnId === turnId)
+            ) {
+              nextMessages[i] = {
+                ...msg,
+                content: p.content ?? msg.content,
+                toolCard: { ...msg.toolCard, status: "done" },
+              };
+              updated = true;
+              break;
+            }
+          }
+          if (!updated) {
+            nextMessages.push({
+              id: nextId("tauri-tool"),
+              kind: MessageKind.Tool,
+              content: p.content ?? "",
+              timestamp: Date.now(),
+              sessionId: incomingSid,
+              turnId,
+              step: p.step,
+              toolName,
+              toolCard: {
+                id: nextId("tc"),
+                toolName,
+                summary: p.summary || toolName,
+                stepNumber: p.step,
+                status: "done",
+              },
+            });
+          }
+          updateState({ messages: nextMessages });
+          return;
+        }
+        updateState({
+          messages: [
+            ...state.messages,
+            {
+              id: nextId("tauri-tool"),
+              kind: MessageKind.Tool,
+              content: "",
+              timestamp: Date.now(),
+              sessionId: incomingSid,
+              turnId,
+              step: p.step,
+              toolName,
+              toolCard: {
+                id: nextId("tc"),
+                toolName,
+                summary: p.summary || toolName,
+                stepNumber: p.step,
+                status: "running",
+              },
+            },
+          ],
+        });
+      }),
+      listen<{ turn_id?: string | null; code?: string; message?: string }>(
+        "seraph://voice-tts-error",
+        (ev) => {
+          updateState({
+            ttsWarning: ev.payload?.message || "Voice playback unavailable — showing text reply.",
+          });
+        },
+      ),
+      listen<{
+        turn_id?: string | null;
+        session_id?: string | null;
+        approval_id?: string;
+        tool_name?: string;
+        risk_level?: string;
+        summary?: string;
+        content?: string;
+        required_permissions?: string[];
+      }>("seraph://approval-requested", (ev) => {
+        const p = ev.payload;
+        if (!p?.approval_id) return;
+        streamingId = null;
+        if (state.messages.some((msg) => msg.kind === MessageKind.Approval && msg.approvalId === p.approval_id)) {
+          updateState({ busy: false });
+          return;
+        }
+        updateState({
+          busy: false,
+          messages: [
+            ...state.messages,
+            {
+              id: nextId("tauri-apr"),
+              kind: MessageKind.Approval,
+              content: p.content || p.summary || "Approval required.",
+              timestamp: Date.now(),
+              sessionId: p.session_id ?? state.sessionId,
+              turnId: p.turn_id ?? null,
+              approvalId: p.approval_id,
+              toolName: p.tool_name,
+              riskLevel: p.risk_level,
+              requiredPermissions: Array.isArray(p.required_permissions) ? p.required_permissions : undefined,
+            },
+          ],
+        });
+      }),
+      listen<{
+        turn_id?: string | null;
+        session_id?: string | null;
+        content?: string;
+        question?: string;
+        reason?: string | null;
+        options?: string[];
+      }>("seraph://clarification-requested", (ev) => {
+        const p = ev.payload;
+        if (!p) return;
+        streamingId = null;
+        updateState({
+          busy: false,
+          messages: [
+            ...state.messages,
+            {
+              id: nextId("tauri-clr"),
+              kind: MessageKind.Clarification,
+              content: p.content || p.question || "Please clarify.",
+              timestamp: Date.now(),
+              sessionId: p.session_id ?? state.sessionId,
+              turnId: p.turn_id ?? null,
+              question: p.question,
+              reason: p.reason ?? null,
+              options: Array.isArray(p.options) ? p.options : [],
+            },
+          ],
+        });
+      }),
+      listen<{ session_id?: string | null; content?: string; category?: string }>(
+        "seraph://proactive",
+        (ev) => {
+          const p = ev.payload;
+          if (!p?.content) return;
+          updateState({
+            messages: [
+              ...state.messages,
+              {
+                id: nextId("tauri-pro"),
+                kind: MessageKind.Proactive,
+                content: p.content,
+                timestamp: Date.now(),
+                sessionId: p.session_id ?? state.sessionId,
+                category: p.category || "proactive",
+              },
+            ],
+          });
+        },
+      ),
       listen<{ content: string; session_id?: string | null }>("seraph://voice-delta", (ev) => {
         appendOrUpdateDelta(ev.payload?.content ?? "", ev.payload?.session_id);
       }),
       listen<{ content: string; session_id?: string | null }>("seraph://voice-final", (ev) => {
         finalizeAnswer(ev.payload?.content ?? "", ev.payload?.session_id);
+        const settled = settleRunningTools(state.messages, "done");
+        if (settled !== state.messages) {
+          updateState({ messages: settled });
+        }
       }),
       listen<{ message: string }>("seraph://voice-error", (ev) => {
         streamingId = null;
@@ -571,6 +784,7 @@ export function createTauriHostBridge(): {
           busy: false,
           voiceState: CompanionState.Alert,
           voiceError: ev.payload?.message || "Voice error",
+          messages: settleRunningTools(state.messages, "error"),
         });
       }),
       listen<string>("seraph://theme-changed", (ev) => {
@@ -672,6 +886,7 @@ export function createTauriHostBridge(): {
       updateState({
         busy: true,
         voiceError: null,
+        ttsWarning: null,
         messages: [
           ...state.messages,
           {
@@ -740,7 +955,13 @@ export function createTauriHostBridge(): {
     },
     bargeIn: async () => {
       streamingId = null;
-      updateState({ busy: false, voiceState: CompanionState.Idle, partialTranscript: "", voiceError: null });
+      updateState({
+        busy: false,
+        voiceState: CompanionState.Idle,
+        partialTranscript: "",
+        voiceError: null,
+        messages: settleRunningTools(state.messages, "done"),
+      });
       await invoke("voice_barge_in");
     },
     clearVoiceError: () => {
@@ -749,6 +970,9 @@ export function createTauriHostBridge(): {
         voiceState: state.voiceState === CompanionState.Alert ? CompanionState.Idle : state.voiceState,
       });
       void invoke("clear_voice_error").catch(() => {});
+    },
+    clearTtsWarning: () => {
+      updateState({ ttsWarning: null });
     },
     setSpeakEnabled: async (enabled: boolean) => {
       updateState({ speakEnabled: enabled });

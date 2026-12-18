@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import type { ChatSnapshot, SeraphHostBridge } from "../runtime/hostBridge";
+import { isMobilePairingActive, type ChatSnapshot, type SeraphHostBridge } from "../runtime/hostBridge";
 import {
   ButtonVariant,
   CompanionState,
@@ -27,6 +27,12 @@ export function FloatingHudView({ bridge, snapshot }: FloatingHudViewProps) {
   const [composerOpen, setComposerOpen] = useState(false);
   const [draft, setDraft] = useState("");
   const [dismissedMsgId, setDismissedMsgId] = useState<string | null>(null);
+  const [resolvedApprovalIds, setResolvedApprovalIds] = useState<Set<string>>(() => new Set());
+  const [approvalBusyId, setApprovalBusyId] = useState<string | null>(null);
+  const [approvalError, setApprovalError] = useState<string | null>(null);
+  const [mobilePaired, setMobilePaired] = useState<boolean>(() =>
+    Boolean(bridge.getMobilePairingStatus),
+  );
   const inputRef = useRef<HTMLInputElement | null>(null);
   const stackRef = useRef<HTMLDivElement | null>(null);
   const lastHudHeightRef = useRef<number>(0);
@@ -56,6 +62,78 @@ export function FloatingHudView({ bridge, snapshot }: FloatingHudViewProps) {
   const recentTools = useMemo(
     () => snapshot.messages.filter((msg) => msg.kind === MessageKind.Tool && msg.toolCard).slice(-2),
     [snapshot.messages],
+  );
+
+  const latestApproval = useMemo(() => {
+    for (let i = snapshot.messages.length - 1; i >= 0; i -= 1) {
+      const msg = snapshot.messages[i];
+      if (
+        msg.kind === MessageKind.Approval
+        && msg.approvalId
+        && !resolvedApprovalIds.has(msg.approvalId)
+      ) {
+        return msg;
+      }
+    }
+    return null;
+  }, [resolvedApprovalIds, snapshot.messages]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void isMobilePairingActive(bridge).then((active) => {
+      if (!cancelled) {
+        setMobilePaired(active);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [bridge, latestApproval?.approvalId]);
+
+  const handleApprovalDecision = async (approvalId: string, decision: "approve" | "deny") => {
+    setApprovalBusyId(approvalId);
+    setApprovalError(null);
+    try {
+      const resp = await bridge.apiFetch(
+        `/api/approvals/${encodeURIComponent(approvalId)}/${decision}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({}),
+        },
+      );
+      if (!resp.ok) {
+        setApprovalError(`Approval ${decision} failed (${resp.status}).`);
+        return;
+      }
+      const payload = (await resp.json().catch(() => null)) as { resume_message?: unknown } | null;
+      setResolvedApprovalIds((prev) => {
+        const next = new Set(prev);
+        next.add(approvalId);
+        return next;
+      });
+      if (
+        decision === "approve"
+        && payload
+        && typeof payload.resume_message === "string"
+        && payload.resume_message.trim()
+      ) {
+        await bridge.sendMessage(payload.resume_message);
+      }
+    } catch {
+      setApprovalError(`Approval ${decision} failed due to a network error.`);
+    } finally {
+      setApprovalBusyId(null);
+    }
+  };
+
+  const approvalRequiresSettings = Boolean(
+    latestApproval
+    && (
+      mobilePaired
+      || latestApproval.toolName === "connector.send"
+      || latestApproval.toolName === "browser.forgejo-forms.v1"
+    ),
   );
 
   useEffect(() => {
@@ -260,6 +338,75 @@ export function FloatingHudView({ bridge, snapshot }: FloatingHudViewProps) {
                 </span>
               </div>
             ))}
+          </div>
+        ) : null}
+
+        {snapshot.ttsWarning ? (
+          <div
+            className="px-hud-bubble px-hud-tts-toast"
+            data-testid="hud-tts-warning"
+            role="status"
+          >
+            <div className="px-hud-bubble-text">{snapshot.ttsWarning}</div>
+            <button
+              type="button"
+              className="px-hud-mini-btn"
+              aria-label="Dismiss playback warning"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => bridge.clearTtsWarning?.()}
+            >
+              <PixelIcon name={PixelIconName.Close} size={16} />
+            </button>
+          </div>
+        ) : null}
+
+        {latestApproval && latestApproval.approvalId ? (
+          <div
+            className="px-hud-bubble px-hud-approval"
+            data-testid="hud-approval-card"
+            role="region"
+            aria-label="Approval requested"
+          >
+            <div className="px-hud-bubble-head">
+              <div className="px-hud-bubble-text">
+                <strong>{latestApproval.toolName || "Approval"}</strong>
+                {latestApproval.content ? `: ${stripInlineMarkdown(latestApproval.content)}` : ""}
+              </div>
+            </div>
+            {approvalError ? <div className="px-muted">{approvalError}</div> : null}
+            <div className="px-hud-bubble-actions">
+              {approvalRequiresSettings ? (
+                <PixelButton
+                  variant={ButtonVariant.Primary}
+                  className="px-hud-action-btn"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => void bridge.expandToConsole?.(RpgView.Armory)}
+                >
+                  <span>Review in Settings</span>
+                </PixelButton>
+              ) : (
+                <>
+                  <PixelButton
+                    variant={ButtonVariant.Primary}
+                    className="px-hud-action-btn"
+                    disabled={approvalBusyId === latestApproval.approvalId}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => void handleApprovalDecision(latestApproval.approvalId!, "approve")}
+                  >
+                    <span>Approve</span>
+                  </PixelButton>
+                  <PixelButton
+                    variant={ButtonVariant.Danger}
+                    className="px-hud-action-btn"
+                    disabled={approvalBusyId === latestApproval.approvalId}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => void handleApprovalDecision(latestApproval.approvalId!, "deny")}
+                  >
+                    <span>Deny</span>
+                  </PixelButton>
+                </>
+              )}
+            </div>
           </div>
         ) : null}
 

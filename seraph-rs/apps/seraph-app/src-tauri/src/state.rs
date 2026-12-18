@@ -11,10 +11,13 @@ use seraph_core::config::{
 use seraph_core::edge::EdgeMcpBridgeHandle;
 use seraph_core::edge::resolve_desktop_request_origin;
 use seraph_core::mobile_pairing::{MobilePairing, parse_mobile_pairing_json};
-use seraph_core::voice_ws::{VoiceAuthMode, VoiceClientFrame, VoiceWireEvent, send_single_voice_frame};
+use seraph_core::voice_ws::{
+    VoiceAuthMode, VoiceClientFrame, VoiceWireEvent, VoiceWsEndpoint, VoiceWsManager,
+    VoiceWsManagerEvent, VoiceWsSessionConfig,
+};
 use seraph_protocol::edge::PairedEdgeCredentials;
 use tauri::{AppHandle, Emitter};
-use tokio::sync::{RwLock, mpsc, oneshot};
+use tokio::sync::{RwLock, mpsc};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DesktopStatusPayload {
@@ -63,17 +66,72 @@ pub struct SessionChangedPayload {
 pub struct VoiceContentPayload {
     pub content: String,
     pub session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_msg_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct VoiceToolPayload {
+    pub phase: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    pub tool_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct VoiceTtsErrorPayload {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    pub code: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ApprovalRequestedPayload {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    pub approval_id: String,
+    pub tool_name: String,
+    pub risk_level: String,
+    pub summary: String,
+    pub content: String,
+    pub required_permissions: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ClarificationRequestedPayload {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    pub content: String,
+    pub question: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub options: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProactivePayload {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    pub content: String,
+    pub category: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct VoiceErrorPayload {
     pub message: String,
-}
-
-pub struct ActiveVoiceTurn {
-    pub turn_seq: u64,
-    pub barge_in_tx: Option<oneshot::Sender<()>>,
-    pub task: tokio::task::JoinHandle<()>,
 }
 
 pub fn stt_mode_to_code(mode: SttMode) -> u8 {
@@ -99,6 +157,7 @@ pub struct AppState {
     pub credentials: RwLock<Option<PairedEdgeCredentials>>,
     pub mobile_pairing: RwLock<Option<MobilePairing>>,
     pub operator_cookie: RwLock<Option<String>>,
+    pub auth_generation: AtomicU64,
     pub active_session_id: RwLock<Option<String>>,
     pub session_seq: AtomicU64,
     pub speak_enabled: AtomicBool,
@@ -108,8 +167,7 @@ pub struct AppState {
     pub mcp_bridge_running: AtomicBool,
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     pub mcp_bridge_task: tokio::sync::Mutex<Option<EdgeMcpBridgeHandle>>,
-    pub active_voice_turn: tokio::sync::Mutex<Option<ActiveVoiceTurn>>,
-    pub voice_turn_seq: AtomicU64,
+    pub voice_ws: tokio::sync::Mutex<Option<VoiceWsManager>>,
     pub http: reqwest::Client,
 }
 
@@ -280,6 +338,7 @@ impl AppState {
             credentials: RwLock::new(credentials),
             mobile_pairing: RwLock::new(mobile_pairing),
             operator_cookie: RwLock::new(operator_cookie),
+            auth_generation: AtomicU64::new(0),
             active_session_id: RwLock::new(None),
             session_seq: AtomicU64::new(0),
             speak_enabled: AtomicBool::new(auto_speak),
@@ -289,8 +348,7 @@ impl AppState {
             mcp_bridge_running: AtomicBool::new(false),
             #[cfg(not(any(target_os = "ios", target_os = "android")))]
             mcp_bridge_task: tokio::sync::Mutex::new(None),
-            active_voice_turn: tokio::sync::Mutex::new(None),
-            voice_turn_seq: AtomicU64::new(0),
+            voice_ws: tokio::sync::Mutex::new(None),
             http,
         }
     }
@@ -328,19 +386,349 @@ impl AppState {
     }
 }
 
+pub fn bump_auth_generation(state: &AppState) -> u64 {
+    state.auth_generation.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+pub async fn start_voice_ws_manager(
+    app: AppHandle,
+    state: Arc<AppState>,
+    play_audio: fn(&[u8]),
+) {
+    let mut guard = state.voice_ws.lock().await;
+    if guard.is_some() {
+        return;
+    }
+
+    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<VoiceWsManagerEvent>();
+    let state_for_resolver = Arc::clone(&state);
+    let manager = VoiceWsManager::spawn(
+        VoiceWsSessionConfig::default(),
+        move || {
+            let st = Arc::clone(&state_for_resolver);
+            Box::pin(async move {
+                let auth_tag = st.auth_generation.load(Ordering::Acquire);
+                let origin = st.effective_backend_origin().await;
+                let auth = st.voice_auth_mode(&origin).await?;
+                Ok(VoiceWsEndpoint {
+                    origin,
+                    auth: Some(auth),
+                    auth_tag,
+                })
+            })
+        },
+        ev_tx,
+    );
+
+    let app_pump = app.clone();
+    let state_pump = Arc::clone(&state);
+    tokio::spawn(async move {
+        while let Some(event) = ev_rx.recv().await {
+            match event {
+                VoiceWsManagerEvent::Connected => {}
+                VoiceWsManagerEvent::Disconnected {
+                    message,
+                    auth_rejected,
+                    had_active_or_pending_turn,
+                    auth_tag,
+                } => {
+                    if auth_rejected {
+                        let is_current = state_pump.auth_generation.load(Ordering::Acquire) == auth_tag;
+                        if !is_current {
+                            continue;
+                        }
+                        let is_mobile = state_pump.mobile_pairing.read().await.is_some();
+                        if !is_mobile
+                            && state_pump
+                                .auth_generation
+                                .compare_exchange(
+                                    auth_tag,
+                                    auth_tag + 1,
+                                    Ordering::AcqRel,
+                                    Ordering::Acquire,
+                                )
+                                .is_ok()
+                        {
+                            let origin = state_pump.effective_backend_origin().await;
+                            *state_pump.operator_cookie.write().await = None;
+                            persist_operator_cookie(&state_pump.config_dir, &origin, None);
+                        }
+                        if had_active_or_pending_turn {
+                            let friendly = if is_mobile {
+                                "Tailscale pairing expired or rejected — open Armory and paste a fresh pairing code."
+                                    .to_string()
+                            } else {
+                                "Sign in required — click Open Armory and enter your Operator Password."
+                                    .to_string()
+                            };
+                            let _ = app_pump.emit(
+                                "seraph://voice-error",
+                                VoiceErrorPayload { message: friendly },
+                            );
+                            let _ = app_pump.emit(
+                                "seraph://voice-state",
+                                StateEventPayload {
+                                    state: "alert".to_string(),
+                                },
+                            );
+                        }
+                    } else if had_active_or_pending_turn {
+                        let _ = app_pump.emit(
+                            "seraph://voice-error",
+                            VoiceErrorPayload {
+                                message: format!("Voice socket failed: {message}"),
+                            },
+                        );
+                        let _ = app_pump.emit(
+                            "seraph://voice-state",
+                            StateEventPayload {
+                                state: "alert".to_string(),
+                            },
+                        );
+                    }
+                }
+                VoiceWsManagerEvent::Wire(ev) => match ev {
+                    VoiceWireEvent::Status { state: st, .. } => {
+                        let _ = app_pump.emit("seraph://voice-state", StateEventPayload { state: st });
+                    }
+                    VoiceWireEvent::Transcript {
+                        text,
+                        session_id,
+                        client_msg_id,
+                        ..
+                    } => {
+                        let resolved_sid = if let Some(sid) = session_id {
+                            *state_pump.active_session_id.write().await = Some(sid.clone());
+                            Some(sid)
+                        } else {
+                            state_pump.active_session_id.read().await.clone()
+                        };
+                        let vocab = state_pump.vocabulary.read().await.clone();
+                        let corrected = apply_vocabulary_corrections(&text, &vocab);
+                        let _ = app_pump.emit(
+                            "seraph://voice-transcript",
+                            TextEventPayload {
+                                text: corrected,
+                                client_msg_id,
+                                session_id: resolved_sid,
+                            },
+                        );
+                    }
+                    VoiceWireEvent::Delta {
+                        content,
+                        session_id,
+                        ..
+                    } => {
+                        let _ = app_pump.emit(
+                            "seraph://voice-delta",
+                            VoiceContentPayload {
+                                content,
+                                session_id,
+                                client_msg_id: None,
+                            },
+                        );
+                    }
+                    VoiceWireEvent::AudioChunk { wav_bytes, .. } => {
+                        if state_pump.speak_enabled.load(Ordering::Relaxed) {
+                            let _ = app_pump.emit(
+                                "seraph://voice-state",
+                                StateEventPayload {
+                                    state: "speaking".to_string(),
+                                },
+                            );
+                            play_audio(&wav_bytes);
+                        }
+                    }
+                    VoiceWireEvent::Final {
+                        content,
+                        session_id,
+                        client_msg_id,
+                        ..
+                    } => {
+                        if let Some(ref sid) = session_id {
+                            *state_pump.active_session_id.write().await = Some(sid.clone());
+                        }
+                        let _ = app_pump.emit(
+                            "seraph://voice-final",
+                            VoiceContentPayload {
+                                content,
+                                session_id,
+                                client_msg_id,
+                            },
+                        );
+                        let _ = app_pump.emit(
+                            "seraph://voice-state",
+                            StateEventPayload {
+                                state: "idle".to_string(),
+                            },
+                        );
+                    }
+                    VoiceWireEvent::ToolCall {
+                        turn_id,
+                        session_id,
+                        tool_name,
+                        summary,
+                        step,
+                    } => {
+                        let _ = app_pump.emit(
+                            "seraph://voice-tool",
+                            VoiceToolPayload {
+                                phase: "call".to_string(),
+                                turn_id,
+                                session_id,
+                                tool_name,
+                                summary: Some(summary),
+                                content: None,
+                                step,
+                            },
+                        );
+                    }
+                    VoiceWireEvent::ToolResult {
+                        turn_id,
+                        session_id,
+                        tool_name,
+                        content,
+                        step,
+                    } => {
+                        let _ = app_pump.emit(
+                            "seraph://voice-tool",
+                            VoiceToolPayload {
+                                phase: "result".to_string(),
+                                turn_id,
+                                session_id,
+                                tool_name,
+                                summary: None,
+                                content: Some(content),
+                                step,
+                            },
+                        );
+                    }
+                    VoiceWireEvent::ApprovalRequested {
+                        turn_id,
+                        session_id,
+                        approval_id,
+                        tool_name,
+                        risk_level,
+                        summary,
+                        content,
+                        required_permissions,
+                    } => {
+                        let _ = app_pump.emit(
+                            "seraph://approval-requested",
+                            ApprovalRequestedPayload {
+                                turn_id,
+                                session_id,
+                                approval_id,
+                                tool_name,
+                                risk_level,
+                                summary,
+                                content,
+                                required_permissions,
+                            },
+                        );
+                        let _ = app_pump.emit(
+                            "seraph://voice-state",
+                            StateEventPayload {
+                                state: "idle".to_string(),
+                            },
+                        );
+                    }
+                    VoiceWireEvent::ClarificationRequested {
+                        turn_id,
+                        session_id,
+                        content,
+                        question,
+                        reason,
+                        options,
+                    } => {
+                        let _ = app_pump.emit(
+                            "seraph://clarification-requested",
+                            ClarificationRequestedPayload {
+                                turn_id,
+                                session_id,
+                                content,
+                                question,
+                                reason,
+                                options,
+                            },
+                        );
+                        let _ = app_pump.emit(
+                            "seraph://voice-state",
+                            StateEventPayload {
+                                state: "idle".to_string(),
+                            },
+                        );
+                    }
+                    VoiceWireEvent::Proactive {
+                        session_id,
+                        content,
+                        category,
+                    } => {
+                        let _ = app_pump.emit(
+                            "seraph://proactive",
+                            ProactivePayload {
+                                session_id,
+                                content,
+                                category,
+                            },
+                        );
+                    }
+                    VoiceWireEvent::TtsError {
+                        turn_id,
+                        code,
+                        message,
+                    } => {
+                        let _ = app_pump.emit(
+                            "seraph://voice-tts-error",
+                            VoiceTtsErrorPayload {
+                                turn_id,
+                                code,
+                                message,
+                            },
+                        );
+                    }
+                    VoiceWireEvent::Interrupted { .. } => {
+                        let _ = app_pump.emit(
+                            "seraph://voice-state",
+                            StateEventPayload {
+                                state: "idle".to_string(),
+                            },
+                        );
+                    }
+                    VoiceWireEvent::Error { message, .. } => {
+                        let _ = app_pump.emit("seraph://voice-error", VoiceErrorPayload { message });
+                        let _ = app_pump.emit(
+                            "seraph://voice-state",
+                            StateEventPayload {
+                                state: "alert".to_string(),
+                            },
+                        );
+                    }
+                    VoiceWireEvent::Pong => {}
+                },
+            }
+        }
+    });
+
+    *guard = Some(manager);
+}
+
+pub async fn reconnect_voice_ws(state: &Arc<AppState>) {
+    if let Some(manager) = state.voice_ws.lock().await.as_ref() {
+        manager.reconnect();
+    }
+}
+
+pub async fn shutdown_voice_ws(state: &Arc<AppState>) {
+    let manager = state.voice_ws.lock().await.take();
+    if let Some(manager) = manager {
+        manager.shutdown().await;
+    }
+}
+
 pub async fn barge_in_active_voice_turn(state: &Arc<AppState>) {
-    let prev = { state.active_voice_turn.lock().await.take() };
-    if let Some(mut turn) = prev {
-        if let Some(tx) = turn.barge_in_tx.take() {
-            let _ = tx.send(());
-        }
-        let mut handle = turn.task;
-        if tokio::time::timeout(Duration::from_millis(800), &mut handle)
-            .await
-            .is_err()
-        {
-            handle.abort();
-        }
+    if let Some(manager) = state.voice_ws.lock().await.as_ref() {
+        manager.barge_in();
     }
 }
 
@@ -351,11 +739,6 @@ pub fn dispatch_voice_frame(
     play_audio: fn(&[u8]),
 ) {
     tauri::async_runtime::spawn(async move {
-        barge_in_active_voice_turn(&state).await;
-
-        let turn_seq = state.voice_turn_seq.fetch_add(1, Ordering::SeqCst) + 1;
-        let (barge_tx, barge_rx) = oneshot::channel::<()>();
-
         let cfg = state.config.read().await.clone();
         let configured_lang = if cfg.voice_language == "auto" {
             None
@@ -396,29 +779,8 @@ pub fn dispatch_voice_frame(
                     *language = configured_lang.clone();
                 }
             }
-            VoiceClientFrame::BargeIn | VoiceClientFrame::Ping => {}
+            VoiceClientFrame::BargeIn { .. } | VoiceClientFrame::Ping => {}
         }
-
-        let origin = state.effective_backend_origin().await;
-        let auth_mode = match state.voice_auth_mode(&origin).await {
-            Ok(m) => m,
-            Err(err) => {
-                let _ = app.emit(
-                    "seraph://voice-error",
-                    VoiceErrorPayload {
-                        message: format!("Invalid backend origin: {err}"),
-                    },
-                );
-                let _ = app.emit(
-                    "seraph://voice-state",
-                    StateEventPayload {
-                        state: "alert".to_string(),
-                    },
-                );
-                return;
-            }
-        };
-        let vocab = { state.vocabulary.read().await.clone() };
 
         let _ = app.emit(
             "seraph://voice-state",
@@ -427,147 +789,9 @@ pub fn dispatch_voice_frame(
             },
         );
 
-        let app_for_task = app.clone();
-        let state_for_task = Arc::clone(&state);
-
-        let task = tokio::spawn(async move {
-            let (tx, mut rx) = mpsc::unbounded_channel::<VoiceWireEvent>();
-            let app_clone = app_for_task.clone();
-            let state_clone = Arc::clone(&state_for_task);
-
-            let pump = tokio::spawn(async move {
-                while let Some(ev) = rx.recv().await {
-                    if state_clone.voice_turn_seq.load(Ordering::SeqCst) != turn_seq {
-                        break;
-                    }
-                    match ev {
-                        VoiceWireEvent::Status { state: st, .. } => {
-                            let _ = app_clone.emit("seraph://voice-state", StateEventPayload { state: st });
-                        }
-                        VoiceWireEvent::Transcript { text, session_id, .. } => {
-                            let resolved_sid = if let Some(sid) = session_id {
-                                *state_clone.active_session_id.write().await = Some(sid.clone());
-                                Some(sid)
-                            } else {
-                                state_clone.active_session_id.read().await.clone()
-                            };
-                            let corrected = apply_vocabulary_corrections(&text, &vocab);
-                            let _ = app_clone.emit(
-                                "seraph://voice-transcript",
-                                TextEventPayload {
-                                    text: corrected,
-                                    client_msg_id: None,
-                                    session_id: resolved_sid,
-                                },
-                            );
-                        }
-                        VoiceWireEvent::Delta { content, session_id, .. } => {
-                            let _ = app_clone.emit(
-                                "seraph://voice-delta",
-                                VoiceContentPayload {
-                                    content,
-                                    session_id,
-                                },
-                            );
-                        }
-                        VoiceWireEvent::AudioChunk { wav_bytes, .. } => {
-                            if state_clone.speak_enabled.load(Ordering::Relaxed) {
-                                let _ = app_clone.emit(
-                                    "seraph://voice-state",
-                                    StateEventPayload {
-                                        state: "speaking".to_string(),
-                                    },
-                                );
-                                play_audio(&wav_bytes);
-                            }
-                        }
-                        VoiceWireEvent::Final { content, session_id, .. } => {
-                            if let Some(ref sid) = session_id {
-                                *state_clone.active_session_id.write().await = Some(sid.clone());
-                            }
-                            let _ = app_clone.emit(
-                                "seraph://voice-final",
-                                VoiceContentPayload {
-                                    content,
-                                    session_id,
-                                },
-                            );
-                            let _ = app_clone.emit(
-                                "seraph://voice-state",
-                                StateEventPayload {
-                                    state: "idle".to_string(),
-                                },
-                            );
-                        }
-                        VoiceWireEvent::Interrupted { .. } => {
-                            let _ = app_clone.emit(
-                                "seraph://voice-state",
-                                StateEventPayload {
-                                    state: "idle".to_string(),
-                                },
-                            );
-                        }
-                        VoiceWireEvent::Error { message, .. } => {
-                            let _ = app_clone.emit("seraph://voice-error", VoiceErrorPayload { message });
-                            let _ = app_clone.emit(
-                                "seraph://voice-state",
-                                StateEventPayload {
-                                    state: "alert".to_string(),
-                                },
-                            );
-                        }
-                        VoiceWireEvent::Pong => {}
-                    }
-                }
-            });
-
-            if let Err(err) =
-                send_single_voice_frame(&origin, Some(&auth_mode), frame, tx, Some(barge_rx)).await
-            {
-                if state_for_task.voice_turn_seq.load(Ordering::SeqCst) == turn_seq {
-                    let is_auth_rejection = matches!(err.http_status_code(), Some(401 | 403));
-                    let message = if is_auth_rejection {
-                        if state_for_task.mobile_pairing.read().await.is_some() {
-                            "Tailscale pairing expired or rejected — open Armory and paste a fresh pairing code."
-                                .to_string()
-                        } else {
-                            *state_for_task.operator_cookie.write().await = None;
-                            persist_operator_cookie(&state_for_task.config_dir, &origin, None);
-                            "Sign in required — click Open Armory and enter your Operator Password."
-                                .to_string()
-                        }
-                    } else {
-                        format!("Voice socket failed: {err}")
-                    };
-                    let _ = app_for_task.emit(
-                        "seraph://voice-error",
-                        VoiceErrorPayload { message },
-                    );
-                    let _ = app_for_task.emit(
-                        "seraph://voice-state",
-                        StateEventPayload {
-                            state: "alert".to_string(),
-                        },
-                    );
-                }
-            }
-            let _ = pump.await;
-
-            let mut guard = state_for_task.active_voice_turn.lock().await;
-            if guard.as_ref().is_some_and(|t| t.turn_seq == turn_seq) {
-                guard.take();
-            }
-        });
-
-        let mut guard = state.active_voice_turn.lock().await;
-        if state.voice_turn_seq.load(Ordering::SeqCst) == turn_seq {
-            *guard = Some(ActiveVoiceTurn {
-                turn_seq,
-                barge_in_tx: Some(barge_tx),
-                task,
-            });
-        } else {
-            task.abort();
+        start_voice_ws_manager(app, Arc::clone(&state), play_audio).await;
+        if let Some(manager) = state.voice_ws.lock().await.as_ref() {
+            manager.send_turn(frame);
         }
     });
 }

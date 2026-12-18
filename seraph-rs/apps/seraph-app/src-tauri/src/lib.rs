@@ -8,7 +8,7 @@ use std::sync::Arc;
 #[cfg(target_os = "macos")]
 use tauri::Manager;
 
-use crate::state::{AppState, barge_in_active_voice_turn};
+use crate::state::{AppState, barge_in_active_voice_turn, shutdown_voice_ws, start_voice_ws_manager};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -30,6 +30,7 @@ pub fn run() {
                 (cfg.hotkey, vocab, cfg.voice_language)
             });
 
+            let ws_state = Arc::clone(&state_clone);
             #[cfg(target_os = "macos")]
             platform_macos::init_macos_bridge(&handle, state_clone, &hotkey, &vocab, &voice_language);
 
@@ -44,6 +45,12 @@ pub fn run() {
                 let _ = (&vocab, &voice_language);
                 platform_linux::init_linux_bridge(&handle, state_clone, &hotkey);
             }
+
+            tauri::async_runtime::block_on(start_voice_ws_manager(
+                handle,
+                ws_state,
+                commands::play_native_audio,
+            ));
 
             Ok(())
         })
@@ -113,6 +120,7 @@ pub fn run() {
                 let shutdown_state = Arc::clone(&exit_state);
                 tauri::async_runtime::block_on(async move {
                     barge_in_active_voice_turn(&shutdown_state).await;
+                    shutdown_voice_ws(&shutdown_state).await;
                     #[cfg(not(any(target_os = "ios", target_os = "android")))]
                     {
                         let bridge = shutdown_state.mcp_bridge_task.lock().await.take();

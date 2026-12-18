@@ -221,4 +221,118 @@ describe("createTauriHostBridge", () => {
       dispose();
     }
   });
+
+  it("handles voice-tool, voice-tts-error, approval, clarification, proactive, and double-echo dedup", async () => {
+    const { createTauriHostBridge } = await import("./tauriBridge");
+    const { bridge, dispose } = createTauriHostBridge();
+    try {
+      await flushMicrotasks();
+
+      // Double-echo client_msg_id dedup: both immediate and backend echoes are ignored.
+      await bridge.sendMessage("Ping");
+      const sendCall = invokeMock.mock.calls.find((call: unknown[]) => call[0] === "send_voice_text");
+      const sentId = (sendCall?.[1] as { clientMsgId: string }).clientMsgId;
+      emitEvent("seraph://voice-transcript", { text: "Ping", client_msg_id: sentId, session_id: null });
+      emitEvent("seraph://voice-transcript", { text: "Ping", client_msg_id: sentId, session_id: null });
+      expect(bridge.getSnapshot().messages.filter((m) => m.kind === MessageKind.User)).toHaveLength(1);
+
+      // Tool call -> tool result updates running card to done.
+      emitEvent("seraph://voice-tool", {
+        phase: "call",
+        turn_id: "t1",
+        tool_name: "read_file",
+        summary: "Reading notes",
+        step: 1,
+      });
+      emitEvent("seraph://voice-tool", {
+        phase: "result",
+        turn_id: "t1",
+        tool_name: "read_file",
+        content: "Loaded 4 lines",
+        step: 2,
+      });
+      const tools = bridge.getSnapshot().messages.filter((m) => m.kind === MessageKind.Tool);
+      expect(tools).toHaveLength(1);
+      expect(tools[0]?.toolCard?.status).toBe("done");
+      expect(tools[0]?.content).toBe("Loaded 4 lines");
+
+      // TTS warning does not clobber voice-final or voiceState.
+      emitEvent("seraph://voice-delta", { content: "Answer" });
+      emitEvent("seraph://voice-tts-error", { code: "tts_down", message: "Kokoro offline" });
+      expect(bridge.getSnapshot().ttsWarning).toBe("Kokoro offline");
+      expect(bridge.getSnapshot().voiceState).not.toBe(CompanionState.Alert);
+      emitEvent("seraph://voice-final", { content: "Answer text." });
+      expect(bridge.getSnapshot().ttsWarning).toBe("Kokoro offline");
+      expect(bridge.getSnapshot().messages.some((m) => m.kind === MessageKind.Agent && m.content === "Answer text.")).toBe(true);
+      bridge.clearTtsWarning?.();
+      expect(bridge.getSnapshot().ttsWarning).toBeNull();
+
+      // Approval requested (deduped by approval_id).
+      emitEvent("seraph://approval-requested", {
+        approval_id: "apr-1",
+        tool_name: "shell_execute",
+        risk_level: "high",
+        summary: "Run script",
+        content: "Approve?",
+        required_permissions: ["exec"],
+      });
+      emitEvent("seraph://approval-requested", {
+        approval_id: "apr-1",
+        tool_name: "shell_execute",
+        risk_level: "high",
+        summary: "Run script",
+        content: "Approve?",
+      });
+      expect(bridge.getSnapshot().messages.filter((m) => m.kind === MessageKind.Approval)).toHaveLength(1);
+
+      // Clarification requested.
+      emitEvent("seraph://clarification-requested", {
+        content: "Pick one",
+        question: "Which env?",
+        reason: "Both exist",
+        options: ["dev", "prod"],
+      });
+      const clr = bridge.getSnapshot().messages.find((m) => m.kind === MessageKind.Clarification);
+      expect(clr?.question).toBe("Which env?");
+      expect(clr?.options).toEqual(["dev", "prod"]);
+
+      // Proactive event.
+      emitEvent("seraph://proactive", { content: "Evening check-in", category: "coach_checkin" });
+      const pro = bridge.getSnapshot().messages.find((m) => m.kind === MessageKind.Proactive);
+      expect(pro?.content).toBe("Evening check-in");
+      expect(pro?.category).toBe("coach_checkin");
+
+      // Sibling-window double-echo dedup: foreign client_msg_id emitted twice renders once.
+      const usersBefore = bridge.getSnapshot().messages.filter((m) => m.kind === MessageKind.User).length;
+      emitEvent("seraph://voice-transcript", {
+        text: "From sibling",
+        client_msg_id: "foreign-uuid-77",
+        session_id: null,
+      });
+      emitEvent("seraph://voice-transcript", {
+        text: "From sibling",
+        client_msg_id: "foreign-uuid-77",
+        session_id: null,
+      });
+      expect(bridge.getSnapshot().messages.filter((m) => m.kind === MessageKind.User)).toHaveLength(
+        usersBefore + 1,
+      );
+
+      // Running tool card settles to error on voice-error.
+      emitEvent("seraph://voice-tool", {
+        phase: "call",
+        turn_id: "t-err",
+        tool_name: "shell_execute",
+        summary: "Running cmd",
+        step: 1,
+      });
+      emitEvent("seraph://voice-error", { message: "Disconnected" });
+      const lastTool = [...bridge.getSnapshot().messages]
+        .reverse()
+        .find((m) => m.kind === MessageKind.Tool && m.turnId === "t-err");
+      expect(lastTool?.toolCard?.status).toBe("error");
+    } finally {
+      dispose();
+    }
+  });
 });

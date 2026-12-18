@@ -107,6 +107,7 @@ export function createTauriHostBridge(): {
   let streamingId: string | null = null;
   let lastLocalSentText: string | null = null;
   let refreshInFlight: Promise<void> | null = null;
+  let refreshPending = false;
   let unlistenFns: Array<() => void> = [];
   let disposed = false;
   let nextMsgSeq = 0;
@@ -245,102 +246,112 @@ export function createTauriHostBridge(): {
     }
   };
 
-  const refreshRuntimeStatus = async () => {
-    if (refreshInFlight) {
-      return refreshInFlight;
-    }
-    refreshInFlight = (async () => {
-      try {
-        const [status, pairing] = await Promise.all([
-          invoke<DesktopStatusPayload>("get_desktop_status").catch(() => null),
-          invoke<MobilePairingSummary>("get_mobile_pairing_status").catch(() => null),
-        ]);
-        const platform = status ? parsePlatform(status.platform) : HostPlatform.Web;
+  const runSingleRuntimeRefresh = async (): Promise<void> => {
+    try {
+      const [status, pairing] = await Promise.all([
+        invoke<DesktopStatusPayload>("get_desktop_status").catch(() => null),
+        invoke<MobilePairingSummary>("get_mobile_pairing_status").catch(() => null),
+      ]);
+      const platform = status ? parsePlatform(status.platform) : HostPlatform.Web;
 
-        if (pairing?.configured) {
-          const resp = await apiFetch("/api/voice/status");
-          if (!resp.ok) {
-            const authError = resp.status === 401 || resp.status === 403;
-            updateState({
-              connected: false,
-              runtimeStatus: {
-                ready: false,
-                label: authError ? "Pairing Expired" : `Backend ${resp.status}`,
-                detail: authError
-                  ? "Open Armory and paste a fresh Tailscale Pairing code from Seraph Settings."
-                  : undefined,
-              },
-            });
-            return;
-          }
-          updateState({
-            connected: true,
-            runtimeStatus: {
-              ready: true,
-              label: "Tailscale Paired",
-              detail: pairing.origin ?? undefined,
-            },
-          });
-          return;
-        }
-
-        if (platform === HostPlatform.TauriIos) {
-          updateState({
-            connected: false,
-            runtimeStatus: {
-              ready: false,
-              label: "Pairing Needed",
-              detail: "Open Armory and paste a Tailscale Pairing code from Seraph Settings.",
-            },
-          });
-          return;
-        }
-
-        const resp = await apiFetch("/api/runtime/status");
+      if (pairing?.configured) {
+        const resp = await apiFetch("/api/voice/status");
         if (!resp.ok) {
-          const authRequired = resp.status === 401 || resp.status === 403;
+          const authError = resp.status === 401 || resp.status === 403;
           updateState({
             connected: false,
             runtimeStatus: {
               ready: false,
-              label: authRequired ? "Sign In Needed" : `Backend ${resp.status}`,
-              detail: authRequired
-                ? "Open Armory and enter your Operator Password to sign in."
+              label: authError ? "Pairing Expired" : `Backend ${resp.status}`,
+              detail: authError
+                ? "Open Armory and paste a fresh Tailscale Pairing code from Seraph Settings."
                 : undefined,
             },
           });
           return;
         }
-        const data = (await resp.json()) as {
-          effective_runtime?: {
-            inference_ready?: boolean;
-            model?: string;
-            model_label?: string;
-            inference_readiness?: {
-              status?: string;
-              reasons?: string[];
-            };
-          };
-          chat_runtime?: { loop?: string };
-          management_only?: { active?: boolean };
-        };
-        const eff = data.effective_runtime;
-        const managementOnly = data.management_only?.active === true;
-        const chatBlocked = data.chat_runtime?.loop === "blocked";
-        const ready = eff?.inference_ready === true && !managementOnly && !chatBlocked;
         updateState({
           connected: true,
           runtimeStatus: {
-            ready,
-            label: managementOnly ? "Management Only" : ready ? "Seraph Ready" : "Setup Needed",
-            detail: eff?.model_label || eff?.model || eff?.inference_readiness?.reasons?.[0],
+            ready: true,
+            label: "Tailscale Paired",
+            detail: pairing.origin ?? undefined,
           },
         });
-      } catch {
+        return;
+      }
+
+      if (platform === HostPlatform.TauriIos) {
         updateState({
           connected: false,
-          runtimeStatus: { ready: false, label: "Backend Offline" },
+          runtimeStatus: {
+            ready: false,
+            label: "Pairing Needed",
+            detail: "Open Armory and paste a Tailscale Pairing code from Seraph Settings.",
+          },
         });
+        return;
+      }
+
+      const resp = await apiFetch("/api/runtime/status");
+      if (!resp.ok) {
+        const authRequired = resp.status === 401 || resp.status === 403;
+        updateState({
+          connected: false,
+          runtimeStatus: {
+            ready: false,
+            label: authRequired ? "Sign In Needed" : `Backend ${resp.status}`,
+            detail: authRequired
+              ? "Open Armory and enter your Operator Password to sign in."
+              : undefined,
+          },
+        });
+        return;
+      }
+      const data = (await resp.json()) as {
+        effective_runtime?: {
+          inference_ready?: boolean;
+          model?: string;
+          model_label?: string;
+          inference_readiness?: {
+            status?: string;
+            reasons?: string[];
+          };
+        };
+        chat_runtime?: { loop?: string };
+        management_only?: { active?: boolean };
+      };
+      const eff = data.effective_runtime;
+      const managementOnly = data.management_only?.active === true;
+      const chatBlocked = data.chat_runtime?.loop === "blocked";
+      const ready = eff?.inference_ready === true && !managementOnly && !chatBlocked;
+      updateState({
+        connected: true,
+        runtimeStatus: {
+          ready,
+          label: managementOnly ? "Management Only" : ready ? "Seraph Ready" : "Setup Needed",
+          detail: eff?.model_label || eff?.model || eff?.inference_readiness?.reasons?.[0],
+        },
+      });
+    } catch {
+      updateState({
+        connected: false,
+        runtimeStatus: { ready: false, label: "Backend Offline" },
+      });
+    }
+  };
+
+  const refreshRuntimeStatus = async () => {
+    if (refreshInFlight) {
+      refreshPending = true;
+      return refreshInFlight;
+    }
+    refreshInFlight = (async () => {
+      try {
+        do {
+          refreshPending = false;
+          await runSingleRuntimeRefresh();
+        } while (refreshPending && !disposed);
       } finally {
         refreshInFlight = null;
       }

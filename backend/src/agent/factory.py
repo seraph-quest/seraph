@@ -36,15 +36,23 @@ def get_model(*, runtime_path: str = "chat_agent") -> LiteLLMModel:
     ))
 
 
-def _active_skill_instructions(tool_names: list[str]) -> str:
+def _active_skill_instructions(tool_names: list[str], *, progressive: bool = True) -> str:
     active_skills = skill_manager.get_active_skills(tool_names)
     if not active_skills:
         return ""
     skill_lines = []
-    for skill in active_skills:
-        invocable = " [user-invocable]" if skill.user_invocable else ""
-        skill_lines.append(f"### Skill: {skill.name}{invocable}\n{skill.instructions}")
-    return "## Available Skills\n\n" + "\n\n".join(skill_lines)
+    if progressive:
+        skill_lines.append(
+            "Use the `skill_read` tool with an exact skill name below to load its full SKILL.md instructions before following it:"
+        )
+        for skill in active_skills:
+            invocable = " [user-invocable]" if skill.user_invocable else ""
+            skill_lines.append(f"- **{skill.name}**{invocable}: {skill.description}")
+    else:
+        for skill in active_skills:
+            invocable = " [user-invocable]" if skill.user_invocable else ""
+            skill_lines.append(f"### Skill: {skill.name}{invocable}\n{skill.instructions}")
+    return "## Available Skills\n\n" + "\n".join(skill_lines)
 
 
 def _finalize_agent_instructions(
@@ -150,6 +158,8 @@ def create_agent(
     memory_context: str = "",
     observer_context: str = "",
     guardian_state: GuardianState | None = None,
+    *,
+    lazy_tools: bool = True,
 ) -> ToolCallingAgent:
     """Create a ToolCallingAgent with LiteLLM model and tools.
 
@@ -221,12 +231,56 @@ def create_agent(
         sections=sections,
     )
 
+    from src.tools.skill_read_tool import SkillReadTool
+    from src.tools.tool_search_tool import CORE_TOOL_NAMES, ToolSearchTool
+
+    bound_agent_ref: dict[str, ToolCallingAgent] = {}
+
+    def _activate_deferred(matched_tools: list) -> None:
+        agent_instance = bound_agent_ref.get("agent")
+        if agent_instance is not None:
+            prompt_names = getattr(agent_instance, "prompt_tool_names", None)
+            if isinstance(prompt_names, set):
+                prompt_names.update(matched.name for matched in matched_tools)
+
+    tool_mode = get_current_tool_policy_mode()
+    deferred_tools = [
+        t
+        for t in tools
+        if t.name not in CORE_TOOL_NAMES
+    ]
+    bound_skill_read = SkillReadTool(active_tool_names=tool_names)
+    bound_tool_search = ToolSearchTool(deferred_tools=deferred_tools, on_activate=_activate_deferred)
+    wrapped_meta = wrap_tools_for_approval(
+        wrap_tools_for_audit(
+            wrap_tools_for_secret_refs(
+                filter_tools([bound_tool_search, bound_skill_read], tool_mode)
+            )
+        )
+    )
+    meta_by_name = {t.name: t for t in wrapped_meta}
+    all_agent_tools: list = []
+    for t in tools:
+        if t.name in meta_by_name:
+            all_agent_tools.append(meta_by_name[t.name])
+        else:
+            all_agent_tools.append(t)
+    for meta_name in ("tool_search", "skill_read"):
+        if meta_name in meta_by_name and all(t.name != meta_name for t in all_agent_tools):
+            all_agent_tools.append(meta_by_name[meta_name])
+
+    prompt_tool_names: set[str] | None = None
+    if lazy_tools:
+        prompt_tool_names = set(CORE_TOOL_NAMES) | {"final_answer"}
+
     agent = ToolCallingAgent(
-        tools=tools,
+        tools=all_agent_tools,
         model=model,
         max_steps=settings.agent_max_steps,
         instructions=instructions,
+        prompt_tool_names=prompt_tool_names,
     )
+    bound_agent_ref["agent"] = agent
     return agent
 
 
@@ -304,7 +358,7 @@ def create_orchestrator(
             )
         )
 
-    skill_instructions = _active_skill_instructions(all_tool_names)
+    skill_instructions = _active_skill_instructions(all_tool_names, progressive=False)
     if skill_instructions:
         sections.append(PromptSection("active_skills", skill_instructions))
 

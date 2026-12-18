@@ -258,8 +258,9 @@ class TestAgentFactory:
         create_agent()
         call_kwargs = mock_agent_cls.call_args[1]
         assert "Available Skills" in call_kwargs["instructions"]
-        assert "### Skill: test-skill [user-invocable]" in call_kwargs["instructions"]
-        assert "Do the thing." in call_kwargs["instructions"]
+        assert "- **test-skill** [user-invocable]: A test skill" in call_kwargs["instructions"]
+        assert "skill_read" in call_kwargs["instructions"]
+        assert "Do the thing." not in call_kwargs["instructions"]
 
     @patch("src.agent.factory.skill_manager")
     @patch("src.agent.factory.ToolCallingAgent")

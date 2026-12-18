@@ -397,6 +397,16 @@ TOOL_METADATA: dict[str, dict] = {
         "policy_modes": ["full"],
         "execution_boundaries": ["secret_management"],
     },
+    "tool_search": {
+        "description": "Search and activate deferred Seraph tools on demand",
+        "policy_modes": ["safe", "balanced", "full"],
+        "execution_boundaries": ["local_compute"],
+    },
+    "skill_read": {
+        "description": "Load full SKILL.md instructions for an active skill on demand",
+        "policy_modes": ["safe", "balanced", "full"],
+        "execution_boundaries": ["local_compute"],
+    },
 }
 
 

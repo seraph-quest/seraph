@@ -58,6 +58,36 @@ def runtime_revocation(error: BaseException) -> RuntimeRevokedError | None:
 
 
 class ToolCallingAgent(_SmolagentsToolCallingAgent):
+    def __init__(self, *args: Any, prompt_tool_names: set[str] | None = None, **kwargs: Any) -> None:
+        self.prompt_tool_names: set[str] | None = (
+            set(prompt_tool_names) if prompt_tool_names is not None else None
+        )
+        super().__init__(*args, **kwargs)
+
+    @property
+    def tools_and_managed_agents(self) -> list[Any]:
+        if self.prompt_tool_names is not None:
+            visible = [
+                tool for name, tool in self.tools.items() if name in self.prompt_tool_names
+            ]
+            return visible + list(self.managed_agents.values())
+        return list(self.tools.values()) + list(self.managed_agents.values())
+
+    def initialize_system_prompt(self) -> str:
+        prompt_tools = (
+            {name: tool for name, tool in self.tools.items() if name in self.prompt_tool_names}
+            if self.prompt_tool_names is not None
+            else self.tools
+        )
+        return populate_template(
+            self.prompt_templates["system_prompt"],
+            variables={
+                "tools": prompt_tools,
+                "managed_agents": self.managed_agents,
+                "custom_instructions": self.instructions,
+            },
+        )
+
     def execute_tool_call(self, tool_name: str, arguments: dict[str, str] | str) -> Any:
         try:
             return super().execute_tool_call(tool_name, arguments)

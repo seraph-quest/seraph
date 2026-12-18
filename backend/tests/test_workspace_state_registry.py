@@ -326,6 +326,7 @@ def test_runtime_registry_declares_the_near_tee_atomic_staging_files(tmp_path):
         ("seraph.db-shm", AgentWorkspaceAccess.DENIED),
         ("seraph.db-journal", AgentWorkspaceAccess.DENIED),
         ("mcp-servers.json", AgentWorkspaceAccess.DENIED),
+        ("seraph.plugins.yaml", AgentWorkspaceAccess.DENIED),
         ("stdio-proxies.json", AgentWorkspaceAccess.DENIED),
         (".VAULT-KEY", AgentWorkspaceAccess.DENIED),
         ("Seraph.DB-Wal", AgentWorkspaceAccess.DENIED),

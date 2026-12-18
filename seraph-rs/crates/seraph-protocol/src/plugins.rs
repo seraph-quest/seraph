@@ -1,0 +1,275 @@
+//! Canonical `seraph.plugins.yaml` schema and legacy `mcp-servers.json` converter.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::{MAX_MCP_TASK_OUTPUT_BYTES, ProtocolError};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum McpTransport {
+    Stdio,
+    #[default]
+    StreamableHttp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum McpLocation {
+    #[default]
+    Core,
+    Edge,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpServerEntry {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub transport: McpTransport,
+    #[serde(default)]
+    pub location: McpLocation,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default = "default_timeout_secs")]
+    pub timeout_secs: u64,
+    #[serde(default = "default_max_output_bytes")]
+    pub max_output_bytes: usize,
+    #[serde(default)]
+    pub allow_loopback_edge: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_timeout_secs() -> u64 {
+    30
+}
+
+fn default_max_output_bytes() -> usize {
+    MAX_MCP_TASK_OUTPUT_BYTES
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SkillsConfig {
+    #[serde(default)]
+    pub dirs: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SitePolicyConfig {
+    #[serde(default)]
+    pub allowlist: Vec<String>,
+    #[serde(default)]
+    pub blocklist: Vec<String>,
+    #[serde(default)]
+    pub allow_loopback_edge: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeraphPluginsConfig {
+    #[serde(default = "default_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub mcp_servers: BTreeMap<String, McpServerEntry>,
+    #[serde(default)]
+    pub skills: SkillsConfig,
+    #[serde(default)]
+    pub site_policy: SitePolicyConfig,
+}
+
+fn default_version() -> u32 {
+    1
+}
+
+impl Default for SeraphPluginsConfig {
+    fn default() -> Self {
+        Self {
+            version: default_version(),
+            mcp_servers: BTreeMap::new(),
+            skills: SkillsConfig::default(),
+            site_policy: SitePolicyConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct LegacyMcpServersFile {
+    #[serde(rename = "mcpServers", default)]
+    mcp_servers: BTreeMap<String, LegacyMcpEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LegacyMcpEntry {
+    #[serde(default = "default_true")]
+    enabled: bool,
+    url: String,
+    #[serde(default)]
+    headers: BTreeMap<String, String>,
+    #[serde(default)]
+    description: Option<String>,
+}
+
+impl SeraphPluginsConfig {
+    pub fn from_yaml_str(raw: &str) -> Result<Self, ProtocolError> {
+        let mut cfg: Self = yaml_serde::from_str(raw)?;
+        cfg.normalize_and_validate()?;
+        Ok(cfg)
+    }
+
+    pub fn from_legacy_mcp_servers_json(raw: &str) -> Result<Self, ProtocolError> {
+        let parsed: LegacyMcpServersFile = serde_json::from_str(raw)?;
+        let mut cfg = Self::default();
+        for (name, entry) in parsed.mcp_servers {
+            cfg.mcp_servers.insert(
+                name,
+                McpServerEntry {
+                    enabled: entry.enabled,
+                    transport: McpTransport::StreamableHttp,
+                    location: McpLocation::Core,
+                    description: entry.description,
+                    url: Some(entry.url),
+                    headers: entry.headers,
+                    command: None,
+                    args: Vec::new(),
+                    env: BTreeMap::new(),
+                    cwd: None,
+                    timeout_secs: default_timeout_secs(),
+                    max_output_bytes: default_max_output_bytes(),
+                    allow_loopback_edge: false,
+                },
+            );
+        }
+        cfg.normalize_and_validate()?;
+        Ok(cfg)
+    }
+
+    pub fn normalize_and_validate(&mut self) -> Result<(), ProtocolError> {
+        if self.version != 1 {
+            return Err(ProtocolError::InvalidConfig(format!(
+                "unsupported seraph.plugins.yaml version {}",
+                self.version
+            )));
+        }
+        for (name, entry) in &mut self.mcp_servers {
+            validate_server_name(name)?;
+            entry.timeout_secs = entry.timeout_secs.clamp(1, 300);
+            entry.max_output_bytes = entry.max_output_bytes.clamp(1024, MAX_MCP_TASK_OUTPUT_BYTES);
+            match entry.transport {
+                McpTransport::Stdio => {
+                    let cmd = entry.command.as_deref().map(str::trim).unwrap_or("");
+                    if cmd.is_empty() {
+                        return Err(ProtocolError::InvalidConfig(format!(
+                            "stdio MCP server '{name}' requires non-empty command"
+                        )));
+                    }
+                }
+                McpTransport::StreamableHttp => {
+                    let url = entry.url.as_deref().map(str::trim).unwrap_or("");
+                    if url.is_empty() {
+                        return Err(ProtocolError::InvalidConfig(format!(
+                            "streamable-http MCP server '{name}' requires non-empty url"
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn validate_server_name(name: &str) -> Result<(), ProtocolError> {
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        return Err(ProtocolError::InvalidConfig(format!(
+            "invalid MCP server name '{name}'"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_yaml_and_clamps_limits() {
+        let yaml = r#"
+version: 1
+mcp_servers:
+  github:
+    enabled: true
+    transport: streamable-http
+    url: https://api.githubcopilot.com/mcp/
+    headers:
+      Authorization: "Bearer ${vault:mcp.github.token}"
+    max_output_bytes: 9999999
+  things3:
+    enabled: false
+    transport: stdio
+    location: edge
+    command: uvx
+    args: ["--from", "things-mcp", "things-mcp"]
+    env:
+      THINGS_AUTH_TOKEN: "${vault:things.auth_token}"
+skills:
+  dirs: ["./skills"]
+"#;
+        let cfg = SeraphPluginsConfig::from_yaml_str(yaml).expect("valid yaml");
+        assert_eq!(cfg.mcp_servers.len(), 2);
+        let github = &cfg.mcp_servers["github"];
+        assert_eq!(github.max_output_bytes, MAX_MCP_TASK_OUTPUT_BYTES);
+        assert_eq!(github.transport, McpTransport::StreamableHttp);
+        let things3 = &cfg.mcp_servers["things3"];
+        assert_eq!(things3.transport, McpTransport::Stdio);
+        assert_eq!(things3.location, McpLocation::Edge);
+        assert!(!things3.enabled);
+    }
+
+    #[test]
+    fn converts_legacy_mcp_servers_json() {
+        let json = r#"{
+  "mcpServers": {
+    "linear": {
+      "enabled": true,
+      "url": "https://mcp.linear.app/mcp",
+      "headers": {"Authorization": "Bearer ${vault:linear_token}"}
+    }
+  }
+}"#;
+        let cfg = SeraphPluginsConfig::from_legacy_mcp_servers_json(json).expect("legacy json");
+        assert!(cfg.mcp_servers["linear"].enabled);
+        assert_eq!(
+            cfg.mcp_servers["linear"].url.as_deref(),
+            Some("https://mcp.linear.app/mcp")
+        );
+    }
+
+    #[test]
+    fn rejects_stdio_without_command() {
+        let yaml = r#"
+version: 1
+mcp_servers:
+  bad:
+    transport: stdio
+"#;
+        assert!(SeraphPluginsConfig::from_yaml_str(yaml).is_err());
+    }
+}

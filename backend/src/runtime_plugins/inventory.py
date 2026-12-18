@@ -392,6 +392,7 @@ OWNERS = (*OWNERS,
         "src.api.activity:get_activity_ledger": "thread",
         "src.api.capabilities:get_capability_overview": "thread",
         "src.api.extension_metadata:bounded_extension_metadata": "thread",
+        "src.api.mcp:reload_mcp_host": "thread",
         **{f"src.api.operator:{name}": "thread" for name in (
             "get_operator_background_sessions", "get_operator_benchmark_proof", "get_operator_control_plane",
             "get_operator_m5_operating_layer", "get_operator_m7_cockpit")},
@@ -532,6 +533,7 @@ OWNERS = (*OWNERS,
     # an existing session is never cut, so no admitted call is lost.
     *_owned("seraph.external-adapters.v1", _CAP, {
         f"{_LS}mcp_manager.load_config]": "lifespan_step",
+        f"{_LS}mcp_manager.configure_mcp_host]": "lifespan_step",
         f"{_PW}mcp_manager.disconnect_all]": "lifespan_step",
         "src.tools.mcp_manager:MCPManager._run_async": "thread",
         f"{_LS}external_adapters_seam.begin]": "lifespan_step",

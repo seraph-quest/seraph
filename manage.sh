@@ -52,7 +52,7 @@ REAL_SCRIPT_DIR="$(cd "$SCRIPT_DIR" && pwd -P)"
 DAEMON_DIR="$REAL_SCRIPT_DIR/daemon"
 DAEMON_PID_FILE="$DAEMON_DIR/.seraph-daemon.pid"
 DAEMON_LOG_FILE="$DAEMON_DIR/seraph-daemon.log"
-PROXY_DIR="$REAL_SCRIPT_DIR/mcp-servers/stdio-proxy"
+PROXY_DIR="$REAL_SCRIPT_DIR/seraph-rs"
 PROXY_PID_FILE="$PROXY_DIR/.seraph-proxy.pid"
 PROXY_LOG_FILE="$PROXY_DIR/seraph-proxy.log"
 PID_DIR="$SCRIPT_DIR/pids"
@@ -591,10 +591,15 @@ function start_proxy() {
     fi
 
     local proxy_args="${PROXY_ARGS:-}"
-    echo "Starting stdio-to-HTTP MCP proxy... (args: ${proxy_args:-none})"
+    local mcp_host_bin="$PROXY_DIR/target/release/seraph-mcp-host"
+    if [ ! -x "$mcp_host_bin" ]; then
+        echo "Building seraph-mcp-host..."
+        cargo build --manifest-path "$PROXY_DIR/Cargo.toml" --release -p seraph-mcp-host || return 1
+    fi
+    echo "Starting Rust seraph-mcp-host... (args: ${proxy_args:-none})"
 
     # shellcheck disable=SC2086
-    nohup "$PROXY_DIR/run.sh" $proxy_args >> "$PROXY_LOG_FILE" 2>&1 &
+    nohup "$mcp_host_bin" $proxy_args >> "$PROXY_LOG_FILE" 2>&1 &
     local pid=$!
     echo "$pid" > "$PROXY_PID_FILE"
     echo "Proxy started (PID $pid), logging to $PROXY_LOG_FILE"

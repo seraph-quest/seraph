@@ -269,6 +269,11 @@ class Settings(BaseSettings):
     voice_service_url: str = "http://127.0.0.1:7221"
     voice_default_tts_voice: str = "af_heart"
 
+    # Native Rust MCP Host & Plugins Config (Phase 2 #1625)
+    mcp_host_url: str = ""
+    mcp_host_token: str = ""
+    plugins_config_path: str = ""
+
     # Vault
     vault_encryption_key: str = ""  # Fernet key; auto-generates key file when empty
 

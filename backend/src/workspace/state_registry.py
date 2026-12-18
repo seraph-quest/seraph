@@ -1638,6 +1638,7 @@ _RUNTIME_PATH_SPECS = (
     ("reports", WorkspaceStateClass.CANONICAL),
     ("notes", WorkspaceStateClass.CANONICAL),
     ("mcp-servers.json", WorkspaceStateClass.CANONICAL),
+    ("seraph.plugins.yaml", WorkspaceStateClass.CANONICAL),
     ("stdio-proxies.json", WorkspaceStateClass.CANONICAL),
     ("extensions-state.json", WorkspaceStateClass.CANONICAL),
     ("starter-packs.json", WorkspaceStateClass.CANONICAL),
@@ -1739,7 +1740,8 @@ _OPTIONAL_RUNTIME_SECRET_PATHS = frozenset({"google_calendar_token.json"})
 _OPTIONAL_RUNTIME_CANONICAL_PATHS = frozenset({"background-inference-settings.json", "evolution",
                                                "near-tee-credential-binding.json", "agent-network-settings.json",
                                                "composition.patch.json", "skills-config.json",
-                                               "workflows-config.json", "project-watch"})
+                                               "workflows-config.json", "project-watch",
+                                               "seraph.plugins.yaml"})
 # Also written only on first use: a new install starts, runs and stops without
 # them, so requiring them would refuse its first backup (#1138). What every start
 # creates (seraph.db, soul.md, artifacts, extensions, ...) stays required, so an
@@ -1805,7 +1807,7 @@ _RUNTIME_ATOMIC_STAGING_TARGETS = (
 # edit reconfigures tool egress outside the Settings consent flow) and private
 # mail artifacts, which are readable only through mail read consent.
 # composition.patch.json is the operator patch layer (ADR-036 §6, #1204): never agent-writable.
-_AGENT_DENIED_RUNTIME_PATHS = frozenset({"mcp-servers.json", "stdio-proxies.json", "composition.patch.json",
+_AGENT_DENIED_RUNTIME_PATHS = frozenset({"mcp-servers.json", "seraph.plugins.yaml", "stdio-proxies.json", "composition.patch.json",
                                          MAIL_PRIVATE_ARTIFACT_ROOT})
 # Canonical runtime state owned by a settings or install API.  Agents may
 # inspect it, but a direct file edit would bypass that owner's validation and

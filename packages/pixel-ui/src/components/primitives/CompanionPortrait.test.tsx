@@ -40,7 +40,7 @@ describe("AnimatedPixelSeraph, CompanionPortrait, PixelRmsMeter, and PixelWavefo
     vi.useFakeTimers();
     try {
       const states: Array<[CompanionState, number]> = [
-        [CompanionState.Idle, 450],
+        [CompanionState.Idle, 560],
         [CompanionState.Listening, 200],
         [CompanionState.Thinking, 240],
         [CompanionState.Speaking, 190],
@@ -74,11 +74,54 @@ describe("AnimatedPixelSeraph, CompanionPortrait, PixelRmsMeter, and PixelWavefo
     expect(litBars).toHaveLength(4);
   });
 
-  it("renders 18-bar PixelWaveform synced to RMS and state", () => {
-    const { container } = render(<PixelWaveform rms={0.75} state={CompanionState.Listening} />);
-    const meter = screen.getByRole("meter", { name: "Voice waveform" });
-    expect(meter).toHaveAttribute("aria-valuenow", "75");
-    expect(meter).toHaveAttribute("data-waveform-state", CompanionState.Listening);
-    expect(container.querySelectorAll(".px-waveform-bar")).toHaveLength(18);
+  it("renders flat silent bars in Idle and Alert and responds to RMS in Listening", () => {
+    vi.useFakeTimers();
+    try {
+      const { container, rerender } = render(<PixelWaveform rms={0.4} state={CompanionState.Idle} />);
+      act(() => {
+        vi.advanceTimersByTime(1000);
+      });
+      const idleBars = Array.from(container.querySelectorAll<HTMLElement>(".px-waveform-bar"));
+      expect(idleBars).toHaveLength(18);
+      expect(idleBars.every((bar) => bar.style.height === "4px" && bar.dataset.active === "false")).toBe(true);
+
+      rerender(<PixelWaveform rms={0.4} state={CompanionState.Alert} />);
+      act(() => {
+        vi.advanceTimersByTime(1000);
+      });
+      const alertBars = Array.from(container.querySelectorAll<HTMLElement>(".px-waveform-bar"));
+      expect(alertBars.every((bar) => bar.style.height === "4px" && bar.dataset.active === "false")).toBe(true);
+
+      rerender(<PixelWaveform rms={0.75} state={CompanionState.Listening} />);
+      const activeBars = Array.from(container.querySelectorAll<HTMLElement>(".px-waveform-bar"));
+      expect(activeBars.some((bar) => Number.parseInt(bar.style.height, 10) > 4)).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("walks gently during Idle patrol when walkRangePx is set and snaps to center when Listening", () => {
+    vi.useFakeTimers();
+    try {
+      const { container, rerender } = render(
+        <CompanionPortrait state={CompanionState.Idle} size={64} walkRangePx={56} showGroundShadow />,
+      );
+      expect(container.querySelector(".px-ground-shadow")).toBeInTheDocument();
+      expect(container.firstChild).toHaveAttribute("data-companion-activity", "stand");
+
+      act(() => {
+        vi.advanceTimersByTime(180 * 14);
+      });
+      expect(container.firstChild).toHaveAttribute("data-companion-activity", "walk_right");
+      expect((container.firstChild as HTMLElement).style.transform).toContain("translateX(");
+
+      rerender(
+        <CompanionPortrait state={CompanionState.Listening} rms={0.2} size={64} walkRangePx={56} showGroundShadow />,
+      );
+      expect(container.firstChild).toHaveAttribute("data-companion-activity", "stand");
+      expect((container.firstChild as HTMLElement).style.transform).not.toContain("translateX(");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

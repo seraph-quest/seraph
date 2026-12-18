@@ -361,4 +361,37 @@ describe("SeraphPixelApp 4-view RPG console and Floating HUD", () => {
     fireEvent.click(screen.getByRole("button", { name: "Expand to Full RPG Console" }));
     expect(expandToConsole).toHaveBeenCalledTimes(1);
   });
+
+  it("shows actionable voice error, inline Sign In form, and clickable Sign In Needed routing to Armory", async () => {
+    const clearVoiceError = vi.fn();
+    const desktopLogin = vi.fn(async () => true);
+    const { bridge, snapshot, startVoiceInput } = createMockBridge({ clearVoiceError, desktopLogin });
+    snapshot.runtimeStatus = { ready: false, label: "Sign In Needed" };
+    snapshot.voiceError = "Microphone permission requested — approve access in the macOS prompt.";
+    render(<SeraphPixelApp bridge={bridge} />);
+
+    expect(screen.getByTestId("sanctum-voice-error")).toHaveTextContent(
+      "Microphone permission requested — approve access in the macOS prompt.",
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Try Again" }));
+    expect(clearVoiceError).toHaveBeenCalledTimes(1);
+    expect(startVoiceInput).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    expect(clearVoiceError).toHaveBeenCalledTimes(2);
+
+    const pwInput = screen.getByLabelText("Sanctum Operator Password");
+    fireEvent.change(pwInput, { target: { value: "secret-pass" } });
+    fireEvent.submit(pwInput.closest("form")!);
+    await waitFor(() => {
+      expect(desktopLogin).toHaveBeenCalledWith("secret-pass");
+      expect(bridge.refreshRuntimeStatus).toHaveBeenCalled();
+    });
+
+    const signInButtons = screen.getAllByRole("button", { name: "Sign In Needed" });
+    fireEvent.click(signInButtons[signInButtons.length - 1]);
+    await waitFor(() => {
+      expect(screen.getByTestId("armory-view")).toBeInTheDocument();
+    });
+  });
 });

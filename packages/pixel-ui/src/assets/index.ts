@@ -1,8 +1,13 @@
 import seraphIdlePng from "./pixel/seraph-idle.png";
 import seraphIdle1Png from "./pixel/seraph-idle-1.png";
 import seraphIdle2Png from "./pixel/seraph-idle-2.png";
-import seraphIdleLeftPng from "./pixel/seraph-idle-left.png";
-import seraphIdleRightPng from "./pixel/seraph-idle-right.png";
+import seraphIdleWonderPng from "./pixel/seraph-idle-wonder.png";
+import seraphWalkR1Png from "./pixel/seraph-walk-r1.png";
+import seraphWalkR2Png from "./pixel/seraph-walk-r2.png";
+import seraphWalkR3Png from "./pixel/seraph-walk-r3.png";
+import seraphWalkL1Png from "./pixel/seraph-walk-l1.png";
+import seraphWalkL2Png from "./pixel/seraph-walk-l2.png";
+import seraphWalkL3Png from "./pixel/seraph-walk-l3.png";
 import seraphListeningPng from "./pixel/seraph-listening.png";
 import seraphListening1Png from "./pixel/seraph-listening-1.png";
 import seraphThinkingPng from "./pixel/seraph-thinking.png";
@@ -31,19 +36,20 @@ export const PIXEL_SPRITE_FRAMES = {
   idle: [
     seraphIdlePng,
     seraphIdle1Png,
-    seraphIdleRightPng,
-    seraphIdleRightPng,
+    seraphIdleWonderPng,
     seraphIdlePng,
     seraphIdle2Png,
     seraphIdlePng,
-    seraphIdleLeftPng,
-    seraphIdleLeftPng,
-    seraphIdle1Png,
   ],
   listening: [seraphListeningPng, seraphListening1Png],
   thinking: [seraphThinkingPng, seraphThinking1Png],
   speaking: [seraphSpeakingPng, seraphSpeaking1Png],
   alert: [seraphAlertPng, seraphAlert1Png],
+} as const;
+
+export const PIXEL_WALK_FRAMES = {
+  right: [seraphWalkR1Png, seraphWalkR2Png, seraphWalkR3Png, seraphWalkR2Png],
+  left: [seraphWalkL1Png, seraphWalkL2Png, seraphWalkL3Png, seraphWalkL2Png],
 } as const;
 
 export const PIXEL_NAV_ICONS = {

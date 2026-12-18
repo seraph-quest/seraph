@@ -25,15 +25,18 @@ export function PixelWaveform({
     || state === CompanionState.Thinking;
 
   useEffect(() => {
+    if (!active) {
+      setTick(0);
+      return;
+    }
     if (typeof window === "undefined") return;
     if (typeof window.matchMedia === "function"
       && window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
       return;
     }
-    const intervalMs = active ? 90 : 280;
     const timer = window.setInterval(() => {
       setTick((prev) => (prev + 1) % 18);
-    }, intervalMs);
+    }, 90);
     return () => window.clearInterval(timer);
   }, [active]);
 
@@ -49,18 +52,19 @@ export function PixelWaveform({
     >
       {WEIGHTS.map((weight, idx) => {
         const ripple = Math.sin((idx + tick * 0.85) * 0.75) * 0.5 + 0.5;
-        let level: number;
+        let level = 0;
         if (state === CompanionState.Thinking) {
           const distance = Math.abs(idx - tick);
           const scan = Math.max(0.22, 1 - distance * 0.16);
-          level = scan * 0.85;
-        } else if (state === CompanionState.Listening || state === CompanionState.Speaking) {
-          level = Math.max(0.24, Math.min(1, clamped * 0.85 + ripple * 0.35)) * weight;
-        } else if (state === CompanionState.Alert) {
-          level = (0.35 + ripple * 0.45) * weight;
+          level = scan * 0.82;
+        } else if (state === CompanionState.Listening) {
+          // Respond strictly to live microphone RMS (stay flat when silent / not capturing).
+          level = clamped > 0.01 ? clamped * (0.7 + ripple * 0.3) * weight : 0;
+        } else if (state === CompanionState.Speaking) {
+          level = (clamped > 0.01 ? clamped * 0.85 : 0.25) * (0.65 + ripple * 0.35) * weight;
         } else {
-          // Gentle living pixel breathing shimmer in resting Idle state
-          level = (0.14 + ripple * 0.22) * weight;
+          // Resting Idle & Alert: completely flat, still baseline (zero fake motion).
+          level = 0;
         }
 
         const heightPx = Math.max(4, Math.min(30, Math.round((level * 30) / 2) * 2));

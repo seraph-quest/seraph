@@ -1,5 +1,6 @@
-import Accelerate
 import AVFoundation
+import AppKit
+import Accelerate
 import Foundation
 import Speech
 
@@ -87,10 +88,17 @@ private final class AudioSpeechBridge {
     }
 
     func requestPermissionsIfNeeded(wantSpeech: Bool) {
-        if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
+        let needMic = AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined
+        let needSpeech = wantSpeech && SFSpeechRecognizer.authorizationStatus() == .notDetermined
+        if needMic || needSpeech {
+            DispatchQueue.main.async {
+                NSApp.activate(ignoringOtherApps: true)
+            }
+        }
+        if needMic {
             AVCaptureDevice.requestAccess(for: .audio) { _ in }
         }
-        if wantSpeech && SFSpeechRecognizer.authorizationStatus() == .notDetermined {
+        if needSpeech {
             SFSpeechRecognizer.requestAuthorization { _ in }
         }
     }
@@ -136,11 +144,11 @@ private final class AudioSpeechBridge {
 
         let micStatus = AVCaptureDevice.authorizationStatus(for: .audio)
         if micStatus == .denied || micStatus == .restricted {
-            emitError("Microphone access denied. Enable microphone permission in System Settings.")
+            emitError("Microphone access denied. Enable Seraph in System Settings → Privacy & Security → Microphone.")
             return false
         }
         if micStatus == .notDetermined {
-            emitError("Microphone permission requested — approve access in the prompt and try again.")
+            emitError("Microphone permission requested — approve access in the macOS prompt and try again.")
             return false
         }
 

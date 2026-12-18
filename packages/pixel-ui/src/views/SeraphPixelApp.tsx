@@ -118,9 +118,18 @@ export function SeraphPixelApp({
       <header className="px-topbar">
         <div className="px-brand">
           <span className="px-brand-wordmark">SERAPH</span>
-          <PixelBadge tone={snapshot.runtimeStatus.ready ? BadgeTone.Ready : BadgeTone.NeedsYou}>
-            {snapshot.runtimeStatus.label}
-          </PixelBadge>
+          {!snapshot.runtimeStatus.ready ? (
+            <button
+              type="button"
+              className="px-badge-btn"
+              title="Open Armory to sign in or configure host"
+              onClick={() => setActiveView(RpgView.Armory)}
+            >
+              <PixelBadge tone={BadgeTone.NeedsYou}>{snapshot.runtimeStatus.label}</PixelBadge>
+            </button>
+          ) : (
+            <PixelBadge tone={BadgeTone.Ready}>{snapshot.runtimeStatus.label}</PixelBadge>
+          )}
         </div>
 
         <PixelTabs tabs={tabs} active={activeView} onSelect={setActiveView} />
@@ -147,7 +156,11 @@ export function SeraphPixelApp({
       <main className="px-main">
         <div className="px-main-inner">
           {activeView === RpgView.Sanctum ? (
-            <SanctumView bridge={bridge} snapshot={snapshot} />
+            <SanctumView
+              bridge={bridge}
+              snapshot={snapshot}
+              onOpenArmory={() => setActiveView(RpgView.Armory)}
+            />
           ) : null}
           {activeView === RpgView.QuestLog ? (
             <QuestLogView

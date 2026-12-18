@@ -1,10 +1,14 @@
+import { useEffect, useState } from "react";
 import { CompanionState } from "../../types";
-import { AnimatedPixelSeraph } from "./AnimatedPixelSeraph";
+import { AnimatedPixelSeraph, type CompanionActivity } from "./AnimatedPixelSeraph";
 
 export interface CompanionPortraitProps {
   state: CompanionState;
   rms?: number;
   size?: 48 | 56 | 64 | 96 | 128;
+  walkRangePx?: number;
+  showGroundShadow?: boolean;
+  showHalo?: boolean;
   className?: string;
 }
 
@@ -16,12 +20,64 @@ const STATE_LABEL: Record<CompanionState, string> = {
   [CompanionState.Alert]: "Needs You",
 };
 
+const PATROL_STEP_MS = 180;
+const PATROL_CYCLE_STEPS = 92;
+
+function patrolAtStep(step: number, rangePx: number): { offsetX: number; activity: CompanionActivity } {
+  const s = ((step % PATROL_CYCLE_STEPS) + PATROL_CYCLE_STEPS) % PATROL_CYCLE_STEPS;
+  if (s < 12) {
+    return { offsetX: 0, activity: "stand" };
+  }
+  if (s < 26) {
+    const t = (s - 11) / 14;
+    return { offsetX: Math.round(t * rangePx), activity: "walk_right" };
+  }
+  if (s < 38) {
+    return { offsetX: rangePx, activity: "stand" };
+  }
+  if (s < 66) {
+    const t = (s - 37) / 28;
+    return { offsetX: Math.round((1 - t * 2) * rangePx), activity: "walk_left" };
+  }
+  if (s < 78) {
+    return { offsetX: -rangePx, activity: "stand" };
+  }
+  const t = (s - 77) / 14;
+  return { offsetX: Math.round((-1 + t) * rangePx), activity: "walk_right" };
+}
+
 export function CompanionPortrait({
   state,
   rms = 0,
   size = 128,
+  walkRangePx = 0,
+  showGroundShadow = false,
+  showHalo = false,
   className = "",
 }: CompanionPortraitProps) {
+  const [patrolStep, setPatrolStep] = useState(0);
+
+  const reducedMotion =
+    typeof window !== "undefined"
+    && typeof window.matchMedia === "function"
+    && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const shouldPatrol = state === CompanionState.Idle && walkRangePx > 0 && !reducedMotion;
+
+  useEffect(() => {
+    if (!shouldPatrol || typeof window === "undefined") {
+      setPatrolStep(0);
+      return;
+    }
+    const timer = window.setInterval(() => {
+      setPatrolStep((prev) => (prev + 1) % PATROL_CYCLE_STEPS);
+    }, PATROL_STEP_MS);
+    return () => window.clearInterval(timer);
+  }, [shouldPatrol]);
+
+  const { offsetX, activity } = shouldPatrol
+    ? patrolAtStep(patrolStep, walkRangePx)
+    : { offsetX: 0, activity: "stand" as CompanionActivity };
+
   const clampedRms = Number.isFinite(rms) ? Math.min(1, Math.max(0, rms)) : 0;
   // Quantize RMS lift to 2px pixel steps so the portrait never blurs off-grid.
   const rmsLiftPx =
@@ -29,18 +85,38 @@ export function CompanionPortrait({
       ? Math.round(clampedRms * 3) * 2
       : 0;
 
+  let transform: string | undefined;
+  if (offsetX !== 0 && rmsLiftPx > 0) {
+    transform = `translate3d(${offsetX}px, -${rmsLiftPx}px, 0)`;
+  } else if (offsetX !== 0) {
+    transform = `translateX(${offsetX}px)`;
+  } else if (rmsLiftPx > 0) {
+    transform = `translateY(-${rmsLiftPx}px)`;
+  }
+
   return (
     <div
       className={`px-portrait-motion--${state} ${className}`.trim()}
       data-companion-state={state}
+      data-companion-activity={activity}
       style={{
+        position: "relative",
         width: `${size}px`,
         height: `${size}px`,
-        transform: rmsLiftPx > 0 ? `translateY(-${rmsLiftPx}px)` : undefined,
+        transform,
+        transition:
+          walkRangePx > 0
+            ? activity === "stand"
+              ? "transform 280ms ease-out"
+              : "transform 180ms linear"
+            : undefined,
       }}
     >
+      {showHalo ? <span className="px-hud-emblem-halo" aria-hidden="true" /> : null}
+      {showGroundShadow ? <span className="px-ground-shadow" aria-hidden="true" /> : null}
       <AnimatedPixelSeraph
         state={state}
+        activity={activity}
         rms={clampedRms}
         size={size}
         label={`Seraph companion (${STATE_LABEL[state]})`}

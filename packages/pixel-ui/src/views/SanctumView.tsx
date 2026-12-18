@@ -23,6 +23,7 @@ import {
 export interface SanctumViewProps {
   bridge: SeraphHostBridge;
   snapshot: ChatSnapshot;
+  onOpenArmory?: () => void;
 }
 
 export function deriveCompanionState(snapshot: ChatSnapshot): CompanionState {
@@ -51,12 +52,17 @@ function stateBadgeTone(state: CompanionState): BadgeTone {
   }
 }
 
-export function SanctumView({ bridge, snapshot }: SanctumViewProps) {
+export function SanctumView({ bridge, snapshot, onOpenArmory }: SanctumViewProps) {
   const [draft, setDraft] = useState("");
   const [approvals, setApprovals] = useState<PendingApprovalItem[]>([]);
   const [approvalBusyId, setApprovalBusyId] = useState<string | null>(null);
   const [approvalError, setApprovalError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [inlinePassword, setInlinePassword] = useState("");
+  const [inlineAuthBusy, setInlineAuthBusy] = useState(false);
+  const [inlineAuthMessage, setInlineAuthMessage] = useState<string | null>(null);
+  const [retryingConnection, setRetryingConnection] = useState(false);
+  const errorBoxRef = useMemo(() => ({ current: null as HTMLDivElement | null }), []);
 
   const companionState = useMemo(() => deriveCompanionState(snapshot), [snapshot]);
   const isVoiceCapturing = snapshot.voiceState === CompanionState.Listening;
@@ -147,6 +153,40 @@ export function SanctumView({ bridge, snapshot }: SanctumViewProps) {
     }
   };
 
+  const handleInlineSignIn = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!bridge.desktopLogin || !inlinePassword) return;
+    setInlineAuthBusy(true);
+    setInlineAuthMessage(null);
+    try {
+      const ok = await bridge.desktopLogin(inlinePassword);
+      setInlinePassword("");
+      if (ok) {
+        await bridge.refreshRuntimeStatus();
+      } else {
+        setInlineAuthMessage("Invalid Operator Password.");
+      }
+    } catch {
+      setInlineAuthMessage("Sign-in failed. Check Host Settings in Armory.");
+    } finally {
+      setInlineAuthBusy(false);
+    }
+  };
+
+  const handleRetryConnection = async () => {
+    setRetryingConnection(true);
+    try {
+      await bridge.refreshRuntimeStatus();
+    } finally {
+      setRetryingConnection(false);
+    }
+  };
+
+  const showSignInCard =
+    !snapshot.runtimeStatus.ready
+    && Boolean(bridge.desktopLogin)
+    && /sign in|401|403/i.test(snapshot.runtimeStatus.label);
+
   return (
     <div className="px-sanctum-grid" data-testid="sanctum-view">
       <aside className="px-sidebar-stack">
@@ -166,26 +206,145 @@ export function SanctumView({ bridge, snapshot }: SanctumViewProps) {
               <CompanionPortrait
                 state={approvals.length > 0 && companionState === CompanionState.Idle ? CompanionState.Alert : companionState}
                 rms={snapshot.voiceRms}
-                size={128}
+                size={96}
+                walkRangePx={68}
+                showGroundShadow
               />
             </div>
           </div>
           <div className="px-title">Seraph</div>
           <div className="px-row-gap">
-            <PixelBadge tone={stateBadgeTone(companionState)}>
-              {COMPANION_STATE_LABELS[companionState]}
-            </PixelBadge>
-            <PixelRmsMeter rms={snapshot.voiceRms} active={isVoiceActive} />
+            {companionState === CompanionState.Alert ? (
+              <button
+                type="button"
+                className="px-badge-btn"
+                title={snapshot.voiceError || "Inspect what needs attention"}
+                onClick={() => {
+                  if (!snapshot.runtimeStatus.ready && onOpenArmory && !snapshot.voiceError) {
+                    onOpenArmory();
+                    return;
+                  }
+                  errorBoxRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+                }}
+              >
+                <PixelBadge tone={stateBadgeTone(companionState)}>
+                  {COMPANION_STATE_LABELS[companionState]}
+                </PixelBadge>
+              </button>
+            ) : (
+              <PixelBadge tone={stateBadgeTone(companionState)}>
+                {COMPANION_STATE_LABELS[companionState]}
+              </PixelBadge>
+            )}
+            {isVoiceActive ? <PixelRmsMeter rms={snapshot.voiceRms} active /> : null}
           </div>
-          <PixelBadge tone={snapshot.runtimeStatus.ready ? BadgeTone.Ready : BadgeTone.NeedsYou}>
-            {snapshot.runtimeStatus.label}
-          </PixelBadge>
+          {!snapshot.runtimeStatus.ready && onOpenArmory ? (
+            <button
+              type="button"
+              className="px-badge-btn"
+              title="Open Armory to sign in or configure backend host"
+              onClick={onOpenArmory}
+            >
+              <PixelBadge tone={BadgeTone.NeedsYou}>
+                {snapshot.runtimeStatus.label}
+              </PixelBadge>
+            </button>
+          ) : (
+            <PixelBadge tone={snapshot.runtimeStatus.ready ? BadgeTone.Ready : BadgeTone.NeedsYou}>
+              {snapshot.runtimeStatus.label}
+            </PixelBadge>
+          )}
           {snapshot.runtimeStatus.detail ? (
             <div className="px-muted">{snapshot.runtimeStatus.detail}</div>
           ) : null}
-          <PixelBadge tone={snapshot.connected ? BadgeTone.Ready : BadgeTone.Off}>
-            {snapshot.connected ? "WS Connected" : "WS Offline"}
-          </PixelBadge>
+          {showSignInCard ? (
+            <form
+              onSubmit={(e) => void handleInlineSignIn(e)}
+              className="px-list-item"
+              data-testid="sanctum-inline-login"
+              style={{ width: "100%", boxSizing: "border-box", textAlign: "left" }}
+            >
+              <div className="px-muted">
+                Sign in with your Seraph host Operator Password to unlock chat &amp; voice.
+              </div>
+              {inlineAuthMessage ? (
+                <div className="px-muted" style={{ color: "var(--px-bad)" }}>{inlineAuthMessage}</div>
+              ) : null}
+              <div className="px-composer-row">
+                <input
+                  type="password"
+                  className="px-input"
+                  aria-label="Sanctum Operator Password"
+                  placeholder="Operator password..."
+                  value={inlinePassword}
+                  onChange={(e) => setInlinePassword(e.target.value)}
+                />
+                <PixelButton
+                  type="submit"
+                  variant={ButtonVariant.Primary}
+                  disabled={!inlinePassword || inlineAuthBusy}
+                >
+                  <span>{inlineAuthBusy ? "Signing In..." : "Sign In"}</span>
+                </PixelButton>
+              </div>
+              {onOpenArmory ? (
+                <div className="px-row-gap">
+                  <PixelButton variant={ButtonVariant.Ghost} onClick={onOpenArmory}>
+                    <span>Host Settings</span>
+                  </PixelButton>
+                </div>
+              ) : null}
+            </form>
+          ) : !snapshot.connected || !snapshot.runtimeStatus.ready ? (
+            <div className="px-row-gap">
+              <PixelButton
+                variant={ButtonVariant.Secondary}
+                disabled={retryingConnection}
+                onClick={() => void handleRetryConnection()}
+              >
+                <PixelIcon name={PixelIconName.Refresh} />
+                <span>{retryingConnection ? "Checking..." : "Retry Connection"}</span>
+              </PixelButton>
+              {onOpenArmory ? (
+                <PixelButton variant={ButtonVariant.Ghost} onClick={onOpenArmory}>
+                  <span>Host Settings</span>
+                </PixelButton>
+              ) : null}
+            </div>
+          ) : null}
+          {snapshot.voiceError ? (
+            <div
+              ref={(el) => { errorBoxRef.current = el; }}
+              className="px-list-item"
+              data-testid="sanctum-voice-error"
+              style={{ borderColor: "var(--px-bad)", width: "100%", boxSizing: "border-box", textAlign: "left" }}
+            >
+              <div className="px-row-between">
+                <strong style={{ color: "var(--px-bad)" }}>Needs Attention</strong>
+                <div className="px-row-gap">
+                  <PixelButton
+                    variant={ButtonVariant.Primary}
+                    onClick={() => {
+                      bridge.clearVoiceError?.();
+                      void bridge.startVoiceInput();
+                    }}
+                  >
+                    <span>Try Again</span>
+                  </PixelButton>
+                  <PixelButton
+                    variant={ButtonVariant.Ghost}
+                    onClick={() => {
+                      if (bridge.clearVoiceError) bridge.clearVoiceError();
+                      else void bridge.bargeIn();
+                    }}
+                  >
+                    <span>Dismiss</span>
+                  </PixelButton>
+                </div>
+              </div>
+              <div className="px-muted">{snapshot.voiceError}</div>
+            </div>
+          ) : null}
         </PixelFrame>
 
         <PixelFrame className="px-card">

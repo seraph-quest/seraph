@@ -1,9 +1,12 @@
 import { useEffect, useState } from "react";
-import { PIXEL_SPRITE_FRAMES } from "../../assets";
+import { PIXEL_SPRITE_FRAMES, PIXEL_WALK_FRAMES } from "../../assets";
 import { CompanionState } from "../../types";
+
+export type CompanionActivity = "stand" | "walk_left" | "walk_right";
 
 export interface AnimatedPixelSeraphProps {
   state: CompanionState;
+  activity?: CompanionActivity;
   rms?: number;
   size?: 48 | 56 | 64 | 96 | 128;
   label?: string;
@@ -11,12 +14,14 @@ export interface AnimatedPixelSeraphProps {
 }
 
 const STATE_FRAME_INTERVAL_MS: Record<CompanionState, number> = {
-  [CompanionState.Idle]: 420,
+  [CompanionState.Idle]: 520,
   [CompanionState.Listening]: 180,
   [CompanionState.Thinking]: 220,
   [CompanionState.Speaking]: 170,
   [CompanionState.Alert]: 260,
 };
+
+const WALK_FRAME_INTERVAL_MS = 170;
 
 const ORBIT_COORDS: ReadonlyArray<readonly [number, number]> = [
   [32, 2],
@@ -57,6 +62,7 @@ function PixelStar({ x, y, fill }: { x: number; y: number; fill: string }) {
 
 export function AnimatedPixelSeraph({
   state,
+  activity = "stand",
   rms = 0,
   size = 64,
   label = "Seraph companion",
@@ -64,19 +70,28 @@ export function AnimatedPixelSeraph({
 }: AnimatedPixelSeraphProps) {
   const reducedMotion = useReducedMotion();
   const [frame, setFrame] = useState(0);
-  const frames = PIXEL_SPRITE_FRAMES[state];
+  const isWalking =
+    !reducedMotion
+    && state === CompanionState.Idle
+    && (activity === "walk_left" || activity === "walk_right");
+  const frames: ReadonlyArray<string> = isWalking
+    ? activity === "walk_right"
+      ? PIXEL_WALK_FRAMES.right
+      : PIXEL_WALK_FRAMES.left
+    : PIXEL_SPRITE_FRAMES[state];
 
   useEffect(() => {
     setFrame(0);
     if (reducedMotion || typeof window === "undefined") {
       return;
     }
-    const frameCount = PIXEL_SPRITE_FRAMES[state].length;
+    const frameCount = frames.length;
+    const intervalMs = isWalking ? WALK_FRAME_INTERVAL_MS : STATE_FRAME_INTERVAL_MS[state];
     const timer = window.setInterval(() => {
       setFrame((prev) => (prev + 1) % frameCount);
-    }, STATE_FRAME_INTERVAL_MS[state]);
+    }, intervalMs);
     return () => window.clearInterval(timer);
-  }, [reducedMotion, state]);
+  }, [frames.length, isWalking, reducedMotion, state]);
 
   const clampedRms = Number.isFinite(rms) ? Math.min(1, Math.max(0, rms)) : 0;
   const activeFrameIndex = reducedMotion ? 0 : frame % frames.length;
@@ -94,8 +109,9 @@ export function AnimatedPixelSeraph({
       data-pixel-frame={activeFrameIndex}
       data-frame-count={frames.length}
       data-pixel-state={state}
+      data-pixel-activity={isWalking ? activity : "stand"}
       className={`px-sprite px-pixel-seraph px-pixel-seraph--${state} ${className}`.trim()}
-      style={{ width: `${size}px`, height: `${size}px` }}
+      style={{ position: "relative", zIndex: 1, width: `${size}px`, height: `${size}px` }}
     >
       {/* Multi-frame 16-bit SNES/GBA pixel-art living Seraph Guardian animation */}
       <image
@@ -107,6 +123,26 @@ export function AnimatedPixelSeraph({
         preserveAspectRatio="xMidYMid meet"
         style={{ imageRendering: "pixelated" }}
       />
+
+      {/* Trailing pixel stardust motes while walking left or right */}
+      {isWalking && (
+        <g>
+          <rect
+            x={activity === "walk_right" ? 7 - (frame % 2) * 2 : 55 + (frame % 2) * 2}
+            y={50 - (frame % 2) * 2}
+            width="2"
+            height="2"
+            fill="#fde047"
+          />
+          <rect
+            x={activity === "walk_right" ? 11 - (frame % 2) : 51 + (frame % 2)}
+            y={46 + (frame % 2)}
+            width="1"
+            height="1"
+            fill="#7dd3fc"
+          />
+        </g>
+      )}
 
       {/* Crisp pixel ambient sparks anchored in outer halo (zero whole-body shaking/bobbing) */}
       {state === CompanionState.Listening && (

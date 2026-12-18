@@ -109,22 +109,38 @@ export function FloatingHudView({ bridge, snapshot }: FloatingHudViewProps) {
       ? "Barge In"
       : "Push to Talk";
 
+  const handleDismissError = () => {
+    if (activeError) {
+      setDismissedErrorText(activeError);
+    }
+    setLocalError(null);
+    bridge.clearVoiceError?.();
+  };
+
   return (
     <div className="px-hud-shell" data-testid="floating-hud-view">
       <div className="px-hud-stack px-hud-pop">
-        {/* Perched Utter-inspired radiant Fantasy RPG medallion + animated pixel sprite */}
-        <button
-          type="button"
-          className={`px-hud-emblem px-hud-emblem--${companionState}`}
-          aria-label={voiceAriaLabel}
-          aria-pressed={isVoiceCapturing}
-          onClick={() => void handleVoiceToggle()}
-        >
-          <span className="px-hud-emblem-halo" aria-hidden="true" />
-          <span className="px-hud-emblem-sprite">
-            <CompanionPortrait state={companionState} rms={snapshot.voiceRms} size={64} />
-          </span>
-        </button>
+        {/* Perched Utter-inspired radiant Fantasy RPG stage + walking companion sprite */}
+        <div className="px-hud-stage">
+          <button
+            type="button"
+            className={`px-hud-emblem px-hud-emblem--${companionState}`}
+            aria-label={voiceAriaLabel}
+            aria-pressed={isVoiceCapturing}
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => void handleVoiceToggle()}
+          >
+            <span className="px-hud-emblem-sprite">
+              <CompanionPortrait
+                state={companionState}
+                rms={snapshot.voiceRms}
+                size={64}
+                walkRangePx={56}
+                showHalo
+              />
+            </span>
+          </button>
+        </div>
 
         {/* Centered Fantasy RPG medallion pill directly below the perched emblem */}
         <div className={`px-hud-pill px-hud-pill--${companionState}`}>
@@ -222,14 +238,24 @@ export function FloatingHudView({ bridge, snapshot }: FloatingHudViewProps) {
         {visibleError ? (
           <div className="px-hud-bubble px-hud-bubble--error" role="alert">
             <div className="px-hud-bubble-text">{visibleError}</div>
-            <button
-              type="button"
-              className="px-hud-mini-btn"
-              aria-label="Dismiss error"
-              onClick={() => setDismissedErrorText(visibleError)}
-            >
-              <PixelIcon name={PixelIconName.Close} size={16} />
-            </button>
+            <div className="px-row-gap">
+              {bridge.expandToConsole && /(401|403|sign in|connection refused|microphone|speech)/i.test(visibleError) ? (
+                <PixelButton
+                  variant={ButtonVariant.Ghost}
+                  onClick={() => void bridge.expandToConsole?.()}
+                >
+                  <span>Open Console</span>
+                </PixelButton>
+              ) : null}
+              <button
+                type="button"
+                className="px-hud-mini-btn"
+                aria-label="Dismiss error"
+                onClick={handleDismissError}
+              >
+                <PixelIcon name={PixelIconName.Close} size={16} />
+              </button>
+            </div>
           </div>
         ) : null}
 

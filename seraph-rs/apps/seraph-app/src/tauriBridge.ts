@@ -112,9 +112,9 @@ export function createTauriHostBridge(): {
     messages: [],
     sessions: [],
     sessionId: null,
-    connected: true,
+    connected: false,
     busy: false,
-    runtimeStatus: { ready: true, label: "Native Bridge" },
+    runtimeStatus: { ready: false, label: "Connecting..." },
     theme: initialTheme,
     speakEnabled: true,
     voiceState: CompanionState.Idle,
@@ -232,10 +232,13 @@ export function createTauriHostBridge(): {
       if (!resp.ok) {
         const authRequired = resp.status === 401 || resp.status === 403;
         updateState({
-          connected: authRequired,
+          connected: false,
           runtimeStatus: {
             ready: false,
             label: authRequired ? "Sign In Needed" : `Backend ${resp.status}`,
+            detail: authRequired
+              ? "Open Armory and enter your Operator Password to sign in."
+              : undefined,
           },
         });
         return;
@@ -456,8 +459,14 @@ export function createTauriHostBridge(): {
     },
     bargeIn: async () => {
       streamingId = null;
-      updateState({ busy: false, voiceState: CompanionState.Idle, partialTranscript: "" });
+      updateState({ busy: false, voiceState: CompanionState.Idle, partialTranscript: "", voiceError: null });
       await invoke("voice_barge_in");
+    },
+    clearVoiceError: () => {
+      updateState({
+        voiceError: null,
+        voiceState: state.voiceState === CompanionState.Alert ? CompanionState.Idle : state.voiceState,
+      });
     },
     setSpeakEnabled: async (enabled: boolean) => {
       updateState({ speakEnabled: enabled });

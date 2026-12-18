@@ -52,6 +52,7 @@ export interface SeraphHostBridge {
   startVoiceInput: () => Promise<void>;
   stopVoiceInput: () => Promise<void>;
   bargeIn: () => Promise<void>;
+  clearVoiceError?: () => void;
   setSpeakEnabled: (enabled: boolean) => Promise<void>;
   onVoiceEvent?: (listener: (event: VoiceEventPayload) => void) => () => void;
   onNavigateView?: (listener: (view: RpgView) => void) => () => void;

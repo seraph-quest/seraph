@@ -216,6 +216,24 @@
   color: var(--px-ink-3);
 }
 
+.px-badge-btn {
+  display: inline-flex;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+}
+
+.px-badge-btn:hover .px-badge {
+  filter: brightness(1.06);
+  box-shadow: 2px 2px 0 var(--px-shadow);
+}
+
+.px-badge-btn:focus-visible {
+  outline: 2px solid var(--px-accent);
+  outline-offset: 2px;
+}
+
 /* Frame-by-frame sprite animation lives inside AnimatedPixelSeraph; avoid static image jitter. */
 .px-portrait-motion--idle,
 .px-portrait-motion--listening,
@@ -289,22 +307,59 @@ html.px-hud-document #root {
   animation: px-hud-pop 150ms cubic-bezier(0.18, 0.9, 0.3, 1.05) both;
 }
 
+.px-hud-stage {
+  position: relative;
+  z-index: 2;
+  width: 100%;
+  max-width: 240px;
+  height: 82px;
+  margin-bottom: -10px;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  pointer-events: none;
+}
+
+.px-ground-shadow {
+  position: absolute;
+  bottom: 2px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 50%;
+  height: 8px;
+  border-radius: 9999px;
+  background: radial-gradient(ellipse, rgba(16, 12, 28, 0.44) 0%, transparent 72%);
+  pointer-events: none;
+}
+
 .px-hud-emblem {
   position: relative;
   z-index: 2;
-  margin-bottom: -10px;
   width: 82px;
   height: 82px;
   padding: 0;
   border: 0;
+  border-radius: 9999px;
   background: transparent;
+  outline: none;
+  -webkit-tap-highlight-color: transparent;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   cursor: pointer;
+  pointer-events: auto;
 }
 
-.px-hud-emblem:focus-visible,
+.px-hud-emblem:focus {
+  outline: none;
+}
+
+.px-hud-emblem:focus-visible .px-hud-emblem-halo {
+  transform: scale(1.1);
+  filter: brightness(1.22);
+  box-shadow: 0 0 0 2px var(--px-gold-fill);
+}
+
 .px-hud-mini-btn:focus-visible,
 .px-hud-stop-orb:focus-visible {
   outline: 2px solid var(--px-accent);
@@ -313,7 +368,9 @@ html.px-hud-document #root {
 
 .px-hud-emblem-halo {
   position: absolute;
-  inset: 0;
+  inset: -9px;
+  z-index: 0;
+  pointer-events: none;
   border-radius: 9999px;
   background: radial-gradient(circle, rgba(240, 180, 41, 0.36) 0%, rgba(56, 189, 248, 0.28) 40%, rgba(45, 212, 160, 0.08) 60%, transparent 72%);
   animation: px-emblem-pulse 2.2s ease-in-out infinite;
@@ -481,8 +538,13 @@ html.px-hud-document #root {
   background-color: var(--px-gold-fill);
 }
 
+.px-waveform--idle .px-waveform-bar {
+  opacity: 0.42;
+}
+
 .px-waveform--alert .px-waveform-bar {
   background-color: var(--px-coral-bright);
+  opacity: 0.55;
 }
 
 .px-hud-cursor {

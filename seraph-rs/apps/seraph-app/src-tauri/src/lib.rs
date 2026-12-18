@@ -4,12 +4,12 @@ pub mod platform_macos;
 pub mod state;
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
-use crate::state::AppState;
+use crate::state::{AppState, barge_in_active_voice_turn};
 
 pub fn run() {
     let app_state = Arc::new(AppState::load_or_default());
+    let exit_state = Arc::clone(&app_state);
 
     let builder = tauri::Builder::default();
     #[cfg(not(target_os = "macos"))]
@@ -20,15 +20,11 @@ pub fn run() {
         .setup(move |app| {
             let handle = app.handle().clone();
             let state_clone = Arc::clone(&app_state);
-            let (hotkey, vocab, edge_enabled) = tauri::async_runtime::block_on(async {
+            let (hotkey, vocab) = tauri::async_runtime::block_on(async {
                 let cfg = state_clone.config.read().await.clone();
                 let vocab = state_clone.vocabulary.read().await.clone();
-                (cfg.hotkey, vocab, cfg.edge_daemon_enabled)
+                (cfg.hotkey, vocab)
             });
-
-            if edge_enabled {
-                state_clone.edge_daemon_running.store(true, Ordering::Relaxed);
-            }
 
             #[cfg(target_os = "macos")]
             platform_macos::init_macos_bridge(&handle, state_clone, &hotkey, &vocab);
@@ -42,6 +38,7 @@ pub fn run() {
             commands::get_desktop_status,
             commands::get_desktop_config,
             commands::save_desktop_config,
+            commands::desktop_login,
             commands::toggle_hud,
             commands::hide_hud,
             commands::expand_to_console,
@@ -59,10 +56,21 @@ pub fn run() {
         ])
         .build(tauri::generate_context!())
         .expect("error while building Seraph desktop app")
-        .run(|_app, event| {
+        .run(move |_app, event| {
             if let tauri::RunEvent::Exit = event {
                 #[cfg(target_os = "macos")]
                 platform_macos::shutdown_macos_bridge();
+                #[cfg(not(target_os = "macos"))]
+                platform_linux::barge_in_audio();
+
+                let shutdown_state = Arc::clone(&exit_state);
+                tauri::async_runtime::block_on(async move {
+                    barge_in_active_voice_turn(&shutdown_state).await;
+                    let bridge = shutdown_state.mcp_bridge_task.lock().await.take();
+                    if let Some(handle) = bridge {
+                        handle.stop().await;
+                    }
+                });
             }
         });
 }

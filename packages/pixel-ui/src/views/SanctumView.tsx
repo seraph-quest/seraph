@@ -55,6 +55,7 @@ export function SanctumView({ bridge, snapshot }: SanctumViewProps) {
   const [approvals, setApprovals] = useState<PendingApprovalItem[]>([]);
   const [approvalBusyId, setApprovalBusyId] = useState<string | null>(null);
   const [approvalError, setApprovalError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   const companionState = useMemo(() => deriveCompanionState(snapshot), [snapshot]);
   const isVoiceCapturing = snapshot.voiceState === CompanionState.Listening;
@@ -98,7 +99,16 @@ export function SanctumView({ bridge, snapshot }: SanctumViewProps) {
         setApprovalError(`Approval ${decision} failed (${resp.status}).`);
         return;
       }
+      const payload = (await resp.json().catch(() => null)) as { resume_message?: unknown } | null;
       await loadApprovals();
+      if (
+        decision === "approve"
+        && payload
+        && typeof payload.resume_message === "string"
+        && payload.resume_message.trim()
+      ) {
+        await bridge.sendMessage(payload.resume_message);
+      }
     } catch {
       setApprovalError(`Approval ${decision} failed due to a network error.`);
     } finally {
@@ -111,19 +121,29 @@ export function SanctumView({ bridge, snapshot }: SanctumViewProps) {
     const trimmed = draft.trim();
     if (!trimmed) return;
     setDraft("");
-    await bridge.sendMessage(trimmed);
+    setActionError(null);
+    try {
+      await bridge.sendMessage(trimmed);
+    } catch {
+      setActionError("Could not send message.");
+    }
   };
 
   const handleVoiceToggle = async () => {
-    if (isVoiceCapturing) {
-      await bridge.stopVoiceInput();
-      return;
+    setActionError(null);
+    try {
+      if (isVoiceCapturing) {
+        await bridge.stopVoiceInput();
+        return;
+      }
+      if (isVoiceActive) {
+        await bridge.bargeIn();
+        return;
+      }
+      await bridge.startVoiceInput();
+    } catch {
+      setActionError("Voice control failed.");
     }
-    if (isVoiceActive) {
-      await bridge.bargeIn();
-      return;
-    }
-    await bridge.startVoiceInput();
   };
 
   return (
@@ -207,14 +227,24 @@ export function SanctumView({ bridge, snapshot }: SanctumViewProps) {
                   </div>
                   {item.summary ? <div className="px-muted">{item.summary}</div> : null}
                   <div className="px-row-gap">
-                    <PixelButton
-                      variant={ButtonVariant.Primary}
-                      disabled={approvalBusyId === item.id}
-                      onClick={() => void handleApprovalDecision(item.id, "approve")}
-                    >
-                      <PixelIcon name={PixelIconName.Check} />
-                      <span>Approve</span>
-                    </PixelButton>
+                    {item.tool_name === "connector.send" || item.tool_name === "browser.forgejo-forms.v1" ? (
+                      <PixelButton
+                        variant={ButtonVariant.Primary}
+                        onClick={() => bridge.openSettings?.(item.tool_name === "connector.send" ? "connectors" : "integrations")}
+                      >
+                        <PixelIcon name={PixelIconName.Settings} />
+                        <span>Review in Settings</span>
+                      </PixelButton>
+                    ) : (
+                      <PixelButton
+                        variant={ButtonVariant.Primary}
+                        disabled={approvalBusyId === item.id}
+                        onClick={() => void handleApprovalDecision(item.id, "approve")}
+                      >
+                        <PixelIcon name={PixelIconName.Check} />
+                        <span>Approve</span>
+                      </PixelButton>
+                    )}
                     <PixelButton
                       variant={ButtonVariant.Danger}
                       disabled={approvalBusyId === item.id}
@@ -296,9 +326,9 @@ export function SanctumView({ bridge, snapshot }: SanctumViewProps) {
               Hearing: {snapshot.partialTranscript}
             </div>
           ) : null}
-          {snapshot.voiceError ? (
+          {snapshot.voiceError || actionError ? (
             <div className="px-muted" role="alert">
-              {snapshot.voiceError}
+              {snapshot.voiceError || actionError}
             </div>
           ) : null}
           <form onSubmit={(e) => void handleSubmit(e)} className="px-composer-row">

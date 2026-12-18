@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { DEFAULT_EDGE_STATUS, type SeraphHostBridge } from "../runtime/hostBridge";
 import {
   BadgeTone,
@@ -21,12 +21,40 @@ export interface ArmoryViewProps {
   currentTheme: ThemeMode;
 }
 
+interface NormalizedPluginEntry {
+  name: string;
+  location?: string;
+  enabled: boolean;
+}
+
+function normalizeYamlPlugins(status: PluginsConfigStatus | null): NormalizedPluginEntry[] {
+  const cfg = status?.config;
+  if (!cfg) return [];
+  if (cfg.mcp_servers && typeof cfg.mcp_servers === "object") {
+    return Object.entries(cfg.mcp_servers).map(([name, entry]) => ({
+      name,
+      location: entry.location ?? (entry.command ? "edge/stdio" : entry.url ? "http" : undefined),
+      enabled: entry.enabled !== false,
+    }));
+  }
+  if (Array.isArray(cfg.plugins)) {
+    return cfg.plugins.map((plugin) => ({
+      name: plugin.name,
+      location: plugin.location,
+      enabled: plugin.enabled !== false,
+    }));
+  }
+  return [];
+}
+
 export function ArmoryView({ bridge, currentTheme }: ArmoryViewProps) {
   const [servers, setServers] = useState<Record<string, McpServerStatus>>({});
   const [pluginsConfig, setPluginsConfig] = useState<PluginsConfigStatus | null>(null);
   const [skills, setSkills] = useState<SkillSummary[]>([]);
   const [edgeStatus, setEdgeStatus] = useState<EdgeRuntimeStatus>(DEFAULT_EDGE_STATUS);
   const [vocabText, setVocabText] = useState("");
+  const [vocabReplacements, setVocabReplacements] = useState<Record<string, string>>({});
+  const [loginPassword, setLoginPassword] = useState("");
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
   const loadArmory = useCallback(async () => {
@@ -57,6 +85,7 @@ export function ArmoryView({ bridge, currentTheme }: ArmoryViewProps) {
       if (bridge.getVocabulary) {
         const vocab: VocabularyConfig = await bridge.getVocabulary();
         setVocabText(vocab.terms.join("\n"));
+        setVocabReplacements(vocab.replacements ?? {});
       }
     } catch {
       setStatusMessage("Failed to load Armory status.");
@@ -69,37 +98,84 @@ export function ArmoryView({ bridge, currentTheme }: ArmoryViewProps) {
 
   const handleReloadMcp = async () => {
     setStatusMessage(null);
-    const resp = await bridge.apiFetch("/api/mcp/reload", { method: "POST" });
-    setStatusMessage(resp.ok ? "Reloaded seraph-mcp-host." : `MCP reload failed (${resp.status}).`);
-    await loadArmory();
+    try {
+      const resp = await bridge.apiFetch("/api/mcp/reload", { method: "POST" });
+      setStatusMessage(resp.ok ? "Reloaded seraph-mcp-host." : `MCP reload failed (${resp.status}).`);
+      await loadArmory();
+    } catch {
+      setStatusMessage("MCP reload failed due to a network error.");
+    }
   };
 
   const handleReloadSkills = async () => {
     setStatusMessage(null);
-    const resp = await bridge.apiFetch("/api/skills/reload", { method: "POST" });
-    setStatusMessage(resp.ok ? "Skills reloaded." : `Skill reload failed (${resp.status}).`);
-    await loadArmory();
+    try {
+      const resp = await bridge.apiFetch("/api/skills/reload", { method: "POST" });
+      setStatusMessage(resp.ok ? "Skills reloaded." : `Skill reload failed (${resp.status}).`);
+      await loadArmory();
+    } catch {
+      setStatusMessage("Skill reload failed due to a network error.");
+    }
   };
 
   const handleSaveVocabulary = async () => {
     if (!bridge.saveVocabulary) return;
+    setStatusMessage(null);
     const terms = vocabText
       .split(/\r?\n/)
       .map((line) => line.trim())
       .filter(Boolean);
-    await bridge.saveVocabulary({ terms, replacements: {} });
-    setStatusMessage(`Saved ${terms.length} vocabulary term(s).`);
+    try {
+      await bridge.saveVocabulary({ terms, replacements: vocabReplacements });
+      setStatusMessage(`Saved ${terms.length} vocabulary term(s).`);
+    } catch {
+      setStatusMessage("Failed to save vocabulary.json.");
+    }
   };
 
   const handleSttModeChange = async (mode: SttBackendMode) => {
     if (!bridge.updateHudConfig) return;
-    const updated = await bridge.updateHudConfig({ sttMode: mode });
-    setEdgeStatus(updated);
-    setStatusMessage(`STT mode updated to ${mode}.`);
+    setStatusMessage(null);
+    try {
+      const updated = await bridge.updateHudConfig({ sttMode: mode });
+      setEdgeStatus(updated);
+      setStatusMessage(`STT mode updated to ${mode}.`);
+    } catch {
+      setStatusMessage("Failed to update speech recognition mode.");
+    }
+  };
+
+  const handleRestartEdgeBridge = async () => {
+    if (!bridge.reloadEdgeMcpBridge) return;
+    setStatusMessage(null);
+    try {
+      await bridge.reloadEdgeMcpBridge();
+      await loadArmory();
+      setStatusMessage("Restarted local edge MCP bridge.");
+    } catch {
+      setStatusMessage("Failed to restart edge MCP bridge.");
+    }
+  };
+
+  const handleDesktopLogin = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!bridge.desktopLogin || !loginPassword) return;
+    setStatusMessage(null);
+    try {
+      const ok = await bridge.desktopLogin(loginPassword);
+      setLoginPassword("");
+      setStatusMessage(ok ? "Signed in to Seraph backend." : "Invalid operator password.");
+      if (ok) {
+        await bridge.refreshRuntimeStatus();
+        await loadArmory();
+      }
+    } catch {
+      setStatusMessage("Operator sign-in failed.");
+    }
   };
 
   const serverEntries = Object.entries(servers);
-  const yamlPlugins = pluginsConfig?.config?.plugins ?? [];
+  const yamlPlugins = normalizeYamlPlugins(pluginsConfig);
 
   return (
     <div className="px-panel-grid" data-testid="armory-view">
@@ -124,16 +200,16 @@ export function ArmoryView({ bridge, currentTheme }: ArmoryViewProps) {
         <div className="px-row-gap">
           <span className="px-label">Theme:</span>
           <PixelButton
-            variant={currentTheme === ThemeMode.Night ? ButtonVariant.Primary : ButtonVariant.Ghost}
-            onClick={() => bridge.setTheme(ThemeMode.Night)}
-          >
-            <span>Night</span>
-          </PixelButton>
-          <PixelButton
             variant={currentTheme === ThemeMode.Paper ? ButtonVariant.Primary : ButtonVariant.Ghost}
             onClick={() => bridge.setTheme(ThemeMode.Paper)}
           >
-            <span>Paper</span>
+            <span>Sunlit</span>
+          </PixelButton>
+          <PixelButton
+            variant={currentTheme === ThemeMode.Night ? ButtonVariant.Primary : ButtonVariant.Ghost}
+            onClick={() => bridge.setTheme(ThemeMode.Night)}
+          >
+            <span>Starlight</span>
           </PixelButton>
           <PixelButton
             variant={currentTheme === ThemeMode.System ? ButtonVariant.Primary : ButtonVariant.Ghost}
@@ -154,8 +230,8 @@ export function ArmoryView({ bridge, currentTheme }: ArmoryViewProps) {
                   <strong>{plugin.name}</strong>
                   <div className="px-row-gap">
                     {plugin.location ? <PixelBadge tone={BadgeTone.Working}>{plugin.location}</PixelBadge> : null}
-                    <PixelBadge tone={plugin.enabled === false ? BadgeTone.Off : BadgeTone.Ready}>
-                      {plugin.enabled === false ? "Disabled" : "Enabled"}
+                    <PixelBadge tone={plugin.enabled ? BadgeTone.Ready : BadgeTone.Off}>
+                      {plugin.enabled ? "Enabled" : "Disabled"}
                     </PixelBadge>
                   </div>
                 </div>
@@ -221,6 +297,21 @@ export function ArmoryView({ bridge, currentTheme }: ArmoryViewProps) {
                 Hotkey: <strong>{edgeStatus.hotkey}</strong>
                 {edgeStatus.lastHudPopMs !== null ? ` · Last HUD pop: ${edgeStatus.lastHudPopMs.toFixed(1)}ms` : ""}
               </div>
+              {bridge.desktopLogin ? (
+                <form onSubmit={(e) => void handleDesktopLogin(e)} className="px-composer-row">
+                  <input
+                    type="password"
+                    className="px-input"
+                    aria-label="Operator Password"
+                    placeholder="Operator password (HTTPS host)..."
+                    value={loginPassword}
+                    onChange={(e) => setLoginPassword(e.target.value)}
+                  />
+                  <PixelButton type="submit" variant={ButtonVariant.Secondary} disabled={!loginPassword}>
+                    <span>Sign In</span>
+                  </PixelButton>
+                </form>
+              ) : null}
               <label className="px-label" htmlFor="px-stt-select">
                 Speech Recognition Engine
               </label>
@@ -251,7 +342,7 @@ export function ArmoryView({ bridge, currentTheme }: ArmoryViewProps) {
                       <span>Save Vocabulary</span>
                     </PixelButton>
                     {bridge.reloadEdgeMcpBridge ? (
-                      <PixelButton variant={ButtonVariant.Secondary} onClick={() => void bridge.reloadEdgeMcpBridge?.()}>
+                      <PixelButton variant={ButtonVariant.Secondary} onClick={() => void handleRestartEdgeBridge()}>
                         <span>Restart Edge MCP Bridge</span>
                       </PixelButton>
                     ) : null}

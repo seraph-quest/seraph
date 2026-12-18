@@ -14,6 +14,7 @@ private final class AudioSpeechBridge {
 
     private let lock = NSLock()
     private let audioQueue = DispatchQueue(label: "quest.seraph.desktop.audio")
+    private let transcribeQueue = DispatchQueue(label: "quest.seraph.desktop.transcribe", qos: .userInitiated)
 
     var rmsCallback: SeraphRmsCallback?
     var transcriptCallback: SeraphTranscriptCallback?
@@ -31,6 +32,8 @@ private final class AudioSpeechBridge {
     private var activeSttMode: String = "whisperkit_ane"
     private var lastRmsDispatch: CFAbsoluteTime = 0
     private var isCapturing = false
+    private var awaitingSpeechFinal = false
+    private var didEmitFinalTranscript = false
 
     private var playbackEngine: AVAudioEngine?
     private var playerNode: AVAudioPlayerNode?
@@ -82,6 +85,15 @@ private final class AudioSpeechBridge {
         return rec.isAvailable
     }
 
+    func requestPermissionsIfNeeded(wantSpeech: Bool) {
+        if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
+            AVCaptureDevice.requestAccess(for: .audio) { _ in }
+        }
+        if wantSpeech && SFSpeechRecognizer.authorizationStatus() == .notDetermined {
+            SFSpeechRecognizer.requestAuthorization { _ in }
+        }
+    }
+
     private func emitError(_ message: String) {
         lock.lock()
         let cb = errorCallback
@@ -102,11 +114,12 @@ private final class AudioSpeechBridge {
 
     private func emitRms(_ rms: Float) {
         let now = CFAbsoluteTimeGetCurrent()
+        lock.lock()
         if now - lastRmsDispatch < 0.032 {
+            lock.unlock()
             return
         }
         lastRmsDispatch = now
-        lock.lock()
         let cb = rmsCallback
         lock.unlock()
         cb?(min(1.0, max(0.0, rms)))
@@ -115,6 +128,20 @@ private final class AudioSpeechBridge {
     func startCapture(sttMode: String) -> Bool {
         bargeIn()
         stopCaptureInternal(emitResult: false)
+
+        let wantSpeech = sttMode == "apple_speech_on_device"
+            || (sttMode == "whisperkit_ane" && whisperkitBinaryPath() == nil)
+        requestPermissionsIfNeeded(wantSpeech: wantSpeech)
+
+        let micStatus = AVCaptureDevice.authorizationStatus(for: .audio)
+        if micStatus == .denied || micStatus == .restricted {
+            emitError("Microphone access denied. Enable microphone permission in System Settings.")
+            return false
+        }
+        if micStatus == .notDetermined {
+            emitError("Microphone permission requested — approve access in the prompt and try again.")
+            return false
+        }
 
         let engine = AVAudioEngine()
         let inputNode = engine.inputNode
@@ -128,11 +155,13 @@ private final class AudioSpeechBridge {
         activeSttMode = sttMode
         capturedSamples.removeAll(keepingCapacity: true)
         captureSampleRate = format.sampleRate
+        awaitingSpeechFinal = false
+        didEmitFinalTranscript = false
         let vocab = vocabularyTerms
         lock.unlock()
 
         var useAppleSpeech = false
-        if sttMode == "apple_speech_on_device" || (sttMode == "whisperkit_ane" && whisperkitBinaryPath() == nil) {
+        if wantSpeech {
             if SFSpeechRecognizer.authorizationStatus() == .authorized,
                let rec = SFSpeechRecognizer(locale: Locale(identifier: "en-US")),
                rec.isAvailable {
@@ -147,14 +176,21 @@ private final class AudioSpeechBridge {
                     guard let self = self else { return }
                     if let result = result {
                         let text = result.bestTranscription.formattedString
+                        if result.isFinal {
+                            self.lock.lock()
+                            self.awaitingSpeechFinal = false
+                            self.didEmitFinalTranscript = true
+                            self.lock.unlock()
+                        }
                         self.emitTranscript(text, isFinal: result.isFinal)
                     }
                     if let error = error {
                         self.lock.lock()
-                        let capturing = self.isCapturing
+                        let shouldReport = (self.isCapturing || self.awaitingSpeechFinal) && !self.didEmitFinalTranscript
+                        self.awaitingSpeechFinal = false
                         self.lock.unlock()
-                        if capturing {
-                            self.emitError(error.localizedDescription)
+                        if shouldReport {
+                            self.emitError("Speech recognition error: \(error.localizedDescription)")
                         }
                     }
                 }
@@ -205,6 +241,13 @@ private final class AudioSpeechBridge {
         } catch {
             inputNode.removeTap(onBus: 0)
             engine.stop()
+            lock.lock()
+            recognitionRequest = nil
+            recognitionTask?.cancel()
+            recognitionTask = nil
+            speechRecognizer = nil
+            awaitingSpeechFinal = false
+            lock.unlock()
             emitError("Failed starting microphone: \(error.localizedDescription)")
             return false
         }
@@ -231,8 +274,13 @@ private final class AudioSpeechBridge {
 
         captureEngine = nil
         recognitionRequest = nil
-        recognitionTask = nil
-        speechRecognizer = nil
+        if !emitResult {
+            recognitionTask = nil
+            speechRecognizer = nil
+            awaitingSpeechFinal = false
+        } else if req != nil && !didEmitFinalTranscript {
+            awaitingSpeechFinal = true
+        }
         capturedSamples = []
         isCapturing = false
         lock.unlock()
@@ -252,7 +300,7 @@ private final class AudioSpeechBridge {
         if !samples.isEmpty {
             let wav = encodePcm16MonoWav(samples: samples, sampleRate: UInt32(rate))
             if mode == "whisperkit_ane", let binPath = whisperkitBinaryPath() {
-                audioQueue.async { [weak self] in
+                transcribeQueue.async { [weak self] in
                     if let transcript = self?.runWhisperKitCli(binPath: binPath, wavData: wav, terms: vocab),
                        !transcript.isEmpty {
                         self?.emitTranscript(transcript, isFinal: true)
@@ -263,6 +311,8 @@ private final class AudioSpeechBridge {
                 return
             }
             emitAudioReady(wav)
+        } else if req == nil {
+            emitError("No speech audio was captured.")
         }
     }
 
@@ -294,9 +344,10 @@ private final class AudioSpeechBridge {
             proc.standardOutput = stdout
             proc.standardError = FileHandle.nullDevice
             try proc.run()
+            // Drain stdout BEFORE waitUntilExit() to prevent pipe buffer deadlocks.
+            let data = stdout.fileHandleForReading.readDataToEndOfFile()
             proc.waitUntilExit()
             guard proc.terminationStatus == 0 else { return nil }
-            let data = stdout.fileHandleForReading.readDataToEndOfFile()
             return String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
         } catch {
             return nil
@@ -366,11 +417,15 @@ private final class AudioSpeechBridge {
                 self.playbackEngine = engine
                 self.playerNode = player
 
-                let gen = self.playbackGeneration
+                self.lock.lock()
                 self.scheduledChunks += 1
+                let gen = self.playbackGeneration
+                let cb = self.playbackCallback
+                self.lock.unlock()
+
                 if !player.isPlaying {
                     player.play()
-                    self.playbackCallback?(true)
+                    cb?(true)
                 }
 
                 if let floatData = buffer.floatChannelData?[0] {
@@ -381,11 +436,19 @@ private final class AudioSpeechBridge {
 
                 player.scheduleBuffer(buffer) { [weak self] in
                     self?.audioQueue.async {
-                        guard let self = self, gen == self.playbackGeneration else { return }
+                        guard let self = self else { return }
+                        self.lock.lock()
+                        guard gen == self.playbackGeneration else {
+                            self.lock.unlock()
+                            return
+                        }
                         self.scheduledChunks = max(0, self.scheduledChunks - 1)
-                        if self.scheduledChunks == 0 {
+                        let finished = self.scheduledChunks == 0
+                        let cbDone = self.playbackCallback
+                        self.lock.unlock()
+                        if finished {
                             self.emitRms(0.0)
-                            self.playbackCallback?(false)
+                            cbDone?(false)
                         }
                     }
                 }
@@ -398,11 +461,14 @@ private final class AudioSpeechBridge {
     func bargeIn() {
         audioQueue.async { [weak self] in
             guard let self = self else { return }
+            self.lock.lock()
             self.playbackGeneration &+= 1
             self.scheduledChunks = 0
+            let cb = self.playbackCallback
+            self.lock.unlock()
             self.playerNode?.stop()
             self.emitRms(0.0)
-            self.playbackCallback?(false)
+            cb?(false)
         }
     }
 }

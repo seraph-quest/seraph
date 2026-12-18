@@ -4,11 +4,12 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
-use seraph_protocol::edge::{PairedEdgeCredentials, validate_backend_origin};
+use seraph_protocol::edge::validate_backend_origin;
 use thiserror::Error;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::handshake::client::Request as WsRequest;
 use url::Url;
 
 #[derive(Debug, Error)]
@@ -21,6 +22,13 @@ pub enum VoiceWsError {
     Json(#[from] serde_json::Error),
     #[error("invalid base64 audio: {0}")]
     Base64(#[from] base64::DecodeError),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VoiceAuthMode {
+    LoopbackLocal { origin: String },
+    OperatorSessionCookie { origin: String, cookie_header: String },
+    CoachPhonePairing { pairing_id: String, bearer_token: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -72,6 +80,47 @@ pub fn build_voice_ws_url(raw_origin: &str) -> Result<String, VoiceWsError> {
         .map_err(|_| VoiceWsError::InvalidOrigin("failed setting ws scheme".into()))?;
     url.set_path("/ws/voice");
     Ok(url.to_string())
+}
+
+pub fn build_voice_request(
+    raw_origin: &str,
+    auth: Option<&VoiceAuthMode>,
+) -> Result<WsRequest, VoiceWsError> {
+    let ws_url = build_voice_ws_url(raw_origin)?;
+    let (canonical_origin, _) = validate_backend_origin(raw_origin)
+        .map_err(|e| VoiceWsError::InvalidOrigin(e.to_string()))?;
+    let mut request = ws_url.into_client_request()?;
+
+    match auth {
+        Some(VoiceAuthMode::CoachPhonePairing { pairing_id, bearer_token }) => {
+            if let Ok(val) = format!("Bearer {bearer_token}").parse() {
+                request.headers_mut().insert("authorization", val);
+            }
+            if let Ok(val) = pairing_id.parse() {
+                request.headers_mut().insert("x-seraph-coach-pairing", val);
+            }
+        }
+        Some(VoiceAuthMode::OperatorSessionCookie { origin, cookie_header }) => {
+            if let Ok(val) = origin.trim_end_matches('/').parse() {
+                request.headers_mut().insert("origin", val);
+            }
+            if let Ok(val) = cookie_header.parse() {
+                request.headers_mut().insert("cookie", val);
+            }
+        }
+        Some(VoiceAuthMode::LoopbackLocal { origin }) => {
+            if let Ok(val) = origin.trim_end_matches('/').parse() {
+                request.headers_mut().insert("origin", val);
+            }
+        }
+        None => {
+            if let Ok(val) = canonical_origin.trim_end_matches('/').parse() {
+                request.headers_mut().insert("origin", val);
+            }
+        }
+    }
+
+    Ok(request)
 }
 
 pub fn parse_server_frame(raw: &str) -> Result<Option<VoiceWireEvent>, VoiceWsError> {
@@ -177,46 +226,52 @@ pub fn encode_audio_frame(
 
 pub async fn send_single_voice_frame(
     raw_origin: &str,
-    creds: Option<&PairedEdgeCredentials>,
+    auth: Option<&VoiceAuthMode>,
     frame: VoiceClientFrame,
     event_tx: mpsc::UnboundedSender<VoiceWireEvent>,
+    mut barge_in_rx: Option<oneshot::Receiver<()>>,
 ) -> Result<(), VoiceWsError> {
-    let ws_url = build_voice_ws_url(raw_origin)?;
-    let mut request = ws_url.into_client_request()?;
-    if let Some(c) = creds {
-        if let Ok(val) = c.bearer_header_value().parse() {
-            request.headers_mut().insert("authorization", val);
-        }
-        if let Ok(val) = c.pairing_id.parse() {
-            request.headers_mut().insert("x-seraph-node-pairing", val);
-        }
-        if let Ok(val) = c.device_id.parse() {
-            request.headers_mut().insert("x-seraph-node-device", val);
-        }
-    }
-
+    let request = build_voice_request(raw_origin, auth)?;
     let (mut ws_stream, _) = tokio_tungstenite::connect_async(request).await?;
     let payload = serde_json::to_string(&frame)?;
     ws_stream.send(Message::Text(payload.into())).await?;
 
-    while let Some(msg) = ws_stream.next().await {
-        match msg? {
-            Message::Text(txt) => {
-                if let Some(ev) = parse_server_frame(&txt)? {
-                    let is_terminal = matches!(
-                        ev,
-                        VoiceWireEvent::Final { .. }
-                            | VoiceWireEvent::Interrupted { .. }
-                            | VoiceWireEvent::Error { .. }
-                    );
-                    let _ = event_tx.send(ev);
-                    if is_terminal {
-                        break;
+    loop {
+        tokio::select! {
+            _ = async {
+                if let Some(ref mut rx) = barge_in_rx {
+                    let _ = rx.await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                let barge_payload = serde_json::to_string(&VoiceClientFrame::BargeIn)?;
+                let _ = ws_stream.send(Message::Text(barge_payload.into())).await;
+                break;
+            }
+            maybe_msg = ws_stream.next() => {
+                let Some(msg) = maybe_msg else {
+                    break;
+                };
+                match msg? {
+                    Message::Text(txt) => {
+                        if let Some(ev) = parse_server_frame(&txt)? {
+                            let is_terminal = matches!(
+                                ev,
+                                VoiceWireEvent::Final { .. }
+                                    | VoiceWireEvent::Interrupted { .. }
+                                    | VoiceWireEvent::Error { .. }
+                            );
+                            let _ = event_tx.send(ev);
+                            if is_terminal {
+                                break;
+                            }
+                        }
                     }
+                    Message::Close(_) => break,
+                    _ => {}
                 }
             }
-            Message::Close(_) => break,
-            _ => {}
         }
     }
     let _ = ws_stream.close(None).await;
@@ -240,6 +295,43 @@ mod tests {
     }
 
     #[test]
+    fn builds_voice_requests_for_all_auth_modes() {
+        let local = build_voice_request(
+            "http://127.0.0.1:8004",
+            Some(&VoiceAuthMode::LoopbackLocal {
+                origin: "http://127.0.0.1:8004".to_string(),
+            }),
+        )
+        .expect("local");
+        assert_eq!(local.headers().get("origin").unwrap(), "http://127.0.0.1:8004");
+        assert!(local.headers().get("x-seraph-node-device").is_none());
+
+        let cookie_req = build_voice_request(
+            "https://jupyter.tailc2cf6a.ts.net",
+            Some(&VoiceAuthMode::OperatorSessionCookie {
+                origin: "https://jupyter.tailc2cf6a.ts.net".to_string(),
+                cookie_header: "seraph_operator_session=abc".to_string(),
+            }),
+        )
+        .expect("cookie");
+        assert_eq!(cookie_req.headers().get("origin").unwrap(), "https://jupyter.tailc2cf6a.ts.net");
+        assert_eq!(cookie_req.headers().get("cookie").unwrap(), "seraph_operator_session=abc");
+
+        let phone = build_voice_request(
+            "https://jupyter.tailc2cf6a.ts.net",
+            Some(&VoiceAuthMode::CoachPhonePairing {
+                pairing_id: "pairing-0123".to_string(),
+                bearer_token: "secret-tok".to_string(),
+            }),
+        )
+        .expect("phone");
+        assert_eq!(phone.headers().get("x-seraph-coach-pairing").unwrap(), "pairing-0123");
+        assert_eq!(phone.headers().get("authorization").unwrap(), "Bearer secret-tok");
+        assert!(phone.headers().get("origin").is_none());
+        assert!(phone.headers().get("cookie").is_none());
+    }
+
+    #[test]
     fn parses_voice_server_frames() {
         let delta = parse_server_frame(
             r#"{"type":"voice.delta","turn_id":"t1","content":"Hello","session_id":"s1"}"#,
@@ -249,23 +341,23 @@ mod tests {
         assert_eq!(
             delta,
             VoiceWireEvent::Delta {
-                turn_id: Some("t1".into()),
-                content: "Hello".into(),
-                session_id: Some("s1".into()),
+                turn_id: Some("t1".to_string()),
+                content: "Hello".to_string(),
+                session_id: Some("s1".to_string()),
             }
         );
 
-        let b64 = BASE64.encode(b"RIFFtest");
-        let chunk = parse_server_frame(&format!(
-            r#"{{"type":"voice.audio_chunk","turn_id":"t1","audio_base64":"{b64}"}}"#
-        ))
+        let err = parse_server_frame(
+            r#"{"type":"voice.error","code":"stt_failed","message":"No speech"}"#,
+        )
         .expect("parse")
-        .expect("chunk");
+        .expect("event");
         assert_eq!(
-            chunk,
-            VoiceWireEvent::AudioChunk {
-                turn_id: Some("t1".into()),
-                wav_bytes: b"RIFFtest".to_vec(),
+            err,
+            VoiceWireEvent::Error {
+                turn_id: None,
+                code: "stt_failed".to_string(),
+                message: "No speech".to_string(),
             }
         );
     }

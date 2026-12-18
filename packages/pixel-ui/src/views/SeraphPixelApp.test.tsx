@@ -78,12 +78,18 @@ function createMockBridge(overrides: Partial<SeraphHostBridge> = {}): {
             risk_level: "medium",
             summary: "Run cargo test",
           },
+          {
+            id: "apr-2",
+            tool_name: "connector.send",
+            risk_level: "high",
+            summary: "Send draft email",
+          },
         ]),
         { status: 200 },
       );
     }
     if (path.startsWith("/api/approvals/apr-1/approve")) {
-      return new Response(JSON.stringify({ status: "approved" }), { status: 200 });
+      return new Response(JSON.stringify({ status: "approved", resume_message: "Continue cargo check" }), { status: 200 });
     }
     if (path.startsWith("/api/goals/tree")) {
       return new Response(
@@ -91,10 +97,9 @@ function createMockBridge(overrides: Partial<SeraphHostBridge> = {}): {
           {
             id: "g1",
             title: "Ship Phase 3 Pixel UI",
-            level: "short_term",
-            domain: "work",
+            level: "weekly",
+            domain: "productivity",
             status: "active",
-            progress: 75,
             children: [],
           },
         ]),
@@ -123,17 +128,20 @@ function createMockBridge(overrides: Partial<SeraphHostBridge> = {}): {
     }
     if (path.startsWith("/api/memory/fact-proposals")) {
       return new Response(
-        JSON.stringify([
-          {
-            id: "fp-1",
-            entity_name: "Seraph",
-            predicate: "hotkey",
-            value_text: "Option+Space",
-            revision: 1,
-            preview_digest: "abc",
-            status: "proposed",
-          },
-        ]),
+        JSON.stringify({
+          proposals: [
+            {
+              id: "fp-1",
+              entity_name: "Seraph",
+              predicate: "hotkey",
+              value_text: "Option+Space",
+              revision: 1,
+              preview_digest: "abc",
+              status: "proposed",
+            },
+          ],
+          next_cursor: null,
+        }),
         { status: 200 },
       );
     }
@@ -141,7 +149,7 @@ function createMockBridge(overrides: Partial<SeraphHostBridge> = {}): {
       return new Response(JSON.stringify([]), { status: 200 });
     }
     if (path.startsWith("/api/reports/end-of-day")) {
-      return new Response(JSON.stringify({ items: [{ episode_id: "ep-1", title: "2026-12-17 EOD" }] }), { status: 200 });
+      return new Response(JSON.stringify({ items: [{ episode_id: "ep-1", date: "2026-12-17" }] }), { status: 200 });
     }
     if (path.startsWith("/api/mcp/servers")) {
       return new Response(
@@ -151,7 +159,10 @@ function createMockBridge(overrides: Partial<SeraphHostBridge> = {}): {
     }
     if (path.startsWith("/api/mcp/plugins-config")) {
       return new Response(
-        JSON.stringify({ exists: true, config: { plugins: [{ name: "linear", location: "hub", enabled: true }] } }),
+        JSON.stringify({
+          exists: true,
+          config: { mcp_servers: { linear: { location: "hub", enabled: true } } },
+        }),
         { status: 200 },
       );
     }
@@ -191,7 +202,7 @@ function createMockBridge(overrides: Partial<SeraphHostBridge> = {}): {
       hotkey: "Option+Space",
       lastHudPopMs: 4.2,
     })),
-    getVocabulary: vi.fn(async () => ({ terms: ["Seraph", "Hangar"], replacements: {} })),
+    getVocabulary: vi.fn(async () => ({ terms: ["Seraph", "Hangar"], replacements: { sarah: "Seraph" } })),
     saveVocabulary: vi.fn(async (vocab) => vocab),
     openSettings: vi.fn(),
     ...overrides,
@@ -220,6 +231,15 @@ describe("SeraphPixelApp 4-view RPG console and Floating HUD", () => {
     await waitFor(() => {
       expect(screen.getByTestId("pending-approvals-bar")).toHaveTextContent("shell_execute");
     });
+    expect(screen.getByTestId("pending-approvals-bar")).toHaveTextContent("connector.send");
+
+    fireEvent.click(screen.getByRole("button", { name: "Review in Settings" }));
+    expect(bridge.openSettings).toHaveBeenCalledWith("connectors");
+
+    fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+    await waitFor(() => {
+      expect(sendMessage).toHaveBeenCalledWith("Continue cargo check");
+    });
 
     fireEvent.click(screen.getByRole("button", { name: "Push to Talk" }));
     expect(startVoiceInput).toHaveBeenCalledTimes(1);
@@ -239,6 +259,7 @@ describe("SeraphPixelApp 4-view RPG console and Floating HUD", () => {
     await waitFor(() => {
       expect(screen.getByText("Ship Phase 3 Pixel UI")).toBeInTheDocument();
     });
+    expect(screen.queryByText(/NaN%/)).not.toBeInTheDocument();
     expect(screen.getByText("Finish Tauri NSPanel HUD")).toBeInTheDocument();
 
     // Clicking Start Check-In routes to Sanctum single chat rather than opening a second input.
@@ -253,12 +274,21 @@ describe("SeraphPixelApp 4-view RPG console and Floating HUD", () => {
       expect(screen.getByText("Hangar runs qwen4-35b-a3b on jupyter")).toBeInTheDocument();
     });
     expect(screen.getByText("Option+Space")).toBeInTheDocument();
+    expect(screen.getByText("2026-12-17")).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("tab", { name: /Armory/i }));
     await waitFor(() => {
       expect(screen.getByText("linear")).toBeInTheDocument();
     });
     expect(screen.getByTestId("native-edge-panel")).toHaveTextContent("Last HUD pop: 4.2ms");
+
+    fireEvent.click(screen.getByRole("button", { name: "Save Vocabulary" }));
+    await waitFor(() => {
+      expect(bridge.saveVocabulary).toHaveBeenCalledWith({
+        terms: ["Seraph", "Hangar"],
+        replacements: { sarah: "Seraph" },
+      });
+    });
   });
 
   it("renders minimal Utter-style FloatingHudView, toggles voice on sprite, and reveals type drawer on demand", async () => {

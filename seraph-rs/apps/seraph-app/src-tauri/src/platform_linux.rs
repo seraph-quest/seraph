@@ -1,9 +1,11 @@
 #![cfg(not(target_os = "macos"))]
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use cpal::SampleFormat;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use seraph_core::audio::{compute_rms_f32, decode_wav_pcm16, encode_wav_pcm16_mono};
 use seraph_core::config::{SttMode, VocabularyConfig};
@@ -17,6 +19,7 @@ use crate::state::{
 
 static LINUX_APP: OnceLock<AppHandle> = OnceLock::new();
 static LINUX_STATE: OnceLock<Arc<AppState>> = OnceLock::new();
+static PLAYBACK_TX: OnceLock<Sender<Vec<u8>>> = OnceLock::new();
 
 struct LinuxAudioHandle {
     capturing: AtomicBool,
@@ -88,6 +91,17 @@ pub fn expand_to_console(app: &AppHandle) {
 
 pub fn push_vocabulary(_vocab: &VocabularyConfig) {}
 
+fn push_mono_f32(app: &AppHandle, handle: &LinuxAudioHandle, mono: &[f32]) {
+    let rms = compute_rms_f32(mono);
+    let _ = app.emit("seraph://voice-rms", RmsEventPayload { rms });
+    if let Ok(mut buf) = handle.samples.lock() {
+        for &s in mono {
+            let clamped = s.clamp(-1.0, 1.0);
+            buf.push((clamped * 32767.0) as i16);
+        }
+    }
+}
+
 pub fn start_voice_capture(_stt_mode: SttMode) -> bool {
     let handle = audio_handle();
     if handle.capturing.swap(true, Ordering::SeqCst) {
@@ -98,10 +112,19 @@ pub fn start_voice_capture(_stt_mode: SttMode) -> bool {
     }
 
     let Some(app) = LINUX_APP.get().cloned() else {
+        handle.capturing.store(false, Ordering::SeqCst);
         return false;
     };
 
     std::thread::spawn(move || {
+        struct CaptureGuard(&'static LinuxAudioHandle);
+        impl Drop for CaptureGuard {
+            fn drop(&mut self) {
+                self.0.capturing.store(false, Ordering::SeqCst);
+            }
+        }
+        let _guard = CaptureGuard(handle);
+
         let host = cpal::default_host();
         let Some(device) = host.default_input_device() else {
             let _ = app.emit(
@@ -110,50 +133,107 @@ pub fn start_voice_capture(_stt_mode: SttMode) -> bool {
                     message: "No audio input device available.".to_string(),
                 },
             );
-            handle.capturing.store(false, Ordering::SeqCst);
+            let _ = app.emit(
+                "seraph://voice-state",
+                StateEventPayload {
+                    state: "alert".to_string(),
+                },
+            );
             return;
         };
         let Ok(config) = device.default_input_config() else {
-            handle.capturing.store(false, Ordering::SeqCst);
+            let _ = app.emit(
+                "seraph://voice-error",
+                VoiceErrorPayload {
+                    message: "Default audio input configuration unavailable.".to_string(),
+                },
+            );
             return;
         };
         if let Ok(mut sr) = handle.sample_rate.lock() {
             *sr = config.sample_rate().0;
         }
-        let channels = config.channels() as usize;
+        let sample_format = config.sample_format();
+        let channels = (config.channels() as usize).max(1);
+        let stream_config = config.into();
         let err_app = app.clone();
-        let stream = device.build_input_stream(
-            &config.into(),
-            move |data: &[f32], _| {
-                let mut mono = Vec::with_capacity(data.len() / channels.max(1));
-                for frame in data.chunks(channels.max(1)) {
-                    let s = frame[0];
-                    mono.push(s);
-                }
-                let rms = compute_rms_f32(&mono);
-                let _ = app.emit("seraph://voice-rms", RmsEventPayload { rms });
-                if let Ok(mut buf) = handle.samples.lock() {
-                    for s in mono {
-                        let clamped = s.clamp(-1.0, 1.0);
-                        buf.push((clamped * 32767.0) as i16);
-                    }
-                }
-            },
-            move |err| {
-                let _ = err_app.emit(
+        let app_cb = app.clone();
+        let err_fn = move |err: cpal::StreamError| {
+            let _ = err_app.emit(
+                "seraph://voice-error",
+                VoiceErrorPayload {
+                    message: format!("Audio capture error: {err}"),
+                },
+            );
+        };
+
+        let stream_result = match sample_format {
+            SampleFormat::F32 => device.build_input_stream(
+                &stream_config,
+                move |data: &[f32], _| {
+                    let mono: Vec<f32> = data.chunks(channels).map(|f| f[0]).collect();
+                    push_mono_f32(&app_cb, handle, &mono);
+                },
+                err_fn,
+                None,
+            ),
+            SampleFormat::I16 => device.build_input_stream(
+                &stream_config,
+                move |data: &[i16], _| {
+                    let mono: Vec<f32> = data.chunks(channels).map(|f| f32::from(f[0]) / 32768.0).collect();
+                    push_mono_f32(&app_cb, handle, &mono);
+                },
+                err_fn,
+                None,
+            ),
+            SampleFormat::U16 => device.build_input_stream(
+                &stream_config,
+                move |data: &[u16], _| {
+                    let mono: Vec<f32> = data
+                        .chunks(channels)
+                        .map(|f| (f32::from(f[0]) - 32768.0) / 32768.0)
+                        .collect();
+                    push_mono_f32(&app_cb, handle, &mono);
+                },
+                err_fn,
+                None,
+            ),
+            other => {
+                let _ = app.emit(
                     "seraph://voice-error",
                     VoiceErrorPayload {
-                        message: format!("Audio capture error: {err}"),
+                        message: format!("Unsupported input sample format: {other:?}"),
                     },
                 );
-            },
-            None,
-        );
-        if let Ok(stream) = stream {
-            let _ = stream.play();
-            while handle.capturing.load(Ordering::SeqCst) {
-                std::thread::sleep(Duration::from_millis(40));
+                return;
             }
+        };
+
+        let stream = match stream_result {
+            Ok(s) => s,
+            Err(err) => {
+                let _ = app.emit(
+                    "seraph://voice-error",
+                    VoiceErrorPayload {
+                        message: format!("Failed starting audio input stream: {err}"),
+                    },
+                );
+                return;
+            }
+        };
+
+        if let Err(err) = stream.play() {
+            let _ = app.emit(
+                "seraph://voice-error",
+                VoiceErrorPayload {
+                    message: format!("Failed playing audio input stream: {err}"),
+                },
+            );
+            return;
+        }
+
+        while handle.capturing.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(40));
         }
     });
 
@@ -168,6 +248,14 @@ pub fn stop_voice_capture() {
     let samples = handle.samples.lock().map(|b| b.clone()).unwrap_or_default();
     let sample_rate = handle.sample_rate.lock().map(|r| *r).unwrap_or(16000);
     if samples.is_empty() {
+        if let Some(app) = LINUX_APP.get() {
+            let _ = app.emit(
+                "seraph://voice-state",
+                StateEventPayload {
+                    state: "idle".to_string(),
+                },
+            );
+        }
         return;
     }
     let wav = encode_wav_pcm16_mono(&samples, sample_rate);
@@ -181,58 +269,154 @@ pub fn stop_voice_capture() {
     }
 }
 
-pub fn play_wav_bytes(wav: &[u8]) {
+fn resample_wav_to_mono_f32(samples: &[i16], src_channels: u16, src_rate: u32, dst_rate: u32) -> Vec<f32> {
+    let ch = (src_channels as usize).max(1);
+    let mono: Vec<f32> = samples
+        .chunks(ch)
+        .map(|frame| f32::from(frame[0]) / 32768.0)
+        .collect();
+    if mono.is_empty() || src_rate == 0 || dst_rate == 0 || src_rate == dst_rate {
+        return mono;
+    }
+    let ratio = src_rate as f64 / dst_rate as f64;
+    let out_len = ((mono.len() as f64) / ratio).ceil().max(1.0) as usize;
+    let mut out = Vec::with_capacity(out_len);
+    for i in 0..out_len {
+        let pos = (i as f64) * ratio;
+        let idx = (pos.floor() as usize).min(mono.len() - 1);
+        let next = (idx + 1).min(mono.len() - 1);
+        let frac = (pos - (idx as f64)) as f32;
+        out.push(mono[idx] * (1.0 - frac) + mono[next] * frac);
+    }
+    out
+}
+
+fn play_chunk_sync(wav: &[u8]) {
     let Ok(decoded) = decode_wav_pcm16(wav) else {
         return;
     };
     let handle = audio_handle();
-    handle.barge_in_flag.store(false, Ordering::SeqCst);
-    let samples = decoded.samples;
-    std::thread::spawn(move || {
-        let host = cpal::default_host();
-        let Some(device) = host.default_output_device() else {
-            return;
-        };
-        let Ok(config) = device.default_output_config() else {
-            return;
-        };
-        let channels = config.channels() as usize;
-        let mut cursor = 0usize;
-        let len = samples.len();
-        let stream = device.build_output_stream(
-            &config.into(),
-            move |out: &mut [f32], _| {
-                for frame in out.chunks_mut(channels.max(1)) {
-                    let val = if cursor < len && !handle.barge_in_flag.load(Ordering::SeqCst) {
-                        let s = f32::from(samples[cursor]) / 32768.0;
-                        cursor += 1;
-                        s
-                    } else {
-                        0.0
-                    };
-                    for ch in frame {
-                        *ch = val;
+    if handle.barge_in_flag.load(Ordering::SeqCst) {
+        return;
+    }
+    let host = cpal::default_host();
+    let Some(device) = host.default_output_device() else {
+        return;
+    };
+    let Ok(config) = device.default_output_config() else {
+        return;
+    };
+    let dst_rate = config.sample_rate().0;
+    let dst_channels = (config.channels() as usize).max(1);
+    let sample_format = config.sample_format();
+    let samples = resample_wav_to_mono_f32(
+        &decoded.samples,
+        decoded.channels,
+        decoded.sample_rate,
+        dst_rate,
+    );
+    let len = samples.len();
+    let cursor = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let stream_config = config.into();
+
+    let stream = match sample_format {
+        SampleFormat::F32 => {
+            let cur = Arc::clone(&cursor);
+            device.build_output_stream(
+                &stream_config,
+                move |out: &mut [f32], _| {
+                    for frame in out.chunks_mut(dst_channels) {
+                        let i = cur.fetch_add(1, Ordering::Relaxed);
+                        let val = if i < len && !handle.barge_in_flag.load(Ordering::SeqCst) {
+                            samples[i]
+                        } else {
+                            0.0
+                        };
+                        for ch in frame {
+                            *ch = val;
+                        }
                     }
-                }
-            },
-            |_| {},
-            None,
-        );
-        if let Ok(stream) = stream {
-            let _ = stream.play();
-            while cursor < len && !handle.barge_in_flag.load(Ordering::SeqCst) {
-                std::thread::sleep(Duration::from_millis(30));
-            }
-        }
-        if let Some(app) = LINUX_APP.get() {
-            let _ = app.emit(
-                "seraph://voice-state",
-                StateEventPayload {
-                    state: "idle".to_string(),
                 },
-            );
+                |_| {},
+                None,
+            )
         }
-    });
+        SampleFormat::I16 => {
+            let cur = Arc::clone(&cursor);
+            device.build_output_stream(
+                &stream_config,
+                move |out: &mut [i16], _| {
+                    for frame in out.chunks_mut(dst_channels) {
+                        let i = cur.fetch_add(1, Ordering::Relaxed);
+                        let val = if i < len && !handle.barge_in_flag.load(Ordering::SeqCst) {
+                            (samples[i].clamp(-1.0, 1.0) * 32767.0) as i16
+                        } else {
+                            0
+                        };
+                        for ch in frame {
+                            *ch = val;
+                        }
+                    }
+                },
+                |_| {},
+                None,
+            )
+        }
+        SampleFormat::U16 => {
+            let cur = Arc::clone(&cursor);
+            device.build_output_stream(
+                &stream_config,
+                move |out: &mut [u16], _| {
+                    for frame in out.chunks_mut(dst_channels) {
+                        let i = cur.fetch_add(1, Ordering::Relaxed);
+                        let val = if i < len && !handle.barge_in_flag.load(Ordering::SeqCst) {
+                            ((samples[i].clamp(-1.0, 1.0) * 32767.0) + 32768.0) as u16
+                        } else {
+                            32768
+                        };
+                        for ch in frame {
+                            *ch = val;
+                        }
+                    }
+                },
+                |_| {},
+                None,
+            )
+        }
+        _ => return,
+    };
+
+    if let Ok(stream) = stream {
+        let _ = stream.play();
+        while cursor.load(Ordering::Relaxed) < len && !handle.barge_in_flag.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+}
+
+fn playback_sender() -> &'static Sender<Vec<u8>> {
+    PLAYBACK_TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<Vec<u8>>();
+        std::thread::spawn(move || {
+            while let Ok(wav) = rx.recv() {
+                play_chunk_sync(&wav);
+                if let Some(app) = LINUX_APP.get() {
+                    let _ = app.emit(
+                        "seraph://voice-state",
+                        StateEventPayload {
+                            state: "idle".to_string(),
+                        },
+                    );
+                }
+            }
+        });
+        tx
+    })
+}
+
+pub fn play_wav_bytes(wav: &[u8]) {
+    audio_handle().barge_in_flag.store(false, Ordering::SeqCst);
+    let _ = playback_sender().send(wav.to_vec());
 }
 
 pub fn barge_in_audio() {

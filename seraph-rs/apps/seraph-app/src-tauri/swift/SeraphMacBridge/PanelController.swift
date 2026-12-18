@@ -9,10 +9,12 @@ final class SeraphHudPanel: NSPanel {
 
 private final class PanelState {
     static let shared = PanelState()
+    let lock = NSLock()
     var hudPanel: SeraphHudPanel?
     var shellWindow: NSWindow?
     var lastToggleMs: Double = 0.0
     var transitionToken: UInt64 = 0
+    var isShowing = false
 }
 
 private func runOnMainSync<T>(_ block: () -> T) -> T {
@@ -27,7 +29,10 @@ public func seraph_mac_prepare_hud_panel(_ hudWindowPtr: UnsafeMutableRawPointer
     guard let ptr = hudWindowPtr else { return false }
     return runOnMainSync {
         let shellWindow = Unmanaged<NSWindow>.fromOpaque(ptr).takeUnretainedValue()
-        if PanelState.shared.hudPanel != nil {
+        PanelState.shared.lock.lock()
+        let alreadyPrepared = PanelState.shared.hudPanel != nil
+        PanelState.shared.lock.unlock()
+        if alreadyPrepared {
             return true
         }
 
@@ -57,8 +62,11 @@ public func seraph_mac_prepare_hud_panel(_ hudWindowPtr: UnsafeMutableRawPointer
         shellWindow.orderOut(nil)
         panel.orderOut(nil)
 
+        PanelState.shared.lock.lock()
         PanelState.shared.shellWindow = shellWindow
         PanelState.shared.hudPanel = panel
+        PanelState.shared.isShowing = false
+        PanelState.shared.lock.unlock()
         return true
     }
 }
@@ -74,7 +82,11 @@ private func targetTopCenterOrigin(_ panel: NSPanel) -> NSPoint? {
 }
 
 private func animateShowPanel(_ panel: NSPanel) {
+    PanelState.shared.lock.lock()
     PanelState.shared.transitionToken &+= 1
+    PanelState.shared.isShowing = true
+    PanelState.shared.lock.unlock()
+
     guard let target = targetTopCenterOrigin(panel) else {
         panel.alphaValue = 1.0
         panel.orderFrontRegardless()
@@ -92,15 +104,22 @@ private func animateShowPanel(_ panel: NSPanel) {
 }
 
 private func animateHidePanel(_ panel: NSPanel) {
+    PanelState.shared.lock.lock()
     PanelState.shared.transitionToken &+= 1
     let token = PanelState.shared.transitionToken
+    PanelState.shared.isShowing = false
+    PanelState.shared.lock.unlock()
+
     NSAnimationContext.runAnimationGroup({ ctx in
         ctx.duration = 0.10
         ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
         panel.animator().alphaValue = 0.0
     }, completionHandler: {
         DispatchQueue.main.async {
-            guard PanelState.shared.transitionToken == token else { return }
+            PanelState.shared.lock.lock()
+            let matches = PanelState.shared.transitionToken == token
+            PanelState.shared.lock.unlock()
+            guard matches else { return }
             panel.orderOut(nil)
             panel.alphaValue = 1.0
         }
@@ -110,17 +129,23 @@ private func animateHidePanel(_ panel: NSPanel) {
 @_cdecl("seraph_mac_toggle_hud_panel")
 public func seraph_mac_toggle_hud_panel() -> Double {
     return runOnMainSync {
-        guard let panel = PanelState.shared.hudPanel else {
+        PanelState.shared.lock.lock()
+        let panel = PanelState.shared.hudPanel
+        let showing = PanelState.shared.isShowing
+        PanelState.shared.lock.unlock()
+        guard let panel = panel else {
             return -1.0
         }
         let start = CFAbsoluteTimeGetCurrent()
-        if panel.isVisible && panel.alphaValue > 0.1 {
+        if showing && panel.isVisible {
             animateHidePanel(panel)
         } else {
             animateShowPanel(panel)
         }
         let elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
+        PanelState.shared.lock.lock()
         PanelState.shared.lastToggleMs = elapsedMs
+        PanelState.shared.lock.unlock()
         return elapsedMs
     }
 }
@@ -128,13 +153,18 @@ public func seraph_mac_toggle_hud_panel() -> Double {
 @_cdecl("seraph_mac_show_hud_panel")
 public func seraph_mac_show_hud_panel() -> Double {
     return runOnMainSync {
-        guard let panel = PanelState.shared.hudPanel else {
+        PanelState.shared.lock.lock()
+        let panel = PanelState.shared.hudPanel
+        PanelState.shared.lock.unlock()
+        guard let panel = panel else {
             return -1.0
         }
         let start = CFAbsoluteTimeGetCurrent()
         animateShowPanel(panel)
         let elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
+        PanelState.shared.lock.lock()
         PanelState.shared.lastToggleMs = elapsedMs
+        PanelState.shared.lock.unlock()
         return elapsedMs
     }
 }
@@ -142,7 +172,10 @@ public func seraph_mac_show_hud_panel() -> Double {
 @_cdecl("seraph_mac_hide_hud_panel")
 public func seraph_mac_hide_hud_panel() {
     runOnMainSync {
-        guard let panel = PanelState.shared.hudPanel else { return }
+        PanelState.shared.lock.lock()
+        let panel = PanelState.shared.hudPanel
+        PanelState.shared.lock.unlock()
+        guard let panel = panel else { return }
         animateHidePanel(panel)
     }
 }
@@ -150,23 +183,33 @@ public func seraph_mac_hide_hud_panel() {
 @_cdecl("seraph_mac_is_hud_visible")
 public func seraph_mac_is_hud_visible() -> Bool {
     return runOnMainSync {
-        PanelState.shared.hudPanel?.isVisible ?? false
+        PanelState.shared.lock.lock()
+        let showing = PanelState.shared.isShowing && (PanelState.shared.hudPanel?.isVisible ?? false)
+        PanelState.shared.lock.unlock()
+        return showing
     }
 }
 
 @_cdecl("seraph_mac_last_hud_pop_ms")
 public func seraph_mac_last_hud_pop_ms() -> Double {
-    return PanelState.shared.lastToggleMs
+    PanelState.shared.lock.lock()
+    let ms = PanelState.shared.lastToggleMs
+    PanelState.shared.lock.unlock()
+    return ms
 }
 
 @_cdecl("seraph_mac_expand_main_window")
 public func seraph_mac_expand_main_window(_ mainWindowPtr: UnsafeMutableRawPointer?) {
     runOnMainSync {
-        PanelState.shared.hudPanel?.orderOut(nil)
+        PanelState.shared.lock.lock()
+        PanelState.shared.transitionToken &+= 1
+        PanelState.shared.isShowing = false
+        let panel = PanelState.shared.hudPanel
+        PanelState.shared.lock.unlock()
+        panel?.orderOut(nil)
+        guard let ptr = mainWindowPtr else { return }
+        let mainWin = Unmanaged<NSWindow>.fromOpaque(ptr).takeUnretainedValue()
         NSApp.activate(ignoringOtherApps: true)
-        if let ptr = mainWindowPtr {
-            let mainWin = Unmanaged<NSWindow>.fromOpaque(ptr).takeUnretainedValue()
-            mainWin.makeKeyAndOrderFront(nil)
-        }
+        mainWin.makeKeyAndOrderFront(nil)
     }
 }

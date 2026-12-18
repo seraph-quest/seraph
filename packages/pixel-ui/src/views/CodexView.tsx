@@ -43,8 +43,14 @@ export function CodexView({ bridge }: CodexViewProps) {
         const propData: unknown = await propResp.json();
         if (Array.isArray(propData)) {
           setProposals(propData as FactProposalItem[]);
-        } else if (propData && typeof propData === "object" && Array.isArray((propData as { items?: unknown }).items)) {
-          setProposals((propData as { items: FactProposalItem[] }).items);
+        } else if (propData && typeof propData === "object") {
+          const obj = propData as { proposals?: unknown; items?: unknown };
+          const list = Array.isArray(obj.proposals)
+            ? obj.proposals
+            : Array.isArray(obj.items)
+              ? obj.items
+              : [];
+          setProposals(list as FactProposalItem[]);
         }
       }
       if (journalResp.ok) {
@@ -68,29 +74,43 @@ export function CodexView({ bridge }: CodexViewProps) {
     proposal: FactProposalItem,
     action: "accept" | "reject",
   ) => {
-    const resp = await bridge.apiFetch(
-      `/api/memory/fact-proposals/${encodeURIComponent(proposal.id)}/review`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          action,
-          expected_revision: proposal.revision,
-          expected_preview_digest: proposal.preview_digest,
-        }),
-      },
-    );
-    if (resp.ok) {
+    setError(null);
+    try {
+      const resp = await bridge.apiFetch(
+        `/api/memory/fact-proposals/${encodeURIComponent(proposal.id)}/review`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            action,
+            expected_revision: proposal.revision,
+            expected_preview_digest: proposal.preview_digest,
+          }),
+        },
+      );
+      if (!resp.ok) {
+        setError(`Fact proposal review failed (${resp.status}).`);
+        return;
+      }
       await loadCodex(query);
+    } catch {
+      setError("Could not review fact proposal.");
     }
   };
 
   const handleInspectReport = async (episodeId: string) => {
-    const resp = await bridge.apiFetch(`/api/reports/end-of-day/${encodeURIComponent(episodeId)}`, {
-      cache: "no-store",
-    });
-    if (resp.ok) {
+    setError(null);
+    try {
+      const resp = await bridge.apiFetch(`/api/reports/end-of-day/${encodeURIComponent(episodeId)}`, {
+        cache: "no-store",
+      });
+      if (!resp.ok) {
+        setError(`Could not open report (${resp.status}).`);
+        return;
+      }
       setSelectedReport((await resp.json()) as EndOfDayReportItem);
+    } catch {
+      setError("Could not load end-of-day report.");
     }
   };
 
@@ -179,7 +199,7 @@ export function CodexView({ bridge }: CodexViewProps) {
               {reports.map((report) => (
                 <li key={report.episode_id} className="px-list-item">
                   <div className="px-row-between">
-                    <span>{report.title || report.report_date || report.episode_id}</span>
+                    <span>{report.title || report.date || report.report_date || report.episode_id}</span>
                     <PixelButton
                       variant={ButtonVariant.Secondary}
                       onClick={() => void handleInspectReport(report.episode_id)}
@@ -194,7 +214,9 @@ export function CodexView({ bridge }: CodexViewProps) {
           {selectedReport ? (
             <PixelFrame variant={FrameVariant.Recessed} className="px-card">
               <div className="px-row-between">
-                <span className="px-label">{selectedReport.title || selectedReport.episode_id}</span>
+                <span className="px-label">
+                  {selectedReport.title || selectedReport.date || selectedReport.report_date || selectedReport.episode_id}
+                </span>
                 <PixelButton variant={ButtonVariant.Ghost} onClick={() => setSelectedReport(null)}>
                   <PixelIcon name={PixelIconName.Close} />
                 </PixelButton>

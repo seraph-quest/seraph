@@ -56,7 +56,20 @@ describe("Consolidated Pixel-UI Web App", () => {
         if (url.includes("/api/sessions")) {
           return new Response(JSON.stringify([]), { status: 200 });
         }
-        return new Response(JSON.stringify({ ready: true }), { status: 200 });
+        if (url.includes("/api/runtime/status")) {
+          return new Response(
+            JSON.stringify({
+              effective_runtime: {
+                inference_ready: false,
+                inference_readiness: { status: "configuration_required", reasons: ["No model configured"] },
+              },
+              chat_runtime: { loop: "ready" },
+              management_only: { active: false },
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(JSON.stringify({}), { status: 200 });
       }),
     );
   });
@@ -80,6 +93,10 @@ describe("Consolidated Pixel-UI Web App", () => {
     fireEvent.click(screen.getByRole("button", { name: /Settings/i }));
     await waitFor(() => {
       expect(screen.getByTestId("mock-settings-panel")).toBeInTheDocument();
+    });
+
+    await waitFor(() => {
+      expect(screen.getAllByText("Setup Needed").length).toBeGreaterThan(0);
     });
   });
 

@@ -10,7 +10,7 @@
     "Helvetica Neue", Arial, sans-serif;
   --px-font-display: ui-monospace, "SFMono-Regular", "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
 
-  --px-text-xs: 11px;
+  --px-text-xs: 12px;
   --px-text-sm: 13px;
   --px-text-md: 14px;
   --px-text-lg: 16px;
@@ -54,7 +54,7 @@
   --px-bg-0: #162342;
   --px-bg-1: #1f3059;
   --px-bg-2: #283d70;
-  --px-hud-bg: rgba(255, 253, 248, 0.96);
+  --px-hud-bg: rgba(31, 48, 89, 0.94);
   --px-line: #3c568c;
   --px-line-strong: #93c5fd;
   --px-bevel-light: #4f6fb0;

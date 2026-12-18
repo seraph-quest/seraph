@@ -5,15 +5,16 @@ use std::sync::atomic::Ordering;
 use serde::{Deserialize, Serialize};
 use seraph_core::config::{DesktopConfig, SttMode, VocabularyConfig};
 use seraph_core::edge::{
-    EdgeSnapshot, is_disallowed_proxy_header, probe_edge_snapshot, show_edge_notification,
-    spawn_edge_mcp_bridge, validate_proxy_request_target,
+    EdgeSnapshot, is_disallowed_proxy_header, probe_edge_snapshot, resolve_desktop_request_origin,
+    show_edge_notification, spawn_edge_mcp_bridge, validate_proxy_request_target,
 };
 use seraph_core::voice_ws::VoiceClientFrame;
 use seraph_protocol::edge::validate_backend_origin;
 use tauri::{AppHandle, Emitter, State};
 
 use crate::state::{
-    AppState, DesktopStatusPayload, StateEventPayload, dispatch_voice_frame,
+    AppState, DesktopStatusPayload, StateEventPayload, barge_in_active_voice_turn,
+    dispatch_voice_frame, stt_mode_to_code,
 };
 
 #[derive(Debug, Deserialize)]
@@ -44,6 +45,22 @@ fn current_platform_name() -> &'static str {
         "tauri-macos"
     } else {
         "tauri-linux"
+    }
+}
+
+fn extract_cookie_header(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    let pairs: Vec<String> = headers
+        .get_all(reqwest::header::SET_COOKIE)
+        .iter()
+        .filter_map(|val| val.to_str().ok())
+        .filter_map(|raw| raw.split(';').next().map(str::trim))
+        .filter(|pair| !pair.is_empty() && pair.contains('='))
+        .map(str::to_string)
+        .collect();
+    if pairs.is_empty() {
+        None
+    } else {
+        Some(pairs.join("; "))
     }
 }
 
@@ -90,35 +107,77 @@ pub async fn save_desktop_config(
     state: State<'_, Arc<AppState>>,
     patch: DesktopConfigPatch,
 ) -> Result<DesktopStatusPayload, String> {
-    let updated = {
-        let mut cfg = state.config.write().await;
-        if let Some(hotkey) = patch.hotkey {
-            cfg.hotkey = hotkey;
-        }
-        if let Some(stt_mode) = patch.stt_mode {
-            cfg.stt_mode = stt_mode;
-        }
-        if let Some(auto_speak) = patch.auto_speak {
-            cfg.auto_speak = auto_speak;
-            state.speak_enabled.store(auto_speak, Ordering::Relaxed);
-        }
-        if let Some(origin) = patch.backend_origin {
-            cfg.backend_origin = origin;
-        }
-        let validated = cfg.clone().validated().map_err(|e| e.to_string())?;
-        validated
-            .save_to_path(&state.config_path())
-            .map_err(|e| e.to_string())?;
-        *cfg = validated.clone();
-        validated
-    };
+    let current = state.config.read().await.clone();
+    let mut candidate = current.clone();
+    if let Some(hotkey) = patch.hotkey {
+        candidate.hotkey = hotkey;
+    }
+    if let Some(stt_mode) = patch.stt_mode {
+        candidate.stt_mode = stt_mode;
+    }
+    if let Some(auto_speak) = patch.auto_speak {
+        candidate.auto_speak = auto_speak;
+    }
+    if let Some(origin) = patch.backend_origin {
+        candidate.backend_origin = origin;
+    }
+    let validated = candidate.validated().map_err(|e| e.to_string())?;
 
-    #[cfg(target_os = "macos")]
-    crate::platform_macos::register_hotkey(&updated.hotkey);
-    #[cfg(not(target_os = "macos"))]
-    crate::platform_linux::register_hotkey(&app, &updated.hotkey);
+    if validated.hotkey != current.hotkey {
+        #[cfg(target_os = "macos")]
+        let registered = crate::platform_macos::register_hotkey(&validated.hotkey);
+        #[cfg(not(target_os = "macos"))]
+        let registered = crate::platform_linux::register_hotkey(&app, &validated.hotkey);
+        if !registered {
+            return Err(format!("Unsupported or unavailable hotkey: {}", validated.hotkey));
+        }
+    }
+
+    validated
+        .save_to_path(&state.config_path())
+        .map_err(|e| e.to_string())?;
+
+    if validated.backend_origin != current.backend_origin {
+        *state.operator_cookie.write().await = None;
+    }
+    state.speak_enabled.store(validated.auto_speak, Ordering::Relaxed);
+    state
+        .stt_mode_code
+        .store(stt_mode_to_code(validated.stt_mode), Ordering::Relaxed);
+    *state.config.write().await = validated;
 
     get_desktop_status(state).await
+}
+
+#[tauri::command]
+pub async fn desktop_login(
+    state: State<'_, Arc<AppState>>,
+    password: String,
+) -> Result<bool, String> {
+    let raw_origin = state.config.read().await.backend_origin.clone();
+    let (origin, _) = validate_backend_origin(&raw_origin).map_err(|e| e.to_string())?;
+    let req_origin = resolve_desktop_request_origin(&raw_origin)?;
+    let url = format!("{origin}/api/auth/login");
+
+    let resp = state
+        .http
+        .post(&url)
+        .header("origin", &req_origin)
+        .json(&serde_json::json!({ "password": password }))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+
+    if resp.status().is_success() {
+        if let Some(cookie) = extract_cookie_header(resp.headers()) {
+            *state.operator_cookie.write().await = Some(cookie);
+        }
+        return Ok(true);
+    }
+    if resp.status().as_u16() == 401 || resp.status().as_u16() == 403 {
+        return Ok(false);
+    }
+    Err(format!("Login failed ({})", resp.status().as_u16()))
 }
 
 #[tauri::command]
@@ -205,11 +264,17 @@ pub async fn stop_voice_input(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub async fn voice_barge_in(app: AppHandle) -> Result<(), String> {
+pub async fn voice_barge_in(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     crate::platform_macos::barge_in_audio();
     #[cfg(not(target_os = "macos"))]
     crate::platform_linux::barge_in_audio();
+
+    barge_in_active_voice_turn(&state).await;
+
     let _ = app.emit(
         "seraph://voice-state",
         StateEventPayload {
@@ -306,9 +371,10 @@ pub async fn reload_edge_mcp_bridge(state: State<'_, Arc<AppState>>) -> Result<(
 
     let mut guard = state.mcp_bridge_task.lock().await;
     if let Some(prev) = guard.take() {
-        prev.abort();
+        prev.stop().await;
+        state.mcp_bridge_running.store(false, Ordering::Relaxed);
     }
-    match spawn_edge_mcp_bridge(port, plugins_yaml, token_path) {
+    match spawn_edge_mcp_bridge(port, plugins_yaml, token_path).await {
         Ok(handle) => {
             *guard = Some(handle);
             state.mcp_bridge_running.store(true, Ordering::Relaxed);
@@ -332,17 +398,16 @@ pub async fn backend_proxy_request(
     let safe_path = validate_proxy_request_target(&path)?;
     let raw_origin = state.config.read().await.backend_origin.clone();
     let (origin, _) = validate_backend_origin(&raw_origin).map_err(|e| e.to_string())?;
+    let req_origin = resolve_desktop_request_origin(&raw_origin)?;
     let url = format!("{origin}{safe_path}");
     let req_method = reqwest::Method::from_bytes(method.as_bytes()).map_err(|e| e.to_string())?;
 
-    let mut req = state.http.request(req_method, &url);
-    if let Some(creds) = state.credentials.read().await.clone() {
-        req = req
-            .header("authorization", creds.bearer_header_value())
-            .header("x-seraph-node-device", creds.device_id)
-            .header("x-seraph-node-pairing", creds.pairing_id)
-            .header("x-seraph-node-extension", creds.extension_id)
-            .header("x-seraph-node-reference", creds.reference);
+    let mut req = state
+        .http
+        .request(req_method, &url)
+        .header("origin", &req_origin);
+    if let Some(cookie) = state.operator_cookie.read().await.clone() {
+        req = req.header("cookie", cookie);
     }
     if let Some(map) = headers {
         for (k, v) in map {
@@ -357,6 +422,13 @@ pub async fn backend_proxy_request(
 
     let resp = req.send().await.map_err(|e| e.to_string())?;
     let status = resp.status().as_u16();
+    if let Some(cookie) = extract_cookie_header(resp.headers()) {
+        *state.operator_cookie.write().await = Some(cookie);
+    }
+    if status == 401 || safe_path.starts_with("/api/auth/logout") {
+        *state.operator_cookie.write().await = None;
+    }
+
     let content_type = resp
         .headers()
         .get(reqwest::header::CONTENT_TYPE)

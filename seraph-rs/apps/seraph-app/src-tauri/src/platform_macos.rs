@@ -12,7 +12,7 @@ use tauri::{AppHandle, Emitter, Manager};
 
 use crate::state::{
     AppState, RmsEventPayload, StateEventPayload, TextEventPayload, VoiceErrorPayload,
-    dispatch_voice_frame,
+    code_to_stt_mode, dispatch_voice_frame,
 };
 
 static APP_HANDLE: OnceLock<AppHandle> = OnceLock::new();
@@ -75,19 +75,15 @@ extern "C" fn on_hotkey_triggered(pressed: bool) {
             let _ = app.emit("seraph://hud-visibility", true);
         }
 
-        let state_cap = Arc::clone(&state);
-        let app_cap = app.clone();
-        tauri::async_runtime::spawn(async move {
-            let stt_mode = state_cap.config.read().await.stt_mode;
-            if start_voice_capture(stt_mode) {
-                let _ = app_cap.emit(
-                    "seraph://voice-state",
-                    StateEventPayload {
-                        state: "listening".to_string(),
-                    },
-                );
-            }
-        });
+        let stt_mode = code_to_stt_mode(state.stt_mode_code.load(Ordering::Acquire));
+        if start_voice_capture(stt_mode) {
+            let _ = app.emit(
+                "seraph://voice-state",
+                StateEventPayload {
+                    state: "listening".to_string(),
+                },
+            );
+        }
         return;
     }
 
@@ -107,11 +103,13 @@ extern "C" fn on_hotkey_triggered(pressed: bool) {
                 state: "thinking".to_string(),
             },
         );
-    } else if was_visible {
+    } else {
         unsafe { seraph_mac_audio_cancel_capture() };
-        barge_in_audio();
-        hide_hud();
-        let _ = app.emit("seraph://hud-visibility", false);
+        if was_visible {
+            barge_in_audio();
+            hide_hud();
+            let _ = app.emit("seraph://hud-visibility", false);
+        }
         let _ = app.emit(
             "seraph://voice-state",
             StateEventPayload {

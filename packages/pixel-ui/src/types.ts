@@ -66,6 +66,23 @@ export enum SttBackendMode {
   JupyterRemoteWs = "jupyter_remote_ws",
 }
 
+export enum GoalLevel {
+  Vision = "vision",
+  Annual = "annual",
+  Quarterly = "quarterly",
+  Monthly = "monthly",
+  Weekly = "weekly",
+  Daily = "daily",
+}
+
+export enum GoalDomain {
+  Productivity = "productivity",
+  Performance = "performance",
+  Health = "health",
+  Influence = "influence",
+  Growth = "growth",
+}
+
 export enum ThemeMode {
   Night = "dark",
   Paper = "light",
@@ -139,7 +156,8 @@ export interface GoalNode {
   level: string;
   domain: string;
   status: string;
-  progress: number;
+  progress?: number;
+  revision?: number;
   children?: GoalNode[];
 }
 
@@ -155,6 +173,8 @@ export interface GuardianOpportunity {
   summary?: string;
   status: string;
   goal_id?: string | null;
+  revision?: number;
+  goal_revision?: number;
   created_at?: string;
 }
 
@@ -202,6 +222,7 @@ export interface CoachJournalItem {
 export interface EndOfDayReportItem {
   episode_id: string;
   title?: string;
+  date?: string;
   report_date?: string;
   created_at?: string;
   body?: string;
@@ -227,6 +248,17 @@ export interface PluginsConfigStatus {
       enabled?: boolean;
       transport?: string;
     }>;
+    mcp_servers?: Record<
+      string,
+      {
+        enabled?: boolean;
+        location?: string;
+        transport?: string;
+        description?: string;
+        url?: string;
+        command?: string;
+      }
+    >;
   } | null;
 }
 

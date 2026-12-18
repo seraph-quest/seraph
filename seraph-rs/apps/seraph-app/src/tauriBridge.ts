@@ -80,6 +80,18 @@ function applyThemeToDom(mode: ThemeMode): void {
   }
 }
 
+function readSavedTheme(): ThemeMode {
+  if (typeof window === "undefined") return ThemeMode.Paper;
+  try {
+    const raw = window.localStorage?.getItem("seraph_desktop_theme");
+    if (raw === ThemeMode.Night) return ThemeMode.Night;
+    if (raw === ThemeMode.System) return ThemeMode.System;
+  } catch {
+    // Ignore storage read restrictions.
+  }
+  return ThemeMode.Paper;
+}
+
 export function createTauriHostBridge(): {
   bridge: SeraphHostBridge;
   dispose: () => void;
@@ -87,8 +99,12 @@ export function createTauriHostBridge(): {
   const listeners = new Set<() => void>();
   let streamingId: string | null = null;
   let unlistenFns: Array<() => void> = [];
+  let disposed = false;
+  let nextMsgSeq = 0;
+  const nextId = (prefix: string) => `${prefix}-${++nextMsgSeq}`;
 
-  applyThemeToDom(ThemeMode.Paper);
+  const initialTheme = readSavedTheme();
+  applyThemeToDom(initialTheme);
 
   let state: ChatSnapshot = {
     messages: [],
@@ -97,7 +113,7 @@ export function createTauriHostBridge(): {
     connected: true,
     busy: false,
     runtimeStatus: { ready: true, label: "Native Bridge" },
-    theme: ThemeMode.Paper,
+    theme: initialTheme,
     speakEnabled: true,
     voiceState: CompanionState.Idle,
     voiceRms: 0,
@@ -119,7 +135,7 @@ export function createTauriHostBridge(): {
   const appendOrUpdateDelta = (delta: string, sessionId?: string | null) => {
     if (!delta) return;
     if (!streamingId) {
-      const id = `tauri-msg-${Date.now()}`;
+      const id = nextId("tauri-msg");
       streamingId = id;
       const msg: PixelMessage = {
         id,
@@ -158,7 +174,7 @@ export function createTauriHostBridge(): {
         messages: [
           ...state.messages,
           {
-            id: `tauri-msg-${Date.now()}`,
+            id: nextId("tauri-msg"),
             kind: MessageKind.Agent,
             content,
             timestamp: Date.now(),
@@ -219,17 +235,28 @@ export function createTauriHostBridge(): {
         return;
       }
       const data = (await resp.json()) as {
-        ready?: boolean;
-        active_model?: string;
-        effective_runtime?: { ready?: boolean; active_model?: string; reason?: string };
+        effective_runtime?: {
+          inference_ready?: boolean;
+          model?: string;
+          model_label?: string;
+          inference_readiness?: {
+            status?: string;
+            reasons?: string[];
+          };
+        };
+        chat_runtime?: { loop?: string };
+        management_only?: { active?: boolean };
       };
-      const ready = Boolean(data.effective_runtime?.ready ?? data.ready ?? true);
+      const eff = data.effective_runtime;
+      const managementOnly = data.management_only?.active === true;
+      const chatBlocked = data.chat_runtime?.loop === "blocked";
+      const ready = eff?.inference_ready === true && !managementOnly && !chatBlocked;
       updateState({
         connected: true,
         runtimeStatus: {
           ready,
-          label: ready ? "Seraph Ready" : "Setup Needed",
-          detail: data.effective_runtime?.active_model || data.active_model || data.effective_runtime?.reason,
+          label: managementOnly ? "Management Only" : ready ? "Seraph Ready" : "Setup Needed",
+          detail: eff?.model_label || eff?.model || eff?.inference_readiness?.reasons?.[0],
         },
       });
     } catch {
@@ -239,6 +266,17 @@ export function createTauriHostBridge(): {
       });
     }
   };
+
+  const handleStorageSync = (ev: StorageEvent) => {
+    if (ev.key === "seraph_desktop_theme") {
+      const synced = readSavedTheme();
+      applyThemeToDom(synced);
+      updateState({ theme: synced });
+    }
+  };
+  if (typeof window !== "undefined") {
+    window.addEventListener("storage", handleStorageSync);
+  }
 
   void (async () => {
     const subs = await Promise.all([
@@ -260,7 +298,7 @@ export function createTauriHostBridge(): {
           messages: [
             ...state.messages,
             {
-              id: `tauri-usr-${Date.now()}`,
+              id: nextId("tauri-usr"),
               kind: MessageKind.User,
               content: text,
               timestamp: Date.now(),
@@ -284,6 +322,12 @@ export function createTauriHostBridge(): {
         });
       }),
     ]);
+    if (disposed) {
+      for (const unlisten of subs) {
+        unlisten();
+      }
+      return;
+    }
     unlistenFns = subs;
     void refreshRuntimeStatus();
     void loadSessions();
@@ -313,7 +357,7 @@ export function createTauriHostBridge(): {
         messages: [
           ...state.messages,
           {
-            id: `tauri-usr-${Date.now()}`,
+            id: nextId("tauri-usr"),
             kind: MessageKind.User,
             content: trimmed,
             timestamp: Date.now(),
@@ -321,24 +365,37 @@ export function createTauriHostBridge(): {
           },
         ],
       });
-      await invoke("send_voice_text", {
-        text: trimmed,
-        sessionId: state.sessionId,
-        speak: state.speakEnabled,
-      });
+      try {
+        await invoke("send_voice_text", {
+          text: trimmed,
+          sessionId: state.sessionId,
+          speak: state.speakEnabled,
+        });
+      } catch (err) {
+        updateState({
+          busy: false,
+          voiceError: err instanceof Error ? err.message : "Failed sending message.",
+        });
+      }
     },
     selectSession: async (sessionId: string) => {
       const resp = await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}/messages?limit=100`);
       if (!resp.ok) return;
       const rows = (await resp.json()) as Array<{ id?: string; role?: string; content?: string; created_at?: string }>;
       const mapped: PixelMessage[] = Array.isArray(rows)
-        ? rows.map((row, idx) => ({
-            id: row.id || `hist-${idx}`,
-            kind: row.role === "user" ? MessageKind.User : MessageKind.Agent,
-            content: row.content || "",
-            timestamp: row.created_at ? Date.parse(row.created_at) : Date.now(),
-            sessionId,
-          }))
+        ? rows.map((row, idx) => {
+            let kind = MessageKind.Agent;
+            if (row.role === "user") kind = MessageKind.User;
+            else if (row.role === "tool") kind = MessageKind.Tool;
+            else if (row.role === "error") kind = MessageKind.Error;
+            return {
+              id: row.id || `hist-${idx}`,
+              kind,
+              content: row.content || "",
+              timestamp: row.created_at ? Date.parse(row.created_at) : Date.now(),
+              sessionId,
+            };
+          })
         : [];
       updateState({ sessionId, messages: mapped });
     },
@@ -349,6 +406,11 @@ export function createTauriHostBridge(): {
     refreshRuntimeStatus,
     setTheme: (theme: ThemeMode) => {
       applyThemeToDom(theme);
+      try {
+        window.localStorage?.setItem("seraph_desktop_theme", theme);
+      } catch {
+        // Ignore storage write restrictions.
+      }
       updateState({ theme });
     },
     startVoiceInput: async () => {
@@ -421,11 +483,18 @@ export function createTauriHostBridge(): {
     reloadEdgeMcpBridge: async () => {
       await invoke("reload_edge_mcp_bridge");
     },
+    desktopLogin: async (password: string): Promise<boolean> => {
+      return invoke<boolean>("desktop_login", { password });
+    },
   };
 
   return {
     bridge,
     dispose: () => {
+      disposed = true;
+      if (typeof window !== "undefined") {
+        window.removeEventListener("storage", handleStorageSync);
+      }
       for (const unlisten of unlistenFns) {
         unlisten();
       }

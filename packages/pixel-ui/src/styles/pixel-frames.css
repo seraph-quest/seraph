@@ -280,7 +280,12 @@ body.px-hud-document {
   background: transparent !important;
   margin: 0;
   padding: 0;
-  overflow: hidden;
+  overflow: hidden !important;
+}
+
+html.px-hud-document #root {
+  background: transparent !important;
+  overflow: hidden !important;
 }
 
 @keyframes px-hud-pop {
@@ -454,7 +459,7 @@ body.px-hud-document {
 
 .px-hud-micro-state {
   font-family: var(--px-font-display);
-  font-size: 10px;
+  font-size: 12px;
   letter-spacing: 0.08em;
   text-transform: uppercase;
   font-weight: 700;
@@ -520,7 +525,7 @@ body.px-hud-document {
   background-color: var(--px-bg-2);
   color: var(--px-ink-2);
   font-family: var(--px-font-display);
-  font-size: 10px;
+  font-size: 12px;
   letter-spacing: 0.06em;
   text-transform: uppercase;
 }

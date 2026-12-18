@@ -4,10 +4,11 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use seraph_daemon::bridge::run_mcp_bridge;
+use seraph_daemon::bridge::run_mcp_bridge_until_shutdown;
 use seraph_daemon::client::{CheckSummary, EdgeBackendClient};
 use seraph_daemon::platform::{NativePlatformAdapter, PlatformAdapter};
 use seraph_protocol::edge::PairedEdgeCredentials;
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
@@ -19,6 +20,20 @@ pub struct EdgeSnapshot {
     pub idle_seconds: u64,
     pub health_ok: bool,
     pub authenticated: bool,
+}
+
+pub struct EdgeMcpBridgeHandle {
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    task: JoinHandle<()>,
+}
+
+impl EdgeMcpBridgeHandle {
+    pub async fn stop(mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        let _ = self.task.await;
+    }
 }
 
 pub async fn probe_edge_snapshot(
@@ -50,24 +65,54 @@ pub fn show_edge_notification(title: &str, body: &str) -> Result<(), String> {
     NativePlatformAdapter.show_notification(title, body)
 }
 
+pub fn resolve_desktop_request_origin(raw_origin: &str) -> Result<String, String> {
+    let (canonical, _) = seraph_protocol::edge::validate_backend_origin(raw_origin)
+        .map_err(|e| e.to_string())?;
+    let trimmed = canonical.trim_end_matches('/');
+    if trimmed == "http://127.0.0.1:8004" {
+        return Ok("http://127.0.0.1:3001".to_string());
+    }
+    if trimmed == "http://localhost:8004" {
+        return Ok("http://localhost:3001".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
 pub fn validate_proxy_request_target(path: &str) -> Result<&str, String> {
-    if !path.starts_with('/')
+    if !path.starts_with("/api/")
         || path.starts_with("//")
+        || path.contains("..")
         || path.contains('\r')
         || path.contains('\n')
         || path.contains('\0')
     {
-        return Err("proxy path must be a single-slash relative path without control characters".into());
+        return Err("proxy path must target an /api/ route without traversal or control characters".into());
     }
     Ok(path)
 }
 
 pub fn is_disallowed_proxy_header(name: &str) -> bool {
     let lower = name.trim().to_ascii_lowercase();
-    lower == "host"
-        || lower == "authorization"
-        || lower == "cookie"
-        || lower.starts_with("x-seraph-node-")
+    matches!(
+        lower.as_str(),
+        "host"
+            | "authorization"
+            | "cookie"
+            | "set-cookie"
+            | "origin"
+            | "sec-fetch-site"
+            | "x-forwarded-for"
+            | "x-real-ip"
+            | "forwarded"
+            | "proxy-authorization"
+            | "content-length"
+            | "transfer-encoding"
+            | "connection"
+            | "te"
+            | "upgrade"
+            | "x-seraph-coach-pairing"
+            | "x-seraph-daemon-id"
+    ) || lower.starts_with("x-seraph-node-")
 }
 
 fn ensure_or_create_bridge_token(token_path: &Path) -> Result<String, String> {
@@ -106,29 +151,48 @@ fn ensure_or_create_bridge_token(token_path: &Path) -> Result<String, String> {
     Ok(token)
 }
 
-pub fn spawn_edge_mcp_bridge(
+pub async fn spawn_edge_mcp_bridge(
     port: u16,
     config_path: PathBuf,
     token_path: PathBuf,
-) -> Result<JoinHandle<()>, String> {
+) -> Result<EdgeMcpBridgeHandle, String> {
     if !config_path.is_file() {
         return Err(format!("Missing {}", config_path.display()));
     }
     let bearer_token = ensure_or_create_bridge_token(&token_path)?;
-    let handle = tokio::spawn(async move {
-        if let Err(err) = run_mcp_bridge(
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let (ready_tx, ready_rx) = oneshot::channel();
+
+    let task = tokio::spawn(async move {
+        if let Err(err) = run_mcp_bridge_until_shutdown(
             IpAddr::V4(Ipv4Addr::LOCALHOST),
             port,
             config_path,
             None,
             bearer_token,
+            shutdown_rx,
+            Some(ready_tx),
         )
         .await
         {
             tracing::error!("edge mcp-bridge stopped with error: {err}");
         }
     });
-    Ok(handle)
+
+    match ready_rx.await {
+        Ok(Ok(())) => Ok(EdgeMcpBridgeHandle {
+            shutdown_tx: Some(shutdown_tx),
+            task,
+        }),
+        Ok(Err(err)) => {
+            let _ = task.await;
+            Err(err)
+        }
+        Err(_) => {
+            let _ = task.await;
+            Err("edge mcp-bridge exited before becoming ready".into())
+        }
+    }
 }
 
 #[cfg(test)]
@@ -141,17 +205,48 @@ mod tests {
             validate_proxy_request_target("/api/sessions?limit=20").expect("valid"),
             "/api/sessions?limit=20"
         );
+        assert!(validate_proxy_request_target("/health").is_err());
+        assert!(validate_proxy_request_target("/api/../secret").is_err());
         assert!(validate_proxy_request_target("https://evil.test/foo").is_err());
         assert!(validate_proxy_request_target("//evil.test/foo").is_err());
         assert!(validate_proxy_request_target("/api/test\r\nHost: evil").is_err());
     }
 
     #[test]
+    fn resolves_desktop_request_origin_for_local_dev_and_tailscale() {
+        assert_eq!(
+            resolve_desktop_request_origin("http://127.0.0.1:8004").expect("local"),
+            "http://127.0.0.1:3001"
+        );
+        assert_eq!(
+            resolve_desktop_request_origin("https://jupyter.tailc2cf6a.ts.net/").expect("ts"),
+            "https://jupyter.tailc2cf6a.ts.net"
+        );
+    }
+
+    #[test]
     fn blocks_sensitive_webview_proxy_headers() {
-        assert!(is_disallowed_proxy_header("Authorization"));
-        assert!(is_disallowed_proxy_header("Host"));
-        assert!(is_disallowed_proxy_header("Cookie"));
-        assert!(is_disallowed_proxy_header("X-Seraph-Node-Device"));
+        for forbidden in [
+            "Authorization",
+            "Host",
+            "Cookie",
+            "Origin",
+            "Sec-Fetch-Site",
+            "X-Forwarded-For",
+            "X-Real-IP",
+            "Forwarded",
+            "Proxy-Authorization",
+            "Content-Length",
+            "Transfer-Encoding",
+            "Connection",
+            "TE",
+            "Upgrade",
+            "X-Seraph-Coach-Pairing",
+            "X-Seraph-Daemon-Id",
+            "X-Seraph-Node-Device",
+        ] {
+            assert!(is_disallowed_proxy_header(forbidden), "{forbidden} should be blocked");
+        }
         assert!(!is_disallowed_proxy_header("Content-Type"));
     }
 }

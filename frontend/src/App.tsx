@@ -42,6 +42,19 @@ function AuthenticatedApp({ mode }: { mode: "console" | "hud" }) {
   }, []);
 
   useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onCompose = (event: Event) => {
+      const detail = (event as CustomEvent<{ message?: string }>).detail;
+      const prompt = detail?.message?.trim();
+      if (prompt) {
+        void bridge.sendMessage(prompt);
+      }
+    };
+    window.addEventListener("seraph-cockpit-compose", onCompose);
+    return () => window.removeEventListener("seraph-cockpit-compose", onCompose);
+  }, [bridge]);
+
+  useEffect(() => {
     if (typeof document === "undefined") return;
 
     const root = document.documentElement;

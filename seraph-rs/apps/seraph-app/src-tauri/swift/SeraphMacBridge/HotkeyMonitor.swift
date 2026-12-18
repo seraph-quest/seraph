@@ -12,13 +12,23 @@ private final class HotkeyMonitorState {
 
 private let seraphHotKeySignature: OSType = 0x53525048 // 'SRPH'
 
-private func parseHotkey(_ spec: String) -> (keyCode: UInt32, modifiers: UInt32) {
+private func runOnMainSync<T>(_ block: () -> T) -> T {
+    if Thread.isMainThread {
+        return block()
+    }
+    return DispatchQueue.main.sync(execute: block)
+}
+
+private func parseHotkey(_ spec: String) -> (keyCode: UInt32, modifiers: UInt32)? {
     let parts = spec
         .split(separator: "+")
         .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+        .filter { !$0.isEmpty }
+
+    guard !parts.isEmpty else { return nil }
 
     var modifiers: UInt32 = 0
-    var keyCode: UInt32 = UInt32(kVK_Space)
+    var keyCode: UInt32? = nil
 
     for part in parts {
         switch part {
@@ -32,21 +42,44 @@ private func parseHotkey(_ spec: String) -> (keyCode: UInt32, modifiers: UInt32)
             modifiers |= UInt32(shiftKey)
         case "space":
             keyCode = UInt32(kVK_Space)
-        case "s":
-            keyCode = UInt32(kVK_ANSI_S)
-        case "k":
-            keyCode = UInt32(kVK_ANSI_K)
-        case "h":
-            keyCode = UInt32(kVK_ANSI_H)
+        case "a": keyCode = UInt32(kVK_ANSI_A)
+        case "b": keyCode = UInt32(kVK_ANSI_B)
+        case "c": keyCode = UInt32(kVK_ANSI_C)
+        case "d": keyCode = UInt32(kVK_ANSI_D)
+        case "e": keyCode = UInt32(kVK_ANSI_E)
+        case "f": keyCode = UInt32(kVK_ANSI_F)
+        case "g": keyCode = UInt32(kVK_ANSI_G)
+        case "h": keyCode = UInt32(kVK_ANSI_H)
+        case "i": keyCode = UInt32(kVK_ANSI_I)
+        case "j": keyCode = UInt32(kVK_ANSI_J)
+        case "k": keyCode = UInt32(kVK_ANSI_K)
+        case "l": keyCode = UInt32(kVK_ANSI_L)
+        case "m": keyCode = UInt32(kVK_ANSI_M)
+        case "n": keyCode = UInt32(kVK_ANSI_N)
+        case "o": keyCode = UInt32(kVK_ANSI_O)
+        case "p": keyCode = UInt32(kVK_ANSI_P)
+        case "q": keyCode = UInt32(kVK_ANSI_Q)
+        case "r": keyCode = UInt32(kVK_ANSI_R)
+        case "s": keyCode = UInt32(kVK_ANSI_S)
+        case "t": keyCode = UInt32(kVK_ANSI_T)
+        case "u": keyCode = UInt32(kVK_ANSI_U)
+        case "v": keyCode = UInt32(kVK_ANSI_V)
+        case "w": keyCode = UInt32(kVK_ANSI_W)
+        case "x": keyCode = UInt32(kVK_ANSI_X)
+        case "y": keyCode = UInt32(kVK_ANSI_Y)
+        case "z": keyCode = UInt32(kVK_ANSI_Z)
         default:
-            break
+            return nil
         }
     }
 
+    guard let resolvedKey = keyCode else {
+        return nil
+    }
     if modifiers == 0 {
         modifiers = UInt32(optionKey)
     }
-    return (keyCode, modifiers)
+    return (resolvedKey, modifiers)
 }
 
 private let hotkeyEventHandler: EventHandlerUPP = { _, event, _ in
@@ -74,62 +107,64 @@ public func seraph_mac_register_hotkey(
     _ callback: SeraphHotkeyCallback?
 ) -> Bool {
     let spec = specPtr.map { String(cString: $0) } ?? "Option+Space"
-    let (keyCode, modifiers) = parseHotkey(spec)
-
-    if let existing = HotkeyMonitorState.shared.hotKeyRef {
-        UnregisterEventHotKey(existing)
-        HotkeyMonitorState.shared.hotKeyRef = nil
+    guard let (keyCode, modifiers) = parseHotkey(spec) else {
+        return false
     }
-    HotkeyMonitorState.shared.callback = callback
 
-    if HotkeyMonitorState.shared.eventHandlerRef == nil {
-        var eventSpecs = [
-            EventTypeSpec(
-                eventClass: OSType(kEventClassKeyboard),
-                eventKind: UInt32(kEventHotKeyPressed)
-            ),
-            EventTypeSpec(
-                eventClass: OSType(kEventClassKeyboard),
-                eventKind: UInt32(kEventHotKeyReleased)
-            ),
-        ]
-        var handlerRef: EventHandlerRef?
-        let installStatus = InstallEventHandler(
+    return runOnMainSync {
+        if let existing = HotkeyMonitorState.shared.hotKeyRef {
+            UnregisterEventHotKey(existing)
+            HotkeyMonitorState.shared.hotKeyRef = nil
+        }
+        HotkeyMonitorState.shared.callback = callback
+
+        if HotkeyMonitorState.shared.eventHandlerRef == nil {
+            var eventSpecs = [
+                EventTypeSpec(
+                    eventClass: OSType(kEventClassKeyboard),
+                    eventKind: UInt32(kEventHotKeyPressed)
+                ),
+                EventTypeSpec(
+                    eventClass: OSType(kEventClassKeyboard),
+                    eventKind: UInt32(kEventHotKeyReleased)
+                ),
+            ]
+            var handlerRef: EventHandlerRef?
+            let installStatus = InstallEventHandler(
+                GetApplicationEventTarget(),
+                hotkeyEventHandler,
+                eventSpecs.count,
+                &eventSpecs,
+                nil,
+                &handlerRef
+            )
+            guard installStatus == noErr else { return false }
+            HotkeyMonitorState.shared.eventHandlerRef = handlerRef
+        }
+
+        let hotKeyID = EventHotKeyID(signature: seraphHotKeySignature, id: 1)
+        var ref: EventHotKeyRef?
+        let regStatus = RegisterEventHotKey(
+            keyCode,
+            modifiers,
+            hotKeyID,
             GetApplicationEventTarget(),
-            hotkeyEventHandler,
-            eventSpecs.count,
-            &eventSpecs,
-            nil,
-            &handlerRef
+            0,
+            &ref
         )
-        guard installStatus == noErr else { return false }
-        HotkeyMonitorState.shared.eventHandlerRef = handlerRef
+        guard regStatus == noErr else { return false }
+        HotkeyMonitorState.shared.hotKeyRef = ref
+        return true
     }
-
-    let hotKeyID = EventHotKeyID(signature: seraphHotKeySignature, id: 1)
-    var ref: EventHotKeyRef?
-    let regStatus = RegisterEventHotKey(
-        keyCode,
-        modifiers,
-        hotKeyID,
-        GetApplicationEventTarget(),
-        0,
-        &ref
-    )
-    guard regStatus == noErr else { return false }
-    HotkeyMonitorState.shared.hotKeyRef = ref
-    return true
 }
 
 @_cdecl("seraph_mac_unregister_hotkey")
 public func seraph_mac_unregister_hotkey() {
-    if let existing = HotkeyMonitorState.shared.hotKeyRef {
-        UnregisterEventHotKey(existing)
-        HotkeyMonitorState.shared.hotKeyRef = nil
+    runOnMainSync {
+        if let ref = HotkeyMonitorState.shared.hotKeyRef {
+            UnregisterEventHotKey(ref)
+            HotkeyMonitorState.shared.hotKeyRef = nil
+        }
+        HotkeyMonitorState.shared.callback = nil
     }
-    if let handler = HotkeyMonitorState.shared.eventHandlerRef {
-        RemoveEventHandler(handler)
-        HotkeyMonitorState.shared.eventHandlerRef = nil
-    }
-    HotkeyMonitorState.shared.callback = nil
 }

@@ -59,25 +59,37 @@ export function FloatingHudView({ bridge, snapshot }: FloatingHudViewProps) {
     }
   }, [composerOpen]);
 
+  const [localError, setLocalError] = useState<string | null>(null);
+
   const handleSubmit = async (event: FormEvent) => {
     event.preventDefault();
     const trimmed = draft.trim();
     if (!trimmed) return;
     setDraft("");
     setComposerOpen(false);
-    await bridge.sendMessage(trimmed);
+    setLocalError(null);
+    try {
+      await bridge.sendMessage(trimmed);
+    } catch {
+      setLocalError("Could not send message.");
+    }
   };
 
   const handleVoiceToggle = async () => {
-    if (isVoiceCapturing) {
-      await bridge.stopVoiceInput();
-      return;
+    setLocalError(null);
+    try {
+      if (isVoiceCapturing) {
+        await bridge.stopVoiceInput();
+        return;
+      }
+      if (isVoiceActive) {
+        await bridge.bargeIn();
+        return;
+      }
+      await bridge.startVoiceInput();
+    } catch {
+      setLocalError("Voice action failed.");
     }
-    if (isVoiceActive) {
-      await bridge.bargeIn();
-      return;
-    }
-    await bridge.startVoiceInput();
   };
 
   const voiceAriaLabel = isVoiceCapturing
@@ -194,9 +206,9 @@ export function FloatingHudView({ bridge, snapshot }: FloatingHudViewProps) {
           </div>
         ) : null}
 
-        {snapshot.voiceError ? (
+        {snapshot.voiceError || localError ? (
           <div className="px-hud-bubble px-hud-bubble--error" role="alert">
-            {snapshot.voiceError}
+            {snapshot.voiceError || localError}
           </div>
         ) : null}
 

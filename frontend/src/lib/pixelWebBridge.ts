@@ -133,21 +133,31 @@ export function createPixelWebBridge(depsRef: { current: WebBridgeDeps }): {
         return;
       }
       const data = (await resp.json()) as {
-        ready?: boolean;
-        status?: string;
-        active_model?: string;
         effective_runtime?: {
-          ready?: boolean;
-          active_model?: string;
-          reason?: string;
+          inference_ready?: boolean;
+          model?: string;
+          model_label?: string;
+          inference_readiness?: {
+            status?: string;
+            reasons?: string[];
+          };
         };
+        chat_runtime?: { loop?: string };
+        management_only?: { active?: boolean };
       };
-      const ready = Boolean(data.effective_runtime?.ready ?? data.ready ?? true);
-      const model = data.effective_runtime?.active_model || data.active_model;
+      const eff = data.effective_runtime;
+      const managementOnly = data.management_only?.active === true;
+      const chatBlocked = data.chat_runtime?.loop === "blocked";
+      const ready = eff?.inference_ready === true && !managementOnly && !chatBlocked;
+      const label = managementOnly ? "Management Only" : ready ? "Seraph Ready" : "Setup Needed";
+      const detail =
+        eff?.model_label
+        || eff?.model
+        || eff?.inference_readiness?.reasons?.[0];
       runtimeStatus = {
         ready,
-        label: ready ? "Seraph Ready" : "Setup Needed",
-        detail: model || data.effective_runtime?.reason,
+        label,
+        detail,
       };
       notify();
     } catch {

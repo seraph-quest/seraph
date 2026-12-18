@@ -61,6 +61,7 @@ export interface SeraphHostBridge {
   getVocabulary?: () => Promise<VocabularyConfig>;
   saveVocabulary?: (vocab: VocabularyConfig) => Promise<VocabularyConfig>;
   reloadEdgeMcpBridge?: () => Promise<void>;
+  desktopLogin?: (password: string) => Promise<boolean>;
   openSettings?: (section?: string) => void;
 }
 

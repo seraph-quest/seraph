@@ -4,6 +4,8 @@ import {
   BadgeTone,
   ButtonVariant,
   FrameVariant,
+  GoalDomain,
+  GoalLevel,
   PixelIconName,
   type CoachMorningFocus,
   type CoachRhythmSnapshot,
@@ -18,39 +20,73 @@ export interface QuestLogViewProps {
   onStartCheckInInSanctum: (prompt: string) => Promise<void>;
 }
 
+const GOAL_LEVEL_LABELS: Readonly<Record<GoalLevel, string>> = {
+  [GoalLevel.Vision]: "Vision",
+  [GoalLevel.Annual]: "Annual",
+  [GoalLevel.Quarterly]: "Quarterly",
+  [GoalLevel.Monthly]: "Monthly",
+  [GoalLevel.Weekly]: "Weekly",
+  [GoalLevel.Daily]: "Daily",
+};
+
+const GOAL_DOMAIN_LABELS: Readonly<Record<GoalDomain, string>> = {
+  [GoalDomain.Productivity]: "Productivity",
+  [GoalDomain.Performance]: "Performance",
+  [GoalDomain.Health]: "Health",
+  [GoalDomain.Influence]: "Influence",
+  [GoalDomain.Growth]: "Growth",
+};
+
+function makeIdempotencyKey(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => {
+    const r = Math.floor(Math.random() * 16);
+    const v = c === "x" ? r : (r & 0x3) | 0x8;
+    return v.toString(16);
+  });
+}
+
 function renderGoalTree(
   nodes: GoalNode[],
   onToggleStatus: (goal: GoalNode) => Promise<void>,
 ): React.ReactNode {
   return (
     <ul className="px-list">
-      {nodes.map((goal) => (
-        <li key={goal.id} className="px-list-item">
-          <div className="px-row-between">
-            <div>
-              <strong>{goal.title}</strong>{" "}
-              <span className="px-label">[{goal.level} / {goal.domain}]</span>
+      {nodes.map((goal) => {
+        const progressLabel =
+          typeof goal.progress === "number" && Number.isFinite(goal.progress)
+            ? ` (${Math.round(goal.progress)}%)`
+            : "";
+        return (
+          <li key={goal.id} className="px-list-item">
+            <div className="px-row-between">
+              <div>
+                <strong>{goal.title}</strong>{" "}
+                <span className="px-label">[{goal.level} / {goal.domain}]</span>
+              </div>
+              <div className="px-row-gap">
+                <PixelBadge
+                  tone={goal.status === "completed" ? BadgeTone.Ready : BadgeTone.Working}
+                >
+                  {goal.status}{progressLabel}
+                </PixelBadge>
+                <PixelButton
+                  variant={ButtonVariant.Ghost}
+                  onClick={() => void onToggleStatus(goal)}
+                >
+                  <PixelIcon name={PixelIconName.Check} />
+                  <span>{goal.status === "completed" ? "Reopen" : "Complete"}</span>
+                </PixelButton>
+              </div>
             </div>
-            <div className="px-row-gap">
-              <PixelBadge
-                tone={goal.status === "completed" ? BadgeTone.Ready : BadgeTone.Working}
-              >
-                {goal.status} ({Math.round(goal.progress)}%)
-              </PixelBadge>
-              <PixelButton
-                variant={ButtonVariant.Ghost}
-                onClick={() => void onToggleStatus(goal)}
-              >
-                <PixelIcon name={PixelIconName.Check} />
-                <span>{goal.status === "completed" ? "Reopen" : "Complete"}</span>
-              </PixelButton>
-            </div>
-          </div>
-          {Array.isArray(goal.children) && goal.children.length > 0
-            ? renderGoalTree(goal.children, onToggleStatus)
-            : null}
-        </li>
-      ))}
+            {Array.isArray(goal.children) && goal.children.length > 0
+              ? renderGoalTree(goal.children, onToggleStatus)
+              : null}
+          </li>
+        );
+      })}
     </ul>
   );
 }
@@ -62,7 +98,8 @@ export function QuestLogView({ bridge, onStartCheckInInSanctum }: QuestLogViewPr
   const [rhythm, setRhythm] = useState<CoachRhythmSnapshot | null>(null);
   const [morningFocus, setMorningFocus] = useState<CoachMorningFocus | null>(null);
   const [newGoalTitle, setNewGoalTitle] = useState("");
-  const [newGoalDomain, setNewGoalDomain] = useState("work");
+  const [newGoalLevel, setNewGoalLevel] = useState<GoalLevel>(GoalLevel.Weekly);
+  const [newGoalDomain, setNewGoalDomain] = useState<GoalDomain>(GoalDomain.Productivity);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -88,8 +125,14 @@ export function QuestLogView({ bridge, onStartCheckInInSanctum }: QuestLogViewPr
         const oppData: unknown = await oppResp.json();
         if (Array.isArray(oppData)) {
           setOpportunities(oppData as GuardianOpportunity[]);
-        } else if (oppData && typeof oppData === "object" && Array.isArray((oppData as { items?: unknown }).items)) {
-          setOpportunities((oppData as { items: GuardianOpportunity[] }).items);
+        } else if (oppData && typeof oppData === "object") {
+          const obj = oppData as { opportunities?: unknown; items?: unknown };
+          const list = Array.isArray(obj.opportunities)
+            ? obj.opportunities
+            : Array.isArray(obj.items)
+              ? obj.items
+              : [];
+          setOpportunities(list as GuardianOpportunity[]);
         }
       }
       if (rhythmResp.ok) {
@@ -120,7 +163,7 @@ export function QuestLogView({ bridge, onStartCheckInInSanctum }: QuestLogViewPr
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           title,
-          level: "short_term",
+          level: newGoalLevel,
           domain: newGoalDomain,
         }),
       });
@@ -136,28 +179,70 @@ export function QuestLogView({ bridge, onStartCheckInInSanctum }: QuestLogViewPr
   };
 
   const handleToggleGoalStatus = async (goal: GoalNode) => {
-    const nextStatus = goal.status === "completed" ? "active" : "completed";
-    const resp = await bridge.apiFetch(`/api/goals/${encodeURIComponent(goal.id)}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ status: nextStatus }),
-    });
-    if (resp.ok) {
+    setError(null);
+    try {
+      const nextStatus = goal.status === "completed" ? "active" : "completed";
+      const resp = await bridge.apiFetch(`/api/goals/${encodeURIComponent(goal.id)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ status: nextStatus }),
+      });
+      if (!resp.ok) {
+        setError(`Could not update quest (${resp.status}).`);
+        return;
+      }
       await loadQuestLog();
+    } catch {
+      setError("Could not update quest status.");
     }
   };
 
-  const handleOpportunityAction = async (id: string, action: "plan" | "cancel") => {
-    const resp = await bridge.apiFetch(
-      `/api/guardian/opportunities/${encodeURIComponent(id)}/${action}`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({}),
-      },
-    );
-    if (resp.ok) {
+  const handleOpportunityAction = async (opp: GuardianOpportunity, action: "plan" | "cancel") => {
+    if (typeof opp.revision !== "number") {
+      setError("Opportunity revision unavailable; refresh Quest Log and try again.");
+      return;
+    }
+    if (action === "plan" && typeof opp.goal_revision !== "number") {
+      setError("Goal revision unavailable to plan this opportunity.");
+      return;
+    }
+    setError(null);
+    const body =
+      action === "plan"
+        ? {
+            expected_opportunity_revision: opp.revision,
+            expected_goal_revision: opp.goal_revision,
+            idempotency_key: makeIdempotencyKey(),
+          }
+        : {
+            expected_opportunity_revision: opp.revision,
+            idempotency_key: makeIdempotencyKey(),
+          };
+    try {
+      const resp = await bridge.apiFetch(
+        `/api/guardian/opportunities/${encodeURIComponent(opp.id)}/${action}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        },
+      );
+      if (!resp.ok) {
+        setError(`Could not ${action} opportunity (${resp.status}).`);
+        return;
+      }
       await loadQuestLog();
+    } catch {
+      setError(`Could not ${action} opportunity due to network error.`);
+    }
+  };
+
+  const handleCheckIn = async () => {
+    setError(null);
+    try {
+      await onStartCheckInInSanctum("Let's do a quick Coach check-in on my active quests and focus.");
+    } catch {
+      setError("Could not start check-in in Sanctum.");
     }
   };
 
@@ -194,15 +279,29 @@ export function QuestLogView({ bridge, onStartCheckInInSanctum }: QuestLogViewPr
           />
           <select
             className="px-select"
-            aria-label="Quest Domain"
-            style={{ maxWidth: "130px" }}
-            value={newGoalDomain}
-            onChange={(e) => setNewGoalDomain(e.target.value)}
+            aria-label="Quest Level"
+            style={{ maxWidth: "120px" }}
+            value={newGoalLevel}
+            onChange={(e) => setNewGoalLevel(e.target.value as GoalLevel)}
           >
-            <option value="work">Work</option>
-            <option value="health">Health</option>
-            <option value="learning">Learning</option>
-            <option value="personal">Personal</option>
+            {(Object.values(GoalLevel) as GoalLevel[]).map((lvl) => (
+              <option key={lvl} value={lvl}>
+                {GOAL_LEVEL_LABELS[lvl]}
+              </option>
+            ))}
+          </select>
+          <select
+            className="px-select"
+            aria-label="Quest Domain"
+            style={{ maxWidth: "140px" }}
+            value={newGoalDomain}
+            onChange={(e) => setNewGoalDomain(e.target.value as GoalDomain)}
+          >
+            {(Object.values(GoalDomain) as GoalDomain[]).map((dom) => (
+              <option key={dom} value={dom}>
+                {GOAL_DOMAIN_LABELS[dom]}
+              </option>
+            ))}
           </select>
           <PixelButton type="submit" variant={ButtonVariant.Primary} disabled={!newGoalTitle.trim()}>
             <PixelIcon name={PixelIconName.Plus} />
@@ -244,10 +343,7 @@ export function QuestLogView({ bridge, onStartCheckInInSanctum }: QuestLogViewPr
             </div>
           ) : null}
           <div className="px-row-gap">
-            <PixelButton
-              variant={ButtonVariant.Primary}
-              onClick={() => void onStartCheckInInSanctum("Let's do a quick Coach check-in on my active quests and focus.")}
-            >
+            <PixelButton variant={ButtonVariant.Primary} onClick={() => void handleCheckIn()}>
               <PixelIcon name={PixelIconName.Spark} />
               <span>Start Check-In in Sanctum</span>
             </PixelButton>
@@ -270,13 +366,15 @@ export function QuestLogView({ bridge, onStartCheckInInSanctum }: QuestLogViewPr
                   <div className="px-row-gap">
                     <PixelButton
                       variant={ButtonVariant.Secondary}
-                      onClick={() => void handleOpportunityAction(opp.id, "plan")}
+                      disabled={typeof opp.revision !== "number" || typeof opp.goal_revision !== "number"}
+                      onClick={() => void handleOpportunityAction(opp, "plan")}
                     >
                       <span>Plan</span>
                     </PixelButton>
                     <PixelButton
                       variant={ButtonVariant.Ghost}
-                      onClick={() => void handleOpportunityAction(opp.id, "cancel")}
+                      disabled={typeof opp.revision !== "number"}
+                      onClick={() => void handleOpportunityAction(opp, "cancel")}
                     >
                       <span>Dismiss</span>
                     </PixelButton>

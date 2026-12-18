@@ -113,6 +113,7 @@ public func seraph_mac_setup_status_bar(
                 if let data = iconData, let customIcon = NSImage(data: data) {
                     customIcon.size = NSSize(width: 18, height: 18)
                     customIcon.isTemplate = true
+                    customIcon.accessibilityDescription = "Seraph"
                     button.image = customIcon
                     button.imagePosition = .imageLeading
                 } else if let symbol = NSImage(

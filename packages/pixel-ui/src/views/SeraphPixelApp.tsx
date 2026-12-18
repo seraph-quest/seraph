@@ -43,12 +43,13 @@ export function SeraphPixelApp({
   }, [bridge]);
 
   useEffect(() => {
-    if (typeof document === "undefined" || mode !== "hud") return;
-    document.documentElement.classList.add("px-hud-document");
-    document.body.classList.add("px-hud-document");
+    if (typeof document === "undefined") return;
+    const cls = mode === "hud" ? "px-hud-document" : "px-console-document";
+    document.documentElement.classList.add(cls);
+    document.body.classList.add(cls);
     return () => {
-      document.documentElement.classList.remove("px-hud-document");
-      document.body.classList.remove("px-hud-document");
+      document.documentElement.classList.remove(cls);
+      document.body.classList.remove(cls);
     };
   }, [mode]);
 

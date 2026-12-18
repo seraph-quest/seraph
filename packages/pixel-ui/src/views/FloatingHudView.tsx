@@ -64,6 +64,12 @@ export function FloatingHudView({ bridge, snapshot }: FloatingHudViewProps) {
   const activeError = snapshot.voiceError || localError;
   const visibleError = activeError && activeError !== dismissedErrorText ? activeError : null;
 
+  useEffect(() => {
+    if (!activeError) {
+      setDismissedErrorText(null);
+    }
+  }, [activeError]);
+
   const handleSubmit = async (event: FormEvent) => {
     event.preventDefault();
     const trimmed = draft.trim();
@@ -71,6 +77,7 @@ export function FloatingHudView({ bridge, snapshot }: FloatingHudViewProps) {
     setDraft("");
     setComposerOpen(false);
     setLocalError(null);
+    setDismissedErrorText(null);
     try {
       await bridge.sendMessage(trimmed);
     } catch {
@@ -80,6 +87,7 @@ export function FloatingHudView({ bridge, snapshot }: FloatingHudViewProps) {
 
   const handleVoiceToggle = async () => {
     setLocalError(null);
+    setDismissedErrorText(null);
     try {
       if (isVoiceCapturing) {
         await bridge.stopVoiceInput();

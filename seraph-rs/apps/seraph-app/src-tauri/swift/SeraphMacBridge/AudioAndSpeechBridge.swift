@@ -318,6 +318,8 @@ private final class AudioSpeechBridge {
                 let stillWaiting = (self.captureGeneration == gen) && self.awaitingSpeechFinal && !self.didEmitFinalTranscript
                 let orphanTask = stillWaiting ? self.recognitionTask : nil
                 if stillWaiting {
+                    self.captureGeneration &+= 1
+                    self.didEmitFinalTranscript = true
                     self.awaitingSpeechFinal = false
                     self.recognitionTask = nil
                     self.speechRecognizer = nil
@@ -500,12 +502,15 @@ private final class AudioSpeechBridge {
             guard let self = self else { return }
             self.lock.lock()
             self.playbackGeneration &+= 1
+            let wasPlaying = (self.scheduledChunks > 0) || (self.playerNode?.isPlaying == true)
             self.scheduledChunks = 0
             let cb = self.playbackCallback
             self.lock.unlock()
             self.playerNode?.stop()
-            self.emitRms(0.0)
-            cb?(false)
+            if wasPlaying {
+                self.emitRms(0.0)
+                cb?(false)
+            }
         }
     }
 }

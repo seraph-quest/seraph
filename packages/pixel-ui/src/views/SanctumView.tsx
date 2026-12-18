@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { PIXEL_BANNERS } from "../assets";
 import type { ChatSnapshot, SeraphHostBridge } from "../runtime/hostBridge";
 import {
@@ -62,7 +62,7 @@ export function SanctumView({ bridge, snapshot, onOpenArmory }: SanctumViewProps
   const [inlineAuthBusy, setInlineAuthBusy] = useState(false);
   const [inlineAuthMessage, setInlineAuthMessage] = useState<string | null>(null);
   const [retryingConnection, setRetryingConnection] = useState(false);
-  const errorBoxRef = useMemo(() => ({ current: null as HTMLDivElement | null }), []);
+  const errorBoxRef = useRef<HTMLDivElement | null>(null);
 
   const companionState = useMemo(() => deriveCompanionState(snapshot), [snapshot]);
   const isVoiceCapturing = snapshot.voiceState === CompanionState.Listening;
@@ -290,7 +290,7 @@ export function SanctumView({ bridge, snapshot, onOpenArmory }: SanctumViewProps
               {onOpenArmory ? (
                 <div className="px-row-gap">
                   <PixelButton variant={ButtonVariant.Ghost} onClick={onOpenArmory}>
-                    <span>Host Settings</span>
+                    <span>Open Armory</span>
                   </PixelButton>
                 </div>
               ) : null}
@@ -307,7 +307,7 @@ export function SanctumView({ bridge, snapshot, onOpenArmory }: SanctumViewProps
               </PixelButton>
               {onOpenArmory ? (
                 <PixelButton variant={ButtonVariant.Ghost} onClick={onOpenArmory}>
-                  <span>Host Settings</span>
+                  <span>Open Armory</span>
                 </PixelButton>
               ) : null}
             </div>
@@ -498,6 +498,10 @@ export function SanctumView({ bridge, snapshot, onOpenArmory }: SanctumViewProps
           {snapshot.partialTranscript ? (
             <div className="px-muted" data-testid="voice-partial-transcript">
               Hearing: {snapshot.partialTranscript}
+            </div>
+          ) : isVoiceCapturing ? (
+            <div className="px-muted" data-testid="voice-listening-cue">
+              Listening… speak now, then release hotkey or press Stop to send.
             </div>
           ) : null}
           {snapshot.voiceError || actionError ? (

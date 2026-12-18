@@ -351,7 +351,7 @@ html.px-console-document #root > :not(.px-shell) {
 
 /* Floating NSPanel HUD Mode (Utter-inspired top-center perched emblem + theme-aware pill + downward scrolls) */
 .px-hud-shell {
-  padding: 6px 12px 12px;
+  padding: 14px 12px 14px;
   box-sizing: border-box;
   width: 100%;
   min-height: 100vh;
@@ -435,15 +435,15 @@ html.px-console-document #root > :not(.px-shell) {
   width: 100%;
   max-width: 428px;
   box-sizing: border-box;
-  padding: 8px 12px;
+  padding: 10px 12px;
   border: 2px solid var(--px-line-strong);
   border-radius: 12px;
-  background: var(--px-hud-bg);
+  background: var(--px-bg-1);
   color: var(--px-ink);
   font-size: var(--px-text-sm);
   line-height: 1.45;
   overflow-wrap: anywhere;
-  box-shadow: 0 8px 22px var(--px-shadow);
+  box-shadow: 0 10px 26px var(--px-shadow);
 }
 
 .px-hud-bubble--reply {
@@ -465,11 +465,35 @@ html.px-console-document #root > :not(.px-shell) {
 
 .px-hud-bubble--error {
   display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
+  flex-direction: column;
   gap: 8px;
   border-color: var(--px-bad);
   color: var(--px-bad);
+}
+
+.px-hud-bubble-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+}
+
+.px-hud-bubble-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  width: 100%;
+  flex-wrap: nowrap;
+}
+
+.px-hud-action-btn {
+  min-height: 28px;
+  padding: 4px 10px;
+  font-size: 11px;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .px-hud-drawer {

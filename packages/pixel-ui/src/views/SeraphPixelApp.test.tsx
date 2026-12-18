@@ -394,4 +394,35 @@ describe("SeraphPixelApp 4-view RPG console and Floating HUD", () => {
       expect(screen.getByTestId("armory-view")).toBeInTheDocument();
     });
   });
+
+  it("shows Try Again without Open Console for mic errors in HUD, Open Console for socket errors, and Listening cue in Sanctum", () => {
+    const clearVoiceError = vi.fn();
+    const { bridge: micBridge, snapshot: micSnap, startVoiceInput: micRetry } = createMockBridge({ clearVoiceError });
+    micSnap.voiceError = "Microphone permission requested — approve access in the macOS prompt and try again.";
+    const { unmount } = render(<SeraphPixelApp bridge={micBridge} mode="hud" />);
+
+    expect(screen.getByRole("alert")).toHaveTextContent("Microphone permission requested");
+    expect(screen.getByRole("button", { name: "Try Again" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Dismiss error" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Open Console" })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Try Again" }));
+    expect(micRetry).toHaveBeenCalledTimes(1);
+    unmount();
+
+    const { bridge: sockBridge, snapshot: sockSnap, expandToConsole } = createMockBridge();
+    sockSnap.voiceError = "Voice socket failed: Connection refused";
+    const sockRender = render(<SeraphPixelApp bridge={sockBridge} mode="hud" />);
+    expect(screen.getByRole("button", { name: "Open Console" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Dismiss error" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Open Console" }));
+    expect(expandToConsole).toHaveBeenCalledTimes(1);
+    sockRender.unmount();
+
+    const { bridge: sanctumBridge, snapshot: sanctumSnap } = createMockBridge();
+    sanctumSnap.voiceState = CompanionState.Listening;
+    sanctumSnap.partialTranscript = "";
+    render(<SeraphPixelApp bridge={sanctumBridge} />);
+    expect(screen.getByTestId("voice-listening-cue")).toHaveTextContent("Listening");
+  });
 });

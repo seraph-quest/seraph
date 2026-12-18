@@ -35,6 +35,9 @@ private final class AudioSpeechBridge {
     private var isCapturing = false
     private var awaitingSpeechFinal = false
     private var didEmitFinalTranscript = false
+    private var lastPartialTranscript: String = ""
+    private var pendingFallbackSamples: [Int16] = []
+    private var pendingFallbackRate: Double = 16000.0
     private var captureGeneration: UInt64 = 0
 
     private var playbackEngine: AVAudioEngine?
@@ -82,24 +85,35 @@ private final class AudioSpeechBridge {
         return nil
     }
 
+    private func resolveSpeechRecognizer() -> SFSpeechRecognizer? {
+        if let current = SFSpeechRecognizer(locale: Locale.current), current.isAvailable {
+            return current
+        }
+        if let enUs = SFSpeechRecognizer(locale: Locale(identifier: "en-US")), enUs.isAvailable {
+            return enUs
+        }
+        return SFSpeechRecognizer()
+    }
+
     func appleSpeechAvailable() -> Bool {
-        guard let rec = SFSpeechRecognizer(locale: Locale(identifier: "en-US")) else { return false }
+        guard let rec = resolveSpeechRecognizer() else { return false }
         return rec.isAvailable
     }
 
     func requestPermissionsIfNeeded(wantSpeech: Bool) {
         let needMic = AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined
         let needSpeech = wantSpeech && SFSpeechRecognizer.authorizationStatus() == .notDetermined
-        if needMic || needSpeech {
-            DispatchQueue.main.async {
-                NSApp.activate(ignoringOtherApps: true)
+        guard needMic || needSpeech else {
+            return
+        }
+        DispatchQueue.main.async {
+            NSApp.activate(ignoringOtherApps: true)
+            if needMic {
+                AVCaptureDevice.requestAccess(for: .audio) { _ in }
             }
-        }
-        if needMic {
-            AVCaptureDevice.requestAccess(for: .audio) { _ in }
-        }
-        if needSpeech {
-            SFSpeechRecognizer.requestAuthorization { _ in }
+            if needSpeech {
+                SFSpeechRecognizer.requestAuthorization { _ in }
+            }
         }
     }
 
@@ -168,13 +182,16 @@ private final class AudioSpeechBridge {
         captureSampleRate = format.sampleRate
         awaitingSpeechFinal = false
         didEmitFinalTranscript = false
+        lastPartialTranscript = ""
+        pendingFallbackSamples = []
+        pendingFallbackRate = format.sampleRate
         let vocab = vocabularyTerms
         lock.unlock()
 
         var useAppleSpeech = false
         if wantSpeech {
             if SFSpeechRecognizer.authorizationStatus() == .authorized,
-               let rec = SFSpeechRecognizer(locale: Locale(identifier: "en-US")),
+               let rec = resolveSpeechRecognizer(),
                rec.isAvailable {
                 useAppleSpeech = true
                 let req = SFSpeechAudioBufferRecognitionRequest()
@@ -185,33 +202,96 @@ private final class AudioSpeechBridge {
                 }
                 let task = rec.recognitionTask(with: req) { [weak self] result, error in
                     guard let self = self else { return }
-                    self.lock.lock()
-                    let isCurrent = (self.captureGeneration == gen)
-                    self.lock.unlock()
-                    guard isCurrent else { return }
 
                     if let result = result {
                         let text = result.bestTranscription.formattedString
-                        if result.isFinal {
-                            self.lock.lock()
-                            self.awaitingSpeechFinal = false
-                            self.didEmitFinalTranscript = true
-                            self.recognitionTask = nil
-                            self.speechRecognizer = nil
-                            self.lock.unlock()
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        var emitPartialText: String?
+                        var emitFinalText: String?
+                        var fallbackWav: Data?
+
+                        self.lock.lock()
+                        let isCurrent = (self.captureGeneration == gen)
+                        let alreadyFinal = self.didEmitFinalTranscript
+                        if isCurrent && !alreadyFinal {
+                            if !text.isEmpty {
+                                self.lastPartialTranscript = text
+                            }
+                            if result.isFinal {
+                                self.awaitingSpeechFinal = false
+                                self.didEmitFinalTranscript = true
+                                self.recognitionTask = nil
+                                self.speechRecognizer = nil
+                                let chosen = !text.isEmpty ? text : self.lastPartialTranscript
+                                self.lastPartialTranscript = ""
+                                if !chosen.isEmpty {
+                                    emitFinalText = chosen
+                                } else if self.pendingFallbackSamples.count >= Int(self.pendingFallbackRate * 0.25) {
+                                    fallbackWav = self.encodePcm16MonoWav(
+                                        samples: self.pendingFallbackSamples,
+                                        sampleRate: UInt32(self.pendingFallbackRate)
+                                    )
+                                } else {
+                                    emitFinalText = ""
+                                }
+                                self.pendingFallbackSamples = []
+                            } else if !text.isEmpty {
+                                emitPartialText = text
+                            }
                         }
-                        self.emitTranscript(text, isFinal: result.isFinal)
+                        self.lock.unlock()
+
+                        if let partial = emitPartialText {
+                            self.emitTranscript(partial, isFinal: false)
+                        } else if let finalText = emitFinalText {
+                            self.emitTranscript(finalText, isFinal: true)
+                        } else if let wav = fallbackWav {
+                            self.emitAudioReady(wav)
+                        }
                     }
                     if let error = error {
+                        var emitFinalText: String?
+                        var fallbackWav: Data?
+                        var shouldReportErr = false
+
                         self.lock.lock()
-                        let shouldReport = (self.captureGeneration == gen)
+                        let isCurrent = (self.captureGeneration == gen)
+                        let shouldHandle = isCurrent
                             && (self.isCapturing || self.awaitingSpeechFinal)
                             && !self.didEmitFinalTranscript
-                        self.awaitingSpeechFinal = false
-                        self.recognitionTask = nil
-                        self.speechRecognizer = nil
+                        if isCurrent {
+                            self.awaitingSpeechFinal = false
+                            self.recognitionTask = nil
+                            self.speechRecognizer = nil
+                        }
+                        if shouldHandle {
+                            self.didEmitFinalTranscript = true
+                            let savedPartial = self.lastPartialTranscript
+                            self.lastPartialTranscript = ""
+                            if !savedPartial.isEmpty {
+                                emitFinalText = savedPartial
+                            } else if self.pendingFallbackSamples.count >= Int(self.pendingFallbackRate * 0.25) {
+                                fallbackWav = self.encodePcm16MonoWav(
+                                    samples: self.pendingFallbackSamples,
+                                    sampleRate: UInt32(self.pendingFallbackRate)
+                                )
+                            } else if Double(self.capturedSamples.count) >= self.captureSampleRate * 0.25 {
+                                fallbackWav = self.encodePcm16MonoWav(
+                                    samples: self.capturedSamples,
+                                    sampleRate: UInt32(self.captureSampleRate)
+                                )
+                            } else {
+                                shouldReportErr = true
+                            }
+                            self.pendingFallbackSamples = []
+                        }
                         self.lock.unlock()
-                        if shouldReport {
+
+                        if let finalText = emitFinalText {
+                            self.emitTranscript(finalText, isFinal: true)
+                        } else if let wav = fallbackWav {
+                            self.emitAudioReady(wav)
+                        } else if shouldReportErr {
                             self.emitError("Speech recognition error: \(error.localizedDescription)")
                         }
                     }
@@ -232,17 +312,15 @@ private final class AudioSpeechBridge {
                 vDSP_rmsqv(floatData, 1, &rms, vDSP_Length(count))
                 self.emitRms(min(1.0, rms * 6.0))
 
-                if !useAppleSpeech {
-                    var pcm = [Int16]()
-                    pcm.reserveCapacity(count)
-                    for i in 0..<count {
-                        let clamped = max(-1.0, min(1.0, floatData[i]))
-                        pcm.append(Int16(clamped * 32767.0))
-                    }
-                    self.lock.lock()
-                    self.capturedSamples.append(contentsOf: pcm)
-                    self.lock.unlock()
+                var pcm = [Int16]()
+                pcm.reserveCapacity(count)
+                for i in 0..<count {
+                    let clamped = max(-1.0, min(1.0, floatData[i]))
+                    pcm.append(Int16(clamped * 32767.0))
                 }
+                self.lock.lock()
+                self.capturedSamples.append(contentsOf: pcm)
+                self.lock.unlock()
             }
             if useAppleSpeech {
                 self.lock.lock()
@@ -304,8 +382,15 @@ private final class AudioSpeechBridge {
             recognitionTask = nil
             speechRecognizer = nil
             awaitingSpeechFinal = false
+            lastPartialTranscript = ""
+            pendingFallbackSamples = []
         } else if req != nil && !didEmitFinalTranscript {
             awaitingSpeechFinal = true
+            pendingFallbackSamples = samples
+            pendingFallbackRate = rate
+        } else {
+            lastPartialTranscript = ""
+            pendingFallbackSamples = []
         }
         capturedSamples = []
         isCapturing = false
@@ -320,22 +405,45 @@ private final class AudioSpeechBridge {
         if !emitResult {
             task?.cancel()
         } else if req != nil {
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 4.0) { [weak self] in
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.5) { [weak self] in
                 guard let self = self else { return }
                 self.lock.lock()
                 let stillWaiting = (self.captureGeneration == gen) && self.awaitingSpeechFinal && !self.didEmitFinalTranscript
                 let orphanTask = stillWaiting ? self.recognitionTask : nil
+                let savedPartial = stillWaiting ? self.lastPartialTranscript : ""
+                let fallbackSamples = stillWaiting ? self.pendingFallbackSamples : []
+                let fallbackRate = self.pendingFallbackRate
                 if stillWaiting {
                     self.captureGeneration &+= 1
                     self.didEmitFinalTranscript = true
                     self.awaitingSpeechFinal = false
                     self.recognitionTask = nil
                     self.speechRecognizer = nil
+                    self.lastPartialTranscript = ""
+                    self.pendingFallbackSamples = []
                 }
                 self.lock.unlock()
                 if stillWaiting {
                     orphanTask?.finish()
-                    self.emitTranscript("", isFinal: true)
+                    if !savedPartial.isEmpty {
+                        self.emitTranscript(savedPartial, isFinal: true)
+                    } else if fallbackSamples.count >= Int(fallbackRate * 0.25) {
+                        let wav = self.encodePcm16MonoWav(samples: fallbackSamples, sampleRate: UInt32(fallbackRate))
+                        if mode == "whisperkit_ane", let binPath = self.whisperkitBinaryPath() {
+                            self.transcribeQueue.async { [weak self] in
+                                if let transcript = self?.runWhisperKitCli(binPath: binPath, wavData: wav, terms: vocab),
+                                   !transcript.isEmpty {
+                                    self?.emitTranscript(transcript, isFinal: true)
+                                } else {
+                                    self?.emitAudioReady(wav)
+                                }
+                            }
+                        } else {
+                            self.emitAudioReady(wav)
+                        }
+                    } else {
+                        self.emitTranscript("", isFinal: true)
+                    }
                 }
             }
         }
@@ -343,7 +451,7 @@ private final class AudioSpeechBridge {
 
         guard emitResult && wasCapturing else { return }
 
-        if !samples.isEmpty {
+        if req == nil && !samples.isEmpty {
             let wav = encodePcm16MonoWav(samples: samples, sampleRate: UInt32(rate))
             if mode == "whisperkit_ane", let binPath = whisperkitBinaryPath() {
                 transcribeQueue.async { [weak self] in

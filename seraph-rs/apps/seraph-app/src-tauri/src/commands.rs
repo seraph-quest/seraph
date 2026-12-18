@@ -13,7 +13,7 @@ use seraph_protocol::edge::validate_backend_origin;
 use tauri::{AppHandle, Emitter, State};
 
 use crate::state::{
-    AppState, DesktopStatusPayload, StateEventPayload, barge_in_active_voice_turn,
+    AppState, DesktopStatusPayload, StateEventPayload, TextEventPayload, barge_in_active_voice_turn,
     dispatch_voice_frame, stt_mode_to_code,
 };
 
@@ -334,6 +334,12 @@ pub async fn send_voice_text(
         *state.active_session_id.write().await = Some(sid.clone());
     }
     state.speak_enabled.store(speak, Ordering::Relaxed);
+    let _ = app.emit(
+        "seraph://voice-transcript",
+        TextEventPayload {
+            text: trimmed.clone(),
+        },
+    );
     dispatch_voice_frame(
         app,
         Arc::clone(&state),

@@ -598,8 +598,12 @@ def provider_profiles() -> dict[str, ProviderProfile]:
 def _provider_profile(profile: str | None) -> ProviderProfile | None:
     if not profile:
         return None
+    all_profiles = provider_profiles()
+    exact = all_profiles.get(profile.strip().lower())
+    if exact is not None:
+        return exact
     normalized = _normal_profile_id(profile)
-    return provider_profiles().get(normalized)
+    return all_profiles.get(normalized)
 
 
 def provider_profile_statuses() -> list[dict[str, Any]]:
@@ -946,8 +950,14 @@ def runtime_profile_candidates(
 ) -> list[str]:
     """Return the ordered runtime profiles to try for an implicit runtime path."""
     from src.model_fabric.caller_context import is_canonical_inference_route
-    from src.model_fabric.configuration import openrouter_profile_id_for_runtime_path
+    from src.model_fabric.configuration import (
+        effective_workload_policy,
+        openrouter_profile_id_for_runtime_path,
+    )
     if runtime_path and is_canonical_inference_route(runtime_path):
+        policy = effective_workload_policy(runtime_path)
+        if policy.allowed_profile_ids:
+            return list(policy.allowed_profile_ids)
         canonical_profile = openrouter_profile_id_for_runtime_path(runtime_path)
         if canonical_profile != "openrouter":
             return [canonical_profile]
@@ -1180,6 +1190,37 @@ def _profile_fallback_targets(profile: str | None) -> list[dict[str, Any]]:
     return targets
 
 
+def _resolve_build_api_key(
+    *,
+    resolved_profile: str,
+    runtime_path: str | None,
+    profile: str | None,
+) -> str:
+    """Resolve the credential for build_*_kwargs without failing on vault-backed or retired canonical slots."""
+    try:
+        return _profile_api_key(resolved_profile)
+    except ProviderProfileConfigurationError:
+        if resolved_profile.startswith(("own_server.", "near_tee.")):
+            # Governed own_server and NEAR TEE vault credentials hydrate
+            # asynchronously at transport preparation time.
+            return ""
+        if (
+            runtime_path
+            and resolved_profile == "openrouter"
+            and profile is None
+            and not settings.runtime_profile_preferences.strip()
+            and not _runtime_model_override(runtime_path)
+        ):
+            from src.model_fabric.caller_context import is_canonical_inference_route
+            from src.model_fabric.retirement import openrouter_retired
+
+            if is_canonical_inference_route(runtime_path) and openrouter_retired():
+                raise ProviderProfileConfigurationError(
+                    "No active model slot is configured. Open Settings → Model to configure your own server (e.g. Hangar) or NEAR AI TEE."
+                )
+        raise
+
+
 def build_model_kwargs(
     *,
     temperature: float,
@@ -1212,7 +1253,11 @@ def build_model_kwargs(
         profile=resolved_profile,
         requested_max_tokens=max_tokens,
     )
-    api_key = _profile_api_key(resolved_profile)
+    api_key = _resolve_build_api_key(
+        resolved_profile=resolved_profile,
+        runtime_path=runtime_path,
+        profile=profile,
+    )
     if api_key:
         kwargs["api_key"] = api_key
     api_base = _profile_api_base(resolved_profile)
@@ -1280,7 +1325,11 @@ def build_completion_kwargs(
             profile=resolved_profile,
             requested_max_tokens=max_tokens,
         )
-        api_key = _profile_api_key(resolved_profile)
+        api_key = _resolve_build_api_key(
+        resolved_profile=resolved_profile,
+        runtime_path=runtime_path,
+        profile=profile,
+    )
         api_base = _profile_api_base(resolved_profile)
 
     if api_key:

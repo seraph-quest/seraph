@@ -63,6 +63,14 @@ export function FloatingHudView({ bridge, snapshot }: FloatingHudViewProps) {
   const [dismissedErrorText, setDismissedErrorText] = useState<string | null>(null);
   const activeError = snapshot.voiceError || localError;
   const visibleError = activeError && activeError !== dismissedErrorText ? activeError : null;
+  const canRetryVoiceError = Boolean(
+    visibleError && /(microphone|speech|voice|audio|capture)/i.test(visibleError),
+  );
+  const needsConsoleAction = Boolean(
+    visibleError
+    && bridge.expandToConsole
+    && /(401|403|sign in|connection refused|offline|unreachable|timed out|model slot|provider profile|openrouter)/i.test(visibleError),
+  );
 
   useEffect(() => {
     if (!activeError) {
@@ -237,25 +245,42 @@ export function FloatingHudView({ bridge, snapshot }: FloatingHudViewProps) {
 
         {visibleError ? (
           <div className="px-hud-bubble px-hud-bubble--error" role="alert">
-            <div className="px-hud-bubble-text">{visibleError}</div>
-            <div className="px-row-gap">
-              {bridge.expandToConsole && /(401|403|sign in|connection refused|microphone|speech)/i.test(visibleError) ? (
-                <PixelButton
-                  variant={ButtonVariant.Ghost}
-                  onClick={() => void bridge.expandToConsole?.()}
-                >
-                  <span>Open Console</span>
-                </PixelButton>
-              ) : null}
+            <div className="px-hud-bubble-head">
+              <div className="px-hud-bubble-text">{visibleError}</div>
               <button
                 type="button"
                 className="px-hud-mini-btn"
                 aria-label="Dismiss error"
+                onMouseDown={(e) => e.preventDefault()}
                 onClick={handleDismissError}
               >
                 <PixelIcon name={PixelIconName.Close} size={16} />
               </button>
             </div>
+            {canRetryVoiceError || needsConsoleAction ? (
+              <div className="px-hud-bubble-actions">
+                {canRetryVoiceError ? (
+                  <PixelButton
+                    variant={ButtonVariant.Secondary}
+                    className="px-hud-action-btn"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => void handleVoiceToggle()}
+                  >
+                    <span>Try Again</span>
+                  </PixelButton>
+                ) : null}
+                {needsConsoleAction ? (
+                  <PixelButton
+                    variant={ButtonVariant.Ghost}
+                    className="px-hud-action-btn"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => void bridge.expandToConsole?.()}
+                  >
+                    <span>Open Console</span>
+                  </PixelButton>
+                ) : null}
+              </div>
+            ) : null}
           </div>
         ) : null}
 

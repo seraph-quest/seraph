@@ -100,6 +100,7 @@ export function createTauriHostBridge(): {
   const listeners = new Set<() => void>();
   const navListeners = new Set<(view: RpgView) => void>();
   let streamingId: string | null = null;
+  let lastLocalSentText: string | null = null;
   let unlistenFns: Array<() => void> = [];
   let disposed = false;
   let nextMsgSeq = 0;
@@ -301,6 +302,10 @@ export function createTauriHostBridge(): {
       listen<{ text: string }>("seraph://voice-transcript", (ev) => {
         const text = (ev.payload?.text ?? "").trim();
         if (!text) return;
+        if (lastLocalSentText === text) {
+          lastLocalSentText = null;
+          return;
+        }
         updateState({
           partialTranscript: "",
           busy: true,
@@ -388,6 +393,7 @@ export function createTauriHostBridge(): {
       const trimmed = text.trim();
       if (!trimmed) return;
       streamingId = null;
+      lastLocalSentText = trimmed;
       updateState({
         busy: true,
         voiceError: null,

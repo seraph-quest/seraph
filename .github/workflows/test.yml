@@ -452,7 +452,7 @@ jobs:
         run: |
           npm run typecheck
           npm run build
-          NODE_OPTIONS="--no-webstorage" npm test
+          npm test
 
   # Native Rust edge daemon, protocol contracts, and MCP host (#1625, #1627).
   daemon-tests:

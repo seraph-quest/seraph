@@ -80,10 +80,13 @@ const VOICE_LANGUAGE_OPTIONS: ReadonlyArray<{ value: string; label: string }> = 
   { value: "auto", label: "Auto" },
   { value: "en", label: "EN" },
   { value: "fr", label: "FR" },
-  { value: "pl", label: "PL" },
   { value: "es", label: "ES" },
-  { value: "de", label: "DE" },
   { value: "it", label: "IT" },
+  { value: "pt", label: "PT" },
+  { value: "ja", label: "JA" },
+  { value: "zh", label: "ZH" },
+  { value: "pl", label: "PL (STT)" },
+  { value: "de", label: "DE (STT)" },
 ];
 
 export function SanctumView({ bridge, snapshot, onOpenArmory }: SanctumViewProps) {
@@ -136,7 +139,7 @@ export function SanctumView({ bridge, snapshot, onOpenArmory }: SanctumViewProps
     return () => {
       cancelled = true;
     };
-  }, [bridge, supportsVoiceSettings]);
+  }, [bridge, supportsVoiceSettings, snapshot.connected]);
 
   const applyVoiceSettings = async (patch: {
     ttsVoice?: string;

@@ -13,6 +13,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Optional
@@ -86,6 +87,8 @@ _REQUESTED_LANG_MAP = {
 def _resolve_kokoro_lang(voice_name: str, requested_language: Optional[str] = None) -> str:
     if requested_language:
         cleaned = requested_language.strip().lower()
+        if cleaned == "en" and voice_name.startswith(("bf_", "bm_")):
+            return "en-gb"
         if cleaned in _REQUESTED_LANG_MAP:
             return _REQUESTED_LANG_MAP[cleaned]
     for prefix, lang in _KOKORO_PREFIX_LANG.items():
@@ -97,7 +100,7 @@ def _resolve_kokoro_lang(voice_name: str, requested_language: Optional[str] = No
 def _available_voices_list() -> list[str]:
     model = _kokoro_model
     loaded_voices = getattr(model, "voices", None) if model is not None else None
-    if isinstance(loaded_voices, dict) and loaded_voices:
+    if isinstance(loaded_voices, Mapping) and loaded_voices:
         filtered = [v for v in AVAILABLE_VOICES if v in loaded_voices]
         if filtered:
             return filtered
@@ -310,7 +313,7 @@ def text_to_speech(body: TtsBody):
     voices = _available_voices_list()
     voice_name = body.voice if body.voice in voices else DEFAULT_TTS_VOICE
     if voice_name not in voices:
-        voice_name = "af_heart"
+        voice_name = voices[0] if voices else "af_heart"
     lang = _resolve_kokoro_lang(voice_name, body.language)
     t0 = time.perf_counter()
     with _tts_lock:

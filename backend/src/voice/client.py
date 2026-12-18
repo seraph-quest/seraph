@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from urllib.parse import urlsplit
 
 import httpx
@@ -141,7 +142,8 @@ class VoiceServiceClient:
             normalized = normalized[:MAX_TTS_TEXT_CHARS]
         base_url = _validated_base_url()
         chosen_voice = (voice or settings.voice_default_tts_voice or "af_heart").strip()[:40]
-        clamped_speed = max(0.5, min(2.0, float(speed)))
+        raw_speed = float(speed)
+        clamped_speed = max(0.5, min(2.0, raw_speed)) if math.isfinite(raw_speed) else 1.0
         body: dict[str, object] = {
             "text": normalized,
             "voice": chosen_voice,

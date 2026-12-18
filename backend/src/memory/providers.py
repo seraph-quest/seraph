@@ -384,6 +384,10 @@ def get_memory_provider_adapter(name: str) -> MemoryProviderAdapter | None:
     return _REGISTERED_MEMORY_PROVIDER_ADAPTERS.get(name)
 
 
+def list_memory_provider_adapters() -> dict[str, MemoryProviderAdapter]:
+    return dict(_REGISTERED_MEMORY_PROVIDER_ADAPTERS)
+
+
 def _capability_handler_available(adapter: MemoryProviderAdapter | None, capability: str) -> bool:
     if adapter is None:
         return False

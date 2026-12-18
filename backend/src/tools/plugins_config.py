@@ -10,7 +10,7 @@ from typing import Any
 
 import httpx
 import yaml
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 logger = logging.getLogger(__name__)
 
@@ -37,6 +37,8 @@ class MemoryProviderCapability(StrEnum):
 
 
 class MemoryProviderYamlConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
     enabled: bool = True
     retrieve_tool: str
     writeback_tool: str | None = None
@@ -49,16 +51,20 @@ class MemoryProviderYamlConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_tool_fields(self) -> "MemoryProviderYamlConfig":
-        if not self.retrieve_tool.strip():
+        if not self.retrieve_tool:
             raise ValueError("memory_provider.retrieve_tool must be non-empty")
-        if self.writeback_tool is not None and not self.writeback_tool.strip():
+        if self.writeback_tool is not None and not self.writeback_tool:
             self.writeback_tool = None
-        if not self.query_arg.strip():
+        if not self.query_arg:
             raise ValueError("memory_provider.query_arg must be non-empty")
-        if not self.limit_arg.strip():
+        if not self.limit_arg:
             raise ValueError("memory_provider.limit_arg must be non-empty")
-        if not self.content_arg.strip():
+        if not self.content_arg:
             raise ValueError("memory_provider.content_arg must be non-empty")
+        if self.query_arg == self.limit_arg:
+            raise ValueError("memory_provider.query_arg and limit_arg must differ")
+        if self.content_arg in {"kind", "session_id", "trigger"}:
+            raise ValueError(f"memory_provider.content_arg '{self.content_arg}' is reserved")
         return self
 
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -16,7 +17,8 @@ from src.memory.providers import (
     MemoryProviderHit,
     MemoryProviderRetrievalResult,
     MemoryProviderWritebackResult,
-    _REGISTERED_MEMORY_PROVIDER_ADAPTERS,
+    get_memory_provider_adapter,
+    list_memory_provider_adapters,
     register_memory_provider_adapter,
     unregister_memory_provider_adapter,
 )
@@ -32,8 +34,6 @@ logger = logging.getLogger(__name__)
 
 MCP_MEMORY_PROVIDER_KIND = "mcp_memory"
 _SUPPRESSION_RULES = ("stale_provider_evidence", "irrelevant_provider_evidence")
-_DEFAULT_SCORE = 0.7
-_DEFAULT_CONFIDENCE = 0.7
 _MAX_RETRIEVE_LIMIT = 10
 _MIN_RETRIEVE_LIMIT = 1
 
@@ -61,17 +61,19 @@ def _single_line(raw: object) -> str:
     return " ".join(str(raw or "").split()).strip()
 
 
-def _clamp_unit_float(raw: object, default: float) -> float:
+def _parse_unit_float(raw: object) -> float | None:
+    if isinstance(raw, bool) or raw is None:
+        return None
     try:
         value = float(raw)  # type: ignore[arg-type]
     except (TypeError, ValueError):
-        return default
-    if value != value:  # NaN check
-        return default
+        return None
+    if not math.isfinite(value):
+        return None
     return max(0.0, min(1.0, value))
 
 
-def _parse_created_at(raw: object) -> datetime:
+def _parse_created_at(raw: object) -> datetime | None:
     if isinstance(raw, datetime):
         return raw if raw.tzinfo is not None else raw.replace(tzinfo=timezone.utc)
     if isinstance(raw, str) and raw.strip():
@@ -82,8 +84,28 @@ def _parse_created_at(raw: object) -> datetime:
             parsed = datetime.fromisoformat(candidate)
             return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
         except ValueError:
-            pass
-    return datetime.now(timezone.utc)
+            return None
+    return None
+
+
+def _normalize_privacy_boundary(raw: object) -> str:
+    cleaned = str(raw or "").strip().lower()
+    return cleaned if cleaned else "unknown"
+
+
+def _is_tool_error_result(raw_result: Any) -> bool:
+    return isinstance(raw_result, dict) and (
+        raw_result.get("ok") is False or raw_result.get("is_error") is True
+    )
+
+
+def _seam_block_reason() -> str | None:
+    from src.runtime_plugins.external_adapters import evaluate as evaluate_external_adapters
+
+    block = evaluate_external_adapters()
+    if block is None:
+        return None
+    return str(getattr(block, "reason", None) or getattr(block, "code", None) or "external_adapters_unavailable")
 
 
 def _extract_raw_entries(result: Any) -> list[Any]:
@@ -91,6 +113,11 @@ def _extract_raw_entries(result: Any) -> list[Any]:
         return result
     if not isinstance(result, dict):
         return []
+    structured = result.get("structured_content")
+    if structured is not None:
+        structured_entries = _extract_raw_entries(structured)
+        if structured_entries:
+            return structured_entries
     for key in ("hits", "items", "memories"):
         val = result.get(key)
         if isinstance(val, list):
@@ -134,7 +161,7 @@ def _parse_hits_from_tool_result(
 ) -> tuple[MemoryProviderHit, ...]:
     raw_entries = _extract_raw_entries(result)
     hits: list[MemoryProviderHit] = []
-    for idx, entry in enumerate(raw_entries):
+    for entry in raw_entries:
         if len(hits) >= limit:
             break
         if isinstance(entry, str):
@@ -144,14 +171,14 @@ def _parse_hits_from_tool_result(
             hits.append(
                 MemoryProviderHit(
                     text=text,
-                    score=_DEFAULT_SCORE,
+                    score=0.0,
                     provider_name=server_name,
-                    evidence_id=f"{server_name}:{idx}",
+                    evidence_id=None,
                     bucket="external_memory",
                     source=MCP_MEMORY_PROVIDER_KIND,
-                    created_at=datetime.now(timezone.utc),
-                    confidence=_DEFAULT_CONFIDENCE,
-                    privacy_boundary="standard",
+                    created_at=None,
+                    confidence=None,
+                    privacy_boundary="unknown",
                     provenance="external_advisory",
                     conflict_behavior="guardian_wins",
                     suppression_rules=_SUPPRESSION_RULES,
@@ -164,13 +191,15 @@ def _parse_hits_from_tool_result(
         text = _single_line(raw_text)
         if not text:
             continue
-        evidence_id = _single_line(entry.get("evidence_id") or entry.get("id")) or f"{server_name}:{idx}"
+        evidence_id = _single_line(entry.get("evidence_id") or entry.get("id")) or None
         bucket = _single_line(entry.get("bucket") or entry.get("kind")) or "external_memory"
-        score = _clamp_unit_float(entry.get("score"), _DEFAULT_SCORE)
-        confidence = _clamp_unit_float(entry.get("confidence"), _DEFAULT_CONFIDENCE)
-        raw_privacy = str(entry.get("privacy_boundary") or "").strip()
-        privacy_boundary = "shared" if raw_privacy == "shared" else "standard"
-        created_at = _parse_created_at(entry.get("created_at") or entry.get("updated_at") or entry.get("timestamp"))
+        parsed_score = _parse_unit_float(entry.get("score"))
+        score = 0.0 if parsed_score is None else parsed_score
+        confidence = _parse_unit_float(entry.get("confidence"))
+        privacy_boundary = _normalize_privacy_boundary(entry.get("privacy_boundary"))
+        created_at = _parse_created_at(
+            entry.get("created_at") or entry.get("updated_at") or entry.get("timestamp")
+        )
         hits.append(
             MemoryProviderHit(
                 text=text,
@@ -209,6 +238,11 @@ class McpMemoryProviderAdapter:
         self.capabilities = tuple(cap.value for cap in config.capabilities)
 
     def health(self) -> dict[str, Any]:
+        if _seam_block_reason() is not None:
+            return {
+                "status": "unavailable",
+                "summary": f"External adapter seam is closed for MCP memory server '{self._server_name}'.",
+            }
         if self._client is None:
             return {
                 "status": "unavailable",
@@ -230,6 +264,14 @@ class McpMemoryProviderAdapter:
         _ = (active_projects, config)
         if not query.strip():
             return MemoryProviderRetrievalResult(hits=(), degraded=False, summary="Empty query skipped.")
+        block_reason = _seam_block_reason()
+        if block_reason is not None:
+            return MemoryProviderRetrievalResult(
+                hits=(),
+                degraded=True,
+                summary=f"MCP memory server '{self._server_name}' blocked by external adapter seam ({block_reason}).",
+                notes=("Canonical guardian memory remains authoritative.",),
+            )
         if self._client is None:
             return MemoryProviderRetrievalResult(
                 hits=(),
@@ -256,6 +298,13 @@ class McpMemoryProviderAdapter:
                 degraded=True,
                 summary=f"MCP memory server '{self._server_name}' retrieval failed; guardian memory remains authoritative.",
                 notes=(f"Retrieval error: {exc.__class__.__name__}",),
+            )
+        if _is_tool_error_result(raw_result):
+            return MemoryProviderRetrievalResult(
+                hits=(),
+                degraded=True,
+                summary=f"MCP memory server '{self._server_name}' tool returned an error; guardian memory remains authoritative.",
+                notes=("MCP tool reported an error.",),
             )
         hits = _parse_hits_from_tool_result(
             raw_result,
@@ -285,6 +334,14 @@ class McpMemoryProviderAdapter:
                 stored_count=0,
                 summary="Writeback skipped because consolidation or writeback_tool is not declared.",
             )
+        block_reason = _seam_block_reason()
+        if block_reason is not None:
+            return MemoryProviderWritebackResult(
+                stored_count=0,
+                write_failure_count=len(memories),
+                degraded=True,
+                summary=f"MCP memory server '{self._server_name}' writeback blocked by external adapter seam ({block_reason}).",
+            )
         if self._client is None:
             return MemoryProviderWritebackResult(
                 stored_count=0,
@@ -302,13 +359,13 @@ class McpMemoryProviderAdapter:
             kind = getattr(item, "kind", None)
             kind_str = kind.value if hasattr(kind, "value") else str(kind or "fact")
             arguments = {
-                self._config.content_arg: content,
                 "kind": kind_str,
                 "session_id": session_id,
                 "trigger": trigger,
+                self._config.content_arg: content,
             }
             try:
-                await asyncio.to_thread(
+                raw_result = await asyncio.to_thread(
                     self._client.call_tool,
                     self._server_name,
                     self._config.writeback_tool,
@@ -318,6 +375,9 @@ class McpMemoryProviderAdapter:
                 logger.debug("MCP memory provider '%s' writeback failed: %s", self._server_name, exc)
                 write_failure_count += 1
             else:
+                if _is_tool_error_result(raw_result):
+                    write_failure_count += 1
+                    continue
                 stored_count += 1
                 if kind_str not in accepted_kinds:
                     accepted_kinds.append(kind_str)
@@ -362,12 +422,19 @@ def sync_mcp_memory_providers(
 ) -> list[str]:
     descriptors = load_mcp_memory_provider_descriptors(path)
     active_names = {desc.server_name for desc in descriptors if desc.enabled}
-    for name, adapter in list(_REGISTERED_MEMORY_PROVIDER_ADAPTERS.items()):
+    for name, adapter in list_memory_provider_adapters().items():
         if getattr(adapter, "provider_kind", None) == MCP_MEMORY_PROVIDER_KIND and name not in active_names:
             unregister_memory_provider_adapter(name)
     registered: list[str] = []
     for desc in descriptors:
         if not desc.enabled:
+            continue
+        existing = get_memory_provider_adapter(desc.server_name)
+        if existing is not None and getattr(existing, "provider_kind", None) != MCP_MEMORY_PROVIDER_KIND:
+            logger.warning(
+                "Skipping MCP memory provider '%s' because a non-MCP adapter is already registered",
+                desc.server_name,
+            )
             continue
         register_memory_provider_adapter(
             McpMemoryProviderAdapter(

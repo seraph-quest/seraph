@@ -22,9 +22,16 @@ pub enum McpLocation {
     Edge,
 }
 
-const VALID_MEMORY_CAPABILITIES: &[&str] = &["retrieval", "user_model", "consolidation"];
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryProviderCapability {
+    Retrieval,
+    UserModel,
+    Consolidation,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MemoryProviderConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -38,7 +45,7 @@ pub struct MemoryProviderConfig {
     #[serde(default = "default_content_arg")]
     pub content_arg: String,
     #[serde(default = "default_memory_capabilities")]
-    pub capabilities: Vec<String>,
+    pub capabilities: Vec<MemoryProviderCapability>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,8 +96,8 @@ fn default_content_arg() -> String {
     "content".to_string()
 }
 
-fn default_memory_capabilities() -> Vec<String> {
-    vec!["retrieval".to_string()]
+fn default_memory_capabilities() -> Vec<MemoryProviderCapability> {
+    vec![MemoryProviderCapability::Retrieval]
 }
 
 fn default_timeout_secs() -> u64 {
@@ -225,18 +232,37 @@ impl SeraphPluginsConfig {
                     }
                 }
             }
-            if let Some(mp) = &entry.memory_provider {
-                if mp.retrieve_tool.trim().is_empty() {
+            if let Some(mp) = &mut entry.memory_provider {
+                mp.retrieve_tool = mp.retrieve_tool.trim().to_string();
+                mp.query_arg = mp.query_arg.trim().to_string();
+                mp.limit_arg = mp.limit_arg.trim().to_string();
+                mp.content_arg = mp.content_arg.trim().to_string();
+                mp.writeback_tool = mp
+                    .writeback_tool
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                if mp.retrieve_tool.is_empty() {
                     return Err(ProtocolError::InvalidConfig(format!(
                         "MCP server '{name}' memory_provider requires non-empty retrieve_tool"
                     )));
                 }
-                for cap in &mp.capabilities {
-                    if !VALID_MEMORY_CAPABILITIES.contains(&cap.as_str()) {
-                        return Err(ProtocolError::InvalidConfig(format!(
-                            "MCP server '{name}' memory_provider has unsupported capability '{cap}'"
-                        )));
-                    }
+                if mp.query_arg.is_empty() || mp.limit_arg.is_empty() || mp.content_arg.is_empty() {
+                    return Err(ProtocolError::InvalidConfig(format!(
+                        "MCP server '{name}' memory_provider arg names must be non-empty"
+                    )));
+                }
+                if mp.query_arg == mp.limit_arg {
+                    return Err(ProtocolError::InvalidConfig(format!(
+                        "MCP server '{name}' memory_provider query_arg and limit_arg must differ"
+                    )));
+                }
+                if matches!(mp.content_arg.as_str(), "kind" | "session_id" | "trigger") {
+                    return Err(ProtocolError::InvalidConfig(format!(
+                        "MCP server '{name}' memory_provider content_arg '{}' is reserved",
+                        mp.content_arg
+                    )));
                 }
             }
         }
@@ -351,7 +377,13 @@ mcp_servers:
         assert_eq!(mp.query_arg, "query");
         assert_eq!(mp.limit_arg, "limit");
         assert_eq!(mp.content_arg, "content");
-        assert_eq!(mp.capabilities, vec!["retrieval", "consolidation"]);
+        assert_eq!(
+            mp.capabilities,
+            vec![
+                MemoryProviderCapability::Retrieval,
+                MemoryProviderCapability::Consolidation,
+            ]
+        );
 
         let bad_cap_yaml = r#"
 version: 1
@@ -375,5 +407,42 @@ mcp_servers:
       retrieve_tool: "   "
 "#;
         assert!(SeraphPluginsConfig::from_yaml_str(blank_tool_yaml).is_err());
+
+        let unknown_field_yaml = r#"
+version: 1
+mcp_servers:
+  hermes_mem:
+    transport: streamable-http
+    url: http://127.0.0.1:8080/mcp
+    memory_provider:
+      retrieve_tool: search_memories
+      write_back_tool: add_memory
+"#;
+        assert!(SeraphPluginsConfig::from_yaml_str(unknown_field_yaml).is_err());
+
+        let arg_collision_yaml = r#"
+version: 1
+mcp_servers:
+  hermes_mem:
+    transport: streamable-http
+    url: http://127.0.0.1:8080/mcp
+    memory_provider:
+      retrieve_tool: search_memories
+      query_arg: q
+      limit_arg: q
+"#;
+        assert!(SeraphPluginsConfig::from_yaml_str(arg_collision_yaml).is_err());
+
+        let reserved_content_arg_yaml = r#"
+version: 1
+mcp_servers:
+  hermes_mem:
+    transport: streamable-http
+    url: http://127.0.0.1:8080/mcp
+    memory_provider:
+      retrieve_tool: search_memories
+      content_arg: session_id
+"#;
+        assert!(SeraphPluginsConfig::from_yaml_str(reserved_content_arg_yaml).is_err());
     }
 }

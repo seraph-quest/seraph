@@ -193,6 +193,7 @@ extern "C" fn on_transcript(text_ptr: *const c_char, is_final: bool) {
             TextEventPayload {
                 text: raw,
                 client_msg_id: None,
+                session_id: None,
             },
         );
         return;
@@ -210,14 +211,15 @@ extern "C" fn on_transcript(text_ptr: *const c_char, is_final: bool) {
             );
             return;
         }
+        let session_id = state.active_session_id.read().await.clone();
         let _ = app.emit(
             "seraph://voice-transcript",
             TextEventPayload {
                 text: corrected.clone(),
                 client_msg_id: None,
+                session_id: session_id.clone(),
             },
         );
-        let session_id = state.active_session_id.read().await.clone();
         let speak = state.speak_enabled.load(Ordering::Relaxed);
         dispatch_voice_frame(
             app,

@@ -116,6 +116,8 @@ export function createTauriHostBridge(): {
   const actionButtonListeners = new Set<() => void>();
   let streamingId: string | null = null;
   const localClientMsgIds = new Set<string>();
+  let sessionLoadSeq = 0;
+  let lastSessionSeq = 0;
   let refreshInFlight: Promise<void> | null = null;
   let refreshPending = false;
   let unlistenFns: Array<() => void> = [];
@@ -302,11 +304,12 @@ export function createTauriHostBridge(): {
     }
   };
 
-  const loadSessionMessages = async (sessionId: string) => {
+  const loadSessionMessages = async (sessionId: string): Promise<boolean> => {
+    const seq = ++sessionLoadSeq;
     const resp = await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}/messages?limit=100`);
-    if (!resp.ok || disposed) return;
+    if (!resp.ok || disposed || seq !== sessionLoadSeq) return false;
     const rows = (await resp.json()) as Array<{ id?: string; role?: string; content?: string; created_at?: string }>;
-    if (disposed) return;
+    if (disposed || seq !== sessionLoadSeq) return false;
     const mapped: PixelMessage[] = Array.isArray(rows)
       ? rows.map((row, idx) => {
           let kind = MessageKind.Agent;
@@ -323,7 +326,8 @@ export function createTauriHostBridge(): {
         })
       : [];
     streamingId = null;
-    updateState({ sessionId, messages: mapped });
+    updateState({ sessionId, messages: mapped, busy: false });
+    return true;
   };
 
   const runSingleRuntimeRefresh = async (): Promise<void> => {
@@ -484,37 +488,51 @@ export function createTauriHostBridge(): {
       listen<{ text: string }>("seraph://voice-partial", (ev) => {
         updateState({ partialTranscript: ev.payload?.text ?? "" });
       }),
-      listen<{ text: string; client_msg_id?: string | null }>("seraph://voice-transcript", (ev) => {
-        const text = (ev.payload?.text ?? "").trim();
-        if (!text) return;
-        const clientMsgId = ev.payload?.client_msg_id;
-        if (clientMsgId && localClientMsgIds.has(clientMsgId)) {
-          localClientMsgIds.delete(clientMsgId);
-          updateState({ voiceError: null });
-          return;
+      listen<{ text: string; client_msg_id?: string | null; session_id?: string | null }>(
+        "seraph://voice-transcript",
+        (ev) => {
+          const text = (ev.payload?.text ?? "").trim();
+          if (!text) return;
+          const clientMsgId = ev.payload?.client_msg_id;
+          if (clientMsgId && localClientMsgIds.has(clientMsgId)) {
+            localClientMsgIds.delete(clientMsgId);
+            updateState({ voiceError: null });
+            return;
+          }
+          const incomingSessionId = ev.payload?.session_id;
+          if (incomingSessionId && state.sessionId && incomingSessionId !== state.sessionId) {
+            return;
+          }
+          updateState({
+            partialTranscript: "",
+            busy: true,
+            voiceError: null,
+            messages: [
+              ...state.messages,
+              {
+                id: nextId("tauri-usr"),
+                kind: MessageKind.User,
+                content: text,
+                timestamp: Date.now(),
+                sessionId: incomingSessionId ?? state.sessionId,
+              },
+            ],
+          });
+        },
+      ),
+      listen<{ session_id?: string | null; seq?: number }>("seraph://session-changed", (ev) => {
+        const seq = ev.payload?.seq;
+        if (typeof seq === "number") {
+          if (seq <= lastSessionSeq) return;
+          lastSessionSeq = seq;
         }
-        updateState({
-          partialTranscript: "",
-          busy: true,
-          voiceError: null,
-          messages: [
-            ...state.messages,
-            {
-              id: nextId("tauri-usr"),
-              kind: MessageKind.User,
-              content: text,
-              timestamp: Date.now(),
-              sessionId: state.sessionId,
-            },
-          ],
-        });
-      }),
-      listen<string | null>("seraph://session-changed", (ev) => {
-        const nextSessionId = typeof ev.payload === "string" && ev.payload.trim() ? ev.payload.trim() : null;
+        const rawSid = ev.payload?.session_id;
+        const nextSessionId = typeof rawSid === "string" && rawSid.trim() ? rawSid.trim() : null;
         if (nextSessionId === null) {
-          if (state.sessionId !== null || state.messages.length > 0) {
+          if (state.sessionId !== null || state.messages.length > 0 || state.busy) {
+            sessionLoadSeq += 1;
             streamingId = null;
-            updateState({ sessionId: null, messages: [] });
+            updateState({ sessionId: null, messages: [], busy: false });
           }
           return;
         }
@@ -561,10 +579,6 @@ export function createTauriHostBridge(): {
         updateState({ theme: nextTheme });
       }),
       listen("seraph://config-changed", () => {
-        updateState({
-          voiceError: null,
-          voiceState: state.voiceState === CompanionState.Alert ? CompanionState.Idle : state.voiceState,
-        });
         void refreshRuntimeStatus();
         if (typeof window !== "undefined") {
           window.dispatchEvent(new CustomEvent("seraph:config-changed"));
@@ -670,13 +684,27 @@ export function createTauriHostBridge(): {
       }
     },
     selectSession: async (sessionId: string) => {
-      await loadSessionMessages(sessionId);
-      void invoke("set_active_session", { sessionId }).catch(() => {});
+      const ok = await loadSessionMessages(sessionId);
+      if (!ok) return;
+      void invoke<number>("set_active_session", { sessionId })
+        .then((seq) => {
+          if (typeof seq === "number" && seq > lastSessionSeq) {
+            lastSessionSeq = seq;
+          }
+        })
+        .catch(() => {});
     },
     newSession: () => {
+      sessionLoadSeq += 1;
       streamingId = null;
-      updateState({ sessionId: null, messages: [] });
-      void invoke("set_active_session", { sessionId: null }).catch(() => {});
+      updateState({ sessionId: null, messages: [], busy: false });
+      void invoke<number>("set_active_session", { sessionId: null })
+        .then((seq) => {
+          if (typeof seq === "number" && seq > lastSessionSeq) {
+            lastSessionSeq = seq;
+          }
+        })
+        .catch(() => {});
     },
     refreshRuntimeStatus,
     setTheme: (theme: ThemeMode) => {

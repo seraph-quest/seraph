@@ -18,8 +18,8 @@ use seraph_protocol::edge::validate_backend_origin;
 use tauri::{AppHandle, Emitter, State};
 
 use crate::state::{
-    AppState, DesktopStatusPayload, StateEventPayload, TextEventPayload, barge_in_active_voice_turn,
-    dispatch_voice_frame, persist_operator_cookie, stt_mode_to_code,
+    AppState, DesktopStatusPayload, SessionChangedPayload, StateEventPayload, TextEventPayload,
+    barge_in_active_voice_turn, dispatch_voice_frame, persist_operator_cookie, stt_mode_to_code,
 };
 
 #[derive(Debug, Deserialize)]
@@ -136,6 +136,7 @@ pub async fn save_desktop_config(
     if let Some(stt_mode) = patch.stt_mode {
         candidate.stt_mode = stt_mode;
     }
+    let auto_speak_patched = patch.auto_speak.is_some();
     if let Some(auto_speak) = patch.auto_speak {
         candidate.auto_speak = auto_speak;
     }
@@ -184,21 +185,22 @@ pub async fn save_desktop_config(
         *state.operator_cookie.write().await = None;
         persist_operator_cookie(&state.config_dir, &validated.backend_origin, None);
     }
-    state.speak_enabled.store(validated.auto_speak, Ordering::Relaxed);
+    if auto_speak_patched {
+        state.speak_enabled.store(validated.auto_speak, Ordering::Relaxed);
+    }
     state
         .stt_mode_code
         .store(stt_mode_to_code(validated.stt_mode), Ordering::Relaxed);
     #[cfg(target_os = "macos")]
     let saved_hotkey = validated.hotkey.clone();
     #[cfg(target_os = "macos")]
-    let saved_language = validated.voice_language.clone();
+    crate::platform_macos::set_voice_language(&validated.voice_language);
     *cfg_guard = validated;
     drop(cfg_guard);
 
     #[cfg(target_os = "macos")]
     {
         crate::platform_macos::update_status_bar_hotkey(&saved_hotkey);
-        crate::platform_macos::set_voice_language(&saved_language);
     }
     let _ = app.emit("seraph://config-changed", ());
 
@@ -385,13 +387,20 @@ pub async fn set_active_session(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
     session_id: Option<String>,
-) -> Result<(), String> {
+) -> Result<u64, String> {
     let normalized = session_id
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
     *state.active_session_id.write().await = normalized.clone();
-    let _ = app.emit("seraph://session-changed", normalized);
-    Ok(())
+    let seq = state.session_seq.fetch_add(1, Ordering::AcqRel) + 1;
+    let _ = app.emit(
+        "seraph://session-changed",
+        SessionChangedPayload {
+            session_id: normalized,
+            seq,
+        },
+    );
+    Ok(seq)
 }
 
 #[tauri::command]
@@ -422,6 +431,7 @@ pub async fn send_voice_text(
         TextEventPayload {
             text: trimmed.clone(),
             client_msg_id,
+            session_id: session_id.clone(),
         },
     );
     dispatch_voice_frame(

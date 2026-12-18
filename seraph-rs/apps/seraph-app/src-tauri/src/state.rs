@@ -49,6 +49,14 @@ pub struct TextEventPayload {
     pub text: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client_msg_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SessionChangedPayload {
+    pub session_id: Option<String>,
+    pub seq: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -92,6 +100,7 @@ pub struct AppState {
     pub mobile_pairing: RwLock<Option<MobilePairing>>,
     pub operator_cookie: RwLock<Option<String>>,
     pub active_session_id: RwLock<Option<String>>,
+    pub session_seq: AtomicU64,
     pub speak_enabled: AtomicBool,
     pub stt_mode_code: AtomicU8,
     pub last_hud_pop_ms: RwLock<Option<f64>>,
@@ -246,6 +255,7 @@ impl AppState {
             mobile_pairing: RwLock::new(mobile_pairing),
             operator_cookie: RwLock::new(operator_cookie),
             active_session_id: RwLock::new(None),
+            session_seq: AtomicU64::new(0),
             speak_enabled: AtomicBool::new(auto_speak),
             stt_mode_code: AtomicU8::new(stt_code),
             last_hud_pop_ms: RwLock::new(None),
@@ -409,15 +419,19 @@ pub fn dispatch_voice_frame(
                             let _ = app_clone.emit("seraph://voice-state", StateEventPayload { state: st });
                         }
                         VoiceWireEvent::Transcript { text, session_id, .. } => {
-                            if let Some(sid) = session_id {
-                                *state_clone.active_session_id.write().await = Some(sid);
-                            }
+                            let resolved_sid = if let Some(sid) = session_id {
+                                *state_clone.active_session_id.write().await = Some(sid.clone());
+                                Some(sid)
+                            } else {
+                                state_clone.active_session_id.read().await.clone()
+                            };
                             let corrected = apply_vocabulary_corrections(&text, &vocab);
                             let _ = app_clone.emit(
                                 "seraph://voice-transcript",
                                 TextEventPayload {
                                     text: corrected,
                                     client_msg_id: None,
+                                    session_id: resolved_sid,
                                 },
                             );
                         }

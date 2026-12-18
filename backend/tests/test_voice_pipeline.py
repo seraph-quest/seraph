@@ -544,4 +544,101 @@ async def test_ws_voice_second_turn_does_not_emit_spurious_interrupt_for_complet
     assert any(f.get("type") == "voice.final" and f.get("content") == "Reply to two." for f in turn2_frames)
 
 
+async def test_ws_voice_drops_inflight_pretool_audio_and_normalizes_nan_speed(coach_owners, monkeypatch, tmp_path):
+    from smolagents import FinalAnswerStep, ToolCall
+    from src.api import voice as voice_api
+    from src.api import ws as ws_api
+    from src.voice import client as voice_client_mod
+
+    monkeypatch.setattr(settings, "workspace_dir", str(tmp_path))
+    monkeypatch.setattr(settings, "operator_auth_secret", "fixture-only")
+    monkeypatch.setattr(settings, "operator_auth_allowed_hosts", _HOST)
+    monkeypatch.setattr(settings, "operator_auth_allowed_origins", _ORIGIN)
+    monkeypatch.setattr(settings, "operator_auth_revocation_poll_seconds", 60.0)
+
+    transport = ASGITransport(app=serving_app(), client=_TAILNET_PEER)
+    async with AsyncClient(
+        transport=transport,
+        base_url=_ORIGIN,
+        headers={"origin": _ORIGIN},
+        cookies={settings.operator_auth_cookie_name: "coach-test-token-0"},
+    ) as cockpit:
+        pair = (await cockpit.post("/api/nodes/pairings/coach-phone", json={"label": "Epoch iPhone"})).json()
+
+    valid_headers = {
+        "host": _HOST,
+        "x-seraph-coach-pairing": pair["pairing_id"],
+        "authorization": f"Bearer {pair['credential']}",
+    }
+
+    import threading
+
+    synth_started = threading.Event()
+    release_pretool_synth = asyncio.Event()
+    seen_speeds: list[float] = []
+
+    async def fake_synthesize(text, *, voice=None, speed=1.0, language=None):
+        seen_speeds.append(speed)
+        if text.startswith("Let me check"):
+            synth_started.set()
+            await release_pretool_synth.wait()
+        return b"WAV:" + text.encode("utf-8")
+
+    monkeypatch.setattr(voice_client_mod.voice_service_client, "synthesize", fake_synthesize)
+
+    orig_redact_final = voice_api.redact_secrets_in_text
+
+    async def wrapped_redact_final(text, *args, **kwargs):
+        # Runs strictly after _drain_agent() processed ToolCall (and bumped tts_epoch).
+        release_pretool_synth.set()
+        return await orig_redact_final(text, *args, **kwargs)
+
+    monkeypatch.setattr(voice_api, "redact_secrets_in_text", wrapped_redact_final)
+
+    class _FakeAgent:
+        def run(self, _message: str, stream: bool = True):
+            from src.model_fabric.own_server_stream_tools import get_own_server_stream_delta_callback
+
+            cb = get_own_server_stream_delta_callback()
+            assert cb is not None
+            cb("Let me check your goals first. " + "Working on looking that up for you right now. " * 3)
+            # Wait for the TTS worker to begin synthesizing the pre-tool sentence before emitting ToolCall.
+            assert synth_started.wait(timeout=3.0), "pre-tool synthesis never started"
+            yield ToolCall(name="list_goals", arguments={}, id="tc-epoch-1")
+            yield FinalAnswerStep("You have one clear goal today.")
+
+    async def fake_enter_chat_route():
+        return {"loop": "legacy"}, "legacy", False
+
+    async def fake_build_agent(*_args, **_kwargs):
+        return _FakeAgent(), False, set()
+
+    async def fake_profile():
+        return type("P", (), {"onboarding_completed": True})()
+
+    monkeypatch.setattr(voice_api, "enter_chat_route", fake_enter_chat_route)
+    monkeypatch.setattr(voice_api, "should_use_direct_local_chat", lambda *_a, **_k: False)
+    monkeypatch.setattr(ws_api, "_build_agent", fake_build_agent)
+    monkeypatch.setattr(voice_api, "get_or_create_profile", fake_profile)
+
+    ws = _FakeWebSocket(path="/ws/voice", headers=valid_headers)
+    server_task = asyncio.create_task(voice_api.websocket_voice(ws))
+    frames: list[dict] = []
+    try:
+        await ws.inbound.put(json.dumps({"type": "voice.turn", "text": "Goals?", "speed": "nan"}))
+        while True:
+            frame = await asyncio.wait_for(ws.outbound.get(), timeout=3.0)
+            frames.append(frame)
+            if frame.get("type") in {"voice.final", "voice.error"}:
+                break
+    finally:
+        release_pretool_synth.set()
+        await ws.inbound.put(WebSocketDisconnect(code=1000))
+        await asyncio.wait_for(server_task, timeout=2.0)
+
+    assert not any(f.get("type") == "voice.error" for f in frames), frames
+    audio_texts = [f["text"] for f in frames if f.get("type") == "voice.audio_chunk"]
+    assert audio_texts == ["You have one clear goal today."]
+    assert all(s == 1.0 for s in seen_speeds)
+
 

@@ -6,6 +6,7 @@ import base64
 import contextvars
 import json
 import logging
+import math
 import uuid
 from collections.abc import Callable
 from contextlib import aclosing, contextmanager, suppress
@@ -358,14 +359,17 @@ async def websocket_voice(websocket: WebSocket):
     ) -> None:
         active_cordis_turn: CordisTurn | None = None
         settled_or_blocked = False
-        tts_queue: asyncio.Queue[str | None] = asyncio.Queue(maxsize=64)
+        tts_queue: asyncio.Queue[tuple[int, str] | None] = asyncio.Queue(maxsize=64)
         tts_worker_task: asyncio.Task[None] | None = None
         llm_request_id: str | None = None
         legacy_turn_held = False
         agent_future: asyncio.Future[Any] | None = None
         effective_language: str | None = _normalize_voice_language(language)
+        tts_epoch = 0
 
         def _drain_tts_queue() -> None:
+            nonlocal tts_epoch
+            tts_epoch += 1
             while True:
                 try:
                     tts_queue.get_nowait()
@@ -382,9 +386,12 @@ async def websocket_voice(websocket: WebSocket):
         async def _tts_worker() -> None:
             seq = 0
             while True:
-                sentence = await tts_queue.get()
-                if sentence is None or cancel_event.is_set() or auth_revoked.is_set():
+                item = await tts_queue.get()
+                if item is None or cancel_event.is_set() or auth_revoked.is_set():
                     break
+                item_epoch, sentence = item
+                if item_epoch != tts_epoch:
+                    continue
                 try:
                     wav_bytes = await voice_service_client.synthesize(
                         sentence,
@@ -393,7 +400,7 @@ async def websocket_voice(websocket: WebSocket):
                         language=effective_language,
                     )
                 except VoiceServiceError as exc:
-                    if not cancel_event.is_set() and not auth_revoked.is_set():
+                    if item_epoch == tts_epoch and not cancel_event.is_set() and not auth_revoked.is_set():
                         await _send_frame({
                             "type": "voice.tts_error",
                             "turn_id": turn_id,
@@ -403,6 +410,8 @@ async def websocket_voice(websocket: WebSocket):
                     continue
                 if cancel_event.is_set() or auth_revoked.is_set():
                     break
+                if item_epoch != tts_epoch:
+                    continue
                 seq += 1
                 await _send_frame({
                     "type": "voice.audio_chunk",
@@ -596,7 +605,7 @@ async def websocket_voice(websocket: WebSocket):
                         if cancel_event.is_set() or auth_revoked.is_set():
                             break
                         queued_sentences.append(sentence)
-                        await tts_queue.put(sentence)
+                        await tts_queue.put((tts_epoch, sentence))
 
             started_at = get_clock().perf_counter()
             llm_request_id = f"voice-ws:{session.id}:{started_at}"
@@ -753,7 +762,7 @@ async def websocket_voice(websocket: WebSocket):
                     for sentence in all_final_sentences[len(queued_sentences):]:
                         if cancel_event.is_set() or auth_revoked.is_set():
                             break
-                        await tts_queue.put(sentence)
+                        await tts_queue.put((tts_epoch, sentence))
                 await tts_queue.put(None)
                 if tts_worker_task is not None:
                     await _authorized_with_timeout(tts_worker_task, auth_revoked, timeout=60.0)
@@ -945,6 +954,8 @@ async def websocket_voice(websocket: WebSocket):
                 try:
                     speed = float(frame.get("speed", 1.0))
                 except (TypeError, ValueError):
+                    speed = 1.0
+                if not math.isfinite(speed):
                     speed = 1.0
                 speak = bool(frame.get("speak", True))
                 language = _normalize_voice_language(frame.get("language"))

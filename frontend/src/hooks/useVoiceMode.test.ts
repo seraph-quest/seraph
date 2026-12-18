@@ -90,8 +90,10 @@ describe("useVoiceMode voice settings", () => {
 
     await act(async () => {
       result.current.toggleMic();
-      await Promise.resolve();
-      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(result.current.voiceState).toBe("listening");
     });
 
     await act(async () => {

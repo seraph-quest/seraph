@@ -1,10 +1,10 @@
-import { PIXEL_SPRITES } from "../../assets";
 import { CompanionState } from "../../types";
+import { AnimatedPixelSeraph } from "./AnimatedPixelSeraph";
 
 export interface CompanionPortraitProps {
   state: CompanionState;
   rms?: number;
-  size?: 64 | 128;
+  size?: 48 | 56 | 64 | 96 | 128;
   className?: string;
 }
 
@@ -14,14 +14,6 @@ const STATE_LABEL: Record<CompanionState, string> = {
   [CompanionState.Thinking]: "Thinking",
   [CompanionState.Speaking]: "Speaking",
   [CompanionState.Alert]: "Needs You",
-};
-
-const STATE_SPRITE: Record<CompanionState, string> = {
-  [CompanionState.Idle]: PIXEL_SPRITES.idle,
-  [CompanionState.Listening]: PIXEL_SPRITES.active,
-  [CompanionState.Thinking]: PIXEL_SPRITES.active,
-  [CompanionState.Speaking]: PIXEL_SPRITES.active,
-  [CompanionState.Alert]: PIXEL_SPRITES.alert,
 };
 
 export function CompanionPortrait({
@@ -47,13 +39,11 @@ export function CompanionPortrait({
         transform: rmsLiftPx > 0 ? `translateY(-${rmsLiftPx}px)` : undefined,
       }}
     >
-      <img
-        src={STATE_SPRITE[state]}
-        alt={`Seraph companion (${STATE_LABEL[state]})`}
-        width={size}
-        height={size}
-        className="px-sprite"
-        style={{ width: `${size}px`, height: `${size}px` }}
+      <AnimatedPixelSeraph
+        state={state}
+        rms={clampedRms}
+        size={size}
+        label={`Seraph companion (${STATE_LABEL[state]})`}
       />
     </div>
   );

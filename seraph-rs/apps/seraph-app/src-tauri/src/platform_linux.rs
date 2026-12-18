@@ -38,8 +38,11 @@ fn audio_handle() -> &'static LinuxAudioHandle {
 
 pub fn init_linux_bridge(app: &AppHandle, state: Arc<AppState>, hotkey: &str) {
     let _ = LINUX_APP.set(app.clone());
-    let _ = LINUX_STATE.set(Arc::clone(state));
+    let _ = LINUX_STATE.set(Arc::clone(&state));
     let _ = register_hotkey(app, hotkey);
+    if let Some(main_win) = app.get_webview_window("main") {
+        let _ = main_win.show();
+    }
 }
 
 pub fn register_hotkey(app: &AppHandle, hotkey: &str) -> bool {

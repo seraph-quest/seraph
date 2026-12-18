@@ -248,6 +248,10 @@ pub fn init_macos_bridge(app: &AppHandle, state: Arc<AppState>, hotkey: &str, vo
     }
 
     register_hotkey(hotkey);
+    let elapsed_ms = show_hud();
+    if elapsed_ms >= 0.0 {
+        let _ = app.emit("seraph://hud-visibility", true);
+    }
 }
 
 pub fn register_hotkey(spec: &str) -> bool {

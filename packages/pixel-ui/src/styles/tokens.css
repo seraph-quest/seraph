@@ -1,9 +1,10 @@
 /* @seraph/pixel-ui Design Tokens
- * Crisp 16-bit SNES/GBA JRPG pixel aesthetic with clean sans-serif body typography.
+ * Bright 16-bit Fantasy RPG aesthetic ("Sunlit Kingdom" default + "Starlight Kingdom" twilight).
  * Zero external font network requests (local-first).
  */
 
-:root {
+:root,
+:root[data-theme="light"] {
   --px-unit: 2px;
   --px-font-body: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto,
     "Helvetica Neue", Arial, sans-serif;
@@ -22,45 +23,55 @@
   --px-space-6: 24px;
   --px-space-8: 32px;
 
-  /* Night palette (default) */
-  --px-bg-0: #0b1018;
-  --px-bg-1: #111a26;
-  --px-bg-2: #182536;
-  --px-hud-bg: rgba(11, 16, 24, 0.92);
-  --px-line: #2c3e55;
-  --px-line-strong: #6c8aa8;
-  --px-bevel-light: #3b5170;
-  --px-bevel-dark: #060a10;
-  --px-ink: #e6edf5;
-  --px-ink-2: #a9b9cb;
-  --px-ink-3: #8fa2b8;
-  --px-accent: #7fd8f7;
-  --px-good: #6fe0b0;
-  --px-warn: #f2c260;
-  --px-bad: #ff8a85;
-  --px-gold: #e2b714;
-  --px-shadow: #04070c;
-  --px-btn-primary-ink: #071019;
+  /* Sunlit Kingdom palette (default positive bright Fantasy RPG) */
+  --px-bg-0: #eef6ff;
+  --px-bg-1: #fffdf5;
+  --px-bg-2: #f7f1df;
+  --px-hud-bg: rgba(255, 253, 248, 0.96);
+  --px-line: #d4c49e;
+  --px-line-strong: #6b4b2a;
+  --px-bevel-light: #ffffff;
+  --px-bevel-dark: #c9b282;
+  --px-ink: #241b15;
+  --px-ink-2: #4b3d31;
+  --px-ink-3: #635143;
+  --px-accent: #0369a1;
+  --px-good: #157347;
+  --px-warn: #8f4f00;
+  --px-bad: #b42318;
+  --px-gold: #855600;
+  --px-gold-fill: #f5b82e;
+  --px-sky-bright: #38bdf8;
+  --px-sky-deep: #0284c7;
+  --px-emerald-bright: #34d399;
+  --px-coral-bright: #fb7185;
+  --px-shadow: rgba(59, 41, 20, 0.22);
+  --px-btn-primary-ink: #241b15;
 }
 
-:root[data-theme="light"] {
-  /* Paper palette */
-  --px-bg-0: #f3efe6;
-  --px-bg-1: #faf7f0;
-  --px-bg-2: #ffffff;
-  --px-hud-bg: rgba(250, 247, 240, 0.94);
-  --px-line: #cfc8b8;
-  --px-line-strong: #1f2430;
-  --px-bevel-light: #ffffff;
-  --px-bevel-dark: #b9ae98;
-  --px-ink: #1f2430;
-  --px-ink-2: #465064;
-  --px-ink-3: #525c6e;
-  --px-accent: #0b6a88;
-  --px-good: #166541;
-  --px-warn: #7c5000;
-  --px-bad: #a62b26;
-  --px-gold: #7a5c00;
-  --px-shadow: #1f2430;
-  --px-btn-primary-ink: #ffffff;
+:root[data-theme="dark"] {
+  /* Starlight Kingdom palette (rich cobalt-sapphire twilight RPG, never gloomy grey) */
+  --px-bg-0: #162342;
+  --px-bg-1: #1f3059;
+  --px-bg-2: #283d70;
+  --px-hud-bg: rgba(255, 253, 248, 0.96);
+  --px-line: #3c568c;
+  --px-line-strong: #93c5fd;
+  --px-bevel-light: #4f6fb0;
+  --px-bevel-dark: #0e172e;
+  --px-ink: #f8fafc;
+  --px-ink-2: #d6e4ff;
+  --px-ink-3: #b4cbf5;
+  --px-accent: #7dd3fc;
+  --px-good: #6ee7b7;
+  --px-warn: #fde047;
+  --px-bad: #fda4af;
+  --px-gold: #fcd34d;
+  --px-gold-fill: #fbbf24;
+  --px-sky-bright: #38bdf8;
+  --px-sky-deep: #0ea5e9;
+  --px-emerald-bright: #34d399;
+  --px-coral-bright: #fb7185;
+  --px-shadow: rgba(9, 14, 32, 0.45);
+  --px-btn-primary-ink: #162342;
 }

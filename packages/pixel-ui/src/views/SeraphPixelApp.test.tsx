@@ -261,13 +261,32 @@ describe("SeraphPixelApp 4-view RPG console and Floating HUD", () => {
     expect(screen.getByTestId("native-edge-panel")).toHaveTextContent("Last HUD pop: 4.2ms");
   });
 
-  it("renders FloatingHudView with compact controls and Expand to Full RPG Console", () => {
-    const { bridge, expandToConsole } = createMockBridge();
+  it("renders minimal Utter-style FloatingHudView, toggles voice on sprite, and reveals type drawer on demand", async () => {
+    const { bridge, snapshot, sendMessage, startVoiceInput, expandToConsole } = createMockBridge();
+    snapshot.partialTranscript = "Check today's";
     render(<SeraphPixelApp bridge={bridge} mode="hud" />);
 
     expect(screen.getByTestId("floating-hud-view")).toBeInTheDocument();
+    // Ultra-minimal resting HUD: no web-form title, no status badge spam, and no always-open textbox.
+    expect(screen.queryByText("Seraph HUD")).not.toBeInTheDocument();
+    expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
+    expect(screen.getByTestId("hud-partial-transcript")).toHaveTextContent("Check today's");
     expect(screen.getByText("Here is your focused sprint plan.")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: /Expand to Full RPG Console/i }));
+
+    // Clicking the animated pixel Seraph sprite starts push-to-talk.
+    fireEvent.click(screen.getByRole("button", { name: "Push to Talk" }));
+    expect(startVoiceInput).toHaveBeenCalledTimes(1);
+
+    // Optional compact Type drawer opens only when requested.
+    fireEvent.click(screen.getByRole("button", { name: "Type to Seraph" }));
+    const hudInput = screen.getByRole("textbox", { name: "Ask Seraph from HUD" });
+    fireEvent.change(hudInput, { target: { value: "Summarize blockers" } });
+    fireEvent.submit(hudInput.closest("form")!);
+    await waitFor(() => {
+      expect(sendMessage).toHaveBeenCalledWith("Summarize blockers");
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Expand to Full RPG Console" }));
     expect(expandToConsole).toHaveBeenCalledTimes(1);
   });
 });

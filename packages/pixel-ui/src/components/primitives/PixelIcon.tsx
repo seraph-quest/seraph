@@ -170,6 +170,16 @@ const ICON_PATHS: Record<PixelIconName, ReactNode> = {
       <rect x="7" y="11" width="2" height="3" />
     </>
   ),
+  [PixelIconName.Keyboard]: (
+    <>
+      <rect x="1" y="4" width="14" height="8" />
+      <rect x="3" y="6" width="2" height="2" fill="var(--px-bg-0)" />
+      <rect x="6" y="6" width="2" height="2" fill="var(--px-bg-0)" />
+      <rect x="9" y="6" width="2" height="2" fill="var(--px-bg-0)" />
+      <rect x="12" y="6" width="1" height="2" fill="var(--px-bg-0)" />
+      <rect x="4" y="9" width="8" height="2" fill="var(--px-bg-0)" />
+    </>
+  ),
 };
 
 export function PixelIcon({

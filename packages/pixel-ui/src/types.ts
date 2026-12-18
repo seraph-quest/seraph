@@ -57,6 +57,7 @@ export enum PixelIconName {
   Check = "check",
   Close = "close",
   Alert = "alert",
+  Keyboard = "keyboard",
 }
 
 export enum SttBackendMode {

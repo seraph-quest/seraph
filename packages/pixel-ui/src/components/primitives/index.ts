@@ -6,6 +6,10 @@ export { PixelIcon, type PixelIconProps } from "./PixelIcon";
 export { PixelRmsMeter, type PixelRmsMeterProps } from "./PixelRmsMeter";
 export { PixelWaveform, type PixelWaveformProps } from "./PixelWaveform";
 export {
+  AnimatedPixelSeraph,
+  type AnimatedPixelSeraphProps,
+} from "./AnimatedPixelSeraph";
+export {
   CompanionPortrait,
   COMPANION_STATE_LABELS,
   type CompanionPortraitProps,

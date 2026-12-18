@@ -12,6 +12,16 @@ function DesktopRoot() {
 
   const { bridge, dispose } = useMemo(() => createTauriHostBridge(), []);
 
+  useEffect(() => {
+    if (mode !== "hud") return;
+    document.documentElement.classList.add("px-hud-document");
+    document.body.classList.add("px-hud-document");
+    return () => {
+      document.documentElement.classList.remove("px-hud-document");
+      document.body.classList.remove("px-hud-document");
+    };
+  }, [mode]);
+
   useEffect(() => () => dispose(), [dispose]);
 
   return <SeraphPixelApp bridge={bridge} mode={mode} />;

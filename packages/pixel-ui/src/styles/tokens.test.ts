@@ -38,11 +38,11 @@ function extractVars(block: string): Record<string, string> {
 
 describe("@seraph/pixel-ui WCAG AA token contrast", () => {
   const css = readFileSync(new URL("./tokens.css", import.meta.url), "utf8");
-  const lightStart = css.indexOf(':root[data-theme="light"]');
-  const nightBlock = css.slice(0, lightStart);
-  const paperBlock = css.slice(lightStart);
-  const night = extractVars(nightBlock);
-  const paper = extractVars(paperBlock);
+  const darkStart = css.indexOf(':root[data-theme="dark"]');
+  const sunlitBlock = css.slice(0, darkStart);
+  const starlightBlock = css.slice(darkStart);
+  const sunlit = extractVars(sunlitBlock);
+  const starlight = extractVars(starlightBlock);
 
   const surfaces = ["--px-bg-0", "--px-bg-1", "--px-bg-2"];
   const textTokens = [
@@ -56,21 +56,21 @@ describe("@seraph/pixel-ui WCAG AA token contrast", () => {
     "--px-gold",
   ];
 
-  it("maintains >= 4.5:1 contrast for Night theme text/status tokens and >= 3:1 for strong lines", () => {
+  it("maintains >= 4.5:1 contrast for Sunlit Kingdom text/status tokens and >= 3:1 for strong lines", () => {
     for (const bg of surfaces) {
       for (const fg of textTokens) {
-        expect(contrastRatio(night[fg], night[bg])).toBeGreaterThanOrEqual(4.5);
+        expect(contrastRatio(sunlit[fg], sunlit[bg])).toBeGreaterThanOrEqual(4.5);
       }
-      expect(contrastRatio(night["--px-line-strong"], night[bg])).toBeGreaterThanOrEqual(3.0);
+      expect(contrastRatio(sunlit["--px-line-strong"], sunlit[bg])).toBeGreaterThanOrEqual(3.0);
     }
   });
 
-  it("maintains >= 4.5:1 contrast for Paper theme text/status tokens and >= 3:1 for strong lines", () => {
+  it("maintains >= 4.5:1 contrast for Starlight Kingdom text/status tokens and >= 3:1 for strong lines", () => {
     for (const bg of surfaces) {
       for (const fg of textTokens) {
-        expect(contrastRatio(paper[fg], paper[bg])).toBeGreaterThanOrEqual(4.5);
+        expect(contrastRatio(starlight[fg], starlight[bg])).toBeGreaterThanOrEqual(4.5);
       }
-      expect(contrastRatio(paper["--px-line-strong"], paper[bg])).toBeGreaterThanOrEqual(3.0);
+      expect(contrastRatio(starlight["--px-line-strong"], starlight[bg])).toBeGreaterThanOrEqual(3.0);
     }
   });
 });

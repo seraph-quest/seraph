@@ -43,6 +43,16 @@ export function SeraphPixelApp({
   }, [bridge]);
 
   useEffect(() => {
+    if (typeof document === "undefined" || mode !== "hud") return;
+    document.documentElement.classList.add("px-hud-document");
+    document.body.classList.add("px-hud-document");
+    return () => {
+      document.documentElement.classList.remove("px-hud-document");
+      document.body.classList.remove("px-hud-document");
+    };
+  }, [mode]);
+
+  useEffect(() => {
     if (typeof window === "undefined") return;
     const handleKeyDown = (event: KeyboardEvent) => {
       if (mode === "hud" && event.key === "Escape") {
@@ -113,7 +123,7 @@ export function SeraphPixelApp({
             variant={ButtonVariant.Ghost}
             onClick={() => bridge.setTheme(nextTheme)}
           >
-            <span>{snapshot.theme === ThemeMode.Paper ? "Night" : "Paper"}</span>
+            <span>{snapshot.theme === ThemeMode.Night ? "Sunlit" : "Starlight"}</span>
           </PixelButton>
           {bridge.openSettings ? (
             <PixelButton

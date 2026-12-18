@@ -83,9 +83,12 @@ describe("Consolidated Pixel-UI Web App", () => {
     });
   });
 
-  it("renders FloatingHudView when ?mode=hud is set", () => {
+  it("renders FloatingHudView when ?mode=hud is set without chrome leak", () => {
     window.history.replaceState({}, "", "/?mode=hud");
-    render(<App />);
+    const { unmount } = render(<App />);
     expect(screen.getByTestId("floating-hud-view")).toBeInTheDocument();
+    expect(document.documentElement).toHaveClass("px-hud-document");
+    unmount();
+    expect(document.documentElement).not.toHaveClass("px-hud-document");
   });
 });

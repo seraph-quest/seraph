@@ -70,14 +70,13 @@ function applyThemeToDom(mode: ThemeMode): void {
   if (mode === ThemeMode.Paper) {
     root.setAttribute("data-theme", "light");
   } else if (mode === ThemeMode.Night) {
-    root.removeAttribute("data-theme");
+    root.setAttribute("data-theme", "dark");
   } else {
     const prefersLight =
       typeof window !== "undefined"
       && typeof window.matchMedia === "function"
       && window.matchMedia("(prefers-color-scheme: light)").matches;
-    if (prefersLight) root.setAttribute("data-theme", "light");
-    else root.removeAttribute("data-theme");
+    root.setAttribute("data-theme", prefersLight ? "light" : "dark");
   }
 }
 
@@ -89,6 +88,8 @@ export function createTauriHostBridge(): {
   let streamingId: string | null = null;
   let unlistenFns: Array<() => void> = [];
 
+  applyThemeToDom(ThemeMode.Paper);
+
   let state: ChatSnapshot = {
     messages: [],
     sessions: [],
@@ -96,7 +97,7 @@ export function createTauriHostBridge(): {
     connected: true,
     busy: false,
     runtimeStatus: { ready: true, label: "Native Bridge" },
-    theme: ThemeMode.Night,
+    theme: ThemeMode.Paper,
     speakEnabled: true,
     voiceState: CompanionState.Idle,
     voiceRms: 0,

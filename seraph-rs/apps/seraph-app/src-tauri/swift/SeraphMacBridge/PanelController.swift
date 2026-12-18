@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import QuartzCore
 
 final class SeraphHudPanel: NSPanel {
     override var canBecomeKey: Bool { true }
@@ -11,6 +12,7 @@ private final class PanelState {
     var hudPanel: SeraphHudPanel?
     var shellWindow: NSWindow?
     var lastToggleMs: Double = 0.0
+    var transitionToken: UInt64 = 0
 }
 
 private func runOnMainSync<T>(_ block: () -> T) -> T {
@@ -31,7 +33,7 @@ public func seraph_mac_prepare_hud_panel(_ hudWindowPtr: UnsafeMutableRawPointer
 
         let frame = shellWindow.frame.width > 0
             ? shellWindow.frame
-            : NSRect(x: 0, y: 0, width: 580, height: 220)
+            : NSRect(x: 0, y: 0, width: 440, height: 280)
 
         let panel = SeraphHudPanel(
             contentRect: frame,
@@ -61,14 +63,48 @@ public func seraph_mac_prepare_hud_panel(_ hudWindowPtr: UnsafeMutableRawPointer
     }
 }
 
-private func positionPanelOnActiveScreen(_ panel: NSPanel) {
+private func targetTopCenterOrigin(_ panel: NSPanel) -> NSPoint? {
     let mouse = NSEvent.mouseLocation
     let targetScreen = NSScreen.screens.first(where: { NSMouseInRect(mouse, $0.frame, false) }) ?? NSScreen.main
-    guard let visible = targetScreen?.visibleFrame else { return }
+    guard let visible = targetScreen?.visibleFrame else { return nil }
     let size = panel.frame.size
     let x = visible.origin.x + ((visible.width - size.width) / 2.0)
-    let y = visible.origin.y + (visible.height * 0.72) - (size.height / 2.0)
-    panel.setFrameOrigin(NSPoint(x: x.rounded(), y: y.rounded()))
+    let y = visible.origin.y + visible.height - size.height - 10.0
+    return NSPoint(x: x.rounded(), y: y.rounded())
+}
+
+private func animateShowPanel(_ panel: NSPanel) {
+    PanelState.shared.transitionToken &+= 1
+    guard let target = targetTopCenterOrigin(panel) else {
+        panel.alphaValue = 1.0
+        panel.orderFrontRegardless()
+        return
+    }
+    panel.alphaValue = 0.0
+    panel.setFrameOrigin(NSPoint(x: target.x, y: target.y + 10.0))
+    panel.orderFrontRegardless()
+    NSAnimationContext.runAnimationGroup { ctx in
+        ctx.duration = 0.14
+        ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        panel.animator().alphaValue = 1.0
+        panel.animator().setFrameOrigin(target)
+    }
+}
+
+private func animateHidePanel(_ panel: NSPanel) {
+    PanelState.shared.transitionToken &+= 1
+    let token = PanelState.shared.transitionToken
+    NSAnimationContext.runAnimationGroup({ ctx in
+        ctx.duration = 0.10
+        ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
+        panel.animator().alphaValue = 0.0
+    }, completionHandler: {
+        DispatchQueue.main.async {
+            guard PanelState.shared.transitionToken == token else { return }
+            panel.orderOut(nil)
+            panel.alphaValue = 1.0
+        }
+    })
 }
 
 @_cdecl("seraph_mac_toggle_hud_panel")
@@ -78,11 +114,10 @@ public func seraph_mac_toggle_hud_panel() -> Double {
             return -1.0
         }
         let start = CFAbsoluteTimeGetCurrent()
-        if panel.isVisible {
-            panel.orderOut(nil)
+        if panel.isVisible && panel.alphaValue > 0.1 {
+            animateHidePanel(panel)
         } else {
-            positionPanelOnActiveScreen(panel)
-            panel.orderFrontRegardless()
+            animateShowPanel(panel)
         }
         let elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
         PanelState.shared.lastToggleMs = elapsedMs
@@ -97,8 +132,7 @@ public func seraph_mac_show_hud_panel() -> Double {
             return -1.0
         }
         let start = CFAbsoluteTimeGetCurrent()
-        positionPanelOnActiveScreen(panel)
-        panel.orderFrontRegardless()
+        animateShowPanel(panel)
         let elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
         PanelState.shared.lastToggleMs = elapsedMs
         return elapsedMs
@@ -108,7 +142,8 @@ public func seraph_mac_show_hud_panel() -> Double {
 @_cdecl("seraph_mac_hide_hud_panel")
 public func seraph_mac_hide_hud_panel() {
     runOnMainSync {
-        PanelState.shared.hudPanel?.orderOut(nil)
+        guard let panel = PanelState.shared.hudPanel else { return }
+        animateHidePanel(panel)
     }
 }
 

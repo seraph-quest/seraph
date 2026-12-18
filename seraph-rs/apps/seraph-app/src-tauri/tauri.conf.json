@@ -21,14 +21,14 @@
         "minWidth": 820,
         "minHeight": 580,
         "resizable": true,
-        "visible": true
+        "visible": false
       },
       {
         "label": "hud",
         "title": "Seraph HUD",
         "url": "index.html?mode=hud",
-        "width": 580,
-        "height": 220,
+        "width": 440,
+        "height": 280,
         "decorations": false,
         "transparent": true,
         "alwaysOnTop": true,

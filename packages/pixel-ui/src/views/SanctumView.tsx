@@ -233,7 +233,7 @@ export function SanctumView({ bridge, snapshot }: SanctumViewProps) {
         <PixelFrame variant={FrameVariant.Recessed} className="px-chat-stream" role="log" aria-live="polite">
           {snapshot.messages.length === 0 ? (
             <div className="px-muted">
-              Unified Sanctum thread ready. Speak or write to Seraph — goals, coach check-ins, and tool actions share this single conversation.
+              Sunlit Sanctum ready — speak or write to Seraph anytime. Your quests, check-ins, and tools flow together in one unified thread.
             </div>
           ) : (
             snapshot.messages.map((msg) => {

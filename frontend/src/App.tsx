@@ -16,7 +16,7 @@ function resolveDisplayMode(): "console" | "hud" {
   return params.get("mode") === "hud" ? "hud" : "console";
 }
 
-function AuthenticatedApp() {
+function AuthenticatedApp({ mode }: { mode: "console" | "hud" }) {
   const { sendMessage } = useWebSocket();
   const voice = useVoiceMode();
   const themePreference = useChatStore((s) => s.themePreference);
@@ -25,7 +25,6 @@ function AuthenticatedApp() {
   depsRef.current = { sendMessage, voice };
 
   const { bridge, notify } = useMemo(() => createPixelWebBridge(depsRef), []);
-  const mode = useMemo(() => resolveDisplayMode(), []);
 
   useEffect(() => {
     notify();
@@ -71,17 +70,18 @@ function AuthenticatedApp() {
 
   return (
     <>
-      <InterfaceDomainBlockBanner />
+      {mode === "console" ? <InterfaceDomainBlockBanner /> : null}
       <SeraphPixelApp bridge={bridge} mode={mode} />
-      <SettingsPanel />
+      {mode === "console" ? <SettingsPanel /> : null}
     </>
   );
 }
 
 export default function App() {
+  const mode = resolveDisplayMode();
   return (
-    <OperatorAuthGate>
-      <AuthenticatedApp />
+    <OperatorAuthGate showLocalNoLoginBadge={mode !== "hud"}>
+      <AuthenticatedApp mode={mode} />
     </OperatorAuthGate>
   );
 }

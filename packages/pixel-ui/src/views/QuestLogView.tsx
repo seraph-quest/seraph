@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
-import type { SeraphHostBridge } from "../runtime/hostBridge";
+import { isMobilePairingActive, type SeraphHostBridge } from "../runtime/hostBridge";
 import {
   BadgeTone,
   ButtonVariant,
@@ -101,28 +101,56 @@ export function QuestLogView({ bridge, onStartCheckInInSanctum }: QuestLogViewPr
   const [newGoalLevel, setNewGoalLevel] = useState<GoalLevel>(GoalLevel.Weekly);
   const [newGoalDomain, setNewGoalDomain] = useState<GoalDomain>(GoalDomain.Productivity);
   const [loading, setLoading] = useState(true);
+  const [mobileScopeNote, setMobileScopeNote] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const loadQuestLog = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
-      const [treeResp, dashResp, oppResp, rhythmResp, focusResp] = await Promise.all([
+      const mobilePaired = await isMobilePairingActive(bridge);
+      if (mobilePaired) {
+        setMobileScopeNote(
+          "Full goal tree and guardian queue are available on desktop/web; Coach rhythm and check-ins are active on paired mobile.",
+        );
+        const [rhythmRes, focusRes] = await Promise.allSettled([
+          bridge.apiFetch("/api/coach/journal/rhythm", { cache: "no-store" }),
+          bridge.apiFetch("/api/coach/journal/checkins/morning/focus", { cache: "no-store" }),
+        ]);
+        if (rhythmRes.status === "fulfilled" && rhythmRes.value.ok) {
+          setRhythm((await rhythmRes.value.json()) as CoachRhythmSnapshot);
+        }
+        if (focusRes.status === "fulfilled" && focusRes.value.ok) {
+          setMorningFocus((await focusRes.value.json()) as CoachMorningFocus | null);
+        }
+        if (rhythmRes.status === "rejected" && focusRes.status === "rejected") {
+          setError("Failed to refresh Coach rhythm on paired mobile.");
+        }
+        return;
+      }
+
+      setMobileScopeNote(null);
+      const results = await Promise.allSettled([
         bridge.apiFetch("/api/goals/tree", { cache: "no-store" }),
         bridge.apiFetch("/api/goals/dashboard", { cache: "no-store" }),
         bridge.apiFetch("/api/guardian/opportunities?limit=10", { cache: "no-store" }),
         bridge.apiFetch("/api/coach/journal/rhythm", { cache: "no-store" }),
         bridge.apiFetch("/api/coach/journal/checkins/morning/focus", { cache: "no-store" }),
       ]);
-      if (treeResp.ok) {
-        const treeData: unknown = await treeResp.json();
+      const [treeRes, dashRes, oppRes, rhythmRes, focusRes] = results;
+      if (results.every((r) => r.status === "rejected")) {
+        setError("Failed to refresh Quest Log state.");
+        return;
+      }
+      if (treeRes.status === "fulfilled" && treeRes.value.ok) {
+        const treeData: unknown = await treeRes.value.json();
         setGoals(Array.isArray(treeData) ? (treeData as GoalNode[]) : []);
       }
-      if (dashResp.ok) {
-        setDashboard((await dashResp.json()) as GoalDashboardStats);
+      if (dashRes.status === "fulfilled" && dashRes.value.ok) {
+        setDashboard((await dashRes.value.json()) as GoalDashboardStats);
       }
-      if (oppResp.ok) {
-        const oppData: unknown = await oppResp.json();
+      if (oppRes.status === "fulfilled" && oppRes.value.ok) {
+        const oppData: unknown = await oppRes.value.json();
         if (Array.isArray(oppData)) {
           setOpportunities(oppData as GuardianOpportunity[]);
         } else if (oppData && typeof oppData === "object") {
@@ -135,11 +163,11 @@ export function QuestLogView({ bridge, onStartCheckInInSanctum }: QuestLogViewPr
           setOpportunities(list as GuardianOpportunity[]);
         }
       }
-      if (rhythmResp.ok) {
-        setRhythm((await rhythmResp.json()) as CoachRhythmSnapshot);
+      if (rhythmRes.status === "fulfilled" && rhythmRes.value.ok) {
+        setRhythm((await rhythmRes.value.json()) as CoachRhythmSnapshot);
       }
-      if (focusResp.ok) {
-        setMorningFocus((await focusResp.json()) as CoachMorningFocus | null);
+      if (focusRes.status === "fulfilled" && focusRes.value.ok) {
+        setMorningFocus((await focusRes.value.json()) as CoachMorningFocus | null);
       }
     } catch {
       setError("Failed to refresh Quest Log state.");
@@ -266,56 +294,63 @@ export function QuestLogView({ bridge, onStartCheckInInSanctum }: QuestLogViewPr
             </PixelBadge>
           </div>
         ) : null}
+        {mobileScopeNote ? (
+          <div className="px-muted" data-testid="quest-mobile-scope-note">{mobileScopeNote}</div>
+        ) : null}
         {error ? <div className="px-muted">{error}</div> : null}
 
-        <form onSubmit={(e) => void handleCreateGoal(e)} className="px-composer-row">
-          <input
-            type="text"
-            className="px-input"
-            aria-label="New Quest Title"
-            placeholder="Add a quest / goal..."
-            value={newGoalTitle}
-            onChange={(e) => setNewGoalTitle(e.target.value)}
-          />
-          <select
-            className="px-select"
-            aria-label="Quest Level"
-            style={{ maxWidth: "120px" }}
-            value={newGoalLevel}
-            onChange={(e) => setNewGoalLevel(e.target.value as GoalLevel)}
-          >
-            {(Object.values(GoalLevel) as GoalLevel[]).map((lvl) => (
-              <option key={lvl} value={lvl}>
-                {GOAL_LEVEL_LABELS[lvl]}
-              </option>
-            ))}
-          </select>
-          <select
-            className="px-select"
-            aria-label="Quest Domain"
-            style={{ maxWidth: "140px" }}
-            value={newGoalDomain}
-            onChange={(e) => setNewGoalDomain(e.target.value as GoalDomain)}
-          >
-            {(Object.values(GoalDomain) as GoalDomain[]).map((dom) => (
-              <option key={dom} value={dom}>
-                {GOAL_DOMAIN_LABELS[dom]}
-              </option>
-            ))}
-          </select>
-          <PixelButton type="submit" variant={ButtonVariant.Primary} disabled={!newGoalTitle.trim()}>
-            <PixelIcon name={PixelIconName.Plus} />
-            <span>Add</span>
-          </PixelButton>
-        </form>
+        {!mobileScopeNote ? (
+          <>
+            <form onSubmit={(e) => void handleCreateGoal(e)} className="px-composer-row">
+              <input
+                type="text"
+                className="px-input"
+                aria-label="New Quest Title"
+                placeholder="Add a quest / goal..."
+                value={newGoalTitle}
+                onChange={(e) => setNewGoalTitle(e.target.value)}
+              />
+              <select
+                className="px-select"
+                aria-label="Quest Level"
+                style={{ maxWidth: "120px" }}
+                value={newGoalLevel}
+                onChange={(e) => setNewGoalLevel(e.target.value as GoalLevel)}
+              >
+                {(Object.values(GoalLevel) as GoalLevel[]).map((lvl) => (
+                  <option key={lvl} value={lvl}>
+                    {GOAL_LEVEL_LABELS[lvl]}
+                  </option>
+                ))}
+              </select>
+              <select
+                className="px-select"
+                aria-label="Quest Domain"
+                style={{ maxWidth: "140px" }}
+                value={newGoalDomain}
+                onChange={(e) => setNewGoalDomain(e.target.value as GoalDomain)}
+              >
+                {(Object.values(GoalDomain) as GoalDomain[]).map((dom) => (
+                  <option key={dom} value={dom}>
+                    {GOAL_DOMAIN_LABELS[dom]}
+                  </option>
+                ))}
+              </select>
+              <PixelButton type="submit" variant={ButtonVariant.Primary} disabled={!newGoalTitle.trim()}>
+                <PixelIcon name={PixelIconName.Plus} />
+                <span>Add</span>
+              </PixelButton>
+            </form>
 
-        {loading && goals.length === 0 ? (
-          <div className="px-muted">Loading quests...</div>
-        ) : goals.length === 0 ? (
-          <div className="px-muted">No quests tracked yet.</div>
-        ) : (
-          renderGoalTree(goals, handleToggleGoalStatus)
-        )}
+            {loading && goals.length === 0 ? (
+              <div className="px-muted">Loading quests...</div>
+            ) : goals.length === 0 ? (
+              <div className="px-muted">No quests tracked yet.</div>
+            ) : (
+              renderGoalTree(goals, handleToggleGoalStatus)
+            )}
+          </>
+        ) : null}
       </PixelFrame>
 
       <div className="px-sidebar-stack">

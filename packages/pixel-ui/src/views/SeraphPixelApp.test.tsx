@@ -9,6 +9,7 @@ import {
   SeraphPixelApp,
   SttBackendMode,
   ThemeMode,
+  VpnConnectivityState,
   type ChatSnapshot,
   type SeraphHostBridge,
 } from "../index";
@@ -138,10 +139,38 @@ function createMockBridge(overrides: Partial<SeraphHostBridge> = {}): {
     if (path.startsWith("/api/coach/journal/checkins/morning/focus")) {
       return new Response(JSON.stringify({ headline: "Finish Tauri NSPanel HUD" }), { status: 200 });
     }
+    if (path.startsWith("/api/user/profile")) {
+      return new Response(
+        JSON.stringify({
+          name: "Nat",
+          onboarding_completed: true,
+          soul_sections: {
+            Identity: "- Name: Nat\n- Focus: **AI Research**",
+            Values: "Clarity and autonomy",
+          },
+        }),
+        { status: 200 },
+      );
+    }
     if (path.startsWith("/api/memory/records")) {
       return new Response(
         JSON.stringify({
-          records: [{ id: "mem-1", kind: "fact", content: "Hangar runs qwen4-35b-a3b on jupyter", status: "active" }],
+          records: [{ id: "mem-1", kind: "fact", summary: "Hangar runs qwen4-35b-a3b on jupyter", status: "active" }],
+        }),
+        { status: 200 },
+      );
+    }
+    if (path.startsWith("/api/memory/providers")) {
+      return new Response(
+        JSON.stringify({
+          providers: [
+            {
+              name: "obsidian_vault",
+              provider_kind: "mcp_memory",
+              runtime_state: "ready",
+              capabilities: ["retrieval"],
+            },
+          ],
         }),
         { status: 200 },
       );
@@ -166,7 +195,19 @@ function createMockBridge(overrides: Partial<SeraphHostBridge> = {}): {
       );
     }
     if (path.startsWith("/api/coach/journal/records")) {
-      return new Response(JSON.stringify([]), { status: 200 });
+      return new Response(
+        JSON.stringify([
+          {
+            record: {
+              id: "jr-1",
+              type: "reflection",
+              title: "Weekly Focus Check-In",
+              status: "active",
+            },
+          },
+        ]),
+        { status: 200 },
+      );
     }
     if (path.startsWith("/api/reports/end-of-day")) {
       return new Response(JSON.stringify({ items: [{ episode_id: "ep-1", date: "2026-12-17" }] }), { status: 200 });
@@ -262,9 +303,13 @@ describe("SeraphPixelApp 4-view RPG console and Floating HUD", () => {
       expect(sendMessage).toHaveBeenCalledWith("Continue cargo check");
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "Push to Talk" }));
+    // Single ready badge in topbar only (no duplicate Hangar Ready badge in Sanctum sidebar).
+    expect(screen.getAllByText("Hangar Ready")).toHaveLength(1);
+
+    fireEvent.click(screen.getByRole("button", { name: "Speak" }));
     expect(startVoiceInput).toHaveBeenCalledTimes(1);
     expect(getUserMediaSpy).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "Mute Speech Output" })).toHaveTextContent("Speak: ON");
 
     fireEvent.change(textboxes[0], { target: { value: "Check my goals" } });
     fireEvent.submit(textboxes[0].closest("form")!);
@@ -290,10 +335,14 @@ describe("SeraphPixelApp 4-view RPG console and Floating HUD", () => {
     });
     expect(sendMessage).toHaveBeenCalled();
 
-    fireEvent.click(screen.getByRole("tab", { name: /Codex/i }));
+    fireEvent.click(screen.getByRole("tab", { name: /Memory/i }));
     await waitFor(() => {
       expect(screen.getByText("Hangar runs qwen4-35b-a3b on jupyter")).toBeInTheDocument();
     });
+    expect(screen.getByTestId("memory-soul-card")).toHaveTextContent("AI Research");
+    expect(screen.getByTestId("memory-plugins-card")).toHaveTextContent("Built-in Guardian Memory (Canonical)");
+    expect(screen.getByTestId("memory-plugins-card")).toHaveTextContent("obsidian_vault");
+    expect(screen.getByTestId("memory-journal-card")).toHaveTextContent("Weekly Focus Check-In");
     expect(screen.getByText("Option+Space")).toBeInTheDocument();
     expect(screen.getByText("2026-12-17")).toBeInTheDocument();
 
@@ -302,6 +351,7 @@ describe("SeraphPixelApp 4-view RPG console and Floating HUD", () => {
       expect(screen.getByText("linear")).toBeInTheDocument();
     });
     expect(screen.getByTestId("native-edge-panel")).toHaveTextContent("Last HUD pop: 4.2ms");
+    expect(screen.queryByTestId("ios-sidestore-controls")).not.toBeInTheDocument();
     expect(screen.getByTestId("active-talk-key")).toHaveTextContent("Option+Space");
 
     fireEvent.change(screen.getByLabelText("Talk Key Preset"), { target: { value: "Option+S" } });
@@ -419,10 +469,174 @@ describe("SeraphPixelApp 4-view RPG console and Floating HUD", () => {
     expect(expandToConsole).toHaveBeenCalledTimes(1);
     sockRender.unmount();
 
-    const { bridge: sanctumBridge, snapshot: sanctumSnap } = createMockBridge();
+    const { bridge: authBridge, snapshot: authSnap, expandToConsole: openArmory } = createMockBridge();
+    authSnap.voiceError = "Sign in required — click Open Armory and enter your Operator Password.";
+    const authRender = render(<SeraphPixelApp bridge={authBridge} mode="hud" />);
+    fireEvent.click(screen.getByRole("button", { name: "Open Armory" }));
+    expect(openArmory).toHaveBeenCalledWith(RpgView.Armory);
+    authRender.unmount();
+
+    const { bridge: sanctumBridge, snapshot: sanctumSnap, stopVoiceInput: sanctumStop, bargeIn: sanctumBarge } = createMockBridge();
     sanctumSnap.voiceState = CompanionState.Listening;
     sanctumSnap.partialTranscript = "";
-    render(<SeraphPixelApp bridge={sanctumBridge} />);
+    const listenRender = render(<SeraphPixelApp bridge={sanctumBridge} />);
     expect(screen.getByTestId("voice-listening-cue")).toHaveTextContent("Listening");
+    fireEvent.click(screen.getByRole("button", { name: "Send Voice" }));
+    expect(sanctumStop).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: "Cancel Voice" }));
+    expect(sanctumBarge).toHaveBeenCalledTimes(1);
+    listenRender.unmount();
+
+    const { bridge: speakBridge, snapshot: speakSnap, bargeIn: speakStop } = createMockBridge();
+    speakSnap.voiceState = CompanionState.Speaking;
+    render(<SeraphPixelApp bridge={speakBridge} />);
+    fireEvent.click(screen.getByRole("button", { name: "Stop" }));
+    expect(speakStop).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", { name: "Stop" })).toHaveTextContent("Stop Audio");
+  });
+
+  it("gates disallowed desktop-only routes cleanly when mobile pairing is active", async () => {
+    const calledPaths: string[] = [];
+    const { bridge } = createMockBridge({
+      getMobilePairingStatus: vi.fn(async () => ({
+        configured: true,
+        origin: "https://jupyter.tailc2cf6a.ts.net",
+        pairing_id_prefix: "pairing-12345678",
+      })),
+      apiFetch: vi.fn(async (path: string) => {
+        calledPaths.push(path);
+        if (path.startsWith("/api/coach/journal/rhythm")) {
+          return new Response(JSON.stringify({ paused: false, morning_checkin_time: "08:30" }), { status: 200 });
+        }
+        if (path.startsWith("/api/coach/journal/checkins/morning/focus")) {
+          return new Response(JSON.stringify({ headline: "Mobile focus ready" }), { status: 200 });
+        }
+        if (path.startsWith("/api/coach/journal/records")) {
+          return new Response(
+            JSON.stringify([{ record: { id: "jr-m1", type: "checkin", title: "Phone Entry", status: "active" } }]),
+            { status: 200 },
+          );
+        }
+        throw new Error(`Unexpected disallowed route called: ${path}`);
+      }),
+    });
+
+    render(<SeraphPixelApp bridge={bridge} initialView={RpgView.QuestLog} />);
+    await waitFor(() => {
+      expect(screen.getByTestId("quest-mobile-scope-note")).toBeInTheDocument();
+      expect(screen.getByText("Mobile focus ready")).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole("tab", { name: /Memory/i }));
+    await waitFor(() => {
+      expect(screen.getByTestId("memory-mobile-scope-note")).toBeInTheDocument();
+      expect(screen.getByText("Phone Entry")).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole("tab", { name: /Armory/i }));
+    await waitFor(() => {
+      expect(screen.getByTestId("armory-view")).toHaveTextContent("mobile pairing and voice settings are active below");
+    });
+
+    expect(calledPaths.some((p) => p.startsWith("/api/goals/"))).toBe(false);
+    expect(calledPaths.some((p) => p.startsWith("/api/memory/"))).toBe(false);
+    expect(calledPaths.some((p) => p.startsWith("/api/mcp/"))).toBe(false);
+    expect(calledPaths.some((p) => p.startsWith("/api/skills"))).toBe(false);
+    expect(calledPaths.some((p) => p.startsWith("/api/approvals/"))).toBe(false);
+  });
+
+  it("renders Tailscale/SideStore VPN displacement banner and iOS Action Button + SideStore controls in Armory", async () => {
+    const refreshVpnConnectivity = vi.fn(async () => ({
+      state: VpnConnectivityState.SidestoreRefreshSuspected,
+      tailscale_interface_up: false,
+      other_vpn_active: true,
+      backend_reachable: false,
+      detail: "SideStore local VPN displaced Tailscale. Turn Tailscale back on.",
+    }));
+    const saveMobilePairing = vi.fn(async () => ({
+      configured: true,
+      origin: "https://jupyter.tailc2cf6a.ts.net",
+      pairing_id_prefix: "pairing-01234567",
+    }));
+    const getMobilePairingStatus = vi.fn(async () => ({
+      configured: false,
+      origin: null,
+      pairing_id_prefix: null,
+    }));
+    const scheduleLocalReminder = vi.fn(async () => true);
+    const startVoiceInput = vi.fn(async () => {});
+    const actionListeners: Array<() => void> = [];
+
+    const { bridge, snapshot } = createMockBridge({
+      platform: HostPlatform.TauriIos,
+      refreshVpnConnectivity,
+      getMobilePairingStatus,
+      saveMobilePairing,
+      scheduleLocalReminder,
+      startVoiceInput,
+      onActionButtonVoice: (listener) => {
+        actionListeners.push(listener);
+        return () => {
+          const idx = actionListeners.indexOf(listener);
+          if (idx >= 0) actionListeners.splice(idx, 1);
+        };
+      },
+      getEdgeStatus: vi.fn(async () => ({
+        platform: HostPlatform.TauriIos,
+        audioOwnership: AudioOwnership.Native,
+        sttMode: SttBackendMode.AppleSpeechOnDevice,
+        whisperkitAvailable: false,
+        appleSpeechAvailable: true,
+        edgePaired: false,
+        edgeDaemonRunning: false,
+        mcpBridgeRunning: false,
+        backendOrigin: "https://jupyter.tailc2cf6a.ts.net",
+        hotkey: "Action Button",
+        lastHudPopMs: null,
+      })),
+    });
+    snapshot.vpnStatus = {
+      state: VpnConnectivityState.SidestoreRefreshSuspected,
+      tailscale_interface_up: false,
+      other_vpn_active: true,
+      backend_reachable: false,
+      detail: "SideStore local VPN displaced Tailscale. Turn Tailscale back on.",
+    };
+
+    render(<SeraphPixelApp bridge={bridge} />);
+    const banner = screen.getByTestId("vpn-connectivity-banner");
+    expect(banner).toHaveTextContent("SideStore VPN Displaced Tailscale");
+    expect(banner).toHaveTextContent("SideStore local VPN displaced Tailscale");
+
+    fireEvent.click(screen.getByRole("button", { name: "Reconnect" }));
+    await waitFor(() => {
+      expect(refreshVpnConnectivity).toHaveBeenCalled();
+      expect(bridge.refreshRuntimeStatus).toHaveBeenCalled();
+    });
+
+    fireEvent.click(screen.getByRole("tab", { name: /Armory/i }));
+    await waitFor(() => {
+      expect(screen.getByTestId("ios-sidestore-controls")).toBeInTheDocument();
+    });
+    expect(screen.getByTestId("ios-sidestore-controls")).toHaveTextContent("Action Button");
+
+    const pairingInput = screen.getByLabelText("Tailscale Pairing JSON");
+    fireEvent.change(pairingInput, { target: { value: '{"origin":"https://jupyter.tailc2cf6a.ts.net"}' } });
+    fireEvent.submit(pairingInput.closest("form")!);
+    await waitFor(() => {
+      expect(saveMobilePairing).toHaveBeenCalled();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Enable 09:00 Reminder" }));
+    await waitFor(() => {
+      expect(scheduleLocalReminder).toHaveBeenCalledWith(9, 0, true);
+    });
+
+    // Action Button event switches to Sanctum without double-starting native voice capture.
+    for (const listener of actionListeners) listener();
+    await waitFor(() => {
+      expect(screen.getByTestId("sanctum-view")).toBeInTheDocument();
+    });
+    expect(startVoiceInput).not.toHaveBeenCalled();
   });
 });

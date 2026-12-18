@@ -5,6 +5,7 @@ import {
   CompanionState,
   MessageKind,
   PixelIconName,
+  RpgView,
 } from "../types";
 import {
   COMPANION_STATE_LABELS,
@@ -12,6 +13,8 @@ import {
   PixelButton,
   PixelIcon,
   PixelWaveform,
+  VpnConnectivityBanner,
+  stripInlineMarkdown,
 } from "../components/primitives";
 import { deriveCompanionState } from "./SanctumView";
 
@@ -66,10 +69,13 @@ export function FloatingHudView({ bridge, snapshot }: FloatingHudViewProps) {
   const canRetryVoiceError = Boolean(
     visibleError && /(microphone|speech|voice|audio|capture)/i.test(visibleError),
   );
+  const isAuthError = Boolean(
+    visibleError && /(401|403|sign in|armory)/i.test(visibleError),
+  );
   const needsConsoleAction = Boolean(
     visibleError
     && bridge.expandToConsole
-    && /(401|403|sign in|connection refused|offline|unreachable|timed out|model slot|provider profile|openrouter)/i.test(visibleError),
+    && /(401|403|502|503|bad gateway|sign in|armory|connection refused|offline|unreachable|timed out|model slot|provider profile|openrouter)/i.test(visibleError),
   );
 
   useEffect(() => {
@@ -231,7 +237,7 @@ export function FloatingHudView({ bridge, snapshot }: FloatingHudViewProps) {
 
         {visibleReply ? (
           <div className="px-hud-bubble px-hud-bubble--reply" role="status">
-            <div className="px-hud-bubble-text">{visibleReply.content}</div>
+            <div className="px-hud-bubble-text">{stripInlineMarkdown(visibleReply.content)}</div>
             <button
               type="button"
               className="px-hud-mini-btn"
@@ -274,9 +280,9 @@ export function FloatingHudView({ bridge, snapshot }: FloatingHudViewProps) {
                     variant={ButtonVariant.Ghost}
                     className="px-hud-action-btn"
                     onMouseDown={(e) => e.preventDefault()}
-                    onClick={() => void bridge.expandToConsole?.()}
+                    onClick={() => void bridge.expandToConsole?.(isAuthError ? RpgView.Armory : undefined)}
                   >
-                    <span>Open Console</span>
+                    <span>{isAuthError ? "Open Armory" : "Open Console"}</span>
                   </PixelButton>
                 ) : null}
               </div>
@@ -314,6 +320,15 @@ export function FloatingHudView({ bridge, snapshot }: FloatingHudViewProps) {
             </PixelButton>
           </form>
         ) : null}
+
+        <VpnConnectivityBanner
+          vpnStatus={snapshot.vpnStatus}
+          onReconnect={() => {
+            void bridge.refreshVpnConnectivity?.();
+            void bridge.refreshRuntimeStatus();
+          }}
+          onOpenArmory={bridge.expandToConsole ? () => void bridge.expandToConsole?.() : undefined}
+        />
       </div>
     </div>
   );

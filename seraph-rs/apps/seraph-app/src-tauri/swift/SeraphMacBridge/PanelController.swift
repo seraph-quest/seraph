@@ -12,6 +12,7 @@ private final class PanelState {
     let lock = NSLock()
     var hudPanel: SeraphHudPanel?
     var shellWindow: NSWindow?
+    weak var mainWindow: NSWindow?
     var lastToggleMs: Double = 0.0
     var transitionToken: UInt64 = 0
     var isShowing = false
@@ -38,7 +39,7 @@ public func seraph_mac_prepare_hud_panel(_ hudWindowPtr: UnsafeMutableRawPointer
 
         let frame = shellWindow.frame.width > 0
             ? shellWindow.frame
-            : NSRect(x: 0, y: 0, width: 480, height: 320)
+            : NSRect(x: 0, y: 0, width: 480, height: 420)
 
         let panel = SeraphHudPanel(
             contentRect: frame,
@@ -89,11 +90,61 @@ private func targetTopCenterOrigin(_ panel: NSPanel) -> NSPoint? {
     return NSPoint(x: x.rounded(), y: y.rounded())
 }
 
+@_cdecl("seraph_mac_register_main_window")
+public func seraph_mac_register_main_window(_ mainWindowPtr: UnsafeMutableRawPointer?) {
+    runOnMainSync {
+        guard let ptr = mainWindowPtr else { return }
+        let mainWin = Unmanaged<NSWindow>.fromOpaque(ptr).takeUnretainedValue()
+        PanelState.shared.lock.lock()
+        PanelState.shared.mainWindow = mainWin
+        PanelState.shared.lock.unlock()
+    }
+}
+
+@_cdecl("seraph_mac_is_main_window_open")
+public func seraph_mac_is_main_window_open() -> Bool {
+    return runOnMainSync {
+        PanelState.shared.lock.lock()
+        let mainWin = PanelState.shared.mainWindow
+        PanelState.shared.lock.unlock()
+        guard let mainWin = mainWin else { return false }
+        return mainWin.isVisible || mainWin.isMiniaturized
+    }
+}
+
+@_cdecl("seraph_mac_bring_main_window_to_front")
+public func seraph_mac_bring_main_window_to_front() -> Bool {
+    return runOnMainSync {
+        PanelState.shared.lock.lock()
+        PanelState.shared.transitionToken &+= 1
+        PanelState.shared.isShowing = false
+        let panel = PanelState.shared.hudPanel
+        let mainWin = PanelState.shared.mainWindow
+        PanelState.shared.lock.unlock()
+        panel?.orderOut(nil)
+        guard let mainWin = mainWin else { return false }
+        if mainWin.isMiniaturized {
+            mainWin.deminiaturize(nil)
+        }
+        NSApp.setActivationPolicy(.regular)
+        NSApp.activate(ignoringOtherApps: true)
+        mainWin.makeKeyAndOrderFront(nil)
+        return true
+    }
+}
+
 private func animateShowPanel(_ panel: NSPanel) {
     PanelState.shared.lock.lock()
     PanelState.shared.transitionToken &+= 1
     PanelState.shared.isShowing = true
+    let mainWin = PanelState.shared.mainWindow
     PanelState.shared.lock.unlock()
+
+    // Enforce mutual exclusion: never show the HUD alongside the main app window.
+    if let mainWin = mainWin, mainWin.isVisible || mainWin.isMiniaturized {
+        mainWin.orderOut(nil)
+        NSApp.setActivationPolicy(.accessory)
+    }
 
     guard let target = targetTopCenterOrigin(panel) else {
         panel.alphaValue = 1.0
@@ -222,8 +273,12 @@ public func seraph_mac_show_hud_after_launch() {
         PanelState.shared.lock.lock()
         let matches = PanelState.shared.transitionToken == expectedToken
         let panel = PanelState.shared.hudPanel
+        let mainWin = PanelState.shared.mainWindow
         PanelState.shared.lock.unlock()
         guard matches, let panel = panel else { return }
+        if let mainWin = mainWin, mainWin.isVisible || mainWin.isMiniaturized {
+            return
+        }
         animateShowPanel(panel)
     }
 }
@@ -239,6 +294,12 @@ public func seraph_mac_expand_main_window(_ mainWindowPtr: UnsafeMutableRawPoint
         panel?.orderOut(nil)
         guard let ptr = mainWindowPtr else { return }
         let mainWin = Unmanaged<NSWindow>.fromOpaque(ptr).takeUnretainedValue()
+        PanelState.shared.lock.lock()
+        PanelState.shared.mainWindow = mainWin
+        PanelState.shared.lock.unlock()
+        if mainWin.isMiniaturized {
+            mainWin.deminiaturize(nil)
+        }
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
         mainWin.makeKeyAndOrderFront(nil)

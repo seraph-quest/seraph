@@ -6,11 +6,13 @@ import {
   SttBackendMode,
   type EdgeRuntimeStatus,
   type HudConfig,
+  type MobilePairingSummary,
   type PixelMessage,
   type SessionSummary,
   type ThemeMode,
   type VocabularyConfig,
   type VoiceEventPayload,
+  type VpnConnectivityStatus,
 } from "../types";
 
 export interface RuntimeStatusSummary {
@@ -32,6 +34,7 @@ export interface ChatSnapshot {
   voiceRms: number;
   partialTranscript: string;
   voiceError: string | null;
+  vpnStatus?: VpnConnectivityStatus | null;
 }
 
 export interface SeraphHostBridge {
@@ -57,7 +60,7 @@ export interface SeraphHostBridge {
   onVoiceEvent?: (listener: (event: VoiceEventPayload) => void) => () => void;
   onNavigateView?: (listener: (view: RpgView) => void) => () => void;
 
-  expandToConsole?: () => Promise<void>;
+  expandToConsole?: (view?: RpgView) => Promise<void>;
   hideHud?: () => Promise<void>;
   getEdgeStatus?: () => Promise<EdgeRuntimeStatus>;
   updateHudConfig?: (config: Partial<HudConfig>) => Promise<EdgeRuntimeStatus>;
@@ -65,7 +68,25 @@ export interface SeraphHostBridge {
   saveVocabulary?: (vocab: VocabularyConfig) => Promise<VocabularyConfig>;
   reloadEdgeMcpBridge?: () => Promise<void>;
   desktopLogin?: (password: string) => Promise<boolean>;
+  refreshVpnConnectivity?: () => Promise<VpnConnectivityStatus>;
+  getMobilePairingStatus?: () => Promise<MobilePairingSummary>;
+  saveMobilePairing?: (pairingJson: string) => Promise<MobilePairingSummary>;
+  clearMobilePairing?: () => Promise<void>;
+  scheduleLocalReminder?: (hour: number, minute: number, enabled: boolean) => Promise<boolean>;
+  onActionButtonVoice?: (listener: () => void) => () => void;
   openSettings?: (section?: string) => void;
+}
+
+export async function isMobilePairingActive(bridge: SeraphHostBridge): Promise<boolean> {
+  if (!bridge.getMobilePairingStatus) {
+    return false;
+  }
+  try {
+    const summary = await bridge.getMobilePairingStatus();
+    return Boolean(summary?.configured);
+  } catch {
+    return false;
+  }
 }
 
 export const DEFAULT_EDGE_STATUS: EdgeRuntimeStatus = {

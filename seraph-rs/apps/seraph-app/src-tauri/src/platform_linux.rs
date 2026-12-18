@@ -1,4 +1,4 @@
-#![cfg(not(target_os = "macos"))]
+#![cfg(all(not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
@@ -63,6 +63,16 @@ pub fn register_hotkey(app: &AppHandle, hotkey: &str) -> bool {
 
 pub fn toggle_hud(app: &AppHandle) -> f64 {
     let start = Instant::now();
+    // Enforce mutual exclusion: if main console is open, focus it instead of showing HUD.
+    if let Some(main_win) = app.get_webview_window("main") {
+        if main_win.is_visible().unwrap_or(false) {
+            hide_hud(app);
+            let _ = main_win.unminimize();
+            let _ = main_win.show();
+            let _ = main_win.set_focus();
+            return start.elapsed().as_secs_f64() * 1000.0;
+        }
+    }
     if let Some(win) = app.get_webview_window("hud") {
         let visible = win.is_visible().unwrap_or(false);
         if visible {

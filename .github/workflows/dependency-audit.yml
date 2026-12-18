@@ -3,7 +3,7 @@ name: Dependency audit
 # Automated Python advisory scanning (#1073). Dependabot alerts cover the npm
 # lockfiles; this job audits every pinned Python dependency set with
 # pip-audit: the backend uv.lock (all groups) and the compiled
-# requirements.txt locks for the daemon and the MCP servers. It runs when a
+# requirements.txt locks for the MCP servers. It runs when a
 # lock changes and weekly, so a newly published advisory fails a scheduled run
 # instead of an unrelated pull request.
 #
@@ -17,7 +17,6 @@ on:
     paths:
       - backend/pyproject.toml
       - backend/uv.lock
-      - daemon/requirements.txt
       - mcp-servers/*/requirements.txt
       - .github/workflows/dependency-audit.yml
   pull_request:
@@ -25,7 +24,6 @@ on:
     paths:
       - backend/pyproject.toml
       - backend/uv.lock
-      - daemon/requirements.txt
       - mcp-servers/*/requirements.txt
       - .github/workflows/dependency-audit.yml
   schedule:
@@ -64,7 +62,7 @@ jobs:
           ignore_args=()
           for id in $IGNORED_VULNS; do ignore_args+=(--ignore-vuln "$id"); done
           status=0
-          for lock in "$RUNNER_TEMP/backend-requirements.txt" daemon/requirements.txt mcp-servers/*/requirements.txt; do
+          for lock in "$RUNNER_TEMP/backend-requirements.txt" mcp-servers/*/requirements.txt; do
             echo "::group::pip-audit $lock"
             # --no-deps: every file is a complete pinned set; nothing is resolved.
             # pip-audit skips lines whose environment marker is false on this

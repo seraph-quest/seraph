@@ -78,7 +78,8 @@ frontend/
   src/hooks/           UI state and WebSocket hooks; colocated tests
   src/lib/             API contracts/helpers and colocated tests
   package.json         Frontend build and test commands
-daemon/                Optional desktop context daemon, OCR adapters and tests
+seraph-rs/             Rust workspace (`seraph-protocol`, `seraph-mcp-host`, `seraph-daemon`, `seraph-core`, Tauri 2 `seraph-app`)
+packages/pixel-ui/     Shared React RPG pixel-art HUD & console UI package (`@seraph/pixel-ui`)
 companions/            Optional browser companion (selected-text)
 mcp-servers/           External-service MCP adapter implementations
 examples/              Example extension/capability material
@@ -241,13 +242,13 @@ plain HTTP `local` stack is development-only.
 
 | Task | Start here |
 | --- | --- |
-| Chat, turns and streaming | `backend/src/api/chat.py`, `backend/src/api/ws.py`, `backend/src/agent/`, `frontend/src/hooks/useWebSocket.ts`, `frontend/src/components/chat/` |
+| Chat, turns and streaming | `backend/src/api/chat.py`, `backend/src/api/ws.py`, `backend/src/agent/`, `packages/pixel-ui/src/`, `frontend/src/hooks/useWebSocket.ts` |
 | Governed inference, routes and accounting | `backend/src/model_fabric/`, `backend/src/llm_runtime.py`, `backend/src/api/model_fabric_settings.py`, `backend/config/settings.py` |
 | Durable tasks, scheduling and intervention | `backend/src/work_board/`, `backend/src/scheduler/`, `backend/src/guardian/`, `backend/src/workflows/` |
 | Goals, canonical memory and persistence | `backend/src/goals/`, `backend/src/memory/`, `backend/src/db/`, `backend/src/workspace/`, `backend/src/artifacts/` |
 | Permissions, approvals, secrets and audit | `backend/src/auth/`, `backend/src/security/`, `backend/src/approval/`, `backend/src/vault/`, `backend/src/audit/` |
 | Tools, capability packs and integrations | `backend/src/tools/`, `backend/src/native_tools/`, `backend/src/extensions/`, `backend/src/execution/`, `backend/src/integrations/`, `mcp-servers/` |
-| Screenshots and selected context | `backend/src/observer/`, `backend/src/api/selected_context.py`, `daemon/`, `companions/selected-text/`; tests include `backend/tests/test_observer_screen_artifacts.py` |
+| Screenshots and selected context | `backend/src/observer/`, `backend/src/api/selected_context.py`, `seraph-rs/crates/seraph-daemon/`, `companions/selected-text/`; tests include `backend/tests/test_observer_screen_artifacts.py` |
 | Settings and UI truth | `backend/src/api/settings.py`, `frontend/src/components/SettingsPanel.tsx`, settings subcomponents and `frontend/src/lib/` |
 | Lifecycle and configuration loading | `manage.sh`, `env.dev.example`, `env.prod.example`, `backend/production_preflight.py`, `backend/native_host.py` |
 

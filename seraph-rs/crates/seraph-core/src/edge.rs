@@ -1,17 +1,28 @@
 //! Embedded `seraph-daemon` + `seraph-protocol` bridge for desktop edge context, notifications, and MCP bridge.
 
+#[cfg(feature = "desktop-edge")]
 use std::net::{IpAddr, Ipv4Addr};
+#[cfg(feature = "desktop-edge")]
 use std::path::{Path, PathBuf};
 
+#[cfg(feature = "desktop-edge")]
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "desktop-edge")]
 use seraph_daemon::bridge::run_mcp_bridge_until_shutdown;
+#[cfg(feature = "desktop-edge")]
 use seraph_daemon::client::{CheckSummary, EdgeBackendClient};
+#[cfg(feature = "desktop-edge")]
 use seraph_daemon::platform::{NativePlatformAdapter, PlatformAdapter};
+#[cfg(feature = "desktop-edge")]
 use seraph_protocol::edge::PairedEdgeCredentials;
+#[cfg(feature = "desktop-edge")]
 use tokio::sync::oneshot;
+#[cfg(feature = "desktop-edge")]
 use tokio::task::JoinHandle;
+#[cfg(feature = "desktop-edge")]
 use uuid::Uuid;
 
+#[cfg(feature = "desktop-edge")]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct EdgeSnapshot {
     pub origin: String,
@@ -22,11 +33,13 @@ pub struct EdgeSnapshot {
     pub authenticated: bool,
 }
 
+#[cfg(feature = "desktop-edge")]
 pub struct EdgeMcpBridgeHandle {
     shutdown_tx: Option<oneshot::Sender<()>>,
     task: JoinHandle<()>,
 }
 
+#[cfg(feature = "desktop-edge")]
 impl EdgeMcpBridgeHandle {
     pub async fn stop(mut self) {
         if let Some(tx) = self.shutdown_tx.take() {
@@ -36,6 +49,7 @@ impl EdgeMcpBridgeHandle {
     }
 }
 
+#[cfg(feature = "desktop-edge")]
 pub async fn probe_edge_snapshot(
     origin: &str,
     worker_id: &str,
@@ -61,6 +75,7 @@ pub async fn probe_edge_snapshot(
     }
 }
 
+#[cfg(feature = "desktop-edge")]
 pub fn show_edge_notification(title: &str, body: &str) -> Result<(), String> {
     NativePlatformAdapter.show_notification(title, body)
 }
@@ -115,6 +130,7 @@ pub fn is_disallowed_proxy_header(name: &str) -> bool {
     ) || lower.starts_with("x-seraph-node-")
 }
 
+#[cfg(feature = "desktop-edge")]
 fn ensure_or_create_bridge_token(token_path: &Path) -> Result<String, String> {
     if token_path.is_file() {
         let existing = std::fs::read_to_string(token_path)
@@ -151,6 +167,7 @@ fn ensure_or_create_bridge_token(token_path: &Path) -> Result<String, String> {
     Ok(token)
 }
 
+#[cfg(feature = "desktop-edge")]
 pub async fn spawn_edge_mcp_bridge(
     port: u16,
     config_path: PathBuf,

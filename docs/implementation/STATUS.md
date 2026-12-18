@@ -33,24 +33,33 @@ scheduler and dispatcher lifecycle decision to the owner rows, Shipped). Without
 built package only Cordis-dependent work blocks. Existing extension and
 capability-pack support is separate from this migration.
 
-**Ground-up `@seraph/pixel-ui` cockpit and Tauri 2 desktop client (`#1626`): Partial.**
+**Ground-up `@seraph/pixel-ui` cockpit and Tauri 2 cross-platform clients (`#1626`, `#1627`): Partial.**
 Per Epic [#1622](https://github.com/seraph-quest/seraph/issues/1622) Phase 3
-([#1626](https://github.com/seraph-quest/seraph/issues/1626)), `packages/pixel-ui`
+([#1626](https://github.com/seraph-quest/seraph/issues/1626)) and Phase 4
+([#1627](https://github.com/seraph-quest/seraph/issues/1627)), `packages/pixel-ui`
 provides a shared 4-view RPG console (`Sanctum`, `Quest Log`, `Codex`, `Armory`)
 plus `FloatingHudView` with CSS 9-slice stepped pixel borders, integer-scaled
 companion sprites synced to audio RMS, sans-serif body typography, and a true
 single-chat thread (`WS /ws/chat` + `WS /ws/voice`). `frontend/` mounts
-`@seraph/pixel-ui` via `frontend/src/lib/pixelWebBridge.ts`, retiring
-`CockpitView.tsx` while keeping `SettingsPanel` and operator auth intact. Under
-`seraph-rs/`, `crates/seraph-core` and `apps/seraph-app` package `@seraph/pixel-ui`
-in Tauri 2 for macOS (Swift `SeraphMacBridge` non-activating `NSPanel` floating
-HUD, Carbon `HotkeyMonitor`, `AVAudioEngine`/`AVAudioPlayerNode`, `WhisperKit`
-ANE CLI / `SFSpeechRecognizer` + `vocabulary.json`, and Rust `/ws/voice` fallback)
-and Linux (`cpal` native audio + `tauri-plugin-global-shortcut`), keeping audio
-hardware I/O out of WebView. Package, frontend, Rust unit/clippy, and offline
-browser screenshot checks cover local mechanics; live interactive `NSPanel`
-windowing, Linux desktop GUI execution, and live voice/model turns remain
-unverified until operator GUI testing.
+`@seraph/pixel-ui` via `frontend/src/lib/pixelWebBridge.ts`, retiring legacy
+cockpit component trees and `CockpitView.tsx` while keeping `SettingsPanel` and
+operator auth intact. Legacy Expo `mobile/` and Python `daemon/` are removed in
+favor of `seraph-rs/` (`seraph-daemon`, `seraph-mcp-host`, `seraph-core`, and
+Tauri 2 `apps/seraph-app`), which packages `@seraph/pixel-ui` across macOS
+(`SeraphMacBridge` `NSPanel` floating HUD, Carbon `HotkeyMonitor`,
+`AVAudioEngine`, `WhisperKit` ANE / `SFSpeechRecognizer`), Linux (`cpal` +
+global shortcut), and iOS (`SeraphIosBridge.swift` `AVAudioEngine` /
+`SFSpeechRecognizer`, `AppIntents` Action Button voice shortcut, local
+`UNUserNotificationCenter` check-in reminders, Keychain pairing storage,
+Tailscale vs SideStore VPN connectivity banner, and unsigned `.ipa` scripts
+keeping `aps-environment` stripped for free-Apple-ID SideStore). All 45
+modules in `backend/src/runtime_plugins/` remain actively referenced by live
+backend code or `runtime/cordis/` and are retained intact pending ADR-026
+cutover. Package, frontend, Rust unit/clippy, Mac `.app` smoke, and Xcode
+`aarch64-apple-ios-sim` / `aarch64-apple-ios` cross-compilation checks cover
+local mechanics; live interactive GUI, Linux desktop GUI execution, physical
+iPhone SideStore sideloading, and live end-to-end model turns remain unverified
+until operator testing.
 
 **Bounded iterative repository work: Partial; original-producer crash recovery: Planned.**
 [ADR-030](./decisions/030-bounded-iterative-repository-work.md) (#1009) ships one

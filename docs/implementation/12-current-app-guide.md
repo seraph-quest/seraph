@@ -1730,22 +1730,27 @@ and journal proposal inputs, and no record or outcome is ever saved from
 evidence alone: the operator chooses whether to record an outcome or a
 reflection.
 
-### Coach on iPhone (#1478)
+### Seraph on iPhone (#1478, #1627)
 
-The iPhone app in `mobile/` is a Coach client. It connects only to Seraph's
-Tailscale HTTPS address. When the Coach bundle is active and the cockpit is
+The iPhone app is consolidated into Tauri 2 (`seraph-rs/apps/seraph-app` sharing
+`@seraph/pixel-ui` and `seraph-rs/crates/seraph-core`, replacing the retired
+Expo `mobile/` tree). It connects only to Seraph's Tailscale HTTPS address or
+paired `.ts.net` credential, and surfaces a visible Tailscale/SideStore VPN banner
+whenever another tunnel (such as SideStore's 7-day refresh VPN) displaces
+Tailscale. When the Coach bundle is active and the cockpit is
 open at its `ts.net` address, **Settings → Accounts → Coach on iPhone** creates
 a pairing through the node pairing store (`/api/nodes/pairings/coach-phone`,
 scope `coach.use`) and shows its one-time code. **Revoke** ends it. Pairing and
 revocation each write an audit event that names only the pairing.
 
 A phone request carries `X-Seraph-Coach-Pairing` and its bearer credential.
-It is accepted only for the closed list of Coach routes the app uses
-(`COACH_PHONE_ROUTES` in `backend/src/auth/coach_phone.py`): journal records
-and drafts, keep and discard, search, threads, activity, rhythm, the morning
-focus, check-in answers, conversation status, turns and proposal confirmation.
-Every other route refuses it with `403 coach_phone_scope_forbidden` before
-authentication. A request with a cookie or an `Origin`, from a non-Tailscale
+It is accepted only for the closed list of phone routes the app uses
+(`PHONE_ALLOWED_ROUTES = COACH_PHONE_ROUTES + MOBILE_SERAPH_ROUTES` in
+`backend/src/auth/coach_phone.py`): journal records and drafts, keep and
+discard, search, threads, activity, rhythm, morning focus, check-in answers,
+conversation status, turns, proposal confirmation, `/api/voice/{status,stt,tts}`,
+and session listing/search/messages. Every other route refuses it with
+`403 coach_phone_scope_forbidden` before authentication. A request with a cookie or an `Origin`, from a non-Tailscale
 peer, or over plain HTTP is refused with `403 coach_phone_transport_denied`.
 The credential is not a session: without its pairing header it is an unknown
 token, and a desktop daemon's credential cannot pass as a phone. With Coach off
@@ -1772,13 +1777,11 @@ in its declared authority, and its admission and every native step recheck
 that proof in place of the login's state, so a phone turn keeps running after
 the cockpit login has ended while a browser turn on that ended login is refused.
 
-Reminders are local notifications on the phone; there is no push server. A
-check-in answered on the phone is the same journal answer the cockpit records,
-so that day's held check-in is never delivered to the cockpit or the paired
-desktop. The phone reads every API shape from the generated Coach contract
-(`frontend/src/lib/coachApi.generated.ts`). The
-[iPhone app README](https://github.com/seraph-quest/seraph/blob/develop/mobile/README.md) has the Xcode and SideStore install
-steps. The physical iPhone check is still open.
+Reminders are local notifications on the phone (`UNUserNotificationCenter`);
+there is no push server and `aps-environment` is stripped for free-Apple-ID
+SideStore signing. The `AppIntents` Action Button shortcut (`"Talk to Seraph"`)
+launches voice capture directly. Packaging scripts live under
+`seraph-rs/apps/seraph-app/scripts/`. The physical iPhone check is still open.
 
 ### Bundles, named profiles and the patch layer (#1204)
 
@@ -6369,7 +6372,7 @@ readback. [API recovery tests](../../backend/tests/test_general_task_native_disp
 cover paused full-Plan edits, original-child restart, held-callback cancellation,
 original returned-readback cleanup after a workspace settings change,
 full reserved history and corrupt-evidence recovery;
-[UI tests](../../frontend/src/components/cockpit/GeneralTaskPanel.test.tsx)
+UI tests (`GeneralTaskPanel.test.tsx`, retired in #1627)
 cover exact control bindings and truthful cancellation states. These isolated
 Linux receipts make no external provider call or quality claim. The contract is
 OS-agnostic; native macOS execution remains unverified.
@@ -6720,7 +6723,7 @@ The [native composition journey](../../backend/tests/test_communication_native.p
 uses actual isolated authenticated tasks, source callbacks, encrypted physical
 readback, separate native Mail/Calendar effects and literal provider readbacks,
 with scripted inference only at its owned transport. The
-[communication UI tests](../../frontend/src/components/cockpit/CommunicationPlanPanel.test.tsx)
+communication UI tests (`CommunicationPlanPanel.test.tsx`, retired in #1627)
 cover independent selection, stale authority, response loss and cleanup states.
 Current Linux validation still retains unresolved native process crashes
 (ordinary exit 139 and guarded exit 245); one debugger run passing 24 tests does

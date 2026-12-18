@@ -8,13 +8,16 @@ import {
   RpgView,
   SttBackendMode,
   ThemeMode,
+  VpnConnectivityState,
   type ChatSnapshot,
   type EdgeRuntimeStatus,
   type HudConfig,
+  type MobilePairingSummary,
   type PixelMessage,
   type SeraphHostBridge,
   type SessionSummary,
   type VocabularyConfig,
+  type VpnConnectivityStatus,
 } from "@seraph/pixel-ui";
 
 interface ProxyResponsePayload {
@@ -39,6 +42,7 @@ interface DesktopStatusPayload {
 
 function parsePlatform(raw: string): HostPlatform {
   if (raw === "tauri-macos") return HostPlatform.TauriMacos;
+  if (raw === "tauri-ios") return HostPlatform.TauriIos;
   if (raw === "tauri-linux") return HostPlatform.TauriLinux;
   return HostPlatform.Web;
 }
@@ -99,8 +103,11 @@ export function createTauriHostBridge(): {
 } {
   const listeners = new Set<() => void>();
   const navListeners = new Set<(view: RpgView) => void>();
+  const actionButtonListeners = new Set<() => void>();
   let streamingId: string | null = null;
   let lastLocalSentText: string | null = null;
+  let refreshInFlight: Promise<void> | null = null;
+  let refreshPending = false;
   let unlistenFns: Array<() => void> = [];
   let disposed = false;
   let nextMsgSeq = 0;
@@ -122,6 +129,7 @@ export function createTauriHostBridge(): {
     voiceRms: 0,
     partialTranscript: "",
     voiceError: null,
+    vpnStatus: null,
   };
 
   const emit = () => {
@@ -147,17 +155,20 @@ export function createTauriHostBridge(): {
         timestamp: Date.now(),
         sessionId: sessionId ?? state.sessionId,
       };
-      updateState({ messages: [...state.messages, msg] });
+      updateState({ messages: [...state.messages, msg], voiceError: null });
       return;
     }
     const nextMessages = state.messages.map((msg) =>
       msg.id === streamingId ? { ...msg, content: msg.content + delta } : msg,
     );
-    updateState({ messages: nextMessages });
+    updateState({ messages: nextMessages, voiceError: null });
   };
 
   const finalizeAnswer = (content: string, sessionId?: string | null) => {
     const resolvedSessionId = sessionId ?? state.sessionId;
+    const isNewSession = Boolean(
+      resolvedSessionId && !state.sessions.some((s) => s.id === resolvedSessionId),
+    );
     if (streamingId) {
       const id = streamingId;
       streamingId = null;
@@ -169,7 +180,11 @@ export function createTauriHostBridge(): {
         sessionId: resolvedSessionId,
         busy: false,
         voiceState: CompanionState.Idle,
+        voiceError: null,
       });
+      if (isNewSession) {
+        void loadSessions();
+      }
       return;
     }
     if (content) {
@@ -187,9 +202,13 @@ export function createTauriHostBridge(): {
         sessionId: resolvedSessionId,
         busy: false,
         voiceState: CompanionState.Idle,
+        voiceError: null,
       });
+      if (isNewSession) {
+        void loadSessions();
+      }
     } else {
-      updateState({ busy: false, voiceState: CompanionState.Idle });
+      updateState({ busy: false, voiceState: CompanionState.Idle, voiceError: null });
     }
   };
 
@@ -227,8 +246,53 @@ export function createTauriHostBridge(): {
     }
   };
 
-  const refreshRuntimeStatus = async () => {
+  const runSingleRuntimeRefresh = async (): Promise<void> => {
     try {
+      const [status, pairing] = await Promise.all([
+        invoke<DesktopStatusPayload>("get_desktop_status").catch(() => null),
+        invoke<MobilePairingSummary>("get_mobile_pairing_status").catch(() => null),
+      ]);
+      const platform = status ? parsePlatform(status.platform) : HostPlatform.Web;
+
+      if (pairing?.configured) {
+        const resp = await apiFetch("/api/voice/status");
+        if (!resp.ok) {
+          const authError = resp.status === 401 || resp.status === 403;
+          updateState({
+            connected: false,
+            runtimeStatus: {
+              ready: false,
+              label: authError ? "Pairing Expired" : `Backend ${resp.status}`,
+              detail: authError
+                ? "Open Armory and paste a fresh Tailscale Pairing code from Seraph Settings."
+                : undefined,
+            },
+          });
+          return;
+        }
+        updateState({
+          connected: true,
+          runtimeStatus: {
+            ready: true,
+            label: "Tailscale Paired",
+            detail: pairing.origin ?? undefined,
+          },
+        });
+        return;
+      }
+
+      if (platform === HostPlatform.TauriIos) {
+        updateState({
+          connected: false,
+          runtimeStatus: {
+            ready: false,
+            label: "Pairing Needed",
+            detail: "Open Armory and paste a Tailscale Pairing code from Seraph Settings.",
+          },
+        });
+        return;
+      }
+
       const resp = await apiFetch("/api/runtime/status");
       if (!resp.ok) {
         const authRequired = resp.status === 401 || resp.status === 403;
@@ -277,6 +341,24 @@ export function createTauriHostBridge(): {
     }
   };
 
+  const refreshRuntimeStatus = async () => {
+    if (refreshInFlight) {
+      refreshPending = true;
+      return refreshInFlight;
+    }
+    refreshInFlight = (async () => {
+      try {
+        do {
+          refreshPending = false;
+          await runSingleRuntimeRefresh();
+        } while (refreshPending && !disposed);
+      } finally {
+        refreshInFlight = null;
+      }
+    })();
+    return refreshInFlight;
+  };
+
   const handleStorageSync = (ev: StorageEvent) => {
     if (ev.key === "seraph_desktop_theme") {
       const synced = readSavedTheme();
@@ -294,7 +376,16 @@ export function createTauriHostBridge(): {
         updateState({ voiceRms: ev.payload?.rms ?? 0 });
       }),
       listen<{ state: string }>("seraph://voice-state", (ev) => {
-        updateState({ voiceState: parseCompanionState(ev.payload?.state ?? "idle") });
+        const nextState = parseCompanionState(ev.payload?.state ?? "idle");
+        if (
+          nextState === CompanionState.Listening
+          || nextState === CompanionState.Thinking
+          || nextState === CompanionState.Speaking
+        ) {
+          updateState({ voiceState: nextState, voiceError: null });
+        } else {
+          updateState({ voiceState: nextState });
+        }
       }),
       listen<{ text: string }>("seraph://voice-partial", (ev) => {
         updateState({ partialTranscript: ev.payload?.text ?? "" });
@@ -304,11 +395,13 @@ export function createTauriHostBridge(): {
         if (!text) return;
         if (lastLocalSentText === text) {
           lastLocalSentText = null;
+          updateState({ voiceError: null });
           return;
         }
         updateState({
           partialTranscript: "",
           busy: true,
+          voiceError: null,
           messages: [
             ...state.messages,
             {
@@ -346,8 +439,23 @@ export function createTauriHostBridge(): {
         updateState({ theme: nextTheme });
       }),
       listen("seraph://config-changed", () => {
+        updateState({
+          voiceError: null,
+          voiceState: state.voiceState === CompanionState.Alert ? CompanionState.Idle : state.voiceState,
+        });
+        void refreshRuntimeStatus();
         if (typeof window !== "undefined") {
           window.dispatchEvent(new CustomEvent("seraph:config-changed"));
+        }
+      }),
+      listen<boolean>("seraph://auth-changed", (ev) => {
+        if (ev.payload) {
+          updateState({
+            voiceError: null,
+            voiceState: state.voiceState === CompanionState.Alert ? CompanionState.Idle : state.voiceState,
+          });
+          void refreshRuntimeStatus();
+          void loadSessions();
         }
       }),
       listen<string>("seraph://navigate-view", (ev) => {
@@ -363,6 +471,16 @@ export function createTauriHostBridge(): {
           }
         }
       }),
+      listen<VpnConnectivityStatus>("seraph://vpn-status", (ev) => {
+        if (ev.payload) {
+          updateState({ vpnStatus: ev.payload });
+        }
+      }),
+      listen("seraph://action-button-voice", () => {
+        for (const listener of actionButtonListeners) {
+          listener();
+        }
+      }),
     ]);
     if (disposed) {
       for (const unlisten of subs) {
@@ -373,13 +491,18 @@ export function createTauriHostBridge(): {
     unlistenFns = subs;
     void refreshRuntimeStatus();
     void loadSessions();
+    void invoke<VpnConnectivityStatus>("get_vpn_connectivity_status")
+      .then((vpnStatus) => updateState({ vpnStatus }))
+      .catch(() => {});
   })();
 
   const bridge: SeraphHostBridge = {
     platform:
-      typeof navigator !== "undefined" && navigator.userAgent.includes("Mac")
-        ? HostPlatform.TauriMacos
-        : HostPlatform.TauriLinux,
+      typeof navigator !== "undefined" && /iPhone|iPad|iPod/i.test(navigator.userAgent)
+        ? HostPlatform.TauriIos
+        : typeof navigator !== "undefined" && navigator.userAgent.includes("Mac")
+          ? HostPlatform.TauriMacos
+          : HostPlatform.TauriLinux,
     audioOwnership: AudioOwnership.Native,
     apiFetch,
     getSnapshot: () => state,
@@ -415,6 +538,9 @@ export function createTauriHostBridge(): {
           speak: state.speakEnabled,
         });
       } catch (err) {
+        if (lastLocalSentText === trimmed) {
+          lastLocalSentText = null;
+        }
         updateState({
           busy: false,
           voiceError: err instanceof Error ? err.message : "Failed sending message.",
@@ -484,8 +610,8 @@ export function createTauriHostBridge(): {
         navListeners.delete(listener);
       };
     },
-    expandToConsole: async () => {
-      await invoke("expand_to_console");
+    expandToConsole: async (view?: RpgView) => {
+      await invoke("expand_to_console", { view: view ?? null });
     },
     hideHud: async () => {
       await invoke("hide_hud");
@@ -539,12 +665,48 @@ export function createTauriHostBridge(): {
       await invoke("reload_edge_mcp_bridge");
     },
     desktopLogin: async (password: string): Promise<boolean> => {
-      const ok = await invoke<boolean>("desktop_login", { password });
-      if (ok) {
-        void refreshRuntimeStatus();
-        void loadSessions();
+      return invoke<boolean>("desktop_login", { password });
+    },
+    refreshVpnConnectivity: async (): Promise<VpnConnectivityStatus> => {
+      try {
+        const status = await invoke<VpnConnectivityStatus>("get_vpn_connectivity_status");
+        updateState({ vpnStatus: status });
+        return status;
+      } catch {
+        const fallback: VpnConnectivityStatus = {
+          state: VpnConnectivityState.HostUnreachable,
+          tailscale_interface_up: false,
+          other_vpn_active: false,
+          backend_reachable: false,
+          detail: "Failed checking Tailscale connectivity.",
+        };
+        updateState({ vpnStatus: fallback });
+        return fallback;
       }
-      return ok;
+    },
+    getMobilePairingStatus: async (): Promise<MobilePairingSummary> => {
+      return invoke<MobilePairingSummary>("get_mobile_pairing_status");
+    },
+    saveMobilePairing: async (pairingJson: string): Promise<MobilePairingSummary> => {
+      const summary = await invoke<MobilePairingSummary>("save_mobile_pairing", {
+        pairingJson,
+      });
+      void refreshRuntimeStatus();
+      void loadSessions();
+      return summary;
+    },
+    clearMobilePairing: async () => {
+      await invoke("clear_mobile_pairing");
+      void refreshRuntimeStatus();
+    },
+    scheduleLocalReminder: async (hour: number, minute: number, enabled: boolean): Promise<boolean> => {
+      return invoke<boolean>("schedule_local_reminder", { hour, minute, enabled });
+    },
+    onActionButtonVoice: (listener) => {
+      actionButtonListeners.add(listener);
+      return () => {
+        actionButtonListeners.delete(listener);
+      };
     },
   };
 

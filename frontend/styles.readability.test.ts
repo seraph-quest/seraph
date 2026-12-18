@@ -42,7 +42,7 @@ const floorPx = tokenPx(tokens, "--text-xs");
 describe("type floor", () => {
   it("sees the cockpit stylesheets", () => {
     expect(sheets.map((entry) => entry.path)).toEqual(
-      expect.arrayContaining(["index.css", "styles/floor.css", "components/cockpit/CockpitShell.css"]),
+      expect.arrayContaining(["index.css", "styles/floor.css", "styles/tokens.css", "components/ui/ui.css"]),
     );
   });
 
@@ -189,20 +189,6 @@ describe("discard confirm colours (#1368 review)", () => {
   });
 });
 
-describe("narrow dock (#1368 review)", () => {
-  it("hides the activity detail at 768px only for the quiet or neutral state", () => {
-    const css = sheet("components/cockpit/CockpitShell.css");
-    const media = css.slice(css.indexOf("@media (max-width: 768px)"));
-    const block = media.slice(0, media.indexOf("\n}\n"));
-    const hiding = rules(block).filter(({ selector, body }) => selector.includes("cockpit-dock-activity-detail") && /display:\s*none/.test(body));
-    expect(hiding.length).toBeGreaterThan(0);
-    for (const { selector } of hiding) {
-      expect(selector).toMatch(/cockpit-dock-activity--(neutral|quiet)/);
-      expect(selector).not.toMatch(/--(warning|error)/);
-    }
-  });
-});
-
 describe("component kit stylesheet (#1368 slice 5)", () => {
   const kit = sheet("components/ui/ui.css");
   const kitRules = rules(kit);
@@ -275,14 +261,14 @@ describe("component kit stylesheet (#1368 slice 5)", () => {
   it("keeps every scope rule in every stylesheet off kit controls", () => {
     // Goals and Settings scope rules are written for controls the kit does not
     // draw. Each selector part that reaches a field or a button must skip the
-    // matching kit control, in every stylesheet (CockpitShell.css too).
+    // matching kit control, in every stylesheet.
     const scoped = sheets.flatMap(({ path, css }) =>
       rules(css).flatMap(({ selector }) =>
         topLevelSelectors(selector)
           .filter((part) => /\.cockpit-(goals-surface|goals-scope|settings-scope|tone-scope)\b/.test(part) && /\b(input|select|textarea|button)\b/.test(part))
           .map((part) => ({ path, part }))));
     expect(scoped.length).toBeGreaterThan(0);
-    expect(scoped.some(({ path }) => path === "components/cockpit/CockpitShell.css")).toBe(true);
+    expect(scoped.some(({ path }) => path === "index.css")).toBe(true);
     for (const { path, part } of scoped) {
       const skips = {
         control: !/\b(input|select|textarea)\b/.test(part) || /:where\(:not\(\.ui-control\)\)/.test(part),

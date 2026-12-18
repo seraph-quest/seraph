@@ -24,6 +24,18 @@ pub enum VoiceWsError {
     Base64(#[from] base64::DecodeError),
 }
 
+impl VoiceWsError {
+    /// Return the HTTP status code when the WebSocket handshake failed with an HTTP response.
+    pub fn http_status_code(&self) -> Option<u16> {
+        match self {
+            Self::WebSocket(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
+                Some(resp.status().as_u16())
+            }
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VoiceAuthMode {
     LoopbackLocal { origin: String },

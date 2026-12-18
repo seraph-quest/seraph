@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["desktop-edge"]
+desktop-edge = ["dep:seraph-daemon"]
+
 [dependencies]
 base64.workspace = true
 chrono.workspace = true
@@ -11,7 +15,7 @@ futures-util = "0.3"
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-seraph-daemon = { path = "../seraph-daemon" }
+seraph-daemon = { path = "../seraph-daemon", optional = true }
 seraph-protocol = { path = "../seraph-protocol" }
 thiserror.workspace = true
 tokio.workspace = true

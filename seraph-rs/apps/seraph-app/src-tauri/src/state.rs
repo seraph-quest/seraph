@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::Duration;
@@ -7,7 +7,10 @@ use serde::{Deserialize, Serialize};
 use seraph_core::config::{
     DesktopConfig, SttMode, VocabularyConfig, apply_vocabulary_corrections, default_config_dir,
 };
-use seraph_core::edge::{EdgeMcpBridgeHandle, resolve_desktop_request_origin};
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+use seraph_core::edge::EdgeMcpBridgeHandle;
+use seraph_core::edge::resolve_desktop_request_origin;
+use seraph_core::mobile_pairing::{MobilePairing, parse_mobile_pairing_json};
 use seraph_core::voice_ws::{VoiceAuthMode, VoiceClientFrame, VoiceWireEvent, send_single_voice_frame};
 use seraph_protocol::edge::PairedEdgeCredentials;
 use tauri::{AppHandle, Emitter};
@@ -81,6 +84,7 @@ pub struct AppState {
     pub config: RwLock<DesktopConfig>,
     pub vocabulary: RwLock<VocabularyConfig>,
     pub credentials: RwLock<Option<PairedEdgeCredentials>>,
+    pub mobile_pairing: RwLock<Option<MobilePairing>>,
     pub operator_cookie: RwLock<Option<String>>,
     pub active_session_id: RwLock<Option<String>>,
     pub speak_enabled: AtomicBool,
@@ -88,10 +92,124 @@ pub struct AppState {
     pub last_hud_pop_ms: RwLock<Option<f64>>,
     pub edge_daemon_running: AtomicBool,
     pub mcp_bridge_running: AtomicBool,
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     pub mcp_bridge_task: tokio::sync::Mutex<Option<EdgeMcpBridgeHandle>>,
     pub active_voice_turn: tokio::sync::Mutex<Option<ActiveVoiceTurn>>,
     pub voice_turn_seq: AtomicU64,
     pub http: reqwest::Client,
+}
+
+fn load_initial_mobile_pairing(config_dir: &Path) -> Option<MobilePairing> {
+    #[cfg(target_os = "ios")]
+    {
+        let _ = config_dir;
+        if let Some(raw) = crate::platform_ios::load_pairing_keychain() {
+            if let Ok(parsed) = parse_mobile_pairing_json(&raw) {
+                return Some(parsed);
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        let path = config_dir.join("mobile_pairing.json");
+        if let Ok(raw) = std::fs::read_to_string(path) {
+            if let Ok(parsed) = parse_mobile_pairing_json(&raw) {
+                return Some(parsed);
+            }
+        }
+        None
+    }
+}
+
+#[cfg(not(target_os = "ios"))]
+#[derive(Serialize, Deserialize)]
+struct PersistedOperatorCookie {
+    origin: String,
+    cookie: String,
+}
+
+#[cfg(not(target_os = "ios"))]
+fn normalize_cookie_origin(origin: &str) -> String {
+    origin.trim().trim_end_matches('/').to_ascii_lowercase()
+}
+
+fn load_initial_operator_cookie(config_dir: &Path, expected_origin: &str) -> Option<String> {
+    #[cfg(target_os = "ios")]
+    {
+        let _ = (config_dir, expected_origin);
+        None
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        let path = config_dir.join("operator_session.cookie");
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            return None;
+        };
+        let Ok(parsed) = serde_json::from_str::<PersistedOperatorCookie>(raw.trim()) else {
+            let _ = std::fs::remove_file(&path);
+            return None;
+        };
+        let expected = normalize_cookie_origin(expected_origin);
+        let stored = normalize_cookie_origin(&parsed.origin);
+        let cookie = parsed.cookie.trim();
+        if expected.is_empty() || stored != expected || cookie.is_empty() {
+            let _ = std::fs::remove_file(&path);
+            return None;
+        }
+        Some(cookie.to_string())
+    }
+}
+
+pub fn persist_operator_cookie(config_dir: &Path, origin: &str, cookie: Option<&str>) {
+    #[cfg(target_os = "ios")]
+    {
+        let _ = (config_dir, origin, cookie);
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        let path = config_dir.join("operator_session.cookie");
+        let normalized_origin = normalize_cookie_origin(origin);
+        match (
+            normalized_origin.is_empty(),
+            cookie.map(str::trim).filter(|s| !s.is_empty()),
+        ) {
+            (false, Some(val)) => {
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let payload = PersistedOperatorCookie {
+                    origin: normalized_origin,
+                    cookie: val.to_string(),
+                };
+                let Ok(serialized) = serde_json::to_string(&payload) else {
+                    return;
+                };
+                #[cfg(unix)]
+                {
+                    use std::io::Write;
+                    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+                    if let Ok(mut file) = std::fs::OpenOptions::new()
+                        .create(true)
+                        .write(true)
+                        .truncate(true)
+                        .mode(0o600)
+                        .open(&path)
+                    {
+                        let _ = file.write_all(serialized.as_bytes());
+                        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = std::fs::write(&path, serialized.as_bytes());
+                }
+            }
+            _ => {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
 }
 
 impl AppState {
@@ -103,6 +221,8 @@ impl AppState {
         let config = DesktopConfig::load_from_path(&config_path).unwrap_or_default();
         let vocabulary = VocabularyConfig::load_or_default(&vocab_path).unwrap_or_default();
         let credentials = PairedEdgeCredentials::load_from_env(None).ok().flatten();
+        let mobile_pairing = load_initial_mobile_pairing(&config_dir);
+        let operator_cookie = load_initial_operator_cookie(&config_dir, &config.backend_origin);
 
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
@@ -118,13 +238,15 @@ impl AppState {
             config: RwLock::new(config),
             vocabulary: RwLock::new(vocabulary),
             credentials: RwLock::new(credentials),
-            operator_cookie: RwLock::new(None),
+            mobile_pairing: RwLock::new(mobile_pairing),
+            operator_cookie: RwLock::new(operator_cookie),
             active_session_id: RwLock::new(None),
             speak_enabled: AtomicBool::new(auto_speak),
             stt_mode_code: AtomicU8::new(stt_code),
             last_hud_pop_ms: RwLock::new(None),
             edge_daemon_running: AtomicBool::new(false),
             mcp_bridge_running: AtomicBool::new(false),
+            #[cfg(not(any(target_os = "ios", target_os = "android")))]
             mcp_bridge_task: tokio::sync::Mutex::new(None),
             active_voice_turn: tokio::sync::Mutex::new(None),
             voice_turn_seq: AtomicU64::new(0),
@@ -140,7 +262,20 @@ impl AppState {
         self.config_dir.join("vocabulary.json")
     }
 
+    pub async fn effective_backend_origin(&self) -> String {
+        if let Some(pairing) = self.mobile_pairing.read().await.as_ref() {
+            return pairing.origin.clone();
+        }
+        self.config.read().await.backend_origin.clone()
+    }
+
     pub async fn voice_auth_mode(&self, backend_origin: &str) -> Result<VoiceAuthMode, String> {
+        if let Some(pairing) = self.mobile_pairing.read().await.clone() {
+            return Ok(VoiceAuthMode::CoachPhonePairing {
+                pairing_id: pairing.pairing_id,
+                bearer_token: pairing.credential,
+            });
+        }
         let req_origin = resolve_desktop_request_origin(backend_origin)?;
         if let Some(cookie) = self.operator_cookie.read().await.clone() {
             return Ok(VoiceAuthMode::OperatorSessionCookie {
@@ -180,7 +315,7 @@ pub fn dispatch_voice_frame(
         let turn_seq = state.voice_turn_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let (barge_tx, barge_rx) = oneshot::channel::<()>();
 
-        let origin = { state.config.read().await.backend_origin.clone() };
+        let origin = state.effective_backend_origin().await;
         let auth_mode = match state.voice_auth_mode(&origin).await {
             Ok(m) => m,
             Err(err) => {
@@ -299,11 +434,23 @@ pub fn dispatch_voice_frame(
                 send_single_voice_frame(&origin, Some(&auth_mode), frame, tx, Some(barge_rx)).await
             {
                 if state_for_task.voice_turn_seq.load(Ordering::SeqCst) == turn_seq {
+                    let is_auth_rejection = matches!(err.http_status_code(), Some(401 | 403));
+                    let message = if is_auth_rejection {
+                        if state_for_task.mobile_pairing.read().await.is_some() {
+                            "Tailscale pairing expired or rejected — open Armory and paste a fresh pairing code."
+                                .to_string()
+                        } else {
+                            *state_for_task.operator_cookie.write().await = None;
+                            persist_operator_cookie(&state_for_task.config_dir, &origin, None);
+                            "Sign in required — click Open Armory and enter your Operator Password."
+                                .to_string()
+                        }
+                    } else {
+                        format!("Voice socket failed: {err}")
+                    };
                     let _ = app_for_task.emit(
                         "seraph://voice-error",
-                        VoiceErrorPayload {
-                            message: format!("Voice socket failed: {err}"),
-                        },
+                        VoiceErrorPayload { message },
                     );
                     let _ = app_for_task.emit(
                         "seraph://voice-state",

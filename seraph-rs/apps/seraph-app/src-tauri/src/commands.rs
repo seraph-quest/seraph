@@ -4,9 +4,14 @@ use std::sync::atomic::Ordering;
 
 use serde::{Deserialize, Serialize};
 use seraph_core::config::{DesktopConfig, SttMode, VocabularyConfig};
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+use seraph_core::edge::{probe_edge_snapshot, show_edge_notification, spawn_edge_mcp_bridge};
 use seraph_core::edge::{
-    EdgeSnapshot, is_disallowed_proxy_header, probe_edge_snapshot, resolve_desktop_request_origin,
-    show_edge_notification, spawn_edge_mcp_bridge, validate_proxy_request_target,
+    is_disallowed_proxy_header, resolve_desktop_request_origin, validate_proxy_request_target,
+};
+use seraph_core::mobile_pairing::{
+    MobilePairingSummary, VpnConnectivitySnapshot, classify_vpn_connectivity,
+    is_allowed_mobile_http_path, origin_has_tailscale_host, parse_mobile_pairing_json,
 };
 use seraph_core::voice_ws::VoiceClientFrame;
 use seraph_protocol::edge::validate_backend_origin;
@@ -14,7 +19,7 @@ use tauri::{AppHandle, Emitter, State};
 
 use crate::state::{
     AppState, DesktopStatusPayload, StateEventPayload, TextEventPayload, barge_in_active_voice_turn,
-    dispatch_voice_frame, stt_mode_to_code,
+    dispatch_voice_frame, persist_operator_cookie, stt_mode_to_code,
 };
 
 #[derive(Debug, Deserialize)]
@@ -36,13 +41,17 @@ pub struct ProxyResponsePayload {
 fn play_native_audio(wav: &[u8]) {
     #[cfg(target_os = "macos")]
     crate::platform_macos::play_wav_bytes(wav);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "ios")]
+    crate::platform_ios::play_wav_bytes(wav);
+    #[cfg(all(not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     crate::platform_linux::play_wav_bytes(wav);
 }
 
 fn current_platform_name() -> &'static str {
     if cfg!(target_os = "macos") {
         "tauri-macos"
+    } else if cfg!(target_os = "ios") {
+        "tauri-ios"
     } else {
         "tauri-linux"
     }
@@ -78,18 +87,23 @@ pub async fn get_desktop_status(state: State<'_, Arc<AppState>>) -> Result<Deskt
         crate::platform_macos::whisperkit_available(),
         crate::platform_macos::apple_speech_available(),
     );
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "ios")]
+    let (wk, apple) = (false, crate::platform_ios::apple_speech_available());
+    #[cfg(all(not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     let (wk, apple) = (false, false);
+
+    let effective_origin = state.effective_backend_origin().await;
+    let mobile_paired = state.mobile_pairing.read().await.is_some();
 
     Ok(DesktopStatusPayload {
         platform: current_platform_name().to_string(),
         stt_mode: cfg.stt_mode,
         whisperkit_available: wk,
         apple_speech_available: apple,
-        edge_paired: creds.is_some(),
+        edge_paired: creds.is_some() || mobile_paired,
         edge_daemon_running: state.edge_daemon_running.load(Ordering::Relaxed),
         mcp_bridge_running: state.mcp_bridge_running.load(Ordering::Relaxed),
-        backend_origin: cfg.backend_origin,
+        backend_origin: effective_origin,
         hotkey: cfg.hotkey,
         last_hud_pop_ms: pop_ms,
         auto_speak: state.speak_enabled.load(Ordering::Relaxed),
@@ -128,7 +142,9 @@ pub async fn save_desktop_config(
     if hotkey_changed {
         #[cfg(target_os = "macos")]
         let registered = crate::platform_macos::register_hotkey(&validated.hotkey);
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "ios")]
+        let registered = true;
+        #[cfg(all(not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         let registered = crate::platform_linux::register_hotkey(&app, &validated.hotkey);
         if !registered {
             return Err(format!("Unsupported or unavailable hotkey: {}", validated.hotkey));
@@ -141,7 +157,7 @@ pub async fn save_desktop_config(
             {
                 let _ = crate::platform_macos::register_hotkey(&current.hotkey);
             }
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(all(not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
             {
                 let _ = crate::platform_linux::register_hotkey(&app, &current.hotkey);
             }
@@ -151,6 +167,7 @@ pub async fn save_desktop_config(
 
     if validated.backend_origin != current.backend_origin {
         *state.operator_cookie.write().await = None;
+        persist_operator_cookie(&state.config_dir, &validated.backend_origin, None);
     }
     state.speak_enabled.store(validated.auto_speak, Ordering::Relaxed);
     state
@@ -170,6 +187,7 @@ pub async fn save_desktop_config(
 
 #[tauri::command]
 pub async fn desktop_login(
+    app: AppHandle,
     state: State<'_, Arc<AppState>>,
     password: String,
 ) -> Result<bool, String> {
@@ -188,9 +206,12 @@ pub async fn desktop_login(
         .map_err(|e| e.to_string())?;
 
     if resp.status().is_success() {
-        if let Some(cookie) = extract_cookie_header(resp.headers()) {
-            *state.operator_cookie.write().await = Some(cookie);
-        }
+        let Some(cookie) = extract_cookie_header(resp.headers()) else {
+            return Err("Server accepted login but did not return a session cookie.".to_string());
+        };
+        persist_operator_cookie(&state.config_dir, &origin, Some(&cookie));
+        *state.operator_cookie.write().await = Some(cookie);
+        let _ = app.emit("seraph://auth-changed", true);
         return Ok(true);
     }
     if resp.status().as_u16() == 401 || resp.status().as_u16() == 403 {
@@ -209,7 +230,12 @@ pub async fn toggle_hud(
         let _ = &app;
         crate::platform_macos::toggle_hud()
     };
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "ios")]
+    let ms = {
+        let _ = &app;
+        0.0
+    };
+    #[cfg(all(not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     let ms = crate::platform_linux::toggle_hud(&app);
 
     if ms >= 0.0 {
@@ -225,17 +251,28 @@ pub async fn hide_hud(app: AppHandle) -> Result<(), String> {
         let _ = &app;
         crate::platform_macos::hide_hud();
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "ios")]
+    {
+        let _ = &app;
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     crate::platform_linux::hide_hud(&app);
     Ok(())
 }
 
 #[tauri::command]
-pub async fn expand_to_console(app: AppHandle) -> Result<(), String> {
+pub async fn expand_to_console(app: AppHandle, view: Option<String>) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     crate::platform_macos::expand_to_console(&app);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "ios")]
+    {
+        let _ = &app;
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     crate::platform_linux::expand_to_console(&app);
+    if let Some(target) = view.filter(|v| !v.trim().is_empty()) {
+        let _ = app.emit("seraph://navigate-view", target);
+    }
     Ok(())
 }
 
@@ -245,25 +282,22 @@ pub async fn start_voice_input(
     state: State<'_, Arc<AppState>>,
 ) -> Result<bool, String> {
     let stt_mode = state.config.read().await.stt_mode;
+    #[cfg(target_os = "macos")]
+    let started = crate::platform_macos::start_voice_capture(stt_mode);
+    #[cfg(target_os = "ios")]
+    let started = {
+        let _ = stt_mode;
+        crate::platform_ios::start_voice_capture()
+    };
+    #[cfg(all(not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    let started = crate::platform_linux::start_voice_capture(stt_mode);
+
     let _ = app.emit(
         "seraph://voice-state",
         StateEventPayload {
-            state: "listening".to_string(),
+            state: if started { "listening" } else { "alert" }.to_string(),
         },
     );
-    #[cfg(target_os = "macos")]
-    let started = crate::platform_macos::start_voice_capture(stt_mode);
-    #[cfg(not(target_os = "macos"))]
-    let started = crate::platform_linux::start_voice_capture(stt_mode);
-
-    if !started {
-        let _ = app.emit(
-            "seraph://voice-state",
-            StateEventPayload {
-                state: "alert".to_string(),
-            },
-        );
-    }
     Ok(started)
 }
 
@@ -277,7 +311,9 @@ pub async fn stop_voice_input(app: AppHandle) -> Result<(), String> {
     );
     #[cfg(target_os = "macos")]
     crate::platform_macos::stop_voice_capture();
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "ios")]
+    crate::platform_ios::stop_voice_capture();
+    #[cfg(all(not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     crate::platform_linux::stop_voice_capture();
     Ok(())
 }
@@ -289,7 +325,9 @@ pub async fn voice_barge_in(
 ) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     crate::platform_macos::barge_in_audio();
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "ios")]
+    crate::platform_ios::barge_in_audio();
+    #[cfg(all(not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     crate::platform_linux::barge_in_audio();
 
     barge_in_active_voice_turn(&state).await;
@@ -312,7 +350,9 @@ pub async fn set_speak_enabled(
     if !enabled {
         #[cfg(target_os = "macos")]
         crate::platform_macos::barge_in_audio();
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "ios")]
+        crate::platform_ios::barge_in_audio();
+        #[cfg(all(not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         crate::platform_linux::barge_in_audio();
     }
     Ok(())
@@ -371,44 +411,261 @@ pub async fn save_vocabulary(
     *state.vocabulary.write().await = vocab.clone();
     #[cfg(target_os = "macos")]
     crate::platform_macos::push_vocabulary(&vocab);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "ios")]
+    crate::platform_ios::push_vocabulary(&vocab);
+    #[cfg(all(not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     crate::platform_linux::push_vocabulary(&vocab);
     Ok(vocab)
 }
 
+#[derive(Debug, Serialize)]
+pub struct EdgeStatusView {
+    pub origin: String,
+    pub paired: bool,
+    pub active_window: String,
+    pub idle_seconds: u64,
+    pub health_ok: bool,
+    pub authenticated: bool,
+}
+
 #[tauri::command]
-pub async fn get_edge_status(state: State<'_, Arc<AppState>>) -> Result<EdgeSnapshot, String> {
-    let origin = state.config.read().await.backend_origin.clone();
-    let creds = state.credentials.read().await.clone();
-    Ok(probe_edge_snapshot(&origin, "seraph-desktop", creds).await)
+pub async fn get_edge_status(state: State<'_, Arc<AppState>>) -> Result<EdgeStatusView, String> {
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    {
+        let origin = state.effective_backend_origin().await;
+        let creds = state.credentials.read().await.clone();
+        let snap = probe_edge_snapshot(&origin, "seraph-desktop", creds).await;
+        Ok(EdgeStatusView {
+            origin: snap.origin,
+            paired: snap.paired,
+            active_window: snap.active_window,
+            idle_seconds: snap.idle_seconds,
+            health_ok: snap.health_ok,
+            authenticated: snap.authenticated,
+        })
+    }
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    {
+        let origin = state.effective_backend_origin().await;
+        let paired = state.mobile_pairing.read().await.is_some();
+        Ok(EdgeStatusView {
+            origin,
+            paired,
+            active_window: "ios".to_string(),
+            idle_seconds: 0,
+            health_ok: paired,
+            authenticated: paired,
+        })
+    }
 }
 
 #[tauri::command]
 pub async fn trigger_edge_notification(title: String, body: String) -> Result<(), String> {
-    show_edge_notification(&title, &body)
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    {
+        show_edge_notification(&title, &body)
+    }
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    {
+        let _ = (title, body);
+        Ok(())
+    }
 }
 
 #[tauri::command]
 pub async fn reload_edge_mcp_bridge(state: State<'_, Arc<AppState>>) -> Result<(), String> {
-    let plugins_yaml = state.config_dir.join("seraph.plugins.yaml");
-    let token_path = state.config_dir.join("edge-mcp-bridge.token");
-    let port = state.config.read().await.edge_mcp_bridge_port;
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    {
+        let plugins_yaml = state.config_dir.join("seraph.plugins.yaml");
+        let token_path = state.config_dir.join("edge-mcp-bridge.token");
+        let port = state.config.read().await.edge_mcp_bridge_port;
 
-    let mut guard = state.mcp_bridge_task.lock().await;
-    if let Some(prev) = guard.take() {
-        prev.stop().await;
-        state.mcp_bridge_running.store(false, Ordering::Relaxed);
-    }
-    match spawn_edge_mcp_bridge(port, plugins_yaml, token_path).await {
-        Ok(handle) => {
-            *guard = Some(handle);
-            state.mcp_bridge_running.store(true, Ordering::Relaxed);
-            Ok(())
-        }
-        Err(err) => {
+        let mut guard = state.mcp_bridge_task.lock().await;
+        if let Some(prev) = guard.take() {
+            prev.stop().await;
             state.mcp_bridge_running.store(false, Ordering::Relaxed);
-            Err(err)
         }
+        match spawn_edge_mcp_bridge(port, plugins_yaml, token_path).await {
+            Ok(handle) => {
+                *guard = Some(handle);
+                state.mcp_bridge_running.store(true, Ordering::Relaxed);
+                Ok(())
+            }
+            Err(err) => {
+                state.mcp_bridge_running.store(false, Ordering::Relaxed);
+                Err(err)
+            }
+        }
+    }
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    {
+        let _ = state;
+        Ok(())
+    }
+}
+
+#[tauri::command]
+pub async fn get_vpn_connectivity_status(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<VpnConnectivitySnapshot, String> {
+    let raw_origin = state.effective_backend_origin().await;
+    let is_tailnet = validate_backend_origin(&raw_origin)
+        .map(|(_, ts)| ts)
+        .unwrap_or_else(|_| origin_has_tailscale_host(&raw_origin));
+
+    #[cfg(target_os = "ios")]
+    let (tailscale_up, other_vpn_active) = crate::platform_ios::probe_vpn_interfaces();
+    #[cfg(not(target_os = "ios"))]
+    let (tailscale_up, other_vpn_active) = (true, false);
+
+    let backend_reachable = if !is_tailnet || !tailscale_up {
+        if !is_tailnet { Some(true) } else { Some(false) }
+    } else {
+        let probe_url = format!("{}/health", raw_origin.trim_end_matches('/'));
+        match state
+            .http
+            .get(&probe_url)
+            .timeout(std::time::Duration::from_secs(2))
+            .send()
+            .await
+        {
+            Ok(resp) => Some(resp.status().is_success()),
+            Err(_) => Some(false),
+        }
+    };
+
+    let snapshot = classify_vpn_connectivity(
+        tailscale_up,
+        other_vpn_active,
+        backend_reachable,
+        is_tailnet,
+    );
+    let _ = app.emit("seraph://vpn-status", &snapshot);
+    Ok(snapshot)
+}
+
+#[tauri::command]
+pub async fn save_mobile_pairing(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    pairing_json: String,
+) -> Result<MobilePairingSummary, String> {
+    let pairing = parse_mobile_pairing_json(&pairing_json)?;
+    let normalized_json = serde_json::to_string_pretty(&pairing).map_err(|e| e.to_string())?;
+    #[cfg(target_os = "ios")]
+    {
+        if !crate::platform_ios::save_pairing_keychain(&normalized_json) {
+            return Err("Failed storing pairing in iOS Keychain".to_string());
+        }
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        let path = state.config_dir.join("mobile_pairing.json");
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&path)
+                .map_err(|e| e.to_string())?;
+            file.write_all(normalized_json.as_bytes())
+                .map_err(|e| e.to_string())?;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| e.to_string())?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::write(&path, normalized_json.as_bytes()).map_err(|e| e.to_string())?;
+        }
+    }
+    let summary = MobilePairingSummary::from(Some(&pairing));
+    *state.mobile_pairing.write().await = Some(pairing);
+    *state.operator_cookie.write().await = None;
+    persist_operator_cookie(&state.config_dir, "", None);
+    *state.active_session_id.write().await = None;
+    let _ = app.emit("seraph://config-changed", ());
+    Ok(summary)
+}
+
+#[tauri::command]
+pub async fn clear_mobile_pairing(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    #[cfg(target_os = "ios")]
+    {
+        if !crate::platform_ios::delete_pairing_keychain() {
+            return Err("Failed clearing pairing from iOS Keychain".to_string());
+        }
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        let path = state.config_dir.join("mobile_pairing.json");
+        if let Err(err) = std::fs::remove_file(path) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                return Err(err.to_string());
+            }
+        }
+    }
+    *state.mobile_pairing.write().await = None;
+    *state.operator_cookie.write().await = None;
+    persist_operator_cookie(&state.config_dir, "", None);
+    *state.active_session_id.write().await = None;
+    let _ = app.emit("seraph://config-changed", ());
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn get_mobile_pairing_status(
+    state: State<'_, Arc<AppState>>,
+) -> Result<MobilePairingSummary, String> {
+    let guard = state.mobile_pairing.read().await;
+    Ok(MobilePairingSummary::from(guard.as_ref()))
+}
+
+#[tauri::command]
+pub async fn schedule_local_reminder(hour: u8, minute: u8, enabled: bool) -> Result<bool, String> {
+    #[cfg(target_os = "ios")]
+    {
+        Ok(crate::platform_ios::schedule_local_reminder(
+            i32::from(hour),
+            i32::from(minute),
+            enabled,
+        ))
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        let _ = (hour, minute, enabled);
+        Ok(true)
+    }
+}
+
+#[tauri::command]
+pub async fn trigger_action_button_voice(app: AppHandle) -> Result<bool, String> {
+    #[cfg(target_os = "ios")]
+    {
+        let started = crate::platform_ios::start_voice_capture();
+        let _ = app.emit(
+            "seraph://voice-state",
+            StateEventPayload {
+                state: if started { "listening" } else { "alert" }.to_string(),
+            },
+        );
+        let _ = app.emit("seraph://action-button-voice", ());
+        return Ok(started);
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        let _ = &app;
+        Ok(false)
     }
 }
 
@@ -421,18 +678,30 @@ pub async fn backend_proxy_request(
     body: Option<String>,
 ) -> Result<ProxyResponsePayload, String> {
     let safe_path = validate_proxy_request_target(&path)?;
-    let raw_origin = state.config.read().await.backend_origin.clone();
+    let pairing = state.mobile_pairing.read().await.clone();
+    if pairing.is_some() && !is_allowed_mobile_http_path(safe_path) {
+        return Err("Request path is outside the allowed mobile Coach/Seraph routes".to_string());
+    }
+
+    let raw_origin = match pairing.as_ref() {
+        Some(p) => p.origin.clone(),
+        None => state.config.read().await.backend_origin.clone(),
+    };
     let (origin, _) = validate_backend_origin(&raw_origin).map_err(|e| e.to_string())?;
     let req_origin = resolve_desktop_request_origin(&raw_origin)?;
     let url = format!("{origin}{safe_path}");
     let req_method = reqwest::Method::from_bytes(method.as_bytes()).map_err(|e| e.to_string())?;
 
-    let mut req = state
-        .http
-        .request(req_method, &url)
-        .header("origin", &req_origin);
-    if let Some(cookie) = state.operator_cookie.read().await.clone() {
-        req = req.header("cookie", cookie);
+    let mut req = state.http.request(req_method, &url);
+    if let Some(p) = pairing.as_ref() {
+        req = req
+            .header("authorization", format!("Bearer {}", p.credential))
+            .header("x-seraph-coach-pairing", &p.pairing_id);
+    } else {
+        req = req.header("origin", &req_origin);
+        if let Some(cookie) = state.operator_cookie.read().await.clone() {
+            req = req.header("cookie", cookie);
+        }
     }
     if let Some(map) = headers {
         for (k, v) in map {
@@ -447,11 +716,15 @@ pub async fn backend_proxy_request(
 
     let resp = req.send().await.map_err(|e| e.to_string())?;
     let status = resp.status().as_u16();
-    if let Some(cookie) = extract_cookie_header(resp.headers()) {
-        *state.operator_cookie.write().await = Some(cookie);
-    }
-    if status == 401 || safe_path.starts_with("/api/auth/logout") {
-        *state.operator_cookie.write().await = None;
+    if pairing.is_none() {
+        if let Some(cookie) = extract_cookie_header(resp.headers()) {
+            persist_operator_cookie(&state.config_dir, &origin, Some(&cookie));
+            *state.operator_cookie.write().await = Some(cookie);
+        }
+        if status == 401 || safe_path.starts_with("/api/auth/logout") {
+            *state.operator_cookie.write().await = None;
+            persist_operator_cookie(&state.config_dir, &origin, None);
+        }
     }
 
     let content_type = resp

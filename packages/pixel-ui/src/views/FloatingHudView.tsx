@@ -12,6 +12,7 @@ import {
   PixelButton,
   PixelIcon,
   PixelWaveform,
+  VpnConnectivityBanner,
 } from "../components/primitives";
 import { deriveCompanionState } from "./SanctumView";
 
@@ -314,6 +315,15 @@ export function FloatingHudView({ bridge, snapshot }: FloatingHudViewProps) {
             </PixelButton>
           </form>
         ) : null}
+
+        <VpnConnectivityBanner
+          vpnStatus={snapshot.vpnStatus}
+          onReconnect={() => {
+            void bridge.refreshVpnConnectivity?.();
+            void bridge.refreshRuntimeStatus();
+          }}
+          onOpenArmory={bridge.expandToConsole ? () => void bridge.expandToConsole?.() : undefined}
+        />
       </div>
     </div>
   );

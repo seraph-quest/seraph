@@ -1730,10 +1730,14 @@ and journal proposal inputs, and no record or outcome is ever saved from
 evidence alone: the operator chooses whether to record an outcome or a
 reflection.
 
-### Coach on iPhone (#1478)
+### Seraph on iPhone (#1478, #1627)
 
-The iPhone app in `mobile/` is a Coach client. It connects only to Seraph's
-Tailscale HTTPS address. When the Coach bundle is active and the cockpit is
+The iPhone app is consolidated into Tauri 2 (`seraph-rs/apps/seraph-app` sharing
+`@seraph/pixel-ui` and `seraph-rs/crates/seraph-core`, replacing the retired
+Expo `mobile/` tree). It connects only to Seraph's Tailscale HTTPS address or
+paired `.ts.net` credential, and surfaces a visible Tailscale/SideStore VPN banner
+whenever another tunnel (such as SideStore's 7-day refresh VPN) displaces
+Tailscale. When the Coach bundle is active and the cockpit is
 open at its `ts.net` address, **Settings → Accounts → Coach on iPhone** creates
 a pairing through the node pairing store (`/api/nodes/pairings/coach-phone`,
 scope `coach.use`) and shows its one-time code. **Revoke** ends it. Pairing and
@@ -1772,13 +1776,11 @@ in its declared authority, and its admission and every native step recheck
 that proof in place of the login's state, so a phone turn keeps running after
 the cockpit login has ended while a browser turn on that ended login is refused.
 
-Reminders are local notifications on the phone; there is no push server. A
-check-in answered on the phone is the same journal answer the cockpit records,
-so that day's held check-in is never delivered to the cockpit or the paired
-desktop. The phone reads every API shape from the generated Coach contract
-(`frontend/src/lib/coachApi.generated.ts`). The
-[iPhone app README](https://github.com/seraph-quest/seraph/blob/develop/mobile/README.md) has the Xcode and SideStore install
-steps. The physical iPhone check is still open.
+Reminders are local notifications on the phone (`UNUserNotificationCenter`);
+there is no push server and `aps-environment` is stripped for free-Apple-ID
+SideStore signing. The `AppIntents` Action Button shortcut (`"Talk to Seraph"`)
+launches voice capture directly. Packaging scripts live under
+`seraph-rs/apps/seraph-app/scripts/`. The physical iPhone check is still open.
 
 ### Bundles, named profiles and the patch layer (#1204)
 

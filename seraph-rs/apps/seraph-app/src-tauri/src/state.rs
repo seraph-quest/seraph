@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::Duration;
@@ -7,7 +7,10 @@ use serde::{Deserialize, Serialize};
 use seraph_core::config::{
     DesktopConfig, SttMode, VocabularyConfig, apply_vocabulary_corrections, default_config_dir,
 };
-use seraph_core::edge::{EdgeMcpBridgeHandle, resolve_desktop_request_origin};
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+use seraph_core::edge::EdgeMcpBridgeHandle;
+use seraph_core::edge::resolve_desktop_request_origin;
+use seraph_core::mobile_pairing::{MobilePairing, parse_mobile_pairing_json};
 use seraph_core::voice_ws::{VoiceAuthMode, VoiceClientFrame, VoiceWireEvent, send_single_voice_frame};
 use seraph_protocol::edge::PairedEdgeCredentials;
 use tauri::{AppHandle, Emitter};
@@ -81,6 +84,7 @@ pub struct AppState {
     pub config: RwLock<DesktopConfig>,
     pub vocabulary: RwLock<VocabularyConfig>,
     pub credentials: RwLock<Option<PairedEdgeCredentials>>,
+    pub mobile_pairing: RwLock<Option<MobilePairing>>,
     pub operator_cookie: RwLock<Option<String>>,
     pub active_session_id: RwLock<Option<String>>,
     pub speak_enabled: AtomicBool,
@@ -88,10 +92,34 @@ pub struct AppState {
     pub last_hud_pop_ms: RwLock<Option<f64>>,
     pub edge_daemon_running: AtomicBool,
     pub mcp_bridge_running: AtomicBool,
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     pub mcp_bridge_task: tokio::sync::Mutex<Option<EdgeMcpBridgeHandle>>,
     pub active_voice_turn: tokio::sync::Mutex<Option<ActiveVoiceTurn>>,
     pub voice_turn_seq: AtomicU64,
     pub http: reqwest::Client,
+}
+
+fn load_initial_mobile_pairing(config_dir: &Path) -> Option<MobilePairing> {
+    #[cfg(target_os = "ios")]
+    {
+        let _ = config_dir;
+        if let Some(raw) = crate::platform_ios::load_pairing_keychain() {
+            if let Ok(parsed) = parse_mobile_pairing_json(&raw) {
+                return Some(parsed);
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        let path = config_dir.join("mobile_pairing.json");
+        if let Ok(raw) = std::fs::read_to_string(path) {
+            if let Ok(parsed) = parse_mobile_pairing_json(&raw) {
+                return Some(parsed);
+            }
+        }
+        None
+    }
 }
 
 impl AppState {
@@ -103,6 +131,7 @@ impl AppState {
         let config = DesktopConfig::load_from_path(&config_path).unwrap_or_default();
         let vocabulary = VocabularyConfig::load_or_default(&vocab_path).unwrap_or_default();
         let credentials = PairedEdgeCredentials::load_from_env(None).ok().flatten();
+        let mobile_pairing = load_initial_mobile_pairing(&config_dir);
 
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(30))
@@ -118,6 +147,7 @@ impl AppState {
             config: RwLock::new(config),
             vocabulary: RwLock::new(vocabulary),
             credentials: RwLock::new(credentials),
+            mobile_pairing: RwLock::new(mobile_pairing),
             operator_cookie: RwLock::new(None),
             active_session_id: RwLock::new(None),
             speak_enabled: AtomicBool::new(auto_speak),
@@ -125,6 +155,7 @@ impl AppState {
             last_hud_pop_ms: RwLock::new(None),
             edge_daemon_running: AtomicBool::new(false),
             mcp_bridge_running: AtomicBool::new(false),
+            #[cfg(not(any(target_os = "ios", target_os = "android")))]
             mcp_bridge_task: tokio::sync::Mutex::new(None),
             active_voice_turn: tokio::sync::Mutex::new(None),
             voice_turn_seq: AtomicU64::new(0),
@@ -140,7 +171,20 @@ impl AppState {
         self.config_dir.join("vocabulary.json")
     }
 
+    pub async fn effective_backend_origin(&self) -> String {
+        if let Some(pairing) = self.mobile_pairing.read().await.as_ref() {
+            return pairing.origin.clone();
+        }
+        self.config.read().await.backend_origin.clone()
+    }
+
     pub async fn voice_auth_mode(&self, backend_origin: &str) -> Result<VoiceAuthMode, String> {
+        if let Some(pairing) = self.mobile_pairing.read().await.clone() {
+            return Ok(VoiceAuthMode::CoachPhonePairing {
+                pairing_id: pairing.pairing_id,
+                bearer_token: pairing.credential,
+            });
+        }
         let req_origin = resolve_desktop_request_origin(backend_origin)?;
         if let Some(cookie) = self.operator_cookie.read().await.clone() {
             return Ok(VoiceAuthMode::OperatorSessionCookie {
@@ -180,7 +224,7 @@ pub fn dispatch_voice_frame(
         let turn_seq = state.voice_turn_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let (barge_tx, barge_rx) = oneshot::channel::<()>();
 
-        let origin = { state.config.read().await.backend_origin.clone() };
+        let origin = state.effective_backend_origin().await;
         let auth_mode = match state.voice_auth_mode(&origin).await {
             Ok(m) => m,
             Err(err) => {

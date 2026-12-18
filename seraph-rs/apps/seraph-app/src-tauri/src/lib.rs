@@ -1,4 +1,5 @@
 pub mod commands;
+pub mod platform_ios;
 pub mod platform_linux;
 pub mod platform_macos;
 pub mod state;
@@ -7,12 +8,13 @@ use std::sync::Arc;
 
 use crate::state::{AppState, barge_in_active_voice_turn};
 
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app_state = Arc::new(AppState::load_or_default());
     let exit_state = Arc::clone(&app_state);
 
     let builder = tauri::Builder::default();
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     let builder = builder.plugin(tauri_plugin_global_shortcut::Builder::new().build());
 
     builder
@@ -29,8 +31,17 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             platform_macos::init_macos_bridge(&handle, state_clone, &hotkey, &vocab);
 
-            #[cfg(not(target_os = "macos"))]
-            platform_linux::init_linux_bridge(&handle, state_clone, &hotkey);
+            #[cfg(target_os = "ios")]
+            {
+                let _ = &hotkey;
+                platform_ios::init_ios_bridge(&handle, state_clone, &vocab);
+            }
+
+            #[cfg(all(not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+            {
+                let _ = &vocab;
+                platform_linux::init_linux_bridge(&handle, state_clone, &hotkey);
+            }
 
             Ok(())
         })
@@ -61,23 +72,34 @@ pub fn run() {
             commands::get_edge_status,
             commands::trigger_edge_notification,
             commands::reload_edge_mcp_bridge,
+            commands::get_vpn_connectivity_status,
+            commands::save_mobile_pairing,
+            commands::clear_mobile_pairing,
+            commands::get_mobile_pairing_status,
+            commands::schedule_local_reminder,
+            commands::trigger_action_button_voice,
             commands::backend_proxy_request,
         ])
         .build(tauri::generate_context!())
-        .expect("error while building Seraph desktop app")
+        .expect("error while building Seraph app")
         .run(move |_app, event| {
             if let tauri::RunEvent::Exit = event {
                 #[cfg(target_os = "macos")]
                 platform_macos::shutdown_macos_bridge();
-                #[cfg(not(target_os = "macos"))]
+                #[cfg(target_os = "ios")]
+                platform_ios::barge_in_audio();
+                #[cfg(all(not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
                 platform_linux::barge_in_audio();
 
                 let shutdown_state = Arc::clone(&exit_state);
                 tauri::async_runtime::block_on(async move {
                     barge_in_active_voice_turn(&shutdown_state).await;
-                    let bridge = shutdown_state.mcp_bridge_task.lock().await.take();
-                    if let Some(handle) = bridge {
-                        handle.stop().await;
+                    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+                    {
+                        let bridge = shutdown_state.mcp_bridge_task.lock().await.take();
+                        if let Some(handle) = bridge {
+                            handle.stop().await;
+                        }
                     }
                 });
             }

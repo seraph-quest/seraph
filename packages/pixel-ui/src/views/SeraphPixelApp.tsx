@@ -13,6 +13,7 @@ import {
   PixelButton,
   PixelIcon,
   PixelTabs,
+  VpnConnectivityBanner,
   type PixelTabItem,
 } from "../components/primitives";
 import { ArmoryView } from "./ArmoryView";
@@ -34,6 +35,7 @@ export function SeraphPixelApp({
 }: SeraphPixelAppProps) {
   const [snapshot, setSnapshot] = useState<ChatSnapshot>(() => bridge.getSnapshot());
   const [activeView, setActiveView] = useState<RpgView>(initialView);
+  const [reconnectingVpn, setReconnectingVpn] = useState(false);
 
   useEffect(() => {
     setSnapshot(bridge.getSnapshot());
@@ -71,9 +73,14 @@ export function SeraphPixelApp({
     const unlistenNavigate = bridge.onNavigateView?.((view) => {
       setActiveView(view);
     });
+    const unlistenActionButton = bridge.onActionButtonVoice?.(() => {
+      setActiveView(RpgView.Sanctum);
+      void bridge.startVoiceInput();
+    });
     return () => {
       window.removeEventListener("keydown", handleKeyDown);
       unlistenNavigate?.();
+      unlistenActionButton?.();
     };
   }, [bridge, mode]);
 
@@ -152,6 +159,21 @@ export function SeraphPixelApp({
           ) : null}
         </div>
       </header>
+
+      <VpnConnectivityBanner
+        vpnStatus={snapshot.vpnStatus}
+        reconnecting={reconnectingVpn}
+        onReconnect={() => {
+          setReconnectingVpn(true);
+          void Promise.allSettled([
+            bridge.refreshVpnConnectivity?.(),
+            bridge.refreshRuntimeStatus(),
+          ]).finally(() => {
+            setReconnectingVpn(false);
+          });
+        }}
+        onOpenArmory={() => setActiveView(RpgView.Armory)}
+      />
 
       <main className="px-main">
         <div className="px-main-inner">

@@ -9,6 +9,7 @@ import {
   SeraphPixelApp,
   SttBackendMode,
   ThemeMode,
+  VpnConnectivityState,
   type ChatSnapshot,
   type SeraphHostBridge,
 } from "../index";
@@ -424,5 +425,83 @@ describe("SeraphPixelApp 4-view RPG console and Floating HUD", () => {
     sanctumSnap.partialTranscript = "";
     render(<SeraphPixelApp bridge={sanctumBridge} />);
     expect(screen.getByTestId("voice-listening-cue")).toHaveTextContent("Listening");
+  });
+
+  it("renders Tailscale/SideStore VPN displacement banner and iOS Action Button + SideStore controls in Armory", async () => {
+    const refreshVpnConnectivity = vi.fn(async () => ({
+      state: VpnConnectivityState.SidestoreRefreshSuspected,
+      tailscale_interface_up: false,
+      other_vpn_active: true,
+      backend_reachable: false,
+      detail: "SideStore local VPN displaced Tailscale. Turn Tailscale back on.",
+    }));
+    const saveMobilePairing = vi.fn(async () => ({
+      configured: true,
+      origin: "https://jupyter.tailc2cf6a.ts.net",
+      pairing_id_prefix: "pairing-01234567",
+    }));
+    const getMobilePairingStatus = vi.fn(async () => ({
+      configured: false,
+      origin: null,
+      pairing_id_prefix: null,
+    }));
+    const scheduleLocalReminder = vi.fn(async () => true);
+
+    const { bridge, snapshot } = createMockBridge({
+      platform: HostPlatform.TauriIos,
+      refreshVpnConnectivity,
+      getMobilePairingStatus,
+      saveMobilePairing,
+      scheduleLocalReminder,
+      getEdgeStatus: vi.fn(async () => ({
+        platform: HostPlatform.TauriIos,
+        audioOwnership: AudioOwnership.Native,
+        sttMode: SttBackendMode.AppleSpeechOnDevice,
+        whisperkitAvailable: false,
+        appleSpeechAvailable: true,
+        edgePaired: false,
+        edgeDaemonRunning: false,
+        mcpBridgeRunning: false,
+        backendOrigin: "https://jupyter.tailc2cf6a.ts.net",
+        hotkey: "Action Button",
+        lastHudPopMs: null,
+      })),
+    });
+    snapshot.vpnStatus = {
+      state: VpnConnectivityState.SidestoreRefreshSuspected,
+      tailscale_interface_up: false,
+      other_vpn_active: true,
+      backend_reachable: false,
+      detail: "SideStore local VPN displaced Tailscale. Turn Tailscale back on.",
+    };
+
+    render(<SeraphPixelApp bridge={bridge} />);
+    const banner = screen.getByTestId("vpn-connectivity-banner");
+    expect(banner).toHaveTextContent("SideStore VPN Displaced Tailscale");
+    expect(banner).toHaveTextContent("SideStore local VPN displaced Tailscale");
+
+    fireEvent.click(screen.getByRole("button", { name: "Reconnect" }));
+    await waitFor(() => {
+      expect(refreshVpnConnectivity).toHaveBeenCalled();
+      expect(bridge.refreshRuntimeStatus).toHaveBeenCalled();
+    });
+
+    fireEvent.click(screen.getByRole("tab", { name: /Armory/i }));
+    await waitFor(() => {
+      expect(screen.getByTestId("ios-sidestore-controls")).toBeInTheDocument();
+    });
+    expect(screen.getByTestId("ios-sidestore-controls")).toHaveTextContent("Action Button");
+
+    const pairingInput = screen.getByLabelText("Tailscale Pairing JSON");
+    fireEvent.change(pairingInput, { target: { value: '{"origin":"https://jupyter.tailc2cf6a.ts.net"}' } });
+    fireEvent.submit(pairingInput.closest("form")!);
+    await waitFor(() => {
+      expect(saveMobilePairing).toHaveBeenCalled();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Enable 09:00 Reminder" }));
+    await waitFor(() => {
+      expect(scheduleLocalReminder).toHaveBeenCalledWith(9, 0, true);
+    });
   });
 });

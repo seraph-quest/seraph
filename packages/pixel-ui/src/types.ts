@@ -102,6 +102,28 @@ export enum HostPlatform {
   Web = "web",
   TauriMacos = "tauri-macos",
   TauriLinux = "tauri-linux",
+  TauriIos = "tauri-ios",
+}
+
+export enum VpnConnectivityState {
+  Connected = "connected",
+  TailscaleOffline = "tailscale_offline",
+  SidestoreRefreshSuspected = "sidestore_refresh_suspected",
+  HostUnreachable = "host_unreachable",
+}
+
+export interface VpnConnectivityStatus {
+  state: VpnConnectivityState;
+  tailscale_interface_up: boolean;
+  other_vpn_active: boolean;
+  backend_reachable: boolean;
+  detail: string;
+}
+
+export interface MobilePairingSummary {
+  configured: boolean;
+  origin: string | null;
+  pairing_id_prefix: string | null;
 }
 
 export enum AudioOwnership {

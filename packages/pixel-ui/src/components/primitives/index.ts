@@ -14,3 +14,7 @@ export {
   COMPANION_STATE_LABELS,
   type CompanionPortraitProps,
 } from "./CompanionPortrait";
+export {
+  VpnConnectivityBanner,
+  type VpnConnectivityBannerProps,
+} from "./VpnConnectivityBanner";

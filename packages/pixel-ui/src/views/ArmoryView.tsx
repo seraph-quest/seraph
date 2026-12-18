@@ -9,11 +9,14 @@ import {
   SttBackendMode,
   TalkKeyPreset,
   ThemeMode,
+  VpnConnectivityState,
   type EdgeRuntimeStatus,
   type McpServerStatus,
+  type MobilePairingSummary,
   type PluginsConfigStatus,
   type SkillSummary,
   type VocabularyConfig,
+  type VpnConnectivityStatus,
 } from "../types";
 import { PixelBadge, PixelButton, PixelFrame, PixelIcon } from "../components/primitives";
 
@@ -118,6 +121,14 @@ export function ArmoryView({ bridge, currentTheme }: ArmoryViewProps) {
   const [backendOriginDraft, setBackendOriginDraft] = useState("");
   const [loginPassword, setLoginPassword] = useState("");
   const [recordingHotkey, setRecordingHotkey] = useState(false);
+  const [pairingSummary, setPairingSummary] = useState<MobilePairingSummary>({
+    configured: false,
+    origin: null,
+    pairing_id_prefix: null,
+  });
+  const [pairingJsonDraft, setPairingJsonDraft] = useState("");
+  const [vpnStatus, setVpnStatus] = useState<VpnConnectivityStatus | null>(null);
+  const [reminderEnabled, setReminderEnabled] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
   const loadArmory = useCallback(async () => {
@@ -129,6 +140,22 @@ export function ArmoryView({ bridge, currentTheme }: ArmoryViewProps) {
         setBackendOriginDraft(status.backendOrigin ?? "");
       } catch {
         // Non-fatal local edge status read failure.
+      }
+    }
+    if (bridge.getMobilePairingStatus) {
+      try {
+        const pairing = await bridge.getMobilePairingStatus();
+        setPairingSummary(pairing);
+      } catch {
+        // Non-fatal pairing status read failure.
+      }
+    }
+    if (bridge.refreshVpnConnectivity) {
+      try {
+        const vpn = await bridge.refreshVpnConnectivity();
+        setVpnStatus(vpn);
+      } catch {
+        // Non-fatal VPN probe failure.
       }
     }
     if (bridge.getVocabulary) {
@@ -325,6 +352,52 @@ export function ArmoryView({ bridge, currentTheme }: ArmoryViewProps) {
       }
     } catch {
       setStatusMessage("Operator sign-in failed.");
+    }
+  };
+
+  const handleSaveMobilePairing = async (event: FormEvent) => {
+    event.preventDefault();
+    const raw = pairingJsonDraft.trim();
+    if (!bridge.saveMobilePairing || !raw) return;
+    setStatusMessage(null);
+    try {
+      const saved = await bridge.saveMobilePairing(raw);
+      setPairingSummary(saved);
+      setPairingJsonDraft("");
+      setStatusMessage(`Paired with ${saved.origin ?? "Seraph host"}.`);
+      await bridge.refreshVpnConnectivity?.();
+    } catch (err) {
+      setStatusMessage(err instanceof Error ? err.message : "Invalid Tailscale pairing JSON.");
+    }
+  };
+
+  const handleClearMobilePairing = async () => {
+    if (!bridge.clearMobilePairing) return;
+    setStatusMessage(null);
+    try {
+      await bridge.clearMobilePairing();
+      setPairingSummary({ configured: false, origin: null, pairing_id_prefix: null });
+      setStatusMessage("Cleared Tailscale mobile pairing.");
+    } catch {
+      setStatusMessage("Failed clearing Tailscale mobile pairing.");
+    }
+  };
+
+  const handleToggleReminder = async () => {
+    if (!bridge.scheduleLocalReminder) return;
+    const next = !reminderEnabled;
+    try {
+      const ok = await bridge.scheduleLocalReminder(9, 0, next);
+      if (ok) {
+        setReminderEnabled(next);
+        setStatusMessage(
+          next
+            ? "Scheduled 09:00 local iOS check-in reminder (no APNs push)."
+            : "Disabled local iOS check-in reminder.",
+        );
+      }
+    } catch {
+      setStatusMessage("Failed updating local reminder schedule.");
     }
   };
 
@@ -568,6 +641,66 @@ export function ArmoryView({ bridge, currentTheme }: ArmoryViewProps) {
               Running in browser cockpit mode. Desktop macOS NSPanel HUD and WhisperKit ANE run in the Tauri 2 app.
             </div>
           )}
+
+          {edgeStatus.platform === HostPlatform.TauriIos || bridge.saveMobilePairing ? (
+            <div className="px-list-item" data-testid="ios-sidestore-controls">
+              <div className="px-row-between">
+                <strong>iPhone Action Button &amp; SideStore</strong>
+                <PixelBadge
+                  tone={
+                    vpnStatus?.state === VpnConnectivityState.Connected
+                      ? BadgeTone.Ready
+                      : BadgeTone.NeedsYou
+                  }
+                >
+                  {vpnStatus?.state ?? (pairingSummary.configured ? "Paired" : "Unpaired")}
+                </PixelBadge>
+              </div>
+              <div className="px-muted">
+                Bind iPhone Settings → Action Button → Shortcut → &ldquo;Talk to Seraph&rdquo; for instant voice capture (free-Apple-ID SideStore compatible, no APNs push).
+              </div>
+              {pairingSummary.configured ? (
+                <div className="px-row-between">
+                  <span className="px-muted">
+                    Paired: {pairingSummary.origin} ({pairingSummary.pairing_id_prefix}…)
+                  </span>
+                  {bridge.clearMobilePairing ? (
+                    <PixelButton variant={ButtonVariant.Danger} onClick={() => void handleClearMobilePairing()}>
+                      <span>Clear Pairing</span>
+                    </PixelButton>
+                  ) : null}
+                </div>
+              ) : null}
+              {bridge.saveMobilePairing ? (
+                <form onSubmit={(e) => void handleSaveMobilePairing(e)} className="px-composer-row">
+                  <input
+                    type="text"
+                    className="px-input"
+                    aria-label="Tailscale Pairing JSON"
+                    placeholder='Paste {"origin":"https://...ts.net","pairing_id":"pairing-...","credential":"..."}'
+                    value={pairingJsonDraft}
+                    onChange={(e) => setPairingJsonDraft(e.target.value)}
+                  />
+                  <PixelButton type="submit" variant={ButtonVariant.Primary} disabled={!pairingJsonDraft.trim()}>
+                    <span>Save Pairing</span>
+                  </PixelButton>
+                </form>
+              ) : null}
+              <div className="px-row-gap">
+                {bridge.scheduleLocalReminder ? (
+                  <PixelButton variant={ButtonVariant.Secondary} onClick={() => void handleToggleReminder()}>
+                    <span>{reminderEnabled ? "Disable 09:00 Reminder" : "Enable 09:00 Reminder"}</span>
+                  </PixelButton>
+                ) : null}
+                {bridge.refreshVpnConnectivity ? (
+                  <PixelButton variant={ButtonVariant.Ghost} onClick={() => void bridge.refreshVpnConnectivity?.()}>
+                    <PixelIcon name={PixelIconName.Refresh} />
+                    <span>Check Tailscale VPN</span>
+                  </PixelButton>
+                ) : null}
+              </div>
+            </div>
+          ) : null}
         </PixelFrame>
       </div>
     </div>

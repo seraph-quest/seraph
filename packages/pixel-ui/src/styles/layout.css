@@ -519,3 +519,20 @@ html.px-console-document #root > :not(.px-shell) {
   color: var(--px-ink);
   border-color: var(--px-line-strong);
 }
+
+.px-vpn-banner-wrap {
+  width: 100%;
+  max-width: 1320px;
+  margin: 0 auto;
+  padding: var(--px-space-2) var(--px-space-4) 0;
+  box-sizing: border-box;
+}
+
+.px-vpn-banner {
+  display: flex;
+  flex-direction: column;
+  gap: var(--px-space-2);
+  padding: var(--px-space-3);
+  border-color: var(--px-warn);
+  background: var(--px-bg-1);
+}

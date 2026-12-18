@@ -3,7 +3,7 @@ name = "seraph-app"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Tauri 2 desktop cockpit and floating NSPanel voice HUD for Seraph"
+description = "Tauri 2 cross-platform RPG cockpit (macOS NSPanel HUD, Linux desktop, and iOS Action Button + SideStore app)"
 
 [lib]
 name = "seraph_app_lib"
@@ -16,14 +16,19 @@ tauri-build = { version = "2", features = [] }
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-seraph-core = { path = "../../../crates/seraph-core" }
 seraph-protocol = { path = "../../../crates/seraph-protocol" }
 tauri = { version = "2", features = ["macos-private-api"] }
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
-[target.'cfg(not(target_os = "macos"))'.dependencies]
+[target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
+seraph-core = { path = "../../../crates/seraph-core" }
+
+[target.'cfg(any(target_os = "ios", target_os = "android"))'.dependencies]
+seraph-core = { path = "../../../crates/seraph-core", default-features = false }
+
+[target.'cfg(all(not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))'.dependencies]
 cpal = "0.15"
 tauri-plugin-global-shortcut = "2"
 

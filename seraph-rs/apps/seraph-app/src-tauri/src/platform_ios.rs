@@ -1,0 +1,240 @@
+#![cfg(target_os = "ios")]
+
+use std::ffi::{CStr, CString};
+use std::os::raw::c_char;
+use std::sync::{Arc, OnceLock};
+use std::sync::atomic::Ordering;
+
+use seraph_core::config::{VocabularyConfig, apply_vocabulary_corrections};
+use seraph_core::voice_ws::{VoiceClientFrame, encode_audio_frame};
+use tauri::{AppHandle, Emitter};
+
+use crate::state::{
+    AppState, RmsEventPayload, StateEventPayload, TextEventPayload, VoiceErrorPayload,
+    dispatch_voice_frame,
+};
+
+static IOS_APP: OnceLock<AppHandle> = OnceLock::new();
+static IOS_STATE: OnceLock<Arc<AppState>> = OnceLock::new();
+
+extern "C" {
+    fn seraph_ios_audio_configure(
+        rms: extern "C" fn(f32),
+        transcript: extern "C" fn(*const c_char, bool),
+        audio_ready: extern "C" fn(*const u8, i32),
+        error: extern "C" fn(*const c_char),
+        playback: extern "C" fn(bool),
+        action_btn: extern "C" fn(),
+    );
+    fn seraph_ios_consume_pending_action_voice() -> bool;
+    fn seraph_ios_apple_speech_available() -> bool;
+    fn seraph_ios_audio_start_capture() -> bool;
+    fn seraph_ios_audio_stop_capture();
+    fn seraph_ios_audio_cancel_capture();
+    fn seraph_ios_audio_play_wav(ptr: *const u8, len: i32);
+    fn seraph_ios_audio_barge_in();
+    fn seraph_ios_set_vocabulary_json(json_ptr: *const c_char);
+    fn seraph_ios_probe_vpn_state() -> i32;
+    fn seraph_ios_schedule_local_reminder(hour: i32, minute: i32, enabled: bool) -> bool;
+    fn seraph_ios_keychain_save(value_ptr: *const c_char) -> bool;
+    fn seraph_ios_keychain_load() -> *mut c_char;
+    fn seraph_ios_keychain_free(ptr: *mut c_char);
+    fn seraph_ios_keychain_delete() -> bool;
+}
+
+extern "C" fn on_rms(rms: f32) {
+    if let Some(app) = IOS_APP.get() {
+        let _ = app.emit("seraph://voice-rms", RmsEventPayload { rms });
+    }
+}
+
+extern "C" fn on_transcript(text_ptr: *const c_char, is_final: bool) {
+    if text_ptr.is_null() {
+        return;
+    }
+    let raw = unsafe { CStr::from_ptr(text_ptr) }.to_string_lossy().into_owned();
+    let Some(app) = IOS_APP.get().cloned() else {
+        return;
+    };
+    let Some(state) = IOS_STATE.get().cloned() else {
+        return;
+    };
+    if !is_final {
+        let _ = app.emit("seraph://voice-partial", TextEventPayload { text: raw });
+        return;
+    }
+
+    tauri::async_runtime::spawn(async move {
+        let vocab = state.vocabulary.read().await.clone();
+        let corrected = apply_vocabulary_corrections(&raw, &vocab);
+        if corrected.trim().is_empty() {
+            let _ = app.emit(
+                "seraph://voice-state",
+                StateEventPayload {
+                    state: "idle".to_string(),
+                },
+            );
+            return;
+        }
+        let _ = app.emit(
+            "seraph://voice-transcript",
+            TextEventPayload {
+                text: corrected.clone(),
+            },
+        );
+        let session_id = state.active_session_id.read().await.clone();
+        let speak = state.speak_enabled.load(Ordering::Relaxed);
+        dispatch_voice_frame(
+            app,
+            state,
+            VoiceClientFrame::Turn {
+                text: corrected,
+                session_id,
+                speak,
+                voice: None,
+                speed: 1.0,
+            },
+            play_wav_bytes,
+        );
+    });
+}
+
+extern "C" fn on_audio_ready(ptr: *const u8, len: i32) {
+    if ptr.is_null() || len <= 0 {
+        return;
+    }
+    let wav = unsafe { std::slice::from_raw_parts(ptr, len as usize) }.to_vec();
+    let Some(app) = IOS_APP.get().cloned() else {
+        return;
+    };
+    let Some(state) = IOS_STATE.get().cloned() else {
+        return;
+    };
+    tauri::async_runtime::spawn(async move {
+        let session_id = state.active_session_id.read().await.clone();
+        let speak = state.speak_enabled.load(Ordering::Relaxed);
+        let frame = encode_audio_frame(&wav, session_id, speak);
+        dispatch_voice_frame(app, state, frame, play_wav_bytes);
+    });
+}
+
+extern "C" fn on_voice_error(msg_ptr: *const c_char) {
+    if msg_ptr.is_null() {
+        return;
+    }
+    let msg = unsafe { CStr::from_ptr(msg_ptr) }.to_string_lossy().into_owned();
+    if let Some(app) = IOS_APP.get() {
+        let _ = app.emit("seraph://voice-error", VoiceErrorPayload { message: msg });
+        let _ = app.emit(
+            "seraph://voice-state",
+            StateEventPayload {
+                state: "alert".to_string(),
+            },
+        );
+    }
+}
+
+extern "C" fn on_playback_state(playing: bool) {
+    if let Some(app) = IOS_APP.get() {
+        let _ = app.emit(
+            "seraph://voice-state",
+            StateEventPayload {
+                state: if playing { "speaking" } else { "idle" }.to_string(),
+            },
+        );
+    }
+}
+
+extern "C" fn on_action_button_triggered() {
+    if let Some(app) = IOS_APP.get() {
+        let _ = app.emit("seraph://action-button-voice", ());
+    }
+    let _ = start_voice_capture();
+}
+
+pub fn init_ios_bridge(app: &AppHandle, state: Arc<AppState>, vocab: &VocabularyConfig) {
+    let _ = IOS_APP.set(app.clone());
+    let _ = IOS_STATE.set(state);
+    unsafe {
+        seraph_ios_audio_configure(
+            on_rms,
+            on_transcript,
+            on_audio_ready,
+            on_voice_error,
+            on_playback_state,
+            on_action_button_triggered,
+        );
+    }
+    push_vocabulary(vocab);
+    if unsafe { seraph_ios_consume_pending_action_voice() } {
+        on_action_button_triggered();
+    }
+}
+
+pub fn apple_speech_available() -> bool {
+    unsafe { seraph_ios_apple_speech_available() }
+}
+
+pub fn start_voice_capture() -> bool {
+    unsafe { seraph_ios_audio_start_capture() }
+}
+
+pub fn stop_voice_capture() {
+    unsafe { seraph_ios_audio_stop_capture() };
+}
+
+pub fn cancel_voice_capture() {
+    unsafe { seraph_ios_audio_cancel_capture() };
+}
+
+pub fn play_wav_bytes(wav: &[u8]) {
+    if wav.is_empty() {
+        return;
+    }
+    unsafe { seraph_ios_audio_play_wav(wav.as_ptr(), wav.len() as i32) };
+}
+
+pub fn barge_in_audio() {
+    unsafe {
+        seraph_ios_audio_cancel_capture();
+        seraph_ios_audio_barge_in();
+    }
+}
+
+pub fn push_vocabulary(vocab: &VocabularyConfig) {
+    if let Ok(json) = serde_json::to_string(vocab) {
+        if let Ok(c_str) = CString::new(json) {
+            unsafe { seraph_ios_set_vocabulary_json(c_str.as_ptr()) };
+        }
+    }
+}
+
+pub fn probe_vpn_interfaces() -> (bool, bool) {
+    let mask = unsafe { seraph_ios_probe_vpn_state() };
+    ((mask & 1) != 0, (mask & 2) != 0)
+}
+
+pub fn schedule_local_reminder(hour: i32, minute: i32, enabled: bool) -> bool {
+    unsafe { seraph_ios_schedule_local_reminder(hour, minute, enabled) }
+}
+
+pub fn save_pairing_keychain(json: &str) -> bool {
+    let Ok(c_str) = CString::new(json) else {
+        return false;
+    };
+    unsafe { seraph_ios_keychain_save(c_str.as_ptr()) }
+}
+
+pub fn load_pairing_keychain() -> Option<String> {
+    let ptr = unsafe { seraph_ios_keychain_load() };
+    if ptr.is_null() {
+        return None;
+    }
+    let out = unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned();
+    unsafe { seraph_ios_keychain_free(ptr) };
+    Some(out)
+}
+
+pub fn delete_pairing_keychain() -> bool {
+    unsafe { seraph_ios_keychain_delete() }
+}

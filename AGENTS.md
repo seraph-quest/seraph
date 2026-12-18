@@ -78,7 +78,8 @@ frontend/
   src/hooks/           UI state and WebSocket hooks; colocated tests
   src/lib/             API contracts/helpers and colocated tests
   package.json         Frontend build and test commands
-daemon/                Optional desktop context daemon, OCR adapters and tests
+seraph-rs/             Rust workspace (`seraph-protocol`, `seraph-mcp-host`, `seraph-daemon`, `seraph-core`, Tauri 2 `seraph-app`)
+packages/pixel-ui/     Shared React RPG pixel-art HUD & console UI package (`@seraph/pixel-ui`)
 companions/            Optional browser companion (selected-text)
 mcp-servers/           External-service MCP adapter implementations
 examples/              Example extension/capability material
@@ -247,7 +248,7 @@ plain HTTP `local` stack is development-only.
 | Goals, canonical memory and persistence | `backend/src/goals/`, `backend/src/memory/`, `backend/src/db/`, `backend/src/workspace/`, `backend/src/artifacts/` |
 | Permissions, approvals, secrets and audit | `backend/src/auth/`, `backend/src/security/`, `backend/src/approval/`, `backend/src/vault/`, `backend/src/audit/` |
 | Tools, capability packs and integrations | `backend/src/tools/`, `backend/src/native_tools/`, `backend/src/extensions/`, `backend/src/execution/`, `backend/src/integrations/`, `mcp-servers/` |
-| Screenshots and selected context | `backend/src/observer/`, `backend/src/api/selected_context.py`, `daemon/`, `companions/selected-text/`; tests include `backend/tests/test_observer_screen_artifacts.py` |
+| Screenshots and selected context | `backend/src/observer/`, `backend/src/api/selected_context.py`, `seraph-rs/crates/seraph-daemon/`, `companions/selected-text/`; tests include `backend/tests/test_observer_screen_artifacts.py` |
 | Settings and UI truth | `backend/src/api/settings.py`, `frontend/src/components/SettingsPanel.tsx`, settings subcomponents and `frontend/src/lib/` |
 | Lifecycle and configuration loading | `manage.sh`, `env.dev.example`, `env.prod.example`, `backend/production_preflight.py`, `backend/native_host.py` |
 

@@ -44,7 +44,7 @@ describe("@seraph/pixel-ui WCAG AA token contrast", () => {
   const sunlit = extractVars(sunlitBlock);
   const starlight = extractVars(starlightBlock);
 
-  const surfaces = ["--px-bg-0", "--px-bg-1", "--px-bg-2"];
+  const surfaces = ["--px-bg-0", "--px-bg-1", "--px-bg-2", "--px-user-scroll", "--px-agent-scroll"];
   const textTokens = [
     "--px-ink",
     "--px-ink-2",

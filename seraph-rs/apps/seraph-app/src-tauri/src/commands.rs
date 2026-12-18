@@ -137,6 +137,10 @@ pub async fn save_desktop_config(
         .save_to_path(&state.config_path())
         .map_err(|e| e.to_string())?;
 
+    #[cfg(target_os = "macos")]
+    crate::platform_macos::update_status_bar_hotkey(&validated.hotkey);
+    let _ = app.emit("seraph://config-changed", ());
+
     if validated.backend_origin != current.backend_origin {
         *state.operator_cookie.write().await = None;
     }

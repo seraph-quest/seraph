@@ -57,7 +57,15 @@ public func seraph_mac_prepare_hud_panel(_ hudWindowPtr: UnsafeMutableRawPointer
         panel.isMovableByWindowBackground = true
 
         if let contentView = shellWindow.contentView {
+            let bounds = NSRect(x: 0, y: 0, width: frame.width, height: frame.height)
+            contentView.frame = bounds
+            contentView.autoresizingMask = [.width, .height]
+            for subview in contentView.subviews {
+                subview.frame = bounds
+                subview.autoresizingMask = [.width, .height]
+            }
             panel.contentView = contentView
+            contentView.layoutSubtreeIfNeeded()
         }
         shellWindow.orderOut(nil)
         panel.orderOut(nil)
@@ -88,6 +96,12 @@ private func animateShowPanel(_ panel: NSPanel) {
     PanelState.shared.lock.unlock()
 
     guard let target = targetTopCenterOrigin(panel) else {
+        panel.alphaValue = 1.0
+        panel.orderFrontRegardless()
+        return
+    }
+    if !NSApp.isRunning {
+        panel.setFrameOrigin(target)
         panel.alphaValue = 1.0
         panel.orderFrontRegardless()
         return
@@ -198,6 +212,17 @@ public func seraph_mac_last_hud_pop_ms() -> Double {
     return ms
 }
 
+@_cdecl("seraph_mac_show_hud_after_launch")
+public func seraph_mac_show_hud_after_launch() {
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+        PanelState.shared.lock.lock()
+        let panel = PanelState.shared.hudPanel
+        PanelState.shared.lock.unlock()
+        guard let panel = panel else { return }
+        animateShowPanel(panel)
+    }
+}
+
 @_cdecl("seraph_mac_expand_main_window")
 public func seraph_mac_expand_main_window(_ mainWindowPtr: UnsafeMutableRawPointer?) {
     runOnMainSync {
@@ -209,7 +234,19 @@ public func seraph_mac_expand_main_window(_ mainWindowPtr: UnsafeMutableRawPoint
         panel?.orderOut(nil)
         guard let ptr = mainWindowPtr else { return }
         let mainWin = Unmanaged<NSWindow>.fromOpaque(ptr).takeUnretainedValue()
+        NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
         mainWin.makeKeyAndOrderFront(nil)
+    }
+}
+
+@_cdecl("seraph_mac_hide_main_window")
+public func seraph_mac_hide_main_window(_ mainWindowPtr: UnsafeMutableRawPointer?) {
+    runOnMainSync {
+        if let ptr = mainWindowPtr {
+            let mainWin = Unmanaged<NSWindow>.fromOpaque(ptr).takeUnretainedValue()
+            mainWin.orderOut(nil)
+        }
+        NSApp.setActivationPolicy(.accessory)
     }
 }

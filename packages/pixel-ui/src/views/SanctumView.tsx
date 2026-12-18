@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import { PIXEL_BANNERS } from "../assets";
 import type { ChatSnapshot, SeraphHostBridge } from "../runtime/hostBridge";
 import {
   BadgeTone,
@@ -150,11 +151,25 @@ export function SanctumView({ bridge, snapshot }: SanctumViewProps) {
     <div className="px-sanctum-grid" data-testid="sanctum-view">
       <aside className="px-sidebar-stack">
         <PixelFrame variant={FrameVariant.Gold} className="px-companion-plaque">
-          <CompanionPortrait
-            state={approvals.length > 0 && companionState === CompanionState.Idle ? CompanionState.Alert : companionState}
-            rms={snapshot.voiceRms}
-            size={128}
-          />
+          <div className="px-companion-shrine">
+            <img
+              src={PIXEL_BANNERS.sunlit}
+              alt=""
+              className="px-sprite px-shrine-banner px-shrine-banner--sunlit"
+            />
+            <img
+              src={PIXEL_BANNERS.starlight}
+              alt=""
+              className="px-sprite px-shrine-banner px-shrine-banner--starlight"
+            />
+            <div className="px-shrine-guardian">
+              <CompanionPortrait
+                state={approvals.length > 0 && companionState === CompanionState.Idle ? CompanionState.Alert : companionState}
+                rms={snapshot.voiceRms}
+                size={128}
+              />
+            </div>
+          </div>
           <div className="px-title">Seraph</div>
           <div className="px-row-gap">
             <PixelBadge tone={stateBadgeTone(companionState)}>
@@ -263,7 +278,7 @@ export function SanctumView({ bridge, snapshot }: SanctumViewProps) {
         <PixelFrame variant={FrameVariant.Recessed} className="px-chat-stream" role="log" aria-live="polite">
           {snapshot.messages.length === 0 ? (
             <div className="px-muted">
-              Sunlit Sanctum ready — speak or write to Seraph anytime. Your quests, check-ins, and tools flow together in one unified thread.
+              Seraph Sanctum ready — speak or write anytime. Your quests, check-ins, and tools flow together in one unified thread.
             </div>
           ) : (
             snapshot.messages.map((msg) => {

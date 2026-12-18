@@ -66,6 +66,15 @@ export enum SttBackendMode {
   JupyterRemoteWs = "jupyter_remote_ws",
 }
 
+export enum TalkKeyPreset {
+  OptionSpace = "Option+Space",
+  OptionS = "Option+S",
+  OptionD = "Option+D",
+  CtrlSpace = "Ctrl+Space",
+  CmdShiftSpace = "Cmd+Shift+Space",
+  F5 = "F5",
+}
+
 export enum GoalLevel {
   Vision = "vision",
   Annual = "annual",

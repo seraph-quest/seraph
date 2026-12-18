@@ -21,12 +21,30 @@ function createMockBridge(overrides: Partial<SeraphHostBridge> = {}): {
   stopVoiceInput: ReturnType<typeof vi.fn>;
   bargeIn: ReturnType<typeof vi.fn>;
   expandToConsole: ReturnType<typeof vi.fn>;
+  updateHudConfig: ReturnType<typeof vi.fn>;
 } {
   const sendMessage = vi.fn(async () => {});
   const startVoiceInput = vi.fn(async () => {});
   const stopVoiceInput = vi.fn(async () => {});
   const bargeIn = vi.fn(async () => {});
   const expandToConsole = vi.fn(async () => {});
+  let currentHotkey = "Option+Space";
+  const updateHudConfig = vi.fn(async (cfg: { hotkey?: string }) => {
+    if (cfg.hotkey) currentHotkey = cfg.hotkey;
+    return {
+      platform: HostPlatform.TauriMacos,
+      audioOwnership: AudioOwnership.Native,
+      sttMode: SttBackendMode.WhisperKitAne,
+      whisperkitAvailable: true,
+      appleSpeechAvailable: true,
+      edgePaired: true,
+      edgeDaemonRunning: true,
+      mcpBridgeRunning: true,
+      backendOrigin: "https://jupyter.tailc2cf6a.ts.net",
+      hotkey: currentHotkey,
+      lastHudPopMs: 4.2,
+    };
+  });
 
   const snapshot: ChatSnapshot = {
     messages: [
@@ -202,13 +220,14 @@ function createMockBridge(overrides: Partial<SeraphHostBridge> = {}): {
       hotkey: "Option+Space",
       lastHudPopMs: 4.2,
     })),
+    updateHudConfig,
     getVocabulary: vi.fn(async () => ({ terms: ["Seraph", "Hangar"], replacements: { sarah: "Seraph" } })),
     saveVocabulary: vi.fn(async (vocab) => vocab),
     openSettings: vi.fn(),
     ...overrides,
   };
 
-  return { bridge, snapshot, sendMessage, startVoiceInput, stopVoiceInput, bargeIn, expandToConsole };
+  return { bridge, snapshot, sendMessage, startVoiceInput, stopVoiceInput, bargeIn, expandToConsole, updateHudConfig };
 }
 
 describe("SeraphPixelApp 4-view RPG console and Floating HUD", () => {
@@ -253,7 +272,7 @@ describe("SeraphPixelApp 4-view RPG console and Floating HUD", () => {
   });
 
   it("navigates across Quest Log, Codex, and Armory views and starts check-in in Sanctum", async () => {
-    const { bridge, sendMessage } = createMockBridge();
+    const { bridge, sendMessage, updateHudConfig } = createMockBridge();
     render(<SeraphPixelApp bridge={bridge} initialView={RpgView.QuestLog} />);
 
     await waitFor(() => {
@@ -281,6 +300,20 @@ describe("SeraphPixelApp 4-view RPG console and Floating HUD", () => {
       expect(screen.getByText("linear")).toBeInTheDocument();
     });
     expect(screen.getByTestId("native-edge-panel")).toHaveTextContent("Last HUD pop: 4.2ms");
+    expect(screen.getByTestId("active-talk-key")).toHaveTextContent("Option+Space");
+
+    fireEvent.change(screen.getByLabelText("Talk Key Preset"), { target: { value: "Option+S" } });
+    await waitFor(() => {
+      expect(updateHudConfig).toHaveBeenCalledWith({ hotkey: "Option+S" });
+    });
+    expect(screen.getByTestId("active-talk-key")).toHaveTextContent("Option+S");
+
+    fireEvent.click(screen.getByRole("button", { name: "Record Key" }));
+    fireEvent.keyDown(window, { code: "KeyK", key: "k", ctrlKey: true });
+    await waitFor(() => {
+      expect(updateHudConfig).toHaveBeenCalledWith({ hotkey: "Ctrl+K" });
+    });
+    expect(screen.getByTestId("active-talk-key")).toHaveTextContent("Ctrl+K");
 
     fireEvent.click(screen.getByRole("button", { name: "Save Vocabulary" }));
     await waitFor(() => {

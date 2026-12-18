@@ -2,6 +2,7 @@ import {
   AudioOwnership,
   CompanionState,
   HostPlatform,
+  type RpgView,
   SttBackendMode,
   type EdgeRuntimeStatus,
   type HudConfig,
@@ -53,6 +54,7 @@ export interface SeraphHostBridge {
   bargeIn: () => Promise<void>;
   setSpeakEnabled: (enabled: boolean) => Promise<void>;
   onVoiceEvent?: (listener: (event: VoiceEventPayload) => void) => () => void;
+  onNavigateView?: (listener: (view: RpgView) => void) => () => void;
 
   expandToConsole?: () => Promise<void>;
   hideHud?: () => Promise<void>;

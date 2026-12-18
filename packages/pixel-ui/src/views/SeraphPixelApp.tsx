@@ -67,7 +67,13 @@ export function SeraphPixelApp({
       }
     };
     window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
+    const unlistenNavigate = bridge.onNavigateView?.((view) => {
+      setActiveView(view);
+    });
+    return () => {
+      window.removeEventListener("keydown", handleKeyDown);
+      unlistenNavigate?.();
+    };
   }, [bridge, mode]);
 
   const tabs: ReadonlyArray<PixelTabItem<RpgView>> = useMemo(

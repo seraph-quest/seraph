@@ -7,6 +7,7 @@ import {
   HostPlatform,
   PixelIconName,
   SttBackendMode,
+  TalkKeyPreset,
   ThemeMode,
   type EdgeRuntimeStatus,
   type McpServerStatus,
@@ -19,6 +20,64 @@ import { PixelBadge, PixelButton, PixelFrame, PixelIcon } from "../components/pr
 export interface ArmoryViewProps {
   bridge: SeraphHostBridge;
   currentTheme: ThemeMode;
+}
+
+const TALK_KEY_PRESETS: ReadonlyArray<TalkKeyPreset> = [
+  TalkKeyPreset.OptionSpace,
+  TalkKeyPreset.OptionS,
+  TalkKeyPreset.OptionD,
+  TalkKeyPreset.CtrlSpace,
+  TalkKeyPreset.CmdShiftSpace,
+  TalkKeyPreset.F5,
+];
+
+const SPECIAL_KEY_CODES: Record<string, string> = {
+  Space: "Space",
+  Tab: "Tab",
+  Backquote: "Grave",
+  Minus: "Minus",
+  Equal: "Equal",
+  BracketLeft: "BracketLeft",
+  BracketRight: "BracketRight",
+  Semicolon: "Semicolon",
+  Quote: "Quote",
+  Slash: "Slash",
+};
+
+function formatRecordedHotkey(event: KeyboardEvent): { spec?: string; error?: string } {
+  const code = event.code;
+  let keyToken: string | null = SPECIAL_KEY_CODES[code] ?? null;
+  let isFunctionKey = false;
+
+  if (!keyToken) {
+    const letter = /^Key([A-Z])$/.exec(code);
+    const digit = /^Digit([0-9])$/.exec(code);
+    const fnKey = /^F([1-9]|1[0-2])$/.exec(code);
+    if (letter) {
+      keyToken = letter[1];
+    } else if (digit) {
+      keyToken = digit[1];
+    } else if (fnKey) {
+      keyToken = `F${fnKey[1]}`;
+      isFunctionKey = true;
+    }
+  }
+
+  if (!keyToken) {
+    return { error: `Unsupported key "${event.code}". Use Space, A-Z, 0-9, or F1-F12.` };
+  }
+
+  const modifiers: string[] = [];
+  if (event.altKey) modifiers.push("Option");
+  if (event.ctrlKey) modifiers.push("Ctrl");
+  if (event.metaKey) modifiers.push("Cmd");
+  if (event.shiftKey) modifiers.push("Shift");
+
+  if (!isFunctionKey && modifiers.length === 0) {
+    return { error: "Include Option, Ctrl, Cmd, or Shift when binding non-function keys." };
+  }
+
+  return { spec: [...modifiers, keyToken].join("+") };
 }
 
 interface NormalizedPluginEntry {
@@ -55,9 +114,27 @@ export function ArmoryView({ bridge, currentTheme }: ArmoryViewProps) {
   const [vocabText, setVocabText] = useState("");
   const [vocabReplacements, setVocabReplacements] = useState<Record<string, string>>({});
   const [loginPassword, setLoginPassword] = useState("");
+  const [recordingHotkey, setRecordingHotkey] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
   const loadArmory = useCallback(async () => {
+    setStatusMessage(null);
+    if (bridge.getEdgeStatus) {
+      try {
+        setEdgeStatus(await bridge.getEdgeStatus());
+      } catch {
+        // Non-fatal local edge status read failure.
+      }
+    }
+    if (bridge.getVocabulary) {
+      try {
+        const vocab: VocabularyConfig = await bridge.getVocabulary();
+        setVocabText(vocab.terms.join("\n"));
+        setVocabReplacements(vocab.replacements ?? {});
+      } catch {
+        // Non-fatal local vocabulary read failure.
+      }
+    }
     try {
       const [srvResp, cfgResp, skillsResp] = await Promise.all([
         bridge.apiFetch("/api/mcp/servers", { cache: "no-store" }),
@@ -79,21 +156,19 @@ export function ArmoryView({ bridge, currentTheme }: ArmoryViewProps) {
           setSkills((data as { skills: SkillSummary[] }).skills);
         }
       }
-      if (bridge.getEdgeStatus) {
-        setEdgeStatus(await bridge.getEdgeStatus());
-      }
-      if (bridge.getVocabulary) {
-        const vocab: VocabularyConfig = await bridge.getVocabulary();
-        setVocabText(vocab.terms.join("\n"));
-        setVocabReplacements(vocab.replacements ?? {});
-      }
     } catch {
-      setStatusMessage("Failed to load Armory status.");
+      setStatusMessage("Remote backend MCP status unavailable (sign in or check host connection).");
     }
   }, [bridge]);
 
   useEffect(() => {
     void loadArmory();
+    if (typeof window === "undefined") return;
+    const onConfigChanged = () => {
+      void loadArmory();
+    };
+    window.addEventListener("seraph:config-changed", onConfigChanged);
+    return () => window.removeEventListener("seraph:config-changed", onConfigChanged);
   }, [loadArmory]);
 
   const handleReloadMcp = async () => {
@@ -144,6 +219,53 @@ export function ArmoryView({ bridge, currentTheme }: ArmoryViewProps) {
       setStatusMessage("Failed to update speech recognition mode.");
     }
   };
+
+  const handleHotkeyChange = useCallback(
+    async (hotkey: string) => {
+      if (!bridge.updateHudConfig || !hotkey.trim()) return;
+      setStatusMessage(null);
+      try {
+        const updated = await bridge.updateHudConfig({ hotkey });
+        setEdgeStatus(updated);
+        setStatusMessage(`Talk key updated to ${updated.hotkey}.`);
+      } catch (err) {
+        setStatusMessage(err instanceof Error ? err.message : "Failed to update talk key.");
+      }
+    },
+    [bridge],
+  );
+
+  useEffect(() => {
+    if (!recordingHotkey || typeof window === "undefined") return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.key === "Escape") {
+        setRecordingHotkey(false);
+        setStatusMessage("Talk-key capture cancelled.");
+        return;
+      }
+      if (
+        event.key === "Shift"
+        || event.key === "Control"
+        || event.key === "Alt"
+        || event.key === "Meta"
+      ) {
+        return;
+      }
+      const parsed = formatRecordedHotkey(event);
+      if (parsed.error) {
+        setStatusMessage(parsed.error);
+        return;
+      }
+      if (parsed.spec) {
+        setRecordingHotkey(false);
+        void handleHotkeyChange(parsed.spec);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [handleHotkeyChange, recordingHotkey]);
 
   const handleRestartEdgeBridge = async () => {
     if (!bridge.reloadEdgeMcpBridge) return;
@@ -293,10 +415,54 @@ export function ArmoryView({ bridge, currentTheme }: ArmoryViewProps) {
           </div>
           {edgeStatus.platform !== HostPlatform.Web ? (
             <>
-              <div className="px-muted">
-                Hotkey: <strong>{edgeStatus.hotkey}</strong>
-                {edgeStatus.lastHudPopMs !== null ? ` · Last HUD pop: ${edgeStatus.lastHudPopMs.toFixed(1)}ms` : ""}
+              <div className="px-row-between">
+                <span className="px-label">Talk Key (Push-to-Talk)</span>
+                <span className="px-keycap" data-testid="active-talk-key">{edgeStatus.hotkey}</span>
               </div>
+              {edgeStatus.lastHudPopMs !== null ? (
+                <div className="px-muted">Last HUD pop: {edgeStatus.lastHudPopMs.toFixed(1)}ms</div>
+              ) : null}
+              {bridge.updateHudConfig ? (
+                <div className="px-composer-row">
+                  <select
+                    id="px-hotkey-select"
+                    aria-label="Talk Key Preset"
+                    className="px-select"
+                    value={
+                      TALK_KEY_PRESETS.some(
+                        (preset) => preset.toLowerCase() === edgeStatus.hotkey.toLowerCase(),
+                      )
+                        ? TALK_KEY_PRESETS.find(
+                            (preset) => preset.toLowerCase() === edgeStatus.hotkey.toLowerCase(),
+                          )
+                        : "__custom__"
+                    }
+                    onChange={(e) => {
+                      if (e.target.value !== "__custom__") {
+                        void handleHotkeyChange(e.target.value);
+                      }
+                    }}
+                  >
+                    {TALK_KEY_PRESETS.map((preset) => (
+                      <option key={preset} value={preset}>
+                        {preset}
+                      </option>
+                    ))}
+                    {!TALK_KEY_PRESETS.some(
+                      (preset) => preset.toLowerCase() === edgeStatus.hotkey.toLowerCase(),
+                    ) ? (
+                      <option value="__custom__">Custom ({edgeStatus.hotkey})</option>
+                    ) : null}
+                  </select>
+                  <PixelButton
+                    variant={recordingHotkey ? ButtonVariant.Primary : ButtonVariant.Secondary}
+                    aria-pressed={recordingHotkey}
+                    onClick={() => setRecordingHotkey((prev) => !prev)}
+                  >
+                    <span>{recordingHotkey ? "Press combo… (Esc)" : "Record Key"}</span>
+                  </PixelButton>
+                </div>
+              ) : null}
               {bridge.desktopLogin ? (
                 <form onSubmit={(e) => void handleDesktopLogin(e)} className="px-composer-row">
                   <input

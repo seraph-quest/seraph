@@ -20,6 +20,7 @@ fn compile_swift_bridge() {
         swift_dir.join("PanelController.swift"),
         swift_dir.join("HotkeyMonitor.swift"),
         swift_dir.join("AudioAndSpeechBridge.swift"),
+        swift_dir.join("StatusBarController.swift"),
     ];
     for file in &swift_files {
         println!("cargo:rerun-if-changed={}", file.display());

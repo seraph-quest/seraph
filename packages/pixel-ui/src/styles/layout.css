@@ -1,4 +1,4 @@
-/* Responsive 4-View RPG Console + Translucent Floating HUD Layout */
+/* Responsive 4-View RPG Console + Panoramic Kingdom Shrine + Theme-Aware Floating HUD */
 
 .px-shell {
   min-height: 100vh;
@@ -15,9 +15,10 @@
   justify-content: space-between;
   gap: var(--px-space-3);
   padding: var(--px-space-2) var(--px-space-4);
-  background-color: var(--px-bg-1);
-  border-top: 4px solid var(--px-sky-bright);
-  border-bottom: 3px solid var(--px-gold-fill);
+  background: linear-gradient(180deg, var(--px-bg-1) 0%, var(--px-bg-2) 100%);
+  border-top: 3px solid var(--px-gold-fill);
+  border-bottom: 3px solid var(--px-line-strong);
+  box-shadow: 0 3px 0 var(--px-shadow);
 }
 
 .px-brand {
@@ -33,7 +34,7 @@
   text-transform: uppercase;
   font-weight: 800;
   color: var(--px-gold);
-  text-shadow: 1px 1px 0 var(--px-bevel-light);
+  text-shadow: 1px 1px 0 var(--px-bevel-dark);
 }
 
 .px-tabs {
@@ -49,7 +50,7 @@
   min-height: 36px;
   padding: 6px 12px;
   border: 2px solid var(--px-line);
-  background-color: var(--px-bg-2);
+  background-color: var(--px-bg-1);
   color: var(--px-ink-2);
   font-family: var(--px-font-display);
   font-size: var(--px-text-xs);
@@ -59,11 +60,16 @@
   cursor: pointer;
 }
 
+.px-tab:hover:not([aria-selected="true"]) {
+  border-color: var(--px-accent);
+  color: var(--px-ink);
+}
+
 .px-tab[aria-selected="true"] {
   border-color: var(--px-line-strong);
   background-color: var(--px-gold-fill);
   color: var(--px-btn-primary-ink);
-  box-shadow: 2px 2px 0 var(--px-shadow);
+  box-shadow: inset 1px 1px 0 var(--px-bevel-light), 2px 2px 0 var(--px-shadow);
 }
 
 .px-topbar-actions {
@@ -85,7 +91,7 @@
 
 .px-sanctum-grid {
   display: grid;
-  grid-template-columns: 280px 1fr;
+  grid-template-columns: 300px 1fr;
   gap: var(--px-space-4);
   min-height: calc(100vh - 110px);
 }
@@ -112,14 +118,55 @@
   text-align: center;
 }
 
+.px-companion-shrine {
+  position: relative;
+  width: 100%;
+  border: 2px solid var(--px-gold-fill);
+  background-color: var(--px-bg-2);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding-top: var(--px-space-2);
+  padding-bottom: var(--px-space-2);
+  box-shadow: inset 0 0 0 2px var(--px-bevel-dark);
+}
+
+.px-shrine-banner {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center;
+  image-rendering: pixelated;
+  opacity: 0.78;
+}
+
+:root[data-theme="dark"] .px-shrine-banner--sunlit {
+  display: none;
+}
+
+:root:not([data-theme="dark"]) .px-shrine-banner--starlight {
+  display: none;
+}
+
+.px-shrine-guardian {
+  position: relative;
+  z-index: 1;
+  filter: drop-shadow(0 4px 8px var(--px-shadow));
+}
+
 .px-chat-column {
-  display: grid;
-  grid-template-rows: auto 1fr auto;
+  display: flex;
+  flex-direction: column;
   gap: var(--px-space-3);
   min-height: 480px;
 }
 
 .px-chat-stream {
+  flex: 1 1 auto;
+  min-height: 260px;
   padding: var(--px-space-4);
   overflow-y: auto;
   max-height: 62vh;
@@ -135,16 +182,19 @@
   display: flex;
   flex-direction: column;
   gap: var(--px-space-1);
+  box-shadow: 2px 2px 0 var(--px-shadow);
 }
 
 .px-msg--user {
   border-color: var(--px-accent);
+  background-color: var(--px-user-scroll);
   align-self: flex-end;
   max-width: 85%;
 }
 
 .px-msg--agent {
   border-color: var(--px-gold);
+  background-color: var(--px-agent-scroll);
   align-self: flex-start;
   max-width: 92%;
 }
@@ -261,7 +311,7 @@
   font-size: var(--px-text-sm);
 }
 
-/* Floating NSPanel HUD Mode (Utter-inspired top-center perched emblem + sunlit pill + downward scrolls) */
+/* Floating NSPanel HUD Mode (Utter-inspired top-center perched emblem + theme-aware pill + downward scrolls) */
 .px-hud-shell {
   padding: 6px 12px 12px;
   box-sizing: border-box;
@@ -277,15 +327,20 @@
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 8px;
+  gap: 0;
   width: 100%;
   max-width: 420px;
+}
+
+.px-hud-spacer {
+  min-width: 80px;
 }
 
 .px-hud-pill-body {
   display: flex;
   align-items: center;
-  min-width: 145px;
+  justify-content: center;
+  min-width: 140px;
   flex: 1 1 auto;
 }
 
@@ -293,26 +348,29 @@
   font-family: var(--px-font-body);
   font-size: var(--px-text-sm);
   font-weight: 500;
-  color: #241b15;
+  color: var(--px-ink);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  max-width: 240px;
+  max-width: 220px;
 }
 
 .px-hud-wave-slot {
   display: flex;
   align-items: center;
+  justify-content: center;
   gap: 8px;
 }
 
 .px-hud-actions {
   display: flex;
   align-items: center;
+  justify-content: flex-end;
   gap: 3px;
 }
 
 .px-hud-tools {
+  margin-top: 8px;
   display: flex;
   flex-wrap: wrap;
   justify-content: center;
@@ -321,24 +379,25 @@
 
 .px-hud-chip {
   padding: 3px 10px;
-  border: 2px solid #93c5fd;
+  border: 2px solid var(--px-line-strong);
   border-radius: 9999px;
-  background: rgba(255, 253, 248, 0.96);
-  color: #0369a1;
-  box-shadow: 0 3px 10px rgba(2, 132, 199, 0.14);
+  background: var(--px-hud-bg);
+  color: var(--px-accent);
+  box-shadow: 0 3px 10px var(--px-shadow);
 }
 
 .px-hud-bubble {
+  margin-top: 8px;
   width: 100%;
   max-width: 390px;
   padding: 8px 12px;
-  border: 2px solid #d4c49e;
+  border: 2px solid var(--px-line-strong);
   border-radius: 12px;
-  background: rgba(255, 253, 248, 0.97);
-  color: #241b15;
+  background: var(--px-hud-bg);
+  color: var(--px-ink);
   font-size: var(--px-text-sm);
   line-height: 1.45;
-  box-shadow: 0 8px 22px rgba(59, 41, 20, 0.16);
+  box-shadow: 0 8px 22px var(--px-shadow);
 }
 
 .px-hud-bubble--reply {
@@ -346,7 +405,7 @@
   align-items: flex-start;
   justify-content: space-between;
   gap: 8px;
-  border-color: #f5b82e;
+  border-color: var(--px-gold-fill);
 }
 
 .px-hud-bubble-text {
@@ -356,28 +415,29 @@
 }
 
 .px-hud-bubble--error {
-  border-color: #fb7185;
-  color: #b42318;
+  border-color: var(--px-bad);
+  color: var(--px-bad);
 }
 
 .px-hud-drawer {
+  margin-top: 8px;
   width: 100%;
   max-width: 380px;
   display: flex;
   align-items: center;
   gap: 6px;
   padding: 6px 8px;
-  border: 2px solid #38bdf8;
+  border: 2px solid var(--px-accent);
   border-radius: 14px;
-  background: rgba(255, 253, 248, 0.98);
-  color: #241b15;
-  box-shadow: 0 8px 22px rgba(2, 132, 199, 0.18);
+  background: var(--px-hud-bg);
+  color: var(--px-ink);
+  box-shadow: 0 8px 22px var(--px-shadow);
 }
 
 .px-hud-input {
   padding: 6px 8px;
   font-size: var(--px-text-sm);
-  background-color: #fffdf5;
-  color: #241b15;
-  border-color: #d4c49e;
+  background-color: var(--px-bg-0);
+  color: var(--px-ink);
+  border-color: var(--px-line-strong);
 }

@@ -115,8 +115,9 @@ export function FloatingHudView({ bridge, snapshot }: FloatingHudViewProps) {
           </span>
         </button>
 
-        {/* Sleek sunlit ivory floating pill directly below the perched emblem */}
+        {/* Centered Fantasy RPG medallion pill directly below the perched emblem */}
         <div className={`px-hud-pill px-hud-pill--${companionState}`}>
+          <div className="px-hud-spacer" aria-hidden="true" />
           <div className="px-hud-pill-body">
             {snapshot.partialTranscript ? (
               <div className="px-hud-caption-inline" data-testid="hud-partial-transcript">

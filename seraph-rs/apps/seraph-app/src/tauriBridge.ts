@@ -5,6 +5,7 @@ import {
   CompanionState,
   HostPlatform,
   MessageKind,
+  RpgView,
   SttBackendMode,
   ThemeMode,
   type ChatSnapshot,
@@ -97,6 +98,7 @@ export function createTauriHostBridge(): {
   dispose: () => void;
 } {
   const listeners = new Set<() => void>();
+  const navListeners = new Set<(view: RpgView) => void>();
   let streamingId: string | null = null;
   let unlistenFns: Array<() => void> = [];
   let disposed = false;
@@ -321,6 +323,34 @@ export function createTauriHostBridge(): {
           voiceError: ev.payload?.message || "Voice error",
         });
       }),
+      listen<string>("seraph://theme-changed", (ev) => {
+        const nextTheme = ev.payload === ThemeMode.Night ? ThemeMode.Night : ThemeMode.Paper;
+        applyThemeToDom(nextTheme);
+        try {
+          window.localStorage?.setItem("seraph_desktop_theme", nextTheme);
+        } catch {
+          // Ignore storage write restrictions.
+        }
+        updateState({ theme: nextTheme });
+      }),
+      listen("seraph://config-changed", () => {
+        if (typeof window !== "undefined") {
+          window.dispatchEvent(new CustomEvent("seraph:config-changed"));
+        }
+      }),
+      listen<string>("seraph://navigate-view", (ev) => {
+        const raw = ev.payload;
+        if (
+          raw === RpgView.Sanctum
+          || raw === RpgView.QuestLog
+          || raw === RpgView.Codex
+          || raw === RpgView.Armory
+        ) {
+          for (const listener of navListeners) {
+            listener(raw);
+          }
+        }
+      }),
     ]);
     if (disposed) {
       for (const unlisten of subs) {
@@ -428,6 +458,12 @@ export function createTauriHostBridge(): {
     setSpeakEnabled: async (enabled: boolean) => {
       updateState({ speakEnabled: enabled });
       await invoke("set_speak_enabled", { enabled });
+    },
+    onNavigateView: (listener) => {
+      navListeners.add(listener);
+      return () => {
+        navListeners.delete(listener);
+      };
     },
     expandToConsole: async () => {
       await invoke("expand_to_console");

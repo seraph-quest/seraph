@@ -24,13 +24,22 @@ extern "C" {
     fn seraph_mac_prepare_hud_panel(hud_window_ptr: *mut std::ffi::c_void) -> bool;
     fn seraph_mac_toggle_hud_panel() -> f64;
     fn seraph_mac_show_hud_panel() -> f64;
+    fn seraph_mac_show_hud_after_launch();
     fn seraph_mac_hide_hud_panel();
     fn seraph_mac_is_hud_visible() -> bool;
     fn seraph_mac_last_hud_pop_ms() -> f64;
     fn seraph_mac_expand_main_window(main_window_ptr: *mut std::ffi::c_void);
+    fn seraph_mac_hide_main_window(main_window_ptr: *mut std::ffi::c_void);
 
     fn seraph_mac_register_hotkey(spec: *const c_char, callback: extern "C" fn(bool)) -> bool;
     fn seraph_mac_unregister_hotkey();
+
+    fn seraph_mac_setup_status_bar(
+        hotkey_ptr: *const c_char,
+        callback: extern "C" fn(i32, *const c_char),
+    );
+    fn seraph_mac_update_status_bar_hotkey(hotkey_ptr: *const c_char);
+    fn seraph_mac_teardown_status_bar();
 
     fn seraph_mac_audio_configure(
         rms: extern "C" fn(f32),
@@ -222,6 +231,62 @@ extern "C" fn on_playback_state(playing: bool) {
     }
 }
 
+extern "C" fn on_status_bar_action(action_code: i32, arg_ptr: *const c_char) {
+    let Some(app) = APP_HANDLE.get().cloned() else {
+        return;
+    };
+    let Some(state) = APP_STATE.get().cloned() else {
+        return;
+    };
+    let arg = if arg_ptr.is_null() {
+        None
+    } else {
+        Some(unsafe { CStr::from_ptr(arg_ptr) }.to_string_lossy().into_owned())
+    };
+
+    match action_code {
+        0 => {
+            let was_visible = unsafe { seraph_mac_is_hud_visible() };
+            let _ = toggle_hud();
+            let _ = app.emit("seraph://hud-visibility", !was_visible);
+        }
+        1 => {
+            expand_to_console(&app);
+        }
+        2 => {
+            expand_to_console(&app);
+            let _ = app.emit("seraph://navigate-view", "armory");
+        }
+        3 => {
+            let Some(spec) = arg.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
+                return;
+            };
+            if !register_hotkey(&spec) {
+                eprintln!("seraph: failed registering preset hotkey {spec}");
+                return;
+            }
+            update_status_bar_hotkey(&spec);
+            tauri::async_runtime::spawn(async move {
+                let mut cfg = state.config.read().await.clone();
+                cfg.hotkey = spec;
+                if let Ok(validated) = cfg.validated() {
+                    if validated.save_to_path(&state.config_path()).is_ok() {
+                        *state.config.write().await = validated;
+                        let _ = app.emit("seraph://config-changed", ());
+                    }
+                }
+            });
+        }
+        4 => {
+            let Some(theme) = arg else {
+                return;
+            };
+            let _ = app.emit("seraph://theme-changed", theme);
+        }
+        _ => {}
+    }
+}
+
 pub fn init_macos_bridge(app: &AppHandle, state: Arc<AppState>, hotkey: &str, vocab: &VocabularyConfig) {
     let _ = APP_HANDLE.set(app.clone());
     let _ = APP_STATE.set(state);
@@ -239,17 +304,21 @@ pub fn init_macos_bridge(app: &AppHandle, state: Arc<AppState>, hotkey: &str, vo
 
     if let Some(hud_win) = app.get_webview_window("hud") {
         if let Ok(ns_win) = hud_win.ns_window() {
-            unsafe {
-                seraph_mac_prepare_hud_panel(ns_win);
+            let prepared = unsafe { seraph_mac_prepare_hud_panel(ns_win) };
+            if !prepared {
+                eprintln!("seraph: failed preparing NSPanel HUD container");
             }
         }
     }
 
-    register_hotkey(hotkey);
-    let elapsed_ms = show_hud();
-    if elapsed_ms >= 0.0 {
-        let _ = app.emit("seraph://hud-visibility", true);
+    if !register_hotkey(hotkey) {
+        eprintln!("seraph: failed registering startup hotkey {hotkey}");
     }
+    setup_status_bar(hotkey);
+    unsafe {
+        seraph_mac_show_hud_after_launch();
+    }
+    let _ = app.emit("seraph://hud-visibility", true);
 }
 
 pub fn register_hotkey(spec: &str) -> bool {
@@ -259,9 +328,32 @@ pub fn register_hotkey(spec: &str) -> bool {
     unsafe { seraph_mac_register_hotkey(c_spec.as_ptr(), on_hotkey_triggered) }
 }
 
+pub fn setup_status_bar(hotkey: &str) {
+    if let Ok(c_spec) = CString::new(hotkey) {
+        unsafe { seraph_mac_setup_status_bar(c_spec.as_ptr(), on_status_bar_action) }
+    }
+}
+
+pub fn update_status_bar_hotkey(hotkey: &str) {
+    if let Ok(c_spec) = CString::new(hotkey) {
+        unsafe { seraph_mac_update_status_bar_hotkey(c_spec.as_ptr()) }
+    }
+}
+
+pub fn hide_main_window(main_win: &tauri::Window) {
+    if let Ok(ns_win) = main_win.ns_window() {
+        unsafe {
+            seraph_mac_hide_main_window(ns_win);
+        }
+        return;
+    }
+    let _ = main_win.hide();
+}
+
 pub fn shutdown_macos_bridge() {
     unsafe {
         seraph_mac_unregister_hotkey();
+        seraph_mac_teardown_status_bar();
         seraph_mac_audio_barge_in();
     }
 }

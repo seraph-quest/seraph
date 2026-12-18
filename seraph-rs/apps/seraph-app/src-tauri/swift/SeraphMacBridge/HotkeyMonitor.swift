@@ -29,6 +29,7 @@ private func parseHotkey(_ spec: String) -> (keyCode: UInt32, modifiers: UInt32)
 
     var modifiers: UInt32 = 0
     var keyCode: UInt32? = nil
+    var isFunctionKey = false
 
     for part in parts {
         switch part {
@@ -42,6 +43,46 @@ private func parseHotkey(_ spec: String) -> (keyCode: UInt32, modifiers: UInt32)
             modifiers |= UInt32(shiftKey)
         case "space":
             keyCode = UInt32(kVK_Space)
+        case "tab":
+            keyCode = UInt32(kVK_Tab)
+        case "grave", "backquote":
+            keyCode = UInt32(kVK_ANSI_Grave)
+        case "minus":
+            keyCode = UInt32(kVK_ANSI_Minus)
+        case "equal":
+            keyCode = UInt32(kVK_ANSI_Equal)
+        case "bracketleft":
+            keyCode = UInt32(kVK_ANSI_LeftBracket)
+        case "bracketright":
+            keyCode = UInt32(kVK_ANSI_RightBracket)
+        case "semicolon":
+            keyCode = UInt32(kVK_ANSI_Semicolon)
+        case "quote":
+            keyCode = UInt32(kVK_ANSI_Quote)
+        case "slash":
+            keyCode = UInt32(kVK_ANSI_Slash)
+        case "0": keyCode = UInt32(kVK_ANSI_0)
+        case "1": keyCode = UInt32(kVK_ANSI_1)
+        case "2": keyCode = UInt32(kVK_ANSI_2)
+        case "3": keyCode = UInt32(kVK_ANSI_3)
+        case "4": keyCode = UInt32(kVK_ANSI_4)
+        case "5": keyCode = UInt32(kVK_ANSI_5)
+        case "6": keyCode = UInt32(kVK_ANSI_6)
+        case "7": keyCode = UInt32(kVK_ANSI_7)
+        case "8": keyCode = UInt32(kVK_ANSI_8)
+        case "9": keyCode = UInt32(kVK_ANSI_9)
+        case "f1": keyCode = UInt32(kVK_F1); isFunctionKey = true
+        case "f2": keyCode = UInt32(kVK_F2); isFunctionKey = true
+        case "f3": keyCode = UInt32(kVK_F3); isFunctionKey = true
+        case "f4": keyCode = UInt32(kVK_F4); isFunctionKey = true
+        case "f5": keyCode = UInt32(kVK_F5); isFunctionKey = true
+        case "f6": keyCode = UInt32(kVK_F6); isFunctionKey = true
+        case "f7": keyCode = UInt32(kVK_F7); isFunctionKey = true
+        case "f8": keyCode = UInt32(kVK_F8); isFunctionKey = true
+        case "f9": keyCode = UInt32(kVK_F9); isFunctionKey = true
+        case "f10": keyCode = UInt32(kVK_F10); isFunctionKey = true
+        case "f11": keyCode = UInt32(kVK_F11); isFunctionKey = true
+        case "f12": keyCode = UInt32(kVK_F12); isFunctionKey = true
         case "a": keyCode = UInt32(kVK_ANSI_A)
         case "b": keyCode = UInt32(kVK_ANSI_B)
         case "c": keyCode = UInt32(kVK_ANSI_C)
@@ -76,8 +117,8 @@ private func parseHotkey(_ spec: String) -> (keyCode: UInt32, modifiers: UInt32)
     guard let resolvedKey = keyCode else {
         return nil
     }
-    if modifiers == 0 {
-        modifiers = UInt32(optionKey)
+    if !isFunctionKey && modifiers == 0 {
+        return nil
     }
     return (resolvedKey, modifiers)
 }

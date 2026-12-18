@@ -1,5 +1,5 @@
 /* @seraph/pixel-ui Design Tokens
- * Bright 16-bit Fantasy RPG aesthetic ("Sunlit Kingdom" default + "Starlight Kingdom" twilight).
+ * Vibrant 16-bit Fantasy RPG aesthetic ("Sunlit Kingdom" Light + "Royal Starlight" Dark).
  * Zero external font network requests (local-first).
  */
 
@@ -23,55 +23,59 @@
   --px-space-6: 24px;
   --px-space-8: 32px;
 
-  /* Sunlit Kingdom palette (default positive bright Fantasy RPG) */
-  --px-bg-0: #eef6ff;
-  --px-bg-1: #fffdf5;
-  --px-bg-2: #f7f1df;
-  --px-hud-bg: rgba(255, 253, 248, 0.96);
-  --px-line: #d4c49e;
-  --px-line-strong: #6b4b2a;
-  --px-bevel-light: #ffffff;
-  --px-bevel-dark: #c9b282;
-  --px-ink: #241b15;
-  --px-ink-2: #4b3d31;
-  --px-ink-3: #635143;
-  --px-accent: #0369a1;
-  --px-good: #157347;
-  --px-warn: #8f4f00;
-  --px-bad: #b42318;
-  --px-gold: #855600;
-  --px-gold-fill: #f5b82e;
+  /* Sunlit Kingdom palette (warm sunlit parchment, gilded oak, spring meadow emerald, azure sky) */
+  --px-bg-0: #efe4ca;
+  --px-bg-1: #fffbf0;
+  --px-bg-2: #f6ebd1;
+  --px-hud-bg: rgba(255, 251, 240, 0.95);
+  --px-line: #cfa86a;
+  --px-line-strong: #5a3418;
+  --px-bevel-light: #fffef7;
+  --px-bevel-dark: #c9a468;
+  --px-ink: #24160d;
+  --px-ink-2: #4b311e;
+  --px-ink-3: #63442a;
+  --px-accent: #0f5f9c;
+  --px-good: #126b46;
+  --px-warn: #8c4b00;
+  --px-bad: #ad1f26;
+  --px-gold: #7a4f00;
+  --px-gold-fill: #f0b429;
   --px-sky-bright: #38bdf8;
   --px-sky-deep: #0284c7;
-  --px-emerald-bright: #34d399;
+  --px-emerald-bright: #2dd4a0;
   --px-coral-bright: #fb7185;
-  --px-shadow: rgba(59, 41, 20, 0.22);
-  --px-btn-primary-ink: #241b15;
+  --px-user-scroll: #e8f3ff;
+  --px-agent-scroll: #fff8e4;
+  --px-shadow: rgba(66, 39, 14, 0.24);
+  --px-btn-primary-ink: #24160d;
 }
 
 :root[data-theme="dark"] {
-  /* Starlight Kingdom palette (rich cobalt-sapphire twilight RPG, never gloomy grey) */
-  --px-bg-0: #162342;
-  --px-bg-1: #1f3059;
-  --px-bg-2: #283d70;
-  --px-hud-bg: rgba(31, 48, 89, 0.94);
-  --px-line: #3c568c;
-  --px-line-strong: #93c5fd;
-  --px-bevel-light: #4f6fb0;
-  --px-bevel-dark: #0e172e;
-  --px-ink: #f8fafc;
-  --px-ink-2: #d6e4ff;
-  --px-ink-3: #b4cbf5;
+  /* Royal Starlight palette (Seraph's signature royal amethyst, celestial sapphire, antique gold & emerald aurora) */
+  --px-bg-0: #1a1a2e;
+  --px-bg-1: #231e42;
+  --px-bg-2: #2e2657;
+  --px-hud-bg: rgba(30, 25, 62, 0.94);
+  --px-line: #5b4b94;
+  --px-line-strong: #f0c24b;
+  --px-bevel-light: #6d59b3;
+  --px-bevel-dark: #110e24;
+  --px-ink: #faf7ff;
+  --px-ink-2: #e2daf8;
+  --px-ink-3: #c3b6ea;
   --px-accent: #7dd3fc;
-  --px-good: #6ee7b7;
+  --px-good: #5eead4;
   --px-warn: #fde047;
   --px-bad: #fda4af;
   --px-gold: #fcd34d;
-  --px-gold-fill: #fbbf24;
+  --px-gold-fill: #e2b714;
   --px-sky-bright: #38bdf8;
   --px-sky-deep: #0ea5e9;
-  --px-emerald-bright: #34d399;
+  --px-emerald-bright: #2dd4a0;
   --px-coral-bright: #fb7185;
-  --px-shadow: rgba(9, 14, 32, 0.45);
-  --px-btn-primary-ink: #162342;
+  --px-user-scroll: #3b2568;
+  --px-agent-scroll: #25204a;
+  --px-shadow: rgba(8, 6, 22, 0.52);
+  --px-btn-primary-ink: #1a1a2e;
 }

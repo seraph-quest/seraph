@@ -25,7 +25,7 @@ export const VILLAGE_PALETTES: Readonly<Record<VillageTimeOfDay, VillagePalette>
     pathEdge: "#c49658",
     pathHi: "#f3dca8",
     cobbleBase: "#c9c0b1",
-    cobbleLight: "#e5dfd3",
+    cobbleLight: "#fbf0d7",
     cobbleDark: "#8f8578",
     waterDeep: "#2579b8",
     waterMid: "#3da6dc",
@@ -47,6 +47,7 @@ export const VILLAGE_PALETTES: Readonly<Record<VillageTimeOfDay, VillagePalette>
     robeDark: "#203d7d",
     robeMid: "#3868bf",
     robeLight: "#79b8ff",
+    eyeGlow: "#72f25e",
   }),
 
   [VillageTimeOfDay.Dawn]: makePalette(VillageTimeOfDay.Dawn, {
@@ -60,7 +61,7 @@ export const VILLAGE_PALETTES: Readonly<Record<VillageTimeOfDay, VillagePalette>
     pathEdge: "#bd8968",
     pathHi: "#f6d4af",
     cobbleBase: "#cbbcb8",
-    cobbleLight: "#e8dad4",
+    cobbleLight: "#ffeede",
     cobbleDark: "#8e7f84",
     waterDeep: "#3b6fa8",
     waterMid: "#629fd1",
@@ -82,6 +83,7 @@ export const VILLAGE_PALETTES: Readonly<Record<VillageTimeOfDay, VillagePalette>
     robeDark: "#2b3d80",
     robeMid: "#4b6fc4",
     robeLight: "#90c1ff",
+    eyeGlow: "#85ff6e",
   }),
 
   [VillageTimeOfDay.Dusk]: makePalette(VillageTimeOfDay.Dusk, {
@@ -95,7 +97,7 @@ export const VILLAGE_PALETTES: Readonly<Record<VillageTimeOfDay, VillagePalette>
     pathEdge: "#9c6b4d",
     pathHi: "#e0b384",
     cobbleBase: "#a8979c",
-    cobbleLight: "#ccbbc0",
+    cobbleLight: "#f2dac4",
     cobbleDark: "#6e616e",
     waterDeep: "#2b4f82",
     waterMid: "#4979b0",
@@ -117,6 +119,7 @@ export const VILLAGE_PALETTES: Readonly<Record<VillageTimeOfDay, VillagePalette>
     robeDark: "#26336e",
     robeMid: "#4262b0",
     robeLight: "#82b4f5",
+    eyeGlow: "#7df566",
   }),
 
   [VillageTimeOfDay.Starlight]: makePalette(VillageTimeOfDay.Starlight, {
@@ -130,7 +133,7 @@ export const VILLAGE_PALETTES: Readonly<Record<VillageTimeOfDay, VillagePalette>
     pathEdge: "#4e465c",
     pathHi: "#94889e",
     cobbleBase: "#666785",
-    cobbleLight: "#8e90b3",
+    cobbleLight: "#d6d4ea",
     cobbleDark: "#42435e",
     waterDeep: "#1c2c5e",
     waterMid: "#2f5394",
@@ -152,6 +155,7 @@ export const VILLAGE_PALETTES: Readonly<Record<VillageTimeOfDay, VillagePalette>
     robeDark: "#22347a",
     robeMid: "#4273cc",
     robeLight: "#9ad1ff",
+    eyeGlow: "#8fff78",
   }),
 };
 

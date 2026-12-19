@@ -4,6 +4,7 @@ export { VILLAGE_MAP, VILLAGE_LANDMARKS, getTileAt, isTileWalkable, getLandmarkB
 export {
   nextPrng,
   findTilePath,
+  findNearestWalkableTile,
   preferredLandmarkForState,
   createInitialAgentState,
   stepVillageAgent,

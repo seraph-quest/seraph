@@ -22,6 +22,8 @@ import iconReportsPng from "./pixel/icon-reports.png";
 import iconSettingsPng from "./pixel/icon-settings.png";
 import bannerSunlitPng from "./pixel/banner-sunlit.png";
 import bannerStarlightPng from "./pixel/banner-starlight.png";
+import villageGladeSunlitPng from "./pixel/village-glade-sunlit.png";
+import villageGladeStarlightPng from "./pixel/village-glade-starlight.png";
 
 export const PIXEL_SPRITES = {
   idle: seraphIdlePng,
@@ -62,4 +64,9 @@ export const PIXEL_NAV_ICONS = {
 export const PIXEL_BANNERS = {
   sunlit: bannerSunlitPng,
   starlight: bannerStarlightPng,
+} as const;
+
+export const PIXEL_VILLAGE_BACKDROPS = {
+  sunlit: villageGladeSunlitPng,
+  starlight: villageGladeStarlightPng,
 } as const;

@@ -49,6 +49,10 @@
   --px-agent-scroll: #fff8e4;
   --px-shadow: rgba(66, 39, 14, 0.24);
   --px-btn-primary-ink: #24160d;
+  --px-glass-bg: rgba(255, 251, 240, 0.89);
+  --px-glass-recessed: rgba(246, 235, 209, 0.82);
+  --px-glass-topbar: rgba(255, 251, 240, 0.88);
+  --px-world-scrim: rgba(42, 30, 14, 0.34);
 }
 
 :root[data-theme="dark"] {
@@ -78,4 +82,8 @@
   --px-agent-scroll: #25204a;
   --px-shadow: rgba(8, 6, 22, 0.52);
   --px-btn-primary-ink: #1a1a2e;
+  --px-glass-bg: rgba(28, 24, 56, 0.88);
+  --px-glass-recessed: rgba(20, 16, 44, 0.8);
+  --px-glass-topbar: rgba(24, 20, 50, 0.88);
+  --px-world-scrim: rgba(12, 10, 28, 0.42);
 }

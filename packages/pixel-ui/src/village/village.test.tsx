@@ -3,9 +3,11 @@ import { describe, expect, it, vi } from "vitest";
 import { CompanionState, ThemeMode } from "../types";
 import {
   createInitialAgentState,
+  findNearestWalkableTile,
   findTilePath,
   getTileAt,
   isTileWalkable,
+  preferredLandmarkForState,
   renderVillageFrame,
   resolveVillageTimeOfDay,
   SeraphVillageCanvas,
@@ -17,6 +19,7 @@ import {
   VILLAGE_PALETTES,
   VILLAGE_ROWS,
   VILLAGE_WIDTH,
+  VillageActivityKind,
   VillageLandmarkId,
   VillageTimeOfDay,
   type PixelRenderSurface,
@@ -72,11 +75,11 @@ describe("GBA Living RPG Village", () => {
     expect(resolveVillageTimeOfDay(ThemeMode.Night, 12, true, VillageTimeOfDay.Dawn)).toBe(VillageTimeOfDay.Dawn);
   });
 
-  it("defines a 16x10 map where all 5 landmarks have walkable, mutually reachable approaches", () => {
-    expect(VILLAGE_ROWS).toBe(10);
+  it("defines a 16x9 Fantasy D map where all 5 landmarks have walkable, mutually reachable approaches", () => {
+    expect(VILLAGE_ROWS).toBe(9);
     expect(VILLAGE_COLS).toBe(16);
     expect(VILLAGE_WIDTH).toBe(256);
-    expect(VILLAGE_HEIGHT).toBe(160);
+    expect(VILLAGE_HEIGHT).toBe(144);
     expect(VILLAGE_MAP).toHaveLength(VILLAGE_ROWS);
     for (const row of VILLAGE_MAP) {
       expect(row).toHaveLength(VILLAGE_COLS);
@@ -96,6 +99,47 @@ describe("GBA Living RPG Village", () => {
     expect(findTilePath({ col: 0, row: 0 }, VILLAGE_LANDMARKS[0].approach)).toEqual([]);
     expect(getTileAt(Number.NaN, 0)).toBeNull();
     expect(getTileAt(1.5, 1)).toBeNull();
+    expect(findNearestWalkableTile(7, 4)).toEqual({ col: 7, row: 3 });
+    expect(findNearestWalkableTile(0, 0)).toBeNull();
+  });
+
+  it("maps all 5 real-state activities to their Fantasy D landmarks and honors strollGoal only when idle", () => {
+    expect(preferredLandmarkForState(CompanionState.Alert, 0, VillageActivityKind.ToolForge)).toBe(
+      VillageLandmarkId.GuildBoard,
+    );
+    expect(preferredLandmarkForState(CompanionState.Idle, 1, VillageActivityKind.CoachHearth)).toBe(
+      VillageLandmarkId.GuildBoard,
+    );
+    expect(preferredLandmarkForState(CompanionState.Thinking, 0, VillageActivityKind.ToolForge)).toBe(
+      VillageLandmarkId.ForgeArmory,
+    );
+    expect(preferredLandmarkForState(CompanionState.Idle, 0, VillageActivityKind.MemoryArchive)).toBe(
+      VillageLandmarkId.ArcaneLibrary,
+    );
+    expect(preferredLandmarkForState(CompanionState.Listening, 0, VillageActivityKind.CoachHearth)).toBe(
+      VillageLandmarkId.SanctumFountain,
+    );
+    expect(preferredLandmarkForState(CompanionState.Idle, 0, VillageActivityKind.CoachHearth)).toBe(
+      VillageLandmarkId.CampfireHearth,
+    );
+    expect(preferredLandmarkForState(CompanionState.Idle, 0, VillageActivityKind.None)).toBeNull();
+
+    const start = createInitialAgentState(77);
+    const strolling = stepVillageAgent(start, CompanionState.Idle, 0, VillageActivityKind.None, {
+      col: 12,
+      row: 7,
+    });
+    expect(strolling.moving).toBe(true);
+    expect(strolling.path[strolling.path.length - 1]).toEqual({ col: 12, row: 7 });
+
+    const preempted = stepVillageAgent(
+      strolling,
+      CompanionState.Idle,
+      0,
+      VillageActivityKind.ToolForge,
+      { col: 12, row: 7 },
+    );
+    expect(preempted.targetLandmark).toBe(VillageLandmarkId.ForgeArmory);
   });
 
   it("steps Seraph deterministically toward state landmarks and wanders when Idle", () => {
@@ -139,7 +183,7 @@ describe("GBA Living RPG Village", () => {
           pendingApprovals: state === CompanionState.Alert ? 1 : 0,
           rms: 0.4,
         });
-        expect(mock.drawCount()).toBeGreaterThan(200);
+        expect(mock.drawCount()).toBeGreaterThan(150);
         expect(mock.hasNaN()).toBe(false);
         expect(mock.surface.imageSmoothingEnabled).toBe(false);
       }
@@ -161,9 +205,26 @@ describe("GBA Living RPG Village", () => {
         />,
       );
       expect(screen.getByTestId("seraph-village-world")).toHaveAttribute("data-time-of-day", "day");
+      const sunlitSrc = screen.getByTestId("seraph-village-backdrop").getAttribute("src");
+      expect(sunlitSrc).toBeTruthy();
       const buttons = screen.getAllByRole("button");
       expect(buttons).toHaveLength(5);
       expect(setIntervalSpy).toHaveBeenCalledTimes(1);
+
+      fireEvent.mouseEnter(screen.getByRole("button", { name: /Arcane Library/i }));
+      expect(screen.getByText(/Arcane Library · Open Memory/i)).toBeInTheDocument();
+
+      rerender(
+        <SeraphVillageCanvas
+          state={CompanionState.Idle}
+          theme={ThemeMode.Night}
+          timeOfDayOverride={VillageTimeOfDay.Starlight}
+          onSelectLandmark={onSelect}
+        />,
+      );
+      const starlightSrc = screen.getByTestId("seraph-village-backdrop").getAttribute("src");
+      expect(starlightSrc).toBeTruthy();
+      expect(starlightSrc).not.toBe(sunlitSrc);
 
       fireEvent.click(screen.getByRole("button", { name: /Arcane Library/i }));
       expect(onSelect).toHaveBeenCalledWith(
@@ -375,5 +436,46 @@ describe("GBA Living RPG Village", () => {
     expect(agent.moving).toBe(false);
     expect(agent.pxX).toBe(originX);
     expect(agent.pxY).toBe(originY);
+  });
+
+  it("ignores click-to-stroll when paused and updates caption immediately when active", () => {
+    const { rerender } = render(
+      <SeraphVillageCanvas
+        state={CompanionState.Idle}
+        theme={ThemeMode.Paper}
+        paused
+        allowClickToStroll
+        timeOfDayOverride={VillageTimeOfDay.Day}
+        onSelectLandmark={vi.fn()}
+      />,
+    );
+    const stageBox = screen.getByTestId("seraph-village-world").querySelector(".px-world-stage-box") as HTMLElement;
+    vi.spyOn(stageBox, "getBoundingClientRect").mockReturnValue({
+      x: 0,
+      y: 0,
+      left: 0,
+      top: 0,
+      right: 256,
+      bottom: 144,
+      width: 256,
+      height: 144,
+      toJSON: () => ({}),
+    });
+
+    fireEvent.click(stageBox, { clientX: 200, clientY: 120 });
+    expect(screen.getByTestId("seraph-village-caption")).not.toHaveTextContent("Strolling across the glade");
+
+    rerender(
+      <SeraphVillageCanvas
+        state={CompanionState.Idle}
+        theme={ThemeMode.Paper}
+        paused={false}
+        allowClickToStroll
+        timeOfDayOverride={VillageTimeOfDay.Day}
+        onSelectLandmark={vi.fn()}
+      />,
+    );
+    fireEvent.click(stageBox, { clientX: 200, clientY: 120 });
+    expect(screen.getByTestId("seraph-village-caption")).toHaveTextContent("Strolling across the glade");
   });
 });

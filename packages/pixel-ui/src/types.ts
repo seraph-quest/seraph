@@ -157,9 +157,16 @@ export interface PixelMessage {
   timestamp: number;
   sessionId?: string | null;
   toolCard?: ToolStreamCard;
+  toolName?: string;
   approvalId?: string;
   riskLevel?: string;
   requiredPermissions?: string[];
+  question?: string;
+  reason?: string | null;
+  options?: string[];
+  turnId?: string | null;
+  step?: number;
+  category?: string;
   code?: string;
   recoveryAction?: string;
   settingsSection?: string;

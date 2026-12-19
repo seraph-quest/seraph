@@ -642,3 +642,570 @@ async def test_ws_voice_drops_inflight_pretool_audio_and_normalizes_nan_speed(co
     assert all(s == 1.0 for s in seen_speeds)
 
 
+async def test_ws_voice_client_msg_id_echo_and_dedup(coach_owners, monkeypatch, tmp_path):
+    from src.api import voice as voice_api
+
+    monkeypatch.setattr(settings, "workspace_dir", str(tmp_path))
+    monkeypatch.setattr(settings, "operator_auth_secret", "fixture-only")
+    monkeypatch.setattr(settings, "operator_auth_allowed_hosts", _HOST)
+    monkeypatch.setattr(settings, "operator_auth_allowed_origins", _ORIGIN)
+    monkeypatch.setattr(settings, "operator_auth_revocation_poll_seconds", 60.0)
+
+    transport = ASGITransport(app=serving_app(), client=_TAILNET_PEER)
+    async with AsyncClient(
+        transport=transport,
+        base_url=_ORIGIN,
+        headers={"origin": _ORIGIN},
+        cookies={settings.operator_auth_cookie_name: "coach-test-token-0"},
+    ) as cockpit:
+        pair = (await cockpit.post("/api/nodes/pairings/coach-phone", json={"label": "Dedup iPhone"})).json()
+
+    valid_headers = {
+        "host": _HOST,
+        "x-seraph-coach-pairing": pair["pairing_id"],
+        "authorization": f"Bearer {pair['credential']}",
+    }
+
+    captured_message_ids: list[str] = []
+
+    async def fake_enter_chat_route():
+        return {"loop": "legacy"}, "legacy", False
+
+    async def fake_stream_direct_local_chat(text, *_args, **_kwargs):
+        yield f"Echo: {text}"
+
+    async def fake_profile():
+        return type("P", (), {"onboarding_completed": True})()
+
+    orig_reserve = voice_api.session_manager.reserve_ingress_message
+
+    async def spy_reserve(session_id, content, *, message_id, metadata_json, attachment_refs=None):
+        captured_message_ids.append(message_id)
+        return await orig_reserve(
+            session_id,
+            content,
+            message_id=message_id,
+            metadata_json=metadata_json,
+            attachment_refs=attachment_refs,
+        )
+
+    monkeypatch.setattr(voice_api, "enter_chat_route", fake_enter_chat_route)
+    monkeypatch.setattr(voice_api, "should_use_direct_local_chat", lambda *_a, **_k: True)
+    monkeypatch.setattr(voice_api, "stream_direct_local_chat", fake_stream_direct_local_chat)
+    monkeypatch.setattr(voice_api, "get_or_create_profile", fake_profile)
+    monkeypatch.setattr(voice_api.session_manager, "reserve_ingress_message", spy_reserve)
+
+    ws = _FakeWebSocket(path="/ws/voice", headers=valid_headers)
+    server_task = asyncio.create_task(voice_api.websocket_voice(ws))
+    try:
+        # Turn 1 with client_msg_id.
+        await ws.inbound.put(json.dumps({
+            "type": "voice.turn",
+            "text": "Ping",
+            "client_msg_id": "cid-42",
+            "speak": False,
+        }))
+        frames1: list[dict] = []
+        while True:
+            frame = await asyncio.wait_for(ws.outbound.get(), timeout=3.0)
+            frames1.append(frame)
+            if frame.get("type") == "voice.status" and frame.get("state") == "idle":
+                break
+        session_id = next(f["session_id"] for f in frames1 if f.get("type") == "voice.final")
+
+        # Turn 2 replays the exact same client_msg_id in the same session.
+        await ws.inbound.put(json.dumps({
+            "type": "voice.turn",
+            "text": "Ping",
+            "session_id": session_id,
+            "client_msg_id": "cid-42",
+            "speak": False,
+        }))
+        frames2: list[dict] = []
+        while True:
+            frame = await asyncio.wait_for(ws.outbound.get(), timeout=3.0)
+            frames2.append(frame)
+            if frame.get("type") == "voice.status" and frame.get("state") == "idle":
+                break
+    finally:
+        await ws.inbound.put(WebSocketDisconnect(code=1000))
+        await asyncio.wait_for(server_task, timeout=2.0)
+
+    assert any(f.get("type") == "voice.transcript" and f.get("client_msg_id") == "cid-42" for f in frames1)
+    assert any(f.get("type") == "voice.final" and f.get("client_msg_id") == "cid-42" for f in frames1)
+    assert any(f.get("type") == "voice.error" and f.get("code") == "chat_message_duplicate" for f in frames2)
+    assert len(captured_message_ids) == 2
+    assert captured_message_ids[0] == captured_message_ids[1]
+
+
+async def test_ws_voice_emits_scrubbed_tool_call_and_result_frames(coach_owners, monkeypatch, tmp_path):
+    from smolagents import ActionStep, FinalAnswerStep, ToolCall
+    from src.api import voice as voice_api
+    from src.api import ws as ws_api
+
+    monkeypatch.setattr(settings, "workspace_dir", str(tmp_path))
+    monkeypatch.setattr(settings, "operator_auth_secret", "fixture-only")
+    monkeypatch.setattr(settings, "operator_auth_allowed_hosts", _HOST)
+    monkeypatch.setattr(settings, "operator_auth_allowed_origins", _ORIGIN)
+    monkeypatch.setattr(settings, "operator_auth_revocation_poll_seconds", 60.0)
+
+    transport = ASGITransport(app=serving_app(), client=_TAILNET_PEER)
+    async with AsyncClient(
+        transport=transport,
+        base_url=_ORIGIN,
+        headers={"origin": _ORIGIN},
+        cookies={settings.operator_auth_cookie_name: "coach-test-token-0"},
+    ) as cockpit:
+        pair = (await cockpit.post("/api/nodes/pairings/coach-phone", json={"label": "Tool iPhone"})).json()
+
+    valid_headers = {
+        "host": _HOST,
+        "x-seraph-coach-pairing": pair["pairing_id"],
+        "authorization": f"Bearer {pair['credential']}",
+    }
+
+    secret_token = "sk-fixture-secret-value-1234567890"
+
+    async def fake_redact(text, *, fail_closed=False):
+        return text.replace(secret_token, "[REDACTED]")
+
+    class _FakeAgent:
+        def run(self, _message: str, stream: bool = True):
+            yield ToolCall(name="read_file", arguments={"path": f"/tmp/{secret_token}.txt"}, id="tc-1")
+            step = ActionStep(step_number=1, timing=type("T", (), {"start_time": 0.0, "end_time": 0.1})())
+            step.tool_calls = [ToolCall(name="read_file", arguments={}, id="tc-1")]
+            step.observations = f"Read token {secret_token} cleanly."
+            step.is_final_answer = False
+            yield step
+            yield FinalAnswerStep("Done reading.")
+
+    async def fake_enter_chat_route():
+        return {"loop": "legacy"}, "legacy", False
+
+    async def fake_build_agent(*_args, **_kwargs):
+        return _FakeAgent(), False, set()
+
+    async def fake_profile():
+        return type("P", (), {"onboarding_completed": True})()
+
+    monkeypatch.setattr(voice_api, "enter_chat_route", fake_enter_chat_route)
+    monkeypatch.setattr(voice_api, "should_use_direct_local_chat", lambda *_a, **_k: False)
+    monkeypatch.setattr(ws_api, "_build_agent", fake_build_agent)
+    monkeypatch.setattr(voice_api, "get_or_create_profile", fake_profile)
+    monkeypatch.setattr(voice_api, "redact_secrets_in_text", fake_redact)
+
+    ws = _FakeWebSocket(path="/ws/voice", headers=valid_headers)
+    server_task = asyncio.create_task(voice_api.websocket_voice(ws))
+    frames: list[dict] = []
+    try:
+        await ws.inbound.put(json.dumps({"type": "voice.turn", "text": "Read it", "speak": False}))
+        while True:
+            frame = await asyncio.wait_for(ws.outbound.get(), timeout=3.0)
+            frames.append(frame)
+            if frame.get("type") == "voice.status" and frame.get("state") == "idle":
+                break
+    finally:
+        await ws.inbound.put(WebSocketDisconnect(code=1000))
+        await asyncio.wait_for(server_task, timeout=2.0)
+
+    types = [f.get("type") for f in frames]
+    assert "voice.tool_call" in types
+    assert "voice.tool_result" in types
+    assert types.index("voice.tool_call") < types.index("voice.tool_result") < types.index("voice.final")
+
+    tc = next(f for f in frames if f.get("type") == "voice.tool_call")
+    tr = next(f for f in frames if f.get("type") == "voice.tool_result")
+    assert tc["tool_name"] == "read_file"
+    assert secret_token not in tc["summary"]
+    assert "[REDACTED]" in tc["summary"]
+    assert tr["tool_name"] == "read_file"
+    assert secret_token not in tr["content"]
+    assert "[REDACTED]" in tr["content"]
+
+
+async def test_ws_voice_handles_approval_and_clarification_required(coach_owners, monkeypatch, tmp_path):
+    from src.agent.exceptions import ClarificationRequired
+    from src.api import voice as voice_api
+    from src.api import ws as ws_api
+    from src.approval.exceptions import ApprovalRequired
+
+    monkeypatch.setattr(settings, "workspace_dir", str(tmp_path))
+    monkeypatch.setattr(settings, "operator_auth_secret", "fixture-only")
+    monkeypatch.setattr(settings, "operator_auth_allowed_hosts", _HOST)
+    monkeypatch.setattr(settings, "operator_auth_allowed_origins", _ORIGIN)
+    monkeypatch.setattr(settings, "operator_auth_revocation_poll_seconds", 60.0)
+
+    transport = ASGITransport(app=serving_app(), client=_TAILNET_PEER)
+    async with AsyncClient(
+        transport=transport,
+        base_url=_ORIGIN,
+        headers={"origin": _ORIGIN},
+        cookies={settings.operator_auth_cookie_name: "coach-test-token-0"},
+    ) as cockpit:
+        pair = (await cockpit.post("/api/nodes/pairings/coach-phone", json={"label": "Approval iPhone"})).json()
+
+    valid_headers = {
+        "host": _HOST,
+        "x-seraph-coach-pairing": pair["pairing_id"],
+        "authorization": f"Bearer {pair['credential']}",
+    }
+
+    merged_details: list[tuple[str, dict]] = []
+    audit_events: list[str] = []
+
+    async def fake_merge_details(approval_id, details):
+        merged_details.append((approval_id, details))
+
+    async def fake_get_approval(_approval_id):
+        return None
+
+    async def fake_log_event(**kwargs):
+        audit_events.append(kwargs["event_type"])
+
+    async def fake_enter_chat_route():
+        return {"loop": "legacy"}, "legacy", False
+
+    async def fake_profile():
+        return type("P", (), {"onboarding_completed": True})()
+
+    next_exc: list[Exception] = []
+
+    class _RaisingAgent:
+        def run(self, _message: str, stream: bool = True):
+            raise next_exc[0]
+            yield  # pragma: no cover
+
+    async def fake_build_agent(*_args, **_kwargs):
+        return _RaisingAgent(), False, set()
+
+    monkeypatch.setattr(voice_api, "enter_chat_route", fake_enter_chat_route)
+    monkeypatch.setattr(voice_api, "should_use_direct_local_chat", lambda *_a, **_k: False)
+    monkeypatch.setattr(ws_api, "_build_agent", fake_build_agent)
+    monkeypatch.setattr(voice_api, "get_or_create_profile", fake_profile)
+    monkeypatch.setattr(voice_api.approval_repository, "merge_details", fake_merge_details)
+    monkeypatch.setattr(voice_api.approval_repository, "get", fake_get_approval)
+    monkeypatch.setattr(voice_api.audit_repository, "log_event", fake_log_event)
+
+    ws = _FakeWebSocket(path="/ws/voice", headers=valid_headers)
+    server_task = asyncio.create_task(voice_api.websocket_voice(ws))
+    try:
+        next_exc[:] = [
+            ApprovalRequired(
+                approval_id="apr-voice-1",
+                session_id="sess-apr",
+                tool_name="shell_execute",
+                risk_level="high",
+                summary="Run cleanup script",
+            )
+        ]
+        await ws.inbound.put(json.dumps({"type": "voice.turn", "text": "Clean temp", "speak": False}))
+        apr_frames: list[dict] = []
+        while True:
+            frame = await asyncio.wait_for(ws.outbound.get(), timeout=3.0)
+            apr_frames.append(frame)
+            if frame.get("type") == "voice.status" and frame.get("state") == "idle":
+                break
+
+        next_exc[:] = [
+            ClarificationRequired(
+                question="Which environment?",
+                reason="Both dev and prod exist.",
+                options=["dev", "prod"],
+            )
+        ]
+        await ws.inbound.put(json.dumps({"type": "voice.turn", "text": "Deploy it", "speak": False}))
+        clr_frames: list[dict] = []
+        while True:
+            frame = await asyncio.wait_for(ws.outbound.get(), timeout=3.0)
+            clr_frames.append(frame)
+            if frame.get("type") == "voice.status" and frame.get("state") == "idle":
+                break
+    finally:
+        await ws.inbound.put(WebSocketDisconnect(code=1000))
+        await asyncio.wait_for(server_task, timeout=2.0)
+
+    apr = next(f for f in apr_frames if f.get("type") == "voice.approval_requested")
+    assert apr["approval_id"] == "apr-voice-1"
+    assert apr["tool_name"] == "shell_execute"
+    assert merged_details == [("apr-voice-1", {"resume_message": "Clean temp"})]
+
+    clr = next(f for f in clr_frames if f.get("type") == "voice.clarification_requested")
+    assert clr["question"] == "Which environment?"
+    assert clr["options"] == ["dev", "prod"]
+    assert "approval_requested" in audit_events
+    assert "clarification_requested" in audit_events
+
+
+async def test_ws_voice_proactive_operator_only_and_cleans_up_on_disconnect(coach_owners, monkeypatch, tmp_path):
+    from src.api import voice as voice_api
+    from src.models.schemas import WSResponse
+    from src.scheduler.connection_manager import ws_manager
+
+    monkeypatch.setattr(settings, "workspace_dir", str(tmp_path))
+    monkeypatch.setattr(settings, "operator_auth_secret", "fixture-only")
+    monkeypatch.setattr(settings, "operator_auth_allowed_hosts", _HOST)
+    monkeypatch.setattr(settings, "operator_auth_allowed_origins", _ORIGIN)
+    monkeypatch.setattr(settings, "operator_auth_revocation_poll_seconds", 60.0)
+
+    transport = ASGITransport(app=serving_app(), client=_TAILNET_PEER)
+    async with AsyncClient(
+        transport=transport,
+        base_url=_ORIGIN,
+        headers={"origin": _ORIGIN},
+        cookies={settings.operator_auth_cookie_name: "coach-test-token-0"},
+    ) as cockpit:
+        pair = (await cockpit.post("/api/nodes/pairings/coach-phone", json={"label": "NoProactive iPhone"})).json()
+
+    baseline = ws_manager.active_count
+
+    op_ws = _FakeWebSocket(
+        path="/ws/voice",
+        headers={"host": _HOST, "origin": _ORIGIN},
+        cookies={settings.operator_auth_cookie_name: "coach-test-token-0"},
+    )
+    phone_ws = _FakeWebSocket(
+        path="/ws/voice",
+        headers={
+            "host": _HOST,
+            "x-seraph-coach-pairing": pair["pairing_id"],
+            "authorization": f"Bearer {pair['credential']}",
+        },
+    )
+
+    op_task = asyncio.create_task(voice_api.websocket_voice(op_ws))
+    phone_task = asyncio.create_task(voice_api.websocket_voice(phone_ws))
+    try:
+        # Synchronize via ping/pong (zero sleeps).
+        await op_ws.inbound.put(json.dumps({"type": "voice.ping"}))
+        await phone_ws.inbound.put(json.dumps({"type": "voice.ping"}))
+        assert (await asyncio.wait_for(op_ws.outbound.get(), timeout=3.0))["type"] == "voice.pong"
+        assert (await asyncio.wait_for(phone_ws.outbound.get(), timeout=3.0))["type"] == "voice.pong"
+
+        # Operator registers in ws_manager; paired CoachPhoneOperator must NOT.
+        assert ws_manager.active_count == baseline + 1
+
+        secret = "sk-proactive-secret-abcdef123456"
+
+        async def fake_redact(text, *, fail_closed=False):
+            return text.replace(secret, "[REDACTED]")
+
+        monkeypatch.setattr(voice_api, "redact_secrets_in_text", fake_redact)
+
+        await ws_manager.broadcast(
+            WSResponse(
+                type="proactive",
+                content=f"Check-in time! token={secret}",
+                intervention_type="coach_checkin",
+            )
+        )
+        proactive_frame = await asyncio.wait_for(op_ws.outbound.get(), timeout=3.0)
+        assert proactive_frame["type"] == "voice.proactive"
+        assert proactive_frame["category"] == "coach_checkin"
+        assert secret not in proactive_frame["content"]
+        assert "[REDACTED]" in proactive_frame["content"]
+        assert phone_ws.outbound.empty()
+    finally:
+        await op_ws.inbound.put(WebSocketDisconnect(code=1000))
+        await phone_ws.inbound.put(WebSocketDisconnect(code=1000))
+        await asyncio.wait_for(op_task, timeout=2.0)
+        await asyncio.wait_for(phone_task, timeout=2.0)
+
+    assert ws_manager.active_count == baseline
+
+
+async def test_ws_voice_ignores_stale_barge_in_and_preserves_final_on_tts_error(coach_owners, monkeypatch, tmp_path):
+    from src.api import voice as voice_api
+    from src.voice import client as voice_client_mod
+
+    monkeypatch.setattr(settings, "workspace_dir", str(tmp_path))
+    monkeypatch.setattr(settings, "operator_auth_secret", "fixture-only")
+    monkeypatch.setattr(settings, "operator_auth_allowed_hosts", _HOST)
+    monkeypatch.setattr(settings, "operator_auth_allowed_origins", _ORIGIN)
+    monkeypatch.setattr(settings, "operator_auth_revocation_poll_seconds", 60.0)
+
+    transport = ASGITransport(app=serving_app(), client=_TAILNET_PEER)
+    async with AsyncClient(
+        transport=transport,
+        base_url=_ORIGIN,
+        headers={"origin": _ORIGIN},
+        cookies={settings.operator_auth_cookie_name: "coach-test-token-0"},
+    ) as cockpit:
+        pair = (await cockpit.post("/api/nodes/pairings/coach-phone", json={"label": "Fence iPhone"})).json()
+
+    valid_headers = {
+        "host": _HOST,
+        "x-seraph-coach-pairing": pair["pairing_id"],
+        "authorization": f"Bearer {pair['credential']}",
+    }
+
+    release_stream = asyncio.Event()
+
+    async def fake_enter_chat_route():
+        return {"loop": "legacy"}, "legacy", False
+
+    async def fake_stream_direct_local_chat(*_args, **_kwargs):
+        yield "Wait for turn fence check."
+        await release_stream.wait()
+
+    async def fake_profile():
+        return type("P", (), {"onboarding_completed": True})()
+
+    async def failing_synthesize(*_args, **_kwargs):
+        raise voice_client_mod.VoiceServiceError(status_code=503, code="tts_down", message="Kokoro offline")
+
+    monkeypatch.setattr(voice_api, "enter_chat_route", fake_enter_chat_route)
+    monkeypatch.setattr(voice_api, "should_use_direct_local_chat", lambda *_a, **_k: True)
+    monkeypatch.setattr(voice_api, "stream_direct_local_chat", fake_stream_direct_local_chat)
+    monkeypatch.setattr(voice_api, "get_or_create_profile", fake_profile)
+    monkeypatch.setattr(voice_client_mod.voice_service_client, "synthesize", failing_synthesize)
+
+    ws = _FakeWebSocket(path="/ws/voice", headers=valid_headers)
+    server_task = asyncio.create_task(voice_api.websocket_voice(ws))
+    frames: list[dict] = []
+    try:
+        await ws.inbound.put(json.dumps({"type": "voice.turn", "text": "Fence test", "speak": True}))
+        # Wait until the turn is actively streaming (status=thinking), then send a stale turn_id barge_in.
+        while True:
+            frame = await asyncio.wait_for(ws.outbound.get(), timeout=3.0)
+            frames.append(frame)
+            if frame.get("type") == "voice.status" and frame.get("state") == "thinking":
+                break
+
+        await ws.inbound.put(json.dumps({"type": "voice.barge_in", "turn_id": "stale-turn-999"}))
+        await ws.inbound.put(json.dumps({"type": "voice.ping"}))
+        while True:
+            frame = await asyncio.wait_for(ws.outbound.get(), timeout=3.0)
+            frames.append(frame)
+            if frame.get("type") == "voice.pong":
+                break
+
+        release_stream.set()
+        while True:
+            frame = await asyncio.wait_for(ws.outbound.get(), timeout=3.0)
+            frames.append(frame)
+            if frame.get("type") == "voice.status" and frame.get("state") == "idle":
+                break
+    finally:
+        release_stream.set()
+        await ws.inbound.put(WebSocketDisconnect(code=1000))
+        await asyncio.wait_for(server_task, timeout=2.0)
+
+    assert not any(f.get("type") == "voice.interrupted" for f in frames)
+    assert any(f.get("type") == "voice.tts_error" and f.get("code") == "tts_down" for f in frames)
+    assert any(f.get("type") == "voice.final" and f.get("content") == "Wait for turn fence check." for f in frames)
+
+
+async def test_ws_voice_review_hardening_scrubs_approval_filters_non_proactive_and_rejects_long_id(
+    coach_owners, monkeypatch, tmp_path
+):
+    from src.api import voice as voice_api
+    from src.api import ws as ws_api
+    from src.approval.exceptions import ApprovalRequired
+    from src.models.schemas import WSResponse
+    from src.scheduler.connection_manager import ws_manager
+
+    monkeypatch.setattr(settings, "workspace_dir", str(tmp_path))
+    monkeypatch.setattr(settings, "operator_auth_secret", "fixture-only")
+    monkeypatch.setattr(settings, "operator_auth_allowed_hosts", _HOST)
+    monkeypatch.setattr(settings, "operator_auth_allowed_origins", _ORIGIN)
+    monkeypatch.setattr(settings, "operator_auth_revocation_poll_seconds", 60.0)
+
+    secret = "sk-vault-secret-approval-987654"
+    merged: list[dict] = []
+    audit_summaries: list[str] = []
+
+    async def fake_redact(text, *, fail_closed=False):
+        assert fail_closed is True
+        return text.replace(secret, "[REDACTED]")
+
+    async def fake_merge_details(_approval_id, details):
+        merged.append(details)
+
+    async def fake_get_approval(_approval_id):
+        return None
+
+    async def fake_log_event(**kwargs):
+        if kwargs.get("event_type") == "approval_requested":
+            audit_summaries.append(kwargs["summary"])
+
+    async def fake_enter_chat_route():
+        return {"loop": "legacy"}, "legacy", False
+
+    async def fake_profile():
+        return type("P", (), {"onboarding_completed": True})()
+
+    class _AprAgent:
+        def run(self, _message: str, stream: bool = True):
+            raise ApprovalRequired(
+                approval_id="apr-scrub-1",
+                session_id="sess-scrub",
+                tool_name="shell_execute",
+                risk_level="high",
+                summary=f"Run with {secret}",
+            )
+            yield  # pragma: no cover
+
+    async def fake_build_agent(*_args, **_kwargs):
+        return _AprAgent(), False, set()
+
+    monkeypatch.setattr(voice_api, "enter_chat_route", fake_enter_chat_route)
+    monkeypatch.setattr(voice_api, "should_use_direct_local_chat", lambda *_a, **_k: False)
+    monkeypatch.setattr(ws_api, "_build_agent", fake_build_agent)
+    monkeypatch.setattr(voice_api, "get_or_create_profile", fake_profile)
+    monkeypatch.setattr(voice_api, "redact_secrets_in_text", fake_redact)
+    monkeypatch.setattr(voice_api.approval_repository, "merge_details", fake_merge_details)
+    monkeypatch.setattr(voice_api.approval_repository, "get", fake_get_approval)
+    monkeypatch.setattr(voice_api.audit_repository, "log_event", fake_log_event)
+
+    op_ws = _FakeWebSocket(
+        path="/ws/voice",
+        headers={"host": _HOST, "origin": _ORIGIN},
+        cookies={settings.operator_auth_cookie_name: "coach-test-token-0"},
+    )
+    server_task = asyncio.create_task(voice_api.websocket_voice(op_ws))
+    try:
+        await op_ws.inbound.put(json.dumps({"type": "voice.ping"}))
+        assert (await asyncio.wait_for(op_ws.outbound.get(), timeout=3.0))["type"] == "voice.pong"
+
+        # Non-proactive WSResponse must NOT count as attempted/delivered to voice proactive_adapter.
+        non_pro_result = await ws_manager.broadcast(
+            WSResponse(type="status", content="ignored")
+        )
+        assert non_pro_result.attempted_connections == 0
+        assert non_pro_result.delivered_connections == 0
+
+        # client_msg_id > 128 chars is rejected explicitly with voice_frame_invalid.
+        await op_ws.inbound.put(json.dumps({
+            "type": "voice.turn",
+            "text": "Too long id",
+            "client_msg_id": "x" * 129,
+            "speak": False,
+        }))
+        long_id_err = await asyncio.wait_for(op_ws.outbound.get(), timeout=3.0)
+        assert long_id_err["type"] == "voice.error"
+        assert long_id_err["code"] == "voice_frame_invalid"
+
+        # ApprovalRequired scrubs both resume_message and audit summary with fail_closed=True.
+        await op_ws.inbound.put(json.dumps({
+            "type": "voice.turn",
+            "text": f"Deploy using {secret}",
+            "speak": False,
+        }))
+        frames: list[dict] = []
+        while True:
+            frame = await asyncio.wait_for(op_ws.outbound.get(), timeout=3.0)
+            frames.append(frame)
+            if frame.get("type") == "voice.status" and frame.get("state") == "idle":
+                break
+    finally:
+        await op_ws.inbound.put(WebSocketDisconnect(code=1000))
+        await asyncio.wait_for(server_task, timeout=2.0)
+
+    assert len(merged) == 1
+    assert secret not in merged[0]["resume_message"]
+    assert "[REDACTED]" in merged[0]["resume_message"]
+    assert len(audit_summaries) == 1
+    assert secret not in audit_summaries[0]
+    assert "[REDACTED]" in audit_summaries[0]
+
+

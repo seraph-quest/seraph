@@ -100,6 +100,7 @@ extern "C" fn on_transcript(text_ptr: *const c_char, is_final: bool) {
             VoiceClientFrame::Turn {
                 text: corrected,
                 session_id,
+                client_msg_id: None,
                 speak,
                 voice: None,
                 speed: 1.0,

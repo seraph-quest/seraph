@@ -19,7 +19,8 @@ use tauri::{AppHandle, Emitter, State};
 
 use crate::state::{
     AppState, DesktopStatusPayload, SessionChangedPayload, StateEventPayload, TextEventPayload,
-    barge_in_active_voice_turn, dispatch_voice_frame, persist_operator_cookie, stt_mode_to_code,
+    barge_in_active_voice_turn, bump_auth_generation, dispatch_voice_frame,
+    persist_operator_cookie, reconnect_voice_ws, stt_mode_to_code,
 };
 
 #[derive(Debug, Deserialize)]
@@ -41,7 +42,7 @@ pub struct ProxyResponsePayload {
     pub content_type: Option<String>,
 }
 
-fn play_native_audio(wav: &[u8]) {
+pub(crate) fn play_native_audio(wav: &[u8]) {
     #[cfg(target_os = "macos")]
     crate::platform_macos::play_wav_bytes(wav);
     #[cfg(target_os = "ios")]
@@ -244,7 +245,9 @@ pub async fn save_desktop_config(
         return Err(err.to_string());
     }
 
-    if validated.backend_origin != current.backend_origin {
+    let origin_changed = validated.backend_origin != current.backend_origin;
+    if origin_changed {
+        bump_auth_generation(&state);
         *state.operator_cookie.write().await = None;
         persist_operator_cookie(&state.config_dir, &validated.backend_origin, None);
     }
@@ -260,6 +263,10 @@ pub async fn save_desktop_config(
     crate::platform_macos::set_voice_language(&validated.voice_language);
     *cfg_guard = validated;
     drop(cfg_guard);
+
+    if origin_changed {
+        reconnect_voice_ws(&state).await;
+    }
 
     #[cfg(target_os = "macos")]
     {
@@ -300,6 +307,8 @@ pub async fn desktop_login(
         };
         persist_operator_cookie(&state.config_dir, &origin, Some(&cookie));
         *state.operator_cookie.write().await = Some(cookie);
+        bump_auth_generation(&state);
+        reconnect_voice_ws(&state).await;
         let _ = app.emit("seraph://auth-changed", true);
         return Ok(true);
     }
@@ -508,7 +517,7 @@ pub async fn send_voice_text(
         "seraph://voice-transcript",
         TextEventPayload {
             text: trimmed.clone(),
-            client_msg_id,
+            client_msg_id: client_msg_id.clone(),
             session_id: session_id.clone(),
         },
     );
@@ -518,6 +527,7 @@ pub async fn send_voice_text(
         VoiceClientFrame::Turn {
             text: trimmed,
             session_id,
+            client_msg_id,
             speak,
             voice: None,
             speed: 1.0,
@@ -723,7 +733,9 @@ pub async fn save_mobile_pairing(
     *state.mobile_pairing.write().await = Some(pairing);
     *state.operator_cookie.write().await = None;
     persist_operator_cookie(&state.config_dir, "", None);
+    bump_auth_generation(&state);
     *state.active_session_id.write().await = None;
+    reconnect_voice_ws(&state).await;
     let _ = app.emit("seraph://config-changed", ());
     Ok(summary)
 }
@@ -751,7 +763,9 @@ pub async fn clear_mobile_pairing(
     *state.mobile_pairing.write().await = None;
     *state.operator_cookie.write().await = None;
     persist_operator_cookie(&state.config_dir, "", None);
+    bump_auth_generation(&state);
     *state.active_session_id.write().await = None;
+    reconnect_voice_ws(&state).await;
     let _ = app.emit("seraph://config-changed", ());
     Ok(())
 }
@@ -866,9 +880,10 @@ pub async fn backend_proxy_request(
     let resp = req.send().await.map_err(|e| e.to_string())?;
     let status = resp.status().as_u16();
     if pairing.is_none() {
+        let mut cookie_changed = false;
         if status == 401 || normalized_path == "/api/auth/logout" {
             let mut cookie_guard = state.operator_cookie.write().await;
-            *cookie_guard = None;
+            cookie_changed = cookie_guard.take().is_some();
             persist_operator_cookie(&state.config_dir, &origin, None);
         } else if normalized_path.starts_with("/api/auth/") {
             let mut cookie_guard = state.operator_cookie.write().await;
@@ -876,13 +891,18 @@ pub async fn backend_proxy_request(
                 CookieUpdate::Set(cookie) => {
                     persist_operator_cookie(&state.config_dir, &origin, Some(&cookie));
                     *cookie_guard = Some(cookie);
+                    cookie_changed = true;
                 }
                 CookieUpdate::Clear => {
-                    *cookie_guard = None;
+                    cookie_changed = cookie_guard.take().is_some();
                     persist_operator_cookie(&state.config_dir, &origin, None);
                 }
                 CookieUpdate::Unchanged => {}
             }
+        }
+        if cookie_changed {
+            bump_auth_generation(&state);
+            reconnect_voice_ws(&state).await;
         }
     }
 

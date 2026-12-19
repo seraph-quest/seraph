@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import {
   AudioOwnership,
@@ -691,5 +691,189 @@ describe("SeraphPixelApp 4-view RPG console and Floating HUD", () => {
       setIntervalSpy.mockRestore();
       vi.useRealTimers();
     }
+  });
+
+  it("renders HUD TTS warning toast and inline approval cards (including settings-only routing)", async () => {
+    const clearTtsWarning = vi.fn();
+    const expandToConsole = vi.fn(async () => {});
+    const { bridge, snapshot } = createMockBridge({ clearTtsWarning, expandToConsole });
+    snapshot.ttsWarning = "Kokoro offline — text only";
+    snapshot.messages = [
+      {
+        id: "apr-msg-1",
+        kind: MessageKind.Approval,
+        content: "Run cleanup script?",
+        timestamp: 1_700_000_003_000,
+        approvalId: "apr-1",
+        toolName: "shell_execute",
+        riskLevel: "high",
+      },
+    ];
+    const { rerender } = render(<SeraphPixelApp bridge={bridge} mode="hud" />);
+
+    expect(screen.getByTestId("hud-tts-warning")).toHaveTextContent("Kokoro offline — text only");
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss playback warning" }));
+    expect(clearTtsWarning).toHaveBeenCalledTimes(1);
+
+    expect(screen.getByTestId("hud-approval-card")).toHaveTextContent("shell_execute");
+    fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+    await waitFor(() => {
+      expect(bridge.apiFetch).toHaveBeenCalledWith(
+        "/api/approvals/apr-1/approve",
+        expect.objectContaining({ method: "POST" }),
+      );
+    });
+
+    snapshot.messages = [
+      {
+        id: "apr-msg-2",
+        kind: MessageKind.Approval,
+        content: "Send external message?",
+        timestamp: 1_700_000_004_000,
+        approvalId: "apr-2",
+        toolName: "connector.send",
+        riskLevel: "high",
+      },
+    ];
+    rerender(<SeraphPixelApp bridge={bridge} mode="hud" />);
+    fireEvent.click(screen.getByRole("button", { name: "Review in Settings" }));
+    await waitFor(() => {
+      expect(expandToConsole).toHaveBeenCalledWith(RpgView.Armory);
+    });
+  });
+
+  it("renders Sanctum TTS banner, proactive/clarification cards, and user bubble edit-retry", async () => {
+    const clearTtsWarning = vi.fn();
+    const { bridge, snapshot, sendMessage } = createMockBridge({ clearTtsWarning });
+    snapshot.ttsWarning = "Playback degraded";
+    snapshot.messages = [
+      ...snapshot.messages,
+      {
+        id: "pro-1",
+        kind: MessageKind.Proactive,
+        content: "Time for your evening reflection.",
+        category: "coach_checkin",
+        timestamp: 1_700_000_005_000,
+      },
+      {
+        id: "clr-1",
+        kind: MessageKind.Clarification,
+        content: "Which target?",
+        question: "Which target environment?",
+        reason: "Both exist",
+        options: ["dev", "prod"],
+        timestamp: 1_700_000_006_000,
+      },
+    ];
+    const { rerender } = render(<SeraphPixelApp bridge={bridge} />);
+
+    // Strictly 1 resting textbox before Edit is clicked.
+    expect(screen.getAllByRole("textbox")).toHaveLength(1);
+    expect(screen.getByTestId("sanctum-tts-warning")).toHaveTextContent("Playback degraded");
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    expect(clearTtsWarning).toHaveBeenCalledTimes(1);
+
+    expect(screen.getByTestId("proactive-card")).toHaveTextContent("Time for your evening reflection.");
+    fireEvent.click(screen.getByRole("button", { name: "prod" }));
+    await waitFor(() => {
+      expect(sendMessage).toHaveBeenCalledWith("prod");
+    });
+
+    // Click Edit on user bubble -> inline input mounts -> submit calls sendMessage.
+    fireEvent.click(screen.getByRole("button", { name: "Edit message" }));
+    const editInput = screen.getByRole("textbox", { name: "Edit user message" });
+    fireEvent.change(editInput, { target: { value: "Plan my week instead" } });
+    fireEvent.submit(editInput.closest("form")!);
+    await waitFor(() => {
+      expect(sendMessage).toHaveBeenCalledWith("Plan my week instead");
+    });
+    expect(screen.queryByRole("textbox", { name: "Edit user message" })).not.toBeInTheDocument();
+
+    // Hidden while busy.
+    snapshot.busy = true;
+    rerender(<SeraphPixelApp bridge={bridge} />);
+    expect(screen.queryByRole("button", { name: "Edit message" })).not.toBeInTheDocument();
+  });
+
+  it("fails closed on mobilePaired approvals in Sanctum and HUD and hides resolved inline approvals", async () => {
+    const expandToConsole = vi.fn(async () => {});
+    const onOpenArmory = vi.fn();
+    const getMobilePairingStatus = vi.fn(async () => ({
+      configured: true,
+      origin: "https://jupyter.tailc2cf6a.ts.net",
+      pairing_id_prefix: "pair-1",
+    }));
+    const { bridge: pairedBridge, snapshot: pairedSnap } = createMockBridge({
+      expandToConsole,
+      getMobilePairingStatus,
+    });
+    pairedSnap.messages = [
+      {
+        id: "apr-m1",
+        kind: MessageKind.Approval,
+        content: "Run shell?",
+        timestamp: 1_700_000_007_000,
+        approvalId: "apr-mob-1",
+        toolName: "shell_execute",
+        riskLevel: "high",
+      },
+    ];
+    const { unmount } = render(<SeraphPixelApp bridge={pairedBridge} />);
+    await waitFor(() => {
+      expect(screen.getByTestId("inline-approval-card")).toBeInTheDocument();
+    });
+    expect(screen.getByRole("button", { name: "Review in Settings" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Approve" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Deny" })).not.toBeInTheDocument();
+    unmount();
+
+    const { unmount: unmountHud } = render(<SeraphPixelApp bridge={pairedBridge} mode="hud" />);
+    await waitFor(() => {
+      expect(screen.getByTestId("hud-approval-card")).toBeInTheDocument();
+    });
+    expect(screen.getByRole("button", { name: "Review in Settings" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Approve" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Deny" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Review in Settings" }));
+    await waitFor(() => {
+      expect(expandToConsole).toHaveBeenCalledWith(RpgView.Armory);
+    });
+    unmountHud();
+
+    // Desktop Sanctum inline approval hides after Approve resolves and routes forgejo forms to Settings.
+    void onOpenArmory;
+    const { bridge: desktopBridge, snapshot: desktopSnap } = createMockBridge();
+    desktopSnap.messages = [
+      {
+        id: "apr-d1",
+        kind: MessageKind.Approval,
+        content: "Clean cache?",
+        timestamp: 1_700_000_008_000,
+        approvalId: "apr-desk-1",
+        toolName: "shell_execute",
+        riskLevel: "high",
+      },
+    ];
+    const { rerender } = render(<SeraphPixelApp bridge={desktopBridge} />);
+    const inlineCard = await screen.findByTestId("inline-approval-card");
+    fireEvent.click(within(inlineCard).getByRole("button", { name: "Approve" }));
+    await waitFor(() => {
+      expect(screen.queryByTestId("inline-approval-card")).not.toBeInTheDocument();
+    });
+
+    desktopSnap.messages = [
+      {
+        id: "apr-d2",
+        kind: MessageKind.Approval,
+        content: "Submit Forgejo form?",
+        timestamp: 1_700_000_009_000,
+        approvalId: "apr-desk-2",
+        toolName: "browser.forgejo-forms.v1",
+        riskLevel: "high",
+      },
+    ];
+    rerender(<SeraphPixelApp bridge={desktopBridge} />);
+    const forgejoCard = await screen.findByTestId("inline-approval-card");
+    expect(within(forgejoCard).getByRole("button", { name: "Review in Settings" })).toBeInTheDocument();
   });
 });

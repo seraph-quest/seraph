@@ -8,6 +8,8 @@
   <string>Seraph uses the microphone for push-to-talk and Action Button voice turns.</string>
   <key>NSSpeechRecognitionUsageDescription</key>
   <string>Seraph uses on-device speech recognition when transcribing your voice turns.</string>
+  <key>NSCameraUsageDescription</key>
+  <string>Seraph uses the camera to scan your desktop pairing QR code.</string>
   <key>NSLocalNetworkUsageDescription</key>
   <string>Seraph connects over your Tailscale network to your own Seraph host.</string>
   <key>UIBackgroundModes</key>

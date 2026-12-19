@@ -12,7 +12,14 @@ import {
   type CapturePreview,
   type OfflineVoiceDraft,
   type PendingApprovalItem,
+  type VoiceMetadataItem,
 } from "../types";
+import {
+  describeVoiceItem,
+  formatVoiceOptionLabel,
+  getVoiceLanguageMismatchWarning,
+  samplePhraseForLanguage,
+} from "../lib/voiceCatalog";
 import {
   COMPANION_STATE_LABELS,
   PixelBadge,
@@ -139,10 +146,16 @@ export function SanctumView({
   const [inlineAuthMessage, setInlineAuthMessage] = useState<string | null>(null);
   const [retryingConnection, setRetryingConnection] = useState(false);
   const [availableVoices, setAvailableVoices] = useState<string[]>(FALLBACK_TTS_VOICES);
+  const [voiceMetadata, setVoiceMetadata] = useState<VoiceMetadataItem[]>([]);
+  const [voiceSidecarReady, setVoiceSidecarReady] = useState(false);
+  const [sampleBusy, setSampleBusy] = useState(false);
   const [editingMsgId, setEditingMsgId] = useState<string | null>(null);
   const [editingDraft, setEditingDraft] = useState("");
   const errorBoxRef = useRef<HTMLDivElement | null>(null);
   const composerInputRef = useRef<HTMLInputElement | null>(null);
+  const sampleAudioRef = useRef<HTMLAudioElement | null>(null);
+  const sampleUrlRef = useRef<string | null>(null);
+  const mountedRef = useRef(true);
 
   const supportsVoiceSettings = Boolean(bridge.setVoiceSettings || bridge.updateHudConfig);
   const selectedTtsVoice = snapshot.ttsVoice || "af_heart";
@@ -159,29 +172,131 @@ export function SanctumView({
     return [selectedTtsVoice, ...availableVoices];
   }, [availableVoices, selectedTtsVoice]);
 
+  const voiceMismatchWarning = useMemo(
+    () => getVoiceLanguageMismatchWarning(selectedTtsVoice, selectedVoiceLanguage, voiceMetadata),
+    [selectedTtsVoice, selectedVoiceLanguage, voiceMetadata],
+  );
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (sampleAudioRef.current) {
+        sampleAudioRef.current.pause();
+        sampleAudioRef.current = null;
+      }
+      if (sampleUrlRef.current) {
+        URL.revokeObjectURL(sampleUrlRef.current);
+        sampleUrlRef.current = null;
+      }
+    };
+  }, []);
+
   useEffect(() => {
     if (!supportsVoiceSettings) return;
     let cancelled = false;
     void (async () => {
       try {
         const resp = await bridge.apiFetch("/api/voice/status", { cache: "no-store" });
-        if (!resp.ok || cancelled) return;
-        const payload = (await resp.json().catch(() => null)) as { voices?: unknown } | null;
-        if (cancelled || !payload || !Array.isArray(payload.voices)) return;
-        const filtered = payload.voices.filter(
-          (item): item is string => typeof item === "string" && item.trim().length > 0,
-        );
-        if (filtered.length > 0) {
-          setAvailableVoices(filtered);
+        if (!resp.ok || cancelled) {
+          if (!cancelled) setVoiceSidecarReady(false);
+          return;
+        }
+        const payload = (await resp.json().catch(() => null)) as {
+          available?: unknown;
+          voices?: unknown;
+          voice_metadata?: unknown;
+        } | null;
+        if (cancelled) return;
+        if (!payload) {
+          setVoiceSidecarReady(false);
+          return;
+        }
+        setVoiceSidecarReady(payload.available === true);
+        if (Array.isArray(payload.voice_metadata)) {
+          setVoiceMetadata(payload.voice_metadata as VoiceMetadataItem[]);
+        }
+        if (Array.isArray(payload.voices)) {
+          const filtered = payload.voices.filter(
+            (item): item is string => typeof item === "string" && item.trim().length > 0,
+          );
+          if (filtered.length > 0) {
+            setAvailableVoices(filtered);
+          }
         }
       } catch {
-        // Keep fallback voice list when status endpoint is unavailable.
+        if (!cancelled) setVoiceSidecarReady(false);
       }
     })();
     return () => {
       cancelled = true;
     };
   }, [bridge, supportsVoiceSettings, snapshot.connected]);
+
+  const handleHearVoiceSample = async () => {
+    if (!voiceSidecarReady || sampleBusy) return;
+    setSampleBusy(true);
+    setActionError(null);
+    const effectiveLang =
+      selectedVoiceLanguage === "auto"
+        ? describeVoiceItem(selectedTtsVoice, voiceMetadata).primary_locale
+        : selectedVoiceLanguage;
+    const text = samplePhraseForLanguage(effectiveLang);
+    try {
+      if (bridge.previewVoiceSample) {
+        await bridge.previewVoiceSample({
+          text,
+          voice: selectedTtsVoice,
+          speed: selectedTtsSpeed,
+          language: selectedVoiceLanguage === "auto" ? undefined : selectedVoiceLanguage,
+        });
+      } else {
+        const resp = await bridge.apiFetch("/api/voice/tts", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            text,
+            voice: selectedTtsVoice,
+            speed: selectedTtsSpeed,
+            ...(selectedVoiceLanguage !== "auto" ? { language: selectedVoiceLanguage } : {}),
+          }),
+        });
+        if (!resp.ok) {
+          throw new Error(`Voice sample unavailable (HTTP ${resp.status}).`);
+        }
+        const blob = await resp.blob();
+        if (!mountedRef.current) return;
+        if (sampleAudioRef.current) {
+          sampleAudioRef.current.pause();
+        }
+        if (sampleUrlRef.current) {
+          URL.revokeObjectURL(sampleUrlRef.current);
+        }
+        const url = URL.createObjectURL(blob);
+        sampleUrlRef.current = url;
+        const audio = new Audio(url);
+        sampleAudioRef.current = audio;
+        const cleanup = () => {
+          if (sampleUrlRef.current === url) {
+            URL.revokeObjectURL(url);
+            sampleUrlRef.current = null;
+          }
+        };
+        audio.addEventListener("ended", cleanup, { once: true });
+        audio.addEventListener("error", cleanup, { once: true });
+        try {
+          await audio.play();
+        } catch (err) {
+          cleanup();
+          throw err;
+        }
+      }
+    } catch {
+      setActionError("Could not play voice sample.");
+    } finally {
+      setSampleBusy(false);
+    }
+  };
 
   const applyVoiceSettings = async (patch: {
     ttsVoice?: string;
@@ -1089,64 +1204,80 @@ export function SanctumView({
             </PixelButton>
           </form>
           {supportsVoiceSettings ? (
-            <div className="px-voice-settings-row" data-testid="voice-settings-row">
-              <label className="px-voice-setting">
-                <span className="px-label">Voice</span>
-                <select
-                  className="px-select px-select--compact"
-                  aria-label="Voice"
-                  value={selectedTtsVoice}
-                  onChange={(e) => void applyVoiceSettings({ ttsVoice: e.target.value })}
+            <>
+              <div className="px-voice-settings-row" data-testid="voice-settings-row">
+                <label className="px-voice-setting">
+                  <span className="px-label">Voice</span>
+                  <select
+                    className="px-select px-select--compact"
+                    aria-label="Voice"
+                    value={selectedTtsVoice}
+                    onChange={(e) => void applyVoiceSettings({ ttsVoice: e.target.value })}
+                  >
+                    {voiceOptions.map((voiceId) => (
+                      <option key={voiceId} value={voiceId}>
+                        {formatVoiceOptionLabel(describeVoiceItem(voiceId, voiceMetadata))}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="px-voice-setting">
+                  <span className="px-label">Speed</span>
+                  <select
+                    className="px-select px-select--compact"
+                    aria-label="Voice Speed"
+                    value={String(selectedTtsSpeed)}
+                    onChange={(e) => {
+                      const parsed = Number.parseFloat(e.target.value);
+                      if (Number.isFinite(parsed)) {
+                        void applyVoiceSettings({ ttsSpeed: parsed });
+                      }
+                    }}
+                  >
+                    {!TTS_SPEED_OPTIONS.some((opt) => opt.value === selectedTtsSpeed) ? (
+                      <option value={String(selectedTtsSpeed)}>{selectedTtsSpeed.toFixed(2)}×</option>
+                    ) : null}
+                    {TTS_SPEED_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={String(opt.value)}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="px-voice-setting">
+                  <span className="px-label">Lang</span>
+                  <select
+                    className="px-select px-select--compact"
+                    aria-label="Voice Language"
+                    value={selectedVoiceLanguage}
+                    onChange={(e) => void applyVoiceSettings({ voiceLanguage: e.target.value })}
+                  >
+                    {!VOICE_LANGUAGE_OPTIONS.some((opt) => opt.value === selectedVoiceLanguage) ? (
+                      <option value={selectedVoiceLanguage}>{selectedVoiceLanguage.toUpperCase()}</option>
+                    ) : null}
+                    {VOICE_LANGUAGE_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <PixelButton
+                  variant={ButtonVariant.Secondary}
+                  aria-label="Hear sample"
+                  disabled={!voiceSidecarReady || sampleBusy}
+                  onClick={() => void handleHearVoiceSample()}
                 >
-                  {voiceOptions.map((voiceId) => (
-                    <option key={voiceId} value={voiceId}>
-                      {voiceId}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label className="px-voice-setting">
-                <span className="px-label">Speed</span>
-                <select
-                  className="px-select px-select--compact"
-                  aria-label="Voice Speed"
-                  value={String(selectedTtsSpeed)}
-                  onChange={(e) => {
-                    const parsed = Number.parseFloat(e.target.value);
-                    if (Number.isFinite(parsed)) {
-                      void applyVoiceSettings({ ttsSpeed: parsed });
-                    }
-                  }}
-                >
-                  {!TTS_SPEED_OPTIONS.some((opt) => opt.value === selectedTtsSpeed) ? (
-                    <option value={String(selectedTtsSpeed)}>{selectedTtsSpeed.toFixed(2)}×</option>
-                  ) : null}
-                  {TTS_SPEED_OPTIONS.map((opt) => (
-                    <option key={opt.value} value={String(opt.value)}>
-                      {opt.label}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label className="px-voice-setting">
-                <span className="px-label">Lang</span>
-                <select
-                  className="px-select px-select--compact"
-                  aria-label="Voice Language"
-                  value={selectedVoiceLanguage}
-                  onChange={(e) => void applyVoiceSettings({ voiceLanguage: e.target.value })}
-                >
-                  {!VOICE_LANGUAGE_OPTIONS.some((opt) => opt.value === selectedVoiceLanguage) ? (
-                    <option value={selectedVoiceLanguage}>{selectedVoiceLanguage.toUpperCase()}</option>
-                  ) : null}
-                  {VOICE_LANGUAGE_OPTIONS.map((opt) => (
-                    <option key={opt.value} value={opt.value}>
-                      {opt.label}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            </div>
+                  <PixelIcon name={PixelIconName.Speaker} />
+                  <span>{sampleBusy ? "Playing..." : "Hear sample"}</span>
+                </PixelButton>
+              </div>
+              {voiceMismatchWarning ? (
+                <div className="px-muted" data-testid="voice-language-mismatch" role="status">
+                  {voiceMismatchWarning}
+                </div>
+              ) : null}
+            </>
           ) : null}
         </PixelFrame>
       </section>

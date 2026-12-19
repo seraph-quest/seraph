@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { QrCodeSvg, encodePairingUrl } from "@seraph/pixel-ui";
 import { API_URL } from "../../config/constants";
 import { apiFetch } from "../../lib/api";
 import { SettingsRow, settingsActionClass, settingsLinkClass } from "./settingsLayout";
@@ -26,9 +27,11 @@ export function CoachPhonePairing({ ownerSessionId }: { ownerSessionId: string }
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const generation = useRef(0);
+  const codeGeneration = useRef(0);
 
   useEffect(() => {
     const current = ++generation.current;
+    ++codeGeneration.current;
     const controller = new AbortController();
     setActive(false);
     setPairs([]);
@@ -50,7 +53,10 @@ export function CoachPhonePairing({ ownerSessionId }: { ownerSessionId: string }
         if (current === generation.current) setError("Could not load paired phones.");
       }
     })();
-    const clear = () => setCode("");
+    const clear = () => {
+      ++codeGeneration.current;
+      setCode("");
+    };
     window.addEventListener("blur", clear);
     return () => {
       controller.abort();
@@ -85,11 +91,14 @@ export function CoachPhonePairing({ ownerSessionId }: { ownerSessionId: string }
     action={<button type="button" className={settingsActionClass} disabled={busy || !canPair}
       onClick={() => void change(async () => {
         const current = generation.current;
+        const currentCode = codeGeneration.current;
         const pair = await request<NewPhonePairing>(pairingsPath, "POST", { label: "iPhone" });
         if (current !== generation.current) return;
         const { credential, ...publicPairing } = pair;
         setPairs(previous => [...previous, publicPairing]);
-        setCode(JSON.stringify({ origin, pairing_id: pair.pairing_id, credential }));
+        if (currentCode === codeGeneration.current) {
+          setCode(JSON.stringify({ origin, pairing_id: pair.pairing_id, credential }));
+        }
       })}>Pair an iPhone</button>}>
     {currentPairs.map(pair => <div key={pair.pairing_id} className="cockpit-settings-inline-row">
       <span>{pair.label}</span>
@@ -100,14 +109,49 @@ export function CoachPhonePairing({ ownerSessionId }: { ownerSessionId: string }
           if (current === generation.current) setPairs(previous => previous.map(item => item.pairing_id === revoked.pairing_id ? revoked : item));
         })}>Revoke</button>
     </div>)}
-    {code && <div className="cockpit-settings-inline-row">
-      <label className="ui-label flex flex-col gap-1">
-        One-time pairing code
-        <textarea readOnly value={code} autoComplete="off" spellCheck={false} onFocus={event => event.currentTarget.select()} />
-      </label>
-      <p className="ui-muted">Paste this private code into Seraph Coach on your iPhone.</p>
-      <button type="button" className={settingsLinkClass} onClick={() => setCode("")}>Hide code</button>
-    </div>}
+    {code && (() => {
+      let parsed: { origin: string; pairing_id: string; credential: string } | null = null;
+      try {
+        const candidate = JSON.parse(code) as { origin?: unknown; pairing_id?: unknown; credential?: unknown };
+        if (
+          typeof candidate.origin === "string"
+          && typeof candidate.pairing_id === "string"
+          && typeof candidate.credential === "string"
+        ) {
+          parsed = {
+            origin: candidate.origin,
+            pairing_id: candidate.pairing_id,
+            credential: candidate.credential,
+          };
+        }
+      } catch {
+        parsed = null;
+      }
+      return (
+        <div className="cockpit-settings-inline-row flex flex-col gap-2">
+          {parsed ? (
+            <div className="flex flex-col gap-2">
+              <QrCodeSvg value={encodePairingUrl(parsed)} size={180} label="iPhone Pairing QR Code" />
+              <p className="ui-muted">
+                Scan with Seraph on your iPhone — treat this QR like a password; hides automatically if you leave this window.
+              </p>
+            </div>
+          ) : null}
+          <details>
+            <summary className="ui-label cursor-pointer">Advanced: paste code manually</summary>
+            <label className="ui-label flex flex-col gap-1 mt-2">
+              One-time pairing code
+              <textarea readOnly value={code} autoComplete="off" spellCheck={false} onFocus={event => event.currentTarget.select()} />
+            </label>
+            <p className="ui-muted">Paste this private code into Seraph Coach on your iPhone.</p>
+          </details>
+          <button type="button" className={settingsLinkClass} onClick={() => {
+            ++codeGeneration.current;
+            setCode("");
+          }}>Hide code</button>
+        </div>
+      );
+    })()}
     {error && <p role="alert">{error}</p>}
   </SettingsRow>;
 }

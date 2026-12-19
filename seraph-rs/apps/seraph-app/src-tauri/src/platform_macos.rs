@@ -62,6 +62,8 @@ extern "C" {
     fn seraph_mac_set_voice_language(lang_ptr: *const c_char);
     fn seraph_mac_whisperkit_available() -> bool;
     fn seraph_mac_apple_speech_available() -> bool;
+    fn seraph_mac_permission_status(kind: i32) -> i32;
+    fn seraph_mac_open_system_settings(pane_id: i32) -> bool;
     fn seraph_mac_audio_start_capture(stt_mode: *const c_char) -> bool;
     fn seraph_mac_audio_stop_capture();
     fn seraph_mac_audio_cancel_capture();
@@ -353,8 +355,18 @@ extern "C" fn on_status_bar_action(action_code: i32, arg_ptr: *const c_char) {
                 };
                 let changed = validated.hotkey != prev.hotkey;
                 if changed && !register_hotkey(&validated.hotkey) {
-                    eprintln!("seraph: failed registering preset hotkey {}", validated.hotkey);
+                    state.set_hotkey_status(
+                        false,
+                        Some(format!(
+                            "Could not register talk shortcut '{}'. Another app may already be using it.",
+                            validated.hotkey
+                        )),
+                    );
+                    let _ = app.emit("seraph://config-changed", ());
                     return;
+                }
+                if changed {
+                    state.set_hotkey_status(true, None);
                 }
                 if let Err(err) = validated.save_to_path(&state.config_path()) {
                     eprintln!("seraph: failed saving preset hotkey: {err}");
@@ -387,9 +399,10 @@ pub fn init_macos_bridge(
     hotkey: &str,
     vocab: &VocabularyConfig,
     voice_language: &str,
+    open_main_on_start: bool,
 ) {
     let _ = APP_HANDLE.set(app.clone());
-    let _ = APP_STATE.set(state);
+    let _ = APP_STATE.set(Arc::clone(&state));
 
     unsafe {
         seraph_mac_audio_configure(
@@ -420,13 +433,43 @@ pub fn init_macos_bridge(
     }
 
     if !register_hotkey(hotkey) {
-        eprintln!("seraph: failed registering startup hotkey {hotkey}");
+        let msg = format!(
+            "Could not register talk shortcut '{hotkey}'. Another app may already be using it."
+        );
+        eprintln!("seraph: {msg}");
+        state.set_hotkey_status(false, Some(msg));
+    } else {
+        state.set_hotkey_status(true, None);
     }
     setup_status_bar(hotkey);
-    unsafe {
-        seraph_mac_show_hud_after_launch();
+    if open_main_on_start {
+        if let Some(main_win) = app.get_webview_window("main") {
+            if let Ok(ns_win) = main_win.ns_window() {
+                unsafe {
+                    seraph_mac_expand_main_window(ns_win);
+                }
+            }
+        }
+        let _ = app.emit("seraph://hud-visibility", false);
+    } else {
+        unsafe {
+            seraph_mac_show_hud_after_launch();
+        }
+        let _ = app.emit("seraph://hud-visibility", true);
     }
-    let _ = app.emit("seraph://hud-visibility", true);
+}
+
+pub fn permission_status(kind: i32) -> &'static str {
+    match unsafe { seraph_mac_permission_status(kind) } {
+        1 => "granted",
+        2 => "denied",
+        3 => "restricted",
+        _ => "not_determined",
+    }
+}
+
+pub fn open_system_settings(pane_id: i32) -> bool {
+    unsafe { seraph_mac_open_system_settings(pane_id) }
 }
 
 pub fn register_hotkey(spec: &str) -> bool {

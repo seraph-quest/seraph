@@ -920,3 +920,58 @@ public func seraph_mac_audio_play_wav(_ ptr: UnsafePointer<UInt8>?, _ len: Int32
 public func seraph_mac_audio_barge_in() {
     AudioSpeechBridge.shared.bargeIn()
 }
+
+/// Returns permission status code: 0=not_determined, 1=granted, 2=denied, 3=restricted.
+/// kind: 0=microphone, 1=speech.
+@_cdecl("seraph_mac_permission_status")
+public func seraph_mac_permission_status(_ kind: Int32) -> Int32 {
+    if kind == 0 {
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .authorized: return 1
+        case .denied: return 2
+        case .restricted: return 3
+        case .notDetermined: return 0
+        @unknown default: return 0
+        }
+    }
+    if kind == 1 {
+        switch SFSpeechRecognizer.authorizationStatus() {
+        case .authorized: return 1
+        case .denied: return 2
+        case .restricted: return 3
+        case .notDetermined: return 0
+        @unknown default: return 0
+        }
+    }
+    return 0
+}
+
+/// Open hardcoded macOS System Settings Privacy panes only (never untrusted URLs).
+/// paneId: 0=microphone, 1=speech, 2=camera, 3=accessibility, 4=notifications, 5=general.
+@_cdecl("seraph_mac_open_system_settings")
+public func seraph_mac_open_system_settings(_ paneId: Int32) -> Bool {
+    let urlString: String
+    switch paneId {
+    case 0:
+        urlString = "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
+    case 1:
+        urlString = "x-apple.systempreferences:com.apple.preference.security?Privacy_SpeechRecognition"
+    case 2:
+        urlString = "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera"
+    case 3:
+        urlString = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+    case 4:
+        urlString = "x-apple.systempreferences:com.apple.preference.notifications"
+    default:
+        urlString = "x-apple.systempreferences:com.apple.preference.security"
+    }
+    guard let url = URL(string: urlString) else { return false }
+    if Thread.isMainThread {
+        return NSWorkspace.shared.open(url)
+    }
+    var opened = false
+    DispatchQueue.main.sync {
+        opened = NSWorkspace.shared.open(url)
+    }
+    return opened
+}

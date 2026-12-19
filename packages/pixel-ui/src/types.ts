@@ -464,6 +464,12 @@ export interface EdgeRuntimeStatus {
   ttsVoice?: string;
   ttsSpeed?: number;
   voiceLanguage?: string;
+  setupCompleted?: boolean;
+  hasOperatorSession?: boolean;
+  hotkeyRegistered?: boolean;
+  hotkeyError?: string | null;
+  micPermission?: PermissionState | string;
+  speechPermission?: PermissionState | string;
 }
 
 export interface HudConfig {
@@ -475,6 +481,7 @@ export interface HudConfig {
   ttsSpeed?: number;
   voiceLanguage?: string;
   edgeDaemonEnabled?: boolean;
+  setupCompleted?: boolean;
 }
 
 export enum AttentionSourceKind {
@@ -553,6 +560,8 @@ export interface VoiceEventPayload {
 
 export enum SettingsSection {
   General = "general",
+  Model = "model",
+  Checkup = "checkup",
   Security = "security",
   Audit = "audit",
   Grants = "grants",
@@ -562,6 +571,63 @@ export enum SettingsSection {
   Integrations = "integrations",
   Policies = "policies",
   Mcp = "mcp",
+}
+
+export enum PermissionState {
+  NotDetermined = "not_determined",
+  Granted = "granted",
+  Denied = "denied",
+  Restricted = "restricted",
+  Unsupported = "unsupported",
+}
+
+export enum SystemSettingsPane {
+  Microphone = "microphone",
+  Speech = "speech",
+  Camera = "camera",
+  Accessibility = "accessibility",
+  Notifications = "notifications",
+  General = "general",
+}
+
+export enum CheckupStatus {
+  Ok = "ok",
+  Warn = "warn",
+  Fail = "fail",
+}
+
+export enum CheckupActionKind {
+  OpenSetup = "open_setup",
+  OpenModelSettings = "open_model_settings",
+  OpenArmory = "open_armory",
+  OpenSettings = "open_settings",
+  RetryCheckup = "retry_checkup",
+  None = "none",
+}
+
+export interface CheckupRow {
+  id: string;
+  label: string;
+  status: CheckupStatus | string;
+  summary: string;
+  action: CheckupActionKind | string;
+  action_label?: string | null;
+}
+
+export interface CheckupReport {
+  overall_status: CheckupStatus | string;
+  generated_at: string;
+  rows: CheckupRow[];
+  technical_details?: Record<string, unknown>;
+}
+
+export interface VoiceMetadataItem {
+  id: string;
+  label: string;
+  accent: string;
+  tone: string;
+  primary_locale: string;
+  supported_locales: string[];
 }
 
 export enum WorkBoardStatus {

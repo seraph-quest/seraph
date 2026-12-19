@@ -223,9 +223,17 @@ async def _read_bounded_upload(upload: UploadFile, max_bytes: int) -> bytes:
 
 @router.get("/voice/status")
 async def get_voice_status(request: Request, response: Response) -> dict[str, object]:
+    from src.voice.catalog import build_voice_metadata
+
     _require_operator_owner(request)
     response.headers["Cache-Control"] = "no-store"
-    return await voice_service_client.status()
+    status = await voice_service_client.status()
+    raw_voices = status.get("voices")
+    voices_list = raw_voices if isinstance(raw_voices, list) else []
+    return {
+        **status,
+        "voice_metadata": build_voice_metadata(voices_list),
+    }
 
 
 @router.post("/voice/stt")

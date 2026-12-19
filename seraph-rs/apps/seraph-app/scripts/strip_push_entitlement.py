@@ -22,6 +22,7 @@ from pathlib import Path
 _REQUIRED_IOS_USAGE_KEYS = (
     "CFBundleIdentifier",
     "CFBundleExecutable",
+    "NSCameraUsageDescription",
     "NSMicrophoneUsageDescription",
     "NSSpeechRecognitionUsageDescription",
 )

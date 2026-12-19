@@ -44,6 +44,12 @@ interface DesktopStatusPayload {
   tts_voice: string;
   tts_speed: number;
   voice_language: string;
+  setup_completed?: boolean;
+  has_operator_session?: boolean;
+  hotkey_registered?: boolean;
+  hotkey_error?: string | null;
+  mic_permission?: string;
+  speech_permission?: string;
 }
 
 function parsePlatform(raw: string): HostPlatform {
@@ -122,6 +128,7 @@ export function createTauriHostBridge(options?: CreateTauriHostBridgeOptions): {
   const navListeners = new Set<(view: RpgView) => void>();
   const actionButtonListeners = new Set<() => void>();
   const notificationClickListeners = new Set<(deepLink: string) => void>();
+  const pairingLinkListeners = new Set<(rawLink: string) => void>();
   const DEEP_LINK_RE = /^seraph:\/\/(view\/(sanctum|quest-log|codex|armory|inbox)|inbox\/[A-Za-z0-9_-]{1,64})$/;
   let streamingId: string | null = null;
   const localClientMsgIds = new Set<string>();
@@ -202,6 +209,12 @@ export function createTauriHostBridge(options?: CreateTauriHostBridgeOptions): {
     ttsVoice: status.tts_voice,
     ttsSpeed: status.tts_speed,
     voiceLanguage: status.voice_language,
+    ...(typeof status.setup_completed === "boolean" ? { setupCompleted: status.setup_completed } : {}),
+    ...(typeof status.has_operator_session === "boolean" ? { hasOperatorSession: status.has_operator_session } : {}),
+    ...(typeof status.hotkey_registered === "boolean" ? { hotkeyRegistered: status.hotkey_registered } : {}),
+    ...(status.hotkey_error !== undefined ? { hotkeyError: status.hotkey_error } : {}),
+    ...(typeof status.mic_permission === "string" ? { micPermission: status.mic_permission } : {}),
+    ...(typeof status.speech_permission === "string" ? { speechPermission: status.speech_permission } : {}),
   });
 
   const voicePatchFromStatus = (status: DesktopStatusPayload | null): Partial<ChatSnapshot> => {
@@ -863,6 +876,13 @@ export function createTauriHostBridge(options?: CreateTauriHostBridgeOptions): {
           listener(raw);
         }
       }),
+      listen<string>("seraph://pairing-link", (ev) => {
+        const raw = typeof ev.payload === "string" ? ev.payload.trim() : "";
+        if (!raw.toLowerCase().startsWith("seraph://pair#")) return;
+        for (const listener of pairingLinkListeners) {
+          listener(raw);
+        }
+      }),
     ]);
     if (disposed) {
       for (const unlisten of subs) {
@@ -1075,6 +1095,7 @@ export function createTauriHostBridge(options?: CreateTauriHostBridgeOptions): {
           tts_speed: cfg.ttsSpeed,
           voice_language: cfg.voiceLanguage,
           edge_daemon_enabled: cfg.edgeDaemonEnabled,
+          setup_completed: cfg.setupCompleted,
         },
       });
       const patch = voicePatchFromStatus(status);
@@ -1178,6 +1199,40 @@ export function createTauriHostBridge(options?: CreateTauriHostBridgeOptions): {
           },
         }
       : {}),
+    openSystemSettings: async (pane: string): Promise<boolean> => {
+      return invoke<boolean>("open_system_settings", { pane });
+    },
+    previewMobilePairingInput: async (input: string): Promise<MobilePairingSummary> => {
+      return invoke<MobilePairingSummary>("preview_mobile_pairing_input", {
+        pairingInput: input,
+      });
+    },
+    ...(typeof navigator !== "undefined" && /iPhone|iPad|iPod/i.test(navigator.userAgent)
+      ? {
+          scanIosPairingQr: async (): Promise<string | null> => {
+            return invoke<string | null>("scan_ios_pairing_qr");
+          },
+        }
+      : {}),
+    onPairingLink: (listener) => {
+      pairingLinkListeners.add(listener);
+      return () => {
+        pairingLinkListeners.delete(listener);
+      };
+    },
+    previewVoiceSample: async (params: {
+      text: string;
+      voice: string;
+      speed: number;
+      language?: string;
+    }): Promise<void> => {
+      await invoke("preview_voice_sample", {
+        text: params.text,
+        voice: params.voice,
+        speed: params.speed,
+        language: params.language ?? null,
+      });
+    },
   };
 
   return {

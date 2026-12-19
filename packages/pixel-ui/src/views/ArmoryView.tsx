@@ -31,6 +31,8 @@ import { PixelBadge, PixelButton, PixelFrame, PixelIcon } from "../components/pr
 export interface ArmoryViewProps {
   bridge: SeraphHostBridge;
   currentTheme: ThemeMode;
+  onRunSetupWizard?: () => void;
+  onScannedPairingInput?: (raw: string) => Promise<void> | void;
 }
 
 const TALK_KEY_PRESETS: ReadonlyArray<TalkKeyPreset> = [
@@ -231,7 +233,12 @@ function normalizeYamlPlugins(status: PluginsConfigStatus | null): NormalizedPlu
   return [];
 }
 
-export function ArmoryView({ bridge, currentTheme }: ArmoryViewProps) {
+export function ArmoryView({
+  bridge,
+  currentTheme,
+  onRunSetupWizard,
+  onScannedPairingInput,
+}: ArmoryViewProps) {
   const [servers, setServers] = useState<Record<string, McpServerStatus>>({});
   const [pluginsConfig, setPluginsConfig] = useState<PluginsConfigStatus | null>(null);
   const [hostSyncStatus, setHostSyncStatus] = useState<McpHostSyncStatus | null>(null);
@@ -258,6 +265,7 @@ export function ArmoryView({ bridge, currentTheme }: ArmoryViewProps) {
     pairing_id_prefix: null,
   });
   const [pairingJsonDraft, setPairingJsonDraft] = useState("");
+  const [manualPairingOpen, setManualPairingOpen] = useState(false);
   const [vpnStatus, setVpnStatus] = useState<VpnConnectivityStatus | null>(null);
   const [reminderEnabled, setReminderEnabled] = useState(false);
   const [isMobilePaired, setIsMobilePaired] = useState(false);
@@ -813,6 +821,27 @@ export function ArmoryView({ bridge, currentTheme }: ArmoryViewProps) {
     }
   };
 
+  const handleScanPairingQr = async () => {
+    if (!bridge.scanIosPairingQr) return;
+    setStatusMessage(null);
+    try {
+      const scanned = await bridge.scanIosPairingQr();
+      if (!scanned) return;
+      if (onScannedPairingInput) {
+        await onScannedPairingInput(scanned);
+        return;
+      }
+      if (bridge.previewMobilePairingInput) {
+        await bridge.previewMobilePairingInput(scanned);
+      }
+      setPairingJsonDraft(scanned);
+      setManualPairingOpen(true);
+      setStatusMessage("QR code scanned — review and click Save Pairing to confirm.");
+    } catch (err) {
+      setStatusMessage(err instanceof Error ? err.message : "Could not scan pairing QR code.");
+    }
+  };
+
   const handleToggleReminder = async () => {
     if (!bridge.scheduleLocalReminder) return;
     const next = !reminderEnabled;
@@ -1267,7 +1296,14 @@ export function ArmoryView({ bridge, currentTheme }: ArmoryViewProps) {
         </PixelFrame>
 
         <PixelFrame className="px-card" data-testid="native-edge-panel">
-          <h3 className="px-title">Desktop & Voice Hardware</h3>
+          <div className="px-row-between">
+            <h3 className="px-title">Desktop & Voice Hardware</h3>
+            {onRunSetupWizard ? (
+              <PixelButton variant={ButtonVariant.Secondary} onClick={onRunSetupWizard}>
+                <span>Run Setup Wizard</span>
+              </PixelButton>
+            ) : null}
+          </div>
           <div className="px-row-gap">
             <PixelBadge tone={BadgeTone.Working}>{edgeStatus.platform}</PixelBadge>
             <PixelBadge tone={edgeStatus.audioOwnership === "native" ? BadgeTone.Ready : BadgeTone.Working}>
@@ -1466,20 +1502,35 @@ export function ArmoryView({ bridge, currentTheme }: ArmoryViewProps) {
                   ) : null}
                 </div>
               ) : null}
-              {bridge.saveMobilePairing ? (
-                <form onSubmit={(e) => void handleSaveMobilePairing(e)} className="px-composer-row">
-                  <input
-                    type="text"
-                    className="px-input"
-                    aria-label="Tailscale Pairing JSON"
-                    placeholder='Paste {"origin":"https://...ts.net","pairing_id":"pairing-...","credential":"..."}'
-                    value={pairingJsonDraft}
-                    onChange={(e) => setPairingJsonDraft(e.target.value)}
-                  />
-                  <PixelButton type="submit" variant={ButtonVariant.Primary} disabled={!pairingJsonDraft.trim()}>
-                    <span>Save Pairing</span>
+              {bridge.scanIosPairingQr ? (
+                <div className="px-row-gap">
+                  <PixelButton variant={ButtonVariant.Primary} onClick={() => void handleScanPairingQr()}>
+                    <span>Scan Pairing QR</span>
                   </PixelButton>
-                </form>
+                </div>
+              ) : null}
+              {bridge.saveMobilePairing ? (
+                <details
+                  open={manualPairingOpen}
+                  onToggle={(e) => setManualPairingOpen(e.currentTarget.open)}
+                >
+                  <summary className="px-label" style={{ cursor: "pointer" }}>
+                    Advanced: paste code manually
+                  </summary>
+                  <form onSubmit={(e) => void handleSaveMobilePairing(e)} className="px-composer-row">
+                    <input
+                      type="text"
+                      className="px-input"
+                      aria-label="Tailscale Pairing JSON"
+                      placeholder='Paste {"origin":"https://...ts.net","pairing_id":"pairing-...","credential":"..."}'
+                      value={pairingJsonDraft}
+                      onChange={(e) => setPairingJsonDraft(e.target.value)}
+                    />
+                    <PixelButton type="submit" variant={ButtonVariant.Primary} disabled={!pairingJsonDraft.trim()}>
+                      <span>Save Pairing</span>
+                    </PixelButton>
+                  </form>
+                </details>
               ) : null}
               <div className="px-row-gap">
                 {bridge.scheduleLocalReminder ? (

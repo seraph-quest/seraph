@@ -938,3 +938,294 @@ public func seraph_ios_keychain_delete_account(_ accountPtr: UnsafePointer<CChar
     let status = SecItemDelete(query as CFDictionary)
     return status == errSecSuccess || status == errSecItemNotFound
 }
+
+// MARK: - Slice 9: Permissions, Settings Deep Link, Pairing openURL & QR Scanner
+
+public typealias SeraphIosOpenUrlCallback = @convention(c) (UnsafePointer<CChar>?) -> Void
+public typealias SeraphIosQrResultCallback = @convention(c) (UnsafePointer<CChar>?) -> Void
+
+private let iosLinkLock = NSLock()
+private var iosOpenUrlCallback: SeraphIosOpenUrlCallback?
+private var iosActiveQrController: SeraphQrScannerViewController?
+
+/// kind: 0=microphone, 1=speech, 2=camera. Returns 0=not_determined, 1=granted, 2=denied, 3=restricted.
+@_cdecl("seraph_ios_permission_status")
+public func seraph_ios_permission_status(_ kind: Int32) -> Int32 {
+    if kind == 0 {
+        switch AVAudioApplication.shared.recordPermission {
+        case .granted: return 1
+        case .denied: return 2
+        case .undetermined: return 0
+        @unknown default: return 0
+        }
+    }
+    if kind == 1 {
+        switch SFSpeechRecognizer.authorizationStatus() {
+        case .authorized: return 1
+        case .denied: return 2
+        case .restricted: return 3
+        case .notDetermined: return 0
+        @unknown default: return 0
+        }
+    }
+    if kind == 2 {
+        switch AVCaptureDevice.authorizationStatus(for: .video) {
+        case .authorized: return 1
+        case .denied: return 2
+        case .restricted: return 3
+        case .notDetermined: return 0
+        @unknown default: return 0
+        }
+    }
+    return 0
+}
+
+@_cdecl("seraph_ios_open_app_settings")
+public func seraph_ios_open_app_settings() -> Bool {
+    guard let url = URL(string: UIApplication.openSettingsURLString) else { return false }
+    let openBlock = {
+        UIApplication.shared.open(url, options: [:], completionHandler: nil)
+    }
+    if Thread.isMainThread {
+        openBlock()
+    } else {
+        DispatchQueue.main.async(execute: openBlock)
+    }
+    return true
+}
+
+@_cdecl("seraph_ios_set_open_url_callback")
+public func seraph_ios_set_open_url_callback(_ cb: SeraphIosOpenUrlCallback?) {
+    iosLinkLock.lock()
+    iosOpenUrlCallback = cb
+    iosLinkLock.unlock()
+}
+
+/// Validates that incoming URLs use `seraph://pair#` before forwarding to Rust for confirmation.
+/// Note: in-app QR scanning (`seraph_ios_scan_qr_code`) is the primary wired iOS pairing flow;
+/// external `seraph://pair#` URL delivery requires wiring `application(_:open:options:)` in the
+/// generated Tauri `gen/apple` delegate (not yet automated in `build_ios_sidestore_ipa.sh`).
+@_cdecl("seraph_ios_deliver_open_url")
+public func seraph_ios_deliver_open_url(_ urlPtr: UnsafePointer<CChar>?) -> Bool {
+    guard let ptr = urlPtr,
+          let raw = String(validatingUTF8: ptr)?.trimmingCharacters(in: .whitespacesAndNewlines),
+          raw.lowercased().hasPrefix("seraph://pair#") else {
+        return false
+    }
+    iosLinkLock.lock()
+    let cb = iosOpenUrlCallback
+    iosLinkLock.unlock()
+    guard let callback = cb else { return false }
+    raw.withCString { callback($0) }
+    return true
+}
+
+private final class SeraphQrScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
+    private let session = AVCaptureSession()
+    private let sessionQueue = DispatchQueue(label: "seraph.ios.qr.session")
+    private let stateLock = NSLock()
+    private var previewLayer: AVCaptureVideoPreviewLayer?
+    private let completion: (String?) -> Void
+    private var finished = false
+    private var sessionPrepared = false
+
+    init(completion: @escaping (String?) -> Void) {
+        self.completion = completion
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    private func isFinished() -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return finished
+    }
+
+    /// Validates camera device, input, and metadata output BEFORE presenting the modal.
+    func prepareCaptureSession() -> Bool {
+        guard let device = AVCaptureDevice.default(for: .video),
+              let input = try? AVCaptureDeviceInput(device: device),
+              session.canAddInput(input) else {
+            return false
+        }
+        session.addInput(input)
+
+        let output = AVCaptureMetadataOutput()
+        guard session.canAddOutput(output) else {
+            return false
+        }
+        session.addOutput(output)
+        output.setMetadataObjectsDelegate(self, queue: .main)
+        output.metadataObjectTypes = [.qr]
+        sessionPrepared = true
+        return true
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .black
+
+        if !sessionPrepared && !prepareCaptureSession() {
+            finish(with: nil)
+            return
+        }
+
+        let preview = AVCaptureVideoPreviewLayer(session: session)
+        preview.videoGravity = .resizeAspectFill
+        preview.frame = view.layer.bounds
+        view.layer.addSublayer(preview)
+        previewLayer = preview
+
+        let cancelBtn = UIButton(type: .system)
+        cancelBtn.setTitle("Cancel", for: .normal)
+        cancelBtn.setTitleColor(.white, for: .normal)
+        cancelBtn.backgroundColor = UIColor.black.withAlphaComponent(0.6)
+        cancelBtn.layer.cornerRadius = 8
+        cancelBtn.translatesAutoresizingMaskIntoConstraints = false
+        cancelBtn.addTarget(self, action: #selector(handleCancel), for: .touchUpInside)
+        view.addSubview(cancelBtn)
+        NSLayoutConstraint.activate([
+            cancelBtn.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -24),
+            cancelBtn.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            cancelBtn.widthAnchor.constraint(equalToConstant: 120),
+            cancelBtn.heightAnchor.constraint(equalToConstant: 44),
+        ])
+
+        sessionQueue.async { [weak self] in
+            guard let self = self, !self.isFinished() else { return }
+            if !self.session.isRunning {
+                self.session.startRunning()
+            }
+        }
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        previewLayer?.frame = view.layer.bounds
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        stopSession()
+    }
+
+    @objc private func handleCancel() {
+        finish(with: nil)
+    }
+
+    func metadataOutput(
+        _ output: AVCaptureMetadataOutput,
+        didOutput metadataObjects: [AVMetadataObject],
+        from connection: AVCaptureConnection
+    ) {
+        guard let readable = metadataObjects.first as? AVMetadataMachineReadableCodeObject,
+              let value = readable.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !value.isEmpty else {
+            return
+        }
+        finish(with: value)
+    }
+
+    private func stopSession() {
+        let captureSession = session
+        sessionQueue.async {
+            if captureSession.isRunning {
+                captureSession.stopRunning()
+            }
+        }
+    }
+
+    private func finish(with value: String?) {
+        stateLock.lock()
+        if finished {
+            stateLock.unlock()
+            return
+        }
+        finished = true
+        stateLock.unlock()
+
+        stopSession()
+        let done = { [weak self] in
+            guard let self = self else { return }
+            if self.presentingViewController != nil {
+                self.dismiss(animated: true) {
+                    self.completion(value)
+                }
+            } else {
+                self.completion(value)
+            }
+        }
+        if Thread.isMainThread {
+            done()
+        } else {
+            DispatchQueue.main.async(execute: done)
+        }
+    }
+}
+
+private func findTopViewController() -> UIViewController? {
+    let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+    let root = scenes.flatMap { $0.windows }.first(where: { $0.isKeyWindow })?.rootViewController
+    var top = root
+    while let presented = top?.presentedViewController {
+        top = presented
+    }
+    return top
+}
+
+@_cdecl("seraph_ios_scan_qr_code")
+public func seraph_ios_scan_qr_code(_ callback: SeraphIosQrResultCallback?) {
+    guard let cb = callback else { return }
+    let launch = {
+        guard let presenter = findTopViewController() else {
+            cb(nil)
+            return
+        }
+        let status = AVCaptureDevice.authorizationStatus(for: .video)
+        let presentScanner = {
+            if let existing = iosActiveQrController {
+                existing.dismiss(animated: false, completion: nil)
+                iosActiveQrController = nil
+            }
+            let scanner = SeraphQrScannerViewController { value in
+                iosActiveQrController = nil
+                if let val = value {
+                    val.withCString { cb($0) }
+                } else {
+                    cb(nil)
+                }
+            }
+            guard scanner.prepareCaptureSession() else {
+                cb(nil)
+                return
+            }
+            iosActiveQrController = scanner
+            scanner.modalPresentationStyle = .fullScreen
+            presenter.present(scanner, animated: true, completion: nil)
+        }
+        if status == .authorized {
+            presentScanner()
+        } else if status == .notDetermined {
+            AVCaptureDevice.requestAccess(for: .video) { granted in
+                DispatchQueue.main.async {
+                    if granted {
+                        presentScanner()
+                    } else {
+                        cb(nil)
+                    }
+                }
+            }
+        } else {
+            cb(nil)
+        }
+    }
+    if Thread.isMainThread {
+        launch()
+    } else {
+        DispatchQueue.main.async(execute: launch)
+    }
+}

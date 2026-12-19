@@ -129,6 +129,77 @@ pub fn parse_mobile_pairing_json(raw: &str) -> Result<MobilePairing, String> {
     })
 }
 
+const MAX_PAIRING_INPUT_BYTES: usize = 4096;
+const MAX_PAIRING_DECODED_BYTES: usize = 2048;
+
+/// Parse either a `seraph://pair#v=1&data=<base64url(json)>` QR link or legacy pairing JSON.
+/// Query strings are rejected so credentials never enter query/router logs.
+pub fn parse_mobile_pairing_input(raw: &str) -> Result<MobilePairing, String> {
+    use base64::Engine;
+    use base64::engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD};
+
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Paste the pairing code or scan the QR code from Seraph Settings.".to_string());
+    }
+    if trimmed.len() > MAX_PAIRING_INPUT_BYTES
+        || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return Err("This pairing code is invalid. Create a new code in Seraph Settings.".to_string());
+    }
+    if trimmed.len() >= 9 && trimmed[..9].eq_ignore_ascii_case("seraph://") {
+        let parsed = Url::parse(trimmed)
+            .map_err(|_| "This pairing link is invalid. Create a new code in Seraph Settings.".to_string())?;
+        if parsed.scheme() != "seraph"
+            || parsed.host_str() != Some("pair")
+            || parsed.port().is_some()
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || (parsed.path() != "" && parsed.path() != "/")
+            || parsed.query().is_some()
+        {
+            return Err("This pairing link is invalid. Create a new code in Seraph Settings.".to_string());
+        }
+        let fragment = parsed
+            .fragment()
+            .filter(|f| !f.is_empty())
+            .ok_or_else(|| "This pairing link is missing its payload. Create a new code in Seraph Settings.".to_string())?;
+        let mut version: Option<&str> = None;
+        let mut data: Option<&str> = None;
+        for part in fragment.split('&') {
+            let (key, val) = part
+                .split_once('=')
+                .ok_or_else(|| "This pairing link is invalid. Create a new code in Seraph Settings.".to_string())?;
+            match key {
+                "v" if version.is_none() => version = Some(val),
+                "data" if data.is_none() => data = Some(val),
+                _ => {
+                    return Err("This pairing link is invalid. Create a new code in Seraph Settings.".to_string());
+                }
+            }
+        }
+        if version != Some("1") {
+            return Err("Unsupported pairing link version. Update Seraph and create a new code.".to_string());
+        }
+        let encoded = data
+            .filter(|d| !d.is_empty())
+            .ok_or_else(|| "This pairing link is invalid. Create a new code in Seraph Settings.".to_string())?;
+        let decoded = if encoded.contains('=') {
+            URL_SAFE.decode(encoded.as_bytes())
+        } else {
+            URL_SAFE_NO_PAD.decode(encoded.as_bytes())
+        }
+        .map_err(|_| "This pairing link is invalid. Create a new code in Seraph Settings.".to_string())?;
+        if decoded.len() > MAX_PAIRING_DECODED_BYTES {
+            return Err("This pairing link is invalid. Create a new code in Seraph Settings.".to_string());
+        }
+        let json_str = String::from_utf8(decoded)
+            .map_err(|_| "This pairing link is invalid. Create a new code in Seraph Settings.".to_string())?;
+        return parse_mobile_pairing_json(&json_str);
+    }
+    parse_mobile_pairing_json(trimmed)
+}
+
 /// Restrict paired iPhone HTTP proxy routes to backend `PHONE_ALLOWED_ROUTES` without traversal.
 pub fn is_allowed_mobile_http_path(path: &str) -> bool {
     if !path.starts_with('/')
@@ -308,5 +379,44 @@ mod tests {
 
         let ok = classify_vpn_connectivity(true, false, Some(true), true);
         assert_eq!(ok.state, VpnConnectivityState::Connected);
+    }
+
+    #[test]
+    fn parses_pairing_qr_link_and_rejects_query_version_and_extra_fields() {
+        use base64::Engine;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+        let cred = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijk012345";
+        let raw_json = format!(
+            r#"{{"origin":"https://jupyter.tailc2cf6a.ts.net","pairing_id":"pairing-0123456789abcdef0123456789abcdef","credential":"{cred}"}}"#
+        );
+        let b64 = URL_SAFE_NO_PAD.encode(raw_json.as_bytes());
+        let link = format!("seraph://pair#v=1&data={b64}");
+        let parsed = parse_mobile_pairing_input(&link).expect("valid pairing link");
+        assert_eq!(parsed.origin, "https://jupyter.tailc2cf6a.ts.net");
+        assert_eq!(parsed.credential, cred);
+        assert!(!format!("{parsed:?}").contains(cred));
+
+        // JSON still accepted.
+        assert_eq!(parse_mobile_pairing_input(&raw_json).expect("valid json"), parsed);
+
+        // Query string strictly rejected (no credential leakage in query logs).
+        let query_err = parse_mobile_pairing_input(&format!("seraph://pair?v=1&data={b64}")).unwrap_err();
+        assert!(!query_err.contains(cred));
+
+        // Wrong version, extra fragment key, invalid base64, HTTP origin, extra JSON field.
+        assert!(parse_mobile_pairing_input(&format!("seraph://pair#v=2&data={b64}")).is_err());
+        assert!(parse_mobile_pairing_input(&format!("seraph://pair#v=1&data={b64}&extra=1")).is_err());
+        let bad_b64_err = parse_mobile_pairing_input("seraph://pair#v=1&data=%%%").unwrap_err();
+        assert!(!bad_b64_err.contains("%%%"));
+        let http_json = format!(
+            r#"{{"origin":"http://jupyter.tailc2cf6a.ts.net","pairing_id":"pairing-0123456789abcdef0123456789abcdef","credential":"{cred}"}}"#
+        );
+        let http_b64 = URL_SAFE_NO_PAD.encode(http_json.as_bytes());
+        assert!(parse_mobile_pairing_input(&format!("seraph://pair#v=1&data={http_b64}")).is_err());
+        let extra_json = format!(
+            r#"{{"origin":"https://jupyter.tailc2cf6a.ts.net","pairing_id":"pairing-0123456789abcdef0123456789abcdef","credential":"{cred}","extra":true}}"#
+        );
+        assert!(parse_mobile_pairing_input(&extra_json).is_err());
     }
 }

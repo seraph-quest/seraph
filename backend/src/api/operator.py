@@ -317,6 +317,239 @@ async def get_operator_database_doctor():
     return await _operator_database_doctor_payload()
 
 
+from enum import StrEnum
+
+from pydantic import ConfigDict
+
+
+class _CheckupStatusEnum(StrEnum):
+    ok = "ok"
+    warn = "warn"
+    fail = "fail"
+
+
+class _CheckupActionEnum(StrEnum):
+    open_setup = "open_setup"
+    open_model_settings = "open_model_settings"
+    open_armory = "open_armory"
+    open_settings = "open_settings"
+    retry_checkup = "retry_checkup"
+    none = "none"
+
+
+class _CheckupRow(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    label: str
+    status: _CheckupStatusEnum
+    summary: str
+    action: _CheckupActionEnum
+    action_label: str | None = None
+
+
+@router.get("/operator/checkup")
+async def get_operator_checkup(request: Request, response: Response):
+    """Read-only plain-English health checkup with zero writes, zero inference calls, and redacted errors."""
+    from src.auth.coach_phone import CoachPhoneOperator
+    from src.auth.service import auth_enabled, require_authenticated_operator
+    from src.runtime_plugins.external_adapters import external_adapters_seam
+    from src.tools.mcp_manager import mcp_manager
+    from src.tools.plugins_config import scrub_secret_text
+    from src.utils.clock import get_clock
+    from src.voice.client import voice_service_client
+
+    operator = require_authenticated_operator(request)
+    if isinstance(operator, CoachPhoneOperator):
+        raise HTTPException(status_code=403, detail={"code": "operator_console_required"})
+    response.headers["Cache-Control"] = "no-store"
+
+    rows: list[_CheckupRow] = []
+    details: dict[str, object] = {}
+
+    # 1. Host & session
+    app_version = str(getattr(request.app, "version", "unknown"))
+    rows.append(
+        _CheckupRow(
+            id="host",
+            label="Host & Session",
+            status=_CheckupStatusEnum.ok,
+            summary="Connected and signed in." if auth_enabled() else "Connected in local development mode.",
+            action=_CheckupActionEnum.none,
+        )
+    )
+    details["host"] = {"version": app_version, "auth_enabled": auth_enabled()}
+
+    # 2. AI model route (read-only metadata; zero live inference calls)
+    try:
+        from src.api.model_fabric_settings import model_fabric_runtime_status
+        from src.app import _augment_inference_readiness
+        from src.vlm_runtime import deferred_vlm_live_probe, effective_vlm_status
+
+        runtime = _active_chat_runtime_status()
+        vlm_status = effective_vlm_status(live_probe=deferred_vlm_live_probe())
+        fabric_status = await model_fabric_runtime_status(str(runtime.get("active_profile") or ""))
+        effective_runtime = _augment_inference_readiness(
+            _effective_runtime_route_status(runtime, vlm_status),
+            fabric_status,
+        )
+        runtime, effective_runtime = _adr035_chat_identity(runtime, effective_runtime)
+        readiness = effective_runtime.get("inference_readiness") if isinstance(effective_runtime.get("inference_readiness"), dict) else {}
+        ready = readiness.get("status") == "ready"
+        route_label = str(effective_runtime.get("model_label") or effective_runtime.get("configured_model") or "Not configured")
+        rows.append(
+            _CheckupRow(
+                id="ai_route",
+                label="AI Model Route",
+                status=_CheckupStatusEnum.ok if ready else _CheckupStatusEnum.warn,
+                summary=(
+                    f"Ready using {scrub_secret_text(route_label)}."
+                    if ready
+                    else "Choose an AI route (Private Cloud NEAR AI or your own server) to start chatting."
+                ),
+                action=_CheckupActionEnum.none if ready else _CheckupActionEnum.open_model_settings,
+                action_label=None if ready else "Open Model Settings",
+            )
+        )
+        details["ai_route"] = {
+            "readiness_status": readiness.get("status"),
+            "provider_policy": effective_runtime.get("active_provider_policy"),
+            "configured_profile": effective_runtime.get("configured_profile"),
+        }
+    except Exception as exc:
+        rows.append(
+            _CheckupRow(
+                id="ai_route",
+                label="AI Model Route",
+                status=_CheckupStatusEnum.warn,
+                summary="Could not inspect AI route configuration.",
+                action=_CheckupActionEnum.open_model_settings,
+                action_label="Open Model Settings",
+            )
+        )
+        details["ai_route"] = {"error_type": type(exc).__name__}
+
+    # 3. Local storage
+    try:
+        db_doctor = await _operator_database_doctor_payload()
+        db_summary = db_doctor.get("summary") if isinstance(db_doctor.get("summary"), dict) else {}
+        missing_tables = db_doctor.get("missing_tables") or []
+        db_ok = db_summary.get("database_status") == "ready" and len(missing_tables) == 0
+        rows.append(
+            _CheckupRow(
+                id="database",
+                label="Local Storage",
+                status=_CheckupStatusEnum.ok if db_ok else _CheckupStatusEnum.fail,
+                summary="Database is healthy." if db_ok else "Database check reported missing tables or errors.",
+                action=_CheckupActionEnum.none if db_ok else _CheckupActionEnum.open_settings,
+                action_label=None if db_ok else "Open Settings",
+            )
+        )
+        details["database"] = {
+            "ok": db_ok,
+            "database_status": db_summary.get("database_status"),
+            "missing_tables": list(missing_tables),
+        }
+    except Exception as exc:
+        rows.append(
+            _CheckupRow(
+                id="database",
+                label="Local Storage",
+                status=_CheckupStatusEnum.fail,
+                summary="Database health check failed.",
+                action=_CheckupActionEnum.retry_checkup,
+                action_label="Retry Checkup",
+            )
+        )
+        details["database"] = {"error_type": type(exc).__name__}
+
+    # 4. Voice sidecar (CPU-only optional)
+    try:
+        voice_status = await voice_service_client.status()
+        voice_ok = bool(voice_status.get("available"))
+        rows.append(
+            _CheckupRow(
+                id="voice",
+                label="Voice Output & Speech",
+                status=_CheckupStatusEnum.ok if voice_ok else _CheckupStatusEnum.warn,
+                summary=(
+                    "Voice sidecar is ready (CPU-only, 0 MiB GPU VRAM)."
+                    if voice_ok
+                    else "Voice sidecar offline — text chat still works."
+                ),
+                action=_CheckupActionEnum.none if voice_ok else _CheckupActionEnum.open_armory,
+                action_label=None if voice_ok else "Open Armory",
+            )
+        )
+        details["voice"] = {
+            "available": voice_ok,
+            "mode": voice_status.get("mode"),
+            "gpu_vram_mib": voice_status.get("gpu_vram_mib", 0),
+            "code": voice_status.get("code"),
+        }
+    except Exception as exc:
+        rows.append(
+            _CheckupRow(
+                id="voice",
+                label="Voice Output & Speech",
+                status=_CheckupStatusEnum.warn,
+                summary="Voice sidecar offline — text chat still works.",
+                action=_CheckupActionEnum.open_armory,
+                action_label="Open Armory",
+            )
+        )
+        details["voice"] = {"error_type": type(exc).__name__}
+
+    # 5. Plugins & MCP Host (strictly read-only; never schedules deferred MCP connects)
+    seam_block = external_adapters_seam.peek_block()
+    host_status = mcp_manager.get_host_sync_status()
+    host_state = str(host_status.get("state") or "disabled")
+    ext_ok = seam_block is None and host_state in {"connected", "disabled"}
+    ext_summary = (
+        "Plugins & MCP host ready."
+        if host_state == "connected" and seam_block is None
+        else (
+            "No external MCP host configured (optional)."
+            if host_state == "disabled" and seam_block is None
+            else (
+                "External plugins are currently paused."
+                if seam_block is not None
+                else f"MCP host status: {host_state}."
+            )
+        )
+    )
+    rows.append(
+        _CheckupRow(
+            id="extensions",
+            label="Plugins & MCP Host",
+            status=_CheckupStatusEnum.ok if ext_ok else _CheckupStatusEnum.warn,
+            summary=ext_summary,
+            action=_CheckupActionEnum.none if ext_ok else _CheckupActionEnum.open_armory,
+            action_label=None if ext_ok else "Open Armory",
+        )
+    )
+    details["extensions"] = {
+        "seam_active": seam_block is None,
+        "host_state": host_state,
+        "synced_server_count": host_status.get("synced_server_count", 0),
+        "error": scrub_secret_text(str(host_status["error"])) if host_status.get("error") else None,
+    }
+
+    if any(r.status is _CheckupStatusEnum.fail for r in rows):
+        overall = _CheckupStatusEnum.fail
+    elif any(r.status is _CheckupStatusEnum.warn for r in rows):
+        overall = _CheckupStatusEnum.warn
+    else:
+        overall = _CheckupStatusEnum.ok
+
+    return {
+        "overall_status": overall.value,
+        "generated_at": get_clock().now(timezone.utc).isoformat(),
+        "rows": [r.model_dump(mode="json") for r in rows],
+        "technical_details": details,
+    }
+
+
 @router.get("/operator/capability-execution")
 async def get_operator_capability_execution(request: Request):
     """Expose local effect recovery state without raw arguments or paths."""

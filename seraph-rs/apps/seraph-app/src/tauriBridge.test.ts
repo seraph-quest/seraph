@@ -424,4 +424,116 @@ describe("createTauriHostBridge", () => {
       withDrawer.dispose();
     }
   });
+
+  it("maps Slice 9 status fields, validates seraph://pair# links, and forwards new commands", async () => {
+    invokeMock.mockImplementation(async (cmd: string) => {
+      switch (cmd) {
+        case "get_desktop_status":
+          return {
+            platform: "tauri-macos",
+            stt_mode: "apple_speech_on_device",
+            whisperkit_available: false,
+            apple_speech_available: true,
+            edge_paired: false,
+            edge_daemon_enabled: false,
+            edge_daemon_running: false,
+            mcp_bridge_running: false,
+            backend_origin: "https://jupyter.tailc2cf6a.ts.net",
+            hotkey: "Option+Space",
+            last_hud_pop_ms: null,
+            auto_speak: true,
+            tts_voice: "af_heart",
+            tts_speed: 1.0,
+            voice_language: "auto",
+            setup_completed: false,
+            has_operator_session: true,
+            hotkey_registered: false,
+            hotkey_error: "Option+Space already in use",
+            mic_permission: "granted",
+            speech_permission: "denied",
+          };
+        case "save_desktop_config":
+          return {
+            platform: "tauri-macos",
+            stt_mode: "apple_speech_on_device",
+            whisperkit_available: false,
+            apple_speech_available: true,
+            edge_paired: false,
+            edge_daemon_enabled: false,
+            edge_daemon_running: false,
+            mcp_bridge_running: false,
+            backend_origin: "https://jupyter.tailc2cf6a.ts.net",
+            hotkey: "Option+Space",
+            last_hud_pop_ms: null,
+            auto_speak: true,
+            tts_voice: "af_heart",
+            tts_speed: 1.0,
+            voice_language: "auto",
+            setup_completed: true,
+            has_operator_session: true,
+            hotkey_registered: true,
+            hotkey_error: null,
+            mic_permission: "granted",
+            speech_permission: "granted",
+          };
+        case "open_system_settings":
+          return true;
+        case "preview_mobile_pairing_input":
+          return { configured: true, origin: "https://jupyter.tailc2cf6a.ts.net", pairing_id_prefix: "pairing-1234" };
+        case "get_mobile_pairing_status":
+          return { configured: false, origin: null, pairing_id_prefix: null };
+        case "backend_proxy_request":
+          return { status: 200, body: "[]", contentType: "application/json" };
+        case "get_vpn_connectivity_status":
+          return { state: "connected", tailscale_interface_up: true, other_vpn_active: false, backend_reachable: true, detail: "ok" };
+        default:
+          return undefined;
+      }
+    });
+
+    const { createTauriHostBridge } = await import("./tauriBridge");
+    const { bridge, dispose } = createTauriHostBridge();
+    try {
+      await flushMicrotasks();
+      const status = await bridge.getEdgeStatus?.();
+      expect(status?.setupCompleted).toBe(false);
+      expect(status?.hasOperatorSession).toBe(true);
+      expect(status?.hotkeyRegistered).toBe(false);
+      expect(status?.hotkeyError).toBe("Option+Space already in use");
+      expect(status?.micPermission).toBe("granted");
+      expect(status?.speechPermission).toBe("denied");
+
+      const updated = await bridge.updateHudConfig?.({ setupCompleted: true });
+      expect(invokeMock).toHaveBeenCalledWith(
+        "save_desktop_config",
+        expect.objectContaining({ patch: expect.objectContaining({ setup_completed: true }) }),
+      );
+      expect(updated?.setupCompleted).toBe(true);
+
+      const received: string[] = [];
+      const unsub = bridge.onPairingLink?.((link) => received.push(link));
+      emitEvent("seraph://pairing-link", "javascript:alert(1)");
+      emitEvent("seraph://pairing-link", "https://evil.example/pair#v=1");
+      emitEvent("seraph://pairing-link", "seraph://pair#v=1&data=abc123");
+      expect(received).toEqual(["seraph://pair#v=1&data=abc123"]);
+      unsub?.();
+
+      expect(await bridge.openSystemSettings?.("microphone")).toBe(true);
+      expect(invokeMock).toHaveBeenCalledWith("open_system_settings", { pane: "microphone" });
+
+      const preview = await bridge.previewMobilePairingInput?.("seraph://pair#v=1&data=abc123");
+      expect(invokeMock).toHaveBeenCalledWith("preview_mobile_pairing_input", { pairingInput: "seraph://pair#v=1&data=abc123" });
+      expect(preview?.origin).toBe("https://jupyter.tailc2cf6a.ts.net");
+
+      await bridge.previewVoiceSample?.({ text: "Hello", voice: "af_heart", speed: 1.0, language: "en" });
+      expect(invokeMock).toHaveBeenCalledWith("preview_voice_sample", {
+        text: "Hello",
+        voice: "af_heart",
+        speed: 1.0,
+        language: "en",
+      });
+    } finally {
+      dispose();
+    }
+  });
 });

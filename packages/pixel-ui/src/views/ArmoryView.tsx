@@ -30,6 +30,7 @@ import {
 } from "../types";
 import { humanizeError, humanizeToolName } from "../lib/humanErrors";
 import { PixelBadge, PixelButton, PixelFrame, PixelIcon } from "../components/primitives";
+import { SpecialistTeamPanel } from "../components/SpecialistTeamPanel";
 
 export interface ArmoryViewProps {
   bridge: SeraphHostBridge;
@@ -1729,6 +1730,7 @@ export function ArmoryView({
             </ul>
           </PixelFrame>
         ) : null}
+        <SpecialistTeamPanel bridge={bridge} />
       </div>
     </div>
   );

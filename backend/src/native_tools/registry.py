@@ -407,6 +407,53 @@ TOOL_METADATA: dict[str, dict] = {
         "policy_modes": ["safe", "balanced", "full"],
         "execution_boundaries": ["local_compute"],
     },
+    # P2 personal ops and memory tools
+    "memory_search": {
+        "description": "Search canonical memory (facts, episodes, and approved memories) using hybrid FTS5 retrieval",
+        "policy_modes": ["safe", "balanced", "full"],
+        "execution_boundaries": ["memory_read"],
+    },
+    "memory_propose_fact": {
+        "description": "Propose a sourced entity fact for operator review without writing canonical memory silently",
+        "policy_modes": ["balanced", "full"],
+        "execution_boundaries": ["memory_proposal"],
+    },
+    "mail_list_connections": {
+        "description": "List the operator's Gmail connections, label counts, and active read-consent status without contacting Gmail",
+        "policy_modes": ["safe", "balanced", "full"],
+        "execution_boundaries": ["connector_state_read"],
+    },
+    "mail_list_messages": {
+        "description": "List metadata for locally bound Gmail messages under active read consent without contacting Gmail",
+        "policy_modes": ["safe", "balanced", "full"],
+        "execution_boundaries": ["connector_state_read"],
+    },
+    "calendar_list_connections": {
+        "description": "List the operator's Google Calendar connections and active read-consent status without contacting Google",
+        "policy_modes": ["safe", "balanced", "full"],
+        "execution_boundaries": ["connector_state_read"],
+    },
+    "calendar_list_events": {
+        "description": "List metadata for locally bound Google Calendar events under active read consent without contacting Google",
+        "policy_modes": ["safe", "balanced", "full"],
+        "execution_boundaries": ["connector_state_read"],
+    },
+    "forgejo_connection_status": {
+        "description": "Inspect the operator's Forgejo connection and consent status without contacting Forgejo",
+        "policy_modes": ["safe", "balanced", "full"],
+        "execution_boundaries": ["connector_state_read"],
+    },
+    "telegram_status": {
+        "description": "Inspect Telegram pairing, consent, transport mode, and recent outbox states",
+        "policy_modes": ["safe", "balanced", "full"],
+        "execution_boundaries": ["connector_state_read"],
+    },
+    "telegram_queue_message": {
+        "description": "Queue an outbound Telegram message for the paired operator chat (always requires approval)",
+        "policy_modes": ["full"],
+        "approval_behavior": "always",
+        "execution_boundaries": ["external_send_queue"],
+    },
 }
 
 

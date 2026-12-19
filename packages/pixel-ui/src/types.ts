@@ -724,6 +724,216 @@ export interface WorkBoardTaskSummary {
   block_kind?: string | null;
   recovered_read_only?: boolean;
   capability_id?: string | null;
+  input_artifact_id?: string | null;
+  repository_review?: {
+    repository_job_id?: string;
+    job_id?: string;
+    status?: string;
+    [key: string]: unknown;
+  } | null;
+}
+
+export enum WorkBoardCreateMode {
+  BoardTask = "board-task",
+  GeneralTask = "describe",
+  ResearchDossier = "research",
+  DocumentCompare = "document-compare",
+}
+
+export enum DocumentOutputSlot {
+  Report = "report",
+  Csv = "csv",
+  Manifest = "manifest",
+}
+
+export enum TaskMethodReviewAction {
+  Accept = "accept",
+  Reject = "reject",
+  Activate = "activate",
+  Disable = "disable",
+  Rollback = "rollback",
+  Delete = "delete",
+}
+
+export enum RepoSourceRecoveryAction {
+  ReconcileOriginalCleanup = "reconcile_original_cleanup",
+  SettleOriginalHostBootCleanup = "settle_original_host_boot_cleanup",
+}
+
+export interface WorkBoardTaskTypeItem {
+  id: string;
+  label: string;
+  description: string;
+  capability_id?: string | null;
+  available: boolean;
+  unavailable_reason?: string | null;
+}
+
+export interface ResearchDossierSnapshot {
+  task_id: string;
+  task_revision: number;
+  status: string;
+  phase?: string | null;
+  recoverable?: boolean;
+  cancel_available?: boolean;
+  report_available?: boolean;
+  no_learning?: boolean;
+  semantic_truth_verified?: boolean;
+  costs?: Record<string, unknown> | null;
+}
+
+export interface DocumentComparisonSnapshot {
+  task_id: string;
+  task_revision: number;
+  attempt_id?: string;
+  job_id?: string;
+  status: string;
+  reason_code?: string | null;
+  deadline_at?: string;
+  attempt_count?: number;
+  max_attempts?: number;
+  cleanup_proven?: boolean;
+  recoverable?: boolean;
+  retryable?: boolean;
+  quiescence_recorded?: boolean;
+  cancel_requested?: boolean;
+  report_available?: boolean;
+  no_learning?: boolean;
+  recovery_limit?: string;
+  message?: string;
+}
+
+export interface RepoRepairPosture {
+  kind?: string;
+  profile?: string;
+  isolation_claim?: string;
+  network_isolation?: string;
+  resource_enforcement?: string;
+  host_access?: string;
+  isolation_variant?: string;
+  isolation_bwrap_sha256?: string;
+  isolation_probe_sha256?: string;
+  isolation_runtime_roots?: string;
+  isolation_unavailable_reason?: string | null;
+}
+
+export interface RepoRepairSnapshot {
+  job_id?: string;
+  revision?: number;
+  status?: string;
+  executor_kind?: string;
+  executor_profile?: string;
+  executor_posture?: RepoRepairPosture | null;
+  source_packet?: {
+    packet_id?: string;
+    state?: string;
+    repository_ref?: string;
+    base_snapshot_sha256?: string;
+    source_manifest_sha256?: string;
+    artifact_sha256?: string;
+    revision?: number;
+  } | null;
+  egress?: {
+    effective_profile_id?: string;
+    effective_upstream?: string;
+    effective_model_id?: string;
+    [key: string]: unknown;
+  } | null;
+  repository_review?: {
+    iteration_index?: number;
+    iteration_id?: string;
+    preparation_digest?: string;
+    contact_state?: string;
+    [key: string]: unknown;
+  } | null;
+  proposal?: {
+    proposal_id?: string;
+    revision?: number;
+    approval_id?: string | null;
+    status?: string;
+  } | null;
+  patch_proposal?: {
+    proposal_id?: string;
+    revision?: number;
+    approval_id?: string | null;
+    status?: string;
+  } | null;
+  approval?: {
+    id?: string;
+    approval_id?: string;
+    status?: string;
+  } | null;
+  source_recovery?: Record<string, unknown> | null;
+  recovery_action?: string | null;
+}
+
+export interface RepoRepairSourcePreview {
+  job_id: string;
+  status?: string;
+  revision?: number;
+  recovery_action?: string;
+  repository_review?: {
+    iteration_index?: number;
+    iteration_id?: string;
+    preparation_digest?: string;
+    contact_state?: string;
+  } | null;
+  source_packet?: {
+    packet_id?: string;
+    repository_ref?: string;
+    source_manifest_sha256?: string;
+    artifact_sha256?: string;
+    selected_files?: Array<{ path?: string; size_bytes?: number; sha256?: string; text?: string }>;
+  } | null;
+  egress?: {
+    runtime_path?: string;
+    effective_profile_id?: string;
+    effective_upstream?: string;
+    effective_model_id?: string;
+    provider_plaintext_disclosure?: string;
+    request_body?: { model?: string; [key: string]: unknown };
+    request_body_digest?: string;
+    request_route_digest?: string;
+    egress_envelope_digest?: string;
+    diagnostics_digest?: string;
+    diagnostics?: unknown;
+    redaction_version?: string;
+    [key: string]: unknown;
+  } | null;
+}
+
+export interface SaveMethodParameterOffer {
+  offer_id: string;
+  name?: string;
+  [key: string]: unknown;
+}
+
+export interface SaveMethodEligibility {
+  task_id: string;
+  expected_revision: number;
+  eligible: boolean;
+  reason_code?: string | null;
+  source_attempt?: string | null;
+  parameter_offers?: SaveMethodParameterOffer[];
+  behavior_changed?: boolean;
+  quality_evidence?: string;
+}
+
+export interface TaskMethodSnapshot {
+  proposal_id: string;
+  status: string;
+  expected_revision: number;
+  artifact_digest?: string;
+  digest?: string;
+  scope_digest?: string;
+  configured_baseline?: boolean;
+  active_binding?: Record<string, unknown> | null;
+}
+
+export interface WorkBoardTaskDetail extends WorkBoardTaskSummary {
+  attempts?: Array<{ attempt_id?: string; status?: string; workflow_run_id?: string }>;
+  parents?: string[];
+  children?: string[];
 }
 
 export interface AuditEventItem {

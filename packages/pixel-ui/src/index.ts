@@ -35,5 +35,14 @@ export {
   type QrPairingPayload,
   type QrCodeSvgProps,
 } from "./lib/qrSvg";
+export {
+  WorkBoardNewTaskMenu,
+  type WorkBoardGoalOption,
+  type WorkBoardNewTaskMenuProps,
+} from "./components/WorkBoardNewTaskMenu";
+export {
+  WorkBoardTaskInspector,
+  type WorkBoardTaskInspectorProps,
+} from "./components/WorkBoardTaskInspector";
 export * from "./lib/voiceCatalog";
 export * from "./lib/humanErrors";

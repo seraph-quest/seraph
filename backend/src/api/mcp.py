@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
+import fcntl
+import hmac
 import logging
+import os
 import re
 from urllib.parse import urlparse
 
@@ -11,6 +15,7 @@ from pydantic import BaseModel
 
 from src.api.capabilities import _require_authenticated_capability_operator
 from src.approval.runtime import reset_runtime_context, set_runtime_context
+from src.audit.formatting import redact_for_audit
 from src.auth.service import bind_operator_principal
 from src.audit.runtime import log_integration_event
 from src.observer.manager import context_manager
@@ -71,6 +76,28 @@ class SetTokenRequest(BaseModel):
     token: str
 
 
+class PluginsConfigValidateRequest(BaseModel):
+    raw_yaml: str | None = None
+    config: dict[str, object] | None = None
+
+
+class PluginsConfigUpdateRequest(BaseModel):
+    expected_revision: str
+    raw_yaml: str | None = None
+    config: dict[str, object] | None = None
+
+
+def _plugins_config_path():
+    import os
+    from pathlib import Path
+    from config.settings import settings
+
+    return Path(
+        settings.plugins_config_path.strip()
+        or os.path.join(settings.workspace_dir, "seraph.plugins.yaml")
+    )
+
+
 def _is_sensitive_header_name(name: str) -> bool:
     normalized = name.strip().lower()
     return (
@@ -114,59 +141,267 @@ async def list_servers():
     return {"servers": mcp_manager.get_config()}
 
 
+@router.get("/mcp/host-status")
+async def get_mcp_host_status(request: Request):
+    """Return effective `seraph-mcp-host` sync health."""
+    _require_authenticated_capability_operator(request)
+    return mcp_manager.get_host_sync_status()
+
+
 @router.get("/mcp/plugins-config")
 async def get_plugins_config(request: Request):
     """Return the canonical redacted `seraph.plugins.yaml` configuration."""
-    import os
-    from pathlib import Path
-    from config.settings import settings
-    from src.tools.plugins_config import load_plugins_yaml, redact_plugins_config
+    from src.tools.plugins_config import (
+        compute_plugins_config_revision,
+        load_plugins_yaml,
+        redact_plugins_config,
+    )
 
     _require_authenticated_capability_operator(request)
-    cfg_path = Path(
-        settings.plugins_config_path.strip()
-        or os.path.join(settings.workspace_dir, "seraph.plugins.yaml")
-    )
+    cfg_path = _plugins_config_path()
+    try:
+        revision = compute_plugins_config_revision(cfg_path)
+    except (OSError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid seraph.plugins.yaml path: {exc}") from exc
     if not cfg_path.is_file():
-        return {"exists": False, "path": str(cfg_path), "config": None}
+        return {
+            "exists": False,
+            "path": str(cfg_path),
+            "revision": revision,
+            "config": None,
+            "sync_status": mcp_manager.get_host_sync_status(),
+        }
     try:
         cfg = load_plugins_yaml(cfg_path)
     except Exception as exc:
         raise HTTPException(status_code=422, detail=f"Invalid seraph.plugins.yaml: {exc}") from exc
-    return {"exists": True, "path": str(cfg_path), "config": redact_plugins_config(cfg)}
+    return {
+        "exists": True,
+        "path": str(cfg_path),
+        "revision": revision,
+        "config": redact_plugins_config(cfg),
+        "sync_status": mcp_manager.get_host_sync_status(),
+    }
+
+
+@router.post("/mcp/plugins-config/validate")
+async def validate_plugins_config(req: PluginsConfigValidateRequest, request: Request):
+    """Validate incoming `seraph.plugins.yaml` without writing disk."""
+    from src.tools.plugins_config import (
+        load_plugins_yaml,
+        redact_plugins_config,
+        validate_plugins_config_submission,
+    )
+
+    _require_authenticated_capability_operator(request)
+    cfg_path = _plugins_config_path()
+    if cfg_path.is_symlink() or (cfg_path.exists() and not cfg_path.is_file()):
+        raise HTTPException(status_code=400, detail="seraph.plugins.yaml path must be a regular non-symlink file.")
+    extra_warnings: list[str] = []
+    existing_cfg = None
+    if cfg_path.is_file():
+        try:
+            existing_cfg = load_plugins_yaml(cfg_path)
+        except Exception:
+            existing_cfg = None
+            extra_warnings.append(
+                "Existing seraph.plugins.yaml could not be parsed; redacted placeholders cannot be preserved."
+            )
+    resolved, issues, warnings = validate_plugins_config_submission(
+        raw_yaml=req.raw_yaml,
+        config_dict=req.config,
+        existing_cfg=existing_cfg,
+    )
+    warnings = [*extra_warnings, *warnings]
+    return {
+        "valid": resolved is not None and not issues,
+        "issues": issues,
+        "warnings": warnings,
+        "config": redact_plugins_config(resolved) if resolved is not None else None,
+    }
+
+
+@router.put("/mcp/plugins-config")
+async def update_plugins_config(req: PluginsConfigUpdateRequest, request: Request):
+    """Atomically save revision-checked `0600` `seraph.plugins.yaml` and resync when seam allows."""
+    from config.settings import settings
+    from src.tools.plugins_config import (
+        McpHostClient,
+        compute_plugins_config_revision,
+        load_plugins_yaml,
+        redact_plugins_config,
+        validate_plugins_config_submission,
+        write_plugins_yaml_atomic,
+    )
+
+    operator = _require_authenticated_capability_operator(request)
+    cfg_path = _plugins_config_path()
+    if cfg_path.is_symlink() or (cfg_path.exists() and not cfg_path.is_file()):
+        raise HTTPException(status_code=400, detail="seraph.plugins.yaml path must be a regular non-symlink file.")
+
+    def _locked_save() -> tuple[str, dict[str, object]]:
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = cfg_path.parent / f".{cfg_path.name}.lock"
+        try:
+            lock_fd = os.open(
+                str(lock_path),
+                os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+            )
+        except OSError:
+            return ("bad_path", {})
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            if cfg_path.is_symlink() or (cfg_path.exists() and not cfg_path.is_file()):
+                return ("bad_path", {})
+            try:
+                current_revision = compute_plugins_config_revision(cfg_path)
+            except (OSError, ValueError):
+                return ("bad_path", {})
+            if not hmac.compare_digest(req.expected_revision.encode("utf-8"), current_revision.encode("utf-8")):
+                return (
+                    "conflict",
+                    {
+                        "code": "plugins_config_revision_conflict",
+                        "expected_revision": req.expected_revision,
+                        "current_revision": current_revision,
+                    },
+                )
+            extra_warnings: list[str] = []
+            existing_cfg = None
+            if cfg_path.is_file():
+                try:
+                    existing_cfg = load_plugins_yaml(cfg_path)
+                except Exception:
+                    existing_cfg = None
+                    extra_warnings.append(
+                        "Existing seraph.plugins.yaml could not be parsed; redacted placeholders cannot be preserved."
+                    )
+            resolved, issues, warnings = validate_plugins_config_submission(
+                raw_yaml=req.raw_yaml,
+                config_dict=req.config,
+                existing_cfg=existing_cfg,
+            )
+            warnings = [*extra_warnings, *warnings]
+            if resolved is None or issues:
+                return ("invalid", {"issues": issues, "warnings": warnings})
+            new_revision = write_plugins_yaml_atomic(cfg_path, resolved)
+            return (
+                "saved",
+                {
+                    "resolved": resolved,
+                    "new_revision": new_revision,
+                    "previous_revision": current_revision,
+                    "warnings": warnings,
+                },
+            )
+        finally:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(lock_fd)
+
+    outcome, payload = await asyncio.to_thread(_locked_save)
+    if outcome == "bad_path":
+        raise HTTPException(status_code=400, detail="seraph.plugins.yaml path must be a regular non-symlink file.")
+    if outcome == "conflict":
+        raise HTTPException(status_code=409, detail=payload)
+    if outcome == "invalid":
+        raise HTTPException(status_code=400, detail=payload)
+
+    resolved = payload["resolved"]
+    new_revision = payload["new_revision"]
+    current_revision = payload["previous_revision"]
+    warnings = payload["warnings"]
+    active_session_id = operator.session_id
+    tokens = set_runtime_context(
+        active_session_id,
+        context_manager.get_context().approval_mode,
+        trust_principal=bind_operator_principal(operator, active_session_id),
+    )
+    try:
+        await log_integration_event(
+            integration_type="plugins_config",
+            name="seraph.plugins.yaml",
+            outcome="updated",
+            details=redact_for_audit(
+                {
+                    "server_count": len(resolved.mcp_servers),
+                    "server_names": sorted(resolved.mcp_servers.keys()),
+                    "revision": new_revision,
+                    "previous_revision": current_revision,
+                }
+            ),
+        )
+    finally:
+        reset_runtime_context(tokens)
+
+    sync_result: dict[str, object] | None = None
+    if settings.mcp_host_url.strip():
+        client = McpHostClient(settings.mcp_host_url, settings.mcp_host_token)
+        sync_result = await mcp_manager.resync_mcp_host(client, reload_remote=True)
+
+    return {
+        "saved": True,
+        "path": str(cfg_path),
+        "revision": new_revision,
+        "config": redact_plugins_config(resolved),
+        "warnings": warnings,
+        "sync_result": sync_result,
+        "sync_status": mcp_manager.get_host_sync_status(),
+    }
 
 
 @router.post("/mcp/reload")
 async def reload_mcp_host(request: Request):
     """Reload `seraph-mcp-host` from `seraph.plugins.yaml` and refresh tools."""
-    import asyncio
     from config.settings import settings
-    from src.tools.plugins_config import McpHostClient
+    from src.tools.plugins_config import McpHostClient, scrub_secret_text
 
-    _require_authenticated_capability_operator(request)
+    operator = _require_authenticated_capability_operator(request)
     if not settings.mcp_host_url.strip():
         return {"reloaded": False, "detail": "mcp_host_url is not configured", "servers": []}
     client = McpHostClient(settings.mcp_host_url, settings.mcp_host_token)
-
-    def _fetch_reload() -> tuple[list[dict], list[dict]]:
-        client.reload()
-        return client.list_servers(), client.list_tools()
-
+    result = await mcp_manager.resync_mcp_host(client, reload_remote=True)
+    active_session_id = operator.session_id
+    tokens = set_runtime_context(
+        active_session_id,
+        context_manager.get_context().approval_mode,
+        trust_principal=bind_operator_principal(operator, active_session_id),
+    )
     try:
-        raw_servers, raw_tools = await asyncio.to_thread(_fetch_reload)
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"seraph-mcp-host reload failed: {exc}") from exc
-    servers = mcp_manager.apply_mcp_host_snapshot(client, raw_servers, raw_tools)
-    try:
-        from src.memory.mcp_provider import sync_mcp_memory_providers
-        sync_mcp_memory_providers(client)
-    except Exception:
-        logging.getLogger(__name__).warning("Failed syncing MCP memory providers after reload", exc_info=True)
-    return {"reloaded": True, "servers": servers}
+        if not result.get("synced"):
+            detail = scrub_secret_text(str(result.get("error") or "seraph-mcp-host reload failed"))
+            outcome = "blocked" if result.get("state") == "seam_closed" else "failed"
+            await log_integration_event(
+                integration_type="mcp_host",
+                name="reload",
+                outcome=outcome,
+                details={
+                    "state": result.get("state"),
+                    "error": detail,
+                },
+            )
+            if result.get("state") == "seam_closed":
+                raise HTTPException(status_code=503, detail=detail)
+            raise HTTPException(status_code=502, detail=f"seraph-mcp-host reload failed: {detail}")
+        await log_integration_event(
+            integration_type="mcp_host",
+            name="reload",
+            outcome="succeeded",
+            details={
+                "state": result.get("state"),
+                "server_count": len(result.get("servers") or []),
+            },
+        )
+        return {"reloaded": True, "servers": result["servers"], "sync_status": mcp_manager.get_host_sync_status()}
+    finally:
+        reset_runtime_context(tokens)
 
 
 @router.post("/mcp/servers/validate")
-async def validate_server(req: AddServerRequest):
+async def validate_server(req: AddServerRequest, request: Request):
+    _require_authenticated_capability_operator(request)
     issues: list[str] = []
     warnings: list[str] = []
     url = (req.url or "").strip()
@@ -373,11 +608,11 @@ async def test_server(name: str, request: Request):
                 integration_type="mcp_test",
                 name=name,
                 outcome="auth_required",
-                details={
+                details=redact_for_audit({
                     "url": url,
                     "status": "credential_resolution_failed",
                     "error": str(exc),
-                },
+                }),
             )
             return {
                 "status": "auth_required",
@@ -444,22 +679,22 @@ async def test_server(name: str, request: Request):
                     integration_type="mcp_test",
                     name=name,
                     outcome="failed",
-                    details={
+                    details=redact_for_audit({
                         "url": url,
                         "status": "auth_failed",
                         "error": str(e),
-                    },
+                    }),
                 )
                 return {"status": "auth_failed", "message": f"Authentication failed: {e}"}
             await log_integration_event(
                 integration_type="mcp_test",
                 name=name,
                 outcome="failed",
-                details={
+                details=redact_for_audit({
                     "url": url,
                     "status": "connection_failed",
                     "error": str(e),
-                },
+                }),
             )
             raise HTTPException(status_code=502, detail=f"Connection failed: {e}")
         finally:

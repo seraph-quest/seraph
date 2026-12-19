@@ -14,3 +14,8 @@ export { CodexView, type CodexViewProps } from "./views/CodexView";
 export { ArmoryView, type ArmoryViewProps } from "./views/ArmoryView";
 export { FloatingHudView, type FloatingHudViewProps } from "./views/FloatingHudView";
 export { SeraphPixelApp, type SeraphPixelAppProps } from "./views/SeraphPixelApp";
+export {
+  SettingsDrawer,
+  normalizeSettingsDrawerTab,
+  type SettingsDrawerProps,
+} from "./components/SettingsDrawer";

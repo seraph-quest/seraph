@@ -109,6 +109,8 @@ ROUTE_PREFIXES = ("/api/mcp/",)
 EXEMPT_ROUTES = (
     ("GET", r"/api/mcp/.+"),
     ("POST", r"/api/mcp/servers/validate"),
+    ("POST", r"/api/mcp/plugins-config/validate"),
+    ("PUT", r"/api/mcp/plugins-config"),
     ("PUT", r"/api/mcp/servers/[^/]+"),
     ("DELETE", r"/api/mcp/servers/[^/]+"),
 )

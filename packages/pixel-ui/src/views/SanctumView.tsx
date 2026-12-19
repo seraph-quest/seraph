@@ -7,6 +7,7 @@ import {
   FrameVariant,
   MessageKind,
   PixelIconName,
+  SettingsSection,
   RpgView,
   type CapturePreview,
   type OfflineVoiceDraft,
@@ -653,7 +654,17 @@ export function SanctumView({
                     {item.tool_name === "connector.send" || item.tool_name === "browser.forgejo-forms.v1" ? (
                       <PixelButton
                         variant={ButtonVariant.Primary}
-                        onClick={() => bridge.openSettings?.(item.tool_name === "connector.send" ? "connectors" : "integrations")}
+                        onClick={() => {
+                          const target =
+                            item.tool_name === "connector.send"
+                              ? SettingsSection.Connectors
+                              : SettingsSection.Forgejo;
+                          if (bridge.openSettings && !mobilePaired) {
+                            bridge.openSettings(target);
+                          } else {
+                            onOpenArmory?.();
+                          }
+                        }}
                       >
                         <PixelIcon name={PixelIconName.Settings} />
                         <span>Review in Settings</span>
@@ -775,7 +786,9 @@ export function SanctumView({
                           onClick={() => {
                             if (bridge.openSettings && !mobilePaired) {
                               bridge.openSettings(
-                                msg.toolName === "connector.send" ? "connectors" : "integrations",
+                                msg.toolName === "connector.send"
+                                  ? SettingsSection.Connectors
+                                  : SettingsSection.Forgejo,
                               );
                             } else {
                               onOpenArmory?.();

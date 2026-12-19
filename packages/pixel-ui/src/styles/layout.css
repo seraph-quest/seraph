@@ -776,3 +776,66 @@ html.px-console-document #root > :not(.px-shell) {
   gap: 6px;
   border-color: var(--px-gold-fill);
 }
+
+/* Native Settings Drawer & Slice 7 Editor Layouts */
+.px-drawer-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  background-color: rgba(8, 6, 22, 0.58);
+  display: flex;
+  justify-content: flex-end;
+  padding: var(--px-space-3);
+  box-sizing: border-box;
+}
+
+.px-drawer-panel {
+  width: min(760px, 100%);
+  max-height: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: var(--px-space-3);
+  padding: var(--px-space-4);
+  background-color: var(--px-bg-1);
+  color: var(--px-ink);
+  box-sizing: border-box;
+  overflow: hidden;
+}
+
+.px-drawer-header {
+  display: flex;
+  flex-direction: column;
+  gap: var(--px-space-2);
+}
+
+.px-drawer-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: var(--px-space-3);
+  padding-right: 4px;
+}
+
+.px-editor-card {
+  padding: var(--px-space-3);
+  border: 2px solid var(--px-line);
+  background-color: var(--px-bg-2);
+  display: flex;
+  flex-direction: column;
+  gap: var(--px-space-2);
+}
+
+.px-editor-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: var(--px-space-2);
+}
+
+.px-form-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}

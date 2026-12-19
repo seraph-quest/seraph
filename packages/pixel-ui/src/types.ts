@@ -350,28 +350,65 @@ export interface McpServerStatus {
   managed_by_mcp_host?: boolean;
 }
 
+export enum McpHostSyncState {
+  Disabled = "disabled",
+  SeamClosed = "seam_closed",
+  Connected = "connected",
+  Reconnecting = "reconnecting",
+  Degraded = "degraded",
+}
+
+export interface McpHostSyncStatus {
+  state: McpHostSyncState | string;
+  configured: boolean;
+  deferred?: boolean;
+  synced_server_count?: number;
+  failures?: number;
+  error?: string | null;
+  last_sync_at?: number | null;
+}
+
+export interface PluginsConfigServerEntry {
+  enabled?: boolean;
+  location?: string;
+  transport?: string;
+  description?: string | null;
+  url?: string | null;
+  command?: string | null;
+  cwd?: string | null;
+  args?: string[];
+  headers?: Record<string, string>;
+  env?: Record<string, string>;
+  timeout_secs?: number;
+  max_output_bytes?: number;
+  allow_loopback_edge?: boolean;
+  memory_provider?: Record<string, unknown> | null;
+}
+
 export interface PluginsConfigStatus {
   exists: boolean;
   path?: string;
+  revision?: string;
+  sync_status?: McpHostSyncStatus;
   config?: {
+    version?: number;
     plugins?: Array<{
       name: string;
       location?: string;
       enabled?: boolean;
       transport?: string;
     }>;
-    mcp_servers?: Record<
-      string,
-      {
-        enabled?: boolean;
-        location?: string;
-        transport?: string;
-        description?: string;
-        url?: string;
-        command?: string;
-      }
-    >;
+    mcp_servers?: Record<string, PluginsConfigServerEntry>;
+    skills?: { dirs?: string[] };
+    site_policy?: Record<string, unknown>;
   } | null;
+}
+
+export interface PluginsConfigValidationResult {
+  valid: boolean;
+  issues: string[];
+  warnings: string[];
+  config?: PluginsConfigStatus["config"];
 }
 
 export interface SkillSummary {
@@ -379,6 +416,36 @@ export interface SkillSummary {
   description?: string;
   enabled: boolean;
   file_path?: string;
+  requires_tools?: string[];
+  permission_status?: string;
+  missing_manifest_tools?: string[];
+}
+
+export interface SkillDiagnosticsPayload {
+  skills: SkillSummary[];
+  load_errors: Array<{ file_path?: string; message: string; phase?: string }>;
+  loaded_count: number;
+  error_count: number;
+}
+
+export type SkillErrorItem = string | { file_path?: string; message?: string };
+
+export interface SkillSourcePayload {
+  name: string;
+  file_path: string;
+  content: string;
+  valid: boolean;
+  errors: SkillErrorItem[];
+  runtime_ready?: boolean;
+  missing_tools?: string[];
+}
+
+export interface SkillValidationResult {
+  valid: boolean;
+  errors: SkillErrorItem[];
+  runtime_ready?: boolean;
+  missing_tools?: string[];
+  skill?: { name?: string; description?: string };
 }
 
 export interface EdgeRuntimeStatus {
@@ -482,4 +549,91 @@ export interface VoiceEventPayload {
   partialTranscript?: string | null;
   finalTranscript?: string | null;
   error?: string | null;
+}
+
+export enum SettingsSection {
+  General = "general",
+  Security = "security",
+  Audit = "audit",
+  Grants = "grants",
+  Devices = "devices",
+  Connectors = "connectors",
+  Forgejo = "forgejo",
+  Integrations = "integrations",
+  Policies = "policies",
+  Mcp = "mcp",
+}
+
+export enum WorkBoardStatus {
+  Triage = "triage",
+  Todo = "todo",
+  Ready = "ready",
+  Running = "running",
+  Blocked = "blocked",
+  Review = "review",
+  Done = "done",
+  Archived = "archived",
+}
+
+export enum WorkBoardAction {
+  Promote = "promote",
+  Block = "block",
+  Unblock = "unblock",
+  Retry = "retry",
+  Cancel = "cancel",
+  Pause = "pause",
+  Resume = "resume",
+  Archive = "archive",
+  RequestReview = "request_review",
+  RequestChanges = "request_changes",
+  CompleteReview = "complete_review",
+}
+
+export interface WorkBoardTaskSummary {
+  task_id: string;
+  title: string;
+  body?: string;
+  goal_id: string;
+  goal_revision?: number;
+  status: WorkBoardStatus | string;
+  task_revision: number;
+  block_kind?: string | null;
+  recovered_read_only?: boolean;
+  capability_id?: string | null;
+}
+
+export interface AuditEventItem {
+  id?: string | number;
+  session_id?: string | null;
+  actor?: string;
+  event_type: string;
+  tool_name?: string | null;
+  risk_level?: string | null;
+  summary?: string;
+  created_at?: string;
+}
+
+export interface EffectiveGrantItem {
+  grant_id: string;
+  kind?: string;
+  label?: string;
+  title?: string;
+  scope?: string;
+  status?: string;
+  revision?: number;
+  controls?: string[];
+}
+
+export interface VaultKeyItem {
+  key: string;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface PairedDeviceItem {
+  id: string;
+  kind: "coach_phone" | "desktop_daemon" | "node";
+  label: string;
+  state: string;
+  detail?: string;
 }

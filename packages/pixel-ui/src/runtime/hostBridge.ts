@@ -3,6 +3,7 @@ import {
   CompanionState,
   HostPlatform,
   type RpgView,
+  type SettingsSection,
   SttBackendMode,
   type CapturePreview,
   type EdgeRuntimeStatus,
@@ -97,7 +98,7 @@ export interface SeraphHostBridge {
   ) => Promise<OfflineVoiceDraft>;
   replayOfflineDraft?: (clientMsgId: string) => Promise<boolean>;
   discardOfflineDraft?: (clientMsgId: string) => Promise<boolean>;
-  openSettings?: (section?: string) => void;
+  openSettings?: (section?: SettingsSection | string) => void;
 }
 
 export async function isMobilePairingActive(bridge: SeraphHostBridge): Promise<boolean> {

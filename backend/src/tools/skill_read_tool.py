@@ -45,7 +45,22 @@ class SkillReadTool(Tool):
 
         raw = skill_manager.get_skill(target)
         if raw is not None:
-            return f"Skill '{target}' is disabled or lacks permitted tools."
+            if not raw.enabled:
+                return f"Skill '{target}' is currently disabled."
+            from src.native_tools.registry import canonical_tool_name
+
+            active_set = {canonical_tool_name(t) for t in self._active_tool_names}
+            missing = sorted({
+                tool_name
+                for tool_name in raw.requires_tools
+                if canonical_tool_name(tool_name) not in active_set
+            })
+            if missing:
+                return (
+                    f"Skill '{target}' is unavailable; missing required tools: "
+                    f"{', '.join(missing)}."
+                )
+            return f"Skill '{target}' is unavailable due to extension permission policy."
         available = ", ".join(s.name for s in active) or "none"
         return f"Unknown skill '{target}'. Active skills: {available}."
 

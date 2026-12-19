@@ -10,6 +10,7 @@ import {
   GoalLevel,
   GuardianInboxActionKind,
   PixelIconName,
+  ProactiveInboxFilter,
   WorkBoardAction,
   WorkBoardStatus,
   type AttentionItem,
@@ -23,16 +24,40 @@ import {
   type WorkBoardTaskSummary,
 } from "../types";
 import { PixelBadge, PixelButton, PixelFrame, PixelIcon, PixelTabs } from "../components/primitives";
+import { RoutinesTab } from "../components/RoutinesTab";
 
 enum QuestLogTab {
   Quests = "quests",
   WorkBoard = "workboard",
+  Routines = "routines",
 }
 
 const QUEST_LOG_TABS = [
   { id: QuestLogTab.Quests, label: "Quests & Inbox", icon: <PixelIcon name={PixelIconName.QuestLog} /> },
   { id: QuestLogTab.WorkBoard, label: "WorkBoard", icon: <PixelIcon name={PixelIconName.Check} /> },
+  { id: QuestLogTab.Routines, label: "Routines", icon: <PixelIcon name={PixelIconName.Spark} /> },
 ];
+
+const INBOX_FILTER_LABELS: Readonly<Record<ProactiveInboxFilter, string>> = {
+  [ProactiveInboxFilter.All]: "All",
+  [ProactiveInboxFilter.GuardianInbox]: "Inbox",
+  [ProactiveInboxFilter.CoachCheckin]: "Check-Ins",
+  [ProactiveInboxFilter.Other]: "Other",
+};
+
+function matchesInboxFilter(item: AttentionItem, filter: ProactiveInboxFilter): boolean {
+  if (filter === ProactiveInboxFilter.All) return true;
+  if (filter === ProactiveInboxFilter.GuardianInbox) {
+    return item.source_kind === AttentionSourceKind.GuardianInbox;
+  }
+  if (filter === ProactiveInboxFilter.CoachCheckin) {
+    return item.source_kind === AttentionSourceKind.CoachCheckin;
+  }
+  return (
+    item.source_kind !== AttentionSourceKind.GuardianInbox
+    && item.source_kind !== AttentionSourceKind.CoachCheckin
+  );
+}
 
 function flattenGoals(nodes: GoalNode[]): GoalNode[] {
   const out: GoalNode[] = [];
@@ -184,6 +209,8 @@ export function QuestLogView({
   const [dashboard, setDashboard] = useState<GoalDashboardStats | null>(null);
   const [opportunities, setOpportunities] = useState<GuardianOpportunity[]>([]);
   const [attentionItems, setAttentionItems] = useState<AttentionItem[]>([]);
+  const [inboxFilter, setInboxFilter] = useState<ProactiveInboxFilter>(ProactiveInboxFilter.All);
+  const [inboxNotice, setInboxNotice] = useState<string | null>(null);
   const [inboxBusyId, setInboxBusyId] = useState<string | null>(null);
   const [rhythm, setRhythm] = useState<CoachRhythmSnapshot | null>(null);
   const [morningFocus, setMorningFocus] = useState<CoachMorningFocus | null>(null);
@@ -596,6 +623,50 @@ export function QuestLogView({
     }
   };
 
+  const handlePromoteInboxItem = async (item: AttentionItem) => {
+    const activeGoal =
+      flatGoals.find((g) => g.id === newTaskGoalId && g.status === "active")
+      ?? flatGoals.find((g) => g.status === "active")
+      ?? null;
+    if (!activeGoal) {
+      setError("Create an active Quest first to promote inbox items to WorkBoard.");
+      return;
+    }
+    const busyKey = `${item.source_kind}:${item.id}`;
+    setInboxBusyId(busyKey);
+    setInboxNotice(null);
+    setError(null);
+    try {
+      const resp = await bridge.apiFetch("/api/work-board/tasks", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          title: item.title.slice(0, 200),
+          body: (item.summary || item.state || "").slice(0, 4000),
+          goal_id: activeGoal.id,
+          goal_revision: activeGoal.revision ?? 1,
+          idempotency_key: `promote:${item.source_kind}:${item.id}:r${item.revision}`.slice(0, 256),
+        }),
+      });
+      if (!resp.ok) {
+        if (resp.status === 409) {
+          setError("Quest or inbox item changed — refreshed to latest revision.");
+          await loadQuestLog({ preserveError: true });
+        } else {
+          setError(`Could not promote inbox item to WorkBoard (${resp.status}).`);
+        }
+        return;
+      }
+      setInboxNotice(`Promoted "${item.title}" to WorkBoard.`);
+    } catch {
+      setError("Could not promote inbox item to WorkBoard due to network error.");
+    } finally {
+      setInboxBusyId(null);
+    }
+  };
+
+  const filteredAttentionItems = attentionItems.filter((item) => matchesInboxFilter(item, inboxFilter));
+
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "12px" }} data-testid="quest-log-view">
       <div className="px-row-between">
@@ -606,7 +677,17 @@ export function QuestLogView({
           ariaLabel="Quest Log Sections"
         />
       </div>
-      {activeTab === QuestLogTab.WorkBoard ? (
+      {activeTab === QuestLogTab.Routines ? (
+        mobileScopeNote ? (
+          <PixelFrame className="px-card" data-testid="routines-mobile-scope-note">
+            <div className="px-muted">
+              Routines, source watches, and governed schedules are managed from desktop or web while mobile pairing is active.
+            </div>
+          </PixelFrame>
+        ) : (
+          <RoutinesTab bridge={bridge} />
+        )
+      ) : activeTab === QuestLogTab.WorkBoard ? (
         <PixelFrame variant={FrameVariant.Gold} className="px-card" data-testid="workboard-view">
           <div className="px-row-between">
             <h2 className="px-title">Durable WorkBoard</h2>
@@ -827,13 +908,36 @@ export function QuestLogView({
                 {attentionItems.length}
               </PixelBadge>
             </div>
-            {attentionItems.length === 0 ? (
-              <div className="px-muted">Inbox is clear.</div>
+            {inboxNotice ? (
+              <div className="px-muted" data-testid="inbox-notice">{inboxNotice}</div>
+            ) : null}
+            {attentionItems.length > 0 ? (
+              <div className="px-row-gap" data-testid="inbox-filter-pills">
+                {(Object.values(ProactiveInboxFilter) as ProactiveInboxFilter[]).map((filter) => {
+                  const count = attentionItems.filter((entry) => matchesInboxFilter(entry, filter)).length;
+                  return (
+                    <PixelButton
+                      key={filter}
+                      variant={inboxFilter === filter ? ButtonVariant.Primary : ButtonVariant.Ghost}
+                      aria-pressed={inboxFilter === filter}
+                      onClick={() => setInboxFilter(filter)}
+                    >
+                      <span>{INBOX_FILTER_LABELS[filter]} ({count})</span>
+                    </PixelButton>
+                  );
+                })}
+              </div>
+            ) : null}
+            {filteredAttentionItems.length === 0 ? (
+              <div className="px-muted">
+                {attentionItems.length === 0 ? "Inbox is clear." : "No inbox items match this filter."}
+              </div>
             ) : (
               <ul className="px-list">
-                {attentionItems.map((item) => {
+                {filteredAttentionItems.map((item) => {
                   const isHighlighted = highlightedInboxItemId === item.id;
                   const discussPrompt = `Let's discuss "${item.title}": ${item.summary || item.state}`;
+                  const draftReplyPrompt = `Draft a concise reply for "${item.title}": ${item.summary || item.state}. Do not send anything until I review and approve.`;
                   return (
                     <li
                       key={`${item.source_kind}:${item.id}`}
@@ -885,6 +989,23 @@ export function QuestLogView({
                             onClick={() => void handleStartCheckinItem(item)}
                           >
                             <span>Start Check-In</span>
+                          </PixelButton>
+                        ) : null}
+                        {item.source_kind !== AttentionSourceKind.CoachCheckin ? (
+                          <PixelButton
+                            variant={ButtonVariant.Secondary}
+                            disabled={inboxBusyId === `${item.source_kind}:${item.id}` || inboxBusyId === item.id}
+                            onClick={() => void handlePromoteInboxItem(item)}
+                          >
+                            <span>Promote to WorkBoard</span>
+                          </PixelButton>
+                        ) : null}
+                        {item.source_kind === AttentionSourceKind.GuardianInbox && onDiscussInSanctum ? (
+                          <PixelButton
+                            variant={ButtonVariant.Secondary}
+                            onClick={() => onDiscussInSanctum(draftReplyPrompt)}
+                          >
+                            <span>Draft Reply</span>
                           </PixelButton>
                         ) : null}
                         {item.source_kind !== AttentionSourceKind.CoachCheckin && onDiscussInSanctum ? (

@@ -202,6 +202,7 @@ PROCESS_STATE: dict[str, Entry] = {
     "src.observer.insight_queue:insight_queue": Entry("primitive", RESTORE),
     "src.observer.native_notification_queue:native_notification_queue": Entry("primitive", RESTORE),
     "src.observer.screenshot_folder_source:_SCAN_LOCK": Entry("primitive", RESTORE),
+    "src.profile.service:_SOUL_PROJECTION_LOCK": Entry("primitive", RESTORE),
     "src.scheduler.background_inference:_lock": Entry("primitive", RESTORE),
     "src.execution.agent_network_allowlist:_lock": Entry("primitive", RESTORE),
     "src.scheduler.jobs.screenshot_folder_analysis:_ANALYSIS_LOCK": Entry("primitive", RESTORE),

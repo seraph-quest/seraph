@@ -302,11 +302,63 @@ export interface TaskMemoryProposalItem {
   created_at?: string | null;
 }
 
+export enum CommunicationTonePreset {
+  CalmDirect = "calm_direct",
+  WarmCoach = "warm_coach",
+  LightRpgCompanion = "light_rpg_companion",
+}
+
+export enum StarterPackAvailability {
+  Ready = "ready",
+  Partial = "partial",
+  Blocked = "blocked",
+}
+
+export enum StarterPackInstallItemType {
+  Skill = "skill",
+  McpServer = "mcp_server",
+}
+
 export interface UserProfileSnapshot {
   name?: string | null;
   onboarding_completed?: boolean;
   soul_sections?: Record<string, string>;
   soul_text?: string;
+  soul_revision?: string | null;
+  communication_tone_preset?: CommunicationTonePreset | null;
+}
+
+export interface StarterPackInstallItemStatus {
+  name: string;
+  type: StarterPackInstallItemType;
+  installed: boolean;
+  availability: string;
+  blocked_reason?: string | null;
+}
+
+export interface StarterPackBlockedEntry {
+  name: string;
+  availability?: string;
+  missing_tools?: string[];
+  missing_skills?: string[];
+}
+
+export interface StarterPackItem {
+  name: string;
+  label: string;
+  description: string;
+  sample_prompt?: string;
+  skills: string[];
+  workflows: string[];
+  install_items: string[];
+  ready_skills?: string[];
+  ready_workflows?: string[];
+  ready_install_items?: string[];
+  missing_install_items?: string[];
+  install_item_statuses?: StarterPackInstallItemStatus[];
+  blocked_skills?: StarterPackBlockedEntry[];
+  blocked_workflows?: StarterPackBlockedEntry[];
+  availability: StarterPackAvailability;
 }
 
 export interface MemoryProviderSummaryItem {

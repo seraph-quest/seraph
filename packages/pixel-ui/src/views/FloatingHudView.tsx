@@ -16,7 +16,8 @@ import {
   VpnConnectivityBanner,
   stripInlineMarkdown,
 } from "../components/primitives";
-import { deriveCompanionState, isCompanionVoiceActive, isNonRetryableVoiceError } from "./SanctumView";
+import { deriveCompanionState, isCompanionVoiceActive } from "./SanctumView";
+import { HumanErrorKind, humanizeError, humanizeToolName } from "../lib/humanErrors";
 
 export interface FloatingHudViewProps {
   bridge: SeraphHostBridge;
@@ -169,21 +170,22 @@ export function FloatingHudView({ bridge, snapshot, inboxUnreadCount = 0 }: Floa
   const [dismissedErrorText, setDismissedErrorText] = useState<string | null>(null);
   const activeError = snapshot.voiceError || localError;
   const visibleError = activeError && activeError !== dismissedErrorText ? activeError : null;
+  const humanizedError = visibleError ? humanizeError(visibleError) : null;
   const isAuthError = Boolean(
-    visibleError && /(401|403|sign[\s-]in|armory|pairing expired)/i.test(visibleError),
-  );
-  const isBackendTransportError = Boolean(
-    visibleError && isNonRetryableVoiceError(visibleError) && !isAuthError,
+    humanizedError
+    && (humanizedError.kind === HumanErrorKind.Auth || humanizedError.kind === HumanErrorKind.Forbidden),
   );
   const canRetryVoiceError = Boolean(
-    visibleError
-    && !isNonRetryableVoiceError(visibleError)
-    && /(microphone|speech|audio|capture|voice action|voice input)/i.test(visibleError),
+    humanizedError
+    && humanizedError.retryable
+    && (
+      humanizedError.kind === HumanErrorKind.Microphone
+      || humanizedError.kind === HumanErrorKind.Speech
+      || /(microphone|speech|audio|capture|voice action|voice input)/i.test(humanizedError.raw)
+    ),
   );
   const needsConsoleAction = Boolean(
-    visibleError
-    && bridge.expandToConsole
-    && (isAuthError || isBackendTransportError),
+    humanizedError && bridge.expandToConsole && !humanizedError.retryable,
   );
 
   useEffect(() => {
@@ -348,7 +350,7 @@ export function FloatingHudView({ bridge, snapshot, inboxUnreadCount = 0 }: Floa
             {recentTools.map((toolMsg) => (
               <div key={toolMsg.id} className="px-hud-chip">
                 <span className="px-label">
-                  [{toolMsg.toolCard?.toolName}] {toolMsg.toolCard?.summary}
+                  {humanizeToolName(toolMsg.toolCard?.toolName || "")} — {toolMsg.toolCard?.summary}
                 </span>
               </div>
             ))}
@@ -438,10 +440,12 @@ export function FloatingHudView({ bridge, snapshot, inboxUnreadCount = 0 }: Floa
           </div>
         ) : null}
 
-        {visibleError ? (
+        {humanizedError ? (
           <div className="px-hud-bubble px-hud-bubble--error" role="alert">
             <div className="px-hud-bubble-head">
-              <div className="px-hud-bubble-text">{visibleError}</div>
+              <div className="px-hud-bubble-text">
+                <strong>{humanizedError.title}:</strong> {humanizedError.summary}
+              </div>
               <button
                 type="button"
                 className="px-hud-mini-btn"
@@ -452,6 +456,12 @@ export function FloatingHudView({ bridge, snapshot, inboxUnreadCount = 0 }: Floa
                 <PixelIcon name={PixelIconName.Close} size={16} />
               </button>
             </div>
+            {humanizedError.raw && humanizedError.raw !== humanizedError.summary ? (
+              <details className="px-muted">
+                <summary style={{ cursor: "pointer" }}>Details</summary>
+                <div>{humanizedError.raw}</div>
+              </details>
+            ) : null}
             {canRetryVoiceError || needsConsoleAction ? (
               <div className="px-hud-bubble-actions">
                 {canRetryVoiceError ? (

@@ -224,31 +224,16 @@ pub struct VocabularyConfig {
 
 impl Default for VocabularyConfig {
     fn default() -> Self {
-        let terms = [
-            "Seraph",
-            "Hangar",
-            "Tailscale",
-            "Cordis",
-            "NSPanel",
-            "WhisperKit",
-            "Sanctum",
-            "Quest Log",
-            "Codex",
-            "Armory",
-            "seraph-mcp-host",
-            "qwen4-35b-a3b",
-        ]
-        .into_iter()
-        .map(str::to_string)
-        .collect();
+        let terms = ["Seraph", "Tailscale"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
 
         let mut replacements = BTreeMap::new();
         replacements.insert("sarah".to_string(), "Seraph".to_string());
         replacements.insert("saraf".to_string(), "Seraph".to_string());
         replacements.insert("seraf".to_string(), "Seraph".to_string());
-        replacements.insert("hanger".to_string(), "Hangar".to_string());
         replacements.insert("tail scale".to_string(), "Tailscale".to_string());
-        replacements.insert("cordes".to_string(), "Cordis".to_string());
 
         Self {
             terms,
@@ -381,13 +366,42 @@ mod tests {
     }
 
     #[test]
+    fn default_vocabulary_is_neutral_and_preserves_existing_file() {
+        let vocab = VocabularyConfig::default();
+        assert_eq!(vocab.terms, vec!["Seraph", "Tailscale"]);
+        for forbidden in [
+            "Hangar",
+            "Cordis",
+            "NSPanel",
+            "WhisperKit",
+            "seraph-mcp-host",
+            "qwen4-35b-a3b",
+        ] {
+            assert!(!vocab.terms.iter().any(|t| t == forbidden));
+        }
+        assert!(!vocab.replacements.contains_key("hanger"));
+        assert!(!vocab.replacements.contains_key("cordes"));
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("vocabulary.json");
+        let custom_json = r#"{"terms":["MyProject","CustomTerm"],"replacements":{"my proj":"MyProject"}}"#;
+        std::fs::write(&path, custom_json).expect("write existing vocab");
+        let loaded = VocabularyConfig::load_or_default(&path).expect("load existing vocab");
+        assert_eq!(loaded.terms, vec!["MyProject", "CustomTerm"]);
+        assert_eq!(
+            loaded.replacements.get("my proj").map(String::as_str),
+            Some("MyProject")
+        );
+    }
+
+    #[test]
     fn applies_vocabulary_replacements_on_word_boundaries() {
         let vocab = VocabularyConfig::default();
         let corrected = apply_vocabulary_corrections(
-            "Hey saraf, check hanger status over tail scale",
+            "Hey saraf, check seraf status over tail scale",
             &vocab,
         );
-        assert_eq!(corrected, "Hey Seraph, check Hangar status over Tailscale");
+        assert_eq!(corrected, "Hey Seraph, check Seraph status over Tailscale");
     }
 
     #[test]
@@ -398,8 +412,8 @@ mod tests {
             "Écoute Seraph, ça marche très bien!"
         );
         assert_eq!(
-            apply_vocabulary_corrections("Cześć saraf, żółć i hanger.", &vocab),
-            "Cześć Seraph, żółć i Hangar."
+            apply_vocabulary_corrections("Cześć saraf, żółć i tail scale.", &vocab),
+            "Cześć Seraph, żółć i Tailscale."
         );
         // Should not match inside a word with Unicode neighbors.
         assert_eq!(

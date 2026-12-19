@@ -374,9 +374,9 @@ describe("Slice 7 control plane", () => {
     fireEvent.click(screen.getByRole("button", { name: "Validate" }));
     await waitFor(() => expect(screen.getByTestId("mcp-validation-result").textContent).toContain("Validation passed."));
     fireEvent.click(screen.getByRole("button", { name: "Save Config" }));
-    await waitFor(() => expect(screen.getByText(/409 conflict/i)).toBeTruthy());
+    await waitFor(() => expect(screen.getByText(/changed on disk/i)).toBeTruthy());
     fireEvent.click(screen.getByRole("button", { name: "Save Config" }));
-    await waitFor(() => expect(screen.getByText(/Saved seraph\.plugins\.yaml atomically/i)).toBeTruthy());
+    await waitFor(() => expect(screen.getByText(/Saved plugin configuration/i)).toBeTruthy());
 
     // Skill toggle + edit + save.
     fireEvent.click(screen.getByRole("button", { name: "Disable" }));

@@ -663,6 +663,12 @@ html.px-console-document #root > :not(.px-shell) {
   gap: var(--px-space-3);
 }
 
+.px-empty-chat-prompts {
+  display: flex;
+  flex-direction: column;
+  gap: var(--px-space-3);
+}
+
 .px-msg {
   min-width: 0;
   box-sizing: border-box;

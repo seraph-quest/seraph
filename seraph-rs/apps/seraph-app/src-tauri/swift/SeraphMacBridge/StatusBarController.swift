@@ -141,7 +141,7 @@ public func seraph_mac_setup_status_bar(
             StatusBarState.shared.toggleHudItem = toggleItem
 
             let consoleItem = NSMenuItem(
-                title: "Open Full RPG Console",
+                title: "Open Seraph",
                 action: #selector(StatusBarDelegate.onOpenConsole(_:)),
                 keyEquivalent: ""
             )
@@ -167,7 +167,7 @@ public func seraph_mac_setup_status_bar(
             talkKeyMenu.addItem(.separator())
 
             let customHotkeyItem = NSMenuItem(
-                title: "Custom Key in Armory…",
+                title: "Custom Talk Key…",
                 action: #selector(StatusBarDelegate.onOpenTalkKeySettings(_:)),
                 keyEquivalent: ""
             )
@@ -180,7 +180,7 @@ public func seraph_mac_setup_status_bar(
 
             let themeMenu = NSMenu()
             let sunlitItem = NSMenuItem(
-                title: "Sunlit Kingdom (Light)",
+                title: "Sunlit (Light)",
                 action: #selector(StatusBarDelegate.onSelectTheme(_:)),
                 keyEquivalent: ""
             )
@@ -189,7 +189,7 @@ public func seraph_mac_setup_status_bar(
             themeMenu.addItem(sunlitItem)
 
             let starlightItem = NSMenuItem(
-                title: "Royal Starlight (Dark)",
+                title: "Starlight (Dark)",
                 action: #selector(StatusBarDelegate.onSelectTheme(_:)),
                 keyEquivalent: ""
             )

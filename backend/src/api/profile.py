@@ -1,5 +1,8 @@
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, HTTPException, Request, Response
+from pydantic import BaseModel, Field
 
+from src.auth.coach_phone import CoachPhoneOperator
+from src.auth.service import require_authenticated_operator
 from src.profile.onboarding_progress import (
     FirstResultProgress,
     load_progress,
@@ -11,13 +14,23 @@ from src.profile.onboarding_progress import (
 
 from src.db.engine import get_session as get_db
 from src.profile.service import (
+    COMMUNICATION_STYLE_SECTION,
+    COMMUNICATION_TONE_PRESET_TEXTS,
+    CommunicationTonePreset,
+    SoulRevisionConflictError,
     get_or_create_profile,
     get_profile_snapshot,
     mark_onboarding_complete,
     reset_onboarding,
+    update_profile_soul_section_cas,
 )
 
 router = APIRouter()
+
+
+class CommunicationToneUpdateRequest(BaseModel):
+    preset: CommunicationTonePreset
+    expected_revision: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
 @router.post("/user/onboarding/starter")
@@ -44,6 +57,40 @@ async def get_first_result(request: Request, task_id: str):
 async def get_profile():
     """Get user profile, onboarding status, and structured soul projection."""
     return await get_profile_snapshot()
+
+
+@router.put("/user/profile/tone")
+async def update_profile_tone(
+    body: CommunicationToneUpdateRequest,
+    request: Request,
+    response: Response,
+):
+    """Save the user's selected communication-style preset via strict CAS."""
+    operator = require_authenticated_operator(request)
+    if isinstance(operator, CoachPhoneOperator):
+        raise HTTPException(
+            status_code=403,
+            detail={"code": "operator_console_required"},
+            headers={"Cache-Control": "no-store"},
+        )
+    response.headers["Cache-Control"] = "no-store"
+    preset_text = COMMUNICATION_TONE_PRESET_TEXTS[body.preset]
+    try:
+        return await update_profile_soul_section_cas(
+            COMMUNICATION_STYLE_SECTION,
+            preset_text,
+            body.expected_revision,
+        )
+    except SoulRevisionConflictError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "revision_conflict",
+                "message": "Profile changed elsewhere. Reload and try again.",
+                "current_revision": exc.current_revision,
+            },
+            headers={"Cache-Control": "no-store"},
+        ) from exc
 
 
 @router.post("/user/onboarding/skip")

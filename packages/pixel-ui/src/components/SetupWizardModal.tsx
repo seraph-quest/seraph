@@ -472,7 +472,7 @@ export function SetupWizardModal({
                     type="url"
                     className="px-input"
                     aria-label="Seraph Host Address"
-                    placeholder="https://jupyter.tailc2cf6a.ts.net"
+                    placeholder="https://your-seraph-host.ts.net"
                     value={hostDraft}
                     onChange={(e) => setHostDraft(e.target.value)}
                   />

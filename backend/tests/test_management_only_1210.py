@@ -31,6 +31,7 @@ REASON = "management_only_node_missing"
 SETTINGS_CONFIGURATION_ROUTES = {
     ("GET", "/api/user/onboarding/progress"), ("PUT", "/api/user/onboarding/progress"),
     ("POST", "/api/user/onboarding/result/{task_id}/open"), ("GET", "/api/user/profile"),
+    ("PUT", "/api/user/profile/tone"),
     ("POST", "/api/user/onboarding/skip"), ("POST", "/api/user/onboarding/restart"),
     ("GET", "/api/settings/model-fabric"), ("PUT", "/api/settings/model-fabric"),
     ("GET", "/api/settings/model-fabric/accounting"), ("POST", "/api/settings/model-fabric/accounting/settle"),

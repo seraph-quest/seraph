@@ -36,3 +36,4 @@ export {
   type QrCodeSvgProps,
 } from "./lib/qrSvg";
 export * from "./lib/voiceCatalog";
+export * from "./lib/humanErrors";

@@ -20,6 +20,7 @@ import {
   getVoiceLanguageMismatchWarning,
   samplePhraseForLanguage,
 } from "../lib/voiceCatalog";
+import { humanizeError, humanizeToolName } from "../lib/humanErrors";
 import {
   COMPANION_STATE_LABELS,
   PixelBadge,
@@ -68,11 +69,8 @@ export function isCompanionVoiceActive(snapshot: ChatSnapshot): boolean {
   );
 }
 
-const NON_RETRYABLE_VOICE_ERROR_RE =
-  /(401|403|sign[\s-]in|armory|pairing expired|502|503|504|bad gateway|service unavailable|gateway timeout|connection refused|offline|unreachable|timed out|voice socket failed|voice connection lost|model slot|provider profile|openrouter)/i;
-
 export function isNonRetryableVoiceError(message: string): boolean {
-  return NON_RETRYABLE_VOICE_ERROR_RE.test(message);
+  return !humanizeError(message).retryable;
 }
 
 function stateBadgeTone(state: CompanionState): BadgeTone {
@@ -122,6 +120,13 @@ const VOICE_LANGUAGE_OPTIONS: ReadonlyArray<{ value: string; label: string }> = 
   { value: "zh", label: "ZH" },
   { value: "pl", label: "PL (STT)" },
   { value: "de", label: "DE (STT)" },
+];
+
+const QUICK_START_PROMPTS: ReadonlyArray<{ label: string; prompt: string }> = [
+  { label: "Morning check-in", prompt: "Run a quick morning check-in and help me pick my top focus today." },
+  { label: "Review active goals", prompt: "Review my active goals and tell me what needs attention next." },
+  { label: "What do you remember?", prompt: "Summarize what you currently remember about my priorities and preferences." },
+  { label: "Plan my week", prompt: "Help me shape a realistic plan for this week based on my active goals." },
 ];
 
 export function SanctumView({
@@ -514,6 +519,15 @@ export function SanctumView({
     }
   };
 
+  const handleQuickPromptClick = async (prompt: string) => {
+    setActionError(null);
+    try {
+      await bridge.sendMessage(prompt);
+    } catch {
+      setActionError("Could not send message.");
+    }
+  };
+
   const handleSubmit = async (event: FormEvent) => {
     event.preventDefault();
     const trimmed = draft.trim();
@@ -565,7 +579,7 @@ export function SanctumView({
       if (ok) {
         await bridge.refreshRuntimeStatus();
       } else {
-        setInlineAuthMessage("Invalid Operator Password.");
+        setInlineAuthMessage("Incorrect password. Please try again.");
       }
     } catch {
       setInlineAuthMessage("Sign-in failed. Check Host Settings in Armory.");
@@ -660,7 +674,7 @@ export function SanctumView({
           style={{ width: "100%", boxSizing: "border-box", textAlign: "left" }}
         >
           <div className="px-muted">
-            Sign in with your Seraph host Operator Password to unlock chat &amp; voice.
+            Sign in with your password to unlock chat &amp; voice.
           </div>
           {inlineAuthMessage ? (
             <div className="px-muted" style={{ color: "var(--px-bad)" }}>{inlineAuthMessage}</div>
@@ -707,42 +721,51 @@ export function SanctumView({
           ) : null}
         </div>
       ) : null}
-      {snapshot.voiceError ? (
-        <div
-          ref={(el) => { errorBoxRef.current = el; }}
-          className="px-list-item px-alert-surface"
-          data-testid="sanctum-voice-error"
-          role="alert"
-          style={{ borderColor: "var(--px-bad)", width: "100%", boxSizing: "border-box", textAlign: "left" }}
-        >
-          <div className="px-row-between">
-            <strong style={{ color: "var(--px-bad)" }}>Needs Attention</strong>
-            <div className="px-row-gap">
-              {!isNonRetryableVoiceError(snapshot.voiceError) ? (
+      {snapshot.voiceError ? (() => {
+        const humanized = humanizeError(snapshot.voiceError);
+        return (
+          <div
+            ref={(el) => { errorBoxRef.current = el; }}
+            className="px-list-item px-alert-surface"
+            data-testid="sanctum-voice-error"
+            role="alert"
+            style={{ borderColor: "var(--px-bad)", width: "100%", boxSizing: "border-box", textAlign: "left" }}
+          >
+            <div className="px-row-between">
+              <strong style={{ color: "var(--px-bad)" }}>{humanized.title}</strong>
+              <div className="px-row-gap">
+                {humanized.retryable ? (
+                  <PixelButton
+                    variant={ButtonVariant.Primary}
+                    onClick={() => {
+                      bridge.clearVoiceError?.();
+                      void bridge.startVoiceInput();
+                    }}
+                  >
+                    <span>Try Again</span>
+                  </PixelButton>
+                ) : null}
                 <PixelButton
-                  variant={ButtonVariant.Primary}
+                  variant={ButtonVariant.Ghost}
                   onClick={() => {
-                    bridge.clearVoiceError?.();
-                    void bridge.startVoiceInput();
+                    if (bridge.clearVoiceError) bridge.clearVoiceError();
+                    else void bridge.bargeIn();
                   }}
                 >
-                  <span>Try Again</span>
+                  <span>Dismiss</span>
                 </PixelButton>
-              ) : null}
-              <PixelButton
-                variant={ButtonVariant.Ghost}
-                onClick={() => {
-                  if (bridge.clearVoiceError) bridge.clearVoiceError();
-                  else void bridge.bargeIn();
-                }}
-              >
-                <span>Dismiss</span>
-              </PixelButton>
+              </div>
             </div>
+            <div className="px-muted">{humanized.summary}</div>
+            {humanized.raw && humanized.raw !== humanized.summary ? (
+              <details className="px-muted">
+                <summary style={{ cursor: "pointer" }}>Details</summary>
+                <div>{humanized.raw}</div>
+              </details>
+            ) : null}
           </div>
-          <div className="px-muted">{snapshot.voiceError}</div>
-        </div>
-      ) : null}
+        );
+      })() : null}
       {approvals.length > 0 ? (
         <PixelFrame variant={FrameVariant.Alert} className="px-card" data-testid="pending-approvals-bar">
           <div className="px-row-between">
@@ -810,8 +833,31 @@ export function SanctumView({
   const chatStreamEl = (
     <PixelFrame variant={FrameVariant.Recessed} className="px-chat-stream" role="log" aria-live="polite">
           {snapshot.messages.length === 0 ? (
-            <div className="px-muted">
-              Seraph Sanctum ready — speak or write anytime. Your quests, check-ins, and tools flow together in one unified thread.
+            <div className="px-empty-chat-prompts">
+              <div className="px-muted">
+                Ready whenever you are — speak or write anytime. Goals, check-ins, and tools flow together in one thread.
+              </div>
+              <div className="px-row-gap" data-testid="quick-start-prompts">
+                {QUICK_START_PROMPTS.map((chip) => {
+                  const chipDisabled =
+                    !snapshot.connected
+                    || !snapshot.runtimeStatus.ready
+                    || snapshot.busy
+                    || isVoiceActive
+                    || isVoiceCapturing
+                    || captureBusy;
+                  return (
+                    <PixelButton
+                      key={chip.label}
+                      variant={ButtonVariant.Secondary}
+                      disabled={chipDisabled}
+                      onClick={() => void handleQuickPromptClick(chip.prompt)}
+                    >
+                      <span>{chip.label}</span>
+                    </PixelButton>
+                  );
+                })}
+              </div>
             </div>
           ) : (
             snapshot.messages.map((msg) => {
@@ -820,7 +866,7 @@ export function SanctumView({
                   <details key={msg.id} className="px-tool-card" data-testid="tool-stream-card">
                     <summary className="px-tool-card-summary px-label">
                       <span>
-                        [{msg.toolCard.toolName}] {msg.toolCard.summary}
+                        {humanizeToolName(msg.toolCard.toolName)} — {msg.toolCard.summary}
                       </span>
                       <PixelBadge
                         tone={
@@ -834,6 +880,7 @@ export function SanctumView({
                         {msg.toolCard.status}
                       </PixelBadge>
                     </summary>
+                    <div className="px-muted">Action ID: {msg.toolCard.toolName}</div>
                     {msg.content ? <PixelMarkdown content={msg.content} className="px-msg-body" /> : null}
                   </details>
                 );

@@ -1305,6 +1305,71 @@ describe("SeraphPixelApp 4-view RPG console and Floating HUD", () => {
     }
   });
 
+  it("toggles Wide/Cozy village zoom mode with localStorage persistence and safe fallback", () => {
+    const originalStorageDesc = Object.getOwnPropertyDescriptor(window, "localStorage");
+    const store = new Map<string, string>();
+    Object.defineProperty(window, "localStorage", {
+      configurable: true,
+      value: {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => { store.set(k, String(v)); },
+        removeItem: (k: string) => { store.delete(k); },
+        clear: () => { store.clear(); },
+        key: (i: number) => Array.from(store.keys())[i] ?? null,
+        get length() { return store.size; },
+      },
+    });
+    try {
+      const { bridge } = createMockBridge();
+      const { unmount } = render(<SeraphPixelApp bridge={bridge} />);
+      const toggle = screen.getByTestId("village-zoom-toggle");
+      expect(screen.getByTestId("seraph-pixel-app")).toHaveAttribute("data-zoom-mode", "wide");
+      expect(screen.getByTestId("seraph-village-world")).toHaveAttribute("data-zoom-mode", "wide");
+      expect(toggle).not.toHaveAttribute("aria-pressed");
+      expect(toggle).toHaveTextContent("Wide");
+
+      fireEvent.click(toggle);
+      expect(screen.getByTestId("seraph-pixel-app")).toHaveAttribute("data-zoom-mode", "cozy");
+      expect(screen.getByTestId("seraph-village-world")).toHaveAttribute("data-zoom-mode", "cozy");
+      expect(toggle).not.toHaveAttribute("aria-pressed");
+      expect(toggle).toHaveTextContent("Cozy");
+      expect(store.get("seraph.village_zoom_mode")).toBe("cozy");
+      unmount();
+
+      // Reload persists "cozy".
+      const { unmount: unmount2 } = render(<SeraphPixelApp bridge={bridge} />);
+      expect(screen.getByTestId("seraph-pixel-app")).toHaveAttribute("data-zoom-mode", "cozy");
+      unmount2();
+
+      // Invalid stored zoom falls back safely to "wide".
+      store.set("seraph.village_zoom_mode", "ultra_invalid");
+      const { unmount: unmount3 } = render(<SeraphPixelApp bridge={bridge} />);
+      expect(screen.getByTestId("seraph-pixel-app")).toHaveAttribute("data-zoom-mode", "wide");
+      unmount3();
+
+      // Throwing localStorage falls back safely without crashing.
+      Object.defineProperty(window, "localStorage", {
+        configurable: true,
+        value: {
+          getItem: () => { throw new Error("blocked"); },
+          setItem: () => { throw new Error("blocked"); },
+          removeItem: () => { throw new Error("blocked"); },
+          clear: () => { throw new Error("blocked"); },
+          key: () => null,
+          get length() { return 0; },
+        },
+      });
+      render(<SeraphPixelApp bridge={bridge} />);
+      expect(screen.getByTestId("seraph-pixel-app")).toHaveAttribute("data-zoom-mode", "wide");
+      fireEvent.click(screen.getByTestId("village-zoom-toggle"));
+      expect(screen.getByTestId("seraph-pixel-app")).toHaveAttribute("data-zoom-mode", "cozy");
+    } finally {
+      if (originalStorageDesc) {
+        Object.defineProperty(window, "localStorage", originalStorageDesc);
+      }
+    }
+  });
+
   it("derives village activity kinds for Forge, Memory Archive, Coach Hearth, and Idle", () => {
     const { snapshot } = createMockBridge();
     expect(deriveVillageActivity(snapshot, 0)).toBe(VillageActivityKind.None);

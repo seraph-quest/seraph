@@ -99,6 +99,7 @@ html.px-console-document #root > :not(.px-shell) {
 .px-topbar-actions {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: var(--px-space-2);
 }
 
@@ -331,6 +332,16 @@ html.px-console-document #root > :not(.px-shell) {
   left: 50%;
   top: 50%;
   transform: translate(-50%, -50%);
+  width: max(100cqw, calc(100cqh * 16 / 9));
+  height: max(100cqh, calc(100cqw * 9 / 16));
+}
+
+.px-world-stage-box--wide {
+  width: min(100cqw, calc(100cqh * 16 / 9));
+  height: min(100cqh, calc(100cqw * 9 / 16));
+}
+
+.px-world-stage-box--cozy {
   width: max(100cqw, calc(100cqh * 16 / 9));
   height: max(100cqh, calc(100cqw * 9 / 16));
 }
@@ -603,11 +614,18 @@ html.px-console-document #root > :not(.px-shell) {
     pointer-events: auto;
   }
 
-  .px-world-stage-box {
+  .px-world-stage-box--cozy {
     left: calc(-1 * var(--px-cam-norm, 0.5) * (max(100cqw, calc(100cqh * 16 / 9)) - 100cqw));
     top: 50%;
     transform: translateY(-50%);
     transition: left 240ms linear;
+  }
+
+  .px-world-stage-box--wide {
+    left: 50%;
+    top: 50%;
+    transform: translate(-50%, -50%);
+    transition: none;
   }
 
   .px-main-inner--sanctum {
@@ -633,6 +651,60 @@ html.px-console-document #root > :not(.px-shell) {
 
   .px-village-caption-pill {
     display: none;
+  }
+}
+
+/* Pocket GBA iPhone UX: crisp handheld bezel + thumb-reachable bottom dock */
+@media (max-width: 720px) {
+  .px-topbar--floating {
+    background: var(--px-bg-1);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+
+  .px-topbar-actions {
+    gap: 4px;
+  }
+
+  .px-shell--mode-companion[data-view="sanctum"] .px-world-layer {
+    box-sizing: border-box;
+    flex: 0 0 210px;
+    height: 210px;
+    border-top: 2px solid var(--px-gold-fill);
+    border-bottom: 2px solid var(--px-gold-fill);
+    box-shadow: inset 0 0 0 2px var(--px-line-strong);
+  }
+
+  .px-topbar--floating .px-tabs {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 40;
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 4px;
+    padding: 6px 8px max(8px, env(safe-area-inset-bottom));
+    background-color: var(--px-glass-bg);
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+    border-top: 2px solid var(--px-gold-fill);
+    box-shadow: 0 -2px 0 var(--px-shadow);
+  }
+
+  .px-topbar--floating .px-tab {
+    box-sizing: border-box;
+    justify-content: center;
+    flex-direction: column;
+    gap: 2px;
+    min-height: 44px;
+    padding: 4px 2px;
+    font-size: 10px;
+    line-height: 1.1;
+  }
+
+  .px-main {
+    padding-bottom: calc(84px + env(safe-area-inset-bottom));
   }
 }
 

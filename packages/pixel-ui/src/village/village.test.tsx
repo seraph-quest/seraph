@@ -13,6 +13,7 @@ import {
   SeraphVillageCanvas,
   stepVillageAgent,
   VILLAGE_COLS,
+  VILLAGE_FX_ANCHORS,
   VILLAGE_HEIGHT,
   VILLAGE_LANDMARKS,
   VILLAGE_MAP,
@@ -22,6 +23,7 @@ import {
   VillageActivityKind,
   VillageLandmarkId,
   VillageTimeOfDay,
+  VillageZoomMode,
   type PixelRenderSurface,
 } from "./index";
 
@@ -101,6 +103,37 @@ describe("GBA Living RPG Village", () => {
     expect(getTileAt(1.5, 1)).toBeNull();
     expect(findNearestWalkableTile(7, 4)).toEqual({ col: 7, row: 3 });
     expect(findNearestWalkableTile(0, 0)).toBeNull();
+
+    // Every data-driven FX anchor stays strictly inside 256×144 logical bounds.
+    expect(VILLAGE_FX_ANCHORS.fountain.cx).toBeGreaterThanOrEqual(0);
+    expect(VILLAGE_FX_ANCHORS.fountain.cx).toBeLessThan(VILLAGE_WIDTH);
+    expect(VILLAGE_FX_ANCHORS.fountain.cy).toBeGreaterThanOrEqual(0);
+    expect(VILLAGE_FX_ANCHORS.fountain.cy).toBeLessThan(VILLAGE_HEIGHT);
+    expect(VILLAGE_FX_ANCHORS.campfire.cx).toBeGreaterThanOrEqual(0);
+    expect(VILLAGE_FX_ANCHORS.campfire.cx).toBeLessThan(VILLAGE_WIDTH);
+    expect(VILLAGE_FX_ANCHORS.campfire.cy).toBeGreaterThanOrEqual(0);
+    expect(VILLAGE_FX_ANCHORS.campfire.cy).toBeLessThan(VILLAGE_HEIGHT);
+    expect(VILLAGE_FX_ANCHORS.forgeChimney.x).toBeGreaterThanOrEqual(0);
+    expect(VILLAGE_FX_ANCHORS.forgeChimney.x).toBeLessThan(VILLAGE_WIDTH);
+    expect(VILLAGE_FX_ANCHORS.forgeChimney.y).toBeGreaterThanOrEqual(0);
+    expect(VILLAGE_FX_ANCHORS.forgeChimney.y).toBeLessThan(VILLAGE_HEIGHT);
+    expect(VILLAGE_FX_ANCHORS.guildAlert.x).toBeGreaterThanOrEqual(0);
+    expect(VILLAGE_FX_ANCHORS.guildAlert.x).toBeLessThan(VILLAGE_WIDTH);
+    expect(VILLAGE_FX_ANCHORS.guildAlert.y).toBeGreaterThanOrEqual(0);
+    expect(VILLAGE_FX_ANCHORS.guildAlert.y).toBeLessThan(VILLAGE_HEIGHT);
+    for (const row of VILLAGE_FX_ANCHORS.streamRows) {
+      expect(row.span).toBeGreaterThan(0);
+      expect(row.xMin).toBeGreaterThanOrEqual(0);
+      expect(row.xMin + row.span).toBeLessThanOrEqual(VILLAGE_WIDTH);
+      expect(row.y).toBeGreaterThanOrEqual(0);
+      expect(row.y + 1).toBeLessThan(VILLAGE_HEIGHT);
+    }
+    for (const seed of VILLAGE_FX_ANCHORS.ambientSeeds) {
+      expect(seed.x).toBeGreaterThanOrEqual(0);
+      expect(seed.y).toBeGreaterThanOrEqual(0);
+      expect(seed.x + seed.dx).toBeLessThan(VILLAGE_WIDTH);
+      expect(seed.y + seed.dy).toBeLessThan(VILLAGE_HEIGHT);
+    }
   });
 
   it("maps all 5 real-state activities to their Fantasy D landmarks and honors strollGoal only when idle", () => {
@@ -126,18 +159,18 @@ describe("GBA Living RPG Village", () => {
 
     const start = createInitialAgentState(77);
     const strolling = stepVillageAgent(start, CompanionState.Idle, 0, VillageActivityKind.None, {
-      col: 12,
+      col: 11,
       row: 7,
     });
     expect(strolling.moving).toBe(true);
-    expect(strolling.path[strolling.path.length - 1]).toEqual({ col: 12, row: 7 });
+    expect(strolling.path[strolling.path.length - 1]).toEqual({ col: 11, row: 7 });
 
     const preempted = stepVillageAgent(
       strolling,
       CompanionState.Idle,
       0,
       VillageActivityKind.ToolForge,
-      { col: 12, row: 7 },
+      { col: 11, row: 7 },
     );
     expect(preempted.targetLandmark).toBe(VillageLandmarkId.ForgeArmory);
   });
@@ -477,5 +510,35 @@ describe("GBA Living RPG Village", () => {
     );
     fireEvent.click(stageBox, { clientX: 200, clientY: 120 });
     expect(screen.getByTestId("seraph-village-caption")).toHaveTextContent("Strolling across the glade");
+  });
+
+  it("applies Wide and Cozy zoom mode classes and data-zoom-mode attribute", () => {
+    const { rerender } = render(
+      <SeraphVillageCanvas
+        state={CompanionState.Idle}
+        theme={ThemeMode.Paper}
+        zoomMode={VillageZoomMode.Wide}
+        timeOfDayOverride={VillageTimeOfDay.Day}
+        onSelectLandmark={vi.fn()}
+      />,
+    );
+    expect(screen.getByTestId("seraph-village-world")).toHaveAttribute("data-zoom-mode", "wide");
+    expect(
+      screen.getByTestId("seraph-village-world").querySelector(".px-world-stage-box--wide"),
+    ).not.toBeNull();
+
+    rerender(
+      <SeraphVillageCanvas
+        state={CompanionState.Idle}
+        theme={ThemeMode.Night}
+        zoomMode={VillageZoomMode.Cozy}
+        timeOfDayOverride={VillageTimeOfDay.Starlight}
+        onSelectLandmark={vi.fn()}
+      />,
+    );
+    expect(screen.getByTestId("seraph-village-world")).toHaveAttribute("data-zoom-mode", "cozy");
+    expect(
+      screen.getByTestId("seraph-village-world").querySelector(".px-world-stage-box--cozy"),
+    ).not.toBeNull();
   });
 });

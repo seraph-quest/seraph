@@ -294,7 +294,8 @@ describe("SeraphPixelApp 4-view RPG console and Floating HUD", () => {
     // Single chat invariant: exactly one message textbox in Sanctum.
     const textboxes = screen.getAllByRole("textbox");
     expect(textboxes).toHaveLength(1);
-    expect(screen.getByTestId("tool-stream-card")).toHaveTextContent("[get_goals] 2 active quests");
+    expect(screen.getByTestId("tool-stream-card")).toHaveTextContent("Read goals — 2 active quests");
+    expect(screen.getByTestId("tool-stream-card")).toHaveTextContent("Action ID: get_goals");
 
     await waitFor(() => {
       expect(screen.getByTestId("pending-approvals-bar")).toHaveTextContent("shell_execute");

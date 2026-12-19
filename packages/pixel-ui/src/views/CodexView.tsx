@@ -3,6 +3,7 @@ import { isMobilePairingActive, type SeraphHostBridge } from "../runtime/hostBri
 import {
   BadgeTone,
   ButtonVariant,
+  CommunicationTonePreset,
   DreamingSuggestionAction,
   DreamingSuggestionDisposition,
   FrameVariant,
@@ -18,6 +19,7 @@ import {
   type TaskMemoryProposalItem,
   type UserProfileSnapshot,
 } from "../types";
+import { COMMUNICATION_TONE_OPTIONS, humanizeError } from "../lib/humanErrors";
 import {
   PixelBadge,
   PixelButton,
@@ -82,9 +84,16 @@ export function CodexView({ bridge }: CodexViewProps) {
   const [mobilePaired, setMobilePaired] = useState<boolean>(() => Boolean(bridge.getMobilePairingStatus));
   const [mobileScopeNote, setMobileScopeNote] = useState<string | null>(() =>
     bridge.getMobilePairingStatus
-      ? "Full profile (soul.md), canonical memory search, dreaming controls, and plugin status are available on desktop/web; Coach journal is active on paired mobile."
+      ? "Full profile, memory search, dreaming controls, and plugin status are available on desktop/web; journal check-ins are active on paired mobile."
       : null,
   );
+  const [selectedTonePreset, setSelectedTonePreset] = useState<CommunicationTonePreset>(
+    CommunicationTonePreset.CalmDirect,
+  );
+  const [toneBusy, setToneBusy] = useState(false);
+  const [toneMessage, setToneMessage] = useState<string | null>(null);
+  const [toneError, setToneError] = useState(false);
+  const [toneConflict, setToneConflict] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const loadGenRef = useRef(0);
 
@@ -115,7 +124,7 @@ export function CodexView({ bridge }: CodexViewProps) {
         setCorrectingId(null);
         setCorrectionDraft("");
         setMobileScopeNote(
-          "Full profile (soul.md), canonical memory search, dreaming controls, and plugin status are available on desktop/web; Coach journal is active on paired mobile.",
+          "Full profile, memory search, dreaming controls, and plugin status are available on desktop/web; journal check-ins are active on paired mobile.",
         );
         const [journalRes] = await Promise.allSettled([
           bridge.apiFetch("/api/coach/journal/records", { cache: "no-store" }),
@@ -168,7 +177,18 @@ export function CodexView({ bridge }: CodexViewProps) {
       }
 
       if (profileRes.status === "fulfilled" && profileRes.value.ok) {
-        setProfile((await profileRes.value.json()) as UserProfileSnapshot);
+        const nextProfile = (await profileRes.value.json()) as UserProfileSnapshot;
+        setProfile(nextProfile);
+        const storedTone = nextProfile.communication_tone_preset;
+        if (
+          storedTone === CommunicationTonePreset.CalmDirect
+          || storedTone === CommunicationTonePreset.WarmCoach
+          || storedTone === CommunicationTonePreset.LightRpgCompanion
+        ) {
+          setSelectedTonePreset(storedTone);
+        }
+        setToneConflict(false);
+        setToneError(false);
       }
 
       if (memRes.status === "fulfilled" && memRes.value.ok) {
@@ -554,6 +574,64 @@ export function CodexView({ bridge }: CodexViewProps) {
   const soulEntries = Object.entries(profile?.soul_sections ?? {}).filter(
     ([, val]) => typeof val === "string" && val.trim().length > 0,
   );
+  const handleSaveTonePreset = async () => {
+    if (!profile?.soul_revision || toneBusy || toneConflict) return;
+    setToneBusy(true);
+    setToneMessage(null);
+    setToneError(false);
+    setToneConflict(false);
+    try {
+      const resp = await bridge.apiFetch("/api/user/profile/tone", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          preset: selectedTonePreset,
+          expected_revision: profile.soul_revision,
+        }),
+      });
+      if (resp.status === 409) {
+        setToneConflict(true);
+        setToneError(true);
+        setToneMessage("Your profile changed elsewhere. Reload to get the latest version before saving.");
+        return;
+      }
+      if (!resp.ok) {
+        setToneError(true);
+        const payload = (await resp.json().catch(() => ({}))) as { detail?: unknown };
+        let raw = `Could not save communication style (HTTP ${resp.status}).`;
+        if (typeof payload.detail === "string" && payload.detail.trim()) {
+          raw = payload.detail;
+        } else if (payload.detail && typeof payload.detail === "object") {
+          const obj = payload.detail as { message?: unknown; code?: unknown };
+          if (typeof obj.message === "string" && obj.message.trim()) {
+            raw = obj.message;
+          } else if (typeof obj.code === "string" && obj.code.trim()) {
+            raw = obj.code;
+          }
+        }
+        setToneMessage(humanizeError(raw, resp.status).summary);
+        return;
+      }
+      const updated = (await resp.json()) as UserProfileSnapshot;
+      setProfile(updated);
+      setToneError(false);
+      setToneConflict(false);
+      const label =
+        COMMUNICATION_TONE_OPTIONS.find((opt) => opt.preset === selectedTonePreset)?.label
+        ?? "selected style";
+      setToneMessage(`Saved "${label}" style.`);
+    } catch {
+      setToneError(true);
+      setToneMessage(humanizeError("network error").summary);
+    } finally {
+      setToneBusy(false);
+    }
+  };
+
+  const activeToneOption =
+    COMMUNICATION_TONE_OPTIONS.find((opt) => opt.preset === selectedTonePreset)
+    ?? COMMUNICATION_TONE_OPTIONS[0];
+
   const dreamingSourcesText = dreaming
     ? Object.entries(dreaming.sources)
         .filter(([, count]) => count > 0)
@@ -567,14 +645,14 @@ export function CodexView({ bridge }: CodexViewProps) {
         {!mobilePaired ? (
           <PixelFrame variant={FrameVariant.Gold} className="px-card" data-testid="memory-soul-card">
             <div className="px-row-between">
-              <h2 className="px-title">What Seraph Knows (soul.md)</h2>
+              <h2 className="px-title">What Seraph Knows</h2>
               <PixelButton variant={ButtonVariant.Ghost} onClick={() => void loadCodex(query)}>
                 <PixelIcon name={PixelIconName.Refresh} />
                 <span>Refresh</span>
               </PixelButton>
             </div>
             {profile?.name ? (
-              <div className="px-muted">Operator: {profile.name}</div>
+              <div className="px-muted">Name: {profile.name}</div>
             ) : null}
             {soulEntries.length === 0 ? (
               <div className="px-muted">
@@ -590,6 +668,60 @@ export function CodexView({ bridge }: CodexViewProps) {
                 ))}
               </ul>
             )}
+            <div className="px-list-item" data-testid="tone-preset-picker">
+              <div className="px-row-between">
+                <strong className="px-label">Communication Style</strong>
+                {profile?.communication_tone_preset ? (
+                  <PixelBadge tone={BadgeTone.Ready}>
+                    {COMMUNICATION_TONE_OPTIONS.find((o) => o.preset === profile.communication_tone_preset)?.label ?? "Custom"}
+                  </PixelBadge>
+                ) : null}
+              </div>
+              <div className="px-row-gap" role="radiogroup" aria-label="Communication style presets">
+                {COMMUNICATION_TONE_OPTIONS.map((opt) => (
+                  <PixelButton
+                    key={opt.preset}
+                    role="radio"
+                    variant={selectedTonePreset === opt.preset ? ButtonVariant.Primary : ButtonVariant.Secondary}
+                    aria-checked={selectedTonePreset === opt.preset}
+                    onClick={() => {
+                      setSelectedTonePreset(opt.preset);
+                      if (!toneConflict) {
+                        setToneMessage(null);
+                        setToneError(false);
+                      }
+                    }}
+                  >
+                    <span>{opt.label}</span>
+                  </PixelButton>
+                ))}
+              </div>
+              <div className="px-muted" data-testid="tone-preset-preview">
+                <strong>Preview:</strong> {activeToneOption.preview}
+              </div>
+              {toneMessage ? (
+                <div className="px-muted" role={toneError || toneConflict ? "alert" : "status"}>
+                  {toneMessage}
+                </div>
+              ) : null}
+              <div className="px-row-gap">
+                <PixelButton
+                  variant={ButtonVariant.Primary}
+                  disabled={toneBusy || !profile?.soul_revision || toneConflict}
+                  onClick={() => void handleSaveTonePreset()}
+                >
+                  <span>{toneBusy ? "Saving..." : "Save Style"}</span>
+                </PixelButton>
+                {toneConflict ? (
+                  <PixelButton
+                    variant={ButtonVariant.Secondary}
+                    onClick={() => void loadCodex(query)}
+                  >
+                    <span>Reload Profile</span>
+                  </PixelButton>
+                ) : null}
+              </div>
+            </div>
           </PixelFrame>
         ) : null}
 
@@ -825,7 +957,7 @@ export function CodexView({ bridge }: CodexViewProps) {
                   <PixelBadge tone={BadgeTone.Ready}>Ready</PixelBadge>
                 </div>
                 <div className="px-muted">
-                  Owns soul.md, SQLite memory records, and session recall. External plugins augment recall with guardian_wins.
+                  Stores your profile notes, saved memories, and past conversations locally. External memory plugins add extra context without replacing what you confirm.
                 </div>
               </li>
               {providers.map((provider) => (

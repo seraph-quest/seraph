@@ -1,5 +1,6 @@
 import logging
 import os
+import tempfile
 
 from config.settings import settings
 from src.audit.runtime import READ_PATH_AUDIT_WAIT_MS, log_integration_event_sync
@@ -140,17 +141,34 @@ def read_soul() -> str:
 
 
 def write_soul(content: str) -> None:
-    """Write the full soul file."""
+    """Write the full soul file atomically via temp file + rename."""
+    tmp_path: str | None = None
     try:
-        os.makedirs(os.path.dirname(_soul_path), exist_ok=True)
-        with open(_soul_path, "w", encoding="utf-8") as f:
+        parent_dir = os.path.dirname(_soul_path) or "."
+        os.makedirs(parent_dir, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(
+            dir=parent_dir,
+            prefix=".soul.",
+            suffix=".tmp",
+        )
+        os.close(fd)
+        with open(tmp_path, "w", encoding="utf-8") as f:
             f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, _soul_path)
+        tmp_path = None
         logger.info("Soul file updated")
         _log_soul_event(
             "succeeded",
             details={"operation": "write", "length": len(content)},
         )
     except Exception as exc:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
         _log_soul_event(
             "failed",
             details={"operation": "write", "length": len(content), "error": str(exc)},

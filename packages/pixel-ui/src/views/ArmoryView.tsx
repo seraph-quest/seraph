@@ -7,6 +7,7 @@ import {
   HostPlatform,
   McpHostSyncState,
   PixelIconName,
+  StarterPackAvailability,
   SttBackendMode,
   TalkKeyPreset,
   ThemeMode,
@@ -23,9 +24,11 @@ import {
   type SkillSourcePayload,
   type SkillSummary,
   type SkillValidationResult,
+  type StarterPackItem,
   type VocabularyConfig,
   type VpnConnectivityStatus,
 } from "../types";
+import { humanizeError, humanizeToolName } from "../lib/humanErrors";
 import { PixelBadge, PixelButton, PixelFrame, PixelIcon } from "../components/primitives";
 
 export interface ArmoryViewProps {
@@ -34,6 +37,12 @@ export interface ArmoryViewProps {
   onRunSetupWizard?: () => void;
   onScannedPairingInput?: (raw: string) => Promise<void> | void;
 }
+
+const STT_MODE_LABELS: Readonly<Record<SttBackendMode, string>> = {
+  [SttBackendMode.WhisperKitAne]: "Fast On-Device (Mac)",
+  [SttBackendMode.AppleSpeechOnDevice]: "Apple Speech (On-Device)",
+  [SttBackendMode.JupyterRemoteWs]: "Seraph Server Voice",
+};
 
 const TALK_KEY_PRESETS: ReadonlyArray<TalkKeyPreset> = [
   TalkKeyPreset.OptionSpace,
@@ -269,6 +278,10 @@ export function ArmoryView({
   const [vpnStatus, setVpnStatus] = useState<VpnConnectivityStatus | null>(null);
   const [reminderEnabled, setReminderEnabled] = useState(false);
   const [isMobilePaired, setIsMobilePaired] = useState(false);
+  const [starterPacks, setStarterPacks] = useState<StarterPackItem[]>([]);
+  const [starterPackBusyName, setStarterPackBusyName] = useState<string | null>(null);
+  const [starterPackMessage, setStarterPackMessage] = useState<string | null>(null);
+  const [starterPackError, setStarterPackError] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
   const loadArmory = useCallback(async (options?: { preserveStatus?: boolean }) => {
@@ -313,6 +326,9 @@ export function ArmoryView({
       }
     }
     if (pairedNow) {
+      setStarterPacks([]);
+      setStarterPackMessage(null);
+      setStarterPackError(false);
       if (!options?.preserveStatus) {
         setStatusMessage(
           "MCP server and skill management are available on desktop/web; mobile pairing and voice settings are active below.",
@@ -325,8 +341,9 @@ export function ArmoryView({
       bridge.apiFetch("/api/mcp/plugins-config", { cache: "no-store" }),
       bridge.apiFetch("/api/skills", { cache: "no-store" }),
       bridge.apiFetch("/api/skills/diagnostics", { cache: "no-store" }),
+      bridge.apiFetch("/api/capabilities/overview", { cache: "no-store" }),
     ]);
-    const [srvRes, cfgRes, skillsRes, diagRes] = results;
+    const [srvRes, cfgRes, skillsRes, diagRes, capRes] = results;
     if (results.every((r) => r.status === "rejected")) {
       setStatusMessage("Remote backend MCP status unavailable (sign in or check host connection).");
       return;
@@ -335,11 +352,20 @@ export function ArmoryView({
     const cfgResp = cfgRes.status === "fulfilled" ? cfgRes.value : null;
     const skillsResp = skillsRes.status === "fulfilled" ? skillsRes.value : null;
     const diagResp = diagRes.status === "fulfilled" ? diagRes.value : null;
+    const capResp = capRes.status === "fulfilled" ? capRes.value : null;
+    if (capResp?.ok) {
+      const capPayload = (await capResp.json().catch(() => null)) as { starter_packs?: unknown } | null;
+      if (capPayload && Array.isArray(capPayload.starter_packs)) {
+        setStarterPacks(capPayload.starter_packs as StarterPackItem[]);
+      }
+    }
     if (
       srvResp?.status === 401
       || srvResp?.status === 403
       || cfgResp?.status === 401
       || cfgResp?.status === 403
+      || capResp?.status === 401
+      || capResp?.status === 403
     ) {
       setStatusMessage("Operator sign-in required for remote backend.");
     } else if (srvResp?.ok) {
@@ -401,7 +427,7 @@ export function ArmoryView({
     setStatusMessage(null);
     try {
       const resp = await bridge.apiFetch("/api/mcp/reload", { method: "POST" });
-      setStatusMessage(resp.ok ? "Reloaded seraph-mcp-host." : `MCP reload failed (${resp.status}).`);
+      setStatusMessage(resp.ok ? "Reloaded plugin host." : `MCP reload failed (${resp.status}).`);
       await loadArmory({ preserveStatus: true });
     } catch {
       setStatusMessage("MCP reload failed due to a network error.");
@@ -514,7 +540,7 @@ export function ArmoryView({
       });
       if (resp.status === 409) {
         setMcpConflict(true);
-        setStatusMessage("seraph.plugins.yaml changed on disk (409 conflict). Reload and reapply your edit.");
+        setStatusMessage("Plugin config changed on disk. Reload and reapply your edit.");
         return;
       }
       if (!resp.ok) {
@@ -535,14 +561,14 @@ export function ArmoryView({
       setMcpValidation(null);
       if (savedPayload.sync_result && savedPayload.sync_result.synced === false) {
         setStatusMessage(
-          `Saved seraph.plugins.yaml atomically (host resync pending: ${savedPayload.sync_result.state ?? "unavailable"}).`,
+          `Saved plugin configuration (host resync pending: ${savedPayload.sync_result.state ?? "unavailable"}).`,
         );
       } else {
-        setStatusMessage("Saved seraph.plugins.yaml atomically.");
+        setStatusMessage("Saved plugin configuration.");
       }
       await loadArmory({ preserveStatus: true });
     } catch {
-      setStatusMessage("Failed saving seraph.plugins.yaml due to a network error.");
+      setStatusMessage("Failed saving plugin configuration due to a network error.");
     } finally {
       setMcpBusy(false);
     }
@@ -682,7 +708,82 @@ export function ArmoryView({
       await bridge.saveVocabulary({ terms, replacements: vocabReplacements });
       setStatusMessage(`Saved ${terms.length} vocabulary term(s).`);
     } catch {
-      setStatusMessage("Failed to save vocabulary.json.");
+      setStatusMessage("Failed to save custom speech vocabulary.");
+    }
+  };
+
+  const handleActivateStarterPack = async (pack: StarterPackItem) => {
+    if (starterPackBusyName || isMobilePaired) return;
+    setStarterPackBusyName(pack.name);
+    setStarterPackMessage(null);
+    setStarterPackError(false);
+    try {
+      const resp = await bridge.apiFetch(
+        `/api/capabilities/starter-packs/${encodeURIComponent(pack.name)}/activate`,
+        { method: "POST" },
+      );
+      if (!resp.ok) {
+        setStarterPackError(true);
+        const payload = (await resp.json().catch(() => ({}))) as { detail?: unknown };
+        const detail = payload.detail;
+        if (detail && typeof detail === "object") {
+          const obj = detail as {
+            type?: unknown;
+            code?: unknown;
+            message?: unknown;
+            approval_id?: unknown;
+          };
+          const detailType = typeof obj.type === "string" ? obj.type : undefined;
+          const detailCode = typeof obj.code === "string" ? obj.code : undefined;
+          const detailMessage = typeof obj.message === "string" ? obj.message.trim() : "";
+          if (detailType === "approval_required" || detailCode === "approval_required") {
+            const cleanMessage = detailMessage.replace(/\s+/g, " ");
+            setStarterPackMessage(
+              cleanMessage
+                ? `Approval required before activating ${pack.label}: ${cleanMessage}`
+                : `Approval required before activating ${pack.label}. Review the pending request in Sanctum, then try again.`,
+            );
+            return;
+          }
+          const fallbackRaw = detailMessage || detailCode || `Starter pack activation failed (HTTP ${resp.status}).`;
+          setStarterPackMessage(humanizeError(fallbackRaw, resp.status).summary);
+          return;
+        }
+        const raw =
+          typeof detail === "string"
+            ? detail
+            : `Starter pack activation failed (HTTP ${resp.status}).`;
+        setStarterPackMessage(humanizeError(raw, resp.status).summary);
+        return;
+      }
+      const result = (await resp.json().catch(() => null)) as {
+        overview?: { starter_packs?: StarterPackItem[] };
+        status?: string;
+        blocked_reasons?: string[];
+      } | null;
+      if (result?.overview && Array.isArray(result.overview.starter_packs)) {
+        setStarterPacks(result.overview.starter_packs);
+      }
+      const updated = result?.overview?.starter_packs?.find((p) => p.name === pack.name);
+      if (updated?.availability === StarterPackAvailability.Ready) {
+        setStarterPackMessage(`${pack.label} is ready.`);
+      } else if (updated?.availability === StarterPackAvailability.Partial) {
+        const missing = updated.missing_install_items ?? [];
+        setStarterPackMessage(
+          missing.length > 0
+            ? `${pack.label} partially enabled. Still needs setup/approval: ${missing.map(humanizeToolName).join(", ")}.`
+            : `${pack.label} is partially enabled — check blocked items below.`,
+        );
+      } else {
+        setStarterPackMessage(
+          `${pack.label} still needs setup or approval before everything can run.`,
+        );
+      }
+    } catch {
+      setStarterPackError(true);
+      setStarterPackMessage("Could not activate starter pack due to a network error.");
+    } finally {
+      setStarterPackBusyName(null);
     }
   };
 
@@ -692,7 +793,7 @@ export function ArmoryView({
     try {
       const updated = await bridge.updateHudConfig({ sttMode: mode });
       setEdgeStatus(updated);
-      setStatusMessage(`STT mode updated to ${mode}.`);
+      setStatusMessage(`Speech recognition engine updated to ${STT_MODE_LABELS[mode]}.`);
     } catch {
       setStatusMessage("Failed to update speech recognition mode.");
     }
@@ -907,7 +1008,7 @@ export function ArmoryView({
 
         <div className="px-row-between">
           <div className="px-row-gap">
-            <div className="px-label">seraph.plugins.yaml ({yamlPlugins.length})</div>
+            <div className="px-label">Configured Plugins ({yamlPlugins.length})</div>
             {hostSyncStatus ? (
               <span data-testid="mcp-host-sync-badge">
                 <PixelBadge tone={hostSyncTone(hostSyncStatus.state)}>
@@ -1403,7 +1504,7 @@ export function ArmoryView({
                     type="url"
                     className="px-input"
                     aria-label="Backend Host URL"
-                    placeholder="https://jupyter.tailc2cf6a.ts.net"
+                    placeholder="https://your-seraph-host.ts.net"
                     value={backendOriginDraft}
                     onChange={(e) => setBackendOriginDraft(e.target.value)}
                   />
@@ -1418,7 +1519,7 @@ export function ArmoryView({
                     type="password"
                     className="px-input"
                     aria-label="Operator Password"
-                    placeholder="Operator password (HTTPS host)..."
+                    placeholder="Your password (HTTPS host)..."
                     value={loginPassword}
                     onChange={(e) => setLoginPassword(e.target.value)}
                   />
@@ -1437,15 +1538,15 @@ export function ArmoryView({
                 onChange={(e) => void handleSttModeChange(e.target.value as SttBackendMode)}
               >
                 {bridge.platform !== HostPlatform.TauriIos && edgeStatus.platform !== HostPlatform.TauriIos ? (
-                  <option value={SttBackendMode.WhisperKitAne}>WhisperKit ANE (Local Mac)</option>
+                  <option value={SttBackendMode.WhisperKitAne}>{STT_MODE_LABELS[SttBackendMode.WhisperKitAne]}</option>
                 ) : null}
-                <option value={SttBackendMode.AppleSpeechOnDevice}>SFSpeechRecognizer (On-Device)</option>
-                <option value={SttBackendMode.JupyterRemoteWs}>jupyter /ws/voice (CPU Sidecar)</option>
+                <option value={SttBackendMode.AppleSpeechOnDevice}>{STT_MODE_LABELS[SttBackendMode.AppleSpeechOnDevice]}</option>
+                <option value={SttBackendMode.JupyterRemoteWs}>{STT_MODE_LABELS[SttBackendMode.JupyterRemoteWs]}</option>
               </select>
               {bridge.getVocabulary ? (
                 <>
                   <label className="px-label" htmlFor="px-vocab-editor">
-                    vocabulary.json Custom Terms
+                    Custom Speech Vocabulary
                   </label>
                   <textarea
                     id="px-vocab-editor"
@@ -1469,7 +1570,7 @@ export function ArmoryView({
             </>
           ) : (
             <div className="px-muted">
-              Running in browser cockpit mode. Desktop macOS NSPanel HUD and WhisperKit ANE run in the Tauri 2 app.
+              Running in the web browser. Native floating voice bar and on-device Mac speech run in the desktop app.
             </div>
           )}
 
@@ -1548,6 +1649,86 @@ export function ArmoryView({
             </div>
           ) : null}
         </PixelFrame>
+
+        {!isMobilePaired && starterPacks.length > 0 ? (
+          <PixelFrame variant={FrameVariant.Gold} className="px-card" data-testid="starter-packs-card">
+            <div className="px-row-between">
+              <h2 className="px-title">Starter Packs</h2>
+              <PixelBadge tone={BadgeTone.Ready}>
+                {starterPacks.filter((p) => p.availability === StarterPackAvailability.Ready).length}/{starterPacks.length} Ready
+              </PixelBadge>
+            </div>
+            <div className="px-muted">
+              Turn on bundled routines in one click. Any helper that needs extra setup or approval is shown clearly below.
+            </div>
+            {starterPackMessage ? (
+              <div className="px-muted" role={starterPackError ? "alert" : "status"}>{starterPackMessage}</div>
+            ) : null}
+            <ul className="px-list">
+              {starterPacks.map((pack) => {
+                const badgeTone =
+                  pack.availability === StarterPackAvailability.Ready
+                    ? BadgeTone.Ready
+                    : pack.availability === StarterPackAvailability.Partial
+                      ? BadgeTone.NeedsYou
+                      : BadgeTone.Blocked;
+                const badgeLabel =
+                  pack.availability === StarterPackAvailability.Ready
+                    ? "Ready"
+                    : pack.availability === StarterPackAvailability.Partial
+                      ? "Partial"
+                      : "Needs Setup";
+                const missingItems = pack.missing_install_items ?? [];
+                const blockedSkills = pack.blocked_skills ?? [];
+                const blockedWorkflows = pack.blocked_workflows ?? [];
+                return (
+                  <li key={pack.name} className="px-list-item" data-testid={`starter-pack-${pack.name}`}>
+                    <div className="px-row-between">
+                      <strong>{pack.label}</strong>
+                      <PixelBadge tone={badgeTone}>{badgeLabel}</PixelBadge>
+                    </div>
+                    <div className="px-muted">{pack.description}</div>
+                    <div className="px-muted">
+                      Includes: {pack.skills.length} skill(s), {pack.workflows.length} workflow(s)
+                      {pack.install_items.length > 0
+                        ? `, plus ${pack.install_items.map(humanizeToolName).join(", ")}`
+                        : ""}
+                    </div>
+                    {missingItems.length > 0 ? (
+                      <div className="px-muted" style={{ color: "var(--px-warn)" }}>
+                        Requires install/approval: {missingItems.map(humanizeToolName).join(", ")}
+                      </div>
+                    ) : null}
+                    {blockedSkills.length > 0 || blockedWorkflows.length > 0 ? (
+                      <div className="px-muted" style={{ color: "var(--px-warn)" }}>
+                        Blocked:{" "}
+                        {[
+                          ...blockedSkills.map((s) => s.name),
+                          ...blockedWorkflows.map((w) => w.name),
+                        ].join(", ")}
+                      </div>
+                    ) : null}
+                    <div className="px-row-gap">
+                      <PixelButton
+                        variant={pack.availability === StarterPackAvailability.Ready ? ButtonVariant.Secondary : ButtonVariant.Primary}
+                        disabled={starterPackBusyName === pack.name}
+                        onClick={() => void handleActivateStarterPack(pack)}
+                      >
+                        <span>
+                          {starterPackBusyName === pack.name
+                            ? "Activating..."
+                            : pack.availability === StarterPackAvailability.Ready
+                              ? "Re-check Pack"
+                              : "Activate Pack"}
+                        </span>
+                      </PixelButton>
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+          </PixelFrame>
+        ) : null}
       </div>
     </div>
   );

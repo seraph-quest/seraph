@@ -9,7 +9,8 @@ from fastapi import Request
 from pydantic import BaseModel, ConfigDict, Field
 
 from src.approval.runtime import reset_runtime_context, set_runtime_context
-from src.auth.service import is_memory_operator
+from src.auth.cancellation import RuntimeRevokedError, assert_runtime_not_revoked
+from src.auth.service import bind_operator_principal, is_memory_operator
 from src.db.models import MemoryKind, MemoryStatus
 from src.extensions.capability_execution import CapabilityJournalError
 from src.memory.benchmark import build_guardian_memory_benchmark_report
@@ -996,3 +997,79 @@ async def post_memory_dreaming_run(http_request: Request):
             },
         )
     return result.to_dict()
+
+
+class DreamingSuggestionDispositionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    action: str = Field(min_length=1, max_length=16)
+    suggestion_digest: str = Field(min_length=64, max_length=64, pattern=r"^[0-9a-fA-F]{64}$")
+    target_type: str | None = Field(default=None, max_length=32)
+    objective: str | None = Field(default=None, max_length=500)
+    rationale: str | None = Field(default=None, max_length=1000)
+
+
+@router.post("/memory/dreaming/suggestions/{episode_id}/disposition")
+async def post_memory_dreaming_suggestion_disposition(
+    episode_id: str,
+    http_request: Request,
+    request: DreamingSuggestionDispositionRequest,
+):
+    """Promote one Dreaming capability suggestion to an inert draft or dismiss it."""
+    context = authenticated_memory_context(http_request)
+    from src.memory.dreaming import DreamingSuggestionAction
+    from src.memory.dreaming_promotion import set_dreaming_suggestion_disposition
+
+    try:
+        action = DreamingSuggestionAction(request.action.strip().lower())
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail={"code": "suggestion_action_invalid"},
+        ) from exc
+
+    operator = http_request.state.operator
+    tokens = set_runtime_context(
+        context.session_id,
+        "high_risk",
+        trust_principal=bind_operator_principal(operator, context.session_id),
+    )
+    try:
+        assert_runtime_not_revoked()
+        return await set_dreaming_suggestion_disposition(
+            owner_session_id=context.session_id,
+            owner_principal_id=context.actor,
+            episode_id=episode_id,
+            suggestion_digest=request.suggestion_digest,
+            action=action,
+            expected_target_type=request.target_type,
+            expected_objective=request.objective,
+            expected_rationale=request.rationale,
+        )
+    except RuntimeRevokedError as exc:
+        raise HTTPException(
+            status_code=401,
+            detail={"code": "session_revoked", "message": "Operator session was revoked."},
+        ) from exc
+    except PermissionError as exc:
+        raise HTTPException(
+            status_code=403,
+            detail={"code": "memory_authority_forbidden", "reason": str(exc)},
+        ) from exc
+    except LookupError as exc:
+        raise HTTPException(
+            status_code=404,
+            detail={"code": str(exc)},
+        ) from exc
+    except (ValueError, RuntimeError) as exc:
+        code = str(exc)
+        if code in {
+            "suggestion_digest_mismatch",
+            "suggestion_tampered",
+            "suggestion_target_type_invalid",
+            "suggestion_disposition_conflict",
+        }:
+            raise HTTPException(status_code=409, detail={"code": code}) from exc
+        raise HTTPException(status_code=500, detail={"code": "suggestion_disposition_failed"}) from exc
+    finally:
+        reset_runtime_context(tokens)

@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path, PureWindowsPath
 import re
+import tempfile
 from threading import Lock
 from typing import Any, Callable, Literal
 import uuid
@@ -22,7 +23,7 @@ from src.extensions.capability_contributions import parse_prompt_pack_definition
 from src.approval.runtime import get_current_session_id, get_current_trust_principal
 from src.auth.cancellation import RuntimeRevokedError, assert_runtime_not_revoked
 from src.extensions.manifest import load_extension_manifest
-from src.extensions.layout import MANIFEST_FILENAMES, expected_layout_prefixes
+from src.extensions.layout import MANIFEST_FILENAMES, expected_layout_prefixes, reject_symlink_entries
 from src.extensions.registry import ExtensionRegistry, default_manifest_roots_for_workspace
 from src.extensions.workspace_package import (
     is_evolution_candidate_file_name,
@@ -1662,6 +1663,99 @@ def create_evolution_proposal(
         "candidate_content": candidate_content,
         "receipt": receipt.to_dict(),
     }
+
+
+_DREAMING_DRAFT_TARGET_TYPES = frozenset({"skill", "runbook", "prompt_pack"})
+_DREAMING_DRAFT_DIR_NAME = "drafts"
+
+
+def create_dreaming_evolution_draft(
+    *,
+    target_type: str,
+    objective: str,
+    rationale: str,
+    episode_id: str,
+    suggestion_digest: str,
+    owner_principal_id: str,
+    owner_session_id: str,
+    authority_check: EvolutionAuthorityCheck | None = None,
+) -> dict[str, str]:
+    """Persist an inert, operator-review-required Dreaming draft outside active asset dirs."""
+    _check_evolution_boundary(authority_check)
+    normalized_target = str(target_type or "").strip().lower()
+    if normalized_target not in _DREAMING_DRAFT_TARGET_TYPES:
+        raise ValueError("suggestion_target_type_invalid")
+    package_root = workspace_capability_package_root()
+    if package_root.exists():
+        reject_symlink_entries(package_root)
+    proposal_id = _new_proposal_id()
+    draft_dir = _validate_evolution_path_containment(
+        package_root / "evolution" / _DREAMING_DRAFT_DIR_NAME / normalized_target
+    )
+    draft_path = _validate_evolution_path_containment(draft_dir / f"{proposal_id}.json")
+    payload = {
+        "schema_version": "dreaming_evolution_draft.v1",
+        "proposal_id": proposal_id,
+        "status": "draft_review_required",
+        "auto_activated": False,
+        "source": "memory_dreaming",
+        "episode_id": episode_id,
+        "suggestion_digest": suggestion_digest,
+        "owner_principal_id": owner_principal_id,
+        "owner_session_id": owner_session_id,
+        "target_type": normalized_target,
+        "objective": objective,
+        "rationale": rationale,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    encoded = json.dumps(payload, indent=2, sort_keys=True).encode("utf-8")
+    draft_dir.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=str(draft_dir),
+            prefix=f".{proposal_id}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            handle.write(encoded)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, draft_path)
+        tmp_path = None
+        _check_evolution_boundary(authority_check)
+    except Exception:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        draft_path.unlink(missing_ok=True)
+        raise
+    return {
+        "proposal_id": proposal_id,
+        "draft_handle": f"evolution/{_DREAMING_DRAFT_DIR_NAME}/{normalized_target}/{proposal_id}.json",
+    }
+
+
+def remove_dreaming_evolution_draft(draft_handle: str) -> None:
+    """Remove an inert Dreaming draft file after a DB rollback/race conflict."""
+    normalized = str(draft_handle or "").strip()
+    prefix = f"evolution/{_DREAMING_DRAFT_DIR_NAME}/"
+    if not normalized.startswith(prefix):
+        return
+    parts = Path(normalized).parts
+    if (
+        any(part in {".", ".."} for part in parts)
+        or len(parts) != 4
+        or parts[2] not in _DREAMING_DRAFT_TARGET_TYPES
+        or not parts[3].endswith(".json")
+    ):
+        return
+    package_root = workspace_capability_package_root()
+    draft_path = _validate_evolution_path_containment(package_root / normalized)
+    if draft_path.is_file() and not draft_path.is_symlink():
+        draft_path.unlink(missing_ok=True)
 
 
 def list_evolution_targets() -> list[dict[str, Any]]:

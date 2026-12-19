@@ -1068,6 +1068,13 @@ async def retrieve_additive_memory_provider_context(
     degraded = False
     now = datetime.now(timezone.utc)
 
+    state_payload = load_extension_state_payload()
+    extensions_state = (
+        state_payload.get("extensions")
+        if isinstance(state_payload, dict) and isinstance(state_payload.get("extensions"), dict)
+        else {}
+    )
+
     for item in items:
         if not isinstance(item, dict):
             continue
@@ -1083,9 +1090,7 @@ async def retrieve_additive_memory_provider_context(
         if not isinstance(capability_states, dict):
             capability_states = {}
         config = _memory_provider_config(
-            load_extension_state_payload().get("extensions")
-            if isinstance(load_extension_state_payload().get("extensions"), dict)
-            else {},
+            extensions_state,
             str(item.get("extension_id") or ""),
             name,
         )
@@ -1338,6 +1343,12 @@ async def writeback_additive_memory_providers(
     partial_write_count = 0
     write_failure_count = 0
     eligible_memories, suppressed_reason_counts, suppressed_kind_counts = _select_provider_writeback_memories(memories)
+    state_payload = load_extension_state_payload()
+    extensions_state = (
+        state_payload.get("extensions")
+        if isinstance(state_payload, dict) and isinstance(state_payload.get("extensions"), dict)
+        else {}
+    )
 
     for item in items:
         if not isinstance(item, dict):
@@ -1362,9 +1373,7 @@ async def writeback_additive_memory_providers(
             continue
 
         config = _memory_provider_config(
-            load_extension_state_payload().get("extensions")
-            if isinstance(load_extension_state_payload().get("extensions"), dict)
-            else {},
+            extensions_state,
             str(item.get("extension_id") or ""),
             name,
         )

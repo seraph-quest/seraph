@@ -3021,12 +3021,16 @@ async def _memory_record_projection(
     )
     summary_value, summary_truncated = summary_preview
     safe_summary, summary_degraded = await _memory_record_redact(db, summary_value)
+    raw_metadata = _memory_record_metadata(memory)
+    operator_control = raw_metadata.get("operator_control")
+    is_pinned = bool(operator_control.get("pinned", False)) if isinstance(operator_control, dict) else False
     payload: dict[str, Any] = {
         "id": memory.id,
         "kind": _coerce_enum(memory.kind, MemoryKind).value,
         "status": _coerce_enum(memory.status, MemoryStatus).value,
         "summary": safe_summary,
         "confidence": float(memory.confidence or 0.0),
+        "pinned": is_pinned,
         "created_at": _recovery_timestamp(memory.created_at),
         "updated_at": _recovery_timestamp(memory.updated_at),
         "last_confirmed_at": _recovery_timestamp(memory.last_confirmed_at),

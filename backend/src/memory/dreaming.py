@@ -14,6 +14,7 @@ import logging
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from enum import StrEnum
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -29,6 +30,7 @@ from src.approval.runtime import (
 from src.audit.runtime import log_background_task_event
 from src.db.engine import get_session
 from src.db.models import (
+    DreamingSuggestionDispositionRecord,
     GitHubActivityItem,
     GitHubActivitySource,
     Goal,
@@ -46,6 +48,7 @@ from src.llm_runtime import completion_with_fallback
 from src.memory.decay import apply_memory_decay_policies
 from src.memory.linking import resolve_memory_links
 from src.memory.pipeline.merge import persist_extracted_memories
+from src.memory.providers import writeback_additive_memory_providers
 from src.memory.repository import memory_repository
 from src.memory.snapshots import refresh_bounded_guardian_snapshot
 from src.memory.soul import render_soul_text
@@ -84,6 +87,37 @@ _MAX_GITHUB_TITLE_CHARS = 140
 _MAX_CAPABILITY_SUGGESTIONS = 3
 
 ALLOWED_CAPABILITY_TARGET_TYPES = frozenset({"skill", "runbook", "prompt_pack"})
+
+
+class DreamingSuggestionDisposition(StrEnum):
+    PENDING = "pending"
+    DRAFTED = "drafted"
+    DISMISSED = "dismissed"
+
+
+class DreamingSuggestionAction(StrEnum):
+    DRAFT = "draft"
+    DISMISS = "dismiss"
+
+
+def dreaming_suggestion_digest(
+    *,
+    target_type: str,
+    objective: str,
+    rationale: str,
+) -> str:
+    """Return the canonical SHA-256 digest binding a Dreaming capability suggestion."""
+    canonical = json.dumps(
+        {
+            "objective": objective,
+            "rationale": rationale,
+            "target_type": target_type,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 _ALLOWED_SCREEN_SOURCE_TOOLS = (
     "screenshot_observation_digest",
     "end_of_day_goal_report",
@@ -701,6 +735,12 @@ def _parse_capability_suggestions(payload: dict[str, Any]) -> tuple[dict[str, An
                 "target_type": target_type,
                 "objective": objective,
                 "rationale": rationale,
+                "suggestion_digest": dreaming_suggestion_digest(
+                    target_type=target_type,
+                    objective=objective,
+                    rationale=rationale,
+                ),
+                "disposition": DreamingSuggestionDisposition.PENDING.value,
                 "requires_operator_review": True,
                 "recommended_tool": "propose_capability_evolution",
             }
@@ -1028,6 +1068,12 @@ async def run_dreaming_synthesis(
             link_resolver=resolve_memory_links,
             writer_name=_DREAMING_TOOL_NAME,
         )
+        provider_writeback_result = await writeback_additive_memory_providers(
+            memories=persist_result.persisted_memories,
+            session_id=resolved_owner_session_id,
+            trigger=trigger,
+            workflow_name=_DREAMING_TOOL_NAME,
+        )
 
         decay_partial_write_count = 0
         snapshot_partial_write_count = 0
@@ -1083,12 +1129,17 @@ async def run_dreaming_synthesis(
 
         total_partial = (
             persist_result.partial_write_count
+            + provider_writeback_result.partial_write_count
             + decay_partial_write_count
             + snapshot_partial_write_count
         )
+        total_write_failure = (
+            persist_result.write_failure_count
+            + provider_writeback_result.write_failure_count
+        )
         outcome = (
             "partially_succeeded"
-            if total_partial or persist_result.write_failure_count
+            if total_partial or total_write_failure
             else "succeeded"
         )
 
@@ -1109,7 +1160,9 @@ async def run_dreaming_synthesis(
                 "screen_evidence_included": dossier.screen_evidence_included,
                 "github_evidence_included": dossier.github_evidence_included,
                 "partial_write_count": total_partial,
-                "write_failure_count": persist_result.write_failure_count,
+                "write_failure_count": total_write_failure,
+                "provider_writeback_partial_count": provider_writeback_result.partial_write_count,
+                "provider_writeback_failure_count": provider_writeback_result.write_failure_count,
             },
         )
         return DreamingRunResult(
@@ -1150,11 +1203,12 @@ async def run_dreaming_synthesis(
 
 
 async def latest_dreaming_status(*, owner_session_id: str) -> dict[str, Any]:
-    """Return the latest owner-scoped dreaming receipt status."""
+    """Return the latest owner-scoped dreaming receipt status with suggestion dispositions."""
     episode = await _latest_dreaming_episode(owner_session_id)
     if episode is None:
         return {
             "has_run": False,
+            "episode_id": None,
             "last_run_at": None,
             "summary": None,
             "sources": {},
@@ -1166,17 +1220,55 @@ async def latest_dreaming_status(*, owner_session_id: str) -> dict[str, Any]:
             "github_evidence_included": False,
         }
     payload = _parse_json_object(episode.content)
-    suggestions = payload.get("capability_suggestions")
+    raw_suggestions = payload.get("capability_suggestions")
     sources = payload.get("sources")
+    dispositions_by_digest: dict[str, DreamingSuggestionDispositionRecord] = {}
+    async with get_session() as db:
+        rows = (
+            await db.execute(
+                select(DreamingSuggestionDispositionRecord)
+                .where(DreamingSuggestionDispositionRecord.owner_session_id == owner_session_id)
+                .where(DreamingSuggestionDispositionRecord.episode_id == episode.id)
+            )
+        ).scalars().all()
+        for row in rows:
+            dispositions_by_digest[row.suggestion_digest] = row
+
+    annotated_suggestions: list[dict[str, Any]] = []
+    if isinstance(raw_suggestions, list):
+        for item in raw_suggestions:
+            if not isinstance(item, dict):
+                continue
+            target_type = str(item.get("target_type") or "").strip().lower()
+            objective = str(item.get("objective") or "")
+            rationale = str(item.get("rationale") or "")
+            digest = dreaming_suggestion_digest(
+                target_type=target_type,
+                objective=objective,
+                rationale=rationale,
+            )
+            record = dispositions_by_digest.get(digest)
+            annotated = dict(item)
+            annotated["suggestion_digest"] = digest
+            annotated["disposition"] = (
+                record.disposition
+                if record is not None
+                else DreamingSuggestionDisposition.PENDING.value
+            )
+            annotated["proposal_id"] = record.proposal_id if record is not None else None
+            annotated["draft_handle"] = record.draft_handle if record is not None else None
+            annotated_suggestions.append(annotated)
+
     return {
         "has_run": True,
+        "episode_id": episode.id,
         "last_run_at": payload.get("ran_at") or _iso_timestamp(episode.observed_at or episode.created_at),
         "summary": episode.summary,
         "sources": sources if isinstance(sources, dict) else {},
         "stored_count": int(payload.get("stored_count") or 0),
         "created_count": int(payload.get("created_count") or 0),
         "merged_count": int(payload.get("merged_count") or 0),
-        "capability_suggestions": suggestions if isinstance(suggestions, list) else [],
+        "capability_suggestions": annotated_suggestions,
         "screen_evidence_included": bool(payload.get("screen_evidence_included", False)),
         "github_evidence_included": bool(payload.get("github_evidence_included", False)),
     }

@@ -2827,6 +2827,33 @@ class MemoryEpisode(SQLModel, table=True):
     created_at: datetime = Field(default_factory=_now, index=True)
 
 
+class DreamingSuggestionDispositionRecord(SQLModel, table=True):
+    """Owner-scoped disposition for one Dreaming capability suggestion (#1637)."""
+
+    __tablename__ = "dreaming_suggestion_dispositions"
+    __table_args__ = (
+        Index(
+            "ux_dreaming_suggestion_owner_ep_digest",
+            "owner_session_id",
+            "episode_id",
+            "suggestion_digest",
+            unique=True,
+        ),
+    )
+
+    id: str = Field(default_factory=_uuid, primary_key=True)
+    owner_session_id: str = Field(index=True)
+    owner_principal_id: str
+    episode_id: str = Field(index=True)
+    suggestion_digest: str = Field(index=True)
+    target_type: str
+    disposition: str = Field(default="pending")
+    proposal_id: Optional[str] = Field(default=None)
+    draft_handle: Optional[str] = Field(default=None)
+    created_at: datetime = Field(default_factory=_now)
+    updated_at: datetime = Field(default_factory=_now)
+
+
 # ─── Goal ────────────────────────────────────────────────
 
 class Goal(SQLModel, table=True):

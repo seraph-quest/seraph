@@ -765,6 +765,7 @@ async def test_dreaming_api_endpoints_auth_status_run_and_blocked_409(
     assert initial.status_code == 200
     assert initial.json() == {
         "has_run": False,
+        "episode_id": None,
         "last_run_at": None,
         "summary": None,
         "sources": {},
@@ -1000,3 +1001,279 @@ async def test_dreaming_dossier_isolates_github_from_none_identity_and_revoked_i
     # Unscoped fallback still excludes the revoked identity's active row
     assert [item.title for item in dossier_unscoped.github_items] == ["Operator B secret repository work"]
     assert "Revoked identity work" not in render_dreaming_dossier_text(dossier_unscoped)
+
+
+@pytest.mark.asyncio
+async def test_dreaming_calls_additive_writeback_and_rolls_partial_counts(
+    async_db, fake_clock, model_fabric_workspace
+):
+    from src.memory.providers import MemoryProviderWritebackAggregateResult
+
+    write_near_tee_text_configuration()
+    now = get_clock().now(timezone.utc)
+    async with async_db() as db:
+        db.add(
+            OperatorSession(
+                id="op-wb-1",
+                token_hash="tok-wb-1",
+                principal_id="operator:root:wb",
+                idle_expires_at=now + timedelta(hours=2),
+                absolute_expires_at=now + timedelta(days=1),
+            )
+        )
+        db.add(Session(id="chat-wb-1", owner_principal_id="operator:root:wb", updated_at=now))
+        db.add(Message(session_id="chat-wb-1", role="user", content="Writeback check note", created_at=now))
+        db.add(Goal(title="Keep memory mirrored", status=GoalStatus.active.value, owner_principal_id="operator:root:wb", owner_session_id="op-wb-1"))
+
+    call_order: list[str] = []
+    from src.memory.pipeline.merge import persist_extracted_memories as real_persist
+
+    async def _wrapped_persist(*args, **kwargs):
+        call_order.append("persist")
+        return await real_persist(*args, **kwargs)
+
+    async def _fake_writeback(*, memories, session_id, trigger, workflow_name=None):
+        call_order.append(f"writeback:{workflow_name}:{len(memories)}")
+        return MemoryProviderWritebackAggregateResult(partial_write_count=1, write_failure_count=0)
+
+    llm_mock = AsyncMock(
+        return_value=_llm_response(
+            {
+                "memories": [
+                    {
+                        "text": "User wants nightly dreaming mirrored to additive plugins.",
+                        "kind": "fact",
+                        "summary": "Mirror dreaming to plugins",
+                        "confidence": 0.9,
+                        "importance": 0.9,
+                    }
+                ],
+                "capability_suggestions": [],
+            }
+        )
+    )
+    tokens = set_runtime_context(None, "high_risk", trust_principal=_service_principal())
+    try:
+        with (
+            patch("src.memory.dreaming.screen_derived_llm_decision", AsyncMock(return_value=ScreenDerivedLlmDecision(allowed=False, reason="llm_disabled", runtime_path="end_of_day_goal_report", runtime_profile=""))),
+            patch("src.memory.dreaming.add_memory", return_value="vec-wb-1"),
+            patch("src.memory.dreaming.refresh_bounded_guardian_snapshot", AsyncMock()),
+            patch("src.memory.dreaming.persist_extracted_memories", side_effect=_wrapped_persist),
+            patch("src.memory.dreaming.writeback_additive_memory_providers", side_effect=_fake_writeback),
+        ):
+            res = await run_dreaming_synthesis(
+                owner_session_id="op-wb-1",
+                trigger="operator_manual",
+                force=True,
+                completion_fn=llm_mock,
+            )
+    finally:
+        reset_runtime_context(tokens)
+
+    assert res.outcome == "partially_succeeded"
+    assert call_order == ["persist", "writeback:memory_dreaming:1"]
+
+
+@pytest.mark.asyncio
+async def test_dreaming_suggestion_disposition_lifecycle_and_tamper_guards(
+    async_db, fake_clock, tmp_path, monkeypatch
+):
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+    from src.api.memory import router as memory_router
+    from src.auth.service import AuthenticatedOperator
+    from src.memory.dreaming import dreaming_suggestion_digest, latest_dreaming_status
+    from src.skills.manager import skill_manager
+
+    monkeypatch.setattr(settings, "workspace_dir", str(tmp_path))
+    now = get_clock().now(timezone.utc)
+    objective = "Draft a morning standup summary skill"
+    rationale = "Repeated standup summaries across goals and chat"
+    sug_digest = dreaming_suggestion_digest(target_type="skill", objective=objective, rationale=rationale)
+    receipt_json = json.dumps(
+        {
+            "sources": {"goals": 1},
+            "stored_count": 1,
+            "created_count": 1,
+            "merged_count": 0,
+            "capability_suggestions": [
+                {
+                    "target_type": "skill",
+                    "objective": objective,
+                    "rationale": rationale,
+                    "suggestion_digest": sug_digest,
+                    "disposition": "pending",
+                },
+                {
+                    "target_type": "runbook",
+                    "objective": "Second suggestion to dismiss",
+                    "rationale": "Test dismiss idempotency",
+                },
+            ],
+        }
+    )
+    second_digest = dreaming_suggestion_digest(
+        target_type="runbook",
+        objective="Second suggestion to dismiss",
+        rationale="Test dismiss idempotency",
+    )
+
+    async with async_db() as db:
+        db.add(Session(id="op-disp-a", updated_at=now))
+        db.add(Session(id="op-disp-b", updated_at=now))
+        await db.flush()
+        ep = MemoryEpisode(
+            id="ep-disp-1",
+            session_id="op-disp-a",
+            episode_type=MemoryEpisodeType.observer,
+            source_tool_name="memory_dreaming",
+            summary="Dreaming receipt",
+            content=receipt_json,
+            observed_at=now,
+        )
+        db.add(ep)
+
+    def _make_app(principal: TrustPrincipal, session_id: str) -> FastAPI:
+        app = FastAPI()
+        @app.middleware("http")
+        async def _inject_op(request, call_next):
+            request.state.operator = AuthenticatedOperator(
+                session_id=session_id,
+                principal=principal,
+                idle_expires_at=now + timedelta(hours=1),
+                absolute_expires_at=now + timedelta(hours=2),
+            )
+            return await call_next(request)
+        app.include_router(memory_router, prefix="/api")
+        return app
+
+    op_a = TrustPrincipal(
+        principal_id="operator:disp-a",
+        principal_type=PrincipalType.OPERATOR,
+        grants=(AuthorityGrant.MODEL_INFERENCE, AuthorityGrant.CAPABILITY_EXECUTE),
+        operator_session_id="op-disp-a",
+        session_id="op-disp-a",
+    )
+    op_b = TrustPrincipal(
+        principal_id="operator:disp-b",
+        principal_type=PrincipalType.OPERATOR,
+        grants=(AuthorityGrant.MODEL_INFERENCE, AuthorityGrant.CAPABILITY_EXECUTE),
+        operator_session_id="op-disp-b",
+        session_id="op-disp-b",
+    )
+    op_no_exec = TrustPrincipal(
+        principal_id="operator:disp-noexec",
+        principal_type=PrincipalType.OPERATOR,
+        grants=(AuthorityGrant.MODEL_INFERENCE,),
+        operator_session_id="op-disp-a",
+        session_id="op-disp-a",
+    )
+
+    async with AsyncClient(transport=ASGITransport(app=_make_app(op_a, "op-disp-a")), base_url="http://test") as client_a:
+        # Bad digest -> 409
+        bad = await client_a.post(
+            "/api/memory/dreaming/suggestions/ep-disp-1/disposition",
+            json={"action": "draft", "suggestion_digest": "0" * 64},
+        )
+        assert bad.status_code == 409
+
+        # Tampered objective -> 409
+        tampered = await client_a.post(
+            "/api/memory/dreaming/suggestions/ep-disp-1/disposition",
+            json={"action": "draft", "suggestion_digest": sug_digest, "objective": "Evil override"},
+        )
+        assert tampered.status_code == 409
+
+        # Pending -> drafted creates inert JSON file under evolution/drafts/skill/
+        drafted = await client_a.post(
+            "/api/memory/dreaming/suggestions/ep-disp-1/disposition",
+            json={"action": "draft", "suggestion_digest": sug_digest, "target_type": "skill", "objective": objective, "rationale": rationale},
+        )
+        assert drafted.status_code == 200
+        d_body = drafted.json()
+        assert d_body["disposition"] == "drafted"
+        assert d_body["idempotent"] is False
+        assert d_body["draft_handle"].startswith("evolution/drafts/skill/")
+        draft_file = tmp_path / "extensions" / "workspace-capabilities" / d_body["draft_handle"]
+        assert draft_file.is_file()
+        draft_json = json.loads(draft_file.read_text(encoding="utf-8"))
+        assert draft_json["auto_activated"] is False
+        assert draft_json["status"] == "draft_review_required"
+        assert not (tmp_path / "extensions" / "workspace-capabilities" / "manifest.yaml").exists()
+        assert all(d_body["proposal_id"] not in str(s.get("file_path") or "") for s in skill_manager.list_skills())
+
+        # Re-draft is idempotent (same proposal_id)
+        redrafted = await client_a.post(
+            "/api/memory/dreaming/suggestions/ep-disp-1/disposition",
+            json={"action": "draft", "suggestion_digest": sug_digest},
+        )
+        assert redrafted.status_code == 200
+        assert redrafted.json()["idempotent"] is True
+        assert redrafted.json()["proposal_id"] == d_body["proposal_id"]
+
+        # Dismissing a drafted suggestion -> 409 conflict
+        conflict = await client_a.post(
+            "/api/memory/dreaming/suggestions/ep-disp-1/disposition",
+            json={"action": "dismiss", "suggestion_digest": sug_digest},
+        )
+        assert conflict.status_code == 409
+
+        # Dismissing pending suggestion is idempotent; drafting after dismiss -> 409
+        dis1 = await client_a.post(
+            "/api/memory/dreaming/suggestions/ep-disp-1/disposition",
+            json={"action": "dismiss", "suggestion_digest": second_digest},
+        )
+        assert dis1.status_code == 200
+        assert dis1.json()["disposition"] == "dismissed"
+        dis2 = await client_a.post(
+            "/api/memory/dreaming/suggestions/ep-disp-1/disposition",
+            json={"action": "dismiss", "suggestion_digest": second_digest},
+        )
+        assert dis2.status_code == 200
+        assert dis2.json()["idempotent"] is True
+        dis_conflict = await client_a.post(
+            "/api/memory/dreaming/suggestions/ep-disp-1/disposition",
+            json={"action": "draft", "suggestion_digest": second_digest},
+        )
+        assert dis_conflict.status_code == 409
+
+    # Cross-owner -> 404 (no existence leak)
+    async with AsyncClient(transport=ASGITransport(app=_make_app(op_b, "op-disp-b")), base_url="http://test") as client_b:
+        cross = await client_b.post(
+            "/api/memory/dreaming/suggestions/ep-disp-1/disposition",
+            json={"action": "dismiss", "suggestion_digest": sug_digest},
+        )
+        assert cross.status_code == 404
+
+    # Missing CAPABILITY_EXECUTE -> 401 at HTTP boundary (is_memory_operator canonical contract)
+    async with AsyncClient(transport=ASGITransport(app=_make_app(op_no_exec, "op-disp-a")), base_url="http://test") as client_noexec:
+        forbidden = await client_noexec.post(
+            "/api/memory/dreaming/suggestions/ep-disp-1/disposition",
+            json={"action": "draft", "suggestion_digest": second_digest},
+        )
+        assert forbidden.status_code == 401
+        assert forbidden.json()["detail"]["code"] == "authentication_required"
+
+    # Defense in depth: evolution draft helper also rejects missing CAPABILITY_EXECUTE directly.
+    from src.evolution.engine import create_dreaming_evolution_draft
+
+    noexec_tokens = set_runtime_context("op-disp-a", "high_risk", trust_principal=op_no_exec)
+    try:
+        with pytest.raises(PermissionError):
+            create_dreaming_evolution_draft(
+                target_type="skill",
+                objective=objective,
+                rationale=rationale,
+                episode_id="ep-disp-1",
+                suggestion_digest=sug_digest,
+                owner_principal_id=op_no_exec.principal_id,
+                owner_session_id="op-disp-a",
+            )
+    finally:
+        reset_runtime_context(noexec_tokens)
+
+    status = await latest_dreaming_status(owner_session_id="op-disp-a")
+    assert status["episode_id"] == "ep-disp-1"
+    by_digest = {item["suggestion_digest"]: item for item in status["capability_suggestions"]}
+    assert by_digest[sug_digest]["disposition"] == "drafted"
+    assert by_digest[second_digest]["disposition"] == "dismissed"

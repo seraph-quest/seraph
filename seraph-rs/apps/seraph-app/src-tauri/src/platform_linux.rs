@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use cpal::SampleFormat;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use seraph_core::audio::{compute_rms_f32, decode_wav_pcm16, encode_wav_pcm16_mono};
-use seraph_core::config::{SttMode, VocabularyConfig};
+use seraph_core::config::{SttMode, VocabularyConfig, apply_vocabulary_corrections};
 use seraph_core::voice_ws::encode_audio_frame;
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
@@ -20,6 +20,11 @@ use crate::state::{
 static LINUX_APP: OnceLock<AppHandle> = OnceLock::new();
 static LINUX_STATE: OnceLock<Arc<AppState>> = OnceLock::new();
 static PLAYBACK_TX: OnceLock<Sender<Vec<u8>>> = OnceLock::new();
+static LINUX_VOCABULARY: OnceLock<Mutex<VocabularyConfig>> = OnceLock::new();
+
+fn vocabulary_store() -> &'static Mutex<VocabularyConfig> {
+    LINUX_VOCABULARY.get_or_init(|| Mutex::new(VocabularyConfig::default()))
+}
 
 struct LinuxAudioHandle {
     capturing: AtomicBool,
@@ -41,6 +46,9 @@ fn audio_handle() -> &'static LinuxAudioHandle {
 
 pub fn init_linux_bridge(app: &AppHandle, state: Arc<AppState>, hotkey: &str) {
     let _ = LINUX_APP.set(app.clone());
+    if let Ok(vocab) = state.vocabulary.try_read() {
+        push_vocabulary(&vocab);
+    }
     let _ = LINUX_STATE.set(Arc::clone(&state));
     if !register_hotkey(app, hotkey) {
         state.set_hotkey_status(
@@ -108,7 +116,19 @@ pub fn expand_to_console(app: &AppHandle) {
     }
 }
 
-pub fn push_vocabulary(_vocab: &VocabularyConfig) {}
+pub fn push_vocabulary(vocab: &VocabularyConfig) {
+    if let Ok(mut guard) = vocabulary_store().lock() {
+        *guard = vocab.clone();
+    }
+}
+
+pub fn apply_linux_vocabulary(text: &str) -> String {
+    let vocab = vocabulary_store()
+        .lock()
+        .map(|guard| guard.clone())
+        .unwrap_or_default();
+    apply_vocabulary_corrections(text, &vocab)
+}
 
 fn push_mono_f32(app: &AppHandle, handle: &LinuxAudioHandle, mono: &[f32]) {
     let rms = compute_rms_f32(mono);
@@ -440,4 +460,17 @@ pub fn play_wav_bytes(wav: &[u8]) {
 
 pub fn barge_in_audio() {
     audio_handle().barge_in_flag.store(true, Ordering::SeqCst);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linux_vocabulary_store_updates_and_applies_replacements() {
+        let mut vocab = VocabularyConfig::default();
+        vocab.replacements.insert("saraf".to_string(), "Seraph".to_string());
+        push_vocabulary(&vocab);
+        assert_eq!(apply_linux_vocabulary("hello saraf!"), "hello Seraph!");
+    }
 }

@@ -3,6 +3,7 @@ import { isMobilePairingActive, type SeraphHostBridge } from "../runtime/hostBri
 import {
   BadgeTone,
   ButtonVariant,
+  CodexTab,
   CommunicationTonePreset,
   DreamingSuggestionAction,
   DreamingSuggestionDisposition,
@@ -20,13 +21,20 @@ import {
   type UserProfileSnapshot,
 } from "../types";
 import { COMMUNICATION_TONE_OPTIONS, humanizeError } from "../lib/humanErrors";
+import { ArtifactsDeskTab } from "../components/ArtifactsDeskTab";
 import {
   PixelBadge,
   PixelButton,
   PixelFrame,
   PixelIcon,
   PixelMarkdown,
+  PixelTabs,
 } from "../components/primitives";
+
+const CODEX_TABS = [
+  { id: CodexTab.Memory, label: "Memory & Profile", icon: <PixelIcon name={PixelIconName.Codex} /> },
+  { id: CodexTab.Artifacts, label: "Artifacts & Builds", icon: <PixelIcon name={PixelIconName.QuestLog} /> },
+];
 
 export interface CodexViewProps {
   bridge: SeraphHostBridge;
@@ -81,7 +89,10 @@ export function CodexView({ bridge }: CodexViewProps) {
   const [auditErrorByMemoryId, setAuditErrorByMemoryId] = useState<Record<string, string>>({});
   const [reportsRestricted, setReportsRestricted] = useState(false);
   const [selectedReport, setSelectedReport] = useState<EndOfDayReportItem | null>(null);
-  const [mobilePaired, setMobilePaired] = useState<boolean>(() => Boolean(bridge.getMobilePairingStatus));
+  const [activeTab, setActiveTab] = useState<CodexTab>(CodexTab.Memory);
+  const [mobilePaired, setMobilePaired] = useState<boolean | null>(() =>
+    bridge.getMobilePairingStatus ? null : false,
+  );
   const [mobileScopeNote, setMobileScopeNote] = useState<string | null>(() =>
     bridge.getMobilePairingStatus
       ? "Full profile, memory search, dreaming controls, and plugin status are available on desktop/web; journal check-ins are active on paired mobile."
@@ -639,10 +650,12 @@ export function CodexView({ bridge }: CodexViewProps) {
         .join(" · ")
     : "";
 
-  return (
-    <div className="px-panel-grid" data-testid="codex-view">
+  const isDesktopReady = mobilePaired === false;
+
+  const memoryGrid = (
+    <div className="px-panel-grid" data-testid="codex-memory-panel">
       <div className="px-sidebar-stack">
-        {!mobilePaired ? (
+        {isDesktopReady ? (
           <PixelFrame variant={FrameVariant.Gold} className="px-card" data-testid="memory-soul-card">
             <div className="px-row-between">
               <h2 className="px-title">What Seraph Knows</h2>
@@ -736,10 +749,12 @@ export function CodexView({ bridge }: CodexViewProps) {
             ) : null}
           </div>
           {error ? <div className="px-muted" role="alert">{error}</div> : null}
-          {memoryActionMessage && !mobilePaired ? (
+          {memoryActionMessage && isDesktopReady ? (
             <div className="px-muted" role="status">{memoryActionMessage}</div>
           ) : null}
-          {mobilePaired ? (
+          {mobilePaired === null ? (
+            <div className="px-muted" data-testid="memory-checking-device">Checking device access...</div>
+          ) : mobilePaired ? (
             <div className="px-muted" data-testid="memory-mobile-scope-note">{mobileScopeNote}</div>
           ) : (
             <>
@@ -868,7 +883,7 @@ export function CodexView({ bridge }: CodexViewProps) {
       </div>
 
       <div className="px-sidebar-stack">
-        {!mobilePaired ? (
+        {isDesktopReady ? (
           <PixelFrame variant={FrameVariant.Gold} className="px-card" data-testid="memory-dreaming-card">
             <div className="px-row-between">
               <h3 className="px-title">Dreaming Synthesis</h3>
@@ -947,7 +962,7 @@ export function CodexView({ bridge }: CodexViewProps) {
           </PixelFrame>
         ) : null}
 
-        {!mobilePaired ? (
+        {isDesktopReady ? (
           <PixelFrame className="px-card" data-testid="memory-plugins-card">
             <h3 className="px-title">Memory Plugins</h3>
             <ul className="px-list">
@@ -980,7 +995,7 @@ export function CodexView({ bridge }: CodexViewProps) {
           </PixelFrame>
         ) : null}
 
-        {!mobilePaired && proposals.length > 0 ? (
+        {isDesktopReady && proposals.length > 0 ? (
           <PixelFrame className="px-card" data-testid="memory-proposals-card">
             <h3 className="px-title">Pending Memory Reviews ({proposals.length})</h3>
             <ul className="px-list">
@@ -1012,7 +1027,7 @@ export function CodexView({ bridge }: CodexViewProps) {
           </PixelFrame>
         ) : null}
 
-        {!mobilePaired ? (
+        {isDesktopReady ? (
           <PixelFrame className="px-card" data-testid="memory-lessons-card">
             <h3 className="px-title">Lessons &amp; Procedure Recommendations</h3>
             {taskProposals.length === 0 ? (
@@ -1060,7 +1075,7 @@ export function CodexView({ bridge }: CodexViewProps) {
           )}
         </PixelFrame>
 
-        {!mobilePaired ? (
+        {isDesktopReady ? (
           <PixelFrame className="px-card" data-testid="memory-reports-card">
             <h3 className="px-title">End-of-Day Reports</h3>
             {reportsRestricted ? (
@@ -1102,6 +1117,26 @@ export function CodexView({ bridge }: CodexViewProps) {
           </PixelFrame>
         ) : null}
       </div>
+    </div>
+  );
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: "12px" }} data-testid="codex-view">
+      {isDesktopReady ? (
+        <div className="px-row-between">
+          <PixelTabs
+            tabs={CODEX_TABS}
+            active={activeTab}
+            onSelect={setActiveTab}
+            ariaLabel="Codex Sections"
+          />
+        </div>
+      ) : null}
+      {isDesktopReady && activeTab === CodexTab.Artifacts ? (
+        <ArtifactsDeskTab bridge={bridge} mobileLocked={mobilePaired} />
+      ) : (
+        memoryGrid
+      )}
     </div>
   );
 }

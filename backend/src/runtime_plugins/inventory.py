@@ -776,7 +776,7 @@ EXCLUSIONS: tuple[Exclusion, ...] = (
         "src.workflows.manager:_run_async": ("thread", "sync-to-async bridge for workflow coroutines"),
         "src.security.http_transport:default_resolver": ("thread", "blocking getaddrinfo offload for the egress resolver"),
         **{f"src.tools.{module}:_run": ("thread", _BRIDGE) for module in (
-            "goal_tools", "guardian_routine_tools", "scheduled_job_tools", "session_search_tool", "todo_tool",
+            "artifact_tools", "goal_tools", "guardian_routine_tools", "scheduled_job_tools", "session_search_tool", "todo_tool",
             "vault_tools", "work_board_tools")},
     }),
     *_excluded("test_helper", {

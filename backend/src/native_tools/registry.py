@@ -407,6 +407,16 @@ TOOL_METADATA: dict[str, dict] = {
         "policy_modes": ["safe", "balanced", "full"],
         "execution_boundaries": ["local_compute"],
     },
+    "screen_artifact_list": {
+        "description": "List recent preserved screen capture artifacts without leaking host paths",
+        "policy_modes": ["safe", "balanced", "full"],
+        "execution_boundaries": ["local_state_read"],
+    },
+    "document_build_list": {
+        "description": "List the signed-in operator's private document build records and states",
+        "policy_modes": ["safe", "balanced", "full"],
+        "execution_boundaries": ["owner_private_read"],
+    },
 }
 
 

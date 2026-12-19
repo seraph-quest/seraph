@@ -14,6 +14,7 @@ import {
 import { isMobilePairingActive, type SeraphHostBridge } from "../runtime/hostBridge";
 import { PixelBadge, PixelButton, PixelFrame, PixelIcon, PixelTabs } from "./primitives";
 import { CheckupPanel } from "./CheckupPanel";
+import { DesktopControlLaneCard } from "./DesktopControlLaneCard";
 
 export interface SettingsDrawerProps {
   bridge: SeraphHostBridge;
@@ -773,6 +774,7 @@ export function SettingsDrawer({
                   ))}
                 </ul>
               )}
+              <DesktopControlLaneCard bridge={bridge} />
             </>
           ) : activeTab === SettingsSection.Audit ? (
             <>

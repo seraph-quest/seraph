@@ -35,5 +35,13 @@ export {
   type QrPairingPayload,
   type QrCodeSvgProps,
 } from "./lib/qrSvg";
+export {
+  DesktopControlLaneCard,
+  InputLaneState,
+  type DesktopControlLaneCardProps,
+  type DesktopControlStatusPayload,
+  type DesktopGrantScopeItem,
+  type DesktopLedgerEntryItem,
+} from "./components/DesktopControlLaneCard";
 export * from "./lib/voiceCatalog";
 export * from "./lib/humanErrors";

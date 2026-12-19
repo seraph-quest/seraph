@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import {
+  AttentionSourceKind,
   AudioOwnership,
   CompanionState,
   HostPlatform,
@@ -10,6 +11,8 @@ import {
   SttBackendMode,
   ThemeMode,
   VpnConnectivityState,
+  deriveCompanionState,
+  isCompanionVoiceActive,
   type ChatSnapshot,
   type SeraphHostBridge,
 } from "../index";
@@ -439,7 +442,8 @@ describe("SeraphPixelApp 4-view RPG console and Floating HUD", () => {
     });
 
     const signInButtons = screen.getAllByRole("button", { name: "Sign In Needed" });
-    fireEvent.click(signInButtons[signInButtons.length - 1]);
+    expect(signInButtons).toHaveLength(1);
+    fireEvent.click(signInButtons[0]);
     await waitFor(() => {
       expect(screen.getByTestId("armory-view")).toBeInTheDocument();
     });
@@ -875,5 +879,281 @@ describe("SeraphPixelApp 4-view RPG console and Floating HUD", () => {
     rerender(<SeraphPixelApp bridge={desktopBridge} />);
     const forgejoCard = await screen.findByTestId("inline-approval-card");
     expect(within(forgejoCard).getByRole("button", { name: "Review in Settings" })).toBeInTheDocument();
+  });
+
+  it("prioritizes Alert over stale Thinking on voiceError and hides Try Again on 403/502/connection refused", () => {
+    const { bridge, snapshot, expandToConsole } = createMockBridge();
+    snapshot.voiceState = CompanionState.Thinking;
+    snapshot.voiceError = "Voice socket failed: websocket error: HTTP error: 403 Forbidden";
+    expect(deriveCompanionState(snapshot)).toBe(CompanionState.Alert);
+    expect(isCompanionVoiceActive(snapshot)).toBe(false);
+
+    const { unmount } = render(<SeraphPixelApp bridge={bridge} mode="hud" />);
+    expect(screen.getByTestId("floating-hud-view")).toHaveTextContent("Needs You");
+    expect(screen.queryByRole("button", { name: "Try Again" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Open Armory" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Open Armory" }));
+    expect(expandToConsole).toHaveBeenCalledWith(RpgView.Armory);
+    unmount();
+
+    for (const msg of [
+      "Voice socket failed: websocket error: HTTP error: 502 Bad Gateway",
+      "Voice socket failed: Connection refused",
+    ]) {
+      const next = createMockBridge();
+      next.snapshot.voiceState = CompanionState.Thinking;
+      next.snapshot.voiceError = msg;
+      const rendered = render(<SeraphPixelApp bridge={next.bridge} mode="hud" />);
+      expect(screen.queryByRole("button", { name: "Try Again" })).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Open Console" })).toBeInTheDocument();
+      rendered.unmount();
+    }
+  });
+
+  it("renders Proactive Inbox, settles check-ins honestly, discusses without auto-send, and excludes mobile pairing", async () => {
+    const calls: Array<{ path: string; method?: string; body?: unknown }> = [];
+    let sendAccepted = false;
+    let finishSettled = true;
+    const { bridge, sendMessage } = createMockBridge({
+      sendConfirmedMessage: vi.fn(async (text: string) => {
+        if (!sendAccepted) {
+          return false;
+        }
+        calls.push({ path: "ws:sendConfirmed", body: text });
+        return true;
+      }),
+      apiFetch: vi.fn(async (path: string, init?: RequestInit) => {
+        const parsedBody = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+        calls.push({ path, method: init?.method, body: parsedBody });
+        if (path.startsWith("/api/guardian/inbox/attention")) {
+          return new Response(
+            JSON.stringify({
+              items: [
+                {
+                  id: "inbox-1",
+                  source_kind: AttentionSourceKind.GuardianInbox,
+                  title: "Review backup alert",
+                  summary: "Disk check finished.",
+                  state: "open",
+                  revision: 3,
+                  available_actions: ["accept_followup", "snooze", "dismiss"],
+                },
+                {
+                  id: "inbox-readonly",
+                  source_kind: AttentionSourceKind.GuardianInbox,
+                  title: "Read only alert",
+                  summary: "Stale authority.",
+                  state: "snoozed",
+                  revision: 2,
+                  available_actions: [],
+                },
+                {
+                  id: "coach-checkin-1",
+                  source_kind: AttentionSourceKind.CoachCheckin,
+                  kind: "morning",
+                  day: "2026-12-19",
+                  title: "Morning check-in due",
+                  summary: "Due check-in ready for Sanctum.",
+                  state: "due",
+                  revision: 1,
+                  available_actions: ["discuss"],
+                },
+              ],
+              unread_count: 3,
+              counts_by_source: { guardian_inbox: 2, coach_checkin: 1 },
+              degraded_sources: [],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (path === "/api/guardian/inbox/checkins/claim") {
+          return new Response(
+            JSON.stringify({ claim: { kind: "morning", day: "2026-12-19", receipt: "rcpt-99" } }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (path === "/api/guardian/inbox/checkins/finish") {
+          return new Response(JSON.stringify({ settled: finishSettled }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (path === "/api/guardian/inbox/inbox-1/actions") {
+          return new Response(JSON.stringify({ ok: true }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response("[]", { status: 200, headers: { "Content-Type": "application/json" } });
+      }),
+    });
+
+    const { unmount } = render(<SeraphPixelApp bridge={bridge} initialView={RpgView.QuestLog} />);
+    const inboxCard = await screen.findByTestId("guardian-inbox-card");
+    expect(within(inboxCard).getByText("Review backup alert")).toBeInTheDocument();
+    const readonlyItem = within(inboxCard).getByText("Read only alert").closest("li")!;
+    expect(within(readonlyItem).queryByRole("button", { name: "Accept" })).not.toBeInTheDocument();
+    expect(within(readonlyItem).queryByRole("button", { name: "Snooze" })).not.toBeInTheDocument();
+    expect(within(readonlyItem).queryByRole("button", { name: "Dismiss" })).not.toBeInTheDocument();
+
+    fireEvent.click(within(inboxCard).getByRole("button", { name: "Accept" }));
+    await waitFor(() => {
+      const actionCall = calls.find((c) => c.path === "/api/guardian/inbox/inbox-1/actions");
+      expect(actionCall?.body).toMatchObject({
+        action: "accept_followup",
+        expected_revision: 3,
+      });
+      expect(typeof (actionCall?.body as { idempotency_key?: unknown })?.idempotency_key).toBe("string");
+    });
+
+    // When sendConfirmedMessage returns false, claim passes kind/day and finish settles not_started.
+    fireEvent.click(within(inboxCard).getByRole("button", { name: "Start Check-In" }));
+    await waitFor(() => {
+      const claimCall = calls.find((c) => c.path === "/api/guardian/inbox/checkins/claim");
+      expect(claimCall?.body).toEqual({ kind: "morning", day: "2026-12-19" });
+      const finishCall = calls.find((c) => c.path === "/api/guardian/inbox/checkins/finish");
+      expect(finishCall?.body).toEqual({
+        kind: "morning",
+        day: "2026-12-19",
+        receipt: "rcpt-99",
+        outcome: "not_started",
+      });
+    });
+
+    // When finish returns settled: false, surface explicit recovery error and remain on Quest Log.
+    sendAccepted = true;
+    finishSettled = false;
+    fireEvent.click(within(inboxCard).getByRole("button", { name: "Start Check-In" }));
+    await waitFor(() => {
+      expect(screen.getByText("Check-in reservation could not be settled — refresh and retry.")).toBeInTheDocument();
+    });
+
+    const refreshedCard = await screen.findByTestId("guardian-inbox-card");
+    const reviewItem = within(refreshedCard).getByText("Review backup alert").closest("li")!;
+    fireEvent.click(within(reviewItem).getByRole("button", { name: "Discuss in Chat" }));
+    await waitFor(() => {
+      expect(screen.getByTestId("sanctum-view")).toBeInTheDocument();
+    });
+    expect(screen.getByLabelText("Message Seraph")).toHaveValue('Let\'s discuss "Review backup alert": Disk check finished.');
+    expect(sendMessage).not.toHaveBeenCalled();
+    unmount();
+
+    const mobileCalls: string[] = [];
+    const { bridge: mobileBridge } = createMockBridge({
+      getMobilePairingStatus: vi.fn(async () => ({
+        configured: true,
+        origin: "https://jupyter.tailc2cf6a.ts.net",
+        pairing_id_prefix: "pair",
+      })),
+      apiFetch: vi.fn(async (path: string) => {
+        mobileCalls.push(path);
+        return new Response("[]", { status: 200, headers: { "Content-Type": "application/json" } });
+      }),
+    });
+    render(<SeraphPixelApp bridge={mobileBridge} initialView={RpgView.QuestLog} />);
+    await screen.findByTestId("quest-mobile-scope-note");
+    expect(screen.queryByTestId("guardian-inbox-card")).not.toBeInTheDocument();
+    expect(mobileCalls.some((p) => p.startsWith("/api/guardian/inbox"))).toBe(false);
+  });
+
+  it("supports capture preview/discard/upload, manual offline draft replay, and validated notification deep links", async () => {
+    const confirmCaptureUpload = vi.fn(async () => "uploaded");
+    const discardCapturePreview = vi.fn(async () => true);
+    const captureRegionPreview = vi.fn(async () => ({
+      capture_token: "cap-tok-1",
+      app_name: "Terminal",
+      window_title: "zsh",
+      byte_len: 2048,
+      data_url: "data:image/png;base64,iVBORw0KGgo=",
+    }));
+    const replayOfflineDraft = vi.fn(async (_id: string) => true);
+    const discardOfflineDraft = vi.fn(async (_id: string) => true);
+    let drafts = [
+      {
+        client_msg_id: "draft-1",
+        session_id: "s-1",
+        text: "Queued offline note",
+        created_at_epoch: 1700000000,
+      },
+    ];
+    let notifyHandler: ((deepLink: string) => void) | null = null;
+    const { bridge, snapshot } = createMockBridge({
+      captureRegionPreview,
+      confirmCaptureUpload,
+      discardCapturePreview,
+      listOfflineDrafts: vi.fn(async () => drafts),
+      replayOfflineDraft: vi.fn(async (id: string) => {
+        drafts = drafts.filter((d) => d.client_msg_id !== id);
+        return replayOfflineDraft(id);
+      }),
+      discardOfflineDraft: vi.fn(async (id: string) => {
+        drafts = drafts.filter((d) => d.client_msg_id !== id);
+        return discardOfflineDraft(id);
+      }),
+      onNotificationClicked: vi.fn((listener) => {
+        notifyHandler = listener;
+        return () => {
+          notifyHandler = null;
+        };
+      }),
+    });
+    snapshot.connected = false;
+
+    const { rerender } = render(<SeraphPixelApp bridge={bridge} />);
+    await screen.findByTestId("offline-drafts-panel");
+    expect(replayOfflineDraft).not.toHaveBeenCalled();
+
+    // Reconnecting MUST NOT auto-replay offline drafts.
+    snapshot.connected = true;
+    rerender(<SeraphPixelApp bridge={bridge} />);
+    expect(replayOfflineDraft).not.toHaveBeenCalled();
+
+    // Explicit tap sends draft.
+    fireEvent.click(screen.getByRole("button", { name: "Send Now" }));
+    await waitFor(() => {
+      expect(replayOfflineDraft).toHaveBeenCalledWith("draft-1");
+    });
+
+    // Capture preview -> discard -> capture again -> upload.
+    fireEvent.click(screen.getByRole("button", { name: "Capture Region" }));
+    const sheet = await screen.findByTestId("capture-preview-sheet");
+    expect(sheet).toHaveTextContent("Terminal");
+    fireEvent.click(within(sheet).getByRole("button", { name: "Discard" }));
+    await waitFor(() => {
+      expect(discardCapturePreview).toHaveBeenCalledWith("cap-tok-1");
+      expect(screen.queryByTestId("capture-preview-sheet")).not.toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Capture Region" }));
+    const sheet2 = await screen.findByTestId("capture-preview-sheet");
+    fireEvent.click(within(sheet2).getByRole("button", { name: "Upload" }));
+    await waitFor(() => {
+      expect(confirmCaptureUpload).toHaveBeenCalledWith("cap-tok-1");
+    });
+
+    // Notification deep-link routing ignores malformed links and navigates valid ones.
+    expect(notifyHandler).not.toBeNull();
+    notifyHandler!("https://evil.example/steal");
+    expect(screen.getByTestId("sanctum-view")).toBeInTheDocument();
+    notifyHandler!("seraph://view/armory");
+    await waitFor(() => {
+      expect(screen.getByTestId("armory-view")).toBeInTheDocument();
+    });
+    notifyHandler!("seraph://inbox/item-42");
+    await waitFor(() => {
+      expect(screen.getByTestId("quest-log-view")).toBeInTheDocument();
+    });
+  });
+
+  it("surfaces offline draft decrypt/read errors instead of silently showing an empty queue", async () => {
+    const { bridge } = createMockBridge({
+      listOfflineDrafts: vi.fn(async () => {
+        throw new Error("offline_drafts_decrypt_failed");
+      }),
+    });
+    render(<SeraphPixelApp bridge={bridge} />);
+    await waitFor(() => {
+      expect(screen.getByRole("alert")).toHaveTextContent("Could not unlock offline drafts");
+    });
   });
 });

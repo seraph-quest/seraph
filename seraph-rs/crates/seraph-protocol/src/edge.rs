@@ -248,9 +248,80 @@ pub struct NotificationReceiptPayload {
     pub reason: Option<String>,
 }
 
+/// Validate an opaque deep link carried on a native notification.
+///
+/// Rejects arbitrary URLs, query strings, fragments, traversal, percent
+/// encoding, control characters, and prose.
+pub fn validate_notification_deep_link(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 128
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+        || trimmed.contains("..")
+        || trimmed.contains('\\')
+        || trimmed.contains('%')
+    {
+        return Err("invalid_notification_deep_link".to_string());
+    }
+    if matches!(
+        trimmed,
+        "seraph://view/sanctum"
+            | "seraph://view/quest-log"
+            | "seraph://view/codex"
+            | "seraph://view/armory"
+            | "seraph://view/inbox"
+    ) {
+        return Ok(trimmed.to_string());
+    }
+    if let Some(id) = trimmed.strip_prefix("seraph://inbox/") {
+        if !id.is_empty()
+            && id.len() <= 64
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return Ok(trimmed.to_string());
+        }
+    }
+    Err("invalid_notification_deep_link".to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validates_notification_deep_links_strictly() {
+        for valid in [
+            "seraph://view/sanctum",
+            "seraph://view/quest-log",
+            "seraph://view/codex",
+            "seraph://view/armory",
+            "seraph://view/inbox",
+            "seraph://inbox/abc-123_XYZ",
+        ] {
+            assert_eq!(validate_notification_deep_link(valid).unwrap(), valid);
+        }
+        for invalid in [
+            "",
+            "https://evil.example/inbox",
+            "javascript:alert(1)",
+            "seraph://view/sanctum?foo=bar",
+            "seraph://view/sanctum#frag",
+            "seraph://inbox/../etc/passwd",
+            "seraph://inbox/a%20b",
+            "seraph://inbox/hello world",
+            "seraph://inbox/id\nnewline",
+            "seraph://inbox/",
+            "seraph://view/unknown",
+        ] {
+            assert!(validate_notification_deep_link(invalid).is_err(), "expected err for {invalid:?}");
+        }
+        let too_long = format!("seraph://inbox/{}", "a".repeat(65));
+        assert!(validate_notification_deep_link(&too_long).is_err());
+    }
 
     #[test]
     fn validates_loopback_and_tailscale_origins_only() {

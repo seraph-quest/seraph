@@ -8,6 +8,8 @@ import {
   MessageKind,
   PixelIconName,
   RpgView,
+  type CapturePreview,
+  type OfflineVoiceDraft,
   type PendingApprovalItem,
 } from "../types";
 import {
@@ -26,19 +28,39 @@ export interface SanctumViewProps {
   snapshot: ChatSnapshot;
   onOpenArmory?: () => void;
   onNavigateView?: (view: RpgView) => void;
+  prefillDraft?: string | null;
+  onPrefillConsumed?: () => void;
 }
 
 export function deriveCompanionState(snapshot: ChatSnapshot): CompanionState {
-  if (snapshot.voiceState !== CompanionState.Idle) {
-    return snapshot.voiceState;
-  }
   if (snapshot.voiceError) {
     return CompanionState.Alert;
+  }
+  if (snapshot.voiceState !== CompanionState.Idle) {
+    return snapshot.voiceState;
   }
   if (snapshot.busy) {
     return CompanionState.Thinking;
   }
   return CompanionState.Idle;
+}
+
+export function isCompanionVoiceActive(snapshot: ChatSnapshot): boolean {
+  return (
+    !snapshot.voiceError
+    && (
+      snapshot.voiceState === CompanionState.Listening
+      || snapshot.voiceState === CompanionState.Thinking
+      || snapshot.voiceState === CompanionState.Speaking
+    )
+  );
+}
+
+const NON_RETRYABLE_VOICE_ERROR_RE =
+  /(401|403|sign[\s-]in|armory|pairing expired|502|503|504|bad gateway|service unavailable|gateway timeout|connection refused|offline|unreachable|timed out|voice socket failed|voice connection lost|model slot|provider profile|openrouter)/i;
+
+export function isNonRetryableVoiceError(message: string): boolean {
+  return NON_RETRYABLE_VOICE_ERROR_RE.test(message);
 }
 
 function stateBadgeTone(state: CompanionState): BadgeTone {
@@ -90,8 +112,19 @@ const VOICE_LANGUAGE_OPTIONS: ReadonlyArray<{ value: string; label: string }> = 
   { value: "de", label: "DE (STT)" },
 ];
 
-export function SanctumView({ bridge, snapshot, onOpenArmory, onNavigateView }: SanctumViewProps) {
+export function SanctumView({
+  bridge,
+  snapshot,
+  onOpenArmory,
+  onNavigateView,
+  prefillDraft = null,
+  onPrefillConsumed,
+}: SanctumViewProps) {
   const [draft, setDraft] = useState("");
+  const [capturePreview, setCapturePreview] = useState<CapturePreview | null>(null);
+  const [captureBusy, setCaptureBusy] = useState(false);
+  const [offlineDrafts, setOfflineDrafts] = useState<OfflineVoiceDraft[]>([]);
+  const [draftBusyId, setDraftBusyId] = useState<string | null>(null);
   const [approvals, setApprovals] = useState<PendingApprovalItem[]>([]);
   const [resolvedApprovalIds, setResolvedApprovalIds] = useState<Set<string>>(() => new Set());
   const [mobilePaired, setMobilePaired] = useState<boolean>(() =>
@@ -172,10 +205,7 @@ export function SanctumView({ bridge, snapshot, onOpenArmory, onNavigateView }: 
       ? CompanionState.Alert
       : companionState;
   const isVoiceCapturing = snapshot.voiceState === CompanionState.Listening;
-  const isVoiceActive =
-    snapshot.voiceState === CompanionState.Listening
-    || snapshot.voiceState === CompanionState.Thinking
-    || snapshot.voiceState === CompanionState.Speaking;
+  const isVoiceActive = isCompanionVoiceActive(snapshot);
 
   const loadApprovals = useCallback(async () => {
     try {
@@ -201,6 +231,108 @@ export function SanctumView({ bridge, snapshot, onOpenArmory, onNavigateView }: 
   useEffect(() => {
     void loadApprovals();
   }, [loadApprovals, snapshot.messages.length]);
+
+  useEffect(() => {
+    if (prefillDraft) {
+      setDraft(prefillDraft);
+      onPrefillConsumed?.();
+      composerInputRef.current?.focus();
+    }
+  }, [onPrefillConsumed, prefillDraft]);
+
+  const loadOfflineDrafts = useCallback(async () => {
+    if (!bridge.listOfflineDrafts) return;
+    try {
+      const items = await bridge.listOfflineDrafts();
+      setOfflineDrafts(Array.isArray(items) ? items : []);
+    } catch {
+      setActionError("Could not unlock offline drafts — check device keychain or clear the damaged draft store.");
+    }
+  }, [bridge]);
+
+  useEffect(() => {
+    void loadOfflineDrafts();
+  }, [loadOfflineDrafts]);
+
+  const handleCaptureRegion = async () => {
+    if (!bridge.captureRegionPreview) return;
+    setCaptureBusy(true);
+    setActionError(null);
+    try {
+      const preview = await bridge.captureRegionPreview();
+      if (preview) {
+        setCapturePreview(preview);
+      }
+    } catch {
+      setActionError("Region capture blocked or unavailable.");
+    } finally {
+      setCaptureBusy(false);
+    }
+  };
+
+  const handleConfirmCaptureUpload = async () => {
+    if (!capturePreview || !bridge.confirmCaptureUpload) return;
+    setCaptureBusy(true);
+    setActionError(null);
+    try {
+      await bridge.confirmCaptureUpload(capturePreview.capture_token);
+      setCapturePreview(null);
+    } catch {
+      setActionError("Could not upload capture — verify edge pairing and screen analysis.");
+    } finally {
+      setCaptureBusy(false);
+    }
+  };
+
+  const handleDiscardCapture = async () => {
+    if (!capturePreview) return;
+    const token = capturePreview.capture_token;
+    setCapturePreview(null);
+    if (bridge.discardCapturePreview) {
+      await bridge.discardCapturePreview(token).catch(() => {});
+    }
+  };
+
+  const handleSaveOfflineDraft = async () => {
+    const trimmed = draft.trim();
+    if (!trimmed || !bridge.enqueueOfflineDraft) return;
+    setActionError(null);
+    try {
+      await bridge.enqueueOfflineDraft(trimmed, snapshot.sessionId);
+      setDraft("");
+      await loadOfflineDrafts();
+    } catch {
+      setActionError("Could not save offline draft.");
+    }
+  };
+
+  const handleReplayDraft = async (clientMsgId: string) => {
+    if (!bridge.replayOfflineDraft) return;
+    setDraftBusyId(clientMsgId);
+    setActionError(null);
+    try {
+      await bridge.replayOfflineDraft(clientMsgId);
+      await loadOfflineDrafts();
+    } catch {
+      setActionError("Still offline — draft kept safely in queue.");
+    } finally {
+      setDraftBusyId(null);
+    }
+  };
+
+  const handleDiscardDraft = async (clientMsgId: string) => {
+    if (!bridge.discardOfflineDraft) return;
+    setDraftBusyId(clientMsgId);
+    setActionError(null);
+    try {
+      await bridge.discardOfflineDraft(clientMsgId);
+      await loadOfflineDrafts();
+    } catch {
+      setActionError("Could not discard offline draft.");
+    } finally {
+      setDraftBusyId(null);
+    }
+  };
 
   useEffect(() => {
     if (snapshot.busy || isVoiceActive) {
@@ -368,24 +500,6 @@ export function SanctumView({ bridge, snapshot, onOpenArmory, onNavigateView }: 
             )}
             {isVoiceActive ? <PixelRmsMeter rms={snapshot.voiceRms} active /> : null}
           </div>
-          {!snapshot.runtimeStatus.ready ? (
-            onOpenArmory ? (
-              <button
-                type="button"
-                className="px-badge-btn"
-                title="Open Armory to sign in or configure backend host"
-                onClick={onOpenArmory}
-              >
-                <PixelBadge tone={BadgeTone.NeedsYou}>
-                  {snapshot.runtimeStatus.label}
-                </PixelBadge>
-              </button>
-            ) : (
-              <PixelBadge tone={BadgeTone.NeedsYou}>
-                {snapshot.runtimeStatus.label}
-              </PixelBadge>
-            )
-          ) : null}
           {snapshot.runtimeStatus.detail ? (
             <div className="px-muted">{snapshot.runtimeStatus.detail}</div>
           ) : null}
@@ -455,7 +569,7 @@ export function SanctumView({ bridge, snapshot, onOpenArmory, onNavigateView }: 
               <div className="px-row-between">
                 <strong style={{ color: "var(--px-bad)" }}>Needs Attention</strong>
                 <div className="px-row-gap">
-                  {!/401|403|sign[\s-]in|armory/i.test(snapshot.voiceError) ? (
+                  {!isNonRetryableVoiceError(snapshot.voiceError) ? (
                     <PixelButton
                       variant={ButtonVariant.Primary}
                       onClick={() => {
@@ -794,6 +908,73 @@ export function SanctumView({ bridge, snapshot, onOpenArmory, onNavigateView }: 
           </div>
         ) : null}
 
+        {capturePreview ? (
+          <PixelFrame className="px-card" data-testid="capture-preview-sheet">
+            <div className="px-row-between">
+              <strong className="px-label">
+                Capture Preview: {capturePreview.app_name}
+                {capturePreview.window_title ? ` — ${capturePreview.window_title}` : ""}
+              </strong>
+              <span className="px-muted">{(capturePreview.byte_len / 1024).toFixed(1)} KB</span>
+            </div>
+            <img
+              src={capturePreview.data_url}
+              alt="Captured screen region"
+              style={{ maxWidth: "100%", maxHeight: "180px", objectFit: "contain" }}
+            />
+            <div className="px-row-gap">
+              <PixelButton
+                variant={ButtonVariant.Primary}
+                disabled={captureBusy || !bridge.confirmCaptureUpload}
+                onClick={() => void handleConfirmCaptureUpload()}
+              >
+                <span>{captureBusy ? "Uploading..." : "Upload"}</span>
+              </PixelButton>
+              <PixelButton
+                variant={ButtonVariant.Ghost}
+                disabled={captureBusy}
+                onClick={() => void handleDiscardCapture()}
+              >
+                <span>Discard</span>
+              </PixelButton>
+            </div>
+          </PixelFrame>
+        ) : null}
+
+        {offlineDrafts.length > 0 ? (
+          <PixelFrame className="px-card" data-testid="offline-drafts-panel">
+            <div className="px-row-between">
+              <strong className="px-label">Offline Drafts ({offlineDrafts.length})</strong>
+              <span className="px-muted">Never auto-sent — tap to send.</span>
+            </div>
+            <ul className="px-list">
+              {offlineDrafts.map((item) => (
+                <li key={item.client_msg_id} className="px-list-item">
+                  <div className="px-row-between">
+                    <span>{item.text}</span>
+                    <div className="px-row-gap">
+                      <PixelButton
+                        variant={ButtonVariant.Primary}
+                        disabled={draftBusyId === item.client_msg_id || !bridge.replayOfflineDraft}
+                        onClick={() => void handleReplayDraft(item.client_msg_id)}
+                      >
+                        <span>Send Now</span>
+                      </PixelButton>
+                      <PixelButton
+                        variant={ButtonVariant.Ghost}
+                        disabled={draftBusyId === item.client_msg_id || !bridge.discardOfflineDraft}
+                        onClick={() => void handleDiscardDraft(item.client_msg_id)}
+                      >
+                        <span>Discard</span>
+                      </PixelButton>
+                    </div>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          </PixelFrame>
+        ) : null}
+
         <PixelFrame className="px-composer">
           {snapshot.partialTranscript ? (
             <div className="px-muted" data-testid="voice-partial-transcript">
@@ -860,6 +1041,17 @@ export function SanctumView({ bridge, snapshot, onOpenArmory, onNavigateView }: 
               <PixelIcon name={snapshot.speakEnabled ? PixelIconName.Speaker : PixelIconName.SpeakerOff} />
               <span>{snapshot.speakEnabled ? "Speak: ON" : "Speak: OFF"}</span>
             </PixelButton>
+            {bridge.captureRegionPreview && !mobilePaired ? (
+              <PixelButton
+                variant={ButtonVariant.Ghost}
+                aria-label="Capture Region"
+                disabled={captureBusy}
+                onClick={() => void handleCaptureRegion()}
+              >
+                <PixelIcon name={PixelIconName.Spark} />
+                <span>Capture</span>
+              </PixelButton>
+            ) : null}
             <input
               ref={composerInputRef}
               type="text"
@@ -869,6 +1061,15 @@ export function SanctumView({ bridge, snapshot, onOpenArmory, onNavigateView }: 
               value={draft}
               onChange={(e) => setDraft(e.target.value)}
             />
+            {bridge.enqueueOfflineDraft && draft.trim() && (!snapshot.connected || snapshot.voiceError) ? (
+              <PixelButton
+                variant={ButtonVariant.Secondary}
+                aria-label="Save Offline Draft"
+                onClick={() => void handleSaveOfflineDraft()}
+              >
+                <span>Save Draft</span>
+              </PixelButton>
+            ) : null}
             <PixelButton type="submit" variant={ButtonVariant.Primary} disabled={!draft.trim()}>
               <PixelIcon name={PixelIconName.Send} />
               <span>Send</span>

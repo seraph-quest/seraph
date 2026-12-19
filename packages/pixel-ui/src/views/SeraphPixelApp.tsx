@@ -1,12 +1,13 @@
 import { useEffect, useMemo, useState } from "react";
 import { PIXEL_NAV_ICONS } from "../assets";
-import type { ChatSnapshot, SeraphHostBridge } from "../runtime/hostBridge";
+import { isMobilePairingActive, type ChatSnapshot, type SeraphHostBridge } from "../runtime/hostBridge";
 import {
   BadgeTone,
   ButtonVariant,
   PixelIconName,
   RpgView,
   ThemeMode,
+  type AttentionProjection,
 } from "../types";
 import {
   PixelBadge,
@@ -36,6 +37,12 @@ export function SeraphPixelApp({
   const [snapshot, setSnapshot] = useState<ChatSnapshot>(() => bridge.getSnapshot());
   const [activeView, setActiveView] = useState<RpgView>(initialView);
   const [reconnectingVpn, setReconnectingVpn] = useState(false);
+  const [inboxUnreadCount, setInboxUnreadCount] = useState(0);
+  const [prefillDraft, setPrefillDraft] = useState<string | null>(null);
+  const [highlightedInboxItemId, setHighlightedInboxItemId] = useState<string | null>(null);
+  const [mobilePaired, setMobilePaired] = useState<boolean>(() =>
+    Boolean(bridge.getMobilePairingStatus),
+  );
 
   useEffect(() => {
     setSnapshot(bridge.getSnapshot());
@@ -76,12 +83,69 @@ export function SeraphPixelApp({
     const unlistenActionButton = bridge.onActionButtonVoice?.(() => {
       setActiveView(RpgView.Sanctum);
     });
+    const unlistenNotification = bridge.onNotificationClicked?.((deepLink) => {
+      if (deepLink === "seraph://view/sanctum") {
+        setActiveView(RpgView.Sanctum);
+      } else if (deepLink === "seraph://view/quest-log" || deepLink === "seraph://view/inbox") {
+        setActiveView(RpgView.QuestLog);
+      } else if (deepLink === "seraph://view/codex") {
+        setActiveView(RpgView.Codex);
+      } else if (deepLink === "seraph://view/armory") {
+        setActiveView(RpgView.Armory);
+      } else {
+        const match = /^seraph:\/\/inbox\/([A-Za-z0-9_-]{1,64})$/.exec(deepLink);
+        if (match) {
+          setHighlightedInboxItemId(match[1]);
+          setActiveView(RpgView.QuestLog);
+        }
+      }
+    });
     return () => {
       window.removeEventListener("keydown", handleKeyDown);
       unlistenNavigate?.();
       unlistenActionButton?.();
+      unlistenNotification?.();
     };
   }, [bridge, mode]);
+
+  useEffect(() => {
+    let cancelled = false;
+    void isMobilePairingActive(bridge).then((paired) => {
+      if (!cancelled) {
+        setMobilePaired(paired);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [bridge]);
+
+  useEffect(() => {
+    if (mobilePaired || !snapshot.connected) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const resp = await bridge.apiFetch("/api/guardian/inbox/attention?limit=20", {
+          cache: "no-store",
+        });
+        if (!resp.ok || cancelled) return;
+        const data = (await resp.json().catch(() => null)) as Partial<AttentionProjection> | null;
+        if (cancelled || !data) return;
+        const count =
+          typeof data.unread_count === "number"
+            ? data.unread_count
+            : Array.isArray(data.items)
+              ? data.items.length
+              : 0;
+        setInboxUnreadCount(count);
+      } catch {
+        // Silent background badge refresh.
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [bridge, mobilePaired, snapshot.connected]);
 
   const tabs: ReadonlyArray<PixelTabItem<RpgView>> = useMemo(
     () => [
@@ -94,6 +158,7 @@ export function SeraphPixelApp({
         id: RpgView.QuestLog,
         label: "Quest Log",
         icon: <img src={PIXEL_NAV_ICONS.questLog} alt="" width={16} height={16} className="px-sprite" />,
+        badgeCount: inboxUnreadCount > 0 ? inboxUnreadCount : undefined,
       },
       {
         id: RpgView.Codex,
@@ -106,13 +171,13 @@ export function SeraphPixelApp({
         icon: <img src={PIXEL_NAV_ICONS.armory} alt="" width={16} height={16} className="px-sprite" />,
       },
     ],
-    [],
+    [inboxUnreadCount],
   );
 
   if (mode === "hud") {
     return (
       <div className="px-root px-root--hud">
-        <FloatingHudView bridge={bridge} snapshot={snapshot} />
+        <FloatingHudView bridge={bridge} snapshot={snapshot} inboxUnreadCount={inboxUnreadCount} />
       </div>
     );
   }
@@ -182,14 +247,36 @@ export function SeraphPixelApp({
               snapshot={snapshot}
               onOpenArmory={() => setActiveView(RpgView.Armory)}
               onNavigateView={setActiveView}
+              prefillDraft={prefillDraft}
+              onPrefillConsumed={() => setPrefillDraft(null)}
             />
           ) : null}
           {activeView === RpgView.QuestLog ? (
             <QuestLogView
               bridge={bridge}
-              onStartCheckInInSanctum={async (prompt) => {
+              highlightedInboxItemId={highlightedInboxItemId}
+              onUnreadCountChange={setInboxUnreadCount}
+              onDiscussInSanctum={(prompt) => {
+                setPrefillDraft(prompt);
                 setActiveView(RpgView.Sanctum);
+              }}
+              onOpenSanctum={() => setActiveView(RpgView.Sanctum)}
+              onStartCheckInInSanctum={async (prompt, options) => {
+                if (bridge.sendConfirmedMessage) {
+                  const ok = await bridge.sendConfirmedMessage(prompt);
+                  if (ok && !options?.stayOnView) {
+                    setActiveView(RpgView.Sanctum);
+                  }
+                  return ok;
+                }
                 await bridge.sendMessage(prompt);
+                if (bridge.getSnapshot().voiceError) {
+                  return false;
+                }
+                if (!options?.stayOnView) {
+                  setActiveView(RpgView.Sanctum);
+                }
+                return true;
               }}
             />
           ) : null}

@@ -1,11 +1,20 @@
 use std::collections::{BTreeMap, HashMap};
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(target_os = "macos")]
+use base64::Engine;
+#[cfg(target_os = "macos")]
+use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::{Deserialize, Serialize};
 use seraph_core::config::{DesktopConfig, SttMode, VocabularyConfig};
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
-use seraph_core::edge::{probe_edge_snapshot, show_edge_notification, spawn_edge_mcp_bridge};
+use seraph_core::edge::{probe_edge_snapshot, spawn_edge_mcp_bridge};
+#[cfg(all(not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+use seraph_core::edge::show_edge_notification;
 use seraph_core::edge::{
     is_disallowed_proxy_header, resolve_desktop_request_origin, validate_proxy_request_target,
 };
@@ -13,14 +22,25 @@ use seraph_core::mobile_pairing::{
     MobilePairingSummary, VpnConnectivitySnapshot, classify_vpn_connectivity,
     is_allowed_mobile_http_path, origin_has_tailscale_host, parse_mobile_pairing_json,
 };
+use seraph_core::offline_drafts::OfflineVoiceDraft;
 use seraph_core::voice_ws::VoiceClientFrame;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+use seraph_daemon::client::{EdgeBackendClient, UploadOutcome};
+#[cfg(target_os = "macos")]
+use seraph_daemon::platform::{NativePlatformAdapter, PlatformAdapter};
+#[cfg(target_os = "macos")]
+use seraph_protocol::edge::{MAX_CAPTURE_UPLOAD_BYTES, default_blocklist, is_sensitive_app_blocked};
 use seraph_protocol::edge::validate_backend_origin;
 use tauri::{AppHandle, Emitter, State};
+use uuid::Uuid;
 
+#[cfg(target_os = "macos")]
+use crate::state::PendingCapture;
 use crate::state::{
     AppState, DesktopStatusPayload, SessionChangedPayload, StateEventPayload, TextEventPayload,
     barge_in_active_voice_turn, bump_auth_generation, dispatch_voice_frame,
-    persist_operator_cookie, reconnect_voice_ws, stt_mode_to_code,
+    persist_operator_cookie, reconcile_edge_worker, reconnect_voice_ws, send_voice_frame_confirmed,
+    stt_mode_to_code,
 };
 
 #[derive(Debug, Deserialize)]
@@ -32,6 +52,23 @@ pub struct DesktopConfigPatch {
     pub tts_voice: Option<String>,
     pub tts_speed: Option<f32>,
     pub voice_language: Option<String>,
+    pub edge_daemon_enabled: Option<bool>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CapturePreviewPayload {
+    pub capture_token: String,
+    pub app_name: String,
+    pub window_title: String,
+    pub byte_len: usize,
+    pub data_url: String,
+}
+
+fn now_epoch_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
 }
 
 #[derive(Debug, Serialize)]
@@ -160,14 +197,14 @@ pub async fn get_desktop_status(state: State<'_, Arc<AppState>>) -> Result<Deskt
     let (wk, apple) = (false, false);
 
     let effective_origin = state.effective_backend_origin().await;
-    let mobile_paired = state.mobile_pairing.read().await.is_some();
 
     Ok(DesktopStatusPayload {
         platform: current_platform_name().to_string(),
         stt_mode: cfg.stt_mode,
         whisperkit_available: wk,
         apple_speech_available: apple,
-        edge_paired: creds.is_some() || mobile_paired,
+        edge_paired: creds.is_some(),
+        edge_daemon_enabled: cfg.edge_daemon_enabled,
         edge_daemon_running: state.edge_daemon_running.load(Ordering::Relaxed),
         mcp_bridge_running: state.mcp_bridge_running.load(Ordering::Relaxed),
         backend_origin: effective_origin,
@@ -216,6 +253,9 @@ pub async fn save_desktop_config(
     if let Some(voice_language) = patch.voice_language {
         candidate.voice_language = voice_language;
     }
+    if let Some(edge_daemon_enabled) = patch.edge_daemon_enabled {
+        candidate.edge_daemon_enabled = edge_daemon_enabled;
+    }
     let validated = candidate.validated().map_err(|e| e.to_string())?;
 
     let hotkey_changed = validated.hotkey != current.hotkey;
@@ -246,10 +286,15 @@ pub async fn save_desktop_config(
     }
 
     let origin_changed = validated.backend_origin != current.backend_origin;
+    let edge_daemon_changed = validated.edge_daemon_enabled != current.edge_daemon_enabled;
     if origin_changed {
         bump_auth_generation(&state);
         *state.operator_cookie.write().await = None;
         persist_operator_cookie(&state.config_dir, &validated.backend_origin, None);
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        if let Ok(mut pending) = state.pending_capture.lock() {
+            *pending = None;
+        }
     }
     if auto_speak_patched {
         state.speak_enabled.store(validated.auto_speak, Ordering::Relaxed);
@@ -266,6 +311,9 @@ pub async fn save_desktop_config(
 
     if origin_changed {
         reconnect_voice_ws(&state).await;
+    }
+    if origin_changed || edge_daemon_changed {
+        reconcile_edge_worker(&state).await;
     }
 
     #[cfg(target_os = "macos")]
@@ -504,10 +552,36 @@ pub async fn send_voice_text(
     session_id: Option<String>,
     speak: bool,
     client_msg_id: Option<String>,
+    require_connected: Option<bool>,
 ) -> Result<(), String> {
     let trimmed = text.trim().to_string();
     if trimmed.is_empty() {
         return Err("Message must not be empty".to_string());
+    }
+    let frame = VoiceClientFrame::Turn {
+        text: trimmed.clone(),
+        session_id: session_id.clone(),
+        client_msg_id: client_msg_id.clone(),
+        speak,
+        voice: None,
+        speed: 1.0,
+        language: None,
+    };
+    if require_connected.unwrap_or(false) {
+        send_voice_frame_confirmed(&app, &state, frame, play_native_audio).await?;
+        if let Some(ref sid) = session_id {
+            *state.active_session_id.write().await = Some(sid.clone());
+        }
+        state.speak_enabled.store(speak, Ordering::Relaxed);
+        let _ = app.emit(
+            "seraph://voice-transcript",
+            TextEventPayload {
+                text: trimmed,
+                client_msg_id,
+                session_id,
+            },
+        );
+        return Ok(());
     }
     if let Some(ref sid) = session_id {
         *state.active_session_id.write().await = Some(sid.clone());
@@ -516,25 +590,12 @@ pub async fn send_voice_text(
     let _ = app.emit(
         "seraph://voice-transcript",
         TextEventPayload {
-            text: trimmed.clone(),
-            client_msg_id: client_msg_id.clone(),
-            session_id: session_id.clone(),
-        },
-    );
-    dispatch_voice_frame(
-        app,
-        Arc::clone(&state),
-        VoiceClientFrame::Turn {
             text: trimmed,
-            session_id,
             client_msg_id,
-            speak,
-            voice: None,
-            speed: 1.0,
-            language: None,
+            session_id,
         },
-        play_native_audio,
     );
+    dispatch_voice_frame(app, Arc::clone(&state), frame, play_native_audio);
     Ok(())
 }
 
@@ -604,7 +665,15 @@ pub async fn get_edge_status(state: State<'_, Arc<AppState>>) -> Result<EdgeStat
 
 #[tauri::command]
 pub async fn trigger_edge_notification(title: String, body: String) -> Result<(), String> {
-    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    #[cfg(target_os = "macos")]
+    {
+        tokio::task::spawn_blocking(move || {
+            crate::platform_macos::show_native_notification("manual", &title, &body, None)
+        })
+        .await
+        .map_err(|e| format!("notification_task_failed: {e}"))?
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     {
         show_edge_notification(&title, &body)
     }
@@ -733,6 +802,10 @@ pub async fn save_mobile_pairing(
     *state.mobile_pairing.write().await = Some(pairing);
     *state.operator_cookie.write().await = None;
     persist_operator_cookie(&state.config_dir, "", None);
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    if let Ok(mut pending) = state.pending_capture.lock() {
+        *pending = None;
+    }
     bump_auth_generation(&state);
     *state.active_session_id.write().await = None;
     reconnect_voice_ws(&state).await;
@@ -763,6 +836,10 @@ pub async fn clear_mobile_pairing(
     *state.mobile_pairing.write().await = None;
     *state.operator_cookie.write().await = None;
     persist_operator_cookie(&state.config_dir, "", None);
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    if let Ok(mut pending) = state.pending_capture.lock() {
+        *pending = None;
+    }
     bump_auth_generation(&state);
     *state.active_session_id.write().await = None;
     reconnect_voice_ws(&state).await;
@@ -917,6 +994,329 @@ pub async fn backend_proxy_request(
         body: text,
         content_type,
     })
+}
+
+#[tauri::command]
+pub async fn capture_region_preview(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Option<CapturePreviewPayload>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        if state.mobile_pairing.read().await.is_some() {
+            return Err("capture_disallowed_when_mobile_paired".to_string());
+        }
+        let origin = state.config.read().await.backend_origin.clone();
+        let auth_generation = state.auth_generation.load(Ordering::Acquire);
+        let result = tokio::task::spawn_blocking(move || -> Result<Option<(CapturePreviewPayload, PendingCapture)>, String> {
+            let blocklist = default_blocklist();
+            let before = NativePlatformAdapter.active_window();
+            if is_sensitive_app_blocked(&before.app_name, &blocklist)
+                || is_sensitive_app_blocked(&before.window_title, &blocklist)
+            {
+                return Err("capture_blocked_sensitive_app".to_string());
+            }
+
+            let tmp_path = std::env::temp_dir().join(format!(
+                "seraph-capture-{}-{}.png",
+                std::process::id(),
+                Uuid::new_v4().simple()
+            ));
+            let capture_res = seraph_daemon::platform::capture_region_png(&tmp_path);
+            let bytes_res = match capture_res {
+                Ok(true) => std::fs::read(&tmp_path)
+                    .map(Some)
+                    .map_err(|e| format!("capture_read_failed: {e}")),
+                Ok(false) => Ok(None),
+                Err(err) => Err(err),
+            };
+            let _ = std::fs::remove_file(&tmp_path);
+            let Some(bytes) = bytes_res? else {
+                return Ok(None);
+            };
+
+            let after = NativePlatformAdapter.active_window();
+            let app_name = if after.app_name.trim().is_empty() {
+                before.app_name
+            } else {
+                after.app_name
+            };
+            let window_title = if after.window_title.trim().is_empty() {
+                before.window_title
+            } else {
+                after.window_title
+            };
+            if is_sensitive_app_blocked(&app_name, &blocklist)
+                || is_sensitive_app_blocked(&window_title, &blocklist)
+            {
+                return Err("capture_blocked_sensitive_app".to_string());
+            }
+
+            if bytes.is_empty() {
+                return Err("capture_empty".to_string());
+            }
+            if bytes.len() > MAX_CAPTURE_UPLOAD_BYTES {
+                return Err("capture_oversized".to_string());
+            }
+            if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+                return Err("capture_invalid_png".to_string());
+            }
+
+            let capture_token = Uuid::new_v4().simple().to_string();
+            let data_url = format!("data:image/png;base64,{}", BASE64.encode(&bytes));
+            let payload = CapturePreviewPayload {
+                capture_token: capture_token.clone(),
+                app_name: app_name.clone(),
+                window_title: window_title.clone(),
+                byte_len: bytes.len(),
+                data_url,
+            };
+            let pending = PendingCapture {
+                capture_token,
+                app_name,
+                window_title,
+                png_bytes: bytes,
+                origin,
+                auth_generation,
+            };
+            Ok(Some((payload, pending)))
+        })
+        .await
+        .map_err(|e| format!("capture_task_failed: {e}"))??;
+
+        let Some((payload, pending)) = result else {
+            return Ok(None);
+        };
+        let mut guard = state
+            .pending_capture
+            .lock()
+            .map_err(|_| "pending_capture_lock_poisoned".to_string())?;
+        *guard = Some(pending);
+        Ok(Some(payload))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = state;
+        Err("capture_unsupported_platform".to_string())
+    }
+}
+
+#[tauri::command]
+pub async fn confirm_capture_upload(
+    state: State<'_, Arc<AppState>>,
+    capture_token: String,
+) -> Result<String, String> {
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    {
+        if state.mobile_pairing.read().await.is_some() {
+            return Err("capture_disallowed_when_mobile_paired".to_string());
+        }
+        let creds = state
+            .credentials
+            .read()
+            .await
+            .clone()
+            .ok_or_else(|| "edge_not_paired".to_string())?;
+        let origin = state.config.read().await.backend_origin.clone();
+        let auth_gen = state.auth_generation.load(Ordering::Acquire);
+
+        let pending = {
+            let mut guard = state
+                .pending_capture
+                .lock()
+                .map_err(|_| "pending_capture_lock_poisoned".to_string())?;
+            if guard
+                .as_ref()
+                .is_some_and(|p| p.capture_token == capture_token)
+            {
+                let item = guard.take().unwrap();
+                if item.origin != origin || item.auth_generation != auth_gen {
+                    return Err("capture_preview_stale_context".to_string());
+                }
+                item
+            } else {
+                return Err("capture_preview_not_found".to_string());
+            }
+        };
+
+        let mut client = EdgeBackendClient::new(&origin, "seraph-desktop".to_string(), Some(creds))
+            .map_err(|e| e.to_string())?;
+        match client
+            .upload_capture(
+                &pending.png_bytes,
+                &pending.app_name,
+                &pending.window_title,
+                &BTreeSet::new(),
+            )
+            .await
+        {
+            UploadOutcome::Uploaded => Ok("uploaded".to_string()),
+            UploadOutcome::BlockedSensitiveApp => Err("blocked_sensitive_app".to_string()),
+            UploadOutcome::SkippedCooldown => Err("skipped_cooldown".to_string()),
+            UploadOutcome::SkippedOversized => Err("skipped_oversized".to_string()),
+            UploadOutcome::Failed(reason) => Err(format!("upload_failed: {reason}")),
+        }
+    }
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    {
+        let _ = (state, capture_token);
+        Err("capture_unsupported_platform".to_string())
+    }
+}
+
+#[tauri::command]
+pub async fn discard_capture_preview(
+    state: State<'_, Arc<AppState>>,
+    capture_token: String,
+) -> Result<bool, String> {
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    {
+        let mut guard = state
+            .pending_capture
+            .lock()
+            .map_err(|_| "pending_capture_lock_poisoned".to_string())?;
+        if guard
+            .as_ref()
+            .is_some_and(|p| p.capture_token == capture_token)
+        {
+            *guard = None;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    {
+        let _ = (state, capture_token);
+        Ok(false)
+    }
+}
+
+#[tauri::command]
+pub async fn list_offline_drafts(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<OfflineVoiceDraft>, String> {
+    let _guard = state
+        .offline_drafts_lock
+        .lock()
+        .map_err(|_| "offline_drafts_lock_poisoned".to_string())?;
+    let store = state.open_offline_draft_store()?;
+    store.list(now_epoch_secs())
+}
+
+#[tauri::command]
+pub async fn enqueue_offline_draft(
+    state: State<'_, Arc<AppState>>,
+    text: String,
+    session_id: Option<String>,
+    client_msg_id: Option<String>,
+) -> Result<OfflineVoiceDraft, String> {
+    let cid = client_msg_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| Uuid::new_v4().simple().to_string());
+    let now = now_epoch_secs();
+    let draft = OfflineVoiceDraft {
+        client_msg_id: cid,
+        session_id: session_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        text,
+        created_at_epoch: now,
+    };
+    let _guard = state
+        .offline_drafts_lock
+        .lock()
+        .map_err(|_| "offline_drafts_lock_poisoned".to_string())?;
+    let store = state.open_offline_draft_store()?;
+    store.enqueue(draft.clone(), now)?;
+    Ok(draft)
+}
+
+#[tauri::command]
+pub async fn replay_offline_draft(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    client_msg_id: String,
+) -> Result<bool, String> {
+    let draft = {
+        let _guard = state
+            .offline_drafts_lock
+            .lock()
+            .map_err(|_| "offline_drafts_lock_poisoned".to_string())?;
+        let store = state.open_offline_draft_store()?;
+        store
+            .list(now_epoch_secs())?
+            .into_iter()
+            .find(|d| d.client_msg_id == client_msg_id)
+    };
+    let Some(draft) = draft else {
+        return Ok(false);
+    };
+    let speak = state.speak_enabled.load(Ordering::Relaxed);
+    let frame = VoiceClientFrame::Turn {
+        text: draft.text.clone(),
+        session_id: draft.session_id.clone(),
+        client_msg_id: Some(draft.client_msg_id.clone()),
+        speak,
+        voice: None,
+        speed: 1.0,
+        language: None,
+    };
+    // Confirm live WS send BEFORE deleting the draft or emitting transcript.
+    send_voice_frame_confirmed(&app, &state, frame, play_native_audio).await?;
+
+    {
+        let _guard = state
+            .offline_drafts_lock
+            .lock()
+            .map_err(|_| "offline_drafts_lock_poisoned".to_string())?;
+        let store = state.open_offline_draft_store()?;
+        let _ = store.remove(&client_msg_id, now_epoch_secs())?;
+    }
+    if let Some(ref sid) = draft.session_id {
+        let changed = {
+            let mut active = state.active_session_id.write().await;
+            if active.as_deref() != Some(sid.as_str()) {
+                *active = Some(sid.clone());
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            let seq = state.session_seq.fetch_add(1, Ordering::AcqRel) + 1;
+            let _ = app.emit(
+                "seraph://session-changed",
+                SessionChangedPayload {
+                    session_id: Some(sid.clone()),
+                    seq,
+                },
+            );
+        }
+    }
+    let _ = app.emit(
+        "seraph://voice-transcript",
+        TextEventPayload {
+            text: draft.text,
+            client_msg_id: Some(draft.client_msg_id),
+            session_id: draft.session_id,
+        },
+    );
+    Ok(true)
+}
+
+#[tauri::command]
+pub async fn discard_offline_draft(
+    state: State<'_, Arc<AppState>>,
+    client_msg_id: String,
+) -> Result<bool, String> {
+    let _guard = state
+        .offline_drafts_lock
+        .lock()
+        .map_err(|_| "offline_drafts_lock_poisoned".to_string())?;
+    let store = state.open_offline_draft_store()?;
+    store
+        .remove(&client_msg_id, now_epoch_secs())
+        .map(|opt| opt.is_some())
 }
 
 #[cfg(test)]

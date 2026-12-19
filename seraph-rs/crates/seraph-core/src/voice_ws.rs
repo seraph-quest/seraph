@@ -248,7 +248,11 @@ pub enum VoiceWsManagerEvent {
 }
 
 enum ManagerCmd {
-    SendTurn { frame: VoiceClientFrame },
+    SendTurn {
+        frame: VoiceClientFrame,
+        require_connected: bool,
+        ack_tx: Option<tokio::sync::oneshot::Sender<Result<(), String>>>,
+    },
     BargeIn,
     Reconnect,
     Shutdown,
@@ -285,7 +289,23 @@ impl VoiceWsManager {
     }
 
     pub fn send_turn(&self, frame: VoiceClientFrame) {
-        let _ = self.cmd_tx.send(ManagerCmd::SendTurn { frame });
+        let _ = self.cmd_tx.send(ManagerCmd::SendTurn {
+            frame,
+            require_connected: false,
+            ack_tx: None,
+        });
+    }
+
+    pub async fn send_turn_confirmed(&self, frame: VoiceClientFrame) -> Result<(), String> {
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+        self.cmd_tx
+            .send(ManagerCmd::SendTurn {
+                frame,
+                require_connected: true,
+                ack_tx: Some(ack_tx),
+            })
+            .map_err(|_| "voice_ws_closed".to_string())?;
+        ack_rx.await.map_err(|_| "voice_ws_closed".to_string())?
     }
 
     pub fn barge_in(&self) {
@@ -421,9 +441,22 @@ async fn run_voice_ws_manager<F>(
                                     awaiting_server_turn = false;
                                     pending_turn = None;
                                 }
-                                ManagerCmd::SendTurn { frame } => {
+                                ManagerCmd::SendTurn {
+                                    frame,
+                                    require_connected,
+                                    ack_tx,
+                                } => {
+                                    if require_connected {
+                                        if let Some(tx) = ack_tx {
+                                            let _ = tx.send(Err("voice_socket_offline".to_string()));
+                                        }
+                                        continue;
+                                    }
                                     auth_parked = false;
                                     pending_turn = Some(frame);
+                                    if let Some(tx) = ack_tx {
+                                        let _ = tx.send(Ok(()));
+                                    }
                                 }
                             }
                         }
@@ -581,7 +614,17 @@ async fn run_voice_ws_manager<F>(
                             }
                         }
                     }
-                    ManagerCmd::SendTurn { frame } => {
+                    ManagerCmd::SendTurn {
+                        frame,
+                        require_connected,
+                        ack_tx,
+                    } => {
+                        if require_connected && ws_stream.is_none() {
+                            if let Some(tx) = ack_tx {
+                                let _ = tx.send(Err("voice_socket_offline".to_string()));
+                            }
+                            continue;
+                        }
                         if let Some(prev) = active_turn_id.take() {
                             push_stale_turn_id(&mut stale_turn_ids, prev.clone());
                             if let Some(ref mut stream) = ws_stream {
@@ -594,27 +637,47 @@ async fn run_voice_ws_manager<F>(
                         auth_parked = false;
                         if let Some(ref mut stream) = ws_stream {
                             match serde_json::to_string(&frame) {
-                                Ok(payload) => {
-                                    if stream.send(Message::Text(payload.into())).await.is_ok() {
+                                Ok(payload) => match stream.send(Message::Text(payload.into())).await {
+                                    Ok(()) => {
                                         awaiting_server_turn = true;
-                                    } else {
+                                        if let Some(tx) = ack_tx {
+                                            let _ = tx.send(Ok(()));
+                                        }
+                                    }
+                                    Err(err) => {
                                         ws_stream = None;
-                                        pending_turn = Some(frame);
                                         awaiting_server_turn = false;
                                         next_connect_at = Some(tokio::time::Instant::now());
+                                        if require_connected {
+                                            if let Some(tx) = ack_tx {
+                                                let _ = tx.send(Err(err.to_string()));
+                                            }
+                                        } else {
+                                            pending_turn = Some(frame);
+                                            if let Some(tx) = ack_tx {
+                                                let _ = tx.send(Ok(()));
+                                            }
+                                        }
                                     }
-                                }
+                                },
                                 Err(err) => {
+                                    let msg = err.to_string();
                                     let _ = event_tx.send(VoiceWsManagerEvent::Wire(VoiceWireEvent::Error {
                                         turn_id: None,
                                         code: "voice_encode_failed".to_string(),
-                                        message: err.to_string(),
+                                        message: msg.clone(),
                                     }));
+                                    if let Some(tx) = ack_tx {
+                                        let _ = tx.send(Err(msg));
+                                    }
                                 }
                             }
                         } else {
                             pending_turn = Some(frame);
                             next_connect_at = Some(tokio::time::Instant::now());
+                            if let Some(tx) = ack_tx {
+                                let _ = tx.send(Ok(()));
+                            }
                         }
                     }
                 }
@@ -1666,5 +1729,78 @@ mod tests {
         manager.shutdown().await;
         server.abort();
         assert_eq!(received_turns.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn send_turn_confirmed_fails_when_offline_and_succeeds_when_connected() {
+        let received_turns = Arc::new(AtomicUsize::new(0));
+        let rt_clone = Arc::clone(&received_turns);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let origin = format!("http://{addr}");
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                    continue;
+                };
+                let rt = Arc::clone(&rt_clone);
+                tokio::spawn(async move {
+                    while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&txt) {
+                            if parsed.get("type").and_then(|v| v.as_str()) == Some("voice.turn") {
+                                rt.fetch_add(1, Ordering::SeqCst);
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+        let offline_manager = VoiceWsManager::spawn(
+            VoiceWsSessionConfig::default(),
+            || Box::pin(async { Err("offline".to_string()) }),
+            ev_tx.clone(),
+        );
+        let err = offline_manager
+            .send_turn_confirmed(test_turn("keep-safe", None))
+            .await
+            .unwrap_err();
+        assert_eq!(err, "voice_socket_offline");
+        offline_manager.shutdown().await;
+
+        let origin_clone = origin.clone();
+        let online_manager = VoiceWsManager::spawn(
+            VoiceWsSessionConfig::default(),
+            move || {
+                let o = origin_clone.clone();
+                Box::pin(async move {
+                    Ok(VoiceWsEndpoint {
+                        origin: o,
+                        auth: None,
+                        auth_tag: 1,
+                    })
+                })
+            },
+            ev_tx,
+        );
+        let mut saw_connected = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !saw_connected && tokio::time::Instant::now() < deadline {
+            if let Ok(Some(VoiceWsManagerEvent::Connected)) =
+                tokio::time::timeout(Duration::from_millis(200), ev_rx.recv()).await
+            {
+                saw_connected = true;
+            }
+        }
+        assert!(saw_connected);
+        online_manager
+            .send_turn_confirmed(test_turn("sent-live", None))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        online_manager.shutdown().await;
+        server.abort();
+        assert_eq!(received_turns.load(Ordering::SeqCst), 1);
     }
 }

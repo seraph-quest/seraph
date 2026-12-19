@@ -16,14 +16,15 @@ import {
   VpnConnectivityBanner,
   stripInlineMarkdown,
 } from "../components/primitives";
-import { deriveCompanionState } from "./SanctumView";
+import { deriveCompanionState, isCompanionVoiceActive, isNonRetryableVoiceError } from "./SanctumView";
 
 export interface FloatingHudViewProps {
   bridge: SeraphHostBridge;
   snapshot: ChatSnapshot;
+  inboxUnreadCount?: number;
 }
 
-export function FloatingHudView({ bridge, snapshot }: FloatingHudViewProps) {
+export function FloatingHudView({ bridge, snapshot, inboxUnreadCount = 0 }: FloatingHudViewProps) {
   const [composerOpen, setComposerOpen] = useState(false);
   const [draft, setDraft] = useState("");
   const [dismissedMsgId, setDismissedMsgId] = useState<string | null>(null);
@@ -39,10 +40,7 @@ export function FloatingHudView({ bridge, snapshot }: FloatingHudViewProps) {
 
   const companionState = useMemo(() => deriveCompanionState(snapshot), [snapshot]);
   const isVoiceCapturing = snapshot.voiceState === CompanionState.Listening;
-  const isVoiceActive =
-    snapshot.voiceState === CompanionState.Listening
-    || snapshot.voiceState === CompanionState.Thinking
-    || snapshot.voiceState === CompanionState.Speaking;
+  const isVoiceActive = isCompanionVoiceActive(snapshot);
 
   const latestAgentMessage = useMemo(() => {
     for (let i = snapshot.messages.length - 1; i >= 0; i -= 1) {
@@ -171,16 +169,21 @@ export function FloatingHudView({ bridge, snapshot }: FloatingHudViewProps) {
   const [dismissedErrorText, setDismissedErrorText] = useState<string | null>(null);
   const activeError = snapshot.voiceError || localError;
   const visibleError = activeError && activeError !== dismissedErrorText ? activeError : null;
-  const canRetryVoiceError = Boolean(
-    visibleError && /(microphone|speech|voice|audio|capture)/i.test(visibleError),
-  );
   const isAuthError = Boolean(
-    visibleError && /(401|403|sign in|armory)/i.test(visibleError),
+    visibleError && /(401|403|sign[\s-]in|armory|pairing expired)/i.test(visibleError),
+  );
+  const isBackendTransportError = Boolean(
+    visibleError && isNonRetryableVoiceError(visibleError) && !isAuthError,
+  );
+  const canRetryVoiceError = Boolean(
+    visibleError
+    && !isNonRetryableVoiceError(visibleError)
+    && /(microphone|speech|audio|capture|voice action|voice input)/i.test(visibleError),
   );
   const needsConsoleAction = Boolean(
     visibleError
     && bridge.expandToConsole
-    && /(401|403|502|503|bad gateway|sign in|armory|connection refused|offline|unreachable|timed out|model slot|provider profile|openrouter)/i.test(visibleError),
+    && (isAuthError || isBackendTransportError),
   );
 
   useEffect(() => {
@@ -294,6 +297,17 @@ export function FloatingHudView({ bridge, snapshot }: FloatingHudViewProps) {
             >
               <PixelIcon name={PixelIconName.Keyboard} />
             </button>
+
+            {inboxUnreadCount > 0 && bridge.expandToConsole ? (
+              <button
+                type="button"
+                className="px-badge px-badge--needs_you"
+                aria-label="Open Inbox"
+                onClick={() => void bridge.expandToConsole?.(RpgView.QuestLog)}
+              >
+                {inboxUnreadCount}
+              </button>
+            ) : null}
 
             {bridge.expandToConsole ? (
               <button

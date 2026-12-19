@@ -96,13 +96,47 @@ fn capture_screen_png(dest: &Path) -> Result<Vec<u8>, String> {
     std::fs::read(dest).map_err(|e| format!("read capture failed: {e}"))
 }
 
+fn sanitize_notification_text(raw: &str, max_chars: usize) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    cleaned.trim().chars().take(max_chars).collect()
+}
+
+#[cfg(target_os = "macos")]
+pub fn capture_region_png(dest: &Path) -> Result<bool, String> {
+    let _ = std::fs::remove_file(dest);
+    let status = Command::new("screencapture")
+        .args(["-i", "-x", "-t", "png"])
+        .arg(dest)
+        .status()
+        .map_err(|e| format!("screencapture region failed: {e}"))?;
+    if !status.success() {
+        return Ok(false);
+    }
+    match std::fs::metadata(dest) {
+        Ok(meta) if meta.len() > 0 => Ok(true),
+        _ => Ok(false),
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn send_native_notification(title: &str, body: &str) -> Result<(), String> {
-    let escaped_title = title.replace('\\', "\\\\").replace('"', "\\\"");
-    let escaped_body = body.replace('\\', "\\\\").replace('"', "\\\"");
-    let script = format!("display notification \"{escaped_body}\" with title \"{escaped_title}\"");
+    let safe_title = sanitize_notification_text(title, 120);
+    let safe_body = sanitize_notification_text(body, 280);
     let status = Command::new("osascript")
-        .args(["-e", &script])
+        .args([
+            "-e",
+            "on run argv",
+            "-e",
+            "display notification (item 2 of argv) with title (item 1 of argv)",
+            "-e",
+            "end run",
+            "--",
+        ])
+        .arg(&safe_title)
+        .arg(&safe_body)
         .status()
         .map_err(|e| format!("osascript notification failed: {e}"))?;
     if status.success() {

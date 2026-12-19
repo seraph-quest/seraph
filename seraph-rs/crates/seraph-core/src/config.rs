@@ -164,7 +164,7 @@ impl Default for DesktopConfig {
             voice_language: default_voice_language(),
             hud_width: 580,
             hud_height: 220,
-            edge_daemon_enabled: true,
+            edge_daemon_enabled: false,
             edge_mcp_bridge_port: 7224,
             vocabulary_path: None,
         }

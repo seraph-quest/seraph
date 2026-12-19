@@ -72,6 +72,31 @@ extern "C" {
     fn seraph_mac_keychain_load() -> *mut c_char;
     fn seraph_mac_keychain_free(ptr: *mut c_char);
     fn seraph_mac_keychain_delete() -> bool;
+    fn seraph_mac_keychain_save_account(account_ptr: *const c_char, value_ptr: *const c_char) -> bool;
+    fn seraph_mac_keychain_load_account(account_ptr: *const c_char) -> *mut c_char;
+    fn seraph_mac_keychain_delete_account(account_ptr: *const c_char) -> bool;
+
+    fn seraph_mac_notify_set_click_callback(cb: Option<extern "C" fn(*const c_char)>);
+    fn seraph_mac_notify_show(
+        id_ptr: *const c_char,
+        title_ptr: *const c_char,
+        body_ptr: *const c_char,
+        deep_link_ptr: *const c_char,
+    ) -> i32;
+}
+
+extern "C" fn on_notification_clicked(deep_link_ptr: *const c_char) {
+    if deep_link_ptr.is_null() {
+        return;
+    }
+    let Some(app) = APP_HANDLE.get().cloned() else {
+        return;
+    };
+    let raw = unsafe { CStr::from_ptr(deep_link_ptr) }.to_string_lossy();
+    if let Ok(validated) = seraph_protocol::edge::validate_notification_deep_link(&raw) {
+        expand_to_console(&app);
+        let _ = app.emit("seraph://notification-clicked", validated);
+    }
 }
 
 extern "C" fn on_hotkey_triggered(pressed: bool) {
@@ -601,4 +626,63 @@ pub fn play_wav_bytes(wav: &[u8]) {
 
 pub fn barge_in_audio() {
     unsafe { seraph_mac_audio_barge_in() }
+}
+
+pub fn install_notification_delegate() {
+    unsafe {
+        seraph_mac_notify_set_click_callback(Some(on_notification_clicked));
+    }
+}
+
+pub fn show_native_notification(
+    id: &str,
+    title: &str,
+    body: &str,
+    deep_link: Option<&str>,
+) -> Result<(), String> {
+    let c_id = CString::new(id.replace('\0', "")).map_err(|_| "invalid notification id".to_string())?;
+    let c_title = CString::new(title.replace('\0', "")).map_err(|_| "invalid notification title".to_string())?;
+    let c_body = CString::new(body.replace('\0', "")).map_err(|_| "invalid notification body".to_string())?;
+    let c_link = match deep_link.and_then(|raw| seraph_protocol::edge::validate_notification_deep_link(raw).ok()) {
+        Some(link) => Some(CString::new(link).map_err(|_| "invalid deep link".to_string())?),
+        None => None,
+    };
+    let link_ptr = c_link.as_ref().map(|c| c.as_ptr()).unwrap_or(std::ptr::null());
+    let code = unsafe {
+        seraph_mac_notify_show(c_id.as_ptr(), c_title.as_ptr(), c_body.as_ptr(), link_ptr)
+    };
+    match code {
+        0 => Ok(()),
+        1 => seraph_core::edge::show_edge_notification(title, body),
+        2 => Err("notification_permission_denied".to_string()),
+        _ => Err("notification_delivery_failed".to_string()),
+    }
+}
+
+pub fn save_keychain_account(account: &str, value: &str) -> bool {
+    let Ok(c_acc) = CString::new(account) else {
+        return false;
+    };
+    let Ok(c_val) = CString::new(value) else {
+        return false;
+    };
+    unsafe { seraph_mac_keychain_save_account(c_acc.as_ptr(), c_val.as_ptr()) }
+}
+
+pub fn load_keychain_account(account: &str) -> Option<String> {
+    let c_acc = CString::new(account).ok()?;
+    let ptr = unsafe { seraph_mac_keychain_load_account(c_acc.as_ptr()) };
+    if ptr.is_null() {
+        return None;
+    }
+    let val = unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned();
+    unsafe { seraph_mac_keychain_free(ptr) };
+    Some(val)
+}
+
+pub fn delete_keychain_account(account: &str) -> bool {
+    let Ok(c_acc) = CString::new(account) else {
+        return false;
+    };
+    unsafe { seraph_mac_keychain_delete_account(c_acc.as_ptr()) }
 }

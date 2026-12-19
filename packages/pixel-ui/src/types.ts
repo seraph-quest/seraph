@@ -388,6 +388,7 @@ export interface EdgeRuntimeStatus {
   whisperkitAvailable: boolean;
   appleSpeechAvailable: boolean;
   edgePaired: boolean;
+  edgeDaemonEnabled?: boolean;
   edgeDaemonRunning: boolean;
   mcpBridgeRunning: boolean;
   backendOrigin: string;
@@ -406,6 +407,68 @@ export interface HudConfig {
   ttsVoice?: string;
   ttsSpeed?: number;
   voiceLanguage?: string;
+  edgeDaemonEnabled?: boolean;
+}
+
+export enum AttentionSourceKind {
+  GuardianInbox = "guardian_inbox",
+  ProgrammeDigest = "programme_digest",
+  GuardianOpportunity = "guardian_opportunity",
+  CoachCheckin = "coach_checkin",
+}
+
+export enum GuardianInboxActionKind {
+  AcceptFollowup = "accept_followup",
+  Snooze = "snooze",
+  Dismiss = "dismiss",
+}
+
+export enum CheckinFinishOutcome {
+  Sent = "sent",
+  Ambiguous = "ambiguous",
+  NotStarted = "not_started",
+}
+
+export interface AttentionItem {
+  id: string;
+  source_kind: AttentionSourceKind;
+  title: string;
+  summary: string;
+  state: string;
+  revision: number;
+  created_at?: string | null;
+  updated_at?: string | null;
+  available_actions: string[];
+  kind?: string;
+  day?: string;
+}
+
+export interface AttentionProjection {
+  items: AttentionItem[];
+  unread_count: number;
+  counts_by_source: Record<string, number>;
+  degraded_sources: string[];
+}
+
+export interface CheckinClaim {
+  kind: "morning" | "evening";
+  day: string;
+  receipt: string;
+}
+
+export interface CapturePreview {
+  capture_token: string;
+  app_name: string;
+  window_title: string;
+  byte_len: number;
+  data_url: string;
+}
+
+export interface OfflineVoiceDraft {
+  client_msg_id: string;
+  session_id?: string | null;
+  text: string;
+  created_at_epoch: number;
 }
 
 export interface VocabularyConfig {

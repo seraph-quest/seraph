@@ -3556,9 +3556,11 @@ dependencies = [
 name = "seraph-app"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "cpal",
  "reqwest",
  "seraph-core",
+ "seraph-daemon",
  "seraph-protocol",
  "serde",
  "serde_json",
@@ -3568,6 +3570,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]
@@ -3578,6 +3581,7 @@ dependencies = [
  "chrono",
  "futures-util",
  "reqwest",
+ "ring",
  "seraph-daemon",
  "seraph-protocol",
  "serde",

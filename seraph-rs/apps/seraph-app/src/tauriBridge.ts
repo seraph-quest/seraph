@@ -9,10 +9,12 @@ import {
   SttBackendMode,
   ThemeMode,
   VpnConnectivityState,
+  type CapturePreview,
   type ChatSnapshot,
   type EdgeRuntimeStatus,
   type HudConfig,
   type MobilePairingSummary,
+  type OfflineVoiceDraft,
   type PixelMessage,
   type SeraphHostBridge,
   type SessionSummary,
@@ -32,6 +34,7 @@ interface DesktopStatusPayload {
   whisperkit_available: boolean;
   apple_speech_available: boolean;
   edge_paired: boolean;
+  edge_daemon_enabled: boolean;
   edge_daemon_running: boolean;
   mcp_bridge_running: boolean;
   backend_origin: string;
@@ -114,6 +117,8 @@ export function createTauriHostBridge(): {
   const listeners = new Set<() => void>();
   const navListeners = new Set<(view: RpgView) => void>();
   const actionButtonListeners = new Set<() => void>();
+  const notificationClickListeners = new Set<(deepLink: string) => void>();
+  const DEEP_LINK_RE = /^seraph:\/\/(view\/(sanctum|quest-log|codex|armory|inbox)|inbox\/[A-Za-z0-9_-]{1,64})$/;
   let streamingId: string | null = null;
   const localClientMsgIds = new Set<string>();
   const seenTranscriptIds = new Set<string>();
@@ -184,6 +189,7 @@ export function createTauriHostBridge(): {
     whisperkitAvailable: status.whisperkit_available,
     appleSpeechAvailable: status.apple_speech_available,
     edgePaired: status.edge_paired,
+    edgeDaemonEnabled: status.edge_daemon_enabled,
     edgeDaemonRunning: status.edge_daemon_running,
     mcpBridgeRunning: status.mcp_bridge_running,
     backendOrigin: status.backend_origin,
@@ -846,6 +852,13 @@ export function createTauriHostBridge(): {
           listener();
         }
       }),
+      listen<string>("seraph://notification-clicked", (ev) => {
+        const raw = typeof ev.payload === "string" ? ev.payload.trim() : "";
+        if (!DEEP_LINK_RE.test(raw)) return;
+        for (const listener of notificationClickListeners) {
+          listener(raw);
+        }
+      }),
     ]);
     if (disposed) {
       for (const unlisten of subs) {
@@ -911,6 +924,45 @@ export function createTauriHostBridge(): {
           busy: false,
           voiceError: err instanceof Error ? err.message : "Failed sending message.",
         });
+      }
+    },
+    sendConfirmedMessage: async (text: string): Promise<boolean> => {
+      const trimmed = text.trim();
+      if (!trimmed) return false;
+      streamingId = null;
+      const clientMsgId = makeClientMsgId();
+      trackLocalClientMsgId(clientMsgId);
+      try {
+        await invoke("send_voice_text", {
+          text: trimmed,
+          sessionId: state.sessionId,
+          speak: state.speakEnabled,
+          clientMsgId,
+          requireConnected: true,
+        });
+        updateState({
+          busy: true,
+          voiceError: null,
+          ttsWarning: null,
+          messages: [
+            ...state.messages,
+            {
+              id: nextId("tauri-usr"),
+              kind: MessageKind.User,
+              content: trimmed,
+              timestamp: Date.now(),
+              sessionId: state.sessionId,
+            },
+          ],
+        });
+        return true;
+      } catch (err) {
+        localClientMsgIds.delete(clientMsgId);
+        updateState({
+          busy: false,
+          voiceError: err instanceof Error ? err.message : "Voice connection offline — message not sent.",
+        });
+        return false;
       }
     },
     selectSession: async (sessionId: string) => {
@@ -1018,6 +1070,7 @@ export function createTauriHostBridge(): {
           tts_voice: cfg.ttsVoice,
           tts_speed: cfg.ttsSpeed,
           voice_language: cfg.voiceLanguage,
+          edge_daemon_enabled: cfg.edgeDaemonEnabled,
         },
       });
       const patch = voicePatchFromStatus(status);
@@ -1078,6 +1131,41 @@ export function createTauriHostBridge(): {
       return () => {
         actionButtonListeners.delete(listener);
       };
+    },
+    onNotificationClicked: (listener) => {
+      notificationClickListeners.add(listener);
+      return () => {
+        notificationClickListeners.delete(listener);
+      };
+    },
+    captureRegionPreview: async (): Promise<CapturePreview | null> => {
+      return invoke<CapturePreview | null>("capture_region_preview");
+    },
+    confirmCaptureUpload: async (captureToken: string): Promise<string> => {
+      return invoke<string>("confirm_capture_upload", { captureToken });
+    },
+    discardCapturePreview: async (captureToken: string): Promise<boolean> => {
+      return invoke<boolean>("discard_capture_preview", { captureToken });
+    },
+    listOfflineDrafts: async (): Promise<OfflineVoiceDraft[]> => {
+      return invoke<OfflineVoiceDraft[]>("list_offline_drafts");
+    },
+    enqueueOfflineDraft: async (
+      text: string,
+      sessionId?: string | null,
+      clientMsgId?: string,
+    ): Promise<OfflineVoiceDraft> => {
+      return invoke<OfflineVoiceDraft>("enqueue_offline_draft", {
+        text,
+        sessionId: sessionId ?? null,
+        clientMsgId: clientMsgId ?? null,
+      });
+    },
+    replayOfflineDraft: async (clientMsgId: string): Promise<boolean> => {
+      return invoke<boolean>("replay_offline_draft", { clientMsgId });
+    },
+    discardOfflineDraft: async (clientMsgId: string): Promise<boolean> => {
+      return invoke<boolean>("discard_offline_draft", { clientMsgId });
     },
   };
 

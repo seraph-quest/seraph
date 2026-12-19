@@ -4,9 +4,11 @@ import {
   HostPlatform,
   type RpgView,
   SttBackendMode,
+  type CapturePreview,
   type EdgeRuntimeStatus,
   type HudConfig,
   type MobilePairingSummary,
+  type OfflineVoiceDraft,
   type PixelMessage,
   type SessionSummary,
   type ThemeMode,
@@ -52,6 +54,7 @@ export interface SeraphHostBridge {
   subscribe: (listener: () => void) => () => void;
 
   sendMessage: (text: string) => Promise<void>;
+  sendConfirmedMessage?: (text: string) => Promise<boolean>;
   selectSession: (sessionId: string) => Promise<void>;
   newSession: () => void;
   refreshRuntimeStatus: () => Promise<void>;
@@ -82,6 +85,18 @@ export interface SeraphHostBridge {
   clearMobilePairing?: () => Promise<void>;
   scheduleLocalReminder?: (hour: number, minute: number, enabled: boolean) => Promise<boolean>;
   onActionButtonVoice?: (listener: () => void) => () => void;
+  onNotificationClicked?: (listener: (deepLink: string) => void) => () => void;
+  captureRegionPreview?: () => Promise<CapturePreview | null>;
+  confirmCaptureUpload?: (captureToken: string) => Promise<string>;
+  discardCapturePreview?: (captureToken: string) => Promise<boolean>;
+  listOfflineDrafts?: () => Promise<OfflineVoiceDraft[]>;
+  enqueueOfflineDraft?: (
+    text: string,
+    sessionId?: string | null,
+    clientMsgId?: string,
+  ) => Promise<OfflineVoiceDraft>;
+  replayOfflineDraft?: (clientMsgId: string) => Promise<boolean>;
+  discardOfflineDraft?: (clientMsgId: string) => Promise<boolean>;
   openSettings?: (section?: string) => void;
 }
 

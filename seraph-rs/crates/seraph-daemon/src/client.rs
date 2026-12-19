@@ -26,6 +26,40 @@ pub enum DaemonClientError {
     Rejected { status: u16, body: String },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotificationReceiptAction {
+    DisplayAttempted,
+    Ack,
+    Fail,
+}
+
+impl NotificationReceiptAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::DisplayAttempted => "display-attempted",
+            Self::Ack => "ack",
+            Self::Fail => "fail",
+        }
+    }
+
+    pub fn result_field(self) -> &'static str {
+        match self {
+            Self::DisplayAttempted => "display_attempted",
+            Self::Ack => "acked",
+            Self::Fail => "failed",
+        }
+    }
+
+    fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "display-attempted" => Some(Self::DisplayAttempted),
+            "ack" => Some(Self::Ack),
+            "fail" => Some(Self::Fail),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CheckSummary {
     pub origin: String,
@@ -292,7 +326,13 @@ impl EdgeBackendClient {
         action: &str,
         fencing_token: Option<u64>,
         reason: Option<String>,
-    ) -> Result<(), DaemonClientError> {
+    ) -> Result<bool, DaemonClientError> {
+        let Some(parsed_action) = NotificationReceiptAction::parse(action) else {
+            return Err(DaemonClientError::Rejected {
+                status: 400,
+                body: format!("unsupported notification receipt action: {action}"),
+            });
+        };
         let payload = NotificationReceiptPayload {
             worker_id: self.worker_id.clone(),
             fencing_token,
@@ -316,6 +356,14 @@ impl EdgeBackendClient {
                 body,
             });
         }
-        Ok(())
+        let body = resp.json::<serde_json::Value>().await?;
+        let expected_field = parsed_action.result_field();
+        match body.get(expected_field).and_then(|v| v.as_bool()) {
+            Some(flag) => Ok(flag),
+            None => Err(DaemonClientError::Rejected {
+                status: status.as_u16(),
+                body: format!("missing or invalid receipt field {expected_field}"),
+            }),
+        }
     }
 }

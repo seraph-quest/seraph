@@ -41,6 +41,9 @@ extern "C" {
     fn seraph_ios_keychain_load() -> *mut c_char;
     fn seraph_ios_keychain_free(ptr: *mut c_char);
     fn seraph_ios_keychain_delete() -> bool;
+    fn seraph_ios_keychain_save_account(account_ptr: *const c_char, value_ptr: *const c_char) -> bool;
+    fn seraph_ios_keychain_load_account(account_ptr: *const c_char) -> *mut c_char;
+    fn seraph_ios_keychain_delete_account(account_ptr: *const c_char) -> bool;
 }
 
 extern "C" fn on_rms(rms: f32) {
@@ -267,4 +270,32 @@ pub fn load_pairing_keychain() -> Option<String> {
 
 pub fn delete_pairing_keychain() -> bool {
     unsafe { seraph_ios_keychain_delete() }
+}
+
+pub fn save_keychain_account(account: &str, value: &str) -> bool {
+    let Ok(c_acc) = CString::new(account) else {
+        return false;
+    };
+    let Ok(c_val) = CString::new(value) else {
+        return false;
+    };
+    unsafe { seraph_ios_keychain_save_account(c_acc.as_ptr(), c_val.as_ptr()) }
+}
+
+pub fn load_keychain_account(account: &str) -> Option<String> {
+    let c_acc = CString::new(account).ok()?;
+    let ptr = unsafe { seraph_ios_keychain_load_account(c_acc.as_ptr()) };
+    if ptr.is_null() {
+        return None;
+    }
+    let out = unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned();
+    unsafe { seraph_ios_keychain_free(ptr) };
+    Some(out)
+}
+
+pub fn delete_keychain_account(account: &str) -> bool {
+    let Ok(c_acc) = CString::new(account) else {
+        return false;
+    };
+    unsafe { seraph_ios_keychain_delete_account(c_acc.as_ptr()) }
 }

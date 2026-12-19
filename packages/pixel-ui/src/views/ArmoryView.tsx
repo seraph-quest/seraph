@@ -539,6 +539,40 @@ export function ArmoryView({ bridge, currentTheme }: ArmoryViewProps) {
               Edge Daemon: {edgeStatus.edgeDaemonRunning ? "Running" : "Idle"}
             </PixelBadge>
           </div>
+          {bridge.updateHudConfig
+            && edgeStatus.platform !== HostPlatform.Web
+            && edgeStatus.platform !== HostPlatform.TauriIos ? (
+            <div className="px-row-between">
+              <div>
+                <div className="px-label">Edge Daemon (Notifications &amp; MCP)</div>
+                {edgeStatus.edgeDaemonEnabled && !edgeStatus.edgePaired ? (
+                  <div className="px-muted">Enabled — pair an edge device to start polling.</div>
+                ) : null}
+              </div>
+              <PixelButton
+                variant={edgeStatus.edgeDaemonEnabled ? ButtonVariant.Primary : ButtonVariant.Secondary}
+                aria-pressed={Boolean(edgeStatus.edgeDaemonEnabled)}
+                aria-label="Toggle Edge Daemon"
+                onClick={() => {
+                  void bridge
+                    .updateHudConfig?.({ edgeDaemonEnabled: !edgeStatus.edgeDaemonEnabled })
+                    .then((next) => {
+                      if (next) setEdgeStatus(next);
+                      setStatusMessage(
+                        next?.edgeDaemonEnabled
+                          ? "Edge daemon enabled."
+                          : "Edge daemon disabled.",
+                      );
+                    })
+                    .catch(() => {
+                      setStatusMessage("Could not update Edge daemon setting.");
+                    });
+                }}
+              >
+                <span>{edgeStatus.edgeDaemonEnabled ? "Disable" : "Enable"}</span>
+              </PixelButton>
+            </div>
+          ) : null}
           {edgeStatus.platform !== HostPlatform.Web ? (
             <>
               <div className="px-row-between">

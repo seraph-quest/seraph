@@ -870,3 +870,71 @@ public func seraph_ios_keychain_delete() -> Bool {
     let status = SecItemDelete(query as CFDictionary)
     return status == errSecSuccess || status == errSecItemNotFound
 }
+
+@_cdecl("seraph_ios_keychain_save_account")
+public func seraph_ios_keychain_save_account(
+    _ accountPtr: UnsafePointer<CChar>?,
+    _ valuePtr: UnsafePointer<CChar>?
+) -> Bool {
+    guard let accPtr = accountPtr,
+          let valPtr = valuePtr,
+          let account = String(validatingUTF8: accPtr)?.trimmingCharacters(in: .whitespacesAndNewlines),
+          !account.isEmpty,
+          let data = String(cString: valPtr).data(using: .utf8) else { return false }
+    let baseQuery: [String: Any] = [
+        kSecClass as String: kSecClassGenericPassword,
+        kSecAttrService as String: keychainService,
+        kSecAttrAccount as String: account,
+        kSecAttrSynchronizable as String: kCFBooleanFalse as Any,
+    ]
+    var addQuery = baseQuery
+    addQuery[kSecValueData as String] = data
+    addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+    let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
+    if addStatus == errSecSuccess {
+        return true
+    }
+    if addStatus == errSecDuplicateItem {
+        let updateAttrs: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        ]
+        return SecItemUpdate(baseQuery as CFDictionary, updateAttrs as CFDictionary) == errSecSuccess
+    }
+    return false
+}
+
+@_cdecl("seraph_ios_keychain_load_account")
+public func seraph_ios_keychain_load_account(_ accountPtr: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? {
+    guard let accPtr = accountPtr,
+          let account = String(validatingUTF8: accPtr)?.trimmingCharacters(in: .whitespacesAndNewlines),
+          !account.isEmpty else { return nil }
+    let query: [String: Any] = [
+        kSecClass as String: kSecClassGenericPassword,
+        kSecAttrService as String: keychainService,
+        kSecAttrAccount as String: account,
+        kSecAttrSynchronizable as String: kCFBooleanFalse as Any,
+        kSecReturnData as String: kCFBooleanTrue as Any,
+        kSecMatchLimit as String: kSecMatchLimitOne,
+    ]
+    var item: CFTypeRef?
+    guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
+          let data = item as? Data,
+          let str = String(data: data, encoding: .utf8) else { return nil }
+    return strdup(str)
+}
+
+@_cdecl("seraph_ios_keychain_delete_account")
+public func seraph_ios_keychain_delete_account(_ accountPtr: UnsafePointer<CChar>?) -> Bool {
+    guard let accPtr = accountPtr,
+          let account = String(validatingUTF8: accPtr)?.trimmingCharacters(in: .whitespacesAndNewlines),
+          !account.isEmpty else { return false }
+    let query: [String: Any] = [
+        kSecClass as String: kSecClassGenericPassword,
+        kSecAttrService as String: keychainService,
+        kSecAttrAccount as String: account,
+        kSecAttrSynchronizable as String: kCFBooleanFalse as Any,
+    ]
+    let status = SecItemDelete(query as CFDictionary)
+    return status == errSecSuccess || status == errSecItemNotFound
+}

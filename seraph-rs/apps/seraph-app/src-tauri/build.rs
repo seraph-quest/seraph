@@ -25,6 +25,7 @@ fn compile_macos_swift_bridge() {
         swift_dir.join("AudioAndSpeechBridge.swift"),
         swift_dir.join("StatusBarController.swift"),
         swift_dir.join("KeychainBridge.swift"),
+        swift_dir.join("NotificationBridge.swift"),
     ];
     for file in &swift_files {
         println!("cargo:rerun-if-changed={}", file.display());

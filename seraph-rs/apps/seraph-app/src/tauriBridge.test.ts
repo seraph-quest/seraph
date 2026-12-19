@@ -68,6 +68,25 @@ describe("createTauriHostBridge", () => {
             whisperkit_available: false,
             apple_speech_available: true,
             edge_paired: false,
+            edge_daemon_enabled: false,
+            edge_daemon_running: false,
+            mcp_bridge_running: false,
+            backend_origin: "https://jupyter.tailc2cf6a.ts.net",
+            hotkey: "Option+Space",
+            last_hud_pop_ms: null,
+            auto_speak: true,
+            tts_voice: "af_heart",
+            tts_speed: 1.0,
+            voice_language: "auto",
+          };
+        case "save_desktop_config":
+          return {
+            platform: "tauri-macos",
+            stt_mode: "apple_speech_on_device",
+            whisperkit_available: false,
+            apple_speech_available: true,
+            edge_paired: false,
+            edge_daemon_enabled: true,
             edge_daemon_running: false,
             mcp_bridge_running: false,
             backend_origin: "https://jupyter.tailc2cf6a.ts.net",
@@ -331,6 +350,57 @@ describe("createTauriHostBridge", () => {
         .reverse()
         .find((m) => m.kind === MessageKind.Tool && m.turnId === "t-err");
       expect(lastTool?.toolCard?.status).toBe("error");
+    } finally {
+      dispose();
+    }
+  });
+
+  it("validates notification deep links, maps edgeDaemonEnabled, and proxies capture/draft commands", async () => {
+    const { createTauriHostBridge } = await import("./tauriBridge");
+    const { bridge, dispose } = createTauriHostBridge();
+    try {
+      await flushMicrotasks();
+      expect(listeners.has("seraph://notification-clicked")).toBe(true);
+      const seenLinks: string[] = [];
+      bridge.onNotificationClicked?.((link) => seenLinks.push(link));
+      emitEvent("seraph://notification-clicked", "javascript:alert(1)");
+      emitEvent("seraph://notification-clicked", "seraph://inbox/bad id");
+      emitEvent("seraph://notification-clicked", "seraph://inbox/item-42");
+      emitEvent("seraph://notification-clicked", "seraph://view/armory");
+      expect(seenLinks).toEqual(["seraph://inbox/item-42", "seraph://view/armory"]);
+
+      await bridge.updateHudConfig?.({ edgeDaemonEnabled: true });
+      expect(invokeMock).toHaveBeenCalledWith(
+        "save_desktop_config",
+        expect.objectContaining({
+          patch: expect.objectContaining({ edge_daemon_enabled: true }),
+        }),
+      );
+
+      await bridge.captureRegionPreview?.();
+      expect(invokeMock).toHaveBeenCalledWith("capture_region_preview");
+      await bridge.replayOfflineDraft?.("draft-99");
+      expect(invokeMock).toHaveBeenCalledWith("replay_offline_draft", { clientMsgId: "draft-99" });
+
+      const userCountBefore = bridge.getSnapshot().messages.filter((m) => m.kind === MessageKind.User).length;
+      const okSend = await bridge.sendConfirmedMessage?.("Morning check-in");
+      expect(okSend).toBe(true);
+      expect(invokeMock).toHaveBeenCalledWith(
+        "send_voice_text",
+        expect.objectContaining({ text: "Morning check-in", requireConnected: true }),
+      );
+      expect(bridge.getSnapshot().messages.filter((m) => m.kind === MessageKind.User)).toHaveLength(
+        userCountBefore + 1,
+      );
+
+      invokeMock.mockImplementationOnce(async () => {
+        throw new Error("voice_socket_offline");
+      });
+      const failedSend = await bridge.sendConfirmedMessage?.("Should not append");
+      expect(failedSend).toBe(false);
+      expect(bridge.getSnapshot().messages.filter((m) => m.kind === MessageKind.User)).toHaveLength(
+        userCountBefore + 1,
+      );
     } finally {
       dispose();
     }

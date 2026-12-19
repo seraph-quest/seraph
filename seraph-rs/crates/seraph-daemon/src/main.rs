@@ -224,19 +224,23 @@ async fn run_loop(
 
         if client.is_paired() {
             if let Ok(Some(item)) = client.poll_next_notification().await {
-                let _ = client
-                    .post_notification_receipt(&item.id, "display-attempted", item.fencing_token, None)
-                    .await;
-                match platform.show_notification(&item.title, &item.body) {
-                    Ok(()) => {
-                        let _ = client
-                            .post_notification_receipt(&item.id, "ack", item.fencing_token, None)
-                            .await;
-                    }
-                    Err(err) => {
-                        let _ = client
-                            .post_notification_receipt(&item.id, "fail", item.fencing_token, Some(err))
-                            .await;
+                if matches!(
+                    client
+                        .post_notification_receipt(&item.id, "display-attempted", item.fencing_token, None)
+                        .await,
+                    Ok(true)
+                ) {
+                    match platform.show_notification(&item.title, &item.body) {
+                        Ok(()) => {
+                            let _ = client
+                                .post_notification_receipt(&item.id, "ack", item.fencing_token, None)
+                                .await;
+                        }
+                        Err(err) => {
+                            let _ = client
+                                .post_notification_receipt(&item.id, "fail", item.fencing_token, Some(err))
+                                .await;
+                        }
                     }
                 }
             }

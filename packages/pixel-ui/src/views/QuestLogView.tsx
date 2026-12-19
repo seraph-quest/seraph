@@ -1,12 +1,18 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { isMobilePairingActive, type SeraphHostBridge } from "../runtime/hostBridge";
 import {
+  AttentionSourceKind,
   BadgeTone,
   ButtonVariant,
+  CheckinFinishOutcome,
   FrameVariant,
   GoalDomain,
   GoalLevel,
+  GuardianInboxActionKind,
   PixelIconName,
+  type AttentionItem,
+  type AttentionProjection,
+  type CheckinClaim,
   type CoachMorningFocus,
   type CoachRhythmSnapshot,
   type GoalDashboardStats,
@@ -17,7 +23,11 @@ import { PixelBadge, PixelButton, PixelFrame, PixelIcon } from "../components/pr
 
 export interface QuestLogViewProps {
   bridge: SeraphHostBridge;
-  onStartCheckInInSanctum: (prompt: string) => Promise<void>;
+  onStartCheckInInSanctum: (prompt: string, options?: { stayOnView?: boolean }) => Promise<boolean | void>;
+  onOpenSanctum?: () => void;
+  onDiscussInSanctum?: (prompt: string) => void;
+  onUnreadCountChange?: (count: number) => void;
+  highlightedInboxItemId?: string | null;
 }
 
 const GOAL_LEVEL_LABELS: Readonly<Record<GoalLevel, string>> = {
@@ -91,10 +101,19 @@ function renderGoalTree(
   );
 }
 
-export function QuestLogView({ bridge, onStartCheckInInSanctum }: QuestLogViewProps) {
+export function QuestLogView({
+  bridge,
+  onStartCheckInInSanctum,
+  onOpenSanctum,
+  onDiscussInSanctum,
+  onUnreadCountChange,
+  highlightedInboxItemId = null,
+}: QuestLogViewProps) {
   const [goals, setGoals] = useState<GoalNode[]>([]);
   const [dashboard, setDashboard] = useState<GoalDashboardStats | null>(null);
   const [opportunities, setOpportunities] = useState<GuardianOpportunity[]>([]);
+  const [attentionItems, setAttentionItems] = useState<AttentionItem[]>([]);
+  const [inboxBusyId, setInboxBusyId] = useState<string | null>(null);
   const [rhythm, setRhythm] = useState<CoachRhythmSnapshot | null>(null);
   const [morningFocus, setMorningFocus] = useState<CoachMorningFocus | null>(null);
   const [newGoalTitle, setNewGoalTitle] = useState("");
@@ -104,15 +123,19 @@ export function QuestLogView({ bridge, onStartCheckInInSanctum }: QuestLogViewPr
   const [mobileScopeNote, setMobileScopeNote] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const loadQuestLog = useCallback(async () => {
+  const loadQuestLog = useCallback(async (options?: { preserveError?: boolean }) => {
     setLoading(true);
-    setError(null);
+    if (!options?.preserveError) {
+      setError(null);
+    }
     try {
       const mobilePaired = await isMobilePairingActive(bridge);
       if (mobilePaired) {
         setMobileScopeNote(
           "Full goal tree and guardian queue are available on desktop/web; Coach rhythm and check-ins are active on paired mobile.",
         );
+        setAttentionItems([]);
+        onUnreadCountChange?.(0);
         const [rhythmRes, focusRes] = await Promise.allSettled([
           bridge.apiFetch("/api/coach/journal/rhythm", { cache: "no-store" }),
           bridge.apiFetch("/api/coach/journal/checkins/morning/focus", { cache: "no-store" }),
@@ -144,8 +167,9 @@ export function QuestLogView({ bridge, onStartCheckInInSanctum }: QuestLogViewPr
         bridge.apiFetch("/api/guardian/opportunities?limit=10", { cache: "no-store" }),
         bridge.apiFetch("/api/coach/journal/rhythm", { cache: "no-store" }),
         bridge.apiFetch("/api/coach/journal/checkins/morning/focus", { cache: "no-store" }),
+        bridge.apiFetch("/api/guardian/inbox/attention?limit=20", { cache: "no-store" }),
       ]);
-      const [treeRes, dashRes, oppRes, rhythmRes, focusRes] = results;
+      const [treeRes, dashRes, oppRes, rhythmRes, focusRes, attentionRes] = results;
       if (results.every((r) => r.status === "rejected" || !r.value.ok)) {
         const authFailed = results.some(
           (r) => r.status === "fulfilled" && (r.value.status === 401 || r.value.status === 403),
@@ -184,12 +208,18 @@ export function QuestLogView({ bridge, onStartCheckInInSanctum }: QuestLogViewPr
       if (focusRes.status === "fulfilled" && focusRes.value.ok) {
         setMorningFocus((await focusRes.value.json()) as CoachMorningFocus | null);
       }
+      if (attentionRes.status === "fulfilled" && attentionRes.value.ok) {
+        const attn = (await attentionRes.value.json()) as Partial<AttentionProjection>;
+        const items = Array.isArray(attn.items) ? attn.items : [];
+        setAttentionItems(items);
+        onUnreadCountChange?.(typeof attn.unread_count === "number" ? attn.unread_count : items.length);
+      }
     } catch {
       setError("Failed to refresh Quest Log state.");
     } finally {
       setLoading(false);
     }
-  }, [bridge]);
+  }, [bridge, onUnreadCountChange]);
 
   useEffect(() => {
     void loadQuestLog();
@@ -277,6 +307,107 @@ export function QuestLogView({ bridge, onStartCheckInInSanctum }: QuestLogViewPr
       await loadQuestLog();
     } catch {
       setError(`Could not ${action} opportunity due to network error.`);
+    }
+  };
+
+  const handleInboxAction = async (item: AttentionItem, action: GuardianInboxActionKind) => {
+    setInboxBusyId(item.id);
+    setError(null);
+    const body: Record<string, unknown> = {
+      action,
+      expected_revision: item.revision,
+      idempotency_key: makeIdempotencyKey(),
+    };
+    if (action === GuardianInboxActionKind.Snooze) {
+      body.until = new Date(Date.now() + 3600 * 1000).toISOString();
+    }
+    try {
+      const resp = await bridge.apiFetch(
+        `/api/guardian/inbox/${encodeURIComponent(item.id)}/actions`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        },
+      );
+      if (!resp.ok) {
+        setError(
+          resp.status === 409
+            ? "Inbox item changed — refreshed to latest revision."
+            : `Could not apply inbox action (${resp.status}).`,
+        );
+        await loadQuestLog({ preserveError: true });
+        return;
+      }
+      await loadQuestLog();
+    } catch {
+      setError("Could not apply inbox action due to network error.");
+    } finally {
+      setInboxBusyId(null);
+    }
+  };
+
+  const handleStartCheckinItem = async (item: AttentionItem) => {
+    setInboxBusyId(item.id);
+    setError(null);
+    try {
+      const claimBody: Record<string, string> = {};
+      if (item.kind) claimBody.kind = item.kind;
+      if (item.day) claimBody.day = item.day;
+      const claimResp = await bridge.apiFetch("/api/guardian/inbox/checkins/claim", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(claimBody),
+      });
+      if (!claimResp.ok) {
+        setError(`Could not claim check-in (${claimResp.status}).`);
+        return;
+      }
+      const data = (await claimResp.json()) as { claim?: CheckinClaim | null };
+      if (!data.claim) {
+        await loadQuestLog();
+        return;
+      }
+      const claim = data.claim;
+      let outcome = CheckinFinishOutcome.Sent;
+      try {
+        const accepted = await onStartCheckInInSanctum(
+          `Let's do my ${claim.kind} Coach check-in for ${claim.day}.`,
+          { stayOnView: true },
+        );
+        if (accepted === false) {
+          outcome = CheckinFinishOutcome.NotStarted;
+          setError("Could not start check-in in Sanctum — check-in restored.");
+        }
+      } catch {
+        outcome = CheckinFinishOutcome.NotStarted;
+        setError("Could not start check-in in Sanctum — check-in restored.");
+      }
+      const finishResp = await bridge.apiFetch("/api/guardian/inbox/checkins/finish", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          kind: claim.kind,
+          day: claim.day,
+          receipt: claim.receipt,
+          outcome,
+        }),
+      });
+      const finishPayload = (await finishResp.json().catch(() => null)) as { settled?: boolean } | null;
+      if (!finishResp.ok || finishPayload?.settled !== true) {
+        setError("Check-in reservation could not be settled — refresh and retry.");
+        await loadQuestLog({ preserveError: true });
+        return;
+      }
+      if (outcome === CheckinFinishOutcome.Sent) {
+        onOpenSanctum?.();
+        return;
+      }
+      await loadQuestLog({ preserveError: outcome === CheckinFinishOutcome.NotStarted });
+    } catch {
+      setError("Could not settle check-in due to network error.");
+    } finally {
+      setInboxBusyId(null);
     }
   };
 
@@ -369,6 +500,91 @@ export function QuestLogView({ bridge, onStartCheckInInSanctum }: QuestLogViewPr
       </PixelFrame>
 
       <div className="px-sidebar-stack">
+        {!mobileScopeNote ? (
+          <PixelFrame className="px-card" data-testid="guardian-inbox-card">
+            <div className="px-row-between">
+              <h3 className="px-title">Proactive Inbox</h3>
+              <PixelBadge tone={attentionItems.length > 0 ? BadgeTone.NeedsYou : BadgeTone.Off}>
+                {attentionItems.length}
+              </PixelBadge>
+            </div>
+            {attentionItems.length === 0 ? (
+              <div className="px-muted">Inbox is clear.</div>
+            ) : (
+              <ul className="px-list">
+                {attentionItems.map((item) => {
+                  const isHighlighted = highlightedInboxItemId === item.id;
+                  const discussPrompt = `Let's discuss "${item.title}": ${item.summary || item.state}`;
+                  return (
+                    <li
+                      key={`${item.source_kind}:${item.id}`}
+                      className="px-list-item"
+                      aria-current={isHighlighted ? "true" : undefined}
+                      style={isHighlighted ? { borderColor: "var(--px-gold)" } : undefined}
+                    >
+                      <div className="px-row-between">
+                        <strong>{item.title}</strong>
+                        <PixelBadge tone={BadgeTone.Working}>{item.source_kind}</PixelBadge>
+                      </div>
+                      {item.summary ? <div className="px-muted">{item.summary}</div> : null}
+                      <div className="px-row-gap">
+                        {item.source_kind === AttentionSourceKind.GuardianInbox ? (
+                          <>
+                            {item.available_actions.includes(GuardianInboxActionKind.AcceptFollowup) ? (
+                              <PixelButton
+                                variant={ButtonVariant.Primary}
+                                disabled={inboxBusyId === item.id}
+                                onClick={() => void handleInboxAction(item, GuardianInboxActionKind.AcceptFollowup)}
+                              >
+                                <span>Accept</span>
+                              </PixelButton>
+                            ) : null}
+                            {item.available_actions.includes(GuardianInboxActionKind.Snooze) ? (
+                              <PixelButton
+                                variant={ButtonVariant.Secondary}
+                                disabled={inboxBusyId === item.id}
+                                onClick={() => void handleInboxAction(item, GuardianInboxActionKind.Snooze)}
+                              >
+                                <span>Snooze</span>
+                              </PixelButton>
+                            ) : null}
+                            {item.available_actions.includes(GuardianInboxActionKind.Dismiss) ? (
+                              <PixelButton
+                                variant={ButtonVariant.Ghost}
+                                disabled={inboxBusyId === item.id}
+                                onClick={() => void handleInboxAction(item, GuardianInboxActionKind.Dismiss)}
+                              >
+                                <span>Dismiss</span>
+                              </PixelButton>
+                            ) : null}
+                          </>
+                        ) : null}
+                        {item.source_kind === AttentionSourceKind.CoachCheckin ? (
+                          <PixelButton
+                            variant={ButtonVariant.Primary}
+                            disabled={inboxBusyId === item.id}
+                            onClick={() => void handleStartCheckinItem(item)}
+                          >
+                            <span>Start Check-In</span>
+                          </PixelButton>
+                        ) : null}
+                        {item.source_kind !== AttentionSourceKind.CoachCheckin && onDiscussInSanctum ? (
+                          <PixelButton
+                            variant={ButtonVariant.Ghost}
+                            onClick={() => onDiscussInSanctum(discussPrompt)}
+                          >
+                            <span>Discuss in Chat</span>
+                          </PixelButton>
+                        ) : null}
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </PixelFrame>
+        ) : null}
+
         <PixelFrame className="px-card">
           <h3 className="px-title">Coach Check-Ins</h3>
           <div className="px-muted">

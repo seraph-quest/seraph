@@ -1,6 +1,7 @@
 """Private Coach items parked in the existing held insight store."""
 
 import hashlib
+import hmac
 import json
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -98,12 +99,27 @@ async def settle_held(
         await db.delete(held)
     marker = await db.get(CoachJournalItem, (owner, "checkin_delivery", kind.value))
     previous = marker.document_json if marker is not None else None
+    if cockpit and previous is not None:
+        try:
+            parsed_prev = json.loads(previous)
+        except ValueError:
+            parsed_prev = None
+        if isinstance(parsed_prev, dict):
+            if parsed_prev.get("state") == "reserved":
+                inner = parsed_prev.get("previous")
+                previous = inner if isinstance(inner, str) else None
+            elif "previous" in parsed_prev:
+                parsed_prev.pop("previous", None)
+                previous = json.dumps(parsed_prev)
     receipt = uuid4().hex if cockpit else None
-    document = json.dumps({
+    payload = {
         "day": day.isoformat(),
         "state": "reserved" if cockpit else "native_display_attempted",
         "receipt": receipt,
-    })
+    }
+    if cockpit:
+        payload["previous"] = previous
+    document = json.dumps(payload)
     if marker is None:
         db.add(CoachJournalItem(
             owner_identity_id=owner, collection="checkin_delivery", item_key=kind.value,
@@ -124,6 +140,7 @@ async def finish_cockpit_claim(
     if marker is None or current.get("receipt") != claim.receipt or current.get("state") != "reserved":
         return
     if outcome is not CockpitHandoff.not_started:
+        current.pop("previous", None)
         current["state"] = outcome.value
         marker.document_json = json.dumps(current)
         marker.revision += 1
@@ -140,6 +157,45 @@ async def finish_cockpit_claim(
             id=identity, content=claim.day.isoformat(), intervention_type=HELD_TYPE,
             urgency=1, created_at=local_now,
         ))
+
+
+async def finish_cockpit_receipt(
+    db: AsyncSession,
+    owner: str,
+    *,
+    kind: CheckinKind,
+    day: date,
+    receipt: str,
+    outcome: CockpitHandoff,
+    local_now: datetime,
+) -> bool:
+    """Verify server-stored reserved claim receipt and settle or restore authoritatively."""
+    marker = await db.get(CoachJournalItem, (owner, "checkin_delivery", kind.value))
+    if marker is None:
+        return False
+    try:
+        current = json.loads(marker.document_json)
+    except ValueError:
+        return False
+    if not isinstance(current, dict):
+        return False
+    stored_receipt = str(current.get("receipt") or "")
+    if (
+        current.get("state") != "reserved"
+        or current.get("day") != day.isoformat()
+        or not stored_receipt
+        or not hmac.compare_digest(stored_receipt.encode("utf-8"), receipt.encode("utf-8"))
+    ):
+        return False
+    previous = current.get("previous")
+    claim = CockpitCheckinClaim(
+        kind=kind,
+        day=day,
+        receipt=stored_receipt,
+        previous=previous if isinstance(previous, str) else None,
+    )
+    await finish_cockpit_claim(db, owner, claim, outcome, local_now)
+    return True
 
 
 def paired_correlation(day: date, pairing_id: str) -> str:

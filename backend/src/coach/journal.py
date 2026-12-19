@@ -32,7 +32,7 @@ from src.coach.evidence import (
 from src.coach.reply_limits import ReplyLimiter
 from src.coach.opening_actions import operator_opening
 from src.coach.checkin_delivery import (
-    HELD_TYPE, CockpitCheckinClaim, CockpitHandoff, answer_exists, finish_cockpit_claim, held_id, paired_correlation, prepare_held, settle_held,
+    HELD_TYPE, CockpitCheckinClaim, CockpitHandoff, answer_exists, finish_cockpit_claim, finish_cockpit_receipt, held_id, paired_correlation, prepare_held, settle_held,
 )
 from src.coach.checkins import CheckinKind, RehearsalCandidate, checkin_answer_day, morning_principle
 from src.coach.rhythm import activity_day
@@ -655,7 +655,11 @@ class CoachJournalProvider:
             await assert_tick_fence(db)
 
     async def reserve_held_checkin(
-        self, operator: AuthenticatedOperator,
+        self,
+        operator: AuthenticatedOperator,
+        *,
+        kind: CheckinKind | None = None,
+        day: date | None = None,
     ) -> CockpitCheckinClaim | None:
         """Hand off one private cockpit reminder from the existing held store."""
         from src.observer.manager import context_manager
@@ -669,10 +673,16 @@ class CoachJournalProvider:
                 return None
             preferences = CheckinPreferences.model_validate_json(row.document_json)
             local_now = get_clock().now(_journal_zone())
-            for kind in CheckinKind:
-                plan = await prepare_held(db, owner, kind, local_now, preferences, present=True, stage=False)
-                if plan.eligible and plan.day is not None and context_manager.held_presence_available():
-                    return await settle_held(db, owner, kind, plan.day, cockpit=True)
+            kinds = (kind,) if kind is not None else tuple(CheckinKind)
+            for candidate_kind in kinds:
+                plan = await prepare_held(db, owner, candidate_kind, local_now, preferences, present=True, stage=False)
+                if (
+                    plan.eligible
+                    and plan.day is not None
+                    and (day is None or plan.day == day)
+                    and context_manager.held_presence_available()
+                ):
+                    return await settle_held(db, owner, candidate_kind, plan.day, cockpit=True)
             return None
 
     async def finish_cockpit_checkin(
@@ -680,6 +690,26 @@ class CoachJournalProvider:
     ) -> None:
         async with self._operator_transaction(operator) as (db, owner):
             await finish_cockpit_claim(db, owner, claim, outcome, get_clock().now(_journal_zone()))
+
+    async def finish_cockpit_checkin_receipt(
+        self,
+        operator: AuthenticatedOperator,
+        *,
+        kind: CheckinKind,
+        day: date,
+        receipt: str,
+        outcome: CockpitHandoff,
+    ) -> bool:
+        async with self._operator_transaction(operator) as (db, owner):
+            return await finish_cockpit_receipt(
+                db,
+                owner,
+                kind=kind,
+                day=day,
+                receipt=receipt,
+                outcome=outcome,
+                local_now=get_clock().now(_journal_zone()),
+            )
 
     async def offer_native_checkin(
         self, operator: AuthenticatedOperator, *, device_id: str, pairing_id: str,

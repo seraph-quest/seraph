@@ -9,13 +9,18 @@ use seraph_core::config::{
 };
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 use seraph_core::edge::EdgeMcpBridgeHandle;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+use seraph_core::edge_worker::{EdgeWorkerConfig, EdgeWorkerHandle, NotificationDisplayFn, spawn_edge_worker};
 use seraph_core::edge::resolve_desktop_request_origin;
 use seraph_core::mobile_pairing::{MobilePairing, parse_mobile_pairing_json};
+use seraph_core::offline_drafts::{OfflineDraftStore, generate_draft_key};
 use seraph_core::voice_ws::{
     VoiceAuthMode, VoiceClientFrame, VoiceWireEvent, VoiceWsEndpoint, VoiceWsManager,
     VoiceWsManagerEvent, VoiceWsSessionConfig,
 };
 use seraph_protocol::edge::PairedEdgeCredentials;
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+use seraph_protocol::plugins::{McpLocation, McpTransport, SeraphPluginsConfig};
 use tauri::{AppHandle, Emitter};
 use tokio::sync::{RwLock, mpsc};
 
@@ -26,6 +31,7 @@ pub struct DesktopStatusPayload {
     pub whisperkit_available: bool,
     pub apple_speech_available: bool,
     pub edge_paired: bool,
+    pub edge_daemon_enabled: bool,
     pub edge_daemon_running: bool,
     pub mcp_bridge_running: bool,
     pub backend_origin: String,
@@ -150,6 +156,16 @@ pub fn code_to_stt_mode(code: u8) -> SttMode {
     }
 }
 
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+pub struct PendingCapture {
+    pub capture_token: String,
+    pub app_name: String,
+    pub window_title: String,
+    pub png_bytes: Vec<u8>,
+    pub origin: String,
+    pub auth_generation: u64,
+}
+
 pub struct AppState {
     pub config_dir: PathBuf,
     pub config: RwLock<DesktopConfig>,
@@ -163,10 +179,16 @@ pub struct AppState {
     pub speak_enabled: AtomicBool,
     pub stt_mode_code: AtomicU8,
     pub last_hud_pop_ms: RwLock<Option<f64>>,
-    pub edge_daemon_running: AtomicBool,
+    pub edge_daemon_running: Arc<AtomicBool>,
     pub mcp_bridge_running: AtomicBool,
+    pub voice_ws_connected: AtomicBool,
+    pub offline_drafts_lock: std::sync::Mutex<()>,
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     pub mcp_bridge_task: tokio::sync::Mutex<Option<EdgeMcpBridgeHandle>>,
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    pub edge_worker_task: tokio::sync::Mutex<Option<EdgeWorkerHandle>>,
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    pub pending_capture: std::sync::Mutex<Option<PendingCapture>>,
     pub voice_ws: tokio::sync::Mutex<Option<VoiceWsManager>>,
     pub http: reqwest::Client,
 }
@@ -344,10 +366,16 @@ impl AppState {
             speak_enabled: AtomicBool::new(auto_speak),
             stt_mode_code: AtomicU8::new(stt_code),
             last_hud_pop_ms: RwLock::new(None),
-            edge_daemon_running: AtomicBool::new(false),
+            edge_daemon_running: Arc::new(AtomicBool::new(false)),
             mcp_bridge_running: AtomicBool::new(false),
+            voice_ws_connected: AtomicBool::new(false),
+            offline_drafts_lock: std::sync::Mutex::new(()),
             #[cfg(not(any(target_os = "ios", target_os = "android")))]
             mcp_bridge_task: tokio::sync::Mutex::new(None),
+            #[cfg(not(any(target_os = "ios", target_os = "android")))]
+            edge_worker_task: tokio::sync::Mutex::new(None),
+            #[cfg(not(any(target_os = "ios", target_os = "android")))]
+            pending_capture: std::sync::Mutex::new(None),
             voice_ws: tokio::sync::Mutex::new(None),
             http,
         }
@@ -359,6 +387,28 @@ impl AppState {
 
     pub fn vocabulary_path(&self) -> PathBuf {
         self.config_dir.join("vocabulary.json")
+    }
+
+    pub fn offline_drafts_path(&self) -> PathBuf {
+        self.config_dir.join("offline_drafts.enc.json")
+    }
+
+    pub fn open_offline_draft_store(&self) -> Result<OfflineDraftStore, String> {
+        use base64::Engine;
+        use base64::engine::general_purpose::STANDARD as BASE64;
+
+        let path = self.offline_drafts_path();
+        let store_exists = path.is_file();
+        let key = load_or_create_draft_key(
+            &self.config_dir,
+            store_exists,
+            |bytes| BASE64.encode(bytes),
+            |raw| {
+                let decoded = BASE64.decode(raw.trim().as_bytes()).ok()?;
+                decoded.try_into().ok()
+            },
+        )?;
+        Ok(OfflineDraftStore::new(path, key))
     }
 
     pub async fn effective_backend_origin(&self) -> String {
@@ -383,6 +433,217 @@ impl AppState {
             });
         }
         Ok(VoiceAuthMode::LoopbackLocal { origin: req_origin })
+    }
+}
+
+fn load_or_create_draft_key<FE, FD>(
+    config_dir: &Path,
+    store_exists: bool,
+    encode: FE,
+    decode: FD,
+) -> Result<[u8; 32], String>
+where
+    FE: Fn(&[u8; 32]) -> String,
+    FD: Fn(&str) -> Option<[u8; 32]>,
+{
+    #[cfg(target_os = "macos")]
+    {
+        let _ = config_dir;
+        const ACCOUNT: &str = "offline_drafts_key_v1";
+        if let Some(raw) = crate::platform_macos::load_keychain_account(ACCOUNT) {
+            return decode(&raw).ok_or_else(|| "offline_drafts_key_invalid".to_string());
+        }
+        if store_exists {
+            return Err("offline_drafts_key_missing".to_string());
+        }
+        let key = generate_draft_key()?;
+        let encoded = encode(&key);
+        if !crate::platform_macos::save_keychain_account(ACCOUNT, &encoded) {
+            return Err("offline_drafts_key_store_failed".to_string());
+        }
+        Ok(key)
+    }
+    #[cfg(target_os = "ios")]
+    {
+        let _ = config_dir;
+        const ACCOUNT: &str = "offline_drafts_key_v1";
+        if let Some(raw) = crate::platform_ios::load_keychain_account(ACCOUNT) {
+            return decode(&raw).ok_or_else(|| "offline_drafts_key_invalid".to_string());
+        }
+        if store_exists {
+            return Err("offline_drafts_key_missing".to_string());
+        }
+        let key = generate_draft_key()?;
+        let encoded = encode(&key);
+        if !crate::platform_ios::save_keychain_account(ACCOUNT, &encoded) {
+            return Err("offline_drafts_key_store_failed".to_string());
+        }
+        Ok(key)
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "ios")))]
+    {
+        let path = config_dir.join("offline-drafts.key");
+        if path.is_file() {
+            let raw = std::fs::read_to_string(&path)
+                .map_err(|_| "offline_drafts_key_read_failed".to_string())?;
+            return decode(&raw).ok_or_else(|| "offline_drafts_key_invalid".to_string());
+        }
+        if store_exists {
+            return Err("offline_drafts_key_missing".to_string());
+        }
+        let key = generate_draft_key()?;
+        let encoded = encode(&key);
+        seraph_core::config::write_atomic_private(&path, encoded.as_bytes())
+            .map_err(|_| "offline_drafts_key_store_failed".to_string())?;
+        Ok(key)
+    }
+}
+
+fn format_voice_socket_error(raw: &str, is_mobile: bool) -> String {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("401")
+        || lower.contains("403")
+        || lower.contains("unauthorized")
+        || lower.contains("forbidden")
+    {
+        return if is_mobile {
+            "Tailscale pairing expired or rejected — open Armory and paste a fresh pairing code."
+                .to_string()
+        } else {
+            "Sign in required — click Open Armory and enter your Operator Password.".to_string()
+        };
+    }
+    if lower.contains("502") || lower.contains("bad gateway") {
+        return "Seraph backend is temporarily unreachable (502) — open Console to retry."
+            .to_string();
+    }
+    if lower.contains("503") || lower.contains("service unavailable") {
+        return "Seraph backend is temporarily unavailable (503) — open Console to retry."
+            .to_string();
+    }
+    if lower.contains("504") || lower.contains("gateway timeout") {
+        return "Seraph backend timed out (504) — open Console to retry.".to_string();
+    }
+    if lower.contains("connection refused") {
+        return "Could not reach Seraph backend (connection refused) — open Console to check connection."
+            .to_string();
+    }
+    if lower.contains("timed out") || lower.contains("timeout") {
+        return "Connection to Seraph backend timed out — open Console to retry.".to_string();
+    }
+    "Voice connection lost — open Console to retry.".to_string()
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+pub(crate) fn has_enabled_edge_mcp_server(plugins_yaml: &Path) -> bool {
+    let Ok(raw) = std::fs::read_to_string(plugins_yaml) else {
+        return false;
+    };
+    let Ok(cfg) = SeraphPluginsConfig::from_yaml_str(&raw) else {
+        return false;
+    };
+    cfg.mcp_servers.values().any(|entry| {
+        entry.enabled
+            && entry.location == McpLocation::Edge
+            && entry.transport == McpTransport::Stdio
+    })
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+async fn stop_edge_mcp_bridge(state: &Arc<AppState>) {
+    let bridge = state.mcp_bridge_task.lock().await.take();
+    if let Some(handle) = bridge {
+        handle.stop().await;
+    }
+    state.mcp_bridge_running.store(false, Ordering::Release);
+}
+
+pub async fn stop_edge_worker(state: &Arc<AppState>) {
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    {
+        let worker = state.edge_worker_task.lock().await.take();
+        if let Some(handle) = worker {
+            handle.stop().await;
+        }
+        state.edge_daemon_running.store(false, Ordering::Release);
+    }
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    {
+        let _ = state;
+    }
+}
+
+pub async fn reconcile_edge_worker(state: &Arc<AppState>) {
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    {
+        stop_edge_worker(state).await;
+        let cfg = state.config.read().await.clone();
+        let creds = state.credentials.read().await.clone();
+
+        if !cfg.edge_daemon_enabled {
+            stop_edge_mcp_bridge(state).await;
+            return;
+        }
+
+        if let Some(creds) = creds {
+            let display_fn: NotificationDisplayFn = {
+                #[cfg(target_os = "macos")]
+                {
+                    Arc::new(|id, title, body, deep_link| {
+                        tokio::task::block_in_place(|| {
+                            crate::platform_macos::show_native_notification(id, title, body, deep_link)
+                        })
+                    })
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    Arc::new(|_id, title, body, _deep_link| {
+                        seraph_core::edge::show_edge_notification(title, body)
+                    })
+                }
+            };
+            let handle = spawn_edge_worker(
+                EdgeWorkerConfig {
+                    origin: cfg.backend_origin.clone(),
+                    worker_id: "seraph-desktop".to_string(),
+                    creds,
+                    poll_interval: Duration::from_secs(15),
+                },
+                Arc::clone(&state.edge_daemon_running),
+                display_fn,
+            );
+            *state.edge_worker_task.lock().await = Some(handle);
+        }
+
+        let plugins_yaml = state.config_dir.join("seraph.plugins.yaml");
+        if has_enabled_edge_mcp_server(&plugins_yaml) {
+            let needs_spawn = state.mcp_bridge_task.lock().await.is_none();
+            if needs_spawn {
+                let token_path = state.config_dir.join("edge-mcp-bridge.token");
+                match seraph_core::edge::spawn_edge_mcp_bridge(
+                    cfg.edge_mcp_bridge_port,
+                    plugins_yaml,
+                    token_path,
+                )
+                .await
+                {
+                    Ok(handle) => {
+                        *state.mcp_bridge_task.lock().await = Some(handle);
+                        state.mcp_bridge_running.store(true, Ordering::Release);
+                    }
+                    Err(err) => {
+                        tracing::warn!("failed starting edge mcp-bridge: {err}");
+                        state.mcp_bridge_running.store(false, Ordering::Release);
+                    }
+                }
+            }
+        } else {
+            stop_edge_mcp_bridge(state).await;
+        }
+    }
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    {
+        let _ = state;
     }
 }
 
@@ -425,13 +686,16 @@ pub async fn start_voice_ws_manager(
     tokio::spawn(async move {
         while let Some(event) = ev_rx.recv().await {
             match event {
-                VoiceWsManagerEvent::Connected => {}
+                VoiceWsManagerEvent::Connected => {
+                    state_pump.voice_ws_connected.store(true, Ordering::Release);
+                }
                 VoiceWsManagerEvent::Disconnected {
                     message,
                     auth_rejected,
                     had_active_or_pending_turn,
                     auth_tag,
                 } => {
+                    state_pump.voice_ws_connected.store(false, Ordering::Release);
                     if auth_rejected {
                         let is_current = state_pump.auth_generation.load(Ordering::Acquire) == auth_tag;
                         if !is_current {
@@ -473,10 +737,11 @@ pub async fn start_voice_ws_manager(
                             );
                         }
                     } else if had_active_or_pending_turn {
+                        let is_mobile = state_pump.mobile_pairing.read().await.is_some();
                         let _ = app_pump.emit(
                             "seraph://voice-error",
                             VoiceErrorPayload {
-                                message: format!("Voice socket failed: {message}"),
+                                message: format_voice_socket_error(&message, is_mobile),
                             },
                         );
                         let _ = app_pump.emit(
@@ -720,6 +985,7 @@ pub async fn reconnect_voice_ws(state: &Arc<AppState>) {
 }
 
 pub async fn shutdown_voice_ws(state: &Arc<AppState>) {
+    state.voice_ws_connected.store(false, Ordering::Release);
     let manager = state.voice_ws.lock().await.take();
     if let Some(manager) = manager {
         manager.shutdown().await;
@@ -732,6 +998,75 @@ pub async fn barge_in_active_voice_turn(state: &Arc<AppState>) {
     }
 }
 
+fn apply_voice_frame_defaults(cfg: &DesktopConfig, frame: &mut VoiceClientFrame) {
+    let configured_lang = if cfg.voice_language == "auto" {
+        None
+    } else {
+        Some(cfg.voice_language.clone())
+    };
+    let configured_speed = if cfg.tts_speed.is_finite() {
+        cfg.tts_speed.clamp(0.5, 2.0)
+    } else {
+        1.0
+    };
+    match frame {
+        VoiceClientFrame::Turn {
+            voice,
+            speed,
+            language,
+            ..
+        } => {
+            if voice.is_none() {
+                *voice = Some(cfg.tts_voice.clone());
+            }
+            *speed = configured_speed;
+            if language.is_none() {
+                *language = configured_lang;
+            }
+        }
+        VoiceClientFrame::Audio {
+            voice,
+            speed,
+            language,
+            ..
+        } => {
+            if voice.is_none() {
+                *voice = Some(cfg.tts_voice.clone());
+            }
+            *speed = configured_speed;
+            if language.is_none() {
+                *language = configured_lang;
+            }
+        }
+        VoiceClientFrame::BargeIn { .. } | VoiceClientFrame::Ping => {}
+    }
+}
+
+pub async fn send_voice_frame_confirmed(
+    app: &AppHandle,
+    state: &Arc<AppState>,
+    mut frame: VoiceClientFrame,
+    play_audio: fn(&[u8]),
+) -> Result<(), String> {
+    let cfg = state.config.read().await.clone();
+    apply_voice_frame_defaults(&cfg, &mut frame);
+    start_voice_ws_manager(app.clone(), Arc::clone(state), play_audio).await;
+    let manager = state
+        .voice_ws
+        .lock()
+        .await
+        .clone()
+        .ok_or_else(|| "voice_socket_offline".to_string())?;
+    manager.send_turn_confirmed(frame).await?;
+    let _ = app.emit(
+        "seraph://voice-state",
+        StateEventPayload {
+            state: "thinking".to_string(),
+        },
+    );
+    Ok(())
+}
+
 pub fn dispatch_voice_frame(
     app: AppHandle,
     state: Arc<AppState>,
@@ -740,47 +1075,7 @@ pub fn dispatch_voice_frame(
 ) {
     tauri::async_runtime::spawn(async move {
         let cfg = state.config.read().await.clone();
-        let configured_lang = if cfg.voice_language == "auto" {
-            None
-        } else {
-            Some(cfg.voice_language.clone())
-        };
-        let configured_speed = if cfg.tts_speed.is_finite() {
-            cfg.tts_speed.clamp(0.5, 2.0)
-        } else {
-            1.0
-        };
-        match &mut frame {
-            VoiceClientFrame::Turn {
-                voice,
-                speed,
-                language,
-                ..
-            } => {
-                if voice.is_none() {
-                    *voice = Some(cfg.tts_voice.clone());
-                }
-                *speed = configured_speed;
-                if language.is_none() {
-                    *language = configured_lang.clone();
-                }
-            }
-            VoiceClientFrame::Audio {
-                voice,
-                speed,
-                language,
-                ..
-            } => {
-                if voice.is_none() {
-                    *voice = Some(cfg.tts_voice.clone());
-                }
-                *speed = configured_speed;
-                if language.is_none() {
-                    *language = configured_lang.clone();
-                }
-            }
-            VoiceClientFrame::BargeIn { .. } | VoiceClientFrame::Ping => {}
-        }
+        apply_voice_frame_defaults(&cfg, &mut frame);
 
         let _ = app.emit(
             "seraph://voice-state",
@@ -794,4 +1089,50 @@ pub fn dispatch_voice_frame(
             manager.send_turn(frame);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_voice_socket_error_maps_transport_and_auth_statuses() {
+        assert!(format_voice_socket_error("websocket error: HTTP error: 502 Bad Gateway", false).contains("502"));
+        assert!(format_voice_socket_error("websocket error: HTTP error: 503 Service Unavailable", false).contains("503"));
+        assert!(format_voice_socket_error("websocket error: HTTP error: 504 Gateway Timeout", false).contains("504"));
+        assert!(format_voice_socket_error("HTTP error: 403 Forbidden", false).contains("Open Armory"));
+        assert!(format_voice_socket_error("HTTP error: 401 Unauthorized", true).contains("Tailscale pairing"));
+        assert!(format_voice_socket_error("Connection refused (os error 61)", false).contains("connection refused"));
+        assert!(format_voice_socket_error("request timed out", false).contains("timed out"));
+        assert_eq!(
+            format_voice_socket_error("broken pipe", false),
+            "Voice connection lost — open Console to retry."
+        );
+    }
+
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    #[test]
+    fn has_enabled_edge_mcp_server_detects_enabled_stdio_edge_only() {
+        let dir = std::env::temp_dir().join(format!("seraph-edge-yaml-test-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("seraph.plugins.yaml");
+
+        assert!(!has_enabled_edge_mcp_server(&path));
+
+        std::fs::write(
+            &path,
+            "version: 1\nmcp_servers:\n  remote_core:\n    enabled: true\n    transport: streamable-http\n    location: core\n    url: https://example.com/mcp\n  disabled_edge:\n    enabled: false\n    transport: stdio\n    location: edge\n    command: echo\n",
+        )
+        .unwrap();
+        assert!(!has_enabled_edge_mcp_server(&path));
+
+        std::fs::write(
+            &path,
+            "version: 1\nmcp_servers:\n  active_edge:\n    enabled: true\n    transport: stdio\n    location: edge\n    command: echo\n",
+        )
+        .unwrap();
+        assert!(has_enabled_edge_mcp_server(&path));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

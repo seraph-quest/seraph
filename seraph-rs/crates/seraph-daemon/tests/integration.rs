@@ -89,7 +89,13 @@ async fn spawn_mock_backend() -> (String, Arc<MockState>) {
                         headers,
                         body,
                     ));
-                    Json(json!({"ok": true}))
+                    let body = match action.as_str() {
+                        "display-attempted" => json!({"display_attempted": true}),
+                        "ack" => json!({"acked": true}),
+                        "fail" => json!({"failed": true}),
+                        _ => json!({"ok": false}),
+                    };
+                    Json(body)
                 },
             ),
         )
@@ -153,10 +159,12 @@ async fn edge_client_sends_paired_headers_enforces_blocklist_cooldown_and_receip
     // 6. Notification poll + ack carries X-Seraph-Daemon-Id + paired headers
     let item = client.poll_next_notification().await.unwrap().unwrap();
     assert_eq!(item.id, "notif-1");
-    client
-        .post_notification_receipt(&item.id, "ack", item.fencing_token, None)
-        .await
-        .unwrap();
+    assert!(
+        client
+            .post_notification_receipt(&item.id, "ack", item.fencing_token, None)
+            .await
+            .unwrap()
+    );
 
     let calls = state.calls.lock().unwrap();
     let (_, ctx_headers, _) = calls.iter().find(|(tag, _, _)| tag == "context").unwrap();

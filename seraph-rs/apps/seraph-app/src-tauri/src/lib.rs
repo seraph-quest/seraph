@@ -8,7 +8,10 @@ use std::sync::Arc;
 #[cfg(target_os = "macos")]
 use tauri::Manager;
 
-use crate::state::{AppState, barge_in_active_voice_turn, shutdown_voice_ws, start_voice_ws_manager};
+use crate::state::{
+    AppState, barge_in_active_voice_turn, reconcile_edge_worker, shutdown_voice_ws,
+    start_voice_ws_manager, stop_edge_worker,
+};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -48,9 +51,12 @@ pub fn run() {
 
             tauri::async_runtime::block_on(start_voice_ws_manager(
                 handle,
-                ws_state,
+                Arc::clone(&ws_state),
                 commands::play_native_audio,
             ));
+            #[cfg(target_os = "macos")]
+            platform_macos::install_notification_delegate();
+            tauri::async_runtime::block_on(reconcile_edge_worker(&ws_state));
 
             Ok(())
         })
@@ -105,6 +111,13 @@ pub fn run() {
             commands::schedule_local_reminder,
             commands::trigger_action_button_voice,
             commands::backend_proxy_request,
+            commands::capture_region_preview,
+            commands::confirm_capture_upload,
+            commands::discard_capture_preview,
+            commands::list_offline_drafts,
+            commands::enqueue_offline_draft,
+            commands::replay_offline_draft,
+            commands::discard_offline_draft,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Seraph app")
@@ -120,6 +133,7 @@ pub fn run() {
                 let shutdown_state = Arc::clone(&exit_state);
                 tauri::async_runtime::block_on(async move {
                     barge_in_active_voice_turn(&shutdown_state).await;
+                    stop_edge_worker(&shutdown_state).await;
                     shutdown_voice_ws(&shutdown_state).await;
                     #[cfg(not(any(target_os = "ios", target_os = "android")))]
                     {

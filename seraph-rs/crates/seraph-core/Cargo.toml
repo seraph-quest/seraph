@@ -13,6 +13,7 @@ base64.workspace = true
 chrono.workspace = true
 futures-util = "0.3"
 reqwest.workspace = true
+ring.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 seraph-daemon = { path = "../seraph-daemon", optional = true }

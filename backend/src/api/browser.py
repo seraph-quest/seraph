@@ -624,3 +624,109 @@ async def browser_computer_use_control_action(
     http_request: Request,
 ):
     return await control_browser_session(request.session_id, request, http_request)
+
+
+# ─── Dedicated operator-owned Chrome profile (#1316) ────────────────────────
+
+
+class DedicatedProfileConfigureRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    profile_slug: str = Field(min_length=1, max_length=48)
+    allowed_origins: list[str] = Field(default_factory=list, max_length=16)
+    acknowledge_dedicated_only: bool
+    profile_path_hint: str | None = Field(default=None, max_length=512)
+    expected_revision: int | None = Field(default=None, ge=1)
+
+
+class DedicatedProfileRevisionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    expected_revision: int = Field(ge=1)
+
+
+def _call_dedicated_profile(fn):
+    from src.browser.dedicated_profile import DedicatedProfileError
+
+    try:
+        return fn()
+    except DedicatedProfileError as exc:
+        raise HTTPException(exc.status_code, detail={"code": exc.code}) from None
+
+
+@router.get("/browser/dedicated-profile")
+async def get_dedicated_browser_profile(request: Request):
+    from src.browser.dedicated_profile import dedicated_browser_profile_service
+
+    owner = _interaction_owner(request)
+    return _call_dedicated_profile(
+        lambda: dedicated_browser_profile_service.inspect(owner.principal_id, owner.session_id)
+    )
+
+
+@router.post("/browser/dedicated-profile/configure")
+async def configure_dedicated_browser_profile(request: Request, body: DedicatedProfileConfigureRequest):
+    from src.browser.dedicated_profile import dedicated_browser_profile_service
+
+    owner = _interaction_owner(request)
+    return _call_dedicated_profile(
+        lambda: dedicated_browser_profile_service.configure(
+            owner.principal_id,
+            owner.session_id,
+            profile_slug=body.profile_slug,
+            allowed_origins=body.allowed_origins,
+            acknowledge_dedicated_only=body.acknowledge_dedicated_only,
+            profile_path_hint=body.profile_path_hint,
+            expected_revision=body.expected_revision,
+        )
+    )
+
+
+@router.post("/browser/dedicated-profile/session/open")
+async def open_dedicated_browser_profile_session(request: Request):
+    from src.browser.dedicated_profile import dedicated_browser_profile_service
+
+    owner = _interaction_owner(request)
+    return _call_dedicated_profile(
+        lambda: dedicated_browser_profile_service.open_session(owner.principal_id, owner.session_id)
+    )
+
+
+@router.post("/browser/dedicated-profile/kill-switch")
+async def kill_switch_dedicated_browser_profile(request: Request, body: DedicatedProfileRevisionRequest):
+    from src.browser.dedicated_profile import dedicated_browser_profile_service
+
+    owner = _interaction_owner(request)
+    return _call_dedicated_profile(
+        lambda: dedicated_browser_profile_service.activate_kill_switch(
+            owner.principal_id,
+            owner.session_id,
+            expected_revision=body.expected_revision,
+        )
+    )
+
+
+@router.post("/browser/dedicated-profile/reset-kill-switch")
+async def reset_kill_switch_dedicated_browser_profile(request: Request, body: DedicatedProfileRevisionRequest):
+    from src.browser.dedicated_profile import dedicated_browser_profile_service
+
+    owner = _interaction_owner(request)
+    return _call_dedicated_profile(
+        lambda: dedicated_browser_profile_service.reset_kill_switch(
+            owner.principal_id,
+            owner.session_id,
+            expected_revision=body.expected_revision,
+        )
+    )
+
+
+@router.post("/browser/dedicated-profile/revoke")
+async def revoke_dedicated_browser_profile(request: Request, body: DedicatedProfileRevisionRequest):
+    from src.browser.dedicated_profile import dedicated_browser_profile_service
+
+    owner = _interaction_owner(request)
+    return _call_dedicated_profile(
+        lambda: dedicated_browser_profile_service.revoke(
+            owner.principal_id,
+            owner.session_id,
+            expected_revision=body.expected_revision,
+        )
+    )

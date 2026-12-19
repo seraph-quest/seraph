@@ -28,6 +28,10 @@ export {
   type SetupWizardModalProps,
 } from "./components/SetupWizardModal";
 export {
+  DedicatedBrowserProfileCard,
+  type DedicatedBrowserProfileCardProps,
+} from "./components/DedicatedBrowserProfileCard";
+export {
   encodeQrMatrix,
   encodePairingUrl,
   decodePairingUrlBase64,

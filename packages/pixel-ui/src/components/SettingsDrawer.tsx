@@ -14,6 +14,7 @@ import {
 import { isMobilePairingActive, type SeraphHostBridge } from "../runtime/hostBridge";
 import { PixelBadge, PixelButton, PixelFrame, PixelIcon, PixelTabs } from "./primitives";
 import { CheckupPanel } from "./CheckupPanel";
+import { DedicatedBrowserProfileCard } from "./DedicatedBrowserProfileCard";
 
 export interface SettingsDrawerProps {
   bridge: SeraphHostBridge;
@@ -94,7 +95,12 @@ export function SettingsDrawer({
   onOpenArmory,
 }: SettingsDrawerProps) {
   const activeTab = normalizeSettingsDrawerTab(section);
-  const [mobileLocked, setMobileLocked] = useState(false);
+  const [mobileLocked, setMobileLocked] = useState<boolean | null>(() =>
+    bridge.getMobilePairingStatus ? null : false,
+  );
+  useEffect(() => {
+    setMobileLocked(bridge.getMobilePairingStatus ? null : false);
+  }, [bridge]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
@@ -364,6 +370,7 @@ export function SettingsDrawer({
   useEffect(() => {
     if (!open) {
       loadSeqRef.current += 1;
+      setMobileLocked(bridge.getMobilePairingStatus ? null : false);
       return;
     }
     setStatusMessage(null);
@@ -371,7 +378,7 @@ export function SettingsDrawer({
     return () => {
       loadSeqRef.current += 1;
     };
-  }, [open, activeTab, loadTab]);
+  }, [open, activeTab, loadTab, bridge]);
 
   useEffect(() => {
     if (!open) return;
@@ -534,7 +541,7 @@ export function SettingsDrawer({
             <div className="px-row-gap">
               <PixelButton
                 variant={ButtonVariant.Ghost}
-                disabled={mobileLocked || loading}
+                disabled={mobileLocked !== false || loading}
                 onClick={() => void loadTab(activeTab)}
               >
                 <PixelIcon name={PixelIconName.Refresh} />
@@ -562,7 +569,11 @@ export function SettingsDrawer({
             </PixelFrame>
           ) : null}
 
-          {mobileLocked ? (
+          {mobileLocked === null ? (
+            <div className="px-muted" data-testid="settings-checking-device">
+              Checking device access…
+            </div>
+          ) : mobileLocked === true ? (
             <PixelFrame className="px-editor-card" data-testid="settings-mobile-lockout">
               <div className="px-muted">
                 Admin settings, audit logs, grants, and device revocation are restricted to desktop/web while mobile pairing is active.
@@ -773,6 +784,7 @@ export function SettingsDrawer({
                   ))}
                 </ul>
               )}
+              <DedicatedBrowserProfileCard bridge={bridge} mobileLocked={mobileLocked} />
             </>
           ) : activeTab === SettingsSection.Audit ? (
             <>

@@ -86,6 +86,9 @@ _JOB = r"/api/capabilities/browser-interactions/jobs/[^/]+"
 EXEMPT_ROUTES = (
     ("GET", r"/api/browser/downloads/[^/]+"),
     ("DELETE", r"/api/browser/downloads/[^/]+"),
+    ("GET", r"/api/browser/dedicated-profile"),
+    ("POST", r"/api/browser/dedicated-profile/kill-switch"),
+    ("POST", r"/api/browser/dedicated-profile/revoke"),
     ("GET", r"/api/capabilities/browser-interactions/jobs/cleanup-candidates"),
     ("POST", _JOB + "/cleanup"),
     ("POST", _JOB + "/close"),

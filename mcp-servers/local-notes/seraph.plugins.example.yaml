@@ -1,0 +1,14 @@
+# Optional Local Notes / Obsidian MCP Server (disabled by default)
+# Merge into `seraph.plugins.yaml` and set `SERAPH_NOTES_ROOT` to your vault path.
+version: 1
+mcp_servers:
+  local_notes:
+    enabled: false
+    location: edge
+    transport: stdio
+    command: python3
+    args:
+      - mcp-servers/local-notes/server.py
+    env:
+      SERAPH_NOTES_ROOT: ""
+    description: "Optional local Markdown/Obsidian vault MCP (approval-gated append)."

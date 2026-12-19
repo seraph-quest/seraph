@@ -761,3 +761,29 @@ export interface PairedDeviceItem {
   state: string;
   detail?: string;
 }
+
+// ─── P5: Dedicated Operator-Owned Browser Profile (#1316) ──────────────────
+
+export enum DedicatedBrowserProfileState {
+  Disabled = "disabled",
+  Ready = "ready",
+  Active = "active",
+  Revoked = "revoked",
+}
+
+export interface DedicatedBrowserProfileSummary {
+  configured: boolean;
+  profile_slug: string | null;
+  profile_dir: string | null;
+  state: DedicatedBrowserProfileState;
+  revision: number;
+  allowed_origins: string[];
+  kill_switch_active: boolean;
+  active_session_id: string | null;
+  unclosed_session_id?: string | null;
+  cookie_import_blocked: boolean;
+  exact_approval_required_actions: string[];
+  created_at: string | null;
+  updated_at: string | null;
+  revoked_at: string | null;
+}

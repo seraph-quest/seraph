@@ -1,15 +1,21 @@
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { isMobilePairingActive, type SeraphHostBridge } from "../runtime/hostBridge";
 import {
   BadgeTone,
   ButtonVariant,
+  DreamingSuggestionAction,
+  DreamingSuggestionDisposition,
   FrameVariant,
   PixelIconName,
   type CoachJournalItem,
+  type DreamingCapabilitySuggestion,
+  type DreamingStatusSnapshot,
   type EndOfDayReportItem,
   type FactProposalItem,
+  type MemoryAuditReceiptItem,
   type MemoryProviderSummaryItem,
   type MemoryRecordItem,
+  type TaskMemoryProposalItem,
   type UserProfileSnapshot,
 } from "../types";
 import {
@@ -38,6 +44,17 @@ function normalizeProviderTone(state?: string): BadgeTone {
   }
 }
 
+function normalizeDispositionTone(disposition: DreamingSuggestionDisposition | string): BadgeTone {
+  switch (disposition) {
+    case DreamingSuggestionDisposition.Drafted:
+      return BadgeTone.Ready;
+    case DreamingSuggestionDisposition.Dismissed:
+      return BadgeTone.Off;
+    default:
+      return BadgeTone.NeedsYou;
+  }
+}
+
 export function CodexView({ bridge }: CodexViewProps) {
   const [query, setQuery] = useState("");
   const [profile, setProfile] = useState<UserProfileSnapshot | null>(null);
@@ -46,27 +63,69 @@ export function CodexView({ bridge }: CodexViewProps) {
   const [journal, setJournal] = useState<CoachJournalItem[]>([]);
   const [providers, setProviders] = useState<MemoryProviderSummaryItem[]>([]);
   const [reports, setReports] = useState<EndOfDayReportItem[]>([]);
+  const [dreaming, setDreaming] = useState<DreamingStatusSnapshot | null>(null);
+  const [dreamingBusy, setDreamingBusy] = useState(false);
+  const [dreamingMessage, setDreamingMessage] = useState<string | null>(null);
+  const [suggestionBusyDigest, setSuggestionBusyDigest] = useState<string | null>(null);
+  const [taskProposals, setTaskProposals] = useState<TaskMemoryProposalItem[]>([]);
+  const [memoryActionBusyId, setMemoryActionBusyId] = useState<string | null>(null);
+  const [memoryActionMessage, setMemoryActionMessage] = useState<string | null>(null);
+  const [correctingId, setCorrectingId] = useState<string | null>(null);
+  const [correctionDraft, setCorrectionDraft] = useState("");
+  const [correctionLoadingId, setCorrectionLoadingId] = useState<string | null>(null);
+  const [auditOpenId, setAuditOpenId] = useState<string | null>(null);
+  const [auditLoadingId, setAuditLoadingId] = useState<string | null>(null);
+  const [auditByMemoryId, setAuditByMemoryId] = useState<Record<string, MemoryAuditReceiptItem[]>>({});
+  const [auditErrorByMemoryId, setAuditErrorByMemoryId] = useState<Record<string, string>>({});
   const [reportsRestricted, setReportsRestricted] = useState(false);
   const [selectedReport, setSelectedReport] = useState<EndOfDayReportItem | null>(null);
-  const [mobileScopeNote, setMobileScopeNote] = useState<string | null>(null);
+  const [mobilePaired, setMobilePaired] = useState<boolean>(() => Boolean(bridge.getMobilePairingStatus));
+  const [mobileScopeNote, setMobileScopeNote] = useState<string | null>(() =>
+    bridge.getMobilePairingStatus
+      ? "Full profile (soul.md), canonical memory search, dreaming controls, and plugin status are available on desktop/web; Coach journal is active on paired mobile."
+      : null,
+  );
   const [error, setError] = useState<string | null>(null);
+  const loadGenRef = useRef(0);
 
   const loadCodex = useCallback(
     async (searchQuery: string) => {
+      const gen = ++loadGenRef.current;
       setError(null);
       setReportsRestricted(false);
-      const mobilePaired = await isMobilePairingActive(bridge);
+      const paired = await isMobilePairingActive(bridge);
+      if (gen !== loadGenRef.current) return;
+      setMobilePaired(paired);
 
-      if (mobilePaired) {
+      if (paired) {
+        setProfile(null);
+        setRecords([]);
+        setProposals([]);
+        setProviders([]);
+        setReports([]);
+        setSelectedReport(null);
+        setDreaming(null);
+        setDreamingMessage(null);
+        setMemoryActionMessage(null);
+        setTaskProposals([]);
+        setAuditOpenId(null);
+        setAuditLoadingId(null);
+        setAuditByMemoryId({});
+        setAuditErrorByMemoryId({});
+        setCorrectingId(null);
+        setCorrectionDraft("");
         setMobileScopeNote(
-          "Full profile (soul.md), canonical memory search, and plugin status are available on desktop/web; Coach journal is active on paired mobile.",
+          "Full profile (soul.md), canonical memory search, dreaming controls, and plugin status are available on desktop/web; Coach journal is active on paired mobile.",
         );
         const [journalRes] = await Promise.allSettled([
           bridge.apiFetch("/api/coach/journal/records", { cache: "no-store" }),
         ]);
+        if (gen !== loadGenRef.current) return;
         if (journalRes.status === "fulfilled" && journalRes.value.ok) {
           const jData: unknown = await journalRes.value.json();
-          setJournal(Array.isArray(jData) ? (jData as CoachJournalItem[]) : []);
+          if (gen === loadGenRef.current) {
+            setJournal(Array.isArray(jData) ? (jData as CoachJournalItem[]) : []);
+          }
         } else {
           const authFailed =
             journalRes.status === "fulfilled"
@@ -89,9 +148,12 @@ export function CodexView({ bridge }: CodexViewProps) {
         bridge.apiFetch("/api/coach/journal/records", { cache: "no-store" }),
         bridge.apiFetch("/api/memory/providers", { cache: "no-store" }),
         bridge.apiFetch("/api/reports/end-of-day?limit=10", { cache: "no-store" }),
+        bridge.apiFetch("/api/memory/dreaming/status", { cache: "no-store" }),
+        bridge.apiFetch("/api/memory/task-proposals", { cache: "no-store" }),
       ]);
+      if (gen !== loadGenRef.current) return;
 
-      const [profileRes, memRes, propRes, journalRes, providersRes, reportRes] = results;
+      const [profileRes, memRes, propRes, journalRes, providersRes, reportRes, dreamRes, taskPropRes] = results;
       const allFailed = results.every((r) => r.status === "rejected" || !r.value.ok);
       if (allFailed) {
         const authFailed = results.some(
@@ -150,6 +212,25 @@ export function CodexView({ bridge }: CodexViewProps) {
           setReports(Array.isArray(rData.items) ? rData.items : []);
         }
       }
+
+      if (dreamRes.status === "fulfilled" && dreamRes.value.ok) {
+        const dData = (await dreamRes.value.json()) as DreamingStatusSnapshot;
+        if (dData && typeof dData === "object") {
+          setDreaming({
+            ...dData,
+            episode_id: dData.episode_id ?? null,
+            sources: dData.sources && typeof dData.sources === "object" ? dData.sources : {},
+            capability_suggestions: Array.isArray(dData.capability_suggestions)
+              ? dData.capability_suggestions
+              : [],
+          });
+        }
+      }
+
+      if (taskPropRes.status === "fulfilled" && taskPropRes.value.ok) {
+        const tData = (await taskPropRes.value.json()) as { proposals?: TaskMemoryProposalItem[] };
+        setTaskProposals(Array.isArray(tData.proposals) ? tData.proposals : []);
+      }
     },
     [bridge],
   );
@@ -202,14 +283,288 @@ export function CodexView({ bridge }: CodexViewProps) {
     }
   };
 
+  const handleRunDreaming = async () => {
+    setDreamingBusy(true);
+    setDreamingMessage(null);
+    setError(null);
+    try {
+      const resp = await bridge.apiFetch("/api/memory/dreaming/run", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      if (!resp.ok) {
+        const detail = (await resp.json().catch(() => null)) as { detail?: { reason?: string; code?: string } } | null;
+        const reason = detail?.detail?.reason || detail?.detail?.code || `status ${resp.status}`;
+        setDreamingMessage(`Dreaming run blocked or failed (${reason}).`);
+        return;
+      }
+      const payload = (await resp.json().catch(() => null)) as { outcome?: string; reason?: string | null } | null;
+      const outcome = (payload?.outcome || "succeeded").toLowerCase();
+      const reasonSuffix = payload?.reason ? ` (${payload.reason})` : "";
+      switch (outcome) {
+        case "succeeded":
+          setDreamingMessage("Dreaming synthesis completed.");
+          break;
+        case "partially_succeeded":
+          setDreamingMessage(`Dreaming partially succeeded${reasonSuffix}.`);
+          break;
+        case "skipped":
+          setDreamingMessage(`Dreaming skipped${reasonSuffix}.`);
+          break;
+        case "timed_out":
+          setDreamingMessage(`Dreaming timed out${reasonSuffix}.`);
+          break;
+        case "failed":
+        case "blocked":
+          setDreamingMessage(`Dreaming ${outcome}${reasonSuffix}.`);
+          break;
+        default:
+          setDreamingMessage(`Dreaming finished with outcome: ${outcome}${reasonSuffix}.`);
+      }
+      await loadCodex(query);
+    } catch {
+      setDreamingMessage("Could not run Dreaming synthesis.");
+    } finally {
+      setDreamingBusy(false);
+    }
+  };
+
+  const handleSuggestionDisposition = async (
+    suggestion: DreamingCapabilitySuggestion,
+    action: DreamingSuggestionAction,
+  ) => {
+    if (!dreaming?.episode_id) return;
+    setSuggestionBusyDigest(suggestion.suggestion_digest);
+    setDreamingMessage(null);
+    try {
+      const resp = await bridge.apiFetch(
+        `/api/memory/dreaming/suggestions/${encodeURIComponent(dreaming.episode_id)}/disposition`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            action,
+            suggestion_digest: suggestion.suggestion_digest,
+            target_type: suggestion.target_type,
+            objective: suggestion.objective,
+            rationale: suggestion.rationale,
+          }),
+        },
+      );
+      if (!resp.ok) {
+        setDreamingMessage(`Suggestion ${action} failed (${resp.status}).`);
+        return;
+      }
+      setDreamingMessage(
+        action === DreamingSuggestionAction.Draft
+          ? "Saved inert review draft under evolution/drafts."
+          : "Suggestion dismissed.",
+      );
+      await loadCodex(query);
+    } catch {
+      setDreamingMessage(`Could not ${action} suggestion.`);
+    } finally {
+      setSuggestionBusyDigest(null);
+    }
+  };
+
+  const fetchAuditReceipts = useCallback(
+    async (memoryId: string) => {
+      setAuditLoadingId(memoryId);
+      setAuditErrorByMemoryId((prev) => {
+        const next = { ...prev };
+        delete next[memoryId];
+        return next;
+      });
+      try {
+        const resp = await bridge.apiFetch(
+          `/api/memory/audit?memory_id=${encodeURIComponent(memoryId)}&limit=5`,
+          { cache: "no-store" },
+        );
+        if (!resp.ok) {
+          setAuditErrorByMemoryId((prev) => ({
+            ...prev,
+            [memoryId]: `Could not load audit receipts (${resp.status}).`,
+          }));
+          return;
+        }
+        const data = (await resp.json()) as { events?: MemoryAuditReceiptItem[] };
+        setAuditByMemoryId((prev) => ({
+          ...prev,
+          [memoryId]: Array.isArray(data.events) ? data.events : [],
+        }));
+      } catch {
+        setAuditErrorByMemoryId((prev) => ({
+          ...prev,
+          [memoryId]: "Could not load audit receipts.",
+        }));
+      } finally {
+        setAuditLoadingId((current) => (current === memoryId ? null : current));
+      }
+    },
+    [bridge],
+  );
+
+  const handleOpenCorrect = async (rec: MemoryRecordItem) => {
+    setCorrectionLoadingId(rec.id);
+    setMemoryActionMessage(null);
+    try {
+      const resp = await bridge.apiFetch(`/api/memory/records/${encodeURIComponent(rec.id)}`, {
+        cache: "no-store",
+      });
+      if (!resp.ok) {
+        setMemoryActionMessage(`Could not load full memory content (${resp.status}).`);
+        return;
+      }
+      const detail = (await resp.json()) as {
+        content?: string;
+        content_truncated?: boolean;
+        summary?: string | null;
+      };
+      if (detail.content_truncated) {
+        setMemoryActionMessage("Full memory content is truncated and cannot be safely overwritten inline.");
+        return;
+      }
+      if (typeof detail.content !== "string") {
+        setMemoryActionMessage("Full memory content unavailable for inline editing.");
+        return;
+      }
+      setCorrectingId(rec.id);
+      setCorrectionDraft(detail.content);
+    } catch {
+      setMemoryActionMessage("Could not load full memory content for editing.");
+    } finally {
+      setCorrectionLoadingId((current) => (current === rec.id ? null : current));
+    }
+  };
+
+  const handlePinMemory = async (rec: MemoryRecordItem) => {
+    setMemoryActionBusyId(rec.id);
+    setMemoryActionMessage(null);
+    try {
+      const resp = await bridge.apiFetch(`/api/memory/${encodeURIComponent(rec.id)}/pin`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ reason: "Pinned from Memory view" }),
+      });
+      if (!resp.ok) {
+        setMemoryActionMessage(`Pin failed (${resp.status}).`);
+        return;
+      }
+      setMemoryActionMessage("Memory pinned.");
+      await loadCodex(query);
+      if (auditOpenId === rec.id) {
+        await fetchAuditReceipts(rec.id);
+      } else {
+        setAuditByMemoryId((prev) => {
+          const next = { ...prev };
+          delete next[rec.id];
+          return next;
+        });
+      }
+    } catch {
+      setMemoryActionMessage("Could not pin memory.");
+    } finally {
+      setMemoryActionBusyId(null);
+    }
+  };
+
+  const handleForgetMemory = async (rec: MemoryRecordItem) => {
+    setMemoryActionBusyId(rec.id);
+    setMemoryActionMessage(null);
+    try {
+      const resp = await bridge.apiFetch(`/api/memory/${encodeURIComponent(rec.id)}/forget`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ reason: "Archived from Memory view", mode: "archive" }),
+      });
+      if (!resp.ok) {
+        setMemoryActionMessage(`Forget failed (${resp.status}).`);
+        return;
+      }
+      setMemoryActionMessage("Memory archived.");
+      setAuditByMemoryId((prev) => {
+        const next = { ...prev };
+        delete next[rec.id];
+        return next;
+      });
+      if (auditOpenId === rec.id) {
+        setAuditOpenId(null);
+      }
+      await loadCodex(query);
+    } catch {
+      setMemoryActionMessage("Could not archive memory.");
+    } finally {
+      setMemoryActionBusyId(null);
+    }
+  };
+
+  const handleCorrectMemory = async (rec: MemoryRecordItem, event: FormEvent) => {
+    event.preventDefault();
+    const trimmed = correctionDraft.trim();
+    if (!trimmed) return;
+    setMemoryActionBusyId(rec.id);
+    setMemoryActionMessage(null);
+    try {
+      const resp = await bridge.apiFetch("/api/memory/corrections", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          content: trimmed,
+          kind: rec.kind,
+          corrects_memory_id: rec.id,
+          reason: "Corrected from Memory view",
+        }),
+      });
+      if (!resp.ok) {
+        setMemoryActionMessage(`Correction failed (${resp.status}).`);
+        return;
+      }
+      setCorrectingId(null);
+      setCorrectionDraft("");
+      setMemoryActionMessage("Correction saved.");
+      await loadCodex(query);
+      if (auditOpenId === rec.id) {
+        await fetchAuditReceipts(rec.id);
+      } else {
+        setAuditByMemoryId((prev) => {
+          const next = { ...prev };
+          delete next[rec.id];
+          return next;
+        });
+      }
+    } catch {
+      setMemoryActionMessage("Could not save correction.");
+    } finally {
+      setMemoryActionBusyId(null);
+    }
+  };
+
+  const handleToggleAudit = async (rec: MemoryRecordItem) => {
+    if (auditOpenId === rec.id) {
+      setAuditOpenId(null);
+      return;
+    }
+    setAuditOpenId(rec.id);
+    setMemoryActionMessage(null);
+    await fetchAuditReceipts(rec.id);
+  };
+
   const soulEntries = Object.entries(profile?.soul_sections ?? {}).filter(
     ([, val]) => typeof val === "string" && val.trim().length > 0,
   );
+  const dreamingSourcesText = dreaming
+    ? Object.entries(dreaming.sources)
+        .filter(([, count]) => count > 0)
+        .map(([name, count]) => `${name}: ${count}`)
+        .join(" · ")
+    : "";
 
   return (
     <div className="px-panel-grid" data-testid="codex-view">
       <div className="px-sidebar-stack">
-        {!mobileScopeNote ? (
+        {!mobilePaired ? (
           <PixelFrame variant={FrameVariant.Gold} className="px-card" data-testid="memory-soul-card">
             <div className="px-row-between">
               <h2 className="px-title">What Seraph Knows (soul.md)</h2>
@@ -241,7 +596,7 @@ export function CodexView({ bridge }: CodexViewProps) {
         <PixelFrame variant={FrameVariant.Gold} className="px-card">
           <div className="px-row-between">
             <h2 className="px-title">Memories</h2>
-            {mobileScopeNote ? (
+            {mobilePaired ? (
               <PixelButton variant={ButtonVariant.Ghost} onClick={() => void loadCodex(query)}>
                 <PixelIcon name={PixelIconName.Refresh} />
                 <span>Refresh</span>
@@ -249,7 +604,10 @@ export function CodexView({ bridge }: CodexViewProps) {
             ) : null}
           </div>
           {error ? <div className="px-muted" role="alert">{error}</div> : null}
-          {mobileScopeNote ? (
+          {memoryActionMessage && !mobilePaired ? (
+            <div className="px-muted" role="status">{memoryActionMessage}</div>
+          ) : null}
+          {mobilePaired ? (
             <div className="px-muted" data-testid="memory-mobile-scope-note">{mobileScopeNote}</div>
           ) : (
             <>
@@ -278,13 +636,95 @@ export function CodexView({ bridge }: CodexViewProps) {
                 <ul className="px-list">
                   {records.map((rec) => {
                     const preview = rec.summary?.trim() || rec.content?.trim() || "(no preview)";
+                    const busyThis = memoryActionBusyId === rec.id;
+                    const auditEvents = auditByMemoryId[rec.id];
+                    const isPinned = Boolean(rec.pinned || rec.is_pinned);
                     return (
-                      <li key={rec.id} className="px-list-item">
+                      <li key={rec.id} className="px-list-item" data-testid={`memory-record-${rec.id}`}>
                         <div className="px-row-between">
                           <span className="px-label">{rec.kind}</span>
-                          <PixelBadge tone={BadgeTone.Ready}>{rec.status}</PixelBadge>
+                          <div className="px-row-gap">
+                            {isPinned ? <PixelBadge tone={BadgeTone.Working}>Pinned</PixelBadge> : null}
+                            <PixelBadge tone={BadgeTone.Ready}>{rec.status}</PixelBadge>
+                          </div>
                         </div>
                         <PixelMarkdown content={preview} className="px-msg-body" />
+                        <div className="px-row-gap">
+                          <PixelButton
+                            variant={ButtonVariant.Ghost}
+                            disabled={busyThis}
+                            onClick={() => void handlePinMemory(rec)}
+                          >
+                            <span>Pin</span>
+                          </PixelButton>
+                          <PixelButton
+                            variant={ButtonVariant.Ghost}
+                            disabled={busyThis || correctionLoadingId === rec.id}
+                            onClick={() => void handleOpenCorrect(rec)}
+                          >
+                            <span>{correctionLoadingId === rec.id ? "Loading..." : "Correct"}</span>
+                          </PixelButton>
+                          <PixelButton
+                            variant={ButtonVariant.Ghost}
+                            disabled={busyThis}
+                            onClick={() => void handleToggleAudit(rec)}
+                          >
+                            <span>Audit</span>
+                          </PixelButton>
+                          <PixelButton
+                            variant={ButtonVariant.Danger}
+                            disabled={busyThis}
+                            onClick={() => void handleForgetMemory(rec)}
+                          >
+                            <span>Forget</span>
+                          </PixelButton>
+                        </div>
+                        {correctingId === rec.id ? (
+                          <form
+                            className="px-composer-row"
+                            onSubmit={(e) => void handleCorrectMemory(rec, e)}
+                          >
+                            <input
+                              type="text"
+                              className="px-input"
+                              aria-label="Corrected memory content"
+                              value={correctionDraft}
+                              onChange={(e) => setCorrectionDraft(e.target.value)}
+                            />
+                            <PixelButton type="submit" variant={ButtonVariant.Primary} disabled={busyThis || !correctionDraft.trim()}>
+                              <span>Save</span>
+                            </PixelButton>
+                            <PixelButton
+                              variant={ButtonVariant.Ghost}
+                              onClick={() => {
+                                setCorrectingId(null);
+                                setCorrectionDraft("");
+                              }}
+                            >
+                              <span>Cancel</span>
+                            </PixelButton>
+                          </form>
+                        ) : null}
+                        {auditOpenId === rec.id ? (
+                          <div className="px-muted" data-testid={`memory-audit-${rec.id}`}>
+                            {auditLoadingId === rec.id ? (
+                              <span>Loading audit receipts...</span>
+                            ) : auditErrorByMemoryId[rec.id] ? (
+                              <span role="alert">{auditErrorByMemoryId[rec.id]}</span>
+                            ) : !auditEvents || auditEvents.length === 0 ? (
+                              <span>No audit receipts recorded yet.</span>
+                            ) : (
+                              <ul className="px-list">
+                                {auditEvents.map((ev, idx) => (
+                                  <li key={ev.id ?? `${ev.event_type}-${idx}`}>
+                                    <strong>{ev.event_type}</strong>
+                                    {ev.summary ? ` · ${ev.summary}` : ""}
+                                  </li>
+                                ))}
+                              </ul>
+                            )}
+                          </div>
+                        ) : null}
                       </li>
                     );
                   })}
@@ -296,7 +736,86 @@ export function CodexView({ bridge }: CodexViewProps) {
       </div>
 
       <div className="px-sidebar-stack">
-        {!mobileScopeNote ? (
+        {!mobilePaired ? (
+          <PixelFrame variant={FrameVariant.Gold} className="px-card" data-testid="memory-dreaming-card">
+            <div className="px-row-between">
+              <h3 className="px-title">Dreaming Synthesis</h3>
+              <PixelButton
+                variant={ButtonVariant.Primary}
+                disabled={dreamingBusy}
+                onClick={() => void handleRunDreaming()}
+              >
+                <PixelIcon name={PixelIconName.Refresh} />
+                <span>{dreamingBusy ? "Running..." : "Run Now"}</span>
+              </PixelButton>
+            </div>
+            {dreamingMessage ? (
+              <div className="px-muted" role="status">{dreamingMessage}</div>
+            ) : null}
+            {!dreaming || !dreaming.has_run ? (
+              <div className="px-muted">Not yet run. Run Now to synthesize cross-source memories.</div>
+            ) : (
+              <>
+                <div className="px-muted">
+                  Last run: {dreaming.last_run_at || "recent"} · Stored {dreaming.stored_count} ({dreaming.created_count} created, {dreaming.merged_count} merged)
+                </div>
+                {dreaming.summary ? <div>{dreaming.summary}</div> : null}
+                {dreamingSourcesText ? (
+                  <div className="px-muted">Sources: {dreamingSourcesText}</div>
+                ) : null}
+                {dreaming.capability_suggestions.length > 0 ? (
+                  <ul className="px-list">
+                    {dreaming.capability_suggestions.map((suggestion) => {
+                      const isPending = suggestion.disposition === DreamingSuggestionDisposition.Pending;
+                      const busySug = suggestionBusyDigest === suggestion.suggestion_digest;
+                      return (
+                        <li
+                          key={suggestion.suggestion_digest}
+                          className="px-list-item"
+                          data-testid={`dreaming-suggestion-${suggestion.suggestion_digest}`}
+                        >
+                          <div className="px-row-between">
+                            <span className="px-label">{suggestion.target_type}</span>
+                            <PixelBadge tone={normalizeDispositionTone(suggestion.disposition)}>
+                              {suggestion.disposition}
+                            </PixelBadge>
+                          </div>
+                          <div><strong>{suggestion.objective}</strong></div>
+                          <div className="px-muted">{suggestion.rationale}</div>
+                          {suggestion.draft_handle ? (
+                            <div className="px-muted">Draft: {suggestion.draft_handle}</div>
+                          ) : null}
+                          {isPending && dreaming.episode_id ? (
+                            <div className="px-row-gap">
+                              <PixelButton
+                                variant={ButtonVariant.Secondary}
+                                disabled={busySug}
+                                onClick={() => void handleSuggestionDisposition(suggestion, DreamingSuggestionAction.Draft)}
+                              >
+                                <PixelIcon name={PixelIconName.Check} />
+                                <span>Draft</span>
+                              </PixelButton>
+                              <PixelButton
+                                variant={ButtonVariant.Danger}
+                                disabled={busySug}
+                                onClick={() => void handleSuggestionDisposition(suggestion, DreamingSuggestionAction.Dismiss)}
+                              >
+                                <PixelIcon name={PixelIconName.Close} />
+                                <span>Dismiss</span>
+                              </PixelButton>
+                            </div>
+                          ) : null}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                ) : null}
+              </>
+            )}
+          </PixelFrame>
+        ) : null}
+
+        {!mobilePaired ? (
           <PixelFrame className="px-card" data-testid="memory-plugins-card">
             <h3 className="px-title">Memory Plugins</h3>
             <ul className="px-list">
@@ -329,7 +848,7 @@ export function CodexView({ bridge }: CodexViewProps) {
           </PixelFrame>
         ) : null}
 
-        {proposals.length > 0 ? (
+        {!mobilePaired && proposals.length > 0 ? (
           <PixelFrame className="px-card" data-testid="memory-proposals-card">
             <h3 className="px-title">Pending Memory Reviews ({proposals.length})</h3>
             <ul className="px-list">
@@ -361,6 +880,35 @@ export function CodexView({ bridge }: CodexViewProps) {
           </PixelFrame>
         ) : null}
 
+        {!mobilePaired ? (
+          <PixelFrame className="px-card" data-testid="memory-lessons-card">
+            <h3 className="px-title">Lessons &amp; Procedure Recommendations</h3>
+            {taskProposals.length === 0 ? (
+              <div className="px-muted">No learned task lessons or procedure recommendations yet.</div>
+            ) : (
+              <ul className="px-list">
+                {taskProposals.map((item) => (
+                  <li key={item.proposal_id} className="px-list-item">
+                    <div className="px-row-between">
+                      <span className="px-label">{item.schema_version || item.memory_kind || "proposal"}</span>
+                      <PixelBadge tone={item.status === "accepted" ? BadgeTone.Ready : BadgeTone.NeedsYou}>
+                        {item.status}
+                      </PixelBadge>
+                    </div>
+                    {item.preview_text ? <div>{item.preview_text}</div> : null}
+                    {item.preferred_capability_id ? (
+                      <div className="px-muted">Capability: {item.preferred_capability_id}</div>
+                    ) : null}
+                    {item.reason_code ? (
+                      <div className="px-muted">Note: {item.reason_code}</div>
+                    ) : null}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </PixelFrame>
+        ) : null}
+
         <PixelFrame className="px-card" data-testid="memory-journal-card">
           <h3 className="px-title">Coach Journal ({journal.length})</h3>
           {journal.length === 0 ? (
@@ -380,7 +928,7 @@ export function CodexView({ bridge }: CodexViewProps) {
           )}
         </PixelFrame>
 
-        {!mobileScopeNote ? (
+        {!mobilePaired ? (
           <PixelFrame className="px-card" data-testid="memory-reports-card">
             <h3 className="px-title">End-of-Day Reports</h3>
             {reportsRestricted ? (

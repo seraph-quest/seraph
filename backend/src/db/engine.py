@@ -1880,12 +1880,39 @@ async def _ensure_guardian_inbox_columns(conn) -> None:
         )
 
 
-async def _ensure_search_indexes(conn) -> None:
-    memories_exists = (
+async def _ensure_fts5_table(
+    conn,
+    *,
+    table_name: str,
+    create_sql: str,
+    expected_tokenizer_marker: str = "remove_diacritics 2",
+    drop_triggers: tuple[str, ...] = (),
+) -> None:
+    """Create an FTS5 table or recreate it when upgrading its tokenizer."""
+    row = (
         await conn.exec_driver_sql(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'memories' LIMIT 1"
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1",
+            (table_name,),
         )
-    ).first() is not None
+    ).first()
+    if row is not None and expected_tokenizer_marker not in str(row[0] or "").lower():
+        for trigger_name in drop_triggers:
+            await conn.exec_driver_sql(f"DROP TRIGGER IF EXISTS {trigger_name}")
+        await conn.exec_driver_sql(f"DROP TABLE IF EXISTS {table_name}")
+    await conn.exec_driver_sql(create_sql)
+
+
+async def _ensure_search_indexes(conn) -> None:
+    table_rows = (
+        await conn.exec_driver_sql(
+            "SELECT name FROM sqlite_master WHERE type = 'table' "
+            "AND name IN ('memories', 'memory_facts', 'memory_entities', 'memory_episodes')"
+        )
+    ).all()
+    existing_tables = {str(row[0]) for row in table_rows if row and row[0]}
+    memories_exists = "memories" in existing_tables
+    memory_facts_exists = "memory_facts" in existing_tables and "memory_entities" in existing_tables
+    memory_episodes_exists = "memory_episodes" in existing_tables
     await conn.exec_driver_sql(
         """
         CREATE VIRTUAL TABLE IF NOT EXISTS session_recall_fts USING fts5(
@@ -1900,14 +1927,57 @@ async def _ensure_search_indexes(conn) -> None:
     )
 
     if memories_exists:
-        await conn.exec_driver_sql(
-            """
-            CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
-                memory_id UNINDEXED,
-                summary,
-                content
-            )
-            """
+        await _ensure_fts5_table(
+            conn,
+            table_name="memory_fts",
+            create_sql="""
+                CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
+                    memory_id UNINDEXED,
+                    summary,
+                    content,
+                    tokenize='unicode61 remove_diacritics 2'
+                )
+            """,
+            drop_triggers=("memory_fts_ai", "memory_fts_au", "memory_fts_ad"),
+        )
+    if memory_facts_exists:
+        await _ensure_fts5_table(
+            conn,
+            table_name="memory_facts_fts",
+            create_sql="""
+                CREATE VIRTUAL TABLE IF NOT EXISTS memory_facts_fts USING fts5(
+                    fact_id UNINDEXED,
+                    owner_identity_id UNINDEXED,
+                    entity_name,
+                    predicate,
+                    value_text,
+                    tokenize='unicode61 remove_diacritics 2'
+                )
+            """,
+            drop_triggers=(
+                "memory_facts_fts_ai",
+                "memory_facts_fts_au",
+                "memory_facts_fts_ad",
+                "memory_facts_fts_entity_au",
+            ),
+        )
+    if memory_episodes_exists:
+        await _ensure_fts5_table(
+            conn,
+            table_name="memory_episodes_fts",
+            create_sql="""
+                CREATE VIRTUAL TABLE IF NOT EXISTS memory_episodes_fts USING fts5(
+                    episode_id UNINDEXED,
+                    summary,
+                    content,
+                    tokenize='unicode61 remove_diacritics 2'
+                )
+            """,
+            drop_triggers=(
+                "memory_episodes_fts_ai",
+                "memory_episodes_fts_au",
+                "memory_episodes_fts_ad",
+            ),
         )
 
     trigger_statements: list[str] = []
@@ -1938,6 +2008,95 @@ async def _ensure_search_indexes(conn) -> None:
                 AFTER DELETE ON memories
                 BEGIN
                     DELETE FROM memory_fts WHERE memory_id = OLD.id;
+                END
+                """,
+            )
+        )
+    if memory_facts_exists:
+        trigger_statements.extend(
+            (
+                """
+                CREATE TRIGGER IF NOT EXISTS memory_facts_fts_ai
+                AFTER INSERT ON memory_facts
+                WHEN NEW.status = 'active'
+                BEGIN
+                    INSERT INTO memory_facts_fts (fact_id, owner_identity_id, entity_name, predicate, value_text)
+                    VALUES (
+                        NEW.fact_id,
+                        NEW.owner_identity_id,
+                        COALESCE((SELECT canonical_name FROM memory_entities WHERE id = NEW.entity_id), ''),
+                        COALESCE(NEW.predicate, ''),
+                        COALESCE(NEW.value_text, '')
+                    );
+                END
+                """,
+                """
+                CREATE TRIGGER IF NOT EXISTS memory_facts_fts_au
+                AFTER UPDATE OF owner_identity_id, entity_id, predicate, value_text, status ON memory_facts
+                BEGIN
+                    DELETE FROM memory_facts_fts WHERE fact_id = OLD.fact_id;
+                    INSERT INTO memory_facts_fts (fact_id, owner_identity_id, entity_name, predicate, value_text)
+                    SELECT
+                        NEW.fact_id,
+                        NEW.owner_identity_id,
+                        COALESCE((SELECT canonical_name FROM memory_entities WHERE id = NEW.entity_id), ''),
+                        COALESCE(NEW.predicate, ''),
+                        COALESCE(NEW.value_text, '')
+                    WHERE NEW.status = 'active';
+                END
+                """,
+                """
+                CREATE TRIGGER IF NOT EXISTS memory_facts_fts_ad
+                AFTER DELETE ON memory_facts
+                BEGIN
+                    DELETE FROM memory_facts_fts WHERE fact_id = OLD.fact_id;
+                END
+                """,
+                """
+                CREATE TRIGGER IF NOT EXISTS memory_facts_fts_entity_au
+                AFTER UPDATE OF canonical_name ON memory_entities
+                BEGIN
+                    DELETE FROM memory_facts_fts
+                    WHERE fact_id IN (SELECT fact_id FROM memory_facts WHERE entity_id = OLD.id);
+                    INSERT INTO memory_facts_fts (fact_id, owner_identity_id, entity_name, predicate, value_text)
+                    SELECT
+                        fact_id,
+                        owner_identity_id,
+                        COALESCE(NEW.canonical_name, ''),
+                        COALESCE(predicate, ''),
+                        COALESCE(value_text, '')
+                    FROM memory_facts
+                    WHERE entity_id = NEW.id
+                      AND status = 'active';
+                END
+                """,
+            )
+        )
+    if memory_episodes_exists:
+        trigger_statements.extend(
+            (
+                """
+                CREATE TRIGGER IF NOT EXISTS memory_episodes_fts_ai
+                AFTER INSERT ON memory_episodes
+                BEGIN
+                    INSERT INTO memory_episodes_fts (episode_id, summary, content)
+                    VALUES (NEW.id, COALESCE(NEW.summary, ''), COALESCE(NEW.content, ''));
+                END
+                """,
+                """
+                CREATE TRIGGER IF NOT EXISTS memory_episodes_fts_au
+                AFTER UPDATE OF summary, content ON memory_episodes
+                BEGIN
+                    DELETE FROM memory_episodes_fts WHERE episode_id = OLD.id;
+                    INSERT INTO memory_episodes_fts (episode_id, summary, content)
+                    VALUES (NEW.id, COALESCE(NEW.summary, ''), COALESCE(NEW.content, ''));
+                END
+                """,
+                """
+                CREATE TRIGGER IF NOT EXISTS memory_episodes_fts_ad
+                AFTER DELETE ON memory_episodes
+                BEGIN
+                    DELETE FROM memory_episodes_fts WHERE episode_id = OLD.id;
                 END
                 """,
             )
@@ -2090,6 +2249,34 @@ async def _ensure_search_indexes(conn) -> None:
                 COALESCE(content, '')
             FROM memories
             WHERE status = 'active'
+            """
+        )
+    if memory_facts_exists:
+        await conn.exec_driver_sql("DELETE FROM memory_facts_fts")
+        await conn.exec_driver_sql(
+            """
+            INSERT INTO memory_facts_fts (fact_id, owner_identity_id, entity_name, predicate, value_text)
+            SELECT
+                f.fact_id,
+                f.owner_identity_id,
+                COALESCE(e.canonical_name, ''),
+                COALESCE(f.predicate, ''),
+                COALESCE(f.value_text, '')
+            FROM memory_facts AS f
+            LEFT JOIN memory_entities AS e ON e.id = f.entity_id
+            WHERE f.status = 'active'
+            """
+        )
+    if memory_episodes_exists:
+        await conn.exec_driver_sql("DELETE FROM memory_episodes_fts")
+        await conn.exec_driver_sql(
+            """
+            INSERT INTO memory_episodes_fts (episode_id, summary, content)
+            SELECT
+                id,
+                COALESCE(summary, ''),
+                COALESCE(content, '')
+            FROM memory_episodes
             """
         )
 

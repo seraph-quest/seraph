@@ -235,7 +235,65 @@ export interface MemoryRecordItem {
   content?: string;
   status: string;
   confidence?: number;
+  importance?: number;
+  pinned?: boolean;
+  is_pinned?: boolean;
   updated_at?: string;
+}
+
+export enum DreamingSuggestionDisposition {
+  Pending = "pending",
+  Drafted = "drafted",
+  Dismissed = "dismissed",
+}
+
+export enum DreamingSuggestionAction {
+  Draft = "draft",
+  Dismiss = "dismiss",
+}
+
+export interface DreamingCapabilitySuggestion {
+  target_type: string;
+  objective: string;
+  rationale: string;
+  suggestion_digest: string;
+  disposition: DreamingSuggestionDisposition;
+  proposal_id?: string | null;
+  draft_handle?: string | null;
+}
+
+export interface DreamingStatusSnapshot {
+  has_run: boolean;
+  episode_id: string | null;
+  last_run_at: string | null;
+  summary: string | null;
+  sources: Record<string, number>;
+  stored_count: number;
+  created_count: number;
+  merged_count: number;
+  capability_suggestions: DreamingCapabilitySuggestion[];
+  screen_evidence_included?: boolean;
+  github_evidence_included?: boolean;
+}
+
+export interface MemoryAuditReceiptItem {
+  id?: string;
+  event_type: string;
+  summary?: string;
+  created_at?: string;
+  timestamp?: string;
+  actor?: string;
+}
+
+export interface TaskMemoryProposalItem {
+  proposal_id: string;
+  schema_version?: string;
+  status: string;
+  memory_kind?: string | null;
+  preview_text?: string | null;
+  reason_code?: string | null;
+  preferred_capability_id?: string | null;
+  created_at?: string | null;
 }
 
 export interface UserProfileSnapshot {

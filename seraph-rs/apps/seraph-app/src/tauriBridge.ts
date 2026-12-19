@@ -110,7 +110,11 @@ function makeClientMsgId(): string {
   return `msg-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
-export function createTauriHostBridge(): {
+export interface CreateTauriHostBridgeOptions {
+  onOpenSettings?: (section?: string) => void;
+}
+
+export function createTauriHostBridge(options?: CreateTauriHostBridgeOptions): {
   bridge: SeraphHostBridge;
   dispose: () => void;
 } {
@@ -1167,6 +1171,13 @@ export function createTauriHostBridge(): {
     discardOfflineDraft: async (clientMsgId: string): Promise<boolean> => {
       return invoke<boolean>("discard_offline_draft", { clientMsgId });
     },
+    ...(options?.onOpenSettings
+      ? {
+          openSettings: (section?: string) => {
+            options.onOpenSettings?.(section);
+          },
+        }
+      : {}),
   };
 
   return {

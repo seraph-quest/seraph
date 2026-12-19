@@ -5,16 +5,24 @@ import {
   ButtonVariant,
   FrameVariant,
   HostPlatform,
+  McpHostSyncState,
   PixelIconName,
   SttBackendMode,
   TalkKeyPreset,
   ThemeMode,
   VpnConnectivityState,
   type EdgeRuntimeStatus,
+  type McpHostSyncStatus,
   type McpServerStatus,
   type MobilePairingSummary,
+  type PluginsConfigServerEntry,
   type PluginsConfigStatus,
+  type PluginsConfigValidationResult,
+  type SkillDiagnosticsPayload,
+  type SkillErrorItem,
+  type SkillSourcePayload,
   type SkillSummary,
+  type SkillValidationResult,
   type VocabularyConfig,
   type VpnConnectivityStatus,
 } from "../types";
@@ -91,6 +99,118 @@ interface NormalizedPluginEntry {
   enabled: boolean;
 }
 
+interface McpEditorDraft {
+  originalName: string | null;
+  name: string;
+  enabled: boolean;
+  transport: "streamable-http" | "stdio";
+  location: "core" | "edge";
+  description: string;
+  url: string;
+  command: string;
+  cwd: string;
+  allowLoopbackEdge: boolean;
+  argsText: string;
+  headersText: string;
+  envText: string;
+}
+
+const DEFAULT_SKILL_TEMPLATE = `---
+name: my-skill
+description: Describe what this skill helps Seraph do.
+requires_tools: []
+user_invocable: true
+---
+
+Write clear step-by-step instructions for Seraph here.
+`;
+
+function formatKvMap(map?: Record<string, string>): string {
+  if (!map) return "";
+  return Object.entries(map)
+    .map(([k, v]) => `${k}=${v}`)
+    .join("\n");
+}
+
+function parseKvLines(text: string, label: string): { map: Record<string, string>; error?: string } {
+  const map: Record<string, string> = {};
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const eqIdx = line.indexOf("=");
+    if (eqIdx <= 0) {
+      return { map, error: `${label} entries must use KEY=VALUE format (invalid: "${line}").` };
+    }
+    const key = line.slice(0, eqIdx).trim();
+    const val = line.slice(eqIdx + 1).trim();
+    if (!key) {
+      return { map, error: `${label} key cannot be empty.` };
+    }
+    map[key] = val;
+  }
+  return { map };
+}
+
+function emptyMcpDraft(): McpEditorDraft {
+  return {
+    originalName: null,
+    name: "",
+    enabled: true,
+    transport: "streamable-http",
+    location: "core",
+    description: "",
+    url: "",
+    command: "",
+    cwd: "",
+    allowLoopbackEdge: false,
+    argsText: "",
+    headersText: "",
+    envText: "",
+  };
+}
+
+function draftFromEntry(name: string, entry: PluginsConfigServerEntry): McpEditorDraft {
+  return {
+    originalName: name,
+    name,
+    enabled: entry.enabled !== false,
+    transport: entry.transport === "stdio" ? "stdio" : "streamable-http",
+    location: entry.location === "edge" ? "edge" : "core",
+    description: entry.description ?? "",
+    url: entry.url ?? "",
+    command: entry.command ?? "",
+    cwd: entry.cwd ?? "",
+    allowLoopbackEdge: Boolean(entry.allow_loopback_edge),
+    argsText: (entry.args ?? []).join("\n"),
+    headersText: formatKvMap(entry.headers),
+    envText: formatKvMap(entry.env),
+  };
+}
+
+function formatSkillErrors(errors: SkillErrorItem[]): string {
+  return errors
+    .map((err) => {
+      if (typeof err === "string") return err;
+      return err.file_path ? `${err.file_path}: ${err.message ?? "Invalid skill"}` : (err.message ?? "Invalid skill");
+    })
+    .join(" ");
+}
+
+function hostSyncTone(state?: string): BadgeTone {
+  switch (state) {
+    case McpHostSyncState.Connected:
+      return BadgeTone.Ready;
+    case McpHostSyncState.Reconnecting:
+      return BadgeTone.Working;
+    case McpHostSyncState.Degraded:
+      return BadgeTone.Blocked;
+    case McpHostSyncState.SeamClosed:
+      return BadgeTone.NeedsYou;
+    default:
+      return BadgeTone.Off;
+  }
+}
+
 function normalizeYamlPlugins(status: PluginsConfigStatus | null): NormalizedPluginEntry[] {
   const cfg = status?.config;
   if (!cfg) return [];
@@ -114,7 +234,18 @@ function normalizeYamlPlugins(status: PluginsConfigStatus | null): NormalizedPlu
 export function ArmoryView({ bridge, currentTheme }: ArmoryViewProps) {
   const [servers, setServers] = useState<Record<string, McpServerStatus>>({});
   const [pluginsConfig, setPluginsConfig] = useState<PluginsConfigStatus | null>(null);
+  const [hostSyncStatus, setHostSyncStatus] = useState<McpHostSyncStatus | null>(null);
   const [skills, setSkills] = useState<SkillSummary[]>([]);
+  const [skillErrors, setSkillErrors] = useState<Array<{ file_path?: string; message: string; phase?: string }>>([]);
+  const [mcpDraft, setMcpDraft] = useState<McpEditorDraft | null>(null);
+  const [mcpValidation, setMcpValidation] = useState<PluginsConfigValidationResult | null>(null);
+  const [mcpBusy, setMcpBusy] = useState(false);
+  const [mcpConflict, setMcpConflict] = useState(false);
+  const [skillDraftOpen, setSkillDraftOpen] = useState(false);
+  const [skillFileName, setSkillFileName] = useState("");
+  const [skillContent, setSkillContent] = useState(DEFAULT_SKILL_TEMPLATE);
+  const [skillValidation, setSkillValidation] = useState<SkillValidationResult | null>(null);
+  const [skillBusy, setSkillBusy] = useState(false);
   const [edgeStatus, setEdgeStatus] = useState<EdgeRuntimeStatus>(DEFAULT_EDGE_STATUS);
   const [vocabText, setVocabText] = useState("");
   const [vocabReplacements, setVocabReplacements] = useState<Record<string, string>>({});
@@ -132,8 +263,10 @@ export function ArmoryView({ bridge, currentTheme }: ArmoryViewProps) {
   const [isMobilePaired, setIsMobilePaired] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
-  const loadArmory = useCallback(async () => {
-    setStatusMessage(null);
+  const loadArmory = useCallback(async (options?: { preserveStatus?: boolean }) => {
+    if (!options?.preserveStatus) {
+      setStatusMessage(null);
+    }
     if (bridge.getEdgeStatus) {
       try {
         const status = await bridge.getEdgeStatus();
@@ -172,17 +305,20 @@ export function ArmoryView({ bridge, currentTheme }: ArmoryViewProps) {
       }
     }
     if (pairedNow) {
-      setStatusMessage(
-        "MCP server and skill management are available on desktop/web; mobile pairing and voice settings are active below.",
-      );
+      if (!options?.preserveStatus) {
+        setStatusMessage(
+          "MCP server and skill management are available on desktop/web; mobile pairing and voice settings are active below.",
+        );
+      }
       return;
     }
     const results = await Promise.allSettled([
       bridge.apiFetch("/api/mcp/servers", { cache: "no-store" }),
       bridge.apiFetch("/api/mcp/plugins-config", { cache: "no-store" }),
       bridge.apiFetch("/api/skills", { cache: "no-store" }),
+      bridge.apiFetch("/api/skills/diagnostics", { cache: "no-store" }),
     ]);
-    const [srvRes, cfgRes, skillsRes] = results;
+    const [srvRes, cfgRes, skillsRes, diagRes] = results;
     if (results.every((r) => r.status === "rejected")) {
       setStatusMessage("Remote backend MCP status unavailable (sign in or check host connection).");
       return;
@@ -190,6 +326,7 @@ export function ArmoryView({ bridge, currentTheme }: ArmoryViewProps) {
     const srvResp = srvRes.status === "fulfilled" ? srvRes.value : null;
     const cfgResp = cfgRes.status === "fulfilled" ? cfgRes.value : null;
     const skillsResp = skillsRes.status === "fulfilled" ? skillsRes.value : null;
+    const diagResp = diagRes.status === "fulfilled" ? diagRes.value : null;
     if (
       srvResp?.status === 401
       || srvResp?.status === 403
@@ -202,15 +339,35 @@ export function ArmoryView({ bridge, currentTheme }: ArmoryViewProps) {
       setServers(data.servers ?? {});
     }
     if (cfgResp?.ok) {
-      setPluginsConfig((await cfgResp.json()) as PluginsConfigStatus);
+      const parsed = (await cfgResp.json()) as PluginsConfigStatus;
+      setPluginsConfig(parsed);
+      if (parsed.sync_status) {
+        setHostSyncStatus(parsed.sync_status);
+      } else {
+        try {
+          const hsResp = await bridge.apiFetch("/api/mcp/host-status", { cache: "no-store" });
+          if (hsResp.ok) {
+            setHostSyncStatus((await hsResp.json()) as McpHostSyncStatus);
+          }
+        } catch {
+          // Non-fatal fallback host-status check failure.
+        }
+      }
     }
-    if (skillsResp?.ok) {
+    if (diagResp?.ok) {
+      const diag = (await diagResp.json()) as Partial<SkillDiagnosticsPayload>;
+      if (Array.isArray(diag.skills)) {
+        setSkills(diag.skills);
+      }
+      setSkillErrors(Array.isArray(diag.load_errors) ? diag.load_errors : []);
+    } else if (skillsResp?.ok) {
       const data: unknown = await skillsResp.json();
       if (Array.isArray(data)) {
         setSkills(data as SkillSummary[]);
       } else if (data && typeof data === "object" && Array.isArray((data as { skills?: unknown }).skills)) {
         setSkills((data as { skills: SkillSummary[] }).skills);
       }
+      setSkillErrors([]);
     }
   }, [bridge]);
 
@@ -237,7 +394,7 @@ export function ArmoryView({ bridge, currentTheme }: ArmoryViewProps) {
     try {
       const resp = await bridge.apiFetch("/api/mcp/reload", { method: "POST" });
       setStatusMessage(resp.ok ? "Reloaded seraph-mcp-host." : `MCP reload failed (${resp.status}).`);
-      await loadArmory();
+      await loadArmory({ preserveStatus: true });
     } catch {
       setStatusMessage("MCP reload failed due to a network error.");
     }
@@ -248,9 +405,261 @@ export function ArmoryView({ bridge, currentTheme }: ArmoryViewProps) {
     try {
       const resp = await bridge.apiFetch("/api/skills/reload", { method: "POST" });
       setStatusMessage(resp.ok ? "Skills reloaded." : `Skill reload failed (${resp.status}).`);
-      await loadArmory();
+      await loadArmory({ preserveStatus: true });
     } catch {
       setStatusMessage("Skill reload failed due to a network error.");
+    }
+  };
+
+  const buildNextPluginsConfig = (draft: McpEditorDraft): { config?: PluginsConfigStatus["config"]; error?: string } => {
+    const cleanName = draft.name.trim();
+    if (!cleanName) {
+      return { error: "Server name is required." };
+    }
+    const headersParsed = parseKvLines(draft.headersText, "Headers");
+    if (headersParsed.error) return { error: headersParsed.error };
+    const envParsed = parseKvLines(draft.envText, "Env");
+    if (envParsed.error) return { error: envParsed.error };
+    const baseCfg = pluginsConfig?.config ?? { version: 1, mcp_servers: {} };
+    const nextServers: Record<string, PluginsConfigServerEntry> = { ...(baseCfg.mcp_servers ?? {}) };
+    const prior = draft.originalName ? nextServers[draft.originalName] : nextServers[cleanName];
+    if (draft.originalName && draft.originalName !== cleanName) {
+      delete nextServers[draft.originalName];
+    }
+    const entry: PluginsConfigServerEntry = {
+      ...(prior ?? {}),
+      enabled: draft.enabled,
+      transport: draft.transport,
+      location: draft.location,
+      description: draft.description.trim() || null,
+      url: draft.transport === "streamable-http" ? draft.url.trim() || null : null,
+      command: draft.transport === "stdio" ? draft.command.trim() || null : null,
+      cwd: draft.transport === "stdio" ? draft.cwd.trim() || null : null,
+      allow_loopback_edge: draft.allowLoopbackEdge,
+      args: draft.argsText
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean),
+      headers: headersParsed.map,
+      env: envParsed.map,
+    };
+    nextServers[cleanName] = entry;
+    return {
+      config: {
+        version: baseCfg.version ?? 1,
+        mcp_servers: nextServers,
+        skills: baseCfg.skills ?? { dirs: [] },
+        site_policy: baseCfg.site_policy ?? {},
+      },
+    };
+  };
+
+  const handleValidateMcpDraft = async () => {
+    if (!mcpDraft) return;
+    setMcpValidation(null);
+    setMcpConflict(false);
+    const built = buildNextPluginsConfig(mcpDraft);
+    if (built.error || !built.config) {
+      setMcpValidation({ valid: false, issues: [built.error ?? "Invalid configuration."], warnings: [] });
+      return;
+    }
+    setMcpBusy(true);
+    try {
+      const resp = await bridge.apiFetch("/api/mcp/plugins-config/validate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ config: built.config }),
+      });
+      if (!resp.ok) {
+        setMcpValidation({ valid: false, issues: [`Validation failed (HTTP ${resp.status}).`], warnings: [] });
+        return;
+      }
+      setMcpValidation((await resp.json()) as PluginsConfigValidationResult);
+    } catch {
+      setMcpValidation({ valid: false, issues: ["Validation failed due to a network error."], warnings: [] });
+    } finally {
+      setMcpBusy(false);
+    }
+  };
+
+  const handleSaveMcpConfig = async (overrideConfig?: PluginsConfigStatus["config"]) => {
+    const nextConfig = overrideConfig ?? (mcpDraft ? buildNextPluginsConfig(mcpDraft).config : undefined);
+    if (!overrideConfig && mcpDraft) {
+      const built = buildNextPluginsConfig(mcpDraft);
+      if (built.error || !built.config) {
+        setMcpValidation({ valid: false, issues: [built.error ?? "Invalid configuration."], warnings: [] });
+        return;
+      }
+    }
+    if (!nextConfig) return;
+    setMcpBusy(true);
+    setMcpConflict(false);
+    setStatusMessage(null);
+    try {
+      const resp = await bridge.apiFetch("/api/mcp/plugins-config", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          expected_revision: pluginsConfig?.revision ?? "missing",
+          config: nextConfig,
+        }),
+      });
+      if (resp.status === 409) {
+        setMcpConflict(true);
+        setStatusMessage("seraph.plugins.yaml changed on disk (409 conflict). Reload and reapply your edit.");
+        return;
+      }
+      if (!resp.ok) {
+        const body = (await resp.json().catch(() => ({}))) as {
+          detail?: { issues?: string[]; warnings?: string[] } | string;
+        };
+        const issues =
+          typeof body.detail === "object" && Array.isArray(body.detail?.issues)
+            ? body.detail.issues
+            : [typeof body.detail === "string" ? body.detail : `Save failed (HTTP ${resp.status}).`];
+        setMcpValidation({ valid: false, issues, warnings: [] });
+        return;
+      }
+      const savedPayload = (await resp.json().catch(() => ({}))) as {
+        sync_result?: { synced?: boolean; state?: string; error?: string | null } | null;
+      };
+      setMcpDraft(null);
+      setMcpValidation(null);
+      if (savedPayload.sync_result && savedPayload.sync_result.synced === false) {
+        setStatusMessage(
+          `Saved seraph.plugins.yaml atomically (host resync pending: ${savedPayload.sync_result.state ?? "unavailable"}).`,
+        );
+      } else {
+        setStatusMessage("Saved seraph.plugins.yaml atomically.");
+      }
+      await loadArmory({ preserveStatus: true });
+    } catch {
+      setStatusMessage("Failed saving seraph.plugins.yaml due to a network error.");
+    } finally {
+      setMcpBusy(false);
+    }
+  };
+
+  const handleRemoveYamlServer = async (name: string) => {
+    const baseCfg = pluginsConfig?.config;
+    if (!baseCfg?.mcp_servers || !(name in baseCfg.mcp_servers)) return;
+    const nextServers = { ...baseCfg.mcp_servers };
+    delete nextServers[name];
+    await handleSaveMcpConfig({
+      version: baseCfg.version ?? 1,
+      mcp_servers: nextServers,
+      skills: baseCfg.skills ?? { dirs: [] },
+      site_policy: baseCfg.site_policy ?? {},
+    });
+  };
+
+  const handleToggleSkill = async (skill: SkillSummary) => {
+    setSkillBusy(true);
+    setStatusMessage(null);
+    try {
+      const resp = await bridge.apiFetch(`/api/skills/${encodeURIComponent(skill.name)}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ enabled: !skill.enabled }),
+      });
+      if (!resp.ok) {
+        setStatusMessage(`Failed updating skill '${skill.name}' (${resp.status}).`);
+        return;
+      }
+      setStatusMessage(`${!skill.enabled ? "Enabled" : "Disabled"} skill '${skill.name}'.`);
+      await loadArmory({ preserveStatus: true });
+    } catch {
+      setStatusMessage(`Failed updating skill '${skill.name}' due to a network error.`);
+    } finally {
+      setSkillBusy(false);
+    }
+  };
+
+  const handleEditSkill = async (name: string) => {
+    setSkillBusy(true);
+    setSkillValidation(null);
+    try {
+      const resp = await bridge.apiFetch(`/api/skills/${encodeURIComponent(name)}/source`, { cache: "no-store" });
+      if (!resp.ok) {
+        setStatusMessage(`Failed loading skill '${name}' source (${resp.status}).`);
+        return;
+      }
+      const data = (await resp.json()) as SkillSourcePayload;
+      const baseFile = data.file_path?.split("/").pop() ?? `${name}.md`;
+      setSkillFileName(baseFile);
+      setSkillContent(data.content ?? "");
+      setSkillValidation({
+        valid: Boolean(data.valid),
+        errors: Array.isArray(data.errors) ? data.errors : [],
+        runtime_ready: data.runtime_ready,
+        missing_tools: data.missing_tools,
+      });
+      setSkillDraftOpen(true);
+    } catch {
+      setStatusMessage(`Failed loading skill '${name}' source due to a network error.`);
+    } finally {
+      setSkillBusy(false);
+    }
+  };
+
+  const handleValidateSkill = async () => {
+    setSkillBusy(true);
+    try {
+      const resp = await bridge.apiFetch("/api/skills/validate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content: skillContent, file_name: skillFileName.trim() || null }),
+      });
+      if (!resp.ok) {
+        setSkillValidation({ valid: false, errors: [`Validation failed (HTTP ${resp.status}).`] });
+        return;
+      }
+      setSkillValidation((await resp.json()) as SkillValidationResult);
+    } catch {
+      setSkillValidation({ valid: false, errors: ["Validation failed due to a network error."] });
+    } finally {
+      setSkillBusy(false);
+    }
+  };
+
+  const handleSaveSkill = async () => {
+    setSkillBusy(true);
+    setStatusMessage(null);
+    try {
+      const resp = await bridge.apiFetch("/api/skills/save", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content: skillContent, file_name: skillFileName.trim() || null }),
+      });
+      if (!resp.ok) {
+        const body = (await resp.json().catch(() => ({}))) as {
+          detail?: { errors?: SkillErrorItem[]; message?: string } | string;
+        };
+        const errors: SkillErrorItem[] =
+          typeof body.detail === "object" && Array.isArray(body.detail?.errors)
+            ? body.detail.errors
+            : [typeof body.detail === "string" ? body.detail : `Save failed (HTTP ${resp.status}).`];
+        setSkillValidation({ valid: false, errors });
+        return;
+      }
+      setStatusMessage("Saved skill and reloaded workspace skills.");
+      setSkillDraftOpen(false);
+      setSkillValidation(null);
+      await loadArmory({ preserveStatus: true });
+    } catch {
+      setStatusMessage("Failed saving skill due to a network error.");
+    } finally {
+      setSkillBusy(false);
+    }
+  };
+
+  const handleRefreshVpn = async () => {
+    if (!bridge.refreshVpnConnectivity) return;
+    try {
+      const next = await bridge.refreshVpnConnectivity();
+      setVpnStatus(next ?? bridge.getSnapshot().vpnStatus ?? null);
+    } catch {
+      setVpnStatus(bridge.getSnapshot().vpnStatus ?? null);
     }
   };
 
@@ -385,7 +794,7 @@ export function ArmoryView({ bridge, currentTheme }: ArmoryViewProps) {
       setIsMobilePaired(Boolean(saved?.configured));
       setPairingJsonDraft("");
       setStatusMessage(`Paired with ${saved.origin ?? "Seraph host"}.`);
-      await bridge.refreshVpnConnectivity?.();
+      await handleRefreshVpn();
     } catch (err) {
       setStatusMessage(err instanceof Error ? err.message : "Invalid Tailscale pairing JSON.");
     }
@@ -467,24 +876,251 @@ export function ArmoryView({ bridge, currentTheme }: ArmoryViewProps) {
           </PixelButton>
         </div>
 
-        <div className="px-label">seraph.plugins.yaml ({yamlPlugins.length})</div>
+        <div className="px-row-between">
+          <div className="px-row-gap">
+            <div className="px-label">seraph.plugins.yaml ({yamlPlugins.length})</div>
+            {hostSyncStatus ? (
+              <span data-testid="mcp-host-sync-badge">
+                <PixelBadge tone={hostSyncTone(hostSyncStatus.state)}>
+                  Host: {hostSyncStatus.state}
+                </PixelBadge>
+              </span>
+            ) : null}
+          </div>
+          {!isMobilePaired ? (
+            <PixelButton
+              variant={ButtonVariant.Primary}
+              onClick={() => {
+                setMcpDraft(emptyMcpDraft());
+                setMcpValidation(null);
+                setMcpConflict(false);
+              }}
+            >
+              <PixelIcon name={PixelIconName.Plus} />
+              <span>Add Server</span>
+            </PixelButton>
+          ) : null}
+        </div>
+        {mcpConflict ? (
+          <div className="px-row-gap">
+            <span className="px-muted">Revision conflict detected.</span>
+            <PixelButton
+              variant={ButtonVariant.Secondary}
+              onClick={() => {
+                setMcpConflict(false);
+                void loadArmory();
+              }}
+            >
+              <span>Reload Config</span>
+            </PixelButton>
+          </div>
+        ) : null}
+        {mcpDraft && !isMobilePaired ? (
+          <div className="px-editor-card" data-testid="mcp-server-editor">
+            <div className="px-row-between">
+              <strong>{mcpDraft.originalName ? `Edit ${mcpDraft.originalName}` : "New MCP Server"}</strong>
+              <PixelButton variant={ButtonVariant.Ghost} onClick={() => setMcpDraft(null)}>
+                <span>Cancel</span>
+              </PixelButton>
+            </div>
+            <div className="px-editor-grid">
+              <label className="px-form-row">
+                <span className="px-label">Name</span>
+                <input
+                  className="px-input"
+                  aria-label="MCP Server Name"
+                  disabled={Boolean(mcpDraft.originalName)}
+                  value={mcpDraft.name}
+                  onChange={(e) => setMcpDraft({ ...mcpDraft, name: e.target.value })}
+                />
+              </label>
+              <label className="px-form-row">
+                <span className="px-label">Transport</span>
+                <select
+                  className="px-select"
+                  aria-label="MCP Transport"
+                  value={mcpDraft.transport}
+                  onChange={(e) =>
+                    setMcpDraft({
+                      ...mcpDraft,
+                      transport: e.target.value === "stdio" ? "stdio" : "streamable-http",
+                    })
+                  }
+                >
+                  <option value="streamable-http">streamable-http</option>
+                  <option value="stdio">stdio</option>
+                </select>
+              </label>
+              <label className="px-form-row">
+                <span className="px-label">Location</span>
+                <select
+                  className="px-select"
+                  aria-label="MCP Location"
+                  value={mcpDraft.location}
+                  onChange={(e) =>
+                    setMcpDraft({
+                      ...mcpDraft,
+                      location: e.target.value === "edge" ? "edge" : "core",
+                    })
+                  }
+                >
+                  <option value="core">core</option>
+                  <option value="edge">edge</option>
+                </select>
+              </label>
+            </div>
+            <label className="px-form-row">
+              <span className="px-label">Description</span>
+              <input
+                className="px-input"
+                aria-label="MCP Description"
+                value={mcpDraft.description}
+                onChange={(e) => setMcpDraft({ ...mcpDraft, description: e.target.value })}
+              />
+            </label>
+            {mcpDraft.transport === "streamable-http" ? (
+              <label className="px-form-row">
+                <span className="px-label">URL</span>
+                <input
+                  className="px-input"
+                  aria-label="MCP Server URL"
+                  placeholder="https://example.com/mcp"
+                  value={mcpDraft.url}
+                  onChange={(e) => setMcpDraft({ ...mcpDraft, url: e.target.value })}
+                />
+              </label>
+            ) : (
+              <div className="px-editor-grid">
+                <label className="px-form-row">
+                  <span className="px-label">Command</span>
+                  <input
+                    className="px-input"
+                    aria-label="MCP Command"
+                    value={mcpDraft.command}
+                    onChange={(e) => setMcpDraft({ ...mcpDraft, command: e.target.value })}
+                  />
+                </label>
+                <label className="px-form-row">
+                  <span className="px-label">Working Dir (optional)</span>
+                  <input
+                    className="px-input"
+                    aria-label="MCP CWD"
+                    value={mcpDraft.cwd}
+                    onChange={(e) => setMcpDraft({ ...mcpDraft, cwd: e.target.value })}
+                  />
+                </label>
+              </div>
+            )}
+            <div className="px-editor-grid">
+              <label className="px-form-row">
+                <span className="px-label">Args (one per line)</span>
+                <textarea
+                  className="px-textarea"
+                  rows={2}
+                  aria-label="MCP Args"
+                  value={mcpDraft.argsText}
+                  onChange={(e) => setMcpDraft({ ...mcpDraft, argsText: e.target.value })}
+                />
+              </label>
+              <label className="px-form-row">
+                <span className="px-label">Headers (KEY=VALUE)</span>
+                <textarea
+                  className="px-textarea"
+                  rows={2}
+                  aria-label="MCP Headers"
+                  value={mcpDraft.headersText}
+                  onChange={(e) => setMcpDraft({ ...mcpDraft, headersText: e.target.value })}
+                />
+              </label>
+              <label className="px-form-row">
+                <span className="px-label">Env (KEY=VALUE)</span>
+                <textarea
+                  className="px-textarea"
+                  rows={2}
+                  aria-label="MCP Env"
+                  value={mcpDraft.envText}
+                  onChange={(e) => setMcpDraft({ ...mcpDraft, envText: e.target.value })}
+                />
+              </label>
+            </div>
+            <div className="px-muted">
+              Secrets must use {"${ENV_VAR}"} or {"${vault:key}"}; untouched [REDACTED] entries are preserved on save.
+            </div>
+            <div className="px-row-gap">
+              <label className="px-row-gap">
+                <input
+                  type="checkbox"
+                  checked={mcpDraft.enabled}
+                  onChange={(e) => setMcpDraft({ ...mcpDraft, enabled: e.target.checked })}
+                />
+                <span className="px-label">Enabled</span>
+              </label>
+              <label className="px-row-gap">
+                <input
+                  type="checkbox"
+                  checked={mcpDraft.allowLoopbackEdge}
+                  onChange={(e) => setMcpDraft({ ...mcpDraft, allowLoopbackEdge: e.target.checked })}
+                />
+                <span className="px-label">Allow Loopback Edge</span>
+              </label>
+            </div>
+            {mcpValidation ? (
+              <div className="px-muted" data-testid="mcp-validation-result">
+                {mcpValidation.valid ? "Validation passed." : mcpValidation.issues.join(" ")}
+                {mcpValidation.warnings.length > 0 ? ` Warnings: ${mcpValidation.warnings.join(" ")}` : ""}
+              </div>
+            ) : null}
+            <div className="px-row-gap">
+              <PixelButton variant={ButtonVariant.Secondary} disabled={mcpBusy} onClick={() => void handleValidateMcpDraft()}>
+                <span>Validate</span>
+              </PixelButton>
+              <PixelButton variant={ButtonVariant.Primary} disabled={mcpBusy} onClick={() => void handleSaveMcpConfig()}>
+                <span>Save Config</span>
+              </PixelButton>
+            </div>
+          </div>
+        ) : null}
         {yamlPlugins.length === 0 && serverEntries.length === 0 ? (
           <div className="px-muted">No MCP servers or plugins configured yet.</div>
         ) : (
           <ul className="px-list">
-            {yamlPlugins.map((plugin) => (
-              <li key={plugin.name} className="px-list-item">
-                <div className="px-row-between">
-                  <strong>{plugin.name}</strong>
-                  <div className="px-row-gap">
-                    {plugin.location ? <PixelBadge tone={BadgeTone.Working}>{plugin.location}</PixelBadge> : null}
-                    <PixelBadge tone={plugin.enabled ? BadgeTone.Ready : BadgeTone.Off}>
-                      {plugin.enabled ? "Enabled" : "Disabled"}
-                    </PixelBadge>
+            {yamlPlugins.map((plugin) => {
+              const rawEntry = pluginsConfig?.config?.mcp_servers?.[plugin.name];
+              return (
+                <li key={plugin.name} className="px-list-item">
+                  <div className="px-row-between">
+                    <strong>{plugin.name}</strong>
+                    <div className="px-row-gap">
+                      {plugin.location ? <PixelBadge tone={BadgeTone.Working}>{plugin.location}</PixelBadge> : null}
+                      <PixelBadge tone={plugin.enabled ? BadgeTone.Ready : BadgeTone.Off}>
+                        {plugin.enabled ? "Enabled" : "Disabled"}
+                      </PixelBadge>
+                      {!isMobilePaired && rawEntry ? (
+                        <>
+                          <PixelButton
+                            variant={ButtonVariant.Ghost}
+                            onClick={() => {
+                              setMcpDraft(draftFromEntry(plugin.name, rawEntry));
+                              setMcpValidation(null);
+                              setMcpConflict(false);
+                            }}
+                          >
+                            <span>Edit</span>
+                          </PixelButton>
+                          <PixelButton
+                            variant={ButtonVariant.Danger}
+                            disabled={mcpBusy}
+                            onClick={() => void handleRemoveYamlServer(plugin.name)}
+                          >
+                            <span>Remove</span>
+                          </PixelButton>
+                        </>
+                      ) : null}
+                    </div>
                   </div>
-                </div>
-              </li>
-            ))}
+                </li>
+              );
+            })}
             {serverEntries.map(([name, srv]) => (
               <li key={name} className="px-list-item">
                 <div className="px-row-between">
@@ -503,12 +1139,94 @@ export function ArmoryView({ bridge, currentTheme }: ArmoryViewProps) {
       <div className="px-sidebar-stack">
         <PixelFrame className="px-card">
           <div className="px-row-between">
-            <h3 className="px-title">Progressive Skills ({skills.length})</h3>
-            <PixelButton variant={ButtonVariant.Ghost} disabled={isMobilePaired} onClick={() => void handleReloadSkills()}>
-              <PixelIcon name={PixelIconName.Refresh} />
-              <span>Reload</span>
-            </PixelButton>
+            <div className="px-row-gap">
+              <h3 className="px-title">Progressive Skills ({skills.length})</h3>
+              {skillErrors.length > 0 ? (
+                <span data-testid="skill-errors-badge">
+                  <PixelBadge tone={BadgeTone.Blocked}>
+                    {skillErrors.length} error{skillErrors.length === 1 ? "" : "s"}
+                  </PixelBadge>
+                </span>
+              ) : null}
+            </div>
+            <div className="px-row-gap">
+              {!isMobilePaired ? (
+                <PixelButton
+                  variant={ButtonVariant.Primary}
+                  onClick={() => {
+                    setSkillFileName("my-skill.md");
+                    setSkillContent(DEFAULT_SKILL_TEMPLATE);
+                    setSkillValidation(null);
+                    setSkillDraftOpen(true);
+                  }}
+                >
+                  <PixelIcon name={PixelIconName.Plus} />
+                  <span>New Skill</span>
+                </PixelButton>
+              ) : null}
+              <PixelButton variant={ButtonVariant.Ghost} disabled={isMobilePaired} onClick={() => void handleReloadSkills()}>
+                <PixelIcon name={PixelIconName.Refresh} />
+                <span>Reload</span>
+              </PixelButton>
+            </div>
           </div>
+          {skillErrors.length > 0 ? (
+            <ul className="px-list">
+              {skillErrors.map((err, idx) => (
+                <li key={`${err.file_path ?? "err"}-${idx}`} className="px-list-item">
+                  <div className="px-muted">
+                    {err.file_path ? `${err.file_path}: ` : ""}
+                    {err.message}
+                  </div>
+                </li>
+              ))}
+            </ul>
+          ) : null}
+          {skillDraftOpen && !isMobilePaired ? (
+            <div className="px-editor-card" data-testid="skill-editor">
+              <div className="px-row-between">
+                <strong>SKILL.md Editor</strong>
+                <PixelButton variant={ButtonVariant.Ghost} onClick={() => setSkillDraftOpen(false)}>
+                  <span>Cancel</span>
+                </PixelButton>
+              </div>
+              <label className="px-form-row">
+                <span className="px-label">File Name</span>
+                <input
+                  className="px-input"
+                  aria-label="Skill File Name"
+                  value={skillFileName}
+                  onChange={(e) => setSkillFileName(e.target.value)}
+                />
+              </label>
+              <label className="px-form-row">
+                <span className="px-label">Markdown Content</span>
+                <textarea
+                  className="px-textarea"
+                  rows={8}
+                  aria-label="Skill Markdown Content"
+                  value={skillContent}
+                  onChange={(e) => setSkillContent(e.target.value)}
+                />
+              </label>
+              {skillValidation ? (
+                <div className="px-muted" data-testid="skill-validation-result">
+                  {skillValidation.valid ? "Skill valid." : `Errors: ${formatSkillErrors(skillValidation.errors)}`}
+                  {skillValidation.missing_tools && skillValidation.missing_tools.length > 0
+                    ? ` Missing tools: ${skillValidation.missing_tools.join(", ")}.`
+                    : ""}
+                </div>
+              ) : null}
+              <div className="px-row-gap">
+                <PixelButton variant={ButtonVariant.Secondary} disabled={skillBusy} onClick={() => void handleValidateSkill()}>
+                  <span>Validate</span>
+                </PixelButton>
+                <PixelButton variant={ButtonVariant.Primary} disabled={skillBusy} onClick={() => void handleSaveSkill()}>
+                  <span>Save Skill</span>
+                </PixelButton>
+              </div>
+            </div>
+          ) : null}
           {skills.length === 0 ? (
             <div className="px-muted">No workspace skills registered.</div>
           ) : (
@@ -517,9 +1235,29 @@ export function ArmoryView({ bridge, currentTheme }: ArmoryViewProps) {
                 <li key={skill.name} className="px-list-item">
                   <div className="px-row-between">
                     <strong>{skill.name}</strong>
-                    <PixelBadge tone={skill.enabled ? BadgeTone.Ready : BadgeTone.Off}>
-                      {skill.enabled ? "Active" : "Disabled"}
-                    </PixelBadge>
+                    <div className="px-row-gap">
+                      <PixelBadge tone={skill.enabled ? BadgeTone.Ready : BadgeTone.Off}>
+                        {skill.enabled ? "Active" : "Disabled"}
+                      </PixelBadge>
+                      {!isMobilePaired ? (
+                        <>
+                          <PixelButton
+                            variant={ButtonVariant.Ghost}
+                            disabled={skillBusy}
+                            onClick={() => void handleEditSkill(skill.name)}
+                          >
+                            <span>Edit</span>
+                          </PixelButton>
+                          <PixelButton
+                            variant={ButtonVariant.Secondary}
+                            disabled={skillBusy}
+                            onClick={() => void handleToggleSkill(skill)}
+                          >
+                            <span>{skill.enabled ? "Disable" : "Enable"}</span>
+                          </PixelButton>
+                        </>
+                      ) : null}
+                    </div>
                   </div>
                   {skill.description ? <div className="px-muted">{skill.description}</div> : null}
                 </li>
@@ -750,7 +1488,7 @@ export function ArmoryView({ bridge, currentTheme }: ArmoryViewProps) {
                   </PixelButton>
                 ) : null}
                 {bridge.refreshVpnConnectivity ? (
-                  <PixelButton variant={ButtonVariant.Ghost} onClick={() => void bridge.refreshVpnConnectivity?.()}>
+                  <PixelButton variant={ButtonVariant.Ghost} onClick={() => void handleRefreshVpn()}>
                     <PixelIcon name={PixelIconName.Refresh} />
                     <span>Check Tailscale VPN</span>
                   </PixelButton>

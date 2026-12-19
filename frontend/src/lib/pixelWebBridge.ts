@@ -267,7 +267,14 @@ export function createPixelWebBridge(depsRef: { current: WebBridgeDeps }): {
     },
 
     openSettings: (section?: string) => {
-      const target = settingsSectionFrom(section);
+      const aliasMap: Record<string, string> = {
+        integrations: "forgejo",
+        security: "policies",
+        devices: "native",
+        grants: "accounts",
+      };
+      const normalized = section ? (aliasMap[section] ?? section) : undefined;
+      const target = settingsSectionFrom(normalized);
       if (target) {
         openSettingsSection(target);
       }

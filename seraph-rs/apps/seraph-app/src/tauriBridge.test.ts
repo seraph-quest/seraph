@@ -405,4 +405,23 @@ describe("createTauriHostBridge", () => {
       dispose();
     }
   });
+
+  it("wires openSettings only when onOpenSettings option is supplied", async () => {
+    const { createTauriHostBridge } = await import("./tauriBridge");
+    const defaultCreated = createTauriHostBridge();
+    try {
+      expect(defaultCreated.bridge.openSettings).toBeUndefined();
+    } finally {
+      defaultCreated.dispose();
+    }
+
+    const onOpenSettings = vi.fn();
+    const withDrawer = createTauriHostBridge({ onOpenSettings });
+    try {
+      withDrawer.bridge.openSettings?.("forgejo");
+      expect(onOpenSettings).toHaveBeenCalledWith("forgejo");
+    } finally {
+      withDrawer.dispose();
+    }
+  });
 });

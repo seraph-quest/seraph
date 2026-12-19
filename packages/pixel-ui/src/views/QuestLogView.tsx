@@ -10,6 +10,8 @@ import {
   GoalLevel,
   GuardianInboxActionKind,
   PixelIconName,
+  WorkBoardAction,
+  WorkBoardStatus,
   type AttentionItem,
   type AttentionProjection,
   type CheckinClaim,
@@ -18,8 +20,77 @@ import {
   type GoalDashboardStats,
   type GoalNode,
   type GuardianOpportunity,
+  type WorkBoardTaskSummary,
 } from "../types";
-import { PixelBadge, PixelButton, PixelFrame, PixelIcon } from "../components/primitives";
+import { PixelBadge, PixelButton, PixelFrame, PixelIcon, PixelTabs } from "../components/primitives";
+
+enum QuestLogTab {
+  Quests = "quests",
+  WorkBoard = "workboard",
+}
+
+const QUEST_LOG_TABS = [
+  { id: QuestLogTab.Quests, label: "Quests & Inbox", icon: <PixelIcon name={PixelIconName.QuestLog} /> },
+  { id: QuestLogTab.WorkBoard, label: "WorkBoard", icon: <PixelIcon name={PixelIconName.Check} /> },
+];
+
+function flattenGoals(nodes: GoalNode[]): GoalNode[] {
+  const out: GoalNode[] = [];
+  for (const node of nodes) {
+    out.push(node);
+    if (Array.isArray(node.children) && node.children.length > 0) {
+      out.push(...flattenGoals(node.children));
+    }
+  }
+  return out;
+}
+
+function workBoardStatusTone(status: string): BadgeTone {
+  switch (status) {
+    case WorkBoardStatus.Done:
+      return BadgeTone.Ready;
+    case WorkBoardStatus.Running:
+    case WorkBoardStatus.Ready:
+      return BadgeTone.Working;
+    case WorkBoardStatus.Review:
+      return BadgeTone.NeedsYou;
+    case WorkBoardStatus.Blocked:
+      return BadgeTone.Blocked;
+    default:
+      return BadgeTone.Off;
+  }
+}
+
+function actionsForTaskStatus(status: string): Array<{ action: WorkBoardAction; label: string; variant: ButtonVariant }> {
+  switch (status) {
+    case WorkBoardStatus.Triage:
+    case WorkBoardStatus.Todo:
+      return [
+        { action: WorkBoardAction.Promote, label: "Promote", variant: ButtonVariant.Primary },
+        { action: WorkBoardAction.Cancel, label: "Cancel", variant: ButtonVariant.Ghost },
+      ];
+    case WorkBoardStatus.Ready:
+      return [
+        { action: WorkBoardAction.Pause, label: "Pause", variant: ButtonVariant.Secondary },
+        { action: WorkBoardAction.Cancel, label: "Cancel", variant: ButtonVariant.Ghost },
+      ];
+    case WorkBoardStatus.Running:
+      return [
+        { action: WorkBoardAction.Pause, label: "Pause", variant: ButtonVariant.Secondary },
+      ];
+    case WorkBoardStatus.Blocked:
+      return [
+        { action: WorkBoardAction.Retry, label: "Retry", variant: ButtonVariant.Primary },
+        { action: WorkBoardAction.Cancel, label: "Cancel", variant: ButtonVariant.Ghost },
+      ];
+    case WorkBoardStatus.Review:
+      return [];
+    case WorkBoardStatus.Done:
+      return [{ action: WorkBoardAction.Archive, label: "Archive", variant: ButtonVariant.Ghost }];
+    default:
+      return [];
+  }
+}
 
 export interface QuestLogViewProps {
   bridge: SeraphHostBridge;
@@ -420,8 +491,256 @@ export function QuestLogView({
     }
   };
 
+  const [activeTab, setActiveTab] = useState<QuestLogTab>(QuestLogTab.Quests);
+  const [workTasks, setWorkTasks] = useState<WorkBoardTaskSummary[]>([]);
+  const [workStatusFilter, setWorkStatusFilter] = useState<string>("");
+  const [workLoading, setWorkLoading] = useState(false);
+  const [workError, setWorkError] = useState<string | null>(null);
+  const [newTaskTitle, setNewTaskTitle] = useState("");
+  const [newTaskBody, setNewTaskBody] = useState("");
+  const [newTaskGoalId, setNewTaskGoalId] = useState("");
+  const [workBusyId, setWorkBusyId] = useState<string | null>(null);
+
+  const loadWorkBoard = useCallback(async () => {
+    setWorkLoading(true);
+    setWorkError(null);
+    try {
+      const mobilePaired = await isMobilePairingActive(bridge);
+      if (mobilePaired) {
+        setWorkTasks([]);
+        return;
+      }
+      const query = workStatusFilter
+        ? `?limit=50&status=${encodeURIComponent(workStatusFilter)}`
+        : "?limit=50";
+      const resp = await bridge.apiFetch(`/api/work-board/tasks${query}`, { cache: "no-store" });
+      if (!resp.ok) {
+        setWorkError(
+          resp.status === 401 || resp.status === 403
+            ? "Operator sign-in required to load WorkBoard."
+            : `Failed to load WorkBoard tasks (HTTP ${resp.status}).`,
+        );
+        return;
+      }
+      const data = (await resp.json()) as { tasks?: WorkBoardTaskSummary[] };
+      setWorkTasks(Array.isArray(data.tasks) ? data.tasks : []);
+    } catch {
+      setWorkError("Failed to load WorkBoard tasks due to a network error.");
+    } finally {
+      setWorkLoading(false);
+    }
+  }, [bridge, workStatusFilter]);
+
+  useEffect(() => {
+    if (activeTab === QuestLogTab.WorkBoard) {
+      void loadWorkBoard();
+    }
+  }, [activeTab, loadWorkBoard]);
+
+  const flatGoals = flattenGoals(goals);
+  const selectedGoal = flatGoals.find((g) => g.id === newTaskGoalId) ?? flatGoals[0] ?? null;
+
+  const handleCreateWorkTask = async (event: FormEvent) => {
+    event.preventDefault();
+    const title = newTaskTitle.trim();
+    if (!title || !selectedGoal) return;
+    setWorkBusyId("create");
+    setWorkError(null);
+    try {
+      const resp = await bridge.apiFetch("/api/work-board/tasks", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          title,
+          body: newTaskBody.trim(),
+          goal_id: selectedGoal.id,
+          goal_revision: selectedGoal.revision ?? 1,
+          idempotency_key: makeIdempotencyKey(),
+        }),
+      });
+      if (!resp.ok) {
+        setWorkError(`Failed to create durable task (HTTP ${resp.status}).`);
+        return;
+      }
+      setNewTaskTitle("");
+      setNewTaskBody("");
+      await loadWorkBoard();
+    } catch {
+      setWorkError("Failed to create durable task due to a network error.");
+    } finally {
+      setWorkBusyId(null);
+    }
+  };
+
+  const handleWorkTaskAction = async (task: WorkBoardTaskSummary, action: WorkBoardAction) => {
+    setWorkBusyId(task.task_id);
+    setWorkError(null);
+    try {
+      const resp = await bridge.apiFetch(`/api/work-board/tasks/${encodeURIComponent(task.task_id)}/actions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action,
+          expected_revision: task.task_revision,
+        }),
+      });
+      if (!resp.ok) {
+        setWorkError(`Task action '${action}' failed (HTTP ${resp.status}).`);
+        return;
+      }
+      await loadWorkBoard();
+    } catch {
+      setWorkError(`Task action '${action}' failed due to a network error.`);
+    } finally {
+      setWorkBusyId(null);
+    }
+  };
+
   return (
-    <div className="px-panel-grid" data-testid="quest-log-view">
+    <div style={{ display: "flex", flexDirection: "column", gap: "12px" }} data-testid="quest-log-view">
+      <div className="px-row-between">
+        <PixelTabs
+          tabs={QUEST_LOG_TABS}
+          active={activeTab}
+          onSelect={setActiveTab}
+          ariaLabel="Quest Log Sections"
+        />
+      </div>
+      {activeTab === QuestLogTab.WorkBoard ? (
+        <PixelFrame variant={FrameVariant.Gold} className="px-card" data-testid="workboard-view">
+          <div className="px-row-between">
+            <h2 className="px-title">Durable WorkBoard</h2>
+            <div className="px-row-gap">
+              <select
+                className="px-select px-select--compact"
+                aria-label="Filter WorkBoard Status"
+                value={workStatusFilter}
+                onChange={(e) => setWorkStatusFilter(e.target.value)}
+              >
+                <option value="">All</option>
+                {(Object.values(WorkBoardStatus) as WorkBoardStatus[]).map((status) => (
+                  <option key={status} value={status}>
+                    {status}
+                  </option>
+                ))}
+              </select>
+              <PixelButton variant={ButtonVariant.Ghost} onClick={() => void loadWorkBoard()}>
+                <PixelIcon name={PixelIconName.Refresh} />
+                <span>Refresh</span>
+              </PixelButton>
+            </div>
+          </div>
+          {mobileScopeNote ? (
+            <div className="px-muted" data-testid="workboard-mobile-scope-note">
+              Durable WorkBoard tasks are available on desktop/web; Coach rhythm and check-ins remain active on paired mobile.
+            </div>
+          ) : (
+            <>
+              {workError ? <div className="px-muted">{workError}</div> : null}
+              <form onSubmit={(e) => void handleCreateWorkTask(e)} className="px-editor-card">
+                <div className="px-editor-grid">
+                  <label className="px-form-row">
+                    <span className="px-label">Goal</span>
+                    <select
+                      className="px-select"
+                      aria-label="WorkBoard Goal"
+                      value={selectedGoal?.id ?? ""}
+                      onChange={(e) => setNewTaskGoalId(e.target.value)}
+                      disabled={flatGoals.length === 0}
+                    >
+                      {flatGoals.length === 0 ? (
+                        <option value="">No goals available</option>
+                      ) : (
+                        flatGoals.map((goal) => (
+                          <option key={goal.id} value={goal.id}>
+                            {goal.title}
+                          </option>
+                        ))
+                      )}
+                    </select>
+                  </label>
+                  <label className="px-form-row">
+                    <span className="px-label">Task Title</span>
+                    <input
+                      className="px-input"
+                      aria-label="WorkBoard Task Title"
+                      placeholder="New durable task..."
+                      value={newTaskTitle}
+                      onChange={(e) => setNewTaskTitle(e.target.value)}
+                    />
+                  </label>
+                </div>
+                <label className="px-form-row">
+                  <span className="px-label">Details (optional)</span>
+                  <input
+                    className="px-input"
+                    aria-label="WorkBoard Task Body"
+                    placeholder="Context or acceptance note..."
+                    value={newTaskBody}
+                    onChange={(e) => setNewTaskBody(e.target.value)}
+                  />
+                </label>
+                {flatGoals.length === 0 ? (
+                  <div className="px-muted">Create a goal first to add a durable task.</div>
+                ) : null}
+                <div className="px-row-gap">
+                  <PixelButton
+                    type="submit"
+                    variant={ButtonVariant.Primary}
+                    disabled={!selectedGoal || !newTaskTitle.trim() || workBusyId === "create"}
+                  >
+                    <PixelIcon name={PixelIconName.Plus} />
+                    <span>Add Task</span>
+                  </PixelButton>
+                </div>
+              </form>
+              {workLoading && workTasks.length === 0 ? (
+                <div className="px-muted">Loading WorkBoard tasks...</div>
+              ) : workTasks.length === 0 ? (
+                <div className="px-muted">No durable tasks found.</div>
+              ) : (
+                <ul className="px-list">
+                  {workTasks.map((task) => {
+                    const actions = task.recovered_read_only ? [] : actionsForTaskStatus(String(task.status));
+                    return (
+                      <li key={task.task_id} className="px-list-item">
+                        <div className="px-row-between">
+                          <strong>{task.title}</strong>
+                          <div className="px-row-gap">
+                            <PixelBadge tone={workBoardStatusTone(String(task.status))}>
+                              {String(task.status)}
+                            </PixelBadge>
+                            <PixelBadge tone={BadgeTone.Off}>rev {task.task_revision}</PixelBadge>
+                            {task.recovered_read_only ? (
+                              <PixelBadge tone={BadgeTone.NeedsYou}>Read-only</PixelBadge>
+                            ) : null}
+                          </div>
+                        </div>
+                        {task.body ? <div className="px-muted">{task.body}</div> : null}
+                        {actions.length > 0 ? (
+                          <div className="px-row-gap">
+                            {actions.map((item) => (
+                              <PixelButton
+                                key={item.action}
+                                variant={item.variant}
+                                disabled={workBusyId === task.task_id}
+                                onClick={() => void handleWorkTaskAction(task, item.action)}
+                              >
+                                <span>{item.label}</span>
+                              </PixelButton>
+                            ))}
+                          </div>
+                        ) : null}
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </>
+          )}
+        </PixelFrame>
+      ) : (
+    <div className="px-panel-grid">
       <PixelFrame variant={FrameVariant.Gold} className="px-card">
         <div className="px-row-between">
           <h2 className="px-title">Quest Log</h2>
@@ -651,6 +970,8 @@ export function QuestLogView({
           )}
         </PixelFrame>
       </div>
+    </div>
+      )}
     </div>
   );
 }

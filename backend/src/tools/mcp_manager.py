@@ -19,6 +19,7 @@ import math
 import threading
 from contextlib import contextmanager
 from contextvars import ContextVar
+from enum import StrEnum
 from types import MethodType
 from pathlib import Path
 from urllib.parse import urlparse
@@ -30,6 +31,8 @@ from src.audit.formatting import redact_for_audit
 from src.audit.runtime import log_integration_event_sync
 from src.connectors.sender import _look_alike
 from src.security.site_policy import evaluate_site_access
+from src.utils.background import track_task
+from src.utils.clock import get_clock
 from src.utils.http_body import closing_body
 from src.vault.repository import vault_repository
 
@@ -425,6 +428,14 @@ class MCPToolNotAllowed(PermissionError):
         self.code = code
 
 
+class McpHostSyncState(StrEnum):
+    DISABLED = "disabled"
+    SEAM_CLOSED = "seam_closed"
+    CONNECTED = "connected"
+    RECONNECTING = "reconnecting"
+    DEGRADED = "degraded"
+
+
 class MCPManager:
     """Connects to multiple named MCP servers and provides their tools."""
 
@@ -443,6 +454,13 @@ class MCPManager:
         self._host_synced_servers: set[str] = set()
         self._host_sync_deferred: bool = False
         self._mcp_host_client: object | None = None
+        self._host_sync_state: McpHostSyncState = McpHostSyncState.DISABLED
+        self._host_sync_error: str | None = None
+        self._host_sync_failures: int = 0
+        self._host_last_sync_at: float | None = None
+        self._host_sync_generation: int = 0
+        self._host_watch_task: asyncio.Task[None] | None = None
+        self._host_watch_stop: asyncio.Event | None = None
         # Each: {"status": "connected"|"disconnected"|"auth_required"|"error", "error": str|None}
 
     # --- Config loading ---
@@ -993,7 +1011,8 @@ class MCPManager:
             self._host_sync_deferred = False
             try:
                 self.sync_from_mcp_host(self._mcp_host_client)
-            except Exception:
+            except Exception as exc:
+                self._record_host_sync_failure(exc)
                 logger.warning("Deferred sync from seraph-mcp-host failed", exc_info=True)
         return attempted
 
@@ -1470,44 +1489,196 @@ class MCPManager:
         self._save_config()
         return True
 
+    def _record_host_sync_failure(self, exc: Exception) -> None:
+        from src.tools.plugins_config import scrub_secret_text
+
+        self._host_sync_failures += 1
+        self._host_sync_error = scrub_secret_text(str(exc))
+        self._host_sync_state = (
+            McpHostSyncState.DEGRADED if self._host_sync_failures >= 3 else McpHostSyncState.RECONNECTING
+        )
+
     def configure_mcp_host(self, client: object) -> list[dict]:
         """Register the Rust `seraph-mcp-host` client and sync immediately if seam allows."""
         self._mcp_host_client = client
         try:
             return self.sync_from_mcp_host(client)
-        except Exception:
+        except Exception as exc:
+            self._record_host_sync_failure(exc)
             logger.warning("Initial sync from seraph-mcp-host skipped; sidecar unreachable", exc_info=True)
             return []
 
+    def _sync_memory_providers_best_effort(self, client: object) -> None:
+        """Keep MCP-backed memory provider adapters aligned with `seraph.plugins.yaml`."""
+        try:
+            from src.memory.mcp_provider import sync_mcp_memory_providers
+
+            sync_mcp_memory_providers(client)
+        except Exception:
+            logger.warning("Failed syncing MCP memory providers from seraph.plugins.yaml", exc_info=True)
+
+    def get_host_sync_status(self) -> dict[str, object]:
+        """Return effective `seraph-mcp-host` sync health for cockpit status & API."""
+        return {
+            "state": self._host_sync_state.value,
+            "configured": self._mcp_host_client is not None,
+            "deferred": self._host_sync_deferred,
+            "synced_server_count": len(self._host_synced_servers),
+            "failures": self._host_sync_failures,
+            "error": self._host_sync_error,
+            "last_sync_at": self._host_last_sync_at,
+        }
+
     def sync_from_mcp_host(self, client: object) -> list[dict]:
-        """Populate tools and statuses from the native Rust `seraph-mcp-host` sidecar."""
+        """Populate tools, memory providers, and statuses from `seraph-mcp-host`."""
         from src.runtime_plugins.external_adapters import agent_tools_available, evaluate as seam_block
 
         self._mcp_host_client = client
+        self._host_sync_generation += 1
+        gen = self._host_sync_generation
         block = seam_block()
         if block is not None or not agent_tools_available():
             self._host_sync_deferred = True
+            self._host_sync_state = McpHostSyncState.SEAM_CLOSED
+            self._host_sync_error = block.recovery if block is not None else "External adapters seam closed."
             logger.info("MCP host sync deferred while external adapter seam is closed")
             return []
 
         self._host_sync_deferred = False
         servers = client.list_servers()
         remote_tools = client.list_tools()
-        return self.apply_mcp_host_snapshot(client, servers, remote_tools)
+        applied = self.apply_mcp_host_snapshot(client, servers, remote_tools, _generation=gen)
+        if not self._host_sync_deferred and self._host_sync_state is not McpHostSyncState.SEAM_CLOSED:
+            self._sync_memory_providers_best_effort(client)
+        return applied
+
+    async def resync_mcp_host(
+        self,
+        client: object | None = None,
+        *,
+        reload_remote: bool = False,
+    ) -> dict[str, object]:
+        """Unified async resync for boot, deferred attach, reload, and watcher retries."""
+        from src.runtime_plugins.external_adapters import agent_tools_available, evaluate as seam_block
+
+        target_client = client if client is not None else self._mcp_host_client
+        if target_client is None:
+            self._host_sync_state = McpHostSyncState.DISABLED
+            self._host_sync_error = None
+            return {**self.get_host_sync_status(), "synced": False, "servers": []}
+
+        self._mcp_host_client = target_client
+        self._host_sync_generation += 1
+        gen = self._host_sync_generation
+        block = seam_block()
+        if block is not None or not agent_tools_available():
+            self._host_sync_deferred = True
+            self._host_sync_state = McpHostSyncState.SEAM_CLOSED
+            self._host_sync_error = block.recovery if block is not None else "External adapters seam closed."
+            return {**self.get_host_sync_status(), "synced": False, "servers": []}
+
+        def _fetch() -> tuple[list[dict], list[dict]]:
+            if reload_remote:
+                target_client.reload()
+            return target_client.list_servers(), target_client.list_tools()
+
+        try:
+            raw_servers, raw_tools = await asyncio.to_thread(_fetch)
+        except Exception as exc:
+            if gen != self._host_sync_generation:
+                return {**self.get_host_sync_status(), "synced": False, "stale": True, "servers": []}
+            self._record_host_sync_failure(exc)
+            logger.warning("seraph-mcp-host resync failed (%s)", self._host_sync_state.value, exc_info=True)
+            return {**self.get_host_sync_status(), "synced": False, "servers": []}
+
+        if gen != self._host_sync_generation:
+            return {**self.get_host_sync_status(), "synced": False, "stale": True, "servers": []}
+
+        applied = self.apply_mcp_host_snapshot(target_client, raw_servers, raw_tools, _generation=gen)
+        if self._host_sync_deferred or self._host_sync_state is McpHostSyncState.SEAM_CLOSED:
+            return {**self.get_host_sync_status(), "synced": False, "servers": []}
+        self._sync_memory_providers_best_effort(target_client)
+        return {**self.get_host_sync_status(), "synced": True, "servers": applied}
+
+    def start_mcp_host_watcher(
+        self,
+        *,
+        base_backoff_secs: float = 2.0,
+        max_backoff_secs: float = 60.0,
+        healthy_interval_secs: float = 30.0,
+    ) -> asyncio.Task[None] | None:
+        """Start a bounded, clock-seam-driven auto-resync watcher for `seraph-mcp-host`."""
+        if self._mcp_host_client is None:
+            self._host_sync_state = McpHostSyncState.DISABLED
+            return None
+        if self._host_watch_task is not None and not self._host_watch_task.done():
+            return self._host_watch_task
+
+        stop_event = asyncio.Event()
+        self._host_watch_stop = stop_event
+
+        async def _watch() -> None:
+            delay = base_backoff_secs
+            if self._host_last_sync_at is not None and self._host_sync_state is McpHostSyncState.CONNECTED:
+                try:
+                    await get_clock().sleep(healthy_interval_secs)
+                except asyncio.CancelledError:
+                    return
+            while not stop_event.is_set():
+                result = await self.resync_mcp_host()
+                state = result.get("state")
+                if state == McpHostSyncState.CONNECTED.value:
+                    delay = base_backoff_secs
+                    wait_secs = healthy_interval_secs
+                elif state == McpHostSyncState.SEAM_CLOSED.value:
+                    delay = base_backoff_secs
+                    wait_secs = base_backoff_secs
+                else:
+                    wait_secs = delay
+                    delay = min(delay * 2.0, max_backoff_secs)
+                try:
+                    await get_clock().sleep(wait_secs)
+                except asyncio.CancelledError:
+                    break
+
+        task = track_task(_watch(), name="mcp_host_auto_resync")
+        self._host_watch_task = task
+        return task
+
+    async def stop_mcp_host_watcher(self) -> None:
+        """Cancel and await the auto-resync watcher task cleanly."""
+        stop_event = self._host_watch_stop
+        task = self._host_watch_task
+        self._host_watch_stop = None
+        self._host_watch_task = None
+        if stop_event is not None:
+            stop_event.set()
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
 
     def apply_mcp_host_snapshot(
         self,
         client: object,
         servers: list[dict],
         remote_tools: list[dict],
+        *,
+        _generation: int | None = None,
     ) -> list[dict]:
         """Apply fetched `seraph-mcp-host` server/tool metadata on the owning event loop."""
         from src.runtime_plugins.external_adapters import agent_tools_available, evaluate as seam_block
 
         self._mcp_host_client = client
+        if _generation is None:
+            self._host_sync_generation += 1
         block = seam_block()
         if block is not None or not agent_tools_available():
             self._host_sync_deferred = True
+            self._host_sync_state = McpHostSyncState.SEAM_CLOSED
+            self._host_sync_error = block.recovery if block is not None else "External adapters seam closed."
             logger.info("MCP host snapshot sync deferred while external adapter seam is closed")
             return []
 
@@ -1529,6 +1700,7 @@ class MCPManager:
 
         used_tool_names: set[str] = set()
         by_server: dict[str, list] = {}
+        failed_servers: dict[str, str] = {}
         for spec in remote_tools:
             if not isinstance(spec, dict):
                 continue
@@ -1536,25 +1708,36 @@ class MCPManager:
             tool_name = str(spec.get("name") or "").strip()
             if not server_name or not tool_name or server_name not in srv_by_name:
                 continue
-            srv_meta = srv_by_name.get(server_name, {})
-            cred_sources = [
-                str(s) for s in (srv_meta.get("credential_sources") or []) if isinstance(s, str) and s
-            ]
-            has_creds = bool(srv_meta.get("has_credentials")) or bool(cred_sources)
-            source_context = self._build_source_context(
-                name=server_name,
-                url=f"mcp-host://{server_name}",
-                source="seraph_mcp_host",
-                used_headers=has_creds,
-                credential_sources=cred_sources,
-            )
-            raw_qualified = str(spec.get("qualified_name") or f"{server_name}_{tool_name}")
-            safe_name = _sanitize_tool_identifier(raw_qualified, used_tool_names)
-            wrapped = self._instrument_mcp_tool(
-                _build_remote_mcp_tool(client, spec, safe_name=safe_name),
-                source_context,
-            )
-            by_server.setdefault(server_name, []).append(wrapped)
+            try:
+                srv_meta = srv_by_name.get(server_name, {})
+                cred_sources = [
+                    str(s) for s in (srv_meta.get("credential_sources") or []) if isinstance(s, str) and s
+                ]
+                has_creds = bool(srv_meta.get("has_credentials")) or bool(cred_sources)
+                source_context = self._build_source_context(
+                    name=server_name,
+                    url=f"mcp-host://{server_name}",
+                    source="seraph_mcp_host",
+                    used_headers=has_creds,
+                    credential_sources=cred_sources,
+                )
+                raw_qualified = str(spec.get("qualified_name") or f"{server_name}_{tool_name}")
+                safe_name = _sanitize_tool_identifier(raw_qualified, used_tool_names)
+                wrapped = self._instrument_mcp_tool(
+                    _build_remote_mcp_tool(client, spec, safe_name=safe_name),
+                    source_context,
+                )
+                by_server.setdefault(server_name, []).append(wrapped)
+            except Exception as exc:
+                from src.tools.plugins_config import scrub_secret_text
+
+                logger.warning(
+                    "Failed building tool '%s' for seraph-mcp-host server '%s'",
+                    tool_name,
+                    server_name,
+                    exc_info=True,
+                )
+                failed_servers[server_name] = scrub_secret_text(str(exc))
 
         next_host_servers = set(srv_by_name.keys())
         for stale_name in list(self._host_synced_servers - next_host_servers):
@@ -1563,16 +1746,30 @@ class MCPManager:
             if self._config.get(stale_name, {}).get("source") == "seraph_mcp_host":
                 self._config.pop(stale_name, None)
 
+        has_degraded_server = bool(failed_servers)
         for name, srv in srv_by_name.items():
             self._connection_revisions[name] = self._connection_revisions.get(name, 0) + 1
+            srv_status = str(srv.get("status") or "disconnected")
+            raw_srv_error = srv.get("error")
+            if raw_srv_error is not None:
+                from src.tools.plugins_config import scrub_secret_text
+
+                srv_error: str | None = scrub_secret_text(str(raw_srv_error))
+            else:
+                srv_error = None
+            if name in failed_servers:
+                srv_status = "error"
+                srv_error = failed_servers[name]
+            if bool(srv.get("enabled", True)) and srv_status not in {"connected", "ready"}:
+                has_degraded_server = True
             self._status[name] = {
-                "status": str(srv.get("status") or "disconnected"),
-                "error": srv.get("error"),
+                "status": srv_status,
+                "error": srv_error,
                 "tool_count": int(srv.get("tool_count") or 0),
                 "transport": str(srv.get("transport") or "streamable-http"),
                 "location": str(srv.get("location") or "core"),
             }
-            self._tools[name] = by_server.get(name, [])
+            self._tools[name] = [] if name in failed_servers else by_server.get(name, [])
             if name not in self._config or self._config[name].get("source") == "seraph_mcp_host":
                 self._config[name] = {
                     "url": f"mcp-host://{name}",
@@ -1582,6 +1779,12 @@ class MCPManager:
                 }
 
         self._host_synced_servers = next_host_servers
+        self._host_sync_failures = 0
+        self._host_sync_error = None
+        self._host_last_sync_at = get_clock().time()
+        self._host_sync_state = (
+            McpHostSyncState.DEGRADED if has_degraded_server else McpHostSyncState.CONNECTED
+        )
         return list(servers)
 
 

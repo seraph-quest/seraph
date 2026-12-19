@@ -1,6 +1,11 @@
-import { StrictMode, useEffect, useMemo } from "react";
+import { StrictMode, useCallback, useEffect, useMemo, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { SeraphPixelApp } from "@seraph/pixel-ui";
+import {
+  SeraphPixelApp,
+  SettingsDrawer,
+  SettingsSection,
+  normalizeSettingsDrawerTab,
+} from "@seraph/pixel-ui";
 import "@seraph/pixel-ui/styles";
 import { createTauriHostBridge } from "./tauriBridge";
 
@@ -10,7 +15,21 @@ function DesktopRoot() {
     return params.get("mode") === "hud" ? "hud" : "console";
   }, []);
 
-  const { bridge, dispose } = useMemo(() => createTauriHostBridge(), []);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsSection, setSettingsSection] = useState<SettingsSection>(SettingsSection.General);
+
+  const handleOpenSettings = useCallback((section?: string) => {
+    setSettingsSection(normalizeSettingsDrawerTab(section));
+    setSettingsOpen(true);
+  }, []);
+
+  const { bridge, dispose } = useMemo(
+    () =>
+      createTauriHostBridge(
+        mode === "console" ? { onOpenSettings: handleOpenSettings } : undefined,
+      ),
+    [mode, handleOpenSettings],
+  );
 
   useEffect(() => {
     if (mode !== "hud") return;
@@ -24,7 +43,20 @@ function DesktopRoot() {
 
   useEffect(() => () => dispose(), [dispose]);
 
-  return <SeraphPixelApp bridge={bridge} mode={mode} />;
+  return (
+    <>
+      <SeraphPixelApp bridge={bridge} mode={mode} />
+      {mode === "console" ? (
+        <SettingsDrawer
+          bridge={bridge}
+          open={settingsOpen}
+          section={settingsSection}
+          onSectionChange={setSettingsSection}
+          onClose={() => setSettingsOpen(false)}
+        />
+      ) : null}
+    </>
+  );
 }
 
 createRoot(document.getElementById("root")!).render(

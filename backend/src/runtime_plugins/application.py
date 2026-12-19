@@ -765,6 +765,7 @@ async def _full_services(app: FastAPI):
                             logging.getLogger(__name__).warning(
                                 "Capability seam %s: %s (%s)", seam_status["domain"], seam_status["state"],
                                 seam_status.get("reason"))
+                        mcp_manager.start_mcp_host_watcher()
                     except Exception:
                         logging.getLogger(__name__).exception("MCP external-adapter capability seam unavailable")
                     try:
@@ -856,7 +857,10 @@ async def _full_services(app: FastAPI):
         # (the provider-worker shutdown step does), so no admitted call is cut.
         from src.runtime_plugins.external_adapters import external_adapters_seam
         try:
-            await external_adapters_seam.detach()
+            try:
+                await mcp_manager.stop_mcp_host_watcher()
+            finally:
+                await external_adapters_seam.detach()
         finally:
             # #1333: the mail seam.
             from src.runtime_plugins.mail_seam import mail_seam

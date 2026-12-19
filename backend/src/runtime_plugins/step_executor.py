@@ -18,12 +18,12 @@ The loop reproduces the observable behaviour of smolagents 1.26.0 that the
 legacy-vs-Cordis parity suites pin, including the parts that look odd:
 
 * A step with two or more calls runs them in call order, each in a copy of the
-  context taken before the first runs (smolagents used a one-thread pool). The
-  first failing call ends the step with its error, but every later call of the
-  step still runs, as the pool's ``shutdown(wait=True)`` ran them; their
-  results and errors are dropped, and the step records no calls or
-  observations. The same applies when the step is closed early by a final
-  answer given alongside other calls.
+  context taken before the first runs. After a pause (``ApprovalRequired`` or
+  ``ClarificationRequired``), revocation, ordinary tool error, or a final
+  answer given beside other calls, no later call of the step runs (#1561):
+  unstarted runnable calls receive ``no_effect`` receipts, and completed
+  non-final calls remain recorded in ``memory_step`` (and in the turn's
+  approval resume summary) so retries do not repeat them.
 * Memory records calls and observations sorted by call id; duplicate ids
   collapse to one execution (both ``ToolCall`` objects are still yielded).
 * The stream yields the step's ``ActionStep`` even when the step raises, and
@@ -37,9 +37,11 @@ existing ones: the preset's ``max_steps``, ``MAX_TOOL_CALLS`` per step,
 """
 from __future__ import annotations
 
-from contextvars import copy_context
+from contextvars import Context, copy_context
+from enum import StrEnum
 import hashlib
 import json
+import logging
 import time
 from typing import Any, cast
 
@@ -59,6 +61,14 @@ from smolagents.utils import (  # type: ignore[import-untyped]
 from src.agent.tool_calling_agent import ActionOutput, RunResult, ToolOutput, populate_template
 
 STOP_SEQUENCES = ("Observation:", "Calling tools:")
+logger = logging.getLogger(__name__)
+
+
+class SkippedCallReason(StrEnum):
+    APPROVAL_OR_CLARIFICATION_PAUSE = "approval_or_clarification_pause"
+    FINAL_ANSWER_WITH_OTHER_CALLS = "final_answer_with_other_calls"
+    TOOL_ERROR = "tool_error"
+    STREAM_ABORTED = "stream_aborted"
 
 
 def _sha(value: str) -> str:
@@ -90,6 +100,7 @@ class StepExecutor:
         self.sensitive = turn.sensitive
         self._refusals: dict[int, str] = {}
         self._sealed: list[Any] = []
+        self._last_call_executed: bool = False
 
     # -------------------------------------------------------- entry
 
@@ -229,7 +240,7 @@ You have been provided with these additional arguments, that you can access dire
                         if isinstance(final_answer, str) and final_answer in agent.state.keys():
                             final_answer = agent.state[final_answer]
             finally:
-                # Closing the tool step runs the step's remaining calls before the error leaves.
+                # Closing the tool step records completed observations and marks unstarted calls as no_effect.
                 tool_step.close()
             yield ActionOutput(output=final_answer, is_final_answer=got_final_answer)
         except AgentParsingError as exc:
@@ -304,11 +315,25 @@ You have been provided with these additional arguments, that you can access dire
         if len(parallel_calls) == 1:
             tool_output = self._run_tool_call(next(iter(parallel_calls.values())))
             outputs[tool_output.id] = tool_output
+            if not tool_output.is_final_answer and self._last_call_executed:
+                turn.record_completed_tool(
+                    tool_name=tool_output.tool_call.name,
+                    arguments=tool_output.tool_call.arguments,
+                    observation=tool_output.observation,
+                )
             yield tool_output
+            memory_step.tool_calls = [parallel_calls[key] for key in sorted(parallel_calls.keys())]
+            memory_step.observations = memory_step.observations or ""
+            for tool_output in [outputs[key] for key in sorted(outputs.keys())]:
+                memory_step.observations += tool_output.observation + "\n"
+            memory_step.observations = (memory_step.observations.rstrip("\n") if memory_step.observations
+                                        else memory_step.observations)
         else:
             # Each call runs in a copy of the context taken before any of them runs.
             queued = [(copy_context(), tool_call) for tool_call in parallel_calls.values()]
             error: BaseException | None = None
+            completed_normally = False
+            saw_final_answer = False
             try:
                 while queued:
                     context, tool_call = queued.pop(0)
@@ -318,28 +343,103 @@ You have been provided with these additional arguments, that you can access dire
                         error = exc
                         break
                     outputs[tool_output.id] = tool_output
+                    if tool_output.is_final_answer:
+                        saw_final_answer = True
+                    elif self._last_call_executed:
+                        turn.record_completed_tool(
+                            tool_name=tool_call.name,
+                            arguments=tool_call.arguments,
+                            observation=tool_output.observation,
+                        )
                     yield tool_output
+                else:
+                    completed_normally = True
             finally:
-                # Every later call of the step still runs; its result and error are dropped.
-                for context, tool_call in queued:
-                    try:
-                        context.run(self._run_tool_call, tool_call)
-                    except BaseException:  # noqa: BLE001,S110 - dropped, as the pool dropped it
-                        pass
+                recorded_outputs = (
+                    outputs if completed_normally
+                    else {key: value for key, value in outputs.items() if not value.is_final_answer}
+                )
+                self._record_completed_memory(memory_step, recorded_outputs)
+                if queued:
+                    from src.agent.tool_calling_agent import control_flow_interrupt
+                    if error is None:
+                        skipped_reason = (
+                            SkippedCallReason.FINAL_ANSWER_WITH_OTHER_CALLS
+                            if saw_final_answer
+                            else SkippedCallReason.STREAM_ABORTED
+                        )
+                    elif control_flow_interrupt(error) is not None:
+                        skipped_reason = SkippedCallReason.APPROVAL_OR_CLARIFICATION_PAUSE
+                    else:
+                        skipped_reason = SkippedCallReason.TOOL_ERROR
+                    self._record_skipped_calls(queued, reason=skipped_reason, abort_error=error)
             if error is not None:
                 raise error
-        memory_step.tool_calls = [parallel_calls[key] for key in sorted(parallel_calls.keys())]
+
+    def _record_completed_memory(self, memory_step: ActionStep, outputs: dict[str, ToolOutput]) -> None:
+        if not outputs:
+            return
+        keys = sorted(outputs.keys())
+        memory_step.tool_calls = [outputs[key].tool_call for key in keys]
         memory_step.observations = memory_step.observations or ""
-        for tool_output in [outputs[key] for key in sorted(outputs.keys())]:
-            memory_step.observations += tool_output.observation + "\n"
+        for key in keys:
+            memory_step.observations += outputs[key].observation + "\n"
         memory_step.observations = (memory_step.observations.rstrip("\n") if memory_step.observations
                                     else memory_step.observations)
 
+    def _record_skipped_calls(
+        self,
+        queued: list[tuple[Context, ToolCall]],
+        *,
+        reason: SkippedCallReason,
+        abort_error: BaseException | None,
+    ) -> None:
+        from src.agent.tool_calling_agent import control_flow_interrupt
+        from src.tools.sensitive_arguments import static_refusal
+        # Never perform synchronous DB writes when unwinding cancellation, revocation,
+        # TurnBlocked, KeyboardInterrupt, or SystemExit.
+        if abort_error is not None and (
+            not isinstance(abort_error, AgentError) and control_flow_interrupt(abort_error) is None
+        ):
+            return
+        turn, agent = self.turn, self.agent
+        available = {**agent.tools, **agent.managed_agents}
+        for _context, tool_call in queued:
+            tool_name = tool_call.name
+            if tool_name == "final_answer" or tool_name not in available:
+                continue
+            step_index, call_index = self._step, self._call
+            self._call += 1
+            target = agent.managed_agents.get(tool_name) or agent.tools.get(tool_name)
+            if (
+                self._refusals.get(id(tool_call.arguments)) is not None
+                or static_refusal(target) is not None
+                or tool_name == "delegate_task"
+            ):
+                continue
+            try:
+                turn.run_sync(turn.tool_intent(step_index=step_index, call_index=call_index, tool_name=tool_name))
+                turn.run_sync(turn.tool_outcome(
+                    step_index=step_index,
+                    call_index=call_index,
+                    tool_name=tool_name,
+                    outcome="no_effect",
+                    details={"skipped_not_started": True, "skipped_reason": reason.value},
+                ))
+            except Exception:
+                # Preserve the active control-flow interrupt, tool error, or GeneratorExit.
+                logger.warning(
+                    "Turn %s could not record no_effect receipt for skipped call %s:%s (%s)",
+                    turn.job_id, step_index, call_index, tool_name, exc_info=True,
+                )
+                break
+
     def _run_tool_call(self, tool_call: ToolCall) -> ToolOutput:
         agent = self.agent
-        tool_name, tool_arguments = tool_call.name, tool_call.arguments or {}
+        raw_arguments = tool_call.arguments
+        tool_name, tool_arguments = tool_call.name, raw_arguments or {}
         agent.logger.log(f"Calling tool: '{tool_name}' with arguments: {tool_arguments}", level=LogLevel.INFO)
-        result = self._execute_tool_call(tool_name, tool_arguments)
+        result = self._execute_tool_call(tool_name, tool_arguments, raw_arguments=raw_arguments)
         if type(result) in (AgentImage, AgentAudio):
             observation_name = "image.png" if type(result) is AgentImage else "audio.mp3"
             agent.state[observation_name] = result
@@ -352,12 +452,13 @@ You have been provided with these additional arguments, that you can access dire
 
     # -------------------------------------------------------- tool step
 
-    def _execute_tool_call(self, tool_name: str, arguments):
+    def _execute_tool_call(self, tool_name: str, arguments, *, raw_arguments: Any = None):
         """One call: the Cordis-only refusals, delegation, or intent -> wrapped tool -> outcome.
 
         ``final_answer`` and unknown tools take no call index; every other call does.
         """
         from src.agent.tool_calling_agent import control_flow_interrupt
+        self._last_call_executed = False
         turn, agent = self.turn, self.agent
         if tool_name == "final_answer" or tool_name not in {**agent.tools, **agent.managed_agents}:
             # final_answer settles; an unknown tool fails before any effect (an observation).
@@ -368,13 +469,19 @@ You have been provided with these additional arguments, that you can access dire
         # included; the model is told exactly why.
         from src.tools.sensitive_arguments import static_refusal
         target = agent.managed_agents.get(tool_name) or agent.tools.get(tool_name)
-        refusal = self._refusals.get(id(arguments)) or static_refusal(target)
+        refusal = (
+            self._refusals.get(id(raw_arguments))
+            or self._refusals.get(id(arguments))
+            or static_refusal(target)
+        )
         if refusal is not None:
             return refusal
         if tool_name in agent.managed_agents:
             # A specialist runs as a durable child turn of this one on its own executor (#1020 PR2).
-            return turn.delegate(agent, tool_name, arguments, step_index=step_index, call_index=call_index,
-                                 execute=self._call_tool)
+            result = turn.delegate(agent, tool_name, arguments, step_index=step_index, call_index=call_index,
+                                   execute=self._call_tool)
+            self._last_call_executed = True
+            return result
         if tool_name == "delegate_task":
             # A delegated child never delegates again; a parent delegates only through its specialists.
             return "Error: Nested delegation is not allowed."
@@ -392,6 +499,7 @@ You have been provided with these additional arguments, that you can access dire
             raise
         turn.run_sync(turn.tool_outcome(step_index=step_index, call_index=call_index, tool_name=tool_name,
                                         outcome="succeeded"))
+        self._last_call_executed = True
         return result
 
     def _call_tool(self, tool_name: str, arguments, child: "StepExecutor | None" = None) -> Any:

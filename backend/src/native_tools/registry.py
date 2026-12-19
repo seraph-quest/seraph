@@ -332,7 +332,7 @@ TOOL_METADATA: dict[str, dict] = {
         "execution_boundaries": ["external_read"],
     },
     "propose_capability_evolution": {
-        "description": "Generate an eval-gated review candidate for a declarative skill, runbook, starter pack, or prompt pack",
+        "description": "Generate a review candidate for a declarative skill, runbook, starter pack, or prompt pack",
         "policy_modes": ["balanced", "full"],
         "execution_boundaries": ["workspace_write", "local_compute"],
     },

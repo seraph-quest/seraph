@@ -1093,8 +1093,12 @@ async def websocket_voice(websocket: WebSocket):
                 "message": str(exc),
             })
         except ApprovalRequired as exc:
+            raw_resume_text = (
+                active_cordis_turn.build_approval_resume_message(user_text, paused_tool=exc.tool_name)
+                if active_cordis_turn is not None else user_text
+            )
             await _block_turn("approval_required")
-            resume_text = await _scrub_voice_text(user_text, active_cordis_turn)
+            resume_text = await _scrub_voice_text(raw_resume_text, active_cordis_turn)
             safe_summary = await _scrub_voice_text(exc.summary, active_cordis_turn, max_len=1000)
             safe_content = await _scrub_voice_text(
                 f"{exc.summary}\n\nThis is a high-risk action. Approve it in chat to continue automatically.",

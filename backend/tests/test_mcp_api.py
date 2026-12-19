@@ -239,7 +239,7 @@ async def test_test_server_denies_invalid_operator_before_credentials_or_externa
     operator = _test_bypass_operator()
     with (
         patch("src.api.mcp.mcp_manager") as mock_mgr,
-        patch("smolagents.MCPClient") as mock_client,
+        patch("src.api.mcp.ManagedMCPClient") as mock_client,
     ):
         mock_mgr._config = {
             "gh": {
@@ -548,7 +548,7 @@ async def test_test_server_success_logs_runtime_audit(async_db, client):
 
     with (
         patch("src.api.mcp.mcp_manager") as mock_mgr,
-        patch("smolagents.MCPClient", return_value=mock_client),
+        patch("src.api.mcp.ManagedMCPClient", return_value=mock_client),
     ):
         mock_mgr._config = {
             "gh": {
@@ -585,7 +585,7 @@ async def test_test_server_success_logs_runtime_audit(async_db, client):
 async def test_test_server_auth_failed_logs_runtime_audit(async_db, client):
     with (
         patch("src.api.mcp.mcp_manager") as mock_mgr,
-        patch("smolagents.MCPClient", side_effect=Exception("HTTP 401 Unauthorized")),
+        patch("src.api.mcp.ManagedMCPClient", side_effect=Exception("HTTP 401 Unauthorized")),
     ):
         mock_mgr._config = {
             "gh": {
@@ -613,7 +613,7 @@ async def test_test_server_auth_failed_logs_runtime_audit(async_db, client):
 async def test_test_server_connection_failure_logs_runtime_audit(async_db, client):
     with (
         patch("src.api.mcp.mcp_manager") as mock_mgr,
-        patch("smolagents.MCPClient", side_effect=ConnectionError("refused")),
+        patch("src.api.mcp.ManagedMCPClient", side_effect=ConnectionError("refused")),
     ):
         mock_mgr._config = {
             "gh": {
@@ -649,7 +649,7 @@ async def test_test_server_disconnects_a_client_whose_probe_failed_after_connect
     mock_client.disconnect.side_effect = RuntimeError("disconnect failed too")
     with (
         patch("src.api.mcp.mcp_manager") as mock_mgr,
-        patch("smolagents.MCPClient", return_value=mock_client),
+        patch("src.api.mcp.ManagedMCPClient", return_value=mock_client),
     ):
         mock_mgr._config = {"gh": {"url": "http://gh/mcp", "headers": None}}
         mock_mgr.resolve_headers.return_value = (None, [], [], [])

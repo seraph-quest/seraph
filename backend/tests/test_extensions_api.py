@@ -4438,7 +4438,7 @@ async def test_extension_connector_test_endpoint_uses_packaged_mcp_runtime(clien
         "src.api.extensions.log_integration_event",
         AsyncMock(),
     ), patch(
-        "src.api.extensions.MCPClient",
+        "src.api.extensions.ManagedMCPClient",
         return_value=mock_client,
     ) as client_factory, patch.object(
         mcp_manager,
@@ -4490,7 +4490,7 @@ async def test_extension_connector_test_endpoint_refuses_before_any_probe_while_
         "src.api.extensions.log_integration_event",
         AsyncMock(),
     ), patch(
-        "src.api.extensions.MCPClient",
+        "src.api.extensions.ManagedMCPClient",
     ) as client_factory, patch.object(
         mcp_manager,
         "connect",

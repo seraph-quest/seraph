@@ -141,6 +141,7 @@ export function createTauriHostBridge(): {
     voiceRms: 0,
     partialTranscript: "",
     voiceError: null,
+    hudVisible: true,
     vpnStatus: null,
     ttsVoice: "af_heart",
     ttsSpeed: 1.0,
@@ -499,8 +500,12 @@ export function createTauriHostBridge(): {
             updateState({ voiceError: null });
             return;
           }
-          const incomingSessionId = ev.payload?.session_id;
+          const rawSid = ev.payload?.session_id;
+          const incomingSessionId = typeof rawSid === "string" && rawSid.trim() ? rawSid.trim() : null;
           if (incomingSessionId && state.sessionId && incomingSessionId !== state.sessionId) {
+            return;
+          }
+          if (incomingSessionId === null && state.sessionId !== null && Boolean(clientMsgId)) {
             return;
           }
           updateState({
@@ -569,7 +574,12 @@ export function createTauriHostBridge(): {
         });
       }),
       listen<string>("seraph://theme-changed", (ev) => {
-        const nextTheme = ev.payload === ThemeMode.Night ? ThemeMode.Night : ThemeMode.Paper;
+        const nextTheme =
+          ev.payload === ThemeMode.Night
+            ? ThemeMode.Night
+            : ev.payload === ThemeMode.System
+              ? ThemeMode.System
+              : ThemeMode.Paper;
         applyThemeToDom(nextTheme);
         try {
           window.localStorage?.setItem("seraph_desktop_theme", nextTheme);
@@ -577,6 +587,11 @@ export function createTauriHostBridge(): {
           // Ignore storage write restrictions.
         }
         updateState({ theme: nextTheme });
+      }),
+      listen<boolean>("seraph://hud-visibility", (ev) => {
+        if (typeof ev.payload === "boolean" && ev.payload !== state.hudVisible) {
+          updateState({ hudVisible: ev.payload });
+        }
       }),
       listen("seraph://config-changed", () => {
         void refreshRuntimeStatus();
@@ -757,6 +772,9 @@ export function createTauriHostBridge(): {
     },
     hideHud: async () => {
       await invoke("hide_hud");
+    },
+    setHudHeight: async (height: number) => {
+      await invoke("set_hud_height", { height });
     },
     getEdgeStatus: async (): Promise<EdgeRuntimeStatus> => {
       const status = await invoke<DesktopStatusPayload>("get_desktop_status");

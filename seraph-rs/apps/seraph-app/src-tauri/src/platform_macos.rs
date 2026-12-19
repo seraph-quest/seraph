@@ -29,6 +29,8 @@ extern "C" {
     fn seraph_mac_show_hud_panel() -> f64;
     fn seraph_mac_show_hud_after_launch();
     fn seraph_mac_hide_hud_panel();
+    fn seraph_mac_hide_hud_panel_immediate();
+    fn seraph_mac_set_hud_height(height: f64);
     fn seraph_mac_is_hud_visible() -> bool;
     fn seraph_mac_last_hud_pop_ms() -> f64;
     fn seraph_mac_expand_main_window(main_window_ptr: *mut std::ffi::c_void);
@@ -65,6 +67,11 @@ extern "C" {
     fn seraph_mac_audio_cancel_capture();
     fn seraph_mac_audio_play_wav(ptr: *const u8, len: i32);
     fn seraph_mac_audio_barge_in();
+
+    fn seraph_mac_keychain_save(value_ptr: *const c_char) -> bool;
+    fn seraph_mac_keychain_load() -> *mut c_char;
+    fn seraph_mac_keychain_free(ptr: *mut c_char);
+    fn seraph_mac_keychain_delete() -> bool;
 }
 
 extern "C" fn on_hotkey_triggered(pressed: bool) {
@@ -159,7 +166,6 @@ extern "C" fn on_hotkey_triggered(pressed: bool) {
         if !targeted_main && was_visible {
             barge_in_audio();
             hide_hud();
-            let _ = app.emit("seraph://hud-visibility", false);
         }
         let _ = app.emit(
             "seraph://voice-state",
@@ -298,9 +304,7 @@ extern "C" fn on_status_bar_action(action_code: i32, arg_ptr: *const c_char) {
 
     match action_code {
         0 => {
-            let was_visible = unsafe { seraph_mac_is_hud_visible() };
             let _ = toggle_hud();
-            let _ = app.emit("seraph://hud-visibility", !was_visible);
         }
         1 => {
             expand_to_console(&app);
@@ -461,7 +465,11 @@ pub fn toggle_hud() -> f64 {
 }
 
 pub fn show_hud() -> f64 {
-    unsafe { seraph_mac_show_hud_panel() }
+    let ms = unsafe { seraph_mac_show_hud_panel() };
+    if let Some(app) = APP_HANDLE.get() {
+        let _ = app.emit("seraph://hud-visibility", true);
+    }
+    ms
 }
 
 pub fn hide_hud() {
@@ -471,13 +479,46 @@ pub fn hide_hud() {
         seraph_mac_audio_cancel_capture();
         seraph_mac_hide_hud_panel();
     }
+    if let Some(app) = APP_HANDLE.get() {
+        let _ = app.emit("seraph://hud-visibility", false);
+    }
 }
 
 pub fn hide_hud_if_visible(app: &AppHandle) {
     if unsafe { seraph_mac_is_hud_visible() } {
-        hide_hud();
+        HOTKEY_PRESS_GEN.fetch_add(1, Ordering::SeqCst);
+        HOTKEY_CAPTURE_STARTED.store(false, Ordering::SeqCst);
+        unsafe {
+            seraph_mac_audio_cancel_capture();
+            seraph_mac_hide_hud_panel_immediate();
+        }
         let _ = app.emit("seraph://hud-visibility", false);
     }
+}
+
+pub fn set_hud_height(height: f64) {
+    unsafe { seraph_mac_set_hud_height(height) };
+}
+
+pub fn save_operator_cookie_keychain(json: &str) -> bool {
+    let Ok(c_str) = CString::new(json) else {
+        return false;
+    };
+    unsafe { seraph_mac_keychain_save(c_str.as_ptr()) }
+}
+
+pub fn load_operator_cookie_keychain() -> Option<String> {
+    let ptr = unsafe { seraph_mac_keychain_load() };
+    if ptr.is_null() {
+        return None;
+    }
+    let out = unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned();
+    unsafe { seraph_mac_keychain_free(ptr) };
+    Some(out)
+}
+
+pub fn delete_operator_cookie_keychain() -> bool {
+    unsafe { seraph_mac_keychain_delete() }
 }
 
 pub fn last_hud_pop_ms() -> Option<f64> {

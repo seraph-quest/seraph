@@ -34,6 +34,7 @@ export interface ChatSnapshot {
   voiceRms: number;
   partialTranscript: string;
   voiceError: string | null;
+  hudVisible?: boolean;
   vpnStatus?: VpnConnectivityStatus | null;
   ttsVoice?: string;
   ttsSpeed?: number;
@@ -66,6 +67,7 @@ export interface SeraphHostBridge {
 
   expandToConsole?: (view?: RpgView) => Promise<void>;
   hideHud?: () => Promise<void>;
+  setHudHeight?: (height: number) => Promise<void>;
   getEdgeStatus?: () => Promise<EdgeRuntimeStatus>;
   updateHudConfig?: (config: Partial<HudConfig>) => Promise<EdgeRuntimeStatus>;
   getVocabulary?: () => Promise<VocabularyConfig>;

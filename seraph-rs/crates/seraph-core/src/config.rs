@@ -2,10 +2,56 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use seraph_protocol::edge::validate_backend_origin;
 use thiserror::Error;
+
+static TMP_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Atomically write `bytes` to `path` via a sibling `0o600` temp file + fsync + rename.
+pub fn write_atomic_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let seq = TMP_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config");
+    let tmp_path = parent.join(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
+
+    let write_res = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        #[cfg(unix)]
+        let mut file = {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&tmp_path)?
+        };
+        #[cfg(not(unix))]
+        let mut file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    write_res
+}
 
 #[derive(Debug, Error)]
 pub enum CoreConfigError {
@@ -155,12 +201,9 @@ impl DesktopConfig {
     }
 
     pub fn save_to_path(&self, path: &Path) -> Result<(), CoreConfigError> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
         let validated = self.clone().validated()?;
         let json = serde_json::to_string_pretty(&validated)?;
-        std::fs::write(path, json)?;
+        write_atomic_private(path, json.as_bytes())?;
         Ok(())
     }
 }
@@ -218,11 +261,8 @@ impl VocabularyConfig {
     }
 
     pub fn save_to_path(&self, path: &Path) -> Result<(), CoreConfigError> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
         let json = serde_json::to_string_pretty(self)?;
-        std::fs::write(path, json)?;
+        write_atomic_private(path, json.as_bytes())?;
         Ok(())
     }
 }
@@ -396,5 +436,11 @@ mod tests {
         vocab.save_to_path(&path).expect("save");
         let loaded = VocabularyConfig::load_or_default(&path).expect("load");
         assert_eq!(loaded, vocab);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
     }
 }

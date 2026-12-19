@@ -24,6 +24,7 @@ fn compile_macos_swift_bridge() {
         swift_dir.join("HotkeyMonitor.swift"),
         swift_dir.join("AudioAndSpeechBridge.swift"),
         swift_dir.join("StatusBarController.swift"),
+        swift_dir.join("KeychainBridge.swift"),
     ];
     for file in &swift_files {
         println!("cargo:rerun-if-changed={}", file.display());
@@ -84,6 +85,7 @@ fn compile_macos_swift_bridge() {
         "CoreAudio",
         "Accelerate",
         "UserNotifications",
+        "Security",
     ] {
         println!("cargo:rustc-link-lib=framework={framework}");
     }

@@ -23,6 +23,7 @@ private final class IosBridgeCore {
 
     private let lock = NSLock()
     private let audioQueue = DispatchQueue(label: "quest.seraph.ios.audio")
+    private let tapQueue = DispatchQueue(label: "quest.seraph.ios.tap", qos: .userInteractive)
 
     var rmsCallback: SeraphIosRmsCallback?
     var transcriptCallback: SeraphIosTranscriptCallback?
@@ -38,12 +39,14 @@ private final class IosBridgeCore {
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
     private var recognitionTask: SFSpeechRecognitionTask?
     private var vocabularyTerms: [String] = []
+    private var voiceLanguage: String = "auto"
     private var lastPartialTranscript: String = ""
     private var pendingFallbackSamples: [Int16] = []
     private var pendingFallbackRate: Double = 16000.0
     private var awaitingSpeechFinal = false
     private var didEmitFinalTranscript = false
     private var isCapturing = false
+    private var isStartingCapture = false
     private var captureGeneration: UInt64 = 0
     private var lastRmsAt: CFAbsoluteTime = 0
 
@@ -76,7 +79,48 @@ private final class IosBridgeCore {
         return resolveRecognizer()?.isAvailable ?? false
     }
 
+    func setVoiceLanguage(_ lang: String) {
+        let cleaned = lang.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        lock.lock()
+        voiceLanguage = cleaned.isEmpty ? "auto" : cleaned
+        lock.unlock()
+    }
+
+    private func deactivateAudioSessionIfIdle() {
+        lock.lock()
+        let idle = !isCapturing && !isStartingCapture && scheduledChunks == 0
+        lock.unlock()
+        if idle {
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
+    }
+
+    private func clonePcmBuffer(_ buffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
+        let frames = buffer.frameLength
+        guard frames > 0,
+              let clone = AVAudioPCMBuffer(pcmFormat: buffer.format, frameCapacity: frames)
+        else { return nil }
+        clone.frameLength = frames
+        let srcList = UnsafeMutableAudioBufferListPointer(buffer.mutableAudioBufferList)
+        let dstList = UnsafeMutableAudioBufferListPointer(clone.mutableAudioBufferList)
+        let count = min(srcList.count, dstList.count)
+        for i in 0..<count {
+            let byteCount = min(Int(srcList[i].mDataByteSize), Int(dstList[i].mDataByteSize))
+            if byteCount > 0, let srcData = srcList[i].mData, let dstData = dstList[i].mData {
+                memcpy(dstData, srcData, byteCount)
+                dstList[i].mDataByteSize = UInt32(byteCount)
+            }
+        }
+        return clone
+    }
+
     private func resolveRecognizer() -> SFSpeechRecognizer? {
+        lock.lock()
+        let pinned = voiceLanguage
+        lock.unlock()
+        if pinned != "auto", let pinnedRec = SFSpeechRecognizer(locale: Locale(identifier: pinned)), pinnedRec.isAvailable {
+            return pinnedRec
+        }
         if let local = SFSpeechRecognizer(locale: Locale.current), local.isAvailable {
             return local
         }
@@ -90,15 +134,6 @@ private final class IosBridgeCore {
         bargeIn(emitIdle: false)
         stopCaptureInternal(emitResult: false)
 
-        let session = AVAudioSession.sharedInstance()
-        do {
-            try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker, .allowBluetoothHFP])
-            try session.setActive(true)
-        } catch {
-            emitError("Failed configuring iOS audio session: \(error.localizedDescription)")
-            return false
-        }
-
         if AVAudioApplication.shared.recordPermission == .undetermined {
             AVAudioApplication.requestRecordPermission { _ in }
             emitError("Microphone permission requested — approve access and try again.")
@@ -110,6 +145,30 @@ private final class IosBridgeCore {
         }
         if SFSpeechRecognizer.authorizationStatus() == .notDetermined {
             SFSpeechRecognizer.requestAuthorization { _ in }
+        }
+
+        var startupCommitted = false
+        lock.lock()
+        isStartingCapture = true
+        lock.unlock()
+        defer {
+            if !startupCommitted {
+                lock.lock()
+                isStartingCapture = false
+                lock.unlock()
+                audioQueue.async { [weak self] in
+                    self?.deactivateAudioSessionIfIdle()
+                }
+            }
+        }
+
+        let session = AVAudioSession.sharedInstance()
+        do {
+            try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker, .allowBluetoothHFP])
+            try session.setActive(true)
+        } catch {
+            emitError("Failed configuring iOS audio session: \(error.localizedDescription)")
+            return false
         }
 
         let engine = AVAudioEngine()
@@ -218,31 +277,45 @@ private final class IosBridgeCore {
             lock.unlock()
         }
 
+        let localSampleRate = format.sampleRate
+        let maxSamples = max(16000 * 120, Int(localSampleRate) * 120)
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buf, _ in
             guard let self = self else { return }
+            let n = Int(buf.frameLength)
+            guard n > 0 else { return }
+            var copiedFloats: [Float]?
             if let ch = buf.floatChannelData?[0] {
-                let n = Int(buf.frameLength)
-                var rms: Float = 0.0
-                vDSP_rmsqv(ch, 1, &rms, vDSP_Length(n))
-                self.emitRms(min(1.0, rms * 6.0))
-                var pcm = [Int16]()
-                pcm.reserveCapacity(n)
-                for i in 0..<n {
-                    pcm.append(Int16(max(-1.0, min(1.0, ch[i])) * 32767.0))
-                }
-                self.lock.lock()
-                let maxSamples = max(16000 * 120, Int(self.captureSampleRate) * 120)
-                if self.capturedSamples.count < maxSamples {
-                    let remaining = maxSamples - self.capturedSamples.count
-                    self.capturedSamples.append(contentsOf: pcm.prefix(remaining))
-                }
-                self.lock.unlock()
+                copiedFloats = Array(UnsafeBufferPointer(start: ch, count: n))
             }
-            if useSpeech {
-                self.lock.lock()
-                let req = self.recognitionRequest
-                self.lock.unlock()
-                req?.append(buf)
+            let clonedBuf = useSpeech ? self.clonePcmBuffer(buf) : nil
+            self.tapQueue.async { [weak self] in
+                guard let self = self else { return }
+                if let floats = copiedFloats, !floats.isEmpty {
+                    var rms: Float = 0.0
+                    floats.withUnsafeBufferPointer { ptr in
+                        if let base = ptr.baseAddress {
+                            vDSP_rmsqv(base, 1, &rms, vDSP_Length(floats.count))
+                        }
+                    }
+                    self.emitRms(min(1.0, rms * 6.0))
+                    var pcm = [Int16]()
+                    pcm.reserveCapacity(floats.count)
+                    for sample in floats {
+                        pcm.append(Int16(max(-1.0, min(1.0, sample)) * 32767.0))
+                    }
+                    self.lock.lock()
+                    if self.captureGeneration == gen && self.capturedSamples.count < maxSamples {
+                        let remaining = maxSamples - self.capturedSamples.count
+                        self.capturedSamples.append(contentsOf: pcm.prefix(remaining))
+                    }
+                    self.lock.unlock()
+                }
+                if useSpeech, let cloned = clonedBuf {
+                    self.lock.lock()
+                    let req = (self.captureGeneration == gen) ? self.recognitionRequest : nil
+                    self.lock.unlock()
+                    req?.append(cloned)
+                }
             }
         }
 
@@ -252,7 +325,9 @@ private final class IosBridgeCore {
             lock.lock()
             captureEngine = engine
             isCapturing = true
+            isStartingCapture = false
             lock.unlock()
+            startupCommitted = true
             return true
         } catch {
             inputNode.removeTap(onBus: 0)
@@ -283,28 +358,20 @@ private final class IosBridgeCore {
         let engine = captureEngine
         let req = recognitionRequest
         let task = recognitionTask
-        let samples = capturedSamples
         let rate = captureSampleRate
         let wasCapturing = isCapturing
 
         captureEngine = nil
         recognitionRequest = nil
+        isCapturing = false
         if !emitResult {
             recognitionTask = nil
             speechRecognizer = nil
             awaitingSpeechFinal = false
             lastPartialTranscript = ""
             pendingFallbackSamples = []
-        } else if req != nil && !didEmitFinalTranscript {
-            awaitingSpeechFinal = true
-            pendingFallbackSamples = samples
-            pendingFallbackRate = rate
-        } else {
-            lastPartialTranscript = ""
-            pendingFallbackSamples = []
+            capturedSamples = []
         }
-        capturedSamples = []
-        isCapturing = false
         lock.unlock()
 
         if let engine = engine {
@@ -312,10 +379,31 @@ private final class IosBridgeCore {
             engine.stop()
             engine.reset()
         }
+        tapQueue.sync {}
+
+        var samples: [Int16] = []
+        lock.lock()
+        if emitResult {
+            samples = capturedSamples
+            capturedSamples = []
+            if req != nil && !didEmitFinalTranscript {
+                awaitingSpeechFinal = true
+                pendingFallbackSamples = samples
+                pendingFallbackRate = rate
+            } else {
+                lastPartialTranscript = ""
+                pendingFallbackSamples = []
+            }
+        }
+        lock.unlock()
+
         req?.endAudio()
         emitRms(0.0)
         if !emitResult {
             task?.cancel()
+            audioQueue.async { [weak self] in
+                self?.deactivateAudioSessionIfIdle()
+            }
             return
         }
         if req != nil {
@@ -343,8 +431,14 @@ private final class IosBridgeCore {
                     else if fallback.count >= Int(fRate * 0.25) { self.emitAudioReady(self.encodeWav(fallback, rate: UInt32(fRate))) }
                     else { self.emitTranscript("", isFinal: true) }
                 }
+                self.audioQueue.async { [weak self] in
+                    self?.deactivateAudioSessionIfIdle()
+                }
             }
             return
+        }
+        audioQueue.async { [weak self] in
+            self?.deactivateAudioSessionIfIdle()
         }
         guard wasCapturing else { return }
         if !samples.isEmpty {
@@ -381,6 +475,17 @@ private final class IosBridgeCore {
                     self.lock.unlock()
                     return
                 }
+                self.lock.unlock()
+
+                let session = AVAudioSession.sharedInstance()
+                try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.defaultToSpeaker, .allowBluetoothHFP])
+                try session.setActive(true)
+
+                self.lock.lock()
+                guard self.playbackGeneration == expectedGen else {
+                    self.lock.unlock()
+                    return
+                }
                 if self.playbackEngine == nil { self.playbackEngine = AVAudioEngine() }
                 if self.playerNode == nil {
                     let node = AVAudioPlayerNode()
@@ -389,15 +494,32 @@ private final class IosBridgeCore {
                 }
                 let engine = self.playbackEngine!
                 let node = self.playerNode!
-                if self.connectedFormat != buf.format {
+                let needsReconnect = (self.connectedFormat != buf.format)
+                if needsReconnect {
+                    self.connectedFormat = nil
+                }
+                self.lock.unlock()
+
+                if needsReconnect {
+                    if node.isPlaying { node.stop() }
+                    if engine.isRunning { engine.stop() }
                     engine.disconnectNodeOutput(node)
                     engine.connect(node, to: engine.mainMixerNode, format: buf.format)
-                    self.connectedFormat = buf.format
                 }
                 if !engine.isRunning {
                     engine.prepare()
                     try engine.start()
                 }
+
+                self.lock.lock()
+                guard self.playbackGeneration == expectedGen else {
+                    self.lock.unlock()
+                    node.stop()
+                    engine.stop()
+                    self.deactivateAudioSessionIfIdle()
+                    return
+                }
+                self.connectedFormat = buf.format
                 self.scheduledChunks += 1
                 let gen = self.playbackGeneration
                 let cb = self.playbackCallback
@@ -408,17 +530,36 @@ private final class IosBridgeCore {
                     guard let self = self else { return }
                     self.lock.lock()
                     var done = false
-                    var endCb: SeraphIosPlaybackCallback?
                     if self.playbackGeneration == gen && self.scheduledChunks > 0 {
                         self.scheduledChunks -= 1
                         done = (self.scheduledChunks == 0)
-                        endCb = self.playbackCallback
                     }
                     self.lock.unlock()
-                    if done { endCb?(false) }
+                    if done {
+                        self.audioQueue.async { [weak self] in
+                            guard let self = self else { return }
+                            self.lock.lock()
+                            guard self.playbackGeneration == gen && self.scheduledChunks == 0 else {
+                                self.lock.unlock()
+                                return
+                            }
+                            let doneNode = self.playerNode
+                            let doneEngine = self.playbackEngine
+                            let endCb = self.playbackCallback
+                            self.lock.unlock()
+                            doneNode?.stop()
+                            doneEngine?.stop()
+                            self.deactivateAudioSessionIfIdle()
+                            endCb?(false)
+                        }
+                    }
                 }
                 if !node.isPlaying { node.play() }
             } catch {
+                self.lock.lock()
+                self.connectedFormat = nil
+                self.lock.unlock()
+                self.deactivateAudioSessionIfIdle()
                 self.emitError("iOS playback failed: \(error.localizedDescription)")
             }
         }
@@ -439,6 +580,7 @@ private final class IosBridgeCore {
             self.lock.unlock()
             node?.stop()
             engine?.stop()
+            self.deactivateAudioSessionIfIdle()
             cb?(false)
         }
     }
@@ -584,6 +726,12 @@ public func seraph_ios_set_vocabulary_json(_ jsonPtr: UnsafePointer<CChar>?) {
     IosBridgeCore.shared.setVocabulary(String(cString: p))
 }
 
+@_cdecl("seraph_ios_set_voice_language")
+public func seraph_ios_set_voice_language(_ langPtr: UnsafePointer<CChar>?) {
+    guard let p = langPtr else { return }
+    IosBridgeCore.shared.setVoiceLanguage(String(cString: p))
+}
+
 /// Bit 0 = Tailscale interface up (100.64.0.0/10 or fd7a:115c:a1e0::/48), Bit 1 = other tunnel utun active.
 @_cdecl("seraph_ios_probe_vpn_state")
 public func seraph_ios_probe_vpn_state() -> Int32 {
@@ -614,6 +762,23 @@ public func seraph_ios_probe_vpn_state() -> Int32 {
     return (tailscaleUp ? 1 : 0) | (otherUtun ? 2 : 0)
 }
 
+private final class ReminderResultBox {
+    private let lock = NSLock()
+    private var value = false
+
+    func set(_ next: Bool) {
+        lock.lock()
+        value = next
+        lock.unlock()
+    }
+
+    func get() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+}
+
 @_cdecl("seraph_ios_schedule_local_reminder")
 public func seraph_ios_schedule_local_reminder(_ hour: Int32, _ minute: Int32, _ enabled: Bool) -> Bool {
     let center = UNUserNotificationCenter.current()
@@ -622,8 +787,13 @@ public func seraph_ios_schedule_local_reminder(_ hour: Int32, _ minute: Int32, _
         center.removePendingNotificationRequests(withIdentifiers: [id])
         return true
     }
+    let sem = DispatchSemaphore(value: 0)
+    let resultBox = ReminderResultBox()
     center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
-        guard granted else { return }
+        guard granted else {
+            sem.signal()
+            return
+        }
         let content = UNMutableNotificationContent()
         content.title = "Seraph"
         content.body = "Time for your daily check-in."
@@ -632,9 +802,13 @@ public func seraph_ios_schedule_local_reminder(_ hour: Int32, _ minute: Int32, _
         comps.hour = Int(max(0, min(23, hour)))
         comps.minute = Int(max(0, min(59, minute)))
         let trigger = UNCalendarNotificationTrigger(dateMatching: comps, repeats: true)
-        center.add(UNNotificationRequest(identifier: id, content: content, trigger: trigger))
+        center.add(UNNotificationRequest(identifier: id, content: content, trigger: trigger)) { err in
+            resultBox.set(err == nil)
+            sem.signal()
+        }
     }
-    return true
+    _ = sem.wait(timeout: .now() + 15.0)
+    return resultBox.get()
 }
 
 @_cdecl("seraph_ios_keychain_save")

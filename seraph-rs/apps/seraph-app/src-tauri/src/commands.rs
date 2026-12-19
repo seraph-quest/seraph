@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -60,20 +60,83 @@ fn current_platform_name() -> &'static str {
     }
 }
 
-fn extract_cookie_header(headers: &reqwest::header::HeaderMap) -> Option<String> {
-    let pairs: Vec<String> = headers
-        .get_all(reqwest::header::SET_COOKIE)
-        .iter()
-        .filter_map(|val| val.to_str().ok())
-        .filter_map(|raw| raw.split(';').next().map(str::trim))
-        .filter(|pair| !pair.is_empty() && pair.contains('='))
-        .map(str::to_string)
-        .collect();
-    if pairs.is_empty() {
-        None
-    } else {
-        Some(pairs.join("; "))
+#[derive(Debug, PartialEq, Eq)]
+enum CookieUpdate {
+    Unchanged,
+    Set(String),
+    Clear,
+}
+
+fn extract_cookie_update(headers: &reqwest::header::HeaderMap, existing: Option<&str>) -> CookieUpdate {
+    let mut set_headers = headers.get_all(reqwest::header::SET_COOKIE).iter().peekable();
+    if set_headers.peek().is_none() {
+        return CookieUpdate::Unchanged;
     }
+
+    let mut cookies: BTreeMap<String, String> = BTreeMap::new();
+    if let Some(raw_existing) = existing {
+        for pair in raw_existing.split(';') {
+            if let Some((k, v)) = pair.split_once('=') {
+                let name = k.trim();
+                let val = v.trim();
+                if !name.is_empty() && !val.is_empty() {
+                    cookies.insert(name.to_string(), val.to_string());
+                }
+            }
+        }
+    }
+
+    let mut saw_valid = false;
+    for val in set_headers {
+        let Ok(raw) = val.to_str() else {
+            continue;
+        };
+        let mut parts = raw.split(';');
+        let Some(first) = parts.next() else {
+            continue;
+        };
+        let Some((name_raw, value_raw)) = first.split_once('=') else {
+            continue;
+        };
+        let name = name_raw.trim();
+        let value = value_raw.trim();
+        if name.is_empty() {
+            continue;
+        }
+        saw_valid = true;
+
+        let mut deleted = value.is_empty();
+        for attr in parts {
+            let attr_trimmed = attr.trim();
+            if let Some((ak, av)) = attr_trimmed.split_once('=') {
+                if ak.trim().eq_ignore_ascii_case("max-age") {
+                    if let Ok(age) = av.trim().parse::<i64>() {
+                        if age <= 0 {
+                            deleted = true;
+                        }
+                    }
+                }
+            }
+        }
+        if deleted {
+            cookies.remove(name);
+        } else {
+            cookies.insert(name.to_string(), value.to_string());
+        }
+    }
+
+    if !saw_valid {
+        return CookieUpdate::Unchanged;
+    }
+    if cookies.is_empty() {
+        return CookieUpdate::Clear;
+    }
+    let merged = cookies
+        .into_iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    CookieUpdate::Set(merged)
 }
 
 #[tauri::command]
@@ -202,6 +265,10 @@ pub async fn save_desktop_config(
     {
         crate::platform_macos::update_status_bar_hotkey(&saved_hotkey);
     }
+    #[cfg(target_os = "ios")]
+    {
+        crate::platform_ios::set_voice_language(&state.config.read().await.voice_language);
+    }
     let _ = app.emit("seraph://config-changed", ());
 
     get_desktop_status(state).await
@@ -228,7 +295,7 @@ pub async fn desktop_login(
         .map_err(|e| e.to_string())?;
 
     if resp.status().is_success() {
-        let Some(cookie) = extract_cookie_header(resp.headers()) else {
+        let CookieUpdate::Set(cookie) = extract_cookie_update(resp.headers(), None) else {
             return Err("Server accepted login but did not return a session cookie.".to_string());
         };
         persist_operator_cookie(&state.config_dir, &origin, Some(&cookie));
@@ -279,6 +346,17 @@ pub async fn hide_hud(app: AppHandle) -> Result<(), String> {
     }
     #[cfg(all(not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     crate::platform_linux::hide_hud(&app);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn set_hud_height(height: f64) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    crate::platform_macos::set_hud_height(height);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = height;
+    }
     Ok(())
 }
 
@@ -690,11 +768,11 @@ pub async fn get_mobile_pairing_status(
 pub async fn schedule_local_reminder(hour: u8, minute: u8, enabled: bool) -> Result<bool, String> {
     #[cfg(target_os = "ios")]
     {
-        Ok(crate::platform_ios::schedule_local_reminder(
-            i32::from(hour),
-            i32::from(minute),
-            enabled,
-        ))
+        let h = i32::from(hour);
+        let m = i32::from(minute);
+        tokio::task::spawn_blocking(move || crate::platform_ios::schedule_local_reminder(h, m, enabled))
+            .await
+            .map_err(|e| e.to_string())
     }
     #[cfg(not(target_os = "ios"))]
     {
@@ -743,11 +821,27 @@ pub async fn backend_proxy_request(
         None => state.config.read().await.backend_origin.clone(),
     };
     let (origin, _) = validate_backend_origin(&raw_origin).map_err(|e| e.to_string())?;
+    let origin_url = reqwest::Url::parse(&origin).map_err(|e| format!("Invalid backend origin: {e}"))?;
     let req_origin = resolve_desktop_request_origin(&raw_origin)?;
     let url = format!("{origin}{safe_path}");
+    let parsed_url = reqwest::Url::parse(&url).map_err(|e| format!("Invalid proxy URL: {e}"))?;
+    if parsed_url.fragment().is_some()
+        || parsed_url.scheme() != origin_url.scheme()
+        || parsed_url.host_str() != origin_url.host_str()
+        || parsed_url.port_or_known_default() != origin_url.port_or_known_default()
+    {
+        return Err("Proxy target escaped configured backend origin".to_string());
+    }
+    let normalized_path = parsed_url.path().to_string();
+    if !normalized_path.starts_with("/api/") {
+        return Err("Proxy target must remain under /api/".to_string());
+    }
+    if pairing.is_some() && !is_allowed_mobile_http_path(&normalized_path) {
+        return Err("Request path is outside the allowed mobile Coach/Seraph routes".to_string());
+    }
     let req_method = reqwest::Method::from_bytes(method.as_bytes()).map_err(|e| e.to_string())?;
 
-    let mut req = state.http.request(req_method, &url);
+    let mut req = state.http.request(req_method, parsed_url);
     if let Some(p) = pairing.as_ref() {
         req = req
             .header("authorization", format!("Bearer {}", p.credential))
@@ -772,13 +866,23 @@ pub async fn backend_proxy_request(
     let resp = req.send().await.map_err(|e| e.to_string())?;
     let status = resp.status().as_u16();
     if pairing.is_none() {
-        if let Some(cookie) = extract_cookie_header(resp.headers()) {
-            persist_operator_cookie(&state.config_dir, &origin, Some(&cookie));
-            *state.operator_cookie.write().await = Some(cookie);
-        }
-        if status == 401 || safe_path.starts_with("/api/auth/logout") {
-            *state.operator_cookie.write().await = None;
+        if status == 401 || normalized_path == "/api/auth/logout" {
+            let mut cookie_guard = state.operator_cookie.write().await;
+            *cookie_guard = None;
             persist_operator_cookie(&state.config_dir, &origin, None);
+        } else if normalized_path.starts_with("/api/auth/") {
+            let mut cookie_guard = state.operator_cookie.write().await;
+            match extract_cookie_update(resp.headers(), cookie_guard.as_deref()) {
+                CookieUpdate::Set(cookie) => {
+                    persist_operator_cookie(&state.config_dir, &origin, Some(&cookie));
+                    *cookie_guard = Some(cookie);
+                }
+                CookieUpdate::Clear => {
+                    *cookie_guard = None;
+                    persist_operator_cookie(&state.config_dir, &origin, None);
+                }
+                CookieUpdate::Unchanged => {}
+            }
         }
     }
 
@@ -793,4 +897,41 @@ pub async fn backend_proxy_request(
         body: text,
         content_type,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use reqwest::header::{HeaderMap, HeaderValue, SET_COOKIE};
+
+    #[test]
+    fn extract_cookie_update_merges_and_handles_deletions() {
+        let empty = HeaderMap::new();
+        assert_eq!(
+            extract_cookie_update(&empty, Some("sid=abc")),
+            CookieUpdate::Unchanged
+        );
+
+        let mut set_hdrs = HeaderMap::new();
+        set_hdrs.append(SET_COOKIE, HeaderValue::from_static("sid=new; Path=/; HttpOnly"));
+        set_hdrs.append(SET_COOKIE, HeaderValue::from_static("csrf=xyz; Path=/"));
+        assert_eq!(
+            extract_cookie_update(&set_hdrs, Some("sid=old; theme=dark")),
+            CookieUpdate::Set("csrf=xyz; sid=new; theme=dark".to_string())
+        );
+
+        let mut del_hdrs = HeaderMap::new();
+        del_hdrs.append(SET_COOKIE, HeaderValue::from_static("sid=gone; Max-Age=0; Path=/"));
+        assert_eq!(
+            extract_cookie_update(&del_hdrs, Some("sid=abc")),
+            CookieUpdate::Clear
+        );
+
+        let mut empty_val = HeaderMap::new();
+        empty_val.append(SET_COOKIE, HeaderValue::from_static("sid=; Path=/"));
+        assert_eq!(
+            extract_cookie_update(&empty_val, Some("sid=abc; other=1")),
+            CookieUpdate::Set("other=1".to_string())
+        );
+    }
 }

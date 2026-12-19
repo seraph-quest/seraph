@@ -1,6 +1,7 @@
 """HTTP client for Seraph's CPU-only local voice sidecar (faster-whisper + Kokoro)."""
 from __future__ import annotations
 
+import asyncio
 import logging
 import math
 from urllib.parse import urlsplit
@@ -8,6 +9,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from config.settings import settings
+from src.utils.background import track_task
 
 logger = logging.getLogger(__name__)
 
@@ -41,8 +43,46 @@ def _validated_base_url(raw: str | None = None) -> str:
     return candidate
 
 
+def _schedule_client_close(client: httpx.AsyncClient, name: str) -> None:
+    track_task(client.aclose(), name=name)
+
+
 class VoiceServiceClient:
     """Bounded async HTTP client talking strictly to the CPU-only local voice sidecar."""
+
+    def __init__(self) -> None:
+        self._client: httpx.AsyncClient | None = None
+        self._client_loop: asyncio.AbstractEventLoop | None = None
+
+    def _get_client(self) -> httpx.AsyncClient:
+        loop = asyncio.get_running_loop()
+        if self._client is None or self._client.is_closed or self._client_loop is not loop:
+            stale = self._client
+            stale_loop = self._client_loop
+            if stale is not None and not stale.is_closed and stale_loop is not None and stale_loop.is_running():
+                try:
+                    stale_loop.call_soon_threadsafe(_schedule_client_close, stale, "voice_client_stale_close")
+                except RuntimeError:
+                    pass
+            self._client = httpx.AsyncClient(trust_env=False)
+            self._client_loop = loop
+        return self._client
+
+    async def aclose(self) -> None:
+        client = self._client
+        client_loop = self._client_loop
+        self._client = None
+        self._client_loop = None
+        if client is None or client.is_closed:
+            return
+        running = asyncio.get_running_loop()
+        if client_loop is None or client_loop is running:
+            await client.aclose()
+        elif client_loop.is_running():
+            try:
+                client_loop.call_soon_threadsafe(_schedule_client_close, client, "voice_client_close")
+            except RuntimeError:
+                pass
 
     async def status(self) -> dict[str, object]:
         try:
@@ -57,8 +97,7 @@ class VoiceServiceClient:
                 "code": exc.code,
             }
         try:
-            async with httpx.AsyncClient(timeout=3.0) as client:
-                resp = await client.get(f"{base_url}/health")
+            resp = await self._get_client().get(f"{base_url}/health", timeout=3.0)
         except (httpx.HTTPError, TimeoutError) as exc:
             return {
                 "available": False,
@@ -110,8 +149,7 @@ class VoiceServiceClient:
         data = {"language": language.strip()[:8]} if language and language.strip() else {}
         files = {"audio": (filename or "clip.webm", audio_bytes, content_type or "audio/webm")}
         try:
-            async with httpx.AsyncClient(timeout=30.0) as client:
-                resp = await client.post(f"{base_url}/stt", data=data, files=files)
+            resp = await self._get_client().post(f"{base_url}/stt", data=data, files=files, timeout=30.0)
         except TimeoutError as exc:
             raise VoiceServiceError("voice_stt_timeout", "Speech transcription timed out.", status_code=504) from exc
         except httpx.HTTPError as exc:
@@ -153,11 +191,11 @@ class VoiceServiceClient:
         if cleaned_lang and cleaned_lang.lower() != "auto":
             body["language"] = cleaned_lang
         try:
-            async with httpx.AsyncClient(timeout=20.0) as client:
-                resp = await client.post(
-                    f"{base_url}/tts",
-                    json=body,
-                )
+            resp = await self._get_client().post(
+                f"{base_url}/tts",
+                json=body,
+                timeout=20.0,
+            )
         except TimeoutError as exc:
             raise VoiceServiceError("voice_tts_timeout", "Speech synthesis timed out.", status_code=504) from exc
         except httpx.HTTPError as exc:

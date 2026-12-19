@@ -11,6 +11,7 @@ export interface AnimatedPixelSeraphProps {
   size?: 48 | 56 | 64 | 96 | 128;
   label?: string;
   className?: string;
+  paused?: boolean;
 }
 
 const STATE_FRAME_INTERVAL_MS: Record<CompanionState, number> = {
@@ -51,6 +52,25 @@ function useReducedMotion(): boolean {
   return reduced;
 }
 
+function useDocumentVisible(): boolean {
+  const [visible, setVisible] = useState(
+    () => (typeof document === "undefined" ? true : document.visibilityState !== "hidden"),
+  );
+
+  useEffect(() => {
+    if (typeof document === "undefined") {
+      return;
+    }
+    const onVisibilityChange = () => {
+      setVisible(document.visibilityState !== "hidden");
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => document.removeEventListener("visibilitychange", onVisibilityChange);
+  }, []);
+
+  return visible;
+}
+
 function PixelStar({ x, y, fill }: { x: number; y: number; fill: string }) {
   return (
     <g fill={fill}>
@@ -67,11 +87,14 @@ export function AnimatedPixelSeraph({
   size = 64,
   label = "Seraph companion",
   className = "",
+  paused = false,
 }: AnimatedPixelSeraphProps) {
   const reducedMotion = useReducedMotion();
+  const documentVisible = useDocumentVisible();
+  const animationPaused = reducedMotion || paused || !documentVisible;
   const [frame, setFrame] = useState(0);
   const isWalking =
-    !reducedMotion
+    !animationPaused
     && state === CompanionState.Idle
     && (activity === "walk_left" || activity === "walk_right");
   const frames: ReadonlyArray<string> = isWalking
@@ -82,7 +105,7 @@ export function AnimatedPixelSeraph({
 
   useEffect(() => {
     setFrame(0);
-    if (reducedMotion || typeof window === "undefined") {
+    if (animationPaused || typeof window === "undefined") {
       return;
     }
     const frameCount = frames.length;
@@ -91,7 +114,7 @@ export function AnimatedPixelSeraph({
       setFrame((prev) => (prev + 1) % frameCount);
     }, intervalMs);
     return () => window.clearInterval(timer);
-  }, [frames.length, isWalking, reducedMotion, state]);
+  }, [animationPaused, frames.length, isWalking, state]);
 
   const clampedRms = Number.isFinite(rms) ? Math.min(1, Math.max(0, rms)) : 0;
   const activeFrameIndex = reducedMotion ? 0 : frame % frames.length;

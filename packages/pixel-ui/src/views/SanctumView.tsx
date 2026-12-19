@@ -431,20 +431,23 @@ export function SanctumView({ bridge, snapshot, onOpenArmory }: SanctumViewProps
               ref={(el) => { errorBoxRef.current = el; }}
               className="px-list-item"
               data-testid="sanctum-voice-error"
+              role="alert"
               style={{ borderColor: "var(--px-bad)", width: "100%", boxSizing: "border-box", textAlign: "left" }}
             >
               <div className="px-row-between">
                 <strong style={{ color: "var(--px-bad)" }}>Needs Attention</strong>
                 <div className="px-row-gap">
-                  <PixelButton
-                    variant={ButtonVariant.Primary}
-                    onClick={() => {
-                      bridge.clearVoiceError?.();
-                      void bridge.startVoiceInput();
-                    }}
-                  >
-                    <span>Try Again</span>
-                  </PixelButton>
+                  {!/401|403|sign[\s-]in|armory/i.test(snapshot.voiceError) ? (
+                    <PixelButton
+                      variant={ButtonVariant.Primary}
+                      onClick={() => {
+                        bridge.clearVoiceError?.();
+                        void bridge.startVoiceInput();
+                      }}
+                    >
+                      <span>Try Again</span>
+                    </PixelButton>
+                  ) : null}
                   <PixelButton
                     variant={ButtonVariant.Ghost}
                     onClick={() => {
@@ -618,9 +621,9 @@ export function SanctumView({ bridge, snapshot, onOpenArmory }: SanctumViewProps
               Listening… speak now, then press Send Voice or release your talk key.
             </div>
           ) : null}
-          {snapshot.voiceError || actionError ? (
+          {actionError ? (
             <div className="px-muted" role="alert">
-              {snapshot.voiceError || actionError}
+              {actionError}
             </div>
           ) : null}
           <form onSubmit={(e) => void handleSubmit(e)} className="px-composer-row">

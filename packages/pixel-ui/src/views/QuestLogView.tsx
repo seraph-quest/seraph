@@ -123,8 +123,16 @@ export function QuestLogView({ bridge, onStartCheckInInSanctum }: QuestLogViewPr
         if (focusRes.status === "fulfilled" && focusRes.value.ok) {
           setMorningFocus((await focusRes.value.json()) as CoachMorningFocus | null);
         }
-        if (rhythmRes.status === "rejected" && focusRes.status === "rejected") {
-          setError("Failed to refresh Coach rhythm on paired mobile.");
+        const mobileResults = [rhythmRes, focusRes];
+        if (mobileResults.every((r) => r.status === "rejected" || !r.value.ok)) {
+          const authFailed = mobileResults.some(
+            (r) => r.status === "fulfilled" && (r.value.status === 401 || r.value.status === 403),
+          );
+          setError(
+            authFailed
+              ? "Tailscale pairing expired or rejected when loading Coach rhythm."
+              : "Failed to refresh Coach rhythm on paired mobile.",
+          );
         }
         return;
       }
@@ -138,8 +146,15 @@ export function QuestLogView({ bridge, onStartCheckInInSanctum }: QuestLogViewPr
         bridge.apiFetch("/api/coach/journal/checkins/morning/focus", { cache: "no-store" }),
       ]);
       const [treeRes, dashRes, oppRes, rhythmRes, focusRes] = results;
-      if (results.every((r) => r.status === "rejected")) {
-        setError("Failed to refresh Quest Log state.");
+      if (results.every((r) => r.status === "rejected" || !r.value.ok)) {
+        const authFailed = results.some(
+          (r) => r.status === "fulfilled" && (r.value.status === 401 || r.value.status === 403),
+        );
+        setError(
+          authFailed
+            ? "Operator sign-in required to load Quest Log."
+            : "Failed to refresh Quest Log state.",
+        );
         return;
       }
       if (treeRes.status === "fulfilled" && treeRes.value.ok) {

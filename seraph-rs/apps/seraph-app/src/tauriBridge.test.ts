@@ -1,0 +1,224 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { CompanionState, MessageKind, ThemeMode } from "@seraph/pixel-ui";
+
+type EventHandler = (event: { payload: unknown }) => void;
+
+const listeners = new Map<string, EventHandler[]>();
+const invokeMock = vi.fn();
+
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: (...args: unknown[]) => invokeMock(...args),
+}));
+
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: async (eventName: string, handler: EventHandler) => {
+    const existing = listeners.get(eventName) ?? [];
+    existing.push(handler);
+    listeners.set(eventName, existing);
+    return () => {
+      const current = listeners.get(eventName);
+      if (!current) return;
+      listeners.set(
+        eventName,
+        current.filter((cb) => cb !== handler),
+      );
+    };
+  },
+}));
+
+function emitEvent(eventName: string, payload: unknown): void {
+  for (const handler of listeners.get(eventName) ?? []) {
+    handler({ payload });
+  }
+}
+
+async function flushMicrotasks(): Promise<void> {
+  for (let i = 0; i < 6; i += 1) {
+    await Promise.resolve();
+  }
+}
+
+describe("createTauriHostBridge", () => {
+  beforeEach(() => {
+    listeners.clear();
+    invokeMock.mockReset();
+    const store = new Map<string, string>();
+    Object.defineProperty(window, "localStorage", {
+      configurable: true,
+      value: {
+        getItem: (key: string) => store.get(key) ?? null,
+        setItem: (key: string, val: string) => {
+          store.set(key, String(val));
+        },
+        removeItem: (key: string) => {
+          store.delete(key);
+        },
+        clear: () => {
+          store.clear();
+        },
+      },
+    });
+    document.documentElement.removeAttribute("data-theme");
+    invokeMock.mockImplementation(async (cmd: string) => {
+      switch (cmd) {
+        case "get_desktop_status":
+          return {
+            platform: "tauri-macos",
+            stt_mode: "apple_speech_on_device",
+            whisperkit_available: false,
+            apple_speech_available: true,
+            edge_paired: false,
+            edge_daemon_running: false,
+            mcp_bridge_running: false,
+            backend_origin: "https://jupyter.tailc2cf6a.ts.net",
+            hotkey: "Option+Space",
+            last_hud_pop_ms: null,
+            auto_speak: true,
+            tts_voice: "af_heart",
+            tts_speed: 1.0,
+            voice_language: "auto",
+          };
+        case "get_mobile_pairing_status":
+          return { configured: false, origin: null, pairing_id_prefix: null };
+        case "backend_proxy_request":
+          return { status: 200, body: "[]", contentType: "application/json" };
+        case "get_vpn_connectivity_status":
+          return {
+            state: "connected",
+            tailscale_interface_up: true,
+            other_vpn_active: false,
+            backend_reachable: true,
+            detail: "ok",
+          };
+        case "set_active_session":
+          return 1;
+        default:
+          return undefined;
+      }
+    });
+  });
+
+  it("deduplicates local client_msg_id and skips null-session echoed transcripts on active session", async () => {
+    const { createTauriHostBridge } = await import("./tauriBridge");
+    const { bridge, dispose } = createTauriHostBridge();
+    try {
+      await flushMicrotasks();
+
+      invokeMock.mockImplementation(async (cmd: string) => {
+        if (cmd === "backend_proxy_request") {
+          return {
+            status: 200,
+            body: JSON.stringify([{ id: "m1", role: "user", content: "Existing" }]),
+            contentType: "application/json",
+          };
+        }
+        if (cmd === "set_active_session") return 2;
+        return undefined;
+      });
+      await bridge.selectSession("sess-1");
+      expect(bridge.getSnapshot().sessionId).toBe("sess-1");
+      expect(bridge.getSnapshot().messages).toHaveLength(1);
+
+      await bridge.sendMessage("Hello world");
+      const sendCall = invokeMock.mock.calls.find((call: unknown[]) => call[0] === "send_voice_text");
+      expect(sendCall).toBeTruthy();
+      const sentClientMsgId = (sendCall?.[1] as { clientMsgId: string }).clientMsgId;
+      expect(sentClientMsgId).toBeTruthy();
+      expect(bridge.getSnapshot().messages).toHaveLength(2);
+
+      // Duplicate echo matching local client_msg_id is dropped.
+      emitEvent("seraph://voice-transcript", {
+        text: "Hello world",
+        client_msg_id: sentClientMsgId,
+        session_id: "sess-1",
+      });
+      expect(bridge.getSnapshot().messages).toHaveLength(2);
+
+      // Echo with null session_id and a client_msg_id while viewing an active session is dropped.
+      emitEvent("seraph://voice-transcript", {
+        text: "Other window text",
+        client_msg_id: "other-window-uuid",
+        session_id: null,
+      });
+      expect(bridge.getSnapshot().messages).toHaveLength(2);
+
+      // Transcript belonging to the active session from another window is appended.
+      emitEvent("seraph://voice-transcript", {
+        text: "Voice from HUD",
+        client_msg_id: "hud-uuid-2",
+        session_id: "sess-1",
+      });
+      expect(bridge.getSnapshot().messages).toHaveLength(3);
+      expect(bridge.getSnapshot().messages[2]?.content).toBe("Voice from HUD");
+      expect(bridge.getSnapshot().messages[2]?.kind).toBe(MessageKind.User);
+    } finally {
+      dispose();
+    }
+  });
+
+  it("enforces monotonic session_seq ordering on seraph://session-changed", async () => {
+    const { createTauriHostBridge } = await import("./tauriBridge");
+    const { bridge, dispose } = createTauriHostBridge();
+    try {
+      await flushMicrotasks();
+
+      invokeMock.mockImplementation(async (cmd: string) => {
+        if (cmd === "backend_proxy_request") {
+          return { status: 200, body: "[]", contentType: "application/json" };
+        }
+        return undefined;
+      });
+
+      emitEvent("seraph://session-changed", { session_id: "sess-new", seq: 5 });
+      await flushMicrotasks();
+      expect(bridge.getSnapshot().sessionId).toBe("sess-new");
+
+      // Stale seq <= 5 is ignored.
+      emitEvent("seraph://session-changed", { session_id: "sess-old", seq: 4 });
+      await flushMicrotasks();
+      expect(bridge.getSnapshot().sessionId).toBe("sess-new");
+
+      emitEvent("seraph://session-changed", { session_id: null, seq: 5 });
+      await flushMicrotasks();
+      expect(bridge.getSnapshot().sessionId).toBe("sess-new");
+
+      // Newer seq applies.
+      emitEvent("seraph://session-changed", { session_id: null, seq: 6 });
+      await flushMicrotasks();
+      expect(bridge.getSnapshot().sessionId).toBeNull();
+    } finally {
+      dispose();
+    }
+  });
+
+  it("handles theme-changed system mode, hud-visibility, setHudHeight, and voice-error-cleared", async () => {
+    const { createTauriHostBridge } = await import("./tauriBridge");
+    const { bridge, dispose } = createTauriHostBridge();
+    try {
+      await flushMicrotasks();
+
+      emitEvent("seraph://theme-changed", "system");
+      expect(bridge.getSnapshot().theme).toBe(ThemeMode.System);
+      expect(window.localStorage.getItem("seraph_desktop_theme")).toBe(ThemeMode.System);
+
+      expect(bridge.getSnapshot().hudVisible).toBe(true);
+      emitEvent("seraph://hud-visibility", false);
+      expect(bridge.getSnapshot().hudVisible).toBe(false);
+      emitEvent("seraph://hud-visibility", true);
+      expect(bridge.getSnapshot().hudVisible).toBe(true);
+
+      await bridge.setHudHeight?.(280);
+      expect(invokeMock).toHaveBeenCalledWith("set_hud_height", { height: 280 });
+
+      emitEvent("seraph://voice-error", { message: "Mic busy" });
+      expect(bridge.getSnapshot().voiceError).toBe("Mic busy");
+      expect(bridge.getSnapshot().voiceState).toBe(CompanionState.Alert);
+
+      emitEvent("seraph://voice-error-cleared", {});
+      expect(bridge.getSnapshot().voiceError).toBeNull();
+      expect(bridge.getSnapshot().voiceState).toBe(CompanionState.Idle);
+    } finally {
+      dispose();
+    }
+  });
+});

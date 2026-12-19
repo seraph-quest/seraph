@@ -450,3 +450,29 @@ async def test_writeback_respects_consolidation_capability() -> None:
     assert client.calls[0][0] == "hermes_rw"
     assert client.calls[0][1] == "add_memory"
     assert client.calls[0][2]["content"] == "Prefer English responses in voice mode."
+
+
+async def test_retrieval_explicit_empty_structured_content_does_not_fall_through() -> None:
+    cfg = MemoryProviderYamlConfig(
+        retrieve_tool="search_memories",
+        capabilities=[MemoryProviderCapability.RETRIEVAL],
+    )
+    for structured in ([], {"hits": []}):
+        client = _FakeMcpClient(
+            responses={
+                ("hermes_mem", "search_memories"): {
+                    "ok": True,
+                    "is_error": False,
+                    "structured_content": structured,
+                    "content": [{"type": "text", "text": '[{"content":"stale fallback"}]'}],
+                }
+            }
+        )
+        adapter = McpMemoryProviderAdapter(
+            server_name="hermes_mem",
+            config=cfg,
+            client=client,  # type: ignore[arg-type]
+        )
+        result = await adapter.retrieve(query="roadmap", limit=5)
+        assert result.degraded is False
+        assert result.hits == ()

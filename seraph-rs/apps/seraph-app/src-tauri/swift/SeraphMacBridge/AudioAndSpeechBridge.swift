@@ -1,6 +1,7 @@
 import AVFoundation
 import AppKit
 import Accelerate
+import Darwin
 import Foundation
 import Speech
 
@@ -15,6 +16,7 @@ private final class AudioSpeechBridge {
 
     private let lock = NSLock()
     private let audioQueue = DispatchQueue(label: "quest.seraph.desktop.audio")
+    private let tapQueue = DispatchQueue(label: "quest.seraph.desktop.tap", qos: .userInteractive)
     private let transcribeQueue = DispatchQueue(label: "quest.seraph.desktop.transcribe", qos: .userInitiated)
 
     var rmsCallback: SeraphRmsCallback?
@@ -203,6 +205,7 @@ private final class AudioSpeechBridge {
         lock.unlock()
 
         var useAppleSpeech = false
+        var localReq: SFSpeechAudioBufferRecognitionRequest?
         if wantSpeech {
             if SFSpeechRecognizer.authorizationStatus() == .authorized,
                let rec = resolveSpeechRecognizer(),
@@ -214,6 +217,7 @@ private final class AudioSpeechBridge {
                 if rec.supportsOnDeviceRecognition {
                     req.requiresOnDeviceRecognition = true
                 }
+                localReq = req
                 let task = rec.recognitionTask(with: req) { [weak self] result, error in
                     guard let self = self else { return }
 
@@ -318,29 +322,49 @@ private final class AudioSpeechBridge {
             }
         }
 
+        let localSampleRate = format.sampleRate
+        let maxCapturedSamples = max(16000 * 120, Int(localSampleRate) * 120)
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
             guard let self = self else { return }
+            let count = Int(buffer.frameLength)
+            guard count > 0 else { return }
+            var copiedFloats: [Float]?
             if let floatData = buffer.floatChannelData?[0] {
-                let count = Int(buffer.frameLength)
-                var rms: Float = 0.0
-                vDSP_rmsqv(floatData, 1, &rms, vDSP_Length(count))
-                self.emitRms(min(1.0, rms * 6.0))
-
-                var pcm = [Int16]()
-                pcm.reserveCapacity(count)
-                for i in 0..<count {
-                    let clamped = max(-1.0, min(1.0, floatData[i]))
-                    pcm.append(Int16(clamped * 32767.0))
-                }
-                self.lock.lock()
-                self.capturedSamples.append(contentsOf: pcm)
-                self.lock.unlock()
+                copiedFloats = Array(UnsafeBufferPointer(start: floatData, count: count))
             }
-            if useAppleSpeech {
-                self.lock.lock()
-                let req = self.recognitionRequest
-                self.lock.unlock()
-                req?.append(buffer)
+            let clonedBuf = useAppleSpeech ? self.clonePcmBuffer(buffer) : nil
+            self.tapQueue.async { [weak self] in
+                guard let self = self else { return }
+                if let samples = copiedFloats, !samples.isEmpty {
+                    var rms: Float = 0.0
+                    samples.withUnsafeBufferPointer { ptr in
+                        if let base = ptr.baseAddress {
+                            vDSP_rmsqv(base, 1, &rms, vDSP_Length(samples.count))
+                        }
+                    }
+                    self.emitRms(min(1.0, rms * 6.0))
+
+                    var pcm = [Int16]()
+                    pcm.reserveCapacity(samples.count)
+                    for sample in samples {
+                        let clamped = max(-1.0, min(1.0, sample))
+                        pcm.append(Int16(clamped * 32767.0))
+                    }
+                    self.lock.lock()
+                    if self.captureGeneration == gen && self.capturedSamples.count < maxCapturedSamples {
+                        let remaining = maxCapturedSamples - self.capturedSamples.count
+                        self.capturedSamples.append(contentsOf: pcm.prefix(remaining))
+                    }
+                    self.lock.unlock()
+                }
+                if let req = localReq, let cloned = clonedBuf {
+                    self.lock.lock()
+                    let active = (self.captureGeneration == gen) && (self.recognitionRequest === req)
+                    self.lock.unlock()
+                    if active {
+                        req.append(cloned)
+                    }
+                }
             }
         }
 
@@ -356,12 +380,13 @@ private final class AudioSpeechBridge {
             inputNode.removeTap(onBus: 0)
             engine.stop()
             lock.lock()
+            let failedTask = recognitionTask
             recognitionRequest = nil
-            recognitionTask?.cancel()
             recognitionTask = nil
             speechRecognizer = nil
             awaitingSpeechFinal = false
             lock.unlock()
+            failedTask?.cancel()
             emitError("Failed starting microphone: \(error.localizedDescription)")
             return false
         }
@@ -375,6 +400,25 @@ private final class AudioSpeechBridge {
         stopCaptureInternal(emitResult: false)
     }
 
+    private func clonePcmBuffer(_ buffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
+        let frames = buffer.frameLength
+        guard frames > 0,
+              let clone = AVAudioPCMBuffer(pcmFormat: buffer.format, frameCapacity: frames)
+        else { return nil }
+        clone.frameLength = frames
+        let srcList = UnsafeMutableAudioBufferListPointer(buffer.mutableAudioBufferList)
+        let dstList = UnsafeMutableAudioBufferListPointer(clone.mutableAudioBufferList)
+        let count = min(srcList.count, dstList.count)
+        for i in 0..<count {
+            let byteCount = min(Int(srcList[i].mDataByteSize), Int(dstList[i].mDataByteSize))
+            if byteCount > 0, let srcData = srcList[i].mData, let dstData = dstList[i].mData {
+                memcpy(dstData, srcData, byteCount)
+                dstList[i].mDataByteSize = UInt32(byteCount)
+            }
+        }
+        return clone
+    }
+
     private func stopCaptureInternal(emitResult: Bool) {
         lock.lock()
         if !emitResult {
@@ -384,7 +428,6 @@ private final class AudioSpeechBridge {
         let engine = captureEngine
         let req = recognitionRequest
         let task = recognitionTask
-        let samples = capturedSamples
         let rate = captureSampleRate
         let mode = activeSttMode
         let vocab = vocabularyTerms
@@ -392,22 +435,15 @@ private final class AudioSpeechBridge {
 
         captureEngine = nil
         recognitionRequest = nil
+        isCapturing = false
         if !emitResult {
             recognitionTask = nil
             speechRecognizer = nil
             awaitingSpeechFinal = false
             lastPartialTranscript = ""
             pendingFallbackSamples = []
-        } else if req != nil && !didEmitFinalTranscript {
-            awaitingSpeechFinal = true
-            pendingFallbackSamples = samples
-            pendingFallbackRate = rate
-        } else {
-            lastPartialTranscript = ""
-            pendingFallbackSamples = []
+            capturedSamples = []
         }
-        capturedSamples = []
-        isCapturing = false
         lock.unlock()
 
         if let engine = engine {
@@ -415,6 +451,25 @@ private final class AudioSpeechBridge {
             engine.stop()
             engine.reset()
         }
+        // Drain any pending tapQueue work before reading/clearing capturedSamples.
+        tapQueue.sync {}
+
+        var samples: [Int16] = []
+        lock.lock()
+        if emitResult {
+            samples = capturedSamples
+            capturedSamples = []
+            if req != nil && !didEmitFinalTranscript {
+                awaitingSpeechFinal = true
+                pendingFallbackSamples = samples
+                pendingFallbackRate = rate
+            } else {
+                lastPartialTranscript = ""
+                pendingFallbackSamples = []
+            }
+        }
+        lock.unlock()
+
         req?.endAudio()
         if !emitResult {
             task?.cancel()
@@ -499,12 +554,54 @@ private final class AudioSpeechBridge {
         }
     }
 
+    private func writePrivateTempFile(data: Data, url: URL) throws {
+        let fd = open(url.path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        var succeeded = false
+        defer {
+            close(fd)
+            if !succeeded {
+                unlink(url.path)
+            }
+        }
+        try data.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return }
+            var offset = 0
+            while offset < rawBuf.count {
+                let written = write(fd, base.advanced(by: offset), rawBuf.count - offset)
+                if written < 0 {
+                    if errno == EINTR { continue }
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+                }
+                offset += written
+            }
+        }
+        succeeded = true
+    }
+
     private func runWhisperKitCli(binPath: String, wavData: Data, terms: [String], language: String) -> String? {
         let tmpUrl = FileManager.default.temporaryDirectory
             .appendingPathComponent("seraph-wk-\(UUID().uuidString.lowercased()).wav")
         defer { try? FileManager.default.removeItem(at: tmpUrl) }
+        let stdout = Pipe()
+        let stderr = Pipe()
+        let closeLock = NSLock()
+        var pipesClosed = false
+        let closeReadPipes = {
+            closeLock.lock()
+            defer { closeLock.unlock() }
+            guard !pipesClosed else { return }
+            pipesClosed = true
+            stdout.fileHandleForReading.closeFile()
+            stderr.fileHandleForReading.closeFile()
+        }
+        defer {
+            closeReadPipes()
+        }
         do {
-            try wavData.write(to: tmpUrl)
+            try writePrivateTempFile(data: wavData, url: tmpUrl)
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: binPath)
             var args = ["transcribe", "--audio-path", tmpUrl.path]
@@ -515,15 +612,88 @@ private final class AudioSpeechBridge {
                 args.append(contentsOf: ["--prompt", terms.joined(separator: ", ")])
             }
             proc.arguments = args
-            let stdout = Pipe()
             proc.standardOutput = stdout
-            proc.standardError = FileHandle.nullDevice
+            proc.standardError = stderr
+
+            let stateLock = NSLock()
+            var timedOut = false
+            var processExited = false
+            let exitSem = DispatchSemaphore(value: 0)
+            proc.terminationHandler = { _ in
+                stateLock.lock()
+                processExited = true
+                stateLock.unlock()
+                exitSem.signal()
+            }
+
             try proc.run()
-            // Drain stdout BEFORE waitUntilExit() to prevent pipe buffer deadlocks.
-            let data = stdout.fileHandleForReading.readDataToEndOfFile()
-            proc.waitUntilExit()
-            guard proc.terminationStatus == 0 else { return nil }
-            return String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+            let pid = proc.processIdentifier
+            let killItem = DispatchWorkItem {
+                stateLock.lock()
+                let exited = processExited
+                stateLock.unlock()
+                if !exited && pid > 0 {
+                    _ = Darwin.kill(pid, SIGKILL)
+                    closeReadPipes()
+                }
+            }
+            let timeoutItem = DispatchWorkItem { [weak proc] in
+                stateLock.lock()
+                let exited = processExited
+                if !exited {
+                    timedOut = true
+                }
+                stateLock.unlock()
+                guard !exited else { return }
+                proc?.terminate()
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2.0, execute: killItem)
+            }
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 45.0, execute: timeoutItem)
+
+            let maxStdoutBytes = 1024 * 1024
+            var outData = Data()
+            let ioGroup = DispatchGroup()
+            ioGroup.enter()
+            DispatchQueue.global(qos: .utility).async {
+                defer { ioGroup.leave() }
+                while true {
+                    guard let chunk = try? stderr.fileHandleForReading.read(upToCount: 65536), !chunk.isEmpty else {
+                        break
+                    }
+                }
+            }
+            ioGroup.enter()
+            DispatchQueue.global(qos: .utility).async {
+                defer { ioGroup.leave() }
+                while true {
+                    guard let chunk = try? stdout.fileHandleForReading.read(upToCount: 65536), !chunk.isEmpty else {
+                        break
+                    }
+                    stateLock.lock()
+                    if outData.count < maxStdoutBytes {
+                        let remaining = maxStdoutBytes - outData.count
+                        outData.append(chunk.prefix(remaining))
+                    }
+                    stateLock.unlock()
+                }
+            }
+
+            let waitResult = exitSem.wait(timeout: .now() + 48.0)
+            timeoutItem.cancel()
+            killItem.cancel()
+            if waitResult == .timedOut {
+                closeReadPipes()
+            }
+            let ioResult = ioGroup.wait(timeout: .now() + 1.0)
+            closeReadPipes()
+
+            stateLock.lock()
+            let didTimeout = timedOut || waitResult == .timedOut || ioResult == .timedOut
+            let snapshotData = outData
+            stateLock.unlock()
+            guard !didTimeout, proc.terminationStatus == 0 else { return nil }
+            return String(data: snapshotData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
         } catch {
             return nil
         }
@@ -562,28 +732,51 @@ private final class AudioSpeechBridge {
     }
 
     func playWavBytes(_ wavData: Data) {
+        lock.lock()
+        let expectedGen = playbackGeneration
+        lock.unlock()
         audioQueue.async { [weak self] in
             guard let self = self else { return }
+            self.lock.lock()
+            let activeBeforeRead = (self.playbackGeneration == expectedGen)
+            self.lock.unlock()
+            guard activeBeforeRead else { return }
+
             let tmpUrl = FileManager.default.temporaryDirectory
                 .appendingPathComponent("seraph-tts-\(UUID().uuidString.lowercased()).wav")
             defer { try? FileManager.default.removeItem(at: tmpUrl) }
             do {
-                try wavData.write(to: tmpUrl)
+                try writePrivateTempFile(data: wavData, url: tmpUrl)
                 let file = try AVAudioFile(forReading: tmpUrl)
+                guard file.length > 0 else { return }
                 guard let buffer = AVAudioPCMBuffer(
                     pcmFormat: file.processingFormat,
                     frameCapacity: AVAudioFrameCount(file.length)
                 ) else { return }
                 try file.read(into: buffer)
 
+                self.lock.lock()
+                guard self.playbackGeneration == expectedGen else {
+                    self.lock.unlock()
+                    return
+                }
+                self.lock.unlock()
+
                 let engine = self.playbackEngine ?? AVAudioEngine()
                 let player = self.playerNode ?? AVAudioPlayerNode()
                 if player.engine == nil {
                     engine.attach(player)
                 }
-                if self.connectedFormat != buffer.format {
+                if self.playbackEngine !== engine || self.connectedFormat != buffer.format {
+                    if player.isPlaying {
+                        player.stop()
+                    }
+                    if engine.isRunning {
+                        engine.stop()
+                    }
+                    engine.disconnectNodeOutput(player)
                     engine.connect(player, to: engine.mainMixerNode, format: buffer.format)
-                    self.connectedFormat = buffer.format
+                    self.connectedFormat = nil
                 }
                 if !engine.isRunning {
                     engine.prepare()
@@ -591,8 +784,13 @@ private final class AudioSpeechBridge {
                 }
                 self.playbackEngine = engine
                 self.playerNode = player
+                self.connectedFormat = buffer.format
 
                 self.lock.lock()
+                guard self.playbackGeneration == expectedGen else {
+                    self.lock.unlock()
+                    return
+                }
                 self.scheduledChunks += 1
                 let gen = self.playbackGeneration
                 let cb = self.playbackCallback
@@ -609,7 +807,7 @@ private final class AudioSpeechBridge {
                     self.emitRms(min(1.0, rms * 4.0))
                 }
 
-                player.scheduleBuffer(buffer) { [weak self] in
+                player.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
                     self?.audioQueue.async {
                         guard let self = self else { return }
                         self.lock.lock()
@@ -622,12 +820,15 @@ private final class AudioSpeechBridge {
                         let cbDone = self.playbackCallback
                         self.lock.unlock()
                         if finished {
+                            self.playerNode?.stop()
+                            self.playbackEngine?.stop()
                             self.emitRms(0.0)
                             cbDone?(false)
                         }
                     }
                 }
             } catch {
+                self.connectedFormat = nil
                 self.emitError("Audio playback failed: \(error.localizedDescription)")
             }
         }
@@ -644,6 +845,7 @@ private final class AudioSpeechBridge {
             let cb = self.playbackCallback
             self.lock.unlock()
             self.playerNode?.stop()
+            self.playbackEngine?.stop()
             if wasPlaying {
                 self.emitRms(0.0)
                 cb?(false)

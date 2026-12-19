@@ -134,10 +134,8 @@ pub fn is_allowed_mobile_http_path(path: &str) -> bool {
     if !path.starts_with('/')
         || path.contains('\\')
         || path.contains('#')
-        || path.contains('\r')
-        || path.contains('\n')
-        || path.contains('\0')
         || path.contains("//")
+        || path.bytes().any(|b| b < 0x20 || b == 0x7f)
     {
         return false;
     }
@@ -146,7 +144,7 @@ pub fn is_allowed_mobile_http_path(path: &str) -> bool {
         return false;
     }
     let path_only = path.split('?').next().unwrap_or(path);
-    if path_only.split('/').any(|seg| seg == ".." || seg == ".") {
+    if path_only.contains(' ') || path_only.split('/').any(|seg| seg == ".." || seg == ".") {
         return false;
     }
     if path_only.starts_with("/api/coach/conversation/")
@@ -291,6 +289,7 @@ mod tests {
         assert!(!is_allowed_mobile_http_path("/api/auth/login"));
         assert!(!is_allowed_mobile_http_path("/api/coach/../secrets"));
         assert!(!is_allowed_mobile_http_path("/api/coach/%2e%2e/secrets"));
+        assert!(!is_allowed_mobile_http_path("/api/coach/conversation/.\t./.\t./settings"));
         assert!(!is_allowed_mobile_http_path("/api//sessions"));
         assert!(!is_allowed_mobile_http_path("/api/sessions\\foo"));
     }

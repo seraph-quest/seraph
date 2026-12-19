@@ -10,6 +10,7 @@ export interface CompanionPortraitProps {
   showGroundShadow?: boolean;
   showHalo?: boolean;
   className?: string;
+  paused?: boolean;
 }
 
 const STATE_LABEL: Record<CompanionState, string> = {
@@ -54,14 +55,30 @@ export function CompanionPortrait({
   showGroundShadow = false,
   showHalo = false,
   className = "",
+  paused = false,
 }: CompanionPortraitProps) {
   const [patrolStep, setPatrolStep] = useState(0);
+  const [documentVisible, setDocumentVisible] = useState(
+    () => (typeof document === "undefined" ? true : document.visibilityState !== "hidden"),
+  );
+
+  useEffect(() => {
+    if (typeof document === "undefined") {
+      return;
+    }
+    const onVisibilityChange = () => {
+      setDocumentVisible(document.visibilityState !== "hidden");
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => document.removeEventListener("visibilitychange", onVisibilityChange);
+  }, []);
 
   const reducedMotion =
     typeof window !== "undefined"
     && typeof window.matchMedia === "function"
     && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-  const shouldPatrol = state === CompanionState.Idle && walkRangePx > 0 && !reducedMotion;
+  const effectivePaused = paused || !documentVisible;
+  const shouldPatrol = state === CompanionState.Idle && walkRangePx > 0 && !reducedMotion && !effectivePaused;
 
   useEffect(() => {
     if (!shouldPatrol || typeof window === "undefined") {
@@ -119,6 +136,7 @@ export function CompanionPortrait({
         activity={activity}
         rms={clampedRms}
         size={size}
+        paused={effectivePaused}
         label={`Seraph companion (${STATE_LABEL[state]})`}
       />
     </div>

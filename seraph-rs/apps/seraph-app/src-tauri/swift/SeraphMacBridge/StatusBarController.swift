@@ -197,6 +197,15 @@ public func seraph_mac_setup_status_bar(
             starlightItem.representedObject = "dark"
             themeMenu.addItem(starlightItem)
 
+            let systemItem = NSMenuItem(
+                title: "Follow System",
+                action: #selector(StatusBarDelegate.onSelectTheme(_:)),
+                keyEquivalent: ""
+            )
+            systemItem.target = delegate
+            systemItem.representedObject = "system"
+            themeMenu.addItem(systemItem)
+
             let themeRoot = NSMenuItem(title: "Theme", action: nil, keyEquivalent: "")
             themeRoot.submenu = themeMenu
             menu.addItem(themeRoot)

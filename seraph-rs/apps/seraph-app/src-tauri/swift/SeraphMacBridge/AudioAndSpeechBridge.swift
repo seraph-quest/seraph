@@ -30,6 +30,7 @@ private final class AudioSpeechBridge {
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
     private var recognitionTask: SFSpeechRecognitionTask?
     private var vocabularyTerms: [String] = []
+    private var voiceLanguage: String = "auto"
     private var activeSttMode: String = "whisperkit_ane"
     private var lastRmsDispatch: CFAbsoluteTime = 0
     private var isCapturing = false
@@ -85,7 +86,20 @@ private final class AudioSpeechBridge {
         return nil
     }
 
+    func setVoiceLanguage(_ lang: String) {
+        let cleaned = lang.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        lock.lock()
+        voiceLanguage = cleaned.isEmpty ? "auto" : cleaned
+        lock.unlock()
+    }
+
     private func resolveSpeechRecognizer() -> SFSpeechRecognizer? {
+        lock.lock()
+        let pinned = voiceLanguage
+        lock.unlock()
+        if pinned != "auto", let pinnedRec = SFSpeechRecognizer(locale: Locale(identifier: pinned)), pinnedRec.isAvailable {
+            return pinnedRec
+        }
         if let current = SFSpeechRecognizer(locale: Locale.current), current.isAvailable {
             return current
         }
@@ -413,6 +427,7 @@ private final class AudioSpeechBridge {
                 let savedPartial = stillWaiting ? self.lastPartialTranscript : ""
                 let fallbackSamples = stillWaiting ? self.pendingFallbackSamples : []
                 let fallbackRate = self.pendingFallbackRate
+                let fallbackLang = self.voiceLanguage
                 if stillWaiting {
                     self.captureGeneration &+= 1
                     self.didEmitFinalTranscript = true
@@ -431,7 +446,7 @@ private final class AudioSpeechBridge {
                         let wav = self.encodePcm16MonoWav(samples: fallbackSamples, sampleRate: UInt32(fallbackRate))
                         if mode == "whisperkit_ane", let binPath = self.whisperkitBinaryPath() {
                             self.transcribeQueue.async { [weak self] in
-                                if let transcript = self?.runWhisperKitCli(binPath: binPath, wavData: wav, terms: vocab),
+                                if let transcript = self?.runWhisperKitCli(binPath: binPath, wavData: wav, terms: vocab, language: fallbackLang),
                                    !transcript.isEmpty {
                                     self?.emitTranscript(transcript, isFinal: true)
                                 } else {
@@ -453,9 +468,12 @@ private final class AudioSpeechBridge {
 
         if req == nil && !samples.isEmpty {
             let wav = encodePcm16MonoWav(samples: samples, sampleRate: UInt32(rate))
+            lock.lock()
+            let pinnedLang = voiceLanguage
+            lock.unlock()
             if mode == "whisperkit_ane", let binPath = whisperkitBinaryPath() {
                 transcribeQueue.async { [weak self] in
-                    if let transcript = self?.runWhisperKitCli(binPath: binPath, wavData: wav, terms: vocab),
+                    if let transcript = self?.runWhisperKitCli(binPath: binPath, wavData: wav, terms: vocab, language: pinnedLang),
                        !transcript.isEmpty {
                         self?.emitTranscript(transcript, isFinal: true)
                     } else {
@@ -481,7 +499,7 @@ private final class AudioSpeechBridge {
         }
     }
 
-    private func runWhisperKitCli(binPath: String, wavData: Data, terms: [String]) -> String? {
+    private func runWhisperKitCli(binPath: String, wavData: Data, terms: [String], language: String) -> String? {
         let tmpUrl = FileManager.default.temporaryDirectory
             .appendingPathComponent("seraph-wk-\(UUID().uuidString.lowercased()).wav")
         defer { try? FileManager.default.removeItem(at: tmpUrl) }
@@ -490,6 +508,9 @@ private final class AudioSpeechBridge {
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: binPath)
             var args = ["transcribe", "--audio-path", tmpUrl.path]
+            if language != "auto" && !language.isEmpty {
+                args.append(contentsOf: ["--language", language])
+            }
             if !terms.isEmpty {
                 args.append(contentsOf: ["--prompt", terms.joined(separator: ", ")])
             }
@@ -652,6 +673,12 @@ public func seraph_mac_audio_configure(
 public func seraph_mac_set_vocabulary_json(_ jsonPtr: UnsafePointer<CChar>?) {
     guard let ptr = jsonPtr else { return }
     AudioSpeechBridge.shared.setVocabulary(String(cString: ptr))
+}
+
+@_cdecl("seraph_mac_set_voice_language")
+public func seraph_mac_set_voice_language(_ langPtr: UnsafePointer<CChar>?) {
+    guard let ptr = langPtr else { return }
+    AudioSpeechBridge.shared.setVoiceLanguage(String(cString: ptr))
 }
 
 @_cdecl("seraph_mac_whisperkit_available")

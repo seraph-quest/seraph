@@ -12,7 +12,7 @@ import {
 import { API_URL } from "../config/constants";
 import { useChatStore, type ThemePreference } from "../stores/chatStore";
 import type { ChatMessage } from "../types";
-import type { VoiceModeState } from "../hooks/useVoiceMode";
+import type { VoiceModeState, VoiceSettingsPatch } from "../hooks/useVoiceMode";
 import { apiFetch } from "./api";
 import { openSettingsSection, settingsSectionFrom } from "./settingsNavigation";
 
@@ -21,9 +21,13 @@ export interface WebBridgeDeps {
   voice: {
     voiceState: VoiceModeState;
     speakEnabled: boolean;
+    ttsVoice: string;
+    ttsSpeed: number;
+    voiceLanguage: string;
     voiceError: string | null;
     toggleMic: () => void;
     toggleSpeak: () => void;
+    setVoiceSettings: (patch: VoiceSettingsPatch) => void;
     bargeIn: () => void;
   };
 }
@@ -199,6 +203,9 @@ export function createPixelWebBridge(depsRef: { current: WebBridgeDeps }): {
         voiceRms: mappedVoiceState === CompanionState.Listening || mappedVoiceState === CompanionState.Speaking ? 0.35 : 0,
         partialTranscript: "",
         voiceError: voice.voiceError,
+        ttsVoice: voice.ttsVoice,
+        ttsSpeed: voice.ttsSpeed,
+        voiceLanguage: voice.voiceLanguage,
       };
     },
 
@@ -252,6 +259,11 @@ export function createPixelWebBridge(depsRef: { current: WebBridgeDeps }): {
       if (voice.speakEnabled !== enabled) {
         voice.toggleSpeak();
       }
+    },
+
+    setVoiceSettings: async (settings: VoiceSettingsPatch) => {
+      depsRef.current.voice.setVoiceSettings(settings);
+      notify();
     },
 
     openSettings: (section?: string) => {

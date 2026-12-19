@@ -24,24 +24,24 @@ pub fn run() {
         .setup(move |app| {
             let handle = app.handle().clone();
             let state_clone = Arc::clone(&app_state);
-            let (hotkey, vocab) = tauri::async_runtime::block_on(async {
+            let (hotkey, vocab, voice_language) = tauri::async_runtime::block_on(async {
                 let cfg = state_clone.config.read().await.clone();
                 let vocab = state_clone.vocabulary.read().await.clone();
-                (cfg.hotkey, vocab)
+                (cfg.hotkey, vocab, cfg.voice_language)
             });
 
             #[cfg(target_os = "macos")]
-            platform_macos::init_macos_bridge(&handle, state_clone, &hotkey, &vocab);
+            platform_macos::init_macos_bridge(&handle, state_clone, &hotkey, &vocab, &voice_language);
 
             #[cfg(target_os = "ios")]
             {
-                let _ = &hotkey;
+                let _ = (&hotkey, &voice_language);
                 platform_ios::init_ios_bridge(&handle, state_clone, &vocab);
             }
 
             #[cfg(all(not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
             {
-                let _ = &vocab;
+                let _ = (&vocab, &voice_language);
                 platform_linux::init_linux_bridge(&handle, state_clone, &hotkey);
             }
 
@@ -74,6 +74,8 @@ pub fn run() {
             commands::stop_voice_input,
             commands::voice_barge_in,
             commands::set_speak_enabled,
+            commands::set_active_session,
+            commands::clear_voice_error,
             commands::send_voice_text,
             commands::get_vocabulary,
             commands::save_vocabulary,

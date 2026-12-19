@@ -13,6 +13,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Optional
@@ -40,7 +41,70 @@ AVAILABLE_VOICES = [
     "am_michael", "am_adam", "am_echo", "am_fenrir", "am_puck",
     "bf_emma", "bf_alice", "bf_isabella", "bf_lily",
     "bm_george", "bm_daniel", "bm_fable", "bm_lewis",
+    "ff_siwis",
+    "ef_dora", "em_alex",
+    "if_sara",
+    "pf_dora",
+    "jf_alpha",
+    "zf_xiaobei",
 ]
+
+_KOKORO_PREFIX_LANG = {
+    "af_": "en-us",
+    "am_": "en-us",
+    "bf_": "en-gb",
+    "bm_": "en-gb",
+    "ff_": "fr-fr",
+    "fm_": "fr-fr",
+    "ef_": "es",
+    "em_": "es",
+    "if_": "it",
+    "im_": "it",
+    "pf_": "pt-br",
+    "pm_": "pt-br",
+    "jf_": "ja",
+    "jm_": "ja",
+    "zf_": "cmn",
+    "zm_": "cmn",
+}
+
+_REQUESTED_LANG_MAP = {
+    "en": "en-us",
+    "en-us": "en-us",
+    "en-gb": "en-gb",
+    "fr": "fr-fr",
+    "fr-fr": "fr-fr",
+    "es": "es",
+    "it": "it",
+    "pt": "pt-br",
+    "pt-br": "pt-br",
+    "ja": "ja",
+    "zh": "cmn",
+    "cmn": "cmn",
+}
+
+
+def _resolve_kokoro_lang(voice_name: str, requested_language: Optional[str] = None) -> str:
+    if requested_language:
+        cleaned = requested_language.strip().lower()
+        if cleaned == "en" and voice_name.startswith(("bf_", "bm_")):
+            return "en-gb"
+        if cleaned in _REQUESTED_LANG_MAP:
+            return _REQUESTED_LANG_MAP[cleaned]
+    for prefix, lang in _KOKORO_PREFIX_LANG.items():
+        if voice_name.startswith(prefix):
+            return lang
+    return "en-us"
+
+
+def _available_voices_list() -> list[str]:
+    model = _kokoro_model
+    loaded_voices = getattr(model, "voices", None) if model is not None else None
+    if isinstance(loaded_voices, Mapping) and loaded_voices:
+        filtered = [v for v in AVAILABLE_VOICES if v in loaded_voices]
+        if filtered:
+            return filtered
+    return list(AVAILABLE_VOICES)
 
 KOKORO_MODEL_URL = "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/kokoro-v1.0.onnx"
 KOKORO_VOICES_URL = "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/voices-v1.0.bin"
@@ -60,6 +124,7 @@ class TtsBody(BaseModel):
     text: str = Field(min_length=1, max_length=2000)
     voice: str = Field(default=DEFAULT_TTS_VOICE, max_length=40)
     speed: float = Field(default=1.0, ge=0.5, le=2.0)
+    language: Optional[str] = Field(default=None, max_length=16)
 
 
 def _download_if_missing(url: str, dest: Path) -> None:
@@ -192,7 +257,7 @@ def health():
         "stt_model": f"faster-whisper-{WHISPER_MODEL_NAME}-int8",
         "tts_model": "kokoro-v1.0-onnx",
         "tts_voice": DEFAULT_TTS_VOICE if DEFAULT_TTS_VOICE in AVAILABLE_VOICES else "af_heart",
-        "voices": AVAILABLE_VOICES,
+        "voices": _available_voices_list(),
         "stt_loaded": stt_loaded,
         "tts_loaded": tts_loaded,
         "ready": load_error is None and (ready or models_cached),
@@ -245,10 +310,11 @@ def text_to_speech(body: TtsBody):
     except Exception as exc:
         raise HTTPException(status_code=503, detail=f"Local TTS initialization failed: {exc}") from exc
 
-    voice_name = body.voice if body.voice in AVAILABLE_VOICES else DEFAULT_TTS_VOICE
-    if voice_name not in AVAILABLE_VOICES:
-        voice_name = "af_heart"
-    lang = "en-gb" if voice_name.startswith(("bf_", "bm_")) else "en-us"
+    voices = _available_voices_list()
+    voice_name = body.voice if body.voice in voices else DEFAULT_TTS_VOICE
+    if voice_name not in voices:
+        voice_name = voices[0] if voices else "af_heart"
+    lang = _resolve_kokoro_lang(voice_name, body.language)
     t0 = time.perf_counter()
     with _tts_lock:
         try:

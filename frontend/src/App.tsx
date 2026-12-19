@@ -28,7 +28,15 @@ function AuthenticatedApp({ mode }: { mode: "console" | "hud" }) {
 
   useEffect(() => {
     notify();
-  }, [notify, voice.voiceState, voice.speakEnabled, voice.voiceError]);
+  }, [
+    notify,
+    voice.voiceState,
+    voice.speakEnabled,
+    voice.voiceError,
+    voice.ttsVoice,
+    voice.ttsSpeed,
+    voice.voiceLanguage,
+  ]);
 
   useEffect(() => {
     void bridge.refreshRuntimeStatus();

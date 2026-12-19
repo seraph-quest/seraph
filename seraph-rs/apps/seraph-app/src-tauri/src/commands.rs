@@ -18,8 +18,8 @@ use seraph_protocol::edge::validate_backend_origin;
 use tauri::{AppHandle, Emitter, State};
 
 use crate::state::{
-    AppState, DesktopStatusPayload, StateEventPayload, TextEventPayload, barge_in_active_voice_turn,
-    dispatch_voice_frame, persist_operator_cookie, stt_mode_to_code,
+    AppState, DesktopStatusPayload, SessionChangedPayload, StateEventPayload, TextEventPayload,
+    barge_in_active_voice_turn, dispatch_voice_frame, persist_operator_cookie, stt_mode_to_code,
 };
 
 #[derive(Debug, Deserialize)]
@@ -28,6 +28,9 @@ pub struct DesktopConfigPatch {
     pub stt_mode: Option<SttMode>,
     pub auto_speak: Option<bool>,
     pub backend_origin: Option<String>,
+    pub tts_voice: Option<String>,
+    pub tts_speed: Option<f32>,
+    pub voice_language: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -107,6 +110,9 @@ pub async fn get_desktop_status(state: State<'_, Arc<AppState>>) -> Result<Deskt
         hotkey: cfg.hotkey,
         last_hud_pop_ms: pop_ms,
         auto_speak: state.speak_enabled.load(Ordering::Relaxed),
+        tts_voice: cfg.tts_voice,
+        tts_speed: cfg.tts_speed,
+        voice_language: cfg.voice_language,
     })
 }
 
@@ -130,11 +136,21 @@ pub async fn save_desktop_config(
     if let Some(stt_mode) = patch.stt_mode {
         candidate.stt_mode = stt_mode;
     }
+    let auto_speak_patched = patch.auto_speak.is_some();
     if let Some(auto_speak) = patch.auto_speak {
         candidate.auto_speak = auto_speak;
     }
     if let Some(origin) = patch.backend_origin {
         candidate.backend_origin = origin;
+    }
+    if let Some(tts_voice) = patch.tts_voice {
+        candidate.tts_voice = tts_voice;
+    }
+    if let Some(tts_speed) = patch.tts_speed {
+        candidate.tts_speed = tts_speed;
+    }
+    if let Some(voice_language) = patch.voice_language {
+        candidate.voice_language = voice_language;
     }
     let validated = candidate.validated().map_err(|e| e.to_string())?;
 
@@ -169,17 +185,23 @@ pub async fn save_desktop_config(
         *state.operator_cookie.write().await = None;
         persist_operator_cookie(&state.config_dir, &validated.backend_origin, None);
     }
-    state.speak_enabled.store(validated.auto_speak, Ordering::Relaxed);
+    if auto_speak_patched {
+        state.speak_enabled.store(validated.auto_speak, Ordering::Relaxed);
+    }
     state
         .stt_mode_code
         .store(stt_mode_to_code(validated.stt_mode), Ordering::Relaxed);
     #[cfg(target_os = "macos")]
     let saved_hotkey = validated.hotkey.clone();
+    #[cfg(target_os = "macos")]
+    crate::platform_macos::set_voice_language(&validated.voice_language);
     *cfg_guard = validated;
     drop(cfg_guard);
 
     #[cfg(target_os = "macos")]
-    crate::platform_macos::update_status_bar_hotkey(&saved_hotkey);
+    {
+        crate::platform_macos::update_status_bar_hotkey(&saved_hotkey);
+    }
     let _ = app.emit("seraph://config-changed", ());
 
     get_desktop_status(state).await
@@ -343,6 +365,7 @@ pub async fn voice_barge_in(
 
 #[tauri::command]
 pub async fn set_speak_enabled(
+    app: AppHandle,
     state: State<'_, Arc<AppState>>,
     enabled: bool,
 ) -> Result<(), String> {
@@ -355,6 +378,34 @@ pub async fn set_speak_enabled(
         #[cfg(all(not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         crate::platform_linux::barge_in_audio();
     }
+    let _ = app.emit("seraph://speak-changed", enabled);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn set_active_session(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    session_id: Option<String>,
+) -> Result<u64, String> {
+    let normalized = session_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    *state.active_session_id.write().await = normalized.clone();
+    let seq = state.session_seq.fetch_add(1, Ordering::AcqRel) + 1;
+    let _ = app.emit(
+        "seraph://session-changed",
+        SessionChangedPayload {
+            session_id: normalized,
+            seq,
+        },
+    );
+    Ok(seq)
+}
+
+#[tauri::command]
+pub async fn clear_voice_error(app: AppHandle) -> Result<(), String> {
+    let _ = app.emit("seraph://voice-error-cleared", ());
     Ok(())
 }
 
@@ -365,6 +416,7 @@ pub async fn send_voice_text(
     text: String,
     session_id: Option<String>,
     speak: bool,
+    client_msg_id: Option<String>,
 ) -> Result<(), String> {
     let trimmed = text.trim().to_string();
     if trimmed.is_empty() {
@@ -378,6 +430,8 @@ pub async fn send_voice_text(
         "seraph://voice-transcript",
         TextEventPayload {
             text: trimmed.clone(),
+            client_msg_id,
+            session_id: session_id.clone(),
         },
     );
     dispatch_voice_frame(
@@ -389,6 +443,7 @@ pub async fn send_voice_text(
             speak,
             voice: None,
             speed: 1.0,
+            language: None,
         },
         play_native_audio,
     );

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from urllib.parse import urlsplit
 
 import httpx
@@ -132,6 +133,7 @@ class VoiceServiceClient:
         *,
         voice: str | None = None,
         speed: float = 1.0,
+        language: str | None = None,
     ) -> bytes:
         normalized = " ".join(text.split()).strip()
         if not normalized:
@@ -140,12 +142,21 @@ class VoiceServiceClient:
             normalized = normalized[:MAX_TTS_TEXT_CHARS]
         base_url = _validated_base_url()
         chosen_voice = (voice or settings.voice_default_tts_voice or "af_heart").strip()[:40]
-        clamped_speed = max(0.5, min(2.0, float(speed)))
+        raw_speed = float(speed)
+        clamped_speed = max(0.5, min(2.0, raw_speed)) if math.isfinite(raw_speed) else 1.0
+        body: dict[str, object] = {
+            "text": normalized,
+            "voice": chosen_voice,
+            "speed": clamped_speed,
+        }
+        cleaned_lang = (language or "").strip()[:16]
+        if cleaned_lang and cleaned_lang.lower() != "auto":
+            body["language"] = cleaned_lang
         try:
             async with httpx.AsyncClient(timeout=20.0) as client:
                 resp = await client.post(
                     f"{base_url}/tts",
-                    json={"text": normalized, "voice": chosen_voice, "speed": clamped_speed},
+                    json=body,
                 )
         except TimeoutError as exc:
             raise VoiceServiceError("voice_tts_timeout", "Speech synthesis timed out.", status_code=504) from exc

@@ -55,6 +55,8 @@ pub enum VoiceClientFrame {
         #[serde(skip_serializing_if = "Option::is_none")]
         voice: Option<String>,
         speed: f32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        language: Option<String>,
     },
     #[serde(rename = "voice.audio")]
     Audio {
@@ -63,7 +65,11 @@ pub enum VoiceClientFrame {
         #[serde(skip_serializing_if = "Option::is_none")]
         session_id: Option<String>,
         speak: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        voice: Option<String>,
         speed: f32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        language: Option<String>,
     },
     #[serde(rename = "voice.barge_in")]
     BargeIn,
@@ -232,7 +238,9 @@ pub fn encode_audio_frame(
         mime_type: "audio/wav".to_string(),
         session_id,
         speak,
+        voice: None,
         speed: 1.0,
+        language: None,
     }
 }
 
@@ -372,5 +380,35 @@ mod tests {
                 message: "No speech".to_string(),
             }
         );
+    }
+
+    #[test]
+    fn serializes_voice_speed_and_language_on_turn_and_audio_frames() {
+        let turn = VoiceClientFrame::Turn {
+            text: "Bonjour".to_string(),
+            session_id: Some("s1".to_string()),
+            speak: true,
+            voice: Some("ff_siwis".to_string()),
+            speed: 1.15,
+            language: Some("fr".to_string()),
+        };
+        let turn_json: serde_json::Value = serde_json::to_value(&turn).expect("turn json");
+        assert_eq!(turn_json["voice"], "ff_siwis");
+        assert_eq!(turn_json["language"], "fr");
+        assert!((turn_json["speed"].as_f64().unwrap() - 1.15).abs() < 1e-4);
+
+        let audio = VoiceClientFrame::Audio {
+            audio_base64: "AAAA".to_string(),
+            mime_type: "audio/wav".to_string(),
+            session_id: None,
+            speak: true,
+            voice: Some("bm_george".to_string()),
+            speed: 0.9,
+            language: Some("en".to_string()),
+        };
+        let audio_json: serde_json::Value = serde_json::to_value(&audio).expect("audio json");
+        assert_eq!(audio_json["voice"], "bm_george");
+        assert_eq!(audio_json["language"], "en");
+        assert!((audio_json["speed"].as_f64().unwrap() - 0.9).abs() < 1e-4);
     }
 }

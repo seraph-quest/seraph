@@ -10,7 +10,7 @@ from typing import Any
 
 import httpx
 import yaml
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +30,44 @@ class McpLocation(StrEnum):
     EDGE = "edge"
 
 
+class MemoryProviderCapability(StrEnum):
+    RETRIEVAL = "retrieval"
+    USER_MODEL = "user_model"
+    CONSOLIDATION = "consolidation"
+
+
+class MemoryProviderYamlConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    enabled: bool = True
+    retrieve_tool: str
+    writeback_tool: str | None = None
+    query_arg: str = "query"
+    limit_arg: str = "limit"
+    content_arg: str = "content"
+    capabilities: list[MemoryProviderCapability] = Field(
+        default_factory=lambda: [MemoryProviderCapability.RETRIEVAL]
+    )
+
+    @model_validator(mode="after")
+    def _validate_tool_fields(self) -> "MemoryProviderYamlConfig":
+        if not self.retrieve_tool:
+            raise ValueError("memory_provider.retrieve_tool must be non-empty")
+        if self.writeback_tool is not None and not self.writeback_tool:
+            self.writeback_tool = None
+        if not self.query_arg:
+            raise ValueError("memory_provider.query_arg must be non-empty")
+        if not self.limit_arg:
+            raise ValueError("memory_provider.limit_arg must be non-empty")
+        if not self.content_arg:
+            raise ValueError("memory_provider.content_arg must be non-empty")
+        if self.query_arg == self.limit_arg:
+            raise ValueError("memory_provider.query_arg and limit_arg must differ")
+        if self.content_arg in {"kind", "session_id", "trigger"}:
+            raise ValueError(f"memory_provider.content_arg '{self.content_arg}' is reserved")
+        return self
+
+
 class McpServerYamlEntry(BaseModel):
     enabled: bool = True
     transport: McpTransport = McpTransport.STREAMABLE_HTTP
@@ -44,6 +82,7 @@ class McpServerYamlEntry(BaseModel):
     timeout_secs: int = Field(default=30, ge=1, le=300)
     max_output_bytes: int = Field(default=64 * 1024, ge=1024, le=64 * 1024)
     allow_loopback_edge: bool = False
+    memory_provider: MemoryProviderYamlConfig | None = None
 
     @model_validator(mode="after")
     def _validate_transport_fields(self) -> "McpServerYamlEntry":
@@ -145,6 +184,11 @@ def redact_plugins_config(cfg: SeraphPluginsConfig) -> dict[str, Any]:
             "env": _redact_mapping(entry.env),
             "timeout_secs": entry.timeout_secs,
             "max_output_bytes": entry.max_output_bytes,
+            "memory_provider": (
+                entry.memory_provider.model_dump(mode="json")
+                if entry.memory_provider is not None
+                else None
+            ),
         }
     return {
         "version": cfg.version,

@@ -20,7 +20,7 @@ use seraph_core::edge::{
 };
 use seraph_core::mobile_pairing::{
     MobilePairingSummary, VpnConnectivitySnapshot, classify_vpn_connectivity,
-    is_allowed_mobile_http_path, origin_has_tailscale_host, parse_mobile_pairing_json,
+    is_allowed_mobile_http_path, origin_has_tailscale_host, parse_mobile_pairing_input,
 };
 use seraph_core::offline_drafts::OfflineVoiceDraft;
 use seraph_core::voice_ws::VoiceClientFrame;
@@ -53,6 +53,7 @@ pub struct DesktopConfigPatch {
     pub tts_speed: Option<f32>,
     pub voice_language: Option<String>,
     pub edge_daemon_enabled: Option<bool>,
+    pub setup_completed: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]
@@ -187,16 +188,26 @@ pub async fn get_desktop_status(state: State<'_, Arc<AppState>>) -> Result<Deskt
     let pop_ms = *state.last_hud_pop_ms.read().await;
 
     #[cfg(target_os = "macos")]
-    let (wk, apple) = (
+    let (wk, apple, mic_perm, speech_perm) = (
         crate::platform_macos::whisperkit_available(),
         crate::platform_macos::apple_speech_available(),
+        crate::platform_macos::permission_status(0),
+        crate::platform_macos::permission_status(1),
     );
     #[cfg(target_os = "ios")]
-    let (wk, apple) = (false, crate::platform_ios::apple_speech_available());
+    let (wk, apple, mic_perm, speech_perm) = (
+        false,
+        crate::platform_ios::apple_speech_available(),
+        crate::platform_ios::permission_status(0),
+        crate::platform_ios::permission_status(1),
+    );
     #[cfg(all(not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-    let (wk, apple) = (false, false);
+    let (wk, apple, mic_perm, speech_perm) = (false, false, "unknown", "unknown");
 
     let effective_origin = state.effective_backend_origin().await;
+    let has_operator_session =
+        state.operator_cookie.read().await.is_some() || state.mobile_pairing.read().await.is_some();
+    let hk = state.get_hotkey_status();
 
     Ok(DesktopStatusPayload {
         platform: current_platform_name().to_string(),
@@ -214,6 +225,12 @@ pub async fn get_desktop_status(state: State<'_, Arc<AppState>>) -> Result<Deskt
         tts_voice: cfg.tts_voice,
         tts_speed: cfg.tts_speed,
         voice_language: cfg.voice_language,
+        setup_completed: cfg.setup_completed,
+        has_operator_session,
+        hotkey_registered: hk.registered,
+        hotkey_error: hk.error,
+        mic_permission: mic_perm.to_string(),
+        speech_permission: speech_perm.to_string(),
     })
 }
 
@@ -256,6 +273,9 @@ pub async fn save_desktop_config(
     if let Some(edge_daemon_enabled) = patch.edge_daemon_enabled {
         candidate.edge_daemon_enabled = edge_daemon_enabled;
     }
+    if let Some(setup_completed) = patch.setup_completed {
+        candidate.setup_completed = setup_completed;
+    }
     let validated = candidate.validated().map_err(|e| e.to_string())?;
 
     let hotkey_changed = validated.hotkey != current.hotkey;
@@ -267,8 +287,14 @@ pub async fn save_desktop_config(
         #[cfg(all(not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         let registered = crate::platform_linux::register_hotkey(&app, &validated.hotkey);
         if !registered {
-            return Err(format!("Unsupported or unavailable hotkey: {}", validated.hotkey));
+            let msg = format!(
+                "Could not register talk shortcut '{}'. Another app may already be using it.",
+                validated.hotkey
+            );
+            state.set_hotkey_status(false, Some(msg.clone()));
+            return Err(msg);
         }
+        state.set_hotkey_status(true, None);
     }
 
     if let Err(err) = validated.save_to_path(&state.config_path()) {
@@ -763,7 +789,7 @@ pub async fn save_mobile_pairing(
     state: State<'_, Arc<AppState>>,
     pairing_json: String,
 ) -> Result<MobilePairingSummary, String> {
-    let pairing = parse_mobile_pairing_json(&pairing_json)?;
+    let pairing = parse_mobile_pairing_input(&pairing_json)?;
     let normalized_json = serde_json::to_string_pretty(&pairing).map_err(|e| e.to_string())?;
     #[cfg(target_os = "ios")]
     {
@@ -811,6 +837,54 @@ pub async fn save_mobile_pairing(
     reconnect_voice_ws(&state).await;
     let _ = app.emit("seraph://config-changed", ());
     Ok(summary)
+}
+
+/// Validate a pairing QR link or JSON without saving or exposing the credential.
+#[tauri::command]
+pub async fn preview_mobile_pairing_input(
+    pairing_input: String,
+) -> Result<MobilePairingSummary, String> {
+    let pairing = parse_mobile_pairing_input(&pairing_input)?;
+    Ok(MobilePairingSummary::from(Some(&pairing)))
+}
+
+#[tauri::command]
+pub async fn open_system_settings(pane: String) -> Result<bool, String> {
+    let pane_id = match pane.trim().to_ascii_lowercase().as_str() {
+        "microphone" => 0,
+        "speech" => 1,
+        "camera" => 2,
+        "accessibility" => 3,
+        "notifications" => 4,
+        "general" => 5,
+        _ => return Err("Unsupported system settings pane.".to_string()),
+    };
+    #[cfg(target_os = "macos")]
+    {
+        Ok(crate::platform_macos::open_system_settings(pane_id))
+    }
+    #[cfg(target_os = "ios")]
+    {
+        let _ = pane_id;
+        Ok(crate::platform_ios::open_app_settings())
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+    {
+        let _ = pane_id;
+        Ok(false)
+    }
+}
+
+#[tauri::command]
+pub async fn scan_ios_pairing_qr() -> Result<Option<String>, String> {
+    #[cfg(target_os = "ios")]
+    {
+        crate::platform_ios::scan_qr_code().await
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        Err("qr_scanner_ios_only".to_string())
+    }
 }
 
 #[tauri::command]
@@ -1317,6 +1391,93 @@ pub async fn discard_offline_draft(
     store
         .remove(&client_msg_id, now_epoch_secs())
         .map(|opt| opt.is_some())
+}
+
+#[tauri::command]
+pub async fn preview_voice_sample(
+    state: State<'_, Arc<AppState>>,
+    text: String,
+    voice: String,
+    speed: f32,
+    language: Option<String>,
+) -> Result<(), String> {
+    let trimmed_text = text.trim();
+    if trimmed_text.is_empty() || trimmed_text.chars().count() > 240 {
+        return Err("Sample phrase must be between 1 and 240 characters.".to_string());
+    }
+    if !speed.is_finite() || !(0.5..=2.0).contains(&speed) {
+        return Err("Voice speed must be between 0.5 and 2.0.".to_string());
+    }
+    let trimmed_voice = voice.trim();
+    if trimmed_voice.is_empty() || trimmed_voice.len() > 40 {
+        return Err("Invalid voice identifier.".to_string());
+    }
+
+    let pairing = state.mobile_pairing.read().await.clone();
+    let raw_origin = match pairing.as_ref() {
+        Some(p) => p.origin.clone(),
+        None => state.config.read().await.backend_origin.clone(),
+    };
+    let (origin, _) = validate_backend_origin(&raw_origin).map_err(|e| e.to_string())?;
+    let req_origin = resolve_desktop_request_origin(&raw_origin)?;
+    let url = format!("{origin}/api/voice/tts");
+    let parsed_url = reqwest::Url::parse(&url).map_err(|e| format!("Invalid TTS URL: {e}"))?;
+
+    let mut req = state.http.post(parsed_url);
+    if let Some(p) = pairing.as_ref() {
+        req = req
+            .header("authorization", format!("Bearer {}", p.credential))
+            .header("x-seraph-coach-pairing", &p.pairing_id);
+    } else {
+        req = req.header("origin", &req_origin);
+        if let Some(cookie) = state.operator_cookie.read().await.clone() {
+            req = req.header("cookie", cookie);
+        }
+    }
+    let normalized_lang = language
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"));
+    let mut payload = serde_json::json!({
+        "text": trimmed_text,
+        "voice": trimmed_voice,
+        "speed": speed,
+    });
+    if let Some(lang) = normalized_lang {
+        payload["language"] = serde_json::Value::String(lang.to_string());
+    }
+
+    const MAX_SAMPLE_BYTES: usize = 5 * 1024 * 1024;
+    let mut resp = req
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| format!("Voice sample request failed: {e}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(format!("Voice sample unavailable (HTTP {}).", status.as_u16()));
+    }
+    if let Some(content_len) = resp.content_length() {
+        if content_len > MAX_SAMPLE_BYTES as u64 {
+            return Err("Voice sample audio size out of bounds.".to_string());
+        }
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("Failed reading voice sample audio: {e}"))?
+    {
+        if bytes.len().saturating_add(chunk.len()) > MAX_SAMPLE_BYTES {
+            return Err("Voice sample audio size out of bounds.".to_string());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    if bytes.is_empty() {
+        return Err("Voice sample audio size out of bounds.".to_string());
+    }
+    play_native_audio(&bytes);
+    Ok(())
 }
 
 #[cfg(test)]

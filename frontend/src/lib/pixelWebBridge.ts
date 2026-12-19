@@ -272,6 +272,8 @@ export function createPixelWebBridge(depsRef: { current: WebBridgeDeps }): {
         security: "policies",
         devices: "native",
         grants: "accounts",
+        checkup: "diagnostics",
+        model: "model",
       };
       const normalized = section ? (aliasMap[section] ?? section) : undefined;
       const target = settingsSectionFrom(normalized);

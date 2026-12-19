@@ -42,7 +42,16 @@ fn audio_handle() -> &'static LinuxAudioHandle {
 pub fn init_linux_bridge(app: &AppHandle, state: Arc<AppState>, hotkey: &str) {
     let _ = LINUX_APP.set(app.clone());
     let _ = LINUX_STATE.set(Arc::clone(&state));
-    let _ = register_hotkey(app, hotkey);
+    if !register_hotkey(app, hotkey) {
+        state.set_hotkey_status(
+            false,
+            Some(format!(
+                "Could not register talk shortcut '{hotkey}'. Another app may already be using it."
+            )),
+        );
+    } else {
+        state.set_hotkey_status(true, None);
+    }
     if let Some(main_win) = app.get_webview_window("main") {
         let _ = main_win.show();
     }

@@ -146,6 +146,8 @@ pub struct DesktopConfig {
     pub edge_daemon_enabled: bool,
     pub edge_mcp_bridge_port: u16,
     pub vocabulary_path: Option<PathBuf>,
+    #[serde(default)]
+    pub setup_completed: bool,
 }
 
 impl Default for DesktopConfig {
@@ -167,6 +169,7 @@ impl Default for DesktopConfig {
             edge_daemon_enabled: false,
             edge_mcp_bridge_port: 7224,
             vocabulary_path: None,
+            setup_completed: false,
         }
     }
 }
@@ -205,6 +208,10 @@ impl DesktopConfig {
         let json = serde_json::to_string_pretty(&validated)?;
         write_atomic_private(path, json.as_bytes())?;
         Ok(())
+    }
+
+    pub fn needs_first_run_setup(&self, has_auth_session: bool) -> bool {
+        !self.setup_completed || !has_auth_session
     }
 }
 
@@ -442,5 +449,16 @@ mod tests {
             let mode = std::fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
+    }
+
+    #[test]
+    fn needs_first_run_setup_checks_flag_and_session() {
+        let mut cfg = DesktopConfig::default();
+        assert!(!cfg.setup_completed);
+        assert!(cfg.needs_first_run_setup(false));
+        assert!(cfg.needs_first_run_setup(true));
+        cfg.setup_completed = true;
+        assert!(cfg.needs_first_run_setup(false));
+        assert!(!cfg.needs_first_run_setup(true));
     }
 }

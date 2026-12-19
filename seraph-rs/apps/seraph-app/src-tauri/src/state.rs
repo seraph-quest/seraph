@@ -12,7 +12,7 @@ use seraph_core::edge::EdgeMcpBridgeHandle;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 use seraph_core::edge_worker::{EdgeWorkerConfig, EdgeWorkerHandle, NotificationDisplayFn, spawn_edge_worker};
 use seraph_core::edge::resolve_desktop_request_origin;
-use seraph_core::mobile_pairing::{MobilePairing, parse_mobile_pairing_json};
+use seraph_core::mobile_pairing::{MobilePairing, parse_mobile_pairing_input};
 use seraph_core::offline_drafts::{OfflineDraftStore, generate_draft_key};
 use seraph_core::voice_ws::{
     VoiceAuthMode, VoiceClientFrame, VoiceWireEvent, VoiceWsEndpoint, VoiceWsManager,
@@ -23,6 +23,16 @@ use seraph_protocol::edge::PairedEdgeCredentials;
 use seraph_protocol::plugins::{McpLocation, McpTransport, SeraphPluginsConfig};
 use tauri::{AppHandle, Emitter};
 use tokio::sync::{RwLock, mpsc};
+
+#[derive(Debug, Clone, Default)]
+pub struct HotkeyStatus {
+    pub registered: bool,
+    pub error: Option<String>,
+}
+
+pub fn should_open_main_on_startup(config: &DesktopConfig, has_operator_session: bool) -> bool {
+    config.needs_first_run_setup(has_operator_session)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DesktopStatusPayload {
@@ -41,6 +51,12 @@ pub struct DesktopStatusPayload {
     pub tts_voice: String,
     pub tts_speed: f32,
     pub voice_language: String,
+    pub setup_completed: bool,
+    pub has_operator_session: bool,
+    pub hotkey_registered: bool,
+    pub hotkey_error: Option<String>,
+    pub mic_permission: String,
+    pub speech_permission: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -182,6 +198,7 @@ pub struct AppState {
     pub edge_daemon_running: Arc<AtomicBool>,
     pub mcp_bridge_running: AtomicBool,
     pub voice_ws_connected: AtomicBool,
+    pub hotkey_status: std::sync::Mutex<HotkeyStatus>,
     pub offline_drafts_lock: std::sync::Mutex<()>,
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     pub mcp_bridge_task: tokio::sync::Mutex<Option<EdgeMcpBridgeHandle>>,
@@ -198,7 +215,7 @@ fn load_initial_mobile_pairing(config_dir: &Path) -> Option<MobilePairing> {
     {
         let _ = config_dir;
         if let Some(raw) = crate::platform_ios::load_pairing_keychain() {
-            if let Ok(parsed) = parse_mobile_pairing_json(&raw) {
+            if let Ok(parsed) = parse_mobile_pairing_input(&raw) {
                 return Some(parsed);
             }
         }
@@ -208,7 +225,7 @@ fn load_initial_mobile_pairing(config_dir: &Path) -> Option<MobilePairing> {
     {
         let path = config_dir.join("mobile_pairing.json");
         if let Ok(raw) = std::fs::read_to_string(path) {
-            if let Ok(parsed) = parse_mobile_pairing_json(&raw) {
+            if let Ok(parsed) = parse_mobile_pairing_input(&raw) {
                 return Some(parsed);
             }
         }
@@ -334,7 +351,10 @@ pub fn persist_operator_cookie(config_dir: &Path, origin: &str, cookie: Option<&
 
 impl AppState {
     pub fn load_or_default() -> Self {
-        let config_dir = default_config_dir();
+        Self::load_from_dir(default_config_dir())
+    }
+
+    pub fn load_from_dir(config_dir: PathBuf) -> Self {
         let config_path = config_dir.join("desktop.json");
         let vocab_path = config_dir.join("vocabulary.json");
 
@@ -369,6 +389,10 @@ impl AppState {
             edge_daemon_running: Arc::new(AtomicBool::new(false)),
             mcp_bridge_running: AtomicBool::new(false),
             voice_ws_connected: AtomicBool::new(false),
+            hotkey_status: std::sync::Mutex::new(HotkeyStatus {
+                registered: true,
+                error: None,
+            }),
             offline_drafts_lock: std::sync::Mutex::new(()),
             #[cfg(not(any(target_os = "ios", target_os = "android")))]
             mcp_bridge_task: tokio::sync::Mutex::new(None),
@@ -379,6 +403,20 @@ impl AppState {
             voice_ws: tokio::sync::Mutex::new(None),
             http,
         }
+    }
+
+    pub fn set_hotkey_status(&self, registered: bool, error: Option<String>) {
+        if let Ok(mut guard) = self.hotkey_status.lock() {
+            guard.registered = registered;
+            guard.error = error;
+        }
+    }
+
+    pub fn get_hotkey_status(&self) -> HotkeyStatus {
+        self.hotkey_status
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
     }
 
     pub fn config_path(&self) -> PathBuf {
@@ -1133,6 +1171,23 @@ mod tests {
         .unwrap();
         assert!(has_enabled_edge_mcp_server(&path));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn startup_wizard_and_hotkey_status_behave_cleanly() {
+        let mut cfg = DesktopConfig::default();
+        assert!(should_open_main_on_startup(&cfg, false));
+        cfg.setup_completed = true;
+        assert!(should_open_main_on_startup(&cfg, false));
+        assert!(!should_open_main_on_startup(&cfg, true));
+
+        let dir = std::env::temp_dir().join(format!("seraph-app-test-{}", uuid::Uuid::new_v4().simple()));
+        let state = AppState::load_from_dir(dir.clone());
+        state.set_hotkey_status(false, Some("Option+Space is already in use.".to_string()));
+        let hs = state.get_hotkey_status();
+        assert!(!hs.registered);
+        assert_eq!(hs.error.as_deref(), Some("Option+Space is already in use."));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

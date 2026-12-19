@@ -186,6 +186,10 @@ class ExternalAdaptersSeam(CapabilitySeam):
         self._loop = None
         self._drain_scheduled = False
 
+    def peek_block(self) -> SeamBlock | None:
+        """Read-only seam check without scheduling deferred MCP connects."""
+        return super().evaluate()
+
     def evaluate(self) -> SeamBlock | None:
         block = super().evaluate()
         if block is None and self.phase == "attached" and not self._drain_scheduled:

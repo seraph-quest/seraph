@@ -4,6 +4,7 @@ import {
   HostPlatform,
   type RpgView,
   type SettingsSection,
+  type SystemSettingsPane,
   SttBackendMode,
   type CapturePreview,
   type EdgeRuntimeStatus,
@@ -99,6 +100,16 @@ export interface SeraphHostBridge {
   replayOfflineDraft?: (clientMsgId: string) => Promise<boolean>;
   discardOfflineDraft?: (clientMsgId: string) => Promise<boolean>;
   openSettings?: (section?: SettingsSection | string) => void;
+  openSystemSettings?: (pane: SystemSettingsPane | string) => Promise<boolean>;
+  previewMobilePairingInput?: (input: string) => Promise<MobilePairingSummary>;
+  scanIosPairingQr?: () => Promise<string | null>;
+  onPairingLink?: (listener: (rawLink: string) => void) => () => void;
+  previewVoiceSample?: (params: {
+    text: string;
+    voice: string;
+    speed: number;
+    language?: string;
+  }) => Promise<void>;
 }
 
 export async function isMobilePairingActive(bridge: SeraphHostBridge): Promise<boolean> {

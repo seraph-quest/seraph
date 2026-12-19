@@ -44,6 +44,41 @@ extern "C" {
     fn seraph_ios_keychain_save_account(account_ptr: *const c_char, value_ptr: *const c_char) -> bool;
     fn seraph_ios_keychain_load_account(account_ptr: *const c_char) -> *mut c_char;
     fn seraph_ios_keychain_delete_account(account_ptr: *const c_char) -> bool;
+    fn seraph_ios_permission_status(kind: i32) -> i32;
+    fn seraph_ios_open_app_settings() -> bool;
+    fn seraph_ios_set_open_url_callback(cb: Option<extern "C" fn(*const c_char)>);
+    fn seraph_ios_scan_qr_code(cb: extern "C" fn(*const c_char));
+}
+
+static QR_RESULT_TX: OnceLock<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<Option<String>>>>> =
+    OnceLock::new();
+
+fn qr_result_slot() -> &'static std::sync::Mutex<Option<tokio::sync::oneshot::Sender<Option<String>>>> {
+    QR_RESULT_TX.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+extern "C" fn on_open_pairing_url(url_ptr: *const c_char) {
+    if url_ptr.is_null() {
+        return;
+    }
+    let raw = unsafe { CStr::from_ptr(url_ptr) }.to_string_lossy().into_owned();
+    if let Some(app) = IOS_APP.get() {
+        let _ = app.emit("seraph://pairing-link", raw);
+    }
+}
+
+extern "C" fn on_qr_scanned(value_ptr: *const c_char) {
+    let result = if value_ptr.is_null() {
+        None
+    } else {
+        let raw = unsafe { CStr::from_ptr(value_ptr) }.to_string_lossy().into_owned();
+        if raw.trim().is_empty() { None } else { Some(raw) }
+    };
+    if let Ok(mut guard) = qr_result_slot().lock() {
+        if let Some(tx) = guard.take() {
+            let _ = tx.send(result);
+        }
+    }
 }
 
 extern "C" fn on_rms(rms: f32) {
@@ -191,6 +226,9 @@ pub fn init_ios_bridge(
             on_action_button_triggered,
         );
     }
+    unsafe {
+        seraph_ios_set_open_url_callback(Some(on_open_pairing_url));
+    }
     push_vocabulary(vocab);
     set_voice_language(voice_language);
     if unsafe { seraph_ios_consume_pending_action_voice() } {
@@ -298,4 +336,31 @@ pub fn delete_keychain_account(account: &str) -> bool {
         return false;
     };
     unsafe { seraph_ios_keychain_delete_account(c_acc.as_ptr()) }
+}
+
+pub fn permission_status(kind: i32) -> &'static str {
+    match unsafe { seraph_ios_permission_status(kind) } {
+        1 => "granted",
+        2 => "denied",
+        3 => "restricted",
+        _ => "not_determined",
+    }
+}
+
+pub fn open_app_settings() -> bool {
+    unsafe { seraph_ios_open_app_settings() }
+}
+
+pub async fn scan_qr_code() -> Result<Option<String>, String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    {
+        let mut guard = qr_result_slot()
+            .lock()
+            .map_err(|_| "QR scanner unavailable.".to_string())?;
+        *guard = Some(tx);
+    }
+    unsafe {
+        seraph_ios_scan_qr_code(on_qr_scanned);
+    }
+    rx.await.map_err(|_| "QR scanner cancelled.".to_string())
 }

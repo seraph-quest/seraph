@@ -4,19 +4,25 @@ import { isMobilePairingActive, type ChatSnapshot, type SeraphHostBridge } from 
 import {
   BadgeTone,
   ButtonVariant,
+  FrameVariant,
   PixelIconName,
   RpgView,
+  SettingsSection,
   ThemeMode,
   type AttentionProjection,
+  type EdgeRuntimeStatus,
+  type MobilePairingSummary,
 } from "../types";
 import {
   PixelBadge,
   PixelButton,
+  PixelFrame,
   PixelIcon,
   PixelTabs,
   VpnConnectivityBanner,
   type PixelTabItem,
 } from "../components/primitives";
+import { SetupWizardModal } from "../components/SetupWizardModal";
 import { ArmoryView } from "./ArmoryView";
 import { CodexView } from "./CodexView";
 import { FloatingHudView } from "./FloatingHudView";
@@ -43,6 +49,16 @@ export function SeraphPixelApp({
   const [mobilePaired, setMobilePaired] = useState<boolean>(() =>
     Boolean(bridge.getMobilePairingStatus),
   );
+  const [edgeStatus, setEdgeStatus] = useState<EdgeRuntimeStatus | null>(null);
+  const [wizardOpen, setWizardOpen] = useState(false);
+  const [wizardDismissed, setWizardDismissed] = useState(false);
+  const [hotkeyBannerDismissed, setHotkeyBannerDismissed] = useState(false);
+  const [pendingPairingLink, setPendingPairingLink] = useState<{
+    raw: string;
+    summary: MobilePairingSummary;
+  } | null>(null);
+  const [pairingConfirmBusy, setPairingConfirmBusy] = useState(false);
+  const [pairingConfirmError, setPairingConfirmError] = useState<string | null>(null);
 
   useEffect(() => {
     setSnapshot(bridge.getSnapshot());
@@ -119,6 +135,117 @@ export function SeraphPixelApp({
       cancelled = true;
     };
   }, [bridge]);
+
+  useEffect(() => {
+    if (mode !== "console" || !bridge.getEdgeStatus) return;
+    let cancelled = false;
+    const refreshEdge = () => {
+      void bridge.getEdgeStatus?.().then(
+        (status) => {
+          if (cancelled || !status) return;
+          setEdgeStatus(status);
+        },
+        () => {},
+      );
+    };
+    refreshEdge();
+    if (typeof window !== "undefined") {
+      window.addEventListener("seraph:config-changed", refreshEdge);
+    }
+    return () => {
+      cancelled = true;
+      if (typeof window !== "undefined") {
+        window.removeEventListener("seraph:config-changed", refreshEdge);
+      }
+    };
+  }, [bridge, mode]);
+
+  useEffect(() => {
+    if (
+      mode === "console"
+      && !mobilePaired
+      && !wizardDismissed
+      && edgeStatus?.setupCompleted === false
+    ) {
+      setWizardOpen(true);
+    }
+  }, [edgeStatus?.setupCompleted, mobilePaired, mode, wizardDismissed]);
+
+  useEffect(() => {
+    if (mode !== "console" || !bridge.onPairingLink) return;
+    return bridge.onPairingLink((rawLink) => {
+      void (async () => {
+        setPairingConfirmError(null);
+        if (!bridge.previewMobilePairingInput) {
+          setPendingPairingLink(null);
+          setPairingConfirmError(
+            "Cannot verify pairing link on this build; refusing to save without preview confirmation.",
+          );
+          return;
+        }
+        try {
+          const summary = await bridge.previewMobilePairingInput(rawLink);
+          if (summary?.origin) {
+            setPendingPairingLink({ raw: rawLink, summary });
+          }
+        } catch (err) {
+          setPairingConfirmError(
+            err instanceof Error ? err.message : "Invalid pairing link.",
+          );
+        }
+      })();
+    });
+  }, [bridge, mode]);
+
+  const handleRequestPairingConfirm = async (rawLink: string) => {
+    setPairingConfirmError(null);
+    if (!bridge.previewMobilePairingInput) {
+      setPendingPairingLink(null);
+      setPairingConfirmError(
+        "Cannot verify pairing link on this build; refusing to save without preview confirmation.",
+      );
+      return;
+    }
+    try {
+      const summary = await bridge.previewMobilePairingInput(rawLink);
+      setPendingPairingLink({ raw: rawLink, summary });
+    } catch (err) {
+      setPendingPairingLink(null);
+      setPairingConfirmError(
+        err instanceof Error ? err.message : "Invalid pairing link.",
+      );
+    }
+  };
+
+  useEffect(() => {
+    if (!pendingPairingLink || typeof window === "undefined") return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !pairingConfirmBusy) {
+        event.preventDefault();
+        setPendingPairingLink(null);
+        setPairingConfirmError(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [pendingPairingLink, pairingConfirmBusy]);
+
+  const handleConfirmPairingLink = async () => {
+    if (!pendingPairingLink || !bridge.saveMobilePairing) return;
+    setPairingConfirmBusy(true);
+    setPairingConfirmError(null);
+    try {
+      await bridge.saveMobilePairing(pendingPairingLink.raw);
+      setPendingPairingLink(null);
+      setMobilePaired(true);
+    } catch (err) {
+      setPairingConfirmError(
+        err instanceof Error ? err.message : "Could not save pairing.",
+      );
+    } finally {
+      setPairingConfirmBusy(false);
+    }
+  };
 
   useEffect(() => {
     if (mobilePaired || !snapshot.connected) return;
@@ -239,6 +366,39 @@ export function SeraphPixelApp({
         onOpenArmory={() => setActiveView(RpgView.Armory)}
       />
 
+      {pairingConfirmError && !pendingPairingLink ? (
+        <PixelFrame variant={FrameVariant.Alert} className="px-card" data-testid="pairing-link-error-banner">
+          <div className="px-row-between">
+            <span className="px-muted" role="alert">{pairingConfirmError}</span>
+            <PixelButton variant={ButtonVariant.Ghost} onClick={() => setPairingConfirmError(null)}>
+              <span>Dismiss</span>
+            </PixelButton>
+          </div>
+        </PixelFrame>
+      ) : null}
+
+      {edgeStatus?.hotkeyError && !hotkeyBannerDismissed ? (
+        <PixelFrame variant={FrameVariant.Alert} className="px-card" data-testid="hotkey-conflict-banner">
+          <div className="px-row-between">
+            <span className="px-muted">{edgeStatus.hotkeyError}</span>
+            <div className="px-row-gap">
+              <PixelButton
+                variant={ButtonVariant.Secondary}
+                onClick={() => setActiveView(RpgView.Armory)}
+              >
+                <span>Change Talk Key</span>
+              </PixelButton>
+              <PixelButton
+                variant={ButtonVariant.Ghost}
+                onClick={() => setHotkeyBannerDismissed(true)}
+              >
+                <span>Dismiss</span>
+              </PixelButton>
+            </div>
+          </div>
+        </PixelFrame>
+      ) : null}
+
       <main className="px-main">
         <div className="px-main-inner">
           {activeView === RpgView.Sanctum ? (
@@ -282,10 +442,88 @@ export function SeraphPixelApp({
           ) : null}
           {activeView === RpgView.Codex ? <CodexView bridge={bridge} /> : null}
           {activeView === RpgView.Armory ? (
-            <ArmoryView bridge={bridge} currentTheme={snapshot.theme} />
+            <ArmoryView
+              bridge={bridge}
+              currentTheme={snapshot.theme}
+              onRunSetupWizard={() => setWizardOpen(true)}
+              onScannedPairingInput={handleRequestPairingConfirm}
+            />
           ) : null}
         </div>
       </main>
+
+      <SetupWizardModal
+        bridge={bridge}
+        snapshot={snapshot}
+        edgeStatus={edgeStatus}
+        open={wizardOpen}
+        onClose={() => {
+          setWizardOpen(false);
+          setWizardDismissed(true);
+        }}
+        onCompleted={(nextStatus) => {
+          if (nextStatus) setEdgeStatus(nextStatus);
+          setWizardDismissed(true);
+        }}
+        onOpenModelSettings={() => {
+          setWizardOpen(false);
+          setWizardDismissed(true);
+          bridge.openSettings?.(SettingsSection.Model);
+        }}
+        onOpenArmory={() => {
+          setWizardOpen(false);
+          setWizardDismissed(true);
+          setActiveView(RpgView.Armory);
+        }}
+      />
+
+      {pendingPairingLink ? (
+        <div
+          className="px-drawer-backdrop"
+          data-testid="pairing-link-confirm-modal"
+          onClick={(event) => {
+            if (event.target === event.currentTarget && !pairingConfirmBusy) {
+              setPendingPairingLink(null);
+              setPairingConfirmError(null);
+            }
+          }}
+        >
+          <PixelFrame
+            variant={FrameVariant.Gold}
+            className="px-card"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Confirm iPhone Pairing"
+          >
+            <h2 className="px-title">Pair with {pendingPairingLink.summary.origin}?</h2>
+            <div className="px-muted">
+              Only confirm if you just scanned this QR code from your own Seraph computer.
+            </div>
+            {pairingConfirmError ? (
+              <div className="px-muted" role="alert">{pairingConfirmError}</div>
+            ) : null}
+            <div className="px-row-gap">
+              <PixelButton
+                variant={ButtonVariant.Primary}
+                disabled={pairingConfirmBusy}
+                onClick={() => void handleConfirmPairingLink()}
+              >
+                <span>{pairingConfirmBusy ? "Pairing..." : "Confirm Pairing"}</span>
+              </PixelButton>
+              <PixelButton
+                variant={ButtonVariant.Ghost}
+                disabled={pairingConfirmBusy}
+                onClick={() => {
+                  setPendingPairingLink(null);
+                  setPairingConfirmError(null);
+                }}
+              >
+                <span>Cancel</span>
+              </PixelButton>
+            </div>
+          </PixelFrame>
+        </div>
+      ) : null}
     </div>
   );
 }

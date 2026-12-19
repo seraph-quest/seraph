@@ -19,3 +19,20 @@ export {
   normalizeSettingsDrawerTab,
   type SettingsDrawerProps,
 } from "./components/SettingsDrawer";
+export {
+  CheckupPanel,
+  type CheckupPanelProps,
+} from "./components/CheckupPanel";
+export {
+  SetupWizardModal,
+  type SetupWizardModalProps,
+} from "./components/SetupWizardModal";
+export {
+  encodeQrMatrix,
+  encodePairingUrl,
+  decodePairingUrlBase64,
+  QrCodeSvg,
+  type QrPairingPayload,
+  type QrCodeSvgProps,
+} from "./lib/qrSvg";
+export * from "./lib/voiceCatalog";

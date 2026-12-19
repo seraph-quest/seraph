@@ -27,25 +27,35 @@ pub fn run() {
         .setup(move |app| {
             let handle = app.handle().clone();
             let state_clone = Arc::clone(&app_state);
-            let (hotkey, vocab, voice_language) = tauri::async_runtime::block_on(async {
+            let (hotkey, vocab, voice_language, open_main_on_start) = tauri::async_runtime::block_on(async {
                 let cfg = state_clone.config.read().await.clone();
                 let vocab = state_clone.vocabulary.read().await.clone();
-                (cfg.hotkey, vocab, cfg.voice_language)
+                let has_session = state_clone.operator_cookie.read().await.is_some()
+                    || state_clone.mobile_pairing.read().await.is_some();
+                let open_main = crate::state::should_open_main_on_startup(&cfg, has_session);
+                (cfg.hotkey, vocab, cfg.voice_language, open_main)
             });
 
             let ws_state = Arc::clone(&state_clone);
             #[cfg(target_os = "macos")]
-            platform_macos::init_macos_bridge(&handle, state_clone, &hotkey, &vocab, &voice_language);
+            platform_macos::init_macos_bridge(
+                &handle,
+                state_clone,
+                &hotkey,
+                &vocab,
+                &voice_language,
+                open_main_on_start,
+            );
 
             #[cfg(target_os = "ios")]
             {
-                let _ = &hotkey;
+                let _ = (&hotkey, open_main_on_start);
                 platform_ios::init_ios_bridge(&handle, state_clone, &vocab, &voice_language);
             }
 
             #[cfg(all(not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
             {
-                let _ = (&vocab, &voice_language);
+                let _ = (&vocab, &voice_language, open_main_on_start);
                 platform_linux::init_linux_bridge(&handle, state_clone, &hotkey);
             }
 
@@ -106,6 +116,10 @@ pub fn run() {
             commands::reload_edge_mcp_bridge,
             commands::get_vpn_connectivity_status,
             commands::save_mobile_pairing,
+            commands::preview_mobile_pairing_input,
+            commands::open_system_settings,
+            commands::preview_voice_sample,
+            commands::scan_ios_pairing_qr,
             commands::clear_mobile_pairing,
             commands::get_mobile_pairing_status,
             commands::schedule_local_reminder,

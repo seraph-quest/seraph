@@ -13,6 +13,7 @@ import {
 } from "../types";
 import { isMobilePairingActive, type SeraphHostBridge } from "../runtime/hostBridge";
 import { PixelBadge, PixelButton, PixelFrame, PixelIcon, PixelTabs } from "./primitives";
+import { CheckupPanel } from "./CheckupPanel";
 
 export interface SettingsDrawerProps {
   bridge: SeraphHostBridge;
@@ -20,10 +21,14 @@ export interface SettingsDrawerProps {
   section: SettingsSection;
   onSectionChange: (section: SettingsSection) => void;
   onClose: () => void;
+  onOpenSetup?: () => void;
+  onOpenArmory?: () => void;
 }
 
 const DRAWER_TABS = [
   { id: SettingsSection.General, label: "General", icon: <PixelIcon name={PixelIconName.Settings} /> },
+  { id: SettingsSection.Model, label: "Model", icon: <PixelIcon name={PixelIconName.Spark} /> },
+  { id: SettingsSection.Checkup, label: "Checkup", icon: <PixelIcon name={PixelIconName.Check} /> },
   { id: SettingsSection.Security, label: "Security", icon: <PixelIcon name={PixelIconName.Shield} /> },
   { id: SettingsSection.Audit, label: "Audit", icon: <PixelIcon name={PixelIconName.Codex} /> },
   { id: SettingsSection.Grants, label: "Grants", icon: <PixelIcon name={PixelIconName.Check} /> },
@@ -32,6 +37,12 @@ const DRAWER_TABS = [
 
 export function normalizeSettingsDrawerTab(section?: SettingsSection | string): SettingsSection {
   switch (section) {
+    case SettingsSection.Model:
+    case "near-slots":
+      return SettingsSection.Model;
+    case SettingsSection.Checkup:
+    case "diagnostics":
+      return SettingsSection.Checkup;
     case SettingsSection.Security:
     case SettingsSection.Connectors:
     case SettingsSection.Forgejo:
@@ -79,6 +90,8 @@ export function SettingsDrawer({
   section,
   onSectionChange,
   onClose,
+  onOpenSetup,
+  onOpenArmory,
 }: SettingsDrawerProps) {
   const activeTab = normalizeSettingsDrawerTab(section);
   const [mobileLocked, setMobileLocked] = useState(false);
@@ -107,6 +120,15 @@ export function SettingsDrawer({
 
   // Devices
   const [devices, setDevices] = useState<PairedDeviceItem[]>([]);
+
+  // Model (read-only ADR-035 / ADR-040 status)
+  const [modelStatus, setModelStatus] = useState<{
+    ready: boolean;
+    modelLabel: string;
+    providerPolicy: string;
+    configuredProfile: string;
+    reasons: string[];
+  } | null>(null);
   const loadSeqRef = useRef(0);
 
   const loadTab = useCallback(
@@ -120,6 +142,49 @@ export function SettingsDrawer({
         if (!isCurrent()) return;
         setMobileLocked(paired);
         if (paired) {
+          return;
+        }
+        if (tab === SettingsSection.Checkup) {
+          return;
+        }
+        if (tab === SettingsSection.Model) {
+          setModelStatus(null);
+          const resp = await bridge.apiFetch("/api/runtime/status", { cache: "no-store" });
+          if (!isCurrent()) return;
+          if (!resp.ok) {
+            setError(await readErrorMessage(resp, "Failed to load model route status"));
+            return;
+          }
+          const data = (await resp.json()) as {
+            effective_runtime?: {
+              inference_ready?: boolean;
+              model_label?: string;
+              model?: string;
+              configured_model?: string;
+              active_provider_policy?: string;
+              configured_profile?: string;
+              inference_readiness?: {
+                status?: string;
+                reasons?: string[];
+              };
+            };
+          };
+          const eff = data.effective_runtime ?? {};
+          const ready =
+            eff.inference_ready === true && eff.inference_readiness?.status === "ready";
+          setModelStatus({
+            ready,
+            modelLabel:
+              eff.model_label
+              || eff.model
+              || eff.configured_model
+              || "Not configured",
+            providerPolicy: eff.active_provider_policy || "No active provider",
+            configuredProfile: eff.configured_profile || "none",
+            reasons: Array.isArray(eff.inference_readiness?.reasons)
+              ? eff.inference_readiness.reasons.map(String)
+              : [],
+          });
           return;
         }
         if (tab === SettingsSection.General) {
@@ -503,6 +568,52 @@ export function SettingsDrawer({
                 Admin settings, audit logs, grants, and device revocation are restricted to desktop/web while mobile pairing is active.
               </div>
             </PixelFrame>
+          ) : activeTab === SettingsSection.Checkup ? (
+            <CheckupPanel
+              bridge={bridge}
+              onOpenSetup={onOpenSetup}
+              onOpenModelSettings={() => onSectionChange(SettingsSection.Model)}
+              onOpenArmory={onOpenArmory}
+              onOpenSettings={() => onSectionChange(SettingsSection.General)}
+            />
+          ) : activeTab === SettingsSection.Model ? (
+            <div className="px-sidebar-stack" data-testid="settings-model-tab">
+              <div className="px-row-between">
+                <span className="px-label">Active Chat Model Route</span>
+                <PixelBadge tone={modelStatus?.ready ? BadgeTone.Ready : BadgeTone.NeedsYou}>
+                  {modelStatus?.ready ? "Ready" : "Not Ready"}
+                </PixelBadge>
+              </div>
+              {modelStatus ? (
+                <div className="px-list-item">
+                  <div><strong>{modelStatus.modelLabel}</strong></div>
+                  <div className="px-muted">Policy: {modelStatus.providerPolicy}</div>
+                  <div className="px-muted">Profile: {modelStatus.configuredProfile}</div>
+                  {modelStatus.reasons.length > 0 ? (
+                    <div className="px-muted">Notes: {modelStatus.reasons.join(" · ")}</div>
+                  ) : null}
+                </div>
+              ) : (
+                <div className="px-muted">Loading model status…</div>
+              )}
+              <div className="px-editor-grid">
+                <PixelFrame className="px-editor-card">
+                  <strong>Private Cloud (NEAR AI · ADR-035)</strong>
+                  <div className="px-muted">
+                    Select a TEE-hosted model from Seraph&apos;s approved per-slot allowlist. No silent fallback between providers, slots, or models.
+                  </div>
+                </PixelFrame>
+                <PixelFrame className="px-editor-card">
+                  <strong>My Own Server (ADR-040)</strong>
+                  <div className="px-muted">
+                    Configure a checked OpenAI-compatible endpoint pinned to loopback, private LAN, or Tailscale addresses with zero-cost receipts.
+                  </div>
+                </PixelFrame>
+              </div>
+              <div className="px-muted">
+                This panel is read-only and makes zero inference calls. To edit slot credentials or endpoints, open Model Settings in the Seraph web cockpit.
+              </div>
+            </div>
           ) : activeTab === SettingsSection.General ? (
             <div className="px-editor-grid">
               <label className="px-form-row">

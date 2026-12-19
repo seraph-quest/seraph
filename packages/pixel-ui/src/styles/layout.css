@@ -195,6 +195,73 @@ html.px-console-document #root > :not(.px-shell) {
   filter: drop-shadow(0 4px 8px var(--px-shadow));
 }
 
+/* Authentic GBA Living RPG Village Canvas World (Sanctum sidebar only; HUD stays village-free) */
+.px-village-stage {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  box-sizing: border-box;
+}
+
+.px-village-canvas-wrap {
+  width: 100%;
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  border: 2px solid var(--px-gold-fill);
+  background-color: var(--px-bg-2);
+  box-shadow: inset 0 0 0 2px var(--px-bevel-dark);
+  overflow: hidden;
+  box-sizing: border-box;
+}
+
+.px-village-canvas-inner {
+  position: relative;
+  display: block;
+  flex-shrink: 0;
+}
+
+.px-village-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  image-rendering: pixelated;
+  image-rendering: crisp-edges;
+}
+
+.px-village-hotspots {
+  position: absolute;
+  inset: 0;
+}
+
+.px-village-hotspot {
+  position: absolute;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+}
+
+.px-village-hotspot:focus-visible {
+  outline: 2px solid var(--px-gold-fill);
+  outline-offset: -2px;
+  background: rgba(255, 224, 102, 0.14);
+}
+
+.px-village-caption {
+  font-family: var(--px-font-display);
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  color: var(--px-ink-2);
+  text-align: center;
+  min-height: 16px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .px-chat-column {
   display: flex;
   flex-direction: column;

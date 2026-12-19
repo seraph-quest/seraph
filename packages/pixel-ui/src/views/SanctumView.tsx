@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import { PIXEL_BANNERS } from "../assets";
 import { isMobilePairingActive, type ChatSnapshot, type SeraphHostBridge } from "../runtime/hostBridge";
 import {
   BadgeTone,
@@ -8,11 +7,11 @@ import {
   FrameVariant,
   MessageKind,
   PixelIconName,
+  RpgView,
   type PendingApprovalItem,
 } from "../types";
 import {
   COMPANION_STATE_LABELS,
-  CompanionPortrait,
   PixelBadge,
   PixelButton,
   PixelFrame,
@@ -20,11 +19,13 @@ import {
   PixelMarkdown,
   PixelRmsMeter,
 } from "../components/primitives";
+import { SeraphVillageCanvas, VillageLandmarkId } from "../village";
 
 export interface SanctumViewProps {
   bridge: SeraphHostBridge;
   snapshot: ChatSnapshot;
   onOpenArmory?: () => void;
+  onNavigateView?: (view: RpgView) => void;
 }
 
 export function deriveCompanionState(snapshot: ChatSnapshot): CompanionState {
@@ -89,7 +90,7 @@ const VOICE_LANGUAGE_OPTIONS: ReadonlyArray<{ value: string; label: string }> = 
   { value: "de", label: "DE (STT)" },
 ];
 
-export function SanctumView({ bridge, snapshot, onOpenArmory }: SanctumViewProps) {
+export function SanctumView({ bridge, snapshot, onOpenArmory, onNavigateView }: SanctumViewProps) {
   const [draft, setDraft] = useState("");
   const [approvals, setApprovals] = useState<PendingApprovalItem[]>([]);
   const [approvalBusyId, setApprovalBusyId] = useState<string | null>(null);
@@ -101,6 +102,7 @@ export function SanctumView({ bridge, snapshot, onOpenArmory }: SanctumViewProps
   const [retryingConnection, setRetryingConnection] = useState(false);
   const [availableVoices, setAvailableVoices] = useState<string[]>(FALLBACK_TTS_VOICES);
   const errorBoxRef = useRef<HTMLDivElement | null>(null);
+  const composerInputRef = useRef<HTMLInputElement | null>(null);
 
   const supportsVoiceSettings = Boolean(bridge.setVoiceSettings || bridge.updateHudConfig);
   const selectedTtsVoice = snapshot.ttsVoice || "af_heart";
@@ -303,27 +305,23 @@ export function SanctumView({ bridge, snapshot, onOpenArmory }: SanctumViewProps
     <div className="px-sanctum-grid" data-testid="sanctum-view">
       <aside className="px-sidebar-stack">
         <PixelFrame variant={FrameVariant.Gold} className="px-companion-plaque">
-          <div className="px-companion-shrine">
-            <img
-              src={PIXEL_BANNERS.sunlit}
-              alt=""
-              className="px-sprite px-shrine-banner px-shrine-banner--sunlit"
-            />
-            <img
-              src={PIXEL_BANNERS.starlight}
-              alt=""
-              className="px-sprite px-shrine-banner px-shrine-banner--starlight"
-            />
-            <div className="px-shrine-guardian">
-              <CompanionPortrait
-                state={effectiveCompanionState}
-                rms={snapshot.voiceRms}
-                size={96}
-                walkRangePx={68}
-                showGroundShadow
-              />
-            </div>
-          </div>
+          <SeraphVillageCanvas
+            state={effectiveCompanionState}
+            theme={snapshot.theme}
+            rms={snapshot.voiceRms}
+            pendingApprovals={approvals.length}
+            onSelectLandmark={(landmark) => {
+              if (landmark.id === VillageLandmarkId.SanctumFountain) {
+                composerInputRef.current?.focus();
+                return;
+              }
+              if (landmark.targetView === RpgView.Armory && !onNavigateView) {
+                onOpenArmory?.();
+                return;
+              }
+              onNavigateView?.(landmark.targetView);
+            }}
+          />
           <div className="px-title">Seraph</div>
           <div className="px-row-gap">
             {effectiveCompanionState === CompanionState.Alert ? (
@@ -678,6 +676,7 @@ export function SanctumView({ bridge, snapshot, onOpenArmory }: SanctumViewProps
               <span>{snapshot.speakEnabled ? "Speak: ON" : "Speak: OFF"}</span>
             </PixelButton>
             <input
+              ref={composerInputRef}
               type="text"
               className="px-input"
               aria-label="Message Seraph"

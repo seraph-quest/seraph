@@ -1,6 +1,7 @@
 export * from "./types";
 export * from "./runtime/hostBridge";
 export * from "./components/primitives";
+export * from "./village";
 export { SanctumView, deriveCompanionState, type SanctumViewProps } from "./views/SanctumView";
 export { QuestLogView, type QuestLogViewProps } from "./views/QuestLogView";
 export { CodexView, type CodexViewProps } from "./views/CodexView";

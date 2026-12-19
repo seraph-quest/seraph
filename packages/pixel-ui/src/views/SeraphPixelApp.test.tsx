@@ -639,4 +639,57 @@ describe("SeraphPixelApp 4-view RPG console and Floating HUD", () => {
     });
     expect(startVoiceInput).not.toHaveBeenCalled();
   });
+
+  it("navigates from Sanctum GBA village landmarks and keeps Floating HUD village-free", async () => {
+    const { bridge, sendMessage } = createMockBridge();
+    const { unmount } = render(<SeraphPixelApp bridge={bridge} />);
+    expect(screen.getByTestId("seraph-village-world")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /Sanctum Fountain/i }));
+    expect(document.activeElement).toBe(screen.getByRole("textbox", { name: "Message Seraph" }));
+    expect(sendMessage).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: /Coach Hearth/i }));
+    await waitFor(() => {
+      expect(screen.getByTestId("quest-log-view")).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole("tab", { name: /Sanctum/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Arcane Library/i }));
+    await waitFor(() => {
+      expect(screen.getByTestId("codex-view")).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole("tab", { name: /Sanctum/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Guild Board/i }));
+    await waitFor(() => {
+      expect(screen.getByTestId("quest-log-view")).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole("tab", { name: /Sanctum/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Forge & Armory/i }));
+    await waitFor(() => {
+      expect(screen.getByTestId("armory-view")).toBeInTheDocument();
+    });
+    unmount();
+
+    render(<SeraphPixelApp bridge={bridge} mode="hud" />);
+    expect(screen.getByTestId("floating-hud-view")).toBeInTheDocument();
+    expect(screen.queryByTestId("seraph-village-world")).not.toBeInTheDocument();
+  });
+
+  it("keeps the Sanctum village animation timer running when hudVisible is false", () => {
+    vi.useFakeTimers();
+    const setIntervalSpy = vi.spyOn(window, "setInterval");
+    try {
+      const { bridge, snapshot } = createMockBridge();
+      snapshot.hudVisible = false;
+      render(<SeraphPixelApp bridge={bridge} />);
+      expect(screen.getByTestId("seraph-village-world")).toBeInTheDocument();
+      expect(setIntervalSpy).toHaveBeenCalledWith(expect.any(Function), 125);
+    } finally {
+      setIntervalSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
 });

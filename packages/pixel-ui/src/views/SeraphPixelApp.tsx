@@ -181,6 +181,7 @@ export function SeraphPixelApp({
               bridge={bridge}
               snapshot={snapshot}
               onOpenArmory={() => setActiveView(RpgView.Armory)}
+              onNavigateView={setActiveView}
             />
           ) : null}
           {activeView === RpgView.QuestLog ? (

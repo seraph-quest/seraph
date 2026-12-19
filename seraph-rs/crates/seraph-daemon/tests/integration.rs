@@ -23,6 +23,38 @@ async fn spawn_mock_backend() -> (String, Arc<MockState>) {
     let app = Router::new()
         .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
         .route(
+            "/api/nodes/edge/heartbeat",
+            post(
+                |State(st): State<Arc<MockState>>, headers: HeaderMap, Json(body): Json<Value>| async move {
+                    assert_eq!(headers.get("authorization").unwrap(), "Bearer edge-cred-xyz");
+                    assert_eq!(headers.get("x-seraph-node-device").unwrap(), "dev-1");
+                    assert_eq!(headers.get("x-seraph-node-pairing").unwrap(), "pair-1");
+                    assert_eq!(body["content_size"], 0);
+                    assert_eq!(body["action_authority"], false);
+                    assert_eq!(body["content_hash"], seraph_protocol::edge::EMPTY_CONTENT_SHA256);
+                    assert_eq!(body["edge_mcp_servers"], json!(["apple-edge"]));
+                    assert!(body["platform"].is_string());
+                    let seq = body["sequence"].as_u64().unwrap();
+                    st.calls
+                        .lock()
+                        .unwrap()
+                        .push(("heartbeat".into(), headers, body));
+                    if seq == 1 {
+                        return (
+                            StatusCode::CONFLICT,
+                            Json(json!({
+                                "status": "blocked",
+                                "reason_code": "sequence_not_monotonic",
+                                "last_sequence": 42
+                            })),
+                        );
+                    }
+                    assert_eq!(seq, 43);
+                    (StatusCode::OK, Json(json!({"status": "accepted"})))
+                },
+            ),
+        )
+        .route(
             "/api/settings/screen-analysis",
             get(|State(st): State<Arc<MockState>>, headers: HeaderMap| async move {
                 st.calls
@@ -129,6 +161,12 @@ async fn edge_client_sends_paired_headers_enforces_blocklist_cooldown_and_receip
             user_present: true,
             switch_timestamp: None,
         })
+        .await
+        .unwrap();
+
+    // 2b. Post heartbeat sends sanitized edge MCP servers, platform, and empty SHA-256
+    client
+        .post_heartbeat(&["apple-edge".to_string(), "../bad".to_string()])
         .await
         .unwrap();
 

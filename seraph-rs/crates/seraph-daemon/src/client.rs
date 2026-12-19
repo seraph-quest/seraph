@@ -9,9 +9,10 @@ use chrono::Utc;
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 use seraph_protocol::edge::{
-    CaptureUploadPayload, MAX_CAPTURE_UPLOAD_BYTES, NotificationPollResponse,
-    NotificationReceiptPayload, ObserverContextPayload, PairedEdgeCredentials,
-    ScreenAnalysisSettings, default_blocklist, is_sensitive_app_blocked, validate_backend_origin,
+    CaptureUploadPayload, EMPTY_CONTENT_SHA256, EdgeHeartbeatPayload, EdgeHeartbeatTelemetry,
+    MAX_CAPTURE_UPLOAD_BYTES, NotificationPollResponse, NotificationReceiptPayload,
+    ObserverContextPayload, PairedEdgeCredentials, ScreenAnalysisSettings, default_blocklist,
+    default_platform, is_sensitive_app_blocked, validate_backend_origin,
 };
 use thiserror::Error;
 use uuid::Uuid;
@@ -86,6 +87,7 @@ pub struct EdgeBackendClient {
     http: reqwest::Client,
     consecutive_failures: u32,
     cooldown_until: Option<Instant>,
+    heartbeat_seq: u64,
 }
 
 impl EdgeBackendClient {
@@ -109,6 +111,7 @@ impl EdgeBackendClient {
             http,
             consecutive_failures: 0,
             cooldown_until: None,
+            heartbeat_seq: 0,
         })
     }
 
@@ -365,5 +368,116 @@ impl EdgeBackendClient {
                 body: format!("missing or invalid receipt field {expected_field}"),
             }),
         }
+    }
+
+    pub fn heartbeat_telemetry(&self, edge_mcp_servers: Vec<String>) -> EdgeHeartbeatTelemetry {
+        let mut clean = Vec::new();
+        for name in edge_mcp_servers {
+            let trimmed = name.trim();
+            if !trimmed.is_empty()
+                && trimmed.len() <= 64
+                && trimmed
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+                && !clean.iter().any(|existing: &String| existing == trimmed)
+            {
+                clean.push(trimmed.to_string());
+                if clean.len() >= 32 {
+                    break;
+                }
+            }
+        }
+        EdgeHeartbeatTelemetry {
+            platform: Some(default_platform()),
+            edge_mcp_servers: clean,
+        }
+    }
+
+    pub async fn post_heartbeat(
+        &mut self,
+        edge_mcp_servers: &[String],
+    ) -> Result<(), DaemonClientError> {
+        let Some(creds) = self.creds.clone() else {
+            return Ok(());
+        };
+        let telemetry = self.heartbeat_telemetry(edge_mcp_servers.to_vec());
+        for attempt in 0..2 {
+            self.heartbeat_seq = self.heartbeat_seq.saturating_add(1);
+            let payload = EdgeHeartbeatPayload {
+                extension_id: creds.extension_id.clone(),
+                reference: creds.reference.clone(),
+                device_id: creds.device_id.clone(),
+                pairing_id: creds.pairing_id.clone(),
+                request_id: format!("hb-{}", Uuid::new_v4().simple()),
+                sequence: self.heartbeat_seq,
+                captured_at: Utc::now().to_rfc3339(),
+                content_hash: EMPTY_CONTENT_SHA256.to_string(),
+                media_type: "application/json".to_string(),
+                content_size: 0,
+                policy_version: "node-pairing-policy.v1".to_string(),
+                capability_scope: "media.ingest".to_string(),
+                data_purpose: "screen_capture".to_string(),
+                action_authority: false,
+                platform: telemetry.platform.clone(),
+                edge_mcp_servers: telemetry.edge_mcp_servers.clone(),
+            };
+            let resp = self
+                .http
+                .post(format!("{}/api/nodes/edge/heartbeat", self.origin))
+                .headers(self.build_headers(false))
+                .json(&payload)
+                .send()
+                .await?;
+            let status = resp.status();
+            if status.is_success() {
+                return Ok(());
+            }
+            let body = resp.text().await.unwrap_or_default();
+            if attempt == 0 && status == reqwest::StatusCode::CONFLICT {
+                if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&body) {
+                    let is_seq_conflict = parsed
+                        .get("reason_code")
+                        .and_then(|v| v.as_str())
+                        == Some("sequence_not_monotonic");
+                    if is_seq_conflict {
+                        if let Some(last_seq) =
+                            parsed.get("last_sequence").and_then(|v| v.as_u64())
+                        {
+                            if last_seq >= self.heartbeat_seq {
+                                self.heartbeat_seq = last_seq;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            return Err(DaemonClientError::Rejected {
+                status: status.as_u16(),
+                body,
+            });
+        }
+        Err(DaemonClientError::Rejected {
+            status: 409,
+            body: "heartbeat sequence resync exhausted".to_string(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn heartbeat_telemetry_sanitizes_server_names() {
+        let client = EdgeBackendClient::new("http://127.0.0.1:7220", "w1".into(), None).unwrap();
+        let telemetry = client.heartbeat_telemetry(vec![
+            "apple-edge".into(),
+            "apple-edge".into(),
+            "bad name!".into(),
+            "../evil".into(),
+            "local_notes".into(),
+        ]);
+        assert_eq!(telemetry.edge_mcp_servers, vec!["apple-edge", "local_notes"]);
+        assert!(telemetry.platform.is_some());
     }
 }

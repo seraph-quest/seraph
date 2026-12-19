@@ -761,3 +761,82 @@ export interface PairedDeviceItem {
   state: string;
   detail?: string;
 }
+
+// ─── P6: Multi-Device Mesh Grid & Targeted Node Dispatch ───────────────────
+
+export enum MeshNodeKind {
+  CoreHost = "core_host",
+  DesktopDaemon = "desktop_daemon",
+  CoachPhone = "coach_phone",
+  NodeAdapter = "node_adapter",
+}
+
+export enum MeshNodeStatus {
+  Online = "online",
+  Stale = "stale",
+  Offline = "offline",
+  Revoked = "revoked",
+  Unpaired = "unpaired",
+}
+
+export enum MeshPlatform {
+  Macos = "macos",
+  Linux = "linux",
+  Ios = "ios",
+  Unknown = "unknown",
+}
+
+export enum MeshDispatchAction {
+  Ping = "ping",
+  Capabilities = "capabilities",
+  McpTool = "mcp_tool",
+}
+
+export enum MeshDispatchStatus {
+  Completed = "completed",
+  Refused = "refused",
+  Unavailable = "unavailable",
+}
+
+export interface MeshNodeSummary {
+  node_id: string;
+  label: string;
+  kind: MeshNodeKind;
+  platform: MeshPlatform;
+  status: MeshNodeStatus;
+  paired: boolean;
+  revoked: boolean;
+  can_dispatch: boolean;
+  can_revoke: boolean;
+  action_authority: boolean;
+  capabilities: string[];
+  mcp_servers: string[];
+  last_seen_at: string | null;
+  degraded_state: string | null;
+  spool_count: number;
+  spool_bytes: number;
+  extension_id: string | null;
+  reference: string | null;
+  pairing_id: string | null;
+}
+
+export interface DeviceMeshSnapshot {
+  generated_at: string;
+  online_count: number;
+  total_count: number;
+  nodes: MeshNodeSummary[];
+}
+
+export interface MeshDispatchResponse {
+  node_id: string;
+  action: MeshDispatchAction;
+  status: MeshDispatchStatus;
+  checked_at: string;
+  node_status: MeshNodeStatus;
+  tool_name: string | null;
+  server_name: string | null;
+  output: string | null;
+  capabilities: string[];
+  mcp_servers: string[];
+  reason_code: string | null;
+}

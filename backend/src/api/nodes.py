@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timezone
-from typing import Any
+from typing import Annotated, Any
 from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Request, Response
@@ -92,6 +92,8 @@ class EdgeIngressRequest(BaseModel):
     spool_oldest_at: datetime | None = None
     recovery_state: str | None = Field(default=None, max_length=64)
     degraded_state: str | None = Field(default=None, max_length=160)
+    platform: str | None = Field(default=None, max_length=32)
+    edge_mcp_servers: list[Annotated[str, Field(max_length=64)]] | None = Field(default=None, max_length=32)
 
 
 class EdgeHeartbeatRequest(EdgeIngressRequest):
@@ -1034,6 +1036,10 @@ async def _edge_ingest(body: EdgeIngressRequest, request: Request, *, heartbeat:
         policy=authenticated.policy,
     )
     now_iso = datetime.now(timezone.utc).isoformat()
+    from src.nodes.mesh import MeshPlatform, normalize_platform, sanitize_edge_mcp_servers
+
+    normalized_platform = normalize_platform(body.platform)
+    sanitized_edge_servers = sanitize_edge_mcp_servers(body.edge_mcp_servers)
     updated_entry.update(
         {
             "last_seen_at": now_iso,
@@ -1049,6 +1055,10 @@ async def _edge_ingest(body: EdgeIngressRequest, request: Request, *, heartbeat:
             "degraded_state": body.degraded_state,
         }
     )
+    if normalized_platform is not MeshPlatform.UNKNOWN:
+        updated_entry["platform"] = normalized_platform.value
+    if body.edge_mcp_servers is not None:
+        updated_entry["advertised_mcp_servers"] = sanitized_edge_servers
     set_node_adapter_pairing_entry(
         state_payload,
         extension_id=adapter.extension_id,
@@ -1146,3 +1156,51 @@ async def get_edge_artifact_content(artifact_id: str, request: Request):
             "X-Seraph-Content-Hash": artifact.content_hash,
         },
     )
+
+
+# ─── Multi-device mesh inventory & targeted node dispatch (P6) ──────────────
+
+
+class MeshDispatchRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    action: str = Field(min_length=1, max_length=32)
+    tool_name: str | None = Field(default=None, max_length=128)
+    arguments: dict[str, Any] = Field(default_factory=dict)
+    confirmed: bool = False
+
+
+@router.get("/nodes/mesh")
+async def get_device_mesh(request: Request, response: Response):
+    from src.nodes.mesh import build_device_mesh
+
+    operator, _ = _require_desktop_pairing_operator(request, response)
+    return build_device_mesh(operator).to_dict()
+
+
+@router.post("/nodes/mesh/{node_id}/dispatch")
+async def dispatch_mesh_node(
+    node_id: str,
+    body: MeshDispatchRequest,
+    request: Request,
+    response: Response,
+):
+    from src.nodes.mesh import MeshDispatchAction, MeshError, dispatch_to_mesh_node
+
+    operator, _ = _require_desktop_pairing_operator(request, response)
+    try:
+        parsed_action = MeshDispatchAction(body.action.strip().lower())
+    except ValueError:
+        raise HTTPException(status_code=400, detail={"code": "node_dispatch_action_invalid"}) from None
+    try:
+        result = await dispatch_to_mesh_node(
+            operator,
+            node_id,
+            action=parsed_action,
+            tool_name=body.tool_name,
+            arguments=body.arguments,
+            confirmed=body.confirmed,
+        )
+    except MeshError as exc:
+        raise HTTPException(status_code=exc.status_code, detail={"code": exc.code}) from None
+    return result.to_dict()

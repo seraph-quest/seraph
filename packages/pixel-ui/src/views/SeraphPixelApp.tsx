@@ -1,10 +1,12 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { PIXEL_NAV_ICONS } from "../assets";
 import { isMobilePairingActive, type ChatSnapshot, type SeraphHostBridge } from "../runtime/hostBridge";
 import {
   BadgeTone,
   ButtonVariant,
+  CockpitOverlayMode,
   FrameVariant,
+  MessageKind,
   PixelIconName,
   RpgView,
   SettingsSection,
@@ -13,6 +15,12 @@ import {
   type EdgeRuntimeStatus,
   type MobilePairingSummary,
 } from "../types";
+import {
+  SeraphVillageCanvas,
+  VillageActivityKind,
+  VillageCanvasVariant,
+  VillageLandmarkId,
+} from "../village";
 import {
   PixelBadge,
   PixelButton,
@@ -27,7 +35,53 @@ import { ArmoryView } from "./ArmoryView";
 import { CodexView } from "./CodexView";
 import { FloatingHudView } from "./FloatingHudView";
 import { QuestLogView } from "./QuestLogView";
-import { SanctumView } from "./SanctumView";
+import { SanctumView, deriveCompanionState } from "./SanctumView";
+
+const OVERLAY_MODE_STORAGE_KEY = "seraph.cockpit_overlay_mode";
+
+const OVERLAY_MODE_OPTIONS: ReadonlyArray<{ mode: CockpitOverlayMode; label: string; title: string }> = [
+  { mode: CockpitOverlayMode.Zen, label: "Zen", title: "Full village view with command bar (Alt+Z)" },
+  { mode: CockpitOverlayMode.Companion, label: "Companion", title: "Village alongside floating chat" },
+  { mode: CockpitOverlayMode.DeepWork, label: "Deep Work", title: "Centered console over dimmed village" },
+];
+
+function isOverlayMode(value: unknown): value is CockpitOverlayMode {
+  return (
+    value === CockpitOverlayMode.Zen
+    || value === CockpitOverlayMode.Companion
+    || value === CockpitOverlayMode.DeepWork
+  );
+}
+
+function readStoredOverlayMode(): CockpitOverlayMode {
+  if (typeof window === "undefined") {
+    return CockpitOverlayMode.Companion;
+  }
+  try {
+    const raw = window.localStorage.getItem(OVERLAY_MODE_STORAGE_KEY);
+    return isOverlayMode(raw) ? raw : CockpitOverlayMode.Companion;
+  } catch {
+    return CockpitOverlayMode.Companion;
+  }
+}
+
+export function deriveVillageActivity(
+  snapshot: ChatSnapshot,
+  inboxUnreadCount: number,
+): VillageActivityKind {
+  for (let i = snapshot.messages.length - 1; i >= 0; i -= 1) {
+    const msg = snapshot.messages[i];
+    if (msg.kind === MessageKind.Tool && msg.toolCard?.status === "running") {
+      return /memory|codex|recall|dream|soul/i.test(msg.toolCard.toolName)
+        ? VillageActivityKind.MemoryArchive
+        : VillageActivityKind.ToolForge;
+    }
+  }
+  if (inboxUnreadCount > 0) {
+    return VillageActivityKind.CoachHearth;
+  }
+  return VillageActivityKind.None;
+}
 
 export interface SeraphPixelAppProps {
   bridge: SeraphHostBridge;
@@ -42,6 +96,15 @@ export function SeraphPixelApp({
 }: SeraphPixelAppProps) {
   const [snapshot, setSnapshot] = useState<ChatSnapshot>(() => bridge.getSnapshot());
   const [activeView, setActiveView] = useState<RpgView>(initialView);
+  const [overlayMode, setOverlayMode] = useState<CockpitOverlayMode>(() => readStoredOverlayMode());
+  const lastNonZenModeRef = useRef<CockpitOverlayMode>(
+    overlayMode === CockpitOverlayMode.Zen ? CockpitOverlayMode.Companion : overlayMode,
+  );
+  const [pendingApprovalsCount, setPendingApprovalsCount] = useState(0);
+  const [focusComposerToken, setFocusComposerToken] = useState(0);
+  const [worldCaption, setWorldCaption] = useState("");
+  const overlayModeRef = useRef<CockpitOverlayMode>(overlayMode);
+  overlayModeRef.current = overlayMode;
   const [reconnectingVpn, setReconnectingVpn] = useState(false);
   const [inboxUnreadCount, setInboxUnreadCount] = useState(0);
   const [prefillDraft, setPrefillDraft] = useState<string | null>(null);
@@ -78,6 +141,35 @@ export function SeraphPixelApp({
     };
   }, [mode]);
 
+  const selectOverlayMode = useCallback((next: CockpitOverlayMode) => {
+    overlayModeRef.current = next;
+    setOverlayMode(next);
+    if (next !== CockpitOverlayMode.Zen) {
+      lastNonZenModeRef.current = next;
+    } else {
+      setActiveView(RpgView.Sanctum);
+    }
+    try {
+      window.localStorage.setItem(OVERLAY_MODE_STORAGE_KEY, next);
+    } catch {
+      // Storage unavailable (private/restricted WebView).
+    }
+  }, []);
+
+  const navigateToView = useCallback(
+    (view: RpgView) => {
+      setActiveView(view);
+      if (view !== RpgView.Sanctum && overlayModeRef.current === CockpitOverlayMode.Zen) {
+        selectOverlayMode(CockpitOverlayMode.DeepWork);
+      }
+    },
+    [selectOverlayMode],
+  );
+
+  const handleFocusComposerConsumed = useCallback(() => {
+    setFocusComposerToken(0);
+  }, []);
+
   useEffect(() => {
     if (typeof window === "undefined") return;
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -85,34 +177,54 @@ export function SeraphPixelApp({
         void bridge.hideHud?.();
         return;
       }
+      if (
+        mode === "console"
+        && event.altKey
+        && !event.ctrlKey
+        && !event.metaKey
+        && (event.code === "KeyZ" || event.key === "z" || event.key === "Z")
+      ) {
+        const target = event.target as HTMLElement | null;
+        const tag = target?.tagName?.toLowerCase();
+        if (tag === "input" || tag === "textarea" || tag === "select" || target?.isContentEditable) {
+          return;
+        }
+        event.preventDefault();
+        selectOverlayMode(
+          overlayModeRef.current === CockpitOverlayMode.Zen
+            ? lastNonZenModeRef.current
+            : CockpitOverlayMode.Zen,
+        );
+        return;
+      }
       if (event.altKey) {
-        if (event.key === "1") setActiveView(RpgView.Sanctum);
-        else if (event.key === "2") setActiveView(RpgView.QuestLog);
-        else if (event.key === "3") setActiveView(RpgView.Codex);
-        else if (event.key === "4") setActiveView(RpgView.Armory);
+        if (event.key === "1") navigateToView(RpgView.Sanctum);
+        else if (event.key === "2") navigateToView(RpgView.QuestLog);
+        else if (event.key === "3") navigateToView(RpgView.Codex);
+        else if (event.key === "4") navigateToView(RpgView.Armory);
       }
     };
     window.addEventListener("keydown", handleKeyDown);
     const unlistenNavigate = bridge.onNavigateView?.((view) => {
-      setActiveView(view);
+      navigateToView(view);
     });
     const unlistenActionButton = bridge.onActionButtonVoice?.(() => {
-      setActiveView(RpgView.Sanctum);
+      navigateToView(RpgView.Sanctum);
     });
     const unlistenNotification = bridge.onNotificationClicked?.((deepLink) => {
       if (deepLink === "seraph://view/sanctum") {
-        setActiveView(RpgView.Sanctum);
+        navigateToView(RpgView.Sanctum);
       } else if (deepLink === "seraph://view/quest-log" || deepLink === "seraph://view/inbox") {
-        setActiveView(RpgView.QuestLog);
+        navigateToView(RpgView.QuestLog);
       } else if (deepLink === "seraph://view/codex") {
-        setActiveView(RpgView.Codex);
+        navigateToView(RpgView.Codex);
       } else if (deepLink === "seraph://view/armory") {
-        setActiveView(RpgView.Armory);
+        navigateToView(RpgView.Armory);
       } else {
         const match = /^seraph:\/\/inbox\/([A-Za-z0-9_-]{1,64})$/.exec(deepLink);
         if (match) {
           setHighlightedInboxItemId(match[1]);
-          setActiveView(RpgView.QuestLog);
+          navigateToView(RpgView.QuestLog);
         }
       }
     });
@@ -122,7 +234,7 @@ export function SeraphPixelApp({
       unlistenActionButton?.();
       unlistenNotification?.();
     };
-  }, [bridge, mode]);
+  }, [bridge, mode, navigateToView, selectOverlayMode]);
 
   useEffect(() => {
     let cancelled = false;
@@ -301,6 +413,12 @@ export function SeraphPixelApp({
     [inboxUnreadCount],
   );
 
+  const companionState = useMemo(() => deriveCompanionState(snapshot), [snapshot]);
+  const villageActivity = useMemo(
+    () => deriveVillageActivity(snapshot, inboxUnreadCount),
+    [inboxUnreadCount, snapshot],
+  );
+
   if (mode === "hud") {
     return (
       <div className="px-root px-root--hud">
@@ -310,10 +428,53 @@ export function SeraphPixelApp({
   }
 
   const nextTheme = snapshot.theme === ThemeMode.Paper ? ThemeMode.Night : ThemeMode.Paper;
+  const showWorldScrim =
+    activeView !== RpgView.Sanctum || overlayMode === CockpitOverlayMode.DeepWork;
+  const passthroughMain =
+    activeView === RpgView.Sanctum && overlayMode !== CockpitOverlayMode.DeepWork;
 
   return (
-    <div className="px-root px-shell" data-testid="seraph-pixel-app">
-      <header className="px-topbar">
+    <div
+      className={`px-root px-shell px-shell--world px-shell--mode-${overlayMode}`}
+      data-testid="seraph-pixel-app"
+      data-overlay-mode={overlayMode}
+      data-view={activeView}
+    >
+      <div className="px-world-layer">
+        <SeraphVillageCanvas
+          variant={VillageCanvasVariant.Fullscreen}
+          state={companionState}
+          activityKind={villageActivity}
+          theme={snapshot.theme}
+          rms={snapshot.voiceRms}
+          pendingApprovals={pendingApprovalsCount}
+          showCaption={false}
+          onCaptionChange={setWorldCaption}
+          interactive={passthroughMain}
+          allowClickToStroll={activeView === RpgView.Sanctum && overlayMode === CockpitOverlayMode.Zen}
+          onSelectLandmark={(landmark) => {
+            if (landmark.id === VillageLandmarkId.SanctumFountain) {
+              setActiveView(RpgView.Sanctum);
+              setFocusComposerToken((n) => n + 1);
+              return;
+            }
+            navigateToView(landmark.targetView);
+          }}
+        />
+      </div>
+
+      {activeView === RpgView.Sanctum && worldCaption ? (
+        <div
+          className="px-village-caption px-village-caption-pill"
+          data-testid="seraph-village-caption"
+        >
+          {worldCaption}
+        </div>
+      ) : null}
+
+      {showWorldScrim ? <div className="px-world-scrim" aria-hidden="true" /> : null}
+
+      <header className="px-topbar px-topbar--floating">
         <div className="px-brand">
           <span className="px-brand-wordmark">SERAPH</span>
           {!snapshot.runtimeStatus.ready ? (
@@ -321,7 +482,7 @@ export function SeraphPixelApp({
               type="button"
               className="px-badge-btn"
               title="Open Armory to sign in or configure host"
-              onClick={() => setActiveView(RpgView.Armory)}
+              onClick={() => navigateToView(RpgView.Armory)}
             >
               <PixelBadge tone={BadgeTone.NeedsYou}>{snapshot.runtimeStatus.label}</PixelBadge>
             </button>
@@ -330,9 +491,24 @@ export function SeraphPixelApp({
           )}
         </div>
 
-        <PixelTabs tabs={tabs} active={activeView} onSelect={setActiveView} />
+        <PixelTabs tabs={tabs} active={activeView} onSelect={navigateToView} />
 
         <div className="px-topbar-actions">
+          <div className="px-mode-switcher" role="group" aria-label="Overlay mode">
+            {OVERLAY_MODE_OPTIONS.map((opt) => (
+              <button
+                key={opt.mode}
+                type="button"
+                className="px-mode-btn"
+                title={opt.title}
+                aria-pressed={overlayMode === opt.mode}
+                data-testid={`overlay-mode-${opt.mode}`}
+                onClick={() => selectOverlayMode(opt.mode)}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
           <PixelButton
             variant={ButtonVariant.Ghost}
             onClick={() => bridge.setTheme(nextTheme)}
@@ -351,62 +527,74 @@ export function SeraphPixelApp({
         </div>
       </header>
 
-      <VpnConnectivityBanner
-        vpnStatus={snapshot.vpnStatus}
-        reconnecting={reconnectingVpn}
-        onReconnect={() => {
-          setReconnectingVpn(true);
-          void Promise.allSettled([
-            bridge.refreshVpnConnectivity?.(),
-            bridge.refreshRuntimeStatus(),
-          ]).finally(() => {
-            setReconnectingVpn(false);
-          });
-        }}
-        onOpenArmory={() => setActiveView(RpgView.Armory)}
-      />
+      <div className="px-shell-banners">
+        <VpnConnectivityBanner
+          vpnStatus={snapshot.vpnStatus}
+          reconnecting={reconnectingVpn}
+          onReconnect={() => {
+            setReconnectingVpn(true);
+            void Promise.allSettled([
+              bridge.refreshVpnConnectivity?.(),
+              bridge.refreshRuntimeStatus(),
+            ]).finally(() => {
+              setReconnectingVpn(false);
+            });
+          }}
+          onOpenArmory={() => navigateToView(RpgView.Armory)}
+        />
 
-      {pairingConfirmError && !pendingPairingLink ? (
-        <PixelFrame variant={FrameVariant.Alert} className="px-card" data-testid="pairing-link-error-banner">
-          <div className="px-row-between">
-            <span className="px-muted" role="alert">{pairingConfirmError}</span>
-            <PixelButton variant={ButtonVariant.Ghost} onClick={() => setPairingConfirmError(null)}>
-              <span>Dismiss</span>
-            </PixelButton>
-          </div>
-        </PixelFrame>
-      ) : null}
-
-      {edgeStatus?.hotkeyError && !hotkeyBannerDismissed ? (
-        <PixelFrame variant={FrameVariant.Alert} className="px-card" data-testid="hotkey-conflict-banner">
-          <div className="px-row-between">
-            <span className="px-muted">{edgeStatus.hotkeyError}</span>
-            <div className="px-row-gap">
-              <PixelButton
-                variant={ButtonVariant.Secondary}
-                onClick={() => setActiveView(RpgView.Armory)}
-              >
-                <span>Change Talk Key</span>
-              </PixelButton>
-              <PixelButton
-                variant={ButtonVariant.Ghost}
-                onClick={() => setHotkeyBannerDismissed(true)}
-              >
+        {pairingConfirmError && !pendingPairingLink ? (
+          <PixelFrame variant={FrameVariant.Alert} className="px-card" data-testid="pairing-link-error-banner">
+            <div className="px-row-between">
+              <span className="px-muted" role="alert">{pairingConfirmError}</span>
+              <PixelButton variant={ButtonVariant.Ghost} onClick={() => setPairingConfirmError(null)}>
                 <span>Dismiss</span>
               </PixelButton>
             </div>
-          </div>
-        </PixelFrame>
-      ) : null}
+          </PixelFrame>
+        ) : null}
 
-      <main className="px-main">
-        <div className="px-main-inner">
+        {edgeStatus?.hotkeyError && !hotkeyBannerDismissed ? (
+          <PixelFrame variant={FrameVariant.Alert} className="px-card" data-testid="hotkey-conflict-banner">
+            <div className="px-row-between">
+              <span className="px-muted">{edgeStatus.hotkeyError}</span>
+              <div className="px-row-gap">
+                <PixelButton
+                  variant={ButtonVariant.Secondary}
+                  onClick={() => navigateToView(RpgView.Armory)}
+                >
+                  <span>Change Talk Key</span>
+                </PixelButton>
+                <PixelButton
+                  variant={ButtonVariant.Ghost}
+                  onClick={() => setHotkeyBannerDismissed(true)}
+                >
+                  <span>Dismiss</span>
+                </PixelButton>
+              </div>
+            </div>
+          </PixelFrame>
+        ) : null}
+      </div>
+
+      <main className={`px-main${passthroughMain ? " px-main--passthrough" : ""}`}>
+        <div
+          className={
+            activeView === RpgView.Sanctum
+              ? `px-main-inner px-main-inner--sanctum px-main-inner--${overlayMode}`
+              : "px-main-inner"
+          }
+        >
           {activeView === RpgView.Sanctum ? (
             <SanctumView
               bridge={bridge}
               snapshot={snapshot}
-              onOpenArmory={() => setActiveView(RpgView.Armory)}
-              onNavigateView={setActiveView}
+              overlayMode={overlayMode}
+              focusComposerToken={focusComposerToken}
+              onFocusComposerConsumed={handleFocusComposerConsumed}
+              onRequestOverlayMode={selectOverlayMode}
+              onPendingApprovalsChange={setPendingApprovalsCount}
+              onOpenArmory={() => navigateToView(RpgView.Armory)}
               prefillDraft={prefillDraft}
               onPrefillConsumed={() => setPrefillDraft(null)}
             />

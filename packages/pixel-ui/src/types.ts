@@ -5,6 +5,12 @@ export enum RpgView {
   Armory = "armory",
 }
 
+export enum CockpitOverlayMode {
+  Zen = "zen",
+  Companion = "companion",
+  DeepWork = "deep_work",
+}
+
 export enum CompanionState {
   Idle = "idle",
   Listening = "listening",

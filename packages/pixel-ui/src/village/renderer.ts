@@ -1,15 +1,13 @@
 import { CompanionState } from "../types";
-import { getLandmarkById, getTileAt, isTileWalkable, VILLAGE_LANDMARKS } from "./map";
+import { getLandmarkById, isTileWalkable, VILLAGE_LANDMARKS } from "./map";
 import { drawEmoteSprite, drawSeraphSprite } from "./sprites";
 import {
-  VILLAGE_COLS,
   VILLAGE_HEIGHT,
-  VILLAGE_ROWS,
   VILLAGE_TILE_SIZE,
   VILLAGE_WIDTH,
+  VillageActivityKind,
   VillageEmote,
   VillageLandmarkId,
-  VillageTileKind,
   VillageTimeOfDay,
   type PixelRenderSurface,
   type VillageAgentState,
@@ -22,6 +20,7 @@ export interface RenderVillageParams {
   timeOfDay: VillageTimeOfDay;
   agent: VillageAgentState;
   companionState: CompanionState;
+  activityKind?: VillageActivityKind;
   tick: number;
   hoveredLandmark: VillageLandmarkId | null;
   pendingApprovals: number;
@@ -32,546 +31,195 @@ function px(n: number): number {
   return Math.floor(n);
 }
 
-function rect(ctx: PixelRenderSurface, x: number, y: number, w: number, h: number, color: string): void {
+function rect(
+  ctx: PixelRenderSurface,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  color: string,
+  alpha = 1,
+): void {
+  ctx.globalAlpha = alpha;
   ctx.fillStyle = color;
   ctx.fillRect(px(x), px(y), px(w), px(h));
+  ctx.globalAlpha = 1;
 }
 
-function isPathLike(tile: VillageTileKind | null): boolean {
-  return tile === VillageTileKind.Path || tile === VillageTileKind.Cobble || tile === VillageTileKind.Bridge;
-}
-
-function drawGrassTile(
-  ctx: PixelRenderSurface,
-  x: number,
-  y: number,
-  col: number,
-  row: number,
-  kind: VillageTileKind,
-  p: VillagePalette,
-): void {
-  rect(ctx, x, y, 16, 16, p.grassBase);
-  const h = (col * 37 + row * 17) & 15;
-  // Subtle dappled blades (never noisy).
-  rect(ctx, x + (h % 9) + 1, y + ((h * 3) % 10) + 2, 2, 1, p.grassLight);
-  rect(ctx, x + ((h + 6) % 11) + 1, y + ((h + 5) % 9) + 4, 1, 2, p.grassDark);
-  if (kind === VillageTileKind.GrassLush) {
-    rect(ctx, x + 2, y + 3, 2, 1, p.grassDark);
-    rect(ctx, x + 3, y + 2, 1, 2, p.grassLight);
-    rect(ctx, x + 10, y + 9, 2, 1, p.grassDark);
-    rect(ctx, x + 11, y + 8, 1, 2, p.grassLight);
-    rect(ctx, x + 6, y + 12, 3, 1, p.grassLight);
-  } else if (kind === VillageTileKind.GrassFlower) {
-    const petalA = (col + row) % 2 === 0 ? p.flowerA : p.flowerB;
-    const petalB = (col + row) % 2 === 0 ? p.flowerB : p.flowerA;
-    rect(ctx, x + 3, y + 4, 2, 2, petalA);
-    rect(ctx, x + 4, y + 5, 1, 1, p.accentGold);
-    rect(ctx, x + 11, y + 10, 2, 2, petalB);
-    rect(ctx, x + 11, y + 11, 1, 1, p.accentGold);
-    rect(ctx, x + 8, y + 3, 1, 1, p.flowerA);
+function drawMoodWash(ctx: PixelRenderSurface, timeOfDay: VillageTimeOfDay): void {
+  if (timeOfDay === VillageTimeOfDay.Dawn) {
+    rect(ctx, 0, 0, VILLAGE_WIDTH, VILLAGE_HEIGHT, "rgba(255, 200, 130, 0.08)");
+  } else if (timeOfDay === VillageTimeOfDay.Dusk) {
+    rect(ctx, 0, 0, VILLAGE_WIDTH, VILLAGE_HEIGHT, "rgba(235, 135, 80, 0.13)");
   }
 }
 
-function drawPathTile(
+/** Crisp animated fountain spray droplets & basin shimmer locked to Fantasy D fountain (col 7..8, row 4..5). */
+function drawFountainEffects(
   ctx: PixelRenderSurface,
-  x: number,
-  y: number,
-  col: number,
-  row: number,
-  p: VillagePalette,
-): void {
-  rect(ctx, x, y, 16, 16, p.pathBase);
-  const n = isPathLike(getTileAt(col, row - 1));
-  const s = isPathLike(getTileAt(col, row + 1));
-  const w = isPathLike(getTileAt(col - 1, row));
-  const e = isPathLike(getTileAt(col + 1, row));
-  if (!n) rect(ctx, x, y, 16, 2, p.pathEdge);
-  if (!s) rect(ctx, x, y + 14, 16, 2, p.pathEdge);
-  if (!w) rect(ctx, x, y, 2, 16, p.pathEdge);
-  if (!e) rect(ctx, x + 14, y, 2, 16, p.pathEdge);
-  // Warm pebble speckles.
-  rect(ctx, x + 4, y + 5, 2, 1, p.pathHi);
-  rect(ctx, x + 10, y + 10, 2, 1, p.pathHi);
-  if ((col + row) % 2 === 0) {
-    rect(ctx, x + 7, y + 3, 1, 1, p.pathEdge);
-  }
-}
-
-function drawCobbleTile(
-  ctx: PixelRenderSurface,
-  x: number,
-  y: number,
-  col: number,
-  row: number,
-  p: VillagePalette,
-): void {
-  rect(ctx, x, y, 16, 16, p.cobbleDark);
-  // Staggered rounded flagstones.
-  rect(ctx, x + 1, y + 1, 6, 6, p.cobbleBase);
-  rect(ctx, x + 2, y + 1, 4, 1, p.cobbleLight);
-  rect(ctx, x + 8, y + 1, 7, 6, p.cobbleBase);
-  rect(ctx, x + 9, y + 1, 5, 1, p.cobbleLight);
-
-  rect(ctx, x + 1, y + 8, 9, 7, p.cobbleBase);
-  rect(ctx, x + 2, y + 8, 7, 1, p.cobbleLight);
-  rect(ctx, x + 11, y + 8, 4, 7, p.cobbleBase);
-  rect(ctx, x + 12, y + 8, 2, 1, p.cobbleLight);
-
-  // Subtle gold trim on outer plaza edge.
-  if (getTileAt(col, row - 1) !== VillageTileKind.Cobble && getTileAt(col, row - 1) !== VillageTileKind.Fountain) {
-    rect(ctx, x, y, 16, 1, p.pathEdge);
-  }
-  if (getTileAt(col, row + 1) !== VillageTileKind.Cobble && getTileAt(col, row + 1) !== VillageTileKind.Fountain) {
-    rect(ctx, x, y + 15, 16, 1, p.outline);
-  }
-}
-
-function drawWaterTile(
-  ctx: PixelRenderSurface,
-  x: number,
-  y: number,
-  col: number,
-  row: number,
   tick: number,
   p: VillagePalette,
+  companionState: CompanionState,
 ): void {
-  rect(ctx, x, y, 16, 16, p.waterMid);
-  const topLand = getTileAt(col, row - 1) !== VillageTileKind.Water && getTileAt(col, row - 1) !== VillageTileKind.Bridge;
-  const leftLand = getTileAt(col - 1, row) !== VillageTileKind.Water && getTileAt(col - 1, row) !== VillageTileKind.Bridge;
-  const rightLand = getTileAt(col + 1, row) !== VillageTileKind.Water && getTileAt(col + 1, row) !== VillageTileKind.Bridge;
-  const bottomLand = getTileAt(col, row + 1) !== VillageTileKind.Water && getTileAt(col, row + 1) !== VillageTileKind.Bridge;
-
-  if (topLand) {
-    rect(ctx, x, y, 16, 2, p.pathEdge);
-    rect(ctx, x, y + 2, 16, 2, p.waterDeep);
-    rect(ctx, x + 1, y + 4, 5, 1, p.waterFoam);
-    rect(ctx, x + 10, y + 4, 4, 1, p.waterFoam);
-  }
-  if (bottomLand) {
-    rect(ctx, x, y + 14, 16, 2, p.pathEdge);
-    rect(ctx, x, y + 12, 16, 2, p.waterDeep);
-  }
-  if (leftLand) {
-    rect(ctx, x, y, 2, 16, p.pathEdge);
-    rect(ctx, x + 2, y, 2, 16, p.waterDeep);
-  }
-  if (rightLand) {
-    rect(ctx, x + 14, y, 2, 16, p.pathEdge);
-    rect(ctx, x + 12, y, 2, 16, p.waterDeep);
-  }
-
-  // Animated 2-phase water shimmer ripples.
-  const phase = Math.floor(tick / 5);
-  const rx = ((col * 5 + phase) % 10) + 2;
-  const ry = ((row * 7 + (phase % 2) * 3) % 8) + 4;
-  rect(ctx, x + rx, y + ry, 4, 1, p.waterFoam);
-  rect(ctx, x + ((rx + 6) % 11) + 2, y + ((ry + 4) % 9) + 3, 2, 1, p.waterDeep);
-  if ((col + row + phase) % 5 === 0) {
-    rect(ctx, x + ((col * 3 + 5) % 10) + 3, y + ((row * 5 + 3) % 8) + 4, 1, 1, p.accentGold);
-  }
-}
-
-function drawBridgeTile(ctx: PixelRenderSurface, x: number, y: number, p: VillagePalette): void {
-  rect(ctx, x, y, 16, 16, p.waterMid);
-  // Wooden bridge planks + approach steps.
-  rect(ctx, x + 1, y, 14, 16, p.woodDark);
-  for (let pyOff = 1; pyOff < 16; pyOff += 3) {
-    rect(ctx, x + 2, y + pyOff, 12, 2, p.woodMid);
-    rect(ctx, x + 3, y + pyOff, 8, 1, p.woodLight);
-  }
-  rect(ctx, x + 2, y - 1, 12, 1, p.woodDark);
-  rect(ctx, x + 2, y + 16, 12, 1, p.woodDark);
-  // Wooden railings + posts.
-  rect(ctx, x, y, 2, 16, p.woodDark);
-  rect(ctx, x + 14, y, 2, 16, p.woodDark);
-  rect(ctx, x, y + 1, 2, 3, p.woodLight);
-  rect(ctx, x + 14, y + 1, 2, 3, p.woodLight);
-  rect(ctx, x, y + 12, 2, 3, p.woodLight);
-  rect(ctx, x + 14, y + 12, 2, 3, p.woodLight);
-}
-
-function drawFenceTile(ctx: PixelRenderSurface, x: number, y: number, p: VillagePalette): void {
-  rect(ctx, x, y + 6, 16, 2, p.outline);
-  rect(ctx, x, y + 7, 16, 2, p.woodMid);
-  rect(ctx, x, y + 11, 16, 2, p.woodDark);
-  // Posts.
-  rect(ctx, x + 2, y + 4, 3, 10, p.outline);
-  rect(ctx, x + 3, y + 5, 1, 8, p.woodLight);
-  rect(ctx, x + 11, y + 4, 3, 10, p.outline);
-  rect(ctx, x + 12, y + 5, 1, 8, p.woodLight);
-}
-
-function drawTreeTile(ctx: PixelRenderSurface, x: number, y: number, p: VillagePalette): void {
-  // Ground shadow.
-  ctx.globalAlpha = 0.28;
-  rect(ctx, x + 2, y + 12, 12, 3, p.outline);
-  ctx.globalAlpha = 1;
-  // Trunk.
-  rect(ctx, x + 6, y + 10, 4, 5, p.outline);
-  rect(ctx, x + 7, y + 10, 2, 4, p.woodMid);
-  // Layered rounded GBA canopy.
-  rect(ctx, x + 2, y + 2, 12, 9, p.outline);
-  rect(ctx, x + 4, y + 1, 8, 11, p.outline);
-  rect(ctx, x + 3, y + 3, 10, 7, p.leafDark);
-  rect(ctx, x + 4, y + 2, 8, 7, p.leafMid);
-  rect(ctx, x + 2, y + 4, 12, 4, p.leafMid);
-  rect(ctx, x + 4, y + 2, 5, 3, p.leafLight);
-  rect(ctx, x + 3, y + 4, 3, 2, p.leafLight);
-  rect(ctx, x + 10, y + 3, 2, 2, p.leafLight);
-}
-
-function drawPineTile(ctx: PixelRenderSurface, x: number, y: number, p: VillagePalette): void {
-  ctx.globalAlpha = 0.28;
-  rect(ctx, x + 3, y + 13, 10, 2, p.outline);
-  ctx.globalAlpha = 1;
-  rect(ctx, x + 6, y + 11, 4, 4, p.woodDark);
-  // Lower bough.
-  rect(ctx, x + 2, y + 8, 12, 4, p.outline);
-  rect(ctx, x + 3, y + 9, 10, 2, p.leafDark);
-  rect(ctx, x + 4, y + 8, 8, 2, p.leafMid);
-  // Mid bough.
-  rect(ctx, x + 3, y + 5, 10, 4, p.outline);
-  rect(ctx, x + 4, y + 6, 8, 2, p.leafMid);
-  rect(ctx, x + 5, y + 5, 4, 1, p.leafLight);
-  // Top bough.
-  rect(ctx, x + 5, y + 2, 6, 4, p.outline);
-  rect(ctx, x + 6, y + 2, 4, 3, p.leafMid);
-  rect(ctx, x + 6, y + 2, 2, 2, p.leafLight);
-  rect(ctx, x + 7, y + 1, 2, 1, p.leafLight);
-}
-
-function drawArcaneLibrary(ctx: PixelRenderSurface, p: VillagePalette, tick: number): void {
-  // Bounds: col 1..4, row 0..2 => x=16, y=0, w=64, h=48.
-  const x = 16;
-  const y = 0;
-  // Soft building drop shadow.
-  ctx.globalAlpha = 0.26;
-  rect(ctx, x + 2, y + 45, 60, 5, p.outline);
-  ctx.globalAlpha = 1;
-
-  // Walls (lower 22px).
-  rect(ctx, x + 4, y + 24, 56, 22, p.outline);
-  rect(ctx, x + 5, y + 25, 54, 20, p.wallBase);
-  rect(ctx, x + 5, y + 41, 54, 4, p.wallShade);
-  // Timber beams.
-  rect(ctx, x + 5, y + 25, 3, 20, p.woodMid);
-  rect(ctx, x + 56, y + 25, 3, 20, p.woodMid);
-  rect(ctx, x + 19, y + 25, 2, 20, p.woodDark);
-  rect(ctx, x + 43, y + 25, 2, 20, p.woodDark);
-
-  // Shingled sapphire roof.
-  rect(ctx, x + 1, y + 12, 62, 15, p.outline);
-  rect(ctx, x + 6, y + 6, 52, 9, p.outline);
-  rect(ctx, x + 2, y + 13, 60, 13, p.roofLib);
-  rect(ctx, x + 7, y + 7, 50, 7, p.roofLib);
-  for (let row = 0; row < 4; row += 1) {
-    const ry = y + 8 + row * 4;
-    for (let sx = 0; sx < 52; sx += 8) {
-      rect(ctx, x + 6 + sx + (row % 2) * 3, ry, 5, 2, p.roofLibHi);
-    }
-  }
-  // Eave gold trim.
-  rect(ctx, x + 2, y + 24, 60, 2, p.accentGold);
-
-  // Arcane crystal spire on peak.
-  rect(ctx, x + 27, y + 1, 10, 9, p.outline);
-  rect(ctx, x + 28, y + 2, 8, 7, p.roofLibHi);
-  const pulse = tick % 12 < 6 ? p.windowGlow : p.accentGold;
-  rect(ctx, x + 30, y + 1, 4, 5, pulse);
-  rect(ctx, x + 31, y, 2, 2, p.flowerA);
-
-  // Arched wooden doorway (col 2..3 centered).
-  rect(ctx, x + 25, y + 32, 14, 14, p.outline);
-  rect(ctx, x + 26, y + 33, 12, 13, p.woodDark);
-  rect(ctx, x + 27, y + 34, 10, 12, p.woodMid);
-  rect(ctx, x + 30, y + 35, 4, 4, p.windowGlow);
-  rect(ctx, x + 35, y + 40, 2, 2, p.accentGold);
-
-  // Glowing arched windows.
-  for (const wx of [x + 10, x + 46]) {
-    rect(ctx, wx, y + 30, 8, 10, p.outline);
-    rect(ctx, wx + 1, y + 31, 6, 8, p.windowGlow);
-    rect(ctx, wx + 3, y + 31, 1, 8, p.woodDark);
-    rect(ctx, wx + 1, y + 35, 6, 1, p.woodDark);
-    rect(ctx, wx + 1, y + 31, 2, 2, p.flowerA);
-  }
-  // Stone doorstep connecting doorway to path.
-  rect(ctx, x + 23, y + 46, 18, 2, p.cobbleDark);
-  rect(ctx, x + 24, y + 46, 16, 1, p.cobbleLight);
-  // Subtle sparkle beside crystal spire.
-  if (tick % 8 < 5) {
-    rect(ctx, x + 38, y + 2, 1, 3, p.flowerA);
-    rect(ctx, x + 37, y + 3, 3, 1, p.flowerA);
-  }
-}
-
-function drawGuildBoard(ctx: PixelRenderSurface, p: VillagePalette, pendingApprovals: number, tick: number): void {
-  // Bounds: col 6..9, row 1..2 => x=96, y=16, w=64, h=32.
-  const x = 96;
-  const y = 16;
-  ctx.globalAlpha = 0.25;
-  rect(ctx, x + 6, y + 29, 52, 4, p.outline);
-  ctx.globalAlpha = 1;
-
-  // Support posts.
-  rect(ctx, x + 8, y + 8, 5, 23, p.outline);
-  rect(ctx, x + 9, y + 9, 3, 21, p.woodMid);
-  rect(ctx, x + 51, y + 8, 5, 23, p.outline);
-  rect(ctx, x + 52, y + 9, 3, 21, p.woodMid);
-
-  // Notice board frame.
-  rect(ctx, x + 6, y + 9, 52, 18, p.outline);
-  rect(ctx, x + 7, y + 10, 50, 16, p.woodDark);
-  rect(ctx, x + 9, y + 12, 46, 12, p.woodLight);
-
-  // Pinned quest parchments.
-  rect(ctx, x + 12, y + 14, 9, 8, p.wallBase);
-  rect(ctx, x + 16, y + 13, 2, 2, p.roofForgeHi);
-  rect(ctx, x + 14, y + 17, 5, 1, p.woodDark);
-  rect(ctx, x + 14, y + 19, 4, 1, p.woodDark);
-
-  rect(ctx, x + 25, y + 13, 12, 9, p.wallBase);
-  rect(ctx, x + 30, y + 12, 2, 2, p.accentGold);
-  rect(ctx, x + 27, y + 16, 8, 1, p.roofLib);
-  rect(ctx, x + 27, y + 18, 6, 1, p.woodDark);
-
-  rect(ctx, x + 41, y + 14, 11, 8, p.flowerA);
-  rect(ctx, x + 46, y + 13, 2, 2, p.grassLight);
-  rect(ctx, x + 43, y + 17, 7, 1, p.woodDark);
-
-  // Pitched shingle awning roof.
-  rect(ctx, x + 3, y + 2, 58, 9, p.outline);
-  rect(ctx, x + 4, y + 3, 56, 7, p.roofForge);
-  for (let sx = 6; sx < 56; sx += 8) {
-    rect(ctx, x + sx, y + 4, 5, 2, p.roofForgeHi);
-  }
-  rect(ctx, x + 4, y + 9, 56, 1, p.accentGold);
-
-  // Small cobble base apron grounding the kiosk posts.
-  rect(ctx, x + 5, y + 30, 11, 2, p.cobbleDark);
-  rect(ctx, x + 6, y + 30, 9, 1, p.cobbleLight);
-  rect(ctx, x + 48, y + 30, 11, 2, p.cobbleDark);
-  rect(ctx, x + 49, y + 30, 9, 1, p.cobbleLight);
-
-  // Golden exclamation seal when approvals are pending (gently bobs, never vanishes).
-  if (pendingApprovals > 0) {
-    const bob = tick % 6 < 3 ? 0 : -1;
-    rect(ctx, x + 28, y - 3 + bob, 8, 9, p.outline);
-    rect(ctx, x + 29, y - 2 + bob, 6, 7, p.accentGold);
-    rect(ctx, x + 31, y - 1 + bob, 2, 3, p.roofForge);
-    rect(ctx, x + 31, y + 3 + bob, 2, 1, p.roofForge);
-  }
-}
-
-function drawForgeArmory(ctx: PixelRenderSurface, p: VillagePalette, tick: number): void {
-  // Bounds: col 11..14, row 0..2 => x=176, y=0, w=64, h=48.
-  const x = 176;
-  const y = 0;
-  ctx.globalAlpha = 0.26;
-  rect(ctx, x + 2, y + 45, 60, 5, p.outline);
-  ctx.globalAlpha = 1;
-
-  // Stone chimney + drifting smoke puffs.
-  rect(ctx, x + 46, y + 1, 10, 15, p.outline);
-  rect(ctx, x + 47, y + 2, 8, 13, p.cobbleBase);
-  rect(ctx, x + 47, y + 2, 3, 12, p.cobbleLight);
-  rect(ctx, x + 45, y + 1, 12, 3, p.cobbleDark);
-  const puffY = (tick % 16) >> 2;
-  ctx.globalAlpha = 0.72;
-  rect(ctx, x + 49 + (puffY & 1), Math.max(0, y + 1 - puffY), 4, 2, p.flowerA);
-  ctx.globalAlpha = 0.42;
-  rect(ctx, x + 52, Math.max(0, y + 2 - ((puffY + 2) % 4)), 3, 2, p.cobbleLight);
-  ctx.globalAlpha = 1;
-
-  // Timber & stone walls.
-  rect(ctx, x + 4, y + 24, 56, 22, p.outline);
-  rect(ctx, x + 5, y + 25, 54, 20, p.wallBase);
-  rect(ctx, x + 5, y + 39, 54, 6, p.cobbleBase);
-  rect(ctx, x + 5, y + 25, 3, 20, p.woodDark);
-  rect(ctx, x + 56, y + 25, 3, 20, p.woodDark);
-
-  // Terracotta shingled roof.
-  rect(ctx, x + 1, y + 12, 62, 15, p.outline);
-  rect(ctx, x + 6, y + 6, 48, 9, p.outline);
-  rect(ctx, x + 2, y + 13, 60, 13, p.roofForge);
-  rect(ctx, x + 7, y + 7, 46, 7, p.roofForge);
-  for (let row = 0; row < 4; row += 1) {
-    const ry = y + 8 + row * 4;
-    for (let sx = 0; sx < 48; sx += 8) {
-      rect(ctx, x + 6 + sx + (row % 2) * 3, ry, 5, 2, p.roofForgeHi);
-    }
-  }
-  rect(ctx, x + 2, y + 24, 60, 2, p.woodDark);
-
-  // Glowing forge doorway + anvil sign.
-  const forgeColor = tick % 6 < 3 ? p.accentGold : p.roofForgeHi;
-  rect(ctx, x + 21, y + 31, 16, 15, p.outline);
-  rect(ctx, x + 22, y + 32, 14, 14, p.woodDark);
-  rect(ctx, x + 24, y + 34, 10, 12, p.roofForge);
-  rect(ctx, x + 26, y + 37, 6, 8, forgeColor);
-
-  // Warm forge window.
-  rect(ctx, x + 43, y + 30, 8, 8, p.outline);
-  rect(ctx, x + 44, y + 31, 6, 6, p.windowGlow);
-  rect(ctx, x + 47, y + 31, 1, 6, p.woodDark);
-
-  // Hanging anvil plaque.
-  rect(ctx, x + 10, y + 27, 7, 6, p.outline);
-  rect(ctx, x + 11, y + 28, 5, 4, p.accentGold);
-  rect(ctx, x + 12, y + 30, 3, 1, p.outline);
-  // Stone forge doorstep connecting to path.
-  rect(ctx, x + 19, y + 46, 20, 2, p.cobbleDark);
-  rect(ctx, x + 20, y + 46, 18, 1, p.cobbleLight);
-}
-
-function drawSanctumFountain(ctx: PixelRenderSurface, p: VillagePalette, tick: number): void {
-  // Bounds: col 7..8, row 5 => x=112, y=80, w=32, h=16.
-  const x = 112;
-  const y = 80;
-  ctx.globalAlpha = 0.25;
-  rect(ctx, x + 1, y + 13, 30, 4, p.outline);
-  ctx.globalAlpha = 1;
-
-  // Stone basin.
-  rect(ctx, x + 1, y + 2, 30, 13, p.outline);
-  rect(ctx, x + 3, y + 1, 26, 14, p.outline);
-  rect(ctx, x + 3, y + 3, 26, 10, p.cobbleBase);
-  rect(ctx, x + 4, y + 2, 24, 3, p.cobbleLight);
-  // Shimmering basin water.
-  rect(ctx, x + 5, y + 5, 22, 7, p.waterDeep);
-  rect(ctx, x + 6, y + 6, 20, 5, p.waterMid);
-  // Central pedestal & animated 2-frame sparkling spray.
-  rect(ctx, x + 13, y - 3, 6, 11, p.outline);
-  rect(ctx, x + 14, y - 2, 4, 9, p.cobbleLight);
-  if (tick % 4 < 2) {
-    rect(ctx, x + 12, y - 4, 2, 4, p.waterFoam);
-    rect(ctx, x + 18, y - 4, 2, 4, p.waterFoam);
-    rect(ctx, x + 15, y - 6, 2, 3, p.flowerA);
-    rect(ctx, x + 8, y + 8, 4, 1, p.waterFoam);
-    rect(ctx, x + 20, y + 9, 4, 1, p.waterFoam);
+  const phase = tick % 4;
+  // Center spray crest (around x=128, y=68..74).
+  if (phase === 0 || phase === 2) {
+    rect(ctx, 127, 67, 2, 2, p.waterFoam, 0.9);
+    rect(ctx, 123, 70, 1, 2, p.waterFoam, 0.85);
+    rect(ctx, 132, 70, 1, 2, p.waterFoam, 0.85);
+    rect(ctx, 125, 74, 2, 1, p.waterFoam, 0.8);
+    rect(ctx, 130, 74, 2, 1, p.waterFoam, 0.8);
   } else {
-    rect(ctx, x + 11, y - 2, 2, 5, p.waterFoam);
-    rect(ctx, x + 19, y - 2, 2, 5, p.waterFoam);
-    rect(ctx, x + 14, y - 5, 4, 2, p.waterFoam);
-    rect(ctx, x + 10, y + 9, 5, 1, p.waterFoam);
-    rect(ctx, x + 18, y + 7, 4, 1, p.waterFoam);
+    rect(ctx, 127, 66, 2, 2, p.waterFoam, 0.95);
+    rect(ctx, 122, 72, 1, 2, p.waterFoam, 0.85);
+    rect(ctx, 133, 72, 1, 2, p.waterFoam, 0.85);
+    rect(ctx, 126, 76, 3, 1, p.waterFoam, 0.75);
+  }
+  // Basin glint ripples.
+  const gx = 120 + ((tick * 3) % 14);
+  const gy = 76 + (tick % 3) * 2;
+  rect(ctx, gx, gy, 3, 1, p.waterFoam, 0.8);
+  rect(ctx, 134 - ((tick * 2) % 13), 80 - (tick % 2) * 2, 2, 1, p.waterFoam, 0.75);
+  // Extra sparkle when Listening/Speaking.
+  if (
+    (companionState === CompanionState.Listening || companionState === CompanionState.Speaking)
+    && phase % 2 === 0
+  ) {
+    rect(ctx, 121 + (phase * 3), 79, 1, 1, p.accentGold, 0.75);
   }
 }
 
-function drawCampfireHearth(ctx: PixelRenderSurface, p: VillagePalette, tick: number): void {
-  // Bounds: col 2..3, row 7..8 => x=32, y=112, w=32, h=32.
-  const x = 32;
-  const y = 112;
-  // Soft rounded dirt clearing under hearth.
-  rect(ctx, x + 4, y + 3, 24, 26, p.pathEdge);
-  rect(ctx, x + 2, y + 6, 28, 20, p.pathEdge);
-  rect(ctx, x + 5, y + 4, 22, 24, p.pathBase);
-  rect(ctx, x + 3, y + 7, 26, 18, p.pathBase);
-  // Warm stepped rounded firelight glow on clearing.
-  ctx.globalAlpha = 0.16;
-  rect(ctx, x + 4, y + 8, 24, 16, p.accentGold);
-  rect(ctx, x + 7, y + 5, 18, 22, p.accentGold);
-  ctx.globalAlpha = 1;
-
-  // Rounded log benches flanking fire.
-  rect(ctx, x + 4, y + 6, 24, 5, p.outline);
-  rect(ctx, x + 3, y + 7, 26, 3, p.outline);
-  rect(ctx, x + 4, y + 7, 24, 3, p.woodMid);
-  rect(ctx, x + 6, y + 7, 19, 1, p.woodLight);
-
-  rect(ctx, x + 5, y + 23, 22, 5, p.outline);
-  rect(ctx, x + 4, y + 24, 24, 3, p.outline);
-  rect(ctx, x + 5, y + 24, 22, 3, p.woodMid);
-  rect(ctx, x + 7, y + 24, 17, 1, p.woodLight);
-
-  // Stone fire ring.
-  rect(ctx, x + 10, y + 12, 12, 9, p.outline);
-  rect(ctx, x + 9, y + 13, 14, 7, p.outline);
-  rect(ctx, x + 10, y + 13, 12, 7, p.cobbleBase);
-  rect(ctx, x + 12, y + 14, 8, 5, p.woodDark);
-
-  // Animated 2-frame flickering flame.
-  const alt = tick % 4 < 2;
-  rect(ctx, x + 12, y + (alt ? 11 : 12), 8, alt ? 7 : 6, p.roofForge);
-  rect(ctx, x + 13, y + (alt ? 9 : 10), 6, alt ? 7 : 6, p.roofForgeHi);
-  rect(ctx, x + 14, y + (alt ? 11 : 12), 4, 4, p.accentGold);
-  rect(ctx, x + (alt ? 15 : 14), y + 8, 2, 2, p.flowerA);
+/** Crisp flickering campfire tips & rising embers locked to Fantasy D hearth (col 3..4, row 6..7). */
+function drawCampfireEffects(
+  ctx: PixelRenderSurface,
+  tick: number,
+  p: VillagePalette,
+  timeOfDay: VillageTimeOfDay,
+): void {
+  const f = tick % 6;
+  const baseX = 65;
+  const baseY = 104;
+  // Flickering warm pixel glow ring on Starlight/Dusk.
+  if (timeOfDay === VillageTimeOfDay.Starlight || timeOfDay === VillageTimeOfDay.Dusk) {
+    rect(ctx, baseX - 9, baseY - 2, 18, 12, p.windowGlow, 0.1 + (f % 2) * 0.04);
+  }
+  // Flickering upper flame pixels.
+  const tipOffset = f % 3 === 0 ? -1 : f % 3 === 1 ? 0 : 1;
+  rect(ctx, baseX - 1 + tipOffset, baseY - 8 - (f % 2), 2, 3, p.accentGold, 0.95);
+  rect(ctx, baseX - 3, baseY - 4 - (f % 2), 2, 2, p.roofForgeHi, 0.85);
+  rect(ctx, baseX + 2, baseY - 5 + (f % 2), 2, 2, p.roofForgeHi, 0.85);
+  // 4 rising ember sparks.
+  for (let i = 0; i < 4; i += 1) {
+    const progress = (tick + i * 5) % 18;
+    const ex = baseX - 4 + ((i * 5 + Math.floor(progress / 3)) % 9);
+    const ey = baseY - 5 - progress;
+    if (ey >= 84 && progress < 15) {
+      const color = i % 2 === 0 ? p.accentGold : p.roofForgeHi;
+      rect(ctx, ex, ey, 1, 1, color, progress > 10 ? 0.55 : 0.95);
+    }
+  }
 }
 
-function drawRoundedGlow(ctx: PixelRenderSurface, cx: number, cy: number, color: string, strength: number): void {
-  ctx.globalAlpha = strength * 0.4;
-  rect(ctx, cx - 7, cy - 5, 15, 11, color);
-  rect(ctx, cx - 5, cy - 7, 11, 15, color);
-  ctx.globalAlpha = strength * 0.7;
-  rect(ctx, cx - 5, cy - 4, 11, 9, color);
-  rect(ctx, cx - 4, cy - 5, 9, 11, color);
-  ctx.globalAlpha = strength;
-  rect(ctx, cx - 3, cy - 3, 7, 7, color);
-  ctx.globalAlpha = 1;
+/** Slow-rising pixel chimney smoke wisps above Fantasy D forge chimney (col 13, row 0..1). */
+function drawForgeSmoke(ctx: PixelRenderSurface, tick: number, p: VillagePalette, activeForge: boolean): void {
+  const count = activeForge ? 4 : 3;
+  for (let i = 0; i < count; i += 1) {
+    const life = (tick + i * 7) % 24;
+    const sy = 16 - Math.floor(life * 0.65);
+    const sx = 213 + Math.floor(life / 5) + (i % 2 === 0 ? 0 : 2);
+    if (sy >= 1) {
+      const alpha = life < 6 ? 0.5 : life < 16 ? 0.35 : 0.18;
+      const size = life > 10 ? 3 : 2;
+      rect(ctx, sx, sy, size, size, activeForge ? p.accentGold : p.wallBase, activeForge && i === 0 ? 0.55 : alpha);
+    }
+  }
 }
 
-function drawLanternsAndFireflies(
+/** Crisp horizontal scrolling whitewater crests across Fantasy D stream (col 10..11 & 13..15, row 7..8). */
+function drawStreamRipples(ctx: PixelRenderSurface, tick: number, p: VillagePalette): void {
+  const drift = tick % 16;
+  const rows: ReadonlyArray<{ xMin: number; span: number; y: number; offset: number }> = [
+    { xMin: 162, span: 22, y: 117, offset: 0 },
+    { xMin: 164, span: 20, y: 126, offset: 7 },
+    { xMin: 162, span: 12, y: 136, offset: 3 },
+    { xMin: 210, span: 40, y: 117, offset: 5 },
+    { xMin: 212, span: 36, y: 124, offset: 11 },
+    { xMin: 214, span: 32, y: 128, offset: 2 },
+  ];
+  for (const r of rows) {
+    const rx = r.xMin + ((drift + r.offset) % r.span);
+    const len = rx + 4 > r.xMin + r.span ? 2 : 4;
+    rect(ctx, rx, r.y, len, 1, p.waterFoam, 0.85);
+    const rx2 = r.xMin + ((drift + r.offset + Math.floor(r.span / 2)) % r.span);
+    rect(ctx, rx2, r.y + 1, 2, 1, p.waterFoam, 0.6);
+  }
+}
+
+const AMBIENT_SEEDS: ReadonlyArray<{ x: number; y: number; dx: number; dy: number; phase: number }> = [
+  { x: 34, y: 42, dx: 6, dy: 4, phase: 0 },
+  { x: 88, y: 28, dx: 5, dy: 3, phase: 5 },
+  { x: 152, y: 36, dx: 7, dy: 4, phase: 9 },
+  { x: 228, y: 58, dx: 5, dy: 5, phase: 13 },
+  { x: 46, y: 116, dx: 6, dy: 3, phase: 3 },
+  { x: 196, y: 92, dx: 6, dy: 4, phase: 11 },
+];
+
+/** Six calm deterministic pixel particles (fireflies in dusk/starlight, sunlit motes in day/dawn). */
+function drawAmbientParticles(
   ctx: PixelRenderSurface,
   timeOfDay: VillageTimeOfDay,
   tick: number,
   p: VillagePalette,
 ): void {
-  const lanterns: ReadonlyArray<readonly [number, number]> = [
-    [60, 48],
-    [172, 48],
-    [88, 78],
-    [162, 78],
-  ];
-  const glowing = timeOfDay === VillageTimeOfDay.Dusk || timeOfDay === VillageTimeOfDay.Starlight;
-
-  for (const [lx, ly] of lanterns) {
-    if (glowing) {
-      drawRoundedGlow(ctx, lx + 1, ly + 1, p.accentGold, timeOfDay === VillageTimeOfDay.Starlight ? 0.24 : 0.16);
-    }
-    rect(ctx, lx + 1, ly + 2, 2, 8, p.outline);
-    rect(ctx, lx, ly - 1, 4, 5, p.outline);
-    rect(ctx, lx + 1, ly, 2, 3, glowing ? p.accentGold : p.windowGlow);
-  }
-
-  // Drifting fireflies (Dusk/Starlight) or sunlit petals/butterflies (Dawn/Day).
-  const motes: ReadonlyArray<readonly [number, number, number]> = [
-    [28, 66, 0],
-    [82, 54, 3],
-    [148, 60, 6],
-    [214, 72, 9],
-    [194, 128, 12],
-    [72, 134, 5],
-  ];
-  for (const [mx, my, phase] of motes) {
-    const t = tick + phase;
-    const dx = Math.round(Math.sin(t * 0.22) * 5);
-    const dy = Math.round(Math.cos(t * 0.19) * 3);
-    if (glowing) {
-      ctx.globalAlpha = t % 10 < 6 ? 0.9 : 0.35;
-      rect(ctx, mx + dx, my + dy, 2, 2, p.accentGold);
-      ctx.globalAlpha = 1;
-    } else {
-      ctx.globalAlpha = 0.85;
-      rect(ctx, mx + dx, my + dy, 2, 1, phase % 2 === 0 ? p.flowerA : p.flowerB);
-      ctx.globalAlpha = 1;
+  const isNight = timeOfDay === VillageTimeOfDay.Starlight || timeOfDay === VillageTimeOfDay.Dusk;
+  const color = isNight ? p.accentGold : p.wallBase;
+  for (let i = 0; i < AMBIENT_SEEDS.length; i += 1) {
+    const s = AMBIENT_SEEDS[i];
+    const cycle = (tick + s.phase) % 24;
+    const ox = cycle < 12 ? Math.floor((cycle / 12) * s.dx) : Math.floor(((24 - cycle) / 12) * s.dx);
+    const oy = ((tick + s.phase * 2) % 16) < 8 ? Math.floor(((tick + s.phase) % 8) / 3) : -Math.floor(((tick + s.phase) % 8) / 4);
+    const blink = isNight ? (cycle % 10 < 7 ? 0.9 : 0.25) : 0.5;
+    rect(ctx, s.x + ox, s.y + oy, 1, 1, color, blink);
+    if (isNight && cycle % 10 < 5) {
+      rect(ctx, s.x + ox - 1, s.y + oy, 3, 1, p.windowGlow, 0.22);
+      rect(ctx, s.x + ox, s.y + oy - 1, 1, 3, p.windowGlow, 0.22);
     }
   }
 }
 
-function drawHoverBrackets(ctx: PixelRenderSurface, landmark: VillageLandmark, tick: number, p: VillagePalette): void {
-  const pulse = tick % 6 < 3 ? 0 : 1;
-  const x = landmark.bounds.col * VILLAGE_TILE_SIZE - pulse;
-  const y = landmark.bounds.row * VILLAGE_TILE_SIZE - pulse;
-  const w = landmark.bounds.w * VILLAGE_TILE_SIZE + pulse * 2;
-  const h = landmark.bounds.h * VILLAGE_TILE_SIZE + pulse * 2;
-  const c = p.accentGold;
-  const arm = 5;
+/** Bobbing pixel `!` alert beacon above Guild Board (col 5..7, row 1) when approvals wait. */
+function drawGuildAlertBeacon(ctx: PixelRenderSurface, pendingApprovals: number, tick: number, p: VillagePalette): void {
+  if (pendingApprovals <= 0) {
+    return;
+  }
+  const bx = 94;
+  const by = 10 + (tick % 8 < 4 ? -1 : 0);
+  rect(ctx, bx, by, 7, 9, p.outline, 0.95);
+  rect(ctx, bx + 1, by + 1, 5, 7, p.roofForgeHi, 1);
+  rect(ctx, bx + 3, by + 2, 1, 3, p.accentGold, 1);
+  rect(ctx, bx + 3, by + 6, 1, 1, p.accentGold, 1);
+}
 
-  // Crisp corner L-brackets clamped inside canvas bounds.
-  const x0 = Math.max(0, x);
-  const y0 = Math.max(0, y);
-  const x1 = Math.min(VILLAGE_WIDTH - 1, x + w - 1);
-  const y1 = Math.min(VILLAGE_HEIGHT - 1, y + h - 1);
+/** Crisp GBA 4-corner gold reticle framing the hovered landmark. */
+function drawHoverBrackets(ctx: PixelRenderSurface, lm: VillageLandmark, tick: number, p: VillagePalette): void {
+  const pulse = tick % 6 < 3 ? 0 : 1;
+  const x0 = Math.max(1, lm.bounds.col * VILLAGE_TILE_SIZE - pulse);
+  const y0 = Math.max(1, lm.bounds.row * VILLAGE_TILE_SIZE - pulse);
+  const x1 = Math.min(VILLAGE_WIDTH - 2, (lm.bounds.col + lm.bounds.w) * VILLAGE_TILE_SIZE - 1 + pulse);
+  const y1 = Math.min(VILLAGE_HEIGHT - 2, (lm.bounds.row + lm.bounds.h) * VILLAGE_TILE_SIZE - 1 + pulse);
+  const arm = 5;
+  const c = p.accentGold;
+  const o = p.outline;
+
+  // Outer shadow contrast stroke then crisp gold bracket.
+  rect(ctx, x0 - 1, y0 - 1, arm + 2, 3, o, 0.7);
+  rect(ctx, x0 - 1, y0 - 1, 3, arm + 2, o, 0.7);
+  rect(ctx, x1 - arm, y0 - 1, arm + 2, 3, o, 0.7);
+  rect(ctx, x1 - 1, y0 - 1, 3, arm + 2, o, 0.7);
+  rect(ctx, x0 - 1, y1 - 1, arm + 2, 3, o, 0.7);
+  rect(ctx, x0 - 1, y1 - arm, 3, arm + 2, o, 0.7);
+  rect(ctx, x1 - arm, y1 - 1, arm + 2, 3, o, 0.7);
+  rect(ctx, x1 - 1, y1 - arm, 3, arm + 2, o, 0.7);
 
   rect(ctx, x0, y0, arm, 2, c);
   rect(ctx, x0, y0, 2, arm, c);
@@ -583,15 +231,22 @@ function drawHoverBrackets(ctx: PixelRenderSurface, landmark: VillageLandmark, t
   rect(ctx, x1 - 1, y1 - arm + 1, 2, arm, c);
 }
 
-function emoteForState(state: CompanionState, pendingApprovals: number): VillageEmote {
+function emoteForState(
+  state: CompanionState,
+  pendingApprovals: number,
+  activityKind: VillageActivityKind,
+): VillageEmote {
   if (state === CompanionState.Alert || pendingApprovals > 0) {
     return VillageEmote.Alert;
   }
+  if (activityKind === VillageActivityKind.ToolForge) {
+    return VillageEmote.Think;
+  }
+  if (activityKind === VillageActivityKind.MemoryArchive || state === CompanionState.Thinking) {
+    return VillageEmote.Think;
+  }
   if (state === CompanionState.Listening) {
     return VillageEmote.Listen;
-  }
-  if (state === CompanionState.Thinking) {
-    return VillageEmote.Think;
   }
   if (state === CompanionState.Speaking) {
     return VillageEmote.Speak;
@@ -600,106 +255,39 @@ function emoteForState(state: CompanionState, pendingApprovals: number): Village
 }
 
 export function renderVillageFrame(ctx: PixelRenderSurface, params: RenderVillageParams): void {
-  const { palette, timeOfDay, agent, companionState, tick, hoveredLandmark, pendingApprovals, rms } = params;
+  const {
+    palette,
+    timeOfDay,
+    agent,
+    companionState,
+    activityKind = VillageActivityKind.None,
+    tick,
+    hoveredLandmark,
+    pendingApprovals,
+    rms,
+  } = params;
+
   ctx.imageSmoothingEnabled = false;
   ctx.globalAlpha = 1;
   ctx.clearRect(0, 0, VILLAGE_WIDTH, VILLAGE_HEIGHT);
 
-  // Layer 1: Ground tiles (grass, paths, cobble plaza, water, bridge).
-  for (let row = 0; row < VILLAGE_ROWS; row += 1) {
-    for (let col = 0; col < VILLAGE_COLS; col += 1) {
-      const tile = getTileAt(col, row) ?? VillageTileKind.Grass;
-      const tx = col * VILLAGE_TILE_SIZE;
-      const ty = row * VILLAGE_TILE_SIZE;
-      switch (tile) {
-        case VillageTileKind.Path:
-          drawPathTile(ctx, tx, ty, col, row, palette);
-          break;
-        case VillageTileKind.Cobble:
-          drawCobbleTile(ctx, tx, ty, col, row, palette);
-          break;
-        case VillageTileKind.Water:
-          drawWaterTile(ctx, tx, ty, col, row, tick, palette);
-          break;
-        case VillageTileKind.Bridge:
-          drawBridgeTile(ctx, tx, ty, palette);
-          break;
-        default:
-          drawGrassTile(
-            ctx,
-            tx,
-            ty,
-            col,
-            row,
-            tile === VillageTileKind.GrassLush || tile === VillageTileKind.GrassFlower
-              ? tile
-              : VillageTileKind.Grass,
-            palette,
-          );
-          break;
-      }
-    }
-  }
+  drawMoodWash(ctx, timeOfDay);
+  drawStreamRipples(ctx, tick, palette);
+  drawFountainEffects(ctx, tick, palette, companionState);
+  drawCampfireEffects(ctx, tick, palette, timeOfDay);
+  drawForgeSmoke(ctx, tick, palette, activityKind === VillageActivityKind.ToolForge);
+  drawGuildAlertBeacon(ctx, pendingApprovals, tick, palette);
 
-  // Layer 2: Upper buildings, Guild Board, and trees above Seraph's feet.
-  drawArcaneLibrary(ctx, palette, tick);
-  drawGuildBoard(ctx, palette, pendingApprovals, tick);
-  drawForgeArmory(ctx, palette, tick);
+  const lift =
+    (companionState === CompanionState.Listening || companionState === CompanionState.Speaking) && rms > 0.25
+      ? -1
+      : 0;
+  drawSeraphSprite(ctx, agent.pxX, agent.pxY + lift, agent.facing, agent.moving, agent.walkPhase, palette);
+  const emote = emoteForState(companionState, pendingApprovals, activityKind);
+  drawEmoteSprite(ctx, emote, agent.pxX, agent.pxY + lift, tick, palette);
 
-  for (let row = 0; row < VILLAGE_ROWS; row += 1) {
-    for (let col = 0; col < VILLAGE_COLS; col += 1) {
-      const tile = getTileAt(col, row);
-      const tx = col * VILLAGE_TILE_SIZE;
-      const ty = row * VILLAGE_TILE_SIZE;
-      if (tile === VillageTileKind.Fence) {
-        drawFenceTile(ctx, tx, ty, palette);
-      } else if (tile === VillageTileKind.Tree && row < 6) {
-        drawTreeTile(ctx, tx, ty, palette);
-      } else if (tile === VillageTileKind.Pine && row < 6) {
-        drawPineTile(ctx, tx, ty, palette);
-      }
-    }
-  }
+  drawAmbientParticles(ctx, timeOfDay, tick, palette);
 
-  // Layer 3: Depth-sorted mid-ground objects (fountain, hearth, Seraph).
-  const seraphFeetY = agent.pxY + 14;
-  const drawables: Array<{ sortY: number; draw: () => void }> = [
-    { sortY: 94, draw: () => drawSanctumFountain(ctx, palette, tick) },
-    { sortY: 138, draw: () => drawCampfireHearth(ctx, palette, tick) },
-    {
-      sortY: seraphFeetY,
-      draw: () => {
-        const lift =
-          (companionState === CompanionState.Listening || companionState === CompanionState.Speaking) && rms > 0.25
-            ? -1
-            : 0;
-        drawSeraphSprite(ctx, agent.pxX, agent.pxY + lift, agent.facing, agent.moving, agent.walkPhase, palette);
-        const emote = emoteForState(companionState, pendingApprovals);
-        drawEmoteSprite(ctx, emote, agent.pxX, agent.pxY + lift, tick, palette);
-      },
-    },
-  ];
-  drawables.sort((a, b) => a.sortY - b.sortY);
-  for (const item of drawables) {
-    item.draw();
-  }
-
-  // Layer 4: Foreground framing trees along bottom edge.
-  for (let row = 6; row < VILLAGE_ROWS; row += 1) {
-    for (let col = 0; col < VILLAGE_COLS; col += 1) {
-      const tile = getTileAt(col, row);
-      const tx = col * VILLAGE_TILE_SIZE;
-      const ty = row * VILLAGE_TILE_SIZE;
-      if (tile === VillageTileKind.Tree) {
-        drawTreeTile(ctx, tx, ty, palette);
-      } else if (tile === VillageTileKind.Pine) {
-        drawPineTile(ctx, tx, ty, palette);
-      }
-    }
-  }
-
-  // Layer 5: Warm lanterns, fireflies / petals, and landmark hover brackets.
-  drawLanternsAndFireflies(ctx, timeOfDay, tick, palette);
   if (hoveredLandmark !== null) {
     drawHoverBrackets(ctx, getLandmarkById(hoveredLandmark), tick, palette);
   }
@@ -710,6 +298,8 @@ export function getVillageCaption(
   hoveredLandmark: VillageLandmarkId | null,
   companionState: CompanionState,
   pendingApprovals: number,
+  activityKind: VillageActivityKind = VillageActivityKind.None,
+  manualStrolling = false,
 ): string {
   if (hoveredLandmark !== null) {
     const lm = getLandmarkById(hoveredLandmark);
@@ -719,6 +309,12 @@ export function getVillageCaption(
   if (pendingApprovals > 0 || companionState === CompanionState.Alert) {
     return `${pendingApprovals > 0 ? `${pendingApprovals} pending` : "Needs you"} · ${target.label}`;
   }
+  if (activityKind === VillageActivityKind.ToolForge) {
+    return "Forging · Forge & Armory";
+  }
+  if (activityKind === VillageActivityKind.MemoryArchive) {
+    return "Searching · Arcane Library";
+  }
   if (companionState === CompanionState.Thinking) {
     return `Thinking · ${target.label}`;
   }
@@ -727,6 +323,12 @@ export function getVillageCaption(
   }
   if (companionState === CompanionState.Speaking) {
     return "Speaking · Sanctum";
+  }
+  if (activityKind === VillageActivityKind.CoachHearth) {
+    return "Check-in ready · Coach Hearth";
+  }
+  if (manualStrolling && agent.moving) {
+    return "Strolling across the glade";
   }
   return agent.moving ? `Strolling → ${target.label}` : `Resting · ${target.label}`;
 }

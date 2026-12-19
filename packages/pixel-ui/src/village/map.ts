@@ -10,31 +10,27 @@ import {
 
 const G = VillageTileKind.Grass;
 const GF = VillageTileKind.GrassFlower;
-const GL = VillageTileKind.GrassLush;
 const P = VillageTileKind.Path;
 const C = VillageTileKind.Cobble;
 const W = VillageTileKind.Water;
 const BR = VillageTileKind.Bridge;
 const T = VillageTileKind.Tree;
-const PN = VillageTileKind.Pine;
-const F = VillageTileKind.Fence;
 const B = VillageTileKind.Building;
 const O = VillageTileKind.Fountain;
 const H = VillageTileKind.Hearth;
 
-/** Exact 16×10 GBA village tilemap (256×160 logical pixels). */
+/** Exact 16×9 Fantasy D GBA village tilemap (256×144 logical pixels, locked to 672×378 backdrop). */
 export const VILLAGE_MAP: ReadonlyArray<ReadonlyArray<VillageTileKind>> = [
   // 0   1   2   3   4   5   6   7   8   9  10  11  12  13  14  15
-  [T, B, B, B, B, F, T, F, PN, F, T, B, B, B, B, T], // 0
-  [T, B, B, B, B, GF, B, B, B, B, GF, B, B, B, B, T], // 1
-  [T, B, B, B, B, GL, B, B, B, B, GL, B, B, B, B, T], // 2
-  [PN, GL, P, P, GL, P, P, P, P, P, P, GL, P, P, GL, PN], // 3
-  [T, GF, P, GL, G, G, C, C, C, C, G, G, P, GF, G, T], // 4
-  [T, G, P, G, G, C, C, O, O, C, C, G, P, GL, G, T], // 5
-  [PN, G, P, P, P, P, C, C, C, C, P, P, P, GF, G, T], // 6
-  [T, GF, H, H, P, P, GF, G, G, GF, W, W, BR, W, W, W], // 7
-  [T, GL, H, H, P, GF, G, G, GF, G, W, GF, P, G, GL, T], // 8
-  [T, PN, G, F, F, G, PN, T, G, W, W, G, GF, PN, T, T], // 9
+  [T, T, T, T, T, T, T, T, T, T, T, T, T, T, T, T], // 0
+  [T, T, B, B, B, B, B, P, P, T, T, B, B, B, T, T], // 1
+  [T, GF, B, B, B, B, B, P, P, GF, GF, B, B, B, G, T], // 2
+  [T, GF, B, B, B, GF, C, C, C, C, G, B, B, B, G, T], // 3
+  [T, P, P, P, P, P, C, O, O, C, P, P, P, G, G, T], // 4
+  [T, G, G, G, G, G, C, O, O, C, G, G, P, GF, GF, T], // 5
+  [T, G, G, H, H, GF, GF, C, C, G, G, G, P, G, G, T], // 6
+  [T, T, G, H, H, G, G, P, P, G, W, W, BR, W, W, W], // 7
+  [T, T, T, T, T, T, T, P, P, G, W, G, P, GF, T, T], // 8
 ];
 
 const WALKABLE_TILES = new Set<VillageTileKind>([
@@ -70,31 +66,31 @@ export const VILLAGE_LANDMARKS: ReadonlyArray<VillageLandmark> = [
     id: VillageLandmarkId.ArcaneLibrary,
     label: "Arcane Library",
     hint: "Open Memory",
-    bounds: { col: 1, row: 0, w: 4, h: 3 },
-    approach: { col: 2, row: 3 },
+    bounds: { col: 1.8, row: 0.6, w: 2.9, h: 3.1 },
+    approach: { col: 2, row: 4 },
     targetView: RpgView.Codex,
   },
   {
     id: VillageLandmarkId.GuildBoard,
     label: "Guild Board",
     hint: "Open Quest Log",
-    bounds: { col: 6, row: 1, w: 4, h: 2 },
-    approach: { col: 7, row: 3 },
+    bounds: { col: 5.3, row: 1.0, w: 1.9, h: 1.8 },
+    approach: { col: 6, row: 3 },
     targetView: RpgView.QuestLog,
   },
   {
     id: VillageLandmarkId.ForgeArmory,
     label: "Forge & Armory",
     hint: "Open Armory",
-    bounds: { col: 11, row: 0, w: 4, h: 3 },
-    approach: { col: 12, row: 3 },
+    bounds: { col: 10.6, row: 0.4, w: 3.5, h: 3.3 },
+    approach: { col: 11, row: 4 },
     targetView: RpgView.Armory,
   },
   {
     id: VillageLandmarkId.SanctumFountain,
     label: "Sanctum Fountain",
     hint: "Talk to Seraph",
-    bounds: { col: 7, row: 5, w: 2, h: 1 },
+    bounds: { col: 7.0, row: 3.6, w: 2.0, h: 1.8 },
     approach: { col: 6, row: 5 },
     targetView: RpgView.Sanctum,
   },
@@ -102,8 +98,8 @@ export const VILLAGE_LANDMARKS: ReadonlyArray<VillageLandmark> = [
     id: VillageLandmarkId.CampfireHearth,
     label: "Coach Hearth",
     hint: "Check-Ins & Rhythm",
-    bounds: { col: 2, row: 7, w: 2, h: 2 },
-    approach: { col: 4, row: 7 },
+    bounds: { col: 3.0, row: 5.8, w: 2.0, h: 1.8 },
+    approach: { col: 5, row: 6 },
     targetView: RpgView.QuestLog,
   },
 ];

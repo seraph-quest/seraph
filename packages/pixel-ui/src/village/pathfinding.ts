@@ -3,6 +3,7 @@ import { getLandmarkById, isTileWalkable, samePoint, VILLAGE_LANDMARKS } from ".
 import {
   VILLAGE_COLS,
   VILLAGE_TILE_SIZE,
+  VillageActivityKind,
   VillageFacing,
   VillageLandmarkId,
   type VillageAgentState,
@@ -74,18 +75,41 @@ export function findTilePath(start: VillagePoint, goal: VillagePoint): VillagePo
   return [];
 }
 
+export function findNearestWalkableTile(col: number, row: number): VillagePoint | null {
+  const c = Math.floor(col);
+  const r = Math.floor(row);
+  if (isTileWalkable(c, r)) {
+    return { col: c, row: r };
+  }
+  for (const d of DIRS) {
+    const nc = c + d.col;
+    const nr = r + d.row;
+    if (isTileWalkable(nc, nr)) {
+      return { col: nc, row: nr };
+    }
+  }
+  return null;
+}
+
 export function preferredLandmarkForState(
   state: CompanionState,
   pendingApprovals: number,
+  activityKind: VillageActivityKind = VillageActivityKind.None,
 ): VillageLandmarkId | null {
   if (state === CompanionState.Alert || pendingApprovals > 0) {
     return VillageLandmarkId.GuildBoard;
   }
-  if (state === CompanionState.Thinking) {
+  if (activityKind === VillageActivityKind.ToolForge) {
+    return VillageLandmarkId.ForgeArmory;
+  }
+  if (activityKind === VillageActivityKind.MemoryArchive || state === CompanionState.Thinking) {
     return VillageLandmarkId.ArcaneLibrary;
   }
   if (state === CompanionState.Listening || state === CompanionState.Speaking) {
     return VillageLandmarkId.SanctumFountain;
+  }
+  if (activityKind === VillageActivityKind.CoachHearth) {
+    return VillageLandmarkId.CampfireHearth;
   }
   return null;
 }
@@ -132,6 +156,8 @@ export function stepVillageAgent(
   agent: VillageAgentState,
   state: CompanionState,
   pendingApprovals = 0,
+  activityKind: VillageActivityKind = VillageActivityKind.None,
+  strollGoal: VillagePoint | null = null,
 ): VillageAgentState {
   let tile = agent.tile;
   let pxX = agent.pxX;
@@ -143,7 +169,7 @@ export function stepVillageAgent(
   let walkPhase = agent.walkPhase;
   let seed = agent.seed;
 
-  const preferred = preferredLandmarkForState(state, pendingApprovals);
+  const preferred = preferredLandmarkForState(state, pendingApprovals, activityKind);
   if (preferred !== null && preferred !== targetLandmark) {
     targetLandmark = preferred;
     const goal = getLandmarkById(preferred).approach;
@@ -155,6 +181,24 @@ export function stepVillageAgent(
       path = [goal];
     }
     dwellTicks = MIN_DWELL_TICKS;
+  } else if (
+    preferred === null
+    && strollGoal !== null
+    && isTileWalkable(strollGoal.col, strollGoal.row)
+  ) {
+    const atStroll =
+      samePoint(tile, strollGoal)
+      && pxX === strollGoal.col * VILLAGE_TILE_SIZE
+      && pxY === strollGoal.row * VILLAGE_TILE_SIZE;
+    const alreadyHeadingToStroll =
+      path.length > 0 && samePoint(path[path.length - 1], strollGoal);
+    if (!atStroll && !alreadyHeadingToStroll) {
+      const candidatePath = findTilePath(tile, strollGoal);
+      if (candidatePath.length > 0) {
+        path = candidatePath;
+        dwellTicks = 40;
+      }
+    }
   }
 
   // Advance pixel movement toward next path tile.
@@ -206,9 +250,13 @@ export function stepVillageAgent(
       facing =
         preferred === VillageLandmarkId.SanctumFountain
           ? VillageFacing.Down
-          : preferred === VillageLandmarkId.ArcaneLibrary || preferred === VillageLandmarkId.GuildBoard
+          : preferred === VillageLandmarkId.ArcaneLibrary
+              || preferred === VillageLandmarkId.GuildBoard
+              || preferred === VillageLandmarkId.ForgeArmory
             ? VillageFacing.Up
-            : VillageFacing.Down;
+            : preferred === VillageLandmarkId.CampfireHearth
+              ? VillageFacing.Left
+              : VillageFacing.Down;
       return {
         tile,
         pxX,
@@ -231,7 +279,9 @@ export function stepVillageAgent(
       targetLandmark === VillageLandmarkId.GuildBoard ||
       targetLandmark === VillageLandmarkId.ForgeArmory
         ? VillageFacing.Up
-        : VillageFacing.Down;
+        : targetLandmark === VillageLandmarkId.CampfireHearth
+          ? VillageFacing.Left
+          : VillageFacing.Down;
   } else {
     const nextChoice = chooseNextIdleLandmark(targetLandmark, seed);
     seed = nextPrng(nextChoice.nextSeed);

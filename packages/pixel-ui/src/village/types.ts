@@ -2,9 +2,21 @@ import type { RpgView } from "../types";
 
 export const VILLAGE_TILE_SIZE = 16;
 export const VILLAGE_COLS = 16;
-export const VILLAGE_ROWS = 10;
+export const VILLAGE_ROWS = 9;
 export const VILLAGE_WIDTH = VILLAGE_COLS * VILLAGE_TILE_SIZE; // 256
-export const VILLAGE_HEIGHT = VILLAGE_ROWS * VILLAGE_TILE_SIZE; // 160
+export const VILLAGE_HEIGHT = VILLAGE_ROWS * VILLAGE_TILE_SIZE; // 144
+
+export enum VillageCanvasVariant {
+  Fullscreen = "fullscreen",
+  Compact = "compact",
+}
+
+export enum VillageActivityKind {
+  None = "none",
+  ToolForge = "tool_forge",
+  MemoryArchive = "memory_archive",
+  CoachHearth = "coach_hearth",
+}
 
 export enum VillageTimeOfDay {
   Dawn = "dawn",
@@ -120,6 +132,7 @@ export interface VillagePalette {
   robeDark: string;
   robeMid: string;
   robeLight: string;
+  eyeGlow: string;
   colors: ReadonlyArray<string>;
 }
 

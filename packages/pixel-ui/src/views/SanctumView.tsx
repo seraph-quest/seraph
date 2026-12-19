@@ -3,12 +3,12 @@ import { isMobilePairingActive, type ChatSnapshot, type SeraphHostBridge } from 
 import {
   BadgeTone,
   ButtonVariant,
+  CockpitOverlayMode,
   CompanionState,
   FrameVariant,
   MessageKind,
   PixelIconName,
   SettingsSection,
-  RpgView,
   type CapturePreview,
   type OfflineVoiceDraft,
   type PendingApprovalItem,
@@ -28,14 +28,18 @@ import {
   PixelIcon,
   PixelMarkdown,
   PixelRmsMeter,
+  stripInlineMarkdown,
 } from "../components/primitives";
-import { SeraphVillageCanvas, VillageLandmarkId } from "../village";
 
 export interface SanctumViewProps {
   bridge: SeraphHostBridge;
   snapshot: ChatSnapshot;
+  overlayMode?: CockpitOverlayMode;
+  focusComposerToken?: number;
+  onFocusComposerConsumed?: () => void;
+  onRequestOverlayMode?: (mode: CockpitOverlayMode) => void;
+  onPendingApprovalsChange?: (count: number) => void;
   onOpenArmory?: () => void;
-  onNavigateView?: (view: RpgView) => void;
   prefillDraft?: string | null;
   onPrefillConsumed?: () => void;
 }
@@ -123,8 +127,12 @@ const VOICE_LANGUAGE_OPTIONS: ReadonlyArray<{ value: string; label: string }> = 
 export function SanctumView({
   bridge,
   snapshot,
+  overlayMode = CockpitOverlayMode.Companion,
+  focusComposerToken = 0,
+  onFocusComposerConsumed,
+  onRequestOverlayMode,
+  onPendingApprovalsChange,
   onOpenArmory,
-  onNavigateView,
   prefillDraft = null,
   onPrefillConsumed,
 }: SanctumViewProps) {
@@ -349,6 +357,17 @@ export function SanctumView({
   }, [loadApprovals, snapshot.messages.length]);
 
   useEffect(() => {
+    onPendingApprovalsChange?.(approvals.length);
+  }, [approvals.length, onPendingApprovalsChange]);
+
+  useEffect(() => {
+    if (focusComposerToken > 0) {
+      composerInputRef.current?.focus();
+      onFocusComposerConsumed?.();
+    }
+  }, [focusComposerToken, onFocusComposerConsumed]);
+
+  useEffect(() => {
     if (prefillDraft) {
       setDraft(prefillDraft);
       onPrefillConsumed?.();
@@ -569,247 +588,227 @@ export function SanctumView({
     && Boolean(bridge.desktopLogin)
     && /sign in|401|403/i.test(snapshot.runtimeStatus.label);
 
-  return (
-    <div className="px-sanctum-grid" data-testid="sanctum-view">
-      <aside className="px-sidebar-stack">
-        <PixelFrame variant={FrameVariant.Gold} className="px-companion-plaque">
-          <SeraphVillageCanvas
-            state={effectiveCompanionState}
-            theme={snapshot.theme}
-            rms={snapshot.voiceRms}
-            pendingApprovals={approvals.length}
-            onSelectLandmark={(landmark) => {
-              if (landmark.id === VillageLandmarkId.SanctumFountain) {
-                composerInputRef.current?.focus();
-                return;
-              }
-              if (landmark.targetView === RpgView.Armory && !onNavigateView) {
-                onOpenArmory?.();
-                return;
-              }
-              onNavigateView?.(landmark.targetView);
-            }}
-          />
-          <div className="px-title">Seraph</div>
-          <div className="px-row-gap">
-            {effectiveCompanionState === CompanionState.Alert ? (
-              <button
-                type="button"
-                className="px-badge-btn"
-                title={snapshot.voiceError || "Inspect what needs attention"}
-                onClick={() => {
-                  if (!snapshot.runtimeStatus.ready && onOpenArmory && !snapshot.voiceError) {
-                    onOpenArmory();
-                    return;
-                  }
-                  errorBoxRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
-                }}
-              >
-                <PixelBadge tone={stateBadgeTone(effectiveCompanionState)}>
-                  {COMPANION_STATE_LABELS[effectiveCompanionState]}
-                </PixelBadge>
-              </button>
-            ) : (
-              <PixelBadge tone={stateBadgeTone(effectiveCompanionState)}>
-                {COMPANION_STATE_LABELS[effectiveCompanionState]}
-              </PixelBadge>
-            )}
-            {isVoiceActive ? <PixelRmsMeter rms={snapshot.voiceRms} active /> : null}
+  const statusBadgeEl = (
+    <div className="px-row-gap">
+      {effectiveCompanionState === CompanionState.Alert ? (
+        <button
+          type="button"
+          className="px-badge-btn"
+          title={snapshot.voiceError || "Inspect what needs attention"}
+          onClick={() => {
+            if (!snapshot.runtimeStatus.ready && onOpenArmory && !snapshot.voiceError) {
+              onOpenArmory();
+              return;
+            }
+            errorBoxRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+          }}
+        >
+          <PixelBadge tone={stateBadgeTone(effectiveCompanionState)}>
+            {COMPANION_STATE_LABELS[effectiveCompanionState]}
+          </PixelBadge>
+        </button>
+      ) : (
+        <PixelBadge tone={stateBadgeTone(effectiveCompanionState)}>
+          {COMPANION_STATE_LABELS[effectiveCompanionState]}
+        </PixelBadge>
+      )}
+      {isVoiceActive ? <PixelRmsMeter rms={snapshot.voiceRms} active /> : null}
+    </div>
+  );
+
+  const sessionSelectEl = (
+    <div className="px-session-inline">
+      <label className="px-label" htmlFor="px-session-select">
+        Active Thread
+      </label>
+      <div className="px-session-inline-row">
+        <select
+          id="px-session-select"
+          className="px-select px-select--compact"
+          value={snapshot.sessionId ?? ""}
+          onChange={(e) => {
+            if (e.target.value) {
+              void bridge.selectSession(e.target.value);
+            }
+          }}
+        >
+          <option value="">Current / New Session</option>
+          {snapshot.sessions.map((session) => (
+            <option key={session.id} value={session.id}>
+              {session.title || "Untitled Session"}
+            </option>
+          ))}
+        </select>
+        <PixelButton
+          variant={ButtonVariant.Secondary}
+          onClick={() => bridge.newSession()}
+        >
+          <PixelIcon name={PixelIconName.Plus} />
+          <span>New</span>
+        </PixelButton>
+      </div>
+    </div>
+  );
+
+  const alertsEl = (
+    <>
+      {showSignInCard ? (
+        <form
+          onSubmit={(e) => void handleInlineSignIn(e)}
+          className="px-list-item px-alert-surface"
+          data-testid="sanctum-inline-login"
+          style={{ width: "100%", boxSizing: "border-box", textAlign: "left" }}
+        >
+          <div className="px-muted">
+            Sign in with your Seraph host Operator Password to unlock chat &amp; voice.
           </div>
-          {snapshot.runtimeStatus.detail ? (
-            <div className="px-muted">{snapshot.runtimeStatus.detail}</div>
+          {inlineAuthMessage ? (
+            <div className="px-muted" style={{ color: "var(--px-bad)" }}>{inlineAuthMessage}</div>
           ) : null}
-          {showSignInCard ? (
-            <form
-              onSubmit={(e) => void handleInlineSignIn(e)}
-              className="px-list-item"
-              data-testid="sanctum-inline-login"
-              style={{ width: "100%", boxSizing: "border-box", textAlign: "left" }}
+          <div className="px-composer-row">
+            <input
+              type="password"
+              className="px-input"
+              aria-label="Sanctum Operator Password"
+              placeholder="Operator password..."
+              value={inlinePassword}
+              onChange={(e) => setInlinePassword(e.target.value)}
+            />
+            <PixelButton
+              type="submit"
+              variant={ButtonVariant.Primary}
+              disabled={!inlinePassword || inlineAuthBusy}
             >
-              <div className="px-muted">
-                Sign in with your Seraph host Operator Password to unlock chat &amp; voice.
-              </div>
-              {inlineAuthMessage ? (
-                <div className="px-muted" style={{ color: "var(--px-bad)" }}>{inlineAuthMessage}</div>
-              ) : null}
-              <div className="px-composer-row">
-                <input
-                  type="password"
-                  className="px-input"
-                  aria-label="Sanctum Operator Password"
-                  placeholder="Operator password..."
-                  value={inlinePassword}
-                  onChange={(e) => setInlinePassword(e.target.value)}
-                />
-                <PixelButton
-                  type="submit"
-                  variant={ButtonVariant.Primary}
-                  disabled={!inlinePassword || inlineAuthBusy}
-                >
-                  <span>{inlineAuthBusy ? "Signing In..." : "Sign In"}</span>
-                </PixelButton>
-              </div>
-              {onOpenArmory ? (
-                <div className="px-row-gap">
-                  <PixelButton variant={ButtonVariant.Ghost} onClick={onOpenArmory}>
-                    <span>Open Armory</span>
-                  </PixelButton>
-                </div>
-              ) : null}
-            </form>
-          ) : !snapshot.connected || !snapshot.runtimeStatus.ready ? (
+              <span>{inlineAuthBusy ? "Signing In..." : "Sign In"}</span>
+            </PixelButton>
+          </div>
+          {onOpenArmory ? (
             <div className="px-row-gap">
-              <PixelButton
-                variant={ButtonVariant.Secondary}
-                disabled={retryingConnection}
-                onClick={() => void handleRetryConnection()}
-              >
-                <PixelIcon name={PixelIconName.Refresh} />
-                <span>{retryingConnection ? "Checking..." : "Retry Connection"}</span>
+              <PixelButton variant={ButtonVariant.Ghost} onClick={onOpenArmory}>
+                <span>Open Armory</span>
               </PixelButton>
-              {onOpenArmory ? (
-                <PixelButton variant={ButtonVariant.Ghost} onClick={onOpenArmory}>
-                  <span>Open Armory</span>
-                </PixelButton>
-              ) : null}
             </div>
           ) : null}
-          {snapshot.voiceError ? (
-            <div
-              ref={(el) => { errorBoxRef.current = el; }}
-              className="px-list-item"
-              data-testid="sanctum-voice-error"
-              role="alert"
-              style={{ borderColor: "var(--px-bad)", width: "100%", boxSizing: "border-box", textAlign: "left" }}
-            >
-              <div className="px-row-between">
-                <strong style={{ color: "var(--px-bad)" }}>Needs Attention</strong>
+        </form>
+      ) : !snapshot.connected || !snapshot.runtimeStatus.ready ? (
+        <div className="px-row-gap">
+          <PixelButton
+            variant={ButtonVariant.Secondary}
+            disabled={retryingConnection}
+            onClick={() => void handleRetryConnection()}
+          >
+            <PixelIcon name={PixelIconName.Refresh} />
+            <span>{retryingConnection ? "Checking..." : "Retry Connection"}</span>
+          </PixelButton>
+          {onOpenArmory ? (
+            <PixelButton variant={ButtonVariant.Ghost} onClick={onOpenArmory}>
+              <span>Open Armory</span>
+            </PixelButton>
+          ) : null}
+        </div>
+      ) : null}
+      {snapshot.voiceError ? (
+        <div
+          ref={(el) => { errorBoxRef.current = el; }}
+          className="px-list-item px-alert-surface"
+          data-testid="sanctum-voice-error"
+          role="alert"
+          style={{ borderColor: "var(--px-bad)", width: "100%", boxSizing: "border-box", textAlign: "left" }}
+        >
+          <div className="px-row-between">
+            <strong style={{ color: "var(--px-bad)" }}>Needs Attention</strong>
+            <div className="px-row-gap">
+              {!isNonRetryableVoiceError(snapshot.voiceError) ? (
+                <PixelButton
+                  variant={ButtonVariant.Primary}
+                  onClick={() => {
+                    bridge.clearVoiceError?.();
+                    void bridge.startVoiceInput();
+                  }}
+                >
+                  <span>Try Again</span>
+                </PixelButton>
+              ) : null}
+              <PixelButton
+                variant={ButtonVariant.Ghost}
+                onClick={() => {
+                  if (bridge.clearVoiceError) bridge.clearVoiceError();
+                  else void bridge.bargeIn();
+                }}
+              >
+                <span>Dismiss</span>
+              </PixelButton>
+            </div>
+          </div>
+          <div className="px-muted">{snapshot.voiceError}</div>
+        </div>
+      ) : null}
+      {approvals.length > 0 ? (
+        <PixelFrame variant={FrameVariant.Alert} className="px-card" data-testid="pending-approvals-bar">
+          <div className="px-row-between">
+            <span className="px-label">Pending Approvals ({approvals.length})</span>
+            <PixelButton variant={ButtonVariant.Ghost} onClick={() => void loadApprovals()}>
+              <PixelIcon name={PixelIconName.Refresh} />
+              <span>Refresh</span>
+            </PixelButton>
+          </div>
+          {approvalError ? <div className="px-muted">{approvalError}</div> : null}
+          <ul className="px-list">
+            {approvals.map((item) => (
+              <li key={item.id} className="px-list-item">
+                <div className="px-row-between">
+                  <strong>{item.tool_name}</strong>
+                  <PixelBadge tone={BadgeTone.NeedsYou}>{item.risk_level}</PixelBadge>
+                </div>
+                {item.summary ? <div className="px-muted">{item.summary}</div> : null}
                 <div className="px-row-gap">
-                  {!isNonRetryableVoiceError(snapshot.voiceError) ? (
+                  {item.tool_name === "connector.send" || item.tool_name === "browser.forgejo-forms.v1" ? (
                     <PixelButton
                       variant={ButtonVariant.Primary}
                       onClick={() => {
-                        bridge.clearVoiceError?.();
-                        void bridge.startVoiceInput();
+                        const target =
+                          item.tool_name === "connector.send"
+                            ? SettingsSection.Connectors
+                            : SettingsSection.Forgejo;
+                        if (bridge.openSettings && !mobilePaired) {
+                          bridge.openSettings(target);
+                        } else {
+                          onOpenArmory?.();
+                        }
                       }}
                     >
-                      <span>Try Again</span>
+                      <PixelIcon name={PixelIconName.Settings} />
+                      <span>Review in Settings</span>
                     </PixelButton>
-                  ) : null}
+                  ) : (
+                    <PixelButton
+                      variant={ButtonVariant.Primary}
+                      disabled={approvalBusyId === item.id}
+                      onClick={() => void handleApprovalDecision(item.id, "approve")}
+                    >
+                      <PixelIcon name={PixelIconName.Check} />
+                      <span>Approve</span>
+                    </PixelButton>
+                  )}
                   <PixelButton
-                    variant={ButtonVariant.Ghost}
-                    onClick={() => {
-                      if (bridge.clearVoiceError) bridge.clearVoiceError();
-                      else void bridge.bargeIn();
-                    }}
+                    variant={ButtonVariant.Danger}
+                    disabled={approvalBusyId === item.id}
+                    onClick={() => void handleApprovalDecision(item.id, "deny")}
                   >
-                    <span>Dismiss</span>
+                    <PixelIcon name={PixelIconName.Close} />
+                    <span>Deny</span>
                   </PixelButton>
                 </div>
-              </div>
-              <div className="px-muted">{snapshot.voiceError}</div>
-            </div>
-          ) : null}
-        </PixelFrame>
-
-        <PixelFrame className="px-card">
-          <div className="px-row-between">
-            <span className="px-label">Sessions</span>
-            <PixelButton
-              variant={ButtonVariant.Secondary}
-              onClick={() => bridge.newSession()}
-            >
-              <PixelIcon name={PixelIconName.Plus} />
-              <span>New</span>
-            </PixelButton>
-          </div>
-          <label className="px-label" htmlFor="px-session-select">
-            Active Thread
-          </label>
-          <select
-            id="px-session-select"
-            className="px-select"
-            value={snapshot.sessionId ?? ""}
-            onChange={(e) => {
-              if (e.target.value) {
-                void bridge.selectSession(e.target.value);
-              }
-            }}
-          >
-            <option value="">Current / New Session</option>
-            {snapshot.sessions.map((session) => (
-              <option key={session.id} value={session.id}>
-                {session.title || "Untitled Session"}
-              </option>
+              </li>
             ))}
-          </select>
+          </ul>
         </PixelFrame>
-      </aside>
+      ) : null}
+    </>
+  );
 
-      <section className="px-chat-column">
-        {approvals.length > 0 ? (
-          <PixelFrame variant={FrameVariant.Alert} className="px-card" data-testid="pending-approvals-bar">
-            <div className="px-row-between">
-              <span className="px-label">Pending Approvals ({approvals.length})</span>
-              <PixelButton variant={ButtonVariant.Ghost} onClick={() => void loadApprovals()}>
-                <PixelIcon name={PixelIconName.Refresh} />
-                <span>Refresh</span>
-              </PixelButton>
-            </div>
-            {approvalError ? <div className="px-muted">{approvalError}</div> : null}
-            <ul className="px-list">
-              {approvals.map((item) => (
-                <li key={item.id} className="px-list-item">
-                  <div className="px-row-between">
-                    <strong>{item.tool_name}</strong>
-                    <PixelBadge tone={BadgeTone.NeedsYou}>{item.risk_level}</PixelBadge>
-                  </div>
-                  {item.summary ? <div className="px-muted">{item.summary}</div> : null}
-                  <div className="px-row-gap">
-                    {item.tool_name === "connector.send" || item.tool_name === "browser.forgejo-forms.v1" ? (
-                      <PixelButton
-                        variant={ButtonVariant.Primary}
-                        onClick={() => {
-                          const target =
-                            item.tool_name === "connector.send"
-                              ? SettingsSection.Connectors
-                              : SettingsSection.Forgejo;
-                          if (bridge.openSettings && !mobilePaired) {
-                            bridge.openSettings(target);
-                          } else {
-                            onOpenArmory?.();
-                          }
-                        }}
-                      >
-                        <PixelIcon name={PixelIconName.Settings} />
-                        <span>Review in Settings</span>
-                      </PixelButton>
-                    ) : (
-                      <PixelButton
-                        variant={ButtonVariant.Primary}
-                        disabled={approvalBusyId === item.id}
-                        onClick={() => void handleApprovalDecision(item.id, "approve")}
-                      >
-                        <PixelIcon name={PixelIconName.Check} />
-                        <span>Approve</span>
-                      </PixelButton>
-                    )}
-                    <PixelButton
-                      variant={ButtonVariant.Danger}
-                      disabled={approvalBusyId === item.id}
-                      onClick={() => void handleApprovalDecision(item.id, "deny")}
-                    >
-                      <PixelIcon name={PixelIconName.Close} />
-                      <span>Deny</span>
-                    </PixelButton>
-                  </div>
-                </li>
-              ))}
-            </ul>
-          </PixelFrame>
-        ) : null}
-
-        <PixelFrame variant={FrameVariant.Recessed} className="px-chat-stream" role="log" aria-live="polite">
+  const chatStreamEl = (
+    <PixelFrame variant={FrameVariant.Recessed} className="px-chat-stream" role="log" aria-live="polite">
           {snapshot.messages.length === 0 ? (
             <div className="px-muted">
               Seraph Sanctum ready — speak or write anytime. Your quests, check-ins, and tools flow together in one unified thread.
@@ -1026,7 +1025,10 @@ export function SanctumView({
             })
           )}
         </PixelFrame>
+  );
 
+  const attachmentsEl = (
+    <>
         {snapshot.ttsWarning ? (
           <div className="px-tts-banner" data-testid="sanctum-tts-warning" role="status">
             <span>{snapshot.ttsWarning}</span>
@@ -1280,6 +1282,123 @@ export function SanctumView({
             </>
           ) : null}
         </PixelFrame>
+    </>
+  );
+
+  const latestReply = (() => {
+    for (let i = snapshot.messages.length - 1; i >= 0; i -= 1) {
+      const m = snapshot.messages[i];
+      if (
+        m.kind === MessageKind.Agent
+        || m.kind === MessageKind.Proactive
+        || m.kind === MessageKind.Clarification
+        || m.kind === MessageKind.Error
+      ) {
+        return m;
+      }
+    }
+    return null;
+  })();
+
+  if (overlayMode === CockpitOverlayMode.Zen) {
+    const hasZenAlerts =
+      showSignInCard
+      || !snapshot.connected
+      || !snapshot.runtimeStatus.ready
+      || Boolean(snapshot.voiceError)
+      || approvals.length > 0;
+    const isErrorTeaser = !isVoiceActive && latestReply?.kind === MessageKind.Error;
+    return (
+      <div className="px-sanctum-zen" data-testid="sanctum-view" data-overlay-mode={overlayMode}>
+        <div className="px-zen-dock">
+          {hasZenAlerts ? (
+            <PixelFrame variant={FrameVariant.Gold} className="px-card px-zen-alerts">
+              {statusBadgeEl}
+              {alertsEl}
+            </PixelFrame>
+          ) : null}
+          {latestReply || isVoiceActive ? (
+            <PixelFrame
+              variant={isErrorTeaser ? FrameVariant.Alert : FrameVariant.Primary}
+              className="px-zen-teaser"
+            >
+              <div className="px-zen-teaser-body">
+                {!hasZenAlerts ? statusBadgeEl : null}
+                <span className="px-zen-teaser-text">
+                  {isVoiceActive
+                    ? snapshot.partialTranscript || COMPANION_STATE_LABELS[effectiveCompanionState]
+                    : stripInlineMarkdown(latestReply?.question || latestReply?.content || "").replace(/\s+/g, " ").trim()}
+                </span>
+              </div>
+              <div className="px-row-gap">
+                {isErrorTeaser && latestReply?.settingsSection && bridge.openSettings ? (
+                  <PixelButton
+                    variant={ButtonVariant.Secondary}
+                    onClick={() => bridge.openSettings?.(latestReply.settingsSection)}
+                  >
+                    <PixelIcon name={PixelIconName.Settings} />
+                    <span>Open Settings</span>
+                  </PixelButton>
+                ) : null}
+                {onRequestOverlayMode ? (
+                  <PixelButton
+                    variant={ButtonVariant.Ghost}
+                    onClick={() => onRequestOverlayMode(CockpitOverlayMode.Companion)}
+                  >
+                    <span>Open Chat</span>
+                  </PixelButton>
+                ) : null}
+              </div>
+            </PixelFrame>
+          ) : null}
+          {attachmentsEl}
+        </div>
+      </div>
+    );
+  }
+
+  if (overlayMode === CockpitOverlayMode.Companion) {
+    return (
+      <div className="px-sanctum-companion" data-testid="sanctum-view" data-overlay-mode={overlayMode}>
+        <section className="px-companion-dock" aria-label="Seraph Chat">
+          <PixelFrame variant={FrameVariant.Gold} className="px-companion-header">
+            <div className="px-row-between">
+              <div className="px-row-gap">
+                <span className="px-title">Seraph</span>
+                {statusBadgeEl}
+              </div>
+              {snapshot.runtimeStatus.detail ? (
+                <span className="px-muted px-companion-detail">{snapshot.runtimeStatus.detail}</span>
+              ) : null}
+            </div>
+            {sessionSelectEl}
+          </PixelFrame>
+          {alertsEl}
+          {chatStreamEl}
+          {attachmentsEl}
+        </section>
+      </div>
+    );
+  }
+
+  return (
+    <div className="px-sanctum-grid px-sanctum-deepwork" data-testid="sanctum-view" data-overlay-mode={overlayMode}>
+      <aside className="px-sidebar-stack">
+        <PixelFrame variant={FrameVariant.Gold} className="px-companion-plaque">
+          <div className="px-title">Seraph</div>
+          {statusBadgeEl}
+          {snapshot.runtimeStatus.detail ? (
+            <div className="px-muted">{snapshot.runtimeStatus.detail}</div>
+          ) : null}
+        </PixelFrame>
+        <PixelFrame className="px-card">
+          {sessionSelectEl}
+        </PixelFrame>
+      </aside>
+      <section className="px-chat-column">
+        {alertsEl}
+        {chatStreamEl}
+        {attachmentsEl}
       </section>
     </div>
   );

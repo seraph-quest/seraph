@@ -28,6 +28,14 @@ export {
   type SetupWizardModalProps,
 } from "./components/SetupWizardModal";
 export {
+  ArtifactsDeskTab,
+  type ArtifactsDeskTabProps,
+} from "./components/ArtifactsDeskTab";
+export {
+  TodayStrip,
+  type TodayStripProps,
+} from "./components/TodayStrip";
+export {
   encodeQrMatrix,
   encodePairingUrl,
   decodePairingUrlBase64,

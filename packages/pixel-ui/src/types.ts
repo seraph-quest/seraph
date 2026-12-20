@@ -997,3 +997,119 @@ export interface GovernedScheduleBindingItem {
     failure_code?: string | null;
   } | null;
 }
+
+// ─── P4: Artifacts, Document Builds, Browser Jobs & Today Strip ────────────
+
+export enum CodexTab {
+  Memory = "memory",
+  Artifacts = "artifacts",
+}
+
+export enum ArtifactsDeskSection {
+  Screen = "screen",
+  Documents = "documents",
+  Browser = "browser",
+}
+
+export enum DocumentBuildState {
+  Reserved = "reserved",
+  Staged = "staged",
+  Bound = "bound",
+  Rendering = "rendering",
+  Reaping = "reaping",
+  Unknown = "unknown",
+  Completed = "completed",
+  Degraded = "degraded",
+  CleanupTombstone = "cleanup_tombstone",
+  Deleted = "deleted",
+}
+
+export enum BrowserJobStatus {
+  Queued = "queued",
+  Running = "running",
+  Completed = "completed",
+  Closed = "closed",
+  Blocked = "blocked",
+  Failed = "failed",
+}
+
+export interface ScreenArtifactLinks {
+  id?: string | null;
+  created_at?: string | null;
+  provider?: string | null;
+  image_url: string;
+  analysis_url: string;
+  image_available?: boolean;
+  provider_output_url?: string | null;
+}
+
+export interface ScreenArtifactItem {
+  observation_id: string;
+  timestamp: string;
+  app?: string | null;
+  window_title?: string | null;
+  activity?: string | null;
+  project?: string | null;
+  summary?: string | null;
+  artifacts: ScreenArtifactLinks;
+}
+
+export interface ScreenArtifactAnalysisResponse {
+  provider?: string | null;
+  summary?: string | null;
+  activity?: string | null;
+  project?: string | null;
+  image_sha256?: string | null;
+  image_available?: boolean;
+  analysis_available?: boolean;
+  analysis?: Record<string, unknown> | null;
+}
+
+export interface DocumentBuildItem {
+  build_id: string;
+  build_ref: string;
+  revision: number;
+  state: DocumentBuildState | string;
+  goal_id: string;
+  goal_revision?: number;
+  task_id?: string | null;
+  original_deadline?: string | null;
+  reason_code?: string | null;
+  quota_reserved_bytes?: number;
+  no_learning?: boolean;
+  provider_contacts?: number;
+}
+
+export interface DocumentBuildOutputInfo {
+  editable?: Record<string, unknown> | null;
+  pdf?: Record<string, unknown> | null;
+  [key: string]: unknown;
+}
+
+export interface BrowserInteractionJobItem {
+  job_id: string;
+  capability_id?: string;
+  revision: number;
+  fencing_token: number;
+  status: BrowserJobStatus | string;
+  durable_status?: string;
+  live: boolean;
+  blocked_reason?: string | null;
+  recovery?: string | null;
+  history?: Array<Record<string, unknown>>;
+}
+
+export interface BrowserCleanupCandidateItem {
+  job_id: string;
+  durable_status?: string | null;
+  physical_proof_state?: string | null;
+  [key: string]: unknown;
+}
+
+export interface TodaySourcePill {
+  id: string;
+  label: string;
+  detail: string;
+  tone: BadgeTone;
+  prompt: string;
+}

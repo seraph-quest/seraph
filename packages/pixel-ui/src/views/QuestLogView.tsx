@@ -23,6 +23,7 @@ import {
   type GuardianOpportunity,
   type WorkBoardTaskSummary,
 } from "../types";
+import { TodayStrip } from "../components/TodayStrip";
 import { PixelBadge, PixelButton, PixelFrame, PixelIcon, PixelTabs } from "../components/primitives";
 import { RoutinesTab } from "../components/RoutinesTab";
 
@@ -219,6 +220,9 @@ export function QuestLogView({
   const [newGoalDomain, setNewGoalDomain] = useState<GoalDomain>(GoalDomain.Productivity);
   const [loading, setLoading] = useState(true);
   const [mobileScopeNote, setMobileScopeNote] = useState<string | null>(null);
+  const [mobileLocked, setMobileLocked] = useState<boolean | null>(() =>
+    bridge.getMobilePairingStatus ? null : false,
+  );
   const [error, setError] = useState<string | null>(null);
 
   const loadQuestLog = useCallback(async (options?: { preserveError?: boolean }) => {
@@ -228,6 +232,7 @@ export function QuestLogView({
     }
     try {
       const mobilePaired = await isMobilePairingActive(bridge);
+      setMobileLocked(mobilePaired);
       if (mobilePaired) {
         setMobileScopeNote(
           "Full goal tree and guardian queue are available on desktop/web; Coach rhythm and check-ins are active on paired mobile.",
@@ -667,8 +672,21 @@ export function QuestLogView({
 
   const filteredAttentionItems = attentionItems.filter((item) => matchesInboxFilter(item, inboxFilter));
 
+  const activeWorkCount = workTasks.filter((task) => {
+    const status = String(task.status).toLowerCase();
+    return status !== WorkBoardStatus.Done && status !== "cancelled" && status !== WorkBoardStatus.Archived;
+  }).length;
+
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: "12px" }} data-testid="quest-log-view">
+      {mobileLocked === false ? (
+        <TodayStrip
+          bridge={bridge}
+          mobileLocked={mobileLocked}
+          activeWorkCount={activeWorkCount}
+          onDiscussInSanctum={onDiscussInSanctum}
+        />
+      ) : null}
       <div className="px-row-between">
         <PixelTabs
           tabs={QUEST_LOG_TABS}

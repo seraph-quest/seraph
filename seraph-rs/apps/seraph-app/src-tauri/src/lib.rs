@@ -125,6 +125,7 @@ pub fn run() {
             commands::schedule_local_reminder,
             commands::trigger_action_button_voice,
             commands::backend_proxy_request,
+            commands::backend_proxy_binary,
             commands::capture_region_preview,
             commands::confirm_capture_upload,
             commands::discard_capture_preview,

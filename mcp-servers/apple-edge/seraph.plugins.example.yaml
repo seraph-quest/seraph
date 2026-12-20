@@ -1,0 +1,15 @@
+# Optional macOS Apple Edge MCP Server (disabled by default)
+# Copy into your operator `seraph.plugins.yaml` ONLY when you intentionally
+# want to grant macOS Automation/TCC access on your Mac edge host.
+# Write tools require explicit operator approval (`confirmed: true`) and
+# follow Seraph `guardian_wins` policy.
+version: 1
+mcp_servers:
+  apple_edge:
+    enabled: false
+    location: edge
+    transport: stdio
+    command: python3
+    args:
+      - mcp-servers/apple-edge/server.py
+    description: "Optional macOS Reminders, Calendar, and Notes edge MCP (approval-gated writes)."

@@ -415,7 +415,11 @@ async def test_guardian_assessment_reaches_near_and_settles_from_near_billing(is
     assert len(rows) == 1 and rows[0]["state"] == "settled" and rows[0]["profile_id"] == "near_tee.text"
     assert rows[0]["actual_cost_microusd"] == NEAR_COST_MICROUSD and rows[0]["job_id"] == final.job_id
     receipt = await assert_external_route_receipt("guardian_opportunity_assessment", "background")  # #1111
-    assert receipt.content_origins == ("canonical_memory", "external_untrusted")  # Goal, then public snapshot
+    assert receipt.content_origins == (
+        "canonical_memory",
+        "external_untrusted",
+        "seraph_control",
+    )  # Goal, public snapshot, and finalized transport payload (bind_final_inference_payload)
     job = await jobs.get_job(final.job_id)
     # The broker's admission receipt is adopted into the assessment job, then
     # the verified assessment write.

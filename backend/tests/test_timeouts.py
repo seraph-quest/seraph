@@ -56,6 +56,7 @@ class TestRestChatTimeout:
         (None, "The model took too long to answer. Try again; if it keeps happening, check Settings → Model."),
     ])
     @patch("src.memory.vector_store.search_formatted", return_value="")
+    @patch("src.api.chat.get_or_create_profile", new_callable=AsyncMock)
     @patch("src.api.chat.build_agent")
     @patch("src.api.chat.create_onboarding_agent")
     @patch("src.api.chat.run_direct_local_chat", new_callable=AsyncMock)
@@ -64,6 +65,7 @@ class TestRestChatTimeout:
         mock_direct_chat,
         mock_onboarding,
         mock_create_agent,
+        mock_profile,
         mock_search,
         route,
         detail,
@@ -71,6 +73,7 @@ class TestRestChatTimeout:
         mocked_canonical_inference_context,
         monkeypatch,
     ):
+        mock_profile.return_value = SimpleNamespace(onboarding_completed=True)
         mock_direct_chat.side_effect = asyncio.TimeoutError
 
         monkeypatch.setattr(settings, "agent_chat_timeout", 0.1)

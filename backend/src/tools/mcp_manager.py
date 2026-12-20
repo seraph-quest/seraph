@@ -1313,6 +1313,16 @@ class MCPManager:
             return True
         return name in self._host_synced_servers and self._status.get(name, {}).get("status") == "connected"
 
+    def server_location(self, name: str) -> str:
+        """Return ``core`` or ``edge`` for a server, defaulting to ``core``."""
+        status_loc = self._status.get(name, {}).get("location")
+        if isinstance(status_loc, str) and status_loc.strip():
+            return status_loc.strip().lower()
+        config_loc = self._config.get(name, {}).get("location")
+        if isinstance(config_loc, str) and config_loc.strip():
+            return config_loc.strip().lower()
+        return "core"
+
     def get_config(self) -> list[dict]:
         """Return current server states for the API."""
         result = []
@@ -1335,6 +1345,7 @@ class MCPManager:
                 "extension_reference": server.get("extension_reference"),
                 "extension_display_name": server.get("extension_display_name"),
                 "source": server.get("source", "manual"),
+                "location": self.server_location(name),
             }
             result.append(entry)
         return result
@@ -1788,6 +1799,7 @@ class MCPManager:
                     "enabled": bool(srv.get("enabled", True)),
                     "description": f"{srv.get('transport', 'streamable-http')} ({srv.get('location', 'core')})",
                     "source": "seraph_mcp_host",
+                    "location": str(srv.get("location") or "core"),
                 }
 
         self._host_synced_servers = next_host_servers

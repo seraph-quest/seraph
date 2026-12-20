@@ -201,6 +201,52 @@ pub struct ObserverContextPayload {
     pub switch_timestamp: Option<f64>,
 }
 
+/// SHA-256 of the empty byte string used for content-free paired-edge heartbeats.
+pub const EMPTY_CONTENT_SHA256: &str =
+    "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+/// Normalize the current host OS into Seraph's mesh platform vocabulary.
+pub fn default_platform() -> String {
+    match std::env::consts::OS {
+        "macos" => "macos".to_string(),
+        "linux" => "linux".to_string(),
+        "ios" => "ios".to_string(),
+        _ => "unknown".to_string(),
+    }
+}
+
+/// Backwards-compatible telemetry payload for paired-edge heartbeats.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EdgeHeartbeatTelemetry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub edge_mcp_servers: Vec<String>,
+}
+
+/// Envelope matching backend `POST /api/nodes/edge/heartbeat` (`EdgeHeartbeatRequest`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EdgeHeartbeatPayload {
+    pub extension_id: String,
+    pub reference: String,
+    pub device_id: String,
+    pub pairing_id: String,
+    pub request_id: String,
+    pub sequence: u64,
+    pub captured_at: String,
+    pub content_hash: String,
+    pub media_type: String,
+    pub content_size: u64,
+    pub policy_version: String,
+    pub capability_scope: String,
+    pub data_purpose: String,
+    pub action_authority: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<String>,
+    #[serde(default)]
+    pub edge_mcp_servers: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CaptureUploadPayload {
     pub capture_id: String,
@@ -346,5 +392,44 @@ mod tests {
         assert!(is_sensitive_app_blocked("Keychain Access", &bl));
         assert!(is_sensitive_app_blocked("Signal", &bl));
         assert!(!is_sensitive_app_blocked("iTerm2", &bl));
+    }
+
+    #[test]
+    fn edge_heartbeat_payload_serde_is_backwards_compatible() {
+        let minimal: EdgeHeartbeatPayload = serde_json::from_str(
+            r#"{
+                "extension_id":"seraph.openclaw-device-bridge",
+                "reference":"connectors/nodes/device.yaml",
+                "device_id":"mac-1",
+                "pairing_id":"pair-1",
+                "request_id":"req-1",
+                "sequence":1,
+                "captured_at":"2026-12-19T22:00:00Z",
+                "content_hash":"sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "media_type":"application/json",
+                "content_size":0,
+                "policy_version":"node-pairing-policy.v1",
+                "capability_scope":"media.ingest",
+                "data_purpose":"screen_capture",
+                "action_authority":false
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(minimal.platform, None);
+        assert!(minimal.edge_mcp_servers.is_empty());
+
+        let encoded = serde_json::to_value(EdgeHeartbeatPayload {
+            platform: Some(default_platform()),
+            edge_mcp_servers: vec!["apple-edge".to_string()],
+            ..minimal
+        })
+        .unwrap();
+        assert_eq!(encoded["edge_mcp_servers"], serde_json::json!(["apple-edge"]));
+        let decoded: EdgeHeartbeatPayload = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded.edge_mcp_servers, vec!["apple-edge"]);
+        assert!(matches!(
+            default_platform().as_str(),
+            "macos" | "linux" | "ios" | "unknown"
+        ));
     }
 }

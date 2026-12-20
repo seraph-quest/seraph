@@ -481,6 +481,12 @@ TOOL_METADATA: dict[str, dict] = {
         "policy_modes": ["safe", "balanced", "full"],
         "execution_boundaries": ["owner_private_read"],
     },
+    # P6 multi-device mesh tool
+    "device_mesh_list": {
+        "description": "List paired devices, liveness status, platform, and advertised MCP servers (read-only)",
+        "policy_modes": ["safe", "balanced", "full"],
+        "execution_boundaries": ["local_compute"],
+    },
 }
 
 

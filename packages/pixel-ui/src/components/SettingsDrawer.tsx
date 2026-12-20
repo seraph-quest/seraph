@@ -16,6 +16,7 @@ import { PixelBadge, PixelButton, PixelFrame, PixelIcon, PixelTabs } from "./pri
 import { CheckupPanel } from "./CheckupPanel";
 import { ConnectorsTab } from "./ConnectorsTab";
 import { DedicatedBrowserProfileCard } from "./DedicatedBrowserProfileCard";
+import { DeviceMeshGrid } from "./DeviceMeshGrid";
 
 export interface SettingsDrawerProps {
   bridge: SeraphHostBridge;
@@ -854,6 +855,7 @@ export function SettingsDrawer({
             </>
           ) : (
             <>
+              <DeviceMeshGrid bridge={bridge} mobileLocked={mobileLocked} />
               <div className="px-label">Paired Devices ({devices.length})</div>
               {devices.length === 0 ? (
                 <div className="px-muted">No paired devices found.</div>

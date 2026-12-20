@@ -775,8 +775,9 @@ EXCLUSIONS: tuple[Exclusion, ...] = (
         "src.model_fabric.execution:_run_awaitable_sync": ("thread", "sync-to-async bridge for repository coroutines"),
         "src.workflows.manager:_run_async": ("thread", "sync-to-async bridge for workflow coroutines"),
         "src.security.http_transport:default_resolver": ("thread", "blocking getaddrinfo offload for the egress resolver"),
+        "src.nodes.mesh:_invoke_tool_with_timeout": ("thread", "runs sync MCP tool calls off the event loop under a bounded timeout"),
         **{f"src.tools.{module}:_run": ("thread", _BRIDGE) for module in (
-            "artifact_tools", "goal_tools", "guardian_routine_tools", "routine_tools", "scheduled_job_tools", "session_search_tool", "todo_tool",
+            "artifact_tools", "goal_tools", "guardian_routine_tools", "mesh_tools", "routine_tools", "scheduled_job_tools", "session_search_tool", "todo_tool",
             "vault_tools", "work_board_tools")},
     }),
     *_excluded("test_helper", {

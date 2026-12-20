@@ -24,6 +24,10 @@ export {
   type CheckupPanelProps,
 } from "./components/CheckupPanel";
 export {
+  DeviceMeshGrid,
+  type DeviceMeshGridProps,
+} from "./components/DeviceMeshGrid";
+export {
   SetupWizardModal,
   type SetupWizardModalProps,
 } from "./components/SetupWizardModal";

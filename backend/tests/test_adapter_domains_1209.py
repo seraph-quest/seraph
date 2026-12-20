@@ -395,10 +395,10 @@ async def test_a_failing_screenshot_scan_is_degraded_with_its_fix_until_a_scan_w
     # A scan that can open none of its images did not work either.
     from src.observer import screenshot_folder_source
 
-    async def unreadable(path, root):
+    async def unreadable(path, root, *, capture=None):
         raise PermissionError("unreadable image")
     (folder / "locked.png").write_bytes(b"image")
-    monkeypatch.setattr(screenshot_folder_source, "_image_to_observation", unreadable)
+    monkeypatch.setattr(screenshot_folder_source, "build_image_observation", unreadable)
     await ingest.run_screenshot_folder_ingest()
     assert await _screenshot_adapter(client) == (True, "degraded", "screenshot_folder_images_rejected")
 

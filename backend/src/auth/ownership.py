@@ -99,7 +99,9 @@ _MODELS = {
 
 
 def _now():
-    return datetime.now(timezone.utc)
+    from src.utils.clock import get_clock
+
+    return get_clock().now(timezone.utc)
 
 
 def _digest(value):

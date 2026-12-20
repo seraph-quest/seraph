@@ -51,7 +51,8 @@ def test_process_tools_launch_agent_commands_only_through_the_sandbox():
     # pins run_owned_argv's callers to run_command and that reader).
     popen = _calls(tree, "subprocess.Popen")
     # macOS (#1129) forks the Seatbelt leader in ``_fork_seatbelt``, the same launcher job.
-    assert set(popen) == {"_fork_into_network", "_fork_seatbelt", "run_owned_argv"}
+    # Offline bwrap (--unshare-net) launches fork in ``_fork_offline``, also only from ``_spawn_sandboxed``.
+    assert set(popen) == {"_fork_into_network", "_fork_offline", "_fork_seatbelt", "run_owned_argv"}
     assert len(popen["run_owned_argv"]) == 1
     run_owned = next(node for node in ast.walk(tree)
                      if isinstance(node, ast.FunctionDef) and node.name == "run_owned_argv")
@@ -67,14 +68,19 @@ def test_process_tools_launch_agent_commands_only_through_the_sandbox():
             assert keywords.get("start_new_session") == "True"
             assert keywords.get("pass_fds") in {"sandbox.pass_fds", "sandbox.launch.pass_fds"}
             assert keywords.get("network") in {"sandbox.network", "sandbox.launch.network"}
+            assert keywords.get("network_mode") in {None, "getattr(sandbox, 'network_mode', 'joined')"}
     # The fork itself runs only as the launcher job of ``_spawn_sandboxed``, with the
     # bootstrap's --join-netns argv and the network's held fds: there is no host-network launch.
     assert set(_calls(tree, "_fork_into_network")) == {"_spawn_sandboxed"}
+    assert set(_calls(tree, "_fork_offline")) == {"_spawn_sandboxed"}
     assert set(_calls(tree, "_fork_seatbelt")) == {"_spawn_sandboxed"}
     fork = popen["_fork_into_network"][0]
     assert ast.unparse(fork.args[0]) == "joined"
     assert {keyword.arg: ast.unparse(keyword.value) for keyword in fork.keywords}["pass_fds"] == (
         "[*pass_fds, *network.join_fds()]")
+    fork_offline = popen["_fork_offline"][0]
+    assert ast.unparse(fork_offline.args[0]) == "argv"
+    assert {keyword.arg: ast.unparse(keyword.value) for keyword in fork_offline.keywords}["pass_fds"] == "pass_fds"
     assert ast.unparse(spawned["ProcessRuntimeManager.start_process"][0].args[0]) == "sandbox.launch.argv"
     # run_command hands run_owned_argv the prepared sandbox, never a bare argv.
     owned = _calls(tree, "run_owned_argv")

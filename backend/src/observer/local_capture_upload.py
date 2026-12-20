@@ -69,6 +69,9 @@ _JPEG_MAGIC = b"\xff\xd8\xff"
 DEFAULT_CAPTURE_BLOCKLIST: frozenset[str] = frozenset(
     {
         "1password",
+        "onepassword",
+        "com.agilebits.onepassword",
+        "com.agilebits.onepassword7",
         "bitwarden",
         "lastpass",
         "keepassxc",
@@ -76,7 +79,9 @@ DEFAULT_CAPTURE_BLOCKLIST: frozenset[str] = frozenset(
         "dashlane",
         "enpass",
         "keychain access",
+        "com.apple.keychainaccess",
         "proton pass",
+        "me.proton.pass",
         "passwords",
         "chase",
         "bank of america",
@@ -88,8 +93,11 @@ DEFAULT_CAPTURE_BLOCKLIST: frozenset[str] = frozenset(
         "robinhood",
         "signal",
         "tor browser",
+        "org.torproject.torbrowser",
         "system settings",
+        "com.apple.systemsettings",
         "system preferences",
+        "com.apple.systempreferences",
         "securityagent",
         "autoupdate",
         "ledger live",
@@ -143,9 +151,23 @@ class CaptureStorePruneResult:
     skipped_reason: str | None = None
 
 
+def _normalize_sensitive_token(raw: str) -> str:
+    """Mirror seraph-protocol's normalize_sensitive_token (strip spaces, '.', '-', '_')."""
+    return "".join(ch for ch in raw.strip().lower() if ch not in {" ", ".", "-", "_"})
+
+
 def is_blocked_app(app_name: str) -> bool:
     lowered = app_name.strip().lower()
-    return any(pattern in lowered for pattern in DEFAULT_CAPTURE_BLOCKLIST)
+    if not lowered:
+        return False
+    compact = _normalize_sensitive_token(lowered)
+    for pattern in DEFAULT_CAPTURE_BLOCKLIST:
+        if pattern in lowered:
+            return True
+        compact_pattern = _normalize_sensitive_token(pattern)
+        if compact_pattern and compact_pattern in compact:
+            return True
+    return False
 
 
 def sniff_image_type(content: bytes) -> tuple[str, str] | None:

@@ -462,6 +462,11 @@ def test_backend_blocklist_mirrors_daemon_defaults():
         and not any(pattern in app for pattern in DEFAULT_CAPTURE_BLOCKLIST)
     )
     assert unlisted == []
+    # Separator variants mirror seraph-protocol's normalize_sensitive_token().
+    for variant in ("com.apple.keychain-access", "proton.pass", "tor-browser", "system-settings"):
+        assert is_blocked_app(variant), f"Separator variant not blocked: {variant}"
+    assert not is_blocked_app("")
+    assert not is_blocked_app("   ")
 
 
 async def _set_pairing_policy(**changes) -> None:

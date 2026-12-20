@@ -2129,8 +2129,9 @@ def test_run_command_cancellation_ends_a_launch_still_waiting_for_its_guard(monk
     status_read, status_write = os.pipe()
     children = []
 
-    def fork(argv, *, network, seatbelt_token=None, **kwargs):
+    def fork(argv, *, network, seatbelt_token=None, network_mode="joined", **kwargs):
         assert network is None  # this stand-in sandbox names no agent network
+        assert network_mode == "joined"
         child = spawned.popen(argv, **kwargs)
         children.append(child)
         return child

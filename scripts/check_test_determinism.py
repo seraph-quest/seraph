@@ -156,6 +156,7 @@ CLOCK_SEAM_MODULES = (
     "api/settings.py",
     "api/ws.py",
     "approval/repository.py",
+    "auth/ownership.py",
     "browser/task_runner.py",
     "connectors/connections.py",
     "connectors/credentials.py",

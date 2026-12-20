@@ -257,8 +257,8 @@ def test_managed_local_ports_bind_loopback_and_production_env_uses_prod_paths():
     manage = (ROOT / "manage.sh").read_text()
     env = (ROOT / "env.prod.example").read_text()
 
-    # The managed entry and the direct management-only server.
-    assert manage.count('--host 127.0.0.1 --port "$LOCAL_BACKEND_PORT"') == 2
+    # The management-only server, native managed_serving, and legacy managed_entry.
+    assert manage.count('--host 127.0.0.1 --port "$LOCAL_BACKEND_PORT"') == 3
     assert '--host 127.0.0.1 --port "$4"' in manage
     assert '--host 0.0.0.0' not in manage
     assert "reject_prod_local_stack" in manage

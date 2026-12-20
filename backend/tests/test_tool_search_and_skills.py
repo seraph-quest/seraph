@@ -105,17 +105,33 @@ def test_skill_read_gates_disabled_and_unauthorized_skills(monkeypatch):
         enabled=True,
     )
 
+    disabled = Skill(
+        name="disabled-ops",
+        description="Disabled skill.",
+        instructions="DISABLED SECRET INSTRUCTIONS",
+        requires_tools=[],
+        enabled=False,
+    )
+
     monkeypatch.setattr(srt.skill_manager, "get_active_skills", lambda _names: [allowed])
-    monkeypatch.setattr(srt.skill_manager, "get_skill", lambda n: blocked if n == "secret-ops" else allowed)
+    monkeypatch.setattr(
+        srt.skill_manager,
+        "get_skill",
+        lambda n: blocked if n == "secret-ops" else (disabled if n == "disabled-ops" else allowed),
+    )
 
     reader = SkillReadTool(active_tool_names=["coach_search_records"])
     assert "Step 1: call coach_search_records." in reader.forward("coach-daily")
     denied_msg = reader.forward("secret-ops")
-    assert "disabled or lacks permitted tools" in denied_msg
+    assert "missing required tools: delete_secret" in denied_msg
     assert "TOP SECRET INSTRUCTIONS" not in denied_msg
+    disabled_msg = reader.forward("disabled-ops")
+    assert "currently disabled" in disabled_msg
+    assert "DISABLED SECRET INSTRUCTIONS" not in disabled_msg
     listing = reader.forward("")
     assert "coach-daily" in listing
     assert "secret-ops" not in listing
+    assert "disabled-ops" not in listing
 
 
 def test_active_skill_instructions_non_progressive_includes_body_for_orchestrator(monkeypatch):

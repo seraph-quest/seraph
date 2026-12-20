@@ -89,10 +89,15 @@ def test_boot_cuts_the_seam_over_only_on_its_proof_and_nothing_depends_on_it():
 
 def test_every_mcp_inventory_row_has_the_seam_as_its_owner_and_no_gap_is_left():
     owned = {row.key for row in inventory.OWNERS if row.domain == DOMAIN}
-    assert {"src.runtime_plugins.application:_full_services[step=mcp_manager.load_config]",
+    assert {"src.runtime_plugins.application:_full_services[step=McpHostClient]",
+            "src.runtime_plugins.application:_full_services[step=mcp_manager.load_config]",
             "src.runtime_plugins.application:_full_services[step=mcp_manager.configure_mcp_host]",
+            "src.runtime_plugins.application:_full_services[step=mcp_manager.start_mcp_host_watcher]",
+            "src.runtime_plugins.application:_full_services[step=mcp_manager.stop_mcp_host_watcher]",
             "src.runtime_plugins.application:_provider_worker[step=mcp_manager.disconnect_all]",
             "src.tools.mcp_manager:MCPManager._run_async",
+            "src.tools.mcp_manager:MCPManager.resync_mcp_host",
+            "src.tools.mcp_manager:MCPManager.start_mcp_host_watcher",
             "src.runtime_plugins.application:_full_services[step=external_adapters_seam.begin]",
             "src.runtime_plugins.application:_full_services[step=external_adapters_seam.attach]",
             "src.runtime_plugins.application:_full_services[step=external_adapters_seam.detach]"} == owned

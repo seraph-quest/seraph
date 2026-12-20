@@ -9,7 +9,6 @@ import hashlib
 import hmac
 import secrets
 import asyncio
-import time
 import logging
 import threading
 import weakref
@@ -51,6 +50,18 @@ class AuthenticatedOperator:
 _OWNERSHIP_STABLE = "stable"
 _OWNERSHIP_LEGACY = "legacy_rebind_required"
 _OWNERSHIP_RECOVERY_ACTION = "review_and_recreate_work_in_current_scope"
+
+
+def _now() -> datetime:
+    from src.utils.clock import get_clock
+
+    return get_clock().now(timezone.utc)
+
+
+def _monotonic() -> float:
+    from src.utils.clock import get_clock
+
+    return get_clock().monotonic()
 
 
 def auth_enabled() -> bool:
@@ -388,7 +399,7 @@ def consume_login_attempt(source: str) -> bool:
     window; the caller decides the denial.  The bucket is bounded
     oldest-first so an unbounded source set cannot grow without limit.
     """
-    now = time.monotonic()
+    now = _monotonic()
     attempts = [
         value for value in _LOGIN_ATTEMPTS.pop(source, [])
         if now - value < _LOGIN_WINDOW_SECONDS
@@ -458,7 +469,7 @@ def test_bypass_operator() -> AuthenticatedOperator:
         and settings.operator_auth_allow_unauthenticated_tests
     ):
         raise AuthFailure("authentication_required")
-    now = datetime.now(timezone.utc)
+    now = _now()
     return AuthenticatedOperator(
         "test-auth-bypass",
         TrustPrincipal(
@@ -495,7 +506,7 @@ async def create_session(
     """
 
     require_auth_configured()
-    now = datetime.now(timezone.utc)
+    now = _now()
     token = secrets.token_urlsafe(32)
     token_hash = _token_hash(token)
     if replace_session_id and not expected_token_hash:
@@ -775,7 +786,7 @@ async def _commit_auth_bookkeeping(db) -> bool:
         if not is_database_locked(exc):
             raise
         await db.rollback()
-        _auth_touch_retry_after = time.monotonic() + _AUTH_TOUCH_BACKOFF_SECONDS
+        _auth_touch_retry_after = _monotonic() + _AUTH_TOUCH_BACKOFF_SECONDS
         logger.info("operator session bookkeeping deferred: database busy")
         return False
     return True
@@ -783,7 +794,7 @@ async def _commit_auth_bookkeeping(db) -> bool:
 
 def _touch_admitted() -> bool:
     """A touch is neither in flight nor backing off after a deferral."""
-    return not _auth_touch_lock().locked() and time.monotonic() >= _auth_touch_retry_after
+    return not _auth_touch_lock().locked() and _monotonic() >= _auth_touch_retry_after
 
 
 async def _touch_record(
@@ -823,7 +834,7 @@ async def _touch_record(
 
 async def _touch_token(token_hash: str) -> AuthenticatedOperator:
     async with _auth_touch_lock():
-        now = datetime.now(timezone.utc)
+        now = _now()
         async with get_session() as db:
             record, error = await _find_token_record(db, token_hash, now)
             operator = await _touch_record(db, record, now, token_hash=token_hash)
@@ -838,7 +849,7 @@ async def authenticate_home_token_readonly(token: str | None) -> AuthenticatedOp
     if not token:
         raise AuthFailure("authentication_required")
     token_hash = _token_hash(token)
-    now = datetime.now(timezone.utc)
+    now = _now()
     async with get_session() as db:
         from sqlalchemy import text
         await db.execute(text("BEGIN"))
@@ -858,7 +869,7 @@ async def authenticate_token(token: str | None, *, touch: bool = True) -> Authen
     if not token:
         raise AuthFailure("authentication_required")
     token_hash = _token_hash(token)
-    now = datetime.now(timezone.utc)
+    now = _now()
     async with get_session() as db:
         record, error = await _find_token_record(db, token_hash, now)
         if record is None:
@@ -916,7 +927,7 @@ async def _authenticate_session(
 ) -> AuthenticatedOperator:
     if not session_id:
         raise AuthFailure("authentication_required")
-    now = datetime.now(timezone.utc)
+    now = _now()
     async with get_session() as db:
         record, error = await _find_session_record(
             db,
@@ -942,7 +953,7 @@ async def _touch_session(
     follow_replacements: bool = False,
 ) -> AuthenticatedOperator:
     async with _auth_touch_lock():
-        now = datetime.now(timezone.utc)
+        now = _now()
         async with get_session() as db:
             record, error = await _find_session_record(
                 db,
@@ -962,7 +973,7 @@ async def revoke_session(session_id: str) -> None:
     async with get_session() as db:
         record = await db.get(OperatorSession, session_id)
         if record and record.is_bearer_tombstone is False and record.revoked_at is None:
-            record.revoked_at = datetime.now(timezone.utc)
+            record.revoked_at = _now()
             db.add(record)
             ended = record.principal_id
     if ended is not None:  # after the commit, so no new reference can follow a logout that is still pending
@@ -997,7 +1008,7 @@ async def authenticate_principal(principal_id: str, *, db=None) -> Authenticated
         OperatorSession.principal_id == principal_id,
         OperatorSession.is_bearer_tombstone.is_(False),
     ).execution_options(populate_existing=True))).scalar_one_or_none()
-    now = datetime.now(timezone.utc)
+    now = _now()
     if record is None or record.revoked_at is not None or now >= _aware(record.idle_expires_at) or now >= _aware(record.absolute_expires_at):
         raise AuthFailure('session_revoked')
     if _is_local_root(record) and not local_no_login_active():
@@ -1082,7 +1093,7 @@ async def authenticate_local_operator() -> AuthenticatedOperator:
     """
     if not local_no_login_active():
         raise AuthFailure("auth_not_configured")
-    now = datetime.now(timezone.utc)
+    now = _now()
     async with get_session() as db:
         record = await _read_local_root(db)
         if record is not None and _local_root_usable(record, now):
@@ -1098,7 +1109,7 @@ async def _ensure_local_root() -> tuple[AuthenticatedOperator, bool]:
         return await _create_local_root()
     except IntegrityError:
         # Another process won the unique marker; adopt its root.
-        now = datetime.now(timezone.utc)
+        now = _now()
         async with get_session() as db:
             record = await _read_local_root(db)
             if record is not None and _local_root_usable(record, now):
@@ -1110,7 +1121,7 @@ async def _create_local_root() -> tuple[AuthenticatedOperator, bool]:
     from src.db.models import OperatorIdentity
 
     async with _local_root_lock():
-        now = datetime.now(timezone.utc)
+        now = _now()
         async with get_session() as db:
             record = await _read_local_root(db)
             if record is not None and _local_root_usable(record, now):
@@ -1190,7 +1201,7 @@ async def reconcile_local_operator_root() -> dict:
     async with get_session() as db:
         record = await _read_local_root(db)
         if record is not None:
-            now = datetime.now(timezone.utc)
+            now = _now()
             if record.revoked_at is None:
                 record.revoked_at = now
             record.token_hash = f"{LOCAL_ROOT_TOKEN_MARKER}:retired:{record.id}"

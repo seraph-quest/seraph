@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 
-from fastapi import APIRouter, Request, Response
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 from sqlmodel import desc, select
 
 from src.agent.team_manifest import (
@@ -13,6 +13,11 @@ from src.agent.team_manifest import (
     TeamManifest,
     default_team_manifest,
     validate_team_manifest,
+)
+from src.agent.team_runner import (
+    TeamExecutionError,
+    TeamRunRequest,
+    team_run_manager,
 )
 from src.auth.service import require_authenticated_operator
 from src.db.engine import get_session
@@ -128,3 +133,78 @@ async def post_validate_team_manifest(request: Request, body: TeamManifest):
         "issues": list(result.issues),
         "role_digests": dict(result.role_digests),
     }
+
+
+@router.post("/teams/{team_id}/runs")
+async def post_start_specialist_team_run(
+    team_id: str,
+    body: TeamRunRequest,
+    request: Request,
+    response: Response,
+):
+    """Start a bounded, owner-scoped specialist team run on top of P9's manifest (#1322)."""
+    operator = require_authenticated_operator(request)
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        result = await team_run_manager.start_run(
+            operator=operator,
+            team_id=team_id,
+            request=body,
+        )
+        return result.model_dump(mode="json")
+    except TeamExecutionError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={"code": exc.code, "message": exc.message, "issues": list(exc.issues)},
+        ) from exc
+
+
+@router.get("/teams/runs")
+async def get_list_specialist_team_runs(
+    request: Request,
+    response: Response,
+    limit: int = Query(default=20, ge=1, le=50),
+):
+    """List recent specialist team runs owned by the authenticated operator."""
+    operator = require_authenticated_operator(request)
+    response.headers["Cache-Control"] = "no-store"
+    runs = await team_run_manager.list_runs(operator=operator, limit=limit)
+    return {"runs": [run.model_dump(mode="json") for run in runs]}
+
+
+@router.get("/teams/runs/{run_id}")
+async def get_specialist_team_run(
+    run_id: str,
+    request: Request,
+    response: Response,
+):
+    """Inspect a specialist team run's status, role artifacts, and handoff trace (owner-scoped)."""
+    operator = require_authenticated_operator(request)
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        result = await team_run_manager.get_run(operator=operator, run_id=run_id)
+        return result.model_dump(mode="json")
+    except TeamExecutionError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={"code": exc.code, "message": exc.message},
+        ) from exc
+
+
+@router.post("/teams/runs/{run_id}/cancel")
+async def post_cancel_specialist_team_run(
+    run_id: str,
+    request: Request,
+    response: Response,
+):
+    """Cancel an active specialist team run cleanly (owner-scoped)."""
+    operator = require_authenticated_operator(request)
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        result = await team_run_manager.cancel_run(operator=operator, run_id=run_id)
+        return result.model_dump(mode="json")
+    except TeamExecutionError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={"code": exc.code, "message": exc.message},
+        ) from exc

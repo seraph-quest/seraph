@@ -10,7 +10,7 @@ import re
 import uuid
 from typing import Any, Mapping
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, Body, HTTPException, Query, Request, Response
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -93,6 +93,12 @@ from src.workflows.routines import (
     routine_service,
 )
 from src.work_board.research_contracts import ResearchControlRequest
+from src.execution.repo_restart_reconciler import SourceRecoveryRequest
+from src.goals.standing_contracts import (
+    StandingGoalControlRequest,
+    StandingGoalCreateRequest,
+    StandingGoalEvaluateRequest,
+)
 
 
 router = APIRouter(prefix="/work-board")
@@ -3271,3 +3277,242 @@ async def read_near_text_output(request: Request, task_id: str):
     except BoardError as exc:_raise_board_error(exc)
     except (OSError,ValueError,TypeError,KeyError):
         raise HTTPException(status_code=409,detail={"code":"near_output_readback_required"})
+
+
+# ─── ADR-043 Kernel-Proof Source Recovery (#1063) ─────────────────────────────
+
+
+@router.post("/tasks/{task_id}/source-recovery")
+async def recover_task_repository_source(
+    request: Request,
+    response: Response,
+    task_id: str,
+    body: SourceRecoveryRequest,
+):
+    """Unblock a wedged repository task via ADR-043 kernel-proof restart reconciliation."""
+    from src.api.capabilities import _require_authenticated_capability_operator
+    from src.execution import repo_restart_reconciler as reconciler_mod
+
+    response.headers["Cache-Control"] = "no-store"
+    operator = _require_authenticated_capability_operator(request)
+    try:
+        receipt = await reconciler_mod.repo_restart_reconciler.reconcile_task(
+            owner_principal_id=operator.principal.principal_id,
+            task_id=task_id,
+            expected_task_revision=body.expected_task_revision,
+            expected_job_revision=body.expected_job_revision,
+            expected_fencing_token=body.expected_fencing_token,
+            action=body.action,
+        )
+        return receipt.model_dump(mode="json")
+    except reconciler_mod.RepoRestartRecoveryError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={
+                "code": exc.code.value,
+                "message": exc.message,
+                "details": exc.details,
+                "operator_visible": True,
+                "no_learning": True,
+            },
+        ) from exc
+    except SQLAlchemyError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={"code": "board_storage_unavailable", "recovery": "Retry after local database readiness."},
+        ) from exc
+
+
+# ─── Standing /goal Contract Endpoints (#1108) ────────────────────────────────
+
+
+def _raise_standing_goal_error(exc: Exception) -> None:
+    from src.goals.standing_contracts import StandingGoalError
+
+    if isinstance(exc, StandingGoalError):
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail={"code": exc.code, "message": exc.message},
+        ) from exc
+    if isinstance(exc, ValueError):
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "standing_goal_invalid_input", "message": str(exc)[:300]},
+        ) from exc
+    raise exc
+
+
+@router.post("/standing-goals")
+async def create_standing_goal_contract(
+    request: Request,
+    response: Response,
+    body: StandingGoalCreateRequest,
+):
+    from src.goals.standing_contracts import StandingGoalError, standing_goal_service
+
+    response.headers["Cache-Control"] = "no-store"
+    operator = _operator(request)
+    try:
+        contract = await standing_goal_service.create_contract(operator=operator, request=body)
+        return {"contract": contract.model_dump(mode="json")}
+    except (StandingGoalError, ValueError) as exc:
+        _raise_standing_goal_error(exc)
+    except SQLAlchemyError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={"code": "board_storage_unavailable", "recovery": "Retry after local database readiness."},
+        ) from exc
+
+
+@router.get("/standing-goals")
+async def list_standing_goal_contracts(
+    request: Request,
+    response: Response,
+    goal_id: str | None = Query(default=None),
+):
+    from src.goals.standing_contracts import StandingGoalError, standing_goal_service
+
+    response.headers["Cache-Control"] = "no-store"
+    operator = _operator(request)
+    try:
+        contracts = await standing_goal_service.list_contracts(operator=operator, goal_id=goal_id)
+        return {"contracts": [contract.model_dump(mode="json") for contract in contracts]}
+    except (StandingGoalError, ValueError) as exc:
+        _raise_standing_goal_error(exc)
+    except SQLAlchemyError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={"code": "board_storage_unavailable", "recovery": "Retry after local database readiness."},
+        ) from exc
+
+
+@router.get("/standing-goals/{contract_id}")
+async def get_standing_goal_contract(request: Request, response: Response, contract_id: str):
+    from src.goals.standing_contracts import StandingGoalError, standing_goal_service
+
+    response.headers["Cache-Control"] = "no-store"
+    operator = _operator(request)
+    try:
+        contract = await standing_goal_service.get_contract(operator=operator, contract_id=contract_id)
+        return {"contract": contract.model_dump(mode="json")}
+    except (StandingGoalError, ValueError) as exc:
+        _raise_standing_goal_error(exc)
+    except SQLAlchemyError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={"code": "board_storage_unavailable", "recovery": "Retry after local database readiness."},
+        ) from exc
+
+
+@router.post("/standing-goals/{contract_id}/evaluate")
+async def evaluate_standing_goal_contract(
+    request: Request,
+    response: Response,
+    contract_id: str,
+    body: StandingGoalEvaluateRequest = Body(default_factory=StandingGoalEvaluateRequest),
+):
+    from src.goals.standing_contracts import StandingGoalError, standing_goal_service
+
+    response.headers["Cache-Control"] = "no-store"
+    operator = _operator(request)
+    try:
+        contract, checkpoint = await standing_goal_service.evaluate_iteration(
+            operator=operator,
+            contract_id=contract_id,
+            note=body.note,
+        )
+        return {
+            "contract": contract.model_dump(mode="json"),
+            "checkpoint": checkpoint.model_dump(mode="json"),
+        }
+    except (StandingGoalError, ValueError) as exc:
+        _raise_standing_goal_error(exc)
+    except SQLAlchemyError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={"code": "board_storage_unavailable", "recovery": "Retry after local database readiness."},
+        ) from exc
+
+
+@router.post("/standing-goals/{contract_id}/pause")
+async def pause_standing_goal_contract(
+    request: Request,
+    response: Response,
+    contract_id: str,
+    body: StandingGoalControlRequest = Body(default_factory=StandingGoalControlRequest),
+):
+    from src.goals.standing_contracts import StandingGoalError, StandingGoalStatus, standing_goal_service
+
+    response.headers["Cache-Control"] = "no-store"
+    operator = _operator(request)
+    try:
+        contract = await standing_goal_service.transition_status(
+            operator=operator,
+            contract_id=contract_id,
+            target_status=StandingGoalStatus.PAUSED,
+            reason=body.reason,
+        )
+        return {"contract": contract.model_dump(mode="json")}
+    except (StandingGoalError, ValueError) as exc:
+        _raise_standing_goal_error(exc)
+    except SQLAlchemyError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={"code": "board_storage_unavailable", "recovery": "Retry after local database readiness."},
+        ) from exc
+
+
+@router.post("/standing-goals/{contract_id}/resume")
+async def resume_standing_goal_contract(
+    request: Request,
+    response: Response,
+    contract_id: str,
+    body: StandingGoalControlRequest = Body(default_factory=StandingGoalControlRequest),
+):
+    from src.goals.standing_contracts import StandingGoalError, StandingGoalStatus, standing_goal_service
+
+    response.headers["Cache-Control"] = "no-store"
+    operator = _operator(request)
+    try:
+        contract = await standing_goal_service.transition_status(
+            operator=operator,
+            contract_id=contract_id,
+            target_status=StandingGoalStatus.ACTIVE,
+            reason=body.reason,
+        )
+        return {"contract": contract.model_dump(mode="json")}
+    except (StandingGoalError, ValueError) as exc:
+        _raise_standing_goal_error(exc)
+    except SQLAlchemyError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={"code": "board_storage_unavailable", "recovery": "Retry after local database readiness."},
+        ) from exc
+
+
+@router.post("/standing-goals/{contract_id}/cancel")
+async def cancel_standing_goal_contract(
+    request: Request,
+    response: Response,
+    contract_id: str,
+    body: StandingGoalControlRequest = Body(default_factory=StandingGoalControlRequest),
+):
+    from src.goals.standing_contracts import StandingGoalError, StandingGoalStatus, standing_goal_service
+
+    response.headers["Cache-Control"] = "no-store"
+    operator = _operator(request)
+    try:
+        contract = await standing_goal_service.transition_status(
+            operator=operator,
+            contract_id=contract_id,
+            target_status=StandingGoalStatus.CANCELLED,
+            reason=body.reason,
+        )
+        return {"contract": contract.model_dump(mode="json")}
+    except (StandingGoalError, ValueError) as exc:
+        _raise_standing_goal_error(exc)
+    except SQLAlchemyError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={"code": "board_storage_unavailable", "recovery": "Retry after local database readiness."},
+        ) from exc

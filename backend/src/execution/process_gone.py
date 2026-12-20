@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
+from enum import Enum
 import fcntl
 import os
 from pathlib import Path
@@ -188,6 +189,25 @@ class Unproven:
 
 
 Observation = Gone | Alive | Unproven
+
+
+class KernelProofVerdict(str, Enum):
+    """Typed classification of a kernel producer-liveness observation."""
+
+    GONE = "gone"
+    ALIVE = "alive"
+    UNPROVEN = "unproven"
+
+
+def classify_observation(observation: Observation) -> tuple[KernelProofVerdict, str]:
+    """Return ``(verdict, proof_code)`` from a kernel ``Observation`` without using any clock."""
+    if isinstance(observation, Gone):
+        return KernelProofVerdict.GONE, observation.kind
+    if isinstance(observation, Alive):
+        return KernelProofVerdict.ALIVE, "alive"
+    if isinstance(observation, Unproven):
+        return KernelProofVerdict.UNPROVEN, observation.reason
+    raise TypeError("process_gone_observation_required")
 
 
 def _acquire_recorded_lane(facts: ProducerFacts) -> tuple[str, RepoRepairCapacityLane | None]:
@@ -408,11 +428,13 @@ __all__ = [
     "Alive",
     "Gone",
     "GoneKind",
+    "KernelProofVerdict",
     "LaneMode",
     "Observation",
     "ProducerFacts",
     "Unproven",
     "UnprovenReason",
+    "classify_observation",
     "current_boot_id",
     "observe",
     "watch_exit",

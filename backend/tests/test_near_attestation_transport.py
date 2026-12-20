@@ -264,3 +264,28 @@ async def test_unbound_headers_and_credentials_fail_before_connection(
                 await client.post(origin + "/chat/completions", content=body, headers=headers)
             assert exc_info.value.code == f"near_attestation_{code}"
         assert not received.done()
+
+
+@pytest.mark.asyncio
+async def test_pinned_gateway_transport_sends_zero_http_bytes_on_spki_mismatch(tls_contexts):
+    server_tls, client_tls, spki = tls_contexts
+    async with local_tls_server(server_tls) as (origin, received):
+        transport = near_attestation_transport.NearPinnedGatewayTransport(
+            expected_spki=b"!" * 32,
+            verify=client_tls,
+        )
+        async with httpx.AsyncClient(transport=transport, trust_env=False) as client:
+            with pytest.raises(NearAttestationDenied, match="near_attestation_gateway_peer_mismatch"):
+                await client.post(origin + "/chat/completions", content=WIRE_BODY)
+        assert await asyncio.wait_for(received, timeout=5) == b""
+
+    async with local_tls_server(server_tls) as (origin, received):
+        transport = near_attestation_transport.NearPinnedGatewayTransport(
+            expected_spki=spki,
+            verify=client_tls,
+        )
+        async with httpx.AsyncClient(transport=transport, trust_env=False) as client:
+            response = await client.post(origin + "/chat/completions", content=WIRE_BODY)
+            assert response.status_code == 200
+            assert transport.last_observed_spki == spki
+        assert WIRE_BODY in await asyncio.wait_for(received, timeout=5)

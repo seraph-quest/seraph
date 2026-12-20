@@ -295,6 +295,18 @@ class NearTeeSlot:
     # Embedding slot only: inputs per request (1-64). ``max_input_tokens`` is
     # then the conservative token bound of the whole batch.
     max_batch_size: int | None = None
+    # Release 3 D4 (#1472): operator-only per-slot opt-in to admit OutOfDate TCB
+    # ONLY on explicit non-sensitive chat routes (text slot only; tee_verified
+    # remains False). Omitted from serialized config when False so existing
+    # configuration digests stay byte-identical.
+    allow_outdated_tcb: bool = False
+
+    def to_dict(self) -> dict[str, object]:
+        """Serialize while omitting unset legacy amounts and default False allow_outdated_tcb."""
+        payload = _without_unset_legacy_amounts(asdict(self), "request_cost_bound_microusd")
+        if not self.allow_outdated_tcb:
+            payload.pop("allow_outdated_tcb", None)
+        return payload
 
 
 @dataclass(frozen=True)
@@ -363,6 +375,10 @@ def validate_near_tee_slot(slot_name: str, slot: NearTeeSlot) -> None:
             raise ValueError("NEAR TEE embedding slot has no temperature")
     elif batch is not None:
         raise ValueError("max_batch_size is embedding-only")
+    if type(slot.allow_outdated_tcb) is not bool:
+        raise ValueError("invalid NEAR TEE allow_outdated_tcb")
+    if slot.allow_outdated_tcb and slot_name != "text":
+        raise ValueError("near_tee_allow_outdated_tcb_text_slot_only")
 
 
 def _validate_legacy_amount(value: object, label: str) -> None:
@@ -664,8 +680,10 @@ def _without_unset_legacy_amounts(payload: dict[str, object], *fields: str) -> d
 
 def _near_tee_payload(setup: NearTeeSetup) -> dict[str, object]:
     payload = asdict(setup)
-    payload["slots"] = {name: (None if slot is None else _without_unset_legacy_amounts(asdict(slot), "request_cost_bound_microusd"))
-        for name, slot in (setup.slots or {}).items()}
+    payload["slots"] = {
+        name: (None if slot is None else slot.to_dict())
+        for name, slot in (setup.slots or {}).items()
+    }
     return payload
 
 

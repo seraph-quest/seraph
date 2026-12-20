@@ -7,7 +7,7 @@ verify responses or grant dispatch authority. No runtime owner uses it yet.
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from hashlib import sha256
 from hmac import compare_digest
@@ -99,6 +99,12 @@ class NearAttestedWriteTransport(httpx.AsyncHTTPTransport):
         authorize_write: Callable[[], Awaitable[bool]],
         get_bearer_credential: Callable[[], str] | None = None,
         verify: ssl.SSLContext | bool = True,
+        allow_outdated_tcb: bool = False,
+        task_class: str | None = None,
+        runtime_path: str | None = None,
+        payload_text: str | None = None,
+        payload: object | None = None,
+        secret_markers: Iterable[str] | None = None,
     ) -> None:
         require_attestation_transport_version()
         if verify is not True and (
@@ -114,6 +120,12 @@ class NearAttestedWriteTransport(httpx.AsyncHTTPTransport):
         self._approved_body_sha256 = approved_body_sha256
         self._authorize_write = authorize_write
         self._get_bearer_credential = get_bearer_credential
+        self._allow_outdated_tcb = bool(allow_outdated_tcb)
+        self._task_class = task_class
+        self._runtime_path = runtime_path
+        self._payload_text = payload_text
+        self._payload = payload
+        self._secret_markers = secret_markers
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         prepared, bound_headers = self._plan.claim()
@@ -162,6 +174,8 @@ class NearAttestedWriteTransport(httpx.AsyncHTTPTransport):
             or ("stream" in payload and not isinstance(payload["stream"], bool))
         ):
             raise NearAttestationDenied("near_attestation_wire_body_invalid")
+        if payload.get("stream") is True:
+            raise NearAttestationDenied("e2ee_v4_streaming_unsupported")
 
         # Reconstruct the outgoing header list. User-agent and other HTTPX
         # defaults are accepted only as input and never copied. Bearer auth
@@ -170,7 +184,7 @@ class NearAttestedWriteTransport(httpx.AsyncHTTPTransport):
             "host": target.netloc.decode("ascii"),
             "content-type": "application/json",
             "content-length": str(len(body)),
-            "accept": "text/event-stream" if payload.get("stream") is True else "application/json",
+            "accept": "application/json",
             "accept-encoding": "identity",
             "connection": "close",
             NO_ALIASING_HEADER: "true",
@@ -217,6 +231,12 @@ class NearAttestedWriteTransport(httpx.AsyncHTTPTransport):
                         wire_body=body,
                         routing_key=routing_key,
                         observed_gateway_spki=attestation_peer_spki(stream),
+                        allow_outdated_tcb=self._allow_outdated_tcb,
+                        task_class=self._task_class,
+                        runtime_path=self._runtime_path,
+                        payload_text=self._payload_text,
+                        payload=self._payload,
+                        secret_markers=self._secret_markers,
                     )
                     peer_stream = stream
                 except BaseException:
@@ -236,6 +256,79 @@ class NearAttestedWriteTransport(httpx.AsyncHTTPTransport):
         outgoing = httpx.Request(
             "POST",
             target,
+            headers=outgoing_headers,
+            content=body,
+            extensions={"timeout": dict(request.extensions.get("timeout", {})), "trace": trace},
+        )
+        return await super().handle_async_request(outgoing)
+
+
+class NearPinnedGatewayTransport(httpx.AsyncHTTPTransport):
+    """Pin TLS peer SPKI to an attested gateway before any HTTP/1.1 header leaves."""
+
+    def __init__(
+        self,
+        *,
+        expected_spki: bytes,
+        verify: ssl.SSLContext | bool = True,
+    ) -> None:
+        require_attestation_transport_version()
+        if not isinstance(expected_spki, bytes) or len(expected_spki) != 32:
+            raise NearAttestationDenied("near_attestation_gateway_peer_mismatch")
+        if verify is not True and (
+            not isinstance(verify, ssl.SSLContext)
+            or verify.verify_mode != ssl.CERT_REQUIRED
+            or not verify.check_hostname
+        ):
+            raise NearAttestationDenied("near_attestation_tls_verification_required")
+        super().__init__(verify=verify, trust_env=False, http1=True, http2=False, retries=0)
+        self._expected_spki = expected_spki
+        self.last_observed_spki: bytes | None = None
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        if request.url.scheme != "https" or request.url.userinfo:
+            raise NearAttestationDenied("near_attestation_write_route_invalid")
+        try:
+            body = request.content
+        except httpx.RequestNotRead:
+            raise NearAttestationDenied("near_attestation_wire_body_invalid") from None
+        # Force Connection: close so every request establishes a fresh verified TLS
+        # handshake and re-verifies the gateway SPKI before any HTTP headers are sent.
+        outgoing_headers = {
+            name: value
+            for name, value in request.headers.multi_items()
+            if name.lower() != "connection"
+        }
+        outgoing_headers["connection"] = "close"
+
+        peer_stream: Any = None
+        headers_started = False
+
+        async def trace(event: str, info: dict[str, Any]) -> None:
+            nonlocal peer_stream, headers_started
+            if event == "connection.start_tls.complete":
+                stream = info["return_value"]
+                try:
+                    if peer_stream is not None:
+                        raise NearAttestationDenied("near_attestation_connection_rebound")
+                    digest = attestation_peer_spki(stream)
+                    if not compare_digest(self._expected_spki, digest):
+                        raise NearAttestationDenied("near_attestation_gateway_peer_mismatch")
+                    peer_stream = stream
+                    self.last_observed_spki = digest
+                except BaseException:
+                    await stream.aclose()
+                    raise
+            elif event == "http11.send_request_headers.started":
+                if peer_stream is None or headers_started:
+                    if peer_stream is not None:
+                        await peer_stream.aclose()
+                    raise NearAttestationDenied("near_attestation_connection_rebound")
+                headers_started = True
+
+        outgoing = httpx.Request(
+            request.method,
+            request.url,
             headers=outgoing_headers,
             content=body,
             extensions={"timeout": dict(request.extensions.get("timeout", {})), "trace": trace},

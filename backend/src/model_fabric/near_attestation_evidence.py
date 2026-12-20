@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections import OrderedDict
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from hmac import compare_digest
 import re
 import secrets
+import threading
 from typing import Any
 
 import httpx
@@ -15,12 +17,16 @@ from src.utils.clock import get_clock
 
 from .accounting import assert_attested_near_preflight_authority
 from .near_attestation_policy import (
+    OUTDATED_TCB_REFUSAL_MESSAGE,
     AttestedNearRecipient,
     NearAttestationDenied,
+    TcbVerificationStatus,
     VerifiedGpuVerdict,
     VerifiedTdxReport,
     check_gateway_binding,
     check_model_binding,
+    combine_tcb_evaluations,
+    is_non_overridable_sensitive_route,
 )
 from .near_attestation_transport import attestation_peer_spki, require_attestation_transport_version
 from .near_client import NEAR_API_BASE, near_request_headers, read_near_response, strict_json_object
@@ -29,6 +35,143 @@ from .near_client import NEAR_API_BASE, near_request_headers, read_near_response
 _REPORT_PATH = "/attestation/report"
 _REPORT_CAP = 1024 * 1024
 _BEARER = re.compile(r"[A-Za-z0-9._~+/-]+=*")
+
+
+@dataclass(frozen=True)
+class CachedAttestationBinding:
+    """In-memory route attestation binding scoped to slot, profile, model, and TCB override posture.
+
+    No TTL or periodic work (ADR-042): invalidated immediately on toggle/policy change
+    or signer mismatch.
+    """
+
+    slot_name: str
+    profile_hash: str
+    model: str
+    allow_outdated_tcb: bool
+    recipient: AttestedNearRecipient
+
+
+_MAX_ATTESTATION_CACHE_ENTRIES = 64
+_ATTESTATION_CACHE_LOCK = threading.Lock()
+_ATTESTATION_ROUTE_CACHE: OrderedDict[tuple[str, str, str, bool], CachedAttestationBinding] = OrderedDict()
+_CACHE_EPOCH: int = 0
+
+
+def current_near_attestation_cache_epoch() -> int:
+    """Return the monotonic invalidation epoch guarding in-flight attestation resolutions."""
+    with _ATTESTATION_CACHE_LOCK:
+        return _CACHE_EPOCH
+
+
+def cache_near_attestation_binding(
+    *,
+    slot_name: str,
+    profile_hash: str,
+    recipient: AttestedNearRecipient,
+    allow_outdated_tcb: bool = False,
+    expected_epoch: int | None = None,
+) -> CachedAttestationBinding | None:
+    """Store a verified route attestation binding in bounded process memory.
+
+    Refuses caching an ``OutOfDate`` binding unless ``allow_outdated_tcb`` is True,
+    and skips storing when ``expected_epoch`` is stale due to a concurrent invalidation.
+    """
+    if recipient.tcb_status is TcbVerificationStatus.OUT_OF_DATE and allow_outdated_tcb is not True:
+        raise NearAttestationDenied(
+            "near_attestation_tcb_rejected",
+            operator_message=OUTDATED_TCB_REFUSAL_MESSAGE,
+        )
+    override_flag = bool(allow_outdated_tcb)
+    binding = CachedAttestationBinding(
+        slot_name=slot_name,
+        profile_hash=profile_hash,
+        model=recipient.model,
+        allow_outdated_tcb=override_flag,
+        recipient=recipient,
+    )
+    cache_key = (slot_name, profile_hash, recipient.model, override_flag)
+    with _ATTESTATION_CACHE_LOCK:
+        if expected_epoch is not None and _CACHE_EPOCH != expected_epoch:
+            return None
+        if cache_key in _ATTESTATION_ROUTE_CACHE:
+            _ATTESTATION_ROUTE_CACHE.move_to_end(cache_key)
+        _ATTESTATION_ROUTE_CACHE[cache_key] = binding
+        while len(_ATTESTATION_ROUTE_CACHE) > _MAX_ATTESTATION_CACHE_ENTRIES:
+            _ATTESTATION_ROUTE_CACHE.popitem(last=False)
+    return binding
+
+
+def get_cached_near_attestation_binding(
+    *,
+    slot_name: str,
+    profile_hash: str,
+    model: str,
+    allow_outdated_tcb: bool = False,
+    task_class: str | None = None,
+    payload_text: str | None = None,
+    payload: object | None = None,
+    secret_markers: Iterable[str] | None = None,
+    runtime_path: str | None = None,
+) -> AttestedNearRecipient | None:
+    """Return a matching cached binding only when policy and route sensitivity still permit it."""
+    override_flag = bool(allow_outdated_tcb)
+    with _ATTESTATION_CACHE_LOCK:
+        binding = _ATTESTATION_ROUTE_CACHE.get((slot_name, profile_hash, model, override_flag))
+    if binding is None:
+        return None
+    if binding.allow_outdated_tcb != override_flag:
+        return None
+    if binding.recipient.tcb_status is TcbVerificationStatus.OUT_OF_DATE:
+        if not override_flag or is_non_overridable_sensitive_route(
+            task_class,
+            payload_text=payload_text,
+            payload=payload,
+            secret_markers=secret_markers,
+            runtime_path=runtime_path,
+        ):
+            return None
+    return binding.recipient
+
+
+def latest_near_attestation_status_for_slot(
+    slot_name: str,
+    *,
+    profile_hash: str,
+    model: str,
+    allow_outdated_tcb: bool = False,
+) -> CachedAttestationBinding | None:
+    """Read-only status projection for the active slot/profile/model/override binding, if any."""
+    override_flag = bool(allow_outdated_tcb)
+    with _ATTESTATION_CACHE_LOCK:
+        binding = _ATTESTATION_ROUTE_CACHE.get((slot_name, profile_hash, model, override_flag))
+    if binding is None or binding.allow_outdated_tcb != override_flag:
+        return None
+    return binding
+
+
+def invalidate_near_attestation_cache(
+    *,
+    slot_name: str | None = None,
+    model: str | None = None,
+) -> int:
+    """Immediately invalidate cached route attestation bindings and advance the cache epoch."""
+    global _CACHE_EPOCH
+    with _ATTESTATION_CACHE_LOCK:
+        _CACHE_EPOCH += 1
+        if slot_name is None and model is None:
+            count = len(_ATTESTATION_ROUTE_CACHE)
+            _ATTESTATION_ROUTE_CACHE.clear()
+            return count
+        keys = [
+            key
+            for key in _ATTESTATION_ROUTE_CACHE
+            if (slot_name is None or key[0] == slot_name)
+            and (model is None or key[2] == model)
+        ]
+        for key in keys:
+            del _ATTESTATION_ROUTE_CACHE[key]
+        return len(keys)
 
 
 @dataclass(frozen=True)
@@ -139,6 +282,15 @@ async def resolve_attested_near_recipient(
     *, model: str, key: str, deadline_at: float,
     verify_gateway: Callable[[bytes, bytes, float], Awaitable[VerifiedGatewayReport]],
     verify_model: Callable[[bytes, bytes, float], Awaitable[VerifiedModelReport]],
+    allow_outdated_tcb: bool = False,
+    task_class: str | None = None,
+    payload_text: str | None = None,
+    payload: object | None = None,
+    secret_markers: Iterable[str] | None = None,
+    runtime_path: str | None = None,
+    slot_name: str | None = None,
+    profile_hash: str | None = None,
+    use_cache: bool = False,
 ) -> AttestedNearRecipient:
     """Fetch only attestation reports and bind verified fields to actual peer identities.
 
@@ -148,19 +300,78 @@ async def resolve_attested_near_recipient(
     """
     if not model or not isinstance(key, str) or _BEARER.fullmatch(key) is None:
         raise NearAttestationDenied("near_attestation_evidence_binding_invalid")
+    start_epoch = current_near_attestation_cache_epoch()
+    if use_cache and slot_name and profile_hash:
+        cached = get_cached_near_attestation_binding(
+            slot_name=slot_name,
+            profile_hash=profile_hash,
+            model=model,
+            allow_outdated_tcb=allow_outdated_tcb,
+            task_class=task_class,
+            payload_text=payload_text,
+            payload=payload,
+            secret_markers=secret_markers,
+            runtime_path=runtime_path,
+        )
+        if cached is not None:
+            assert_attested_near_preflight_authority(deadline_at=deadline_at)
+            return cached
     gateway_nonce = secrets.token_bytes(32)
     gateway_bytes, gateway_spki = await _read_report(nonce=gateway_nonce, deadline_at=deadline_at)
     gateway = await verify_gateway(gateway_bytes, gateway_nonce, deadline_at)
-    check_gateway_binding(gateway.quote, nonce=gateway_nonce, compose=gateway.compose,
-        signer=gateway.signer, observed_spki=gateway_spki, reported_spki=gateway.reported_spki)
+    gateway_tcb = check_gateway_binding(
+        gateway.quote,
+        nonce=gateway_nonce,
+        compose=gateway.compose,
+        signer=gateway.signer,
+        observed_spki=gateway_spki,
+        reported_spki=gateway.reported_spki,
+        allow_outdated_tcb=allow_outdated_tcb,
+        task_class=task_class,
+        payload_text=payload_text,
+        payload=payload,
+        secret_markers=secret_markers,
+        runtime_path=runtime_path,
+    )
 
     model_nonce = secrets.token_bytes(32)
     model_bytes, _peer = await _read_report(
         nonce=model_nonce, deadline_at=deadline_at, model=model, key=key, gateway_spki=gateway_spki
     )
     selected = await verify_model(model_bytes, model_nonce, deadline_at)
-    check_model_binding(selected.quote, selected.gpu, nonce=model_nonce, compose=selected.compose,
-        expected_model=model, reported_model=selected.model, signer=selected.signer,
-        routing_key=selected.routing_key, layout="signer")
+    model_tcb = check_model_binding(
+        selected.quote,
+        selected.gpu,
+        nonce=model_nonce,
+        compose=selected.compose,
+        expected_model=model,
+        reported_model=selected.model,
+        signer=selected.signer,
+        routing_key=selected.routing_key,
+        layout="signer",
+        allow_outdated_tcb=allow_outdated_tcb,
+        task_class=task_class,
+        payload_text=payload_text,
+        payload=payload,
+        secret_markers=secret_markers,
+        runtime_path=runtime_path,
+    )
+    combined_tcb = combine_tcb_evaluations(gateway_tcb, model_tcb)
     assert_attested_near_preflight_authority(deadline_at=deadline_at)
-    return AttestedNearRecipient(model=model, gateway_spki=gateway_spki, model_key=selected.routing_key)
+    recipient = AttestedNearRecipient(
+        model=model,
+        gateway_spki=gateway_spki,
+        model_key=selected.routing_key,
+        tcb_status=combined_tcb.tcb_status,
+        tee_verified=combined_tcb.tee_verified,
+        amber_disclosure=combined_tcb.amber_disclosure,
+    )
+    if slot_name and profile_hash:
+        cache_near_attestation_binding(
+            slot_name=slot_name,
+            profile_hash=profile_hash,
+            recipient=recipient,
+            allow_outdated_tcb=allow_outdated_tcb,
+            expected_epoch=start_epoch,
+        )
+    return recipient

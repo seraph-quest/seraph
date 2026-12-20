@@ -87,11 +87,12 @@ def _set_continuity_cookie(response, token):
 
 def _remaining_cookie_age(absolute_expires_at: datetime) -> int:
     """Keep the browser cookie no longer-lived than server authority."""
+    from src.utils.clock import get_clock
 
     expiry = absolute_expires_at
     if expiry.tzinfo is None or expiry.utcoffset() is None:
         expiry = expiry.replace(tzinfo=timezone.utc)
-    remaining = (expiry.astimezone(timezone.utc) - datetime.now(timezone.utc)).total_seconds()
+    remaining = (expiry.astimezone(timezone.utc) - get_clock().now(timezone.utc)).total_seconds()
     return max(0, int(remaining))
 
 

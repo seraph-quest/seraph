@@ -16,19 +16,32 @@ pub const MAX_LOCAL_TEXT_CHARS: usize = 8 * 1024;
 pub const DEFAULT_SENSITIVE_APPS: &[&str] = &[
     "1password",
     "1password 7",
+    "onepassword",
+    "com.agilebits.onepassword",
+    "com.agilebits.onepassword7",
     "bitwarden",
+    "com.bitwarden.desktop",
     "dashlane",
     "enpass",
     "keepassxc",
+    "org.keepassxc.keepassxc",
     "keychain access",
+    "com.apple.keychainaccess",
     "lastpass",
     "proton pass",
+    "me.proton.pass",
     "passwords",
+    "com.apple.passwords",
     "signal",
+    "org.whispersystems.signal-desktop",
     "tor browser",
+    "org.torproject.torbrowser",
     "system settings",
+    "com.apple.systemsettings",
     "system preferences",
+    "com.apple.systempreferences",
     "securityagent",
+    "com.apple.securityagent",
     "autoupdate",
 ];
 
@@ -98,17 +111,34 @@ pub fn default_blocklist() -> BTreeSet<String> {
         .collect()
 }
 
+fn normalize_sensitive_token(raw: &str) -> String {
+    raw.trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| !matches!(c, ' ' | '.' | '-' | '_'))
+        .collect()
+}
+
 pub fn is_sensitive_app_blocked(app_name: &str, blocklist: &BTreeSet<String>) -> bool {
     let lower = app_name.trim().to_ascii_lowercase();
     if lower.is_empty() {
         return false;
     }
-    blocklist
-        .iter()
-        .any(|blocked| !blocked.is_empty() && (lower == *blocked || lower.contains(blocked)))
-        || DEFAULT_SENSITIVE_APPS
-            .iter()
-            .any(|blocked| lower == *blocked || lower.contains(blocked))
+    let compact = normalize_sensitive_token(&lower);
+    let matches_entry = |blocked: &str| -> bool {
+        let blocked_lower = blocked.trim().to_ascii_lowercase();
+        if blocked_lower.is_empty() {
+            return false;
+        }
+        if lower == blocked_lower || lower.contains(&blocked_lower) {
+            return true;
+        }
+        let blocked_compact = normalize_sensitive_token(&blocked_lower);
+        !blocked_compact.is_empty()
+            && (compact == blocked_compact || compact.contains(&blocked_compact))
+    };
+    blocklist.iter().any(|b| matches_entry(b))
+        || DEFAULT_SENSITIVE_APPS.iter().any(|b| matches_entry(b))
 }
 
 #[derive(Debug, Clone)]
@@ -334,6 +364,101 @@ pub fn validate_notification_deep_link(raw: &str) -> Result<String, String> {
     Err("invalid_notification_deep_link".to_string())
 }
 
+// ─── Desktop Accessibility RPC Contracts (#1315) ──────────────────────────
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum DesktopActionKind {
+    ReadTree,
+    Focus,
+    Click,
+    TypeText,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct ElementBounds {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AccessibilityNode {
+    pub element_id: String,
+    pub role: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounds: Option<ElementBounds>,
+    #[serde(default)]
+    pub children: Vec<AccessibilityNode>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AccessibilityTree {
+    pub app_id: String,
+    #[serde(default)]
+    pub window_title: String,
+    #[serde(default)]
+    pub nodes: Vec<AccessibilityNode>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DesktopActionCmd {
+    pub app_id: String,
+    pub action_kind: DesktopActionKind,
+    pub element_id: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub idempotency_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_expires_at: Option<i64>,
+    #[serde(default)]
+    pub destructive: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screenshot_preview_sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DesktopActionReceipt {
+    pub app_id: String,
+    pub action_kind: DesktopActionKind,
+    pub element_id: String,
+    pub idempotency_key: String,
+    pub executed: bool,
+    pub frontmost_app_verified: String,
+    #[serde(default)]
+    pub chars_typed: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "method", content = "params")]
+pub enum DesktopRpcRequest {
+    #[serde(rename = "desktop.read_tree")]
+    ReadTree { app_id: String },
+    #[serde(rename = "desktop.perform_action")]
+    PerformAction(DesktopActionCmd),
+    #[serde(rename = "desktop.frontmost_app")]
+    FrontmostApp,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum DesktopRpcResponse {
+    Ok { result: serde_json::Value },
+    Error { code: String, message: String },
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -391,7 +516,24 @@ mod tests {
         assert!(is_sensitive_app_blocked("1Password", &bl));
         assert!(is_sensitive_app_blocked("Keychain Access", &bl));
         assert!(is_sensitive_app_blocked("Signal", &bl));
+        // Bundle ID forms must also be blocked (separator-normalized + explicit IDs).
+        for bundle_id in [
+            "com.apple.keychainaccess",
+            "com.apple.systempreferences",
+            "com.apple.systemsettings",
+            "org.torproject.torbrowser",
+            "com.agilebits.onepassword7",
+            "me.proton.pass.electron",
+            "com.bitwarden.desktop",
+            "org.keepassxc.keepassxc",
+        ] {
+            assert!(
+                is_sensitive_app_blocked(bundle_id, &bl),
+                "expected sensitive bundle id to be blocked: {bundle_id}"
+            );
+        }
         assert!(!is_sensitive_app_blocked("iTerm2", &bl));
+        assert!(!is_sensitive_app_blocked("com.example.notes", &bl));
     }
 
     #[test]
@@ -431,5 +573,51 @@ mod tests {
             default_platform().as_str(),
             "macos" | "linux" | "ios" | "unknown"
         ));
+    }
+
+    #[test]
+    fn desktop_accessibility_rpc_frames_roundtrip() {
+        let req = DesktopRpcRequest::PerformAction(DesktopActionCmd {
+            app_id: "com.example.notes".to_string(),
+            action_kind: DesktopActionKind::TypeText,
+            element_id: "editor-1".to_string(),
+            text: "hello".to_string(),
+            idempotency_key: "k-1".to_string(),
+            approval_token: None,
+            approval_expires_at: None,
+            destructive: false,
+            screenshot_preview_sha256: None,
+        });
+        let raw = serde_json::to_value(&req).unwrap();
+        assert_eq!(raw["method"], "desktop.perform_action");
+        assert_eq!(raw["params"]["action_kind"], "type_text");
+        let decoded: DesktopRpcRequest = serde_json::from_value(raw).unwrap();
+        assert_eq!(decoded, req);
+
+        let tree = AccessibilityTree {
+            app_id: "com.example.notes".to_string(),
+            window_title: "Notes".to_string(),
+            nodes: vec![AccessibilityNode {
+                element_id: "btn-1".to_string(),
+                role: "button".to_string(),
+                label: "Save".to_string(),
+                enabled: true,
+                bounds: Some(ElementBounds {
+                    x: 10.0,
+                    y: 20.0,
+                    width: 80.0,
+                    height: 24.0,
+                }),
+                children: vec![],
+            }],
+        };
+        let resp = DesktopRpcResponse::Ok {
+            result: serde_json::to_value(&tree).unwrap(),
+        };
+        let encoded_resp = serde_json::to_value(&resp).unwrap();
+        assert_eq!(encoded_resp["status"], "ok");
+        let decoded_tree: AccessibilityTree =
+            serde_json::from_value(encoded_resp["result"].clone()).unwrap();
+        assert_eq!(decoded_tree, tree);
     }
 }

@@ -9,6 +9,18 @@ export enum InputLaneState {
   Revoked = "revoked",
 }
 
+export enum DesktopDriverMode {
+  Unconfigured = "unconfigured",
+  PairedDaemon = "paired_daemon",
+  FakeTest = "fake_test",
+}
+
+export enum DesktopMutatingAction {
+  Focus = "focus",
+  Click = "click",
+  TypeText = "type_text",
+}
+
 export interface DesktopGrantScopeItem {
   app_id: string;
   allowed_actions: string[];
@@ -19,9 +31,22 @@ export interface DesktopControlStatusPayload {
   lane_state: InputLaneState;
   active_holder?: string | null;
   adapter_available: boolean;
+  driver_mode?: DesktopDriverMode;
+  paired_node_id?: string | null;
+  paired_node_platform?: string | null;
   grants: DesktopGrantScopeItem[];
   recent_ledger_count: number;
   in_doubt_count?: number;
+}
+
+export interface DesktopApprovalMintReceipt {
+  approval_id: string;
+  approval_token: string;
+  approval_expires_at: number;
+  app_id: string;
+  action_kind: string;
+  element_id: string;
+  idempotency_key: string;
 }
 
 export interface DesktopLedgerEntryItem {
@@ -37,6 +62,14 @@ export interface DesktopLedgerEntryItem {
 
 function isLaneState(value: unknown): value is InputLaneState {
   return value === InputLaneState.Idle || value === InputLaneState.Held || value === InputLaneState.Revoked;
+}
+
+function isDriverMode(value: unknown): value is DesktopDriverMode {
+  return (
+    value === DesktopDriverMode.Unconfigured
+    || value === DesktopDriverMode.PairedDaemon
+    || value === DesktopDriverMode.FakeTest
+  );
 }
 
 function isValidGrant(raw: unknown): raw is DesktopGrantScopeItem {
@@ -57,12 +90,30 @@ function isValidStatus(raw: unknown): raw is DesktopControlStatusPayload {
     && isLaneState(c.lane_state)
     && (c.active_holder === undefined || c.active_holder === null || typeof c.active_holder === "string")
     && typeof c.adapter_available === "boolean"
+    && (c.driver_mode === undefined || isDriverMode(c.driver_mode))
+    && (c.paired_node_id === undefined || c.paired_node_id === null || typeof c.paired_node_id === "string")
+    && (c.paired_node_platform === undefined || c.paired_node_platform === null || typeof c.paired_node_platform === "string")
     && Array.isArray(c.grants)
     && c.grants.every(isValidGrant)
     && typeof c.recent_ledger_count === "number"
     && Number.isInteger(c.recent_ledger_count)
     && c.recent_ledger_count >= 0
     && (c.in_doubt_count === undefined || (typeof c.in_doubt_count === "number" && Number.isInteger(c.in_doubt_count) && c.in_doubt_count >= 0)),
+  );
+}
+
+function isValidMintReceipt(raw: unknown): raw is DesktopApprovalMintReceipt {
+  if (!raw || typeof raw !== "object") return false;
+  const r = raw as Partial<DesktopApprovalMintReceipt>;
+  return (
+    typeof r.approval_id === "string"
+    && typeof r.approval_token === "string"
+    && typeof r.approval_expires_at === "number"
+    && Number.isInteger(r.approval_expires_at)
+    && typeof r.app_id === "string"
+    && typeof r.action_kind === "string"
+    && typeof r.element_id === "string"
+    && typeof r.idempotency_key === "string"
   );
 }
 
@@ -91,6 +142,28 @@ function isAuthStatus(status: number): boolean {
   return status === 401 || status === 403;
 }
 
+async function readStructuredError(resp: Response, fallback: string): Promise<string> {
+  try {
+    const payload = (await resp.json()) as { detail?: unknown };
+    if (payload && typeof payload === "object") {
+      if (typeof payload.detail === "string" && payload.detail.trim()) {
+        return `${payload.detail.trim()} (HTTP ${resp.status}).`;
+      }
+      if (payload.detail && typeof payload.detail === "object") {
+        const d = payload.detail as { code?: unknown; message?: unknown };
+        const msg = typeof d.message === "string" && d.message.trim() ? d.message.trim() : null;
+        const code = typeof d.code === "string" && d.code.trim() ? d.code.trim() : null;
+        if (msg && code) return `${msg} [${code}] (HTTP ${resp.status}).`;
+        if (msg) return `${msg} (HTTP ${resp.status}).`;
+        if (code) return `${fallback}: ${code} (HTTP ${resp.status}).`;
+      }
+    }
+  } catch {
+    // Non-JSON error body; fall through.
+  }
+  return `${fallback} (HTTP ${resp.status}).`;
+}
+
 export interface DesktopControlLaneCardProps {
   bridge: SeraphHostBridge;
 }
@@ -102,6 +175,17 @@ export function DesktopControlLaneCard({ bridge }: DesktopControlLaneCardProps) 
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [showMintForm, setShowMintForm] = useState(false);
+  const [mintApprovalId, setMintApprovalId] = useState("");
+  const [mintAppId, setMintAppId] = useState("");
+  const [mintActionKind, setMintActionKind] = useState<DesktopMutatingAction>(DesktopMutatingAction.Click);
+  const [mintElementId, setMintElementId] = useState("");
+  const [mintText, setMintText] = useState("");
+  const [mintDestructive, setMintDestructive] = useState(false);
+  const [mintPreviewSha, setMintPreviewSha] = useState("");
+  const [mintIdempotencyKey, setMintIdempotencyKey] = useState("");
+  const [mintReceipt, setMintReceipt] = useState<DesktopApprovalMintReceipt | null>(null);
+  const [tokenCopied, setTokenCopied] = useState(false);
   const mountedRef = useRef(true);
   const controllerRef = useRef<AbortController | null>(null);
 
@@ -120,11 +204,21 @@ export function DesktopControlLaneCard({ bridge }: DesktopControlLaneCardProps) 
     return controller;
   }, []);
 
+  const clearMintSensitiveState = useCallback(() => {
+    setMintReceipt(null);
+    setMintText("");
+    setMintPreviewSha("");
+    setMintDestructive(false);
+    setTokenCopied(false);
+  }, []);
+
   const clearAuthState = useCallback((message: string) => {
     setStatus(null);
     setEntries([]);
+    clearMintSensitiveState();
+    setShowMintForm(false);
     setError(message);
-  }, []);
+  }, [clearMintSensitiveState]);
 
   const fetchLedger = useCallback(
     async (controller: AbortController): Promise<boolean> => {
@@ -297,16 +391,136 @@ export function DesktopControlLaneCard({ bridge }: DesktopControlLaneCardProps) 
 
   const handleToggle = () => {
     if (!status) return;
+    clearMintSensitiveState();
     void runAction("/api/desktop-control/toggle", "update desktop control", { enabled: !status.enabled });
   };
 
   const handleRevoke = () => {
+    clearMintSensitiveState();
+    setShowMintForm(false);
     void runAction("/api/desktop-control/revoke", "revoke desktop control lane");
   };
 
   const handleReset = () => {
+    clearMintSensitiveState();
     void runAction("/api/desktop-control/reset", "reset desktop control lane");
   };
+
+  const handleCopyToken = useCallback(async () => {
+    if (!mintReceipt) return;
+    try {
+      await navigator.clipboard?.writeText(mintReceipt.approval_token);
+      if (mountedRef.current) setTokenCopied(true);
+    } catch {
+      if (mountedRef.current) setError("Could not copy approval token to clipboard.");
+    }
+  }, [mintReceipt]);
+
+  const handleMintApproval = useCallback(async () => {
+    if (busy || !status) return;
+    const approvalId = mintApprovalId.trim();
+    const appId = (mintAppId.trim() || status.grants[0]?.app_id || "").trim();
+    const elementId = mintElementId.trim();
+    const idempotencyKey = mintIdempotencyKey.trim();
+    const previewSha = mintPreviewSha.trim();
+    if (!approvalId || !appId || !elementId || !idempotencyKey) {
+      setError("Approval ID, app ID, element ID, and idempotency key are required to mint a token.");
+      return;
+    }
+    if (mintDestructive && !previewSha) {
+      setError("Destructive actions require a 64-character screenshot preview SHA-256.");
+      return;
+    }
+    const controller = beginRequest();
+    setBusy(true);
+    setError(null);
+    setMintReceipt(null);
+    setTokenCopied(false);
+    try {
+      const paired = await isMobilePairingActive(bridge);
+      if (!mountedRef.current || controller.signal.aborted) return;
+      setMobileLocked(paired);
+      if (paired) {
+        setStatus(null);
+        setEntries([]);
+        clearMintSensitiveState();
+        setShowMintForm(false);
+        return;
+      }
+      const reqBody: Record<string, unknown> = {
+        approval_id: approvalId,
+        app_id: appId,
+        action_kind: mintActionKind,
+        element_id: elementId,
+        idempotency_key: idempotencyKey,
+      };
+      if (mintActionKind === DesktopMutatingAction.TypeText && mintText) {
+        reqBody.text = mintText;
+      }
+      if (mintDestructive) {
+        reqBody.destructive = true;
+        reqBody.screenshot_preview_sha256 = previewSha;
+      }
+      const resp = await bridge.apiFetch("/api/desktop-control/approvals/mint", {
+        method: "POST",
+        cache: "no-store",
+        signal: controller.signal,
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(reqBody),
+      });
+      if (!mountedRef.current || controller.signal.aborted) return;
+      if (!resp.ok) {
+        if (resp.status === 401) {
+          clearAuthState("Operator sign-in required for desktop control.");
+          return;
+        }
+        setError(await readStructuredError(resp, "Could not mint approval token"));
+        return;
+      }
+      let payload: unknown;
+      try {
+        payload = await resp.json();
+      } catch {
+        if (!mountedRef.current || controller.signal.aborted) return;
+        setError("Received malformed approval mint response.");
+        return;
+      }
+      if (!mountedRef.current || controller.signal.aborted) return;
+      if (!isValidMintReceipt(payload)) {
+        setError("Received malformed approval mint response.");
+        return;
+      }
+      setMintReceipt(payload);
+      setMintText("");
+    } catch {
+      if (mountedRef.current && !controller.signal.aborted) {
+        setError("Could not mint approval token due to a network error.");
+      }
+    } finally {
+      if (mountedRef.current && !controller.signal.aborted) {
+        setBusy(false);
+      }
+    }
+  }, [
+    beginRequest,
+    bridge,
+    busy,
+    clearAuthState,
+    clearMintSensitiveState,
+    mintActionKind,
+    mintAppId,
+    mintApprovalId,
+    mintDestructive,
+    mintElementId,
+    mintIdempotencyKey,
+    mintPreviewSha,
+    mintText,
+    status,
+  ]);
+
+  const effectiveDriverMode: DesktopDriverMode =
+    status?.driver_mode
+    ?? (status?.adapter_available ? DesktopDriverMode.PairedDaemon : DesktopDriverMode.Unconfigured);
 
   return (
     <PixelFrame variant={FrameVariant.Recessed} className="px-card" data-testid="desktop-control-lane-card">
@@ -345,9 +559,24 @@ export function DesktopControlLaneCard({ bridge }: DesktopControlLaneCardProps) 
                 <PixelBadge tone={status.enabled ? BadgeTone.Ready : BadgeTone.Off}>
                   {status.enabled ? "Enabled" : "Off"}
                 </PixelBadge>
+                <span data-testid="desktop-control-driver-badge">
+                  <PixelBadge
+                    tone={effectiveDriverMode === DesktopDriverMode.PairedDaemon ? BadgeTone.Ready : BadgeTone.Off}
+                  >
+                    Driver: {effectiveDriverMode}
+                  </PixelBadge>
+                </span>
                 <PixelBadge tone={status.adapter_available ? BadgeTone.Ready : BadgeTone.Off}>
                   {status.adapter_available ? "Adapter Ready" : "No Platform Adapter"}
                 </PixelBadge>
+                {status.paired_node_id ? (
+                  <span data-testid="desktop-control-paired-node">
+                    <PixelBadge tone={BadgeTone.Ready}>
+                      Node: {status.paired_node_id}
+                      {status.paired_node_platform ? ` (${status.paired_node_platform})` : ""}
+                    </PixelBadge>
+                  </span>
+                ) : null}
                 {status.active_holder ? (
                   <PixelBadge tone={BadgeTone.Working}>Holder: {status.active_holder}</PixelBadge>
                 ) : null}
@@ -363,6 +592,20 @@ export function DesktopControlLaneCard({ bridge }: DesktopControlLaneCardProps) 
                 >
                   <span>{status.enabled ? "Turn Off" : "Turn On"}</span>
                 </PixelButton>
+                {status.enabled && status.lane_state !== InputLaneState.Revoked ? (
+                  <PixelButton
+                    variant={ButtonVariant.Secondary}
+                    disabled={busy}
+                    onClick={() => {
+                      if (!mintAppId && status.grants[0]?.app_id) {
+                        setMintAppId(status.grants[0].app_id);
+                      }
+                      setShowMintForm((prev) => !prev);
+                    }}
+                  >
+                    <span>{showMintForm ? "Hide Mint Approval" : "Mint Approval"}</span>
+                  </PixelButton>
+                ) : null}
                 {status.lane_state === InputLaneState.Revoked ? (
                   <PixelButton
                     variant={ButtonVariant.Secondary}
@@ -380,6 +623,107 @@ export function DesktopControlLaneCard({ bridge }: DesktopControlLaneCardProps) 
                   <span>Revoke &amp; Stop</span>
                 </PixelButton>
               </div>
+              {showMintForm && status.enabled && status.lane_state !== InputLaneState.Revoked ? (
+                <div
+                  style={{ display: "flex", flexDirection: "column", gap: "6px" }}
+                  data-testid="desktop-control-mint-form"
+                >
+                  <input
+                    className="px-input"
+                    aria-label="Approval ID"
+                    placeholder="Approved request ID"
+                    value={mintApprovalId}
+                    onChange={(e) => setMintApprovalId(e.target.value)}
+                  />
+                  <input
+                    className="px-input"
+                    aria-label="Approval App ID"
+                    placeholder="com.example.notes"
+                    value={mintAppId}
+                    onChange={(e) => setMintAppId(e.target.value)}
+                  />
+                  <select
+                    className="px-input"
+                    aria-label="Approval Action"
+                    value={mintActionKind}
+                    onChange={(e) => setMintActionKind(e.target.value as DesktopMutatingAction)}
+                  >
+                    <option value={DesktopMutatingAction.Focus}>focus</option>
+                    <option value={DesktopMutatingAction.Click}>click</option>
+                    <option value={DesktopMutatingAction.TypeText}>type_text</option>
+                  </select>
+                  <input
+                    className="px-input"
+                    aria-label="Approval Element ID"
+                    placeholder="save-1"
+                    value={mintElementId}
+                    onChange={(e) => setMintElementId(e.target.value)}
+                  />
+                  {mintActionKind === DesktopMutatingAction.TypeText ? (
+                    <input
+                      className="px-input"
+                      aria-label="Approval Text"
+                      placeholder="Exact text to type"
+                      value={mintText}
+                      onChange={(e) => setMintText(e.target.value)}
+                    />
+                  ) : null}
+                  <label className="px-row-gap">
+                    <input
+                      type="checkbox"
+                      aria-label="Destructive Action"
+                      checked={mintDestructive}
+                      onChange={(e) => setMintDestructive(e.target.checked)}
+                    />
+                    <span className="px-muted">Destructive action (requires screenshot preview SHA-256)</span>
+                  </label>
+                  {mintDestructive ? (
+                    <input
+                      className="px-input"
+                      aria-label="Screenshot Preview SHA-256"
+                      placeholder="64-char hex screenshot preview digest"
+                      value={mintPreviewSha}
+                      onChange={(e) => setMintPreviewSha(e.target.value)}
+                    />
+                  ) : null}
+                  <input
+                    className="px-input"
+                    aria-label="Approval Idempotency Key"
+                    placeholder="action-key-1"
+                    value={mintIdempotencyKey}
+                    onChange={(e) => setMintIdempotencyKey(e.target.value)}
+                  />
+                  <div className="px-row-gap">
+                    <PixelButton
+                      variant={ButtonVariant.Primary}
+                      disabled={busy}
+                      onClick={() => void handleMintApproval()}
+                    >
+                      <span>Confirm Mint</span>
+                    </PixelButton>
+                  </div>
+                </div>
+              ) : null}
+              {mintReceipt ? (
+                <div
+                  style={{ display: "flex", flexDirection: "column", gap: "6px" }}
+                  role="status"
+                  data-testid="desktop-control-mint-receipt"
+                >
+                  <div className="px-muted">
+                    Minted single-use approval for {mintReceipt.app_id}/{mintReceipt.action_kind} (expires {mintReceipt.approval_expires_at}).
+                  </div>
+                  <code data-testid="desktop-control-mint-token">{mintReceipt.approval_token}</code>
+                  <div className="px-row-gap">
+                    <PixelButton variant={ButtonVariant.Secondary} onClick={() => void handleCopyToken()}>
+                      <span>{tokenCopied ? "Copied Token" : "Copy Token"}</span>
+                    </PixelButton>
+                    <PixelButton variant={ButtonVariant.Ghost} onClick={clearMintSensitiveState}>
+                      <span>Clear Token</span>
+                    </PixelButton>
+                  </div>
+                </div>
+              ) : null}
               {status.grants.length === 0 ? (
                 <div className="px-muted">No app grants configured.</div>
               ) : (

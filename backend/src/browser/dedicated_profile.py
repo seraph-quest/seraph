@@ -277,6 +277,7 @@ class _ProfileRecord:
     kill_switch_active: bool = False
     active_session_id: str | None = None
     unclosed_session_id: str | None = None
+    paused_handoff_id: str | None = None
     cookie_import_blocked: bool = True
     created_at: str = field(default_factory=_utc_iso)
     updated_at: str = field(default_factory=_utc_iso)
@@ -293,6 +294,7 @@ class _ProfileRecord:
             "kill_switch_active": self.kill_switch_active,
             "active_session_id": self.active_session_id,
             "unclosed_session_id": self.unclosed_session_id,
+            "paused_handoff_id": self.paused_handoff_id,
             "cookie_import_blocked": True,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
@@ -310,6 +312,7 @@ class _ProfileRecord:
             "kill_switch_active": self.kill_switch_active,
             "active_session_id": self.active_session_id,
             "unclosed_session_id": self.unclosed_session_id,
+            "paused_handoff_id": self.paused_handoff_id,
             "cookie_import_blocked": True,
             "exact_approval_required_actions": sorted(EXACT_APPROVAL_REQUIRED_ACTIONS),
             "created_at": self.created_at,
@@ -396,6 +399,7 @@ class DedicatedBrowserProfileService:
                 kill_switch_active=bool(raw.get("kill_switch_active", False)),
                 active_session_id=raw.get("active_session_id") if isinstance(raw.get("active_session_id"), str) else None,
                 unclosed_session_id=raw.get("unclosed_session_id") if isinstance(raw.get("unclosed_session_id"), str) else None,
+                paused_handoff_id=raw.get("paused_handoff_id") if isinstance(raw.get("paused_handoff_id"), str) else None,
                 created_at=str(raw.get("created_at") or _utc_iso()),
                 updated_at=str(raw.get("updated_at") or _utc_iso()),
                 revoked_at=raw.get("revoked_at") if isinstance(raw.get("revoked_at"), str) else None,
@@ -427,6 +431,7 @@ class DedicatedBrowserProfileService:
                 "kill_switch_active": False,
                 "active_session_id": None,
                 "unclosed_session_id": None,
+                "paused_handoff_id": None,
                 "cookie_import_blocked": True,
                 "exact_approval_required_actions": sorted(EXACT_APPROVAL_REQUIRED_ACTIONS),
                 "created_at": None,
@@ -461,6 +466,8 @@ class DedicatedBrowserProfileService:
                 raise DedicatedProfileError("browser_profile_revision_conflict", status_code=409)
             if existing.active_session_id is not None or existing.unclosed_session_id is not None:
                 raise DedicatedProfileError("browser_profile_session_active", status_code=409)
+            if existing.paused_handoff_id is not None:
+                raise DedicatedProfileError("browser_profile_paused_for_handoff", status_code=409)
 
         profile_dir = _resolve_profile_dir(self._workspace_dir(), owner_principal_id, owner_session_id, slug)
         now_iso = _utc_iso()
@@ -499,6 +506,8 @@ class DedicatedBrowserProfileService:
             raise DedicatedProfileError("browser_profile_kill_switch_active", status_code=409)
         if record.unclosed_session_id is not None:
             raise DedicatedProfileError("browser_profile_session_unclosed", status_code=409)
+        if record.paused_handoff_id is not None:
+            raise DedicatedProfileError("browser_profile_paused_for_handoff", status_code=409)
         if record.active_session_id is not None:
             return record.to_public_dict()
         pdir = _resolve_profile_dir(
@@ -544,6 +553,96 @@ class DedicatedBrowserProfileService:
         self._records[_owner_key(owner_principal_id, owner_session_id)] = cleared
         return cleared
 
+    def pause_for_handoff(
+        self,
+        owner_principal_id: str,
+        owner_session_id: str,
+        *,
+        handoff_id: str,
+    ) -> dict[str, Any]:
+        """Durably pause this dedicated profile while an operator resolves 2FA/CAPTCHA on paired phone."""
+        key = _owner_key(owner_principal_id, owner_session_id)
+        record = self._load_record(owner_principal_id, owner_session_id)
+        if record is None:
+            raise DedicatedProfileError("browser_profile_not_configured", status_code=404)
+        if record.state is DedicatedBrowserProfileState.REVOKED:
+            raise DedicatedProfileError("browser_profile_revoked", status_code=409)
+        if record.kill_switch_active:
+            raise DedicatedProfileError("browser_profile_kill_switch_active", status_code=409)
+        if record.unclosed_session_id is not None:
+            raise DedicatedProfileError("browser_profile_session_unclosed", status_code=409)
+        if record.paused_handoff_id is not None and record.paused_handoff_id != handoff_id:
+            raise DedicatedProfileError("browser_profile_paused_for_handoff", status_code=409)
+        candidate = replace(
+            record,
+            paused_handoff_id=handoff_id,
+            revision=record.revision + 1,
+            updated_at=_utc_iso(),
+        )
+        self._persist_checked(owner_principal_id, owner_session_id, candidate)
+        self._records[key] = candidate
+        return candidate.to_public_dict()
+
+    def resume_from_handoff(
+        self,
+        owner_principal_id: str,
+        owner_session_id: str,
+        *,
+        handoff_id: str,
+        cancelled: bool = False,
+    ) -> dict[str, Any]:
+        """Clear a handoff pause when operator marks cleared (resume) or cancels (abort).
+
+        Only touches ``active_session_id`` when ``record.paused_handoff_id == handoff_id``
+        so a stale expired/cancelled handoff can NEVER close an unrelated newer session.
+        """
+        key = _owner_key(owner_principal_id, owner_session_id)
+        record = self._load_record(owner_principal_id, owner_session_id)
+        if record is None:
+            raise DedicatedProfileError("browser_profile_not_configured", status_code=404)
+        if record.state is DedicatedBrowserProfileState.REVOKED:
+            raise DedicatedProfileError("browser_profile_revoked", status_code=409)
+        if not cancelled:
+            if record.kill_switch_active:
+                raise DedicatedProfileError("browser_profile_kill_switch_active", status_code=409)
+            if record.unclosed_session_id is not None:
+                raise DedicatedProfileError("browser_profile_session_unclosed", status_code=409)
+
+        # If this handoff no longer owns the profile's pause latch, never disturb newer sessions.
+        if record.paused_handoff_id != handoff_id:
+            return record.to_public_dict()
+
+        if cancelled and record.active_session_id is not None:
+            session_to_close = record.active_session_id
+            latched = replace(
+                record,
+                active_session_id=None,
+                unclosed_session_id=session_to_close,
+                paused_handoff_id=None,
+                state=DedicatedBrowserProfileState.READY,
+                revision=record.revision + 1,
+                updated_at=_utc_iso(),
+            )
+            self._persist_checked(owner_principal_id, owner_session_id, latched)
+            self._records[key] = latched
+            final = self._close_and_record(owner_principal_id, owner_session_id, latched, session_to_close)
+            return final.to_public_dict()
+
+        candidate = replace(
+            record,
+            paused_handoff_id=None,
+            revision=record.revision + 1,
+            updated_at=_utc_iso(),
+        )
+        self._persist_checked(owner_principal_id, owner_session_id, candidate)
+        self._records[key] = candidate
+        return candidate.to_public_dict()
+
+    def _cancel_owner_handoffs_safely(self, owner_principal_id: str, owner_session_id: str) -> None:
+        from src.browser.phone_handoff import browser_phone_handoff_service
+
+        browser_phone_handoff_service.cancel_pending_for_owner(owner_principal_id, owner_session_id)
+
     def activate_kill_switch(
         self,
         owner_principal_id: str,
@@ -563,6 +662,7 @@ class DedicatedBrowserProfileService:
             record,
             active_session_id=None,
             unclosed_session_id=session_to_close,
+            paused_handoff_id=None,
             kill_switch_active=True,
             state=(
                 DedicatedBrowserProfileState.READY
@@ -574,6 +674,7 @@ class DedicatedBrowserProfileService:
         )
         self._persist_checked(owner_principal_id, owner_session_id, latched)
         self._records[key] = latched
+        self._cancel_owner_handoffs_safely(owner_principal_id, owner_session_id)
         final = self._close_and_record(owner_principal_id, owner_session_id, latched, session_to_close)
         return final.to_public_dict()
 
@@ -626,6 +727,7 @@ class DedicatedBrowserProfileService:
             record,
             active_session_id=None,
             unclosed_session_id=session_to_close,
+            paused_handoff_id=None,
             state=DedicatedBrowserProfileState.REVOKED,
             kill_switch_active=True,
             revoked_at=record.revoked_at or now_iso,
@@ -634,6 +736,7 @@ class DedicatedBrowserProfileService:
         )
         self._persist_checked(owner_principal_id, owner_session_id, latched)
         self._records[key] = latched
+        self._cancel_owner_handoffs_safely(owner_principal_id, owner_session_id)
         final = self._close_and_record(owner_principal_id, owner_session_id, latched, session_to_close)
         return final.to_public_dict()
 

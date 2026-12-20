@@ -11,6 +11,14 @@ from src.vault.repository import vault_repository
 
 logger = logging.getLogger(__name__)
 
+_RESERVED_SYSTEM_KEY_PREFIXES: tuple[str, ...] = ("desktop_control.",)
+
+
+def _reject_reserved_system_key(key: str) -> None:
+    cleaned = str(key or "").strip().lower()
+    if any(cleaned.startswith(prefix) for prefix in _RESERVED_SYSTEM_KEY_PREFIXES):
+        raise PermissionError("vault_reserved_system_key")
+
 
 def _owner():
     principal = get_current_trust_principal()
@@ -65,6 +73,7 @@ def store_secret(key: str, value: str, description: str = "") -> str:
     Returns:
         Confirmation that the secret was stored (never includes the value).
     """
+    _reject_reserved_system_key(key)
     _run(vault_repository.store(
         key=key,
         value=value,
@@ -150,6 +159,7 @@ def delete_secret(key: str) -> str:
     Returns:
         Confirmation message.
     """
+    _reject_reserved_system_key(key)
     success = _run(vault_repository.delete(key, owner_principal_id=_owner()))
     if not success:
         _log_secret_event(

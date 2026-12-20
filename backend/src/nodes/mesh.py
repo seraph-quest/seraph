@@ -82,6 +82,15 @@ class MeshDispatchAction(StrEnum):
     PING = "ping"
     CAPABILITIES = "capabilities"
     MCP_TOOL = "mcp_tool"
+    DESKTOP_RPC = "desktop_rpc"
+
+
+_ALLOWED_DESKTOP_RPC_METHODS: frozenset[str] = frozenset({
+    "desktop.read_tree",
+    "desktop.perform_action",
+    "desktop.frontmost_app",
+})
+_OPT_IN_DESKTOP_CAPABILITIES: frozenset[str] = frozenset({"desktop_control"})
 
 
 class MeshDispatchStatus(StrEnum):
@@ -364,6 +373,16 @@ def build_device_mesh(
             # Fail closed: only explicitly advertised servers intersected with
             # enabled host-configured edge servers are exposed on this node.
             effective_edge = sorted(set(advertised) & configured_edge_set) if paired else []
+            base_caps = list(item.capabilities) or ["media.ingest"]
+            raw_opt_in_caps = entry.get("advertised_capabilities")
+            if paired and not revoked:
+                if bool(entry.get("desktop_control_enabled")) and "desktop_control" not in base_caps:
+                    base_caps.append("desktop_control")
+                if isinstance(raw_opt_in_caps, (list, tuple)):
+                    for cap in raw_opt_in_caps:
+                        if isinstance(cap, str) and cap in _OPT_IN_DESKTOP_CAPABILITIES and cap not in base_caps:
+                            base_caps.append(cap)
+            has_desktop_control = paired and not revoked and "desktop_control" in base_caps
             node_id = _safe_node_id(
                 str(entry.get("device_id") or ""),
                 f"desktop:{item.name}",
@@ -379,8 +398,8 @@ def build_device_mesh(
                     revoked=revoked,
                     can_dispatch=paired and not revoked,
                     can_revoke=paired and not revoked,
-                    action_authority=bool(effective_edge and status is MeshNodeStatus.ONLINE),
-                    capabilities=tuple(item.capabilities) or ("media.ingest",),
+                    action_authority=bool((effective_edge or has_desktop_control) and status is MeshNodeStatus.ONLINE),
+                    capabilities=tuple(base_caps),
                     mcp_servers=tuple(effective_edge),
                     last_seen_at=_iso_utc(parse_timestamp(last_seen_raw)),
                     degraded_state=str(entry.get("degraded_state") or "").strip() or None,
@@ -734,3 +753,99 @@ async def dispatch_to_mesh_node(
         capabilities=target.capabilities,
         mcp_servers=target.mcp_servers,
     )
+
+
+async def dispatch_desktop_rpc_to_node(
+    owner: AuthenticatedOperator,
+    node_id: str,
+    *,
+    method: str,
+    params: dict[str, Any],
+    now: datetime | None = None,
+    rpc_caller: Callable[[MeshNodeSummary, str, dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
+) -> dict[str, Any]:
+    """Dispatch a typed desktop accessibility RPC frame to an opted-in online desktop daemon node.
+
+    Unlike generic ``MCP_TOOL`` dispatch, this dedicated seam validates the node's explicit
+    ``desktop_control`` capability directly (never routing through ``mcp_manager``) and never
+    logs raw typed text or approval tokens in audit details.
+    """
+    current_now = _utc_now(now)
+    if method not in _ALLOWED_DESKTOP_RPC_METHODS:
+        raise MeshError("node_desktop_rpc_method_forbidden", status_code=403)
+    if not isinstance(params, dict):
+        raise MeshError("node_desktop_rpc_params_invalid", status_code=400)
+    try:
+        encoded = json.dumps(params, ensure_ascii=False, allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        raise MeshError("node_desktop_rpc_params_invalid", status_code=400) from exc
+    if len(encoded.encode("utf-8")) > MAX_DISPATCH_ARGS_BYTES:
+        raise MeshError("node_dispatch_payload_too_large", status_code=413)
+
+    snapshot = build_device_mesh(owner, now=current_now)
+    target = next((n for n in snapshot.nodes if n.node_id == node_id), None)
+    if target is None:
+        raise MeshError("node_not_found", status_code=404)
+    if target.kind is not MeshNodeKind.DESKTOP_DAEMON:
+        raise MeshError("node_desktop_rpc_wrong_kind", status_code=403)
+    if target.revoked or not target.paired:
+        raise MeshError("node_not_paired", status_code=409)
+    if not target.can_dispatch or "desktop_control" not in target.capabilities:
+        raise MeshError("node_desktop_control_not_enabled", status_code=403)
+    if target.status is not MeshNodeStatus.ONLINE:
+        raise MeshError("node_offline", status_code=409)
+
+    if rpc_caller is None:
+        raise MeshError("node_desktop_rpc_unavailable", status_code=503)
+
+    audit_details = {
+        "node_id": target.node_id,
+        "action": MeshDispatchAction.DESKTOP_RPC.value,
+        "method": method,
+        "app_id": str(params.get("app_id") or "")[:128],
+        "action_kind": str(params.get("action_kind") or "")[:32],
+        "idempotency_key": str(params.get("idempotency_key") or "")[:128],
+    }
+    try:
+        raw = await asyncio.wait_for(
+            rpc_caller(target, method, params),
+            timeout=DISPATCH_TIMEOUT_SECONDS,
+        )
+    except TimeoutError as exc:
+        await log_integration_event(
+            integration_type="node_mesh",
+            name=f"{target.node_id}/desktop_rpc",
+            outcome=MeshDispatchStatus.UNAVAILABLE.value,
+            details={**audit_details, "status": "timeout"},
+            session_id=owner.session_id,
+            actor=owner.principal.principal_id,
+            policy_mode=get_current_mcp_policy_mode(),
+        )
+        raise MeshError("node_dispatch_timeout", status_code=504) from exc
+    except MeshError:
+        raise
+    except Exception as exc:
+        await log_integration_event(
+            integration_type="node_mesh",
+            name=f"{target.node_id}/desktop_rpc",
+            outcome=MeshDispatchStatus.UNAVAILABLE.value,
+            details={**audit_details, "status": MeshDispatchStatus.UNAVAILABLE.value},
+            session_id=owner.session_id,
+            actor=owner.principal.principal_id,
+            policy_mode=get_current_mcp_policy_mode(),
+        )
+        raise MeshError("node_dispatch_failed", status_code=502) from exc
+
+    if not isinstance(raw, dict):
+        raise MeshError("node_desktop_rpc_malformed_response", status_code=502)
+
+    await log_integration_event(
+        integration_type="node_mesh",
+        name=f"{target.node_id}/desktop_rpc",
+        outcome=MeshDispatchStatus.COMPLETED.value,
+        details={**audit_details, "status": MeshDispatchStatus.COMPLETED.value},
+        session_id=owner.session_id,
+        actor=owner.principal.principal_id,
+        policy_mode=get_current_mcp_policy_mode(),
+    )
+    return raw

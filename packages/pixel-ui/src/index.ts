@@ -36,6 +36,14 @@ export {
   type ArtifactsDeskTabProps,
 } from "./components/ArtifactsDeskTab";
 export {
+  EntityWikiTab,
+  type EntityWikiTabProps,
+} from "./components/EntityWikiTab";
+export {
+  SkillDiffReviewer,
+  type SkillDiffReviewerProps,
+} from "./components/SkillDiffReviewer";
+export {
   TodayStrip,
   type TodayStripProps,
 } from "./components/TodayStrip";

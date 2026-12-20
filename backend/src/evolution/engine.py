@@ -2,24 +2,31 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
+import difflib
+from enum import StrEnum
 import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path, PureWindowsPath
 import re
+import stat
 import tempfile
 from threading import Lock
+from types import MappingProxyType
 from typing import Any, Callable, Literal
+import unicodedata
 import uuid
 
 import yaml
 
 from config.settings import settings
 from src.extensions.capability_contributions import parse_prompt_pack_definition
+from src.extensions.permissions import evaluate_tool_permissions
 from src.approval.runtime import get_current_session_id, get_current_trust_principal
 from src.auth.cancellation import RuntimeRevokedError, assert_runtime_not_revoked
 from src.extensions.manifest import load_extension_manifest
@@ -38,6 +45,7 @@ from src.skills.manager import skill_manager
 from src.starter_packs.loader import StarterPack, parse_starter_pack_payload
 from src.starter_packs.manager import starter_pack_manager
 from src.security.trust_contract import AuthorityGrant, PrincipalType, TrustPrincipal
+from src.utils.clock import get_clock
 
 EvolutionTargetType = Literal["skill", "runbook", "starter_pack", "prompt_pack"]
 EvolutionAuthorityCheck = Callable[[], None]
@@ -1819,3 +1827,937 @@ def list_evolution_targets() -> list[dict[str, Any]]:
             }
         )
     return sorted(targets, key=lambda item: (str(item["target_type"]), str(item["label"] or item["name"] or "")))
+
+
+# ─── Trace-to-SKILL.md Reviewed Self-Improvement Loop (#1321) ───────────────
+
+_SKILL_DRAFT_DIR_NAME = "skill_drafts"
+_SKILL_DRAFT_SCHEMA_VERSION = "skill_trace_draft.v1"
+_SKILL_DRAFT_MAX_BYTES = 128 * 1024
+_SKILL_MAX_CONTENT_CHARS = 16_384
+_SKILL_MAX_BODY_CHARS = 8_000
+_SKILL_MAX_TRACE_STEPS = 32
+_SKILL_CONTROL_CHAR_RE = re.compile(
+    r"[\x00-\x08\x0b\x0c\x0d\x0e-\x1f\x7f-\x9f\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]"
+)
+_SKILL_FILENAME_CONTROL_RE = re.compile(
+    r"[\x00-\x1f\x7f-\x9f\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]"
+)
+_SKILL_PERMISSION_RE = re.compile(r"^[a-z][a-z0-9_.:-]{0,63}$")
+_ALLOWED_SKILL_FRONTMATTER_KEYS: frozenset[str] = frozenset({
+    "name",
+    "description",
+    "requires",
+    "required_permissions",
+    "provenance_trace_id",
+    "user_invocable",
+    "enabled",
+})
+_ALLOWED_SKILL_REQUIRES_KEYS: frozenset[str] = frozenset({"tools"})
+_SECRET_LITERAL_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\bvault:", re.IGNORECASE),
+    re.compile(r"vault://", re.IGNORECASE),
+    re.compile(r"secret-ref:", re.IGNORECASE),
+    re.compile(r"secret://", re.IGNORECASE),
+    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
+    re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b"),
+    re.compile(r"\bghp_[A-Za-z0-9]{20,}\b"),
+    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"),
+    re.compile(r"\bBearer\s+[A-Za-z0-9._~+/-]{16,}=*", re.IGNORECASE),
+)
+_DANGEROUS_TOKEN_BOUNDARIES: Mapping[str, str] = MappingProxyType({
+    "secret_ref": "secret_management",
+    "get_secret": "secret_read",
+    "store_secret": "secret_management",
+    "execute_code": "sandbox_execution",
+    "run_command": "sandbox_execution",
+    "start_process": "container_process_execution",
+})
+
+
+class SkillDraftStatus(StrEnum):
+    """Lifecycle states of a trace-derived SKILL.md review draft."""
+
+    PENDING_REVIEW = "pending_review"
+    ACTIVATED = "activated"
+    REJECTED = "rejected"
+
+
+class SkillDraftError(ValueError):
+    """Typed fail-closed refusal for SKILL.md drafting, review, or activation."""
+
+    def __init__(self, code: str, status_code: int = 422, detail: str | None = None) -> None:
+        super().__init__(detail or code)
+        self.code = code
+        self.status_code = status_code
+        self.detail = detail or code
+
+
+@dataclass(frozen=True)
+class TraceStepInput:
+    """One completed tool/action step from an operator-approved task trace."""
+
+    tool_name: str
+    summary: str
+    outcome: str = "succeeded"
+    step_number: int = 1
+
+
+@dataclass(frozen=True)
+class SkillDraftRecord:
+    """Inert, owner-scoped SKILL.md draft with diff, permissions, and trace provenance."""
+
+    draft_id: str
+    skill_name: str
+    file_name: str
+    description: str
+    provenance_trace_id: str
+    required_permissions: tuple[str, ...]
+    declared_permissions: tuple[str, ...]
+    requires_tools: tuple[str, ...]
+    elevated_permissions: tuple[str, ...]
+    draft_content: str
+    existing_content: str
+    unified_diff: str
+    is_update: bool
+    status: SkillDraftStatus
+    revision: int
+    draft_digest: str
+    owner_principal_id: str
+    owner_session_id: str
+    created_at: str
+    updated_at: str
+    activated_path: str | None = None
+    rejection_reason: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": _SKILL_DRAFT_SCHEMA_VERSION,
+            "draft_id": self.draft_id,
+            "skill_name": self.skill_name,
+            "file_name": self.file_name,
+            "description": self.description,
+            "provenance_trace_id": self.provenance_trace_id,
+            "required_permissions": list(self.required_permissions),
+            "declared_permissions": list(self.declared_permissions),
+            "requires_tools": list(self.requires_tools),
+            "elevated_permissions": list(self.elevated_permissions),
+            "draft_content": self.draft_content,
+            "unified_diff": self.unified_diff,
+            "is_update": self.is_update,
+            "status": self.status.value,
+            "revision": self.revision,
+            "draft_digest": self.draft_digest,
+            "auto_activated": False,
+            "requires_operator_review": self.status is SkillDraftStatus.PENDING_REVIEW,
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+            "activated_path": self.activated_path,
+            "rejection_reason": self.rejection_reason,
+        }
+
+
+def _skill_drafts_dir() -> Path:
+    package_root = workspace_capability_package_root()
+    if package_root.exists():
+        reject_symlink_entries(package_root)
+    return _validate_evolution_path_containment(package_root / "evolution" / _SKILL_DRAFT_DIR_NAME)
+
+
+def _skill_draft_path(draft_id: str) -> Path:
+    clean_id = _safe_lineage_identifier(draft_id)
+    if not clean_id:
+        raise SkillDraftError("skill_draft_not_found", 404)
+    return _validate_evolution_path_containment(_skill_drafts_dir() / f"{clean_id}.json")
+
+
+def _validate_skill_file_name_for_activation(file_name: str) -> str:
+    candidate = str(file_name or "").strip()
+    windows_path = PureWindowsPath(candidate)
+    if (
+        not candidate
+        or candidate.startswith(".")
+        or _SKILL_FILENAME_CONTROL_RE.search(candidate)
+        or "/" in candidate
+        or "\\" in candidate
+        or os.path.isabs(candidate)
+        or windows_path.is_absolute()
+        or bool(windows_path.drive)
+        or any(part in {".", ".."} for part in windows_path.parts)
+        or Path(candidate).name != candidate
+        or not candidate.lower().endswith(".md")
+        or is_evolution_candidate_file_name(candidate)
+    ):
+        raise SkillDraftError("skill_file_name_invalid", 422)
+    return candidate
+
+
+def _normalize_for_security_scan(text: str) -> str:
+    """Normalize compatibility glyphs (NFKC) and strip Unicode format/zero-width chars."""
+    nfkc = unicodedata.normalize("NFKC", str(text or ""))
+    return "".join(ch for ch in nfkc if unicodedata.category(ch) != "Cf")
+
+
+def contains_secret_literal(text: str) -> bool:
+    """Detect credentials, API keys, and vault/secret-ref references after NFKC + Cf stripping."""
+    normalized = _normalize_for_security_scan(text)
+    return any(pattern.search(normalized) is not None for pattern in _SECRET_LITERAL_PATTERNS)
+
+
+_contains_secret_literal = contains_secret_literal
+
+
+def _inferred_elevated_permissions_for_skill(
+    requires_tools: Sequence[str],
+    body_text: str,
+) -> set[str]:
+    elevated: set[str] = set()
+    profile = evaluate_tool_permissions(None, tool_names=list(requires_tools))
+    for boundary in profile.get("required_execution_boundaries", ()):
+        if str(boundary) in _PRIVILEGED_PROMPT_BOUNDARIES:
+            elevated.add(str(boundary))
+
+    lowered_body = _normalize_for_security_scan(body_text).lower()
+    for token, boundary in _DANGEROUS_TOKEN_BOUNDARIES.items():
+        if re.search(rf"(?<![a-z0-9_]){re.escape(token)}(?![a-z0-9_])", lowered_body):
+            elevated.add(boundary)
+    for tool_name, metadata in TOOL_METADATA.items():
+        tool_boundaries = [
+            str(b) for b in metadata.get("execution_boundaries", ()) if str(b) in _PRIVILEGED_PROMPT_BOUNDARIES
+        ]
+        if not tool_boundaries:
+            continue
+        if re.search(rf"(?<![a-z0-9_]){re.escape(tool_name.lower())}(?![a-z0-9_])", lowered_body):
+            elevated.update(tool_boundaries)
+    return elevated
+
+
+def validate_skill_draft_for_activation(
+    content: str,
+    *,
+    file_name: str,
+    expected_declared_permissions: Sequence[str] | None = None,
+    required_provenance_trace_id: str | None = None,
+) -> dict[str, Any]:
+    """Fail-closed validation of a SKILL.md draft before persistence or activation."""
+    clean_file_name = _validate_skill_file_name_for_activation(file_name)
+    if not isinstance(content, str) or not content.strip():
+        raise SkillDraftError("skill_schema_invalid", 422, "Skill content must not be empty")
+    if len(content) > _SKILL_MAX_CONTENT_CHARS:
+        raise SkillDraftError("skill_content_too_large", 422, "Skill content exceeds maximum length")
+    if _SKILL_CONTROL_CHAR_RE.search(content):
+        raise SkillDraftError(
+            "skill_control_characters_forbidden",
+            422,
+            "Skill content contains forbidden control or bidirectional override characters",
+        )
+    if contains_secret_literal(content):
+        raise SkillDraftError(
+            "skill_secret_literal_forbidden",
+            422,
+            "Skill content must not contain secret literals or vault references",
+        )
+
+    try:
+        frontmatter, body = _split_frontmatter(content)
+    except ValueError as exc:
+        raise SkillDraftError("skill_schema_invalid", 422, str(exc)) from exc
+
+    unknown_keys = sorted(str(key) for key in frontmatter.keys() if key not in _ALLOWED_SKILL_FRONTMATTER_KEYS)
+    if unknown_keys:
+        raise SkillDraftError(
+            "skill_schema_invalid",
+            422,
+            f"Unknown frontmatter key(s): {', '.join(unknown_keys)}",
+        )
+    if "requires" in frontmatter:
+        raw_requires = frontmatter["requires"]
+        if not isinstance(raw_requires, dict):
+            raise SkillDraftError("skill_schema_invalid", 422, "requires must be a mapping")
+        unknown_req = sorted(str(key) for key in raw_requires.keys() if key not in _ALLOWED_SKILL_REQUIRES_KEYS)
+        if unknown_req:
+            raise SkillDraftError(
+                "skill_schema_invalid",
+                422,
+                f"Unknown requires key(s): {', '.join(unknown_req)}",
+            )
+    if "enabled" in frontmatter and type(frontmatter["enabled"]) is not bool:
+        raise SkillDraftError("skill_schema_invalid", 422, "enabled must be a boolean")
+    if "user_invocable" in frontmatter and type(frontmatter["user_invocable"]) is not bool:
+        raise SkillDraftError("skill_schema_invalid", 422, "user_invocable must be a boolean")
+
+    errors: list[dict[str, str]] = []
+    parsed_skill = parse_skill_content(content, path=clean_file_name, errors=errors)
+    if parsed_skill is None:
+        raise SkillDraftError(
+            "skill_schema_invalid",
+            422,
+            errors[0]["message"] if errors else "Skill schema validation failed",
+        )
+    if not body.strip() or len(body) > _SKILL_MAX_BODY_CHARS:
+        raise SkillDraftError("skill_schema_invalid", 422, "Skill body must be non-empty and bounded")
+
+    raw_perms = frontmatter.get("required_permissions", [])
+    if not isinstance(raw_perms, list) or not all(isinstance(item, str) for item in raw_perms):
+        raise SkillDraftError("skill_schema_invalid", 422, "required_permissions must be a list of strings")
+    declared_permissions: list[str] = []
+    for item in raw_perms:
+        cleaned = item.strip().lower()
+        if not cleaned or not _SKILL_PERMISSION_RE.fullmatch(cleaned):
+            raise SkillDraftError("skill_schema_invalid", 422, "Invalid permission identifier in frontmatter")
+        if cleaned not in declared_permissions:
+            declared_permissions.append(cleaned)
+    declared_permissions.sort()
+
+    raw_trace_id = frontmatter.get("provenance_trace_id")
+    provenance_trace_id = ""
+    if raw_trace_id is not None:
+        if not isinstance(raw_trace_id, str):
+            raise SkillDraftError("skill_schema_invalid", 422, "provenance_trace_id must be a string")
+        provenance_trace_id = _safe_lineage_identifier(raw_trace_id)
+        if not provenance_trace_id:
+            raise SkillDraftError("skill_schema_invalid", 422, "provenance_trace_id must be a safe identifier")
+    if required_provenance_trace_id is not None:
+        expected_trace = _safe_lineage_identifier(required_provenance_trace_id)
+        if not provenance_trace_id or provenance_trace_id != expected_trace:
+            raise SkillDraftError(
+                "skill_provenance_mismatch",
+                422,
+                "provenance_trace_id must match the draft trace provenance",
+            )
+
+    tool_profile = evaluate_tool_permissions(None, tool_names=list(parsed_skill.requires_tools))
+    inferred_elevated = _inferred_elevated_permissions_for_skill(
+        parsed_skill.requires_tools,
+        f"{parsed_skill.name}\n{parsed_skill.description}\n{body}",
+    )
+    required_by_tools = set(inferred_elevated)
+    if bool(tool_profile.get("requires_network")):
+        required_by_tools.add("network")
+    undeclared_required = sorted(required_by_tools - set(declared_permissions))
+    if undeclared_required:
+        raise SkillDraftError(
+            "skill_undeclared_elevated_permission",
+            422,
+            f"Undeclared required/elevated permission(s): {', '.join(undeclared_required)}",
+        )
+    if expected_declared_permissions is not None:
+        expected_set = {str(item).strip().lower() for item in expected_declared_permissions if str(item).strip()}
+        guarded_perms = set(_PRIVILEGED_PROMPT_BOUNDARIES) | {"network"}
+        added_guarded = sorted((set(declared_permissions) & guarded_perms) - expected_set)
+        if added_guarded:
+            raise SkillDraftError(
+                "skill_undeclared_elevated_permission",
+                422,
+                f"Edit introduced unreviewed elevated/network permission(s): {', '.join(added_guarded)}",
+            )
+
+    pref_constraint = _preference_diversity_constraint("", content)
+    if pref_constraint.blocked:
+        raise SkillDraftError("skill_preference_collapse_blocked", 422, pref_constraint.summary)
+
+    return {
+        "skill_name": parsed_skill.name,
+        "description": parsed_skill.description,
+        "file_name": clean_file_name,
+        "requires_tools": list(parsed_skill.requires_tools),
+        "declared_permissions": declared_permissions,
+        "elevated_permissions": sorted(set(declared_permissions) & _PRIVILEGED_PROMPT_BOUNDARIES),
+        "provenance_trace_id": provenance_trace_id,
+    }
+
+
+def _compute_unified_diff(*, file_name: str, existing_content: str, draft_content: str) -> str:
+    existing_lines = existing_content.splitlines()
+    draft_lines = draft_content.splitlines()
+    diff_lines = list(
+        difflib.unified_diff(
+            existing_lines,
+            draft_lines,
+            fromfile=f"a/skills/{file_name}" if existing_content else "/dev/null",
+            tofile=f"b/skills/{file_name}",
+            lineterm="",
+        )
+    )
+    return "\n".join(diff_lines) + ("\n" if diff_lines else "")
+
+
+def _is_path_inside_skills_dir(file_path: str | Path) -> bool:
+    if not skill_manager._skills_dir:
+        return False
+    try:
+        Path(file_path).resolve().relative_to(Path(skill_manager._skills_dir).resolve())
+        return True
+    except ValueError:
+        return False
+
+
+def _assert_skill_not_manifest_shadowed(skill_name: str, target_file_name: str) -> None:
+    """Fail closed if a skill is manifest-managed or resides outside the writable skills dir."""
+    _ensure_target_catalog_loaded()
+    existing = skill_manager.get_skill(skill_name)
+    if existing is not None:
+        if getattr(existing, "source", "legacy") == "manifest":
+            raise SkillDraftError(
+                "skill_manifest_managed_read_only",
+                409,
+                "Manifest-managed skills cannot be overwritten or shadowed by trace drafts",
+            )
+        if existing.file_path and skill_manager._skills_dir and not _is_path_inside_skills_dir(existing.file_path):
+            raise SkillDraftError(
+                "skill_manifest_managed_read_only",
+                409,
+                "Skills outside the managed workspace skills directory cannot be shadowed",
+            )
+    for loaded in skill_manager._skills:
+        if getattr(loaded, "source", "legacy") == "manifest" and loaded.file_path:
+            if Path(loaded.file_path).name.casefold() == target_file_name.casefold():
+                raise SkillDraftError(
+                    "skill_manifest_managed_read_only",
+                    409,
+                    "Target file name collides with a manifest-managed skill",
+                )
+
+
+def _read_existing_skill_content(skill_name: str, file_name: str) -> tuple[str, str]:
+    """Return (resolved_file_name, existing_content) if an active writable skill already exists."""
+    _assert_skill_not_manifest_shadowed(skill_name, file_name)
+    existing = skill_manager.get_skill(skill_name)
+    if existing is not None and existing.file_path:
+        path = Path(existing.file_path)
+        if path.is_file() and not path.is_symlink():
+            return path.name, path.read_text(encoding="utf-8")
+    if skill_manager._skills_dir:
+        direct = Path(skill_manager._skills_dir) / file_name
+        if direct.is_file() and not direct.is_symlink():
+            return direct.name, direct.read_text(encoding="utf-8")
+    return file_name, ""
+
+
+def _write_skill_draft_record(record: SkillDraftRecord) -> Path:
+    drafts_dir = _skill_drafts_dir()
+    drafts_dir.mkdir(parents=True, exist_ok=True)
+    draft_path = _skill_draft_path(record.draft_id)
+    if draft_path.is_symlink():
+        raise SkillDraftError("skill_symlink_forbidden", 422)
+    payload = {
+        **record.to_dict(),
+        "existing_content": record.existing_content,
+        "owner_principal_id": record.owner_principal_id,
+        "owner_session_id": record.owner_session_id,
+    }
+    encoded = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    tmp_path = drafts_dir / f".{record.draft_id}.{uuid.uuid4().hex}.tmp"
+    descriptor = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, 0o600)
+    try:
+        os.fchmod(descriptor, 0o600)
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(encoded)
+            handle.flush()
+            os.fsync(handle.fileno())
+        descriptor = -1
+        if draft_path.is_symlink():
+            raise SkillDraftError("skill_symlink_forbidden", 422)
+        os.replace(tmp_path, draft_path)
+        tmp_path = Path("")
+    except Exception:
+        if descriptor >= 0:
+            os.close(descriptor)
+        if str(tmp_path):
+            tmp_path.unlink(missing_ok=True)
+        raise
+    return draft_path
+
+
+def _load_skill_draft_record(path: Path) -> SkillDraftRecord | None:
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, os.O_RDONLY | nofollow)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 8192)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > _SKILL_DRAFT_MAX_BYTES:
+                return None
+            chunks.append(chunk)
+        raw_text = b"".join(chunks).decode("utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    finally:
+        os.close(fd)
+    try:
+        payload = json.loads(raw_text)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(payload, dict) or payload.get("schema_version") != _SKILL_DRAFT_SCHEMA_VERSION:
+        return None
+    try:
+        status = SkillDraftStatus(str(payload.get("status") or ""))
+    except ValueError:
+        return None
+    return SkillDraftRecord(
+        draft_id=str(payload.get("draft_id") or path.stem),
+        skill_name=str(payload.get("skill_name") or ""),
+        file_name=str(payload.get("file_name") or ""),
+        description=str(payload.get("description") or ""),
+        provenance_trace_id=str(payload.get("provenance_trace_id") or ""),
+        required_permissions=tuple(str(x) for x in (payload.get("required_permissions") or [])),
+        declared_permissions=tuple(str(x) for x in (payload.get("declared_permissions") or [])),
+        requires_tools=tuple(str(x) for x in (payload.get("requires_tools") or [])),
+        elevated_permissions=tuple(str(x) for x in (payload.get("elevated_permissions") or [])),
+        draft_content=str(payload.get("draft_content") or ""),
+        existing_content=str(payload.get("existing_content") or ""),
+        unified_diff=str(payload.get("unified_diff") or ""),
+        is_update=bool(payload.get("is_update", False)),
+        status=status,
+        revision=int(payload.get("revision") or 1),
+        draft_digest=str(payload.get("draft_digest") or ""),
+        owner_principal_id=str(payload.get("owner_principal_id") or ""),
+        owner_session_id=str(payload.get("owner_session_id") or ""),
+        created_at=str(payload.get("created_at") or ""),
+        updated_at=str(payload.get("updated_at") or ""),
+        activated_path=str(payload["activated_path"]) if payload.get("activated_path") else None,
+        rejection_reason=str(payload["rejection_reason"]) if payload.get("rejection_reason") else None,
+    )
+
+
+def draft_skill_from_trace(
+    *,
+    trace_id: str,
+    skill_name: str,
+    description: str,
+    steps: Sequence[TraceStepInput | Mapping[str, Any]],
+    existing_skill_name: str | None = None,
+    required_permissions: Sequence[str] | None = None,
+    guardrails: Sequence[str] = (),
+    file_name: str | None = None,
+    authority_check: EvolutionAuthorityCheck | None = None,
+    persist: bool = True,
+) -> dict[str, Any]:
+    """Turn a completed multi-step task/tool trace into a reviewed SKILL.md draft (never auto-activated)."""
+    principal = require_evolution_operator_authority()
+    _check_evolution_boundary(authority_check)
+
+    clean_trace_id = _safe_lineage_identifier(trace_id)
+    if not clean_trace_id:
+        raise SkillDraftError("skill_trace_id_invalid", 422, "trace_id must be a safe identifier")
+    clean_name = " ".join(str(skill_name or "").split()).strip()
+    clean_description = " ".join(str(description or "").split()).strip()
+    if not clean_name or len(clean_name) > 120 or _SKILL_CONTROL_CHAR_RE.search(clean_name):
+        raise SkillDraftError("skill_schema_invalid", 422, "Invalid skill_name")
+    if not clean_description or len(clean_description) > 400 or _SKILL_CONTROL_CHAR_RE.search(clean_description):
+        raise SkillDraftError("skill_schema_invalid", 422, "Invalid description")
+    if _contains_secret_literal(clean_name) or _contains_secret_literal(clean_description):
+        raise SkillDraftError("skill_secret_literal_forbidden", 422)
+
+    normalized_steps: list[TraceStepInput] = []
+    for idx, raw in enumerate(steps[:_SKILL_MAX_TRACE_STEPS], start=1):
+        if isinstance(raw, TraceStepInput):
+            step = raw
+        elif isinstance(raw, Mapping):
+            step = TraceStepInput(
+                tool_name=str(raw.get("tool_name") or "").strip(),
+                summary=str(raw.get("summary") or "").strip(),
+                outcome=str(raw.get("outcome") or "succeeded").strip() or "succeeded",
+                step_number=int(raw.get("step_number") or idx),
+            )
+        else:
+            continue
+        if not step.summary:
+            continue
+        if _SKILL_CONTROL_CHAR_RE.search(step.summary) or _SKILL_CONTROL_CHAR_RE.search(step.tool_name):
+            raise SkillDraftError("skill_control_characters_forbidden", 422)
+        if _contains_secret_literal(step.summary) or _contains_secret_literal(step.tool_name):
+            raise SkillDraftError("skill_secret_literal_forbidden", 422)
+        normalized_steps.append(step)
+    if not normalized_steps:
+        raise SkillDraftError("skill_trace_empty", 422, "At least one completed trace step is required")
+
+    requires_tools = sorted(
+        {
+            step.tool_name
+            for step in normalized_steps
+            if step.tool_name and _SKILL_PERMISSION_RE.fullmatch(step.tool_name.lower())
+        }
+    )
+    tool_profile = evaluate_tool_permissions(None, tool_names=requires_tools)
+    inferred_perms: set[str] = {
+        str(boundary).strip().lower()
+        for boundary in tool_profile.get("required_execution_boundaries", ())
+        if str(boundary).strip()
+    }
+    if bool(tool_profile.get("requires_network")):
+        inferred_perms.add("network")
+    for perm in required_permissions or ():
+        clean_perm = str(perm or "").strip().lower()
+        if not clean_perm or not _SKILL_PERMISSION_RE.fullmatch(clean_perm):
+            raise SkillDraftError("skill_schema_invalid", 422, f"Invalid required permission: {perm}")
+        inferred_perms.add(clean_perm)
+
+    default_file_name = f"{_slugify(existing_skill_name or clean_name)}.md"
+    target_file_name = _validate_skill_file_name_for_activation(file_name or default_file_name)
+    resolved_file_name, existing_content = _read_existing_skill_content(
+        existing_skill_name or clean_name,
+        target_file_name,
+    )
+    resolved_file_name = _validate_skill_file_name_for_activation(resolved_file_name)
+
+    step_lines = []
+    for index, step in enumerate(normalized_steps, start=1):
+        tool_label = f"`{step.tool_name}`: " if step.tool_name else ""
+        step_lines.append(f"{index}. {tool_label}{' '.join(step.summary.split())}")
+    guardrail_lines = [
+        "- Preserve operator approval gates and declared permission boundaries.",
+        "- Never embed credentials, tokens, or vault references in skill output.",
+    ]
+    for extra_rule in guardrails[:8]:
+        cleaned_rule = " ".join(str(extra_rule or "").split()).strip()
+        if cleaned_rule:
+            if _SKILL_CONTROL_CHAR_RE.search(cleaned_rule):
+                raise SkillDraftError("skill_control_characters_forbidden", 422)
+            if _contains_secret_literal(cleaned_rule):
+                raise SkillDraftError("skill_secret_literal_forbidden", 422)
+            guardrail_lines.append(f"- {cleaned_rule}")
+
+    body = (
+        "## Workflow Steps\n"
+        + "\n".join(step_lines)
+        + "\n\n## Guardrails\n"
+        + "\n".join(guardrail_lines)
+    )
+    if len(body) > _SKILL_MAX_BODY_CHARS:
+        body = body[: _SKILL_MAX_BODY_CHARS - 20].rstrip() + "\n- (truncated)"
+
+    inferred_perms.update(
+        _inferred_elevated_permissions_for_skill(requires_tools, f"{clean_name}\n{clean_description}\n{body}")
+    )
+    declared_permissions = sorted(inferred_perms)
+
+    frontmatter: dict[str, Any] = {
+        "name": clean_name,
+        "description": clean_description,
+        "requires": {"tools": requires_tools},
+        "required_permissions": declared_permissions,
+        "provenance_trace_id": clean_trace_id,
+        "user_invocable": True,
+        "enabled": True,
+    }
+    draft_content = (
+        "---\n"
+        + yaml.safe_dump(frontmatter, sort_keys=False).strip()
+        + "\n---\n\n"
+        + body.strip()
+        + "\n"
+    )
+    validated = validate_skill_draft_for_activation(
+        draft_content,
+        file_name=resolved_file_name,
+        required_provenance_trace_id=clean_trace_id,
+    )
+    unified_diff = _compute_unified_diff(
+        file_name=resolved_file_name,
+        existing_content=existing_content,
+        draft_content=draft_content,
+    )
+    now_iso = get_clock().now(timezone.utc).isoformat()
+    draft_id = _new_proposal_id()
+    record = SkillDraftRecord(
+        draft_id=draft_id,
+        skill_name=str(validated["skill_name"]),
+        file_name=resolved_file_name,
+        description=str(validated["description"]),
+        provenance_trace_id=clean_trace_id,
+        required_permissions=tuple(validated["declared_permissions"]),
+        declared_permissions=tuple(validated["declared_permissions"]),
+        requires_tools=tuple(validated["requires_tools"]),
+        elevated_permissions=tuple(validated["elevated_permissions"]),
+        draft_content=draft_content,
+        existing_content=existing_content,
+        unified_diff=unified_diff,
+        is_update=bool(existing_content),
+        status=SkillDraftStatus.PENDING_REVIEW,
+        revision=1,
+        draft_digest=_sha256_text(draft_content),
+        owner_principal_id=str(principal.principal_id),
+        owner_session_id=str(get_current_session_id() or principal.session_id or ""),
+        created_at=now_iso,
+        updated_at=now_iso,
+    )
+    if persist:
+        _check_evolution_boundary(authority_check)
+        _write_skill_draft_record(record)
+    return record.to_dict()
+
+
+def list_skill_drafts(
+    *,
+    owner_principal_id: str,
+    owner_session_id: str,
+    status: SkillDraftStatus | None = None,
+) -> list[dict[str, Any]]:
+    """Return owner-scoped SKILL.md drafts with real content, diffs, and permissions."""
+    drafts_dir = _skill_drafts_dir()
+    if not drafts_dir.is_dir():
+        return []
+    records: list[SkillDraftRecord] = []
+    for item in sorted(drafts_dir.glob("*.json")):
+        rec = _load_skill_draft_record(item)
+        if rec is None:
+            continue
+        if rec.owner_principal_id != owner_principal_id or rec.owner_session_id != owner_session_id:
+            continue
+        if status is not None and rec.status is not status:
+            continue
+        records.append(rec)
+    records.sort(key=lambda item: (item.updated_at, item.draft_id), reverse=True)
+    return [item.to_dict() for item in records]
+
+
+def get_skill_draft(
+    draft_id: str,
+    *,
+    owner_principal_id: str,
+    owner_session_id: str,
+) -> dict[str, Any]:
+    """Return one owner-scoped SKILL.md review draft; 404 without existence hint for other owners."""
+    path = _skill_draft_path(draft_id)
+    rec = _load_skill_draft_record(path)
+    if (
+        rec is None
+        or rec.owner_principal_id != owner_principal_id
+        or rec.owner_session_id != owner_session_id
+    ):
+        raise SkillDraftError("skill_draft_not_found", 404)
+    return rec.to_dict()
+
+
+def _snapshot_writable_skill_file(file_name: str) -> tuple[bytes | None, int]:
+    """Snapshot an existing writable skill file before activation so failures can roll back cleanly."""
+    if not skill_manager._skills_dir:
+        return None, 0o600
+    target_path = Path(skill_manager._skills_dir) / file_name
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(target_path, os.O_RDONLY | nofollow)
+    except OSError:
+        return None, 0o600
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None, 0o600
+        mode = stat.S_IMODE(st.st_mode) or 0o600
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            return handle.read(), mode
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _restore_skill_file_after_failed_activation(
+    installed_path: Path,
+    *,
+    prior_bytes: bytes | None,
+    prior_mode: int,
+) -> None:
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    try:
+        if prior_bytes is None:
+            installed_path.unlink(missing_ok=True)
+        else:
+            restore_tmp = installed_path.parent / f".{installed_path.name}.{uuid.uuid4().hex}.restore.tmp"
+            fd = os.open(restore_tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, 0o600)
+            try:
+                os.fchmod(fd, prior_mode & 0o600 or 0o600)
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(prior_bytes)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                fd = -1
+                os.replace(restore_tmp, installed_path)
+            except Exception:
+                if fd >= 0:
+                    os.close(fd)
+                restore_tmp.unlink(missing_ok=True)
+                raise
+    finally:
+        skill_manager.reload()
+
+
+def activate_skill_draft(
+    draft_id: str,
+    *,
+    owner_principal_id: str,
+    owner_session_id: str,
+    expected_revision: int | None = None,
+    edited_content: str | None = None,
+    authority_check: EvolutionAuthorityCheck | None = None,
+) -> dict[str, Any]:
+    """Validate fail-closed, write atomically (0o600, O_NOFOLLOW) to skills dir, and reload SkillManager."""
+    _check_evolution_boundary(authority_check)
+    path = _skill_draft_path(draft_id)
+    initial_rec = _load_skill_draft_record(path)
+    if (
+        initial_rec is None
+        or initial_rec.owner_principal_id != owner_principal_id
+        or initial_rec.owner_session_id != owner_session_id
+    ):
+        raise SkillDraftError("skill_draft_not_found", 404)
+
+    lock_file_name = _validate_skill_file_name_for_activation(initial_rec.file_name)
+    with _evolution_target_write_lock("skill", lock_file_name):
+        _check_evolution_boundary(authority_check)
+        rec = _load_skill_draft_record(path)
+        if (
+            rec is None
+            or rec.owner_principal_id != owner_principal_id
+            or rec.owner_session_id != owner_session_id
+        ):
+            raise SkillDraftError("skill_draft_not_found", 404)
+        if rec.status is not SkillDraftStatus.PENDING_REVIEW:
+            raise SkillDraftError("skill_draft_not_pending", 409)
+        if expected_revision is not None and rec.revision != expected_revision:
+            raise SkillDraftError("skill_draft_changed", 409)
+
+        final_content = rec.draft_content if edited_content is None else edited_content
+        validated = validate_skill_draft_for_activation(
+            final_content,
+            file_name=rec.file_name,
+            expected_declared_permissions=rec.declared_permissions if edited_content is not None else None,
+            required_provenance_trace_id=rec.provenance_trace_id,
+        )
+        new_skill_name = str(validated["skill_name"])
+        target_file_name = str(validated["file_name"])
+        _assert_skill_not_manifest_shadowed(rec.skill_name, target_file_name)
+        _assert_skill_not_manifest_shadowed(new_skill_name, target_file_name)
+
+        expected_target = (
+            (Path(skill_manager._skills_dir) / target_file_name).resolve()
+            if skill_manager._skills_dir
+            else None
+        )
+        existing_named = skill_manager.get_skill(new_skill_name)
+        if existing_named is not None and existing_named.file_path and expected_target is not None:
+            if Path(existing_named.file_path).resolve() != expected_target:
+                raise SkillDraftError(
+                    "skill_name_collision",
+                    409,
+                    f"Skill name '{new_skill_name}' already belongs to another skill file",
+                )
+
+        prior_bytes, prior_mode = _snapshot_writable_skill_file(target_file_name)
+        _check_evolution_boundary(authority_check)
+        installed_path = skill_manager.install_skill_atomically(
+            file_name=target_file_name,
+            content=final_content,
+        )
+        try:
+            loaded = skill_manager.get_skill(new_skill_name)
+            if (
+                loaded is None
+                or not loaded.file_path
+                or Path(loaded.file_path).resolve() != installed_path.resolve()
+            ):
+                raise SkillDraftError(
+                    "skill_activation_shadowed",
+                    409,
+                    "Activated skill did not resolve to the newly installed file",
+                )
+            now_iso = get_clock().now(timezone.utc).isoformat()
+            updated = replace(
+                rec,
+                skill_name=new_skill_name,
+                description=str(validated["description"]),
+                required_permissions=tuple(validated["declared_permissions"]),
+                declared_permissions=tuple(validated["declared_permissions"]),
+                requires_tools=tuple(validated["requires_tools"]),
+                elevated_permissions=tuple(validated["elevated_permissions"]),
+                draft_content=final_content,
+                unified_diff=_compute_unified_diff(
+                    file_name=rec.file_name,
+                    existing_content=rec.existing_content,
+                    draft_content=final_content,
+                ),
+                status=SkillDraftStatus.ACTIVATED,
+                revision=rec.revision + 1,
+                draft_digest=_sha256_text(final_content),
+                updated_at=now_iso,
+                activated_path=str(installed_path),
+            )
+            _write_skill_draft_record(updated)
+        except Exception:
+            _restore_skill_file_after_failed_activation(
+                installed_path,
+                prior_bytes=prior_bytes,
+                prior_mode=prior_mode,
+            )
+            raise
+        return {
+            "status": "activated",
+            "draft": updated.to_dict(),
+            "installed_path": str(installed_path),
+            "skills": skill_manager.list_skills(),
+        }
+
+
+def reject_skill_draft(
+    draft_id: str,
+    *,
+    owner_principal_id: str,
+    owner_session_id: str,
+    expected_revision: int | None = None,
+    reason: str = "",
+    authority_check: EvolutionAuthorityCheck | None = None,
+) -> dict[str, Any]:
+    """Reject a pending SKILL.md draft without touching active workspace skills."""
+    _check_evolution_boundary(authority_check)
+    path = _skill_draft_path(draft_id)
+    initial_rec = _load_skill_draft_record(path)
+    if (
+        initial_rec is None
+        or initial_rec.owner_principal_id != owner_principal_id
+        or initial_rec.owner_session_id != owner_session_id
+    ):
+        raise SkillDraftError("skill_draft_not_found", 404)
+
+    lock_file_name = _validate_skill_file_name_for_activation(initial_rec.file_name)
+    with _evolution_target_write_lock("skill", lock_file_name):
+        _check_evolution_boundary(authority_check)
+        rec = _load_skill_draft_record(path)
+        if (
+            rec is None
+            or rec.owner_principal_id != owner_principal_id
+            or rec.owner_session_id != owner_session_id
+        ):
+            raise SkillDraftError("skill_draft_not_found", 404)
+        if rec.status is not SkillDraftStatus.PENDING_REVIEW:
+            raise SkillDraftError("skill_draft_not_pending", 409)
+        if expected_revision is not None and rec.revision != expected_revision:
+            raise SkillDraftError("skill_draft_changed", 409)
+
+        clean_reason = " ".join(_SKILL_CONTROL_CHAR_RE.sub(" ", str(reason or "")).split())[:200]
+        now_iso = get_clock().now(timezone.utc).isoformat()
+        updated = replace(
+            rec,
+            status=SkillDraftStatus.REJECTED,
+            revision=rec.revision + 1,
+            updated_at=now_iso,
+            rejection_reason=clean_reason or None,
+        )
+        _write_skill_draft_record(updated)
+        return {
+            "status": "rejected",
+            "draft": updated.to_dict(),
+        }

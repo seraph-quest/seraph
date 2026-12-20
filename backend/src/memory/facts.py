@@ -23,8 +23,10 @@ No model call, no embedding, no TTL and no cost limit is involved.
 from __future__ import annotations
 
 import base64
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from enum import StrEnum
 import hashlib
 import json
 import re
@@ -33,14 +35,26 @@ from typing import Any
 import unicodedata
 import uuid
 
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, event as sa_event, exists, inspect as sa_inspect, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import Session as OrmSession
 from sqlmodel import col
 
 from src.db.engine import get_session
 from src.db.fact_models import MemoryFact, MemoryFactProposal, MemoryFactSource
-from src.db.models import AuditEvent, MemoryEntity, Message, OperatorSession
+from src.db.models import (
+    AuditEvent,
+    ConnectorConnection,
+    ConnectorEvidence,
+    Memory,
+    MemoryEntity,
+    MemoryStatus,
+    MemoryTombstone,
+    Message,
+    OperatorSession,
+)
+from src.memory.snapshots import invalidate_bounded_guardian_snapshot_cache
 from src.utils.clock import get_clock
 
 SCHEMA_VERSION = "entity_fact_proposal.v1"
@@ -58,15 +72,32 @@ PREDICATES = MappingProxyType({
     "committed_to": "multi",
     "note": "multi",
 })
-# Every source kind the store understands; ``connector_item`` waits for #1310.
-SOURCE_KINDS = frozenset({"operator", "conversation_message", "memory", "connector_item"})
-# Kinds a proposal may cite today. Others need the deletion cascade first.
-ENABLED_SOURCE_KINDS = frozenset({"operator", "conversation_message"})
+class FactSourceKind(StrEnum):
+    """Canonical provenance source kinds understood by the entity fact store."""
+
+    OPERATOR = "operator"
+    CONVERSATION_MESSAGE = "conversation_message"
+    MEMORY = "memory"
+    CONNECTOR_ITEM = "connector_item"
+
+
+# Every source kind the store understands.
+SOURCE_KINDS = frozenset(kind.value for kind in FactSourceKind)
+# All canonical provenance kinds are enabled with atomic deletion cascades (#1313).
+ENABLED_SOURCE_KINDS = SOURCE_KINDS
 VALUE_MAX = 500
 EXCERPT_MAX = 1000
 # A quote shorter than this says too little to be evidence.
 EXCERPT_MIN = 8
 PAGE_MAX = 50
+MAX_EXTRACTION_CHARS = 24_576
+MAX_EXTRACTION_SEGMENTS = 64
+MAX_EXTRACTION_RECORDS = 100
+DEFAULT_MAX_EXTRACTED_FACTS = 8
+_SQLITE_IN_CHUNK = 400
+_MEMORY_CASCADE_COLUMNS: frozenset[str] = frozenset({"status", "content"})
+_CONNECTOR_CASCADE_COLUMNS: frozenset[str] = frozenset({"body_cipher", "purged_at"})
+_FORGOTTEN_MEMORY_SENTINEL = "[forgotten by operator]"
 _IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
 
 
@@ -187,6 +218,49 @@ async def _message_owner(db, message: Message) -> str | None:
     return root.operator_identity_id if root is not None else None
 
 
+async def _memory_owner(db, memory: Memory) -> str | None:
+    if not memory.source_session_id:
+        return None
+    root = await db.get(OperatorSession, memory.source_session_id)
+    return root.operator_identity_id if root is not None else None
+
+
+async def _principal_belongs_to_owner(db, owner_identity_id: str, principal_id: str | None) -> bool:
+    if not principal_id:
+        return False
+    session_id = await db.scalar(
+        select(col(OperatorSession.id)).where(
+            col(OperatorSession.operator_identity_id) == owner_identity_id,
+            or_(
+                col(OperatorSession.principal_id) == principal_id,
+                col(OperatorSession.legacy_owner_principal_id) == principal_id,
+            ),
+        ).limit(1)
+    )
+    return session_id is not None
+
+
+async def _decrypt_connector_evidence_in_session(db, evidence: ConnectorEvidence) -> str | None:
+    """Decrypt a live connector evidence row inside the caller's DB session."""
+    if evidence.body_cipher is None or evidence.purged_at is not None:
+        return None
+    connection = await db.get(ConnectorConnection, evidence.connection_id)
+    if connection is None or connection.owner_principal_id != evidence.owner_principal_id:
+        return None
+    from cryptography.fernet import Fernet, InvalidToken
+    from src.connectors.sdk import EVIDENCE_KEY, vault_key
+    from src.vault.repository import vault_repository
+
+    name = vault_key(connection.vault_secret_key, EVIDENCE_KEY)
+    data_key = await vault_repository.read_in(db, name, owner_principal_id=evidence.owner_principal_id)
+    if data_key is None:
+        return None
+    try:
+        return Fernet(data_key.encode("utf-8")).decrypt(evidence.body_cipher.encode("utf-8")).decode("utf-8")
+    except (InvalidToken, ValueError, UnicodeDecodeError):
+        return None
+
+
 def _folded_with_offsets(text: str) -> tuple[str, list[int]]:
     """The comparison form of ``text`` and, per character, its offset in the NFC text."""
     folded: list[str] = []
@@ -230,29 +304,67 @@ def quoted_slice(message: str, excerpt: str) -> str | None:
 
 async def _check_source(db, owner_identity_id: str, source_kind: str, source_ref: str,
                         excerpt: str | None) -> str | None:
-    """A cited source must exist, be the owner's own words, and contain its excerpt.
+    """A cited source must exist, be owned by the operator, and contain its excerpt.
 
-    Returns the excerpt as the message says it (the stored form).
+    Returns the excerpt verbatim from the canonical source text (the stored form).
     """
-    if source_kind == "operator":
+    if source_kind == FactSourceKind.OPERATOR.value:
         return None
-    if source_kind != "conversation_message":
+    if source_kind not in ENABLED_SOURCE_KINDS:
         raise FactReviewError("fact_source_kind_not_enabled", 422)
     if excerpt is None or len(value_key(excerpt)) < EXCERPT_MIN:
         raise FactReviewError("fact_source_excerpt_invalid", 422)
-    message = await db.get(Message, source_ref)
-    # Missing, another owner's, and not the operator's own words (assistant, step and
-    # error rows carry the operator's lineage too) all answer the same, with no hint.
-    if (message is None or message.role != "user"
-            or await _message_owner(db, message) != owner_identity_id):
-        raise FactReviewError("fact_source_unavailable", 404)
-    if value_key(excerpt) not in value_key(message.content):
+
+    source_texts: list[str] = []
+    if source_kind == FactSourceKind.CONVERSATION_MESSAGE.value:
+        message = await db.get(Message, source_ref)
+        # Missing, another owner's, and not the operator's own words (assistant, step and
+        # error rows carry the operator's lineage too) all answer the same, with no hint.
+        if (message is None or message.role != "user"
+                or await _message_owner(db, message) != owner_identity_id):
+            raise FactReviewError("fact_source_unavailable", 404)
+        source_texts.append(message.content)
+    elif source_kind == FactSourceKind.MEMORY.value:
+        memory = await db.get(Memory, source_ref)
+        tombstone = await db.scalar(
+            select(col(MemoryTombstone.id)).where(col(MemoryTombstone.memory_id) == source_ref).limit(1)
+        )
+        if (
+            memory is None
+            or memory.status != MemoryStatus.active
+            or tombstone is not None
+            or memory.content == _FORGOTTEN_MEMORY_SENTINEL
+            or await _memory_owner(db, memory) != owner_identity_id
+        ):
+            raise FactReviewError("fact_source_unavailable", 404)
+        source_texts.append(memory.content)
+        if memory.summary:
+            source_texts.append(memory.summary)
+    elif source_kind == FactSourceKind.CONNECTOR_ITEM.value:
+        evidence = await db.get(ConnectorEvidence, source_ref)
+        if (
+            evidence is None
+            or evidence.body_cipher is None
+            or evidence.purged_at is not None
+            or not await _principal_belongs_to_owner(db, owner_identity_id, evidence.owner_principal_id)
+        ):
+            raise FactReviewError("fact_source_unavailable", 404)
+        decrypted = await _decrypt_connector_evidence_in_session(db, evidence)
+        if decrypted is None:
+            raise FactReviewError("fact_source_unavailable", 404)
+        source_texts.append(decrypted)
+    else:
+        raise FactReviewError("fact_source_kind_not_enabled", 422)
+
+    needle = value_key(excerpt)
+    if not any(needle in value_key(candidate_text) for candidate_text in source_texts):
         raise FactReviewError("fact_source_excerpt_mismatch", 422)
-    quoted = quoted_slice(message.content, excerpt)
-    if quoted is None:
-        # Found only inside a word: not a quote.
-        raise FactReviewError("fact_source_excerpt_invalid", 422)
-    return quoted
+    for candidate_text in source_texts:
+        quoted = quoted_slice(candidate_text, excerpt)
+        if quoted is not None:
+            return quoted
+    # Found only inside a word: not a quote.
+    raise FactReviewError("fact_source_excerpt_invalid", 422)
 
 
 async def _entity(db, entity_id: str | None, code: str = "fact_entity_unavailable") -> MemoryEntity:
@@ -750,4 +862,868 @@ async def remove_conversation_sources_in_session(db: AsyncSession,
         _audit(db, actor="system", event_type="memory_fact_sources_removed",
                summary="Conversation deleted: fact sources removed",
                details={**counts, "source_kind": "conversation_message"})
+        invalidate_bounded_guardian_snapshot_cache()
     return counts
+
+
+def _chunked(items: Sequence[str], size: int = _SQLITE_IN_CHUNK) -> list[list[str]]:
+    return [list(items[idx : idx + size]) for idx in range(0, len(items), size)]
+
+
+def _mark_snapshots_for_post_commit_invalidation(db: AsyncSession) -> None:
+    sync_session = getattr(db, "sync_session", None)
+    if sync_session is not None:
+        sync_session.info["_fact_cascade_invalidate_snapshots"] = True
+    else:
+        invalidate_bounded_guardian_snapshot_cache()
+
+
+async def _remove_derived_sources_in_session(
+    db: AsyncSession,
+    *,
+    source_kind: FactSourceKind,
+    source_refs: Sequence[str],
+    summary: str,
+    invalidate_snapshots: bool = True,
+) -> dict[str, int]:
+    """Atomically retract facts and scrub proposals derived from removed memory/connector sources."""
+    refs = sorted({str(ref) for ref in source_refs if ref})
+    counts = {
+        "sources_removed": 0,
+        "facts_retracted": 0,
+        "proposals_withdrawn": 0,
+        "corrections_withdrawn": 0,
+    }
+    if not refs:
+        return counts
+    now = get_clock().now(timezone.utc)
+    sources: list[MemoryFactSource] = []
+    for chunk in _chunked(refs):
+        sources.extend(
+            (
+                await db.scalars(
+                    select(MemoryFactSource).where(
+                        col(MemoryFactSource.source_kind) == source_kind.value,
+                        col(MemoryFactSource.source_ref).in_(chunk),
+                    )
+                )
+            ).all()
+        )
+    touched = sorted({source.fact_id for source in sources})
+    for source in sources:
+        await db.delete(source)
+    counts["sources_removed"] = len(sources)
+    await db.flush()
+
+    retracted: list[str] = []
+    for fact_id in touched:
+        fact = await db.get(MemoryFact, fact_id)
+        remaining = await db.scalar(
+            select(col(MemoryFactSource.id)).where(col(MemoryFactSource.fact_id) == fact_id).limit(1)
+        )
+        if fact is None or remaining is not None or fact.status != "active":
+            continue
+        fact.status = "retracted"
+        fact.revision += 1
+        fact.updated_at = now
+        db.add(fact)
+        retracted.append(fact.fact_id)
+        counts["facts_retracted"] += 1
+
+    proposals: list[MemoryFactProposal] = []
+    for chunk in _chunked(refs):
+        proposals.extend(
+            (
+                await db.scalars(
+                    select(MemoryFactProposal).where(
+                        col(MemoryFactProposal.source_kind) == source_kind.value,
+                        col(MemoryFactProposal.source_ref).in_(chunk),
+                    )
+                )
+            ).all()
+        )
+    for proposal in proposals:
+        proposal.source_excerpt = None
+        if proposal.status == "proposed":
+            proposal.status = "withdrawn"
+            counts["proposals_withdrawn"] += 1
+        if proposal.status in {"withdrawn", "rejected"}:
+            proposal.value_text = ""
+            proposal.claim_key = _removed_token()
+            proposal.original_claim_key = _removed_token()
+            proposal.request_idempotency_key = _removed_token()
+        elif proposal.original_claim_key != proposal.claim_key:
+            proposal.original_claim_key = _removed_token()
+        proposal.preview_digest = _removed_token()
+        proposal.updated_at = now
+        db.add(proposal)
+
+    if retracted:
+        stuck: list[MemoryFactProposal] = []
+        for chunk in _chunked(retracted):
+            stuck.extend(
+                (
+                    await db.scalars(
+                        select(MemoryFactProposal).where(
+                            col(MemoryFactProposal.status) == "proposed",
+                            col(MemoryFactProposal.corrects_fact_id).in_(chunk),
+                        )
+                    )
+                ).all()
+            )
+        for proposal in stuck:
+            proposal.status = "withdrawn"
+            proposal.revision += 1
+            proposal.updated_at = now
+            proposal.preview_digest = preview_digest(proposal)
+            db.add(proposal)
+            counts["corrections_withdrawn"] += 1
+
+    await db.flush()
+    if any(counts.values()):
+        _audit(
+            db,
+            actor="system",
+            event_type="memory_fact_sources_removed",
+            summary=summary,
+            details={**counts, "source_kind": source_kind.value},
+        )
+        if invalidate_snapshots:
+            _mark_snapshots_for_post_commit_invalidation(db)
+    return counts
+
+
+async def remove_memory_sources_in_session(
+    db: AsyncSession,
+    memory_ids: Sequence[str],
+    *,
+    invalidate_snapshots: bool = True,
+) -> dict[str, int]:
+    """Atomically retract facts and scrub proposals citing forgotten/tombstoned Memory rows."""
+    return await _remove_derived_sources_in_session(
+        db,
+        source_kind=FactSourceKind.MEMORY,
+        source_refs=memory_ids,
+        summary="Memory forgotten or tombstoned: fact sources removed",
+        invalidate_snapshots=invalidate_snapshots,
+    )
+
+
+async def remove_connector_sources_in_session(
+    db: AsyncSession,
+    evidence_ids: Sequence[str],
+    *,
+    invalidate_snapshots: bool = True,
+) -> dict[str, int]:
+    """Atomically retract facts and scrub proposals citing purged/deleted ConnectorEvidence rows."""
+    return await _remove_derived_sources_in_session(
+        db,
+        source_kind=FactSourceKind.CONNECTOR_ITEM,
+        source_refs=evidence_ids,
+        summary="Connector evidence purged: fact sources removed",
+        invalidate_snapshots=invalidate_snapshots,
+    )
+
+
+async def remove_connector_connection_sources_in_session(
+    db: AsyncSession,
+    connection_id: str,
+    *,
+    invalidate_snapshots: bool = True,
+) -> dict[str, int]:
+    """Atomically retract all facts/proposals derived from every evidence row of a connection."""
+    evidence_ids = (
+        await db.scalars(
+            select(col(ConnectorEvidence.evidence_id)).where(
+                col(ConnectorEvidence.connection_id) == connection_id
+            )
+        )
+    ).all()
+    return await remove_connector_sources_in_session(
+        db,
+        list(evidence_ids),
+        invalidate_snapshots=invalidate_snapshots,
+    )
+
+
+async def retract_fact_in_session(
+    db: AsyncSession,
+    owner_identity_id: str,
+    actor: str,
+    fact_id: str,
+    *,
+    entity_id: str | None = None,
+    expected_revision: int | None = None,
+    reason: str = "operator_forget",
+) -> dict[str, Any]:
+    """Retract one active fact owned by the operator, with audit trail and snapshot invalidation."""
+    fact = await db.get(MemoryFact, fact_id)
+    if (
+        fact is None
+        or fact.owner_identity_id != owner_identity_id
+        or (entity_id is not None and fact.entity_id != entity_id)
+    ):
+        raise FactReviewError("fact_not_found", 404)
+    if fact.status != "active":
+        raise FactReviewError("fact_not_active", 409)
+    if expected_revision is not None and fact.revision != expected_revision:
+        raise FactReviewError("fact_revision_conflict", 409)
+
+    now = get_clock().now(timezone.utc)
+    fact.status = "retracted"
+    fact.revision += 1
+    fact.updated_at = now
+    db.add(fact)
+
+    stuck = (
+        await db.scalars(
+            select(MemoryFactProposal).where(
+                col(MemoryFactProposal.owner_identity_id) == owner_identity_id,
+                col(MemoryFactProposal.status) == "proposed",
+                col(MemoryFactProposal.corrects_fact_id) == fact.fact_id,
+            )
+        )
+    ).all()
+    corrections_withdrawn = 0
+    for proposal in stuck:
+        proposal.status = "withdrawn"
+        proposal.revision += 1
+        proposal.updated_at = now
+        proposal.preview_digest = preview_digest(proposal)
+        db.add(proposal)
+        corrections_withdrawn += 1
+
+    safe_reason = _identifier(reason or "operator_forget", "fact_retract_reason_invalid")
+    receipt = _audit(
+        db,
+        actor=actor,
+        event_type="memory_fact_retracted",
+        summary="Fact retracted by operator",
+        details={
+            "fact_id": fact.fact_id,
+            "entity_id": fact.entity_id,
+            "predicate": fact.predicate,
+            "revision": fact.revision,
+            "reason": safe_reason,
+            "corrections_withdrawn": corrections_withdrawn,
+        },
+    )
+    await db.flush()
+    _mark_snapshots_for_post_commit_invalidation(db)
+    return {
+        "fact_id": fact.fact_id,
+        "entity_id": fact.entity_id,
+        "status": fact.status,
+        "revision": fact.revision,
+        "receipt_ref": receipt,
+        "corrections_withdrawn": corrections_withdrawn,
+    }
+
+
+async def retract_fact(
+    operator,
+    fact_id: str,
+    *,
+    entity_id: str | None = None,
+    expected_revision: int | None = None,
+    reason: str = "operator_forget",
+) -> dict[str, Any]:
+    async with get_session() as db:
+        await _writer(db)
+        owner = await _owner(db, operator)
+        return await retract_fact_in_session(
+            db,
+            owner,
+            operator.principal.principal_id,
+            fact_id,
+            entity_id=entity_id,
+            expected_revision=expected_revision,
+            reason=reason,
+        )
+
+
+def _remove_derived_sources_sync(
+    session: OrmSession,
+    *,
+    source_kind: FactSourceKind,
+    source_refs: Sequence[str],
+    summary: str,
+) -> dict[str, int]:
+    """Synchronous in-transaction cascade used by SQLAlchemy before_commit hooks."""
+    refs = sorted({str(ref) for ref in source_refs if ref})
+    counts = {
+        "sources_removed": 0,
+        "facts_retracted": 0,
+        "proposals_withdrawn": 0,
+        "corrections_withdrawn": 0,
+    }
+    if not refs:
+        return counts
+    now = get_clock().now(timezone.utc)
+    sources: list[MemoryFactSource] = []
+    for chunk in _chunked(refs):
+        sources.extend(
+            session.scalars(
+                select(MemoryFactSource).where(
+                    col(MemoryFactSource.source_kind) == source_kind.value,
+                    col(MemoryFactSource.source_ref).in_(chunk),
+                )
+            ).all()
+        )
+    touched = sorted({source.fact_id for source in sources})
+    for source in sources:
+        session.delete(source)
+    counts["sources_removed"] = len(sources)
+    if sources:
+        session.flush()
+
+    retracted: list[str] = []
+    for fact_id in touched:
+        fact = session.get(MemoryFact, fact_id)
+        remaining = session.scalar(
+            select(col(MemoryFactSource.id)).where(col(MemoryFactSource.fact_id) == fact_id).limit(1)
+        )
+        if fact is None or remaining is not None or fact.status != "active":
+            continue
+        fact.status = "retracted"
+        fact.revision += 1
+        fact.updated_at = now
+        session.add(fact)
+        retracted.append(fact.fact_id)
+        counts["facts_retracted"] += 1
+
+    proposals: list[MemoryFactProposal] = []
+    for chunk in _chunked(refs):
+        proposals.extend(
+            session.scalars(
+                select(MemoryFactProposal).where(
+                    col(MemoryFactProposal.source_kind) == source_kind.value,
+                    col(MemoryFactProposal.source_ref).in_(chunk),
+                )
+            ).all()
+        )
+    for proposal in proposals:
+        proposal.source_excerpt = None
+        if proposal.status == "proposed":
+            proposal.status = "withdrawn"
+            counts["proposals_withdrawn"] += 1
+        if proposal.status in {"withdrawn", "rejected"}:
+            proposal.value_text = ""
+            proposal.claim_key = _removed_token()
+            proposal.original_claim_key = _removed_token()
+            proposal.request_idempotency_key = _removed_token()
+        elif proposal.original_claim_key != proposal.claim_key:
+            proposal.original_claim_key = _removed_token()
+        proposal.preview_digest = _removed_token()
+        proposal.updated_at = now
+        session.add(proposal)
+
+    if retracted:
+        stuck: list[MemoryFactProposal] = []
+        for chunk in _chunked(retracted):
+            stuck.extend(
+                session.scalars(
+                    select(MemoryFactProposal).where(
+                        col(MemoryFactProposal.status) == "proposed",
+                        col(MemoryFactProposal.corrects_fact_id).in_(chunk),
+                    )
+                ).all()
+            )
+        for proposal in stuck:
+            proposal.status = "withdrawn"
+            proposal.revision += 1
+            proposal.updated_at = now
+            proposal.preview_digest = preview_digest(proposal)
+            session.add(proposal)
+            counts["corrections_withdrawn"] += 1
+
+    if any(counts.values()) or proposals:
+        session.flush()
+    if any(counts.values()):
+        _audit(
+            session,
+            actor="system",
+            event_type="memory_fact_sources_removed",
+            summary=summary,
+            details={**counts, "source_kind": source_kind.value},
+        )
+        session.flush()
+        session.info["_fact_cascade_invalidate_snapshots"] = True
+    return counts
+
+
+def _dead_memory_predicate(ref_col: Any) -> Any:
+    live_memory = exists(
+        select(1).where(
+            col(Memory.id) == ref_col,
+            col(Memory.status) == MemoryStatus.active,
+            col(Memory.content) != _FORGOTTEN_MEMORY_SENTINEL,
+        )
+    )
+    tombstoned = exists(
+        select(1).where(col(MemoryTombstone.memory_id) == ref_col)
+    )
+    return or_(~live_memory, tombstoned)
+
+
+def _dead_connector_predicate(ref_col: Any) -> Any:
+    live_evidence = exists(
+        select(1).where(
+            col(ConnectorEvidence.evidence_id) == ref_col,
+            col(ConnectorEvidence.body_cipher).is_not(None),
+            col(ConnectorEvidence.purged_at).is_(None),
+        )
+    )
+    return ~live_evidence
+
+
+def _dead_memory_source_refs_sync(session: OrmSession) -> list[str]:
+    """Identify cited Memory refs that are missing, non-active, forgotten, or tombstoned via SQL EXISTS."""
+    source_refs = set(
+        session.scalars(
+            select(col(MemoryFactSource.source_ref))
+            .distinct()
+            .where(
+                col(MemoryFactSource.source_kind) == FactSourceKind.MEMORY.value,
+                _dead_memory_predicate(col(MemoryFactSource.source_ref)),
+            )
+        ).all()
+    )
+    proposal_refs = set(
+        session.scalars(
+            select(col(MemoryFactProposal.source_ref))
+            .distinct()
+            .where(
+                col(MemoryFactProposal.source_kind) == FactSourceKind.MEMORY.value,
+                or_(
+                    col(MemoryFactProposal.status) == "proposed",
+                    col(MemoryFactProposal.source_excerpt).is_not(None),
+                ),
+                _dead_memory_predicate(col(MemoryFactProposal.source_ref)),
+            )
+        ).all()
+    )
+    return sorted(source_refs | proposal_refs)
+
+
+def _dead_connector_source_refs_sync(session: OrmSession) -> list[str]:
+    """Identify cited ConnectorEvidence refs that are missing, unencrypted/purged, or deleted via SQL EXISTS."""
+    source_refs = set(
+        session.scalars(
+            select(col(MemoryFactSource.source_ref))
+            .distinct()
+            .where(
+                col(MemoryFactSource.source_kind) == FactSourceKind.CONNECTOR_ITEM.value,
+                _dead_connector_predicate(col(MemoryFactSource.source_ref)),
+            )
+        ).all()
+    )
+    proposal_refs = set(
+        session.scalars(
+            select(col(MemoryFactProposal.source_ref))
+            .distinct()
+            .where(
+                col(MemoryFactProposal.source_kind) == FactSourceKind.CONNECTOR_ITEM.value,
+                or_(
+                    col(MemoryFactProposal.status) == "proposed",
+                    col(MemoryFactProposal.source_excerpt).is_not(None),
+                ),
+                _dead_connector_predicate(col(MemoryFactProposal.source_ref)),
+            )
+        ).all()
+    )
+    return sorted(source_refs | proposal_refs)
+
+
+def _verify_dead_memory_ids_sync(session: OrmSession, candidate_ids: Sequence[str]) -> set[str]:
+    """Re-verify candidate Memory IDs against live in-transaction DB state before cascading."""
+    refs = sorted({str(ref) for ref in candidate_ids if ref})
+    dead: set[str] = set()
+    for chunk in _chunked(refs):
+        live = set(
+            session.scalars(
+                select(col(Memory.id)).where(
+                    col(Memory.id).in_(chunk),
+                    col(Memory.status) == MemoryStatus.active,
+                    col(Memory.content) != _FORGOTTEN_MEMORY_SENTINEL,
+                )
+            ).all()
+        )
+        tombstoned = set(
+            session.scalars(
+                select(col(MemoryTombstone.memory_id)).where(
+                    col(MemoryTombstone.memory_id).in_(chunk)
+                )
+            ).all()
+        )
+        dead.update(ref for ref in chunk if ref not in live or ref in tombstoned)
+    return dead
+
+
+def _verify_dead_connector_ids_sync(session: OrmSession, candidate_ids: Sequence[str]) -> set[str]:
+    """Re-verify candidate ConnectorEvidence IDs against live in-transaction DB state before cascading."""
+    refs = sorted({str(ref) for ref in candidate_ids if ref})
+    dead: set[str] = set()
+    for chunk in _chunked(refs):
+        live = set(
+            session.scalars(
+                select(col(ConnectorEvidence.evidence_id)).where(
+                    col(ConnectorEvidence.evidence_id).in_(chunk),
+                    col(ConnectorEvidence.body_cipher).is_not(None),
+                    col(ConnectorEvidence.purged_at).is_(None),
+                )
+            ).all()
+        )
+        dead.update(ref for ref in chunk if ref not in live)
+    return dead
+
+
+def _update_modified_columns(orm_execute_state: Any) -> set[str] | None:
+    """Return the SET column names of a Core UPDATE statement, or None when conservative fallback is needed."""
+    statement = orm_execute_state.statement
+    columns: set[str] = set()
+    values = getattr(statement, "_values", None) or {}
+    if values:
+        columns.update(str(getattr(key, "key", key)) for key in values)
+    for multi in getattr(statement, "_multi_values", ()) or ():
+        for row in multi:
+            if isinstance(row, dict):
+                columns.update(str(getattr(key, "key", key)) for key in row)
+    if columns:
+        return columns
+    parameters = orm_execute_state.parameters
+    if isinstance(parameters, dict):
+        parameters = [parameters]
+    for row in parameters or ():
+        if isinstance(row, dict):
+            columns.update(str(key) for key in row)
+    return columns or None
+
+
+def _upsert_modified_columns(statement: Any) -> set[str] | None:
+    """Return updated column names for INSERT ... ON CONFLICT DO UPDATE, empty set for DO NOTHING, or None."""
+    post_clause = getattr(statement, "_post_values_clause", None)
+    if post_clause is None:
+        return set()
+    update_values = getattr(post_clause, "update_values_to_set", None)
+    if update_values:
+        columns: set[str] = set()
+        for entry in update_values:
+            if isinstance(entry, tuple) and len(entry) >= 1:
+                columns.add(str(getattr(entry[0], "key", entry[0])))
+        return columns or None
+    if "DoNothing" in type(post_clause).__name__:
+        return set()
+    return None
+
+
+def _record_pending_session_changes(session: OrmSession) -> None:
+    """Record candidate Memory or ConnectorEvidence IDs whose status/body changed in this session.
+
+    IDs recorded here are strictly candidates and are always re-verified against live
+    in-transaction DB state inside ``_facts_before_commit_hook`` after flushing so
+    savepoint rollbacks or in-session status reversions never retract live facts.
+    """
+    if session.info.get("_fact_cascade_running"):
+        return
+    memory_ids: set[str] = session.info.setdefault("_fact_cascade_memory_ids", set())
+    connector_ids: set[str] = session.info.setdefault("_fact_cascade_connector_ids", set())
+
+    for obj in session.new:
+        if isinstance(obj, MemoryTombstone) and obj.memory_id:
+            memory_ids.add(str(obj.memory_id))
+    for obj in session.deleted:
+        if isinstance(obj, Memory) and obj.id:
+            memory_ids.add(str(obj.id))
+        elif isinstance(obj, ConnectorEvidence) and obj.evidence_id:
+            connector_ids.add(str(obj.evidence_id))
+    for obj in session.dirty:
+        if isinstance(obj, Memory) and obj.id:
+            if obj.status != MemoryStatus.active or obj.content == _FORGOTTEN_MEMORY_SENTINEL:
+                memory_ids.add(str(obj.id))
+        elif isinstance(obj, ConnectorEvidence) and obj.evidence_id:
+            if obj.body_cipher is None or obj.purged_at is not None:
+                connector_ids.add(str(obj.evidence_id))
+
+
+def _facts_before_flush_hook(session: OrmSession, _flush_context: Any, _instances: Any) -> None:
+    """Record candidate Memory or ConnectorEvidence IDs before flush."""
+    _record_pending_session_changes(session)
+
+
+def _facts_do_orm_execute_hook(orm_execute_state: Any) -> None:
+    """Detect Core DELETE, column-relevant UPDATE, and UPSERT on memories/tombstones/connector_evidence.
+
+    Note: raw SQL ``text()`` mutations on ``memories`` or ``connector_evidence`` bypass
+    ORM statement inspection and must call ``remove_memory_sources_in_session`` or
+    ``remove_connector_sources_in_session`` explicitly in the same transaction.
+    """
+    session = orm_execute_state.session
+    if session is None or session.info.get("_fact_cascade_running"):
+        return
+    if not (orm_execute_state.is_delete or orm_execute_state.is_update or orm_execute_state.is_insert):
+        return
+    statement = orm_execute_state.statement
+    table = getattr(statement, "table", None)
+    table_name = getattr(table, "name", None)
+    if table_name == "memories":
+        if orm_execute_state.is_delete:
+            session.info["_fact_cascade_scan_memory"] = True
+        elif orm_execute_state.is_update:
+            cols = _update_modified_columns(orm_execute_state)
+            if cols is None or bool(cols & _MEMORY_CASCADE_COLUMNS):
+                session.info["_fact_cascade_scan_memory"] = True
+        elif orm_execute_state.is_insert and getattr(statement, "_post_values_clause", None) is not None:
+            cols = _upsert_modified_columns(statement)
+            if cols is None or bool(cols & _MEMORY_CASCADE_COLUMNS):
+                session.info["_fact_cascade_scan_memory"] = True
+    elif table_name == "memory_tombstones" and orm_execute_state.is_insert:
+        session.info["_fact_cascade_scan_memory"] = True
+    elif table_name == "connector_evidence":
+        if orm_execute_state.is_delete:
+            session.info["_fact_cascade_scan_connector"] = True
+        elif orm_execute_state.is_update:
+            cols = _update_modified_columns(orm_execute_state)
+            if cols is None or bool(cols & _CONNECTOR_CASCADE_COLUMNS):
+                session.info["_fact_cascade_scan_connector"] = True
+        elif orm_execute_state.is_insert and getattr(statement, "_post_values_clause", None) is not None:
+            cols = _upsert_modified_columns(statement)
+            if cols is None or bool(cols & _CONNECTOR_CASCADE_COLUMNS):
+                session.info["_fact_cascade_scan_connector"] = True
+
+
+def _facts_before_commit_hook(session: OrmSession) -> None:
+    """Execute atomic fact deletion cascades inside the committing transaction."""
+    if session.info.get("_fact_cascade_running"):
+        return
+    # before_commit runs before autoflush; capture unflushed ORM mutations as candidates.
+    _record_pending_session_changes(session)
+    candidate_memory_ids = set(session.info.pop("_fact_cascade_memory_ids", set()))
+    candidate_connector_ids = set(session.info.pop("_fact_cascade_connector_ids", set()))
+    scan_memory = bool(session.info.pop("_fact_cascade_scan_memory", False))
+    scan_connector = bool(session.info.pop("_fact_cascade_scan_connector", False))
+    if not (candidate_memory_ids or candidate_connector_ids or scan_memory or scan_connector):
+        return
+    session.info["_fact_cascade_running"] = True
+    try:
+        # Flush pending ORM mutations first so re-verification sees final in-transaction DB state.
+        if session.new or session.dirty or session.deleted:
+            session.flush()
+        bind = session.get_bind()
+        if bind is None or not sa_inspect(bind).has_table("memory_fact_sources"):
+            return
+        dead_memory_ids: set[str] = set()
+        if candidate_memory_ids:
+            dead_memory_ids.update(_verify_dead_memory_ids_sync(session, sorted(candidate_memory_ids)))
+        if scan_memory:
+            dead_memory_ids.update(_dead_memory_source_refs_sync(session))
+
+        dead_connector_ids: set[str] = set()
+        if candidate_connector_ids:
+            dead_connector_ids.update(_verify_dead_connector_ids_sync(session, sorted(candidate_connector_ids)))
+        if scan_connector:
+            dead_connector_ids.update(_dead_connector_source_refs_sync(session))
+
+        if dead_memory_ids:
+            _remove_derived_sources_sync(
+                session,
+                source_kind=FactSourceKind.MEMORY,
+                source_refs=sorted(dead_memory_ids),
+                summary="Memory forgotten or tombstoned: fact sources removed",
+            )
+        if dead_connector_ids:
+            _remove_derived_sources_sync(
+                session,
+                source_kind=FactSourceKind.CONNECTOR_ITEM,
+                source_refs=sorted(dead_connector_ids),
+                summary="Connector evidence purged: fact sources removed",
+            )
+    finally:
+        session.info.pop("_fact_cascade_running", None)
+
+
+def _facts_after_commit_hook(session: OrmSession) -> None:
+    if session.info.pop("_fact_cascade_invalidate_snapshots", False):
+        invalidate_bounded_guardian_snapshot_cache()
+
+
+def _facts_after_rollback_hook(session: OrmSession) -> None:
+    for key in (
+        "_fact_cascade_memory_ids",
+        "_fact_cascade_connector_ids",
+        "_fact_cascade_scan_memory",
+        "_fact_cascade_scan_connector",
+        "_fact_cascade_invalidate_snapshots",
+        "_fact_cascade_running",
+    ):
+        session.info.pop(key, None)
+
+
+def _facts_after_soft_rollback_hook(session: OrmSession, previous_transaction: Any) -> None:
+    """Clear cascade state on root transaction rollback; savepoint candidates re-verify before commit."""
+    if getattr(previous_transaction, "parent", None) is None:
+        _facts_after_rollback_hook(session)
+
+
+sa_event.listen(OrmSession, "before_flush", _facts_before_flush_hook)
+sa_event.listen(OrmSession, "do_orm_execute", _facts_do_orm_execute_hook)
+sa_event.listen(OrmSession, "before_commit", _facts_before_commit_hook)
+sa_event.listen(OrmSession, "after_commit", _facts_after_commit_hook)
+sa_event.listen(OrmSession, "after_rollback", _facts_after_rollback_hook)
+sa_event.listen(OrmSession, "after_soft_rollback", _facts_after_soft_rollback_hook)
+
+
+# ─── Bounded deterministic fact extraction (#1313) ───────
+
+_SEGMENT_SPLIT_RE = re.compile(r"[\r\n]+|(?<=[.!?])\s+")
+_EXTRACTION_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("role", re.compile(r"\b(?:role(?:\s+is)?|title(?:\s+is)?)\s*:\s*([^.;\n]{2,160})", re.IGNORECASE)),
+    ("role", re.compile(r"\b(?:works as|serves as|acts as|is the|is a)\s+([A-Za-z0-9][^.;,\n]{2,120})", re.IGNORECASE)),
+    ("located_in", re.compile(r"\b(?:located in|based in|lives in|relocated to)\s+([A-Za-z0-9][^.;,\n]{2,120})", re.IGNORECASE)),
+    ("works_on", re.compile(r"\b(?:works on|working on|leads|leading|maintains|owns|building)\s+([A-Za-z0-9][^.;\n]{2,160})", re.IGNORECASE)),
+    ("member_of", re.compile(r"\b(?:member of|joined|part of|belongs to)\s+([A-Za-z0-9][^.;,\n]{2,120})", re.IGNORECASE)),
+    ("prefers", re.compile(r"\b(?:always prefers|prefers|preferring)\s+([A-Za-z0-9][^.;\n]{2,160})", re.IGNORECASE)),
+    ("committed_to", re.compile(r"\b(?:committed to|decided to|agreed to|will ship|decision\s*:)\s*([A-Za-z0-9][^.;\n]{2,180})", re.IGNORECASE)),
+    ("note", re.compile(r"\b(?:note|summary|repo|project)\s*:\s*([^.;\n]{3,200})", re.IGNORECASE)),
+)
+
+
+def _safe_extractor_id(prefix: str, suffix: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._:-]+", "-", suffix.strip()).strip("-._:") or "item"
+    candidate = f"{prefix}.{cleaned}.v1"[:120]
+    return _identifier(candidate, "fact_extractor_invalid")
+
+
+def _extract_candidates_from_text(
+    *,
+    source_kind: FactSourceKind,
+    source_ref: str,
+    text: str,
+    entity_id: str,
+    extractor: str,
+    object_entity_id: str | None = None,
+    max_candidates: int = DEFAULT_MAX_EXTRACTED_FACTS,
+) -> list[FactCandidate]:
+    """Deterministically extract bounded, verbatim-cited FactCandidates (zero LLM calls)."""
+    if max_candidates <= 0:
+        return []
+    bounded_limit = min(max_candidates, PAGE_MAX)
+    clean_ref = _identifier(source_ref, "fact_source_ref_invalid")
+    clean_extractor = _identifier(extractor, "fact_extractor_invalid")
+    bounded_text = str(text or "")[:MAX_EXTRACTION_CHARS]
+    if not bounded_text.strip():
+        return []
+
+    candidates: list[FactCandidate] = []
+    seen: set[tuple[str, str]] = set()
+    segments = [seg.strip() for seg in _SEGMENT_SPLIT_RE.split(bounded_text) if seg.strip()]
+    for segment in segments[:MAX_EXTRACTION_SEGMENTS]:
+        for predicate, pattern in _EXTRACTION_RULES:
+            if predicate not in PREDICATES:
+                continue
+            for match in pattern.finditer(segment):
+                raw_value = normalize_value(match.group(1).strip(" .,:;\"'"))
+                if not raw_value or len(raw_value) > VALUE_MAX:
+                    continue
+                dedupe = (predicate, value_key(raw_value))
+                if dedupe in seen:
+                    continue
+                raw_excerpt = normalize_value(match.group(0))
+                if len(value_key(raw_excerpt)) < EXCERPT_MIN:
+                    raw_excerpt = normalize_value(segment)
+                if len(raw_excerpt) > EXCERPT_MAX:
+                    raw_excerpt = raw_excerpt[:EXCERPT_MAX].rsplit(" ", 1)[0].strip()
+                quoted = quoted_slice(bounded_text, raw_excerpt)
+                if quoted is None or len(value_key(quoted)) < EXCERPT_MIN or len(quoted) > EXCERPT_MAX:
+                    continue
+                seen.add(dedupe)
+                candidates.append(
+                    FactCandidate(
+                        entity_id=entity_id,
+                        predicate=predicate,
+                        value_text=raw_value,
+                        source_kind=source_kind.value,
+                        source_ref=clean_ref,
+                        object_entity_id=object_entity_id,
+                        source_excerpt=quoted,
+                        extractor=clean_extractor,
+                    )
+                )
+                if len(candidates) >= bounded_limit:
+                    return candidates
+    return candidates
+
+
+def extract_facts_from_connector_evidence(
+    evidence_id: str,
+    text: str,
+    *,
+    entity_id: str,
+    connector_id: str = "connector",
+    object_entity_id: str | None = None,
+    max_candidates: int = DEFAULT_MAX_EXTRACTED_FACTS,
+) -> list[FactCandidate]:
+    """Deterministically extract cited FactCandidates from consented Slack/M365/Gmail/Calendar evidence."""
+    extractor = _safe_extractor_id("deterministic.connector", connector_id)
+    return _extract_candidates_from_text(
+        source_kind=FactSourceKind.CONNECTOR_ITEM,
+        source_ref=evidence_id,
+        text=text,
+        entity_id=entity_id,
+        extractor=extractor,
+        object_entity_id=object_entity_id,
+        max_candidates=max_candidates,
+    )
+
+
+def extract_facts_from_memory_records(
+    records: Sequence[Memory | tuple[str, str] | dict[str, Any]],
+    *,
+    entity_id: str,
+    object_entity_id: str | None = None,
+    max_candidates: int = DEFAULT_MAX_EXTRACTED_FACTS,
+) -> list[FactCandidate]:
+    """Deterministically extract cited FactCandidates from active canonical Memory records."""
+    if max_candidates <= 0:
+        return []
+    bounded_limit = min(max_candidates, PAGE_MAX)
+    results: list[FactCandidate] = []
+    seen: set[tuple[str, str]] = set()
+    for record in records[:MAX_EXTRACTION_RECORDS]:
+        if len(results) >= bounded_limit:
+            break
+        memory_id = ""
+        text = ""
+        if isinstance(record, Memory):
+            if record.status != MemoryStatus.active or record.content == _FORGOTTEN_MEMORY_SENTINEL:
+                continue
+            memory_id = record.id
+            text = record.content
+        elif isinstance(record, tuple) and len(record) == 2:
+            memory_id = str(record[0] or "")
+            text = str(record[1] or "")
+        elif isinstance(record, dict):
+            if str(record.get("status", "active")).lower() not in {"active", "memorystatus.active"}:
+                continue
+            memory_id = str(record.get("id") or record.get("memory_id") or "")
+            text = str(record.get("content") or record.get("summary") or "")
+        if not memory_id or not text.strip() or text == _FORGOTTEN_MEMORY_SENTINEL:
+            continue
+        extracted = _extract_candidates_from_text(
+            source_kind=FactSourceKind.MEMORY,
+            source_ref=memory_id,
+            text=text,
+            entity_id=entity_id,
+            extractor="deterministic.memory.v1",
+            object_entity_id=object_entity_id,
+            max_candidates=bounded_limit - len(results),
+        )
+        for candidate in extracted:
+            key = (candidate.predicate, value_key(candidate.value_text))
+            if key in seen:
+                continue
+            seen.add(key)
+            results.append(candidate)
+            if len(results) >= bounded_limit:
+                break
+    return results

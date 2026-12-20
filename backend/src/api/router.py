@@ -20,6 +20,7 @@ from src.api.extensions import router as extensions_router
 from src.api.evolution import router as evolution_router
 from src.api.goals import router as goals_router
 from src.api.guardian_inbox import router as guardian_inbox_router
+from src.api.local_drafts import router as local_drafts_router
 from src.api.mcp import router as mcp_router
 from src.api.memory import router as memory_router
 from src.api.moltbook import router as moltbook_router
@@ -71,6 +72,7 @@ api_router.include_router(sessions_router, prefix="/api", tags=["sessions"])
 api_router.include_router(selected_context_router, prefix="/api", tags=["selected-context"])
 api_router.include_router(goals_router, prefix="/api", tags=["goals"])
 api_router.include_router(guardian_inbox_router, prefix="/api", tags=["guardian-inbox"])
+api_router.include_router(local_drafts_router, prefix="/api", tags=["drafts"])
 api_router.include_router(profile_router, prefix="/api", tags=["profile"])
 api_router.include_router(reports_router, prefix="/api", tags=["reports"])
 api_router.include_router(tools_router, prefix="/api", tags=["tools"])

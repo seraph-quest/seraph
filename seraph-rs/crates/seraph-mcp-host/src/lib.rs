@@ -1,6 +1,7 @@
 //! Native Rust MCP host (`rmcp`) for canonical `seraph.plugins.yaml`.
 
 pub mod mcp_pool;
+pub mod mcp_serve;
 pub mod server;
 pub mod vault;
 

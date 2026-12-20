@@ -7,12 +7,19 @@ title: "ADR-040: The operator's own model server as a per-slot choice"
 
 **Status:** Accepted under [#1452](https://github.com/seraph-quest/seraph/issues/1452) on the operator's approval of 2026-12-09
 (plan given to the lead in chat), effective on the independently reviewed merge to
-`develop`. Runtime capability **Planned**: the pull requests that follow this
-one build it. [Development Status](../STATUS.md) owns what is shipped. This
-decision authorizes no contact with any model server during implementation or
-acceptance (see [Verification](#verification)).
+`develop`; amended 2026-12-20 for Release 3 D2 under
+[#1671](https://github.com/seraph-quest/seraph/issues/1671) and
+[#1672](https://github.com/seraph-quest/seraph/issues/1672). The `#1452`
+own-server slices are recorded in [Development Status](../STATUS.md); the
+2026-12-20 Release 3 D2 capabilities (Setup Wizard local model pack and
+`local_onnx` CPU embeddings) remain **Planned** until their implementing PRs
+land on `develop`. This decision authorizes no contact with any model server and
+no automatic binary/model download during implementation or acceptance (see
+[Verification](#verification)).
 
-**Tracked work:** [#1452](https://github.com/seraph-quest/seraph/issues/1452).
+**Tracked work:** [#1452](https://github.com/seraph-quest/seraph/issues/1452),
+[#1671](https://github.com/seraph-quest/seraph/issues/1671),
+[#1672](https://github.com/seraph-quest/seraph/issues/1672).
 
 **Decision class:** Superseding provider target. Supersedes the "NEAR AI
 TEE-hosted models only" clause of
@@ -56,11 +63,16 @@ provider, chosen by the operator in Settings → Model under "Where models run":
 
 - **NEAR AI** (`near_tee`), unchanged from ADR-035; or
 - **Your own server** (provider kind `own_server`): one OpenAI-compatible
-  server that the operator names.
+  server that the operator names (including, under the **Planned** 2026-12-20
+  Release 3 D2 amendment below, an explicit operator-click Setup Wizard
+  loopback `llama.cpp` local model pack); or
+- For the `embedding` slot only (under the **Planned** 2026-12-20 Release 3 D2
+  amendment below): **Local CPU ONNX** (`local_onnx`), an opt-in, SHA-256
+  verified local embedding provider with zero external egress.
 
-The default stays NEAR AI with every slot disabled. Nothing is enabled, probed
-or contacted by default, and no GPU or local model server is a prerequisite of
-any Seraph host.
+The default stays NEAR AI with every slot disabled. Nothing is enabled,
+downloaded, installed, probed or contacted by default, and no GPU or local model
+server is a prerequisite of any Seraph host.
 
 There is no fallback between providers, slots or models. If the chosen server
 is down, unreachable or refuses a request, the request fails and the slot is
@@ -177,10 +189,14 @@ output bound, the timeout and, for text, an optional temperature. Requests over
 the input bound are rejected before contact, as for NEAR. Because a parked
 model can take minutes to load, the slot timeout may be set up to 600 seconds;
 the request still never outlives its caller's own deadline. The shared broker
-runs one request at a time across all providers, so while a slow request
-waits for a model to load, every other inference request (NEAR chat included)
-waits behind it. Settings says this next to the timeout, and suggests
-loading the model with "Test" before relying on the slot.
+runs one request at a time across all providers on shipped `develop`, so while a
+slow request waits for a model to load, every other inference request (NEAR chat
+included) waits behind it. Settings says this next to the timeout, and suggests
+loading the model with "Test" before relying on the slot. (Under the **Planned**
+2026-12-20 [ADR-002](./002-one-gpu-serial-priority-scheduling.md) D1 amendment,
+single-GPU local servers keep `max_inflight=1` under `SERIAL_LOCAL_GPU` with
+cooperative preemption of background jobs for interactive work, while remote
+HTTPS slots may use `CONCURRENT_REMOTE` under the same shared broker.)
 
 The request body is the OpenAI-compatible one the NEAR adapter builds, without
 the NEAR-only parts: no `x-no-aliasing` header and no billing readback. The
@@ -213,13 +229,18 @@ for its exact profile.
 
 ### Accounting
 
-The shared admission broker applies unchanged: one in-flight request across
-all providers, chat before background work, original deadlines, cancellation,
-idempotency and one request record per call in the existing ledger. Receipts
-and the inference ledger record each `own_server` call at zero cost with the
-pricing basis "operator's own server, no charge". There is no new queue, lane,
-budget or ledger, and no Seraph-side cost or rate limit (ADR-037). A contact
-error is a failed request, not an unknown liability: no charge can be owed.
+The shared admission broker applies unchanged: on shipped `develop`, one
+in-flight request across all providers (and under the **Planned** 2026-12-20
+[ADR-002](./002-one-gpu-serial-priority-scheduling.md) D1 amendment,
+`SERIAL_LOCAL_GPU` with `max_inflight=1` and cooperative preemption for
+single-GPU local servers, plus `CONCURRENT_REMOTE` bounded concurrency for
+remote HTTPS slots under the same single broker), chat before background work,
+original deadlines, cancellation, idempotency and one request record per call in
+the existing ledger. Receipts and the inference ledger record each `own_server`
+call at zero cost with the pricing basis "operator's own server, no charge".
+There is no new queue, lane, budget or ledger, and no Seraph-side cost or rate
+limit (ADR-037). A contact error is a failed request, not an unknown liability: no
+charge can be owed.
 
 ### Consent and the honest label
 
@@ -243,10 +264,12 @@ the data it receives.
 ### Settings
 
 Settings → Model owns the "Where models run" choice per slot (NEAR AI or Your
-own server) and every own-server control: the base URL, the optional API key,
-"Check server" (lists the models), a per-slot model picker, "Test", and plain
-status and blocked messages. The NEAR slot editors keep their current place
-and controls; a slot set to Your own server shows no NEAR controls there.
+own server, plus **Planned** Release 3 D2 `local_onnx` for the `embedding` slot
+and the opt-in Setup Wizard local model pack over `own_server`) and every
+own-server control: the base URL, the optional API key, "Check server" (lists
+the models), a per-slot model picker, "Test", and plain status and blocked
+messages. The NEAR slot editors keep their current place and controls; a slot
+set to Your own server or `local_onnx` shows no NEAR controls there.
 
 ### Embeddings
 
@@ -270,8 +293,11 @@ lexical search, as today.
 
 ### Retiring the old local path
 
-These are removed (PR 5), so `own_server` is the only
-path to an operator-run model:
+These are removed (PR 5), so `own_server` is the only shipped path to an
+operator-run OpenAI-compatible model server (the **Planned** Release 3 D2
+amendment below adds an explicit operator-click Setup Wizard `llama.cpp` pack
+served over the same `own_server` loopback contract and an opt-in `local_onnx`
+CPU embedding provider, without reviving any retired env-driven local path):
 
 - the env-driven local profiles in `backend/src/llm_runtime.py`
   (`local-ollama`, `local-gemma-*`, the VLM wrapper chat base) and their
@@ -298,10 +324,92 @@ notice; they never create a route. The trust-boundary docs that describe the
 strict-local gate (`docs/implementation/01-trust-boundaries.md` and its
 enforcement coverage record) are updated in the same change.
 
+### Amendment 2026-12-20 (Release 3 D2: Setup Wizard local model pack and local CPU ONNX embeddings, #1671, #1672 — Planned)
+
+On 2026-12-20 the operator approved extending ADR-040 with two strictly opt-in
+local capabilities, both **Planned** until their implementing PRs land on
+`develop`. Neither capability revives the retired env-driven local path
+(`RETIRED_LOCAL_MODEL_ENV_NAMES`, `local`/`ollama` kinds, VLM wrapper, or
+ungoverned `litellm.completion`), and neither alters the default posture: NEAR
+AI remains the default provider with every slot disabled, and there is zero
+silent fallback between providers, slots, or models.
+
+#### (a) Explicit, opt-in Setup Wizard local model pack
+
+- **Scope and installation:** The Setup Wizard may offer an explicit, opt-in
+  local model pack consisting of a `llama.cpp` server binary and a small
+  quantized model served on `127.0.0.1` (bound to a non-reserved loopback port
+  outside Seraph's own ports). Installation and download occur **only on
+  explicit operator click** inside the Setup Wizard — never automatically at
+  startup, never during tests, and never as an install or host prerequisite.
+- **Provenance, transport, and hygiene:** Both the `llama.cpp` binary/bundle
+  and model weights are **checksum-pinned**, with expected SHA-256 digests
+  sourced strictly from reviewed Seraph source/manifests (never fetched from
+  the download host); any digest mismatch fails closed and refuses launch.
+  Downloads use HTTPS to allowlisted origins only, with `trust_env=False`, no
+  redirects, strict byte caps, and **zero ambient credentials** (no environment
+  API keys, proxy credentials, or cross-provider secret reuse). The pack uses
+  **zero custom kernels** and **zero startup probing** (no automatic port scan,
+  background health probe, or unsolicited server discovery).
+- **Process lifecycle and binding:** The managed `llama.cpp` child process MUST
+  bind `--host 127.0.0.1` only (never `0.0.0.0` or `::`), on a non-reserved
+  loopback port. Seraph owns the child lifecycle and enforces clean termination,
+  pipe closure, and process reaping on stop, uninstall, or backend shutdown
+  (zero orphan processes).
+- **Runtime governance:** Once explicitly installed and started by the operator,
+  the pack runs behind the same governed `own_server` loopback pinned-client
+  contract: explicit slot selection and consent, honest loopback server label,
+  zero-cost `no_charge` receipts, and admission through the single shared broker
+  (`SERIAL_LOCAL_GPU` under [ADR-002](./002-one-gpu-serial-priority-scheduling.md)).
+  If the local pack is stopped, uninstalled, or fails, the slot reports a plain
+  blocked state and never falls back silently to NEAR AI or another slot/model.
+
+#### (b) Opt-in local CPU ONNX embedding provider (`local_onnx`)
+
+- **Closed allowlist, provenance, and verified bundle:** Adds a governed
+  embedding-slot provider kind `local_onnx` serving models strictly from a
+  **closed allowlist** of small CPU-runnable ONNX embedding models. Every
+  bundle (model weights, tokenizer, and manifest metadata) must pass **SHA-256
+  verification** against digests pinned in reviewed Seraph source/manifests
+  (never fetched from the download host) before loading. Downloads use HTTPS to
+  allowlisted origins only, with `trust_env=False`, no redirects, strict byte
+  caps, and zero ambient credentials.
+- **Zero external egress, zero automatic download, and explicit consent:**
+  Embedding inference runs locally on CPU with **zero external network egress**,
+  off the GPU mutex and outside remote inference admission (ADR-002 D1). Bundle
+  acquisition happens **only on explicit operator opt-in/click** — never
+  automatically on boot, never on first memory write, and never during tests.
+  Activating `local_onnx` requires explicit slot-enablement consent bound to
+  provider `local_onnx` and the selected canonical model.
+- **Namespace isolation, dimension validation, and re-indexing:** Before
+  indexing, Seraph validates the runtime output vector dimension against the
+  allowlist specification and binds vectors to a **dimension-keyed LanceDB
+  namespace** scoped to provider `local_onnx`, canonical model id, validated
+  vector dimension, and schema version. Vectors from another provider, model,
+  or dimension namespace are never queried. Switching to or from `local_onnx`
+  reuses the existing operator-started, checkpointed, resumable, cancellable
+  re-index job; receipts record zero cost (`no_charge`).
+- **Distinction between uninstalled/disabled and tamper/integrity failure:**
+  When `local_onnx` is **uninstalled, disabled, or its namespace is
+  incomplete**, memory recall degrades cleanly to clearly labelled local
+  **lexical FTS5** search without error loops and with zero silent fallback to
+  NEAR AI or `own_server` embeddings. In contrast, a **SHA-256 mismatch,
+  tampered artifact, or unallowlisted bundle** MUST fail closed and surface a
+  visible blocked/tamper error in settings and status — it must **never**
+  silently masquerade as `"uninstalled"`.
+
 ### What does not change
 
 - NEAR TEE slots keep every ADR-035 rule: closed allowlist, catalog check,
-  `x-no-aliasing`, model echo, billing readback and the honest TEE label.
+  `x-no-aliasing`, model echo, billing readback and the honest TEE label (with
+  attestation verification tracked separately under proposed
+  [ADR-042](./042-near-deployment-attestation.md)).
+- NEAR AI stays the default with every slot disabled; nothing is downloaded,
+  installed, enabled, or probed automatically.
+- Zero silent fallback between providers, slots, or models.
+- The env-driven legacy local path (`RETIRED_LOCAL_MODEL_ENV_NAMES`,
+  `local`/`ollama` kinds, VLM wrapper, ungoverned `litellm.completion`) remains
+  retired.
 - `near_text` (ADR-025) is unchanged.
 - OpenRouter stays retired. This decision reactivates no other provider.
 - Seraph applies no cost limit (ADR-037).
@@ -458,7 +566,28 @@ Required tests:
 - switching the embedding provider or model targets a new namespace and recall
   stays lexical until the re-index completes;
 - the dispatch inventory and the other line-pinned inventories account for
-  the new transport.
+  the new transport;
+- **Release 3 D2 Setup Wizard local model pack (Planned):** offline tests prove
+  SHA-256 digests come from reviewed Seraph source/manifests and refuse
+  tampered binaries or weights, download transport enforces allowlisted HTTPS
+  origins, `trust_env=False`, no redirects, strict byte caps, and zero ambient
+  credentials, zero startup probing occurs when uninstalled or stopped, zero
+  custom kernels are used, `llama.cpp` binds `--host 127.0.0.1` only excluding
+  Seraph's reserved ports, child processes are cleanly terminated with closed
+  pipes and reaped on stop/uninstall/shutdown (zero orphans), installation
+  triggers only on explicit operator action, and a stopped/failed pack blocks
+  visibly with zero silent fallback to NEAR AI;
+- **Release 3 D2 `local_onnx` CPU embedding provider (Planned):** offline tests
+  with local fixtures prove closed allowlist enforcement, reviewed-manifest
+  SHA-256 verification and allowlisted-HTTPS/`trust_env=False`/no-redirect/byte-capped
+  download rules, explicit slot-enablement consent, dimension validation
+  against the allowlist/runtime output before indexing, zero external network
+  egress during load/embed, zero automatic download when uninstalled, LanceDB
+  dimension-keyed `local_onnx` namespace isolation from `near_tee` and
+  `own_server` namespaces, clean lexical FTS5 fallback when uninstalled or
+  disabled, and a visible fail-closed blocked/tamper error (never masquerading
+  as `"uninstalled"`) on SHA-256 mismatch or unallowlisted/tampered bundles,
+  with zero silent fallback to another embedding provider.
 
 Docs: both docs scripts, docs typecheck and build, path and link checks and an
 independent critic review of this ADR.
@@ -477,9 +606,14 @@ independent critic review of this ADR.
   `100.64.0.0/10` is also ordinary carrier-grade NAT space outside Tailscale.
   Settings therefore recommends `https` or a Tailscale name for a host that
   moves between networks.
-- A slow request (a parked model loading) holds the one shared inference
-  slot and delays every other request, NEAR chat included, up to the slot
-  timeout.
+- On shipped `develop` (where the shared broker enforces `max_inflight=1`
+  across all providers), a slow request (a parked model loading) holds the one
+  shared inference slot and delays every other request, NEAR chat included, up
+  to the slot timeout. Under the **Planned** 2026-12-20
+  [ADR-002](./002-one-gpu-serial-priority-scheduling.md) D1 amendment,
+  `SERIAL_LOCAL_GPU` excludes only local GPU slots and cooperatively preempts
+  active background jobs for interactive requests, so `CONCURRENT_REMOTE`
+  slots are not blocked by local parked-model loads.
 - A server that is down blocks its slots. There is no automatic switch to
   NEAR; the operator switches in Settings.
 - A changed address blocks the slot until the operator checks again. This is a
@@ -489,6 +623,11 @@ independent critic review of this ADR.
 - Embedding switches cost a re-index; recall is lexical until it finishes. A
   re-check that finds new addresses (for example after a DHCP change) is a new
   endpoint revision and also needs a full re-index.
+- Under the **Planned** Release 3 D2 amendment, operators who want a guided
+  loopback model setup or offline CPU embeddings can opt in explicitly without
+  configuring external servers or sending memory text over the network, while
+  CPU-only hosts that decline both keep zero local downloads, zero startup
+  probing, and clean lexical FTS5 recall.
 
 ## Inspected sources
 

@@ -21,6 +21,7 @@ from src.api.evolution import router as evolution_router
 from src.api.goals import router as goals_router
 from src.api.guardian_inbox import router as guardian_inbox_router
 from src.api.local_drafts import router as local_drafts_router
+from src.api.local_model_pack import router as local_model_pack_router
 from src.api.mcp import router as mcp_router
 from src.api.memory import router as memory_router
 from src.api.moltbook import router as moltbook_router
@@ -85,6 +86,7 @@ api_router.include_router(forgejo_router, prefix="/api", tags=["forgejo"])
 api_router.include_router(task_evidence_router, prefix="/api", tags=["task-evidence"])
 api_router.include_router(documents_router, prefix="/api", tags=["documents"])
 api_router.include_router(model_fabric_settings_router, prefix="/api", tags=["settings"])
+api_router.include_router(local_model_pack_router, prefix="/api", tags=["model-fabric"])
 api_router.include_router(nodes_router, prefix="/api", tags=["nodes"])
 api_router.include_router(operator_router, prefix="/api", tags=["operator"])
 api_router.include_router(skills_router, prefix="/api", tags=["skills"])

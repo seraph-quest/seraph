@@ -204,7 +204,7 @@ async def _expire_session_row(session_id):
     from src.auth.service import AuthFailure, authenticate_session
     from src.db import engine as db_engine
     from src.db.models import OperatorSession
-    past = datetime.now(timezone.utc) - timedelta(days=3)
+    past = NOW - timedelta(days=3)
     async with db_engine.get_session() as db:
         await db.execute(update(OperatorSession).where(OperatorSession.id == session_id).values(
             idle_expires_at=past, absolute_expires_at=past + timedelta(hours=1)))
@@ -291,7 +291,7 @@ async def test_a_revoked_identity_row_still_blocks_each_run(client, async_db, cl
     await check_and_enable(client)
     async with db_engine.get_session() as db:
         await db.execute(update(OperatorIdentity).where(OperatorIdentity.id == owner["identity_id"]).values(
-            revoked_at=datetime.now(timezone.utc)))
+            revoked_at=NOW))
     runner.calls.clear()
     result = await collect_as(owner["identity_id"])
     assert result["status"] == "blocked" and result["reason_code"] == "owner_identity_revoked"
@@ -365,7 +365,7 @@ async def test_live_owner_identity_checks_identity_and_local_root(client, async_
     assert raised.value.code == "local_root_retired"
     async with db_engine.get_session() as db:
         await db.execute(update(OperatorIdentity).where(OperatorIdentity.id == owner["identity_id"]).values(
-            revoked_at=datetime.now(timezone.utc)))
+            revoked_at=NOW))
     with pytest.raises(GitHubActivityError) as raised:
         await live_owner_identity(source)
     assert raised.value.code == "owner_identity_revoked"

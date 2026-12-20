@@ -152,6 +152,7 @@ ISSUE_REFERENCE = re.compile(r"#?[1-9][0-9]*")
 
 # Production modules adopted onto the clock seam (#1225), relative to backend/src.
 CLOCK_SEAM_MODULES = (
+    "api/auth.py",
     "api/extension_metadata.py",
     "api/settings.py",
     "api/ws.py",

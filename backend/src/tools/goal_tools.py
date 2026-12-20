@@ -1,8 +1,9 @@
 import asyncio
-import concurrent.futures
-from collections.abc import Mapping
+import contextvars
+import threading
+from collections.abc import Coroutine, Mapping
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Any, Optional, TypeVar
 
 from smolagents import tool
 
@@ -26,14 +27,50 @@ _GOAL_SNAPSHOT_WORKFLOW_CAPABILITY_VERSION = "workflow-v2"
 _GOAL_SNAPSHOT_WORKFLOW_TOOL_NAME = "workflow_goal_snapshot_to_file"
 
 
-def _run(coro):
-    """Run an async coroutine from sync context (for smolagents tools).
+_T = TypeVar("_T")
+_CORO_BRIDGE_JOIN_TIMEOUT_SECONDS = 30.0
 
-    Always uses a thread pool to avoid creating nested event loops
-    that could conflict with the main FastAPI/SQLite event loop.
+
+def _run_coro(coro: Coroutine[Any, Any, _T]) -> _T:
+    """Run an async coroutine from a sync tool while preserving ContextVars (#1108).
+
+    When no event loop is running in the current thread, runs ``asyncio.run``
+    directly without spawning any thread or ThreadPoolExecutor. When called from
+    a thread with an active loop, runs on a single joined worker thread that
+    propagates the caller's ``contextvars`` context so no thread ever leaks.
     """
-    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-        return pool.submit(asyncio.run, coro).result()
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+
+    ctx = contextvars.copy_context()
+    outcome: dict[str, Any] = {}
+
+    def _runner() -> None:
+        try:
+            outcome["value"] = ctx.run(asyncio.run, coro)
+        except BaseException as exc:  # noqa: BLE001 - re-raised on caller thread
+            outcome["error"] = exc
+
+    worker = threading.Thread(target=_runner, name="goal-tools-coro-bridge", daemon=True)
+    try:
+        worker.start()
+    except BaseException:
+        coro.close()
+        raise
+    worker.join(timeout=_CORO_BRIDGE_JOIN_TIMEOUT_SECONDS)
+    if worker.is_alive():
+        raise TimeoutError(
+            f"goal_tools_coro_bridge_timeout after {_CORO_BRIDGE_JOIN_TIMEOUT_SECONDS:.0f}s"
+        )
+    if "error" in outcome:
+        raise outcome["error"]
+    return outcome["value"]
+
+
+# Retained alias for internal callers/tests referencing the previous helper name.
+_run = _run_coro
 
 
 def _authenticated_goal_owner() -> tuple[str, str]:
@@ -394,7 +431,7 @@ def create_goal(
     pid = parent_id if parent_id else None
 
     try:
-        goal = _run(goal_repository.create(
+        goal = _run_coro(goal_repository.create(
             title=title,
             level=level,
             domain=domain,
@@ -432,7 +469,7 @@ def update_goal(
     owner_principal_id, owner_session_id = _authenticated_goal_owner()
     if isinstance(expected_revision, bool) or int(expected_revision or 0) < 1:
         raise ValueError("expected_revision is required for goal updates")
-    current = _run(goal_repository.get(goal_id))
+    current = _run_coro(goal_repository.get(goal_id))
     if not current:
         return f"Goal '{goal_id}' not found."
     if (
@@ -451,7 +488,7 @@ def update_goal(
     if parent_id:
         update_kwargs["parent_id"] = parent_id
     try:
-        goal = _run(goal_repository.update(**update_kwargs))
+        goal = _run_coro(goal_repository.update(**update_kwargs))
     except GoalOwnershipConflict as exc:
         raise PermissionError(str(exc)) from exc
     if not goal:
@@ -482,7 +519,7 @@ def get_goals(level: str = "", domain: str = "", status: str = "active") -> str:
         if level or domain or status not in {"", "active"}:
             raise PermissionError("goal snapshot service reads only its delegated goal")
         job_id, session_id = _service_goal_snapshot_context()
-        goal = _run(
+        goal = _run_coro(
             _load_delegated_goal(
                 job_id=job_id,
                 session_id=session_id,
@@ -493,7 +530,7 @@ def get_goals(level: str = "", domain: str = "", status: str = "active") -> str:
         return _format_goal(goal)
 
     owner_principal_id, owner_session_id = _authenticated_goal_owner()
-    goals = _run(goal_repository.list_goals(
+    goals = _run_coro(goal_repository.list_goals(
         level=level or None,
         domain=domain or None,
         status=status or None,
@@ -514,7 +551,7 @@ def get_goal_progress() -> str:
         Dashboard summary with progress per domain and overall stats.
     """
     owner_principal_id, owner_session_id = _authenticated_goal_owner()
-    dashboard = _run(goal_repository.get_dashboard(
+    dashboard = _run_coro(goal_repository.get_dashboard(
         owner_principal_id=owner_principal_id,
         owner_session_id=owner_session_id,
     ))

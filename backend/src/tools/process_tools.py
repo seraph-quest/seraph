@@ -22,7 +22,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 from smolagents import Tool
 
@@ -1418,18 +1418,23 @@ def _prepare_sandbox(
     cwd: Path,
     worker_root: Path,
     *,
-    network: Callable[[], process_sandbox.AgentNetwork],
+    network: Callable[[], process_sandbox.AgentNetwork] | None,
     session_scoped: bool,
     posture: process_sandbox.ProcessIsolationPosture,
     forwarded_socket: Path | None = None,
+    network_mode: Literal["joined", "none"] = "joined",
 ) -> _PreparedSandbox:
     """Build this launch's workspace view and argv (bootstrap -> bwrap -> guard -> target).
 
     ``network`` resolves the launch's agent network (#1130); it is called on
-    the launcher thread right before the fork, which then joins it.
+    the launcher thread right before the fork, which then joins it. Passing
+    ``network_mode="none"`` with ``network=None`` requests an offline
+    ``--unshare-net`` namespace with no agent network handle.
     """
+    if network_mode not in ("joined", "none"):
+        raise ValueError("network_mode must be 'joined' or 'none'")
     if posture.seatbelt:
-        return _prepare_seatbelt(
+        prepared = _prepare_seatbelt(
             executable,
             args,
             cwd,
@@ -1438,6 +1443,10 @@ def _prepare_sandbox(
             posture=posture,
             forwarded_socket=forwarded_socket,
         )
+        setattr(prepared.launch, "network_mode", network_mode)
+        return prepared
+    if network_mode == "joined" and network is None:
+        raise process_sandbox.blocked("agent_network_failed", "the launch names no agent network")
     root, protected, access_for = _sandbox_view_policy()
     # Only the probed runtime is bound read-only. Nothing is derived from
     # agent-writable state (a workspace .venv's pyvenv.cfg, a worker root):
@@ -1452,19 +1461,20 @@ def _prepare_sandbox(
             view=view,
             cwd=cwd,
             writable=(worker_root,),
-            network="joined",
+            network=network_mode,
         )
     except BaseException:
         view.close()
         raise
     launch.argv = _process_launch_argv(launch.argv[0], launch.argv[1:])
-    launch.network = network
+    launch.network = None if network_mode == "none" else network
+    setattr(launch, "network_mode", network_mode)
     env = _command_env(worker_root=worker_root, path=process_sandbox.sandbox_path(executables))
     summary = {
         **view.summary(),
         "process_isolation": "bwrap_userns_workspace_view",
         **posture.network_fields(),
-        "agent_network_scope": "session" if session_scoped else "unscoped",
+        "agent_network_scope": "none" if network_mode == "none" else ("session" if session_scoped else "unscoped"),
         "host_paths_outside_workspace_visible": False,
         "workspace_view_stale_inode_note": process_sandbox.STALE_INODE_NOTE,
     }
@@ -1568,6 +1578,7 @@ def _spawn_sandboxed(
     network: Callable[[], process_sandbox.AgentNetwork] | None,
     pass_fds: list[int],
     seatbelt_token: Any = None,
+    network_mode: Literal["joined", "none"] = "joined",
     **kwargs: Any,
 ) -> subprocess.Popen[Any]:
     """The one sandbox launch site: forked on the launcher thread (``--die-with-parent``).
@@ -1576,13 +1587,32 @@ def _spawn_sandboxed(
     right before the fork, so its held namespace fds cannot be released in
     between (a network stop runs on this thread too). On macOS (#1129) the
     leader is the Seatbelt supervisor, and the launch's token is kept on the
-    ``Popen`` so every stop can find the launch's processes.
+    ``Popen`` so every stop can find the launch's processes. When
+    ``network_mode == "none"`` on Linux, bwrap already carries
+    ``--unshare-net`` and forks directly without joining an agent network.
     """
+    if seatbelt_token is not None:
+        if network_mode == "joined" and network is None:
+            raise process_sandbox.blocked("agent_network_failed", "the launch names no agent network")
+        return _launcher.run(
+            lambda: _fork_seatbelt(argv, None if network is None else network(), pass_fds, seatbelt_token, kwargs)
+        )
+    if network_mode == "none":
+        return _launcher.run(lambda: _fork_offline(argv, pass_fds, kwargs))
     if network is None:
         raise process_sandbox.blocked("agent_network_failed", "the launch names no agent network")
-    if seatbelt_token is not None:
-        return _launcher.run(lambda: _fork_seatbelt(argv, network(), pass_fds, seatbelt_token, kwargs))
     return _launcher.run(lambda: _fork_into_network(argv, network(), pass_fds, kwargs))
+
+
+def _fork_offline(
+    argv: list[str],
+    pass_fds: list[int],
+    kwargs: dict[str, Any],
+) -> subprocess.Popen[Any]:
+    """Fork the bootstrap -> bwrap (--unshare-net) offline leader (launcher thread only)."""
+    if argv[5:6] != ["--sandbox-monitor"] or Path(argv[4]).name != "process_limit_bootstrap.py":
+        raise ValueError("a sandbox launch starts with the process bootstrap")
+    return subprocess.Popen(argv, pass_fds=pass_fds, **kwargs)
 
 
 def _fork_seatbelt(
@@ -2756,6 +2786,7 @@ def run_owned_argv(
                 argv,
                 network=sandbox.network,
                 seatbelt_token=getattr(sandbox, "token", None),
+                network_mode=getattr(sandbox, "network_mode", "joined"),
                 cwd=str(cwd),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,

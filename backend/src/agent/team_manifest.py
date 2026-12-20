@@ -19,6 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from src.agent.presets import PRESETS, preset_digest
 
 MAX_TEAM_CHILDREN = 4
+MAX_TEAM_HANDOFFS = 8
 _ROLE_ID_RE = re.compile(r"\A[a-z][a-z0-9_]{1,47}\Z")
 _PRESET_ID_RE = re.compile(r"\Aspecialist\.[a-z][a-z0-9_]{1,47}\Z")
 _TEAM_ID_RE = re.compile(r"\A[a-z][a-z0-9_-]{1,63}\Z")
@@ -224,6 +225,82 @@ def validate_team_manifest(manifest: TeamManifest) -> TeamValidationResult:
         valid=len(issues) == 0,
         issues=tuple(issues),
         role_digests=tuple(role_digests),
+    )
+
+
+def validate_runnable_team_manifest(manifest: TeamManifest) -> TeamValidationResult:
+    """Strict validation for executing a live specialist team run (#1322).
+
+    Extends ``validate_team_manifest`` by enforcing the live execution bounds:
+    - ``len(roles) <= manifest.max_children <= MAX_TEAM_CHILDREN`` (4)
+    - ``len(handoffs) <= MAX_TEAM_HANDOFFS`` (8)
+    - Zero nested delegation (``delegate_task`` forbidden in every role).
+    """
+    base = validate_team_manifest(manifest)
+    issues = list(base.issues)
+    if len(manifest.roles) > manifest.max_children:
+        issues.append(
+            f"role count ({len(manifest.roles)}) exceeds manifest max_children ({manifest.max_children})"
+        )
+    if len(manifest.roles) > MAX_TEAM_CHILDREN:
+        issues.append(f"role count ({len(manifest.roles)}) exceeds MAX_TEAM_CHILDREN ({MAX_TEAM_CHILDREN})")
+    if len(manifest.handoffs) > MAX_TEAM_HANDOFFS:
+        issues.append(f"handoff count ({len(manifest.handoffs)}) exceeds MAX_TEAM_HANDOFFS ({MAX_TEAM_HANDOFFS})")
+    for role in manifest.roles:
+        if "delegate_task" in role.allowed_tools:
+            issues.append(f"role '{role.role_id}' cannot include delegate_task (nested team recursion forbidden)")
+    return TeamValidationResult(
+        valid=len(issues) == 0,
+        issues=tuple(issues),
+        role_digests=base.role_digests,
+    )
+
+
+def select_runnable_submanifest(
+    manifest: TeamManifest,
+    *,
+    role_ids: tuple[str, ...] | None = None,
+) -> TeamManifest:
+    """Project a bounded runnable sub-manifest (<= max_children) from a catalog manifest."""
+    roles_by_id = {role.role_id: role for role in manifest.roles}
+    if role_ids is not None:
+        if not role_ids:
+            raise ValueError("role_ids must select at least one role")
+        if len(set(role_ids)) != len(role_ids):
+            raise ValueError("duplicate role_id in role_ids")
+        unknown = [rid for rid in role_ids if rid not in roles_by_id]
+        if unknown:
+            raise ValueError(f"unknown role_ids: {', '.join(unknown)}")
+        if len(role_ids) > manifest.max_children or len(role_ids) > MAX_TEAM_CHILDREN:
+            raise ValueError(
+                f"selected role count ({len(role_ids)}) exceeds max_children ({min(manifest.max_children, MAX_TEAM_CHILDREN)})"
+            )
+        selected_roles = tuple(roles_by_id[rid] for rid in role_ids)
+    else:
+        limit = min(manifest.max_children, MAX_TEAM_CHILDREN)
+        if len(manifest.roles) <= limit:
+            selected_roles = manifest.roles
+        else:
+            # Exclude privileged vault_keeper from default multi-role runs unless explicitly requested.
+            non_vault = [role for role in manifest.roles if role.role_id != "vault_keeper"]
+            selected_roles = tuple(non_vault[:limit])
+
+    selected_ids = {role.role_id for role in selected_roles}
+    selected_handoffs = tuple(
+        edge
+        for edge in manifest.handoffs
+        if edge.from_role in selected_ids and edge.to_role in selected_ids
+    )
+    if len(selected_handoffs) > MAX_TEAM_HANDOFFS:
+        raise ValueError(
+            f"handoff count ({len(selected_handoffs)}) exceeds MAX_TEAM_HANDOFFS ({MAX_TEAM_HANDOFFS})"
+        )
+    return TeamManifest(
+        schema_version=manifest.schema_version,
+        team_id=manifest.team_id,
+        max_children=min(manifest.max_children, MAX_TEAM_CHILDREN),
+        roles=selected_roles,
+        handoffs=selected_handoffs,
     )
 
 

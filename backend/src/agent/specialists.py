@@ -10,6 +10,7 @@ Tier 2 (dynamic): one specialist per connected MCP server
 """
 
 import re
+from typing import Any
 
 from config.settings import settings
 from src.agent.tool_calling_agent import ToolCallingAgent
@@ -149,11 +150,11 @@ def mcp_specialist_runtime_path(server_name: str) -> str:
     return _sanitize_agent_name(f"mcp_{server_name}")
 
 
-def _create_model(temperature: float, runtime_path: str) -> LiteLLMModel:
+def _create_model(temperature: float, runtime_path: str, *, max_tokens: int | None = None) -> LiteLLMModel:
     """Create a LiteLLMModel with specialist-specific temperature."""
     return LiteLLMModel(**build_model_kwargs(
         temperature=temperature,
-        max_tokens=settings.model_max_tokens,
+        max_tokens=settings.model_max_tokens if max_tokens is None else max_tokens,
         runtime_path=runtime_path,
     ))
 
@@ -164,12 +165,20 @@ def create_specialist(
     tools: list,
     temperature: float,
     max_steps: int,
+    *,
+    runtime_path: str | None = None,
+    max_tokens: int | None = None,
+    model: Any = None,
 ) -> ToolCallingAgent:
     """Create a specialist agent with the given tools and settings."""
-    model = _create_model(temperature, runtime_path=name)
+    effective_model = (
+        model
+        if model is not None
+        else _create_model(temperature, runtime_path=runtime_path or name, max_tokens=max_tokens)
+    )
     return ToolCallingAgent(
         tools=tools,
-        model=model,
+        model=effective_model,
         name=name,
         description=description,
         max_steps=max_steps,

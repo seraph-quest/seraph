@@ -26,7 +26,7 @@ import subprocess
 import sys
 import time
 import threading
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 import weakref
 
 DOMAIN = b"seraph.repository.original_producer_completion.v1\0"
@@ -1101,6 +1101,55 @@ def verify_completion_for_restart(registration, *, maximum_output):
     return _verify_completion(directory_path, ready, digest(canonical(registration)),
         maximum_output=maximum_output, expected_deadline=expected_deadline,
         expected_wall_cutoff=expected_wall_cutoff, expected_registration=registration, restart=True)
+
+
+def extract_restart_provenance(registration: Mapping[str, Any]):
+    """Validate durable producer registration provenance and extract ``(ProducerFacts, registration_digest)``.
+
+    Clock-free helper used by ``RepoRestartReconciler`` (ADR-043) to verify
+    committed producer provenance before consulting kernel liveness proofs.
+    """
+    from src.execution.process_gone import ProducerFacts
+
+    if not isinstance(registration, Mapping):
+        raise ValueError("original_producer_registration_required")
+    schema = registration.get("schema")
+    if schema not in {PROFILE, PROFILE_V2}:
+        raise ValueError("original_producer_registration_schema")
+    ready_payload = registration.get("ready")
+    if not isinstance(ready_payload, Mapping):
+        raise ValueError("original_producer_registration_ready_missing")
+    computed_ready_digest = digest(canonical(dict(ready_payload)))
+    recorded_ready_digest = registration.get("ready_digest")
+    if not isinstance(recorded_ready_digest, str) or not recorded_ready_digest or recorded_ready_digest != computed_ready_digest:
+        raise ValueError("original_producer_ready_digest_mismatch")
+    reg_admission_digest = registration.get("admission_digest")
+    ready_admission_digest = ready_payload.get("admission_digest")
+    if (
+        not isinstance(reg_admission_digest, str)
+        or len(reg_admission_digest) != 64
+        or not isinstance(ready_admission_digest, str)
+        or len(ready_admission_digest) != 64
+        or reg_admission_digest != ready_admission_digest
+    ):
+        raise ValueError("original_producer_admission_digest_mismatch")
+    facts = ProducerFacts.from_registration(registration)
+    registration_digest = digest(canonical(dict(registration)))
+    return facts, registration_digest
+
+
+def completion_cleanup_proven(body: Mapping[str, Any]) -> bool:
+    """Return True when a verified completion body carries Linux subreaper ECHILD cleanup proof."""
+    manifest = body.get("manifest") if isinstance(body, Mapping) else None
+    if not isinstance(manifest, Mapping):
+        return False
+    cleanup = manifest.get("process_cleanup")
+    if not isinstance(cleanup, Mapping):
+        return False
+    return (
+        cleanup.get("oracle") == "linux_subreaper_waitpid_echild"
+        and cleanup.get("cleanup_proven") is True
+    )
 
 
 def _verify_completion(directory_path, ready, registration_digest, *, maximum_output, expected_deadline,

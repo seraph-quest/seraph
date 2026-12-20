@@ -167,6 +167,7 @@ CLOCK_SEAM_MODULES = (
     "conversation/identity.py",
     "execution/crashpoints.py",
     "execution/process_gone.py",
+    "execution/repo_restart_reconciler.py",
     "integrations/connection_sync.py",
     "integrations/disconnected_reads.py",
     "integrations/github_activity.py",

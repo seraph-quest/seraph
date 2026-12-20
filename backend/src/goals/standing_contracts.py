@@ -82,6 +82,10 @@ ALLOWED_CHECK_BINARIES = frozenset(
     }
 )
 
+# Debian/Ubuntu alternatives may symlink coreutils binaries to same-directory
+# ``gnu<name>`` targets (for example ``/usr/bin/true -> gnutrue``).
+_GNU_COREUTILS_BINARY_NAMES = frozenset({"true", "false", "test", "sha256sum"})
+
 # Explicit denylist of shells, interpreters, wrappers, and network/build tools
 # (checked first so clear diagnostics are emitted before the allowlist check).
 _FORBIDDEN_EXECUTABLE_NAMES = frozenset(
@@ -575,9 +579,19 @@ def _resolve_allowlisted_executable(
     if resolved.is_relative_to(workspace_root):
         return None, "command_argv_rejected"
     if candidate.is_symlink():
+        exe_lower = executable.lower()
         target_name = resolved.name.lower()
-        if _is_forbidden_executable_name(target_name) or target_name not in ALLOWED_CHECK_BINARIES:
+        if _is_forbidden_executable_name(target_name):
             return None, "command_argv_rejected"
+        if target_name not in ALLOWED_CHECK_BINARIES:
+            if exe_lower not in _GNU_COREUTILS_BINARY_NAMES or target_name != f"gnu{exe_lower}":
+                return None, "command_argv_rejected"
+            try:
+                same_resolved_dir = resolved.parent == candidate.parent.resolve(strict=True)
+            except OSError:
+                return None, "command_argv_rejected"
+            if not same_resolved_dir:
+                return None, "command_argv_rejected"
     return resolved, None
 
 

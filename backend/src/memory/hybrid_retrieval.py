@@ -802,11 +802,18 @@ async def _retrieve_hybrid_memory(
             linked_episode_result = await db.execute(linked_episode_stmt)
             linked_episodes = list(linked_episode_result.scalars().all())
 
-    vector_hits, vector_degraded = await asyncio.to_thread(
-        search_with_status,
-        normalized_query,
-        max(limit * 2, 8),
-    )
+    from src.memory.local_onnx_embedder import LocalOnnxIntegrityError
+
+    try:
+        vector_hits, vector_degraded = await asyncio.to_thread(
+            search_with_status,
+            normalized_query,
+            max(limit * 2, 8),
+        )
+    except LocalOnnxIntegrityError as exc:
+        return _degraded_canonical_retrieval_result(
+            reason=exc.reason_code,
+        )
     vector_hits, vector_validation_error = _validate_vector_hits(vector_hits)
     if vector_validation_error is not None:
         return _degraded_canonical_retrieval_result(

@@ -73,6 +73,9 @@ from src.model_fabric.configuration import (
     slot_provider,
     InferenceLaneConfig,
     INFERENCE_LANE_SCHEMA_VERSION,
+    LaneConcurrencyMode,
+    DEFAULT_CONCURRENT_REMOTE_INTERACTIVE_RESERVE,
+    DEFAULT_CONCURRENT_REMOTE_MAX_INFLIGHT,
     effective_inference_lane,
     retire_openrouter_setup,
     validate_inference_lane,
@@ -424,7 +427,7 @@ class SlotProvidersInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
     text: Literal["near_tee", "own_server"] | None = None
     vision: Literal["near_tee", "own_server"] | None = None
-    embedding: Literal["near_tee", "own_server"] | None = None
+    embedding: Literal["near_tee", "own_server", "local_onnx"] | None = None
 
 
 class OwnServerSetupInput(BaseModel):
@@ -456,10 +459,34 @@ class InferenceLaneInput(BaseModel):
     # Accepted from an older client and dropped (#1284).
     spend_ceiling_microusd: int | None = Field(default=None, strict=True, ge=1, le=1_000_000_000)
     max_queued: int = Field(default=64, strict=True, ge=1, le=64)
-    max_inflight: int = Field(default=1, strict=True, ge=1, le=1)
+    max_inflight: int = Field(default=1, strict=True, ge=1, le=8)
     max_outstanding_per_owner: int = Field(default=16, strict=True, ge=1, le=16)
     max_retries: int = Field(default=2, strict=True, ge=0, le=2)
+    interactive_reserve: int | None = Field(default=None, strict=True, ge=0, le=7)
+    concurrency_mode: LaneConcurrencyMode | None = None
     request_reserve_review_microusd: int | None = Field(default=None, strict=True, ge=1, le=1_000_000_000)
+
+    @model_validator(mode="after")
+    def _validate_concurrency_bounds(self) -> "InferenceLaneInput":
+        if self.concurrency_mode is LaneConcurrencyMode.CONCURRENT_REMOTE:
+            if "max_inflight" not in self.model_fields_set:
+                self.max_inflight = DEFAULT_CONCURRENT_REMOTE_MAX_INFLIGHT
+            if "interactive_reserve" not in self.model_fields_set:
+                self.interactive_reserve = min(
+                    DEFAULT_CONCURRENT_REMOTE_INTERACTIVE_RESERVE,
+                    max(self.max_inflight - 1, 0),
+                )
+        elif self.concurrency_mode is LaneConcurrencyMode.SERIAL_LOCAL_GPU:
+            if self.max_inflight != 1:
+                raise ValueError("serial_local_gpu requires max_inflight == 1")
+            if self.interactive_reserve not in (None, 0):
+                raise ValueError("serial_local_gpu requires interactive_reserve == 0")
+        if self.interactive_reserve is not None:
+            if self.max_inflight == 1 and self.interactive_reserve != 0:
+                raise ValueError("interactive_reserve must be 0 when max_inflight == 1")
+            if self.max_inflight > 1 and not (0 <= self.interactive_reserve < self.max_inflight):
+                raise ValueError("interactive_reserve must satisfy 0 <= interactive_reserve < max_inflight")
+        return self
 
 
 class ModelFabricConfigurationRequest(BaseModel):
@@ -907,10 +934,10 @@ async def _put_own_server(body, persisted):
     model: switching a slot's provider, a new endpoint revision or another
     model withdraws it; a global revoke covers it.
     """
-    from src.model_fabric.configuration import (OWN_SERVER_CREDENTIAL_REF, OWN_SERVER_IMPLEMENTED_SLOTS,
-        OWN_SERVER_PROVIDER_KIND, OWN_SERVER_SLOTS, OWN_SERVER_VAULT_KEY, OwnServerSetup, OwnServerSlot,
-        own_server_last_revision, promote_own_server_candidate, read_own_server_candidate, read_own_server_endpoint,
-        validate_own_server_setup)
+    from src.model_fabric.configuration import (LOCAL_ONNX_PROVIDER_KIND, OWN_SERVER_CREDENTIAL_REF,
+        OWN_SERVER_IMPLEMENTED_SLOTS, OWN_SERVER_PROVIDER_KIND, OWN_SERVER_SLOTS, OWN_SERVER_VAULT_KEY,
+        OwnServerSetup, OwnServerSlot, own_server_last_revision, promote_own_server_candidate,
+        read_own_server_candidate, read_own_server_endpoint, validate_own_server_setup)
     from src.model_fabric.own_server_endpoint import OwnServerError, parse_base_url
     from src.workspace.accounting_witness import maintenance_accounting_lock, PolicyRevisionConflict, configuration_digest, policy_continuity
     from src.workspace.production import read_lifecycle_receipt
@@ -934,6 +961,8 @@ async def _put_own_server(body, persisted):
         choice = getattr(incoming.slot_providers, name)
         if choice is None or choice == "near_tee":
             providers.pop(name, None)
+        elif choice == LOCAL_ONNX_PROVIDER_KIND:
+            raise HTTPException(status_code=422, detail="local_onnx_own_server_save_unsupported")
         elif name not in OWN_SERVER_IMPLEMENTED_SLOTS:
             raise HTTPException(status_code=422, detail="own_server_slot_not_implemented")
         else:
@@ -1177,8 +1206,12 @@ async def _put_inference_lane(body, persisted):
     revision = persisted.egress_revision
     if body.expected_policy_revision != revision or persisted.status == "degraded":
         raise HTTPException(status_code=409, detail="provider_policy_revision_changed")
-    lane = InferenceLaneConfig(**body.inference_lane.model_dump(
-        exclude={"spend_ceiling_microusd", "request_reserve_review_microusd"}))
+    lane_fields = body.inference_lane.model_dump(
+        exclude={"spend_ceiling_microusd", "request_reserve_review_microusd"}
+    )
+    if isinstance(lane_fields.get("concurrency_mode"), LaneConcurrencyMode):
+        lane_fields["concurrency_mode"] = lane_fields["concurrency_mode"].value
+    lane = InferenceLaneConfig(**lane_fields)
     try:
         validate_inference_lane(lane)
     except ValueError as exc:
@@ -1235,9 +1268,22 @@ def _inference_lane_status(configured):
         return {"status": "blocked", "reason_code": "inference_lane_unreadable"}
     if lane is None:
         return None
-    return {"schema_version": lane.schema_version, "max_queued": lane.max_queued,
-        "max_inflight": lane.max_inflight, "max_outstanding_per_owner": lane.max_outstanding_per_owner,
-        "max_retries": lane.max_retries}
+    payload: dict[str, object] = {
+        "schema_version": lane.schema_version,
+        "max_queued": lane.max_queued,
+        "max_inflight": lane.max_inflight,
+        "max_outstanding_per_owner": lane.max_outstanding_per_owner,
+        "max_retries": lane.max_retries,
+    }
+    if lane.interactive_reserve is not None:
+        payload["interactive_reserve"] = lane.interactive_reserve
+    if lane.concurrency_mode is not None:
+        payload["concurrency_mode"] = (
+            lane.concurrency_mode.value
+            if isinstance(lane.concurrency_mode, LaneConcurrencyMode)
+            else lane.concurrency_mode
+        )
+    return payload
 
 
 def _provider_retirement_status():

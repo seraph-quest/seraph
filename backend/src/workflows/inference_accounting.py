@@ -96,7 +96,7 @@ def _completed_denial_quiescence(denial, request, broker):
         if (not proven_contact_denial_for_request(denial, request) or operation is None
             or operation.request is not request or not operation.callback_completed
             or operation.status != "failed" or operation.reconciliation_required
-            or broker._active_operation_id == request.operation_id):
+            or broker._is_active_operation_locked(request.operation_id)):
             return None
         return _DenialQuiescenceProof(_seal=_DENIAL_QUIESCENCE_SEAL, denial=denial,
             receipt={"operation_id": request.operation_id, "job_id": request.job_id,

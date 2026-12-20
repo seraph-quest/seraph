@@ -310,7 +310,7 @@ class DurableInferenceBrokerMixin:
         handle = context.handle
         with self._condition:
             operation = self._operations.get(lease.operation_id)
-            if (operation is None or self._active_operation_id != lease.operation_id
+            if (operation is None or not self._is_active_operation_locked(lease.operation_id)
                 or operation.request is not handle.request or not operation.callback_completed
                 or operation.request.job_id != lease.job_id or operation.request.owner_id != lease.owner_id
                 or operation.fencing_token != lease.fencing_token):

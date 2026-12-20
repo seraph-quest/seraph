@@ -322,11 +322,18 @@ def test_lane_migration_is_pure_and_copies_values():
     assert effective_inference_lane(configured) == lane
     payload = _configuration_payload(replace(configured, inference_lane=lane))
     assert payload["inference_lane"] == {key: value for key, value in asdict(lane).items()
-        if key not in ("spend_ceiling_microusd", "request_reserve_review_microusd")}
+        if key not in ("spend_ceiling_microusd", "request_reserve_review_microusd",
+            "interactive_reserve", "concurrency_mode")}
     assert _configuration_from_payload(payload).inference_lane == lane
     assert "spend_ceiling_microusd" not in payload["inference_lane"]
-    for malformed in ({**asdict(lane), "extra": 1}, {**asdict(lane), "max_inflight": 2},
-            {**asdict(lane), "spend_ceiling_microusd": True}):
+    assert "interactive_reserve" not in payload["inference_lane"]
+    assert "concurrency_mode" not in payload["inference_lane"]
+    for malformed in (
+        {**asdict(lane), "extra": 1},
+        {**asdict(lane), "max_inflight": 9},
+        {**asdict(lane), "max_inflight": 2, "concurrency_mode": "serial_local_gpu"},
+        {**asdict(lane), "spend_ceiling_microusd": True},
+    ):
         with pytest.raises(ValueError):
             _configuration_from_payload({**payload, "inference_lane": malformed})
     # A legacy stored lane amount is read past and written back unchanged.

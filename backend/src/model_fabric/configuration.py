@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
+from enum import Enum
 import json
 import math
 import os
@@ -12,6 +14,7 @@ import re
 from threading import RLock
 import secrets
 import threading
+from types import MappingProxyType
 from urllib.parse import urlsplit
 
 from config.settings import settings
@@ -130,6 +133,16 @@ _MAX_OPENROUTER_TIMEOUT_SECONDS = 120.0
 _MAX_OPENROUTER_QUEUE = 64
 _MAX_OPENROUTER_OWNER_OUTSTANDING = 16
 _MAX_OPENROUTER_RETRIES = 2
+_MAX_REMOTE_INFLIGHT = 8
+DEFAULT_CONCURRENT_REMOTE_MAX_INFLIGHT = 4
+DEFAULT_CONCURRENT_REMOTE_INTERACTIVE_RESERVE = 1
+
+
+class LaneConcurrencyMode(str, Enum):
+    """Execution concurrency mode for the shared inference admission lane."""
+
+    SERIAL_LOCAL_GPU = "serial_local_gpu"
+    CONCURRENT_REMOTE = "concurrent_remote"
 OPENROUTER_RUNTIME_CONTROLS_KEY = "_seraph_openrouter"
 _OPENROUTER_CAPABILITIES = frozenset({"text", "embedding", "vision", "tool_use", "structured_output", "streaming"})
 SUPPORTED_TRANSPORT_ADAPTERS = frozenset(
@@ -242,6 +255,19 @@ class InferenceLaneConfig:
     max_retries: int = _MAX_OPENROUTER_RETRIES
     request_reserve_review_microusd: int | None = None
     schema_version: str = INFERENCE_LANE_SCHEMA_VERSION
+    interactive_reserve: int | None = None
+    concurrency_mode: str | None = None
+
+    def to_dict(self) -> dict[str, object]:
+        """Serialize while omitting unset legacy amounts and optional S1 fields."""
+        payload = _without_unset_legacy_amounts(asdict(self))
+        if self.interactive_reserve is None:
+            payload.pop("interactive_reserve", None)
+        if self.concurrency_mode is None:
+            payload.pop("concurrency_mode", None)
+        elif isinstance(self.concurrency_mode, LaneConcurrencyMode):
+            payload["concurrency_mode"] = self.concurrency_mode.value
+        return payload
 
 
 @dataclass(frozen=True)
@@ -646,7 +672,7 @@ def _near_tee_payload(setup: NearTeeSetup) -> dict[str, object]:
 def validate_inference_lane(lane: InferenceLaneConfig) -> None:
     if not isinstance(lane, InferenceLaneConfig) or lane.schema_version != INFERENCE_LANE_SCHEMA_VERSION:
         raise ValueError("unsupported inference lane schema")
-    for field, lower, upper in (("max_queued", 1, _MAX_OPENROUTER_QUEUE), ("max_inflight", 1, 1),
+    for field, lower, upper in (("max_queued", 1, _MAX_OPENROUTER_QUEUE), ("max_inflight", 1, _MAX_REMOTE_INFLIGHT),
             ("max_outstanding_per_owner", 1, _MAX_OPENROUTER_OWNER_OUTSTANDING),
             ("max_retries", 0, _MAX_OPENROUTER_RETRIES)):
         value = getattr(lane, field)
@@ -654,13 +680,39 @@ def validate_inference_lane(lane: InferenceLaneConfig) -> None:
             raise ValueError(f"invalid inference lane {field}")
     for field in ("spend_ceiling_microusd", "request_reserve_review_microusd"):
         _validate_legacy_amount(getattr(lane, field), f"inference lane {field}")
+    mode_value: str | None = None
+    if lane.concurrency_mode is not None:
+        if isinstance(lane.concurrency_mode, LaneConcurrencyMode):
+            mode_value = lane.concurrency_mode.value
+        elif type(lane.concurrency_mode) is str and lane.concurrency_mode in {
+            item.value for item in LaneConcurrencyMode
+        }:
+            mode_value = lane.concurrency_mode
+        else:
+            raise ValueError("invalid inference lane concurrency_mode")
+    if lane.interactive_reserve is not None:
+        if type(lane.interactive_reserve) is not int:
+            raise ValueError("invalid inference lane interactive_reserve")
+        if lane.max_inflight == 1:
+            if lane.interactive_reserve != 0:
+                raise ValueError("invalid inference lane interactive_reserve")
+        elif not 0 <= lane.interactive_reserve < lane.max_inflight:
+            raise ValueError("invalid inference lane interactive_reserve")
+    if mode_value == LaneConcurrencyMode.SERIAL_LOCAL_GPU.value:
+        if lane.max_inflight != 1:
+            raise ValueError("invalid inference lane max_inflight for serial_local_gpu")
+        if lane.interactive_reserve not in (None, 0):
+            raise ValueError("invalid inference lane interactive_reserve for serial_local_gpu")
 
 
 def _inference_lane_from_payload(payload: object) -> InferenceLaneConfig:
     declared = set(InferenceLaneConfig.__dataclass_fields__)
     if not isinstance(payload, dict) or set(payload) - declared:
         raise ValueError("inference lane must contain only the declared fields")
-    lane = InferenceLaneConfig(**payload)
+    values = dict(payload)
+    if isinstance(values.get("concurrency_mode"), LaneConcurrencyMode):
+        values["concurrency_mode"] = values["concurrency_mode"].value
+    lane = InferenceLaneConfig(**values)
     validate_inference_lane(lane)
     return lane
 
@@ -685,6 +737,24 @@ def migrate_inference_lane(openrouter_setup: "OpenRouterSetup | None",
         return None
     validate_inference_lane(lane)
     return lane
+
+
+def default_lane_concurrency_mode(configuration: "ModelFabricConfiguration") -> LaneConcurrencyMode:
+    """Derive default lane concurrency mode from the active slot provider class.
+
+    Operator own-server routes default to ``SERIAL_LOCAL_GPU`` (single slot,
+    cooperative preemption enabled). Cloud routes (NEAR TEE) and unconfigured
+    routes default to ``CONCURRENT_REMOTE`` (local-GPU preemption disabled even
+    when ``max_inflight == 1``).
+    """
+    if configuration.own_server is not None:
+        for name in ("text", "vision", "embedding"):
+            if (
+                slot_provider(configuration, name) == OWN_SERVER_PROVIDER_KIND
+                and own_server_slot(configuration, name) is not None
+            ):
+                return LaneConcurrencyMode.SERIAL_LOCAL_GPU
+    return LaneConcurrencyMode.CONCURRENT_REMOTE
 
 
 def effective_inference_lane(configuration: "ModelFabricConfiguration") -> InferenceLaneConfig | None:
@@ -782,7 +852,16 @@ OWN_SERVER_SECRET_REF = "OWN_SERVER_API_KEY"
 # PR 2, ``vision`` and ``embedding`` since PR 4.
 OWN_SERVER_SLOTS = ("text", "vision", "embedding")
 OWN_SERVER_IMPLEMENTED_SLOTS = ("text", "vision", "embedding")
-SLOT_PROVIDER_KINDS = (NEAR_TEE_PROVIDER_KIND, OWN_SERVER_PROVIDER_KIND)
+LOCAL_ONNX_PROVIDER_KIND = "local_onnx"
+LOCAL_ONNX_IMPLEMENTED_SLOTS = ("embedding",)
+LOCAL_ONNX_SCHEMA_VERSION = "seraph.local_onnx.embedding.v1"
+LOCAL_ONNX_EMBEDDING_ALLOWLIST: Mapping[str, tuple[int, int]] = MappingProxyType(
+    {
+        "BAAI/bge-small-en-v1.5": (384, 512),
+        "intfloat/multilingual-e5-small": (384, 512),
+    }
+)
+SLOT_PROVIDER_KINDS = (NEAR_TEE_PROVIDER_KIND, OWN_SERVER_PROVIDER_KIND, LOCAL_ONNX_PROVIDER_KIND)
 OWN_SERVER_SLOT_CAPABILITIES: dict[str, tuple[str, ...]] = {
     "text": ("text", "structured_output", "streaming", "tool_use"),
     # One screenshot per request; structured output is requested only when a
@@ -887,8 +966,78 @@ def own_server_slot_for_profile(profile_id: object) -> str | None:
 def slot_provider(configuration: "ModelFabricConfiguration", slot: str) -> str:
     """The operator's provider choice for ``slot`` (NEAR AI unless chosen)."""
     setup = getattr(configuration, "own_server", None)
-    return ((setup.slot_providers or {}).get(slot, NEAR_TEE_PROVIDER_KIND) if setup is not None
-        else NEAR_TEE_PROVIDER_KIND)
+    if setup is not None and slot in (setup.slot_providers or {}):
+        return (setup.slot_providers or {})[slot]
+    if slot == "embedding":
+        local_onnx = getattr(configuration, "local_onnx_embedding", None)
+        if local_onnx is not None and local_onnx.enabled:
+            return LOCAL_ONNX_PROVIDER_KIND
+    return NEAR_TEE_PROVIDER_KIND
+
+
+def validate_slot_provider(slot_name: str, provider_kind: str) -> None:
+    """Validate that a provider kind is supported for the named slot."""
+    if slot_name not in OWN_SERVER_SLOTS:
+        raise ValueError("unsupported slot")
+    if provider_kind not in SLOT_PROVIDER_KINDS:
+        raise ValueError("unsupported slot provider")
+    if provider_kind == OWN_SERVER_PROVIDER_KIND and slot_name not in OWN_SERVER_IMPLEMENTED_SLOTS:
+        raise ValueError("own_server_slot_not_implemented")
+    if provider_kind == LOCAL_ONNX_PROVIDER_KIND and slot_name not in LOCAL_ONNX_IMPLEMENTED_SLOTS:
+        raise ValueError("local_onnx_slot_not_implemented")
+
+
+@dataclass(frozen=True)
+class LocalOnnxEmbeddingSlot:
+    """Local CPU ONNX embedding model slot (zero network / provider egress)."""
+
+    model_id: str
+    model_dir: str | None = None
+    expected_sha256: str | None = None
+    batch_size: int = 32
+    enabled: bool = False
+    schema_version: str = LOCAL_ONNX_SCHEMA_VERSION
+
+
+def validate_local_onnx_embedding_slot(slot: LocalOnnxEmbeddingSlot) -> None:
+    """Validate local CPU ONNX embedding configuration without loading weights."""
+    if not isinstance(slot, LocalOnnxEmbeddingSlot):
+        raise ValueError("invalid local_onnx embedding slot")
+    if slot.schema_version != LOCAL_ONNX_SCHEMA_VERSION:
+        raise ValueError("unsupported local_onnx embedding schema")
+    if not isinstance(slot.model_id, str) or slot.model_id not in LOCAL_ONNX_EMBEDDING_ALLOWLIST:
+        raise ValueError("local_onnx_model_not_allowlisted")
+    if type(slot.enabled) is not bool:
+        raise ValueError("invalid local_onnx enabled")
+    if type(slot.batch_size) is not int or not 1 <= slot.batch_size <= 64:
+        raise ValueError("invalid local_onnx batch_size")
+    if slot.model_dir is not None:
+        if (
+            not isinstance(slot.model_dir, str)
+            or not slot.model_dir.strip()
+            or len(slot.model_dir) > 1024
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in slot.model_dir)
+            or ".." in Path(slot.model_dir).parts
+        ):
+            raise ValueError("invalid local_onnx model_dir")
+    if slot.expected_sha256 is not None:
+        if (
+            not isinstance(slot.expected_sha256, str)
+            or re.fullmatch(r"[0-9a-f]{64}", slot.expected_sha256) is None
+        ):
+            raise ValueError("invalid local_onnx expected_sha256")
+
+
+def _local_onnx_embedding_from_payload(raw: object) -> LocalOnnxEmbeddingSlot:
+    declared = set(LocalOnnxEmbeddingSlot.__dataclass_fields__)
+    if not isinstance(raw, dict) or "model_id" not in raw or set(raw) - declared:
+        raise ValueError("local_onnx embedding slot must contain only the declared fields")
+    try:
+        slot = LocalOnnxEmbeddingSlot(**raw)
+    except TypeError as exc:
+        raise ValueError("invalid local_onnx embedding slot") from exc
+    validate_local_onnx_embedding_slot(slot)
+    return slot
 
 
 def _fingerprint_ok(value: object) -> bool:
@@ -973,6 +1122,8 @@ def validate_own_server_setup(setup: OwnServerSetup) -> None:
             raise ValueError("unsupported slot provider")
         if provider == OWN_SERVER_PROVIDER_KIND and name not in OWN_SERVER_IMPLEMENTED_SLOTS:
             raise ValueError("own_server_slot_not_implemented")
+        if provider == LOCAL_ONNX_PROVIDER_KIND and name not in LOCAL_ONNX_IMPLEMENTED_SLOTS:
+            raise ValueError("local_onnx_slot_not_implemented")
     slots = setup.slots or {}
     if not isinstance(slots, dict) or set(slots) - set(OWN_SERVER_SLOTS):
         raise ValueError("unsupported own server slot")
@@ -1487,6 +1638,8 @@ class ModelFabricConfiguration:
     near_tee: NearTeeSetup | None = None
     # ADR-040: absent unless the operator configured their own server.
     own_server: OwnServerSetup | None = None
+    # Local CPU ONNX embedding slot (omitted when None for digest stability).
+    local_onnx_embedding: LocalOnnxEmbeddingSlot | None = None
 
 
 def openrouter_policy_for_setup(setup: OpenRouterSetup, runtime_path: str) -> WorkloadPolicy:
@@ -1528,7 +1681,8 @@ def read_model_fabric_configuration() -> ModelFabricConfiguration:
         payload = json.loads(path.read_text(encoding="utf-8"))
         configured = _configuration_from_payload(payload)
         if (configured.openrouter_setup is not None or configured.near_text is not None or configured.inference_lane is not None
-                or configured.near_tee is not None or configured.own_server is not None):
+                or configured.near_tee is not None or configured.own_server is not None
+                or configured.local_onnx_embedding is not None):
             from src.workspace.accounting_witness import policy_continuity
             from src.workspace.production import ProductionWorkspace
             try:
@@ -1595,7 +1749,8 @@ def write_model_fabric_configuration(configuration: ModelFabricConfiguration, *,
             publication()
             home_projection.finish_policy_publication(generation,validated)
     if (validated.openrouter_setup is not None or validated.near_text is not None or validated.inference_lane is not None
-            or validated.near_tee is not None or validated.own_server is not None):
+            or validated.near_tee is not None or validated.own_server is not None
+            or validated.local_onnx_embedding is not None):
         from src.workspace.accounting_witness import _publish_policy_locked, maintenance_accounting_lock
         if publication_workspace is None:
             with maintenance_accounting_lock(path.parent) as workspace:
@@ -1645,6 +1800,8 @@ def validate_active_model_fabric_configuration(
         validate_near_tee_setup(validated.near_tee)
     if validated.own_server is not None:
         validate_own_server_setup(validated.own_server)
+    if validated.local_onnx_embedding is not None:
+        validate_local_onnx_embedding_slot(validated.local_onnx_embedding)
 
 
 _openrouter_route_revoke_status: dict[str, object] = {"status": "not_run", "reason_code": None}
@@ -1780,19 +1937,35 @@ def effective_provider_profiles(legacy_profiles: dict[str, ProviderProfile]) -> 
         profiles.update({profile.id: profile for profile in configured.profiles})
         profiles.update({profile.id: profile for profile in near_tee_profiles(configured)})
         profiles.update({profile.id: profile for profile in own_server_profiles(configured)})
+        from .remote_inference_admission import configure_remote_inference_admission
+
         lane = effective_inference_lane(configured)
+        inferred_mode = default_lane_concurrency_mode(configured)
         if lane is not None:
             # The admission broker is process-local by design, but its limits
             # are still canonical policy. Apply the provider-neutral lane on
             # every profile resolution so a restart or a settings update
             # cannot leave the shared lane using stale defaults.
-            from .remote_inference_admission import configure_remote_inference_admission
-
+            if lane.concurrency_mode is not None:
+                effective_mode: LaneConcurrencyMode | str = lane.concurrency_mode
+            elif lane.max_inflight > 1:
+                effective_mode = LaneConcurrencyMode.CONCURRENT_REMOTE
+            else:
+                effective_mode = inferred_mode
             configure_remote_inference_admission(
                 max_queued=lane.max_queued,
                 max_inflight=lane.max_inflight,
+                interactive_reserve=lane.interactive_reserve,
+                concurrency_mode=effective_mode,
                 max_outstanding_per_owner=lane.max_outstanding_per_owner,
                 max_retries=lane.max_retries,
+            )
+        else:
+            # Reset defaults cleanly so stale limits from a prior config never linger.
+            configure_remote_inference_admission(
+                max_inflight=1,
+                interactive_reserve=0,
+                concurrency_mode=inferred_mode,
             )
     else:
         from .remote_inference_admission import configure_remote_inference_admission
@@ -1872,6 +2045,8 @@ def _configuration_from_payload(payload: object) -> ModelFabricConfiguration:
     tee = _near_tee_from_payload(raw_tee) if raw_tee is not None else None
     raw_own = payload.get("own_server")
     own = _own_server_from_payload(raw_own) if raw_own is not None else None
+    raw_local_onnx = payload.get("local_onnx_embedding")
+    local_onnx = _local_onnx_embedding_from_payload(raw_local_onnx) if raw_local_onnx is not None else None
     raw_setup = payload.get("openrouter_setup")
     setup = (_openrouter_setup_from_payload(raw_setup, allow_unconsented=near is not None or lane is not None)
         if raw_setup is not None else None)
@@ -1890,6 +2065,7 @@ def _configuration_from_payload(payload: object) -> ModelFabricConfiguration:
         inference_lane=lane,
         near_tee=tee,
         own_server=own,
+        local_onnx_embedding=local_onnx,
     )
     if tee is not None:
         validate_near_tee_setup(tee)
@@ -2008,11 +2184,13 @@ def _configuration_payload(configuration: ModelFabricConfiguration) -> dict[str,
     if configuration.near_text is not None:
         payload["near_text"] = _without_unset_legacy_amounts(asdict(configuration.near_text))
     if configuration.inference_lane is not None:
-        payload["inference_lane"] = _without_unset_legacy_amounts(asdict(configuration.inference_lane))
+        payload["inference_lane"] = configuration.inference_lane.to_dict()
     if configuration.near_tee is not None:
         payload["near_tee"] = _near_tee_payload(configuration.near_tee)
     if configuration.own_server is not None:
         payload["own_server"] = _own_server_payload(configuration.own_server)
+    if configuration.local_onnx_embedding is not None:
+        payload["local_onnx_embedding"] = asdict(configuration.local_onnx_embedding)
     return payload
 
 

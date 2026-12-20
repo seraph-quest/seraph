@@ -759,8 +759,11 @@ def _embed_texts(
     from src.model_fabric.retirement import OPENROUTER_RETIRED_REASON, openrouter_retired
     if openrouter_retired():
         # ADR-035: the OpenRouter embedding route is retired. Only a
-        # configured NEAR TEE embedding slot may serve; otherwise fail closed
-        # with no contact.
+        # configured local ONNX, own-server, or NEAR TEE embedding slot may
+        # serve; otherwise fail closed with no contact.
+        if local_onnx_embedding_selected():
+            from src.memory.local_onnx_embedder import embed_batch_local_onnx
+            return embed_batch_local_onnx(texts)[0]
         if own_server_embedding_selected():
             # ADR-040: the slot is on the operator's own server; no NEAR fallback.
             return embed_batch_own_server(texts, principal=principal)[0]
@@ -966,6 +969,14 @@ def embed_batch(
 
 
 OWN_SERVER_EMBEDDING_PROVIDER = "own_server"
+LOCAL_ONNX_EMBEDDING_PROVIDER = "local_onnx"
+
+
+def local_onnx_embedding_selected() -> bool:
+    """True when the embedding slot is routed to the local CPU ONNX provider."""
+    from src.model_fabric.configuration import LOCAL_ONNX_PROVIDER_KIND, slot_provider
+    configured = read_model_fabric_configuration()
+    return configured.status == "ready" and slot_provider(configured, "embedding") == LOCAL_ONNX_PROVIDER_KIND
 
 
 def own_server_embedding_selected() -> bool:
@@ -976,8 +987,8 @@ def own_server_embedding_selected() -> bool:
 
 
 def governed_embedding_configured() -> bool:
-    """A slot provider (NEAR TEE or the operator's own server) owns the embedding route."""
-    return own_server_embedding_selected() or near_tee_embedding_configured()
+    """A slot provider (local ONNX, own server, or NEAR TEE) owns the embedding route."""
+    return local_onnx_embedding_selected() or own_server_embedding_selected() or near_tee_embedding_configured()
 
 
 def own_server_embedding_metadata() -> EmbeddingMetadata | None:
@@ -1008,7 +1019,12 @@ def own_server_namespace_provider(endpoint_revision: int) -> str:
 
 
 def is_governed_embedding_provider(provider: str | None) -> bool:
-    return provider == "near_tee" or str(provider or "").startswith(OWN_SERVER_EMBEDDING_PROVIDER + ":r")
+    normalized = str(provider or "")
+    return (
+        provider == "near_tee"
+        or normalized.startswith(OWN_SERVER_EMBEDDING_PROVIDER + ":r")
+        or normalized.startswith(LOCAL_ONNX_EMBEDDING_PROVIDER + ":")
+    )
 
 
 def embed_batch_own_server(
@@ -1068,7 +1084,11 @@ def embed_batch_own_server(
 
 
 def embed_batch_governed(texts: list[str], *, principal: TrustPrincipal | None = None):
-    """One batch on the embedding slot's own provider (NEAR TEE or own server)."""
+    """One batch on the embedding slot's own provider (local ONNX, own server, or NEAR TEE)."""
+    if local_onnx_embedding_selected():
+        from src.memory.local_onnx_embedder import embed_batch_local_onnx
+        vectors, metadata = embed_batch_local_onnx(texts)
+        return vectors, 0, metadata
     if own_server_embedding_selected():
         return embed_batch_own_server(texts, principal=principal)
     return embed_batch_near_tee(texts, principal=principal)
@@ -1173,13 +1193,19 @@ def embedding_metadata() -> EmbeddingMetadata | None:
     global _metadata, _metadata_profile_hash
     from src.model_fabric.retirement import openrouter_retired
     if openrouter_retired():
-        # ADR-035: only the NEAR TEE namespace is active; never the retired
-        # OpenRouter space cached by this process.
+        # ADR-035: only the active governed namespace (local ONNX, own server,
+        # or NEAR TEE) is active; never the retired OpenRouter space cached by
+        # this process.
+        from src.memory.local_onnx_embedder import LocalOnnxIntegrityError, local_onnx_embedding_metadata
         try:
+            if local_onnx_embedding_selected():
+                return local_onnx_embedding_metadata()
             if own_server_embedding_selected():
                 # ADR-040: the own-server namespace only; never NEAR's vectors.
                 return own_server_embedding_metadata()
             return near_tee_embedding_metadata() if near_tee_embedding_configured() else None
+        except LocalOnnxIntegrityError:
+            raise
         except Exception:
             return None
     with _metadata_lock:

@@ -62,6 +62,8 @@ class ToolCallingAgent(_SmolagentsToolCallingAgent):
         self.prompt_tool_names: set[str] | None = (
             set(prompt_tool_names) if prompt_tool_names is not None else None
         )
+        self.cache_prefix_digest: str | None = None
+        self.prompt_assembly: Any = None
         super().__init__(*args, **kwargs)
 
     @property

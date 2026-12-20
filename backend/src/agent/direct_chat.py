@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
 from typing import Any, get_args
 
 from config.settings import settings
@@ -454,7 +454,7 @@ async def stream_direct_local_chat(
     is_onboarding: bool,
     session_id: str = "",
     ui_context: ChatUIContext | None = None,
-) -> AsyncIterator[str]:
+) -> AsyncGenerator[str, None]:
     """Yield governed OpenRouter token deltas for a lightweight turn."""
     if not _uses_openrouter_profile(runtime_path):
         raise RuntimeError(

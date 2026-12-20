@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass, field
+from typing import Any
 
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -391,9 +393,9 @@ def _suppress_structured_context_contradictions(
     kept_lines = [f"- [{hit.bucket}] {hit.text}" for hit in ranked]
     buckets: dict[str, list[str]] = {}
     for hit in ranked:
-        bucket = buckets.setdefault(hit.bucket, [])
-        if hit.text not in bucket:
-            bucket.append(hit.text)
+        bucket_items = buckets.setdefault(hit.bucket, [])
+        if hit.text not in bucket_items:
+            bucket_items.append(hit.text)
     return kept_lines, {key: tuple(values) for key, values in buckets.items()}
 
 
@@ -541,7 +543,11 @@ def _memory_decision_receipt(
             "provider_evidence_ids": [
                 str(evidence_id)
                 for item in provider_diagnostics
-                for evidence_id in item.get("accepted_evidence_ids", [])
+                for evidence_id in (
+                    item.get("accepted_evidence_ids")
+                    if isinstance(item.get("accepted_evidence_ids"), (list, tuple))
+                    else ()
+                )
                 if isinstance(evidence_id, str) and evidence_id.strip()
             ],
         },
@@ -691,12 +697,12 @@ async def build_structured_memory_context_bundle(
 def _blocked_memory_retrieval_result(
     *,
     reason: str,
-    receipt: dict[str, object],
+    receipt: Mapping[str, object],
 ) -> MemoryRetrievalPlanResult:
-    diagnostic = {
+    diagnostic: dict[str, object] = {
         "reason": reason,
         "status": "degraded_no_learning",
-        "tombstone_reconciliation": receipt,
+        "tombstone_reconciliation": dict(receipt),
     }
     decision_receipt = {
         "receipt_type": "memory_decision",

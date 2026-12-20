@@ -331,8 +331,8 @@ async def _resolve_owner_session_id(owner_session_id: str | None) -> str:
         op_id = (
             await db.execute(
                 select(OperatorSession.id)
-                .where(OperatorSession.revoked_at.is_(None))
-                .where(OperatorSession.is_bearer_tombstone.is_(False))
+                .where(col(OperatorSession.revoked_at).is_(None))
+                .where(col(OperatorSession.is_bearer_tombstone).is_(False))
                 .order_by(
                     col(OperatorSession.last_seen_at).desc(),
                     col(OperatorSession.created_at).desc(),
@@ -410,16 +410,16 @@ async def build_dreaming_dossier(
             if owner_principal_id:
                 session_stmt = session_stmt.where(
                     or_(
-                        Session.owner_principal_id == owner_principal_id,
-                        Session.owner_principal_id.is_(None),
-                        Session.id == normalized_owner,
+                        col(Session.owner_principal_id) == owner_principal_id,
+                        col(Session.owner_principal_id).is_(None),
+                        col(Session.id) == normalized_owner,
                     )
                 )
             else:
                 session_stmt = session_stmt.where(
                     or_(
-                        Session.owner_principal_id.is_(None),
-                        Session.id == normalized_owner,
+                        col(Session.owner_principal_id).is_(None),
+                        col(Session.id) == normalized_owner,
                     )
                 )
         candidate_sessions = (await db.execute(session_stmt)).scalars().all()
@@ -437,15 +437,15 @@ async def build_dreaming_dossier(
             if normalized_owner:
                 msg_stmt = msg_stmt.where(
                     or_(
-                        Message.operator_session_id.is_(None),
-                        Message.operator_session_id == normalized_owner,
+                        col(Message.operator_session_id).is_(None),
+                        col(Message.operator_session_id) == normalized_owner,
                     )
                 )
                 if owner_principal_id:
                     msg_stmt = msg_stmt.where(
                         or_(
-                            Message.owner_principal_id.is_(None),
-                            Message.owner_principal_id == owner_principal_id,
+                            col(Message.owner_principal_id).is_(None),
+                            col(Message.owner_principal_id) == owner_principal_id,
                         )
                     )
             raw_messages = (await db.execute(msg_stmt)).scalars().all()
@@ -485,21 +485,21 @@ async def build_dreaming_dossier(
         )
         if normalized_owner:
             unowned_clause = and_(
-                Goal.owner_session_id.is_(None),
-                Goal.owner_principal_id.is_(None),
+                col(Goal.owner_session_id).is_(None),
+                col(Goal.owner_principal_id).is_(None),
             )
             if owner_principal_id:
                 goal_stmt = goal_stmt.where(
                     or_(
-                        Goal.owner_session_id == normalized_owner,
-                        Goal.owner_principal_id == owner_principal_id,
+                        col(Goal.owner_session_id) == normalized_owner,
+                        col(Goal.owner_principal_id) == owner_principal_id,
                         unowned_clause,
                     )
                 )
             else:
                 goal_stmt = goal_stmt.where(
                     or_(
-                        Goal.owner_session_id == normalized_owner,
+                        col(Goal.owner_session_id) == normalized_owner,
                         unowned_clause,
                     )
                 )
@@ -529,8 +529,8 @@ async def build_dreaming_dossier(
             if normalized_owner:
                 ep_stmt = ep_stmt.where(
                     or_(
-                        MemoryEpisode.session_id.is_(None),
-                        MemoryEpisode.session_id == normalized_owner,
+                        col(MemoryEpisode.session_id).is_(None),
+                        col(MemoryEpisode.session_id) == normalized_owner,
                     )
                 )
             for ep in (await db.execute(ep_stmt)).scalars().all():
@@ -545,21 +545,22 @@ async def build_dreaming_dossier(
                 )
 
         # 4. Recent GitHub activity items (only when active + unrevoked identity + model_context_allowed).
+        all_sources: list[GitHubActivitySource]
         if normalized_owner is not None and not owner_identity_id:
             all_sources = []
         else:
             source_stmt = (
                 select(GitHubActivitySource)
-                .join(OperatorIdentity, OperatorIdentity.id == GitHubActivitySource.owner_identity_id)
-                .where(OperatorIdentity.revoked_at.is_(None))
+                .join(OperatorIdentity, col(OperatorIdentity.id) == col(GitHubActivitySource.owner_identity_id))
+                .where(col(OperatorIdentity.revoked_at).is_(None))
                 .order_by(
                     col(GitHubActivitySource.updated_at).desc(),
                     col(GitHubActivitySource.id).asc(),
                 )
             )
             if owner_identity_id:
-                source_stmt = source_stmt.where(GitHubActivitySource.owner_identity_id == owner_identity_id)
-            all_sources = (await db.execute(source_stmt)).scalars().all()
+                source_stmt = source_stmt.where(col(GitHubActivitySource.owner_identity_id) == owner_identity_id)
+            all_sources = list((await db.execute(source_stmt)).scalars().all())
         eligible_sources = [
             src
             for src in all_sources
@@ -628,10 +629,10 @@ async def build_dreaming_dossier(
     for sess in sessions_out:
         for msg in sess.messages:
             fingerprint_tuples.append(("session_message", msg.id, msg.created_at_iso))
-    for goal in goals_out:
-        fingerprint_tuples.append(("goal", goal.id, goal.updated_at_iso))
-    for ep in screen_episodes_out:
-        fingerprint_tuples.append(("screen_episode", ep.id, ep.observed_at_iso))
+    for goal_item in goals_out:
+        fingerprint_tuples.append(("goal", goal_item.id, goal_item.updated_at_iso))
+    for screen_ep in screen_episodes_out:
+        fingerprint_tuples.append(("screen_episode", screen_ep.id, screen_ep.observed_at_iso))
     for gh in github_items_out:
         fingerprint_tuples.append(("github_item", gh.id, gh.occurred_at_iso))
     fingerprint_tuples.sort()

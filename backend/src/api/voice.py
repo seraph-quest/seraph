@@ -15,7 +15,7 @@ from typing import Any
 
 from fastapi import APIRouter, File, Form, HTTPException, Request, Response, UploadFile, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, ConfigDict, Field
-from smolagents import ActionStep, FinalAnswerStep, ToolCall
+from smolagents import ActionStep, FinalAnswerStep, ToolCall  # type: ignore[import-untyped]
 
 from config.settings import settings
 from src.agent.direct_chat import (

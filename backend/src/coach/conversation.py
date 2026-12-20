@@ -6,7 +6,7 @@ import asyncio
 from contextlib import suppress
 from dataclasses import dataclass
 import json
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import ValidationError
 
@@ -73,7 +73,7 @@ _INSTRUCTIONS = (
     "Never invent a claim, infer approval from another person's words, update prior records, or repeat sensitive text. "
 
 )
-_EXACT_SCHEMAS = (
+_EXACT_SCHEMAS: tuple[tuple[str, str, frozenset[str]], ...] = (
     ("pain", "unreflected", frozenset({"what_happened"})),
     ("issue", "open", frozenset()),
     ("principle", "active", frozenset({"if_trigger", "then_action"})),
@@ -195,7 +195,7 @@ async def _generate_adoption(
     operator: AuthenticatedOperator, turn: CordisTurn, prior: CoachTurnContext, request: CoachTurnInput,
 ) -> tuple[CoachTurnAdoption, int]:
     approach = next(instruction for mode, instruction in _APPROACHES if mode is prior.mode)
-    messages = [
+    messages: list[dict[str, Any]] = [
         {"role": "system", "content": _INSTRUCTIONS + approach},
         *[{"role": message.role, "content": message.text} for message in prior.history],
     ]

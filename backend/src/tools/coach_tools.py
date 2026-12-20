@@ -8,10 +8,10 @@ import contextvars
 from collections.abc import Coroutine
 from dataclasses import replace
 from datetime import datetime, timezone
-from typing import TypeVar
+from typing import Any, TypeVar
 
-from pydantic import ValidationError
-from smolagents import tool
+from pydantic import BaseModel, ValidationError
+from smolagents import tool  # type: ignore[import-untyped]
 
 from src.approval.runtime import (
     get_current_operator,
@@ -20,7 +20,7 @@ from src.approval.runtime import (
 )
 from src.auth.service import AuthFailure, AuthenticatedOperator, authenticate_session, local_root_marker_valid
 from src.coach.journal import CoachImportConflict, CoachJournalAccessDenied
-from src.coach.journal_contracts import ManualExerciseInput, RecordInput
+from src.coach.journal_contracts import JournalRecordKind, ManualExerciseInput, RecordInput
 from src.coach.record_tools import (
     DecisionInput,
     EventInput,
@@ -188,7 +188,7 @@ def coach_search_records(query: str, kind: str = "", limit: int = 5) -> str:
     """
     normalized_kind = kind.strip() or None
     try:
-        parsed = SearchRecordsInput(query=query, kind=normalized_kind, limit=limit)
+        parsed = SearchRecordsInput.model_validate({"query": query, "kind": normalized_kind, "limit": limit})
     except ValidationError as exc:
         return f"Invalid Coach search parameters: {exc}"
 
@@ -210,7 +210,12 @@ def coach_search_records(query: str, kind: str = "", limit: int = 5) -> str:
     return _execute_coach(action)
 
 
-def _create_coach_record(record_type: str, status: str, validated: object, extra_data: dict | None = None) -> str:
+def _create_coach_record(
+    record_type: JournalRecordKind,
+    status: str,
+    validated: BaseModel,
+    extra_data: dict[str, Any] | None = None,
+) -> str:
     payload = validated.model_dump()
     title = str(next(iter(payload.values())))
     data = {} if record_type == "issue" else (extra_data if extra_data is not None else payload)
@@ -340,7 +345,7 @@ def coach_log_exercise(exercise: str) -> str:
         Confirmation of the logged Coach exercise.
     """
     try:
-        parsed = ManualExerciseInput(exercise=exercise.strip())
+        parsed = ManualExerciseInput.model_validate({"exercise": exercise.strip()})
     except ValidationError as exc:
         return f"Invalid Coach exercise: {exc}"
 

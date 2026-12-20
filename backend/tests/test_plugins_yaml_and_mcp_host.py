@@ -5,8 +5,6 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
-import tempfile
-import time
 from pathlib import Path
 
 import httpx
@@ -20,6 +18,8 @@ from src.tools.plugins_config import (
     redact_plugins_config,
 )
 from src.workspace.state_registry import AgentWorkspaceAccess, canonical_agent_workspace_access
+from tests.support.processes import spawned  # noqa: F401 - pytest fixture
+from tests.support.sync import wait_until_blocking
 
 
 _MOCK_STDIO_MCP = '''
@@ -106,7 +106,7 @@ def test_legacy_stdio_proxy_removed():
     assert (repo_root / "seraph.plugins.example.yaml").is_file()
 
 
-def test_mcp_manager_syncs_and_executes_against_live_rust_mcp_host(tmp_path, monkeypatch):
+def test_mcp_manager_syncs_and_executes_against_live_rust_mcp_host(tmp_path, monkeypatch, spawned):
     repo_root = Path(__file__).resolve().parents[2]
     mcp_host_bin = repo_root / "seraph-rs" / "target" / "release" / "seraph-mcp-host"
     if not mcp_host_bin.exists():
@@ -143,7 +143,7 @@ mcp_servers:
 
     env = dict(os.environ)
     env["SERAPH_MCP_HOST_TOKEN"] = "integration-bearer-secret"
-    proc = subprocess.Popen(
+    proc = spawned.popen(
         [
             str(mcp_host_bin),
             "--host",
@@ -162,18 +162,25 @@ mcp_servers:
     )
     try:
         base_url = f"http://127.0.0.1:{port}"
-        deadline = time.monotonic() + 15.0
-        ready = False
-        while time.monotonic() < deadline:
+
+        def _host_ready() -> bool:
+            if proc.poll() is not None:
+                stderr_out = proc.stderr.read() if proc.stderr is not None else ""
+                raise AssertionError(
+                    f"seraph-mcp-host exited early (rc={proc.returncode}); stderr={stderr_out}"
+                )
             try:
                 r = httpx.get(f"{base_url}/health", timeout=1.0, trust_env=False)
-                if r.status_code == 200 and r.json().get("servers_connected") == 1:
-                    ready = True
-                    break
+                return r.status_code == 200 and r.json().get("servers_connected") == 1
             except Exception:
-                pass
-            time.sleep(0.2)
-        assert ready, f"seraph-mcp-host did not come up; stderr={proc.stderr.read() if proc.poll() is not None else ''}"
+                return False
+
+        wait_until_blocking(
+            _host_ready,
+            what="seraph-mcp-host /health reporting 1 connected server",
+            bound=15.0,
+            interval=0.1,
+        )
 
         # Unauthenticated /tools fails closed with 401
         unauth = httpx.get(f"{base_url}/tools", timeout=2.0, trust_env=False)
@@ -211,14 +218,7 @@ mcp_servers:
         assert mgr.get_tools() == []
         assert mgr.is_connected("demo") is False
     finally:
-        proc.terminate()
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=5)
-        if proc.stderr is not None:
-            proc.stderr.close()
+        spawned.reap_all()
 
 
 def test_plugins_config_and_reload_api_endpoints(tmp_path, monkeypatch):
@@ -337,7 +337,7 @@ def test_redact_args_handles_inline_bearer_without_swallowing_next_arg():
     ]
 
 
-def test_seraph_mcp_host_routes_reject_raw_mcp_and_connector_mutations(tmp_path, monkeypatch):
+def test_seraph_mcp_host_routes_reject_raw_mcp_and_connector_mutations(tmp_path, monkeypatch, db):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
 

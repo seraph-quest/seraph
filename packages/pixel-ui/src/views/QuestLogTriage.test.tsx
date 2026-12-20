@@ -9,6 +9,7 @@ import {
   HostPlatform,
   ThemeMode,
   type ChatSnapshot,
+  type MobilePairingSummary,
   type SeraphHostBridge,
 } from "../index";
 import { QuestLogView } from "./QuestLogView";
@@ -157,6 +158,75 @@ describe("QuestLogView P3 Routines tab and Proactive Triage Desk", () => {
     );
 
     // Routines tab mounts RoutinesTab
+    fireEvent.click(screen.getByRole("tab", { name: "Routines" }));
+    await waitFor(() => expect(screen.getByTestId("routines-tab")).toBeTruthy());
+  });
+
+  it("gates RoutinesTab mount explicitly on mobileLocked === false while pairing resolves and when paired", async () => {
+    const routinePaths: string[] = [];
+    let resolvePairing!: (value: MobilePairingSummary) => void;
+    const pairingPromise = new Promise<MobilePairingSummary>((resolve) => {
+      resolvePairing = resolve;
+    });
+
+    const apiFetch = vi.fn(async (path: string) => {
+      if (
+        path === "/api/capabilities/routines" ||
+        path === "/api/capabilities/source-watches" ||
+        path === "/api/governed-schedules"
+      ) {
+        routinePaths.push(path);
+      }
+      if (path === "/api/coach/journal/rhythm") return jsonResp({ paused: false });
+      if (path === "/api/coach/journal/checkins/morning/focus") return jsonResp({});
+      if (path === "/api/goals/tree") return jsonResp([]);
+      if (path === "/api/goals/dashboard") return jsonResp({ active_count: 0, completed_count: 0 });
+      if (path === "/api/guardian/opportunities") return jsonResp({ opportunities: [] });
+      if (path === "/api/coach/rhythm") return jsonResp({ paused: false });
+      if (path === "/api/coach/morning-focus") return jsonResp({});
+      if (path === "/api/guardian/inbox/attention?limit=20") return jsonResp({ unread_count: 0, items: [] });
+      if (path.startsWith("/api/work-board/tasks")) return jsonResp({ tasks: [] });
+      if (path === "/api/capabilities/routines") return jsonResp({ routines: [] });
+      if (path === "/api/capabilities/source-watches") return jsonResp([]);
+      if (path === "/api/governed-schedules") return jsonResp({ bindings: [] });
+      return jsonResp({}, 404);
+    });
+
+    render(
+      <QuestLogView
+        bridge={makeBridge({
+          platform: HostPlatform.TauriIos,
+          apiFetch,
+          getMobilePairingStatus: () => pairingPromise,
+        })}
+        onStartCheckInInSanctum={vi.fn(async () => true)}
+      />,
+    );
+
+    // While mobileLocked is still null (pairing status pending), switching to Routines must not mount RoutinesTab.
+    fireEvent.click(screen.getByRole("tab", { name: "Routines" }));
+    expect(screen.queryByTestId("routines-tab")).toBeNull();
+    expect(screen.queryByTestId("routines-mobile-scope-note")).toBeNull();
+    expect(routinePaths).toEqual([]);
+
+    // Once mobile pairing resolves as active, show the scope note and never mount RoutinesTab.
+    resolvePairing({ configured: true, origin: "https://seraph.ts.net", pairing_id_prefix: "pair-1" });
+    await waitFor(() => expect(screen.getByTestId("routines-mobile-scope-note")).toBeTruthy());
+    expect(screen.queryByTestId("routines-tab")).toBeNull();
+    expect(routinePaths).toEqual([]);
+
+    // Unpaired mobile resolves mobileLocked === false and mounts RoutinesTab normally.
+    cleanup();
+    render(
+      <QuestLogView
+        bridge={makeBridge({
+          platform: HostPlatform.TauriIos,
+          apiFetch,
+          getMobilePairingStatus: async () => ({ configured: false, origin: null, pairing_id_prefix: null }),
+        })}
+        onStartCheckInInSanctum={vi.fn(async () => true)}
+      />,
+    );
     fireEvent.click(screen.getByRole("tab", { name: "Routines" }));
     await waitFor(() => expect(screen.getByTestId("routines-tab")).toBeTruthy());
   });

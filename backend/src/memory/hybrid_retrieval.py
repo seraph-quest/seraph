@@ -204,9 +204,9 @@ def _dedupe_hits(
                     by_source[hit.source] = rank
     fused: list[HybridMemoryHit] = []
     for key, hit in best_by_text.items():
-        by_source = ranks_by_text.get(key)
-        if by_source:
-            rrf_bonus = sum(_RRF_WEIGHT / (_RRF_K + rank) for rank in by_source.values())
+        item_ranks = ranks_by_text.get(key)
+        if item_ranks:
+            rrf_bonus = sum(_RRF_WEIGHT / (_RRF_K + rank) for rank in item_ranks.values())
             fused.append(
                 HybridMemoryHit(
                     text=hit.text,
@@ -800,7 +800,7 @@ async def _retrieve_hybrid_memory(
                 .limit(max(limit * 4, 12))
             )
             linked_episode_result = await db.execute(linked_episode_stmt)
-            linked_episodes = linked_episode_result.scalars().all()
+            linked_episodes = list(linked_episode_result.scalars().all())
 
     vector_hits, vector_degraded = await asyncio.to_thread(
         search_with_status,
@@ -942,11 +942,12 @@ async def _retrieve_hybrid_memory(
         if not text:
             continue
         if hit_id:
-            allowed_texts = active_vector_texts.get(hit_id)
-            if allowed_texts and text not in allowed_texts:
+            hit_allowed_texts = active_vector_texts.get(hit_id)
+            if hit_allowed_texts and text not in hit_allowed_texts:
                 continue
         source_ranks.setdefault(("vector", text.casefold()), rank)
-        distance = float(hit.get("score") or 0.0)
+        raw_score = hit.get("score")
+        distance = float(raw_score) if isinstance(raw_score, (int, float, str)) else 0.0
         created_at = None
         raw_created_at = hit.get("created_at")
         if isinstance(raw_created_at, str):

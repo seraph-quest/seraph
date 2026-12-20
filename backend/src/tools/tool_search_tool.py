@@ -9,7 +9,7 @@ import threading
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from smolagents import Tool
+from smolagents import Tool  # type: ignore[import-untyped]
 
 CORE_TOOL_NAMES: frozenset[str] = frozenset(
     {

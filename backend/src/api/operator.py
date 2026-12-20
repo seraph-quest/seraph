@@ -219,7 +219,8 @@ async def _operator_database_doctor_payload(
     surface: str = "/api/operator/database-doctor",
 ) -> dict[str, Any]:
     receipt = await check_required_tables(OPERATOR_REQUIRED_TABLES)
-    missing_tables = list(receipt.get("missing_tables") or [])
+    raw_missing = receipt.get("missing_tables")
+    missing_tables = list(raw_missing) if isinstance(raw_missing, (list, tuple)) else []
     return {
         "summary": {
             "operator_status": (
@@ -394,7 +395,8 @@ async def get_operator_checkup(request: Request, response: Response):
             fabric_status,
         )
         runtime, effective_runtime = _adr035_chat_identity(runtime, effective_runtime)
-        readiness = effective_runtime.get("inference_readiness") if isinstance(effective_runtime.get("inference_readiness"), dict) else {}
+        readiness_raw = effective_runtime.get("inference_readiness")
+        readiness: dict[str, Any] = readiness_raw if isinstance(readiness_raw, dict) else {}
         ready = readiness.get("status") == "ready"
         route_label = str(effective_runtime.get("model_label") or effective_runtime.get("configured_model") or "Not configured")
         rows.append(
@@ -432,7 +434,8 @@ async def get_operator_checkup(request: Request, response: Response):
     # 3. Local storage
     try:
         db_doctor = await _operator_database_doctor_payload()
-        db_summary = db_doctor.get("summary") if isinstance(db_doctor.get("summary"), dict) else {}
+        db_summary_raw = db_doctor.get("summary")
+        db_summary: dict[str, Any] = db_summary_raw if isinstance(db_summary_raw, dict) else {}
         missing_tables = db_doctor.get("missing_tables") or []
         db_ok = db_summary.get("database_status") == "ready" and len(missing_tables) == 0
         rows.append(

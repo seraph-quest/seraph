@@ -24,7 +24,7 @@ never echoed.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 import ipaddress
 import math
@@ -486,9 +486,9 @@ def _sanitize_sampling_params(raw: object) -> dict[str, float | int]:
     cleaned: dict[str, float | int] = {}
     for key, (low, high, min_inc, int_only) in _SAMPLING_BOUNDS.items():
         val = raw.get(key)
-        if type(val) is bool or type(val) not in (int, float) or not math.isfinite(val):
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
             continue
-        if int_only and type(val) is not int:
+        if int_only and not isinstance(val, int):
             continue
         if (val < low if min_inc else val <= low) or val > high:
             continue
@@ -496,7 +496,7 @@ def _sanitize_sampling_params(raw: object) -> dict[str, float | int]:
     return cleaned
 
 
-def _sanitize_model_metadata(entry: dict[object, object]) -> dict[str, Any]:
+def _sanitize_model_metadata(entry: Mapping[object, object]) -> dict[str, Any]:
     meta: dict[str, Any] = {}
     ctx = entry.get("context_length") if entry.get("context_length") is not None else entry.get("max_model_len")
     if type(ctx) is int and 1 <= ctx <= 2_097_152:

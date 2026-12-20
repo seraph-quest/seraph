@@ -8,10 +8,308 @@ recipient before it can dispatch.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
+from enum import Enum
 from hashlib import sha256
 from hmac import compare_digest
+import re
 from typing import Literal
+
+
+class TcbVerificationStatus(str, Enum):
+    """Intel TDX TCB verification status for NEAR attestation quotes (ADR-042 D4)."""
+
+    UP_TO_DATE = "UpToDate"
+    OUT_OF_DATE = "OutOfDate"
+    REVOKED = "Revoked"
+    DEBUG_ENABLED = "DebugEnabled"
+    INVALID = "Invalid"
+    UNVERIFIED = "Unverified"
+
+
+class StreamVerificationState(str, Enum):
+    """Verification badge state for incremental plaintext NEAR SSE streams (ADR-042 D4)."""
+
+    UNVERIFIED_STREAM = "unverified_stream"
+    RECEIPT_VERIFIED = "receipt_verified"
+    RECEIPT_FAILED = "receipt_failed"
+
+
+OUTDATED_TCB_AMBER_DISCLOSURE = (
+    "NEAR reports out-of-date security firmware; admitted via operator override (tee_verified=false)."
+)
+OUTDATED_TCB_REFUSAL_MESSAGE = "NEAR reports out-of-date security firmware. Nothing was sent."
+
+# Closed default-deny allowlist for routes eligible for operator-opted OutOfDate TCB.
+# Every other task class (vision, embeddings, connectors, document comparison,
+# repository code/work, report/memory synthesis, unknown/unclassified) is strictly
+# UpToDate-only regardless of allow_outdated_tcb.
+OUTDATED_TCB_ELIGIBLE_TASK_CLASSES: frozenset[str] = frozenset({"interactive_chat"})
+OUTDATED_TCB_ELIGIBLE_RUNTIME_PATHS: frozenset[str] = frozenset(
+    {
+        "chat_agent",
+        "onboarding_agent",
+        "cordis_interactive_inference",
+    }
+)
+
+_TCB_STATUS_BY_VALUE: dict[str, TcbVerificationStatus] = {
+    status.value: status for status in TcbVerificationStatus
+}
+_SECRET_MARKER_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"(?:vault://|vault:|secret-ref:|secret://)", re.IGNORECASE),
+    re.compile(r"(?:^|[^A-Za-z0-9_])bearer\s", re.IGNORECASE),
+    re.compile(r"authorization\s*:\s*bearer\b", re.IGNORECASE),
+    re.compile(r"(?:^|[^A-Za-z0-9_])basic\s+", re.IGNORECASE),
+    re.compile(r"authorization\s*:\s*basic\b", re.IGNORECASE),
+    re.compile(r"BEGIN\s+(?:[A-Z0-9 ]*\s+)?PRIVATE\s+KEY", re.IGNORECASE),
+)
+_UNICODE_ESCAPE_RE = re.compile(
+    r"\\u([0-9a-fA-F]{4})|\\U([0-9a-fA-F]{8})|\\x([0-9a-fA-F]{2})"
+)
+
+
+def _decode_unicode_escapes(text: str) -> str:
+    """Safely decode JSON/C Unicode and slash/whitespace escapes before secret-marker scanning."""
+    if "\\" not in text:
+        return text
+
+    def _replace(match: re.Match[str]) -> str:
+        hex_digits = match.group(1) or match.group(2) or match.group(3)
+        if hex_digits is None:
+            return match.group(0)
+        codepoint = int(hex_digits, 16)
+        if 0 <= codepoint <= 0x10FFFF and not (0xD800 <= codepoint <= 0xDFFF):
+            return chr(codepoint)
+        return match.group(0)
+
+    decoded = _UNICODE_ESCAPE_RE.sub(_replace, text)
+    return (
+        decoded.replace(r"\/", "/")
+        .replace(r"\t", "\t")
+        .replace(r"\n", "\n")
+        .replace(r"\r", "\r")
+    )
+
+
+def parse_tcb_verification_status(
+    raw_status: str | TcbVerificationStatus,
+    *,
+    debug_enabled: bool = False,
+) -> TcbVerificationStatus:
+    """Normalize a verifier-supplied TCB status string into the closed enum."""
+    if debug_enabled is not False:
+        return TcbVerificationStatus.DEBUG_ENABLED
+    if isinstance(raw_status, TcbVerificationStatus):
+        return raw_status
+    if not isinstance(raw_status, str):
+        return TcbVerificationStatus.INVALID
+    return _TCB_STATUS_BY_VALUE.get(raw_status, TcbVerificationStatus.INVALID)
+
+
+def contains_secret_markers(
+    payload_text: str | None = None,
+    *,
+    secret_markers: Iterable[str] | None = None,
+) -> bool:
+    """Return True when any credential, vault, bearer, or private-key marker is present."""
+    if secret_markers is not None:
+        if isinstance(secret_markers, str):
+            if secret_markers.strip():
+                return True
+        else:
+            for marker in secret_markers:
+                if not isinstance(marker, str) or marker.strip():
+                    return True
+    if payload_text is not None:
+        if not isinstance(payload_text, str):
+            return True
+        candidates = (payload_text, _decode_unicode_escapes(payload_text)) if "\\" in payload_text else (payload_text,)
+        for candidate in candidates:
+            for pattern in _SECRET_MARKER_PATTERNS:
+                if pattern.search(candidate) is not None:
+                    return True
+    return False
+
+
+def payload_contains_secret_markers(payload: object) -> bool:
+    """Walk a structured request payload without retaining content to detect secret markers.
+
+    Fails closed (returns ``True``) on unknown/uninspectable non-primitive object types
+    and guards container traversal against cyclic references.
+    """
+    stack: list[object] = [payload]
+    seen: set[int] = set()
+    while stack:
+        current = stack.pop()
+        if current is None or type(current) in (bool, int, float):
+            continue
+        if isinstance(current, str):
+            if contains_secret_markers(current):
+                return True
+        elif isinstance(current, (bytes, bytearray, memoryview)):
+            try:
+                decoded = bytes(current).decode("utf-8", errors="ignore")
+            except Exception:
+                return True
+            if contains_secret_markers(decoded):
+                return True
+        elif isinstance(current, dict):
+            obj_id = id(current)
+            if obj_id in seen:
+                continue
+            seen.add(obj_id)
+            for key, value in current.items():
+                stack.append(key)
+                stack.append(value)
+        elif isinstance(current, (list, tuple, set, frozenset)):
+            obj_id = id(current)
+            if obj_id in seen:
+                continue
+            seen.add(obj_id)
+            stack.extend(current)
+        else:
+            return True
+    return False
+
+
+def is_non_overridable_sensitive_route(
+    task_class: str | None,
+    *,
+    payload_text: str | None = None,
+    payload: object | None = None,
+    secret_markers: Iterable[str] | None = None,
+    runtime_path: str | None = None,
+) -> bool:
+    """Closed default-deny classifier for routes that strictly require UpToDate TCB.
+
+    Always returns ``True`` (non-overridable ``UpToDate``-only) if:
+    - Any secret/credential marker is present (``vault:``, ``vault://``,
+      ``secret-ref:``, ``secret://``, ``Bearer ``, ``Authorization: Bearer``,
+      ``Basic ``, JSON-escaped Unicode equivalents, private key markers, or
+      caller-supplied ``secret_markers``), OR
+    - Neither ``payload_text`` nor ``payload`` was supplied for inspection, OR
+    - ``runtime_path`` is missing/blank or not in the closed non-sensitive chat
+      runtime-path allowlist, OR
+    - The route is screenshot vision, canonical memory embeddings,
+      Mail/Calendar/GitHub/M365/Slack private connector payload, private
+      document comparison, repository work/code, or any unknown/unclassified
+      route (fail-closed default-deny).
+
+    Returns ``False`` ONLY for explicit operator-opted non-sensitive chat
+    routes carrying an inspected payload with zero secret/credential markers.
+    """
+    if contains_secret_markers(payload_text, secret_markers=secret_markers):
+        return True
+    if payload is not None and payload_contains_secret_markers(payload):
+        return True
+    if payload_text is None and payload is None:
+        return True
+    if not isinstance(task_class, str) or task_class not in OUTDATED_TCB_ELIGIBLE_TASK_CLASSES:
+        return True
+    if (
+        not isinstance(runtime_path, str)
+        or not runtime_path.strip()
+        or runtime_path not in OUTDATED_TCB_ELIGIBLE_RUNTIME_PATHS
+    ):
+        return True
+    return False
+
+
+@dataclass(frozen=True)
+class TcbPolicyEvaluation:
+    """Evaluated TCB policy result for a verified quote or combined gateway+model pair."""
+
+    tcb_status: TcbVerificationStatus
+    tee_verified: bool
+    amber_disclosure: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.tcb_status is TcbVerificationStatus.UP_TO_DATE:
+            if not self.tee_verified or self.amber_disclosure is not None:
+                raise NearAttestationDenied("near_attestation_tcb_state_invalid")
+        elif self.tcb_status is TcbVerificationStatus.OUT_OF_DATE:
+            if self.tee_verified or self.amber_disclosure != OUTDATED_TCB_AMBER_DISCLOSURE:
+                raise NearAttestationDenied("near_attestation_tcb_state_invalid")
+        else:
+            raise NearAttestationDenied("near_attestation_tcb_rejected")
+
+
+def evaluate_tcb_policy(
+    raw_tcb_status: str | TcbVerificationStatus,
+    *,
+    debug_enabled: bool,
+    allow_outdated_tcb: bool = False,
+    task_class: str | None = None,
+    payload_text: str | None = None,
+    payload: object | None = None,
+    secret_markers: Iterable[str] | None = None,
+    runtime_path: str | None = None,
+) -> TcbPolicyEvaluation:
+    """Enforce fail-closed UpToDate default and closed sensitive-route override gate."""
+    if debug_enabled is not False:
+        raise NearAttestationDenied("near_attestation_debug_quote")
+    status = parse_tcb_verification_status(raw_tcb_status, debug_enabled=False)
+    if status is TcbVerificationStatus.DEBUG_ENABLED:
+        raise NearAttestationDenied("near_attestation_debug_quote")
+    if status is TcbVerificationStatus.REVOKED:
+        raise NearAttestationDenied("near_attestation_tcb_revoked")
+    if status is TcbVerificationStatus.UP_TO_DATE:
+        return TcbPolicyEvaluation(
+            tcb_status=TcbVerificationStatus.UP_TO_DATE,
+            tee_verified=True,
+            amber_disclosure=None,
+        )
+    if status is TcbVerificationStatus.OUT_OF_DATE:
+        if allow_outdated_tcb is not True:
+            raise NearAttestationDenied(
+                "near_attestation_tcb_rejected",
+                operator_message=OUTDATED_TCB_REFUSAL_MESSAGE,
+            )
+        if is_non_overridable_sensitive_route(
+            task_class,
+            payload_text=payload_text,
+            payload=payload,
+            secret_markers=secret_markers,
+            runtime_path=runtime_path,
+        ):
+            raise NearAttestationDenied(
+                "near_attestation_tcb_sensitive_route_denied",
+                operator_message=OUTDATED_TCB_REFUSAL_MESSAGE,
+            )
+        return TcbPolicyEvaluation(
+            tcb_status=TcbVerificationStatus.OUT_OF_DATE,
+            tee_verified=False,
+            amber_disclosure=OUTDATED_TCB_AMBER_DISCLOSURE,
+        )
+    raise NearAttestationDenied("near_attestation_tcb_rejected")
+
+
+def combine_tcb_evaluations(
+    gateway: TcbPolicyEvaluation,
+    model: TcbPolicyEvaluation,
+) -> TcbPolicyEvaluation:
+    """Combine verified gateway and model TCB evaluations monotonically."""
+    if (
+        gateway.tcb_status is TcbVerificationStatus.UP_TO_DATE
+        and model.tcb_status is TcbVerificationStatus.UP_TO_DATE
+    ):
+        return TcbPolicyEvaluation(
+            tcb_status=TcbVerificationStatus.UP_TO_DATE,
+            tee_verified=True,
+            amber_disclosure=None,
+        )
+    if {gateway.tcb_status, model.tcb_status} <= {
+        TcbVerificationStatus.UP_TO_DATE,
+        TcbVerificationStatus.OUT_OF_DATE,
+    }:
+        return TcbPolicyEvaluation(
+            tcb_status=TcbVerificationStatus.OUT_OF_DATE,
+            tee_verified=False,
+            amber_disclosure=OUTDATED_TCB_AMBER_DISCLOSURE,
+        )
+    raise NearAttestationDenied("near_attestation_tcb_rejected")
 
 
 @dataclass(frozen=True)
@@ -35,9 +333,10 @@ class VerifiedGpuVerdict:
 class NearAttestationDenied(ValueError):
     """Stable content-free failure code for the eventual operator projection."""
 
-    def __init__(self, code: str) -> None:
+    def __init__(self, code: str, *, operator_message: str | None = None) -> None:
         super().__init__(code)
         self.code = code
+        self.operator_message = operator_message
 
 
 @dataclass(frozen=True)
@@ -47,6 +346,55 @@ class AttestedNearRecipient:
     model: str
     gateway_spki: bytes
     model_key: bytes
+    tcb_status: TcbVerificationStatus = TcbVerificationStatus.UP_TO_DATE
+    tee_verified: bool = True
+    amber_disclosure: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.tcb_status, TcbVerificationStatus):
+            raise NearAttestationDenied("near_attestation_tcb_rejected")
+        if self.tcb_status is TcbVerificationStatus.UP_TO_DATE:
+            if self.tee_verified is not True or self.amber_disclosure is not None:
+                raise NearAttestationDenied("near_attestation_tcb_state_invalid")
+        elif self.tcb_status is TcbVerificationStatus.OUT_OF_DATE:
+            if self.tee_verified is not False or self.amber_disclosure != OUTDATED_TCB_AMBER_DISCLOSURE:
+                raise NearAttestationDenied("near_attestation_tcb_state_invalid")
+        else:
+            raise NearAttestationDenied("near_attestation_tcb_rejected")
+
+
+def project_near_attestation_status(
+    recipient: AttestedNearRecipient | None,
+    *,
+    allow_outdated_tcb: bool = False,
+) -> dict[str, object]:
+    """Project recipient attestation truth for settings and effective-route surfaces."""
+    if recipient is None:
+        return {
+            "tcb_status": TcbVerificationStatus.UNVERIFIED.value,
+            "tee_verified": False,
+            "amber_disclosure": None,
+            "allow_outdated_tcb": bool(allow_outdated_tcb),
+        }
+    is_up_to_date = recipient.tcb_status is TcbVerificationStatus.UP_TO_DATE
+    is_out_of_date = recipient.tcb_status is TcbVerificationStatus.OUT_OF_DATE
+    return {
+        "tcb_status": recipient.tcb_status.value,
+        "tee_verified": bool(is_up_to_date and recipient.tee_verified),
+        "amber_disclosure": OUTDATED_TCB_AMBER_DISCLOSURE if is_out_of_date else None,
+        "allow_outdated_tcb": bool(allow_outdated_tcb),
+    }
+
+
+def invalidate_near_attestation_cache(
+    *,
+    slot_name: str | None = None,
+    model: str | None = None,
+) -> int:
+    """Immediately invalidate cached NEAR route attestation bindings."""
+    from .near_attestation_evidence import invalidate_near_attestation_cache as _invalidate
+
+    return _invalidate(slot_name=slot_name, model=model)
 
 
 @dataclass(frozen=True)
@@ -79,10 +427,38 @@ def check_prepared_near_write(
     wire_body: bytes,
     routing_key: bytes,
     observed_gateway_spki: bytes,
+    allow_outdated_tcb: bool = False,
+    task_class: str | None = None,
+    runtime_path: str | None = None,
+    payload_text: str | None = None,
+    payload: object | None = None,
+    secret_markers: Iterable[str] | None = None,
 ) -> None:
     """Reject a changed operation, identity or body before any HTTP write."""
     if path not in ("/chat/completions", "/embeddings") or no_aliasing is not True:
         raise NearAttestationDenied("near_attestation_write_route_invalid")
+    if prepared.recipient.tcb_status is not TcbVerificationStatus.UP_TO_DATE:
+        if path == "/embeddings":
+            raise NearAttestationDenied(
+                "near_attestation_tcb_sensitive_route_denied",
+                operator_message=OUTDATED_TCB_REFUSAL_MESSAGE,
+            )
+        if prepared.recipient.tcb_status is not TcbVerificationStatus.OUT_OF_DATE or allow_outdated_tcb is not True:
+            raise NearAttestationDenied(
+                "near_attestation_tcb_rejected",
+                operator_message=OUTDATED_TCB_REFUSAL_MESSAGE,
+            )
+        if is_non_overridable_sensitive_route(
+            task_class,
+            payload_text=payload_text,
+            payload=payload,
+            secret_markers=secret_markers,
+            runtime_path=runtime_path,
+        ):
+            raise NearAttestationDenied(
+                "near_attestation_tcb_sensitive_route_denied",
+                operator_message=OUTDATED_TCB_REFUSAL_MESSAGE,
+            )
     if (
         not operation_id
         or not profile_hash
@@ -110,11 +486,24 @@ def _check_quote(
     nonce: bytes,
     compose: bytes,
     expected_signer_binding: bytes,
-) -> None:
-    if quote.tcb_status != "UpToDate":
-        raise NearAttestationDenied("near_attestation_tcb_rejected")
-    if quote.debug_enabled is not False:
-        raise NearAttestationDenied("near_attestation_debug_quote")
+    *,
+    allow_outdated_tcb: bool = False,
+    task_class: str | None = None,
+    payload_text: str | None = None,
+    payload: object | None = None,
+    secret_markers: Iterable[str] | None = None,
+    runtime_path: str | None = None,
+) -> TcbPolicyEvaluation:
+    evaluation = evaluate_tcb_policy(
+        quote.tcb_status,
+        debug_enabled=quote.debug_enabled,
+        allow_outdated_tcb=allow_outdated_tcb,
+        task_class=task_class,
+        payload_text=payload_text,
+        payload=payload,
+        secret_markers=secret_markers,
+        runtime_path=runtime_path,
+    )
     if len(nonce) != 32 or len(quote.report_data) != 64:
         raise NearAttestationDenied("near_attestation_report_data_invalid")
     if not compare_digest(quote.report_data[32:], nonce):
@@ -125,6 +514,7 @@ def _check_quote(
         raise NearAttestationDenied("near_attestation_measurement_invalid")
     if not compare_digest(quote.mr_config_id[1:33], sha256(compose).digest()):
         raise NearAttestationDenied("near_attestation_compose_mismatch")
+    return evaluation
 
 
 def check_gateway_binding(
@@ -135,14 +525,31 @@ def check_gateway_binding(
     signer: bytes,
     observed_spki: bytes,
     reported_spki: bytes,
-) -> None:
+    allow_outdated_tcb: bool = False,
+    task_class: str | None = None,
+    payload_text: str | None = None,
+    payload: object | None = None,
+    secret_markers: Iterable[str] | None = None,
+    runtime_path: str | None = None,
+) -> TcbPolicyEvaluation:
     """Check the Ed25519 gateway's signed binding to the observed TLS SPKI."""
     if len(signer) != 32:
         raise NearAttestationDenied("near_attestation_signer_invalid")
     if (len(reported_spki) != 32 or len(observed_spki) != 32
             or not compare_digest(reported_spki, observed_spki)):
         raise NearAttestationDenied("near_attestation_gateway_peer_mismatch")
-    _check_quote(quote, nonce, compose, sha256(signer + reported_spki).digest())
+    return _check_quote(
+        quote,
+        nonce,
+        compose,
+        sha256(signer + reported_spki).digest(),
+        allow_outdated_tcb=allow_outdated_tcb,
+        task_class=task_class,
+        payload_text=payload_text,
+        payload=payload,
+        secret_markers=secret_markers,
+        runtime_path=runtime_path,
+    )
 
 
 def check_model_binding(
@@ -157,7 +564,13 @@ def check_model_binding(
     routing_key: bytes,
     layout: Literal["signer", "signer_spki"],
     reported_backend_spki: bytes | None = None,
-) -> None:
+    allow_outdated_tcb: bool = False,
+    task_class: str | None = None,
+    payload_text: str | None = None,
+    payload: object | None = None,
+    secret_markers: Iterable[str] | None = None,
+    runtime_path: str | None = None,
+) -> TcbPolicyEvaluation:
     """Check the Ed25519 model key, requested identity and GPU challenge.
 
     The request selects the report layout before fetching the evidence. A
@@ -176,8 +589,20 @@ def check_model_binding(
         signer_binding = sha256(signer + reported_backend_spki).digest()
     else:
         raise NearAttestationDenied("near_attestation_report_layout_mismatch")
-    _check_quote(quote, nonce, compose, signer_binding)
+    evaluation = _check_quote(
+        quote,
+        nonce,
+        compose,
+        signer_binding,
+        allow_outdated_tcb=allow_outdated_tcb,
+        task_class=task_class,
+        payload_text=payload_text,
+        payload=payload,
+        secret_markers=secret_markers,
+        runtime_path=runtime_path,
+    )
     if gpu.overall_passed is not True:
         raise NearAttestationDenied("near_attestation_gpu_rejected")
     if not compare_digest(gpu.nonce, nonce):
         raise NearAttestationDenied("near_attestation_gpu_nonce_mismatch")
+    return evaluation

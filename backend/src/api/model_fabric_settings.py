@@ -129,8 +129,16 @@ from src.security.trust_contract import (
     ContentOrigin,
     DigestSentinel,
     EgressClass,
+    PrincipalType,
     TrustProvenance,
     canonical_digest,
+)
+from src.model_fabric.near_attestation_evidence import latest_near_attestation_status_for_slot
+from src.model_fabric.near_attestation_policy import (
+    OUTDATED_TCB_AMBER_DISCLOSURE,
+    TcbVerificationStatus,
+    invalidate_near_attestation_cache,
+    project_near_attestation_status,
 )
 
 
@@ -352,6 +360,10 @@ class NearTeeSlotInput(BaseModel):
     # Vision only: the separate screenshot purpose consent. Screenshots reach
     # the NEAR gateway in plaintext (ADR-035); never implied by the text slot.
     screenshot_plaintext_egress_acknowledged: bool = Field(default=False, strict=True)
+    # Release 3 D4 (#1472): operator-only per-slot toggle permitting OutOfDate
+    # TCB ONLY on explicit non-sensitive chat routes (text slot only; keeps
+    # tee_verified=False). Never toggleable by an agent, tool, or SESSION_LOW_RISK grant.
+    allow_outdated_tcb: bool = Field(default=False, strict=True)
 
     @model_validator(mode="before")
     @classmethod
@@ -779,7 +791,55 @@ def _consented_near_tee_slots(setup, revision):
         if slot is not None and slot.enabled and slot.purpose_consent_revision == revision]
 
 
-async def _put_near_tee(body, persisted):
+def _require_operator_for_outdated_tcb_toggle(request: Request) -> None:
+    """Enforce that only an authenticated operator may toggle allow_outdated_tcb.
+
+    Agents, tools, service/runtime/anonymous principals, and SESSION_LOW_RISK
+    grants are always refused with HTTP 403 (ADR-042 Release 3 D4).
+    """
+    if not _is_local_request(request):
+        raise HTTPException(status_code=403, detail="near_tee_allow_outdated_tcb_operator_only")
+
+    def _is_direct_operator(principal: object) -> bool:
+        if principal is None:
+            return False
+        if not getattr(principal, "authenticated", False) or getattr(principal, "revoked", False):
+            return False
+        raw_type = getattr(principal, "principal_type", None)
+        try:
+            principal_type = PrincipalType(raw_type)
+        except (TypeError, ValueError):
+            return False
+        if principal_type is not PrincipalType.OPERATOR:
+            return False
+        grants = {
+            str(getattr(grant, "value", grant)).strip().lower()
+            for grant in (getattr(principal, "grants", ()) or ())
+        }
+        if "session_low_risk" in grants:
+            return False
+        return True
+
+    context_principal = get_current_trust_principal()
+    if context_principal is not None and not _is_direct_operator(context_principal):
+        raise HTTPException(status_code=403, detail="near_tee_allow_outdated_tcb_operator_only")
+    request_principal = getattr(getattr(request.state, "operator", None), "principal", None)
+    effective_principal = request_principal or context_principal
+    if not _is_direct_operator(effective_principal):
+        raise HTTPException(status_code=403, detail="near_tee_allow_outdated_tcb_operator_only")
+    raw_grant_scope = getattr(request.state, "grant_scope", None)
+    grant_scope = str(getattr(raw_grant_scope, "value", raw_grant_scope) or "").strip().upper()
+    if (
+        grant_scope == "SESSION_LOW_RISK"
+        or str(request.headers.get("x-seraph-grant-scope", "") or "").strip().upper() == "SESSION_LOW_RISK"
+        or bool(getattr(request.state, "agent_invoked", False))
+        or bool(getattr(request.state, "tool_invoked", False))
+        or str(request.headers.get("x-seraph-agent-tool", "") or "").strip().lower() in {"1", "true", "yes"}
+    ):
+        raise HTTPException(status_code=403, detail="near_tee_allow_outdated_tcb_operator_only")
+
+
+async def _put_near_tee(body, persisted, request):
     """Witnessed revoke (r+1) -> credential/accounting -> activate (r+2), with CAS."""
     from src.workspace.accounting_witness import maintenance_accounting_lock, PolicyRevisionConflict, configuration_digest, policy_continuity
     from src.workspace.production import read_lifecycle_receipt
@@ -806,20 +866,30 @@ async def _put_near_tee(body, persisted):
             if prior_slot is not None:
                 slots[name] = prior_slot
             continue
+        prior_slot = (prior.slots or {}).get(name) if prior is not None else None
         slot_input = getattr(incoming.slots, name)
         if slot_input is None:
+            if prior_slot is not None and prior_slot.allow_outdated_tcb:
+                _require_operator_for_outdated_tcb_toggle(request)
             slots[name] = None
             continue
         if slot_input.model_id not in NEAR_TEE_SLOT_ALLOWLISTS[name]:
             raise HTTPException(status_code=422, detail="near_tee_model_not_allowlisted")
         if name != "vision" and slot_input.screenshot_plaintext_egress_acknowledged:
             raise HTTPException(status_code=422, detail="near_tee_screenshot_consent_vision_only")
+        if slot_input.allow_outdated_tcb and name != "text":
+            raise HTTPException(status_code=422, detail="near_tee_allow_outdated_tcb_text_slot_only")
+        prior_allow_outdated = bool(prior_slot.allow_outdated_tcb) if prior_slot is not None else False
+        if (
+            slot_input.allow_outdated_tcb != prior_allow_outdated
+            or ("allow_outdated_tcb" in slot_input.model_fields_set and slot_input.allow_outdated_tcb)
+        ):
+            _require_operator_for_outdated_tcb_toggle(request)
         fields = slot_input.model_dump(exclude={"plaintext_provider_egress_acknowledged",
             "screenshot_plaintext_egress_acknowledged", "request_cost_bound_microusd"})
         # A sent amount is dropped (#1284). The stored slot's legacy amount is
         # carried while its model is unchanged, so its profile contract (and
         # the proofs and consent bound to it) stay exactly as they were.
-        prior_slot = (prior.slots or {}).get(name) if prior is not None else None
         legacy = (prior_slot.request_cost_bound_microusd
             if prior_slot is not None and prior_slot.model_id == slot_input.model_id else None)
         slots[name] = NearTeeSlot(**fields, request_cost_bound_microusd=legacy)
@@ -890,32 +960,38 @@ async def _put_near_tee(body, persisted):
     mutated = False
     root = Path(settings.workspace_dir).resolve()
     try:
-        with maintenance_accounting_lock(root) as workspace:
-            write_model_fabric_configuration(replace(target, egress_revision=revision + 1, egress_revoked=True),
-                expected_revision=revision, publication_workspace=workspace)
-            try:
-                if raw_key.strip():
-                    mutated = True
-                    await vault_repository.store(NEAR_TEE_VAULT_KEY, raw_key,
-                        description="Seraph NEAR TEE key (write-only settings input)")
-                await _ensure_spend_ledger(durable_job_repository, workspace)
-                write_model_fabric_configuration(target, expected_revision=revision + 1, publication_workspace=workspace)
-            except Exception:
-                if mutated:
-                    path = root / "model-fabric-settings.json"
-                    actual = json.loads(path.read_text()) if path.is_file() else None
-                    witness = read_lifecycle_receipt(workspace) or {}
-                    active = isinstance(actual, dict) and configuration_digest(actual) == configuration_digest(_configuration_payload(target)) and policy_continuity(workspace, actual)[0]
-                    if not active and isinstance(actual, dict) and actual.get("egress_revoked") is True and witness.get("provider_policy", {}).get("state") == "revoked":
-                        if previous_key is None:
-                            await vault_repository.delete(NEAR_TEE_VAULT_KEY)
-                        else:
-                            await vault_repository.store(NEAR_TEE_VAULT_KEY, previous_key)
-                raise
-    except PolicyRevisionConflict as exc:
-        raise HTTPException(status_code=409, detail="provider_policy_revision_changed") from exc
-    except (RuntimeError, OSError, ValueError) as exc:
-        raise HTTPException(status_code=503, detail="provider_policy_publication_unavailable") from exc
+        try:
+            with maintenance_accounting_lock(root) as workspace:
+                write_model_fabric_configuration(replace(target, egress_revision=revision + 1, egress_revoked=True),
+                    expected_revision=revision, publication_workspace=workspace)
+                try:
+                    if raw_key.strip():
+                        mutated = True
+                        await vault_repository.store(NEAR_TEE_VAULT_KEY, raw_key,
+                            description="Seraph NEAR TEE key (write-only settings input)")
+                    await _ensure_spend_ledger(durable_job_repository, workspace)
+                    write_model_fabric_configuration(target, expected_revision=revision + 1, publication_workspace=workspace)
+                except Exception:
+                    if mutated:
+                        path = root / "model-fabric-settings.json"
+                        actual = json.loads(path.read_text()) if path.is_file() else None
+                        witness = read_lifecycle_receipt(workspace) or {}
+                        active = isinstance(actual, dict) and configuration_digest(actual) == configuration_digest(_configuration_payload(target)) and policy_continuity(workspace, actual)[0]
+                        if not active and isinstance(actual, dict) and actual.get("egress_revoked") is True and witness.get("provider_policy", {}).get("state") == "revoked":
+                            if previous_key is None:
+                                await vault_repository.delete(NEAR_TEE_VAULT_KEY)
+                            else:
+                                await vault_repository.store(NEAR_TEE_VAULT_KEY, previous_key)
+                    raise
+        except PolicyRevisionConflict as exc:
+            raise HTTPException(status_code=409, detail="provider_policy_revision_changed") from exc
+        except (RuntimeError, OSError, ValueError) as exc:
+            raise HTTPException(status_code=503, detail="provider_policy_publication_unavailable") from exc
+    finally:
+        # Always invalidate cached route attestation bindings on any two-step
+        # NEAR TEE publication attempt so a partial write or CAS conflict never
+        # leaves stale/revoked or toggled bindings in memory.
+        invalidate_near_attestation_cache()
     return await model_fabric_settings_payload()
 
 
@@ -1327,7 +1403,7 @@ async def _put_model_fabric_settings_locked(body: ModelFabricConfigurationReques
         if body.near_text is not None:
             return await _put_near_text(body, persisted)
         if body.near_tee is not None:
-            return await _put_near_tee(body, persisted)
+            return await _put_near_tee(body, persisted, request)
         if body.own_server is not None:
             return await _put_own_server(body, persisted)
         if openrouter_retired() and (setup_input is not None or any(
@@ -1879,7 +1955,8 @@ async def _near_tee_setup_status(configured, accounting):
     from src.model_fabric.near_tee_embeddings import NEAR_TEE_EMBEDDING_CHECK_CAPABILITIES
     base = {"schema_version": "seraph.near.tee.setup.v1", "api_base": "https://cloud-api.near.ai/v1",
         "allowlist": allowlists, "implemented_slots": list(NEAR_TEE_IMPLEMENTED_SLOTS),
-        "tee_verified": False, "e2ee": False, "disclosure": disclosure,
+        "tee_verified": False, "tcb_status": TcbVerificationStatus.UNVERIFIED.value,
+        "amber_disclosure": None, "e2ee": False, "disclosure": disclosure,
         "screenshot_disclosure": _NEAR_TEE_SCREENSHOT_DISCLOSURE,
         "vision_max_timeout_seconds": _vision_max_timeout_seconds(),
         "check_capabilities": {**{slot: sorted(items) for slot, items in NEAR_TEE_SLOT_CHECK_CAPABILITIES.items()},
@@ -1998,8 +2075,22 @@ async def _near_tee_setup_status(configured, accounting):
                     continue
                 chat_capabilities[capability] = ("ready" if proof is not None and proof_is_fresh(proof)
                     else f"proof_missing:{capability}")
+        attestation_binding = latest_near_attestation_status_for_slot(
+            name,
+            profile_hash=profile.contract_hash,
+            model=slot.model_id,
+            allow_outdated_tcb=slot.allow_outdated_tcb,
+        )
+        attestation_projection = project_near_attestation_status(
+            attestation_binding.recipient if attestation_binding is not None else None,
+            allow_outdated_tcb=slot.allow_outdated_tcb,
+        )
         slots[name] = {**{key: value for key, value in slot.__dict__.items() if key not in _LEGACY_AMOUNT_KEYS},
             "profile_id": profile.id, "profile_hash": profile.contract_hash,
+            "allow_outdated_tcb": attestation_projection["allow_outdated_tcb"],
+            "tcb_status": attestation_projection["tcb_status"],
+            "tee_verified": attestation_projection["tee_verified"],
+            "amber_disclosure": attestation_projection["amber_disclosure"],
             "chat_capabilities": chat_capabilities,
             # "catalog" (vision only), "capability_proof" or None (#1167).
             "structured_output_basis": structured_basis,
@@ -2037,7 +2128,33 @@ async def _near_tee_setup_status(configured, accounting):
             and slot_provider(configured, "embedding") != OWN_SERVER_PROVIDER_KIND else None)
     except Exception:
         embedding_index = {"recall_mode": "lexical", "slot_reason_code": "near_tee_embedding_index_unavailable"}
+    present_slots = [item for item in slots.values() if item is not None]
+    enabled_slots = [item for item in present_slots if item.get("enabled") is True]
+    any_outdated = any(
+        item.get("tcb_status") == TcbVerificationStatus.OUT_OF_DATE.value
+        for item in enabled_slots
+    )
+    verified_slots = [
+        item
+        for item in enabled_slots
+        if item.get("tcb_status") == TcbVerificationStatus.UP_TO_DATE.value
+        and item.get("tee_verified") is True
+    ]
+    if any_outdated:
+        overall_tcb_status = TcbVerificationStatus.OUT_OF_DATE.value
+        overall_tee_verified = False
+        overall_amber_disclosure: str | None = OUTDATED_TCB_AMBER_DISCLOSURE
+    elif enabled_slots and len(verified_slots) == len(enabled_slots):
+        overall_tcb_status = TcbVerificationStatus.UP_TO_DATE.value
+        overall_tee_verified = True
+        overall_amber_disclosure = None
+    else:
+        overall_tcb_status = TcbVerificationStatus.UNVERIFIED.value
+        overall_tee_verified = False
+        overall_amber_disclosure = None
     return {**base, "configured": True, "status": status, "embedding_index": embedding_index,
+        "tcb_status": overall_tcb_status, "tee_verified": overall_tee_verified,
+        "amber_disclosure": overall_amber_disclosure,
         "reason_code": next((item["reason_code"] for item in slots.values() if item and item["reason_code"]), None),
         "key_present": key_present, "credential_fingerprint": setup.credential_fingerprint, "slots": slots}
 
@@ -2829,12 +2946,32 @@ def _active_profile_readiness(
                 "profile_ineligible:" + str(profile.get("model_fabric_exclusion_reason") or "unknown")
             )
         deduped_reasons = list(dict.fromkeys(route_reasons))
-        return {
+        result: dict[str, object] = {
             "status": "ready" if not deduped_reasons else "blocked",
             "profile_id": route_profile_id,
             "provider": provider,
             "reasons": deduped_reasons,
         }
+        if provider == "near_tee":
+            resolved_cfg = read_model_fabric_configuration() if configured is None else configured
+            text_slot = near_tee_slot(resolved_cfg, "text")
+            if text_slot is not None:
+                text_profile = near_tee_profile_for_slot("text", text_slot)
+                binding = latest_near_attestation_status_for_slot(
+                    "text",
+                    profile_hash=text_profile.contract_hash,
+                    model=text_slot.model_id,
+                    allow_outdated_tcb=text_slot.allow_outdated_tcb,
+                )
+                att = project_near_attestation_status(
+                    binding.recipient if binding is not None else None,
+                    allow_outdated_tcb=text_slot.allow_outdated_tcb,
+                )
+                result["tcb_status"] = att["tcb_status"]
+                result["tee_verified"] = att["tee_verified"]
+                result["amber_disclosure"] = att["amber_disclosure"]
+                result["allow_outdated_tcb"] = att["allow_outdated_tcb"]
+        return result
     # No current slot serves chat: the stored route is the retired OpenRouter
     # profile or nothing. Report it truthfully with the stable reasons.
     profile_id = str(active_profile or "").strip()

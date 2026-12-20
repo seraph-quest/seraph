@@ -129,6 +129,7 @@ async def stream_near_events(
     error: Callable[[str], Exception],
     prefix: str,
     on_open: Callable[[Any], None],
+    wire_sink: bytearray | None = None,
 ):
     """Bounded server-sent-events read from the pinned base (ADR-035 streaming).
 
@@ -173,7 +174,9 @@ async def stream_near_events(
         if response.headers.get("content-type", "").split(";")[0].strip().lower() != "text/event-stream":
             raise error(prefix + "_stream_content_type_invalid")
         iterator = response.aiter_raw()
-        total = 0
+        total = len(wire_sink) if wire_sink is not None else 0
+        if total > cap:
+            raise error(prefix + "_response_too_large")
         buffer = bytearray()
         data_lines: list[bytes] = []
         while True:
@@ -189,6 +192,8 @@ async def stream_near_events(
             total += len(chunk)
             if total > cap:
                 raise error(prefix + "_response_too_large")
+            if wire_sink is not None:
+                wire_sink.extend(chunk)
             buffer.extend(chunk)
             while (index := buffer.find(b"\n")) >= 0:
                 line = bytes(buffer[:index]).rstrip(b"\r")

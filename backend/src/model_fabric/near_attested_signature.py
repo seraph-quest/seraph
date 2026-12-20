@@ -9,7 +9,11 @@ import re
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
-from .near_attestation_policy import AttestedNearRecipient, NearAttestationDenied
+from .near_attestation_policy import (
+    AttestedNearRecipient,
+    NearAttestationDenied,
+    invalidate_near_attestation_cache,
+)
 from .near_client import strict_json_object
 
 
@@ -18,12 +22,19 @@ _SIGNATURE_HEX = re.compile(r"(?:0x)?[0-9a-fA-F]{128}")
 _RECEIPT_BYTE_LIMIT = 8192
 
 
+def build_near_signature_message(model: str, wire_request: bytes, wire_response: bytes) -> str:
+    """Canonical NEAR detached receipt message binding model and exact wire bytes."""
+    return f"{model}:{sha256(wire_request).hexdigest()}:{sha256(wire_response).hexdigest()}"
+
+
 def verify_near_completion_signature(
     *,
     receipt: bytes,
     wire_request: bytes,
     wire_response: bytes,
     recipient: AttestedNearRecipient,
+    slot_name: str | None = None,
+    model: str | None = None,
 ) -> None:
     """Require the selected Ed25519 model's receipt for both original wire bodies.
 
@@ -45,8 +56,9 @@ def verify_near_completion_signature(
         or _SIGNER_HEX.fullmatch(key) is None
         or not compare_digest(bytes.fromhex(key.removeprefix("0x")), recipient.model_key)
     ):
+        invalidate_near_attestation_cache(slot_name=slot_name, model=model)
         raise NearAttestationDenied("near_attestation_signature_signer_mismatch")
-    expected = f"{recipient.model}:{sha256(wire_request).hexdigest()}:{sha256(wire_response).hexdigest()}"
+    expected = build_near_signature_message(recipient.model, wire_request, wire_response)
     if fields.get("text") != expected:
         raise NearAttestationDenied("near_attestation_signature_body_mismatch")
     signature = fields.get("signature")

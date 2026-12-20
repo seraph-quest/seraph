@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 import hashlib
 import json
 from decimal import Decimal
@@ -2988,6 +2988,7 @@ def _near_tee_completion_sync(
     fallback to another slot, model or provider exists.
     """
     from src.model_fabric.accounting import bind_precontact_guard
+    from src.model_fabric.near_attestation_policy import StreamVerificationState
     from src.model_fabric.near_tee import (
         NearTeeDenied, NearTeeError, near_tee_precontact_reason, near_tee_transport, prepare_near_tee_call,
     )
@@ -3036,8 +3037,15 @@ def _near_tee_completion_sync(
             _finalize_route_receipt_sync(receipt_session, outcome="failed", request_id=request_id,
                 degradation_codes=("near_tee_transport_failed",))
         raise
-    if outcome.failure_code is not None or (outcome.text is None and outcome.message is None):
-        code = outcome.failure_code or "near_tee_empty_output"
+    receipt_failed = outcome.verification_state is StreamVerificationState.RECEIPT_FAILED
+    if (
+        outcome.failure_code is not None
+        or receipt_failed
+        or (outcome.text is None and outcome.message is None)
+    ):
+        code = outcome.failure_code or (
+            "near_tee_receipt_verification_failed" if receipt_failed else "near_tee_empty_output"
+        )
         receipt_session.attempt_finished(outcome="failed", error_code=code, decision=call.decision,
             degradation_code="near_tee_output_not_adopted")
         _finalize_route_receipt_sync(receipt_session, outcome="failed", request_id=request_id,
@@ -3047,10 +3055,22 @@ def _near_tee_completion_sync(
     receipt_session.attempt_finished(outcome="succeeded", error_code=None, decision=call.decision)
     _finalize_route_receipt_sync(receipt_session, outcome="succeeded", request_id=request_id)
     if _can_log_request(request_id):
+        success_details: dict[str, Any] = {
+            "runtime_path": runtime_path,
+            "runtime_profile": call.decision.selected.profile.id,
+            "primary_model": str(call.body["model"]),
+            "used_fallback": False,
+            "provider": "near_tee",
+            "tcb_status": outcome.tcb_status.value,
+            "tee_verified": bool(outcome.tee_verified),
+        }
+        if outcome.amber_disclosure is not None:
+            success_details["amber_disclosure"] = outcome.amber_disclosure
+        if outcome.verification_state is not None:
+            success_details["verification_state"] = outcome.verification_state.value
         _log_llm_runtime_event_sync(event_type="llm_primary_success",
             summary=f"NEAR TEE completion succeeded via {call.body['model']}",
-            details={"runtime_path": runtime_path, "runtime_profile": call.decision.selected.profile.id,
-                "primary_model": str(call.body["model"]), "used_fallback": False, "provider": "near_tee"},
+            details=success_details,
             request_id=request_id)
     if agent:
         payload = dict(outcome.message or {"role": "assistant", "content": outcome.text})
@@ -3089,29 +3109,42 @@ async def _near_tee_stream(
     request_context: Any,
     request_id: str | None,
     runtime_path: str,
+    on_verification_event: Callable[[Any], None] | None = None,
+    attested_recipient: Any | None = None,
+    read_receipt: Callable[[str], Any] | None = None,
+    e2ee_v4: bool = False,
 ):
-    """ADR-035 NEAR TEE text-slot streaming through the one shared broker.
+    """ADR-035 / ADR-042 D4 NEAR TEE text-slot streaming through the one shared broker.
 
     The same precontact gates as the non-streaming slot run before admission
-    (a denial is durable and never contacted). The stream runs inside the
-    admitted lease with its accounting reservation; it is ended no later
-    than the billing reserve before the original deadline and NEAR billing
-    is read back in that lease. Deltas already yielded are never retracted.
-    A known-cost failure settles the charge and releases the lease, then
-    fails the operation; a missing cost is an Unknown liability that keeps
-    the lease blocked. Caller cancellation follows the existing streaming
-    semantics (an uncertain provider outcome). No fallback exists.
+    (a denial is durable and never contacted). When an attested recipient is
+    provided, plaintext SSE deltas emit immediately tagged
+    ``StreamVerificationState.UNVERIFIED_STREAM`` (excluded from TTS, caches,
+    follow-up context, and tool execution) and terminal Ed25519 receipt
+    verification promotes to ``RECEIPT_VERIFIED`` or retracts via
+    ``RECEIPT_FAILED`` (``retract_stream=True``). E2EE v4 streaming fails
+    closed before admission with ``e2ee_v4_streaming_unsupported``.
     """
     from src.model_fabric import persist_denied_route
     from src.model_fabric.accounting import bind_precontact_guard
     from src.model_fabric.execution import _persist_bound_admission_receipt
     from src.model_fabric.hooks import RouteReceiptSession
+    from src.model_fabric.near_attestation_policy import NearAttestationDenied, StreamVerificationState
     from src.model_fabric.near_tee import (
-        NearTeeDenied, NearTeeError, NearTeeStreamState, near_tee_precontact_reason, near_tee_stream_transport,
+        AttestedStreamEvent,
+        NearTeeDenied,
+        NearTeeError,
+        NearTeeStreamState,
+        assert_near_attested_stream_call_allowed,
+        assert_near_streaming_mode_supported,
+        near_tee_attested_plaintext_stream_transport,
+        near_tee_precontact_reason,
+        near_tee_stream_transport,
         prepare_near_tee_call,
     )
 
     assert_runtime_not_revoked()
+    assert_near_streaming_mode_supported(e2ee_v4=e2ee_v4)
     try:
         call = await prepare_near_tee_call(context=request_context, messages=messages, temperature=temperature,
             max_tokens=max_tokens, stream=True)
@@ -3123,6 +3156,11 @@ async def _near_tee_stream(
                 details={"runtime_path": runtime_path, "provider": "near_tee", "reason": denied.code},
                 request_id=request_id)
         raise
+    if attested_recipient is not None:
+        # Enforce model binding and OutOfDate TCB sensitive-route/payload gate
+        # BEFORE accounting reservation or broker contact so denied calls record
+        # zero provider contact and never block the serial lease.
+        assert_near_attested_stream_call_allowed(call, recipient=attested_recipient)
     session = RouteReceiptSession(context=call.context)
     profile_id = call.decision.selected.profile.id
     request = GpuAdmissionRequest.from_inference_context(
@@ -3141,7 +3179,27 @@ async def _near_tee_stream(
         session.attempt_started(call.decision, capability_proof_hashes=call.proof_hashes)
         started = True
         _note_provider_contact()
+        if attested_recipient is not None:
+            async for event in near_tee_attested_plaintext_stream_transport(
+                call,
+                state,
+                recipient=attested_recipient,
+                read_receipt=read_receipt,
+                e2ee_v4=e2ee_v4,
+            ):
+                if on_verification_event is not None:
+                    on_verification_event(event)
+                if not event.is_terminal and event.delta:
+                    yield event.delta
+            return
         async for delta in near_tee_stream_transport(call, state):
+            if on_verification_event is not None:
+                on_verification_event(
+                    AttestedStreamEvent(
+                        verification_state=StreamVerificationState.UNVERIFIED_STREAM,
+                        delta=delta,
+                    )
+                )
             yield delta
 
     error_receipt = None
@@ -3182,10 +3240,27 @@ async def _near_tee_stream(
             raise asyncio.CancelledError() from error
         error_receipt = getattr(error, "receipt", None)
         if started:
-            code = getattr(error, "code", None) if isinstance(error, NearTeeError) else "transport_failed"
-            session.attempt_finished(outcome="failed", error_code=code or "transport_failed",
-                decision=call.decision, degradation_code="transport_failed")
-            await session.finalize(outcome="failed", degradation_codes=("near_tee_transport_failed",))
+            if attested_recipient is not None and (
+                state.retract_stream
+                or state.verification_state is StreamVerificationState.RECEIPT_FAILED
+            ):
+                code = (
+                    state.failure_code
+                    or (getattr(error, "code", None) if isinstance(error, (NearTeeError, NearAttestationDenied)) else None)
+                    or "near_tee_receipt_verification_failed"
+                )
+                session.attempt_finished(
+                    outcome="failed",
+                    error_code=code,
+                    decision=call.decision,
+                    degradation_code="near_tee_output_not_adopted",
+                )
+                await session.finalize(outcome="failed", degradation_codes=(code,))
+            else:
+                code = getattr(error, "code", None) if isinstance(error, (NearTeeError, NearAttestationDenied)) else "transport_failed"
+                session.attempt_finished(outcome="failed", error_code=code or "transport_failed",
+                    decision=call.decision, degradation_code="transport_failed")
+                await session.finalize(outcome="failed", degradation_codes=("near_tee_transport_failed",))
         elif isinstance(error, Exception):
             await session.finalize_denied(decision=call.decision,
                 reason_codes=("gpu_admission_rejected", f"gpu_admission_{getattr(error, 'code', 'failed')}"),
@@ -3193,21 +3268,39 @@ async def _near_tee_stream(
         raise
     finally:
         await _persist_bound_admission_receipt(request.operation_id, receipt=error_receipt, readback=True)
-    if state.failure_code is not None:
-        session.attempt_finished(outcome="failed", error_code=state.failure_code, decision=call.decision,
+    if (
+        state.failure_code is not None
+        or state.retract_stream
+        or state.verification_state is StreamVerificationState.RECEIPT_FAILED
+    ):
+        failure_code = state.failure_code or "near_tee_receipt_verification_failed"
+        session.attempt_finished(outcome="failed", error_code=failure_code, decision=call.decision,
             degradation_code="near_tee_output_not_adopted")
-        await session.finalize(outcome="failed", degradation_codes=(state.failure_code,))
-        # Contact happened and its cost was settled; already-delivered
-        # deltas stand, but the answer is not adopted as complete.
-        raise NearTeeError(state.failure_code)
+        await session.finalize(outcome="failed", degradation_codes=(failure_code,))
+        # Contact happened and its cost was settled; unverified/failed stream
+        # is never adopted as a completed answer.
+        if attested_recipient is not None:
+            raise NearAttestationDenied(failure_code)
+        raise NearTeeError(failure_code)
     session.attempt_finished(outcome="succeeded", error_code=None, decision=call.decision)
     await session.finalize(outcome="succeeded")
     if _can_log_request(request_id):
+        stream_details: dict[str, Any] = {
+            "runtime_path": runtime_path,
+            "runtime_profile": profile_id,
+            "primary_model": str(call.body["model"]),
+            "used_fallback": False,
+            "provider": "near_tee",
+            "streaming": True,
+            "verification_state": state.verification_state.value,
+            "tcb_status": state.tcb_status.value,
+            "tee_verified": bool(state.tee_verified),
+        }
+        if state.amber_disclosure is not None:
+            stream_details["amber_disclosure"] = state.amber_disclosure
         await _log_llm_runtime_event(event_type="llm_primary_success",
             summary=f"NEAR TEE stream succeeded via {call.body['model']}",
-            details={"runtime_path": runtime_path, "runtime_profile": profile_id,
-                "primary_model": str(call.body["model"]), "used_fallback": False, "provider": "near_tee",
-                "streaming": True},
+            details=stream_details,
             request_id=request_id)
 
 
@@ -5202,16 +5295,26 @@ async def stream_completion_with_fallback(
     runtime_path: str,
     request_context: Any,
     request_id: str | None = None,
+    *,
+    on_verification_event: Callable[[Any], None] | None = None,
+    attested_recipient: Any | None = None,
+    read_receipt: Callable[[str], Any] | None = None,
+    e2ee_v4: bool = False,
 ):
     """Yield governed inference deltas without reconstructing caller authority."""
     from src.model_fabric import RouteReceiptSession, candidate_from_profile, execute_streaming
+    from src.model_fabric.near_attestation_policy import NearAttestationDenied
+    from src.model_fabric.near_tee import assert_near_streaming_mode_supported
     from src.model_fabric.repository import ModelFabricRepository
 
+    assert_near_streaming_mode_supported(e2ee_v4=e2ee_v4)
     if request_context is None:
         raise ProviderProfileConfigurationError("governed streaming requires explicit request context")
     if request_id is not None and request_id != request_context.request_id:
         raise ProviderProfileConfigurationError("request id does not match inference context")
     if _own_server_context(request_context):
+        if attested_recipient is not None:
+            raise NearAttestationDenied("near_attestation_route_mismatch")
         # ADR-040: the operator's own server streams through the same broker.
         from contextlib import aclosing
 
@@ -5222,17 +5325,30 @@ async def stream_completion_with_fallback(
                 yield delta
         return
     if _near_tee_context(request_context):
-        # ADR-035 PR3c: the NEAR TEE text slot streams through the same broker.
+        # ADR-035 PR3c / ADR-042 D4: the NEAR TEE text slot streams through the same broker.
         from contextlib import aclosing
 
         # aclosing: a consumer that stops early closes the NEAR stream in this
         # task, so its billing readback runs before the lease is released.
-        async with aclosing(_near_tee_stream(messages=messages, temperature=float(temperature),
-                max_tokens=int(max_tokens), request_context=request_context, request_id=request_id,
-                runtime_path=runtime_path)) as stream:
+        async with aclosing(
+            _near_tee_stream(
+                messages=messages,
+                temperature=float(temperature),
+                max_tokens=int(max_tokens),
+                request_context=request_context,
+                request_id=request_id,
+                runtime_path=runtime_path,
+                on_verification_event=on_verification_event,
+                attested_recipient=attested_recipient,
+                read_receipt=read_receipt,
+                e2ee_v4=e2ee_v4,
+            )
+        ) as stream:
             async for delta in stream:
                 yield delta
         return
+    if attested_recipient is not None:
+        raise NearAttestationDenied("near_attestation_route_mismatch")
     # #1184/#1195: a bound consented request never streams to another target.
     _refuse_bound_near_tee_egress()
 
@@ -5327,6 +5443,156 @@ async def stream_completion_with_fallback(
         hooks=hooks,
     ):
         yield delta
+
+
+@dataclass(frozen=True)
+class VerifiedStreamResult:
+    """Typed consumer outcome for an ADR-042 D4 attested plaintext SSE stream.
+
+    Incremental ``UNVERIFIED_STREAM`` deltas are strictly excluded from TTS,
+    caches, follow-up turn context assembly, and tool release. Only terminal
+    ``RECEIPT_VERIFIED`` results unlock durable adoption and downstream outputs.
+    """
+
+    verification_state: Any
+    retract_stream: bool
+    durable_output_adopted: bool
+    tcb_status: Any
+    tee_verified: bool
+    amber_disclosure: str | None = None
+    reason_code: str | None = None
+    completion_id: str | None = None
+    emitted_events: tuple[Any, ...] = ()
+    verified_text: str | None = field(default=None, repr=False)
+    tool_calls: tuple[dict[str, object], ...] = field(default=(), repr=False)
+
+    @property
+    def tts_output(self) -> str | None:
+        return self.verified_text if self.durable_output_adopted and not self.retract_stream else None
+
+    @property
+    def cache_output(self) -> str | None:
+        return self.verified_text if self.durable_output_adopted and not self.retract_stream else None
+
+    @property
+    def followup_context_output(self) -> str | None:
+        return self.verified_text if self.durable_output_adopted and not self.retract_stream else None
+
+    @property
+    def released_tool_calls(self) -> tuple[dict[str, object], ...]:
+        return self.tool_calls if self.durable_output_adopted and not self.retract_stream else ()
+
+
+async def consume_attested_stream(
+    *,
+    messages: list[dict[str, Any]],
+    temperature: float,
+    max_tokens: int,
+    runtime_path: str,
+    request_context: Any,
+    attested_recipient: Any,
+    request_id: str | None = None,
+    on_delta: Callable[[Any], None] | None = None,
+    on_verification_event: Callable[[Any], None] | None = None,
+    read_receipt: Callable[[str], Any] | None = None,
+    e2ee_v4: bool = False,
+) -> VerifiedStreamResult:
+    """Consume ``stream_completion_with_fallback`` under strict D4 retraction & adoption gating."""
+    from contextlib import aclosing
+    from src.model_fabric.near_attestation_policy import (
+        NearAttestationDenied,
+        StreamVerificationState,
+        TcbVerificationStatus,
+    )
+    from src.model_fabric.near_tee import AttestedStreamEvent, NearTeeError
+
+    events: list[AttestedStreamEvent] = []
+
+    def _handle_event(event: Any) -> None:
+        if isinstance(event, AttestedStreamEvent):
+            events.append(event)
+            if not event.is_terminal and on_delta is not None:
+                on_delta(event)
+        if on_verification_event is not None:
+            on_verification_event(event)
+
+    stream_error: BaseException | None = None
+    try:
+        async with aclosing(
+            stream_completion_with_fallback(
+                messages=messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                runtime_path=runtime_path,
+                request_context=request_context,
+                request_id=request_id,
+                on_verification_event=_handle_event,
+                attested_recipient=attested_recipient,
+                read_receipt=read_receipt,
+                e2ee_v4=e2ee_v4,
+            )
+        ) as stream:
+            async for _delta in stream:
+                pass
+    except (NearAttestationDenied, NearTeeError, GpuAdmissionError) as exc:
+        stream_error = exc
+
+    terminal = next((ev for ev in reversed(events) if ev.is_terminal), None)
+    if (
+        stream_error is None
+        and terminal is not None
+        and terminal.verification_state is StreamVerificationState.RECEIPT_VERIFIED
+        and terminal.durable_output_adopted is True
+        and terminal.retract_stream is False
+    ):
+        return VerifiedStreamResult(
+            verification_state=StreamVerificationState.RECEIPT_VERIFIED,
+            retract_stream=False,
+            durable_output_adopted=True,
+            tcb_status=terminal.tcb_status,
+            tee_verified=terminal.tee_verified,
+            amber_disclosure=terminal.amber_disclosure,
+            reason_code=None,
+            completion_id=terminal.completion_id,
+            emitted_events=tuple(events),
+            verified_text=terminal.verified_text,
+            tool_calls=terminal.tool_calls,
+        )
+
+    if not events and stream_error is not None:
+        raise stream_error
+
+    cause = getattr(stream_error, "__cause__", None)
+    reason = (
+        (terminal.reason_code if terminal is not None else None)
+        or getattr(stream_error, "code", None)
+        or getattr(cause, "code", None)
+        or "near_tee_receipt_verification_failed"
+    )
+    tcb_status = (
+        terminal.tcb_status
+        if terminal is not None
+        else getattr(attested_recipient, "tcb_status", TcbVerificationStatus.UNVERIFIED)
+    )
+    amber_disclosure = (
+        terminal.amber_disclosure
+        if terminal is not None
+        else getattr(attested_recipient, "amber_disclosure", None)
+    )
+    completion_id = terminal.completion_id if terminal is not None else None
+    return VerifiedStreamResult(
+        verification_state=StreamVerificationState.RECEIPT_FAILED,
+        retract_stream=True,
+        durable_output_adopted=False,
+        tcb_status=tcb_status,
+        tee_verified=False,
+        amber_disclosure=amber_disclosure,
+        reason_code=reason,
+        completion_id=completion_id,
+        emitted_events=tuple(events),
+        verified_text=None,
+        tool_calls=(),
+    )
 
 
 def _is_managed_agent(value: Any) -> bool:

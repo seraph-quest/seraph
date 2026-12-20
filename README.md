@@ -50,9 +50,9 @@ Inbox, follow progress on the Work board, and help Seraph learn what helps you.
 
 Available workflows depend on permissions, configuration, and host support.
 See [Development Status](docs/implementation/STATUS.md) for exact limits and
-[v2026.12.2 release notes](docs/implementation/29-release-2026-12-09.md) for the
-managed Node start, the native host install, sandboxed agent commands and
-upgrade notes.
+[v2026.12.3 release notes](docs/implementation/30-release-2026-12-20.md) for the
+companion-first cockpit, native Python+Rust composition, Release 2 & 3 capabilities,
+and upgrade notes.
 
 ## Quick Start
 

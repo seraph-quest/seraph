@@ -18,6 +18,7 @@ import {
   VillageActivityKind,
   VillageCanvasVariant,
   VillageTimeOfDay,
+  VillageZoomMode,
   type PixelRenderSurface,
   type VillageAgentState,
   type VillageLandmark,
@@ -34,6 +35,7 @@ export interface SeraphVillageCanvasProps {
   activityKind?: VillageActivityKind;
   timeOfDayOverride?: VillageTimeOfDay;
   variant?: VillageCanvasVariant;
+  zoomMode?: VillageZoomMode;
   showCaption?: boolean;
   onCaptionChange?: (caption: string) => void;
   interactive?: boolean;
@@ -124,6 +126,7 @@ export function SeraphVillageCanvas({
   activityKind = VillageActivityKind.None,
   timeOfDayOverride,
   variant = VillageCanvasVariant.Fullscreen,
+  zoomMode = VillageZoomMode.Wide,
   showCaption = true,
   onCaptionChange,
   interactive = true,
@@ -364,12 +367,13 @@ export function SeraphVillageCanvas({
       data-testid="seraph-village-world"
       data-time-of-day={timeOfDay}
       data-variant={variant}
+      data-zoom-mode={zoomMode}
       style={{ backgroundColor: palette.leafDark }}
     >
       <div className="px-world-backdrop">
         <div
           ref={stageBoxRef}
-          className={`px-world-stage-box${allowClickToStroll && interactive ? " px-world-stage-box--strollable" : ""}`}
+          className={`px-world-stage-box px-world-stage-box--${zoomMode}${allowClickToStroll && interactive ? " px-world-stage-box--strollable" : ""}`}
           style={stageStyle}
           onClick={handleStageClick}
         >

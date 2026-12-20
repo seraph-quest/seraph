@@ -1,5 +1,5 @@
 import { CompanionState } from "../types";
-import { getLandmarkById, isTileWalkable, VILLAGE_LANDMARKS } from "./map";
+import { getLandmarkById, isTileWalkable, VILLAGE_FX_ANCHORS, VILLAGE_LANDMARKS } from "./map";
 import { drawEmoteSprite, drawSeraphSprite } from "./sprites";
 import {
   VILLAGE_HEIGHT,
@@ -54,42 +54,40 @@ function drawMoodWash(ctx: PixelRenderSurface, timeOfDay: VillageTimeOfDay): voi
   }
 }
 
-/** Crisp animated fountain spray droplets & basin shimmer locked to Fantasy D fountain (col 7..8, row 4..5). */
+/** Crisp animated fountain spray droplets & basin shimmer anchored to VILLAGE_FX_ANCHORS. */
 function drawFountainEffects(
   ctx: PixelRenderSurface,
   tick: number,
   p: VillagePalette,
   companionState: CompanionState,
 ): void {
+  const { cx, cy } = VILLAGE_FX_ANCHORS.fountain;
   const phase = tick % 4;
-  // Center spray crest (around x=128, y=68..74).
   if (phase === 0 || phase === 2) {
-    rect(ctx, 127, 67, 2, 2, p.waterFoam, 0.9);
-    rect(ctx, 123, 70, 1, 2, p.waterFoam, 0.85);
-    rect(ctx, 132, 70, 1, 2, p.waterFoam, 0.85);
-    rect(ctx, 125, 74, 2, 1, p.waterFoam, 0.8);
-    rect(ctx, 130, 74, 2, 1, p.waterFoam, 0.8);
+    rect(ctx, cx - 1, cy - 6, 2, 2, p.waterFoam, 0.9);
+    rect(ctx, cx - 5, cy - 3, 1, 2, p.waterFoam, 0.85);
+    rect(ctx, cx + 4, cy - 3, 1, 2, p.waterFoam, 0.85);
+    rect(ctx, cx - 3, cy + 1, 2, 1, p.waterFoam, 0.8);
+    rect(ctx, cx + 2, cy + 1, 2, 1, p.waterFoam, 0.8);
   } else {
-    rect(ctx, 127, 66, 2, 2, p.waterFoam, 0.95);
-    rect(ctx, 122, 72, 1, 2, p.waterFoam, 0.85);
-    rect(ctx, 133, 72, 1, 2, p.waterFoam, 0.85);
-    rect(ctx, 126, 76, 3, 1, p.waterFoam, 0.75);
+    rect(ctx, cx - 1, cy - 7, 2, 2, p.waterFoam, 0.95);
+    rect(ctx, cx - 6, cy - 1, 1, 2, p.waterFoam, 0.85);
+    rect(ctx, cx + 5, cy - 1, 1, 2, p.waterFoam, 0.85);
+    rect(ctx, cx - 2, cy + 3, 3, 1, p.waterFoam, 0.75);
   }
-  // Basin glint ripples.
-  const gx = 120 + ((tick * 3) % 14);
-  const gy = 76 + (tick % 3) * 2;
+  const gx = cx - 8 + ((tick * 3) % 14);
+  const gy = cy + 3 + (tick % 3) * 2;
   rect(ctx, gx, gy, 3, 1, p.waterFoam, 0.8);
-  rect(ctx, 134 - ((tick * 2) % 13), 80 - (tick % 2) * 2, 2, 1, p.waterFoam, 0.75);
-  // Extra sparkle when Listening/Speaking.
+  rect(ctx, cx + 6 - ((tick * 2) % 13), cy + 7 - (tick % 2) * 2, 2, 1, p.waterFoam, 0.75);
   if (
     (companionState === CompanionState.Listening || companionState === CompanionState.Speaking)
     && phase % 2 === 0
   ) {
-    rect(ctx, 121 + (phase * 3), 79, 1, 1, p.accentGold, 0.75);
+    rect(ctx, cx - 7 + phase * 3, cy + 6, 1, 1, p.accentGold, 0.75);
   }
 }
 
-/** Crisp flickering campfire tips & rising embers locked to Fantasy D hearth (col 3..4, row 6..7). */
+/** Crisp flickering campfire tips & rising embers anchored to VILLAGE_FX_ANCHORS. */
 function drawCampfireEffects(
   ctx: PixelRenderSurface,
   tick: number,
@@ -97,36 +95,33 @@ function drawCampfireEffects(
   timeOfDay: VillageTimeOfDay,
 ): void {
   const f = tick % 6;
-  const baseX = 65;
-  const baseY = 104;
-  // Flickering warm pixel glow ring on Starlight/Dusk.
+  const { cx: baseX, cy: baseY } = VILLAGE_FX_ANCHORS.campfire;
   if (timeOfDay === VillageTimeOfDay.Starlight || timeOfDay === VillageTimeOfDay.Dusk) {
     rect(ctx, baseX - 9, baseY - 2, 18, 12, p.windowGlow, 0.1 + (f % 2) * 0.04);
   }
-  // Flickering upper flame pixels.
   const tipOffset = f % 3 === 0 ? -1 : f % 3 === 1 ? 0 : 1;
   rect(ctx, baseX - 1 + tipOffset, baseY - 8 - (f % 2), 2, 3, p.accentGold, 0.95);
   rect(ctx, baseX - 3, baseY - 4 - (f % 2), 2, 2, p.roofForgeHi, 0.85);
   rect(ctx, baseX + 2, baseY - 5 + (f % 2), 2, 2, p.roofForgeHi, 0.85);
-  // 4 rising ember sparks.
   for (let i = 0; i < 4; i += 1) {
     const progress = (tick + i * 5) % 18;
     const ex = baseX - 4 + ((i * 5 + Math.floor(progress / 3)) % 9);
     const ey = baseY - 5 - progress;
-    if (ey >= 84 && progress < 15) {
+    if (ey >= Math.max(1, baseY - 20) && progress < 15) {
       const color = i % 2 === 0 ? p.accentGold : p.roofForgeHi;
       rect(ctx, ex, ey, 1, 1, color, progress > 10 ? 0.55 : 0.95);
     }
   }
 }
 
-/** Slow-rising pixel chimney smoke wisps above Fantasy D forge chimney (col 13, row 0..1). */
+/** Slow-rising pixel chimney smoke wisps above forge chimney anchor. */
 function drawForgeSmoke(ctx: PixelRenderSurface, tick: number, p: VillagePalette, activeForge: boolean): void {
+  const { x: chimneyX, y: chimneyY } = VILLAGE_FX_ANCHORS.forgeChimney;
   const count = activeForge ? 4 : 3;
   for (let i = 0; i < count; i += 1) {
     const life = (tick + i * 7) % 24;
-    const sy = 16 - Math.floor(life * 0.65);
-    const sx = 213 + Math.floor(life / 5) + (i % 2 === 0 ? 0 : 2);
+    const sy = chimneyY - Math.floor(life * 0.65);
+    const sx = chimneyX + Math.floor(life / 5) + (i % 2 === 0 ? 0 : 2);
     if (sy >= 1) {
       const alpha = life < 6 ? 0.5 : life < 16 ? 0.35 : 0.18;
       const size = life > 10 ? 3 : 2;
@@ -135,34 +130,20 @@ function drawForgeSmoke(ctx: PixelRenderSurface, tick: number, p: VillagePalette
   }
 }
 
-/** Crisp horizontal scrolling whitewater crests across Fantasy D stream (col 10..11 & 13..15, row 7..8). */
+/** Crisp horizontal scrolling whitewater crests across stream anchors. */
 function drawStreamRipples(ctx: PixelRenderSurface, tick: number, p: VillagePalette): void {
   const drift = tick % 16;
-  const rows: ReadonlyArray<{ xMin: number; span: number; y: number; offset: number }> = [
-    { xMin: 162, span: 22, y: 117, offset: 0 },
-    { xMin: 164, span: 20, y: 126, offset: 7 },
-    { xMin: 162, span: 12, y: 136, offset: 3 },
-    { xMin: 210, span: 40, y: 117, offset: 5 },
-    { xMin: 212, span: 36, y: 124, offset: 11 },
-    { xMin: 214, span: 32, y: 128, offset: 2 },
-  ];
-  for (const r of rows) {
+  for (const r of VILLAGE_FX_ANCHORS.streamRows) {
+    if (r.span <= 0) continue;
+    const xEnd = r.xMin + r.span;
     const rx = r.xMin + ((drift + r.offset) % r.span);
-    const len = rx + 4 > r.xMin + r.span ? 2 : 4;
+    const len = Math.max(1, Math.min(4, xEnd - rx));
     rect(ctx, rx, r.y, len, 1, p.waterFoam, 0.85);
     const rx2 = r.xMin + ((drift + r.offset + Math.floor(r.span / 2)) % r.span);
-    rect(ctx, rx2, r.y + 1, 2, 1, p.waterFoam, 0.6);
+    const len2 = Math.max(1, Math.min(2, xEnd - rx2));
+    rect(ctx, rx2, r.y + 1, len2, 1, p.waterFoam, 0.6);
   }
 }
-
-const AMBIENT_SEEDS: ReadonlyArray<{ x: number; y: number; dx: number; dy: number; phase: number }> = [
-  { x: 34, y: 42, dx: 6, dy: 4, phase: 0 },
-  { x: 88, y: 28, dx: 5, dy: 3, phase: 5 },
-  { x: 152, y: 36, dx: 7, dy: 4, phase: 9 },
-  { x: 228, y: 58, dx: 5, dy: 5, phase: 13 },
-  { x: 46, y: 116, dx: 6, dy: 3, phase: 3 },
-  { x: 196, y: 92, dx: 6, dy: 4, phase: 11 },
-];
 
 /** Six calm deterministic pixel particles (fireflies in dusk/starlight, sunlit motes in day/dawn). */
 function drawAmbientParticles(
@@ -173,8 +154,8 @@ function drawAmbientParticles(
 ): void {
   const isNight = timeOfDay === VillageTimeOfDay.Starlight || timeOfDay === VillageTimeOfDay.Dusk;
   const color = isNight ? p.accentGold : p.wallBase;
-  for (let i = 0; i < AMBIENT_SEEDS.length; i += 1) {
-    const s = AMBIENT_SEEDS[i];
+  for (let i = 0; i < VILLAGE_FX_ANCHORS.ambientSeeds.length; i += 1) {
+    const s = VILLAGE_FX_ANCHORS.ambientSeeds[i];
     const cycle = (tick + s.phase) % 24;
     const ox = cycle < 12 ? Math.floor((cycle / 12) * s.dx) : Math.floor(((24 - cycle) / 12) * s.dx);
     const oy = ((tick + s.phase * 2) % 16) < 8 ? Math.floor(((tick + s.phase) % 8) / 3) : -Math.floor(((tick + s.phase) % 8) / 4);
@@ -187,13 +168,13 @@ function drawAmbientParticles(
   }
 }
 
-/** Bobbing pixel `!` alert beacon above Guild Board (col 5..7, row 1) when approvals wait. */
+/** Bobbing pixel `!` alert beacon above Guild Board when approvals wait. */
 function drawGuildAlertBeacon(ctx: PixelRenderSurface, pendingApprovals: number, tick: number, p: VillagePalette): void {
   if (pendingApprovals <= 0) {
     return;
   }
-  const bx = 94;
-  const by = 10 + (tick % 8 < 4 ? -1 : 0);
+  const bx = VILLAGE_FX_ANCHORS.guildAlert.x;
+  const by = VILLAGE_FX_ANCHORS.guildAlert.y + (tick % 8 < 4 ? -1 : 0);
   rect(ctx, bx, by, 7, 9, p.outline, 0.95);
   rect(ctx, bx + 1, by + 1, 5, 7, p.roofForgeHi, 1);
   rect(ctx, bx + 3, by + 2, 1, 3, p.accentGold, 1);

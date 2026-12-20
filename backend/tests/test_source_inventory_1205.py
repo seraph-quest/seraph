@@ -278,6 +278,7 @@ def test_only_the_serving_entries_and_the_harness_compose_an_application(scan):
     """The operator benchmark routes once reached a second composition through the eval harness."""
     assert {key for key, shape in scan if shape == "composition"} == {
         "src.runtime_plugins.managed_serving:serve_application",
+        "src.runtime_plugins.managed_serving:serve_native_application",
         "src.runtime_plugins.management_serving:serve",
         "src.evals.harness:_make_sync_client_with_db",
     }

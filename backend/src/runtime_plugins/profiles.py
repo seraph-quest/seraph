@@ -189,6 +189,9 @@ SECURITY_SETTINGS = frozenset({
     "repo_sandbox__enabled", "repo_sandbox__require_isolation", "screen_analysis_provider",
     "daemon_enabled", "proxy_enabled", "seraph_screen_analysis_provider", "seraph_screen_analysis_enabled",
     "seraph_preserve_screen_captures", "seraph_host_mode", "seraph_management_only",
+    # #1675: native connector opt-ins and write-authority switches.
+    "slack_connector_enabled", "slack_connector_writes_enabled",
+    "m365_connector_enabled", "m365_connector_writes_enabled",
 })
 _ROW_ID = re.compile(r"(seraph\.[a-z0-9-]+\.v[0-9]+)#([a-z][a-z0-9_]{0,63})\Z")
 # #1309 (ADR-036 §6 "a row that names a reviewed provider for an existing seam"):

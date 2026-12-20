@@ -761,3 +761,147 @@ export interface PairedDeviceItem {
   state: string;
   detail?: string;
 }
+
+export enum McpCardState {
+  InstalledOff = "installed_off",
+  OnNoTools = "on_no_tools",
+  On = "on",
+  ServerDown = "server_down",
+  OffInSetup = "off_in_setup",
+}
+
+export enum ReviewedConnectionState {
+  Preparing = "preparing",
+  Ready = "ready",
+  Revoking = "revoking",
+  Revoked = "revoked",
+  NeedsReconnect = "needs_reconnect",
+}
+
+export interface McpConnectorTool {
+  name: string;
+  kind: string;
+  allowed: boolean;
+}
+
+export interface McpConnectorCard {
+  server: string;
+  connector_id: string;
+  display_name: string;
+  state: McpCardState;
+  enabled: boolean;
+  connected: boolean;
+  card_managed: boolean;
+  sends_always_ask: boolean;
+  packaged: boolean;
+  package?: string | null;
+  allowed_count: number;
+  left_off?: {
+    name_collisions?: number;
+    unshowable?: number;
+    look_alike?: number;
+  };
+  tools: McpConnectorTool[];
+}
+
+export interface ReviewedConnectorGrant {
+  grant_id: string;
+  capability_id?: string;
+  state: string;
+  revision: number;
+  model_egress_allowed?: boolean;
+}
+
+export interface ReviewedConnectorConnection {
+  connection_id: string;
+  connector_id: string;
+  state: ReviewedConnectionState | string;
+  revision: number;
+  account_label?: string | null;
+  grants?: ReviewedConnectorGrant[];
+}
+
+export interface ReviewedConnectorItem {
+  connector_id: string;
+  display_name: string;
+  enabled: boolean;
+  runtime: boolean;
+  available: boolean;
+  unavailable_reason?: string | null;
+  connections: ReviewedConnectorConnection[];
+}
+
+export interface MailConnectionItem {
+  connection_id: string;
+  service: string;
+  label: string;
+  revision: number;
+  state: string;
+  scope_status: string;
+  provider_scopes_verified?: boolean;
+}
+
+export interface MailReadConsentItem {
+  consent_id: string;
+  connection_id: string;
+  state: string;
+  source_read_allowed: boolean;
+  model_egress_allowed: boolean;
+  expires_at: string;
+}
+
+export interface CalendarConnectionItem {
+  connection_id: string;
+  service: string;
+  label: string;
+  revision: number;
+  state: string;
+  updated_at?: string;
+}
+
+export interface GitHubActivitySourceSummary {
+  id?: string | null;
+  state: string;
+  revision: number;
+  identity_login?: string | null;
+  stopped_reason?: string | null;
+}
+
+export interface GitHubActivityStatus {
+  source?: GitHubActivitySourceSummary | null;
+  message?: string | null;
+  ownership_required?: boolean;
+}
+
+export interface ForgejoConnectionStatus {
+  configured: boolean;
+  connection_id?: string | null;
+  revision: number;
+  state: string;
+  site_profile?: string;
+  provider_login?: string;
+  read_consent_active?: boolean;
+  available?: boolean;
+}
+
+export interface TelegramConsentEntry {
+  configured: boolean;
+  state?: string;
+  expires_at?: string | null;
+}
+
+export interface TelegramStatusSummary {
+  configured: boolean;
+  pairing_state: string;
+  transport_mode?: string;
+  live_transport?: boolean;
+  polling_enabled?: boolean;
+  consent?: Record<string, TelegramConsentEntry>;
+}
+
+export interface TelegramOutboxSummary {
+  id: string;
+  status: string;
+  kind?: string;
+  created_at?: string;
+}

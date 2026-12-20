@@ -14,6 +14,7 @@ import {
 import { isMobilePairingActive, type SeraphHostBridge } from "../runtime/hostBridge";
 import { PixelBadge, PixelButton, PixelFrame, PixelIcon, PixelTabs } from "./primitives";
 import { CheckupPanel } from "./CheckupPanel";
+import { ConnectorsTab } from "./ConnectorsTab";
 
 export interface SettingsDrawerProps {
   bridge: SeraphHostBridge;
@@ -28,6 +29,7 @@ export interface SettingsDrawerProps {
 const DRAWER_TABS = [
   { id: SettingsSection.General, label: "General", icon: <PixelIcon name={PixelIconName.Settings} /> },
   { id: SettingsSection.Model, label: "Model", icon: <PixelIcon name={PixelIconName.Spark} /> },
+  { id: SettingsSection.Connectors, label: "Connectors", icon: <PixelIcon name={PixelIconName.Plug} /> },
   { id: SettingsSection.Checkup, label: "Checkup", icon: <PixelIcon name={PixelIconName.Check} /> },
   { id: SettingsSection.Security, label: "Security", icon: <PixelIcon name={PixelIconName.Shield} /> },
   { id: SettingsSection.Audit, label: "Audit", icon: <PixelIcon name={PixelIconName.Codex} /> },
@@ -40,13 +42,14 @@ export function normalizeSettingsDrawerTab(section?: SettingsSection | string): 
     case SettingsSection.Model:
     case "near-slots":
       return SettingsSection.Model;
+    case SettingsSection.Connectors:
+    case SettingsSection.Forgejo:
+    case SettingsSection.Integrations:
+      return SettingsSection.Connectors;
     case SettingsSection.Checkup:
     case "diagnostics":
       return SettingsSection.Checkup;
     case SettingsSection.Security:
-    case SettingsSection.Connectors:
-    case SettingsSection.Forgejo:
-    case SettingsSection.Integrations:
     case SettingsSection.Policies:
       return SettingsSection.Security;
     case SettingsSection.Audit:
@@ -94,7 +97,7 @@ export function SettingsDrawer({
   onOpenArmory,
 }: SettingsDrawerProps) {
   const activeTab = normalizeSettingsDrawerTab(section);
-  const [mobileLocked, setMobileLocked] = useState(false);
+  const [mobileLocked, setMobileLocked] = useState<boolean | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
@@ -144,7 +147,7 @@ export function SettingsDrawer({
         if (paired) {
           return;
         }
-        if (tab === SettingsSection.Checkup) {
+        if (tab === SettingsSection.Checkup || tab === SettingsSection.Connectors) {
           return;
         }
         if (tab === SettingsSection.Model) {
@@ -534,7 +537,7 @@ export function SettingsDrawer({
             <div className="px-row-gap">
               <PixelButton
                 variant={ButtonVariant.Ghost}
-                disabled={mobileLocked || loading}
+                disabled={mobileLocked !== false || loading}
                 onClick={() => void loadTab(activeTab)}
               >
                 <PixelIcon name={PixelIconName.Refresh} />
@@ -562,12 +565,16 @@ export function SettingsDrawer({
             </PixelFrame>
           ) : null}
 
-          {mobileLocked ? (
+          {mobileLocked === null ? (
+            <div className="px-muted" data-testid="settings-checking-access">Checking access…</div>
+          ) : mobileLocked ? (
             <PixelFrame className="px-editor-card" data-testid="settings-mobile-lockout">
               <div className="px-muted">
                 Admin settings, audit logs, grants, and device revocation are restricted to desktop/web while mobile pairing is active.
               </div>
             </PixelFrame>
+          ) : activeTab === SettingsSection.Connectors ? (
+            <ConnectorsTab bridge={bridge} />
           ) : activeTab === SettingsSection.Checkup ? (
             <CheckupPanel
               bridge={bridge}

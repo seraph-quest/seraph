@@ -1069,7 +1069,7 @@ export function ArmoryView({
       >
       <PixelFrame variant={FrameVariant.Gold} className="px-card">
         <div className="px-row-between">
-          <h2 className="px-title">Armory · MCP & Plugins</h2>
+          <h2 className="px-title">System · MCP & Plugins</h2>
           <div className="px-row-gap">
             <PixelButton variant={ButtonVariant.Secondary} disabled={isMobilePaired} onClick={() => void handleReloadMcp()}>
               <PixelIcon name={PixelIconName.Refresh} />

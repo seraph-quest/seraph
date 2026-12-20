@@ -165,6 +165,19 @@
   box-shadow: none;
 }
 
+.px-btn--compact {
+  min-height: 28px;
+  padding: 4px 10px;
+}
+
+.px-btn--icon {
+  min-width: 26px;
+  min-height: 26px;
+  padding: 2px 6px;
+  font-size: 14px;
+  line-height: 1;
+}
+
 /* Status pills */
 .px-badge {
   display: inline-flex;
@@ -260,16 +273,21 @@
 }
 
 .px-angel-vernier {
-  transform-origin: 50px 50px;
-  animation: px-angel-ring-spin 28s linear infinite;
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: px-angel-ring-spin 10s linear infinite;
 }
 
 .px-pixel-seraph--thinking .px-angel-vernier {
-  animation-duration: 6s;
+  animation-duration: 2.8s;
 }
 
 .px-pixel-seraph--listening .px-angel-vernier {
-  animation-duration: 12s;
+  animation-duration: 4.5s;
+}
+
+.px-pixel-seraph--speaking .px-angel-vernier {
+  animation-duration: 5.5s;
 }
 
 .px-pixel-seraph--alert .px-angel-vernier {
@@ -277,49 +295,127 @@
 }
 
 .px-angel-platonic {
-  transform-origin: 50px 50px;
-  animation: px-angel-ring-counter 22s linear infinite;
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: px-angel-ring-counter 7s linear infinite;
 }
 
 .px-pixel-seraph--thinking .px-angel-platonic {
-  animation-duration: 5s;
+  animation-duration: 2.4s;
+}
+
+.px-pixel-seraph--listening .px-angel-platonic,
+.px-pixel-seraph--speaking .px-angel-platonic {
+  animation-duration: 3.6s;
+}
+
+.px-angel-wings-left {
+  transform-box: view-box;
+  transform-origin: 50% 50%;
+  animation: px-angel-wing-left 3.2s ease-in-out infinite;
+}
+
+.px-angel-wings-right {
+  transform-box: view-box;
+  transform-origin: 50% 50%;
+  animation: px-angel-wing-right 3.2s ease-in-out infinite;
+}
+
+.px-pixel-seraph--listening .px-angel-wings-left,
+.px-pixel-seraph--listening .px-angel-wings-right,
+.px-pixel-seraph--speaking .px-angel-wings-left,
+.px-pixel-seraph--speaking .px-angel-wings-right,
+.px-pixel-seraph--thinking .px-angel-wings-left,
+.px-pixel-seraph--thinking .px-angel-wings-right {
+  animation-duration: 1.4s;
+}
+
+.px-angel-body {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: px-angel-levitate 3.6s ease-in-out infinite;
+}
+
+.px-pixel-seraph--listening .px-angel-body,
+.px-pixel-seraph--speaking .px-angel-body {
+  animation-duration: 1.8s;
+}
+
+.px-pixel-seraph--thinking .px-angel-body {
+  animation-duration: 2.2s;
 }
 
 .px-angel-harmonic {
-  transform-origin: 50px 50px;
-  animation: px-angel-wave-ring 2.8s ease-in-out infinite;
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: px-angel-wave-ring 2.2s ease-in-out infinite;
 }
 
 .px-pixel-seraph--listening .px-angel-harmonic {
-  animation-duration: 1.1s;
+  animation-duration: 1.0s;
 }
 
 .px-pixel-seraph--speaking .px-angel-harmonic {
-  animation-duration: 0.75s;
+  animation-duration: 0.7s;
+}
+
+:root[data-theme="dark"] .px-angel-core--light {
+  display: none;
+}
+
+:root:not([data-theme="dark"]) .px-angel-core--dark {
+  display: none;
 }
 
 .px-angel-ember {
-  transform-origin: 50px 56px;
-  opacity: calc(0.42 + var(--seraph-rms, 0) * 0.55);
+  transform-box: fill-box;
+  transform-origin: center;
+  opacity: calc(0.46 + var(--seraph-rms, 0) * 0.52);
   transform: scale(calc(0.96 + var(--seraph-rms, 0) * 0.24));
-  animation: px-angel-ember-pulse 4.2s ease-in-out infinite;
+  animation: px-angel-ember-pulse 3.2s ease-in-out infinite;
+}
+
+.px-angel-core-spin {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: px-angel-ring-spin 6s linear infinite;
+}
+
+.px-pixel-seraph--thinking .px-angel-core-spin {
+  animation-duration: 1.8s;
+}
+
+.px-pixel-seraph--listening .px-angel-core-spin,
+.px-pixel-seraph--speaking .px-angel-core-spin {
+  animation-duration: 2.8s;
 }
 
 .px-angel-alert-lock {
-  transform-origin: 50px 50px;
+  transform-box: fill-box;
+  transform-origin: center;
   animation: px-angel-alert-pulse 1.6s ease-in-out infinite;
 }
 
 .px-pixel-seraph[data-reduced-motion="true"] .px-angel-vernier,
 .px-pixel-seraph[data-reduced-motion="true"] .px-angel-platonic,
+.px-pixel-seraph[data-reduced-motion="true"] .px-angel-wings-left,
+.px-pixel-seraph[data-reduced-motion="true"] .px-angel-wings-right,
+.px-pixel-seraph[data-reduced-motion="true"] .px-angel-body,
 .px-pixel-seraph[data-reduced-motion="true"] .px-angel-harmonic,
 .px-pixel-seraph[data-reduced-motion="true"] .px-angel-ember,
+.px-pixel-seraph[data-reduced-motion="true"] .px-angel-core-spin,
 .px-pixel-seraph[data-reduced-motion="true"] .px-angel-alert-lock,
 .px-pixel-seraph[data-paused="true"] .px-angel-vernier,
 .px-pixel-seraph[data-paused="true"] .px-angel-platonic,
+.px-pixel-seraph[data-paused="true"] .px-angel-wings-left,
+.px-pixel-seraph[data-paused="true"] .px-angel-wings-right,
+.px-pixel-seraph[data-paused="true"] .px-angel-body,
 .px-pixel-seraph[data-paused="true"] .px-angel-harmonic,
 .px-pixel-seraph[data-paused="true"] .px-angel-ember,
-.px-pixel-seraph[data-paused="true"] .px-angel-alert-lock {
+.px-pixel-seraph[data-paused="true"] .px-angel-core-spin,
+.px-pixel-seraph[data-paused="true"] .px-angel-alert-lock,
+[data-reduced-motion="true"] > .px-hud-emblem-halo,
+[data-paused="true"] > .px-hud-emblem-halo {
   animation: none !important;
 }
 
@@ -338,6 +434,37 @@
   }
   to {
     transform: rotate(0deg);
+  }
+}
+
+@keyframes px-angel-levitate {
+  0%, 100% {
+    transform: translateY(1.2px) scale(0.99);
+  }
+  50% {
+    transform: translateY(-2.2px) scale(1.022);
+  }
+}
+
+@keyframes px-angel-wing-left {
+  0%, 100% {
+    transform: rotate(0deg);
+    opacity: 0.65;
+  }
+  50% {
+    transform: rotate(-5.5deg);
+    opacity: 1;
+  }
+}
+
+@keyframes px-angel-wing-right {
+  0%, 100% {
+    transform: rotate(0deg);
+    opacity: 0.65;
+  }
+  50% {
+    transform: rotate(5.5deg);
+    opacity: 1;
   }
 }
 
@@ -713,8 +840,12 @@ html.px-hud-document #root {
   .px-portrait-motion--alert,
   .px-angel-vernier,
   .px-angel-platonic,
+  .px-angel-wings-left,
+  .px-angel-wings-right,
+  .px-angel-body,
   .px-angel-harmonic,
   .px-angel-ember,
+  .px-angel-core-spin,
   .px-angel-alert-lock,
   .px-hud-pop,
   .px-hud-emblem-halo,

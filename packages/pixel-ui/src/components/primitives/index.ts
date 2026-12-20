@@ -1,5 +1,12 @@
 export { PixelFrame, type PixelFrameProps } from "./PixelFrame";
 export { PixelButton, type PixelButtonProps } from "./PixelButton";
+export { PixelInput, type PixelInputProps } from "./PixelInput";
+export { PixelSelect, type PixelSelectProps } from "./PixelSelect";
+export {
+  PixelSegmentedControl,
+  type PixelSegmentedControlProps,
+  type PixelSegmentedOption,
+} from "./PixelSegmentedControl";
 export { PixelBadge, type PixelBadgeProps } from "./PixelBadge";
 export { PixelTabs, type PixelTabsProps, type PixelTabItem } from "./PixelTabs";
 export { PixelIcon, SeraphMark, type PixelIconProps, type SeraphMarkProps } from "./PixelIcon";

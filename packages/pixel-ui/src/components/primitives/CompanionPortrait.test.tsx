@@ -22,13 +22,21 @@ describe("AnimatedPixelSeraph, CompanionPortrait, PixelRmsMeter, and PixelWavefo
     expect(darkImg).not.toBeNull();
     expect(sprite.querySelector('[data-layer="vernier-ring"]')).not.toBeNull();
     expect(sprite.querySelector('[data-layer="platonic-wireframe"]')).not.toBeNull();
-    expect(sprite.querySelector('[data-layer="solar-core"]')).not.toBeNull();
+    const angelBody = sprite.querySelector('[data-layer="angel-body"]');
+    expect(angelBody).not.toBeNull();
+    expect(angelBody?.querySelector('[data-layer="wing-rays"]')).not.toBeNull();
+    expect(angelBody?.querySelector('[data-layer="solar-core"]')).not.toBeNull();
+    expect(angelBody?.querySelector(".px-angel-core--light")).not.toBeNull();
+    expect(angelBody?.querySelector(".px-angel-core--dark")).not.toBeNull();
+    expect(sprite.querySelector(".px-angel-core-spin")).not.toBeNull();
     expect(container.firstChild).toHaveAttribute("data-companion-state", CompanionState.Idle);
+    expect(container.firstChild).toHaveAttribute("data-paused", "false");
+    expect(container.firstChild).toHaveAttribute("data-reduced-motion", "false");
 
-    rerender(<CompanionPortrait state={CompanionState.Speaking} rms={0.75} size={56} />);
+    rerender(<CompanionPortrait state={CompanionState.Speaking} rms={0.75} size={72} />);
     const updated = screen.getByRole("img", { name: /Seraph companion/i });
-    expect(updated).toHaveAttribute("width", "56");
-    expect(updated).toHaveAttribute("height", "56");
+    expect(updated).toHaveAttribute("width", "72");
+    expect(updated).toHaveAttribute("height", "72");
     expect(updated).toHaveAttribute("data-pixel-state", CompanionState.Speaking);
     expect(updated.querySelector('[data-layer="harmonic-ring"]')).not.toBeNull();
     expect(container.firstChild).toHaveAttribute("data-companion-state", CompanionState.Speaking);
@@ -73,6 +81,10 @@ describe("AnimatedPixelSeraph, CompanionPortrait, PixelRmsMeter, and PixelWavefo
         }
       });
       expect(screen.getByRole("img")).toHaveAttribute("data-reduced-motion", "true");
+      expect(screen.getByRole("img").closest("[data-companion-state]")).toHaveAttribute(
+        "data-reduced-motion",
+        "true",
+      );
     } finally {
       window.matchMedia = originalMatchMedia;
     }

@@ -635,7 +635,7 @@ export function SetupWizardModal({
           {step === 3 ? (
             <div className="px-sidebar-stack" data-testid="wizard-step-pair">
               <div className="px-muted">
-                Pair your iPhone securely over Tailscale HTTPS. You can skip this and pair anytime from Settings or Armory.
+                Pair your iPhone securely over Tailscale HTTPS. You can skip this and pair anytime from Settings or System.
               </div>
               {!canGeneratePairing ? (
                 <div className="px-muted">

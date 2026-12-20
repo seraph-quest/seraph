@@ -62,7 +62,7 @@ export function VpnConnectivityBanner({
             </PixelButton>
             {onOpenArmory ? (
               <PixelButton variant={ButtonVariant.Ghost} onClick={onOpenArmory}>
-                <span>Open Armory</span>
+                <span>Open System</span>
               </PixelButton>
             ) : null}
           </div>

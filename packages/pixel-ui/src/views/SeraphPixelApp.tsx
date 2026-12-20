@@ -22,6 +22,7 @@ import {
   PixelButton,
   PixelFrame,
   PixelIcon,
+  PixelSegmentedControl,
   PixelTabs,
   SeraphMark,
   VpnConnectivityBanner,
@@ -482,21 +483,17 @@ export function SeraphPixelApp({
         <PixelTabs tabs={tabs} active={activeView} onSelect={navigateToView} />
 
         <div className="px-topbar-actions">
-          <div className="px-mode-switcher" role="group" aria-label="Overlay mode">
-            {OVERLAY_MODE_OPTIONS.map((opt) => (
-              <button
-                key={opt.mode}
-                type="button"
-                className="px-mode-btn"
-                title={opt.title}
-                aria-pressed={overlayMode === opt.mode}
-                data-testid={`overlay-mode-${opt.mode}`}
-                onClick={() => selectOverlayMode(opt.mode)}
-              >
-                {opt.label}
-              </button>
-            ))}
-          </div>
+          <PixelSegmentedControl
+            ariaLabel="Overlay mode"
+            value={overlayMode}
+            onChange={selectOverlayMode}
+            options={OVERLAY_MODE_OPTIONS.map((opt) => ({
+              value: opt.mode,
+              label: opt.label,
+              title: opt.title,
+              testId: `overlay-mode-${opt.mode}`,
+            }))}
+          />
           {bridge.toggleHud ? (
             <PixelButton
               variant={ButtonVariant.Ghost}

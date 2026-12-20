@@ -118,6 +118,8 @@ export function CompanionPortrait({
       className={`px-portrait-motion--${state} ${className}`.trim()}
       data-companion-state={state}
       data-companion-activity={activity}
+      data-paused={effectivePaused ? "true" : "false"}
+      data-reduced-motion={reducedMotion ? "true" : "false"}
       style={{
         position: "relative",
         width: `${size}px`,

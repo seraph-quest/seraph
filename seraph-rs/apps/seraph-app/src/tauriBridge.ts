@@ -479,7 +479,7 @@ export function createTauriHostBridge(options?: CreateTauriHostBridgeOptions): {
               ready: false,
               label: authError ? "Pairing Expired" : `Backend ${resp.status}`,
               detail: authError
-                ? "Open Armory and paste a fresh Tailscale Pairing code from Seraph Settings."
+                ? "Open System and paste a fresh Tailscale Pairing code from Seraph Settings."
                 : undefined,
             },
           });
@@ -504,7 +504,7 @@ export function createTauriHostBridge(options?: CreateTauriHostBridgeOptions): {
           runtimeStatus: {
             ready: false,
             label: "Pairing Needed",
-            detail: "Open Armory and paste a Tailscale Pairing code from Seraph Settings.",
+            detail: "Open System and paste a Tailscale Pairing code from Seraph Settings.",
           },
         });
         return;
@@ -521,7 +521,7 @@ export function createTauriHostBridge(options?: CreateTauriHostBridgeOptions): {
             ready: false,
             label: authRequired ? "Sign In Needed" : `Backend ${resp.status}`,
             detail: authRequired
-              ? "Open Armory and enter your Operator Password to sign in."
+              ? "Open System and enter your Operator Password to sign in."
               : undefined,
           },
         });

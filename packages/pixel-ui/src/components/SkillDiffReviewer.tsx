@@ -50,10 +50,10 @@ function diffLineStyle(line: string): { color?: string; fontWeight?: number } {
     return { color: "var(--px-accent, #7dd3fc)", fontWeight: 600 };
   }
   if (line.startsWith("+")) {
-    return { color: "var(--px-ok, #86efac)" };
+    return { color: "var(--px-good)" };
   }
   if (line.startsWith("-")) {
-    return { color: "var(--px-danger, #fca5a5)" };
+    return { color: "var(--px-bad)" };
   }
   return {};
 }

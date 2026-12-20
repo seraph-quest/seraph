@@ -109,35 +109,9 @@
   color: var(--px-ink-2);
 }
 
-.px-sysmap-ctrl {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-height: 28px;
-  padding: 4px 9px;
-  border: 2px solid var(--px-line);
-  background-color: var(--px-bg-1);
-  color: var(--px-ink);
-  font-family: var(--px-font-display);
-  font-size: var(--px-text-xs);
-  font-weight: 700;
-  cursor: pointer;
-}
-
-.px-sysmap-ctrl:hover:not(:disabled) {
-  border-color: var(--px-accent);
-  color: var(--px-accent);
-}
-
-.px-sysmap-ctrl:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
-}
-
 .px-sysmap-subtab:focus-visible,
-.px-sysmap-ctrl:focus-visible,
 .px-sysmap-node:focus-visible {
-  outline: 3px solid var(--px-accent);
+  outline: 2px solid var(--px-accent);
   outline-offset: 2px;
 }
 
@@ -431,15 +405,45 @@
 }
 
 .px-sysmap-node--companion-center {
-  min-width: 176px;
-  max-width: 210px;
-  padding: 10px 14px 12px;
-  border-radius: 999px;
-  border: 1.5px solid var(--px-gold-fill);
-  background: radial-gradient(circle at 50% 42%, var(--px-bg-1) 0%, var(--px-glass-bg) 100%);
-  box-shadow:
-    0 0 0 1px var(--px-glow-gold),
-    0 12px 32px var(--px-shadow);
+  width: 172px;
+  height: 172px;
+  min-width: 172px;
+  max-width: 172px;
+  padding: 0;
+  gap: 0;
+  border-radius: 50%;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  overflow: visible;
+}
+
+.px-sysmap-node--companion-center:hover {
+  border-color: transparent;
+}
+
+.px-sysmap-node--companion-center.px-sysmap-node--selected,
+.px-sysmap-node--companion-center.px-sysmap-node--active,
+.px-sysmap-node--companion-center.px-sysmap-node--attention {
+  box-shadow: none;
+}
+
+.px-sysmap-center-caption {
+  position: absolute;
+  top: calc(100% + 10px);
+  left: 50%;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 12px;
+  border: 1px solid var(--px-line);
+  border-radius: var(--px-radius-pill);
+  background: var(--px-glass-bg);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  box-shadow: 0 4px 12px var(--px-shadow-soft);
+  white-space: nowrap;
 }
 
 /* Prominent Motherboard / PCB Bus Traces (clearly visible on BOTH Light Marble & Dark Obsidian) */
@@ -544,14 +548,6 @@
   dominant-baseline: central;
 }
 
-.px-sysmap-math-callout {
-  fill: var(--px-gold);
-  font-family: var(--px-font-mono);
-  font-size: 9.5px;
-  letter-spacing: 0.06em;
-  font-variant-numeric: tabular-nums;
-}
-
 .px-sysmap-osc-bar {
   stroke: var(--px-pcb-cobalt);
   stroke-width: 1.2;
@@ -562,11 +558,6 @@
 .px-sysmap-osc-bar--gold {
   stroke: var(--px-pcb-gold);
   opacity: 0.62;
-}
-
-.px-sysmap-compass-star {
-  fill: var(--px-gold-fill);
-  opacity: 0.72;
 }
 
 .px-sysmap--companion {
@@ -645,12 +636,12 @@
 }
 
 .px-sysmap-floating-banners .px-sysmap-banner {
-  border: 1.5px solid var(--px-line-strong);
-  border-radius: 8px;
+  border: 1px solid var(--px-line);
+  border-radius: var(--px-radius-md);
   background: var(--px-glass-bg);
-  backdrop-filter: blur(12px) saturate(1.1);
-  -webkit-backdrop-filter: blur(12px) saturate(1.1);
-  box-shadow: 0 6px 18px var(--px-shadow);
+  backdrop-filter: blur(14px) saturate(1.1);
+  -webkit-backdrop-filter: blur(14px) saturate(1.1);
+  box-shadow: 0 6px 18px var(--px-shadow-soft);
 }
 
 .px-sysmap-banner-actions {
@@ -665,19 +656,19 @@
   bottom: 16px;
   z-index: 6;
   max-width: calc(100% - 32px);
-  border: 1.5px solid var(--px-line-strong);
-  border-radius: 10px;
+  border: 1px solid var(--px-line);
+  border-radius: var(--px-radius-md);
   background: var(--px-glass-bg);
-  backdrop-filter: blur(12px) saturate(1.1);
-  -webkit-backdrop-filter: blur(12px) saturate(1.1);
-  box-shadow: 0 6px 20px var(--px-shadow);
+  backdrop-filter: blur(14px) saturate(1.1);
+  -webkit-backdrop-filter: blur(14px) saturate(1.1);
+  box-shadow: 0 6px 20px var(--px-shadow-soft);
 }
 
 .px-sysmap-inspector--floating {
-  border-width: 1.5px;
-  border-radius: 10px;
-  backdrop-filter: blur(14px) saturate(1.15);
-  -webkit-backdrop-filter: blur(14px) saturate(1.15);
+  border: 1px solid var(--px-line);
+  border-radius: var(--px-radius-md);
+  backdrop-filter: blur(16px) saturate(1.15);
+  -webkit-backdrop-filter: blur(16px) saturate(1.15);
   box-shadow: 0 10px 28px var(--px-shadow);
 }
 
@@ -685,20 +676,6 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-}
-
-.px-sysmap-ctrl--icon {
-  min-width: 26px;
-  min-height: 26px;
-  padding: 2px 6px;
-  font-size: 14px;
-  line-height: 1;
-}
-
-.px-sysmap-ctrl--primary {
-  border-color: var(--px-line-strong);
-  background-color: var(--px-gold-fill);
-  color: var(--px-btn-primary-ink);
 }
 
 .px-sysmap-inspector-actions {

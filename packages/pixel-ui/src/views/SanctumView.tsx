@@ -27,8 +27,10 @@ import {
   PixelButton,
   PixelFrame,
   PixelIcon,
+  PixelInput,
   PixelMarkdown,
   PixelRmsMeter,
+  PixelSelect,
   stripInlineMarkdown,
 } from "../components/primitives";
 import { ActionApprovalCard } from "../components/ActionApprovalCard";
@@ -654,7 +656,7 @@ export function SanctumView({
         setInlineAuthMessage("Incorrect password. Please try again.");
       }
     } catch {
-      setInlineAuthMessage("Sign-in failed. Check Host Settings in Armory.");
+      setInlineAuthMessage("Sign-in failed. Check Host Settings in System.");
     } finally {
       setInlineAuthBusy(false);
     }
@@ -728,7 +730,9 @@ export function SanctumView({
           {COMPANION_STATE_LABELS[effectiveCompanionState]}
         </PixelBadge>
       )}
-      {isVoiceActive ? <PixelRmsMeter rms={snapshot.voiceRms} active /> : null}
+      {isVoiceActive && snapshot.connected && !showSignInCard ? (
+        <PixelRmsMeter rms={snapshot.voiceRms} active />
+      ) : null}
     </div>
   );
 
@@ -738,9 +742,9 @@ export function SanctumView({
         Active Thread
       </label>
       <div className="px-session-inline-row">
-        <select
+        <PixelSelect
           id="px-session-select"
-          className="px-select px-select--compact"
+          compact
           value={snapshot.sessionId ?? ""}
           onChange={(e) => {
             if (e.target.value) {
@@ -754,7 +758,7 @@ export function SanctumView({
               {session.title || "Untitled Session"}
             </option>
           ))}
-        </select>
+        </PixelSelect>
         <PixelButton
           variant={ButtonVariant.Secondary}
           onClick={() => bridge.newSession()}
@@ -782,9 +786,8 @@ export function SanctumView({
             <div className="px-muted" style={{ color: "var(--px-bad)" }}>{inlineAuthMessage}</div>
           ) : null}
           <div className="px-composer-row">
-            <input
+            <PixelInput
               type="password"
-              className="px-input"
               aria-label="Sanctum Operator Password"
               placeholder="Operator password..."
               value={inlinePassword}
@@ -801,7 +804,7 @@ export function SanctumView({
           {onOpenArmory ? (
             <div className="px-row-gap">
               <PixelButton variant={ButtonVariant.Ghost} onClick={onOpenArmory}>
-                <span>Open Armory</span>
+                <span>Open System</span>
               </PixelButton>
             </div>
           ) : null}
@@ -818,7 +821,7 @@ export function SanctumView({
           </PixelButton>
           {onOpenArmory ? (
             <PixelButton variant={ButtonVariant.Ghost} onClick={onOpenArmory}>
-              <span>Open Armory</span>
+              <span>Open System</span>
             </PixelButton>
           ) : null}
         </div>
@@ -961,7 +964,7 @@ export function SanctumView({
           className="px-chat-stream-inner"
           onScroll={handleChatScroll}
         >
-          {snapshot.messages.length === 0 ? (
+          {snapshot.messages.length === 0 && !showSignInCard ? (
             <div className="px-empty-chat-prompts">
               <div className="px-muted">
                 Ready whenever you are — speak or write anytime. Goals, check-ins, and tools flow together in one thread.
@@ -1321,7 +1324,7 @@ export function SanctumView({
             <div className="px-muted" data-testid="voice-partial-transcript">
               Hearing: {snapshot.partialTranscript}
             </div>
-          ) : isVoiceCapturing ? (
+          ) : isVoiceCapturing && snapshot.connected && !showSignInCard ? (
             <div className="px-muted" data-testid="voice-listening-cue">
               Listening… speak now, then press Send Voice or release your talk key.
             </div>
@@ -1393,10 +1396,9 @@ export function SanctumView({
                 <span>Capture</span>
               </PixelButton>
             ) : null}
-            <input
+            <PixelInput
               ref={composerInputRef}
               type="text"
-              className="px-input"
               aria-label="Message Seraph"
               placeholder="Ask Seraph or press Speak..."
               value={draft}
@@ -1442,8 +1444,8 @@ export function SanctumView({
               <div className="px-voice-settings-row" data-testid="voice-settings-row">
                 <label className="px-voice-setting">
                   <span className="px-label">Voice</span>
-                  <select
-                    className="px-select px-select--compact"
+                  <PixelSelect
+                    compact
                     aria-label="Voice"
                     value={selectedTtsVoice}
                     onChange={(e) => void applyVoiceSettings({ ttsVoice: e.target.value })}
@@ -1453,12 +1455,12 @@ export function SanctumView({
                         {formatVoiceOptionLabel(describeVoiceItem(voiceId, voiceMetadata))}
                       </option>
                     ))}
-                  </select>
+                  </PixelSelect>
                 </label>
                 <label className="px-voice-setting">
                   <span className="px-label">Speed</span>
-                  <select
-                    className="px-select px-select--compact"
+                  <PixelSelect
+                    compact
                     aria-label="Voice Speed"
                     value={String(selectedTtsSpeed)}
                     onChange={(e) => {
@@ -1476,12 +1478,12 @@ export function SanctumView({
                         {opt.label}
                       </option>
                     ))}
-                  </select>
+                  </PixelSelect>
                 </label>
                 <label className="px-voice-setting">
                   <span className="px-label">Lang</span>
-                  <select
-                    className="px-select px-select--compact"
+                  <PixelSelect
+                    compact
                     aria-label="Voice Language"
                     value={selectedVoiceLanguage}
                     onChange={(e) => void applyVoiceSettings({ voiceLanguage: e.target.value })}
@@ -1494,7 +1496,7 @@ export function SanctumView({
                         {opt.label}
                       </option>
                     ))}
-                  </select>
+                  </PixelSelect>
                 </label>
                 <PixelButton
                   variant={ButtonVariant.Secondary}
@@ -1611,17 +1613,19 @@ export function SanctumView({
             </div>
           }
         >
-          <PixelFrame variant={FrameVariant.Gold} className="px-companion-header">
-            <div className="px-row-between">
-              {snapshot.runtimeStatus.detail ? (
-                <span className="px-muted px-companion-detail">{snapshot.runtimeStatus.detail}</span>
-              ) : <span />}
-            </div>
-            {sessionSelectEl}
-          </PixelFrame>
+          {!showSignInCard ? (
+            <PixelFrame variant={FrameVariant.Gold} className="px-companion-header">
+              <div className="px-row-between">
+                {snapshot.runtimeStatus.detail ? (
+                  <span className="px-muted px-companion-detail">{snapshot.runtimeStatus.detail}</span>
+                ) : <span />}
+              </div>
+              {sessionSelectEl}
+            </PixelFrame>
+          ) : null}
           {alertsEl}
-          {chatStreamEl}
-          {attachmentsEl}
+          {!showSignInCard ? chatStreamEl : null}
+          {!showSignInCard ? attachmentsEl : null}
         </DockablePanel>
       </div>
     );

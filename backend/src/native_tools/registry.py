@@ -487,6 +487,25 @@ TOOL_METADATA: dict[str, dict] = {
         "policy_modes": ["safe", "balanced", "full"],
         "execution_boundaries": ["local_compute"],
     },
+    # Release 3 S2 governed write bus tools (#1683, ADR-044)
+    "draft_external_action": {
+        "description": "Create a local-only draft and exact ActionApprovalCard for an external write without provider contact",
+        "policy_modes": ["safe", "balanced", "full"],
+        "execution_boundaries": ["local_draft_only"],
+    },
+    "list_pending_action_cards": {
+        "description": "List pending or approved-unconsumed ActionApprovalCard records for the active operator session",
+        "policy_modes": ["safe", "balanced", "full"],
+        "execution_boundaries": ["approval_state_read"],
+    },
+    "execute_approved_action": {
+        "description": "Consume an exact operator-approved ActionApprovalCard once and execute with readback receipt",
+        "policy_modes": ["full"],
+        # Exact SHA-256 digest-bound approval is enforced fail-closed inside execute_approved_action
+        # via approval_repository.consume_exact_in_session (no second blind approval prompt).
+        "approval_behavior": "never",
+        "execution_boundaries": ["external_write", "exact_approval_consume"],
+    },
 }
 
 

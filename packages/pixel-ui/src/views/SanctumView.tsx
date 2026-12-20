@@ -31,6 +31,7 @@ import {
   PixelRmsMeter,
   stripInlineMarkdown,
 } from "../components/primitives";
+import { ActionApprovalCard } from "../components/ActionApprovalCard";
 
 export interface SanctumViewProps {
   bridge: SeraphHostBridge;
@@ -152,7 +153,7 @@ export function SanctumView({
     Boolean(bridge.getMobilePairingStatus),
   );
   const [approvalBusyId, setApprovalBusyId] = useState<string | null>(null);
-  const [approvalError, setApprovalError] = useState<string | null>(null);
+  const [approvalErrors, setApprovalErrors] = useState<Record<string, string>>({});
   const [actionError, setActionError] = useState<string | null>(null);
   const [inlinePassword, setInlinePassword] = useState("");
   const [inlineAuthBusy, setInlineAuthBusy] = useState(false);
@@ -481,20 +482,36 @@ export function SanctumView({
     }
   }, [isVoiceActive, snapshot.busy]);
 
-  const handleApprovalDecision = async (approvalId: string, decision: "approve" | "deny") => {
+  const handleApprovalDecision = async (
+    approvalId: string,
+    decision: "approve" | "deny",
+    expectedPayloadDigest?: string,
+  ) => {
     setApprovalBusyId(approvalId);
-    setApprovalError(null);
+    setApprovalErrors((prev) => {
+      if (!(approvalId in prev)) return prev;
+      const next = { ...prev };
+      delete next[approvalId];
+      return next;
+    });
     try {
+      const requestBody =
+        decision === "approve" && expectedPayloadDigest
+          ? { payload_digest: expectedPayloadDigest }
+          : {};
       const resp = await bridge.apiFetch(
         `/api/approvals/${encodeURIComponent(approvalId)}/${decision}`,
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({}),
+          body: JSON.stringify(requestBody),
         },
       );
       if (!resp.ok) {
-        setApprovalError(`Approval ${decision} failed (${resp.status}).`);
+        setApprovalErrors((prev) => ({
+          ...prev,
+          [approvalId]: `Approval ${decision} failed (${resp.status}).`,
+        }));
         return;
       }
       const payload = (await resp.json().catch(() => null)) as { resume_message?: unknown } | null;
@@ -513,7 +530,10 @@ export function SanctumView({
         await bridge.sendMessage(payload.resume_message);
       }
     } catch {
-      setApprovalError(`Approval ${decision} failed due to a network error.`);
+      setApprovalErrors((prev) => ({
+        ...prev,
+        [approvalId]: `Approval ${decision} failed due to a network error.`,
+      }));
     } finally {
       setApprovalBusyId(null);
     }
@@ -775,53 +795,74 @@ export function SanctumView({
               <span>Refresh</span>
             </PixelButton>
           </div>
-          {approvalError ? <div className="px-muted">{approvalError}</div> : null}
           <ul className="px-list">
             {approvals.map((item) => (
               <li key={item.id} className="px-list-item">
-                <div className="px-row-between">
-                  <strong>{item.tool_name}</strong>
-                  <PixelBadge tone={BadgeTone.NeedsYou}>{item.risk_level}</PixelBadge>
-                </div>
-                {item.summary ? <div className="px-muted">{item.summary}</div> : null}
-                <div className="px-row-gap">
-                  {item.tool_name === "connector.send" || item.tool_name === "browser.forgejo-forms.v1" ? (
-                    <PixelButton
-                      variant={ButtonVariant.Primary}
-                      onClick={() => {
-                        const target =
-                          item.tool_name === "connector.send"
-                            ? SettingsSection.Connectors
-                            : SettingsSection.Forgejo;
-                        if (bridge.openSettings && !mobilePaired) {
-                          bridge.openSettings(target);
-                        } else {
-                          onOpenArmory?.();
-                        }
-                      }}
-                    >
-                      <PixelIcon name={PixelIconName.Settings} />
-                      <span>Review in Settings</span>
-                    </PixelButton>
-                  ) : (
-                    <PixelButton
-                      variant={ButtonVariant.Primary}
-                      disabled={approvalBusyId === item.id}
-                      onClick={() => void handleApprovalDecision(item.id, "approve")}
-                    >
-                      <PixelIcon name={PixelIconName.Check} />
-                      <span>Approve</span>
-                    </PixelButton>
-                  )}
-                  <PixelButton
-                    variant={ButtonVariant.Danger}
-                    disabled={approvalBusyId === item.id}
-                    onClick={() => void handleApprovalDecision(item.id, "deny")}
-                  >
-                    <PixelIcon name={PixelIconName.Close} />
-                    <span>Deny</span>
-                  </PixelButton>
-                </div>
+                {item.action_approval_card ? (
+                  <ActionApprovalCard
+                    card={item.action_approval_card}
+                    busy={approvalBusyId === item.id}
+                    mobileLocked={mobilePaired}
+                    errorMessage={approvalErrors[item.id] ?? null}
+                    onApprove={(card) =>
+                      void handleApprovalDecision(card.approval_id, "approve", card.payload_digest)
+                    }
+                    onDiscard={(card) => void handleApprovalDecision(card.approval_id, "deny")}
+                  />
+                ) : (
+                  <>
+                    <div className="px-row-between">
+                      <strong>{item.tool_name}</strong>
+                      <PixelBadge tone={BadgeTone.NeedsYou}>{item.risk_level}</PixelBadge>
+                    </div>
+                    {item.summary ? <div className="px-muted">{item.summary}</div> : null}
+                    {approvalErrors[item.id] ? (
+                      <div className="px-muted" role="alert" style={{ color: "var(--px-bad)" }}>
+                        {approvalErrors[item.id]}
+                      </div>
+                    ) : null}
+                    <div className="px-row-gap">
+                      {item.tool_name === "connector.send"
+                        || item.tool_name === "governed_write.execute"
+                        || item.tool_name === "browser.forgejo-forms.v1" ? (
+                        <PixelButton
+                          variant={ButtonVariant.Primary}
+                          onClick={() => {
+                            const target =
+                              item.tool_name === "browser.forgejo-forms.v1"
+                                ? SettingsSection.Forgejo
+                                : SettingsSection.Connectors;
+                            if (bridge.openSettings && !mobilePaired) {
+                              bridge.openSettings(target);
+                            } else {
+                              onOpenArmory?.();
+                            }
+                          }}
+                        >
+                          <PixelIcon name={PixelIconName.Settings} />
+                          <span>Review in Settings</span>
+                        </PixelButton>
+                      ) : (
+                        <PixelButton
+                          variant={ButtonVariant.Primary}
+                          disabled={approvalBusyId === item.id}
+                          onClick={() => void handleApprovalDecision(item.id, "approve")}
+                        >
+                          <PixelIcon name={PixelIconName.Check} />
+                          <span>Approve</span>
+                        </PixelButton>
+                      )}
+                      <PixelButton
+                        variant={ButtonVariant.Danger}
+                        disabled={approvalBusyId === item.id}
+                        onClick={() => void handleApprovalDecision(item.id, "deny")}
+                      >
+                        <PixelIcon name={PixelIconName.Close} />
+                        <span>Deny</span>
+                      </PixelButton>
+                    </div>
+                  </>
+                )}
               </li>
             ))}
           </ul>
@@ -929,9 +970,26 @@ export function SanctumView({
                 ) {
                   return null;
                 }
+                if (msg.actionApprovalCard) {
+                  return (
+                    <article key={msg.id} className="px-msg px-msg--approval" data-testid="inline-approval-card">
+                      <ActionApprovalCard
+                        card={msg.actionApprovalCard}
+                        busy={approvalBusyId === msg.actionApprovalCard.approval_id}
+                        mobileLocked={mobilePaired}
+                        errorMessage={approvalErrors[msg.actionApprovalCard.approval_id] ?? null}
+                        onApprove={(card) =>
+                          void handleApprovalDecision(card.approval_id, "approve", card.payload_digest)
+                        }
+                        onDiscard={(card) => void handleApprovalDecision(card.approval_id, "deny")}
+                      />
+                    </article>
+                  );
+                }
                 const isSettingsOnly =
                   mobilePaired
                   || msg.toolName === "connector.send"
+                  || msg.toolName === "governed_write.execute"
                   || msg.toolName === "browser.forgejo-forms.v1";
                 return (
                   <article key={msg.id} className="px-msg px-msg--approval" data-testid="inline-approval-card">
@@ -940,6 +998,11 @@ export function SanctumView({
                       <PixelBadge tone={BadgeTone.NeedsYou}>{msg.riskLevel || "approval"}</PixelBadge>
                     </header>
                     <PixelMarkdown content={msg.content} className="px-msg-body" />
+                    {approvalErrors[msg.approvalId] ? (
+                      <div className="px-muted" role="alert" style={{ color: "var(--px-bad)" }}>
+                        {approvalErrors[msg.approvalId]}
+                      </div>
+                    ) : null}
                     <div className="px-row-gap">
                       {isSettingsOnly ? (
                         <PixelButton
@@ -947,9 +1010,9 @@ export function SanctumView({
                           onClick={() => {
                             if (bridge.openSettings && !mobilePaired) {
                               bridge.openSettings(
-                                msg.toolName === "connector.send"
-                                  ? SettingsSection.Connectors
-                                  : SettingsSection.Forgejo,
+                                msg.toolName === "browser.forgejo-forms.v1"
+                                  ? SettingsSection.Forgejo
+                                  : SettingsSection.Connectors,
                               );
                             } else {
                               onOpenArmory?.();

@@ -304,11 +304,12 @@ async def approve_request(approval_id: str, request: Request):
     details = _require_approval_owner(request, pending, operator)
     if pending.tool_name == "browser.forgejo-forms.v1":
         raise HTTPException(status_code=409, detail={"code": "forgejo_protected_literal_form_review_required"})
-    from src.approval.repository import CONNECTOR_SEND_TOOL, approval_decision_digest
+    from src.approval.repository import EXACT_PAYLOAD_APPROVAL_TOOLS, approval_decision_digest
     expected_payload_digest = None
-    if pending.tool_name == CONNECTOR_SEND_TOOL:
-        # #1309 slice 4: a connector send is approved only with the digest of the exact payload
-        # the operator was shown (``connectors.sender.draft_payload``); never blind.
+    if pending.tool_name in EXACT_PAYLOAD_APPROVAL_TOOLS:
+        # #1309 slice 4 & #1683 (ADR-044): connector sends and governed external
+        # writes are approved only with the exact payload digest shown to the
+        # operator; never blind.
         try:
             body = await request.json()
         except ValueError:

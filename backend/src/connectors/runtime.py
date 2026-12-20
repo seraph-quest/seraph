@@ -45,10 +45,22 @@ class ConnectorRuntimeEntry:
     account_label: Callable[[Any], Any] | None = None
 
 
-# The closed, reviewed table. Tests replace it with fakes.
-# ``slack_provider.slack_runtime_entry()`` is staged here for when ``slack`` is
-# pinned into ``runtime/cordis/profile.json`` and ``CONNECTOR_PROVIDERS``.
-CONNECTOR_RUNTIMES: Mapping[str, ConnectorRuntimeEntry] = MappingProxyType({})
+# The closed, reviewed runtime table (#1675, #1683). Tests replace it with fakes.
+# Registered entries construct fresh provider/transport objects per call and
+# perform zero I/O or settings reads at import time.
+def _build_connector_runtimes() -> Mapping[str, ConnectorRuntimeEntry]:
+    from .m365_provider import m365_runtime_entry
+    from .slack_provider import slack_runtime_entry
+
+    return MappingProxyType(
+        {
+            "slack": slack_runtime_entry(),
+            "m365": m365_runtime_entry(),
+        }
+    )
+
+
+CONNECTOR_RUNTIMES: Mapping[str, ConnectorRuntimeEntry] = _build_connector_runtimes()
 
 
 def runtime_for(connector_id: str) -> ConnectorRuntimeEntry:

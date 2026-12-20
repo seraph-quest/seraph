@@ -73,5 +73,10 @@ export {
   type DesktopGrantScopeItem,
   type DesktopLedgerEntryItem,
 } from "./components/DesktopControlLaneCard";
+export {
+  ActionApprovalCard,
+  formatTruncatedDigest,
+  type ActionApprovalCardProps,
+} from "./components/ActionApprovalCard";
 export * from "./lib/voiceCatalog";
 export * from "./lib/humanErrors";

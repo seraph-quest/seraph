@@ -30,6 +30,7 @@ from .sdk import (
     ConnectorTransport,
     OAuthEndpoints,
 )
+from .sender import ClaimedIntent, Draft, DraftContext, DraftRequest, SendContext, SendReceipt
 
 if TYPE_CHECKING:
     from .runtime import ConnectorRuntimeEntry
@@ -44,6 +45,9 @@ SLACK_REVOKE_URL = f"{SLACK_API_BASE}/auth.revoke"
 _MAX_PAGES = 5
 _MAX_CHANNELS_PER_PAGE = 200
 _MAX_MESSAGES_PER_PAGE = 100
+_MAX_POST_TEXT_CHARS = 4000
+_READBACK_LOOKBACK_SECONDS = 300.0
+_READBACK_FUTURE_SKEW_SECONDS = 60.0
 _HTTP_TIMEOUT_SECONDS = 20.0
 _MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 
@@ -51,6 +55,68 @@ _MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 def load_slack_manifest() -> ConnectorManifest:
     """Load and validate the bundled Slack connector manifest."""
     return load_manifest(SLACK_MANIFEST_PATH.read_bytes(), connector_id=SLACK_CONNECTOR_ID)
+
+
+def slack_write_manifest_bytes() -> bytes:
+    """Return canonical bytes for the Slack manifest extended with governed post/reply + readback."""
+    raw = json.loads(SLACK_MANIFEST_PATH.read_text(encoding="utf-8"))
+    scopes = list(raw["auth_methods"][0]["scopes"])
+    if not any(entry.get("scope") == "chat:write" for entry in scopes):
+        scopes.append(
+            {
+                "scope": "chat:write",
+                "why": "Post the exact Slack message or thread reply you approve.",
+            }
+        )
+    raw["auth_methods"][0]["scopes"] = scopes
+    capabilities = list(raw["capabilities"])
+    existing_ids = {cap["id"] for cap in capabilities}
+    if "slack.message.observe" not in existing_ids:
+        capabilities.append(
+            {
+                "id": "slack.message.observe",
+                "kind": "read",
+                "auth_method": "slack_oauth",
+                "scopes": ["channels:history", "groups:history", "im:history"],
+                "data_classes": ["channel_message", "direct_message"],
+                "grant_selectors": ["channel"],
+                "effect_readback": True,
+            }
+        )
+    if "slack.message.draft" not in existing_ids:
+        capabilities.append(
+            {
+                "id": "slack.message.draft",
+                "kind": "draft",
+                "auth_method": "slack_oauth",
+                "scopes": [],
+                "data_classes": ["channel_message", "direct_message"],
+                "drafts_for": "slack.message.post",
+            }
+        )
+    if "slack.message.post" not in existing_ids:
+        capabilities.append(
+            {
+                "id": "slack.message.post",
+                "kind": "send",
+                "auth_method": "slack_oauth",
+                "scopes": ["chat:write"],
+                "data_classes": ["channel_message", "direct_message"],
+                "effect": "external_write",
+                "approval": "exact",
+                "at_most_once": True,
+                "readback": "slack.message.observe",
+                "payload_fields": ["channel", "thread_ts", "text"],
+                "target_fields": ["channel"],
+            }
+        )
+    raw["capabilities"] = capabilities
+    return json.dumps(raw, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def load_slack_write_manifest() -> ConnectorManifest:
+    """Load and validate the write-capable Slack connector manifest."""
+    return load_manifest(slack_write_manifest_bytes(), connector_id=SLACK_CONNECTOR_ID)
 
 
 def _clean_text(raw: Any, *, max_length: int) -> str:
@@ -96,16 +162,28 @@ def _parse_ts_float(raw_ts: str) -> float | None:
 
 
 class SlackConnectorProvider:
-    """Read-only Slack connector implementing ``ConnectorReader``."""
+    """Slack connector implementing ``ConnectorReader`` and opt-in ``ConnectorSender``."""
 
     connector_id = SLACK_CONNECTOR_ID
 
-    def __init__(self, manifest: ConnectorManifest | None = None) -> None:
+    def __init__(
+        self,
+        manifest: ConnectorManifest | None = None,
+        *,
+        writes_enabled: bool | None = None,
+    ) -> None:
         self._manifest = manifest
+        self._writes_enabled = writes_enabled
 
     def manifest(self) -> ConnectorManifest:
         if self._manifest is None:
-            self._manifest = load_slack_manifest()
+            if self._writes_enabled is None:
+                from config.settings import settings
+
+                enabled = bool(getattr(settings, "slack_connector_writes_enabled", False))
+            else:
+                enabled = self._writes_enabled
+            self._manifest = load_slack_write_manifest() if enabled else load_slack_manifest()
         return self._manifest
 
     async def read(self, ctx: ReadContext, request: ReadRequest) -> ReadResult:
@@ -113,7 +191,115 @@ class SlackConnectorProvider:
             return await self._list_channels(ctx)
         if ctx.capability_id == "slack.messages.read":
             return await self._read_messages(ctx)
+        if ctx.capability_id == "slack.message.observe":
+            return await self._observe_message(ctx)
         raise ConnectorRefused("connector_capability_unknown")
+
+    async def draft(self, ctx: DraftContext, request: DraftRequest) -> Draft:
+        """Build an exact local-only Slack post/reply payload (zero external contact)."""
+        if ctx.capability_id != "slack.message.draft" or ctx.send_capability_id != "slack.message.post":
+            raise ConnectorRefused("connector_capability_unknown")
+        channel = _validate_channel_id(request.content.get("channel"))
+        raw_text = request.content.get("text")
+        if type(raw_text) is not str or not 1 <= len(raw_text.strip()) <= _MAX_POST_TEXT_CHARS:
+            raise ConnectorRefused("connector_draft_invalid")
+        payload: dict[str, Any] = {"channel": channel, "text": raw_text}
+        raw_thread_ts = request.content.get("thread_ts")
+        if raw_thread_ts is not None and raw_thread_ts != "":
+            if (
+                type(raw_thread_ts) is not str
+                or not 1 <= len(raw_thread_ts) <= 64
+                or any(ord(ch) < 33 or ord(ch) == 127 for ch in raw_thread_ts)
+            ):
+                raise ConnectorRefused("connector_draft_invalid")
+            payload["thread_ts"] = raw_thread_ts
+        return Draft(payload=payload, readback_selectors={"channel": [channel]})
+
+    async def send(self, ctx: SendContext, intent: ClaimedIntent) -> SendReceipt:
+        """Post one exact approved Slack message or thread reply via ``chat.postMessage``."""
+        if ctx.capability_id != "slack.message.post":
+            raise ConnectorRefused("connector_capability_unknown")
+        channel = _validate_channel_id(intent.payload.get("channel"))
+        text = intent.payload.get("text")
+        if type(text) is not str or not text:
+            raise ConnectorRefused("connector_draft_invalid")
+        body_payload: dict[str, Any] = {"channel": channel, "text": text}
+        thread_ts = intent.payload.get("thread_ts")
+        if isinstance(thread_ts, str) and thread_ts:
+            body_payload["thread_ts"] = thread_ts
+        resp = await ctx.credential.send(
+            ConnectorRequest(
+                method="POST",
+                url=f"{SLACK_API_BASE}/chat.postMessage",
+                json_body=body_payload,
+            )
+        )
+        if resp.status == 200 and isinstance(resp.body, dict):
+            if resp.body.get("ok") is True:
+                ts_val = resp.body.get("ts")
+                provider_ref = ts_val if isinstance(ts_val, str) and 1 <= len(ts_val) <= 128 else None
+                return SendReceipt(status="sent", provider_ref=provider_ref)
+            if resp.body.get("ok") is False:
+                return SendReceipt(status="rejected", provider_ref=None)
+        if 400 <= resp.status < 500:
+            return SendReceipt(status="rejected", provider_ref=None)
+        return SendReceipt(status="in_doubt", provider_ref=None)
+
+    async def _observe_message(self, ctx: ReadContext) -> ReadResult:
+        """Effect-readback check for a posted Slack message or thread reply."""
+        raw_channels = ctx.selectors.get("channel")
+        if not isinstance(raw_channels, (list, tuple)) or not raw_channels:
+            raise ConnectorRefused("connector_selectors_invalid")
+        channel_id = _validate_channel_id(raw_channels[0])
+        probe = ctx.effect
+        if probe is None:
+            return ReadResult(items=(), effect_observed=None)
+        thread_ts = probe.payload.get("thread_ts")
+        if isinstance(thread_ts, str) and thread_ts:
+            url = (
+                f"{SLACK_API_BASE}/conversations.replies"
+                f"?channel={quote(channel_id, safe='')}&ts={quote(thread_ts, safe='')}&limit=50"
+            )
+        else:
+            url = (
+                f"{SLACK_API_BASE}/conversations.history"
+                f"?channel={quote(channel_id, safe='')}&limit=50"
+            )
+        resp = await ctx.credential.send(ConnectorRequest(method="GET", url=url))
+        body = _parse_slack_json(resp)
+        messages = body.get("messages")
+        if not isinstance(messages, list):
+            raise ConnectorRefused("connector_provider_error")
+        expected_text = probe.payload.get("text")
+        if probe.provider_ref:
+            for msg in messages:
+                if not isinstance(msg, dict):
+                    continue
+                if msg.get("ts") == probe.provider_ref:
+                    if expected_text is None or msg.get("text") == expected_text:
+                        return ReadResult(items=(), effect_observed=True)
+            return ReadResult(items=(), effect_observed=False)
+
+        # Without a provider_ref, require a single unambiguous match inside the
+        # bounded recent dispatch window so an older or repeated message never
+        # falsely resolves an in-doubt send as succeeded.
+        now_ts = ctx.now().timestamp()
+        min_ts = now_ts - _READBACK_LOOKBACK_SECONDS
+        max_ts = now_ts + _READBACK_FUTURE_SKEW_SECONDS
+        matches = 0
+        for msg in messages:
+            if not isinstance(msg, dict):
+                continue
+            raw_msg_ts = msg.get("ts")
+            if type(raw_msg_ts) is not str:
+                continue
+            parsed_ts = _parse_ts_float(raw_msg_ts)
+            if parsed_ts is None or not math.isfinite(parsed_ts) or not (min_ts <= parsed_ts <= max_ts):
+                continue
+            if expected_text is not None and msg.get("text") == expected_text:
+                if not thread_ts or msg.get("thread_ts") == thread_ts:
+                    matches += 1
+        return ReadResult(items=(), effect_observed=(matches == 1))
 
     async def _list_channels(self, ctx: ReadContext) -> ReadResult:
         items: list[EvidenceItem] = []
@@ -325,7 +511,9 @@ __all__ = [
     "SlackConnectorProvider",
     "httpx_connector_transport",
     "load_slack_manifest",
+    "load_slack_write_manifest",
     "slack_account_label",
     "slack_oauth_endpoints",
     "slack_runtime_entry",
+    "slack_write_manifest_bytes",
 ]

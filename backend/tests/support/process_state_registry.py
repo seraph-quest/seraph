@@ -159,6 +159,7 @@ PROCESS_STATE: dict[str, Entry] = {
     "src.scheduler.engine:_scheduler": Entry("rebound", RESTORE),
     "src.scheduler.engine:_scheduler_loop": Entry("rebound", RESTORE),
     "src.skills.loader:_loaded_skills": Entry("rebound", RESTORE),
+    "src.tools.governed_write_tools:_write_executor": Entry("rebound", RESTORE),
     "src.vault.crypto:_fernet": Entry("rebound", RESTORE),
     "src.workspace.production:_RUNTIME_OWNER_DEPTH": Entry("rebound", RESTORE),
     # Installed per test by the conftest's ``isolate_inference_broker``, which
@@ -228,6 +229,10 @@ PROCESS_STATE: dict[str, Entry] = {
     "src.api.calendar:repository": Entry("singleton", RESTORE),
     "src.api.mail:repository": Entry("singleton", RESTORE),
     "src.api.work_board:repository": Entry("singleton", RESTORE),
+    "src.approval.grant_scopes:session_low_risk_grant_store": Entry(
+        "singleton",
+        Reset("src.approval.grant_scopes:reset_session_low_risk_grant_store"),
+    ),
     "src.approval.repository:approval_repository": Entry("singleton", RESTORE),
     "src.audit.repository:audit_repository": Entry("singleton", RESTORE),
     "src.auth.coach_phone:_POLICY": Entry("singleton", Shared(
@@ -298,6 +303,10 @@ PROCESS_STATE: dict[str, Entry] = {
     "src.scheduler.scheduled_jobs:scheduled_job_repository": Entry("singleton", RESTORE),
     "src.skills.manager:skill_manager": Entry("singleton", RESTORE),
     "src.starter_packs.manager:starter_pack_manager": Entry("singleton", RESTORE),
+    "src.tools.governed_write_tools:governed_draft_store": Entry(
+        "singleton",
+        Reset("src.tools.governed_write_tools:reset_governed_write_state"),
+    ),
     "src.tools.mcp_manager:mcp_manager": Entry("singleton", RESTORE),
     "src.tools.process_tools:list_processes": Entry("singleton", RESTORE),
     "src.tools.process_tools:process_runtime_manager": Entry("singleton", RESTORE),

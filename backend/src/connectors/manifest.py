@@ -218,12 +218,32 @@ class ConnectorProviderEntry:
 # connectors; each defaults on (design question 12) and its manifest is pinned in
 # the reviewed profile. The Cordis mirror is ``CONNECTOR_PROVIDERS`` in
 # runtime/cordis/src/contracts/connectors.ts.
-CONNECTOR_PROVIDERS: Mapping[str, ConnectorProviderEntry] = MappingProxyType({
+_CORDIS_CONNECTOR_PROVIDERS: Mapping[str, ConnectorProviderEntry] = MappingProxyType({
     "gmail": ConnectorProviderEntry("connectors/gmail.json", True),
     "google_calendar": ConnectorProviderEntry("connectors/google_calendar.json", True),
     "github": ConnectorProviderEntry("connectors/github.json", True),
     "forgejo": ConnectorProviderEntry("connectors/forgejo.json", True),
 })
+CONNECTOR_PROVIDERS: Mapping[str, ConnectorProviderEntry] = _CORDIS_CONNECTOR_PROVIDERS
+
+# Python-native two-tier connector providers (#1675, ADR-026 D3): reviewed
+# manifests shipped under ``backend/src/connectors/``, default off (design
+# question 12), kept separate from the frozen Cordis M1 pin table above until
+# Node.js ``runtime/cordis`` retires.
+NATIVE_CONNECTOR_PROVIDERS: Mapping[str, ConnectorProviderEntry] = MappingProxyType({
+    "slack": ConnectorProviderEntry("slack_manifest.json", False),
+    "m365": ConnectorProviderEntry("m365_manifest.json", False),
+})
+
+
+def registered_connector_providers() -> Mapping[str, ConnectorProviderEntry]:
+    """Return all reviewed connector providers across Cordis M1 and Python-native tables.
+
+    Preserves test isolation when ``CONNECTOR_PROVIDERS`` is replaced by a fixture.
+    """
+    if CONNECTOR_PROVIDERS is not _CORDIS_CONNECTOR_PROVIDERS:
+        return CONNECTOR_PROVIDERS
+    return MappingProxyType({**CONNECTOR_PROVIDERS, **NATIVE_CONNECTOR_PROVIDERS})
 
 
 def manifest_digest(data: bytes) -> str:
@@ -562,8 +582,8 @@ def load_manifest(data: bytes, *, connector_id: str | None = None) -> ConnectorM
     return manifest
 
 
-__all__ = ["AUTH_KINDS", "BODY_DATA_CLASSES", "CAPABILITY_KINDS", "ITEM_GRANT_SELECTORS", "CONNECTOR_PROVIDERS", "DATA_CLASSES", "GRANT_SELECTORS",
+__all__ = ["AUTH_KINDS", "BODY_DATA_CLASSES", "CAPABILITY_KINDS", "ITEM_GRANT_SELECTORS", "CONNECTOR_PROVIDERS", "NATIVE_CONNECTOR_PROVIDERS", "DATA_CLASSES", "GRANT_SELECTORS",
            "LOCAL_CLI_CONNECTORS", "MAX_MANIFEST_BYTES", "MCP_DATA_CLASS", "MCP_SEND_APPROVAL", "PROVIDER_KINDS", "SCHEMA", "ConnectorAuthMethod",
            "ConnectorCapability",
            "ConnectorManifest", "ConnectorManifestInvalid", "ConnectorProviderEntry", "load_manifest",
-           "manifest_digest", "validate_manifest"]
+           "manifest_digest", "registered_connector_providers", "validate_manifest"]

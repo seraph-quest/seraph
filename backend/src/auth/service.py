@@ -968,6 +968,8 @@ async def revoke_session(session_id: str) -> None:
     if ended is not None:  # after the commit, so no new reference can follow a logout that is still pending
         from src.vault.refs import revoke_owner_secret_refs
         revoke_owner_secret_refs(ended)
+    from src.approval.grant_scopes import session_low_risk_grant_store
+    session_low_risk_grant_store.end_session(session_id)
 
 
 async def drop_ended_login_secret_refs() -> None:

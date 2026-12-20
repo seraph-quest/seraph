@@ -1,8 +1,11 @@
 import logging
 from collections.abc import Awaitable, Callable
+from typing import Any
 from urllib.parse import urlparse, urlsplit, urlunsplit
 
 from fastapi import FastAPI, HTTPException
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 
 from config.settings import settings
@@ -626,6 +629,21 @@ async def _adapter_runtime_or_unavailable() -> dict:
 
 
 
+_REDACTED_VALIDATION_INPUT = "[REDACTED]"
+
+
+def _redact_validation_errors(value: Any) -> Any:
+    """Recursively replace ``input`` fields in FastAPI/Pydantic 422 errors (#1676)."""
+    if isinstance(value, dict):
+        return {
+            key: (_REDACTED_VALIDATION_INPUT if key == "input" else _redact_validation_errors(item))
+            for key, item in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_redact_validation_errors(item) for item in value]
+    return value
+
+
 def create_app() -> FastAPI:
     validate_auth_configuration()
     # Production serves no API schema or docs pages: they need no sign-in (#1138).
@@ -643,6 +661,18 @@ def create_app() -> FastAPI:
 
     from src.extensions.state import ExtensionStateBusy
     from fastapi.responses import JSONResponse
+
+    async def request_validation_error_handler(_request: Any, error: RequestValidationError) -> JSONResponse:
+        redacted = _redact_validation_errors(error.errors())
+        safe_detail = jsonable_encoder(redacted, custom_encoder={Exception: str})
+        return JSONResponse(
+            status_code=422,
+            content={"detail": safe_detail},
+            headers={"Cache-Control": "no-store"},
+        )
+
+    app.add_exception_handler(RequestValidationError, request_validation_error_handler)  # type: ignore[arg-type]
+
     async def extension_state_busy(_request, _error):
         return JSONResponse(status_code=503, content={"detail": {
             "code": "extension_state_busy", "message": "Extension state is busy; explicitly retry after the current operation closes",

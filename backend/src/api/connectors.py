@@ -137,7 +137,7 @@ def _refused(refusal: ConnectorRefused) -> HTTPException:
 
 
 def _binding(connector_id: str, *, require_enabled: bool = True) -> ConnectorBinding:
-    if connector_id not in _manifest.CONNECTOR_PROVIDERS:
+    if connector_id not in _manifest.registered_connector_providers():
         raise ConnectorRefused("connector_unknown")
     return resolve_binding(connector_id, require_enabled=require_enabled)
 
@@ -161,7 +161,16 @@ def _endpoints(connector_id: str, request: Request):
 def _enabled(connector_id: str) -> tuple[bool, str]:
     from src.runtime_plugins.profiles import booted_profile, connector_row_id
     row = connector_row_id(connector_id)
-    entry = _manifest.CONNECTOR_PROVIDERS[connector_id]
+    providers = _manifest.registered_connector_providers()
+    entry = providers[connector_id]
+    if connector_id in _manifest.NATIVE_CONNECTOR_PROVIDERS and connector_id not in _manifest.CONNECTOR_PROVIDERS:
+        from config.settings import settings
+        booted = booted_profile()
+        if booted is not None:
+            set_by_patch, value = booted.value(row)
+            if set_by_patch:
+                return bool(value), row
+        return bool(getattr(settings, f"{connector_id}_connector_enabled", entry.default_enabled)), row
     booted = booted_profile()
     if booted is None:
         return entry.default_enabled, row
@@ -198,7 +207,8 @@ async def list_connectors(request: Request):
     owner = _owner(request)
     connections = await _connections.ConnectionDirectory().list(owner)
     items = []
-    for connector_id in sorted(_manifest.CONNECTOR_PROVIDERS):
+    providers = _manifest.registered_connector_providers()
+    for connector_id in sorted(providers):
         enabled, row = _enabled(connector_id)
         item: dict[str, Any] = {"connector_id": connector_id, "enabled": enabled, "profile_row": row,
                                 "runtime": connector_id in _runtime.CONNECTOR_RUNTIMES, "available": True,
@@ -212,7 +222,7 @@ async def list_connectors(request: Request):
                                if value["connector_id"] == connector_id]
         items.append(item)
     # Connections of a connector that is no longer reviewed still show, so they can be disconnected.
-    for connector_id in sorted({value["connector_id"] for value in connections} - set(_manifest.CONNECTOR_PROVIDERS)):
+    for connector_id in sorted({value["connector_id"] for value in connections} - set(providers)):
         items.append({"connector_id": connector_id, "enabled": False, "profile_row": None, "runtime": False,
                       "available": False, "unavailable_reason": "connector_provider_not_composed",
                       "display_name": connector_id, "auth_methods": [], "scopes": [], "data_classes": [],

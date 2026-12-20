@@ -105,6 +105,37 @@ class ConnectorBinding:
         return cls(load_manifest(data, connector_id=connector_id), manifest_digest(data))
 
 
+def _native_provider_enabled(connector_id: str, default_enabled: bool) -> bool:
+    """Resolve enablement for a Python-native connector provider (default off)."""
+    from config.settings import settings
+    from src.runtime_plugins.profiles import booted_profile, connector_row_id
+
+    booted = booted_profile()
+    if booted is not None:
+        set_by_patch, value = booted.value(connector_row_id(connector_id))
+        if set_by_patch:
+            return bool(value)
+    return bool(getattr(settings, f"{connector_id}_connector_enabled", default_enabled))
+
+
+def _load_native_manifest_bytes(connector_id: str, manifest_path: str) -> bytes:
+    """Load bundled manifest bytes for a Python-native connector (respecting explicit write opt-in)."""
+    from pathlib import Path
+    from config.settings import settings
+    from .manifest import MAX_MANIFEST_BYTES
+
+    if connector_id == "slack":
+        if bool(getattr(settings, "slack_connector_writes_enabled", False)):
+            from .slack_provider import slack_write_manifest_bytes
+            return slack_write_manifest_bytes()
+    elif connector_id == "m365":
+        if bool(getattr(settings, "m365_connector_writes_enabled", False)):
+            from .m365_provider import m365_write_manifest_bytes
+            return m365_write_manifest_bytes()
+    path = Path(__file__).with_name(manifest_path)
+    return path.read_bytes()[:MAX_MANIFEST_BYTES + 1]
+
+
 def resolve_binding(connector_id: str, *, require_enabled: bool = True) -> ConnectorBinding:
     """The binding of a connector the booted composition pins (and, by default, turns on).
 
@@ -119,10 +150,23 @@ def resolve_binding(connector_id: str, *, require_enabled: bool = True) -> Conne
     from src.runtime_plugins.profiles import booted_profile, connector_row_id
     from .manifest import ConnectorManifestInvalid, MAX_MANIFEST_BYTES
 
+    providers = _manifest.registered_connector_providers()
+    entry = providers.get(connector_id)
+    if entry is None:
+        raise ConnectorRefused("connector_provider_not_composed")
+
+    if connector_id in _manifest.NATIVE_CONNECTOR_PROVIDERS and connector_id not in _manifest.CONNECTOR_PROVIDERS:
+        if require_enabled and not _native_provider_enabled(connector_id, entry.default_enabled):
+            raise ConnectorRefused("connector_provider_off")
+        try:
+            data = _load_native_manifest_bytes(connector_id, entry.manifest_path)
+            return ConnectorBinding.from_bytes(data, connector_id=connector_id)
+        except (OSError, ConnectorManifestInvalid):
+            raise ConnectorRefused("connector_manifest_changed") from None
+
     booted = booted_profile()
-    entry = _manifest.CONNECTOR_PROVIDERS.get(connector_id)
     pinned = None if booted is None else booted.connectors.get(connector_id)
-    if entry is None or pinned is None:
+    if pinned is None:
         raise ConnectorRefused("connector_provider_not_composed")
     if require_enabled:
         set_by_patch, value = booted.value(connector_row_id(connector_id))

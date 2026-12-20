@@ -277,8 +277,13 @@ class Settings(BaseSettings):
     # Vault
     vault_encryption_key: str = ""  # Fernet key; auto-generates key file when empty
 
-    # Optional Connector OAuth client identifiers
+    # Optional Connector OAuth client identifiers and native opt-ins (#1675; IMAP/SMTP excluded)
     slack_oauth_client_id: str = ""
+    slack_connector_enabled: bool = False
+    slack_connector_writes_enabled: bool = False
+    m365_oauth_client_id: str = ""
+    m365_connector_enabled: bool = False
+    m365_connector_writes_enabled: bool = False
 
     # LLM Call Logging
     llm_log_enabled: bool = True

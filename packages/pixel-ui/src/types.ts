@@ -156,6 +156,33 @@ export interface ToolStreamCard {
   status: "running" | "done" | "error";
 }
 
+export enum WriteRiskTier {
+  LowRiskReversible = "low_risk_reversible",
+  ExternalMutation = "external_mutation",
+  Destructive = "destructive",
+}
+
+export enum GrantScope {
+  ExactPayloadOnce = "exact_payload_once",
+  SessionLowRisk = "session_low_risk",
+}
+
+export interface ActionApprovalCardPayload {
+  card_id: string;
+  connector_id: string;
+  action_kind: string;
+  risk_tier: WriteRiskTier;
+  grant_scope: GrantScope;
+  recipient_summary: string;
+  subject_or_target: string;
+  payload_preview: string;
+  payload_digest: string;
+  approval_id: string;
+  job_id: string;
+  readback_supported: boolean;
+  reversible: boolean;
+}
+
 export interface PixelMessage {
   id: string;
   kind: MessageKind;
@@ -165,6 +192,7 @@ export interface PixelMessage {
   toolCard?: ToolStreamCard;
   toolName?: string;
   approvalId?: string;
+  actionApprovalCard?: ActionApprovalCardPayload;
   riskLevel?: string;
   requiredPermissions?: string[];
   question?: string;
@@ -185,6 +213,7 @@ export interface PendingApprovalItem {
   summary?: string | null;
   session_id?: string | null;
   required_permissions?: string[];
+  action_approval_card?: ActionApprovalCardPayload | null;
 }
 
 export interface SessionSummary {

@@ -186,6 +186,7 @@ The following architecture decisions are normative:
 39. [ADR-039: Agent session network](./decisions/039-agent-session-network.md) (supersedes ADR-038's network bullet)
 40. [ADR-040: The operator's own model server as a per-slot choice](./decisions/040-operator-own-model-server.md) (supersedes ADR-035's NEAR-only clause; #1452; amended 2026-12-20 for Release 3 D2 opt-in Setup Wizard local model pack and `local_onnx` CPU embeddings; [#1671](https://github.com/seraph-quest/seraph/issues/1671), [#1672](https://github.com/seraph-quest/seraph/issues/1672), runtime **Planned**)
 41. [ADR-041: Opt-in bundles and the coach service](./decisions/041-opt-in-bundles-and-coach-service.md) (amends ADR-036; #1471)
+44. [ADR-044: Session low-risk write grants and governed write bus](./decisions/044-session-low-risk-write-grants.md) (ADR-042 and ADR-043 remain Proposed; defines `GrantScope`, `WriteRiskTier`, closed 2-item `SESSION_LOW_RISK` allowlist, non-relaxation exclusions, and canonical `ConnectorWriteContract`; [#1671](https://github.com/seraph-quest/seraph/issues/1671), [#1683](https://github.com/seraph-quest/seraph/issues/1683))
 
 ADR-033 extends only the versioned setup.v3 target with one optional disabled
 audio route; under ADR-035 that OpenRouter route is never activated and a NEAR
@@ -351,9 +352,8 @@ required policy or approval is absent.
   consent/policy/settings/`allow_outdated_tcb` changes, shell/subprocess
   execution, unbounded file overwrites, and canonical memory/procedure
   mutations.
-- **Closed `SESSION_LOW_RISK` reversible grant allowlist (Planned; requires a
-  dedicated accepted grant-schema ADR/contract before runtime activation in
-  `S2` — not implicitly authorized by proposed ADR-042 alone):** Scoped
+- **Closed `SESSION_LOW_RISK` reversible grant allowlist (accepted contract in
+  [ADR-044](./decisions/044-session-low-risk-write-grants.md), [#1683](https://github.com/seraph-quest/seraph/issues/1683)):** Scoped
   session-level reversible grants (`SESSION_LOW_RISK`) are limited strictly to a
   closed allowlist of ONLY: (a) local-only unsent draft creation (never remote
   Gmail/M365/Slack provider draft API calls, which are external

@@ -447,6 +447,8 @@ class SessionManager:
             )
             await db.delete(session)
         revoke_session_secret_refs(session_id)
+        from src.approval.grant_scopes import session_low_risk_grant_store
+        session_low_risk_grant_store.end_session(session_id)
         return True
 
     async def list_sessions(

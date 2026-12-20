@@ -22,10 +22,14 @@ from contextvars import ContextVar
 from enum import StrEnum
 from types import MethodType
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
 from src.tools.mcp_client import ManagedMCPClient
 import httpx
+
+if TYPE_CHECKING:
+    from src.tools.plugins_config import McpHostClient
 
 from src.audit.formatting import redact_for_audit
 from src.audit.runtime import log_integration_event_sync
@@ -453,7 +457,7 @@ class MCPManager:
         self._seam_deferred: dict[str, None] = {}
         self._host_synced_servers: set[str] = set()
         self._host_sync_deferred: bool = False
-        self._mcp_host_client: object | None = None
+        self._mcp_host_client: "McpHostClient | None" = None
         self._host_sync_state: McpHostSyncState = McpHostSyncState.DISABLED
         self._host_sync_error: str | None = None
         self._host_sync_failures: int = 0
@@ -833,6 +837,13 @@ class MCPManager:
         digest = hashlib.sha1(name.strip().encode("utf-8")).hexdigest()[:10]
         return f"mcp.server.{normalized or 'default'}.{digest}.bearer_token"
 
+    def _set_status(self, name: str, *, status: str, error: str | None) -> None:
+        existing_location = self._status.get(name, {}).get("location")
+        entry: dict[str, Any] = {"status": status, "error": error}
+        if isinstance(existing_location, str) and existing_location.strip():
+            entry["location"] = existing_location
+        self._status[name] = entry
+
     def connect(self, name: str, url: str, headers: dict[str, str] | None = None) -> None:
         """Connect to a named MCP server via HTTP/SSE. Fails gracefully."""
         # Invalidate every accepted snapshot even if reconnection fails.
@@ -850,7 +861,7 @@ class MCPManager:
             endpoint_issues = self.endpoint_policy_issues(url)
             if endpoint_issues:
                 msg = " ".join(endpoint_issues)
-                self._status[name] = {"status": "blocked", "error": msg}
+                self._set_status(name, status="blocked", error=msg)
                 logger.warning("MCP server '%s' blocked by endpoint policy: %s", name, msg)
                 log_integration_event_sync(
                     integration_type="mcp_server",
@@ -871,7 +882,7 @@ class MCPManager:
                 missing_details.append(f"Missing vault secrets: {', '.join(missing_vault_keys)}")
             if missing_details:
                 msg = "; ".join(missing_details)
-                self._status[name] = {"status": "auth_required", "error": msg}
+                self._set_status(name, status="auth_required", error=msg)
                 logger.warning("MCP server '%s' requires auth: %s", name, msg)
                 log_integration_event_sync(
                     integration_type="mcp_server",
@@ -946,7 +957,7 @@ class MCPManager:
                 self._clients[name] = client
                 stored = True
                 self._tools[name] = tools
-                self._status[name] = {"status": "connected", "error": None}
+                self._set_status(name, status="connected", error=None)
             finally:
                 if client is not None and not stored:
                     self._task_output_guards.pop(name, None)
@@ -970,7 +981,7 @@ class MCPManager:
         except BaseException as exc:
             exc_str = self._flatten_exception_text(exc)
             if any(kw in exc_str for kw in ("401", "403", "unauthorized", "forbidden")):
-                self._status[name] = {"status": "auth_required", "error": str(exc)}
+                self._set_status(name, status="auth_required", error=str(exc))
                 logger.warning("MCP server '%s' auth failed: %s", name, exc)
                 log_integration_event_sync(
                     integration_type="mcp_server",
@@ -982,7 +993,7 @@ class MCPManager:
                     },
                 )
             else:
-                self._status[name] = {"status": "error", "error": str(exc)}
+                self._set_status(name, status="error", error=str(exc))
                 logger.warning("Failed to connect to MCP server '%s' at %s", name, url, exc_info=True)
                 log_integration_event_sync(
                     integration_type="mcp_server",
@@ -997,7 +1008,7 @@ class MCPManager:
     def _defer_for_seam(self, name: str, url: str, block) -> None:
         """No contact: remember the server and show the seam's recovery until it serves again."""
         self._seam_deferred[name] = None
-        self._status[name] = {"status": "blocked", "error": block.recovery}
+        self._set_status(name, status="blocked", error=block.recovery)
         if block.reason == "capability_not_activated":
             # Boot before the seam attaches (or a transition in flight): a deferral, not an outcome.
             return
@@ -1048,7 +1059,7 @@ class MCPManager:
         self._task_output_block_reasons.pop(name, None)
         client = self._clients.pop(name, None)
         self._tools.pop(name, None)
-        self._status[name] = {"status": "disconnected", "error": None}
+        self._set_status(name, status="disconnected", error=None)
         if client:
             try:
                 client.disconnect()
@@ -1521,7 +1532,7 @@ class MCPManager:
             McpHostSyncState.DEGRADED if self._host_sync_failures >= 3 else McpHostSyncState.RECONNECTING
         )
 
-    def configure_mcp_host(self, client: object) -> list[dict]:
+    def configure_mcp_host(self, client: "McpHostClient") -> list[dict]:
         """Register the Rust `seraph-mcp-host` client and sync immediately if seam allows."""
         self._mcp_host_client = client
         try:
@@ -1531,7 +1542,7 @@ class MCPManager:
             logger.warning("Initial sync from seraph-mcp-host skipped; sidecar unreachable", exc_info=True)
             return []
 
-    def _sync_memory_providers_best_effort(self, client: object) -> None:
+    def _sync_memory_providers_best_effort(self, client: "McpHostClient | None") -> None:
         """Keep MCP-backed memory provider adapters aligned with `seraph.plugins.yaml`."""
         try:
             from src.memory.mcp_provider import sync_mcp_memory_providers
@@ -1552,7 +1563,7 @@ class MCPManager:
             "last_sync_at": self._host_last_sync_at,
         }
 
-    def sync_from_mcp_host(self, client: object) -> list[dict]:
+    def sync_from_mcp_host(self, client: "McpHostClient") -> list[dict]:
         """Populate tools, memory providers, and statuses from `seraph-mcp-host`."""
         from src.runtime_plugins.external_adapters import agent_tools_available, evaluate as seam_block
 
@@ -1563,7 +1574,7 @@ class MCPManager:
         if block is not None or not agent_tools_available():
             self._host_sync_deferred = True
             self._host_sync_state = McpHostSyncState.SEAM_CLOSED
-            self._host_sync_error = block.recovery if block is not None else "External adapters seam closed."
+            self._host_sync_error = getattr(block, "recovery", None) or "External adapters seam closed."
             logger.info("MCP host sync deferred while external adapter seam is closed")
             return []
 
@@ -1577,7 +1588,7 @@ class MCPManager:
 
     async def resync_mcp_host(
         self,
-        client: object | None = None,
+        client: "McpHostClient | None" = None,
         *,
         reload_remote: bool = False,
     ) -> dict[str, object]:
@@ -1597,7 +1608,7 @@ class MCPManager:
         if block is not None or not agent_tools_available():
             self._host_sync_deferred = True
             self._host_sync_state = McpHostSyncState.SEAM_CLOSED
-            self._host_sync_error = block.recovery if block is not None else "External adapters seam closed."
+            self._host_sync_error = getattr(block, "recovery", None) or "External adapters seam closed."
             return {**self.get_host_sync_status(), "synced": False, "servers": []}
 
         def _fetch() -> tuple[list[dict], list[dict]]:
@@ -1685,7 +1696,7 @@ class MCPManager:
 
     def apply_mcp_host_snapshot(
         self,
-        client: object,
+        client: "McpHostClient",
         servers: list[dict],
         remote_tools: list[dict],
         *,
@@ -1701,7 +1712,7 @@ class MCPManager:
         if block is not None or not agent_tools_available():
             self._host_sync_deferred = True
             self._host_sync_state = McpHostSyncState.SEAM_CLOSED
-            self._host_sync_error = block.recovery if block is not None else "External adapters seam closed."
+            self._host_sync_error = getattr(block, "recovery", None) or "External adapters seam closed."
             logger.info("MCP host snapshot sync deferred while external adapter seam is closed")
             return []
 
@@ -1853,14 +1864,15 @@ def _sanitize_tool_identifier(raw_name: str, used: set[str]) -> str:
     return unique
 
 
-def _build_remote_mcp_tool(client: object, spec: dict[str, object], *, safe_name: str | None = None):
-    from smolagents import Tool
+def _build_remote_mcp_tool(client: "McpHostClient", spec: dict[str, object], *, safe_name: str | None = None):
+    from smolagents import Tool  # type: ignore[import-untyped]
 
     server_name = str(spec["server"])
     remote_name = str(spec["name"])
     qualified = safe_name or str(spec.get("qualified_name") or f"{server_name}_{remote_name}")
     desc = str(spec.get("description") or f"MCP tool {remote_name} from {server_name}")
-    raw_schema = spec.get("input_schema") if isinstance(spec.get("input_schema"), dict) else {}
+    raw_schema_obj = spec.get("input_schema")
+    raw_schema: dict[str, Any] = raw_schema_obj if isinstance(raw_schema_obj, dict) else {}
     mapped_inputs = _map_json_schema_inputs(raw_schema)
 
     class _RemoteMcpHostTool(Tool):

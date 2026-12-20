@@ -1218,9 +1218,13 @@ def own_server_profile_for_slot(slot_name: str, slot: OwnServerSlot, setup: OwnS
     tasks = tuple(task for task in ("interactive_chat", "agent_reasoning", "report_synthesis", "memory_synthesis",
         "vision_analysis", "memory_embedding") if route_slot_for_task_class(task) == slot_name)
     embedding = slot_name == "embedding"
-    controls = {"temperature": None if embedding else slot.temperature, "output_limit": slot.max_output_tokens,
-        "timeout_seconds": float(slot.timeout_seconds), "input_limit": slot.max_input_tokens,
-        "endpoint_revision": endpoint.revision if endpoint is not None else None}
+    controls: dict[str, object] = {
+        "temperature": None if embedding else slot.temperature,
+        "output_limit": slot.max_output_tokens,
+        "timeout_seconds": float(slot.timeout_seconds),
+        "input_limit": slot.max_input_tokens,
+        "endpoint_revision": endpoint.revision if endpoint is not None else None,
+    }
     if embedding:
         controls["max_batch_size"] = own_server_batch_size(slot)
     elif slot.reasoning_effort is not None:
@@ -1237,7 +1241,7 @@ def own_server_profile_for_slot(slot_name: str, slot: OwnServerSlot, setup: OwnS
         transport_adapter="openai_compatible_embeddings" if embedding else "openai_compatible_chat",
         context_window_tokens=slot.max_input_tokens,
         max_output_tokens=slot.max_output_tokens, max_latency_ms=timeout_ms, local_resource_ms=timeout_ms,
-        safety_notes=own_server_label(setup.base_url, slot_name))
+        safety_notes=own_server_label(setup.base_url, slot_name) or "")
 
 
 def own_server_label(base_url: str | None, slot_name: str = "text") -> str | None:

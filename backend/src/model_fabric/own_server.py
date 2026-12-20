@@ -565,8 +565,8 @@ def own_server_embedding_vectors(payload: object, *, model: str, expected_count:
     response model is recorded rather than enforced (ADR-040)."""
     from .near_tee_embeddings import near_tee_embedding_vectors
     named, response_model, failure = _named_model(payload)
-    if failure is not None:
-        return None, failure, None
+    if failure is not None or named is None:
+        return None, failure or "own_server_response_invalid", None
     vectors, failure = near_tee_embedding_vectors({**named, "model": model}, model=model,
         expected_count=expected_count, dimension=dimension)
     return vectors, (_own_code(failure) if failure else None), response_model
@@ -622,8 +622,8 @@ async def own_server_capability_check_transport(*, profile, capability: str, bod
             expected_count=1, dimension=None)
         observed["response_model"] = response_model
         del raw, payload
-        if failure is not None:
-            return CapabilityProbeObservation(False, error_code=failure)
+        if failure is not None or not vectors:
+            return CapabilityProbeObservation(False, error_code=failure or "own_server_response_invalid")
         observed["dimension"] = len(vectors[0])
         return CapabilityProbeObservation(True, proven_value=len(vectors[0]))
     text, failure, response_model = own_server_answer(payload, profile.model)

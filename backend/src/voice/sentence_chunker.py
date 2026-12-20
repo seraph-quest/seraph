@@ -100,10 +100,10 @@ def extract_speakable_sentences(
         fence_idx = buffer.rfind("```")
         prefix = buffer[:fence_idx]
         tail_fence = buffer[fence_idx:]
-        sentences, rem = extract_speakable_sentences(
+        prefix_sentences, rem = extract_speakable_sentences(
             prefix, flush=False, min_chars=min_chars, max_clause_chars=max_clause_chars,
         )
-        return sentences, rem + tail_fence
+        return prefix_sentences, rem + tail_fence
 
     sentences: list[str] = []
     start = 0

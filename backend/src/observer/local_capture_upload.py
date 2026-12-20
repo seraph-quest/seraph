@@ -62,9 +62,10 @@ _CAPTURE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
 _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 _JPEG_MAGIC = b"\xff\xd8\xff"
 
-# Built-in sensitive-app defaults mirrored from daemon/blocklist.py. The
-# backend cannot see the operator's local blocklist file, so it enforces the
-# defaults fail-closed: a local ``allowed_apps`` override never permits upload.
+# Built-in sensitive-app defaults covering seraph-rs/crates/seraph-protocol/src/edge.rs
+# (DEFAULT_SENSITIVE_APPS) plus banking/crypto wallets. The backend cannot see the
+# operator's local blocklist file, so it enforces the defaults fail-closed: a local
+# ``allowed_apps`` override never permits upload.
 DEFAULT_CAPTURE_BLOCKLIST: frozenset[str] = frozenset(
     {
         "1password",
@@ -75,6 +76,8 @@ DEFAULT_CAPTURE_BLOCKLIST: frozenset[str] = frozenset(
         "dashlane",
         "enpass",
         "keychain access",
+        "proton pass",
+        "passwords",
         "chase",
         "bank of america",
         "wells fargo",
@@ -84,6 +87,11 @@ DEFAULT_CAPTURE_BLOCKLIST: frozenset[str] = frozenset(
         "td ameritrade",
         "robinhood",
         "signal",
+        "tor browser",
+        "system settings",
+        "system preferences",
+        "securityagent",
+        "autoupdate",
         "ledger live",
         "trezor suite",
         "metamask",

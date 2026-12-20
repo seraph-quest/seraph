@@ -8,6 +8,7 @@ import hmac
 import logging
 import os
 import re
+from typing import Any
 from urllib.parse import urlparse
 
 from fastapi import APIRouter, HTTPException, Request
@@ -240,7 +241,7 @@ async def update_plugins_config(req: PluginsConfigUpdateRequest, request: Reques
     if cfg_path.is_symlink() or (cfg_path.exists() and not cfg_path.is_file()):
         raise HTTPException(status_code=400, detail="seraph.plugins.yaml path must be a regular non-symlink file.")
 
-    def _locked_save() -> tuple[str, dict[str, object]]:
+    def _locked_save() -> tuple[str, dict[str, Any]]:
         cfg_path.parent.mkdir(parents=True, exist_ok=True)
         lock_path = cfg_path.parent / f".{cfg_path.name}.lock"
         try:
@@ -386,13 +387,14 @@ async def reload_mcp_host(request: Request):
             if result.get("state") == "seam_closed":
                 raise HTTPException(status_code=503, detail=detail)
             raise HTTPException(status_code=502, detail=f"seraph-mcp-host reload failed: {detail}")
+        servers_val = result.get("servers")
         await log_integration_event(
             integration_type="mcp_host",
             name="reload",
             outcome="succeeded",
             details={
                 "state": result.get("state"),
-                "server_count": len(result.get("servers") or []),
+                "server_count": len(servers_val) if isinstance(servers_val, list) else 0,
             },
         )
         return {"reloaded": True, "servers": result["servers"], "sync_status": mcp_manager.get_host_sync_status()}

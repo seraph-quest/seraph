@@ -10,8 +10,8 @@ import base64
 import io
 import json
 import os
+import re
 import stat
-import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -31,9 +31,17 @@ from src.observer.local_capture_upload import (
     LOCAL_CAPTURE_UPLOAD_DIRNAME,
     _atomic_private_write,
     cleanup_local_capture_uploads,
+    is_blocked_app,
 )
 
-DAEMON_DIR = Path(__file__).resolve().parents[2] / "daemon"
+RUST_EDGE_PROTOCOL = (
+    Path(__file__).resolve().parents[2]
+    / "seraph-rs"
+    / "crates"
+    / "seraph-protocol"
+    / "src"
+    / "edge.rs"
+)
 ORIGIN = "https://test"
 DEVICE = "mac-local-1"
 PAIRING = "pair-local-1"
@@ -434,12 +442,26 @@ def test_cleanup_removes_only_expired_uploads(tmp_path):
 
 
 def test_backend_blocklist_mirrors_daemon_defaults():
-    sys.path.insert(0, str(DAEMON_DIR))
-    try:
-        from blocklist import DEFAULT_BLOCKLIST
-    finally:
-        sys.path.remove(str(DAEMON_DIR))
-    assert set(DEFAULT_CAPTURE_BLOCKLIST) == set(DEFAULT_BLOCKLIST)
+    rust_source = RUST_EDGE_PROTOCOL.read_text(encoding="utf-8")
+    match = re.search(
+        r"pub const DEFAULT_SENSITIVE_APPS:\s*&\[&str\]\s*=\s*&\[(?P<body>.*?)\];",
+        rust_source,
+        re.DOTALL,
+    )
+    assert match is not None, f"DEFAULT_SENSITIVE_APPS missing in {RUST_EDGE_PROTOCOL}"
+    rust_defaults = {entry.strip().lower() for entry in re.findall(r'"([^"]+)"', match.group("body"))}
+    assert len(rust_defaults) >= 10
+
+    unblocked = sorted(app for app in rust_defaults if not is_blocked_app(app))
+    assert unblocked == [], f"Backend fail-closed blocklist misses seraph-daemon defaults: {unblocked}"
+    # Every canonical Rust default not subsumed by a shorter substring pattern is explicitly listed.
+    unlisted = sorted(
+        app
+        for app in rust_defaults
+        if app not in DEFAULT_CAPTURE_BLOCKLIST
+        and not any(pattern in app for pattern in DEFAULT_CAPTURE_BLOCKLIST)
+    )
+    assert unlisted == []
 
 
 async def _set_pairing_policy(**changes) -> None:

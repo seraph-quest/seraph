@@ -291,7 +291,9 @@ PROCESS_STATE: dict[str, Entry] = {
     "src.tools.process_tools:start_process": Entry("singleton", RESTORE),
     "src.tools.process_tools:stop_process": Entry("singleton", RESTORE),
     "src.tools.scheduled_job_tools:manage_scheduled_job": Entry("singleton", RESTORE),
+    "src.tools.skill_read_tool:skill_read": Entry("singleton", RESTORE),
     "src.tools.todo_tool:todo": Entry("singleton", RESTORE),
+    "src.tools.tool_search_tool:tool_search": Entry("singleton", RESTORE),
     "src.vault.repository:vault_repository": Entry("singleton", RESTORE),
     "src.voice.client:voice_service_client": Entry("singleton", RESTORE),
     "src.browser.dedicated_profile:dedicated_browser_profile_service": Entry(

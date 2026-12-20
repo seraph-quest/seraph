@@ -5,7 +5,6 @@ import asyncio
 import base64
 from contextlib import asynccontextmanager
 import json
-import time
 
 from fastapi import WebSocketDisconnect
 from httpx import ASGITransport, AsyncClient
@@ -19,6 +18,7 @@ from src.auth.coach_phone import (
 )
 from src.voice.sentence_chunker import extract_speakable_sentences, sanitize_for_speech
 from tests.support.application import serving_app
+from tests.support.sync import wait_until
 from tests.test_coach_journal import coach_owners
 
 pytestmark = pytest.mark.usefixtures("real_process_sandbox_gate")
@@ -238,14 +238,11 @@ async def test_ws_voice_streams_sentence_chunks_and_barge_in_cancels_immediately
         yield "First sentence is ready to speak. "
         stream_started.set()
         try:
-            for _ in range(40):
-                if cancel_ev is not None and cancel_ev.is_set():
-                    cancel_observed.set()
-                    return
-                if allow_finish.is_set():
-                    yield "Second sentence completes cleanly."
-                    return
-                await asyncio.sleep(0.01)
+            await allow_finish.wait()
+            if cancel_ev is not None and cancel_ev.is_set():
+                cancel_observed.set()
+                return
+            yield "Second sentence completes cleanly."
         finally:
             if cancel_ev is not None and cancel_ev.is_set():
                 cancel_observed.set()
@@ -277,17 +274,17 @@ async def test_ws_voice_streams_sentence_chunks_and_barge_in_cancels_immediately
     assert audio_chunks[0]["text"] == "First sentence is ready to speak."
     assert base64.b64decode(audio_chunks[0]["audio_base64"]) == b"WAV:First sentence is ready to speak."
 
-    # 2. Barge-in interrupts immediately (< 150ms) and sets Hangar stream cancel event.
+    # 2. Barge-in interrupts the parked stream causally and sets Hangar stream cancel event.
     stream_started.clear()
     allow_finish.clear()
     cancel_observed.clear()
+    synthesized.clear()
 
     ws2 = _FakeWebSocket(path="/ws/voice", headers=valid_headers)
     server_task2 = asyncio.create_task(voice_api.websocket_voice(ws2))
     await ws2.inbound.put(json.dumps({"type": "voice.turn", "text": "Tell me a long story"}))
     await asyncio.wait_for(stream_started.wait(), timeout=2.0)
 
-    t0 = time.perf_counter()
     await ws2.inbound.put(json.dumps({"type": "voice.barge_in"}))
     interrupted_frame = None
     while True:
@@ -295,10 +292,11 @@ async def test_ws_voice_streams_sentence_chunks_and_barge_in_cancels_immediately
         if frame.get("type") == "voice.interrupted":
             interrupted_frame = frame
             break
-    elapsed_ms = (time.perf_counter() - t0) * 1000
     assert interrupted_frame is not None
-    assert elapsed_ms < 200
+    assert interrupted_frame.get("reason") == "barge_in"
+    assert not allow_finish.is_set()
     await asyncio.wait_for(cancel_observed.wait(), timeout=1.0)
+    assert "Second sentence completes cleanly." not in synthesized
     await ws2.inbound.put(WebSocketDisconnect(code=1000))
     await asyncio.wait_for(server_task2, timeout=2.0)
 
@@ -334,6 +332,7 @@ async def test_ws_voice_mid_turn_revocation_aborts_and_blocks_persistence(coach_
     monkeypatch.setattr(voice_client_mod.voice_service_client, "synthesize", fake_synthesize)
 
     stream_started = asyncio.Event()
+    hold_stream = asyncio.Event()
 
     async def fake_enter_chat_route():
         return {"loop": "legacy"}, "legacy", False
@@ -341,7 +340,7 @@ async def test_ws_voice_mid_turn_revocation_aborts_and_blocks_persistence(coach_
     async def fake_slow_stream(*_args, **_kwargs):
         yield "Partial sentence before revocation. "
         stream_started.set()
-        await asyncio.sleep(5.0)
+        await hold_stream.wait()
         yield "Must never be spoken or saved."
 
     monkeypatch.setattr(voice_api, "enter_chat_route", fake_enter_chat_route)
@@ -527,8 +526,14 @@ async def test_ws_voice_second_turn_does_not_emit_spurious_interrupt_for_complet
         if frame.get("type") == "voice.status" and frame.get("state") == "idle":
             break
 
-    # Give the finished task a tick to complete its finally block before Turn 2 arrives.
-    await asyncio.sleep(0.02)
+    # Wait causally for Turn 1's task finally block to finish before Turn 2 arrives.
+    await wait_until(
+        lambda: not any(
+            task.get_name().startswith("ws-voice-turn:") and not task.done()
+            for task in asyncio.all_tasks()
+        ),
+        what="turn 1 task to finish its finally block",
+    )
     await ws.inbound.put(json.dumps({"type": "voice.turn", "text": "two", "speak": False}))
     turn2_frames: list[dict] = []
     while True:

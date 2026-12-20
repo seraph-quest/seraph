@@ -697,3 +697,33 @@ class TestMCPManager:
         # A reset over an already empty list changes nothing: the revision does not move.
         assert mgr.update_server("tracker", url="https://third.example.com/mcp")
         assert mgr.allow_list_revision("tracker") == 1
+
+    @patch("src.tools.mcp_manager.ManagedMCPClient")
+    def test_connect_preserves_existing_status_location(self, MockMCPClient):
+        mock_client = MagicMock()
+        tool = MagicMock()
+        tool.name = "edge_ping"
+        mock_client.get_tools.return_value = [tool]
+        MockMCPClient.return_value = mock_client
+
+        mgr = MCPManager()
+        mgr._status["edge-tool"] = {"status": "disconnected", "error": None, "location": "edge"}
+        mgr.connect("edge-tool", "https://edge-tool.example/mcp")
+
+        assert mgr._status["edge-tool"] == {"status": "connected", "error": None, "location": "edge"}
+        assert mgr.server_location("edge-tool") == "edge"
+
+        # Failure paths and disconnect also preserve the existing location.
+        MockMCPClient.side_effect = RuntimeError("connection refused")
+        mgr.connect("edge-tool", "https://edge-tool.example/mcp")
+        assert mgr._status["edge-tool"]["status"] == "error"
+        assert mgr._status["edge-tool"]["location"] == "edge"
+
+        mgr.disconnect("edge-tool")
+        assert mgr._status["edge-tool"] == {"status": "disconnected", "error": None, "location": "edge"}
+
+        # A server without a prior location keeps no spurious location key in _status.
+        MockMCPClient.side_effect = None
+        mgr.connect("core-tool", "https://core-tool.example/mcp")
+        assert mgr._status["core-tool"] == {"status": "connected", "error": None}
+        assert mgr.server_location("core-tool") == "core"

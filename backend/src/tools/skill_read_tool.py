@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from smolagents import Tool
+from smolagents import Tool  # type: ignore[import-untyped]
 
 from src.skills.manager import skill_manager
 

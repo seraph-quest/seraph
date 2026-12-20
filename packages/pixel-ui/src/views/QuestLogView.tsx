@@ -704,15 +704,15 @@ export function QuestLogView({
         />
       </div>
       {activeTab === QuestLogTab.Routines ? (
-        mobileScopeNote ? (
+        mobileScopeNote || mobileLocked === true ? (
           <PixelFrame className="px-card" data-testid="routines-mobile-scope-note">
             <div className="px-muted">
               Routines, source watches, and governed schedules are managed from desktop or web while mobile pairing is active.
             </div>
           </PixelFrame>
-        ) : (
+        ) : mobileLocked === false ? (
           <RoutinesTab bridge={bridge} />
-        )
+        ) : null
       ) : activeTab === QuestLogTab.WorkBoard ? (
         <PixelFrame variant={FrameVariant.Gold} className="px-card" data-testid="workboard-view">
           <div className="px-row-between">

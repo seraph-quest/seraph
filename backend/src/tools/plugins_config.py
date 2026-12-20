@@ -13,7 +13,7 @@ from typing import Any
 from urllib.parse import parse_qsl, urlparse
 
 import httpx
-import yaml
+import yaml  # type: ignore[import-untyped]
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 logger = logging.getLogger(__name__)
@@ -615,7 +615,12 @@ def _redact_args(args: list[str]) -> list[str]:
     redact_next = False
     for item in args:
         if redact_next:
-            out.append(item if _is_pure_placeholder(item) else "[REDACTED]")
+            if _is_pure_placeholder(item):
+                out.append(item)
+            elif item.strip().lower().startswith("bearer "):
+                out.append("Bearer [REDACTED]")
+            else:
+                out.append("[REDACTED]")
             redact_next = False
             continue
         lower = item.strip().lower()

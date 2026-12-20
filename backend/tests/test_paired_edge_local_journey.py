@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from datetime import datetime, timezone
+from enum import StrEnum
 from threading import Barrier
 from pathlib import Path
-import sys
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -27,7 +31,211 @@ from src.extensions.state import (
     save_extension_state_payload,
 )
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "daemon"))
+
+class _EdgeUploadStatus(StrEnum):
+    ACCEPTED = "accepted"
+    DUPLICATE = "duplicate"
+    REVOKED = "revoked"
+    BLOCKED = "blocked"
+    OUT_OF_ORDER = "out_of_order"
+    RETRYABLE = "retryable"
+
+
+@dataclass(frozen=True)
+class _EdgeUploadResult:
+    status: _EdgeUploadStatus
+    request_id: str
+    sequence: int
+    queued: bool = False
+    artifact_id: str | None = None
+
+
+class _LocalEdgeSpool:
+    """Minimal disk-backed spool matching the paired-edge restart contract."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self._items: list[dict[str, object]] = self._load()
+
+    def _load(self) -> list[dict[str, object]]:
+        if not self.path.exists():
+            return []
+        data = json.loads(self.path.read_text(encoding="utf-8"))
+        items = data.get("items") if isinstance(data, dict) else None
+        return list(items) if isinstance(items, list) else []
+
+    def _persist(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_text(json.dumps({"items": self._items}, sort_keys=True), encoding="utf-8")
+
+    @property
+    def count(self) -> int:
+        return len(self._items)
+
+    def enqueue(self, payload: dict[str, object]) -> None:
+        self._items.append(dict(payload))
+        self._items.sort(key=lambda item: int(item["sequence"]))
+        self._persist()
+
+    def items(self) -> list[dict[str, object]]:
+        return list(self._items)
+
+    def acknowledge(self, request_id: str) -> None:
+        self._items = [item for item in self._items if item.get("request_id") != request_id]
+        self._persist()
+
+
+class _LocalPairedEdgeClient:
+    """Provider-free test client exercising the real `/api/nodes/edge/upload` contract."""
+
+    def __init__(
+        self,
+        *,
+        origin: str,
+        credential: str,
+        device_id: str,
+        pairing_id: str,
+        spool_path: Path,
+        http_client: httpx.AsyncClient,
+    ) -> None:
+        self.origin = origin.rstrip("/")
+        self.credential = credential
+        self.device_id = device_id
+        self.pairing_id = pairing_id
+        self.spool = _LocalEdgeSpool(spool_path)
+        self._sequence_path = spool_path.with_name(f"{spool_path.stem}.sequence.json")
+        self._sequence = self._load_sequence()
+        self._client = http_client
+
+    def _load_sequence(self) -> int:
+        if not self._sequence_path.exists():
+            return 0
+        data = json.loads(self._sequence_path.read_text(encoding="utf-8"))
+        value = data.get("next_sequence") if isinstance(data, dict) else 0
+        return int(value) if isinstance(value, int) and value >= 0 else 0
+
+    def _next_sequence(self) -> int:
+        self._sequence += 1
+        self._sequence_path.write_text(
+            json.dumps({"next_sequence": self._sequence}),
+            encoding="utf-8",
+        )
+        return self._sequence
+
+    def _payload(
+        self,
+        content: bytes,
+        *,
+        sequence: int,
+        request_id: str,
+        captured_at: datetime,
+        app: str | None = None,
+        window_title: str | None = None,
+    ) -> dict[str, object]:
+        return {
+            "extension_id": "seraph.openclaw-device-bridge",
+            "reference": "connectors/nodes/device.yaml",
+            "device_id": self.device_id,
+            "pairing_id": self.pairing_id,
+            "request_id": request_id,
+            "sequence": sequence,
+            "captured_at": captured_at.astimezone(timezone.utc).isoformat().replace("+00:00", "Z"),
+            "content_hash": f"sha256:{hashlib.sha256(content).hexdigest()}",
+            "media_type": "image/png",
+            "content_size": len(content),
+            "policy_version": "node-pairing-policy.v1",
+            "capability_scope": "media.ingest",
+            "data_purpose": "screen_capture",
+            "content_base64": base64.b64encode(content).decode("ascii"),
+            "action_authority": False,
+            "app": app,
+            "window_title": window_title,
+            "spool_count": self.spool.count,
+        }
+
+    async def _send_payload(self, payload: dict[str, object], *, queue_on_failure: bool) -> _EdgeUploadResult:
+        request_id = str(payload["request_id"])
+        sequence = int(payload["sequence"])
+        try:
+            response = await self._client.post(
+                f"{self.origin}/api/nodes/edge/upload",
+                headers={
+                    "Authorization": f"Bearer {self.credential}",
+                    "Origin": self.origin,
+                    "X-Seraph-Node-Device": self.device_id,
+                },
+                json=payload,
+            )
+        except httpx.HTTPError:
+            if queue_on_failure:
+                self.spool.enqueue(payload)
+                return _EdgeUploadResult(
+                    status=_EdgeUploadStatus.RETRYABLE,
+                    request_id=request_id,
+                    sequence=sequence,
+                    queued=True,
+                )
+            return _EdgeUploadResult(
+                status=_EdgeUploadStatus.RETRYABLE,
+                request_id=request_id,
+                sequence=sequence,
+                queued=False,
+            )
+
+        body = response.json() if response.content else {}
+        raw_status = str(body.get("status") or "")
+        reason = str(body.get("reason_code") or "")
+        artifact = body.get("artifact")
+        artifact_id = str(artifact["artifact_id"]) if isinstance(artifact, dict) and artifact.get("artifact_id") else None
+        if 200 <= response.status_code < 300 and raw_status == _EdgeUploadStatus.ACCEPTED:
+            return _EdgeUploadResult(
+                status=_EdgeUploadStatus.ACCEPTED,
+                request_id=request_id,
+                sequence=sequence,
+                artifact_id=artifact_id,
+            )
+        if response.status_code in {403, 410} and (
+            raw_status == _EdgeUploadStatus.REVOKED
+            or reason in {"pairing_revoked", "credential_revoked", "credential_rotated_or_revoked"}
+        ):
+            return _EdgeUploadResult(
+                status=_EdgeUploadStatus.REVOKED,
+                request_id=request_id,
+                sequence=sequence,
+                queued=False,
+            )
+        if response.status_code == 409 and raw_status == _EdgeUploadStatus.OUT_OF_ORDER:
+            return _EdgeUploadResult(status=_EdgeUploadStatus.OUT_OF_ORDER, request_id=request_id, sequence=sequence)
+        return _EdgeUploadResult(status=_EdgeUploadStatus.BLOCKED, request_id=request_id, sequence=sequence)
+
+    async def capture(
+        self,
+        content: bytes,
+        *,
+        app: str | None = None,
+        window_title: str | None = None,
+    ) -> _EdgeUploadResult:
+        payload = self._payload(
+            content,
+            sequence=self._next_sequence(),
+            request_id=f"req-{uuid4().hex}",
+            captured_at=datetime.now(timezone.utc),
+            app=app,
+            window_title=window_title,
+        )
+        return await self._send_payload(payload, queue_on_failure=True)
+
+    async def drain(self) -> list[_EdgeUploadResult]:
+        results: list[_EdgeUploadResult] = []
+        for payload in self.spool.items():
+            result = await self._send_payload(payload, queue_on_failure=False)
+            results.append(result)
+            if result.status in {_EdgeUploadStatus.ACCEPTED, _EdgeUploadStatus.DUPLICATE, _EdgeUploadStatus.REVOKED}:
+                self.spool.acknowledge(result.request_id)
+        return results
+
+    async def close(self) -> None:
+        await self._client.aclose()
 
 
 def test_extension_state_revision_is_an_interprocess_cas(tmp_path, monkeypatch):
@@ -150,10 +358,8 @@ async def test_local_http_capture_artifact_readback_spool_restart_and_revoke(tmp
         ) is None
 
 
-        from paired_edge import PairedEdgeTransport
-
         spool_path = tmp_path / "edge-spool.json"
-        transport = PairedEdgeTransport(
+        transport = _LocalPairedEdgeClient(
             origin="https://test",
             credential=credential,
             device_id="mac-local-1",
@@ -227,7 +433,7 @@ async def test_local_http_capture_artifact_readback_spool_restart_and_revoke(tmp
         )
         assert wrong_auth.status_code == 401
 
-        offline = PairedEdgeTransport(
+        offline = _LocalPairedEdgeClient(
             origin="https://test",
             credential=credential,
             device_id="mac-local-1",
@@ -243,7 +449,7 @@ async def test_local_http_capture_artifact_readback_spool_restart_and_revoke(tmp
         assert queued.status == "retryable" and queued.queued is True
         await offline.close()
 
-        restarted = PairedEdgeTransport(
+        restarted = _LocalPairedEdgeClient(
             origin="https://test",
             credential=credential,
             device_id="mac-local-1",

@@ -10,7 +10,7 @@ from datetime import datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from smolagents import tool
+from smolagents import tool  # type: ignore[import-untyped]
 from sqlmodel import col, select
 
 from config.settings import settings

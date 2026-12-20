@@ -355,7 +355,7 @@ class McpMemoryProviderAdapter:
             if not content:
                 continue
             kind = getattr(item, "kind", None)
-            kind_str = kind.value if hasattr(kind, "value") else str(kind or "fact")
+            kind_str = str(kind.value) if kind is not None and hasattr(kind, "value") else str(kind or "fact")
             arguments = {
                 "kind": kind_str,
                 "session_id": session_id,

@@ -131,6 +131,7 @@ PROCESS_STATE: dict[str, Entry] = {
     "src.execution.seatbelt_supervisor:_sandbox": Entry("rebound", Shared(
         "#1129 the process's own libsandbox handle for sandbox_check (macOS), loaded once; holds no test input")),
     "src.agent.context_window:completion_with_fallback_sync": Entry("rebound", RESTORE),
+    "src.api.desktop_control:_service_holder": Entry("rebound", RESTORE),
     "src.api.extension_metadata:_pending": Entry("rebound", RESTORE),
     "src.auth.service:_auth_touch_retry_after": Entry("rebound", RESTORE),
     "src.execution.repo_supervisor:CANCELLED": Entry("rebound", RESTORE),

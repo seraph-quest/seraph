@@ -16,6 +16,7 @@ import { PixelBadge, PixelButton, PixelFrame, PixelIcon, PixelTabs } from "./pri
 import { CheckupPanel } from "./CheckupPanel";
 import { ConnectorsTab } from "./ConnectorsTab";
 import { DedicatedBrowserProfileCard } from "./DedicatedBrowserProfileCard";
+import { DesktopControlLaneCard } from "./DesktopControlLaneCard";
 import { DeviceMeshGrid } from "./DeviceMeshGrid";
 
 export interface SettingsDrawerProps {
@@ -791,6 +792,7 @@ export function SettingsDrawer({
                 </ul>
               )}
               <DedicatedBrowserProfileCard bridge={bridge} mobileLocked={mobileLocked} />
+              <DesktopControlLaneCard bridge={bridge} />
             </>
           ) : activeTab === SettingsSection.Audit ? (
             <>

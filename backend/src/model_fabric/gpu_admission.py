@@ -19,6 +19,7 @@ def _callback_error_uncertain(error: BaseException, uncertain_on_error: bool, re
 
 import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable
+from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import Enum
 import math
@@ -26,6 +27,8 @@ import secrets
 import threading
 import time
 from typing import Any, Generic, TypeVar
+
+from src.utils.clock import get_clock
 
 
 class GpuPriority(str, Enum):
@@ -93,6 +96,9 @@ GPU_ACTIVE_DEADLINE_REASON = "deadline_expired_active"
 GPU_CALLBACK_RUNNING_REASON = "provider_callback_still_running"
 GPU_OWNER_CAPACITY_REASON = "owner_capacity_exhausted"
 GPU_OWNER_REVOCATION_REASON = "owner_revoked"
+GPU_PREEMPTED_BY_INTERACTIVE_REASON = "preempted_by_interactive"
+DEFAULT_AGING_INTERVAL_SECONDS = 30.0
+DEFAULT_MAX_AGING_BOOST = 3
 
 
 def _normalize_reason_code(value: object, *, field_name: str) -> str:
@@ -306,6 +312,8 @@ class GpuAdmissionReceipt:
     owner_cost_budget_microusd: int | None = None
     unknown_cost_outstanding: int = 0
     cost_settled_microusd: int | None = None
+    preemption_requested: bool = False
+    preemption_reason: str | None = None
 
     def __post_init__(self) -> None:
         if self.status not in GPU_ADMISSION_STATUSES:
@@ -357,19 +365,37 @@ class GpuAdmissionReceipt:
             "owner_cost_budget_microusd": self.owner_cost_budget_microusd,
             "unknown_cost_outstanding": self.unknown_cost_outstanding,
             "cost_settled_microusd": self.cost_settled_microusd,
+            "preemption_requested": self.preemption_requested,
+            "preemption_reason": self.preemption_reason,
             "operator_visible": True,
         }
 
 
 @dataclass(frozen=True, slots=True)
 class GpuAdmissionLease:
-    """Single active GPU lease; the owner and token fence completion."""
+    """Active admission lease; the owner and token fence completion."""
 
     operation_id: str
     job_id: str
     owner_id: str
     fencing_token: int
     priority: GpuPriority
+    preemption_event: asyncio.Event | threading.Event | None = None
+
+    @property
+    def preemption_requested(self) -> bool:
+        return bool(self.preemption_event is not None and self.preemption_event.is_set())
+
+
+_current_admission_lease: ContextVar[GpuAdmissionLease | None] = ContextVar(
+    "gpu_admission_lease",
+    default=None,
+)
+
+
+def current_admission_lease() -> GpuAdmissionLease | None:
+    """Return the active admission lease bound to the current execution task/thread."""
+    return _current_admission_lease.get()
 
 
 @dataclass(slots=True)
@@ -390,6 +416,11 @@ class _QueuedOperation:
     deadline_exceeded: bool = False
     callback_completed: bool = False
     cost_settled_microusd: int | None = None
+    preemption_requested: bool = False
+    preemption_reason: str | None = None
+    preemption_event_async: asyncio.Event | None = None
+    preemption_event_loop: asyncio.AbstractEventLoop | None = None
+    preemption_event_sync: threading.Event | None = None
 
 
 T = TypeVar("T")
@@ -414,9 +445,12 @@ class GpuAdmissionBroker(Generic[T]):
         self,
         *,
         max_queued: int = 32,
-        clock: Callable[[], float] = time.time,
+        clock: Callable[[], float] | None = None,
         history_limit: int = 128,
         max_outstanding_per_owner: int | None = None,
+        preemption_enabled: bool = False,
+        aging_interval_seconds: float | None = DEFAULT_AGING_INTERVAL_SECONDS,
+        max_aging_boost: int = DEFAULT_MAX_AGING_BOOST,
     ) -> None:
         if int(max_queued) < 1:
             raise ValueError("max_queued must be positive")
@@ -424,19 +458,34 @@ class GpuAdmissionBroker(Generic[T]):
             raise ValueError("history_limit must be positive")
         if max_outstanding_per_owner is not None and int(max_outstanding_per_owner) < 1:
             raise ValueError("max_outstanding_per_owner must be positive")
+        if aging_interval_seconds is not None and (
+            not math.isfinite(float(aging_interval_seconds)) or float(aging_interval_seconds) <= 0
+        ):
+            raise ValueError("aging_interval_seconds must be positive")
+        if int(max_aging_boost) < 0:
+            raise ValueError("max_aging_boost must be non-negative")
         self.max_queued = int(max_queued)
         self.max_outstanding_per_owner = (
             None if max_outstanding_per_owner is None else int(max_outstanding_per_owner)
         )
-        self._clock = clock
+        self._clock: Callable[[], float] = (
+            clock if clock is not None else (lambda: get_clock().time())
+        )
         self._history_limit = int(history_limit)
+        self._preemption_enabled = bool(preemption_enabled)
+        self._aging_interval_seconds: float | None = (
+            None if aging_interval_seconds is None else float(aging_interval_seconds)
+        )
+        self._max_aging_boost = int(max_aging_boost)
         # Synchronous model callers may run in worker threads while async
         # callers use other event loops. Keep one thread-safe state gate so
-        # both paths share the same serial admission lane.
+        # both paths share the same admission lane.
         self._condition = threading.Condition()
         self._async_waiters: set[asyncio.Future[None]] = set()
         self._operations: dict[str, _QueuedOperation] = {}
         self._queue: list[str] = []
+        self._active_operations: dict[str, _QueuedOperation] = {}
+        self._active_tasks: dict[str, asyncio.Task[Any]] = {}
         self._active_operation_id: str | None = None
         self._active_task: asyncio.Task[Any] | None = None
         self._sequence = 0
@@ -450,6 +499,104 @@ class GpuAdmissionBroker(Generic[T]):
         # reconcile path never trusts a caller-supplied authority name.
         self._recovery_authority_tokens: dict[str, str] = {}
         self._recovery_registry_sealed = False
+
+    def _sync_primary_active_locked(self) -> None:
+        self._active_operation_id = next(iter(self._active_operations), None)
+        self._active_task = (
+            self._active_tasks.get(self._active_operation_id)
+            if self._active_operation_id is not None
+            else None
+        )
+
+    def _is_active_operation_locked(self, op_id: str) -> bool:
+        return op_id in self._active_operations
+
+    def _active_count_locked(self) -> int:
+        return len(self._active_operations)
+
+    def _max_inflight_limit(self) -> int:
+        return int(getattr(self, "max_inflight", 1))
+
+    def _interactive_reserve_limit(self) -> int:
+        return int(getattr(self, "interactive_reserve", 0))
+
+    def _can_acquire_locked(self, op_id: str) -> bool:
+        return self._active_operation_id is None and self._select_next_locked() == op_id
+
+    def _register_active_locked(self, operation: _QueuedOperation) -> None:
+        self._active_operations[operation.request.operation_id] = operation
+        self._sync_primary_active_locked()
+
+    def _unregister_active_locked(self, operation_id: str) -> None:
+        self._active_operations.pop(operation_id, None)
+        self._active_tasks.pop(operation_id, None)
+        self._sync_primary_active_locked()
+
+    def _signal_preemption_locked(
+        self,
+        operation: _QueuedOperation,
+        *,
+        reason_code: str = GPU_PREEMPTED_BY_INTERACTIVE_REASON,
+    ) -> None:
+        operation.preemption_requested = True
+        operation.preemption_reason = reason_code
+        if operation.reason_code is None:
+            operation.reason_code = reason_code
+        if operation.preemption_event_sync is not None:
+            operation.preemption_event_sync.set()
+        async_event = operation.preemption_event_async
+        if async_event is not None:
+            loop = operation.preemption_event_loop
+            if loop is not None and not loop.is_closed():
+                try:
+                    current_loop = asyncio.get_running_loop()
+                except RuntimeError:
+                    current_loop = None
+                if loop.is_running() and loop is not current_loop:
+                    try:
+                        loop.call_soon_threadsafe(async_event.set)
+                    except (RuntimeError, AttributeError):
+                        pass
+                else:
+                    try:
+                        async_event.set()
+                    except (RuntimeError, AttributeError):
+                        pass
+            else:
+                try:
+                    async_event.set()
+                except (RuntimeError, AttributeError):
+                    pass
+
+    def _maybe_signal_preemption_locked(self, request: GpuAdmissionRequest) -> None:
+        if (
+            not self._preemption_enabled
+            or self._max_inflight_limit() != 1
+            or request.priority is not GpuPriority.INTERACTIVE_CHAT
+        ):
+            return
+        for active in self._active_operations.values():
+            if (
+                active.status == "running"
+                and active.request.priority.rank <= GpuPriority.ACCEPTED_SCHEDULED_GOAL.rank
+            ):
+                self._signal_preemption_locked(active, reason_code=GPU_PREEMPTED_BY_INTERACTIVE_REASON)
+
+    def preemption_event_for(self, operation_id: str) -> asyncio.Event | threading.Event | None:
+        """Return the cooperative preemption event for an active operation, if any."""
+        normalized = str(operation_id or "").strip()
+        with self._condition:
+            operation = self._active_operations.get(normalized)
+            if operation is None:
+                return None
+            return operation.preemption_event_async or operation.preemption_event_sync
+
+    def _preemption_reason_for_lease(self, lease: GpuAdmissionLease) -> str | None:
+        with self._condition:
+            operation = self._operations.get(lease.operation_id)
+            if operation is not None and operation.preemption_requested:
+                return operation.preemption_reason or GPU_PREEMPTED_BY_INTERACTIVE_REASON
+            return None
 
     def register_recovery_authority(self, authority_id: str) -> str:
         """Register a non-revoked operator/service and issue an opaque token.
@@ -561,9 +708,9 @@ class GpuAdmissionBroker(Generic[T]):
         # a transient rejection, expiry, or provider failure.  A blocked
         # active lease remains degraded until its provider result is
         # explicitly reconciled.
-        active = self._operations.get(self._active_operation_id or "")
-        if active is None or active.status != "blocked":
+        if not any(active.status == "blocked" for active in self._active_operations.values()):
             self._last_degraded_reason = None
+        self._maybe_signal_preemption_locked(request)
         self._notify_all_locked()
         return self._receipt_locked(operation)
 
@@ -596,13 +743,17 @@ class GpuAdmissionBroker(Generic[T]):
                     raise KeyError(operation_id)
                 if operation.status != "queued":
                     self._raise_terminal_locked(operation)
-                if self._active_operation_id is None and self._select_next_locked() == operation_id:
+                if self._can_acquire_locked(operation_id):
                     self._queue.remove(operation_id)
                     self._fencing_token += 1
                     operation.status = "running"
                     operation.started_at = observed_at
                     operation.fencing_token = self._fencing_token
-                    self._active_operation_id = operation_id
+                    async_event = asyncio.Event()
+                    operation.preemption_event_async = async_event
+                    operation.preemption_event_loop = asyncio.get_running_loop()
+                    operation.preemption_event_sync = threading.Event()
+                    self._register_active_locked(operation)
                     self._notify_all_locked()
                     return GpuAdmissionLease(
                         operation_id=operation_id,
@@ -610,6 +761,7 @@ class GpuAdmissionBroker(Generic[T]):
                         owner_id=operation.request.owner_id,
                         fencing_token=self._fencing_token,
                         priority=operation.request.priority,
+                        preemption_event=async_event,
                     )
                 remaining = operation.request.deadline_at - self._clock()
                 if remaining <= 0:
@@ -652,7 +804,7 @@ class GpuAdmissionBroker(Generic[T]):
             operation = self._operations.get(lease.operation_id)
             if (
                 operation is None
-                or self._active_operation_id != lease.operation_id
+                or not self._is_active_operation_locked(lease.operation_id)
                 or operation.status not in {"running", "blocked"}
                 or operation.request.owner_id != lease.owner_id
                 or operation.request.job_id != lease.job_id
@@ -674,7 +826,11 @@ class GpuAdmissionBroker(Generic[T]):
                     reason_code=(
                         operation.reason_code
                         if operation.cancel_requested and operation.reason_code
-                        else reason_code or "provider_result_uncertain"
+                        else reason_code or (
+                            operation.preemption_reason or GPU_PREEMPTED_BY_INTERACTIVE_REASON
+                            if operation.preemption_requested and outcome == "cancelled"
+                            else "provider_result_uncertain"
+                        )
                     ),
                     observed_at=observed_at,
                 )
@@ -694,16 +850,19 @@ class GpuAdmissionBroker(Generic[T]):
                 outcome = "cancelled"
                 reason_code = operation.reason_code or reason_code or "cancelled"
             elif outcome == "cancelled" and reason_code is None:
-                reason_code = "cancelled"
+                reason_code = (
+                    operation.preemption_reason or GPU_PREEMPTED_BY_INTERACTIVE_REASON
+                    if operation.preemption_requested
+                    else "cancelled"
+                )
             operation.status = outcome
             operation.reason_code = reason_code
             operation.cost_settled_microusd = None
             operation.finished_at = observed_at
-            self._active_operation_id = None
-            self._active_task = None
+            self._unregister_active_locked(lease.operation_id)
             if outcome != "succeeded":
                 self._last_degraded_reason = reason_code or outcome
-            else:
+            elif not any(active.status == "blocked" for active in self._active_operations.values()):
                 self._last_degraded_reason = None
             self._notify_all_locked()
             return self._receipt_locked(operation)
@@ -757,8 +916,7 @@ class GpuAdmissionBroker(Generic[T]):
                     )
                 operation.cancel_requested = True
                 operation.reason_code = normalized_reason
-                if self._active_task is not None:
-                    self._cancel_active_task()
+                self._cancel_task_for_operation_locked(operation.request.operation_id)
                 self._notify_all_locked()
                 return self._receipt_locked(operation)
             if operation.status == "blocked":
@@ -780,7 +938,7 @@ class GpuAdmissionBroker(Generic[T]):
                     )
                 if not operation.callback_completed:
                     operation.cancel_requested = True
-                    self._cancel_active_task()
+                    self._cancel_task_for_operation_locked(operation.request.operation_id)
                     self._notify_all_locked()
                     return self._receipt_locked(operation)
                 return self._reconcile_locked(
@@ -839,14 +997,12 @@ class GpuAdmissionBroker(Generic[T]):
                 elif operation.status == "running":
                     operation.cancel_requested = True
                     operation.reason_code = normalized_reason
-                    if self._active_task is not None:
-                        self._cancel_active_task()
+                    self._cancel_task_for_operation_locked(operation.request.operation_id)
                     self._last_degraded_reason = normalized_reason
                 elif operation.status == "blocked" and not operation.callback_completed:
                     operation.cancel_requested = True
                     operation.reason_code = normalized_reason
-                    if self._active_task is not None:
-                        self._cancel_active_task()
+                    self._cancel_task_for_operation_locked(operation.request.operation_id)
                     self._last_degraded_reason = normalized_reason
                 receipts.append(self._receipt_locked(operation))
             if matches:
@@ -859,6 +1015,16 @@ class GpuAdmissionBroker(Generic[T]):
             self._mark_active_deadline_locked()
             self._expire_locked(self._clock())
             active = self._operations.get(self._active_operation_id or "")
+            active_operations = [
+                self._receipt_locked(operation).as_dict()
+                for operation in self._active_operations.values()
+            ]
+            active_operation_ids = tuple(self._active_operations.keys())
+            blocked_count = sum(
+                1 for operation in self._active_operations.values() if operation.status == "blocked"
+            )
+            max_inflight = self._max_inflight_limit()
+            interactive_reserve = self._interactive_reserve_limit()
             queued = [
                 self._receipt_locked(self._operations[operation_id]).as_dict()
                 for operation_id in sorted(
@@ -874,10 +1040,16 @@ class GpuAdmissionBroker(Generic[T]):
                 "degradation_code": self._last_degraded_reason,
                 "serial_gpu": self.serial_gpu,
                 "serial_remote_inference": self.serial_remote_inference,
-                "max_active": 1,
-                "max_inflight": int(getattr(self, "max_inflight", 1)),
+                "max_active": max_inflight,
+                "max_inflight": max_inflight,
+                "interactive_reserve": interactive_reserve,
                 "max_retries": int(getattr(self, "max_retries", 0)),
+                "preemption_enabled": self._preemption_enabled,
                 "active": self._receipt_locked(active).as_dict() if active is not None else None,
+                "active_operations": active_operations,
+                "active_operation_ids": active_operation_ids,
+                "active_count": len(self._active_operations),
+                "blocked_count": blocked_count,
                 "queued": queued,
                 "capacity": {
                     "max_queued": self.max_queued,
@@ -938,15 +1110,18 @@ class GpuAdmissionBroker(Generic[T]):
         cancellation_requests_at_start = (
             active_task.cancelling() if active_task is not None else 0
         )
+        lease_token = _current_admission_lease.set(lease)
         try:
             result = await operation()
         except asyncio.CancelledError:
+            _current_admission_lease.reset(lease_token)
             self._mark_callback_completed(lease)
+            cancel_reason = self._preemption_reason_for_lease(lease) or "caller_cancelled"
             receipt = await asyncio.shield(
                 self.release(
                     lease,
                     outcome="cancelled",
-                    reason_code="caller_cancelled",
+                    reason_code=cancel_reason,
                     uncertain=uncertain_on_error,
                 )
             )
@@ -957,6 +1132,7 @@ class GpuAdmissionBroker(Generic[T]):
                 )
             raise
         except BaseException as error:
+            _current_admission_lease.reset(lease_token)
             self._mark_callback_completed(lease)
             uncertain = _callback_error_uncertain(error, uncertain_on_error, request)
             receipt = await asyncio.shield(
@@ -977,6 +1153,7 @@ class GpuAdmissionBroker(Generic[T]):
                     receipt=receipt,
                 ) from error
             raise
+        _current_admission_lease.reset(lease_token)
         caller_cancelled = (
             active_task is not None
             and active_task.cancelling() > cancellation_requests_at_start
@@ -989,11 +1166,12 @@ class GpuAdmissionBroker(Generic[T]):
                 reason_code="caller_cancelled" if caller_cancelled else None,
             )
         except asyncio.CancelledError:
+            cancel_reason = self._preemption_reason_for_lease(lease) or "caller_cancelled"
             await asyncio.shield(
                 self.release(
                     lease,
                     outcome="cancelled",
-                    reason_code="caller_cancelled",
+                    reason_code=cancel_reason,
                     uncertain=uncertain_on_error,
                 )
             )
@@ -1042,12 +1220,28 @@ class GpuAdmissionBroker(Generic[T]):
                 clock_offset=clock_sample - observed_at,
             )
         lease = self._acquire_sync(request.operation_id, now=now)
-        with self._condition:
-            self._active_task = None
         self._start_deadline_watchdog(lease)
+        lease_token = _current_admission_lease.set(lease)
         try:
             result = operation()
+        except asyncio.CancelledError:
+            _current_admission_lease.reset(lease_token)
+            self._mark_callback_completed(lease)
+            cancel_reason = self._preemption_reason_for_lease(lease) or "caller_cancelled"
+            receipt = self._release_sync(
+                lease,
+                outcome="cancelled",
+                reason_code=cancel_reason,
+                uncertain=uncertain_on_error,
+            )
+            if receipt.status == "blocked":
+                raise GpuAdmissionUncertainError(
+                    "GPU operation cancellation reached its deadline; reconciliation required",
+                    receipt=receipt,
+                )
+            raise
         except BaseException as error:
+            _current_admission_lease.reset(lease_token)
             self._mark_callback_completed(lease)
             uncertain = _callback_error_uncertain(error, uncertain_on_error, request)
             receipt = self._release_sync(
@@ -1066,6 +1260,7 @@ class GpuAdmissionBroker(Generic[T]):
                     receipt=receipt,
                 ) from error
             raise
+        _current_admission_lease.reset(lease_token)
         self._mark_callback_completed(lease)
         receipt = self._release_sync(lease, outcome="succeeded")
         if receipt.status == "blocked":
@@ -1099,13 +1294,15 @@ class GpuAdmissionBroker(Generic[T]):
                     raise KeyError(operation_id)
                 if operation.status != "queued":
                     self._raise_terminal_locked(operation)
-                if self._active_operation_id is None and self._select_next_locked() == operation_id:
+                if self._can_acquire_locked(operation_id):
                     self._queue.remove(operation_id)
                     self._fencing_token += 1
                     operation.status = "running"
                     operation.started_at = observed_at
                     operation.fencing_token = self._fencing_token
-                    self._active_operation_id = operation_id
+                    sync_event = threading.Event()
+                    operation.preemption_event_sync = sync_event
+                    self._register_active_locked(operation)
                     self._notify_all_locked()
                     return GpuAdmissionLease(
                         operation_id=operation_id,
@@ -1113,6 +1310,7 @@ class GpuAdmissionBroker(Generic[T]):
                         owner_id=operation.request.owner_id,
                         fencing_token=self._fencing_token,
                         priority=operation.request.priority,
+                        preemption_event=sync_event,
                     )
                 remaining = operation.request.deadline_at - self._clock()
                 if remaining <= 0:
@@ -1137,7 +1335,7 @@ class GpuAdmissionBroker(Generic[T]):
             operation = self._operations.get(lease.operation_id)
             if (
                 operation is None
-                or self._active_operation_id != lease.operation_id
+                or not self._is_active_operation_locked(lease.operation_id)
                 or operation.status not in {"running", "blocked"}
                 or operation.request.owner_id != lease.owner_id
                 or operation.request.job_id != lease.job_id
@@ -1159,7 +1357,11 @@ class GpuAdmissionBroker(Generic[T]):
                     reason_code=(
                         operation.reason_code
                         if operation.cancel_requested and operation.reason_code
-                        else reason_code or "provider_result_uncertain"
+                        else reason_code or (
+                            operation.preemption_reason or GPU_PREEMPTED_BY_INTERACTIVE_REASON
+                            if operation.preemption_requested and outcome == "cancelled"
+                            else "provider_result_uncertain"
+                        )
                     ),
                     observed_at=observed_at,
                 )
@@ -1179,16 +1381,19 @@ class GpuAdmissionBroker(Generic[T]):
                 outcome = "cancelled"
                 reason_code = operation.reason_code or reason_code or "cancelled"
             elif outcome == "cancelled" and reason_code is None:
-                reason_code = "cancelled"
+                reason_code = (
+                    operation.preemption_reason or GPU_PREEMPTED_BY_INTERACTIVE_REASON
+                    if operation.preemption_requested
+                    else "cancelled"
+                )
             operation.status = outcome
             operation.reason_code = reason_code
             operation.cost_settled_microusd = None
             operation.finished_at = observed_at
-            self._active_operation_id = None
-            self._active_task = None
+            self._unregister_active_locked(lease.operation_id)
             if outcome != "succeeded":
                 self._last_degraded_reason = reason_code or outcome
-            else:
+            elif not any(active.status == "blocked" for active in self._active_operations.values()):
                 self._last_degraded_reason = None
             self._notify_all_locked()
             return self._receipt_locked(operation)
@@ -1199,7 +1404,7 @@ class GpuAdmissionBroker(Generic[T]):
             operation = self._operations.get(lease.operation_id)
             if (
                 operation is None
-                or self._active_operation_id != lease.operation_id
+                or not self._is_active_operation_locked(lease.operation_id)
                 or operation.status != "running"
                 or operation.request.owner_id != lease.owner_id
                 or operation.request.job_id != lease.job_id
@@ -1246,7 +1451,7 @@ class GpuAdmissionBroker(Generic[T]):
             operation = self._operations.get(operation_id)
             if (
                 operation is None
-                or self._active_operation_id != operation_id
+                or not self._is_active_operation_locked(operation_id)
                 or operation.status != "running"
                 or operation.fencing_token != fencing_token
                 or operation.callback_completed
@@ -1262,17 +1467,16 @@ class GpuAdmissionBroker(Generic[T]):
             next_timer.start()
 
     def _mark_active_deadline_locked(self) -> None:
-        """Mark an overdue active callback without releasing its GPU lease."""
-        operation = self._operations.get(self._active_operation_id or "")
-        if (
-            operation is None
-            or operation.status != "running"
-            or operation.callback_completed
-            or operation.watchdog is None
-            or operation.request.deadline_at > self._observed_at_locked(operation)
-        ):
-            return
-        self._mark_deadline_exceeded_locked(operation)
+        """Mark any overdue active callbacks without releasing their leases."""
+        for operation in list(self._active_operations.values()):
+            if (
+                operation.status != "running"
+                or operation.callback_completed
+                or operation.watchdog is None
+                or operation.request.deadline_at > self._observed_at_locked(operation)
+            ):
+                continue
+            self._mark_deadline_exceeded_locked(operation)
 
     def _mark_deadline_exceeded_locked(self, operation: _QueuedOperation) -> None:
         operation.status = "blocked"
@@ -1283,12 +1487,13 @@ class GpuAdmissionBroker(Generic[T]):
         # Async providers receive a cooperative cancellation request. Sync
         # providers have no safe thread interrupt; their callback must return
         # before the lease can be reconciled.
-        if self._active_task is not None:
+        active_task = self._active_tasks.get(operation.request.operation_id)
+        if active_task is not None:
             operation.cancel_requested = True
         self._last_degraded_reason = GPU_ACTIVE_DEADLINE_REASON
         self._notify_all_locked()
-        if self._active_task is not None:
-            self._cancel_active_task()
+        if active_task is not None:
+            self._cancel_task_for_operation_locked(operation.request.operation_id)
 
     def _mark_callback_completed(self, lease: GpuAdmissionLease) -> None:
         """Close the callback boundary before attempting to release its lease."""
@@ -1296,7 +1501,7 @@ class GpuAdmissionBroker(Generic[T]):
             operation = self._operations.get(lease.operation_id)
             if (
                 operation is None
-                or self._active_operation_id != lease.operation_id
+                or not self._is_active_operation_locked(lease.operation_id)
                 or operation.status not in {"running", "blocked"}
                 or operation.request.owner_id != lease.owner_id
                 or operation.request.job_id != lease.job_id
@@ -1328,7 +1533,8 @@ class GpuAdmissionBroker(Generic[T]):
                 operation, reason_code=operation.reason_code or "provider_result_uncertain")
         operation.finished_at = self._observed_at_locked(operation)
         self._cancel_watchdog_locked(operation)
-        self._active_task = None
+        self._active_tasks.pop(operation.request.operation_id, None)
+        self._sync_primary_active_locked()
         self._notify_all_locked()
         return self._receipt_locked(operation)
 
@@ -1352,8 +1558,7 @@ class GpuAdmissionBroker(Generic[T]):
         operation.callback_completed = True
         self._cancel_watchdog_locked(operation)
         operation.finished_at = self._observed_at_locked(operation)
-        self._active_operation_id = None
-        self._active_task = None
+        self._unregister_active_locked(operation.request.operation_id)
         self._last_degraded_reason = reason_code
         self._notify_all_locked()
         return self._receipt_locked(operation)
@@ -1389,10 +1594,10 @@ class GpuAdmissionBroker(Generic[T]):
         self._cancel_watchdog_locked(operation)
         operation.finished_at = observed_at
         # The callback has returned to this release boundary, but the provider
-        # result remains uncertain. Keep _active_operation_id occupied so a
-        # queued operation cannot start until reconciliation explicitly fences
-        # this result.
-        self._active_task = None
+        # result remains uncertain. Keep this slot occupied in _active_operations
+        # so its own fault state stays fenced until reconciliation resolves it.
+        self._active_tasks.pop(operation.request.operation_id, None)
+        self._sync_primary_active_locked()
         self._last_degraded_reason = reason_code
         self._notify_all_locked()
         return self._receipt_locked(operation)
@@ -1414,9 +1619,12 @@ class GpuAdmissionBroker(Generic[T]):
         operation.recovery_action = None
         self._cancel_watchdog_locked(operation)
         operation.finished_at = self._clock()
-        self._active_operation_id = None
-        self._active_task = None
-        self._last_degraded_reason = None if outcome == "succeeded" else reason_code
+        self._unregister_active_locked(operation.request.operation_id)
+        if outcome == "succeeded":
+            if not any(active.status == "blocked" for active in self._active_operations.values()):
+                self._last_degraded_reason = None
+        else:
+            self._last_degraded_reason = reason_code
         self._notify_all_locked()
         return self._receipt_locked(operation)
 
@@ -1466,7 +1674,7 @@ class GpuAdmissionBroker(Generic[T]):
                 raise KeyError(operation_id)
             if (
                 operation.status != "blocked"
-                or self._active_operation_id != normalized_operation_id
+                or not self._is_active_operation_locked(normalized_operation_id)
                 or operation.request.owner_id != normalized_owner
                 or operation.request.job_id != normalized_job
                 or operation.fencing_token != fencing_token
@@ -1545,20 +1753,23 @@ class GpuAdmissionBroker(Generic[T]):
         )
         stream_iterator: AsyncIterator[T] | None = None
         self._start_deadline_watchdog(lease)
+        lease_token = _current_admission_lease.set(lease)
         try:
             stream_iterator = operation()
             async for item in stream_iterator:
                 yield item
         except BaseException as error:
+            _current_admission_lease.reset(lease_token)
             await self._close_stream_iterator(stream_iterator)
             self._mark_callback_completed(lease)
             uncertain = _callback_error_uncertain(error, uncertain_on_error, request)
             if isinstance(error, (asyncio.CancelledError, GeneratorExit)):
+                cancel_reason = self._preemption_reason_for_lease(lease) or "caller_cancelled"
                 receipt = await asyncio.shield(
                     self.release(
                         lease,
                         outcome="cancelled",
-                        reason_code="caller_cancelled",
+                        reason_code=cancel_reason,
                         uncertain=uncertain_on_error,
                     )
                 )
@@ -1581,6 +1792,7 @@ class GpuAdmissionBroker(Generic[T]):
                     receipt=receipt,
                 ) from error
             raise
+        _current_admission_lease.reset(lease_token)
         await self._close_stream_iterator(stream_iterator)
         self._mark_callback_completed(lease)
         caller_cancelled = (
@@ -1594,11 +1806,12 @@ class GpuAdmissionBroker(Generic[T]):
                 reason_code="caller_cancelled" if caller_cancelled else None,
             )
         except asyncio.CancelledError:
+            cancel_reason = self._preemption_reason_for_lease(lease) or "caller_cancelled"
             await asyncio.shield(
                 self.release(
                     lease,
                     outcome="cancelled",
-                    reason_code="caller_cancelled",
+                    reason_code=cancel_reason,
                     uncertain=uncertain_on_error,
                 )
             )
@@ -1617,10 +1830,13 @@ class GpuAdmissionBroker(Generic[T]):
     async def reset(self) -> None:
         """Clear process-local state for isolated tests or a controlled restart."""
         with self._condition:
-            if self._active_operation_id is not None:
+            if self._active_operations:
                 raise RuntimeError("cannot reset an active GPU admission lease")
             self._operations.clear()
             self._queue.clear()
+            self._active_operations.clear()
+            self._active_tasks.clear()
+            self._active_operation_id = None
             self._active_task = None
             self._last_degraded_reason = None
             self._revoked_owners.clear()
@@ -1648,7 +1864,7 @@ class GpuAdmissionBroker(Generic[T]):
                 self._notify_all_locked()
                 return self._receipt_locked(operation)
             if operation.status == "running" and operation.request.owner_id == request.owner_id:
-                if self._active_task is None:
+                if self._active_tasks.get(operation.request.operation_id) is None:
                     # Cancellation can race the hand-off immediately after
                     # acquire() claims the slot.  No callback has started
                     # before execute()/stream() binds its task, so close the
@@ -1656,12 +1872,12 @@ class GpuAdmissionBroker(Generic[T]):
                     operation.status = "cancelled"
                     operation.reason_code = "caller_cancelled"
                     operation.finished_at = self._clock()
-                    self._active_operation_id = None
+                    self._unregister_active_locked(operation.request.operation_id)
                     self._last_degraded_reason = "caller_cancelled"
                 else:
                     operation.cancel_requested = True
                     operation.reason_code = "caller_cancelled"
-                    self._cancel_active_task()
+                    self._cancel_task_for_operation_locked(operation.request.operation_id)
                 self._notify_all_locked()
             return self._receipt_locked(operation)
 
@@ -1710,7 +1926,7 @@ class GpuAdmissionBroker(Generic[T]):
             operation = self._operations.get(lease.operation_id)
             if (
                 operation is None
-                or self._active_operation_id != lease.operation_id
+                or not self._is_active_operation_locked(lease.operation_id)
                 or operation.status != "running"
                 or operation.request.owner_id != lease.owner_id
                 or operation.request.job_id != lease.job_id
@@ -1728,8 +1944,7 @@ class GpuAdmissionBroker(Generic[T]):
                 operation.status = "cancelled"
                 operation.reason_code = operation.reason_code or "cancelled"
                 operation.finished_at = self._clock()
-                self._active_operation_id = None
-                self._active_task = None
+                self._unregister_active_locked(lease.operation_id)
                 self._last_degraded_reason = operation.reason_code
                 self._notify_all_locked()
                 receipt = self._receipt_locked(operation)
@@ -1737,10 +1952,14 @@ class GpuAdmissionBroker(Generic[T]):
                     "GPU operation was cancelled before provider invocation",
                     receipt=receipt,
                 )
-            self._active_task = task
+            if task is not None:
+                self._active_tasks[lease.operation_id] = task
+            else:
+                self._active_tasks.pop(lease.operation_id, None)
+            self._sync_primary_active_locked()
 
-    def _cancel_active_task(self) -> None:
-        task = self._active_task
+    def _cancel_task_for_operation_locked(self, operation_id: str) -> None:
+        task = self._active_tasks.get(operation_id)
         if task is None:
             return
         try:
@@ -1756,14 +1975,29 @@ class GpuAdmissionBroker(Generic[T]):
         except (RuntimeError, AttributeError):
             task.cancel()
 
+    def _cancel_active_task(self) -> None:
+        for operation_id in tuple(self._active_tasks):
+            self._cancel_task_for_operation_locked(operation_id)
+
+    def _effective_priority_rank_locked(self, operation: _QueuedOperation) -> int:
+        base_rank = operation.request.priority.rank
+        if (
+            operation.request.priority is GpuPriority.INTERACTIVE_CHAT
+            or self._aging_interval_seconds is None
+            or self._max_aging_boost <= 0
+        ):
+            return base_rank
+        waited = max(0.0, self._observed_at_locked(operation) - operation.accepted_at)
+        boost = min(int(waited // self._aging_interval_seconds), self._max_aging_boost)
+        return min(base_rank + boost, GpuPriority.APPROVED_OPERATOR.rank)
+
     def _select_next_locked(self) -> str | None:
         if not self._queue:
             return None
         return min(self._queue, key=lambda item: self._sort_key_locked(self._operations[item]))
 
-    @staticmethod
-    def _sort_key_locked(operation: _QueuedOperation) -> tuple[int, int]:
-        return (-operation.request.priority.rank, operation.sequence)
+    def _sort_key_locked(self, operation: _QueuedOperation) -> tuple[int, int]:
+        return (-self._effective_priority_rank_locked(operation), operation.sequence)
 
     def _expire_locked(self, observed_at: float) -> None:
         expired = [
@@ -1809,7 +2043,7 @@ class GpuAdmissionBroker(Generic[T]):
             operation_id
             for operation_id, operation in self._operations.items()
             if (
-                operation_id != self._active_operation_id
+                not self._is_active_operation_locked(operation_id)
                 and operation_id not in self._queue
                 and operation.status != "queued"
             )
@@ -1890,6 +2124,8 @@ class GpuAdmissionBroker(Generic[T]):
             deadline_exceeded=operation.deadline_exceeded,
             callback_completed=operation.callback_completed,
             cost_settled_microusd=operation.cost_settled_microusd,
+            preemption_requested=operation.preemption_requested,
+            preemption_reason=operation.preemption_reason,
         )
 
     def _owner_usage_locked(self) -> dict[str, dict[str, int]]:
@@ -1899,7 +2135,7 @@ class GpuAdmissionBroker(Generic[T]):
             if operation.status not in {"queued", "running", "blocked"}:
                 continue
             if (operation.status == "blocked" and self.release_completed_uncertain_callbacks
-                    and operation.request.operation_id != self._active_operation_id):
+                    and not self._is_active_operation_locked(operation.request.operation_id)):
                 # A released uncertain remote result holds nothing (#1284).
                 continue
             owner = operation.request.owner_id
@@ -1969,11 +2205,14 @@ gpu_admission_broker: GpuAdmissionBroker[Any] = GpuAdmissionBroker()
 
 
 __all__ = [
+    "DEFAULT_AGING_INTERVAL_SECONDS",
+    "DEFAULT_MAX_AGING_BOOST",
     "GPU_ADMISSION_SCHEMA_VERSION",
     "GPU_ADMISSION_STATUSES",
     "GPU_OWNER_CAPACITY_REASON",
     "GPU_OWNER_BUDGET_REASON",
     "GPU_OWNER_REVOCATION_REASON",
+    "GPU_PREEMPTED_BY_INTERACTIVE_REASON",
     "GpuAdmissionBroker",
     "GpuAdmissionCapacityError",
     "GpuAdmissionOwnerRevokedError",
@@ -1989,6 +2228,7 @@ __all__ = [
     "GpuAdmissionReceipt",
     "GpuAdmissionRequest",
     "GpuPriority",
+    "current_admission_lease",
     "gpu_admission_broker",
     "priority_for_inference_context",
 ]

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
+from typing import TypedDict
 
 from config.settings import settings
 from src.agent.tool_calling_agent import ToolCallingAgent
@@ -25,6 +27,199 @@ class PromptSection:
 
     name: str
     content: str
+
+
+STATIC_PREFIX_SECTION_NAMES = frozenset(
+    {
+        "base_instructions",
+        "active_skills",
+        "bounded_guardian_snapshot",
+        "user_identity",
+    }
+)
+
+
+@dataclass(frozen=True)
+class PromptAssembly:
+    """Assembled system prompt split into static cacheable prefix and volatile tail."""
+
+    sections: tuple[PromptSection, ...]
+    static_prefix: str
+    volatile_tail: str
+    instructions: str
+    cache_prefix_digest: str
+
+
+def _dedupe_user_identity(soul_context: str, bounded_snapshot: str) -> str:
+    """Avoid repeating soul lines that already appear in the bounded snapshot."""
+    normalized_soul = soul_context.strip()
+    if not normalized_soul:
+        return ""
+    normalized_snapshot = bounded_snapshot.strip()
+    if not normalized_snapshot:
+        return normalized_soul
+
+    snapshot_segments: set[str] = set()
+    for raw_line in normalized_snapshot.splitlines():
+        line = raw_line.strip()
+        if line.startswith("- ") and ":" in line:
+            _, _, body = line[2:].partition(":")
+            for part in body.split(" | "):
+                norm_part = " ".join(part.strip().split())
+                if norm_part:
+                    snapshot_segments.add(norm_part)
+        norm_line = " ".join(line.split())
+        if norm_line:
+            snapshot_segments.add(norm_line)
+
+    if " ".join(normalized_soul.split()) in snapshot_segments:
+        return ""
+
+    kept_lines: list[str] = []
+    pending_headers: list[str] = []
+    has_content_line = False
+    for raw_line in normalized_soul.splitlines():
+        stripped = raw_line.strip()
+        if not stripped:
+            if kept_lines and kept_lines[-1] != "":
+                kept_lines.append("")
+            continue
+        if stripped.startswith("#"):
+            pending_headers.append(raw_line)
+            continue
+        candidate = stripped[2:].strip() if stripped.startswith("- ") else stripped
+        if " ".join(candidate.split()) in snapshot_segments:
+            continue
+        if pending_headers:
+            kept_lines.extend(pending_headers)
+            pending_headers.clear()
+        kept_lines.append(raw_line)
+        has_content_line = True
+
+    if not has_content_line:
+        return ""
+    while kept_lines and kept_lines[-1] == "":
+        kept_lines.pop()
+    return "\n".join(kept_lines)
+
+
+def _resolve_session_snapshot(session_id: str | None) -> str:
+    if not session_id:
+        return ""
+    from src.memory.snapshots import get_cached_chat_guardian_prefix_sync
+
+    cached = get_cached_chat_guardian_prefix_sync(session_id)
+    return cached.content if cached is not None else ""
+
+
+def assemble_prompt_sections(
+    *,
+    base_instructions: str,
+    skill_instructions: str = "",
+    bounded_guardian_snapshot: str = "",
+    soul_context: str = "",
+    memory_context: str = "",
+    observer_context: str = "",
+    guardian_state: GuardianState | None = None,
+    additional_context: str = "",
+    session_id: str | None = None,
+) -> PromptAssembly:
+    """Assemble prompt sections in strict static-to-volatile order for prompt caching.
+
+    Static prefix (before cache boundary):
+      1. ``base_instructions``
+      2. ``active_skills``
+      3. ``bounded_guardian_snapshot``
+      4. ``user_identity`` (deduped against snapshot)
+
+    Dynamic tail (after cache boundary):
+      5. ``relevant_memories``
+      6. ``guardian_state`` / ``observer_context``
+      7. ``conversation_history``
+    """
+    if guardian_state is not None:
+        soul_context = guardian_state.soul_context
+        memory_context = guardian_state.memory_context
+        additional_context = guardian_state.current_session_history or additional_context
+        if not bounded_guardian_snapshot:
+            bounded_guardian_snapshot = getattr(guardian_state, "bounded_guardian_snapshot", "") or ""
+
+    resolved_snapshot = (bounded_guardian_snapshot or "").strip()
+    if not resolved_snapshot and session_id:
+        resolved_snapshot = _resolve_session_snapshot(session_id).strip()
+
+    deduped_soul = _dedupe_user_identity(soul_context, resolved_snapshot)
+
+    static_sections: list[PromptSection] = [
+        PromptSection("base_instructions", base_instructions),
+    ]
+    if skill_instructions and skill_instructions.strip():
+        static_sections.append(PromptSection("active_skills", skill_instructions))
+    if resolved_snapshot:
+        static_sections.append(
+            PromptSection(
+                "bounded_guardian_snapshot",
+                f"--- GUARDIAN MEMORY SNAPSHOT ---\n{resolved_snapshot}",
+            )
+        )
+    if deduped_soul:
+        static_sections.append(
+            PromptSection("user_identity", f"--- USER IDENTITY ---\n{deduped_soul}")
+        )
+
+    dynamic_sections: list[PromptSection] = []
+    if memory_context and memory_context.strip():
+        dynamic_sections.append(
+            PromptSection(
+                "relevant_memories",
+                f"--- RELEVANT MEMORIES ---\n{memory_context}",
+            )
+        )
+    if guardian_state is not None:
+        if hasattr(guardian_state, "to_dynamic_prompt_block"):
+            guardian_block = guardian_state.to_dynamic_prompt_block(
+                include_snapshot=not bool(resolved_snapshot),
+                include_memories=not bool(memory_context and memory_context.strip()),
+            )
+        else:
+            guardian_block = guardian_state.to_prompt_block()
+        dynamic_sections.append(
+            PromptSection(
+                "guardian_state",
+                f"--- GUARDIAN STATE ---\n{guardian_block}",
+            )
+        )
+    elif observer_context and observer_context.strip():
+        dynamic_sections.append(
+            PromptSection(
+                "observer_context",
+                f"--- CURRENT CONTEXT ---\n{observer_context}",
+            )
+        )
+    if additional_context and additional_context.strip():
+        dynamic_sections.append(
+            PromptSection(
+                "conversation_history",
+                f"--- CONVERSATION HISTORY ---\n{additional_context}",
+            )
+        )
+
+    all_sections = tuple(static_sections + dynamic_sections)
+    static_prefix = "\n\n".join(
+        section.content.strip() for section in static_sections if section.content.strip()
+    )
+    volatile_tail = "\n\n".join(
+        section.content.strip() for section in dynamic_sections if section.content.strip()
+    )
+    instructions = "\n\n".join(part for part in (static_prefix, volatile_tail) if part)
+    cache_prefix_digest = hashlib.sha256(static_prefix.encode("utf-8")).hexdigest()
+    return PromptAssembly(
+        sections=all_sections,
+        static_prefix=static_prefix,
+        volatile_tail=volatile_tail,
+        instructions=instructions,
+        cache_prefix_digest=cache_prefix_digest,
+    )
 
 
 def get_model(*, runtime_path: str = "chat_agent") -> LiteLLMModel:
@@ -160,6 +355,8 @@ def create_agent(
     guardian_state: GuardianState | None = None,
     *,
     lazy_tools: bool = True,
+    bounded_guardian_snapshot: str = "",
+    session_id: str | None = None,
 ) -> ToolCallingAgent:
     """Create a ToolCallingAgent with LiteLLM model and tools.
 
@@ -168,6 +365,8 @@ def create_agent(
         soul_context: Guardian record content (user identity, values, goals).
         memory_context: Relevant long-term memories for this conversation.
         observer_context: Current observer context (time, window, screen, etc.).
+        bounded_guardian_snapshot: Byte-stable guardian memory snapshot prefix.
+        session_id: Optional session id used to read a cached session prefix.
     """
     model = get_model(runtime_path="chat_agent")
     tools = get_tools()
@@ -180,55 +379,22 @@ def create_agent(
         "influence, and growth. Treat relationship or collaboration priorities as influence unless "
         "another supported domain fits better. Be concise, exact, strategic, and useful."
     )
-    sections = [
-        PromptSection("base_instructions", base_instructions),
-    ]
-    if guardian_state is not None:
-        soul_context = guardian_state.soul_context
-        memory_context = guardian_state.memory_context
-        additional_context = guardian_state.current_session_history or additional_context
-        sections.append(
-            PromptSection(
-                "guardian_state",
-                f"--- GUARDIAN STATE ---\n{guardian_state.to_prompt_block()}",
-            )
-        )
-    elif observer_context:
-        sections.append(
-            PromptSection(
-                "observer_context",
-                f"--- CURRENT CONTEXT ---\n{observer_context}",
-            )
-        )
-
-    if soul_context:
-        sections.append(
-            PromptSection("user_identity", f"--- USER IDENTITY ---\n{soul_context}")
-        )
-    if memory_context:
-        sections.append(
-            PromptSection(
-                "relevant_memories",
-                f"--- RELEVANT MEMORIES ---\n{memory_context}",
-            )
-        )
-
     skill_instructions = _active_skill_instructions(tool_names)
-    if skill_instructions:
-        sections.append(PromptSection("active_skills", skill_instructions))
-
-    if additional_context:
-        sections.append(
-            PromptSection(
-                "conversation_history",
-                f"--- CONVERSATION HISTORY ---\n{additional_context}",
-            )
-        )
-
+    assembly = assemble_prompt_sections(
+        base_instructions=base_instructions,
+        skill_instructions=skill_instructions,
+        bounded_guardian_snapshot=bounded_guardian_snapshot,
+        soul_context=soul_context,
+        memory_context=memory_context,
+        observer_context=observer_context,
+        guardian_state=guardian_state,
+        additional_context=additional_context,
+        session_id=session_id,
+    )
     instructions = _finalize_agent_instructions(
         model=model,
         runtime_path="chat_agent",
-        sections=sections,
+        sections=list(assembly.sections),
     )
 
     from src.tools.skill_read_tool import SkillReadTool
@@ -280,6 +446,8 @@ def create_agent(
         instructions=instructions,
         prompt_tool_names=prompt_tool_names,
     )
+    agent.cache_prefix_digest = assembly.cache_prefix_digest
+    agent.prompt_assembly = assembly
     bound_agent_ref["agent"] = agent
     return agent
 
@@ -290,6 +458,9 @@ def create_orchestrator(
     memory_context: str = "",
     observer_context: str = "",
     guardian_state: GuardianState | None = None,
+    *,
+    bounded_guardian_snapshot: str = "",
+    session_id: str | None = None,
 ) -> ToolCallingAgent:
     """Create an orchestrator agent that delegates to specialist sub-agents.
 
@@ -325,55 +496,22 @@ def create_orchestrator(
         "- Give clear, specific task descriptions when delegating.\n"
         "- Synthesize specialist results into a natural response."
     )
-    sections = [
-        PromptSection("base_instructions", base_instructions),
-    ]
-    if guardian_state is not None:
-        soul_context = guardian_state.soul_context
-        memory_context = guardian_state.memory_context
-        additional_context = guardian_state.current_session_history or additional_context
-        sections.append(
-            PromptSection(
-                "guardian_state",
-                f"--- GUARDIAN STATE ---\n{guardian_state.to_prompt_block()}",
-            )
-        )
-    elif observer_context:
-        sections.append(
-            PromptSection(
-                "observer_context",
-                f"--- CURRENT CONTEXT ---\n{observer_context}",
-            )
-        )
-
-    if soul_context:
-        sections.append(
-            PromptSection("user_identity", f"--- USER IDENTITY ---\n{soul_context}")
-        )
-    if memory_context:
-        sections.append(
-            PromptSection(
-                "relevant_memories",
-                f"--- RELEVANT MEMORIES ---\n{memory_context}",
-            )
-        )
-
     skill_instructions = _active_skill_instructions(all_tool_names, progressive=False)
-    if skill_instructions:
-        sections.append(PromptSection("active_skills", skill_instructions))
-
-    if additional_context:
-        sections.append(
-            PromptSection(
-                "conversation_history",
-                f"--- CONVERSATION HISTORY ---\n{additional_context}",
-            )
-        )
-
+    assembly = assemble_prompt_sections(
+        base_instructions=base_instructions,
+        skill_instructions=skill_instructions,
+        bounded_guardian_snapshot=bounded_guardian_snapshot,
+        soul_context=soul_context,
+        memory_context=memory_context,
+        observer_context=observer_context,
+        guardian_state=guardian_state,
+        additional_context=additional_context,
+        session_id=session_id,
+    )
     instructions = _finalize_agent_instructions(
         model=model,
         runtime_path="orchestrator_agent",
-        sections=sections,
+        sections=list(assembly.sections),
     )
 
     agent = ToolCallingAgent(
@@ -383,7 +521,14 @@ def create_orchestrator(
         max_steps=settings.orchestrator_max_steps,
         instructions=instructions,
     )
+    agent.cache_prefix_digest = assembly.cache_prefix_digest
+    agent.prompt_assembly = assembly
     return agent
+
+
+class _PrefixForwardKwargs(TypedDict, total=False):
+    bounded_guardian_snapshot: str
+    session_id: str | None
 
 
 def build_agent(
@@ -392,12 +537,22 @@ def build_agent(
     memory_context: str = "",
     observer_context: str = "",
     guardian_state: GuardianState | None = None,
+    *,
+    bounded_guardian_snapshot: str = "",
+    session_id: str | None = None,
 ) -> ToolCallingAgent:
     """Build the appropriate agent based on delegation feature flag.
 
     Drop-in replacement for create_agent() at call sites.
     """
     from src.runtime_plugins.profiles import delegation_enabled
+
+    extra_kwargs: _PrefixForwardKwargs = {}
+    if bounded_guardian_snapshot:
+        extra_kwargs["bounded_guardian_snapshot"] = bounded_guardian_snapshot
+    if session_id is not None:
+        extra_kwargs["session_id"] = session_id
+
     if delegation_enabled():
         if guardian_state is not None:
             return create_orchestrator(
@@ -406,12 +561,14 @@ def build_agent(
                 memory_context,
                 observer_context,
                 guardian_state=guardian_state,
+                **extra_kwargs,
             )
         return create_orchestrator(
             additional_context,
             soul_context,
             memory_context,
             observer_context,
+            **extra_kwargs,
         )
     if guardian_state is not None:
         return create_agent(
@@ -420,10 +577,12 @@ def build_agent(
             memory_context,
             observer_context,
             guardian_state=guardian_state,
+            **extra_kwargs,
         )
     return create_agent(
         additional_context,
         soul_context,
         memory_context,
         observer_context,
+        **extra_kwargs,
     )

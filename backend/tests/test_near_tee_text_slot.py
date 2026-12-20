@@ -622,17 +622,22 @@ async def test_rebound_receipt_blocks_before_admission(client, model_fabric_work
     assert (await durable_job_repository.inference_accounting_snapshot())["operations"] == []
 
 
-def test_priority_and_serial_bound_preserved_for_near_tee_contexts():
+def test_priority_and_lane_bounds_preserved_for_near_tee_contexts():
     from src.model_fabric.gpu_admission import GpuPriority, priority_for_inference_context
-    from src.model_fabric.configuration import InferenceLaneConfig, validate_inference_lane
+    from src.model_fabric.configuration import InferenceLaneConfig, LaneConcurrencyMode, validate_inference_lane
     from types import SimpleNamespace
     chat = SimpleNamespace(runtime_path="chat_agent", workload="interactive")
     report = SimpleNamespace(runtime_path="end_of_day_goal_report", workload="report")
     assert priority_for_inference_context(chat) is GpuPriority.INTERACTIVE_CHAT
     assert priority_for_inference_context(report) is GpuPriority.REPORTS_RESEARCH_MEMORY
     assert GpuPriority.INTERACTIVE_CHAT.rank > GpuPriority.REPORTS_RESEARCH_MEMORY.rank  # chat first
+    # S1 (#1673): active lane permits 1..8 concurrent remote slots; rejects >8 and enforces serial=1 in local GPU mode.
     with pytest.raises(ValueError):
-        validate_inference_lane(InferenceLaneConfig(max_inflight=2))
+        validate_inference_lane(InferenceLaneConfig(max_inflight=9))
+    with pytest.raises(ValueError):
+        validate_inference_lane(
+            InferenceLaneConfig(max_inflight=2, concurrency_mode=LaneConcurrencyMode.SERIAL_LOCAL_GPU.value)
+        )
 
 
 async def _ready_slot(client, monkeypatch):

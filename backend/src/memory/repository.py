@@ -7091,8 +7091,12 @@ class MemoryRepository:
 
         async with get_session() as db:
             await _begin_canonical_write(db)
-            return await self.mark_memory_tombstoned_in_session(db, memory_id, actor=actor,
+            result = await self.mark_memory_tombstoned_in_session(db, memory_id, actor=actor,
                 reason=reason, metadata_updates=metadata_updates, deleted_at=deleted_at)
+        from src.memory.snapshots import invalidate_bounded_guardian_snapshot_cache
+
+        invalidate_bounded_guardian_snapshot_cache()
+        return result
 
     async def mark_memory_tombstoned_in_session(self, db, memory_id, *, actor, reason=None,
                                               metadata_updates=None, deleted_at=None):
@@ -7181,6 +7185,9 @@ class MemoryRepository:
         await db.flush()
         db.expunge(memory)
         db.expunge(tombstone)
+        from src.memory.snapshots import invalidate_bounded_guardian_snapshot_cache
+
+        invalidate_bounded_guardian_snapshot_cache()
         return MemoryTombstoneWriteResult(
             memory=memory,
             tombstone=tombstone,

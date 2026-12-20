@@ -49,6 +49,13 @@ dependencies = [
     "reportlab==5.0.1",
 ]
 
+[project.optional-dependencies]
+local-embeddings = [
+    "onnxruntime>=1.19.0,<2.0",
+    "tokenizers>=0.20.0",
+    "numpy>=1.26.0",
+]
+
 [dependency-groups]
 dev = [
     "pytest>=9.0.3",

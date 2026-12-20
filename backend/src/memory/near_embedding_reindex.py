@@ -433,9 +433,17 @@ def _batches(items, *, max_batch: int, max_tokens: int):
 # ── Projection ──────────────────────────────────────────────────────────
 
 
+LOCAL_ONNX_LEXICAL_NOTICE = (
+    "Using lexical memory recall until the local CPU ONNX embedding bundle is installed and verified."
+)
+
+
 def _reason(provider: str | None, suffix: str) -> str:
-    """The reason code of ``suffix`` for the run's provider: ``own_server_*``
-    for the operator's own server, NEAR's ``near_tee_*`` codes unchanged."""
+    """The reason code of ``suffix`` for the run's provider: ``local_onnx_*``
+    for local ONNX, ``own_server_*`` for the operator's own server, NEAR's
+    ``near_tee_*`` codes unchanged."""
+    if provider == "local_onnx":
+        return "local_onnx_" + suffix
     return ("own_server_" if provider == "own_server" else "near_tee_") + suffix
 
 
@@ -448,17 +456,44 @@ def own_server_reason(code: str | None) -> str | None:
 
 
 def _embedding_provider(configured) -> str:
-    from src.model_fabric.configuration import OWN_SERVER_PROVIDER_KIND, slot_provider
-    return "own_server" if (configured.status == "ready"
-        and slot_provider(configured, "embedding") == OWN_SERVER_PROVIDER_KIND) else "near_tee"
+    from src.model_fabric.configuration import (
+        LOCAL_ONNX_PROVIDER_KIND,
+        OWN_SERVER_PROVIDER_KIND,
+        slot_provider,
+    )
+    if configured.status == "ready":
+        selected = slot_provider(configured, "embedding")
+        if selected == LOCAL_ONNX_PROVIDER_KIND:
+            return LOCAL_ONNX_PROVIDER_KIND
+        if selected == OWN_SERVER_PROVIDER_KIND:
+            return OWN_SERVER_PROVIDER_KIND
+    return "near_tee"
 
 
 def _slot_and_metadata():
     from src.memory.embedder import near_tee_embedding_metadata, own_server_embedding_metadata
+    from src.memory.local_onnx_embedder import (
+        LocalOnnxInstallState,
+        LocalOnnxIntegrityError,
+        install_status,
+        local_onnx_embedding_metadata,
+    )
     from src.model_fabric.configuration import (near_tee_slot, near_tee_slot_block_reason, own_server_route_block_reason,
         own_server_slot, read_model_fabric_configuration)
     configured = read_model_fabric_configuration()
-    if _embedding_provider(configured) == "own_server":
+    provider = _embedding_provider(configured)
+    if provider == "local_onnx":
+        slot = configured.local_onnx_embedding
+        try:
+            metadata = local_onnx_embedding_metadata(configured)
+        except LocalOnnxIntegrityError as exc:
+            return configured, slot, exc.reason_code, None
+        state = install_status(slot)
+        if state is LocalOnnxInstallState.READY and metadata is not None:
+            return configured, slot, None, metadata
+        reason = f"local_onnx_{state.value}"
+        return configured, slot, reason, metadata
+    if provider == "own_server":
         slot = own_server_slot(configured, "embedding")
         return configured, slot, own_server_route_block_reason(configured, "embedding"), own_server_embedding_metadata()
     slot = near_tee_slot(configured, "embedding")
@@ -526,13 +561,22 @@ async def reindex_status() -> dict[str, Any]:
     # hook and add_memory), never on a settings read; no canonical or index scan.
     entry = state["namespaces"].get(metadata.namespace) if metadata else None
     complete = isinstance(entry, dict) and entry.get("status") == "complete"
-    semantic = complete and reason is None
+    semantic = (metadata is not None and reason is None) if provider == "local_onnx" else (complete and reason is None)
     index_reason = None if complete else (entry or {}).get("reason_code") if isinstance(entry, dict) else None
     if provider == "own_server":
         # ADR-040: nothing an own-server operator reads names NEAR.
         index_reason, reason = own_server_reason(index_reason), own_server_reason(reason)
         if job is not None:
             job = {**job, "reason_code": own_server_reason(job.get("reason_code"))}
+    notice = (
+        None
+        if semantic
+        else LOCAL_ONNX_LEXICAL_NOTICE
+        if provider == "local_onnx"
+        else OWN_SERVER_LEXICAL_NOTICE
+        if provider == "own_server"
+        else LEXICAL_NOTICE
+    )
     return {"schema_version": "seraph.near.tee.embedding.reindex.status.v1",
         "slot_configured": slot is not None, "slot_reason_code": reason,
         "namespace": metadata.namespace if metadata else None,
@@ -540,7 +584,7 @@ async def reindex_status() -> dict[str, Any]:
         "measured_dimension": metadata.dimension if metadata else None,
         "index_complete": complete, "recall_mode": "semantic" if semantic else "lexical",
         "index_reason_code": index_reason,
-        "notice": None if semantic else OWN_SERVER_LEXICAL_NOTICE if provider == "own_server" else LEXICAL_NOTICE,
+        "notice": notice,
         "job": job, "max_items": MAX_REINDEX_ITEMS, "automatic": False, "destination": destination}
 
 
@@ -577,6 +621,8 @@ async def start_reindex(principal, request: ReindexStartRequest) -> dict[str, An
     if configured.status != "ready" or request.expected_policy_revision != configured.egress_revision:
         raise ReindexRefused(409, "provider_policy_revision_changed")
     provider = _embedding_provider(configured)
+    if provider == "local_onnx":
+        raise ReindexRefused(409, "local_onnx_remote_reindex_unsupported")
     if provider == "own_server":
         return await _start_own_server_reindex(principal, request, configured)
     if not request.memory_egress_acknowledged:

@@ -15,11 +15,12 @@ Epic #736 foundation. Some implementations remain transitional while macOS and
 Linux remain peer core-host targets. New capabilities remain **Planned** until
 merged to `develop` with the required validation receipts.
 
-**Cordis runtime migration: Partial (Node child-process expansion frozen under [#1622](https://github.com/seraph-quest/seraph/issues/1622); retirement Planned under Release 3 D3 [#1671](https://github.com/seraph-quest/seraph/issues/1671)/[#1672](https://github.com/seraph-quest/seraph/issues/1672)).**
-Per Roadmap Epic [#1622](https://github.com/seraph-quest/seraph/issues/1622), Phase 0 [#1623](https://github.com/seraph-quest/seraph/issues/1623), and ADR-026's 2026-12-20 D3 amendment, Seraph preserves typed services, fenced epochs, explicit dependency declarations, three trust boundaries, and fail-closed pinned trust services while **freezing new Node.js `runtime/cordis` / `backend/src/runtime_plugins` IPC wrapper expansion** and marking the Node.js `runtime/cordis` child runtime for **Planned** retirement in favor of two runtime tiers (Python brain + Rust `seraph-rs` edge/shell/MCP host).
+**Cordis runtime migration: Partial (native Python + Rust composition host Shipped as default under [#1622](https://github.com/seraph-quest/seraph/issues/1622)/[#1671](https://github.com/seraph-quest/seraph/issues/1671); legacy `runtime/cordis/` directory retained for `cordis_legacy` opt-in).**
+Per Roadmap Epic [#1622](https://github.com/seraph-quest/seraph/issues/1622), Phase 0 [#1623](https://github.com/seraph-quest/seraph/issues/1623), and ADR-026's 2026-12-20 D3 amendment, Seraph preserves typed services, fenced epochs, explicit dependency declarations, three trust boundaries, and fail-closed pinned trust services while running a **native Python + Rust composition host (`backend/src/runtime_plugins/native_host.py`, `RuntimeCompositionMode.NATIVE` default)** with zero Node.js / `runtime/cordis/dist` requirement on default boot. Setting `SERAPH_RUNTIME_COMPOSITION_MODE=cordis_legacy` — or setting `CORDIS_NODE_PATH` in `manage.sh` without explicitly setting `SERAPH_RUNTIME_COMPOSITION_MODE=native` — selects the legacy Node.js `runtime/cordis` child runtime, while upgraded `#1211` `LEGACY_RETIRED_SCHEMA` workspaces defer automatic rollback safely.
 [ADR-026](./decisions/026-all-plugin-cordis-architecture.md) records the accepted
 all-plugin composition target. Parts of it run on `develop` (each entry below
-states its own proof limits): an optional reviewed Cordis child process
+states its own proof limits): the default native Python + Rust composition host
+and optional legacy reviewed Cordis child process
 (`runtime/cordis`) hosting typed service facades over Python owners (#1007,
 #1018), guardian research (#1008), the chat agent loop (#1019; its loop is Seraph's
 step executor, not smolagents' `agent.run`, since #1108's first slice; `store_secret` with
@@ -30,7 +31,7 @@ Python/FastAPI backend remains the parent process and the owner of canonical
 state, authority, audit, scheduling and interfaces; A3 ownership of state,
 scheduling and interfaces (#1024–#1026) is not complete (#1025 moves the
 scheduler and dispatcher lifecycle decision to the owner rows, Shipped). Without Node or a
-built package only Cordis-dependent work blocks. Existing extension and
+built `runtime/cordis/dist` package, default `native` mode boots cleanly and only explicit `cordis_legacy` mode blocks. Existing extension and
 capability-pack support is separate from this migration.
 
 **Ground-up `@seraph/pixel-ui` cockpit and Tauri 2 cross-platform clients (`#1626`, `#1627`): Partial.**
@@ -52,25 +53,30 @@ global shortcut), and iOS (`SeraphIosBridge.swift` `AVAudioEngine` /
 `SFSpeechRecognizer`, `AppIntents` Action Button voice shortcut, local
 `UNUserNotificationCenter` check-in reminders, Keychain pairing storage,
 Tailscale vs SideStore VPN connectivity banner, and unsigned `.ipa` scripts
-keeping `aps-environment` stripped for free-Apple-ID SideStore). All 45
-modules in `backend/src/runtime_plugins/` remain actively referenced by live
-backend code or `runtime/cordis/` and are retained intact pending ADR-026
-cutover. Package, frontend, Rust unit/clippy, Mac `.app` smoke, and Xcode
+keeping `aps-environment` stripped for free-Apple-ID SideStore). All 47 modules in `backend/src/runtime_plugins/` (including `native_host.py`)
+remain actively referenced by live backend code (default `native` composition
+or explicit `cordis_legacy` mode) and are retained intact pending final
+removal of the legacy `runtime/cordis/` directory. Package, frontend, Rust unit/clippy, Mac `.app` smoke, and Xcode
 `aarch64-apple-ios-sim` / `aarch64-apple-ios` cross-compilation checks cover
 local mechanics; live interactive GUI, Linux desktop GUI execution, physical
 iPhone SideStore sideloading, and live end-to-end model turns remain unverified
 until operator testing.
 
-**Release 3 architecture amendments (D1–D4, [#1671](https://github.com/seraph-quest/seraph/issues/1671), [#1672](https://github.com/seraph-quest/seraph/issues/1672)): Planned.**
-Wave 0 records four operator-approved architectural refinements (2026-12-20);
-none of these runtime behaviors are shipped on `develop` yet and all remain
-**Planned** until their implementing PRs land with required proof:
-- **D1 ([ADR-002](./decisions/002-one-gpu-serial-priority-scheduling.md), Accepted, runtime Planned):** classifies scheduling mode by provider/endpoint execution class (not URL scheme) inside the single shared admission broker: `own_server` (`http` or `https` over loopback/LAN/Tailscale) defaults to `SERIAL_LOCAL_GPU` (`max_inflight=1` with cooperative preemption of active background/scheduled jobs for interactive requests, durable cancellation/accounting receipts, bounded retry/anti-starvation, excluding only other `SERIAL_LOCAL_GPU` ops); `near_tee` maps to `CONCURRENT_REMOTE` (`max_inflight` 1..8, default `4`, `interactive_reserve` default `1` partitioned strictly within `CONCURRENT_REMOTE`, enforcing `0 <= interactive_reserve < max_inflight` and rejecting `max_inflight=1, interactive_reserve=1`, with per-slot uncertain/blocked isolation); and `local_onnx` CPU embeddings run off the GPU mutex and outside remote inference admission. Shipped `develop` currently enforces `max_inflight=1` across all providers.
-- **D2 ([ADR-040](./decisions/040-operator-own-model-server.md), Accepted, runtime Planned):** authorizes an explicit operator-click Setup Wizard local model pack (`llama.cpp` server bound `--host 127.0.0.1` only with Seraph-owned child reaping + small quantized model, reviewed-manifest SHA-256 pinned, allowlisted HTTPS download with `trust_env=False`/no redirects/byte caps, zero startup probing, zero custom kernels, zero ambient credentials) and an opt-in local CPU ONNX embedding provider (`local_onnx`, closed allowlist, reviewed-manifest SHA-256 verified bundle, explicit slot-enablement consent, dimension-validated LanceDB namespace, zero external egress, zero automatic download, clean lexical FTS5 fallback when uninstalled/disabled, and a visible fail-closed tamper error — never masquerading as uninstalled — on digest/allowlist mismatch), while keeping NEAR AI default with all slots disabled and zero silent fallback between providers, slots, or models.
-- **D3 ([ADR-026](./decisions/026-all-plugin-cordis-architecture.md), Accepted, runtime Planned):** refines target runtime composition to a two-tier Python + Rust plugin architecture preserving typed services, fenced epochs, explicit dependency declarations, three trust boundaries, and fail-closed pinned trust services (including `seraph.python-host.v1`), while marking the Node.js `runtime/cordis` child runtime for **Planned** retirement (`#1622`, `#1671`). Existing `runtime/cordis/` and `backend/src/runtime_plugins/` modules remain active on `develop` pending retirement slices.
-- **D4 ([ADR-042](./decisions/042-near-deployment-attestation.md), Proposed for `#1472`, runtime Planned; write-action grant scoping in [Project Constitution](./00-project-constitution.md#safety-and-authority), Planned):** updates proposed NEAR attestation UX for incremental plaintext SSE streaming (E2EE v4 streaming needs its own reviewed codec adapter) to display tokens immediately with an explicit verification badge (`unverified stream` → `receipt verified`), retracting/quarantining on terminal receipt failure, excluding unverified/failed tokens from voice/TTS readout, client caches, and follow-up turn context assembly, and withholding tool execution and durable output adoption until terminal receipt verification succeeds; keeps `UpToDate` TCB as the fail-closed default and strictly non-overridable across the closed default-deny sensitive set (`vault:`, `vault://`, `secret-ref:`, `secret://`, bearer/auth credentials, screenshot vision, canonical memory embeddings, Mail/Calendar/GitHub/M365/Slack private connector payloads, private document comparison, and repository code), with an operator-only per-slot `allow_outdated_tcb` toggle (unmodifiable by agents/tools/`SESSION_LOW_RISK`, immediately invalidating cached route bindings on toggle) permitting `OutOfDate` only on explicit non-sensitive chat routes while keeping `tee_verified=false`, `tcb_status="OutOfDate"`, and a persistent amber disclosure banner; and scopes `SESSION_LOW_RISK` (requiring a dedicated accepted grant-schema ADR/contract before `S2` activation — not implicitly authorized by proposed ADR-042 alone) strictly to a closed allowlist of ONLY (a) local-only unsent draft creation (never remote Gmail/M365/Slack provider draft API calls) and (b) bounded local note appends inside an explicit operator-configured note vault root, with explicit operator opt-in and automatic expiration on revoke, session end, or process restart (`ADR-026`), while exact payload-digest approval cards remain mandatory for external sends, remote provider drafts/mutations, deletes, repository edits/commits/pushes, calendar/GitHub/Forgejo/Slack/M365 mutations, vault/secret writes, consent/policy/settings/`allow_outdated_tcb` changes, shell/subprocess execution, unbounded file overwrites, and canonical memory/procedure mutations.
+**Release 3 architecture & capabilities (D1–D4, [#1671](https://github.com/seraph-quest/seraph/issues/1671), [#1672](https://github.com/seraph-quest/seraph/issues/1672)): Partial.**
+The 2026-12-20 architectural amendments (D1–D4) and core capabilities are implemented on `develop` with isolated deterministic tests; each item below states whether it is **Shipped** or **Partial** and names its remaining unwired, external, or hardware boundaries:
+- **D1 concurrent remote inference, local GPU preemption, CPU ONNX embeddings & prompt-cache prefix ([ADR-002](./decisions/002-one-gpu-serial-priority-scheduling.md), `#1673` — Shipped):** `CONCURRENT_REMOTE` bounded concurrency (`max_inflight` 1..8, default `4`, dedicated `interactive_reserve` default `1`, per-slot blocked isolation) for `near_tee` remote slots; `SERIAL_LOCAL_GPU` (`max_inflight=1` + cooperative preemption of background jobs for interactive turns) for `own_server` single-GPU local servers; opt-in `local_onnx` CPU embedding provider (`CPUExecutionProvider`, `0 MiB` VRAM, `dir_fd` `O_NOFOLLOW` + reviewed SHA-256 verification, loud tamper refusal vs clean lexical FTS5 fallback); and cached static-to-volatile chat/WS prompt prefix with `mark_memory_tombstoned` invalidation.
+- **D2 packaging, one-line installer, `seraph-app` README & local model pack bootstrapper ([ADR-040](./decisions/040-operator-own-model-server.md), `#1323`, `#1478` README — Partial):** `scripts/install_local.sh` (one-line macOS/Linux installer with atomic `sqlite3.Connection.backup()` pre-upgrade backups, symlink refusal, `--venv-dir` XDG support, and `.env` preservation), `scripts/package_release.py` (deterministic tarball, AppImage `AppRun`, Homebrew `seraph.rb`, optional `.dmg`, `SHA256SUMS.txt`), `seraph-rs/apps/seraph-app/README.md` (Xcode + SideStore free-Apple-ID steps), and the ADR-040 D2 local model pack & `local_onnx` asset bootstrapper (`backend/src/model_fabric/local_model_pack.py`, `backend/src/api/local_model_pack.py`, standalone `LocalModelPackCard.tsx` exported from `@seraph/pixel-ui` and not yet mounted in Settings/SetupWizard views). Default production catalog manifests carry `ManifestPinStatus.PENDING_REVIEW` (`binary_sha256`/`model_sha256`/`tokenizer_sha256`/`bundle_sha256` set to `None`) and fail closed (`409 manifest_digest_unpinned`) until real upstream digests are reviewed and pinned; live `hdiutil` and physical iPhone SideStore verification remain operator-only.
+- **D3 native Python + Rust composition host, MCP schema-drift detection & monolith decomposition ([ADR-026](./decisions/026-all-plugin-cordis-architecture.md), `#1520`, `#1553`, `#1622` — Partial):** `NativeCompositionHost` (`backend/src/runtime_plugins/native_host.py`, `RuntimeCompositionMode.NATIVE` default) eliminates Node.js / `runtime/cordis/dist` on default boot while retaining `seraph-trust` pins, DAG validation, fenced epochs, Tier 2 Rust descriptor projection, and `cordis_legacy` opt-in; `#1553` is complete with canonical SHA-256 MCP tool description/schema rug-pull drift detection + `POST /api/mcp/servers/{name}/tools/{tool_name}/reallow` (`409` TOCTOU guard, wired into `McpConnectorCard.tsx`); `backend/src/memory/repository.py` (`8,278 → 396` LOC) and `backend/src/work_board/dispatcher.py` (`13,359 → 2,634` LOC) are decomposed into `< 3,000`-LOC owners with `-655` mypy errors (`6,353 → 5,698`). Physical deletion of the legacy `runtime/cordis/` directory remains deferred pending `cordis_legacy` retirement.
+- **D4 NEAR attestation, governed writes, `seraph-mcp-serve`, sandboxed execution, wiki/skills, desktop drivers & standing goals ([ADR-042](./decisions/042-near-deployment-attestation.md), [ADR-044](./decisions/044-session-low-risk-write-grants.md), [ADR-043](./decisions/043-repository-restart-recovery-by-kernel-proof.md) — Partial):**
+  - **NEAR D4 attestation & plaintext SSE (`#1472` — Partial):** backend closed default-deny sensitive route classifier, operator-only `allow_outdated_tcb` on non-sensitive text slots (`tee_verified=false` + backend `amber_disclosure` contract field), `NearPinnedGatewayTransport` pre-write SPKI pinning, and `AttestedStreamController` incremental plaintext SSE streaming (`StreamVerificationState` `unverified_stream` → `receipt_verified`, retract/quarantine on terminal failure). Cockpit UI rendering of the amber banner and stream verification badges is not yet wired, and `#1472` stays open pending live DCAP/NRAS activation.
+  - **Governed Write Bus & `SESSION_LOW_RISK` (`#1683`, `#1675`, partial `#1676` — Partial):** accepted `ADR-044`, `SESSION_LOW_RISK` auto-expiring grants (`LOCAL_UNSENT_DRAFT`, `BOUNDED_LOCAL_NOTE_APPEND`), governed write tools + exact-digest `POST /api/approvals/{id}/approve` + mounted `ActionApprovalCard.tsx`, Slack/M365 registration, and app-level 422 `input` redaction are wired; `QuietHoursPolicy` and `ingest_connector_triage_items` (`backend/src/work_board/triage.py`) are implemented and unit-tested as standalone helpers not yet wired to a live background poller.
+  - **Bidirectional `seraph-mcp-serve` & Fail-Closed Bots (`#1685` — Partial):** Rust `seraph-mcp-serve` (`stdio` + loopback HTTP with distinct tokens and 4-tool allowlist), pure in-memory constant-time scoped bearer auth, and flat local drafts API are wired and tested; fail-closed Slack/Discord bot adapters (`backend/src/integrations/slack_bot.py`, `discord_bot.py`) are standalone unit-tested modules not yet wired into `app.py` runtime startup, with live Slack/Discord APIs unverified.
+  - **Sandboxed `execute_code`, macOS Forwarder & Rust Egress Proxy (`#1684`, `#1129` — Shipped):** `execute_code` UDS JSON-RPC (`0o700` owner-UID dir + `0o600` UDS + per-run stdin CSPRNG token verified with `hmac.compare_digest` and read-only tool allowlist), macOS Seatbelt loopback socket forwarder (`LOCAL_PEERPID` + `backend/src/execution/seatbelt_supervisor.py`), and `seraph-mcp-host` secret-injecting egress proxy.
+  - **Entity Wiki, On-Demand Judgment Rules & `SKILL.md` Loop (`#1313`, `#1314`, `#1318`, `#1321` — Partial):** enabled `memory`/`connector_item` fact sources with savepoint-safe atomic cascades, owner-scoped Markdown Entity Wiki + Graph (mounted `EntityWikiTab.tsx`), drafted Judgment Rules (`BEGIN IMMEDIATE` CAS, mandatory preview digest, secret scan, explicit accept/edit/reject/revert via `POST /api/memory/dreaming/judgment-rules/draft`), and trace-to-`SKILL.md` diff/activate loop (mounted `SkillDiffReviewer.tsx`). Judgment-rule drafting is currently on-demand via API/UI and not yet scheduled automatically in a nightly job.
+  - **Desktop Drivers, P10 Hardening & 2FA Handoff (`#1315`, `#1316`, `#1676` — Partial):** vault create-once HMAC approval secret, real `src/approval/` desktop mint seam + fail-closed destructive preview check, `O_NOFOLLOW`/`fchmod` WAL/SHM tightening, macOS `AXUIElement`/honest fail-closed Linux `AT-SPI2` drivers + P6 mesh `DESKTOP_RPC`, and paired-phone 2FA/CAPTCHA handoff (`auto_solve_attempted=False`, honest `queued_for_phone_poll`). Live daemon network `rpc_caller` transport, phone push delivery, and live macOS/Linux GUI execution remain unverified.
+  - **Standing `/goal` Contracts, ADR-043 Recovery & Live Specialist Teams (`#1063`, `#1108`, `#1322` — Partial):** standing `/goal` contracts with `dir_fd` `O_NOFOLLOW` file gates and `PolicyGatedSubprocessRunner` (Linux `--unshare-net` / macOS Seatbelt), `RepoRestartReconciler` under ADR-043 (`POST /api/work-board/tasks/{task_id}/source-recovery`, clock-free `CLOCK_SEAM_MODULES` compliant, post-CAS `dir_fd` stage cleanup), and live governed `SpecialistTeamRunner` (`DelegationBackedRoleExecutor` via `agent/specialists.py`, `CAPABILITY_EXECUTE` + mutating-role approval gate, mounted `SpecialistTeamPanel.tsx`). Live Linux `bwrap`/`pidfd_open`/subreaper crash-restart verification remains host-dependent.
 
-**Bounded iterative repository work: Partial; original-producer crash recovery: Planned.**
+**Bounded iterative repository work: Partial; original-producer crash recovery: Partial (ADR-043 reconciler Shipped on WorkBoard task recovery, live Linux host crash verification pending).**
 [ADR-030](./decisions/030-bounded-iterative-repository-work.md) (#1009) ships one
 `repository_work` Task per bug or change request, whether the operator supplies the
 plan or accepts a reviewed planner proposal. After selected-source consent, up to
@@ -98,11 +104,16 @@ lane. After its original cutoff, the original closes by its own deadline cause: 
 operator Stop, on the next repository admission, or on the dispatcher tick, with
 no live operator session required. Only an unproven process closure stays held:
 a lost or still-running original producer, or an Unknown result.
-Crash/restart recovery for those cases is the tracked follow-up
-[#1063](https://github.com/seraph-quest/seraph/issues/1063). The public Source
-recovery action stays fail-closed (HTTP 503). New admissions record the
-[ADR-032](./decisions/032-repository-crash-recovery-evidence.md) v4 evidence,
-but that evidence authorizes no recovery yet.
+[ADR-043](./decisions/043-repository-restart-recovery-by-kernel-proof.md) kernel-proof
+restart reconciliation (`RepoRestartReconciler`, [#1063](https://github.com/seraph-quest/seraph/issues/1063),
+[PR #1694](https://github.com/seraph-quest/seraph/pull/1694)) is now wired on
+`POST /api/work-board/tasks/{task_id}/source-recovery` with unit/integration proof
+(zero wall-clock heuristics, `BEGIN IMMEDIATE` CAS, post-CAS `dir_fd` `O_NOFOLLOW`
+stage cleanup, fail-closed `409` on live/unproven producers); the legacy
+same-boot `/api/workflows/repo-repair/{job_id}/source-recovery` route retains
+its existing fail-closed contract, and live Linux host `pidfd_open`/subreaper
+crash verification remains pending. New admissions record the
+[ADR-032](./decisions/032-repository-crash-recovery-evidence.md) v4 evidence.
 
 Repository command isolation ([#1065](https://github.com/seraph-quest/seraph/issues/1065))
 is **Partial**: on hosts where bubblewrap user namespaces work (verified on Ubuntu
@@ -673,11 +684,11 @@ starts services, and the Cordis plugin tree runs in the supervisor, not in a chi
 See the
 [guide section](./12-current-app-guide.md#passive-provider-worker-entry-1207).
 
-**Management-only start without the Cordis runtime** from
+**Management-only start without the Cordis runtime (in `cordis_legacy` mode)** from
 [#1210](https://github.com/seraph-quest/seraph/issues/1210) (A3.3 slice 7 of
-[#1026](https://github.com/seraph-quest/seraph/issues/1026)) is **Shipped**. When the launcher's own check finds no reviewed Node
+[#1026](https://github.com/seraph-quest/seraph/issues/1026)) is **Shipped**. Under `SERAPH_RUNTIME_COMPOSITION_MODE=cordis_legacy` (or when `CORDIS_NODE_PATH` selects legacy mode in `manage.sh`), when the launcher's own check finds no reviewed Node
 or no built `runtime/cordis` package, `./manage.sh -e dev local up` and
-`./manage.sh -e prod host up|run` start the backend management-only. Sign-in,
+`./manage.sh -e prod host up|run` start the backend management-only (default `native` mode starts `NativeCompositionHost` directly without requiring Node or `runtime/cordis/dist`). Sign-in,
 status, composition repair, consent withdrawal, settings and the vault work with
 no provider key. Every other route answers the typed 503
 `management_only_<reason>`, WebSockets close with 1013, and no agent service,
@@ -779,7 +790,7 @@ invalidates its vault credential, each on the next request. Signing out or a
 login expiring never ends it, and a phone Coach turn rechecks the pairing at
 every step instead of the login. Coach off refuses every phone request but still allows listing and
 revoking pairings, and pairing changes are audited. Its API tests and unit tests exist; the check on a physical iPhone is
-not done yet. See [Coach on iPhone](./12-current-app-guide.md#coach-on-iphone-1478).
+not done yet. See [Seraph on iPhone](./12-current-app-guide.md#seraph-on-iphone-1478-1627).
 
 **Interface domains** from
 [#1208](https://github.com/seraph-quest/seraph/issues/1208) (A3.3 slice 5 of

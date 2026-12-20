@@ -8,8 +8,14 @@ use std::time::{Duration, Instant};
 use clap::{Parser, Subcommand};
 use seraph_daemon::bridge::run_mcp_bridge;
 use seraph_daemon::client::{EdgeBackendClient, UploadOutcome};
+use seraph_daemon::desktop_accessibility::{
+    DesktopAccessibilityDriver, DesktopDriverPolicy, dispatch_desktop_rpc,
+    native_desktop_driver_diagnostic,
+};
 use seraph_daemon::platform::{NativePlatformAdapter, PlatformAdapter};
-use seraph_protocol::edge::{ObserverContextPayload, PairedEdgeCredentials};
+use seraph_protocol::edge::{
+    DesktopRpcRequest, ObserverContextPayload, PairedEdgeCredentials,
+};
 use tracing::{info, warn};
 
 #[derive(Debug, Parser)]
@@ -43,6 +49,18 @@ enum Commands {
         #[arg(long, env = "SERAPH_EDGE_CREDENTIAL_FILE")]
         edge_credential_file: Option<PathBuf>,
     },
+    /// Inspect platform desktop accessibility driver availability without performing OS input.
+    DesktopCheck {
+        #[arg(long, default_value_t = false)]
+        opt_in: bool,
+    },
+    /// Execute one typed `DesktopRpcRequest` JSON frame from stdin against the native OS driver.
+    DesktopRpc {
+        #[arg(long, default_value_t = false)]
+        opt_in: bool,
+        #[arg(long = "allow-app")]
+        allow_app: Vec<String>,
+    },
     /// Expose local `location: edge` stdio MCP servers over authenticated HTTP.
     McpBridge {
         #[arg(long, env = "SERAPH_PLUGINS_CONFIG")]
@@ -63,6 +81,28 @@ fn default_worker_id() -> String {
         .or_else(|_| std::env::var("HOST"))
         .unwrap_or_else(|_| "edge".to_string());
     format!("native-daemon:{host}")
+}
+
+fn build_native_desktop_driver(
+    policy: DesktopDriverPolicy,
+) -> Result<Box<dyn DesktopAccessibilityDriver>, Box<dyn std::error::Error>> {
+    #[cfg(target_os = "macos")]
+    {
+        Ok(Box::new(
+            seraph_daemon::ax_macos::MacOsAccessibilityDriver::new(policy),
+        ))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Ok(Box::new(
+            seraph_daemon::atspi_linux::LinuxAtSpiDriver::new(policy),
+        ))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = policy;
+        Err("desktop accessibility driver unsupported on this platform".into())
+    }
 }
 
 #[tokio::main]
@@ -97,6 +137,37 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut client = EdgeBackendClient::new(&url, default_worker_id(), creds)?;
             let platform = NativePlatformAdapter;
             run_loop(&mut client, &platform, poll_interval, ocr, capture_interval, idle_timeout).await;
+        }
+        Commands::DesktopCheck { opt_in } => {
+            let diagnostic = native_desktop_driver_diagnostic(opt_in);
+            println!("{}", serde_json::to_string_pretty(&diagnostic)?);
+            if opt_in && !diagnostic.available {
+                return Err(format!(
+                    "desktop accessibility driver unavailable: {}",
+                    diagnostic.reason.as_deref().unwrap_or("unknown")
+                )
+                .into());
+            }
+        }
+        Commands::DesktopRpc { opt_in, allow_app } => {
+            const MAX_RPC_STDIN_BYTES: usize = 64 * 1024;
+            let mut raw = Vec::new();
+            std::io::Read::read_to_end(
+                &mut std::io::Read::take(std::io::stdin(), (MAX_RPC_STDIN_BYTES + 1) as u64),
+                &mut raw,
+            )?;
+            if raw.len() > MAX_RPC_STDIN_BYTES {
+                return Err(format!(
+                    "desktop-rpc stdin payload exceeds {MAX_RPC_STDIN_BYTES} bytes"
+                )
+                .into());
+            }
+            let input = String::from_utf8(raw)?;
+            let req: DesktopRpcRequest = serde_json::from_str(input.trim())?;
+            let policy = DesktopDriverPolicy::new(opt_in, allow_app);
+            let driver: Box<dyn DesktopAccessibilityDriver> = build_native_desktop_driver(policy)?;
+            let resp = dispatch_desktop_rpc(driver.as_ref(), req);
+            println!("{}", serde_json::to_string(&resp)?);
         }
         Commands::McpBridge {
             config,

@@ -29,7 +29,7 @@ from src.desktop_control import (
     InputLaneState,
     compute_approval_token,
 )
-from src.security.trust_contract import PrincipalType, TrustPrincipal
+from src.security.trust_contract import AuthorityGrant, PrincipalType, TrustPrincipal
 from src.utils.clock import get_clock
 
 SECRET = b"p10-test-approval-secret-bytes-012345"
@@ -48,6 +48,7 @@ def _make_operator(principal_id: str = "op-1", session_id: str = "sess-1") -> Au
         operator_session_id=session_id,
         authenticated=True,
         revoked=False,
+        grants=(AuthorityGrant.CAPABILITY_EXECUTE,),
     )
     return AuthenticatedOperator(
         principal=principal,

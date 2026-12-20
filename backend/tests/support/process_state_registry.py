@@ -324,6 +324,10 @@ PROCESS_STATE: dict[str, Entry] = {
         "singleton",
         Reset("src.browser.dedicated_profile:reset_dedicated_browser_profile_service"),
     ),
+    "src.browser.phone_handoff:browser_phone_handoff_service": Entry(
+        "singleton",
+        Reset("src.browser.phone_handoff:reset_browser_phone_handoff_service"),
+    ),
     "src.work_board.dispatcher:_dispatcher": Entry("singleton", RESTORE),
     "src.work_board.historical_method:historical_method_service": Entry("singleton", RESTORE),
     "src.workflows.durable_state:workflow_state_repository": Entry("singleton", RESTORE),

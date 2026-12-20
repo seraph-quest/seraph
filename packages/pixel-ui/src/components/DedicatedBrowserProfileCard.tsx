@@ -10,6 +10,85 @@ import {
 import { humanizeError } from "../lib/humanErrors";
 import { PixelBadge, PixelButton, PixelFrame } from "./primitives";
 
+export enum HandoffReason {
+  TwoFactorAuth = "two_factor_auth",
+  CaptchaChallenge = "captcha_challenge",
+  InteractiveLogin = "interactive_login",
+}
+
+export enum HandoffStatus {
+  PendingOperator = "pending_operator",
+  Resumed = "resumed",
+  Cancelled = "cancelled",
+  Expired = "expired",
+}
+
+export enum HandoffResolution {
+  Cleared = "cleared",
+  Cancelled = "cancelled",
+}
+
+export interface BrowserPhoneHandoffSummary {
+  handoff_id: string;
+  profile_slug: string;
+  origin: string;
+  reason: HandoffReason;
+  status: HandoffStatus;
+  challenge_digest: string;
+  phone_node_id: string;
+  phone_label: string;
+  created_at: string;
+  expires_at: string;
+  resolved_at?: string | null;
+  resolution?: HandoffResolution | null;
+  auto_solve_attempted?: boolean;
+}
+
+function isHandoffReason(value: unknown): value is HandoffReason {
+  return (
+    value === HandoffReason.TwoFactorAuth
+    || value === HandoffReason.CaptchaChallenge
+    || value === HandoffReason.InteractiveLogin
+  );
+}
+
+function isHandoffStatus(value: unknown): value is HandoffStatus {
+  return (
+    value === HandoffStatus.PendingOperator
+    || value === HandoffStatus.Resumed
+    || value === HandoffStatus.Cancelled
+    || value === HandoffStatus.Expired
+  );
+}
+
+function isValidHandoff(raw: unknown): raw is BrowserPhoneHandoffSummary {
+  if (!raw || typeof raw !== "object") return false;
+  const h = raw as Partial<BrowserPhoneHandoffSummary>;
+  return (
+    typeof h.handoff_id === "string"
+    && typeof h.profile_slug === "string"
+    && typeof h.origin === "string"
+    && isHandoffReason(h.reason)
+    && isHandoffStatus(h.status)
+    && typeof h.challenge_digest === "string"
+    && typeof h.phone_node_id === "string"
+    && typeof h.phone_label === "string"
+    && typeof h.created_at === "string"
+    && typeof h.expires_at === "string"
+  );
+}
+
+function handoffBannerText(reason: HandoffReason): string {
+  switch (reason) {
+    case HandoffReason.TwoFactorAuth:
+      return "Paused for 2FA on paired phone";
+    case HandoffReason.CaptchaChallenge:
+      return "Paused for CAPTCHA on paired phone";
+    case HandoffReason.InteractiveLogin:
+      return "Paused for sign-in on paired phone";
+  }
+}
+
 export interface DedicatedBrowserProfileCardProps {
   bridge: SeraphHostBridge;
   mobileLocked: boolean | null;
@@ -52,6 +131,7 @@ export function DedicatedBrowserProfileCard({
   mobileLocked,
 }: DedicatedBrowserProfileCardProps) {
   const [profile, setProfile] = useState<DedicatedBrowserProfileSummary | null>(null);
+  const [handoffs, setHandoffs] = useState<BrowserPhoneHandoffSummary[]>([]);
   const [slugDraft, setSlugDraft] = useState("everyday");
   const [originsDraft, setOriginsDraft] = useState("");
   const [acknowledged, setAcknowledged] = useState(false);
@@ -69,6 +149,37 @@ export function DedicatedBrowserProfileCard({
       loadSeqRef.current += 1;
     };
   }, []);
+
+  const fetchActiveHandoffs = useCallback(async (isCurrent: () => boolean) => {
+    try {
+      const resp = await bridge.apiFetch("/api/browser/dedicated-profile/handoffs", {
+        cache: "no-store",
+      });
+      if (!isCurrent()) return;
+      if (!resp.ok) {
+        // Preserve last-known handoffs while surfacing the load failure cleanly.
+        setError(await readErrorText(resp, "Could not load paired-phone handoffs"));
+        return;
+      }
+      const data = (await resp.json()) as { handoffs?: unknown };
+      if (!isCurrent()) return;
+      if (data?.handoffs === undefined) {
+        setHandoffs([]);
+        return;
+      }
+      if (Array.isArray(data.handoffs) && data.handoffs.every(isValidHandoff)) {
+        setHandoffs(
+          data.handoffs.filter((h) => h.status === HandoffStatus.PendingOperator),
+        );
+      } else {
+        setError("Received malformed paired-phone handoff metadata.");
+      }
+    } catch {
+      if (isCurrent()) {
+        setError("Could not load paired-phone handoffs due to a network error.");
+      }
+    }
+  }, [bridge]);
 
   const loadProfile = useCallback(async (preserveError = false) => {
     if (mobileLocked !== false) return;
@@ -89,10 +200,15 @@ export function DedicatedBrowserProfileCard({
       if (Array.isArray(data.allowed_origins)) {
         setOriginsDraft(data.allowed_origins.join(", "));
       }
+      if (data.configured && data.state !== DedicatedBrowserProfileState.Revoked) {
+        await fetchActiveHandoffs(isCurrent);
+      } else {
+        setHandoffs([]);
+      }
     } catch {
       if (isCurrent()) setError("Could not load dedicated browser profile.");
     }
-  }, [bridge, mobileLocked]);
+  }, [bridge, fetchActiveHandoffs, mobileLocked]);
 
   useEffect(() => {
     if (mobileLocked === false) {
@@ -127,6 +243,9 @@ export function DedicatedBrowserProfileCard({
       const data = (await resp.json()) as DedicatedBrowserProfileSummary;
       if (!mountedRef.current) return;
       setProfile(data);
+      if (actionKey === "kill-switch" || actionKey === "revoke") {
+        setHandoffs([]);
+      }
       if (data.profile_slug) setSlugDraft(data.profile_slug);
       if (Array.isArray(data.allowed_origins)) {
         setOriginsDraft(data.allowed_origins.join(", "));
@@ -134,6 +253,55 @@ export function DedicatedBrowserProfileCard({
       setNotice(successMsg);
     } catch {
       if (mountedRef.current) setError(`Action '${actionKey}' failed due to a network error.`);
+    } finally {
+      if (mountedRef.current) setBusyAction(null);
+    }
+  };
+
+  const resolveHandoff = async (
+    handoff: BrowserPhoneHandoffSummary,
+    resolution: HandoffResolution,
+  ) => {
+    loadSeqRef.current += 1;
+    setBusyAction(`handoff:${resolution}`);
+    setError(null);
+    setNotice(null);
+    try {
+      const resp = await bridge.apiFetch(
+        `/api/browser/dedicated-profile/handoffs/${encodeURIComponent(handoff.handoff_id)}/resolve`,
+        {
+          method: "POST",
+          cache: "no-store",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            resolution,
+            expected_challenge_digest: handoff.challenge_digest,
+          }),
+        },
+      );
+      if (!mountedRef.current) return;
+      if (!resp.ok) {
+        setError(await readErrorText(resp, "Could not resolve paired-phone handoff"));
+        if (resp.status === 409) {
+          await loadProfile(true);
+        }
+        return;
+      }
+      const data = (await resp.json()) as { profile?: DedicatedBrowserProfileSummary };
+      if (!mountedRef.current) return;
+      if (data?.profile && typeof data.profile === "object") {
+        setProfile(data.profile);
+      }
+      setHandoffs((prev) => prev.filter((item) => item.handoff_id !== handoff.handoff_id));
+      setNotice(
+        resolution === HandoffResolution.Cleared
+          ? "Phone handoff cleared and browser profile resumed."
+          : "Phone handoff cancelled.",
+      );
+    } catch {
+      if (mountedRef.current) {
+        setError("Could not resolve paired-phone handoff due to a network error.");
+      }
     } finally {
       if (mountedRef.current) setBusyAction(null);
     }
@@ -258,6 +426,48 @@ export function DedicatedBrowserProfileCard({
       {profile?.unclosed_session_id && !isRevoked ? (
         <div className="px-muted" role="alert" data-testid="dedicated-browser-profile-unclosed">
           The previous browser session ({profile.unclosed_session_id}) failed to close cleanly. Retry closing it before resetting the kill switch.
+        </div>
+      ) : null}
+
+      {!isRevoked && handoffs.length > 0 ? (
+        <div
+          style={{ display: "flex", flexDirection: "column", gap: "8px" }}
+          data-testid="dedicated-browser-profile-handoffs"
+        >
+          {handoffs.map((handoff) => (
+            <PixelFrame
+              key={handoff.handoff_id}
+              variant={FrameVariant.Recessed}
+              className="px-card"
+              data-testid={`browser-handoff-${handoff.handoff_id}`}
+            >
+              <div className="px-row-between">
+                <PixelBadge tone={BadgeTone.Working}>
+                  {handoffBannerText(handoff.reason)}
+                </PixelBadge>
+                <span className="px-muted">{handoff.phone_label}</span>
+              </div>
+              <div className="px-muted">
+                Origin: {handoff.origin} · Seraph paused automation and never solves or bypasses 2FA/CAPTCHA.
+              </div>
+              <div className="px-row-gap" style={{ flexWrap: "wrap" }}>
+                <PixelButton
+                  variant={ButtonVariant.Primary}
+                  disabled={busyAction !== null}
+                  onClick={() => void resolveHandoff(handoff, HandoffResolution.Cleared)}
+                >
+                  <span>Mark Cleared &amp; Resume</span>
+                </PixelButton>
+                <PixelButton
+                  variant={ButtonVariant.Danger}
+                  disabled={busyAction !== null}
+                  onClick={() => void resolveHandoff(handoff, HandoffResolution.Cancelled)}
+                >
+                  <span>Cancel</span>
+                </PixelButton>
+              </div>
+            </PixelFrame>
+          ))}
         </div>
       ) : null}
 

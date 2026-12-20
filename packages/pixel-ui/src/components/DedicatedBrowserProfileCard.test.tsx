@@ -292,4 +292,127 @@ describe("DedicatedBrowserProfileCard", () => {
       body: { expected_revision: 3 },
     });
   });
+
+  it("displays paused 2FA paired-phone handoff and resolves Mark Cleared & Resume or Cancel", async () => {
+    const posts: Array<{ path: string; body: unknown }> = [];
+    const activeHandoff = {
+      handoff_id: "handoff-0123456789abcdef0123456789abcdef",
+      profile_slug: "work",
+      origin: "https://accounts.example.com",
+      reason: "two_factor_auth",
+      status: "pending_operator",
+      challenge_digest: "c".repeat(64),
+      phone_node_id: "phone:pairing-1",
+      phone_label: "Work iPhone",
+      created_at: "2026-12-20T08:00:00Z",
+      expires_at: "2026-12-20T08:05:00Z",
+      auto_solve_attempted: false,
+    };
+
+    const apiFetch = vi.fn(async (path: string, init?: RequestInit) => {
+      if (init?.method === "POST" && path.includes("/handoffs/")) {
+        const body = JSON.parse(String(init.body ?? "{}"));
+        posts.push({ path, body });
+        return jsonResp({
+          ...activeHandoff,
+          status: body.resolution === "cleared" ? "resumed" : "cancelled",
+          resolution: body.resolution,
+          profile: {
+            configured: true,
+            profile_slug: "work",
+            profile_dir: "/ws/browser-profiles/abc/work",
+            state: "active",
+            revision: 3,
+            allowed_origins: ["https://accounts.example.com"],
+            kill_switch_active: false,
+            active_session_id: "sess-1",
+            paused_handoff_id: null,
+            cookie_import_blocked: true,
+            exact_approval_required_actions: ["submit"],
+            created_at: "2026-12-20T08:00:00Z",
+            updated_at: "2026-12-20T08:01:00Z",
+            revoked_at: null,
+          },
+        });
+      }
+      if (path === "/api/browser/dedicated-profile/handoffs") {
+        return jsonResp({ handoffs: [activeHandoff] });
+      }
+      return jsonResp({
+        configured: true,
+        profile_slug: "work",
+        profile_dir: "/ws/browser-profiles/abc/work",
+        state: "active",
+        revision: 2,
+        allowed_origins: ["https://accounts.example.com"],
+        kill_switch_active: false,
+        active_session_id: "sess-1",
+        paused_handoff_id: activeHandoff.handoff_id,
+        cookie_import_blocked: true,
+        exact_approval_required_actions: ["submit"],
+        created_at: "2026-12-20T08:00:00Z",
+        updated_at: "2026-12-20T08:00:00Z",
+        revoked_at: null,
+      });
+    });
+
+    const { unmount } = render(
+      <DedicatedBrowserProfileCard bridge={makeBridge(apiFetch)} mobileLocked={false} />,
+    );
+    expect(await screen.findByText("Paused for 2FA on paired phone")).toBeTruthy();
+    expect(screen.getByText(/Work iPhone/)).toBeTruthy();
+    expect(screen.getByText(/never solves or bypasses 2FA\/CAPTCHA/i)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Mark Cleared & Resume" }));
+    expect(await screen.findByText("Phone handoff cleared and browser profile resumed.")).toBeTruthy();
+    expect(posts[0]).toEqual({
+      path: `/api/browser/dedicated-profile/handoffs/${activeHandoff.handoff_id}/resolve`,
+      body: {
+        resolution: "cleared",
+        expected_challenge_digest: "c".repeat(64),
+      },
+    });
+    expect(screen.queryByTestId("dedicated-browser-profile-handoffs")).toBeNull();
+    unmount();
+
+    // Verify Cancel path as well.
+    render(<DedicatedBrowserProfileCard bridge={makeBridge(apiFetch)} mobileLocked={false} />);
+    expect(await screen.findByText("Paused for 2FA on paired phone")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(await screen.findByText("Phone handoff cancelled.")).toBeTruthy();
+    expect(posts[1]).toEqual({
+      path: `/api/browser/dedicated-profile/handoffs/${activeHandoff.handoff_id}/resolve`,
+      body: {
+        resolution: "cancelled",
+        expected_challenge_digest: "c".repeat(64),
+      },
+    });
+  });
+
+  it("surfaces handoff fetch errors instead of silently hiding active handoffs", async () => {
+    const apiFetch = vi.fn(async (path: string) => {
+      if (path === "/api/browser/dedicated-profile/handoffs") {
+        return jsonResp({ detail: { code: "browser_handoff_storage_corrupt" } }, 500);
+      }
+      return jsonResp({
+        configured: true,
+        profile_slug: "work",
+        profile_dir: "/ws/browser-profiles/abc/work",
+        state: "active",
+        revision: 2,
+        allowed_origins: ["https://accounts.example.com"],
+        kill_switch_active: false,
+        active_session_id: "sess-1",
+        paused_handoff_id: "handoff-0123456789abcdef0123456789abcdef",
+        cookie_import_blocked: true,
+        exact_approval_required_actions: ["submit"],
+        created_at: "2026-12-20T08:00:00Z",
+        updated_at: "2026-12-20T08:00:00Z",
+        revoked_at: null,
+      });
+    });
+
+    render(<DedicatedBrowserProfileCard bridge={makeBridge(apiFetch)} mobileLocked={false} />);
+    expect(await screen.findByTestId("dedicated-browser-profile-error")).toBeTruthy();
+  });
 });

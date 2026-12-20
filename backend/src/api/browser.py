@@ -7,7 +7,7 @@ from contextlib import asynccontextmanager
 from typing import AsyncIterator
 from typing import Literal
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from config.settings import settings
@@ -730,3 +730,102 @@ async def revoke_dedicated_browser_profile(request: Request, body: DedicatedProf
             expected_revision=body.expected_revision,
         )
     )
+
+
+# ─── Paired-phone 2FA / CAPTCHA handoff (#1316) ────────────────────────────
+
+from src.browser.phone_handoff import (
+    BrowserPhoneHandoffError,
+    HandoffReason,
+    HandoffResolution,
+    browser_phone_handoff_service,
+)
+
+
+class DedicatedProfileHandoffCreateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    origin: str = Field(min_length=1, max_length=256)
+    reason: HandoffReason = Field(strict=False)
+    challenge_digest: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    challenge_context: str | None = Field(default=None, max_length=256)
+    ttl_seconds: int = Field(default=300, ge=30, le=900)
+    phone_node_id: str | None = Field(default=None, min_length=1, max_length=128)
+
+
+class DedicatedProfileHandoffResolveRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    resolution: HandoffResolution = Field(strict=False)
+    expected_challenge_digest: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+
+
+def _dedicated_profile_operator(request: Request):
+    from src.api.work_board import _operator
+    from src.security.trust_contract import AuthorityGrant
+
+    operator = _operator(request)
+    grants = {getattr(v, "value", v) for v in operator.principal.grants}
+    if AuthorityGrant.CAPABILITY_EXECUTE.value not in grants:
+        raise HTTPException(403, detail={"code": "browser_current_operator_grant_required"})
+    return operator
+
+
+@router.post("/browser/dedicated-profile/handoffs")
+async def create_dedicated_browser_profile_handoff(
+    request: Request,
+    response: Response,
+    body: DedicatedProfileHandoffCreateRequest,
+):
+    operator = _dedicated_profile_operator(request)
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return await browser_phone_handoff_service.create_handoff(
+            operator,
+            origin=body.origin,
+            reason=body.reason,
+            challenge_digest=body.challenge_digest,
+            challenge_context=body.challenge_context,
+            ttl_seconds=body.ttl_seconds,
+            phone_node_id=body.phone_node_id,
+        )
+    except BrowserPhoneHandoffError as exc:
+        raise HTTPException(exc.status_code, detail={"code": exc.code}) from None
+
+
+@router.get("/browser/dedicated-profile/handoffs")
+async def list_dedicated_browser_profile_handoffs(
+    request: Request,
+    response: Response,
+    include_resolved: bool = Query(default=False),
+):
+    operator = _dedicated_profile_operator(request)
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        handoffs = await asyncio.to_thread(
+            browser_phone_handoff_service.list_handoffs,
+            operator,
+            include_resolved=include_resolved,
+        )
+    except BrowserPhoneHandoffError as exc:
+        raise HTTPException(exc.status_code, detail={"code": exc.code}) from None
+    return {"handoffs": handoffs}
+
+
+@router.post("/browser/dedicated-profile/handoffs/{handoff_id}/resolve")
+async def resolve_dedicated_browser_profile_handoff(
+    request: Request,
+    response: Response,
+    handoff_id: str,
+    body: DedicatedProfileHandoffResolveRequest,
+):
+    operator = _dedicated_profile_operator(request)
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return await asyncio.to_thread(
+            browser_phone_handoff_service.resolve_handoff,
+            operator,
+            handoff_id,
+            resolution=body.resolution,
+            expected_challenge_digest=body.expected_challenge_digest,
+        )
+    except BrowserPhoneHandoffError as exc:
+        raise HTTPException(exc.status_code, detail={"code": exc.code}) from None

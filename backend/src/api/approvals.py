@@ -1,6 +1,7 @@
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 import json
+import re
 
 from src.approval.repository import approval_repository
 from src.approval.metadata import approval_wire_metadata
@@ -113,6 +114,47 @@ def _safe_approval_context(value) -> dict | None:
     return result or None
 
 
+_DESKTOP_APPROVAL_TOOL_NAME = "desktop_control.act"
+_DESKTOP_APP_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
+_DESKTOP_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_DESKTOP_ALLOWED_ACTIONS = frozenset({"focus", "click", "type_text"})
+
+
+def _safe_desktop_approval_fields(approval: dict) -> dict:
+    """Expose bounded non-secret desktop approval binding fields (never raw typed text)."""
+    if approval.get("tool_name") != _DESKTOP_APPROVAL_TOOL_NAME:
+        return {}
+    projected: dict[str, object] = {}
+    app_id = approval.get("app_id")
+    if isinstance(app_id, str) and _DESKTOP_APP_ID_RE.fullmatch(app_id):
+        projected["app_id"] = app_id
+    action_kind = approval.get("action_kind")
+    if isinstance(action_kind, str) and action_kind in _DESKTOP_ALLOWED_ACTIONS:
+        projected["action_kind"] = action_kind
+    element_id = approval.get("element_id")
+    if (
+        isinstance(element_id, str)
+        and 1 <= len(element_id) <= 128
+        and not any(ord(ch) < 32 or ord(ch) == 127 for ch in element_id)
+    ):
+        projected["element_id"] = element_id
+    text_sha256 = approval.get("text_sha256")
+    if isinstance(text_sha256, str) and _DESKTOP_HEX64_RE.fullmatch(text_sha256):
+        projected["text_sha256"] = text_sha256
+    idempotency_key = approval.get("idempotency_key")
+    if isinstance(idempotency_key, str) and _DESKTOP_APP_ID_RE.fullmatch(idempotency_key):
+        projected["idempotency_key"] = idempotency_key
+    destructive = approval.get("destructive")
+    if type(destructive) is bool:
+        projected["destructive"] = destructive
+    preview_sha = approval.get("screenshot_preview_sha256")
+    if preview_sha is None:
+        projected["screenshot_preview_sha256"] = None
+    elif isinstance(preview_sha, str) and _DESKTOP_HEX64_RE.fullmatch(preview_sha):
+        projected["screenshot_preview_sha256"] = preview_sha
+    return projected
+
+
 def _safe_pending_approval(approval: dict, approval_metadata: dict) -> dict:
     """Project a pending row without spreading private details JSON."""
 
@@ -126,6 +168,7 @@ def _safe_pending_approval(approval: dict, approval_metadata: dict) -> dict:
         }
     )
     safe.update(approval_wire_metadata(approval))
+    safe.update(_safe_desktop_approval_fields(approval))
     return safe
 
 

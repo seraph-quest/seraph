@@ -50,8 +50,10 @@ class ScriptedProvider:
 
     Requests leave the own-server adapter exactly as they would for the
     operator's server; an ``httpx.MockTransport`` answers them, so the real
-    request serialization and response parsing both run. One tool call per
-    turn: ``tool`` until the run has an observation for it, then
+    request serialization and response parsing both run. If ``tool`` is
+    deferred behind ``tool_search`` (lazy tool loading, #1625), the provider
+    calls ``tool_search`` first to activate it. Once activated, it calls
+    ``tool`` until the run has an observation from ``tool``, then
     ``final_answer``. A request without tools (a plain caller) gets text.
     """
 
@@ -65,31 +67,79 @@ class ScriptedProvider:
         assert request.headers["host"] == f"{OWN_HOST}:{OWN_PORT}"
         body = json.loads(request.content)
         self.bodies.append(body)
+        stream = bool(body.get("stream"))
+        gen_id = f"gen-{len(self.bodies)}"
         if not body.get("tools"):
-            return self._reply({"id": f"gen-{len(self.bodies)}", "object": "chat.completion",
-                "model": body["model"], "choices": [{"index": 0, "finish_reason": "stop",
-                    "message": {"role": "assistant", "content": "plain reply"}}]})
-        observed = any(_is_observation(message) for message in body["messages"])
-        name, arguments = ("final_answer", {"answer": "done"}) if observed else (self.tool, self.arguments)
+            return self._reply(
+                {"id": gen_id, "object": "chat.completion", "model": body["model"],
+                 "choices": [{"index": 0, "finish_reason": "stop",
+                              "message": {"role": "assistant", "content": "plain reply"}}]},
+                stream=stream,
+            )
+        offered = {tool["function"]["name"] for tool in body.get("tools", [])}
+        messages = body["messages"]
+        observed = any(
+            _is_observation(message)
+            and (index == 0 or "tool_search" not in json.dumps(messages[index - 1]))
+            for index, message in enumerate(messages)
+        )
+        if observed:
+            name, arguments = "final_answer", {"answer": "done"}
+        elif self.tool not in offered and "tool_search" in offered:
+            name, arguments = "tool_search", {"query": self.tool}
+        else:
+            name, arguments = self.tool, self.arguments
         call = {"id": f"call-{len(self.bodies)}", "type": "function",
                 "function": {"name": name, "arguments": json.dumps(arguments)}}
-        return self._reply({
-            "id": f"gen-{len(self.bodies)}", "object": "chat.completion", "model": body["model"],
-            "choices": [{"index": 0, "finish_reason": "tool_calls",
-                         "message": {"role": "assistant", "content": None, "tool_calls": [call]}}],
-            "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}})
+        return self._reply(
+            {
+                "id": gen_id, "object": "chat.completion", "model": body["model"],
+                "choices": [{"index": 0, "finish_reason": "tool_calls",
+                             "message": {"role": "assistant", "content": None, "tool_calls": [call]}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+            },
+            stream=stream,
+        )
 
     @staticmethod
-    def _reply(payload: dict) -> httpx.Response:
-        return httpx.Response(200, headers={"content-type": "application/json"},
-                              stream=_OneShot(json.dumps(payload).encode()))
+    def _reply(payload: dict, *, stream: bool = False) -> httpx.Response:
+        if not stream:
+            return httpx.Response(200, headers={"content-type": "application/json"},
+                                  stream=_OneShot(json.dumps(payload).encode()))
+        choice = payload["choices"][0]
+        message = choice["message"]
+        delta: dict[str, Any] = {"role": "assistant"}
+        if message.get("content") is not None:
+            delta["content"] = message["content"]
+        if message.get("tool_calls"):
+            delta["tool_calls"] = [
+                {"index": index, **tool_call}
+                for index, tool_call in enumerate(message["tool_calls"])
+            ]
+        chunks = [
+            {
+                "id": payload["id"],
+                "object": "chat.completion.chunk",
+                "model": payload["model"],
+                "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
+            },
+            {
+                "id": payload["id"],
+                "object": "chat.completion.chunk",
+                "model": payload["model"],
+                "choices": [{"index": 0, "delta": {}, "finish_reason": choice.get("finish_reason", "stop")}],
+            },
+        ]
+        sse = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks) + "data: [DONE]\n\n"
+        return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                              stream=_OneShot(sse.encode()))
 
     async def resolve(self, host, port):
         assert (host, port) == (OWN_HOST, OWN_PORT), f"unexpected lookup {host}:{port}"
         return [OWN_ADDRESS]
 
-    def offered_tools(self) -> set[str]:
-        return {tool["function"]["name"] for tool in self.bodies[0].get("tools", [])}
+    def offered_tools(self, turn: int = 0) -> set[str]:
+        return {tool["function"]["name"] for tool in self.bodies[turn].get("tools", [])}
 
 
 class _OneShot(httpx.AsyncByteStream):
@@ -262,9 +312,10 @@ async def test_rest_high_risk_tool_pauses_for_approval_then_runs_exactly_once(
     detail = paused.json()["detail"]
     assert detail["type"] == "approval_required" and detail["tool_name"] == "run_command"
     assert counted_run_command == []
-    assert "run_command" in provider.offered_tools()
-    # The pause left the loop: no further model turn saw a tool-error observation.
-    assert len(provider.bodies) == 1
+    assert "run_command" in provider.offered_tools(turn=1)
+    # Turn 1 activates deferred run_command via tool_search; turn 2 pauses on run_command.
+    # No further model turn saw a tool-error observation.
+    assert len(provider.bodies) == 2
     pending = await approval_repository.get(detail["approval_id"])
     assert pending.status == "pending"
     assert json.loads(pending.details_json)["resume_message"] == "where am I?"
@@ -554,7 +605,8 @@ def test_ws_high_risk_tool_sends_approval_required_then_runs_exactly_once(
             pause = frames[-1]
             assert pause["type"] == "approval_required", frames
             assert pause["tool_name"] == "run_command" and "continue automatically" in pause["content"]
-            assert counted_run_command == [] and len(provider.bodies) == 1
+            # Turn 1 activates deferred run_command via tool_search; turn 2 pauses on run_command.
+            assert counted_run_command == [] and len(provider.bodies) == 2
 
             approved = client.post(f"/api/approvals/{pause['approval_id']}/approve")
             assert approved.status_code == 200, approved.text

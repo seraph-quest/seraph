@@ -305,7 +305,7 @@ def _review(
 _CANONICAL_ADAPTERS = (
     _review(
         "model_fabric/own_server_endpoint.py",
-        366,
+        367,
         "read_pinned_response",
         "client.stream",
         "canonical_adapter",
@@ -314,7 +314,7 @@ _CANONICAL_ADAPTERS = (
     ),
     _review(
         "model_fabric/own_server_endpoint.py",
-        404,
+        405,
         "stream_pinned_events",
         "client.send",
         "canonical_adapter",
@@ -332,7 +332,7 @@ _CANONICAL_ADAPTERS = (
     ),
     _review(
         "model_fabric/near_client.py",
-        163,
+        164,
         "stream_near_events",
         "client.send",
         "canonical_adapter",
@@ -341,7 +341,7 @@ _CANONICAL_ADAPTERS = (
     ),
     _review(
         "model_fabric/near_tee.py",
-        610,
+        634,
         "near_tee_attested_completion",
         "client.send",
         "canonical_adapter",
@@ -350,7 +350,7 @@ _CANONICAL_ADAPTERS = (
     ),
     _review(
         "llm_runtime.py",
-        1511,
+        1560,
         "_governed_bounded_chat_transfer",
         "client.stream",
         "canonical_adapter",
@@ -359,7 +359,7 @@ _CANONICAL_ADAPTERS = (
     ),
     _review(
         "llm_runtime.py",
-        1449,
+        1498,
         "_governed_openai_chat_completion",
         "client.post",
         "canonical_adapter",
@@ -368,12 +368,30 @@ _CANONICAL_ADAPTERS = (
     ),
     _review(
         "llm_runtime.py",
-        5212,
+        5411,
         "stream_completion_with_fallback.default_transport",
         "client.stream",
         "canonical_adapter",
         "Leaf streaming transport owned by the governed model-fabric execution path; redirects remain disabled and OpenRouter-only mode blocks unregistered callers.",
         "Retain as a leaf adapter; any replacement must preserve admission, deadline, and route-receipt ownership.",
+    ),
+    _review(
+        "runtime_plugins/step_executor.py",
+        207,
+        "StepExecutor._step_stream",
+        "agent.model.generate",
+        "canonical_adapter",
+        "Cordis step executor (#1108) replaces smolagents MultiStepAgent._step_stream and delegates each step completion to the agent's model (FallbackLiteLLMModel in production, which enforces NEAR TEE / own-server precontact gates and broker admission).",
+        "Retain as the single agent-loop step delegation site; replace with plugin-scoped inference service only when the Cordis migration replaces FallbackLiteLLMModel.",
+    ),
+    _review(
+        "runtime_plugins/step_executor.py",
+        594,
+        "StepExecutor._final_answer_message",
+        "agent.model.generate",
+        "canonical_adapter",
+        "Cordis step executor (#1108) replaces smolagents MultiStepAgent.provide_final_answer on max-steps exhaustion and delegates to the agent's governed model (FallbackLiteLLMModel in production).",
+        "Retain beside StepExecutor._step_stream; replace with plugin-scoped inference service only when the Cordis migration replaces FallbackLiteLLMModel.",
     ),
     _review(
         "memory/embedder.py",
@@ -443,8 +461,26 @@ _REVIEWED_EXCEPTIONS = (
         "Keep in the guarded external transport; route through model-fabric admission if this leaf becomes a model request.",
     ),
     _review(
+        "connectors/slack_provider.py",
+        470,
+        "httpx_connector_transport._send",
+        "client.stream",
+        "non_model_transport",
+        "Single-shot Slack connector SDK HTTP transport with redirects disabled, trust_env=False, TLS verification enabled, timeout, and _MAX_RESPONSE_BYTES bound; it does not request model inference.",
+        "Keep behind the connector SDK policy and grant owner; reclassify if its endpoint becomes an inference route.",
+    ),
+    _review(
+        "model_fabric/local_model_pack.py",
+        1339,
+        "LocalLlamaServerManager._download_to_temp_at",
+        "client.stream",
+        "non_model_transport",
+        "Allowlisted HTTPS download of opt-in ADR-040 D2 local model pack artifacts with trust_env=False, redirects rejected, identity encoding enforced, and SHA-256 verification; it does not request model inference.",
+        "Keep inside the opt-in local asset bootstrapper; reclassify if this leaf ever submits inference requests.",
+    ),
+    _review(
         "api/model_fabric_settings.py",
-        2864,
+        3067,
         "_execute_canary_transport",
         "client.stream",
         "capability_probe",
@@ -453,7 +489,7 @@ _REVIEWED_EXCEPTIONS = (
     ),
     _review(
         "api/model_fabric_settings.py",
-        2880,
+        3083,
         "_execute_canary_transport",
         "client.post",
         "capability_probe",
@@ -462,7 +498,7 @@ _REVIEWED_EXCEPTIONS = (
     ),
     _review(
         "scheduler/jobs/end_of_day_goal_report.py",
-        1044,
+        1086,
         "_deliver_report_resend_template",
         "client.post",
         "non_model_transport",
@@ -470,8 +506,53 @@ _REVIEWED_EXCEPTIONS = (
         "No model-fabric migration; keep separately governed as an external delivery capability and reclassify if its endpoint changes.",
     ),
     _review(
+        "tools/plugins_config.py",
+        701,
+        "McpHostClient.health",
+        "client.get",
+        "non_model_transport",
+        "Loopback health GET to the native Rust seraph-mcp-host sidecar with trust_env=False; this is MCP host IPC, not model inference.",
+        "No model-fabric migration; keep scoped to the loopback seraph-mcp-host contract.",
+    ),
+    _review(
+        "tools/plugins_config.py",
+        707,
+        "McpHostClient.list_servers",
+        "client.get",
+        "non_model_transport",
+        "Loopback GET /servers to the native Rust seraph-mcp-host sidecar with trust_env=False and bearer token auth; not model inference.",
+        "No model-fabric migration; keep scoped to the loopback seraph-mcp-host contract.",
+    ),
+    _review(
+        "tools/plugins_config.py",
+        713,
+        "McpHostClient.list_tools",
+        "client.get",
+        "non_model_transport",
+        "Loopback GET /tools to the native Rust seraph-mcp-host sidecar with trust_env=False and bearer token auth; not model inference.",
+        "No model-fabric migration; keep scoped to the loopback seraph-mcp-host contract.",
+    ),
+    _review(
+        "tools/plugins_config.py",
+        726,
+        "McpHostClient.call_tool",
+        "client.post",
+        "non_model_transport",
+        "Loopback POST /tools/call to the native Rust seraph-mcp-host sidecar with trust_env=False and bearer token auth; not model inference.",
+        "No model-fabric migration; keep scoped to the loopback seraph-mcp-host contract.",
+    ),
+    _review(
+        "tools/plugins_config.py",
+        736,
+        "McpHostClient.reload",
+        "client.post",
+        "non_model_transport",
+        "Loopback POST /reload to the native Rust seraph-mcp-host sidecar with trust_env=False and bearer token auth; not model inference.",
+        "No model-fabric migration; keep scoped to the loopback seraph-mcp-host contract.",
+    ),
+    _review(
         "tools/shell_tool.py",
-        82,
+        160,
         "run_sandboxed_code",
         "client.post",
         "non_model_transport",
@@ -533,10 +614,12 @@ def test_direct_dispatch_inventory_is_exact_and_reviewable():
 
 def test_no_ungoverned_litellm_or_model_generate_site_remains():
     """ADR-040: inference runs only through governed adapters (NEAR TEE, own server)."""
+    canonical = {_site_key(review) for review in _CANONICAL_ADAPTERS}
     sites = scan_backend_source()
     ungoverned = [
         site for site in sites
-        if site.operation.startswith("litellm.") or site.operation.endswith(".generate")
+        if site.operation.startswith("litellm.")
+        or (site.operation.endswith(".generate") and _site_key(site) not in canonical)
     ]
     assert ungoverned == []
     assert not any(review.classification == "transitional_provider_call" for review in _ALL_REVIEWS)

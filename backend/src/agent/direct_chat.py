@@ -301,8 +301,16 @@ def _stream_chunk_delta(chunk: Any) -> str:
     return str(text or "")
 
 
+_DIRECT_CHAT_PROFILES = frozenset({
+    "openrouter",
+    "openrouter.text",
+    "near_tee.text",
+    "own_server.text",
+})
+
+
 def _uses_openrouter_profile(runtime_path: str) -> bool:
-    """Return whether the bounded direct-chat path uses the active provider.
+    """Return whether the bounded direct-chat path uses an active governed text profile.
 
     The helper keeps the historical function names used by the API and tests,
     but the active phase no longer treats a local Gemma process as a valid
@@ -310,7 +318,7 @@ def _uses_openrouter_profile(runtime_path: str) -> bool:
     in the shared model-fabric completion path.
     """
     resolved = resolve_runtime_profile(runtime_path=runtime_path).strip().lower()
-    return resolved == "openrouter" or (
+    return resolved in _DIRECT_CHAT_PROFILES or (
         resolved == "default" and bool(getattr(settings, "openrouter_provider_only", True))
     )
 

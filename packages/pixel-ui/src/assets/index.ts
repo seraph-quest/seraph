@@ -16,14 +16,6 @@ import seraphSpeakingPng from "./pixel/seraph-speaking.png";
 import seraphSpeaking1Png from "./pixel/seraph-speaking-1.png";
 import seraphAlertPng from "./pixel/seraph-alert.png";
 import seraphAlert1Png from "./pixel/seraph-alert-1.png";
-import iconTodayPng from "./pixel/icon-today.png";
-import iconJournalPng from "./pixel/icon-journal.png";
-import iconReportsPng from "./pixel/icon-reports.png";
-import iconSettingsPng from "./pixel/icon-settings.png";
-import bannerSunlitPng from "./pixel/banner-sunlit.png";
-import bannerStarlightPng from "./pixel/banner-starlight.png";
-import villageGladeSunlitPng from "./pixel/village-glade-sunlit.png";
-import villageGladeStarlightPng from "./pixel/village-glade-starlight.png";
 
 export const PIXEL_SPRITES = {
   idle: seraphIdlePng,
@@ -52,21 +44,4 @@ export const PIXEL_SPRITE_FRAMES = {
 export const PIXEL_WALK_FRAMES = {
   right: [seraphWalkR1Png, seraphWalkR2Png, seraphWalkR3Png, seraphWalkR2Png],
   left: [seraphWalkL1Png, seraphWalkL2Png, seraphWalkL3Png, seraphWalkL2Png],
-} as const;
-
-export const PIXEL_NAV_ICONS = {
-  sanctum: iconTodayPng,
-  questLog: iconJournalPng,
-  codex: iconReportsPng,
-  armory: iconSettingsPng,
-} as const;
-
-export const PIXEL_BANNERS = {
-  sunlit: bannerSunlitPng,
-  starlight: bannerStarlightPng,
-} as const;
-
-export const PIXEL_VILLAGE_BACKDROPS = {
-  sunlit: villageGladeSunlitPng,
-  starlight: villageGladeStarlightPng,
 } as const;

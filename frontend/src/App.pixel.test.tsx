@@ -89,10 +89,10 @@ describe("Consolidated Pixel-UI Web App", () => {
     expect(screen.getByTestId("sanctum-view")).toBeInTheDocument();
     expect(screen.getAllByRole("textbox")).toHaveLength(1);
 
-    expect(screen.getByRole("tab", { name: /Sanctum/i })).toBeInTheDocument();
-    expect(screen.getByRole("tab", { name: /Quest Log/i })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /Chat/i })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /Work/i })).toBeInTheDocument();
     expect(screen.getByRole("tab", { name: /Memory/i })).toBeInTheDocument();
-    expect(screen.getByRole("tab", { name: /Armory/i })).toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: /System/i })).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: /Settings/i }));
     await waitFor(() => {

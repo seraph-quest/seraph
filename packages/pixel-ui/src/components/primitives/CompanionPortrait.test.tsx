@@ -12,8 +12,17 @@ describe("AnimatedPixelSeraph, CompanionPortrait, PixelRmsMeter, and PixelWavefo
     expect(sprite.tagName.toLowerCase()).toBe("svg");
     expect(sprite).toHaveAttribute("width", "128");
     expect(sprite).toHaveAttribute("height", "128");
+    expect(sprite).toHaveAttribute("shape-rendering", "geometricPrecision");
     expect(sprite).toHaveAttribute("data-pixel-state", CompanionState.Idle);
-    expect(sprite).toHaveClass("px-sprite");
+    expect(sprite).not.toHaveClass("px-sprite");
+    expect(sprite).toHaveClass("px-pixel-seraph");
+    const spriteImage = sprite.querySelector("image");
+    expect(spriteImage).not.toBeNull();
+    expect(spriteImage).toHaveAttribute("x", "0");
+    expect(spriteImage).toHaveAttribute("y", "0");
+    expect(spriteImage).toHaveAttribute("width", "64");
+    expect(spriteImage).toHaveAttribute("height", "64");
+    expect(spriteImage).toHaveStyle({ imageRendering: "auto" });
     expect(container.firstChild).toHaveAttribute("data-companion-state", CompanionState.Idle);
 
     rerender(<CompanionPortrait state={CompanionState.Speaking} rms={0.75} size={56} />);

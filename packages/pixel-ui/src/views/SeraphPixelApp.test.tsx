@@ -1,5 +1,5 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   AttentionSourceKind,
   AudioOwnership,
@@ -8,17 +8,33 @@ import {
   HostPlatform,
   MessageKind,
   RpgView,
-  SeraphPixelApp,
   SttBackendMode,
   ThemeMode,
-  VillageActivityKind,
   VpnConnectivityState,
-  deriveCompanionState,
-  deriveVillageActivity,
-  isCompanionVoiceActive,
-  type ChatSnapshot,
-  type SeraphHostBridge,
-} from "../index";
+} from "../types";
+import type { ChatSnapshot, SeraphHostBridge } from "../runtime/hostBridge";
+import { SeraphPixelApp, deriveCompanionActivityLabel } from "./SeraphPixelApp";
+import { deriveCompanionState, isCompanionVoiceActive } from "./SanctumView";
+
+function createMemoryStorage(): Storage {
+  const store = new Map<string, string>();
+  return {
+    getItem: (key: string) => store.get(key) ?? null,
+    setItem: (key: string, value: string) => {
+      store.set(key, String(value));
+    },
+    removeItem: (key: string) => {
+      store.delete(key);
+    },
+    clear: () => {
+      store.clear();
+    },
+    key: (index: number) => Array.from(store.keys())[index] ?? null,
+    get length() {
+      return store.size;
+    },
+  };
+}
 
 function createMockBridge(overrides: Partial<SeraphHostBridge> = {}): {
   bridge: SeraphHostBridge;
@@ -279,7 +295,23 @@ function createMockBridge(overrides: Partial<SeraphHostBridge> = {}): {
   return { bridge, snapshot, sendMessage, startVoiceInput, stopVoiceInput, bargeIn, expandToConsole, updateHudConfig };
 }
 
-describe("SeraphPixelApp 4-view RPG console and Floating HUD", () => {
+describe("SeraphPixelApp 4-view cockpit and Floating HUD", () => {
+  let originalStorageDesc: PropertyDescriptor | undefined;
+
+  beforeEach(() => {
+    originalStorageDesc = Object.getOwnPropertyDescriptor(window, "localStorage");
+    Object.defineProperty(window, "localStorage", {
+      configurable: true,
+      value: createMemoryStorage(),
+    });
+  });
+
+  afterEach(() => {
+    if (originalStorageDesc) {
+      Object.defineProperty(window, "localStorage", originalStorageDesc);
+    }
+  });
+
   it("enforces true single chat in Sanctum without any Coach dual input or WebView getUserMedia", async () => {
     const getUserMediaSpy = vi.fn();
     Object.defineProperty(globalThis.navigator, "mediaDevices", {
@@ -353,7 +385,7 @@ describe("SeraphPixelApp 4-view RPG console and Floating HUD", () => {
     expect(screen.getByText("Option+Space")).toBeInTheDocument();
     expect(screen.getByText("2026-12-17")).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("tab", { name: /Armory/i }));
+    fireEvent.click(screen.getByRole("tab", { name: /System/i }));
     await waitFor(() => {
       expect(screen.getByText("linear")).toBeInTheDocument();
     });
@@ -541,7 +573,7 @@ describe("SeraphPixelApp 4-view RPG console and Floating HUD", () => {
       expect(screen.getByText("Phone Entry")).toBeInTheDocument();
     });
 
-    fireEvent.click(screen.getByRole("tab", { name: /Armory/i }));
+    fireEvent.click(screen.getByRole("tab", { name: /System/i }));
     await waitFor(() => {
       expect(screen.getByTestId("armory-view")).toHaveTextContent("mobile pairing and voice settings are active below");
     });
@@ -622,7 +654,7 @@ describe("SeraphPixelApp 4-view RPG console and Floating HUD", () => {
       expect(bridge.refreshRuntimeStatus).toHaveBeenCalled();
     });
 
-    fireEvent.click(screen.getByRole("tab", { name: /Armory/i }));
+    fireEvent.click(screen.getByRole("tab", { name: /System/i }));
     await waitFor(() => {
       expect(screen.getByTestId("ios-sidestore-controls")).toBeInTheDocument();
     });
@@ -648,57 +680,57 @@ describe("SeraphPixelApp 4-view RPG console and Floating HUD", () => {
     expect(startVoiceInput).not.toHaveBeenCalled();
   });
 
-  it("navigates from Sanctum GBA village landmarks and keeps Floating HUD village-free", async () => {
-    const { bridge, sendMessage } = createMockBridge();
+  it("renders ambient backdrop and CompanionStage in Companion mode, navigates via Open System Map, and keeps Floating HUD stage-free", async () => {
+    const { bridge } = createMockBridge();
     const { unmount } = render(<SeraphPixelApp bridge={bridge} />);
-    expect(screen.getByTestId("seraph-village-world")).toBeInTheDocument();
+    expect(screen.getByTestId("companion-ambient-backdrop")).toBeInTheDocument();
+    expect(screen.getByTestId("companion-stage")).toBeInTheDocument();
+    expect(screen.queryByTestId("seraph-village-world")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("seraph-village-caption")).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: /Sanctum Fountain/i }));
-    expect(document.activeElement).toBe(screen.getByRole("textbox", { name: "Message Seraph" }));
-    expect(sendMessage).not.toHaveBeenCalled();
+    // Verify 4 clean tab labels and crisp SVG icons (no PNG img inside nav tabs).
+    const chatTab = screen.getByRole("tab", { name: /Chat/i });
+    const workTab = screen.getByRole("tab", { name: /Work/i });
+    const memoryTab = screen.getByRole("tab", { name: /Memory/i });
+    const systemTab = screen.getByRole("tab", { name: /System/i });
+    for (const tab of [chatTab, workTab, memoryTab, systemTab]) {
+      expect(tab.querySelector("svg")).toBeInTheDocument();
+      expect(tab.querySelector("img")).not.toBeInTheDocument();
+    }
 
-    fireEvent.click(screen.getByRole("button", { name: /Coach Hearth/i }));
+    fireEvent.click(screen.getByTestId("open-system-map-btn"));
+    await waitFor(() => {
+      expect(screen.getByTestId("armory-view")).toBeInTheDocument();
+      expect(screen.getByTestId("system-tab-map")).toHaveAttribute("aria-selected", "true");
+      expect(screen.getByTestId("system-map-canvas")).toBeInTheDocument();
+    });
+    expect(screen.queryByTestId("companion-stage")).not.toBeInTheDocument();
+
+    // Keyboard shortcuts Alt+1..4 navigate between views; plain Alt+4 resets to Controls subtab.
+    fireEvent.keyDown(window, { key: "2", altKey: true });
     await waitFor(() => {
       expect(screen.getByTestId("quest-log-view")).toBeInTheDocument();
     });
-
-    fireEvent.click(screen.getByRole("tab", { name: /Sanctum/i }));
-    fireEvent.click(screen.getByRole("button", { name: /Arcane Library/i }));
+    fireEvent.keyDown(window, { key: "3", altKey: true });
     await waitFor(() => {
       expect(screen.getByTestId("codex-view")).toBeInTheDocument();
     });
-
-    fireEvent.click(screen.getByRole("tab", { name: /Sanctum/i }));
-    fireEvent.click(screen.getByRole("button", { name: /Guild Board/i }));
-    await waitFor(() => {
-      expect(screen.getByTestId("quest-log-view")).toBeInTheDocument();
-    });
-
-    fireEvent.click(screen.getByRole("tab", { name: /Sanctum/i }));
-    fireEvent.click(screen.getByRole("button", { name: /Forge & Armory/i }));
+    fireEvent.keyDown(window, { key: "4", altKey: true });
     await waitFor(() => {
       expect(screen.getByTestId("armory-view")).toBeInTheDocument();
+      expect(screen.getByTestId("system-tab-controls")).toHaveAttribute("aria-selected", "true");
+    });
+    fireEvent.keyDown(window, { key: "1", altKey: true });
+    await waitFor(() => {
+      expect(screen.getByTestId("sanctum-view")).toBeInTheDocument();
     });
     unmount();
 
     render(<SeraphPixelApp bridge={bridge} mode="hud" />);
     expect(screen.getByTestId("floating-hud-view")).toBeInTheDocument();
+    expect(screen.queryByTestId("companion-stage")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("companion-ambient-backdrop")).not.toBeInTheDocument();
     expect(screen.queryByTestId("seraph-village-world")).not.toBeInTheDocument();
-  });
-
-  it("keeps the Sanctum village animation timer running when hudVisible is false", () => {
-    vi.useFakeTimers();
-    const setIntervalSpy = vi.spyOn(window, "setInterval");
-    try {
-      const { bridge, snapshot } = createMockBridge();
-      snapshot.hudVisible = false;
-      render(<SeraphPixelApp bridge={bridge} />);
-      expect(screen.getByTestId("seraph-village-world")).toBeInTheDocument();
-      expect(setIntervalSpy).toHaveBeenCalledWith(expect.any(Function), 125);
-    } finally {
-      setIntervalSpy.mockRestore();
-      vi.useRealTimers();
-    }
   });
 
   it("renders HUD TTS warning toast and inline approval cards (including settings-only routing)", async () => {
@@ -1161,165 +1193,100 @@ describe("SeraphPixelApp 4-view RPG console and Floating HUD", () => {
     });
   });
 
-  it("supports Companion, Zen, and Deep Work overlay modes with persistence, Alt+Z, and Zen safety alerts", async () => {
-    const originalStorageDesc = Object.getOwnPropertyDescriptor(window, "localStorage");
-    const store = new Map<string, string>();
-    const memoryStorage = {
-      getItem: (key: string) => store.get(key) ?? null,
-      setItem: (key: string, value: string) => {
-        store.set(key, String(value));
-      },
-      removeItem: (key: string) => {
-        store.delete(key);
-      },
-      clear: () => {
-        store.clear();
-      },
-      key: (index: number) => Array.from(store.keys())[index] ?? null,
-      get length() {
-        return store.size;
-      },
-    };
-    Object.defineProperty(window, "localStorage", {
-      configurable: true,
-      value: memoryStorage,
-    });
-    try {
-      const { bridge, snapshot } = createMockBridge();
-      snapshot.voiceError = "Microphone permission denied";
-      const { unmount } = render(<SeraphPixelApp bridge={bridge} />);
+  it("supports Companion and Focus overlay modes with persistence, Alt+Z, Option+Z, and legacy zen fallback", async () => {
+    const { bridge, snapshot } = createMockBridge();
+    snapshot.voiceError = "Microphone permission denied";
+    const { unmount } = render(<SeraphPixelApp bridge={bridge} />);
 
-      // Default mode is Companion with full-screen village and single chat textbox.
-      expect(screen.getByTestId("seraph-pixel-app")).toHaveAttribute("data-overlay-mode", CockpitOverlayMode.Companion);
-      expect(screen.getByTestId("seraph-village-world")).toHaveAttribute("data-variant", "fullscreen");
-      expect(screen.getByRole("log")).toBeInTheDocument();
-      expect(screen.getAllByRole("textbox", { name: "Message Seraph" })).toHaveLength(1);
+    // Default mode is Companion with ambient backdrop, CompanionStage, and single chat textbox.
+    expect(screen.getByTestId("seraph-pixel-app")).toHaveAttribute("data-overlay-mode", CockpitOverlayMode.Companion);
+    expect(screen.getByTestId("companion-ambient-backdrop")).toBeInTheDocument();
+    expect(screen.getByTestId("companion-stage")).toBeInTheDocument();
+    expect(screen.queryByTestId("overlay-mode-zen")).not.toBeInTheDocument();
+    expect(screen.getByTestId("overlay-mode-companion")).toHaveTextContent("Companion");
+    expect(screen.getByTestId("overlay-mode-deep_work")).toHaveTextContent("Focus");
+    expect(screen.getByRole("log")).toBeInTheDocument();
+    expect(screen.getAllByRole("textbox", { name: "Message Seraph" })).toHaveLength(1);
 
-      // Switch to Zen: hides full chat log, keeps single composer, village, and critical alert visible.
-      fireEvent.click(screen.getByTestId("overlay-mode-zen"));
-      expect(screen.getByTestId("seraph-pixel-app")).toHaveAttribute("data-overlay-mode", CockpitOverlayMode.Zen);
-      expect(screen.queryByRole("log")).not.toBeInTheDocument();
-      expect(screen.getAllByRole("textbox", { name: "Message Seraph" })).toHaveLength(1);
-      expect(screen.getByTestId("sanctum-voice-error")).toBeInTheDocument();
-      expect(window.localStorage.getItem("seraph.cockpit_overlay_mode")).toBe(CockpitOverlayMode.Zen);
+    // Switch to Focus: hides CompanionStage, keeps single composer and critical alert visible.
+    fireEvent.click(screen.getByTestId("overlay-mode-deep_work"));
+    expect(screen.getByTestId("seraph-pixel-app")).toHaveAttribute("data-overlay-mode", CockpitOverlayMode.DeepWork);
+    expect(screen.queryByTestId("companion-stage")).not.toBeInTheDocument();
+    expect(screen.getAllByRole("textbox", { name: "Message Seraph" })).toHaveLength(1);
+    expect(screen.getByTestId("sanctum-voice-error")).toBeInTheDocument();
+    expect(window.localStorage.getItem("seraph.cockpit_overlay_mode")).toBe(CockpitOverlayMode.DeepWork);
 
-      // Alt+Z ignored while focused in composer input.
-      const input = screen.getByRole("textbox", { name: "Message Seraph" });
-      input.focus();
-      fireEvent.keyDown(input, { key: "z", altKey: true });
-      expect(screen.getByTestId("seraph-pixel-app")).toHaveAttribute("data-overlay-mode", CockpitOverlayMode.Zen);
+    // Alt+Z ignored while focused in composer input.
+    const input = screen.getByRole("textbox", { name: "Message Seraph" });
+    input.focus();
+    fireEvent.keyDown(input, { key: "z", altKey: true });
+    expect(screen.getByTestId("seraph-pixel-app")).toHaveAttribute("data-overlay-mode", CockpitOverlayMode.DeepWork);
 
-      // Alt+Z outside input restores previous non-Zen mode (Companion).
-      fireEvent.keyDown(window, { key: "z", altKey: true });
-      expect(screen.getByTestId("seraph-pixel-app")).toHaveAttribute("data-overlay-mode", CockpitOverlayMode.Companion);
+    // Alt+Z outside input toggles back to Companion.
+    fireEvent.keyDown(window, { key: "z", altKey: true });
+    expect(screen.getByTestId("seraph-pixel-app")).toHaveAttribute("data-overlay-mode", CockpitOverlayMode.Companion);
+    expect(screen.getByTestId("companion-stage")).toBeInTheDocument();
 
-      // Clicking Arcane Library from Zen promotes to Deep Work and opens Memory view.
-      fireEvent.click(screen.getByTestId("overlay-mode-zen"));
-      fireEvent.click(screen.getByRole("button", { name: /Arcane Library/i }));
-      await waitFor(() => {
-        expect(screen.getByTestId("codex-view")).toBeInTheDocument();
-        expect(screen.getByTestId("seraph-pixel-app")).toHaveAttribute("data-overlay-mode", CockpitOverlayMode.DeepWork);
-      });
+    // macOS Option+Z emits key="Ω" with code="KeyZ" and toggles to Focus.
+    fireEvent.keyDown(window, { key: "Ω", code: "KeyZ", altKey: true });
+    expect(screen.getByTestId("seraph-pixel-app")).toHaveAttribute("data-overlay-mode", CockpitOverlayMode.DeepWork);
 
-      // Clicking Zen from Quest Log returns to Sanctum in Zen mode.
-      fireEvent.click(screen.getByRole("tab", { name: /Quest Log/i }));
-      await waitFor(() => expect(screen.getByTestId("quest-log-view")).toBeInTheDocument());
-      fireEvent.click(screen.getByTestId("overlay-mode-zen"));
-      await waitFor(() => {
-        expect(screen.getByTestId("sanctum-view")).toHaveAttribute("data-overlay-mode", CockpitOverlayMode.Zen);
-      });
-      unmount();
+    // Navigating tabs keeps current mode intact.
+    fireEvent.click(screen.getByRole("tab", { name: /Work/i }));
+    await waitFor(() => expect(screen.getByTestId("quest-log-view")).toBeInTheDocument());
+    expect(screen.getByTestId("seraph-pixel-app")).toHaveAttribute("data-overlay-mode", CockpitOverlayMode.DeepWork);
+    unmount();
 
-      // Invalid stored mode falls back safely to Companion.
-      window.localStorage.setItem("seraph.cockpit_overlay_mode", "bogus_mode");
-      render(<SeraphPixelApp bridge={bridge} />);
-      expect(screen.getByTestId("seraph-pixel-app")).toHaveAttribute("data-overlay-mode", CockpitOverlayMode.Companion);
-    } finally {
-      if (originalStorageDesc) {
-        Object.defineProperty(window, "localStorage", originalStorageDesc);
-      }
-    }
+    // Legacy stored "zen" maps cleanly to Companion.
+    window.localStorage.setItem("seraph.cockpit_overlay_mode", CockpitOverlayMode.Zen);
+    const zenFallback = render(<SeraphPixelApp bridge={bridge} />);
+    expect(screen.getByTestId("seraph-pixel-app")).toHaveAttribute("data-overlay-mode", CockpitOverlayMode.Companion);
+    zenFallback.unmount();
+
+    // Invalid stored mode falls back safely to Companion.
+    window.localStorage.setItem("seraph.cockpit_overlay_mode", "bogus_mode");
+    render(<SeraphPixelApp bridge={bridge} />);
+    expect(screen.getByTestId("seraph-pixel-app")).toHaveAttribute("data-overlay-mode", CockpitOverlayMode.Companion);
   });
 
-  it("handles mode hud/console toggle, Option+Z keyCode, outside-layer caption pill, single Zen status badge, and consumed fountain focus", async () => {
-    const originalStorageDesc = Object.getOwnPropertyDescriptor(window, "localStorage");
-    const store = new Map<string, string>();
-    Object.defineProperty(window, "localStorage", {
-      configurable: true,
-      value: {
-        getItem: (k: string) => store.get(k) ?? null,
-        setItem: (k: string, v: string) => { store.set(k, String(v)); },
-        removeItem: (k: string) => { store.delete(k); },
-        clear: () => { store.clear(); },
-        key: (i: number) => Array.from(store.keys())[i] ?? null,
-        get length() { return store.size; },
-      },
-    });
-    try {
-      const { bridge, snapshot } = createMockBridge();
-      snapshot.voiceError = "Temporary hiccup";
-      snapshot.messages = [
-        ...snapshot.messages,
-        {
-          id: "err-1",
-          kind: MessageKind.Error,
-          content: "Model route **offline**",
-          timestamp: 1_700_000_009_000,
-          settingsSection: "model",
-        },
-      ];
+  it("handles mode hud/console toggle without hook-order issues and renders ambient backdrop", async () => {
+    const { bridge } = createMockBridge();
 
-      // Hook order safety: toggle mode "hud" -> "console" on the same mounted instance.
-      const { rerender } = render(<SeraphPixelApp bridge={bridge} mode="hud" />);
-      expect(screen.getByTestId("floating-hud-view")).toBeInTheDocument();
-      rerender(<SeraphPixelApp bridge={bridge} mode="console" />);
-      expect(screen.getByTestId("seraph-pixel-app")).toHaveAttribute("data-view", RpgView.Sanctum);
+    // Hook order safety: toggle mode "hud" -> "console" on the same mounted instance.
+    const { rerender } = render(<SeraphPixelApp bridge={bridge} mode="hud" />);
+    expect(screen.getByTestId("floating-hud-view")).toBeInTheDocument();
+    rerender(<SeraphPixelApp bridge={bridge} mode="console" />);
+    expect(screen.getByTestId("seraph-pixel-app")).toHaveAttribute("data-view", RpgView.Sanctum);
+    expect(screen.getByTestId("companion-ambient-backdrop")).toBeInTheDocument();
+    expect(screen.getByTestId("companion-stage")).toBeInTheDocument();
+    expect(screen.queryByTestId("seraph-village-caption")).not.toBeInTheDocument();
 
-      // Caption pill is rendered as a sibling outside .px-world-layer.
-      const captionPill = screen.getByTestId("seraph-village-caption");
-      expect(captionPill.closest(".px-world-layer")).toBeNull();
-
-      // Clicking Sanctum Fountain focuses composer once and resets the token on return from another tab.
-      fireEvent.click(screen.getByRole("button", { name: /Sanctum Fountain/i }));
-      expect(document.activeElement).toBe(screen.getByRole("textbox", { name: "Message Seraph" }));
-      fireEvent.click(screen.getByRole("tab", { name: /Quest Log/i }));
-      await waitFor(() => expect(screen.getByTestId("quest-log-view")).toBeInTheDocument());
-      expect(screen.getByTestId("seraph-pixel-app")).toHaveAttribute("data-view", RpgView.QuestLog);
-      fireEvent.click(screen.getByRole("tab", { name: /Sanctum/i }));
-      await waitFor(() => expect(screen.getByTestId("sanctum-view")).toBeInTheDocument());
-      expect(document.activeElement).not.toBe(screen.getByRole("textbox", { name: "Message Seraph" }));
-
-      // macOS Option+Z emits key="Ω" with code="KeyZ".
-      fireEvent.keyDown(window, { key: "Ω", code: "KeyZ", altKey: true });
-      expect(screen.getByTestId("seraph-pixel-app")).toHaveAttribute("data-overlay-mode", CockpitOverlayMode.Zen);
-
-      // Zen renders status badge once (in alerts, not duplicated in teaser) and strips markdown in error teaser.
-      const zenSanctum = screen.getByTestId("sanctum-view");
-      expect(within(zenSanctum).getAllByText("Needs You")).toHaveLength(1);
-      expect(zenSanctum).toHaveTextContent("Model route offline");
-      expect(zenSanctum).not.toHaveTextContent("**offline**");
-    } finally {
-      if (originalStorageDesc) {
-        Object.defineProperty(window, "localStorage", originalStorageDesc);
-      }
-    }
+    fireEvent.click(screen.getByRole("tab", { name: /Work/i }));
+    await waitFor(() => expect(screen.getByTestId("quest-log-view")).toBeInTheDocument());
+    expect(screen.getByTestId("seraph-pixel-app")).toHaveAttribute("data-view", RpgView.QuestLog);
+    fireEvent.click(screen.getByRole("tab", { name: /Chat/i }));
+    await waitFor(() => expect(screen.getByTestId("sanctum-view")).toBeInTheDocument());
   });
 
-  it("renders village camera controls and desktop-only TopBar HUD toggle", () => {
+  it("renders desktop-only TopBar HUD toggle without village camera controls", () => {
     const toggleHud = vi.fn(async () => {});
     const { bridge } = createMockBridge({ toggleHud });
     render(<SeraphPixelApp bridge={bridge} />);
 
-    expect(screen.getByTestId("village-camera-controls")).toBeInTheDocument();
+    expect(screen.queryByTestId("village-camera-controls")).not.toBeInTheDocument();
     const hudBtn = screen.getByTestId("topbar-hud-toggle");
     fireEvent.click(hudBtn);
     expect(toggleHud).toHaveBeenCalledTimes(1);
   });
 
-  it("derives village activity kinds for Forge, Memory Archive, Coach Hearth, and Idle", () => {
+  it("derives companion activity labels with escalation priority matching telemetry projection", () => {
     const { snapshot } = createMockBridge();
-    expect(deriveVillageActivity(snapshot, 0)).toBe(VillageActivityKind.None);
-    expect(deriveVillageActivity(snapshot, 2)).toBe(VillageActivityKind.CoachHearth);
+    // Base companion states
+    expect(deriveCompanionActivityLabel(snapshot, CompanionState.Idle, 0, 0)).toBe("Ready");
+    expect(deriveCompanionActivityLabel(snapshot, CompanionState.Listening, 0, 0)).toBe("Listening");
+    expect(deriveCompanionActivityLabel(snapshot, CompanionState.Thinking, 0, 0)).toBe("Thinking");
+    expect(deriveCompanionActivityLabel(snapshot, CompanionState.Speaking, 0, 0)).toBe("Speaking");
+    expect(deriveCompanionActivityLabel(snapshot, CompanionState.Alert, 0, 0)).toBe("Needs you");
 
     const runningTool = {
       ...snapshot,
@@ -1329,24 +1296,20 @@ describe("SeraphPixelApp 4-view RPG console and Floating HUD", () => {
           kind: MessageKind.Tool,
           content: "",
           timestamp: 1_700_000_005_000,
-          toolCard: { id: "tc-1", toolName: "shell_execute", summary: "Running", status: "running" as const },
+          toolCard: { id: "tc-1", toolName: "get_goals", summary: "Running", status: "running" as const },
         },
       ],
     };
-    expect(deriveVillageActivity(runningTool, 2)).toBe(VillageActivityKind.ToolForge);
+    const runningToolOffline = { ...runningTool, connected: false };
+    const runningToolVoiceErr = { ...runningTool, voiceError: "Mic denied" };
 
-    const runningMemory = {
-      ...snapshot,
-      messages: [
-        {
-          id: "tool-2",
-          kind: MessageKind.Tool,
-          content: "",
-          timestamp: 1_700_000_006_000,
-          toolCard: { id: "tc-2", toolName: "memory_recall", summary: "Searching", status: "running" as const },
-        },
-      ],
-    };
-    expect(deriveVillageActivity(runningMemory, 0)).toBe(VillageActivityKind.MemoryArchive);
+    // Priority: (1) approvals > (2) voiceError > (3) Alert > (4) offline > (5) running tool > (6) unread > (7) state
+    expect(deriveCompanionActivityLabel(runningToolVoiceErr, CompanionState.Alert, 1, 2)).toBe("1 pending approval");
+    expect(deriveCompanionActivityLabel(runningToolVoiceErr, CompanionState.Alert, 3, 2)).toBe("3 pending approvals");
+    expect(deriveCompanionActivityLabel(runningToolVoiceErr, CompanionState.Alert, 0, 2)).toBe("Voice needs attention");
+    expect(deriveCompanionActivityLabel(runningToolOffline, CompanionState.Alert, 0, 2)).toBe("Needs you");
+    expect(deriveCompanionActivityLabel(runningToolOffline, CompanionState.Thinking, 0, 2)).toBe("Offline");
+    expect(deriveCompanionActivityLabel(runningTool, CompanionState.Thinking, 0, 2)).toBe("Using Read goals");
+    expect(deriveCompanionActivityLabel(snapshot, CompanionState.Idle, 0, 2)).toBe("2 unread in Work");
   });
 });

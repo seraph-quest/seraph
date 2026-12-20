@@ -9,6 +9,7 @@ WORKDIR /runtime/cordis
 COPY --from=cordis package.json package-lock.json profile.json tsconfig.json ./
 COPY --from=cordis scripts ./scripts
 COPY --from=cordis src ./src
+COPY --from=cordis connectors ./connectors
 RUN test "$(node --version)" = "v24.13.1" && test "$(npm --version)" = "11.8.0" \
     && npm ci --ignore-scripts --no-audit --no-fund && npm run build
 

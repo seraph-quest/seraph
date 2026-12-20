@@ -106,7 +106,7 @@ DEFAULT_MAX_INVENTORY_FILE_BYTES = 128 * 1024 * 1024
 # files, so the production inventory does not list them or count them (#1138).
 REBUILT_DIRECTORIES = ("lance", ".seraph-extension-snapshots", "local-runtime-profile-receipts")
 # Scratch and cached files are not archived either, so what is in there cannot stop a backup.
-_UNARCHIVED_DIRECTORIES = ("cache", "tmp", ".model-fabric")
+_UNARCHIVED_DIRECTORIES = ("cache", "tmp", ".model-fabric", "models")
 VAULT_KEY_PATH = ".vault-key"
 
 
@@ -1706,6 +1706,12 @@ _RUNTIME_PATH_SPECS = (
     ("own-server-tests.json", WorkspaceStateClass.CACHE),
     ("local-runtime-profile-receipts", WorkspaceStateClass.DERIVED),
     ("lance", WorkspaceStateClass.DERIVED),
+    # Local model bundles and pack logs (models/local_onnx from
+    # memory/local_onnx_embedder.py; models/local_packs and
+    # models/local_pack_logs from model_fabric/local_model_pack.py):
+    # re-acquirable from reviewed pinned manifests, never archived, and
+    # read-only to agents so bundles cannot be tampered with.
+    ("models", WorkspaceStateClass.CACHE),
     # Audio documentation source objects (ADR-033). Re-acquirable evidence, so
     # cache state: never archived and absent until first staged. The canonical
     # attestation rows stay in seraph.db and fail closed with
@@ -1774,6 +1780,8 @@ _OPTIONAL_RUNTIME_TRANSIENT_PATHS = frozenset({
     "near-tee-embedding-index.json",
     ".near-tee-embedding-index.json.lock",
     ".near-tee-embedding-index.json.active",
+    # Written only when a local ONNX embedding bundle or local model pack is installed.
+    "models",
 })
 # Runtime writers that stage through ``.<name>.<pid>.tmp`` (#1186): the NEAR
 # TEE catalog stores (near_tee_catalog.write_catalog_receipts /

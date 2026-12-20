@@ -1378,14 +1378,18 @@ def test_a_backup_names_missing_state(tmp_path):
 
 def test_scratch_and_cached_files_never_stop_a_backup(tmp_path):
     root = _workspace(tmp_path)
-    for name in ("tmp", "cache", ".model-fabric"):
+    for name in ("tmp", "cache", ".model-fabric", "models"):
         (root / name / "env" / "a:b").mkdir(parents=True)
         (root / name / "env" / "python").symlink_to(sys.executable)
     created = _lifecycle_cli(root, "backup", "--archive", "a.zip")
     assert created.returncode == 0, created.stdout
     restored = _lifecycle_cli(root, "restore", "--archive", "a.zip", "--confirm")
     assert restored.returncode == 0, restored.stdout
-    assert not list((root / "tmp").iterdir()) and not list((root / "cache").iterdir())
+    assert (
+        not list((root / "tmp").iterdir())
+        and not list((root / "cache").iterdir())
+        and not list((root / "models").iterdir())
+    )
 
 
 @pytest.mark.parametrize("settings", ["{", "[]", '{"near_tee": {"api_key": "x"}}', '{"egress_revision": "1"}'])

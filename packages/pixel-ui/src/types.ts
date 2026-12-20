@@ -905,3 +905,95 @@ export interface TelegramOutboxSummary {
   kind?: string;
   created_at?: string;
 }
+
+export enum RoutineLifecycleState {
+  Prepared = "prepared",
+  Draft = "draft",
+  Active = "active",
+  Paused = "paused",
+  Revoked = "revoked",
+}
+
+export enum SourceWatchState {
+  Active = "active",
+  Paused = "paused",
+  Revoked = "revoked",
+  Blocked = "blocked",
+}
+
+export enum GovernedScheduleState {
+  Active = "active",
+  Paused = "paused",
+  Revoked = "revoked",
+  Expired = "expired",
+}
+
+export enum ProactiveInboxFilter {
+  All = "all",
+  GuardianInbox = "guardian_inbox",
+  CoachCheckin = "coach_checkin",
+  Other = "other",
+}
+
+export enum OwnershipAccess {
+  RecoveredReadOnly = "recovered_read_only",
+}
+
+export interface GuardianRoutineItem {
+  id: string;
+  name: string;
+  state: RoutineLifecycleState | string;
+  revision: number;
+  current_version?: number | null;
+  ownership_access?: OwnershipAccess | string;
+  package?: {
+    status?: string;
+  };
+}
+
+export interface SourceWatchSourceSummary {
+  label?: string;
+  kind?: string;
+  target?: string;
+}
+
+export interface SourceWatchItem {
+  id: string;
+  goal_id: string;
+  state: SourceWatchState | string;
+  capability_id: string;
+  plan_revision: number;
+  write_mode: string;
+  sources?: SourceWatchSourceSummary[];
+  schedule?: {
+    enabled?: boolean;
+    configured_enabled?: boolean;
+    cron?: string;
+  };
+  active_job_id?: string | null;
+  active_job_fence?: number | null;
+  last_status?: string | null;
+  last_error_code?: string | null;
+}
+
+export interface GovernedScheduleBindingItem {
+  binding_id: string;
+  capability_id: string;
+  action_type: string;
+  goal_id: string;
+  cadence: {
+    kind?: string;
+    timezone?: string;
+    daily_hour?: number | null;
+    daily_minute?: number | null;
+  };
+  binding_revision: number;
+  expires_at?: string | null;
+  state: GovernedScheduleState | string;
+  last_slot_utc?: string | null;
+  latest_occurrence?: {
+    state?: string;
+    slot_utc?: string | null;
+    failure_code?: string | null;
+  } | null;
+}

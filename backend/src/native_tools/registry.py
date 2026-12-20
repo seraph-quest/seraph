@@ -454,6 +454,22 @@ TOOL_METADATA: dict[str, dict] = {
         "approval_behavior": "always",
         "execution_boundaries": ["external_send_queue"],
     },
+    # P3 routines, source watches, and governed schedules read tools
+    "routine_list": {
+        "description": "List the operator's Guardian routines and current lifecycle states (read-only)",
+        "policy_modes": ["safe", "balanced", "full"],
+        "execution_boundaries": ["routine_state_read"],
+    },
+    "source_watch_list": {
+        "description": "List the operator's Guardian source watches and latest run status (read-only)",
+        "policy_modes": ["safe", "balanced", "full"],
+        "execution_boundaries": ["routine_state_read"],
+    },
+    "governed_schedule_list": {
+        "description": "List the operator's governed schedule bindings and latest occurrence status (read-only)",
+        "policy_modes": ["safe", "balanced", "full"],
+        "execution_boundaries": ["schedule_state_read"],
+    },
 }
 
 

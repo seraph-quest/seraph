@@ -12,10 +12,11 @@ import {
   DedicatedBrowserProfileState,
   HostPlatform,
   ReviewedConnectionState,
+  SettingsSection,
   ThemeMode,
 } from "../types";
 import { ArmoryView, SystemSubTab } from "../views/ArmoryView";
-import { SystemMapCanvas } from "./SystemMapCanvas";
+import { SystemMapCanvas, SystemMapVariant } from "./SystemMapCanvas";
 
 const BASE_SNAPSHOT: ChatSnapshot = {
   messages: [],
@@ -370,5 +371,85 @@ describe("SystemMapCanvas", () => {
     );
     expect(await screen.findByTestId("system-map-canvas")).toBeTruthy();
     expect(onConsumed).toHaveBeenCalledWith(2);
+  });
+
+  it("renders CompanionCanvas variant with astrolabe SVG, animated portrait, floating inspector, and action buttons", () => {
+    const onOpenControls = vi.fn();
+    const onOpenSettings = vi.fn();
+    const projection = buildRuntimeTelemetryProjection({
+      snapshot: { ...BASE_SNAPSHOT, connected: false, runtimeStatus: { ready: false, label: "Backend Offline" } },
+      runtimeStatusPayload: {
+        effective_runtime: {
+          active_provider_policy: "own_server_only",
+          configured_profile: "own_server.text",
+          model_label: "qwen35b",
+          inference_ready: true,
+          inference_readiness: { status: "ready", reasons: [] },
+        },
+      },
+      mcpServers: {
+        github: { enabled: true, connected: true, tool_count: 5, managed_by_mcp_host: true },
+      },
+    });
+
+    render(
+      <SystemMapCanvas
+        variant={SystemMapVariant.CompanionCanvas}
+        projection={projection}
+        companionState={CompanionState.Idle}
+        snapshot={{ ...BASE_SNAPSHOT, connected: false, voiceError: "Mic denied" }}
+        onOpenControls={onOpenControls}
+        onOpenSettings={onOpenSettings}
+      />,
+    );
+
+    const canvas = screen.getByTestId("system-map-canvas");
+    expect(canvas).toHaveAttribute("data-variant", SystemMapVariant.CompanionCanvas);
+    expect(screen.getByTestId("sysmap-astrolabe")).toBeInTheDocument();
+    expect(screen.getByTestId("sysmap-center-badge")).toHaveTextContent("Offline");
+    expect(screen.getByTestId("sysmap-center-badge")).not.toHaveTextContent("Ready");
+    expect(screen.getByTestId("sysmap-node-seraph-core").querySelector("svg")).toBeInTheDocument();
+
+    // Floating inspector starts collapsed in CompanionCanvas
+    expect(screen.queryByTestId("sysmap-inspector")).not.toBeInTheDocument();
+
+    // Voice error banner is actionable
+    fireEvent.click(screen.getByTestId("sysmap-voice-action"));
+    expect(onOpenControls).toHaveBeenCalledTimes(1);
+
+    // Clicking a node opens floating inspector with Open Settings / Open Controls
+    fireEvent.click(screen.getByTestId("sysmap-node-model-route"));
+    expect(screen.getByTestId("sysmap-inspector")).toBeInTheDocument();
+
+    // Pointer-event regression: pointerdown -> pointerup -> click on overlay buttons
+    // must NOT dismiss the inspector before click fires.
+    const zoomInBtn = screen.getByTestId("sysmap-zoom-in");
+    dispatchPointer(zoomInBtn, "pointerdown", { clientX: 40, clientY: 500 });
+    dispatchPointer(zoomInBtn, "pointerup", { clientX: 40, clientY: 500 });
+    fireEvent.click(zoomInBtn);
+    expect(screen.getByTestId("sysmap-inspector")).toBeInTheDocument();
+    expect(screen.getByTestId("sysmap-zoom-label")).toHaveTextContent("120%");
+
+    const settingsBtn = screen.getByTestId("sysmap-inspector-settings");
+    dispatchPointer(settingsBtn, "pointerdown", { clientX: 60, clientY: 160 });
+    dispatchPointer(settingsBtn, "pointerup", { clientX: 60, clientY: 160 });
+    fireEvent.click(settingsBtn);
+    expect(onOpenSettings).toHaveBeenCalledWith(SettingsSection.Model);
+
+    const controlsBtn = screen.getByTestId("sysmap-inspector-controls");
+    dispatchPointer(controlsBtn, "pointerdown", { clientX: 160, clientY: 160 });
+    dispatchPointer(controlsBtn, "pointerup", { clientX: 160, clientY: 160 });
+    fireEvent.click(controlsBtn);
+    expect(onOpenControls).toHaveBeenCalledTimes(2);
+
+    // Escape closes inspector cleanly
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByTestId("sysmap-inspector")).not.toBeInTheDocument();
+
+    // Reopen and close via button
+    fireEvent.click(screen.getByTestId("sysmap-node-model-route"));
+    expect(screen.getByTestId("sysmap-inspector")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("sysmap-inspector-close"));
+    expect(screen.queryByTestId("sysmap-inspector")).not.toBeInTheDocument();
   });
 });

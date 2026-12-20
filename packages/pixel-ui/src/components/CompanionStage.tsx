@@ -9,6 +9,7 @@ import {
 
 export interface CompanionStageProps {
   state: CompanionState;
+  connected?: boolean;
   rms?: number;
   activityLabel: string;
   pendingApprovalsCount?: number;
@@ -29,6 +30,7 @@ const STATE_BADGE_TONE: Record<CompanionState, BadgeTone> = {
 
 export function CompanionStage({
   state,
+  connected = true,
   rms = 0,
   activityLabel,
   pendingApprovalsCount = 0,
@@ -42,11 +44,37 @@ export function CompanionStage({
     ? Math.max(0, Math.floor(pendingApprovalsCount))
     : 0;
   const approvalsLabel = `${approvalsCount} approval${approvalsCount === 1 ? "" : "s"} pending`;
+  const trimmedRuntimeLabel = runtimeLabel?.trim() ?? "";
+  const isActiveVoiceOrBusy =
+    state === CompanionState.Listening
+    || state === CompanionState.Thinking
+    || state === CompanionState.Speaking;
+  const statusBadge: { tone: BadgeTone; label: string } =
+    state === CompanionState.Alert || approvalsCount > 0
+      ? { tone: BadgeTone.NeedsYou, label: COMPANION_STATE_LABELS[CompanionState.Alert] }
+      : !connected
+        ? { tone: BadgeTone.Blocked, label: "Offline" }
+        : isActiveVoiceOrBusy
+          ? { tone: STATE_BADGE_TONE[state], label: COMPANION_STATE_LABELS[state] }
+          : runtimeReady === false
+            ? { tone: BadgeTone.NeedsYou, label: trimmedRuntimeLabel || "Setup Needed" }
+            : { tone: BadgeTone.Ready, label: COMPANION_STATE_LABELS[CompanionState.Idle] };
   const runtimeTone = runtimeReady === true
     ? BadgeTone.Ready
     : runtimeReady === false
       ? BadgeTone.NeedsYou
       : BadgeTone.Off;
+  const showSecondaryRuntimeBadge =
+    trimmedRuntimeLabel.length > 0
+    && trimmedRuntimeLabel.toLowerCase() !== statusBadge.label.toLowerCase()
+    && !(
+      statusBadge.label === "Offline"
+      && trimmedRuntimeLabel.toLowerCase().includes("offline")
+    )
+    && !(
+      statusBadge.label === COMPANION_STATE_LABELS[CompanionState.Idle]
+      && trimmedRuntimeLabel.toLowerCase() === "seraph ready"
+    );
 
   return (
     <PixelFrame
@@ -54,6 +82,7 @@ export function CompanionStage({
       className={`px-companion-stage ${className}`.trim()}
       data-testid="companion-stage"
       data-state={state}
+      data-connected={connected ? "true" : "false"}
       data-paused={paused ? "true" : "false"}
       aria-label="Seraph companion stage"
     >
@@ -72,9 +101,11 @@ export function CompanionStage({
         <div className="px-companion-stage-meta">
           <div className="px-companion-stage-heading">
             <span className="px-title px-companion-stage-name">Seraph</span>
-            <PixelBadge tone={STATE_BADGE_TONE[state]}>
-              {COMPANION_STATE_LABELS[state]}
-            </PixelBadge>
+            <span data-testid="companion-status-badge">
+              <PixelBadge tone={statusBadge.tone}>
+                {statusBadge.label}
+              </PixelBadge>
+            </span>
           </div>
           <div
             className="px-companion-activity-pill"
@@ -87,11 +118,11 @@ export function CompanionStage({
         </div>
       </div>
 
-      {runtimeLabel || approvalsCount > 0 ? (
+      {showSecondaryRuntimeBadge || approvalsCount > 0 ? (
         <div className="px-companion-stage-badges">
-          {runtimeLabel ? (
+          {showSecondaryRuntimeBadge ? (
             <PixelBadge tone={runtimeTone} className="px-companion-stage-runtime">
-              {runtimeLabel}
+              {trimmedRuntimeLabel}
             </PixelBadge>
           ) : null}
           {approvalsCount > 0 ? (

@@ -23,6 +23,7 @@ export {
 } from "./components/CompanionStage";
 export {
   SystemMapCanvas,
+  SystemMapVariant,
   type SystemMapCanvasProps,
 } from "./components/SystemMapCanvas";
 export {

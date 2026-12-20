@@ -429,6 +429,186 @@
   word-break: break-word;
 }
 
+.px-sysmap-node--companion-center {
+  min-width: 148px;
+  max-width: 176px;
+  padding: 12px 14px;
+  border-radius: 999px;
+  border-width: 2px;
+  background: radial-gradient(circle at 50% 40%, var(--px-bg-1) 0%, var(--px-glass-bg) 100%);
+  box-shadow: 0 10px 28px var(--px-shadow);
+}
+
+.px-sysmap-astrolabe-ring {
+  fill: none;
+  stroke: var(--px-line);
+  stroke-width: 1;
+  opacity: 0.42;
+}
+
+.px-sysmap-astrolabe-ring--inner {
+  stroke: var(--px-gold-fill);
+  opacity: 0.48;
+  stroke-dasharray: 4 5;
+}
+
+.px-sysmap-astrolabe-ring--outer {
+  stroke: var(--px-line-strong);
+  opacity: 0.25;
+}
+
+.px-sysmap-astrolabe-spoke {
+  stroke: var(--px-line);
+  stroke-width: 1;
+  stroke-dasharray: 3 7;
+  opacity: 0.28;
+}
+
+.px-sysmap-compass-star {
+  fill: var(--px-gold-fill);
+  opacity: 0.45;
+}
+
+.px-sysmap--companion {
+  display: block;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  position: relative;
+}
+
+.px-sysmap--companion .px-sysmap-main {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  border: 0;
+  box-shadow: none;
+  background: transparent;
+}
+
+.px-sysmap--companion .px-sysmap-viewport {
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  background:
+    radial-gradient(52% 58% at 38% 50%, var(--px-bg-1) 0%, transparent 72%);
+}
+
+.px-sysmap--companion .px-sysmap-stage {
+  left: calc(50% - 210px);
+}
+
+@media (max-width: 979px) {
+  .px-sysmap--companion .px-sysmap-stage {
+    left: 50%;
+  }
+}
+
+.px-sysmap--companion .px-sysmap-node:not(.px-sysmap-node--center) {
+  border-radius: 999px;
+  border-width: 1.5px;
+  padding: 7px 12px;
+  background: var(--px-glass-bg);
+  backdrop-filter: blur(10px) saturate(1.1);
+  -webkit-backdrop-filter: blur(10px) saturate(1.1);
+  box-shadow: 0 4px 14px var(--px-shadow);
+}
+
+.px-sysmap-floating-top-left {
+  position: absolute;
+  left: 16px;
+  top: 16px;
+  z-index: 7;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: min(320px, calc(100% - 32px));
+  pointer-events: none;
+}
+
+.px-sysmap-floating-top-left > * {
+  pointer-events: auto;
+}
+
+.px-sysmap-floating-banners {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.px-sysmap-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.px-sysmap-floating-banners .px-sysmap-banner {
+  border: 1.5px solid var(--px-line-strong);
+  border-radius: 8px;
+  background: var(--px-glass-bg);
+  backdrop-filter: blur(12px) saturate(1.1);
+  -webkit-backdrop-filter: blur(12px) saturate(1.1);
+  box-shadow: 0 6px 18px var(--px-shadow);
+}
+
+.px-sysmap-banner-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.px-sysmap-toolbar--floating {
+  position: absolute;
+  left: 16px;
+  bottom: 16px;
+  z-index: 6;
+  max-width: calc(100% - 32px);
+  border: 1.5px solid var(--px-line-strong);
+  border-radius: 10px;
+  background: var(--px-glass-bg);
+  backdrop-filter: blur(12px) saturate(1.1);
+  -webkit-backdrop-filter: blur(12px) saturate(1.1);
+  box-shadow: 0 6px 20px var(--px-shadow);
+}
+
+.px-sysmap-inspector--floating {
+  border-width: 1.5px;
+  border-radius: 10px;
+  backdrop-filter: blur(14px) saturate(1.15);
+  -webkit-backdrop-filter: blur(14px) saturate(1.15);
+  box-shadow: 0 10px 28px var(--px-shadow);
+}
+
+.px-sysmap-inspector-header-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.px-sysmap-ctrl--icon {
+  min-width: 26px;
+  min-height: 26px;
+  padding: 2px 6px;
+  font-size: 14px;
+  line-height: 1;
+}
+
+.px-sysmap-ctrl--primary {
+  border-color: var(--px-line-strong);
+  background-color: var(--px-gold-fill);
+  color: var(--px-btn-primary-ink);
+}
+
+.px-sysmap-inspector-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: var(--px-space-2);
+  border-top: 1px solid var(--px-line);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .px-sysmap-pulse {
     animation: none;

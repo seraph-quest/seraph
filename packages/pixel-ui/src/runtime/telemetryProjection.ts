@@ -295,11 +295,15 @@ function buildModelRouteNode(
   const label = rawProfile ? humanizeModelProfile(rawProfile) : "Model Route";
   const summary = rawPolicy
     ? humanizeProviderPolicy(rawPolicy)
-    : snapStatus?.label || (status === SystemNodeStatus.Ready || status === SystemNodeStatus.Active
+    : status === SystemNodeStatus.Ready || status === SystemNodeStatus.Active
       ? "Route ready"
       : status === SystemNodeStatus.Offline
         ? "Unavailable"
-        : "Check model settings");
+        : status === SystemNodeStatus.Disabled
+          ? "Disabled"
+          : snapStatus && !snapStatus.ready && snapStatus.label
+            ? snapStatus.label
+            : "Check model settings";
   const detail = rawReason
     ? humanizeReadinessReason(rawReason)
     : snapStatus?.detail || (rawModel ? `Configured model: ${rawModel}` : "Governed inference route.");
@@ -715,6 +719,8 @@ export function buildRuntimeTelemetryProjection(
     centerStatus = SystemNodeStatus.Offline;
   } else if (runningToolName !== null || snapshot?.busy === true || isActiveVoiceState(voiceState)) {
     centerStatus = SystemNodeStatus.Active;
+  } else if (snapshot?.runtimeStatus?.ready === false) {
+    centerStatus = SystemNodeStatus.Attention;
   } else {
     centerStatus = SystemNodeStatus.Ready;
   }
@@ -738,6 +744,11 @@ export function buildRuntimeTelemetryProjection(
     activityLabel = "Thinking";
   } else if (snapshot?.busy === true) {
     activityLabel = "Working on a turn";
+  } else if (snapshot?.runtimeStatus?.ready === false) {
+    activityLabel =
+      snapshot.runtimeStatus.detail?.trim()
+      || snapshot.runtimeStatus.label?.trim()
+      || "Setup needed";
   } else {
     activityLabel = "Ready";
   }

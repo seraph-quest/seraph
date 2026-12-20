@@ -26,10 +26,10 @@ import {
   VpnConnectivityBanner,
   type PixelTabItem,
 } from "../components/primitives";
-import { CompanionStage } from "../components/CompanionStage";
+import { SystemMapCanvas, SystemMapVariant } from "../components/SystemMapCanvas";
 import { SetupWizardModal } from "../components/SetupWizardModal";
 import { humanizeToolName } from "../lib/humanErrors";
-import { ArmoryView, SystemSubTab } from "./ArmoryView";
+import { ArmoryView } from "./ArmoryView";
 import { CodexView } from "./CodexView";
 import { FloatingHudView } from "./FloatingHudView";
 import { QuestLogView } from "./QuestLogView";
@@ -91,7 +91,19 @@ export function deriveCompanionActivityLabel(
     return "Needs you";
   }
   if (!snapshot.connected) {
-    return "Offline";
+    const runtimeLabel = snapshot.runtimeStatus.label.trim();
+    const lower = runtimeLabel.toLowerCase();
+    return !snapshot.runtimeStatus.ready
+      && runtimeLabel
+      && lower !== "seraph ready"
+      && lower !== "ready"
+      && lower !== "hangar ready"
+      && lower !== "offline"
+      ? runtimeLabel
+      : "Host disconnected";
+  }
+  if (!snapshot.runtimeStatus.ready) {
+    return snapshot.runtimeStatus.detail?.trim() || "Check setup in System";
   }
   for (let i = snapshot.messages.length - 1; i >= 0; i -= 1) {
     const msg = snapshot.messages[i];
@@ -101,6 +113,9 @@ export function deriveCompanionActivityLabel(
   }
   if (inboxUnreadCount > 0) {
     return `${inboxUnreadCount} unread in Work`;
+  }
+  if (companionState === CompanionState.Idle) {
+    return "Standing by";
   }
   return COMPANION_STATE_LABELS[companionState];
 }
@@ -118,11 +133,6 @@ export function SeraphPixelApp({
 }: SeraphPixelAppProps) {
   const [snapshot, setSnapshot] = useState<ChatSnapshot>(() => bridge.getSnapshot());
   const [activeView, setActiveView] = useState<RpgView>(initialView);
-  const [systemSubTabRequest, setSystemSubTabRequest] = useState<{
-    tab: SystemSubTab;
-    token: number;
-  } | null>(null);
-  const systemSubTabTokenRef = useRef(0);
   const [overlayMode, setOverlayMode] = useState<CockpitOverlayMode>(() => readStoredOverlayMode());
   const [pendingApprovalsCount, setPendingApprovalsCount] = useState(0);
   const overlayModeRef = useRef<CockpitOverlayMode>(overlayMode);
@@ -175,21 +185,7 @@ export function SeraphPixelApp({
   }, []);
 
   const navigateToView = useCallback((view: RpgView) => {
-    setSystemSubTabRequest(null);
     setActiveView(view);
-  }, []);
-
-  const handleOpenSystemMap = useCallback(() => {
-    systemSubTabTokenRef.current += 1;
-    setSystemSubTabRequest({
-      tab: SystemSubTab.SystemMap,
-      token: systemSubTabTokenRef.current,
-    });
-    setActiveView(RpgView.Armory);
-  }, []);
-
-  const handleRequestedSubTabConsumed = useCallback(() => {
-    setSystemSubTabRequest(null);
   }, []);
 
   useEffect(() => {
@@ -438,16 +434,6 @@ export function SeraphPixelApp({
   );
 
   const companionState = useMemo(() => deriveCompanionState(snapshot), [snapshot]);
-  const activityLabel = useMemo(
-    () =>
-      deriveCompanionActivityLabel(
-        snapshot,
-        companionState,
-        pendingApprovalsCount,
-        inboxUnreadCount,
-      ),
-    [companionState, inboxUnreadCount, pendingApprovalsCount, snapshot],
-  );
 
   if (mode === "hud") {
     return (
@@ -628,13 +614,25 @@ export function SeraphPixelApp({
           {activeView === RpgView.Sanctum ? (
             <div className={isCompanionChat ? "px-companion-layout" : "px-focus-layout"}>
               {isCompanionChat ? (
-                <CompanionStage
-                  state={companionState}
-                  rms={snapshot.voiceRms}
-                  activityLabel={activityLabel}
-                  pendingApprovalsCount={pendingApprovalsCount}
-                  onOpenSystemMap={handleOpenSystemMap}
-                />
+                <div
+                  className="px-companion-canvas-layer"
+                  data-testid="companion-astrolabe-layer"
+                >
+                  <SystemMapCanvas
+                    variant={SystemMapVariant.CompanionCanvas}
+                    bridge={bridge}
+                    snapshot={snapshot}
+                    companionState={companionState}
+                    rms={snapshot.voiceRms}
+                    pendingApprovalsCount={pendingApprovalsCount}
+                    onOpenControls={() => navigateToView(RpgView.Armory)}
+                    onOpenSettings={
+                      bridge.openSettings
+                        ? (section) => bridge.openSettings?.(section)
+                        : undefined
+                    }
+                  />
+                </div>
               ) : null}
               <SanctumView
                 bridge={bridge}
@@ -683,8 +681,6 @@ export function SeraphPixelApp({
               bridge={bridge}
               snapshot={snapshot}
               pendingApprovalsCount={pendingApprovalsCount}
-              requestedSubTab={systemSubTabRequest}
-              onRequestedSubTabConsumed={handleRequestedSubTabConsumed}
               currentTheme={snapshot.theme}
               onRunSetupWizard={() => setWizardOpen(true)}
               onScannedPairingInput={handleRequestPairingConfirm}

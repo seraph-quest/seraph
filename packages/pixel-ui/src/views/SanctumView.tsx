@@ -693,6 +693,36 @@ export function SanctumView({
             {COMPANION_STATE_LABELS[effectiveCompanionState]}
           </PixelBadge>
         </button>
+      ) : !snapshot.connected ? (
+        onOpenArmory ? (
+          <button
+            type="button"
+            className="px-badge-btn"
+            title={snapshot.runtimeStatus.detail || snapshot.runtimeStatus.label || "Host is offline"}
+            onClick={onOpenArmory}
+          >
+            <PixelBadge tone={BadgeTone.Blocked}>Offline</PixelBadge>
+          </button>
+        ) : (
+          <PixelBadge tone={BadgeTone.Blocked}>Offline</PixelBadge>
+        )
+      ) : !snapshot.runtimeStatus.ready && effectiveCompanionState === CompanionState.Idle ? (
+        onOpenArmory ? (
+          <button
+            type="button"
+            className="px-badge-btn"
+            title={snapshot.runtimeStatus.detail || "Check setup in System"}
+            onClick={onOpenArmory}
+          >
+            <PixelBadge tone={BadgeTone.NeedsYou}>
+              {snapshot.runtimeStatus.label || "Setup Needed"}
+            </PixelBadge>
+          </button>
+        ) : (
+          <PixelBadge tone={BadgeTone.NeedsYou}>
+            {snapshot.runtimeStatus.label || "Setup Needed"}
+          </PixelBadge>
+        )
       ) : (
         <PixelBadge tone={stateBadgeTone(effectiveCompanionState)}>
           {COMPANION_STATE_LABELS[effectiveCompanionState]}
@@ -1562,6 +1592,8 @@ export function SanctumView({
   if (overlayMode === CockpitOverlayMode.Companion) {
     const dockTone =
       effectiveCompanionState === CompanionState.Alert
+      || !snapshot.connected
+      || (!snapshot.runtimeStatus.ready && effectiveCompanionState === CompanionState.Idle)
         ? "alert"
         : isVoiceActive || snapshot.busy
           ? "working"

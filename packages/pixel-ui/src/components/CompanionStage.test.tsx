@@ -125,4 +125,36 @@ describe("CompanionStage", () => {
       vi.useRealTimers();
     }
   });
+
+  it("never shows Ready when disconnected or runtime is not ready", () => {
+    const { rerender } = render(
+      <CompanionStage
+        state={CompanionState.Idle}
+        connected={false}
+        runtimeReady={false}
+        runtimeLabel="Backend Offline"
+        activityLabel="Backend Offline"
+      />,
+    );
+    const stage = screen.getByTestId("companion-stage");
+    expect(stage).toHaveAttribute("data-connected", "false");
+    const statusBadge = screen.getByTestId("companion-status-badge");
+    expect(statusBadge).toHaveTextContent("Offline");
+    expect(statusBadge).not.toHaveTextContent("Ready");
+    expect(statusBadge.querySelector(".px-badge--blocked")).toBeInTheDocument();
+
+    rerender(
+      <CompanionStage
+        state={CompanionState.Idle}
+        connected={true}
+        runtimeReady={false}
+        runtimeLabel="Sign In Needed"
+        activityLabel="Check setup in System"
+      />,
+    );
+    expect(screen.getByTestId("companion-stage")).toHaveAttribute("data-connected", "true");
+    expect(screen.getByTestId("companion-status-badge")).toHaveTextContent("Sign In Needed");
+    expect(screen.getByTestId("companion-status-badge")).not.toHaveTextContent("Ready");
+    expect(within(screen.getByTestId("companion-stage")).getAllByText("Sign In Needed")).toHaveLength(1);
+  });
 });

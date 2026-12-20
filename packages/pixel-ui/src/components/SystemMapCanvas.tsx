@@ -14,14 +14,24 @@ import {
   type SystemTelemetryNode,
 } from "../runtime/telemetryProjection";
 import "../styles/systemMap.css";
-import { BadgeTone, CompanionState } from "../types";
-import { PixelBadge } from "./primitives";
+import { BadgeTone, CompanionState, type SettingsSection } from "../types";
+import { CompanionPortrait, PixelBadge } from "./primitives";
+
+export enum SystemMapVariant {
+  SystemPanel = "system_panel",
+  CompanionCanvas = "companion_canvas",
+}
 
 export interface SystemMapCanvasProps {
   bridge?: SeraphHostBridge;
   snapshot?: ChatSnapshot;
   projection?: RuntimeTelemetryProjection;
   pendingApprovalsCount?: number;
+  variant?: SystemMapVariant;
+  companionState?: CompanionState;
+  rms?: number;
+  onOpenControls?: () => void;
+  onOpenSettings?: (section?: SettingsSection) => void;
   className?: string;
 }
 
@@ -247,8 +257,14 @@ export function SystemMapCanvas({
   snapshot,
   projection: projectionProp,
   pendingApprovalsCount,
+  variant = SystemMapVariant.SystemPanel,
+  companionState,
+  rms = 0,
+  onOpenControls,
+  onOpenSettings,
   className,
 }: SystemMapCanvasProps) {
+  const isCompanionCanvas = variant === SystemMapVariant.CompanionCanvas;
   const [bridgeSnapshot, setBridgeSnapshot] = useState<ChatSnapshot | undefined>(() =>
     bridge?.getSnapshot(),
   );
@@ -261,6 +277,23 @@ export function SystemMapCanvas({
   const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const [dragging, setDragging] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [inspectorOpen, setInspectorOpen] = useState(!isCompanionCanvas);
+
+  useEffect(() => {
+    setInspectorOpen(!isCompanionCanvas);
+  }, [isCompanionCanvas]);
+
+  useEffect(() => {
+    if (!isCompanionCanvas || !inspectorOpen || typeof window === "undefined") return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setInspectorOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [isCompanionCanvas, inspectorOpen]);
 
   const dragRef = useRef<DragState | null>(null);
   const suppressClickRef = useRef(false);
@@ -448,9 +481,15 @@ export function SystemMapCanvas({
 
   const handlePointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
     if (event.button !== 0) return;
-    // Let node button clicks work natively without starting viewport drag/capture.
+    // Let node buttons and floating overlays work natively without starting viewport drag/capture.
     const target = event.target as Element | null;
-    if (target?.closest?.(".px-sysmap-node")) {
+    if (
+      target?.closest?.(".px-sysmap-node")
+      || target?.closest?.(".px-sysmap-floating-top-left")
+      || target?.closest?.(".px-sysmap-toolbar")
+      || target?.closest?.(".px-sysmap-inspector")
+      || target?.closest?.(".px-sysmap-banner")
+    ) {
       return;
     }
     suppressClickRef.current = false;
@@ -501,11 +540,15 @@ export function SystemMapCanvas({
     const drag = dragRef.current;
     if (!drag || drag.pointerId !== event.pointerId) return;
     suppressClickRef.current = drag.moved;
+    const wasMoved = drag.moved;
     const wasCaptured = drag.captured;
     dragRef.current = null;
     setDragging(false);
     if (wasCaptured) {
       releaseCaptureSafely(event.currentTarget, event.pointerId);
+    }
+    if (!wasMoved && isCompanionCanvas && inspectorOpen) {
+      setInspectorOpen(false);
     }
   };
 
@@ -528,87 +571,237 @@ export function SystemMapCanvas({
       return;
     }
     setSelectedId(nodeId);
+    setInspectorOpen(true);
   };
 
   const centerSprite = resolveCenterSprite(projection.center.status, effectiveSnapshot?.voiceState);
   const metaEntries = selectedNode.meta ? Object.entries(selectedNode.meta) : [];
+  const showAnimatedPortrait = isCompanionCanvas || companionState !== undefined;
+  const effectiveCompanionState = companionState ?? effectiveSnapshot?.voiceState ?? CompanionState.Idle;
+  const centerVoiceState =
+    effectiveCompanionState === CompanionState.Idle && projection.center.status === SystemNodeStatus.Attention
+      ? CompanionState.Alert
+      : effectiveCompanionState;
+  const astrolabeSpokes = useMemo(
+    () => Array.from({ length: 8 }, (_, idx) => {
+      const angle = (idx * Math.PI) / 4;
+      return {
+        x2: CENTER_X + Math.cos(angle) * 255,
+        y2: CENTER_Y + Math.sin(angle) * 255,
+      };
+    }),
+    [],
+  );
 
-  return (
-    <div className={className ? `px-sysmap ${className}` : "px-sysmap"} data-testid="system-map-canvas">
-      <div className="px-sysmap-main">
-        <div className="px-sysmap-toolbar">
-          <div className="px-sysmap-toolbar-group">
-            <PixelBadge tone={statusToBadgeTone(projection.center.status)}>
-              {STATUS_LABELS[projection.center.status]}
-            </PixelBadge>
-            <span className="px-sysmap-activity" data-testid="sysmap-activity">
-              {projection.activityLabel}
-            </span>
-            <span className="px-sysmap-stat">
-              {projection.nodes.length} linked · {projection.activeCount} active
-              {projection.attentionCount > 0 ? ` · ${projection.attentionCount} attention` : ""}
-              {projection.offlineCount > 0 ? ` · ${projection.offlineCount} offline` : ""}
-            </span>
-          </div>
-          <div className="px-sysmap-toolbar-group">
-            <button
-              type="button"
-              className="px-sysmap-ctrl"
-              data-testid="sysmap-zoom-out"
-              aria-label="Zoom out"
-              disabled={zoom <= MIN_ZOOM}
-              onClick={handleZoomOut}
-            >
-              -
-            </button>
-            <span className="px-sysmap-zoom-label" data-testid="sysmap-zoom-label">
-              {Math.round(zoom * 100)}%
-            </span>
-            <button
-              type="button"
-              className="px-sysmap-ctrl"
-              data-testid="sysmap-zoom-in"
-              aria-label="Zoom in"
-              disabled={zoom >= MAX_ZOOM}
-              onClick={handleZoomIn}
-            >
-              +
-            </button>
-            <button
-              type="button"
-              className="px-sysmap-ctrl"
-              data-testid="sysmap-zoom-reset"
-              onClick={handleZoomReset}
-            >
-              Reset
-            </button>
-            <button
-              type="button"
-              className="px-sysmap-ctrl"
-              data-testid="sysmap-refresh"
-              disabled={refreshing || !bridge || Boolean(projectionProp)}
-              onClick={() => void fetchTelemetry()}
-            >
-              {refreshing ? "Refreshing..." : "Refresh"}
-            </button>
-          </div>
+  const rootClassName = [
+    "px-sysmap",
+    isCompanionCanvas ? "px-sysmap--companion" : "",
+    className ?? "",
+  ].filter(Boolean).join(" ");
+
+  const inspectorActions =
+    onOpenControls || (selectedNode.targetSection && onOpenSettings) ? (
+      <div className="px-sysmap-inspector-actions">
+        {selectedNode.targetSection && onOpenSettings ? (
+          <button
+            type="button"
+            className="px-sysmap-ctrl px-sysmap-ctrl--primary"
+            data-testid="sysmap-inspector-settings"
+            onClick={() => onOpenSettings(selectedNode.targetSection)}
+          >
+            Open Settings
+          </button>
+        ) : null}
+        {onOpenControls ? (
+          <button
+            type="button"
+            className="px-sysmap-ctrl"
+            data-testid="sysmap-inspector-controls"
+            onClick={onOpenControls}
+          >
+            Open Controls
+          </button>
+        ) : null}
+      </div>
+    ) : null;
+
+  const inspectorCard = (
+    <aside
+      className={isCompanionCanvas ? "px-sysmap-inspector px-sysmap-inspector--floating" : "px-sysmap-inspector"}
+      data-testid="sysmap-inspector"
+      aria-label="Selected node details"
+    >
+      <div className="px-sysmap-inspector-header">
+        <div>
+          <div className="px-sysmap-inspector-kind">{NODE_KIND_LABELS[selectedNode.kind]}</div>
+          <h3 className="px-sysmap-inspector-title">{selectedNode.label}</h3>
         </div>
+        <div className="px-sysmap-inspector-header-right">
+          <PixelBadge tone={statusToBadgeTone(selectedNode.status)}>
+            {STATUS_LABELS[selectedNode.status]}
+          </PixelBadge>
+          {isCompanionCanvas ? (
+            <button
+              type="button"
+              className="px-sysmap-ctrl px-sysmap-ctrl--icon"
+              data-testid="sysmap-inspector-close"
+              aria-label="Close inspector"
+              onClick={() => setInspectorOpen(false)}
+            >
+              ×
+            </button>
+          ) : null}
+        </div>
+      </div>
+      <div className="px-sysmap-inspector-summary">{selectedNode.summary}</div>
+      <p className="px-sysmap-inspector-detail">{selectedNode.detail}</p>
+      {metaEntries.length > 0 ? (
+        <dl className="px-sysmap-inspector-meta">
+          {metaEntries.map(([key, value]) => (
+            <div key={key} style={{ display: "contents" }}>
+              <dt>{key}</dt>
+              <dd>{value}</dd>
+            </div>
+          ))}
+        </dl>
+      ) : null}
+      {inspectorActions}
+    </aside>
+  );
 
+  const recoveryBanner =
+    effectiveSnapshot?.voiceError || loadError || mobileLocked ? (
+      <div className={isCompanionCanvas ? "px-sysmap-floating-banners" : "px-sysmap-banners"}>
         {mobileLocked ? (
           <div className="px-sysmap-banner" data-testid="sysmap-mobile-locked" role="status">
             Live desktop topology is unavailable on a paired mobile device. Showing companion connection state only.
           </div>
         ) : null}
-
+        {effectiveSnapshot?.voiceError ? (
+          <div
+            className="px-sysmap-banner px-sysmap-banner--warn"
+            data-testid="sysmap-voice-error"
+            role="status"
+          >
+            <span>Voice needs attention: {effectiveSnapshot.voiceError}</span>
+            {onOpenControls ? (
+              <button
+                type="button"
+                className="px-sysmap-ctrl"
+                data-testid="sysmap-voice-action"
+                onClick={onOpenControls}
+              >
+                Voice Setup
+              </button>
+            ) : null}
+          </div>
+        ) : null}
         {loadError ? (
           <div
             className="px-sysmap-banner px-sysmap-banner--warn"
             data-testid="sysmap-error"
             role="status"
           >
-            {loadError}
+            <span>{loadError}</span>
+            <div className="px-sysmap-banner-actions">
+              {bridge && !projectionProp ? (
+                <button
+                  type="button"
+                  className="px-sysmap-ctrl"
+                  data-testid="sysmap-retry"
+                  disabled={refreshing}
+                  onClick={() => void fetchTelemetry()}
+                >
+                  Retry
+                </button>
+              ) : null}
+              {onOpenControls ? (
+                <button
+                  type="button"
+                  className="px-sysmap-ctrl"
+                  data-testid="sysmap-open-controls"
+                  onClick={onOpenControls}
+                >
+                  Open System
+                </button>
+              ) : null}
+            </div>
           </div>
         ) : null}
+      </div>
+    ) : null;
+
+  const toolbarEl = (
+    <div className={isCompanionCanvas ? "px-sysmap-toolbar px-sysmap-toolbar--floating" : "px-sysmap-toolbar"}>
+      <div className="px-sysmap-toolbar-group">
+        <span data-testid="sysmap-center-badge">
+          <PixelBadge tone={statusToBadgeTone(projection.center.status)}>
+            {STATUS_LABELS[projection.center.status]}
+          </PixelBadge>
+        </span>
+        <span className="px-sysmap-activity" data-testid="sysmap-activity">
+          {projection.activityLabel}
+        </span>
+        <span className="px-sysmap-stat">
+          {projection.nodes.length} linked · {projection.activeCount} active
+          {projection.attentionCount > 0 ? ` · ${projection.attentionCount} attention` : ""}
+          {projection.offlineCount > 0 ? ` · ${projection.offlineCount} offline` : ""}
+        </span>
+      </div>
+      <div className="px-sysmap-toolbar-group">
+        <button
+          type="button"
+          className="px-sysmap-ctrl"
+          data-testid="sysmap-zoom-out"
+          aria-label="Zoom out"
+          disabled={zoom <= MIN_ZOOM}
+          onClick={handleZoomOut}
+        >
+          -
+        </button>
+        <span className="px-sysmap-zoom-label" data-testid="sysmap-zoom-label">
+          {Math.round(zoom * 100)}%
+        </span>
+        <button
+          type="button"
+          className="px-sysmap-ctrl"
+          data-testid="sysmap-zoom-in"
+          aria-label="Zoom in"
+          disabled={zoom >= MAX_ZOOM}
+          onClick={handleZoomIn}
+        >
+          +
+        </button>
+        <button
+          type="button"
+          className="px-sysmap-ctrl"
+          data-testid="sysmap-zoom-reset"
+          onClick={handleZoomReset}
+        >
+          Reset
+        </button>
+        <button
+          type="button"
+          className="px-sysmap-ctrl"
+          data-testid="sysmap-refresh"
+          disabled={refreshing || !bridge || Boolean(projectionProp)}
+          onClick={() => void fetchTelemetry()}
+        >
+          {refreshing ? "Refreshing..." : "Refresh"}
+        </button>
+      </div>
+    </div>
+  );
+
+  return (
+    <div
+      className={rootClassName}
+      data-testid="system-map-canvas"
+      data-variant={variant}
+    >
+      <div className="px-sysmap-main">
+        {!isCompanionCanvas ? toolbarEl : null}
+        {!isCompanionCanvas ? recoveryBanner : null}
 
         <div
           className={dragging ? "px-sysmap-viewport px-sysmap-viewport--dragging" : "px-sysmap-viewport"}
@@ -630,6 +823,25 @@ export function SystemMapCanvas({
               role="presentation"
               aria-hidden="true"
             >
+              <g className="px-sysmap-astrolabe" data-testid="sysmap-astrolabe">
+                <circle cx={CENTER_X} cy={CENTER_Y} r={96} className="px-sysmap-astrolabe-ring px-sysmap-astrolabe-ring--inner" />
+                <circle cx={CENTER_X} cy={CENTER_Y} r={176} className="px-sysmap-astrolabe-ring" />
+                <circle cx={CENTER_X} cy={CENTER_Y} r={246} className="px-sysmap-astrolabe-ring px-sysmap-astrolabe-ring--outer" />
+                {astrolabeSpokes.map((spoke, idx) => (
+                  <line
+                    key={idx}
+                    x1={CENTER_X}
+                    y1={CENTER_Y}
+                    x2={spoke.x2}
+                    y2={spoke.y2}
+                    className="px-sysmap-astrolabe-spoke"
+                  />
+                ))}
+                <g className="px-sysmap-compass" transform="translate(88, 434)">
+                  <circle cx="0" cy="0" r="24" className="px-sysmap-astrolabe-ring" />
+                  <path d="M 0 -20 L 4 -4 L 20 0 L 4 4 L 0 20 L -4 4 L -20 0 L -4 -4 Z" className="px-sysmap-compass-star" />
+                </g>
+              </g>
               {projection.edges.map((edge) => {
                 const from = nodePositions.get(edge.fromId);
                 const to = nodePositions.get(edge.toId);
@@ -667,32 +879,46 @@ export function SystemMapCanvas({
             <button
               type="button"
               data-testid={`sysmap-node-${projection.center.id}`}
-              aria-pressed={selectedNode.id === projection.center.id}
+              aria-pressed={selectedNode.id === projection.center.id && (!isCompanionCanvas || inspectorOpen)}
               className={[
                 "px-sysmap-node",
                 "px-sysmap-node--center",
+                isCompanionCanvas ? "px-sysmap-node--companion-center" : "",
                 `px-sysmap-node--${projection.center.status}`,
-                selectedNode.id === projection.center.id ? "px-sysmap-node--selected" : "",
+                selectedNode.id === projection.center.id && (!isCompanionCanvas || inspectorOpen) ? "px-sysmap-node--selected" : "",
               ].filter(Boolean).join(" ")}
               style={{ left: `${CENTER_X}px`, top: `${CENTER_Y}px` }}
               onClick={() => handleNodeSelect(projection.center.id)}
             >
-              <img
-                src={centerSprite}
-                alt=""
-                width={64}
-                height={64}
-                draggable={false}
-                className="px-sysmap-node-sprite"
-                style={{ imageRendering: "auto" }}
-              />
+              {showAnimatedPortrait ? (
+                <CompanionPortrait
+                  state={centerVoiceState}
+                  rms={rms}
+                  size={isCompanionCanvas ? 96 : 64}
+                  walkRangePx={0}
+                  showGroundShadow={false}
+                  showHalo={true}
+                />
+              ) : (
+                <img
+                  src={centerSprite}
+                  alt=""
+                  width={64}
+                  height={64}
+                  draggable={false}
+                  className="px-sysmap-node-sprite"
+                  style={{ imageRendering: "auto" }}
+                />
+              )}
               <span className="px-sysmap-node-label">{projection.center.label}</span>
-              <span className="px-sysmap-node-sub">{projection.center.summary}</span>
+              <span className="px-sysmap-node-sub">
+                {isCompanionCanvas ? projection.activityLabel : projection.center.summary}
+              </span>
             </button>
 
             {projection.nodes.map((node) => {
               const pos = positions.get(node.id) ?? { x: CENTER_X, y: CENTER_Y };
-              const isSelected = selectedNode.id === node.id;
+              const isSelected = selectedNode.id === node.id && (!isCompanionCanvas || inspectorOpen);
               return (
                 <button
                   key={node.id}
@@ -720,31 +946,18 @@ export function SystemMapCanvas({
             })}
           </div>
         </div>
+
+        {isCompanionCanvas ? (
+          <div className="px-sysmap-floating-top-left">
+            {recoveryBanner}
+            {inspectorOpen ? inspectorCard : null}
+          </div>
+        ) : null}
+
+        {isCompanionCanvas ? toolbarEl : null}
       </div>
 
-      <aside className="px-sysmap-inspector" data-testid="sysmap-inspector" aria-label="Selected node details">
-        <div className="px-sysmap-inspector-header">
-          <div>
-            <div className="px-sysmap-inspector-kind">{NODE_KIND_LABELS[selectedNode.kind]}</div>
-            <h3 className="px-sysmap-inspector-title">{selectedNode.label}</h3>
-          </div>
-          <PixelBadge tone={statusToBadgeTone(selectedNode.status)}>
-            {STATUS_LABELS[selectedNode.status]}
-          </PixelBadge>
-        </div>
-        <div className="px-sysmap-inspector-summary">{selectedNode.summary}</div>
-        <p className="px-sysmap-inspector-detail">{selectedNode.detail}</p>
-        {metaEntries.length > 0 ? (
-          <dl className="px-sysmap-inspector-meta">
-            {metaEntries.map(([key, value]) => (
-              <div key={key} style={{ display: "contents" }}>
-                <dt>{key}</dt>
-                <dd>{value}</dd>
-              </div>
-            ))}
-          </dl>
-        ) : null}
-      </aside>
+      {!isCompanionCanvas ? inspectorCard : null}
     </div>
   );
 }

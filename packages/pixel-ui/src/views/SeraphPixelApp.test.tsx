@@ -680,11 +680,13 @@ describe("SeraphPixelApp 4-view cockpit and Floating HUD", () => {
     expect(startVoiceInput).not.toHaveBeenCalled();
   });
 
-  it("renders ambient backdrop and CompanionStage in Companion mode, navigates via Open System Map, and keeps Floating HUD stage-free", async () => {
+  it("renders full-bleed Astrolabe System Map in Companion mode, navigates via floating inspector, and keeps Floating HUD stage-free", async () => {
     const { bridge } = createMockBridge();
     const { unmount } = render(<SeraphPixelApp bridge={bridge} />);
     expect(screen.getByTestId("companion-ambient-backdrop")).toBeInTheDocument();
-    expect(screen.getByTestId("companion-stage")).toBeInTheDocument();
+    expect(screen.getByTestId("companion-astrolabe-layer")).toBeInTheDocument();
+    expect(screen.getByTestId("system-map-canvas")).toHaveAttribute("data-variant", "companion_canvas");
+    expect(screen.getByTestId("sysmap-astrolabe")).toBeInTheDocument();
     expect(screen.queryByTestId("seraph-village-world")).not.toBeInTheDocument();
     expect(screen.queryByTestId("seraph-village-caption")).not.toBeInTheDocument();
 
@@ -698,15 +700,17 @@ describe("SeraphPixelApp 4-view cockpit and Floating HUD", () => {
       expect(tab.querySelector("img")).not.toBeInTheDocument();
     }
 
-    fireEvent.click(screen.getByTestId("open-system-map-btn"));
+    // Click center Seraph node to open floating inspector, then click Open Controls -> System view.
+    fireEvent.click(screen.getByTestId("sysmap-node-seraph-core"));
+    expect(screen.getByTestId("sysmap-inspector")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("sysmap-inspector-controls"));
     await waitFor(() => {
       expect(screen.getByTestId("armory-view")).toBeInTheDocument();
-      expect(screen.getByTestId("system-tab-map")).toHaveAttribute("aria-selected", "true");
-      expect(screen.getByTestId("system-map-canvas")).toBeInTheDocument();
+      expect(screen.getByTestId("system-tab-controls")).toHaveAttribute("aria-selected", "true");
     });
-    expect(screen.queryByTestId("companion-stage")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("companion-astrolabe-layer")).not.toBeInTheDocument();
 
-    // Keyboard shortcuts Alt+1..4 navigate between views; plain Alt+4 resets to Controls subtab.
+    // Keyboard shortcuts Alt+1..4 navigate between views; plain Alt+4 lands on Controls subtab.
     fireEvent.keyDown(window, { key: "2", altKey: true });
     await waitFor(() => {
       expect(screen.getByTestId("quest-log-view")).toBeInTheDocument();
@@ -728,7 +732,7 @@ describe("SeraphPixelApp 4-view cockpit and Floating HUD", () => {
 
     render(<SeraphPixelApp bridge={bridge} mode="hud" />);
     expect(screen.getByTestId("floating-hud-view")).toBeInTheDocument();
-    expect(screen.queryByTestId("companion-stage")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("companion-astrolabe-layer")).not.toBeInTheDocument();
     expect(screen.queryByTestId("companion-ambient-backdrop")).not.toBeInTheDocument();
     expect(screen.queryByTestId("seraph-village-world")).not.toBeInTheDocument();
   });
@@ -1198,20 +1202,20 @@ describe("SeraphPixelApp 4-view cockpit and Floating HUD", () => {
     snapshot.voiceError = "Microphone permission denied";
     const { unmount } = render(<SeraphPixelApp bridge={bridge} />);
 
-    // Default mode is Companion with ambient backdrop, CompanionStage, and single chat textbox.
+    // Default mode is Companion with ambient backdrop, Astrolabe canvas, and single chat textbox.
     expect(screen.getByTestId("seraph-pixel-app")).toHaveAttribute("data-overlay-mode", CockpitOverlayMode.Companion);
     expect(screen.getByTestId("companion-ambient-backdrop")).toBeInTheDocument();
-    expect(screen.getByTestId("companion-stage")).toBeInTheDocument();
+    expect(screen.getByTestId("companion-astrolabe-layer")).toBeInTheDocument();
     expect(screen.queryByTestId("overlay-mode-zen")).not.toBeInTheDocument();
     expect(screen.getByTestId("overlay-mode-companion")).toHaveTextContent("Companion");
     expect(screen.getByTestId("overlay-mode-deep_work")).toHaveTextContent("Focus");
     expect(screen.getByRole("log")).toBeInTheDocument();
     expect(screen.getAllByRole("textbox", { name: "Message Seraph" })).toHaveLength(1);
 
-    // Switch to Focus: hides CompanionStage, keeps single composer and critical alert visible.
+    // Switch to Focus: hides Astrolabe canvas, keeps single composer and critical alert visible.
     fireEvent.click(screen.getByTestId("overlay-mode-deep_work"));
     expect(screen.getByTestId("seraph-pixel-app")).toHaveAttribute("data-overlay-mode", CockpitOverlayMode.DeepWork);
-    expect(screen.queryByTestId("companion-stage")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("companion-astrolabe-layer")).not.toBeInTheDocument();
     expect(screen.getAllByRole("textbox", { name: "Message Seraph" })).toHaveLength(1);
     expect(screen.getByTestId("sanctum-voice-error")).toBeInTheDocument();
     expect(window.localStorage.getItem("seraph.cockpit_overlay_mode")).toBe(CockpitOverlayMode.DeepWork);
@@ -1225,7 +1229,7 @@ describe("SeraphPixelApp 4-view cockpit and Floating HUD", () => {
     // Alt+Z outside input toggles back to Companion.
     fireEvent.keyDown(window, { key: "z", altKey: true });
     expect(screen.getByTestId("seraph-pixel-app")).toHaveAttribute("data-overlay-mode", CockpitOverlayMode.Companion);
-    expect(screen.getByTestId("companion-stage")).toBeInTheDocument();
+    expect(screen.getByTestId("companion-astrolabe-layer")).toBeInTheDocument();
 
     // macOS Option+Z emits key="Ω" with code="KeyZ" and toggles to Focus.
     fireEvent.keyDown(window, { key: "Ω", code: "KeyZ", altKey: true });
@@ -1258,7 +1262,7 @@ describe("SeraphPixelApp 4-view cockpit and Floating HUD", () => {
     rerender(<SeraphPixelApp bridge={bridge} mode="console" />);
     expect(screen.getByTestId("seraph-pixel-app")).toHaveAttribute("data-view", RpgView.Sanctum);
     expect(screen.getByTestId("companion-ambient-backdrop")).toBeInTheDocument();
-    expect(screen.getByTestId("companion-stage")).toBeInTheDocument();
+    expect(screen.getByTestId("companion-astrolabe-layer")).toBeInTheDocument();
     expect(screen.queryByTestId("seraph-village-caption")).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("tab", { name: /Work/i }));
@@ -1281,8 +1285,8 @@ describe("SeraphPixelApp 4-view cockpit and Floating HUD", () => {
 
   it("derives companion activity labels with escalation priority matching telemetry projection", () => {
     const { snapshot } = createMockBridge();
-    // Base companion states
-    expect(deriveCompanionActivityLabel(snapshot, CompanionState.Idle, 0, 0)).toBe("Ready");
+    // Base companion states (non-redundant when idle & ready)
+    expect(deriveCompanionActivityLabel(snapshot, CompanionState.Idle, 0, 0)).toBe("Standing by");
     expect(deriveCompanionActivityLabel(snapshot, CompanionState.Listening, 0, 0)).toBe("Listening");
     expect(deriveCompanionActivityLabel(snapshot, CompanionState.Thinking, 0, 0)).toBe("Thinking");
     expect(deriveCompanionActivityLabel(snapshot, CompanionState.Speaking, 0, 0)).toBe("Speaking");
@@ -1301,15 +1305,42 @@ describe("SeraphPixelApp 4-view cockpit and Floating HUD", () => {
       ],
     };
     const runningToolOffline = { ...runningTool, connected: false };
+    const runningToolSignIn = {
+      ...runningTool,
+      connected: false,
+      runtimeStatus: { ready: false, label: "Sign In Needed" },
+    };
+    const notReadySnapshot = {
+      ...snapshot,
+      connected: true,
+      runtimeStatus: { ready: false, label: "Setup Needed", detail: "Select a model route" },
+    };
     const runningToolVoiceErr = { ...runningTool, voiceError: "Mic denied" };
 
-    // Priority: (1) approvals > (2) voiceError > (3) Alert > (4) offline > (5) running tool > (6) unread > (7) state
+    // Priority: (1) approvals > (2) voiceError > (3) Alert > (4) offline > (5) runtime not ready > (6) running tool > (7) unread > (8) state
     expect(deriveCompanionActivityLabel(runningToolVoiceErr, CompanionState.Alert, 1, 2)).toBe("1 pending approval");
     expect(deriveCompanionActivityLabel(runningToolVoiceErr, CompanionState.Alert, 3, 2)).toBe("3 pending approvals");
     expect(deriveCompanionActivityLabel(runningToolVoiceErr, CompanionState.Alert, 0, 2)).toBe("Voice needs attention");
     expect(deriveCompanionActivityLabel(runningToolOffline, CompanionState.Alert, 0, 2)).toBe("Needs you");
-    expect(deriveCompanionActivityLabel(runningToolOffline, CompanionState.Thinking, 0, 2)).toBe("Offline");
+    expect(deriveCompanionActivityLabel(runningToolOffline, CompanionState.Thinking, 0, 2)).toBe("Host disconnected");
+    expect(deriveCompanionActivityLabel(runningToolSignIn, CompanionState.Idle, 0, 2)).toBe("Sign In Needed");
+    expect(deriveCompanionActivityLabel(notReadySnapshot, CompanionState.Idle, 0, 2)).toBe("Select a model route");
     expect(deriveCompanionActivityLabel(runningTool, CompanionState.Thinking, 0, 2)).toBe("Using Read goals");
     expect(deriveCompanionActivityLabel(snapshot, CompanionState.Idle, 0, 2)).toBe("2 unread in Work");
+  });
+
+  it("never shows Ready on Astrolabe canvas or Sanctum header when host is disconnected", () => {
+    const { bridge, snapshot } = createMockBridge();
+    snapshot.connected = false;
+    snapshot.runtimeStatus = { ready: false, label: "Backend Offline" };
+    render(<SeraphPixelApp bridge={bridge} />);
+
+    const layer = screen.getByTestId("companion-astrolabe-layer");
+    expect(within(layer).getByTestId("sysmap-center-badge")).toHaveTextContent("Offline");
+    expect(within(layer).queryByText("Ready")).not.toBeInTheDocument();
+
+    const sanctum = screen.getByTestId("sanctum-view");
+    expect(within(sanctum).getByText("Offline")).toBeInTheDocument();
+    expect(within(sanctum).queryByText("Ready")).not.toBeInTheDocument();
   });
 });

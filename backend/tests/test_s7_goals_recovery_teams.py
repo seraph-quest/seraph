@@ -87,6 +87,7 @@ from src.goals.standing_contracts import (
     StandingGoalControlRequest,
     StandingGoalEvaluateRequest,
     StandingGoalStatus,
+    _resolve_allowlisted_executable,
     evaluate_exit_gate,
 )
 from src.guardian.goal_programmes import _load as load_goal_programme_envelope
@@ -584,6 +585,125 @@ async def test_policy_gated_subprocess_runner_safe_mode_seam_isolation_and_env_s
             network_mode="joined",
             pass_fds=[],
         )
+
+
+def test_resolve_allowlisted_executable_gnu_coreutils_symlink_policy(tmp_path: Path) -> None:
+    workspace = (tmp_path / "ws").resolve()
+    workspace.mkdir()
+
+    def _make_exec(path: Path) -> Path:
+        path.write_text("#!/bin/sh\n", encoding="utf-8")
+        path.chmod(0o755)
+        return path
+
+    # 1. Same-directory gnu<name> coreutils symlink (Debian/Ubuntu /usr/bin/true -> gnutrue) is accepted.
+    bin_same = tmp_path / "bin_same"
+    bin_same.mkdir()
+    gnu_true = _make_exec(bin_same / "gnutrue")
+    os.symlink(gnu_true.name, bin_same / "true")
+    resolved, err = _resolve_allowlisted_executable(
+        "true",
+        sanitized_path=str(bin_same),
+        workspace_root=workspace,
+    )
+    assert err is None and resolved == gnu_true.resolve()
+
+    # 2. Cross-directory gnu<name> symlink is rejected.
+    bin_cross = tmp_path / "bin_cross"
+    other_dir = tmp_path / "other_dir"
+    bin_cross.mkdir()
+    other_dir.mkdir()
+    other_gnu_true = _make_exec(other_dir / "gnutrue")
+    os.symlink(other_gnu_true, bin_cross / "true")
+    resolved, err = _resolve_allowlisted_executable(
+        "true",
+        sanitized_path=str(bin_cross),
+        workspace_root=workspace,
+    )
+    assert resolved is None and err == "command_argv_rejected"
+
+    # 3. Mismatched gnu<other> coreutils alias is rejected.
+    bin_mismatch = tmp_path / "bin_mismatch"
+    bin_mismatch.mkdir()
+    gnu_false = _make_exec(bin_mismatch / "gnufalse")
+    os.symlink(gnu_false.name, bin_mismatch / "true")
+    resolved, err = _resolve_allowlisted_executable(
+        "true",
+        sanitized_path=str(bin_mismatch),
+        workspace_root=workspace,
+    )
+    assert resolved is None and err == "command_argv_rejected"
+
+    # 4. Non-coreutils allowlisted binary cannot use gnu<name> alias.
+    bin_non_core = tmp_path / "bin_non_core"
+    bin_non_core.mkdir()
+    gnu_pytest = _make_exec(bin_non_core / "gnupytest")
+    os.symlink(gnu_pytest.name, bin_non_core / "pytest")
+    resolved, err = _resolve_allowlisted_executable(
+        "pytest",
+        sanitized_path=str(bin_non_core),
+        workspace_root=workspace,
+    )
+    assert resolved is None and err == "command_argv_rejected"
+
+    # 5. Forbidden interpreter target in the same directory is rejected.
+    bin_forbidden = tmp_path / "bin_forbidden"
+    bin_forbidden.mkdir()
+    fake_python = _make_exec(bin_forbidden / "python3")
+    os.symlink(fake_python.name, bin_forbidden / "true")
+    resolved, err = _resolve_allowlisted_executable(
+        "true",
+        sanitized_path=str(bin_forbidden),
+        workspace_root=workspace,
+    )
+    assert resolved is None and err == "command_argv_rejected"
+
+    # 6. Same-directory matching gnutrue symlink inside workspace_root isolates the workspace guard.
+    ws_gnu_true = _make_exec(workspace / "gnutrue")
+    os.symlink(ws_gnu_true.name, workspace / "true")
+    resolved, err = _resolve_allowlisted_executable(
+        "true",
+        sanitized_path=str(workspace),
+        workspace_root=workspace,
+    )
+    assert resolved is None and err == "command_argv_rejected"
+
+    # 7. Symlinked parent directory (Ubuntu usrmerge /bin -> /usr/bin) with same-resolved-dir gnutrue is accepted.
+    bin_alias = tmp_path / "bin_alias"
+    os.symlink(bin_same, bin_alias)
+    resolved, err = _resolve_allowlisted_executable(
+        "true",
+        sanitized_path=str(bin_alias),
+        workspace_root=workspace,
+    )
+    assert err is None and resolved == gnu_true.resolve()
+
+    # 8. Cross-directory symlink whose target basename is already allowlisted (e.g. cargo coreutils false) is accepted.
+    cargo_coreutils = tmp_path / "lib" / "cargo" / "bin" / "coreutils"
+    cargo_coreutils.mkdir(parents=True)
+    cargo_false = _make_exec(cargo_coreutils / "false")
+    bin_cargo = tmp_path / "bin_cargo"
+    bin_cargo.mkdir()
+    os.symlink(cargo_false, bin_cargo / "false")
+    resolved, err = _resolve_allowlisted_executable(
+        "false",
+        sanitized_path=str(bin_cargo),
+        workspace_root=workspace,
+    )
+    assert err is None and resolved == cargo_false.resolve()
+
+    # 9. Chained symlink ending in a forbidden target (true -> gnutrue -> python3) is rejected.
+    bin_chain = tmp_path / "bin_chain"
+    bin_chain.mkdir()
+    chain_python = _make_exec(bin_chain / "python3")
+    os.symlink(chain_python.name, bin_chain / "gnutrue")
+    os.symlink("gnutrue", bin_chain / "true")
+    resolved, err = _resolve_allowlisted_executable(
+        "true",
+        sanitized_path=str(bin_chain),
+        workspace_root=workspace,
+    )
+    assert resolved is None and err == "command_argv_rejected"
 
 
 @pytest.mark.asyncio

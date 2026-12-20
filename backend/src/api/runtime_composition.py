@@ -69,15 +69,15 @@ async def list_domains(request: Request):
 @router.get("/runtime/composition/dump")
 async def composition_dump(request: Request):
     """Read-only, secret-free dump of the booted composition (ADR-036 §6, #1198)."""
-    from src.runtime_plugins.bridge import cordis_host
+    from src.runtime_plugins.bridge import cordis_host, select_composition_host
     from src.runtime_plugins.composition_dump import live_composition_dump
     _operator(request)
-    return await live_composition_dump(cordis_host)
+    return await live_composition_dump(select_composition_host(override=cordis_host))
 
 
 @router.post("/runtime/composition/domains/{domain}/owner")
 async def transition_domain_owner(request: Request, domain: str, body: OwnerTransition):
-    from src.runtime_plugins.bridge import cordis_host
+    from src.runtime_plugins.bridge import cordis_host, select_composition_host
     from src.runtime_plugins.cutover import cutover_manifest, transition_domain
     from src.runtime_plugins.ownership import CompositionBindingError
     from src.runtime_plugins.trust import is_pinned_domain
@@ -126,7 +126,8 @@ async def transition_domain_owner(request: Request, domain: str, body: OwnerTran
     from src.runtime_plugins.ownership import INTERFACE_DOMAINS
 
     async def flip() -> dict:
-        return await transition_domain(domain, body.target, host=cordis_host,
+        active_host = select_composition_host(override=cordis_host)
+        return await transition_domain(domain, body.target, host=active_host,
                                        actor=f"operator:{operator.principal.principal_id}",
                                        expected_epoch=body.expected_epoch, reason=body.reason)
     try:

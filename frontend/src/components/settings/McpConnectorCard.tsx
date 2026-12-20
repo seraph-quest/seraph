@@ -21,6 +21,12 @@ function failureText(failure: unknown): string {
     if (failure.code === "mcp_server_packaged") return "Its package manages this server. Change it there. Nothing changed.";
     if (failure.code === "mcp_tool_not_listed") return "The server no longer lists one of those tools. Nothing changed.";
     if (failure.code === "mcp_capability_unavailable") return "MCP servers are turned off right now. Nothing changed.";
+    if (failure.code === "mcp_tool_reallow_required") {
+      return "A tool's definition changed since you allowed it. Review and re-allow that tool explicitly, or uncheck it to revoke.";
+    }
+    if (failure.code === "mcp_tool_digest_mismatch") {
+      return "The tool definition changed again while you were reviewing it. Refresh and verify before re-allowing.";
+    }
     return "That didn't work, and nothing changed. Try again.";
   }
   return "Seraph couldn't reach its backend. Nothing changed.";
@@ -83,12 +89,50 @@ export function McpConnectorCard({ card, onChanged, api = connectorsApi }: {
     }, "Saved.");
   }
 
+  const driftedTools = card.tools.filter((tool) => Boolean(tool.schema_drifted || tool.requires_reallow));
+  const hasValidSha256Digest = (digest: string | null | undefined): digest is string =>
+    typeof digest === "string" && /^[a-f0-9]{64}$/.test(digest);
+
   const action = view.action
     ? <button type="button" className={settingsActionClass} disabled={busy} onClick={primaryAction}>{view.action.label}</button>
     : undefined;
 
   return (
     <SettingsRow label={card.display_name} status={view.status} tone={view.tone} action={action}>
+      {driftedTools.length > 0 && (
+        <div role="alert" aria-label="Tool definitions changed" className="flex flex-col gap-1 text-[10px]">
+          <p>Tool definition changed since you allowed it — review and re-allow before it can run again.</p>
+          {driftedTools.map((tool) => {
+            const validDigest = hasValidSha256Digest(tool.current_digest) ? tool.current_digest : null;
+            return (
+              <div key={tool.name} className="flex flex-wrap items-center gap-2">
+                <code>{tool.name}</code>
+                <span className="text-retro-text/70">
+                  {validDigest
+                    ? `(schema drifted, sha256:${validDigest.slice(0, 12)})`
+                    : "Invalid tool definition — blocked"}
+                </span>
+                {!card.packaged && (
+                  <button
+                    type="button"
+                    className={settingsActionClass}
+                    disabled={busy || validDigest === null}
+                    onClick={() => {
+                      if (validDigest === null) return;
+                      void run(
+                        () => api.reallowMcpTool(card.server, tool.name, validDigest),
+                        `Re-allowed ${tool.name}.`,
+                      );
+                    }}
+                  >
+                    Re-allow updated tool
+                  </button>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
       {confirmingTurnOn && (
         <div role="group" aria-label="Turn on with the card" className="flex flex-col gap-1 text-[10px]">
           <p>{MCP_TAKE_OVER}</p>
@@ -108,6 +152,9 @@ export function McpConnectorCard({ card, onChanged, api = connectorsApi }: {
             <label key={tool.name}>
               <input type="checkbox" checked={picked.has(tool.name)}
                 onChange={(event) => toggle(tool.name, event.target.checked)} /> <code>{tool.name}</code>: {MCP_TOOL_WORDS}
+              {(tool.schema_drifted || tool.requires_reallow) && (
+                <span className="ml-1 text-retro-text/70">(definition changed — re-allow required)</span>
+              )}
             </label>
           ))}
           <div className="flex gap-2">

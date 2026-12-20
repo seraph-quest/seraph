@@ -756,9 +756,18 @@ async def extract_dreaming_memories(
     dossier: DreamingDossier,
     soul_context: str,
     session_id: str,
-    completion_fn,
+    completion_fn=None,
+    root_principal=None,
 ) -> DreamingExtraction:
     """Invoke the governed consolidation route to synthesize cross-source memories."""
+    if completion_fn is None:
+        from src.runtime_plugins.guardian_turns import guardian_completion_fn
+
+        completion_fn = guardian_completion_fn(
+            _DREAMING_PRESET_ID,
+            completion_with_fallback,
+            root=root_principal,
+        )
     prompt = _DREAMING_PROMPT.format(
         dossier_text=render_dreaming_dossier_text(dossier),
         soul=soul_context,
@@ -768,7 +777,7 @@ async def extract_dreaming_memories(
         runtime_tokens = set_runtime_context(
             session_id,
             "high_risk",
-            trust_principal=get_current_trust_principal(),
+            trust_principal=root_principal if root_principal is not None else get_current_trust_principal(),
         )
         transport_messages = [{"role": "user", "content": prompt}]
         response = await completion_fn(

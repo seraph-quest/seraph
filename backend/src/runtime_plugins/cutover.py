@@ -45,6 +45,7 @@ CUTOVER_EVENT = "runtime_composition_domain_cutover"
 OPERATOR_EVENT = "runtime_composition_operator_transition"
 # A boot step on an already marked domain: finishing its cutover or refreshing its digest.
 BOOT_EVENT = "runtime_composition_domain_boot_transition"
+NATIVE_MIGRATION_EVENT = "runtime_composition_native_migration"
 TARGETS = frozenset({"legacy", "cordis"})
 # #1211 decision R2/R3: the once-only retirement of the legacy owner as a target.
 RETIREMENT_EVENT = "runtime_composition_legacy_retired"
@@ -358,6 +359,98 @@ async def transition_domain(domain: str, target: str, *, host, actor: str, expec
                 return details
 
 
+def _is_native_composition_host(host) -> bool:
+    """Whether ``host`` is the ADR-026 D3 native Python + Rust host (#1622)."""
+    return getattr(host, "host_mode", None) == "native_python_rust"
+
+
+async def migrate_cordis_rows_for_native_host(host) -> list[dict]:
+    """Safely migrate upgraded ``owner_kind == 'cordis'`` rows back to Python on native boot (#1622).
+
+    Walks ``reversed(_MANIFEST)`` (dependents before prerequisites) so dependency
+    ordering is respected, never touches pinned ``seraph-trust`` domains, defers
+    retired workspaces (``PRAGMA user_version >= LEGACY_RETIRED_SCHEMA``) and
+    ``COACH_DOMAIN`` without mutating rows, checks ``_check_dependencies`` on
+    refreshed rows before every move, advances epochs monotonically through
+    ``_move(..., 'legacy', host)``, and records a ``runtime_composition_native_migration``
+    audit event per migrated or retired-deferred domain.
+    """
+    from src.db.engine import get_session
+    from src.workspace.lifecycle import lifecycle_fence_marker
+
+    if not getattr(host, "admitting", False):
+        return [{"runtime_domain": "seraph.python-host.v1", "action": "deferred",
+                 "reason": "native_host_not_admitting"}]
+    try:
+        _require_owner_lease()
+    except CompositionBindingError as exc:
+        return [{"runtime_domain": entry.domain, "action": "deferred", "reason": exc.reason_code}
+                for entry in _MANIFEST]
+
+    receipts: list[dict] = []
+    for entry in reversed(_MANIFEST):
+        if is_pinned_domain(entry.domain):
+            continue
+        try:
+            with legacy_turns.quiesced(entry.domain), lifecycle_fence_marker():
+                async with get_session() as db:
+                    async with composition_writer(db):
+                        rows = await inventory(db)
+                        row = rows.get(entry.domain)
+                        if row is None or row.owner_kind != "cordis":
+                            continue
+                        if await _retired_in(db):
+                            details = {
+                                "runtime_domain": entry.domain,
+                                "action": "deferred",
+                                "reason": "legacy_owner_retired_requires_cordis_legacy",
+                                "owner_kind": row.owner_kind,
+                                "epoch": row.epoch,
+                                "state": row.state,
+                            }
+                            await _audit(db, NATIVE_MIGRATION_EVENT, details, actor="runtime")
+                            logger.warning(
+                                "Native migration for %s deferred: legacy_owner_retired_requires_cordis_legacy",
+                                entry.domain,
+                            )
+                            receipts.append({
+                                "runtime_domain": entry.domain,
+                                "action": "deferred",
+                                "reason": "legacy_owner_retired_requires_cordis_legacy",
+                            })
+                            continue
+                        if entry.domain == COACH_DOMAIN:
+                            logger.warning(
+                                "Native migration for %s deferred: coach_requires_cordis",
+                                entry.domain,
+                            )
+                            receipts.append({
+                                "runtime_domain": entry.domain,
+                                "action": "deferred",
+                                "reason": "coach_requires_cordis",
+                            })
+                            continue
+                        _check_dependencies(rows, entry.domain, "legacy")
+                        prior = _checked_row(row).payload() | {"state": row.state}
+                        await _move(db, entry.domain, "legacy", host)
+                        current = (await inventory(db))[entry.domain]
+                        details = {
+                            "runtime_domain": entry.domain,
+                            "prior": prior,
+                            "target": "legacy",
+                            "reason": "adr026_d3_native_host_migration",
+                            "owner_kind": current.owner_kind,
+                            "epoch": current.epoch,
+                            "state": current.state,
+                        }
+                        await _audit(db, NATIVE_MIGRATION_EVENT, details, actor="runtime")
+                        receipts.append({**details, "action": "migrated_to_native_python"})
+        except CompositionBindingError as exc:
+            logger.warning("Native migration for %s deferred: %s", entry.domain, exc.reason_code)
+            receipts.append({"runtime_domain": entry.domain, "action": "deferred", "reason": exc.reason_code})
+    return receipts
+
+
 async def run_boot_cutover(host) -> list[dict]:
     """Forward-only default cutover for every registered domain, once per workspace.
 
@@ -365,7 +458,14 @@ async def run_boot_cutover(host) -> list[dict]:
     ready one whose stored digest differs from this boot's reviewed build is moved
     to that build's digest at a higher epoch, so status and turn bindings never
     name a stale composition.
+
+    Under the ADR-026 D3 native Python + Rust host (#1622), Node.js Cordis is
+    retired off the default boot path, so boot keeps Python-owned domains ready
+    and safely migrates any upgraded ``owner_kind == 'cordis'`` rows back to
+    Python-owned rows at a strictly higher epoch.
     """
+    if _is_native_composition_host(host):
+        return await migrate_cordis_rows_for_native_host(host)
     from src.db.engine import get_session
     from src.workspace.lifecycle import lifecycle_fence_marker
     try:
@@ -549,6 +649,9 @@ async def prepare_legacy_retirement(backup, host) -> dict:
     async with get_session() as db:
         if await _retired_in(db):
             return {"state": "retired", "backup_path": await _last_retirement_backup(db)}
+        if _is_native_composition_host(host):
+            # ADR-026 D3 (#1622): Node Cordis is retired off the default path; keep Python-owned domains active.
+            return {"state": "deferred", "reason": "native_python_rust_host_active"}
         if not runtime_workspace_owner_held():
             # A backup and a one-way schema change need the owner lease (the managed entry, production).
             return {"state": "deferred", "reason": "composition_owner_lease_missing"}
@@ -629,6 +732,8 @@ async def run_legacy_retirement(prepared: dict, *, cutover_ran: bool) -> dict:
 
 
 __all__ = ["BOOT_EVENT", "FACADE_CUTOVER_DOMAINS", "LEGACY_LOOP_RETIRED_REASON", "LEGACY_RETIRED_REASON",
-           "current_legacy_retirement", "legacy_loop_retired_status", "prepare_legacy_retirement", "R1_DOMAINS", "RETIREMENT_EVENT",
-           "legacy_retired", "legacy_retirement_status", "run_legacy_retirement", "CUTOVER_EVENT", "OPERATOR_EVENT", "PROOF_GATED_DOMAINS", "RECOVERY_EVENT", "CompositionDependency", "CutoverDomain",
+           "NATIVE_MIGRATION_EVENT", "current_legacy_retirement", "legacy_loop_retired_status",
+           "migrate_cordis_rows_for_native_host", "prepare_legacy_retirement", "R1_DOMAINS", "RETIREMENT_EVENT",
+           "legacy_retired", "legacy_retirement_status", "run_legacy_retirement", "CUTOVER_EVENT", "OPERATOR_EVENT",
+           "PROOF_GATED_DOMAINS", "RECOVERY_EVENT", "CompositionDependency", "CutoverDomain",
            "cutover_manifest", "legacy_turns", "register_cutover_domain", "run_boot_cutover", "transition_domain"]

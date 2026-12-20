@@ -129,12 +129,36 @@ def _profile_payload(profile: ComposedProfile | CompositionProfileInvalid | None
     return profile.payload()
 
 
+def _rust_edge_services_payload(raw_services: Any) -> list[dict[str, Any]]:
+    """Secret-free allow-listed projection of Tier 2 Rust edge services (#1622)."""
+    if not isinstance(raw_services, list):
+        return []
+    result: list[dict[str, Any]] = []
+    for item in raw_services:
+        if not isinstance(item, dict):
+            continue
+        result.append({
+            "service_id": _code(item.get("service_id")),
+            "tier": _code(item.get("tier")),
+            "trust_boundary": _code(item.get("trust_boundary")),
+            "authority_owner": _code(item.get("authority_owner")),
+            "canonical_store_owner": bool(item.get("canonical_store_owner", False)),
+            "protocol": _code(item.get("protocol")),
+            "configured": bool(item.get("configured", False)),
+            "state": _code(item.get("state")),
+        })
+    return result
+
+
 def build_composition_dump(rows: dict[str, Any] | None, *, inventory_state: str, inventory_reason: str | None,
                            cordis: dict[str, Any], plugins: dict[str, dict[str, Any]] | None,
                            source: str,
                            profile: ComposedProfile | CompositionProfileInvalid | None = None) -> dict[str, Any]:
-    """Assemble the dump from owner rows and Cordis facts; only allow-listed fields pass."""
+    """Assemble the dump from owner rows and composition host facts; only allow-listed fields pass."""
     provider_digests = cordis.get("plugin_digests") or {}
+    composition_host = _code(cordis.get("composition_host")) or "cordis_legacy"
+    node_cordis_retired = bool(cordis.get("node_cordis_retired", False))
+    rust_edge_services = _rust_edge_services_payload(cordis.get("rust_edge_services"))
     selected = set(profile.profile.bundles) if isinstance(profile, ComposedProfile) else None
     bundles = []
     for item in BUNDLES:
@@ -170,7 +194,12 @@ def build_composition_dump(rows: dict[str, Any] | None, *, inventory_state: str,
     return {
         "schema": DUMP_SCHEMA,
         "source": source,
-        "kernel": {"cordis_version": _code(cordis.get("cordis_version")),
+        "composition_host": composition_host,
+        "node_cordis_retired": node_cordis_retired,
+        "rust_edge_services": rust_edge_services,
+        "kernel": {"composition_host": composition_host,
+                   "node_cordis_retired": node_cordis_retired,
+                   "cordis_version": _code(cordis.get("cordis_version")),
                    "profile_id": _code(cordis.get("profile_id")),
                    "state": _code(cordis.get("state")), "reason": _code(cordis.get("reason")),
                    "package_digest": _digest(cordis.get("package_digest")),
@@ -207,17 +236,54 @@ def _checked_rows(raw_rows) -> tuple[dict[str, Any] | None, str, str | None]:
     return rows, ("ok" if rows else "unseeded"), None
 
 
+def _resolve_live_host(host: Any) -> Any:
+    """Resolve the active live composition host using the single ``select_composition_host`` contract."""
+    if getattr(host, "host_mode", None) == "native_python_rust":
+        return host
+    from .bridge import select_composition_host
+
+    return select_composition_host(override=host)
+
+
 def _cordis_facts(host) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+    effective_host = _resolve_live_host(host)
+    if getattr(effective_host, "host_mode", None) == "native_python_rust":
+        snapshot = effective_host.snapshot()
+        reviewed = getattr(effective_host, "reviewed", None)
+        reviewed_root = getattr(reviewed, "root", None)
+        facts: dict[str, Any] = {
+            "composition_host": "native_python_rust",
+            "node_cordis_retired": True,
+            "cordis_version": None,
+            "profile_id": snapshot.get("profile_id"),
+            "state": snapshot.get("state"),
+            "reason": snapshot.get("reason"),
+            "package_digest": snapshot.get("package_digest"),
+            "composition_digest": snapshot.get("composition_digest"),
+            "plugin_digests": dict(getattr(reviewed, "plugin_digests", None) or {}),
+            "connectors": (None if reviewed_root is None
+                           else connector_facts(getattr(reviewed, "profile", None), reviewed_root)),
+            "rust_edge_services": snapshot.get("rust_edge_services") or [],
+        }
+        native_plugins: dict[str, dict[str, Any]] = {
+            item_id: item
+            for item in snapshot.get("plugins") or ()
+            if isinstance(item, dict) and isinstance((item_id := item.get("id")), str)
+        }
+        return facts, native_plugins
     from .composition import CORDIS_VERSION
-    snapshot = host.snapshot()
-    reviewed = getattr(host, "reviewed", None)
-    facts = {"cordis_version": CORDIS_VERSION, "profile_id": snapshot.get("profile_id"),
+    snapshot = effective_host.snapshot()
+    reviewed = getattr(effective_host, "reviewed", None)
+    facts = {"composition_host": "cordis_legacy",
+             "node_cordis_retired": False,
+             "cordis_version": CORDIS_VERSION, "profile_id": snapshot.get("profile_id"),
              "state": snapshot.get("state"), "reason": snapshot.get("reason"),
              "package_digest": snapshot.get("package_digest"),
              "composition_digest": snapshot.get("composition_digest"),
              "plugin_digests": dict(getattr(reviewed, "plugin_digests", None) or {}),
              "connectors": (None if getattr(reviewed, "root", None) is None
-                            else connector_facts(getattr(reviewed, "profile", None), reviewed.root))}
+                            else connector_facts(getattr(reviewed, "profile", None), reviewed.root)),
+             "rust_edge_services": []}
     plugins = {item.get("id"): item for item in snapshot.get("plugins") or () if isinstance(item, dict)}
     return facts, plugins
 
@@ -256,9 +322,12 @@ def offline_profile(workspace: Path, *, requested: str | None,
 
 
 def offline_composition_dump(workspace: Path, *, node_path: Path | None = None, profile: str | None = None,
-                             deployment_environment: str = "development") -> dict[str, Any]:
+                             deployment_environment: str = "development",
+                             composition_mode: str | None = None) -> dict[str, Any]:
     """The same dump from a stopped or running workspace, opened read-only; no child is started."""
+    from config.settings import RuntimeCompositionMode, settings
     from .composition import CORDIS_VERSION, CompositionBlocked, reviewed_composition, scoped_composition
+    from .native_host import NativeCompositionError, build_native_composition, rust_edge_service_descriptors
     database = workspace / "seraph.db"
     rows: dict[str, Any] | None = None
     if not database.is_file():
@@ -278,18 +347,58 @@ def offline_composition_dump(workspace: Path, *, node_path: Path | None = None, 
             rows, state, reason = _checked_rows(raw)
         except sqlite3.Error:
             state, reason = "unavailable", "composition_inventory_unavailable"
-    facts: dict[str, Any] = {"cordis_version": CORDIS_VERSION}
     selected = offline_profile(workspace, requested=profile, deployment_environment=deployment_environment)
-    try:
-        # Scoped like the running child (#1210); an invalid profile starts nothing, so it scopes nothing.
-        reviewed = scoped_composition(reviewed_composition(node_path=node_path), selected.profile.bundles
-                                      if isinstance(selected, ComposedProfile) else None)
-        facts.update(profile_id=reviewed.profile["profile_id"], state="available", reason=None,
-                     package_digest=reviewed.package_digest, composition_digest=reviewed.composition_digest,
-                     plugin_digests=dict(reviewed.plugin_digests or {}),
-                     connectors=connector_facts(reviewed.profile, reviewed.root))
-    except CompositionBlocked as exc:
-        facts.update(state="blocked", reason=exc.reason)
+    resolved_mode = (
+        RuntimeCompositionMode.CORDIS_LEGACY.value
+        if node_path is not None
+        else (composition_mode or settings.runtime_composition_mode.value)
+    )
+    if resolved_mode == RuntimeCompositionMode.NATIVE.value:
+        facts: dict[str, Any] = {
+            "composition_host": "native_python_rust",
+            "node_cordis_retired": True,
+            "cordis_version": None,
+            "rust_edge_services": [item.to_dict() for item in rust_edge_service_descriptors()],
+        }
+        try:
+            native_profile_id = (
+                f"native:{selected.profile.profile_id}"
+                if isinstance(selected, ComposedProfile)
+                else "native:local"
+            )
+            native_bundles = selected.profile.bundles if isinstance(selected, ComposedProfile) else None
+            native_reviewed = build_native_composition(profile_id=native_profile_id, bundles=native_bundles)
+            facts.update(
+                profile_id=native_reviewed.profile_id,
+                state="available",
+                reason=None,
+                package_digest=native_reviewed.package_digest,
+                composition_digest=native_reviewed.composition_digest,
+                plugin_digests=dict(native_reviewed.plugin_digests),
+                connectors=(
+                    None if native_reviewed.root is None
+                    else connector_facts(native_reviewed.profile, native_reviewed.root)
+                ),
+            )
+        except NativeCompositionError as exc:
+            facts.update(state="blocked", reason=exc.reason_code)
+    else:
+        facts = {
+            "composition_host": "cordis_legacy",
+            "node_cordis_retired": False,
+            "cordis_version": CORDIS_VERSION,
+            "rust_edge_services": [],
+        }
+        try:
+            # Scoped like the running child (#1210); an invalid profile starts nothing, so it scopes nothing.
+            reviewed = scoped_composition(reviewed_composition(node_path=node_path), selected.profile.bundles
+                                          if isinstance(selected, ComposedProfile) else None)
+            facts.update(profile_id=reviewed.profile["profile_id"], state="available", reason=None,
+                         package_digest=reviewed.package_digest, composition_digest=reviewed.composition_digest,
+                         plugin_digests=dict(reviewed.plugin_digests or {}),
+                         connectors=connector_facts(reviewed.profile, reviewed.root))
+        except CompositionBlocked as exc:
+            facts.update(state="blocked", reason=exc.reason)
     return build_composition_dump(rows, inventory_state=state, inventory_reason=reason, cordis=facts,
                                   plugins=None, source="offline",
                                   profile=selected)
@@ -297,9 +406,13 @@ def offline_composition_dump(workspace: Path, *, node_path: Path | None = None, 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Print the read-only, secret-free composition dump.")
-    parser.add_argument("command", choices=("dump",))
+    parser.add_argument("command", nargs="?", default="dump", choices=("dump",))
+    parser.add_argument("--dump-config", action="store_true",
+                        help="alias for printing the read-only native composition dump")
     parser.add_argument("--workspace", type=Path, required=True, help="workspace directory holding seraph.db")
-    parser.add_argument("--node", type=Path, help="explicit reviewed Node executable for the package check")
+    parser.add_argument("--node", type=Path, help="explicit reviewed Node executable for the legacy Cordis check")
+    parser.add_argument("--mode", choices=("native", "cordis_legacy"), default=None,
+                        help="runtime composition host mode (defaults to SERAPH_RUNTIME_COMPOSITION_MODE / native)")
     parser.add_argument("--profile", default="", help="COMPOSITION_PROFILE as the launcher reads it (empty derives it)")
     parser.add_argument("--deployment-environment", default="development",
                         help="DEPLOYMENT_ENVIRONMENT as the launcher reads it")
@@ -307,7 +420,8 @@ def main(argv: list[str] | None = None) -> int:
     if not args.workspace.is_absolute() or (args.node is not None and not args.node.is_absolute()):
         parser.error("--workspace and --node must be absolute paths")
     dump = offline_composition_dump(args.workspace, node_path=args.node, profile=args.profile,
-                                    deployment_environment=args.deployment_environment)
+                                    deployment_environment=args.deployment_environment,
+                                    composition_mode=args.mode)
     print(json.dumps(dump, indent=2, sort_keys=True))
     # A partially seeded inventory decodes, but its missing domains fail the dump (#1201).
     complete = all(domain["state"] != "missing" for bundle in dump["bundles"] for domain in bundle["domains"])

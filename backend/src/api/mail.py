@@ -3111,12 +3111,13 @@ async def cordis_execute_reply_send(request: Request, job_id: str):
     from src.integrations import mail_reply_runtime as runtime
     from src.integrations.mail_reply_send import state
     from src.runtime_plugins.bound_adapters import SEND_OPERATION, validate_arguments
-    from src.runtime_plugins.bridge import cordis_host
+    from src.runtime_plugins.bridge import cordis_host, select_composition_host
     from src.runtime_plugins.dispatch import NativeServiceBlocked
     from src.runtime_plugins.governed_services import execute_native_connection_operation
     operator = _operator(request)
     body = await _json_body(request, ReplyCordisExecute)
-    if not cordis_host.admitting or cordis_host.reviewed is None:
+    active_host = select_composition_host(override=cordis_host)
+    if not active_host.admitting or active_host.reviewed is None:
         raise HTTPException(status_code=503, detail={"code": "cordis_host_unavailable",
                                                      "message": "The Cordis runtime is not ready; nothing was approved.",
                                                      "recovery_action": "restore_cordis_runtime"})

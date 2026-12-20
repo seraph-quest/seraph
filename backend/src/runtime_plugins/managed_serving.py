@@ -18,6 +18,7 @@ Importing this module creates nothing.
 """
 from __future__ import annotations
 
+import argparse
 import asyncio
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -25,9 +26,12 @@ import errno
 import json
 import logging
 import os
+from pathlib import Path
 import re
+import signal
 import socket
 import stat
+import sys
 from types import MappingProxyType
 from typing import Any, Mapping
 
@@ -262,6 +266,155 @@ async def serve_application(record: LaunchRecord, *, open_session, stop: asyncio
         listener.close()
 
 
-__all__ = ["LAUNCH_FD", "LaunchRecord", "LaunchRecordInvalid", "backend_environment", "bind_listener", "decode_record",
-           "encode_record", "is_injection_name", "loop_factory", "managed_listener", "read_record",
-           "serve_application", "serving_listener"]
+NATIVE_LAUNCHERS = ("local", "host")
+NATIVE_SERVING_MESSAGE = "Seraph native Python + Rust server is serving on %s port %d"
+EXIT_LISTENER_UNAVAILABLE = 72
+
+
+def parse_native_arguments(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(prog="managed_serving", allow_abbrev=False)
+    parser.add_argument("--dump-config", action="store_true",
+                        help="print the secret-free native composition dump and exit")
+    parser.add_argument("--launcher", choices=NATIVE_LAUNCHERS, default="local")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8004)
+    parser.add_argument("--ready-file", type=Path, default=None)
+    return parser.parse_args(argv)
+
+
+def _write_native_ready_file(ready_file: Path | None) -> None:
+    if ready_file is None:
+        return
+    ready_file.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps({
+        "supervisor": os.getpid(),
+        "worker": os.getpid(),
+        "state": "ready",
+        "composition_host": "native_python_rust",
+        "node_cordis_retired": True,
+    }, separators=(",", ":")).encode("ascii") + b"\n"
+    tmp_path = ready_file.with_name(f".{ready_file.name}.{os.getpid()}.tmp")
+    fd = os.open(str(tmp_path), os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(payload)
+            handle.flush()
+        os.replace(tmp_path, ready_file)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _stop_native_on_signals(server: Any) -> None:
+    loop = asyncio.get_running_loop()
+    interrupts = [0]
+
+    def stop() -> None:
+        server.should_exit = True
+
+    def interrupt() -> None:
+        interrupts[0] += 1
+        if interrupts[0] > 1:
+            server.force_exit = True
+        server.should_exit = True
+
+    loop.add_signal_handler(signal.SIGTERM, stop)
+    loop.add_signal_handler(signal.SIGINT, interrupt)
+
+
+async def _announce_native_ready(server: Any, host: str, port: int, ready_file: Path | None) -> None:
+    await server.listening.wait()
+    _write_native_ready_file(ready_file)
+    logging.getLogger("uvicorn.error").info(NATIVE_SERVING_MESSAGE, host, port)
+
+
+async def serve_native_application(host: str, port: int, *, ready_file: Path | None = None) -> int:
+    """Serve the full composed application under ADR-026 D3 native Python + Rust mode (#1622)."""
+    from src.utils.background import track_task
+    from .application import compose_application
+    from .worker_entry import EXIT_CODES
+
+    try:
+        listener = bind_listener(host, port)
+    except OSError as exc:
+        logging.getLogger(__name__).error("Seraph cannot listen on %s port %d: %s (%s)", host, port, exc.strerror,
+                                          errno.errorcode.get(exc.errno or 0, "unknown"))
+        return EXIT_LISTENER_UNAVAILABLE
+    try:
+        with serving_listener(host, port):
+            from src.app import create_app
+            app = create_app()
+            server = _server(app)
+            _stop_native_on_signals(server)
+            composition = compose_application(app)
+            try:
+                await composition.__aenter__()
+            except Exception as exc:
+                failure = _startup_failure(exc)
+                logging.getLogger(__name__).error("Seraph did not start: %s (%s)", failure.name, failure.reason_code)
+                return EXIT_CODES[failure.name]
+            try:
+                if not server.should_exit:
+                    announced = track_task(
+                        _announce_native_ready(server, host, port, ready_file),
+                        name="native-serving-ready-announce",
+                    )
+                    try:
+                        await server.serve(sockets=[listener])
+                    finally:
+                        announced.cancel()
+                        await asyncio.gather(announced, return_exceptions=True)
+                        for item in getattr(server, "servers", ()):
+                            item.close()
+            except BaseException as exc:
+                if not await composition.__aexit__(type(exc), exc, exc.__traceback__):
+                    raise
+            else:
+                try:
+                    await composition.__aexit__(None, None, None)
+                except Exception:
+                    logging.getLogger(__name__).exception("Seraph did not shut down cleanly")
+                    return EXIT_CODES["internal_error"]
+            return 0
+    finally:
+        if ready_file is not None:
+            try:
+                ready_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+        listener.close()
+
+
+def native_config_dump() -> dict[str, Any]:
+    """Return a secret-free native composition config dump without spawning Node.js."""
+    from config.settings import settings
+    from .composition_dump import offline_composition_dump
+
+    workspace = Path(settings.workspace_dir).resolve()
+    return offline_composition_dump(
+        workspace,
+        profile=settings.composition_profile or None,
+        deployment_environment=settings.deployment_environment,
+        composition_mode=settings.runtime_composition_mode.value,
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_native_arguments(argv)
+    if args.dump_config:
+        print(json.dumps(native_config_dump(), indent=2, sort_keys=True))
+        return 0
+    return asyncio.run(
+        serve_native_application(args.host, args.port, ready_file=args.ready_file),
+        loop_factory=loop_factory(),
+    )
+
+
+__all__ = ["LAUNCH_FD", "LaunchRecord", "LaunchRecordInvalid", "NATIVE_LAUNCHERS", "NATIVE_SERVING_MESSAGE",
+           "backend_environment", "bind_listener", "decode_record", "encode_record", "is_injection_name",
+           "loop_factory", "main", "managed_listener", "native_config_dump", "parse_native_arguments",
+           "read_record", "serve_application", "serve_native_application", "serving_listener"]
+
+
+if __name__ == "__main__":
+    sys.exit(main())

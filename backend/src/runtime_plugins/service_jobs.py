@@ -263,9 +263,9 @@ async def _block(jobs, scope, reason: str) -> None:
 
 async def execute_native_read(*, operator, candidate: dict, idempotency_key: str, host=None, jobs=None) -> dict:
     """Temporary-state read -> job -> artifact -> readback, with explicit no_learning."""
-    from .bridge import HostBlocked, cordis_host
+    from .bridge import HostBlocked, cordis_host, select_composition_host
     from .service_artifacts import assert_artifact_completion, assert_child_echo, next_wire_inputs
-    host = host or cordis_host
+    host = host or select_composition_host(override=cordis_host)
     jobs = _jobs(jobs)
     if not host.admitting or host.reviewed is None:
         raise NativeServiceBlocked("native_read_host_unavailable")

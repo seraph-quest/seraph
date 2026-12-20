@@ -163,11 +163,20 @@ def _mcp_allow_list_rows(manager):
             continue
         config=manager.server_config(name) or {}
         names=sorted(allowed)
-        rows.append(_entry('mcp_server',name,boundary='external_mutation',purpose='connector_card_allow_list',
-            source='mcp_server',destination='external_service',state='active',
+        drifts=list(manager.detect_tool_schema_drift(name)) if hasattr(manager,'detect_tool_schema_drift') else []
+        drifted_names=sorted(drift.tool_name for drift in drifts)
+        row=_entry('mcp_server',name,boundary='external_mutation',purpose='connector_card_allow_list',
+            source='mcp_server',destination='external_service',
+            state='blocked_schema_drift' if drifts else 'active',
             revision=manager.allow_list_revision(name),controls=[],
             limits={'allowed_tools':_allow_list_text(names),'allowed_tool_count':len(names),
-                    'server_enabled':bool(config.get('enabled',True)),'server_connected':bool(manager.is_connected(name))}))
+                    'drifted_tools':_allow_list_text(drifted_names),'drifted_tool_count':len(drifted_names),
+                    'requires_reallow':bool(drifts),
+                    'server_enabled':bool(config.get('enabled',True)),'server_connected':bool(manager.is_connected(name))})
+        row['drifted_tools']=[drift.to_dict() for drift in drifts]
+        if drifts:
+            row['blocked_reason']='mcp_tool_schema_drifted'
+        rows.append(row)
     return rows
 
 

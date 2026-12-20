@@ -565,10 +565,10 @@ async def execute_memory_mutation(*, operator, method: str, request: dict, idemp
 
     No production caller yet (like ``execute_native_read``).
     """
-    from .bridge import HostBlocked, cordis_host
+    from .bridge import HostBlocked, cordis_host, select_composition_host
     from src.workflows.job_runtime import DurableJobError
     from .service_jobs import _block, _jobs, admit_service_job, claim_service_job, open_invocation
-    host = host or cordis_host
+    host = host or select_composition_host(override=cordis_host)
     jobs = _jobs(jobs)
     if str(source_role or "").strip().lower() != "operator":
         raise NativeServiceBlocked("memory_source_role_forbidden")

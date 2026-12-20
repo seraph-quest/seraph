@@ -1,7 +1,6 @@
 export * from "./types";
 export * from "./runtime/hostBridge";
 export * from "./components/primitives";
-export * from "./village";
 export {
   SanctumView,
   deriveCompanionState,
@@ -11,9 +10,37 @@ export {
 } from "./views/SanctumView";
 export { QuestLogView, type QuestLogViewProps } from "./views/QuestLogView";
 export { CodexView, type CodexViewProps } from "./views/CodexView";
-export { ArmoryView, type ArmoryViewProps } from "./views/ArmoryView";
+export { ArmoryView, SystemSubTab, type ArmoryViewProps } from "./views/ArmoryView";
 export { FloatingHudView, type FloatingHudViewProps } from "./views/FloatingHudView";
-export { SeraphPixelApp, deriveVillageActivity, type SeraphPixelAppProps } from "./views/SeraphPixelApp";
+export {
+  SeraphPixelApp,
+  deriveCompanionActivityLabel,
+  type SeraphPixelAppProps,
+} from "./views/SeraphPixelApp";
+export {
+  CompanionStage,
+  type CompanionStageProps,
+} from "./components/CompanionStage";
+export {
+  SystemMapCanvas,
+  SystemMapVariant,
+  type SystemMapCanvasProps,
+} from "./components/SystemMapCanvas";
+export {
+  SystemNodeKind,
+  SystemNodeStatus,
+  buildRuntimeTelemetryProjection,
+  type DeviceMeshNodeLike,
+  type McpServerStatusLike,
+  type ConnectorConnectionLike,
+  type ConnectorSummaryLike,
+  type BrowserLaneStatusLike,
+  type DesktopLaneStatusLike,
+  type SystemTelemetryNode,
+  type SystemTelemetryEdge,
+  type RuntimeTelemetryInput,
+  type RuntimeTelemetryProjection,
+} from "./runtime/telemetryProjection";
 export {
   SettingsDrawer,
   normalizeSettingsDrawerTab,

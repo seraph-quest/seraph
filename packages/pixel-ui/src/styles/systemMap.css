@@ -1,0 +1,622 @@
+/* Live System Map canvas styles (@seraph/pixel-ui)
+ * Theme-compatible with Sunlit Kingdom (light) and Royal Starlight (dark) tokens.
+ */
+
+.px-sysmap-subtabs {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--px-space-2);
+  padding-bottom: var(--px-space-2);
+  border-bottom: 2px solid var(--px-line);
+}
+
+.px-sysmap-subtab {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--px-space-2);
+  min-height: 36px;
+  padding: 6px 14px;
+  border: 2px solid var(--px-line);
+  background-color: var(--px-bg-1);
+  color: var(--px-ink-2);
+  font-family: var(--px-font-display);
+  font-size: var(--px-text-xs);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.px-sysmap-subtab:hover:not([aria-selected="true"]) {
+  border-color: var(--px-accent);
+  color: var(--px-ink);
+}
+
+.px-sysmap-subtab[aria-selected="true"] {
+  border-color: var(--px-line-strong);
+  background-color: var(--px-gold-fill);
+  color: var(--px-btn-primary-ink);
+  box-shadow: inset 1px 1px 0 var(--px-bevel-light), 2px 2px 0 var(--px-shadow);
+}
+
+.px-sysmap {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 290px;
+  gap: var(--px-space-4);
+  align-items: stretch;
+  min-height: 520px;
+}
+
+@media (max-width: 960px) {
+  .px-sysmap {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.px-sysmap-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  background: var(--px-glass-bg);
+  border: 3px solid var(--px-line-strong);
+  box-shadow: inset 2px 2px 0 var(--px-bevel-light), inset -2px -2px 0 var(--px-bevel-dark), 4px 4px 0 var(--px-shadow);
+  overflow: hidden;
+}
+
+.px-sysmap-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--px-space-2);
+  padding: var(--px-space-2) var(--px-space-3);
+  background: linear-gradient(180deg, var(--px-bg-1) 0%, var(--px-bg-2) 100%);
+  border-bottom: 2px solid var(--px-line);
+}
+
+.px-sysmap-toolbar-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--px-space-2);
+}
+
+.px-sysmap-activity {
+  font-family: var(--px-font-display);
+  font-size: var(--px-text-xs);
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--px-ink);
+}
+
+.px-sysmap-stat {
+  font-family: var(--px-font-display);
+  font-size: var(--px-text-xs);
+  color: var(--px-ink-3);
+}
+
+.px-sysmap-zoom-label {
+  min-width: 44px;
+  text-align: center;
+  font-family: var(--px-font-display);
+  font-size: var(--px-text-xs);
+  font-weight: 700;
+  color: var(--px-ink-2);
+}
+
+.px-sysmap-ctrl {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 28px;
+  padding: 4px 9px;
+  border: 2px solid var(--px-line);
+  background-color: var(--px-bg-1);
+  color: var(--px-ink);
+  font-family: var(--px-font-display);
+  font-size: var(--px-text-xs);
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.px-sysmap-ctrl:hover:not(:disabled) {
+  border-color: var(--px-accent);
+  color: var(--px-accent);
+}
+
+.px-sysmap-ctrl:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.px-sysmap-subtab:focus-visible,
+.px-sysmap-ctrl:focus-visible,
+.px-sysmap-node:focus-visible {
+  outline: 3px solid var(--px-accent);
+  outline-offset: 2px;
+}
+
+.px-sysmap-banner {
+  padding: var(--px-space-2) var(--px-space-3);
+  border-bottom: 2px solid var(--px-line);
+  background: var(--px-bg-2);
+  color: var(--px-ink-2);
+  font-size: var(--px-text-xs);
+  line-height: 1.4;
+}
+
+.px-sysmap-banner--warn {
+  border-bottom-color: var(--px-warn);
+  color: var(--px-warn);
+}
+
+.px-sysmap-viewport {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 440px;
+  overflow: hidden;
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+  background:
+    radial-gradient(circle at 50% 50%, var(--px-bg-1) 0%, var(--px-glass-recessed) 68%, var(--px-bg-0) 100%);
+}
+
+.px-sysmap-viewport--dragging {
+  cursor: grabbing;
+}
+
+.px-sysmap-stage {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 760px;
+  height: 520px;
+  margin-left: -380px;
+  margin-top: -260px;
+  transform-origin: center center;
+}
+
+.px-sysmap-svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  overflow: visible;
+}
+
+.px-sysmap-edge {
+  stroke: var(--px-line);
+  stroke-width: 2;
+  opacity: 0.72;
+}
+
+.px-sysmap-edge--ready {
+  stroke: var(--px-good);
+  opacity: 0.55;
+}
+
+.px-sysmap-edge--active {
+  stroke: var(--px-accent);
+  stroke-width: 2.5;
+  opacity: 0.9;
+}
+
+.px-sysmap-edge--attention {
+  stroke: var(--px-warn);
+  stroke-width: 2.5;
+  opacity: 0.95;
+}
+
+.px-sysmap-edge--offline {
+  stroke: var(--px-bad);
+  stroke-dasharray: 5 5;
+  opacity: 0.7;
+}
+
+.px-sysmap-edge--disabled {
+  stroke: var(--px-ink-3);
+  stroke-dasharray: 3 6;
+  opacity: 0.35;
+}
+
+.px-sysmap-pulse {
+  fill: none;
+  stroke-width: 3.5;
+  stroke-linecap: round;
+  stroke-dasharray: 10 26;
+  animation: px-sysmap-signal 1.8s linear infinite;
+}
+
+.px-sysmap-pulse--active {
+  stroke: var(--px-accent);
+}
+
+.px-sysmap-pulse--attention {
+  stroke: var(--px-warn);
+  animation-duration: 1.2s;
+}
+
+@keyframes px-sysmap-signal {
+  from {
+    stroke-dashoffset: 36;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.px-sysmap-node {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 120px;
+  max-width: 172px;
+  padding: 7px 10px;
+  border: 2px solid var(--px-line);
+  background-color: var(--px-bg-1);
+  color: var(--px-ink);
+  font-family: var(--px-font-body);
+  font-size: var(--px-text-xs);
+  text-align: left;
+  cursor: pointer;
+  box-shadow: 2px 2px 0 var(--px-shadow);
+  transition: border-color 140ms ease, transform 140ms ease, box-shadow 140ms ease;
+}
+
+.px-sysmap-node:hover {
+  border-color: var(--px-accent);
+}
+
+.px-sysmap-node--selected {
+  border-color: var(--px-line-strong);
+  box-shadow: inset 1px 1px 0 var(--px-bevel-light), 0 0 0 2px var(--px-gold-fill), 3px 3px 0 var(--px-shadow);
+}
+
+.px-sysmap-node--center {
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  min-width: 132px;
+  max-width: 156px;
+  padding: 10px 12px;
+  border: 3px solid var(--px-line-strong);
+  background: linear-gradient(180deg, var(--px-bg-1) 0%, var(--px-bg-2) 100%);
+  text-align: center;
+}
+
+.px-sysmap-node--center.px-sysmap-node--active {
+  box-shadow: 0 0 0 4px rgba(125, 211, 252, 0.25), 3px 3px 0 var(--px-shadow);
+}
+
+.px-sysmap-node--center.px-sysmap-node--attention {
+  border-color: var(--px-warn);
+  box-shadow: 0 0 0 4px rgba(253, 224, 71, 0.25), 3px 3px 0 var(--px-shadow);
+}
+
+.px-sysmap-node-sprite {
+  width: 64px;
+  height: 64px;
+  object-fit: contain;
+  image-rendering: auto;
+  display: block;
+}
+
+.px-sysmap-node-dot {
+  flex: 0 0 9px;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  border: 1px solid var(--px-line-strong);
+  background-color: var(--px-ink-3);
+}
+
+.px-sysmap-node-dot--active {
+  background-color: var(--px-accent);
+}
+
+.px-sysmap-node-dot--ready {
+  background-color: var(--px-good);
+}
+
+.px-sysmap-node-dot--attention {
+  background-color: var(--px-warn);
+}
+
+.px-sysmap-node-dot--offline {
+  background-color: var(--px-bad);
+}
+
+.px-sysmap-node-dot--disabled {
+  background-color: var(--px-ink-3);
+  opacity: 0.6;
+}
+
+.px-sysmap-node-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.px-sysmap-node-label {
+  font-weight: 700;
+  color: var(--px-ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.px-sysmap-node-sub {
+  font-size: 11px;
+  color: var(--px-ink-3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.px-sysmap-inspector {
+  display: flex;
+  flex-direction: column;
+  gap: var(--px-space-3);
+  padding: var(--px-space-4);
+  background: var(--px-glass-bg);
+  border: 3px solid var(--px-line-strong);
+  box-shadow: inset 2px 2px 0 var(--px-bevel-light), inset -2px -2px 0 var(--px-bevel-dark), 4px 4px 0 var(--px-shadow);
+}
+
+.px-sysmap-inspector-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--px-space-2);
+}
+
+.px-sysmap-inspector-title {
+  margin: 0;
+  font-family: var(--px-font-display);
+  font-size: var(--px-text-md);
+  font-weight: 800;
+  color: var(--px-ink);
+}
+
+.px-sysmap-inspector-kind {
+  font-family: var(--px-font-display);
+  font-size: var(--px-text-xs);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--px-gold);
+}
+
+.px-sysmap-inspector-summary {
+  font-size: var(--px-text-sm);
+  font-weight: 600;
+  color: var(--px-ink-2);
+}
+
+.px-sysmap-inspector-detail {
+  margin: 0;
+  font-size: var(--px-text-sm);
+  color: var(--px-ink-3);
+  line-height: 1.45;
+}
+
+.px-sysmap-inspector-meta {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 6px 12px;
+  margin: 0;
+  padding-top: var(--px-space-2);
+  border-top: 2px solid var(--px-line);
+  font-size: var(--px-text-xs);
+}
+
+.px-sysmap-inspector-meta dt {
+  font-family: var(--px-font-display);
+  font-weight: 700;
+  color: var(--px-ink-3);
+}
+
+.px-sysmap-inspector-meta dd {
+  margin: 0;
+  color: var(--px-ink);
+  word-break: break-word;
+}
+
+.px-sysmap-node--companion-center {
+  min-width: 148px;
+  max-width: 176px;
+  padding: 12px 14px;
+  border-radius: 999px;
+  border-width: 2px;
+  background: radial-gradient(circle at 50% 40%, var(--px-bg-1) 0%, var(--px-glass-bg) 100%);
+  box-shadow: 0 10px 28px var(--px-shadow);
+}
+
+.px-sysmap-astrolabe-ring {
+  fill: none;
+  stroke: var(--px-line);
+  stroke-width: 1;
+  opacity: 0.42;
+}
+
+.px-sysmap-astrolabe-ring--inner {
+  stroke: var(--px-gold-fill);
+  opacity: 0.48;
+  stroke-dasharray: 4 5;
+}
+
+.px-sysmap-astrolabe-ring--outer {
+  stroke: var(--px-line-strong);
+  opacity: 0.25;
+}
+
+.px-sysmap-astrolabe-spoke {
+  stroke: var(--px-line);
+  stroke-width: 1;
+  stroke-dasharray: 3 7;
+  opacity: 0.28;
+}
+
+.px-sysmap-compass-star {
+  fill: var(--px-gold-fill);
+  opacity: 0.45;
+}
+
+.px-sysmap--companion {
+  display: block;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  position: relative;
+}
+
+.px-sysmap--companion .px-sysmap-main {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  border: 0;
+  box-shadow: none;
+  background: transparent;
+}
+
+.px-sysmap--companion .px-sysmap-viewport {
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  background:
+    radial-gradient(52% 58% at 38% 50%, var(--px-bg-1) 0%, transparent 72%);
+}
+
+.px-sysmap--companion .px-sysmap-stage {
+  left: calc(50% - 210px);
+}
+
+@media (max-width: 979px) {
+  .px-sysmap--companion .px-sysmap-stage {
+    left: 50%;
+  }
+}
+
+.px-sysmap--companion .px-sysmap-node:not(.px-sysmap-node--center) {
+  border-radius: 999px;
+  border-width: 1.5px;
+  padding: 7px 12px;
+  background: var(--px-glass-bg);
+  backdrop-filter: blur(10px) saturate(1.1);
+  -webkit-backdrop-filter: blur(10px) saturate(1.1);
+  box-shadow: 0 4px 14px var(--px-shadow);
+}
+
+.px-sysmap-floating-top-left {
+  position: absolute;
+  left: 16px;
+  top: 16px;
+  z-index: 7;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: min(320px, calc(100% - 32px));
+  pointer-events: none;
+}
+
+.px-sysmap-floating-top-left > * {
+  pointer-events: auto;
+}
+
+.px-sysmap-floating-banners {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.px-sysmap-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.px-sysmap-floating-banners .px-sysmap-banner {
+  border: 1.5px solid var(--px-line-strong);
+  border-radius: 8px;
+  background: var(--px-glass-bg);
+  backdrop-filter: blur(12px) saturate(1.1);
+  -webkit-backdrop-filter: blur(12px) saturate(1.1);
+  box-shadow: 0 6px 18px var(--px-shadow);
+}
+
+.px-sysmap-banner-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.px-sysmap-toolbar--floating {
+  position: absolute;
+  left: 16px;
+  bottom: 16px;
+  z-index: 6;
+  max-width: calc(100% - 32px);
+  border: 1.5px solid var(--px-line-strong);
+  border-radius: 10px;
+  background: var(--px-glass-bg);
+  backdrop-filter: blur(12px) saturate(1.1);
+  -webkit-backdrop-filter: blur(12px) saturate(1.1);
+  box-shadow: 0 6px 20px var(--px-shadow);
+}
+
+.px-sysmap-inspector--floating {
+  border-width: 1.5px;
+  border-radius: 10px;
+  backdrop-filter: blur(14px) saturate(1.15);
+  -webkit-backdrop-filter: blur(14px) saturate(1.15);
+  box-shadow: 0 10px 28px var(--px-shadow);
+}
+
+.px-sysmap-inspector-header-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.px-sysmap-ctrl--icon {
+  min-width: 26px;
+  min-height: 26px;
+  padding: 2px 6px;
+  font-size: 14px;
+  line-height: 1;
+}
+
+.px-sysmap-ctrl--primary {
+  border-color: var(--px-line-strong);
+  background-color: var(--px-gold-fill);
+  color: var(--px-btn-primary-ink);
+}
+
+.px-sysmap-inspector-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: var(--px-space-2);
+  border-top: 1px solid var(--px-line);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .px-sysmap-pulse {
+    animation: none;
+    stroke-dasharray: none;
+    opacity: 0.85;
+  }
+
+  .px-sysmap-node {
+    transition: none;
+  }
+}

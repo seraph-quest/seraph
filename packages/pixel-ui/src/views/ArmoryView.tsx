@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState, type FormEvent } from "react";
-import { DEFAULT_EDGE_STATUS, type SeraphHostBridge } from "../runtime/hostBridge";
+import { useCallback, useEffect, useRef, useState, type FormEvent, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { DEFAULT_EDGE_STATUS, type ChatSnapshot, type SeraphHostBridge } from "../runtime/hostBridge";
 import {
   BadgeTone,
   ButtonVariant,
@@ -33,10 +33,21 @@ import { PixelBadge, PixelButton, PixelFrame, PixelIcon } from "../components/pr
 import { DeviceMeshGrid } from "../components/DeviceMeshGrid";
 import { SkillDiffReviewer } from "../components/SkillDiffReviewer";
 import { SpecialistTeamPanel } from "../components/SpecialistTeamPanel";
+import { SystemMapCanvas } from "../components/SystemMapCanvas";
+
+export enum SystemSubTab {
+  Controls = "controls",
+  SystemMap = "system_map",
+}
 
 export interface ArmoryViewProps {
   bridge: SeraphHostBridge;
   currentTheme: ThemeMode;
+  snapshot?: ChatSnapshot;
+  pendingApprovalsCount?: number;
+  initialSubTab?: SystemSubTab;
+  requestedSubTab?: { tab: SystemSubTab; token: number } | null;
+  onRequestedSubTabConsumed?: (token: number) => void;
   onRunSetupWizard?: () => void;
   onScannedPairingInput?: (raw: string) => Promise<void> | void;
 }
@@ -248,9 +259,38 @@ function normalizeYamlPlugins(status: PluginsConfigStatus | null): NormalizedPlu
 export function ArmoryView({
   bridge,
   currentTheme,
+  snapshot,
+  pendingApprovalsCount,
+  initialSubTab,
+  requestedSubTab,
+  onRequestedSubTabConsumed,
   onRunSetupWizard,
   onScannedPairingInput,
 }: ArmoryViewProps) {
+  const [subTab, setSubTab] = useState<SystemSubTab>(
+    requestedSubTab?.tab ?? initialSubTab ?? SystemSubTab.Controls,
+  );
+  const lastRequestedTokenRef = useRef<number | null>(requestedSubTab?.token ?? null);
+  const controlsTabRef = useRef<HTMLButtonElement | null>(null);
+  const mapTabRef = useRef<HTMLButtonElement | null>(null);
+  useEffect(() => {
+    if (!requestedSubTab) return;
+    if (lastRequestedTokenRef.current === requestedSubTab.token) return;
+    lastRequestedTokenRef.current = requestedSubTab.token;
+    setSubTab(requestedSubTab.tab);
+    onRequestedSubTabConsumed?.(requestedSubTab.token);
+  }, [requestedSubTab, onRequestedSubTabConsumed]);
+  const handleSubTabKeyDown = (event: ReactKeyboardEvent<HTMLButtonElement>) => {
+    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+    event.preventDefault();
+    const nextTab = subTab === SystemSubTab.Controls ? SystemSubTab.SystemMap : SystemSubTab.Controls;
+    setSubTab(nextTab);
+    if (nextTab === SystemSubTab.Controls) {
+      controlsTabRef.current?.focus();
+    } else {
+      mapTabRef.current?.focus();
+    }
+  };
   const [servers, setServers] = useState<Record<string, McpServerStatus>>({});
   const [pluginsConfig, setPluginsConfig] = useState<PluginsConfigStatus | null>(null);
   const [hostSyncStatus, setHostSyncStatus] = useState<McpHostSyncStatus | null>(null);
@@ -975,6 +1015,58 @@ export function ArmoryView({
 
   return (
     <div className="px-panel-grid" data-testid="armory-view">
+      <div className="px-sysmap-subtabs" role="tablist" aria-label="System sections">
+        <button
+          ref={controlsTabRef}
+          id="system-tab-controls"
+          type="button"
+          role="tab"
+          data-testid="system-tab-controls"
+          aria-selected={subTab === SystemSubTab.Controls}
+          aria-controls="system-panel-controls"
+          tabIndex={subTab === SystemSubTab.Controls ? 0 : -1}
+          className="px-sysmap-subtab"
+          onClick={() => setSubTab(SystemSubTab.Controls)}
+          onKeyDown={handleSubTabKeyDown}
+        >
+          Devices &amp; Tools
+        </button>
+        <button
+          ref={mapTabRef}
+          id="system-tab-map"
+          type="button"
+          role="tab"
+          data-testid="system-tab-map"
+          aria-selected={subTab === SystemSubTab.SystemMap}
+          aria-controls="system-panel-map"
+          tabIndex={subTab === SystemSubTab.SystemMap ? 0 : -1}
+          className="px-sysmap-subtab"
+          onClick={() => setSubTab(SystemSubTab.SystemMap)}
+          onKeyDown={handleSubTabKeyDown}
+        >
+          System Map
+        </button>
+      </div>
+      {subTab === SystemSubTab.SystemMap ? (
+        <div
+          id="system-panel-map"
+          role="tabpanel"
+          aria-labelledby="system-tab-map"
+          style={{ display: "contents" }}
+        >
+          <SystemMapCanvas
+            bridge={bridge}
+            snapshot={snapshot}
+            pendingApprovalsCount={pendingApprovalsCount}
+          />
+        </div>
+      ) : (
+      <div
+        id="system-panel-controls"
+        role="tabpanel"
+        aria-labelledby="system-tab-controls"
+        style={{ display: "contents" }}
+      >
       <PixelFrame variant={FrameVariant.Gold} className="px-card">
         <div className="px-row-between">
           <h2 className="px-title">Armory · MCP & Plugins</h2>
@@ -1751,6 +1843,8 @@ export function ArmoryView({
         ) : null}
         <SpecialistTeamPanel bridge={bridge} />
       </div>
+      </div>
+      )}
     </div>
   );
 }

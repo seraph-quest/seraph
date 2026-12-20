@@ -126,25 +126,25 @@ export function AnimatedPixelSeraph({
       width={size}
       height={size}
       viewBox="0 0 64 64"
-      shapeRendering="crispEdges"
+      shapeRendering="geometricPrecision"
       role="img"
       aria-label={label}
       data-pixel-frame={activeFrameIndex}
       data-frame-count={frames.length}
       data-pixel-state={state}
       data-pixel-activity={isWalking ? activity : "stand"}
-      className={`px-sprite px-pixel-seraph px-pixel-seraph--${state} ${className}`.trim()}
+      className={`px-pixel-seraph px-pixel-seraph--${state} ${className}`.trim()}
       style={{ position: "relative", zIndex: 1, width: `${size}px`, height: `${size}px` }}
     >
-      {/* Multi-frame 16-bit SNES/GBA pixel-art living Seraph Guardian animation */}
+      {/* Multi-frame 2x Retina RGBA Seraph Guardian animation (128x128 -> 64x64 logical) */}
       <image
         href={spriteHref}
-        x="4"
-        y="4"
-        width="56"
-        height="56"
+        x="0"
+        y="0"
+        width="64"
+        height="64"
         preserveAspectRatio="xMidYMid meet"
-        style={{ imageRendering: "pixelated" }}
+        style={{ imageRendering: "auto" }}
       />
 
       {/* Trailing pixel stardust motes while walking left or right */}

@@ -35,6 +35,7 @@ from src.api.selected_context import router as selected_context_router
 from src.api.observer import router as observer_router
 from src.api.settings import router as settings_router
 from src.api.skills import router as skills_router
+from src.api.teams import router as teams_router
 from src.api.tools import router as tools_router
 from src.api.voice import router as voice_router, ws_router as voice_ws_router
 from src.api.telegram import router as telegram_router
@@ -83,6 +84,7 @@ api_router.include_router(model_fabric_settings_router, prefix="/api", tags=["se
 api_router.include_router(nodes_router, prefix="/api", tags=["nodes"])
 api_router.include_router(operator_router, prefix="/api", tags=["operator"])
 api_router.include_router(skills_router, prefix="/api", tags=["skills"])
+api_router.include_router(teams_router, prefix="/api", tags=["teams"])
 api_router.include_router(workflows_router, prefix="/api", tags=["workflows"])
 api_router.include_router(observer_router, prefix="/api", tags=["observer"])
 api_router.include_router(settings_router, prefix="/api", tags=["settings"])

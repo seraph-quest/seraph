@@ -60,5 +60,10 @@ export {
   WorkBoardTaskInspector,
   type WorkBoardTaskInspectorProps,
 } from "./components/WorkBoardTaskInspector";
+export {
+  SpecialistTeamPanel,
+  type SpecialistTeamPanelProps,
+  type SpecialistTeamRoster,
+} from "./components/SpecialistTeamPanel";
 export * from "./lib/voiceCatalog";
 export * from "./lib/humanErrors";

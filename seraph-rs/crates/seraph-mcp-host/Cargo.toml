@@ -4,6 +4,14 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[[bin]]
+name = "seraph-mcp-host"
+path = "src/main.rs"
+
+[[bin]]
+name = "seraph-mcp-serve"
+path = "src/bin/seraph-mcp-serve.rs"
+
 [dependencies]
 axum.workspace = true
 clap.workspace = true

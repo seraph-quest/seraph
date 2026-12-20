@@ -118,6 +118,38 @@ export function humanizeToolName(toolName: string): string {
   return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
 }
 
+const PROVIDER_POLICY_LABELS: Readonly<Record<string, string>> = {
+  own_server_only: "My Own Server",
+  near_ai_only: "Private Cloud (NEAR AI)",
+  near_tee_only: "Private Cloud (NEAR AI)",
+  disabled: "Not configured",
+};
+
+const MODEL_PROFILE_LABELS: Readonly<Record<string, string>> = {
+  "own_server.text": "Local / Tailscale text route",
+  "own_server.vision": "Local / Tailscale vision route",
+  "near_ai.text": "Private Cloud text route",
+  "near_ai.vision": "Private Cloud vision route",
+  "near_tee.text": "Private Cloud text route",
+  "near_tee.vision": "Private Cloud vision route",
+};
+
+export function humanizeProviderPolicy(policy: string | null | undefined): string {
+  const key = (policy ?? "").trim().toLowerCase();
+  if (!key) return "Not configured";
+  const exact = PROVIDER_POLICY_LABELS[key];
+  if (exact) return exact;
+  return key.replace(/_/g, " ").replace(/\b\w/g, (ch) => ch.toUpperCase());
+}
+
+export function humanizeModelProfile(profile: string | null | undefined): string {
+  const key = (profile ?? "").trim().toLowerCase();
+  if (!key) return "Default route";
+  const exact = MODEL_PROFILE_LABELS[key];
+  if (exact) return exact;
+  return key.replace(/[._-]+/g, " ").replace(/\b\w/g, (ch) => ch.toUpperCase());
+}
+
 export function humanizeReadinessReason(reason: string): string {
   const trimmed = reason.trim();
   if (!trimmed) {

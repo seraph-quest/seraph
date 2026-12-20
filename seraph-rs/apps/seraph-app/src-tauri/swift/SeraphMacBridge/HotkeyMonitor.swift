@@ -153,10 +153,10 @@ private let hotkeyEventHandler: EventHandlerUPP = { _, event, _ in
 public func seraph_mac_register_hotkey(
     _ specPtr: UnsafePointer<CChar>?,
     _ callback: SeraphHotkeyCallback?
-) -> Bool {
+) -> Int32 {
     let spec = specPtr.map { String(cString: $0) } ?? "Option+Space"
     guard let (keyCode, modifiers) = parseHotkey(spec) else {
-        return false
+        return Int32(paramErr)
     }
 
     return runOnMainSync {
@@ -180,7 +180,7 @@ public func seraph_mac_register_hotkey(
                 nil,
                 &handlerRef
             )
-            guard installStatus == noErr else { return false }
+            guard installStatus == noErr else { return Int32(installStatus) }
             HotkeyMonitorState.shared.eventHandlerRef = handlerRef
         }
 
@@ -196,14 +196,14 @@ public func seraph_mac_register_hotkey(
             0,
             &newRef
         )
-        guard regStatus == noErr else { return false }
+        guard regStatus == noErr else { return Int32(regStatus) }
 
         if let existing = HotkeyMonitorState.shared.hotKeyRef {
             UnregisterEventHotKey(existing)
         }
         HotkeyMonitorState.shared.hotKeyRef = newRef
         HotkeyMonitorState.shared.callback = callback
-        return true
+        return Int32(noErr)
     }
 }
 

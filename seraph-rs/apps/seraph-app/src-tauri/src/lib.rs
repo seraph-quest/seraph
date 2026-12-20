@@ -5,8 +5,6 @@ pub mod platform_macos;
 pub mod state;
 
 use std::sync::Arc;
-#[cfg(target_os = "macos")]
-use tauri::Manager;
 
 use crate::state::{
     AppState, barge_in_active_voice_turn, reconcile_edge_worker, shutdown_voice_ws,
@@ -73,24 +71,14 @@ pub fn run() {
         .on_window_event(|_window, _event| {
             #[cfg(target_os = "macos")]
             if _window.label() == "main" {
-                match _event {
-                    tauri::WindowEvent::CloseRequested { api, .. } => {
-                        api.prevent_close();
-                        platform_macos::hide_main_window(_window);
-                    }
-                    tauri::WindowEvent::Focused(true) => {
-                        platform_macos::hide_hud_if_visible(_window.app_handle());
-                    }
-                    _ => {}
+                if let tauri::WindowEvent::CloseRequested { api, .. } = _event {
+                    api.prevent_close();
+                    platform_macos::hide_main_window(_window);
                 }
             }
             #[cfg(all(not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
             if _window.label() == "main" {
-                if let tauri::WindowEvent::Focused(true) = _event {
-                    use tauri::Emitter;
-                    platform_linux::hide_hud(_window.app_handle());
-                    let _ = _window.app_handle().emit("seraph://hud-visibility", false);
-                }
+                let _ = _event;
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -100,6 +88,8 @@ pub fn run() {
             commands::desktop_login,
             commands::toggle_hud,
             commands::hide_hud,
+            commands::focus_hud_panel,
+            commands::set_theme,
             commands::set_hud_height,
             commands::expand_to_console,
             commands::start_voice_input,

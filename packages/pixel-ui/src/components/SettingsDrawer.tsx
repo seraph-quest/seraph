@@ -12,6 +12,11 @@ import {
   type VaultKeyItem,
 } from "../types";
 import { isMobilePairingActive, type SeraphHostBridge } from "../runtime/hostBridge";
+import {
+  humanizeModelProfile,
+  humanizeProviderPolicy,
+  humanizeReadinessReason,
+} from "../lib/humanErrors";
 import { PixelBadge, PixelButton, PixelFrame, PixelIcon, PixelTabs } from "./primitives";
 import { CheckupPanel } from "./CheckupPanel";
 import { ConnectorsTab } from "./ConnectorsTab";
@@ -605,10 +610,12 @@ export function SettingsDrawer({
               {modelStatus ? (
                 <div className="px-list-item">
                   <div><strong>{modelStatus.modelLabel}</strong></div>
-                  <div className="px-muted">Policy: {modelStatus.providerPolicy}</div>
-                  <div className="px-muted">Profile: {modelStatus.configuredProfile}</div>
+                  <div className="px-muted">Source: {humanizeProviderPolicy(modelStatus.providerPolicy)}</div>
+                  <div className="px-muted">Route: {humanizeModelProfile(modelStatus.configuredProfile)}</div>
                   {modelStatus.reasons.length > 0 ? (
-                    <div className="px-muted">Notes: {modelStatus.reasons.join(" · ")}</div>
+                    <div className="px-muted">
+                      Notes: {modelStatus.reasons.map(humanizeReadinessReason).join(" · ")}
+                    </div>
                   ) : null}
                 </div>
               ) : (
@@ -616,20 +623,20 @@ export function SettingsDrawer({
               )}
               <div className="px-editor-grid">
                 <PixelFrame className="px-editor-card">
-                  <strong>Private Cloud (NEAR AI · ADR-035)</strong>
+                  <strong>Private Cloud (NEAR AI)</strong>
                   <div className="px-muted">
-                    Select a TEE-hosted model from Seraph&apos;s approved per-slot allowlist. No silent fallback between providers, slots, or models.
+                    Uses an approved private-cloud model. Seraph never silently switches providers or models.
                   </div>
                 </PixelFrame>
                 <PixelFrame className="px-editor-card">
-                  <strong>My Own Server (ADR-040)</strong>
+                  <strong>My Own Server</strong>
                   <div className="px-muted">
-                    Configure a checked OpenAI-compatible endpoint pinned to loopback, private LAN, or Tailscale addresses with zero-cost receipts.
+                    Uses a verified OpenAI-compatible server on your computer, LAN, or Tailscale network with zero provider fees.
                   </div>
                 </PixelFrame>
               </div>
               <div className="px-muted">
-                This panel is read-only and makes zero inference calls. To edit slot credentials or endpoints, open Model Settings in the Seraph web cockpit.
+                Read-only summary (no model calls made). Model route credentials and endpoints are managed on your paired Seraph host.
               </div>
             </div>
           ) : activeTab === SettingsSection.General ? (

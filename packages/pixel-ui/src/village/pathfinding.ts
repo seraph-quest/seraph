@@ -17,7 +17,7 @@ const DIRS: ReadonlyArray<VillagePoint> = [
   { col: -1, row: 0 },
 ];
 
-const PIXELS_PER_STEP = 2; // 8 ticks per 16px tile at 125ms = brisk, charming 1s/tile GBA walk.
+const PIXELS_PER_STEP = 3; // 8 ticks per 24px tile at 125ms = brisk, charming 1s/tile GBA walk.
 const MIN_DWELL_TICKS = 24;
 const DWELL_SPAN_TICKS = 21; // 24..44 inclusive.
 
@@ -253,10 +253,14 @@ export function stepVillageAgent(
           : preferred === VillageLandmarkId.ArcaneLibrary
               || preferred === VillageLandmarkId.GuildBoard
               || preferred === VillageLandmarkId.ForgeArmory
+              || preferred === VillageLandmarkId.StarObservatory
             ? VillageFacing.Up
             : preferred === VillageLandmarkId.CampfireHearth
+                || preferred === VillageLandmarkId.MeadowOrchard
               ? VillageFacing.Left
-              : VillageFacing.Down;
+              : preferred === VillageLandmarkId.RiverDock
+                ? VillageFacing.Right
+                : VillageFacing.Down;
       return {
         tile,
         pxX,
@@ -277,11 +281,15 @@ export function stepVillageAgent(
     facing =
       targetLandmark === VillageLandmarkId.ArcaneLibrary ||
       targetLandmark === VillageLandmarkId.GuildBoard ||
-      targetLandmark === VillageLandmarkId.ForgeArmory
+      targetLandmark === VillageLandmarkId.ForgeArmory ||
+      targetLandmark === VillageLandmarkId.StarObservatory
         ? VillageFacing.Up
-        : targetLandmark === VillageLandmarkId.CampfireHearth
+        : targetLandmark === VillageLandmarkId.CampfireHearth ||
+            targetLandmark === VillageLandmarkId.MeadowOrchard
           ? VillageFacing.Left
-          : VillageFacing.Down;
+          : targetLandmark === VillageLandmarkId.RiverDock
+            ? VillageFacing.Right
+            : VillageFacing.Down;
   } else {
     const nextChoice = chooseNextIdleLandmark(targetLandmark, seed);
     seed = nextPrng(nextChoice.nextSeed);

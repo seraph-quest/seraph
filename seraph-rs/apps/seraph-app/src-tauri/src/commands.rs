@@ -333,20 +333,28 @@ pub async fn save_desktop_config(
     let hotkey_changed = validated.hotkey != current.hotkey;
     if hotkey_changed {
         #[cfg(target_os = "macos")]
-        let registered = crate::platform_macos::register_hotkey(&validated.hotkey);
+        let reg_res = crate::platform_macos::register_hotkey_result(&validated.hotkey);
         #[cfg(target_os = "ios")]
-        let registered = true;
+        let reg_res: Result<(), String> = Ok(());
         #[cfg(all(not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        let registered = crate::platform_linux::register_hotkey(&app, &validated.hotkey);
-        if !registered {
-            let msg = format!(
+        let reg_res = if crate::platform_linux::register_hotkey(&app, &validated.hotkey) {
+            Ok(())
+        } else {
+            Err(format!(
                 "Could not register talk shortcut '{}'. Another app may already be using it.",
                 validated.hotkey
-            );
+            ))
+        };
+        if let Err(msg) = reg_res {
             state.set_hotkey_status(false, Some(msg.clone()));
+            #[cfg(target_os = "macos")]
+            crate::platform_macos::update_status_bar_hotkey_status(&current.hotkey, Some(&msg));
+            let _ = app.emit("seraph://config-changed", ());
             return Err(msg);
         }
         state.set_hotkey_status(true, None);
+        #[cfg(target_os = "macos")]
+        crate::platform_macos::update_status_bar_hotkey_status(&validated.hotkey, None);
     }
 
     if let Err(err) = validated.save_to_path(&state.config_path()) {
@@ -354,6 +362,7 @@ pub async fn save_desktop_config(
             #[cfg(target_os = "macos")]
             {
                 let _ = crate::platform_macos::register_hotkey(&current.hotkey);
+                crate::platform_macos::update_status_bar_hotkey_status(&current.hotkey, None);
             }
             #[cfg(all(not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
             {
@@ -433,9 +442,29 @@ pub async fn desktop_login(
         };
         persist_operator_cookie(&state.config_dir, &origin, Some(&cookie));
         *state.operator_cookie.write().await = Some(cookie);
+        let mut setup_flag_changed = false;
+        {
+            let mut cfg_guard = state.config.write().await;
+            if !cfg_guard.setup_completed {
+                let mut next = cfg_guard.clone();
+                next.setup_completed = true;
+                match next.save_to_path(&state.config_path()) {
+                    Ok(()) => {
+                        *cfg_guard = next;
+                        setup_flag_changed = true;
+                    }
+                    Err(err) => {
+                        eprintln!("seraph: failed saving setup_completed after login: {err}");
+                    }
+                }
+            }
+        }
         bump_auth_generation(&state);
         reconnect_voice_ws(&state).await;
         let _ = app.emit("seraph://auth-changed", true);
+        if setup_flag_changed {
+            let _ = app.emit("seraph://config-changed", ());
+        }
         return Ok(true);
     }
     if resp.status().as_u16() == 401 || resp.status().as_u16() == 403 {
@@ -466,6 +495,49 @@ pub async fn toggle_hud(
         *state.last_hud_pop_ms.write().await = Some(ms);
     }
     Ok(ms)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThemePreference {
+    Light,
+    Dark,
+    System,
+}
+
+impl ThemePreference {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "light" => Ok(Self::Light),
+            "dark" => Ok(Self::Dark),
+            "system" => Ok(Self::System),
+            other => Err(format!("Unsupported theme preference: {other}")),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Light => "light",
+            Self::Dark => "dark",
+            Self::System => "system",
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn set_theme(app: AppHandle, theme: String) -> Result<(), String> {
+    let parsed = ThemePreference::parse(&theme)?;
+    let value = parsed.as_str();
+    #[cfg(target_os = "macos")]
+    crate::platform_macos::update_status_bar_theme(value);
+    let _ = app.emit("seraph://theme-changed", value);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn focus_hud_panel() -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    crate::platform_macos::focus_hud_panel();
+    Ok(())
 }
 
 #[tauri::command]
@@ -1745,5 +1817,14 @@ mod tests {
         assert!(validate_binary_proxy_method(Some("POST")).is_err());
         assert!(validate_binary_proxy_method(Some("DELETE")).is_err());
         assert!(validate_binary_proxy_method(Some("PUT")).is_err());
+    }
+
+    #[test]
+    fn theme_preference_parse_accepts_known_modes_only() {
+        assert_eq!(ThemePreference::parse("light").unwrap(), ThemePreference::Light);
+        assert_eq!(ThemePreference::parse(" DARK ").unwrap(), ThemePreference::Dark);
+        assert_eq!(ThemePreference::parse("System").unwrap(), ThemePreference::System);
+        assert!(ThemePreference::parse("rainbow").is_err());
+        assert!(ThemePreference::parse("").is_err());
     }
 }

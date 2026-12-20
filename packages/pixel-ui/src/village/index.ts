@@ -9,6 +9,23 @@ export {
   getLandmarkById,
 } from "./map";
 export {
+  VILLAGE_CAMERA_STORAGE_KEY,
+  computeMinZoom,
+  computeMaxZoom,
+  clampCamera,
+  defaultCameraForViewport,
+  fitWorldCamera,
+  computeCameraTransform,
+  screenToWorld,
+  zoomAboutPoint,
+  loadStoredCamera,
+  saveStoredCamera,
+  type VillageCameraState,
+  type CameraRect,
+  type CameraTransform,
+} from "./camera";
+export { getOrBuildTerrainCanvas } from "./terrainCache";
+export {
   nextPrng,
   findTilePath,
   findNearestWalkableTile,

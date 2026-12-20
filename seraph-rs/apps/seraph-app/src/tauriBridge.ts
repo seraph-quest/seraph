@@ -11,6 +11,7 @@ import {
   SttBackendMode,
   ThemeMode,
   VpnConnectivityState,
+  humanizeReadinessReason,
   type CapturePreview,
   type ChatSnapshot,
   type EdgeRuntimeStatus,
@@ -206,6 +207,8 @@ export function createTauriHostBridge(options?: CreateTauriHostBridgeOptions): {
   const trackLocalClientMsgId = (id: string) => {
     trackBoundedId(localClientMsgIds, id);
   };
+  let lastIdlessTranscript: { text: string; at: number; sessionId: string | null } | null = null;
+  const IDLESS_TRANSCRIPT_DEDUP_MS = 5000;
 
   const settleRunningTools = (
     messages: PixelMessage[],
@@ -548,7 +551,12 @@ export function createTauriHostBridge(options?: CreateTauriHostBridgeOptions): {
         runtimeStatus: {
           ready,
           label: managementOnly ? "Management Only" : ready ? "Seraph Ready" : "Setup Needed",
-          detail: eff?.model_label || eff?.model || eff?.inference_readiness?.reasons?.[0],
+          detail:
+            eff?.model_label
+            || eff?.model
+            || (eff?.inference_readiness?.reasons?.[0]
+              ? humanizeReadinessReason(eff.inference_readiness.reasons[0])
+              : undefined),
         },
       });
     } catch {
@@ -639,6 +647,20 @@ export function createTauriHostBridge(options?: CreateTauriHostBridgeOptions): {
           if (incomingSessionId === null && state.sessionId !== null && Boolean(clientMsgId)) {
             return;
           }
+          if (!clientMsgId) {
+            const now = Date.now();
+            if (
+              lastIdlessTranscript
+              && lastIdlessTranscript.text === text
+              && lastIdlessTranscript.sessionId === incomingSessionId
+              && now - lastIdlessTranscript.at < IDLESS_TRANSCRIPT_DEDUP_MS
+            ) {
+              updateState({ voiceError: null });
+              return;
+            }
+            lastIdlessTranscript = { text, at: now, sessionId: incomingSessionId };
+          }
+          streamingId = null;
           updateState({
             partialTranscript: "",
             busy: true,
@@ -873,6 +895,7 @@ export function createTauriHostBridge(options?: CreateTauriHostBridgeOptions): {
         appendOrUpdateDelta(ev.payload?.content ?? "", ev.payload?.session_id);
       }),
       listen<{ content: string; session_id?: string | null }>("seraph://voice-final", (ev) => {
+        lastIdlessTranscript = null;
         finalizeAnswer(ev.payload?.content ?? "", ev.payload?.session_id);
         const settled = settleRunningTools(state.messages, "done");
         if (settled !== state.messages) {
@@ -1100,6 +1123,7 @@ export function createTauriHostBridge(options?: CreateTauriHostBridgeOptions): {
         // Ignore storage write restrictions.
       }
       updateState({ theme });
+      void invoke("set_theme", { theme }).catch(() => {});
     },
     startVoiceInput: async () => {
       updateState({ voiceError: null, partialTranscript: "" });
@@ -1149,8 +1173,14 @@ export function createTauriHostBridge(options?: CreateTauriHostBridgeOptions): {
     expandToConsole: async (view?: RpgView) => {
       await invoke("expand_to_console", { view: view ?? null });
     },
+    toggleHud: async () => {
+      await invoke("toggle_hud");
+    },
     hideHud: async () => {
       await invoke("hide_hud");
+    },
+    focusHudPanel: async () => {
+      await invoke("focus_hud_panel");
     },
     setHudHeight: async (height: number) => {
       await invoke("set_hud_height", { height });

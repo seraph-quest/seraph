@@ -211,7 +211,7 @@ impl DesktopConfig {
     }
 
     pub fn needs_first_run_setup(&self, has_auth_session: bool) -> bool {
-        !self.setup_completed || !has_auth_session
+        !has_auth_session
     }
 }
 
@@ -466,11 +466,11 @@ mod tests {
     }
 
     #[test]
-    fn needs_first_run_setup_checks_flag_and_session() {
+    fn needs_first_run_setup_checks_session() {
         let mut cfg = DesktopConfig::default();
         assert!(!cfg.setup_completed);
         assert!(cfg.needs_first_run_setup(false));
-        assert!(cfg.needs_first_run_setup(true));
+        assert!(!cfg.needs_first_run_setup(true));
         cfg.setup_completed = true;
         assert!(cfg.needs_first_run_setup(false));
         assert!(!cfg.needs_first_run_setup(true));

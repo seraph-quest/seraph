@@ -536,4 +536,98 @@ describe("createTauriHostBridge", () => {
       dispose();
     }
   });
+
+  it("decodes safe binary responses via backend_proxy_binary and rejects SVG/HTML/invalid base64", async () => {
+    const { createTauriHostBridge } = await import("./tauriBridge");
+    const { bridge, dispose } = createTauriHostBridge();
+    try {
+      const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+      const pngB64 = btoa(String.fromCharCode(...pngBytes));
+
+      invokeMock.mockImplementationOnce(async (cmd: string, args: unknown) => {
+        expect(cmd).toBe("backend_proxy_binary");
+        expect(args).toEqual({
+          path: "/api/observer/screen-artifacts/obs-1/image",
+          method: "GET",
+          headers: { Accept: "image/png" },
+        });
+        return {
+          status: 200,
+          body_base64: pngB64,
+          contentType: "image/png",
+          contentDisposition: 'inline; filename="obs-1.png"',
+          byteLength: pngBytes.length,
+        };
+      });
+
+      const resp = await bridge.apiFetchBinary?.("/api/observer/screen-artifacts/obs-1/image", {
+        headers: { Accept: "image/png" },
+      });
+      expect(resp?.status).toBe(200);
+      expect(resp?.headers.get("Content-Type")).toBe("image/png");
+      expect(resp?.headers.get("Content-Disposition")).toBe('inline; filename="obs-1.png"');
+      expect(resp?.headers.get("X-Content-Type-Options")).toBe("nosniff");
+      const receivedBytes = new Uint8Array(await resp!.arrayBuffer());
+      expect(Array.from(receivedBytes)).toEqual(Array.from(pngBytes));
+
+      await expect(
+        bridge.apiFetchBinary?.("/api/documents/builds/b1/outputs/pdf", { method: "POST" }),
+      ).rejects.toThrow(/GET or HEAD/i);
+
+      invokeMock.mockImplementationOnce(async () => ({
+        status: 200,
+        body_base64: btoa("<svg onload=alert(1)></svg>"),
+        contentType: "image/svg+xml; charset=utf-8",
+        byteLength: 27,
+      }));
+      await expect(
+        bridge.apiFetchBinary?.("/api/observer/screen-artifacts/obs-2/image"),
+      ).rejects.toThrow(/Blocked unsafe binary content type/i);
+
+      invokeMock.mockImplementationOnce(async () => ({
+        status: 200,
+        body_base64: "!!!not-base64!!!",
+        contentType: "application/pdf",
+        byteLength: 16,
+      }));
+      await expect(
+        bridge.apiFetchBinary?.("/api/documents/builds/b1/outputs/pdf"),
+      ).rejects.toThrow();
+
+      // Non-allowlisted XML rejected by strict allowlist
+      invokeMock.mockImplementationOnce(async () => ({
+        status: 200,
+        body_base64: btoa("<xml/>"),
+        contentType: "text/xml",
+        byteLength: 6,
+      }));
+      await expect(
+        bridge.apiFetchBinary?.("/api/documents/builds/b1/outputs/pdf"),
+      ).rejects.toThrow(/Blocked unsafe binary content type/i);
+
+      // byteLength mismatch rejected
+      invokeMock.mockImplementationOnce(async () => ({
+        status: 200,
+        body_base64: pngB64,
+        contentType: "image/png",
+        byteLength: 999,
+      }));
+      await expect(
+        bridge.apiFetchBinary?.("/api/observer/screen-artifacts/obs-1/image"),
+      ).rejects.toThrow(/length mismatch/i);
+
+      // 304 Not Modified returns null-body Response without crashing
+      invokeMock.mockImplementationOnce(async () => ({
+        status: 304,
+        body_base64: "",
+        contentType: "",
+        byteLength: 0,
+      }));
+      const notMod = await bridge.apiFetchBinary?.("/api/observer/screen-artifacts/obs-1/image");
+      expect(notMod?.status).toBe(304);
+      expect(await notMod?.text()).toBe("");
+    } finally {
+      dispose();
+    }
+  });
 });

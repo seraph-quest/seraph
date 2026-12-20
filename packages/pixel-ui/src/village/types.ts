@@ -11,6 +11,35 @@ export enum VillageCanvasVariant {
   Compact = "compact",
 }
 
+export enum VillageZoomMode {
+  Wide = "wide",
+  Cozy = "cozy",
+}
+
+export interface VillageStreamRowAnchor {
+  xMin: number;
+  span: number;
+  y: number;
+  offset: number;
+}
+
+export interface VillageAmbientSeed {
+  x: number;
+  y: number;
+  dx: number;
+  dy: number;
+  phase: number;
+}
+
+export interface VillageFxAnchors {
+  fountain: { cx: number; cy: number };
+  campfire: { cx: number; cy: number };
+  forgeChimney: { x: number; y: number };
+  guildAlert: { x: number; y: number };
+  streamRows: ReadonlyArray<VillageStreamRowAnchor>;
+  ambientSeeds: ReadonlyArray<VillageAmbientSeed>;
+}
+
 export enum VillageActivityKind {
   None = "none",
   ToolForge = "tool_forge",

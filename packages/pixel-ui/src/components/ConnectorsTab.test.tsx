@@ -1,0 +1,329 @@
+// @vitest-environment jsdom
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  AudioOwnership,
+  CompanionState,
+  HostPlatform,
+  McpCardState,
+  ThemeMode,
+  type ChatSnapshot,
+  type SeraphHostBridge,
+} from "../index";
+import { ConnectorsTab } from "./ConnectorsTab";
+
+afterEach(cleanup);
+
+function makeBridge(overrides: Partial<SeraphHostBridge> = {}): SeraphHostBridge {
+  const snapshot: ChatSnapshot = {
+    messages: [],
+    sessions: [],
+    sessionId: "sess-1",
+    connected: true,
+    busy: false,
+    runtimeStatus: { ready: true, label: "Ready" },
+    theme: ThemeMode.Night,
+    speakEnabled: false,
+    voiceState: CompanionState.Idle,
+    voiceRms: 0,
+    partialTranscript: "",
+    voiceError: null,
+    ttsWarning: null,
+    hudVisible: false,
+    vpnStatus: null,
+  };
+  return {
+    platform: HostPlatform.TauriMacos,
+    audioOwnership: AudioOwnership.Native,
+    apiFetch: vi.fn(async () => new Response(JSON.stringify({}), { status: 200 })),
+    getSnapshot: () => snapshot,
+    subscribe: () => () => {},
+    sendMessage: vi.fn(async () => {}),
+    selectSession: vi.fn(async () => {}),
+    newSession: vi.fn(),
+    refreshRuntimeStatus: vi.fn(async () => {}),
+    setTheme: vi.fn(),
+    startVoiceInput: vi.fn(async () => {}),
+    stopVoiceInput: vi.fn(async () => {}),
+    bargeIn: vi.fn(async () => {}),
+    setSpeakEnabled: vi.fn(async () => {}),
+    ...overrides,
+  };
+}
+
+function jsonResp(data: unknown, status = 200): Response {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+describe("ConnectorsTab", () => {
+  it("loads all 7 connector surfaces, executes exact mutation payloads, and manages MCP cards", async () => {
+    const calls: Array<{ path: string; method: string; body?: string }> = [];
+    const apiFetch = vi.fn(async (path: string, init?: RequestInit) => {
+      const method = (init?.method ?? "GET").toUpperCase();
+      calls.push({ path, method, body: typeof init?.body === "string" ? init.body : undefined });
+
+      if (path === "/api/connectors" && method === "GET") {
+        return jsonResp({
+          connectors: [
+            {
+              connector_id: "gmail",
+              display_name: "Gmail",
+              enabled: true,
+              runtime: true,
+              available: true,
+              connections: [
+                {
+                  connection_id: "rc-1",
+                  connector_id: "gmail",
+                  state: "ready",
+                  revision: 4,
+                  account_label: "alice@example.com",
+                  grants: [{ grant_id: "rg-1", capability_id: "mail.read", state: "active", revision: 2 }],
+                },
+                {
+                  connection_id: "rc-revoked",
+                  connector_id: "gmail",
+                  state: "revoked",
+                  revision: 5,
+                  account_label: "old@example.com",
+                  grants: [],
+                },
+              ],
+            },
+          ],
+        });
+      }
+      if (path === "/api/connectors/mcp" && method === "GET") {
+        return jsonResp({
+          cards: [
+            {
+              server: "notes-mcp",
+              connector_id: "mcp_notes_mcp",
+              display_name: "Notes MCP",
+              state: McpCardState.OnNoTools,
+              enabled: true,
+              connected: true,
+              card_managed: true,
+              sends_always_ask: true,
+              packaged: false,
+              allowed_count: 0,
+              tools: [
+                { name: "read_note", kind: "send", allowed: false },
+                { name: "search_notes", kind: "send", allowed: false },
+              ],
+            },
+            {
+              server: "ext-mcp",
+              connector_id: "mcp_ext_mcp",
+              display_name: "Packaged MCP",
+              state: McpCardState.InstalledOff,
+              enabled: false,
+              connected: false,
+              card_managed: true,
+              sends_always_ask: true,
+              packaged: true,
+              package: "Built-in Pack",
+              allowed_count: 0,
+              tools: [{ name: "ext_tool", kind: "send", allowed: false }],
+            },
+          ],
+        });
+      }
+      if (path === "/api/capabilities/mail/connections" && method === "GET") {
+        return jsonResp({
+          connections: [{ connection_id: "m-1", service: "gmail_readonly", label: "Work Gmail", revision: 3, state: "active", scope_status: "verified" }],
+        });
+      }
+      if (path === "/api/capabilities/mail/read-consents" && method === "GET") {
+        return jsonResp({
+          consents: [
+            { consent_id: "mc-1", connection_id: "m-1", state: "active", source_read_allowed: true, model_egress_allowed: false, expires_at: "2099-01-01T00:00:00Z" },
+            { consent_id: "mc-expired", connection_id: "m-1", state: "active", source_read_allowed: true, model_egress_allowed: false, expires_at: "2020-01-01T00:00:00Z" },
+          ],
+        });
+      }
+      if (path === "/api/calendar/connections" && method === "GET") {
+        return jsonResp({
+          connections: [{ connection_id: "c-1", service: "calendar_readonly", label: "Main Cal", revision: 5, state: "active" }],
+        });
+      }
+      if (path === "/api/capabilities/github/activity" && method === "GET") {
+        return jsonResp({
+          source: { id: "gh-src-1", state: "active", revision: 2, identity_login: "alice" },
+        });
+      }
+      if (path === "/api/capabilities/forgejo/connection" && method === "GET") {
+        return jsonResp({ configured: true, connection_id: "f-1", revision: 7, state: "active", provider_login: "alice-fj", read_consent_active: true });
+      }
+      if (path === "/api/telegram/status" && method === "GET") {
+        return jsonResp({ configured: true, pairing_state: "active", transport_mode: "injected_recording" });
+      }
+      if (path === "/api/telegram/outbox" && method === "GET") {
+        return jsonResp({ outbox: [{ id: "ob-1", status: "queued" }] });
+      }
+      return jsonResp({ ok: true });
+    });
+
+    render(<ConnectorsTab bridge={makeBridge({ apiFetch })} />);
+
+    // Verify parallel load of all surfaces
+    await waitFor(() => expect(screen.getByText("Work Gmail")).toBeTruthy());
+    expect(screen.getByText("Main Cal")).toBeTruthy();
+    expect(screen.getByText("Login: alice")).toBeTruthy();
+    expect(screen.getByText(/alice-fj/)).toBeTruthy();
+    expect(screen.getByText(/Outbox items: 1/)).toBeTruthy();
+    expect(screen.getByText("alice@example.com")).toBeTruthy();
+    expect(screen.getByText("Notes MCP")).toBeTruthy();
+
+    // Packaged MCP card controls are read-only / disabled
+    const extCard = screen.getByTestId("mcp-card-ext-mcp");
+    expect(within(extCard).getByText("Packaged")).toBeTruthy();
+    expect((within(extCard).getByRole("button", { name: "Turn On" }) as HTMLButtonElement).disabled).toBe(true);
+    expect((within(extCard).getByRole("button", { name: "Check Again" }) as HTMLButtonElement).disabled).toBe(true);
+
+    // Gmail Verify + Disconnect payloads + expired consent ignored
+    const gmailCard = screen.getByTestId("connector-card-gmail");
+    expect(within(gmailCard).getByText(/Active consents: 1/)).toBeTruthy();
+    fireEvent.click(within(gmailCard).getByRole("button", { name: "Verify" }));
+    await waitFor(() => {
+      const call = calls.find((c) => c.path === "/api/capabilities/mail/connections/m-1/verify");
+      expect(call?.method).toBe("POST");
+      const parsed = JSON.parse(call!.body!);
+      expect(parsed.expected_revision).toBe(3);
+      expect(typeof parsed.request_uuid).toBe("string");
+    });
+
+    fireEvent.click(within(gmailCard).getByRole("button", { name: "Disconnect" }));
+    await waitFor(() => {
+      const call = calls.find((c) => c.path === "/api/capabilities/mail/connections/m-1" && c.method === "DELETE");
+      expect(call).toBeTruthy();
+      const parsed = JSON.parse(call!.body!);
+      expect(parsed.expected_revision).toBe(3);
+      expect(typeof parsed.idempotency_key).toBe("string");
+    });
+
+    // GitHub check & revoke
+    const ghCard = screen.getByTestId("connector-card-github");
+    fireEvent.click(within(ghCard).getByRole("button", { name: "Check gh login" }));
+    await waitFor(() => {
+      const call = calls.find((c) => c.path === "/api/capabilities/github/activity/gh/check");
+      expect(JSON.parse(call!.body!)).toEqual({ acknowledge_gh_login_check: true });
+    });
+
+    fireEvent.click(within(ghCard).getByRole("button", { name: "Revoke" }));
+    await waitFor(() => {
+      const call = calls.find((c) => c.path === "/api/capabilities/github/activity/revoke");
+      expect(JSON.parse(call!.body!)).toEqual({ expected_revision: 2 });
+    });
+
+    // Forgejo revoke
+    const fjCard = screen.getByTestId("connector-card-forgejo");
+    fireEvent.click(within(fjCard).getByRole("button", { name: "Revoke" }));
+    await waitFor(() => {
+      const call = calls.find((c) => c.path === "/api/capabilities/forgejo/connection/revoke");
+      expect(JSON.parse(call!.body!)).toEqual({ expected_revision: 7 });
+    });
+
+    // Telegram revoke (no body)
+    const tgCard = screen.getByTestId("connector-card-telegram");
+    fireEvent.click(within(tgCard).getByRole("button", { name: "Revoke" }));
+    await waitFor(() => {
+      const call = calls.find((c) => c.path === "/api/telegram/revoke");
+      expect(call?.method).toBe("POST");
+      expect(call?.body).toBeUndefined();
+    });
+
+    // Reviewed connector disconnect (enabled for ready, disabled for revoked) & grant revoke
+    const reviewedList = screen.getByTestId("reviewed-connectors-list");
+    const disconnectButtons = within(reviewedList).getAllByRole("button", { name: "Disconnect" }) as HTMLButtonElement[];
+    expect(disconnectButtons).toHaveLength(2);
+    expect(disconnectButtons[0].disabled).toBe(false);
+    expect(disconnectButtons[1].disabled).toBe(true);
+    fireEvent.click(disconnectButtons[0]);
+    await waitFor(() => {
+      const call = calls.find((c) => c.path === "/api/connectors/connections/rc-1/disconnect");
+      expect(JSON.parse(call!.body!)).toEqual({ expected_revision: 4 });
+    });
+    fireEvent.click(within(reviewedList).getByRole("button", { name: "Revoke Grant" }));
+    await waitFor(() => {
+      const call = calls.find((c) => c.path === "/api/connectors/grants/rg-1/revoke");
+      expect(JSON.parse(call!.body!)).toEqual({ expected_revision: 2 });
+    });
+
+    // MCP install card
+    fireEvent.change(screen.getByLabelText("MCP Server Name"), { target: { value: "docs-mcp" } });
+    fireEvent.change(screen.getByLabelText("MCP Server URL"), { target: { value: "http://127.0.0.1:9001/mcp" } });
+    fireEvent.click(screen.getByRole("button", { name: "Install Card" }));
+    await waitFor(() => {
+      const call = calls.find((c) => c.path === "/api/connectors/mcp" && c.method === "POST");
+      expect(JSON.parse(call!.body!)).toEqual({
+        name: "docs-mcp",
+        url: "http://127.0.0.1:9001/mcp",
+        description: "",
+      });
+    });
+
+    // MCP tool allowlist save
+    const notesCard = screen.getByTestId("mcp-card-notes-mcp");
+    const checkbox = within(notesCard).getByLabelText(/read_note/) as HTMLInputElement;
+    fireEvent.click(checkbox);
+    fireEvent.click(within(notesCard).getByRole("button", { name: "Save Allowed Tools" }));
+    await waitFor(() => {
+      const call = calls.find((c) => c.path === "/api/connectors/mcp/notes-mcp/tools");
+      expect(JSON.parse(call!.body!)).toEqual({ allowed: ["read_note"] });
+    });
+
+    // MCP check again
+    fireEvent.click(within(notesCard).getByRole("button", { name: "Check Again" }));
+    await waitFor(() => {
+      const call = calls.find((c) => c.path === "/api/connectors/mcp/notes-mcp/check-again");
+      expect(call?.method).toBe("POST");
+    });
+  });
+
+  it("isolates per-section failures using humanized errors without breaking healthy cards", async () => {
+    const apiFetch = vi.fn(async (path: string) => {
+      if (path === "/api/calendar/connections") {
+        return jsonResp({ detail: "connection refused" }, 503);
+      }
+      if (path === "/api/connectors") return jsonResp({ connectors: [] });
+      if (path === "/api/connectors/mcp") return jsonResp({ cards: [] });
+      if (path === "/api/capabilities/mail/connections") return jsonResp({ connections: [] });
+      if (path === "/api/capabilities/mail/read-consents") return jsonResp({ consents: [] });
+      if (path === "/api/capabilities/github/activity") return jsonResp({ source: { state: "stopped", revision: 0 } });
+      if (path === "/api/capabilities/forgejo/connection") return jsonResp({ configured: false, revision: 0, state: "configured" });
+      if (path === "/api/telegram/status") return jsonResp({ configured: false, pairing_state: "unpaired" });
+      if (path === "/api/telegram/outbox") return jsonResp({ outbox: [] });
+      return jsonResp({}, 404);
+    });
+
+    render(<ConnectorsTab bridge={makeBridge({ apiFetch })} />);
+
+    await waitFor(() => expect(screen.getByTestId("connector-card-calendar")).toBeTruthy());
+    const calCard = screen.getByTestId("connector-card-calendar");
+    await waitFor(() => expect(within(calCard).getByText(/Seraph server is starting up or unreachable/i)).toBeTruthy());
+    expect(screen.getByTestId("connector-card-telegram")).toBeTruthy();
+    expect(screen.getByText(/unpaired/i)).toBeTruthy();
+  });
+
+  it("makes zero API calls when mobile pairing is active", async () => {
+    const apiFetch = vi.fn(async () => jsonResp({}));
+    render(
+      <ConnectorsTab
+        bridge={makeBridge({
+          platform: HostPlatform.TauriIos,
+          apiFetch,
+          getMobilePairingStatus: async () => ({
+            configured: true,
+            origin: "https://host.ts.net",
+            pairing_id_prefix: "pair-",
+          }),
+        })}
+      />,
+    );
+    await waitFor(() => expect(apiFetch).not.toHaveBeenCalled());
+  });
+});

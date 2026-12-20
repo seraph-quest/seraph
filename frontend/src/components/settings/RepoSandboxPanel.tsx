@@ -15,6 +15,11 @@ interface RepoSandboxPosture {
   image_digest: string | null;
   limits_digest: string | null;
   host_access?: string;
+  isolation_variant?: string;
+  isolation_bwrap_sha256?: string;
+  isolation_probe_sha256?: string;
+  isolation_runtime_roots?: string;
+  isolation_unavailable_reason?: string | null;
   local_host_execution_required: boolean;
 }
 
@@ -27,6 +32,7 @@ interface RepoSandboxPreflight {
 
 export interface RepoSandboxPayload {
   node_runtime_path?: string;
+  require_isolation?: boolean;
   metadata_available: boolean;
   executor_kind: RepoSandboxExecutorKind;
   executor_profile: string;
@@ -86,6 +92,51 @@ const REPO_SANDBOX_PROFILE = "repo-python-pytest-v1";
 const LOCAL_PROFILES = new Set([REPO_SANDBOX_PROFILE, "repo-node24-npm-v1", "repo-python-pytest-publication-v1"]);
 const PREFLIGHT_STATUSES = new Set(["ready", "blocked", "unknown", "degraded", "not_selected"]);
 const LOCAL_HOST_ACCESS = "explicit_job_approval_required";
+const LOCAL_HOST_ACCESS_VALUES = new Set([LOCAL_HOST_ACCESS, "snapshot_bind_only"]);
+const NOT_ISOLATED_REASONS = new Set([
+  "bwrap_missing",
+  "prlimit_missing",
+  "userns_denied",
+  "probe_failed",
+  "probe_mismatch",
+  "runtime_root_unsafe",
+]);
+const ISOLATION_FIELD_KEYS = [
+  "isolation_variant",
+  "isolation_bwrap_sha256",
+  "isolation_probe_sha256",
+  "isolation_runtime_roots",
+  "isolation_unavailable_reason",
+] as const;
+
+function isSha256Hex(value: unknown): value is string {
+  return typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
+}
+
+function isRuntimeRootsString(value: unknown): value is string {
+  return (
+    typeof value === "string"
+    && value.length <= 2048
+    && !value.includes("\u0000")
+    && value.split(";").every((part) => !part || part.startsWith("/"))
+  );
+}
+
+function isVerifiedBwrapTuple(posture: {
+  isolation_variant?: string;
+  isolation_claim: string;
+  network_isolation: string;
+  resource_enforcement: string;
+  host_access?: string;
+}): boolean {
+  return (
+    posture.isolation_variant === "isolated"
+    && posture.isolation_claim === "bwrap_userns"
+    && posture.network_isolation === "netns_loopback_only_verified"
+    && posture.resource_enforcement === "rlimit_cpu_as_fsize_nproc_and_wall_timeout"
+    && posture.host_access === "snapshot_bind_only"
+  );
+}
 
 const POSTURE_VALUES: Record<RepoSandboxExecutorKind, {
   isolation: string[];
@@ -93,9 +144,9 @@ const POSTURE_VALUES: Record<RepoSandboxExecutorKind, {
   resources: string[];
 }> = {
   local: {
-    isolation: ["none"],
-    network: ["not_verified"],
-    resources: ["admission_and_wall_timeout_only"],
+    isolation: ["none", "bwrap_userns"],
+    network: ["not_verified", "netns_loopback_only_verified"],
+    resources: ["admission_and_wall_timeout_only", "rlimit_cpu_as_fsize_nproc_and_wall_timeout"],
   },
   docker_rootless: {
     isolation: ["rootless_container", "unverified"],
@@ -151,11 +202,71 @@ function normalizePosture(
   if (rawResources !== undefined && !POSTURE_VALUES[kind].resources.includes(rawResources as string)) return null;
   const hostAccess = value.host_access;
   if (hostAccess !== undefined && (typeof hostAccess !== "string" || hostAccess.length > 128 || hostAccess.includes("\u0000"))) return null;
-  if (hostAccess !== undefined && (kind !== "local" || hostAccess !== LOCAL_HOST_ACCESS)) return null;
+  if (hostAccess !== undefined && (kind !== "local" || !LOCAL_HOST_ACCESS_VALUES.has(hostAccess))) return null;
+  const isolationVariant = value.isolation_variant;
+  const presentIsolationKeys = ISOLATION_FIELD_KEYS.filter((k) => Object.prototype.hasOwnProperty.call(value, k));
+  const isolationBwrapSha = value.isolation_bwrap_sha256;
+  const isolationProbeSha = value.isolation_probe_sha256;
+  const isolationRuntimeRoots = value.isolation_runtime_roots;
+  const isolationUnavailableReason = value.isolation_unavailable_reason;
+
+  if (isolationVariant !== undefined) {
+    if (kind !== "local") return null;
+    if (isolationVariant === "isolated") {
+      const hasExactKeys =
+        presentIsolationKeys.length === 4
+        && Object.prototype.hasOwnProperty.call(value, "isolation_bwrap_sha256")
+        && Object.prototype.hasOwnProperty.call(value, "isolation_probe_sha256")
+        && Object.prototype.hasOwnProperty.call(value, "isolation_runtime_roots")
+        && !Object.prototype.hasOwnProperty.call(value, "isolation_unavailable_reason");
+      if (
+        !hasExactKeys
+        || !isSha256Hex(isolationBwrapSha)
+        || !isSha256Hex(isolationProbeSha)
+        || !isRuntimeRootsString(isolationRuntimeRoots)
+        || rawIsolation !== "bwrap_userns"
+        || rawNetwork !== "netns_loopback_only_verified"
+        || rawResources !== "rlimit_cpu_as_fsize_nproc_and_wall_timeout"
+        || hostAccess !== "snapshot_bind_only"
+      ) {
+        return null;
+      }
+    } else if (isolationVariant === "not_isolated") {
+      const hasExactKeys =
+        presentIsolationKeys.length === 2
+        && Object.prototype.hasOwnProperty.call(value, "isolation_unavailable_reason");
+      if (
+        !hasExactKeys
+        || typeof isolationUnavailableReason !== "string"
+        || !NOT_ISOLATED_REASONS.has(isolationUnavailableReason)
+        || (rawIsolation !== undefined && rawIsolation !== "none")
+        || (rawNetwork !== undefined && rawNetwork !== "not_verified")
+        || (rawResources !== undefined && rawResources !== "admission_and_wall_timeout_only")
+        || (hostAccess !== undefined && hostAccess !== LOCAL_HOST_ACCESS)
+      ) {
+        return null;
+      }
+    } else {
+      return null;
+    }
+  } else {
+    if (presentIsolationKeys.length > 0) return null;
+    if (
+      kind === "local"
+      && (
+        (rawIsolation !== undefined && rawIsolation !== "none")
+        || (rawNetwork !== undefined && rawNetwork !== "not_verified")
+        || (rawResources !== undefined && rawResources !== "admission_and_wall_timeout_only")
+        || (hostAccess !== undefined && hostAccess !== LOCAL_HOST_ACCESS)
+      )
+    ) {
+      return null;
+    }
+  }
   if (requireComplete && !Object.prototype.hasOwnProperty.call(value, "limits_digest")) return null;
   if (!isSafeDigest(value.limits_digest) || !isSafeDigest(limitsDigest)) return null;
   const localHost = value.local_host_execution_required;
-  const inferredLocalHost = localHost === undefined && hostAccess === LOCAL_HOST_ACCESS ? true : localHost;
+  const inferredLocalHost = localHost === undefined && typeof hostAccess === "string" && LOCAL_HOST_ACCESS_VALUES.has(hostAccess) ? true : localHost;
   if (localHost !== undefined && typeof localHost !== "boolean") return null;
   if (requireComplete && typeof inferredLocalHost !== "boolean") return null;
   const effectiveLocalHost: boolean = typeof inferredLocalHost === "boolean"
@@ -163,7 +274,7 @@ function normalizePosture(
     : kind === "local";
   if (kind === "local" && effectiveLocalHost === false) return null;
   if (kind !== "local" && effectiveLocalHost === true) return null;
-  if (hostAccess === LOCAL_HOST_ACCESS && effectiveLocalHost !== true) return null;
+  if (typeof hostAccess === "string" && LOCAL_HOST_ACCESS_VALUES.has(hostAccess) && effectiveLocalHost !== true) return null;
   return {
     kind,
     profile: boundedMetadataString(value.profile, profile),
@@ -173,6 +284,11 @@ function normalizePosture(
     image_digest: typeof imageDigest === "string" ? imageDigest : null,
     limits_digest: typeof value.limits_digest === "string" ? value.limits_digest : limitsDigest,
     ...(hostAccess === undefined ? {} : { host_access: hostAccess }),
+    ...(isolationVariant === undefined ? {} : { isolation_variant: isolationVariant as string }),
+    ...(typeof isolationBwrapSha === "string" ? { isolation_bwrap_sha256: isolationBwrapSha } : {}),
+    ...(typeof isolationProbeSha === "string" ? { isolation_probe_sha256: isolationProbeSha } : {}),
+    ...(typeof isolationRuntimeRoots === "string" ? { isolation_runtime_roots: isolationRuntimeRoots } : {}),
+    ...(isolationUnavailableReason === undefined ? {} : { isolation_unavailable_reason: isolationUnavailableReason as string | null }),
     local_host_execution_required: effectiveLocalHost ?? kind === "local",
   };
 }
@@ -264,9 +380,11 @@ function normalizeRepoSandboxPayload(payload: unknown): RepoSandboxPayload | nul
     if (payload.preparation_ready !== undefined && typeof payload.preparation_ready !== "boolean") return null;
     if (payload.execution_ready !== undefined && typeof payload.execution_ready !== "boolean") return null;
   }
+  if (payload.require_isolation !== undefined && typeof payload.require_isolation !== "boolean") return null;
   return {
     metadata_available: true,
     ...(typeof payload.node_runtime_path === "string" && payload.node_runtime_path.length <= 512 ? { node_runtime_path: payload.node_runtime_path } : {}),
+    ...(payload.require_isolation === undefined ? {} : { require_isolation: payload.require_isolation }),
     executor_kind: executorKind,
     executor_profile: typeof payload.executor_profile === "string" ? payload.executor_profile : expectedExecutorProfile,
     executor_posture: posture,
@@ -518,6 +636,7 @@ export function RepoSandboxPanel() {
           worker_image_digest: value.worker_image_digest,
           profile: value.profile,
           ...(value.node_runtime_path === undefined ? {} : { node_runtime_path: value.node_runtime_path }),
+          ...(value.executor_kind === "local" && value.require_isolation !== undefined ? { require_isolation: value.require_isolation } : {}),
         }),
       }, generation);
       if (generationRef.current === generation) {
@@ -545,15 +664,18 @@ export function RepoSandboxPanel() {
   const metadataAvailable = value.metadata_available;
   const selectedIsLocal = value.executor_kind === "local";
   const isLocal = metadataAvailable && selectedIsLocal;
+  const isBwrapIsolated = isLocal && isVerifiedBwrapTuple(value.executor_posture);
   const preflightReason = typeof value.preflight?.reason === "string" ? value.preflight.reason : "unavailable";
   const executorLabel = value.executor_kind === "local"
     ? "Trusted local staged runner"
     : value.executor_kind === "docker_rootless"
       ? "Docker rootless profile"
       : "Docker rootful profile";
-  const resourceCopy = isLocal
-    ? "Local execution reports admission and wall-time bounds only; CPU, memory, PID, network, and filesystem isolation are not verified."
-    : metadataAvailable ? `Resource posture: ${value.executor_posture.resource_enforcement}.` : "Effective resource posture is unknown until server metadata is refreshed.";
+  const resourceCopy = isBwrapIsolated
+    ? "Bubblewrap user namespace isolation with verified loopback-only network, rlimits (CPU/AS/fsize/nproc), and snapshot-only bind."
+    : isLocal
+      ? "Local execution reports admission and wall-time bounds only; CPU, memory, PID, network, and filesystem isolation are not verified."
+      : metadataAvailable ? `Resource posture: ${value.executor_posture.resource_enforcement}.` : "Effective resource posture is unknown until server metadata is refreshed.";
 
   const card = repoSandboxCard(saved, loading, readFailed, saveFailed);
 
@@ -614,6 +736,13 @@ export function RepoSandboxPanel() {
           }} />
           Enable this backend when its technical preflight is verified
         </label>
+        {selectedIsLocal && value.require_isolation !== undefined && <label className="flex items-center gap-2 text-[10px] text-retro-text">
+          <input type="checkbox" aria-label="Require bubblewrap OS isolation" checked={value.require_isolation} onChange={(event) => {
+            const require_isolation = event.currentTarget.checked;
+            setValue((current) => ({ ...current, require_isolation }));
+          }} />
+          Require bubblewrap OS isolation (block unisolated local runs)
+        </label>}
         {!selectedIsLocal && <label className="text-[10px] text-retro-text">Docker socket
           <input className="mt-1 w-full bg-transparent text-[10px] text-retro-text border-b border-retro-text/20 px-0.5 py-1 outline-none focus:border-retro-highlight" value={value.docker_socket} onChange={(event) => {
             const docker_socket = event.currentTarget.value;
@@ -650,8 +779,9 @@ export function RepoSandboxPanel() {
         <div className="mt-1">Technical preflight: {metadataAvailable && value.preflight?.ok ? "verified" : "blocked or unknown"} · {metadataAvailable ? preflightReason : "metadata unavailable"}</div>
         <div>Preparation: {metadataAvailable && value.preparation_ready ? "ready" : "blocked or unknown"} · execution: {metadataAvailable && value.execution_ready ? "ready" : metadataAvailable && isLocal && value.preparation_ready ? "awaiting exact per-job host approval" : "blocked or unknown"}</div>
         <div>Posture: isolation {metadataAvailable ? value.executor_posture.isolation_claim : "unknown"} · network {metadataAvailable ? value.executor_posture.network_isolation : "unknown"} · {resourceCopy}</div>
-        {isLocal && <div className="mt-1 text-amber-200">No isolation guarantee. Host-user filesystem and network access is visible at the job approval boundary.</div>}
-        <div>{isLocal ? "Limits are fixed and non-editable metadata; host CPU, memory, and PID enforcement is not claimed" : "Limits are fixed and non-editable"} · digest {digest(value.limits_digest)} · posture digest {digest(value.executor_posture_digest)}</div>
+        {isLocal && !isBwrapIsolated && <div className="mt-1 text-amber-200">No isolation guarantee. Host-user filesystem and network access is visible at the job approval boundary.</div>}
+        {isLocal && value.executor_posture.isolation_variant === "not_isolated" && value.executor_posture.isolation_unavailable_reason && <div className="mt-1 text-amber-200">Isolation unavailable: {value.executor_posture.isolation_unavailable_reason}.</div>}
+        <div>{isBwrapIsolated ? "Limits are fixed and non-editable; CPU, file size, and PID rlimits are enforced and RLIMIT_AS bounds virtual address space (not resident memory)" : isLocal ? "Limits are fixed and non-editable metadata; host CPU, memory, and PID enforcement is not claimed" : "Limits are fixed and non-editable"} · digest {digest(value.limits_digest)} · posture digest {digest(value.executor_posture_digest)}</div>
         {metadataAvailable && !isLocal && Object.keys(value.limits).length > 0 && <div className="mt-1">Configured ceilings: CPU {value.limits.max_cpu_seconds}s · memory {Math.round(value.limits.max_memory_bytes / (1024 * 1024))} MiB · processes {value.limits.max_pids} · wall {value.limits.max_wall_seconds}s</div>}
         {value.legacy_repo_change_preflight && <div className="mt-1 text-amber-200">Legacy engineering.repo-change.v1 remains strict rootless-only: {value.legacy_repo_change_preflight.ok ? "verified" : "blocked"}.</div>}
       </div>

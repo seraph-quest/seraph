@@ -118,7 +118,7 @@ def mcp(monkeypatch):
     read, send = _ReadTool(), _SendTool()
     _Client.made, _Client.tools = [], [read, send]
     events: list = []
-    monkeypatch.setattr(module, "MCPClient", _Client)
+    monkeypatch.setattr(module, "ManagedMCPClient", _Client)
     monkeypatch.setattr(module, "log_integration_event_sync",
                         lambda **event: events.append((event["name"], event["outcome"])))
     return SimpleNamespace(manager=manager, read=read, send=send, made=_Client.made, events=events)
@@ -229,11 +229,11 @@ async def test_a_server_that_does_not_answer_shows_down_and_check_again_reconnec
             _Client.made.append(params["url"])
             raise ConnectionRefusedError("connection refused")
     from src.tools import mcp_manager as module
-    monkeypatch.setattr(module, "MCPClient", _Down)
+    monkeypatch.setattr(module, "ManagedMCPClient", _Down)
     card = (await client.post("/api/connectors/mcp/tracker/turn-on", headers=ORIGIN)).json()["card"]
     assert (card["state"], card["connected"]) == ("server_down", False)
 
-    monkeypatch.setattr(module, "MCPClient", _Client)
+    monkeypatch.setattr(module, "ManagedMCPClient", _Client)
     card = (await client.post("/api/connectors/mcp/tracker/check-again", headers=ORIGIN)).json()["card"]
     assert card["state"] == "on_no_tools" and mcp.made == [URL, URL]
 

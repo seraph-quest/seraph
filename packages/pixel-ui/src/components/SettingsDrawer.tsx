@@ -14,6 +14,10 @@ import {
 import { isMobilePairingActive, type SeraphHostBridge } from "../runtime/hostBridge";
 import { PixelBadge, PixelButton, PixelFrame, PixelIcon, PixelTabs } from "./primitives";
 import { CheckupPanel } from "./CheckupPanel";
+import { ConnectorsTab } from "./ConnectorsTab";
+import { DedicatedBrowserProfileCard } from "./DedicatedBrowserProfileCard";
+import { DesktopControlLaneCard } from "./DesktopControlLaneCard";
+import { DeviceMeshGrid } from "./DeviceMeshGrid";
 
 export interface SettingsDrawerProps {
   bridge: SeraphHostBridge;
@@ -28,6 +32,7 @@ export interface SettingsDrawerProps {
 const DRAWER_TABS = [
   { id: SettingsSection.General, label: "General", icon: <PixelIcon name={PixelIconName.Settings} /> },
   { id: SettingsSection.Model, label: "Model", icon: <PixelIcon name={PixelIconName.Spark} /> },
+  { id: SettingsSection.Connectors, label: "Connectors", icon: <PixelIcon name={PixelIconName.Plug} /> },
   { id: SettingsSection.Checkup, label: "Checkup", icon: <PixelIcon name={PixelIconName.Check} /> },
   { id: SettingsSection.Security, label: "Security", icon: <PixelIcon name={PixelIconName.Shield} /> },
   { id: SettingsSection.Audit, label: "Audit", icon: <PixelIcon name={PixelIconName.Codex} /> },
@@ -40,13 +45,14 @@ export function normalizeSettingsDrawerTab(section?: SettingsSection | string): 
     case SettingsSection.Model:
     case "near-slots":
       return SettingsSection.Model;
+    case SettingsSection.Connectors:
+    case SettingsSection.Forgejo:
+    case SettingsSection.Integrations:
+      return SettingsSection.Connectors;
     case SettingsSection.Checkup:
     case "diagnostics":
       return SettingsSection.Checkup;
     case SettingsSection.Security:
-    case SettingsSection.Connectors:
-    case SettingsSection.Forgejo:
-    case SettingsSection.Integrations:
     case SettingsSection.Policies:
       return SettingsSection.Security;
     case SettingsSection.Audit:
@@ -94,7 +100,12 @@ export function SettingsDrawer({
   onOpenArmory,
 }: SettingsDrawerProps) {
   const activeTab = normalizeSettingsDrawerTab(section);
-  const [mobileLocked, setMobileLocked] = useState(false);
+  const [mobileLocked, setMobileLocked] = useState<boolean | null>(() =>
+    bridge.getMobilePairingStatus ? null : false,
+  );
+  useEffect(() => {
+    setMobileLocked(bridge.getMobilePairingStatus ? null : false);
+  }, [bridge]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
@@ -144,7 +155,7 @@ export function SettingsDrawer({
         if (paired) {
           return;
         }
-        if (tab === SettingsSection.Checkup) {
+        if (tab === SettingsSection.Checkup || tab === SettingsSection.Connectors) {
           return;
         }
         if (tab === SettingsSection.Model) {
@@ -364,6 +375,7 @@ export function SettingsDrawer({
   useEffect(() => {
     if (!open) {
       loadSeqRef.current += 1;
+      setMobileLocked(bridge.getMobilePairingStatus ? null : false);
       return;
     }
     setStatusMessage(null);
@@ -371,7 +383,7 @@ export function SettingsDrawer({
     return () => {
       loadSeqRef.current += 1;
     };
-  }, [open, activeTab, loadTab]);
+  }, [open, activeTab, loadTab, bridge]);
 
   useEffect(() => {
     if (!open) return;
@@ -534,7 +546,7 @@ export function SettingsDrawer({
             <div className="px-row-gap">
               <PixelButton
                 variant={ButtonVariant.Ghost}
-                disabled={mobileLocked || loading}
+                disabled={mobileLocked !== false || loading}
                 onClick={() => void loadTab(activeTab)}
               >
                 <PixelIcon name={PixelIconName.Refresh} />
@@ -562,12 +574,18 @@ export function SettingsDrawer({
             </PixelFrame>
           ) : null}
 
-          {mobileLocked ? (
+          {mobileLocked === null ? (
+            <div className="px-muted" data-testid="settings-checking-device">
+              Checking device access…
+            </div>
+          ) : mobileLocked === true ? (
             <PixelFrame className="px-editor-card" data-testid="settings-mobile-lockout">
               <div className="px-muted">
                 Admin settings, audit logs, grants, and device revocation are restricted to desktop/web while mobile pairing is active.
               </div>
             </PixelFrame>
+          ) : activeTab === SettingsSection.Connectors ? (
+            <ConnectorsTab bridge={bridge} />
           ) : activeTab === SettingsSection.Checkup ? (
             <CheckupPanel
               bridge={bridge}
@@ -773,6 +791,8 @@ export function SettingsDrawer({
                   ))}
                 </ul>
               )}
+              <DedicatedBrowserProfileCard bridge={bridge} mobileLocked={mobileLocked} />
+              <DesktopControlLaneCard bridge={bridge} />
             </>
           ) : activeTab === SettingsSection.Audit ? (
             <>
@@ -837,6 +857,7 @@ export function SettingsDrawer({
             </>
           ) : (
             <>
+              <DeviceMeshGrid bridge={bridge} mobileLocked={mobileLocked} />
               <div className="px-label">Paired Devices ({devices.length})</div>
               {devices.length === 0 ? (
                 <div className="px-muted">No paired devices found.</div>

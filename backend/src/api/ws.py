@@ -1706,12 +1706,15 @@ async def websocket_chat(websocket: WebSocket):
                                 "You can also rephrase or narrow your request.")
 
             except ApprovalRequired as exc:
+                resume_message = (
+                    active_cordis_turn.build_approval_resume_message(ws_msg.message, paused_tool=exc.tool_name)
+                    if active_cordis_turn is not None else ws_msg.message
+                )
                 await _cordis_blocked("approval_required")
                 await approval_repository.merge_details(
                     exc.approval_id,
-                    # #1096: a value the turn sealed is never stored in the resume text.
-                    {"resume_message": active_cordis_turn.sensitive.scrub_text(ws_msg.message)
-                     if active_cordis_turn is not None else ws_msg.message},
+                    # #1096 / #1561: scrub sealed values and list any already-completed tool calls.
+                    {"resume_message": resume_message},
                 )
                 try:
                     approval_row = await approval_repository.get(exc.approval_id)

@@ -354,4 +354,87 @@ describe("RepoSandboxPanel", () => {
     expect(screen.getByText("The repository sandbox request timed out or was cancelled.")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "refresh status" })).toBeEnabled();
   });
+
+  it("accepts verified bwrap_userns isolation posture and round-trips require_isolation", async () => {
+    const bwrapPayload = {
+      ...localPayload,
+      require_isolation: false,
+      executor_posture: {
+        kind: "local",
+        profile: "repo-python-pytest-v1",
+        isolation_claim: "bwrap_userns",
+        network_isolation: "netns_loopback_only_verified",
+        resource_enforcement: "rlimit_cpu_as_fsize_nproc_and_wall_timeout",
+        host_access: "snapshot_bind_only",
+        isolation_variant: "isolated",
+        isolation_bwrap_sha256: "d".repeat(64),
+        isolation_probe_sha256: "e".repeat(64),
+        isolation_runtime_roots: "/usr/bin;/lib",
+        limits_digest: "a".repeat(64),
+        local_host_execution_required: true,
+      },
+    };
+    const fetchMock = vi.mocked(fetch);
+    fetchMock
+      .mockResolvedValueOnce(response(bwrapPayload))
+      .mockResolvedValueOnce(response({ ...bwrapPayload, require_isolation: true }));
+
+    render(<RepoSandboxPanel />);
+    expect(await screen.findByText(/isolation bwrap_userns/)).toBeInTheDocument();
+    expect(screen.getByText(/netns_loopback_only_verified/)).toBeInTheDocument();
+    expect(screen.getByText(/snapshot-only bind/)).toBeInTheDocument();
+    expect(screen.getByText(/RLIMIT_AS bounds virtual address space/)).toBeInTheDocument();
+    expect(screen.queryByText(/malformed/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/No isolation guarantee/)).not.toBeInTheDocument();
+
+    const toggle = screen.getByRole("checkbox", { name: /Require bubblewrap OS isolation/i });
+    expect(toggle).not.toBeChecked();
+    fireEvent.click(toggle);
+    fireEvent.click(screen.getByRole("button", { name: "save selectors" }));
+
+    await waitFor(() => {
+      const saveCall = fetchMock.mock.calls.find(([, init]) => init?.method === "PUT");
+      expect(saveCall).toBeDefined();
+      expect(JSON.parse(saveCall?.[1]?.body as string)).toMatchObject({
+        executor_kind: "local",
+        require_isolation: true,
+      });
+    });
+  });
+
+  it("rejects contradictory partial bwrap_userns posture metadata", async () => {
+    vi.mocked(fetch).mockResolvedValueOnce(response({
+      ...localPayload,
+      executor_posture: {
+        kind: "local",
+        profile: "repo-python-pytest-v1",
+        isolation_claim: "bwrap_userns",
+        network_isolation: "not_verified",
+        resource_enforcement: "admission_and_wall_timeout_only",
+        host_access: "explicit_job_approval_required",
+        isolation_variant: "not_isolated",
+        isolation_unavailable_reason: "bwrap_missing",
+        limits_digest: "a".repeat(64),
+        local_host_execution_required: true,
+      },
+    }));
+    render(<RepoSandboxPanel />);
+    expect(await screen.findByText(/Effective status: unknown/)).toBeInTheDocument();
+    expect(screen.getByText(/Posture: isolation unknown · network unknown/)).toBeInTheDocument();
+  });
+
+  it("displays isolation_unavailable_reason when local runner is not_isolated", async () => {
+    vi.mocked(fetch).mockResolvedValueOnce(response({
+      ...localPayload,
+      require_isolation: true,
+      executor_posture: {
+        ...localPayload.executor_posture,
+        host_access: "explicit_job_approval_required",
+        isolation_variant: "not_isolated",
+        isolation_unavailable_reason: "bwrap_missing",
+      },
+    }));
+    render(<RepoSandboxPanel />);
+    expect(await screen.findByText(/Isolation unavailable: bwrap_missing\./)).toBeInTheDocument();
+  });
 });

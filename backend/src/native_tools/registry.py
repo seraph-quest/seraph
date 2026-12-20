@@ -332,7 +332,7 @@ TOOL_METADATA: dict[str, dict] = {
         "execution_boundaries": ["external_read"],
     },
     "propose_capability_evolution": {
-        "description": "Generate an eval-gated review candidate for a declarative skill, runbook, starter pack, or prompt pack",
+        "description": "Generate a review candidate for a declarative skill, runbook, starter pack, or prompt pack",
         "policy_modes": ["balanced", "full"],
         "execution_boundaries": ["workspace_write", "local_compute"],
     },
@@ -404,6 +404,86 @@ TOOL_METADATA: dict[str, dict] = {
     },
     "skill_read": {
         "description": "Load full SKILL.md instructions for an active skill on demand",
+        "policy_modes": ["safe", "balanced", "full"],
+        "execution_boundaries": ["local_compute"],
+    },
+    # P2 personal ops and memory tools
+    "memory_search": {
+        "description": "Search canonical memory (facts, episodes, and approved memories) using hybrid FTS5 retrieval",
+        "policy_modes": ["safe", "balanced", "full"],
+        "execution_boundaries": ["memory_read"],
+    },
+    "memory_propose_fact": {
+        "description": "Propose a sourced entity fact for operator review without writing canonical memory silently",
+        "policy_modes": ["balanced", "full"],
+        "execution_boundaries": ["memory_proposal"],
+    },
+    "mail_list_connections": {
+        "description": "List the operator's Gmail connections, label counts, and active read-consent status without contacting Gmail",
+        "policy_modes": ["safe", "balanced", "full"],
+        "execution_boundaries": ["connector_state_read"],
+    },
+    "mail_list_messages": {
+        "description": "List metadata for locally bound Gmail messages under active read consent without contacting Gmail",
+        "policy_modes": ["safe", "balanced", "full"],
+        "execution_boundaries": ["connector_state_read"],
+    },
+    "calendar_list_connections": {
+        "description": "List the operator's Google Calendar connections and active read-consent status without contacting Google",
+        "policy_modes": ["safe", "balanced", "full"],
+        "execution_boundaries": ["connector_state_read"],
+    },
+    "calendar_list_events": {
+        "description": "List metadata for locally bound Google Calendar events under active read consent without contacting Google",
+        "policy_modes": ["safe", "balanced", "full"],
+        "execution_boundaries": ["connector_state_read"],
+    },
+    "forgejo_connection_status": {
+        "description": "Inspect the operator's Forgejo connection and consent status without contacting Forgejo",
+        "policy_modes": ["safe", "balanced", "full"],
+        "execution_boundaries": ["connector_state_read"],
+    },
+    "telegram_status": {
+        "description": "Inspect Telegram pairing, consent, transport mode, and recent outbox states",
+        "policy_modes": ["safe", "balanced", "full"],
+        "execution_boundaries": ["connector_state_read"],
+    },
+    "telegram_queue_message": {
+        "description": "Queue an outbound Telegram message for the paired operator chat (always requires approval)",
+        "policy_modes": ["full"],
+        "approval_behavior": "always",
+        "execution_boundaries": ["external_send_queue"],
+    },
+    # P3 routines, source watches, and governed schedules read tools
+    "routine_list": {
+        "description": "List the operator's Guardian routines and current lifecycle states (read-only)",
+        "policy_modes": ["safe", "balanced", "full"],
+        "execution_boundaries": ["routine_state_read"],
+    },
+    "source_watch_list": {
+        "description": "List the operator's Guardian source watches and latest run status (read-only)",
+        "policy_modes": ["safe", "balanced", "full"],
+        "execution_boundaries": ["routine_state_read"],
+    },
+    "governed_schedule_list": {
+        "description": "List the operator's governed schedule bindings and latest occurrence status (read-only)",
+        "policy_modes": ["safe", "balanced", "full"],
+        "execution_boundaries": ["schedule_state_read"],
+    },
+    # P4 screen artifact and document build read tools
+    "screen_artifact_list": {
+        "description": "List recent preserved screen capture artifacts without leaking host paths",
+        "policy_modes": ["safe", "balanced", "full"],
+        "execution_boundaries": ["local_state_read"],
+    },
+    "document_build_list": {
+        "description": "List the signed-in operator's private document build records and states",
+        "policy_modes": ["safe", "balanced", "full"],
+        "execution_boundaries": ["owner_private_read"],
+    },
+    # P6 multi-device mesh tool
+    "device_mesh_list": {
+        "description": "List paired devices, liveness status, platform, and advertised MCP servers (read-only)",
         "policy_modes": ["safe", "balanced", "full"],
         "execution_boundaries": ["local_compute"],
     },

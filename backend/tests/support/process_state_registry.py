@@ -131,6 +131,7 @@ PROCESS_STATE: dict[str, Entry] = {
     "src.execution.seatbelt_supervisor:_sandbox": Entry("rebound", Shared(
         "#1129 the process's own libsandbox handle for sandbox_check (macOS), loaded once; holds no test input")),
     "src.agent.context_window:completion_with_fallback_sync": Entry("rebound", RESTORE),
+    "src.api.desktop_control:_service_holder": Entry("rebound", RESTORE),
     "src.api.extension_metadata:_pending": Entry("rebound", RESTORE),
     "src.auth.service:_auth_touch_retry_after": Entry("rebound", RESTORE),
     "src.execution.repo_supervisor:CANCELLED": Entry("rebound", RESTORE),
@@ -293,6 +294,10 @@ PROCESS_STATE: dict[str, Entry] = {
     "src.tools.todo_tool:todo": Entry("singleton", RESTORE),
     "src.vault.repository:vault_repository": Entry("singleton", RESTORE),
     "src.voice.client:voice_service_client": Entry("singleton", RESTORE),
+    "src.browser.dedicated_profile:dedicated_browser_profile_service": Entry(
+        "singleton",
+        Reset("src.browser.dedicated_profile:reset_dedicated_browser_profile_service"),
+    ),
     "src.work_board.dispatcher:_dispatcher": Entry("singleton", RESTORE),
     "src.work_board.historical_method:historical_method_service": Entry("singleton", RESTORE),
     "src.workflows.durable_state:workflow_state_repository": Entry("singleton", RESTORE),

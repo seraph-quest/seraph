@@ -51,6 +51,7 @@ export interface SeraphHostBridge {
   readonly audioOwnership: AudioOwnership;
 
   apiFetch: (path: string, init?: RequestInit) => Promise<Response>;
+  apiFetchBinary?: (path: string, init?: RequestInit) => Promise<Response>;
 
   getSnapshot: () => ChatSnapshot;
   subscribe: (listener: () => void) => () => void;
@@ -122,6 +123,51 @@ export async function isMobilePairingActive(bridge: SeraphHostBridge): Promise<b
   } catch {
     return bridge.platform !== HostPlatform.Web;
   }
+}
+
+export const ALLOWED_BINARY_MIME_TYPES: ReadonlySet<string> = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "image/gif",
+  "application/pdf",
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  "text/plain",
+  "text/csv",
+  "application/json",
+  "application/octet-stream",
+]);
+
+export const ALLOWED_BINARY_ERROR_MIME_TYPES: ReadonlySet<string> = new Set([
+  "",
+  "application/json",
+  "text/plain",
+]);
+
+function extractMimeEssence(raw: string | null): string {
+  if (!raw) return "";
+  return raw.split(";", 1)[0]?.trim().toLowerCase() ?? "";
+}
+
+export async function fetchBinaryViaBridge(
+  bridge: SeraphHostBridge,
+  path: string,
+  init?: RequestInit,
+): Promise<Response> {
+  const response = bridge.apiFetchBinary
+    ? await bridge.apiFetchBinary(path, init)
+    : await bridge.apiFetch(path, init);
+  const mime = extractMimeEssence(response.headers.get("Content-Type"));
+  if (response.ok) {
+    if (!ALLOWED_BINARY_MIME_TYPES.has(mime)) {
+      throw new Error(`Blocked unsafe binary content type: ${mime || "unknown"}`);
+    }
+  } else if (!ALLOWED_BINARY_ERROR_MIME_TYPES.has(mime)) {
+    throw new Error(`Blocked unsafe binary error content type: ${mime}`);
+  }
+  return response;
 }
 
 export const DEFAULT_EDGE_STATUS: EdgeRuntimeStatus = {

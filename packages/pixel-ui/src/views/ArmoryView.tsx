@@ -30,6 +30,8 @@ import {
 } from "../types";
 import { humanizeError, humanizeToolName } from "../lib/humanErrors";
 import { PixelBadge, PixelButton, PixelFrame, PixelIcon } from "../components/primitives";
+import { DeviceMeshGrid } from "../components/DeviceMeshGrid";
+import { SpecialistTeamPanel } from "../components/SpecialistTeamPanel";
 
 export interface ArmoryViewProps {
   bridge: SeraphHostBridge;
@@ -278,6 +280,10 @@ export function ArmoryView({
   const [vpnStatus, setVpnStatus] = useState<VpnConnectivityStatus | null>(null);
   const [reminderEnabled, setReminderEnabled] = useState(false);
   const [isMobilePaired, setIsMobilePaired] = useState(false);
+  const [pairingChecked, setPairingChecked] = useState(() => !bridge.getMobilePairingStatus);
+  useEffect(() => {
+    setPairingChecked(!bridge.getMobilePairingStatus);
+  }, [bridge]);
   const [starterPacks, setStarterPacks] = useState<StarterPackItem[]>([]);
   const [starterPackBusyName, setStarterPackBusyName] = useState<string | null>(null);
   const [starterPackMessage, setStarterPackMessage] = useState<string | null>(null);
@@ -304,10 +310,12 @@ export function ArmoryView({
         setPairingSummary(pairing);
         pairedNow = Boolean(pairing?.configured);
       } catch {
-        // Non-fatal pairing status read failure.
+        // Fail closed on non-web hosts when pairing status cannot be verified.
+        pairedNow = bridge.platform !== HostPlatform.Web;
       }
     }
     setIsMobilePaired(pairedNow);
+    setPairingChecked(true);
     if (bridge.refreshVpnConnectivity) {
       try {
         const vpn = await bridge.refreshVpnConnectivity();
@@ -1729,6 +1737,10 @@ export function ArmoryView({
             </ul>
           </PixelFrame>
         ) : null}
+        {pairingChecked && !isMobilePaired ? (
+          <DeviceMeshGrid bridge={bridge} mobileLocked={false} />
+        ) : null}
+        <SpecialistTeamPanel bridge={bridge} />
       </div>
     </div>
   );

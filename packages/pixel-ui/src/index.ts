@@ -24,9 +24,25 @@ export {
   type CheckupPanelProps,
 } from "./components/CheckupPanel";
 export {
+  DeviceMeshGrid,
+  type DeviceMeshGridProps,
+} from "./components/DeviceMeshGrid";
+export {
   SetupWizardModal,
   type SetupWizardModalProps,
 } from "./components/SetupWizardModal";
+export {
+  ArtifactsDeskTab,
+  type ArtifactsDeskTabProps,
+} from "./components/ArtifactsDeskTab";
+export {
+  TodayStrip,
+  type TodayStripProps,
+} from "./components/TodayStrip";
+export {
+  DedicatedBrowserProfileCard,
+  type DedicatedBrowserProfileCardProps,
+} from "./components/DedicatedBrowserProfileCard";
 export {
   encodeQrMatrix,
   encodePairingUrl,
@@ -35,5 +51,27 @@ export {
   type QrPairingPayload,
   type QrCodeSvgProps,
 } from "./lib/qrSvg";
+export {
+  WorkBoardNewTaskMenu,
+  type WorkBoardGoalOption,
+  type WorkBoardNewTaskMenuProps,
+} from "./components/WorkBoardNewTaskMenu";
+export {
+  WorkBoardTaskInspector,
+  type WorkBoardTaskInspectorProps,
+} from "./components/WorkBoardTaskInspector";
+export {
+  SpecialistTeamPanel,
+  type SpecialistTeamPanelProps,
+  type SpecialistTeamRoster,
+} from "./components/SpecialistTeamPanel";
+export {
+  DesktopControlLaneCard,
+  InputLaneState,
+  type DesktopControlLaneCardProps,
+  type DesktopControlStatusPayload,
+  type DesktopGrantScopeItem,
+  type DesktopLedgerEntryItem,
+} from "./components/DesktopControlLaneCard";
 export * from "./lib/voiceCatalog";
 export * from "./lib/humanErrors";

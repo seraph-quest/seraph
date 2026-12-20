@@ -5,9 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-#[cfg(target_os = "macos")]
 use base64::Engine;
-#[cfg(target_os = "macos")]
 use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::{Deserialize, Serialize};
 use seraph_core::config::{DesktopConfig, SttMode, VocabularyConfig};
@@ -72,12 +70,66 @@ fn now_epoch_secs() -> i64 {
         .as_secs() as i64
 }
 
+pub const MAX_PROXY_BINARY_BYTES: usize = 8 * 1024 * 1024;
+
 #[derive(Debug, Serialize)]
 pub struct ProxyResponsePayload {
     pub status: u16,
     pub body: String,
     #[serde(rename = "contentType")]
     pub content_type: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ProxyBinaryResponsePayload {
+    pub status: u16,
+    pub body_base64: String,
+    #[serde(rename = "contentType")]
+    pub content_type: Option<String>,
+    #[serde(rename = "contentDisposition")]
+    pub content_disposition: Option<String>,
+    #[serde(rename = "byteLength")]
+    pub byte_length: usize,
+}
+
+fn normalized_mime_essence(raw: &str) -> String {
+    raw.split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
+}
+
+pub fn is_allowed_binary_content_type(raw: &str) -> bool {
+    matches!(
+        normalized_mime_essence(raw).as_str(),
+        "image/png"
+            | "image/jpeg"
+            | "image/webp"
+            | "image/gif"
+            | "application/pdf"
+            | "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            | "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            | "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+            | "text/plain"
+            | "text/csv"
+            | "application/json"
+            | "application/octet-stream"
+    )
+}
+
+pub fn is_allowed_binary_error_content_type(raw: &str) -> bool {
+    let mime = normalized_mime_essence(raw);
+    mime.is_empty() || matches!(mime.as_str(), "application/json" | "text/plain")
+}
+
+pub fn validate_binary_proxy_method(raw: Option<&str>) -> Result<reqwest::Method, String> {
+    let normalized = raw.unwrap_or("GET").trim().to_ascii_uppercase();
+    match normalized.as_str() {
+        "GET" => Ok(reqwest::Method::GET),
+        "HEAD" => Ok(reqwest::Method::HEAD),
+        _ => Err("Binary proxy only permits GET or HEAD requests.".to_string()),
+    }
 }
 
 pub(crate) fn play_native_audio(wav: &[u8]) {
@@ -967,15 +1019,20 @@ pub async fn trigger_action_button_voice(app: AppHandle) -> Result<bool, String>
     }
 }
 
-#[tauri::command]
-pub async fn backend_proxy_request(
-    state: State<'_, Arc<AppState>>,
-    path: String,
-    method: String,
+struct PreparedProxyRequest {
+    origin: String,
+    normalized_path: String,
+    is_mobile_paired: bool,
+    request: reqwest::RequestBuilder,
+}
+
+async fn prepare_proxy_request(
+    state: &Arc<AppState>,
+    path: &str,
+    method: reqwest::Method,
     headers: Option<HashMap<String, String>>,
-    body: Option<String>,
-) -> Result<ProxyResponsePayload, String> {
-    let safe_path = validate_proxy_request_target(&path)?;
+) -> Result<PreparedProxyRequest, String> {
+    let safe_path = validate_proxy_request_target(path)?;
     let pairing = state.mobile_pairing.read().await.clone();
     if pairing.is_some() && !is_allowed_mobile_http_path(safe_path) {
         return Err("Request path is outside the allowed mobile Coach/Seraph routes".to_string());
@@ -1004,9 +1061,8 @@ pub async fn backend_proxy_request(
     if pairing.is_some() && !is_allowed_mobile_http_path(&normalized_path) {
         return Err("Request path is outside the allowed mobile Coach/Seraph routes".to_string());
     }
-    let req_method = reqwest::Method::from_bytes(method.as_bytes()).map_err(|e| e.to_string())?;
 
-    let mut req = state.http.request(req_method, parsed_url);
+    let mut req = state.http.request(method, parsed_url);
     if let Some(p) = pairing.as_ref() {
         req = req
             .header("authorization", format!("Bearer {}", p.credential))
@@ -1024,38 +1080,101 @@ pub async fn backend_proxy_request(
             }
         }
     }
+
+    Ok(PreparedProxyRequest {
+        origin,
+        normalized_path,
+        is_mobile_paired: pairing.is_some(),
+        request: req,
+    })
+}
+
+async fn apply_proxy_response_cookies(
+    state: &Arc<AppState>,
+    origin: &str,
+    normalized_path: &str,
+    is_mobile_paired: bool,
+    status: u16,
+    headers: &reqwest::header::HeaderMap,
+) {
+    if is_mobile_paired {
+        return;
+    }
+    let mut cookie_changed = false;
+    if status == 401 || normalized_path == "/api/auth/logout" {
+        let mut cookie_guard = state.operator_cookie.write().await;
+        cookie_changed = cookie_guard.take().is_some();
+        persist_operator_cookie(&state.config_dir, origin, None);
+    } else if normalized_path.starts_with("/api/auth/") {
+        let mut cookie_guard = state.operator_cookie.write().await;
+        match extract_cookie_update(headers, cookie_guard.as_deref()) {
+            CookieUpdate::Set(cookie) => {
+                persist_operator_cookie(&state.config_dir, origin, Some(&cookie));
+                *cookie_guard = Some(cookie);
+                cookie_changed = true;
+            }
+            CookieUpdate::Clear => {
+                cookie_changed = cookie_guard.take().is_some();
+                persist_operator_cookie(&state.config_dir, origin, None);
+            }
+            CookieUpdate::Unchanged => {}
+        }
+    }
+    if cookie_changed {
+        bump_auth_generation(state);
+        reconnect_voice_ws(state).await;
+    }
+}
+
+async fn read_response_bytes_bounded(
+    resp: &mut reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    if let Some(content_len) = resp.content_length() {
+        if content_len > max_bytes as u64 {
+            return Err(format!("Binary proxy response exceeds {max_bytes} byte limit."));
+        }
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        if bytes.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!("Binary proxy response exceeds {max_bytes} byte limit."));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
+#[tauri::command]
+pub async fn backend_proxy_request(
+    state: State<'_, Arc<AppState>>,
+    path: String,
+    method: String,
+    headers: Option<HashMap<String, String>>,
+    body: Option<String>,
+) -> Result<ProxyResponsePayload, String> {
+    let req_method = reqwest::Method::from_bytes(method.as_bytes()).map_err(|e| e.to_string())?;
+    let PreparedProxyRequest {
+        origin,
+        normalized_path,
+        is_mobile_paired,
+        mut request,
+    } = prepare_proxy_request(state.inner(), &path, req_method, headers).await?;
     if let Some(raw_body) = body {
-        req = req.body(raw_body);
+        request = request.body(raw_body);
     }
 
-    let resp = req.send().await.map_err(|e| e.to_string())?;
+    let resp = request.send().await.map_err(|e| e.to_string())?;
     let status = resp.status().as_u16();
-    if pairing.is_none() {
-        let mut cookie_changed = false;
-        if status == 401 || normalized_path == "/api/auth/logout" {
-            let mut cookie_guard = state.operator_cookie.write().await;
-            cookie_changed = cookie_guard.take().is_some();
-            persist_operator_cookie(&state.config_dir, &origin, None);
-        } else if normalized_path.starts_with("/api/auth/") {
-            let mut cookie_guard = state.operator_cookie.write().await;
-            match extract_cookie_update(resp.headers(), cookie_guard.as_deref()) {
-                CookieUpdate::Set(cookie) => {
-                    persist_operator_cookie(&state.config_dir, &origin, Some(&cookie));
-                    *cookie_guard = Some(cookie);
-                    cookie_changed = true;
-                }
-                CookieUpdate::Clear => {
-                    cookie_changed = cookie_guard.take().is_some();
-                    persist_operator_cookie(&state.config_dir, &origin, None);
-                }
-                CookieUpdate::Unchanged => {}
-            }
-        }
-        if cookie_changed {
-            bump_auth_generation(&state);
-            reconnect_voice_ws(&state).await;
-        }
-    }
+    apply_proxy_response_cookies(
+        state.inner(),
+        &origin,
+        &normalized_path,
+        is_mobile_paired,
+        status,
+        resp.headers(),
+    )
+    .await;
 
     let content_type = resp
         .headers()
@@ -1067,6 +1186,73 @@ pub async fn backend_proxy_request(
         status,
         body: text,
         content_type,
+    })
+}
+
+#[tauri::command]
+pub async fn backend_proxy_binary(
+    state: State<'_, Arc<AppState>>,
+    path: String,
+    method: Option<String>,
+    headers: Option<HashMap<String, String>>,
+) -> Result<ProxyBinaryResponsePayload, String> {
+    let req_method = validate_binary_proxy_method(method.as_deref())?;
+    let is_head = req_method == reqwest::Method::HEAD;
+    let PreparedProxyRequest {
+        origin,
+        normalized_path,
+        is_mobile_paired,
+        request,
+    } = prepare_proxy_request(state.inner(), &path, req_method, headers).await?;
+
+    let mut resp = request.send().await.map_err(|e| e.to_string())?;
+    let status = resp.status().as_u16();
+    let is_success = resp.status().is_success();
+    apply_proxy_response_cookies(
+        state.inner(),
+        &origin,
+        &normalized_path,
+        is_mobile_paired,
+        status,
+        resp.headers(),
+    )
+    .await;
+
+    let content_type = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let content_disposition = resp
+        .headers()
+        .get(reqwest::header::CONTENT_DISPOSITION)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+
+    if is_success {
+        let raw_ct = content_type.as_deref().unwrap_or("");
+        if !is_allowed_binary_content_type(raw_ct) {
+            return Err(format!("Blocked unsupported binary content type: {raw_ct}"));
+        }
+    } else {
+        let raw_ct = content_type.as_deref().unwrap_or("");
+        if !is_allowed_binary_error_content_type(raw_ct) {
+            return Err(format!("Blocked unsupported binary error content type: {raw_ct}"));
+        }
+    }
+
+    let bytes = if is_head {
+        Vec::new()
+    } else {
+        read_response_bytes_bounded(&mut resp, MAX_PROXY_BINARY_BYTES).await?
+    };
+    let byte_length = bytes.len();
+    Ok(ProxyBinaryResponsePayload {
+        status,
+        body_base64: BASE64.encode(&bytes),
+        content_type,
+        content_disposition,
+        byte_length,
     })
 }
 
@@ -1514,5 +1700,50 @@ mod tests {
             extract_cookie_update(&empty_val, Some("sid=abc; other=1")),
             CookieUpdate::Set("other=1".to_string())
         );
+    }
+
+    #[test]
+    fn binary_proxy_mime_allowlist_blocks_active_content() {
+        assert!(is_allowed_binary_content_type("image/png"));
+        assert!(is_allowed_binary_content_type("image/png; charset=binary"));
+        assert!(is_allowed_binary_content_type("IMAGE/JPEG"));
+        assert!(is_allowed_binary_content_type("image/webp"));
+        assert!(is_allowed_binary_content_type("image/gif"));
+        assert!(is_allowed_binary_content_type("application/pdf"));
+        assert!(is_allowed_binary_content_type(
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        ));
+        assert!(is_allowed_binary_content_type("application/json; charset=utf-8"));
+        assert!(is_allowed_binary_content_type("text/plain"));
+        assert!(is_allowed_binary_content_type("text/csv"));
+        assert!(is_allowed_binary_content_type("application/octet-stream"));
+
+        assert!(!is_allowed_binary_content_type(""));
+        assert!(!is_allowed_binary_content_type("image/svg+xml"));
+        assert!(!is_allowed_binary_content_type("image/svg+xml; charset=utf-8"));
+        assert!(!is_allowed_binary_content_type("text/html"));
+        assert!(!is_allowed_binary_content_type("text/html; charset=utf-8"));
+        assert!(!is_allowed_binary_content_type("application/xhtml+xml"));
+        assert!(!is_allowed_binary_content_type("application/javascript"));
+        assert!(!is_allowed_binary_content_type("text/javascript"));
+    }
+
+    #[test]
+    fn binary_proxy_error_mime_blocks_html_and_svg() {
+        assert!(is_allowed_binary_error_content_type(""));
+        assert!(is_allowed_binary_error_content_type("application/json; charset=utf-8"));
+        assert!(is_allowed_binary_error_content_type("text/plain"));
+        assert!(!is_allowed_binary_error_content_type("image/svg+xml"));
+        assert!(!is_allowed_binary_error_content_type("text/html"));
+    }
+
+    #[test]
+    fn binary_proxy_method_validation_allows_only_get_and_head() {
+        assert_eq!(validate_binary_proxy_method(None).unwrap(), reqwest::Method::GET);
+        assert_eq!(validate_binary_proxy_method(Some("get")).unwrap(), reqwest::Method::GET);
+        assert_eq!(validate_binary_proxy_method(Some("HEAD")).unwrap(), reqwest::Method::HEAD);
+        assert!(validate_binary_proxy_method(Some("POST")).is_err());
+        assert!(validate_binary_proxy_method(Some("DELETE")).is_err());
+        assert!(validate_binary_proxy_method(Some("PUT")).is_err());
     }
 }

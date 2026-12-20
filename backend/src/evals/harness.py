@@ -25483,10 +25483,10 @@ async def _eval_mcp_test_api_audit() -> dict[str, Any]:
 
         auth_required = await test_mcp_server("gh", test_request)
 
-        with patch("smolagents.MCPClient", return_value=mock_client):
+        with patch("src.api.mcp.ManagedMCPClient", return_value=mock_client):
             success = await test_mcp_server("gh", test_request)
 
-        with patch("smolagents.MCPClient", side_effect=ConnectionError("refused")):
+        with patch("src.api.mcp.ManagedMCPClient", side_effect=ConnectionError("refused")):
             try:
                 await test_mcp_server("gh", test_request)
             except HTTPException as exc:

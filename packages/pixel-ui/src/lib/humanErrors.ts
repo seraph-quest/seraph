@@ -212,6 +212,54 @@ export function humanizeError(raw: string, statusCode?: number): HumanizedError 
     };
   }
 
+  if (/browser_profile_revoked/i.test(text)) {
+    return {
+      kind: HumanErrorKind.Forbidden,
+      title: "Browser Profile Revoked",
+      summary: "This dedicated browser profile was revoked and cannot be reused.",
+      action: HumanErrorAction.None,
+      actionLabel: null,
+      raw: text,
+      retryable: false,
+    };
+  }
+
+  if (/browser_profile_kill_switch_active/i.test(text)) {
+    return {
+      kind: HumanErrorKind.Forbidden,
+      title: "Browser Kill Switch Active",
+      summary: "The dedicated browser kill switch is active. Reset it before opening a new session.",
+      action: HumanErrorAction.None,
+      actionLabel: null,
+      raw: text,
+      retryable: false,
+    };
+  }
+
+  if (/browser_profile_session_active/i.test(text)) {
+    return {
+      kind: HumanErrorKind.Conflict,
+      title: "Browser Session Active",
+      summary: "A dedicated browser session is currently open. Close it before changing settings.",
+      action: HumanErrorAction.None,
+      actionLabel: null,
+      raw: text,
+      retryable: false,
+    };
+  }
+
+  if (/browser_profile_session_unclosed/i.test(text)) {
+    return {
+      kind: HumanErrorKind.Conflict,
+      title: "Previous Session Unclosed",
+      summary: "The previous dedicated browser session failed to close cleanly. Close it before continuing.",
+      action: HumanErrorAction.None,
+      actionLabel: null,
+      raw: text,
+      retryable: false,
+    };
+  }
+
   if (statusCode === 409 || /\b409\b|revision conflict|changed elsewhere/i.test(text)) {
     return {
       kind: HumanErrorKind.Conflict,

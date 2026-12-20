@@ -207,6 +207,70 @@ describe("Slice 7 control plane", () => {
     expect(onClose).toHaveBeenCalled();
   });
 
+  it("SettingsDrawer opens the real Connectors tab and locks it on mobile pairing", async () => {
+    const apiFetch = vi.fn(async (path: string) => {
+      if (path === "/api/connectors") return jsonResp({ connectors: [] });
+      if (path === "/api/connectors/mcp") return jsonResp({ cards: [] });
+      if (path === "/api/capabilities/mail/connections") return jsonResp({ connections: [] });
+      if (path === "/api/capabilities/mail/read-consents") return jsonResp({ consents: [] });
+      if (path === "/api/calendar/connections") return jsonResp({ connections: [] });
+      if (path === "/api/capabilities/github/activity") return jsonResp({ source: { state: "stopped", revision: 0 } });
+      if (path === "/api/capabilities/forgejo/connection") return jsonResp({ configured: false, revision: 0, state: "configured" });
+      if (path === "/api/telegram/status") return jsonResp({ configured: false, pairing_state: "unpaired" });
+      if (path === "/api/telegram/outbox") return jsonResp({ outbox: [] });
+      return jsonResp({}, 404);
+    });
+    let currentSection = SettingsSection.General;
+    const bridge = makeBridge({ apiFetch });
+    const { rerender } = render(
+      <SettingsDrawer
+        bridge={bridge}
+        open
+        section={currentSection}
+        onSectionChange={(next) => {
+          currentSection = next;
+          rerender(
+            <SettingsDrawer
+              bridge={bridge}
+              open
+              section={currentSection}
+              onSectionChange={() => {}}
+              onClose={() => {}}
+            />,
+          );
+        }}
+        onClose={() => {}}
+      />,
+    );
+    fireEvent.click(screen.getByRole("tab", { name: "Connectors" }));
+    await waitFor(() => expect(screen.getByTestId("connectors-tab")).toBeTruthy());
+
+    // Fresh mount directly on SettingsSection.Connectors with mobile pairing makes zero calls and never mounts ConnectorsTab
+    cleanup();
+    const lockedFetch = vi.fn(async () => jsonResp({}));
+    render(
+      <SettingsDrawer
+        bridge={makeBridge({
+          platform: HostPlatform.TauriIos,
+          apiFetch: lockedFetch,
+          getMobilePairingStatus: async () => ({
+            configured: true,
+            origin: "https://host.ts.net",
+            pairing_id_prefix: "pair-",
+          }),
+        })}
+        open
+        section={SettingsSection.Connectors}
+        onSectionChange={() => {}}
+        onClose={() => {}}
+      />,
+    );
+    expect(screen.queryByTestId("connectors-tab")).toBeNull();
+    await waitFor(() => expect(screen.getByTestId("settings-mobile-lockout")).toBeTruthy());
+    expect(screen.queryByTestId("connectors-tab")).toBeNull();
+    expect(lockedFetch).not.toHaveBeenCalled();
+  });
+
   it("SettingsDrawer makes zero admin calls when mobile pairing is active", async () => {
     const apiFetch = vi.fn(async () => jsonResp({}));
     const bridge = makeBridge({

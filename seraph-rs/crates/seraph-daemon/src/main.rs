@@ -137,6 +137,7 @@ async fn run_loop(
     let mut last_window = String::new();
     let mut last_capture: Option<Instant> = None;
     let mut last_settings_refresh: Option<Instant> = None;
+    let mut last_heartbeat: Option<Instant> = None;
     let mut extra_blocklist = BTreeSet::new();
     let mut server_screen_enabled = false;
 
@@ -178,6 +179,16 @@ async fn run_loop(
                     last_settings_refresh = Some(Instant::now());
                 }
             }
+        }
+
+        let heartbeat_due = last_heartbeat
+            .map(|t| t.elapsed() >= Duration::from_secs(60))
+            .unwrap_or(true);
+        if heartbeat_due && client.is_paired() {
+            if let Err(e) = client.post_heartbeat(&[]).await {
+                warn!("edge heartbeat failed: {e}");
+            }
+            last_heartbeat = Some(Instant::now());
         }
 
         let win = platform.active_window();

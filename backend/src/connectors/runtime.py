@@ -45,7 +45,9 @@ class ConnectorRuntimeEntry:
     account_label: Callable[[Any], Any] | None = None
 
 
-# The closed, reviewed table. Tests replace it with fakes; no provider is reviewed yet.
+# The closed, reviewed table. Tests replace it with fakes.
+# ``slack_provider.slack_runtime_entry()`` is staged here for when ``slack`` is
+# pinned into ``runtime/cordis/profile.json`` and ``CONNECTOR_PROVIDERS``.
 CONNECTOR_RUNTIMES: Mapping[str, ConnectorRuntimeEntry] = MappingProxyType({})
 
 

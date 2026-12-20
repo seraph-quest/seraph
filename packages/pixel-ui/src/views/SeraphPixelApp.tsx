@@ -20,6 +20,7 @@ import {
   VillageActivityKind,
   VillageCanvasVariant,
   VillageLandmarkId,
+  VillageZoomMode,
 } from "../village";
 import {
   PixelBadge,
@@ -38,6 +39,23 @@ import { QuestLogView } from "./QuestLogView";
 import { SanctumView, deriveCompanionState } from "./SanctumView";
 
 const OVERLAY_MODE_STORAGE_KEY = "seraph.cockpit_overlay_mode";
+const VILLAGE_ZOOM_STORAGE_KEY = "seraph.village_zoom_mode";
+
+function isZoomMode(value: unknown): value is VillageZoomMode {
+  return value === VillageZoomMode.Wide || value === VillageZoomMode.Cozy;
+}
+
+function readStoredZoomMode(): VillageZoomMode {
+  if (typeof window === "undefined") {
+    return VillageZoomMode.Wide;
+  }
+  try {
+    const raw = window.localStorage.getItem(VILLAGE_ZOOM_STORAGE_KEY);
+    return isZoomMode(raw) ? raw : VillageZoomMode.Wide;
+  } catch {
+    return VillageZoomMode.Wide;
+  }
+}
 
 const OVERLAY_MODE_OPTIONS: ReadonlyArray<{ mode: CockpitOverlayMode; label: string; title: string }> = [
   { mode: CockpitOverlayMode.Zen, label: "Zen", title: "Full village view with command bar (Alt+Z)" },
@@ -97,6 +115,7 @@ export function SeraphPixelApp({
   const [snapshot, setSnapshot] = useState<ChatSnapshot>(() => bridge.getSnapshot());
   const [activeView, setActiveView] = useState<RpgView>(initialView);
   const [overlayMode, setOverlayMode] = useState<CockpitOverlayMode>(() => readStoredOverlayMode());
+  const [zoomMode, setZoomMode] = useState<VillageZoomMode>(() => readStoredZoomMode());
   const lastNonZenModeRef = useRef<CockpitOverlayMode>(
     overlayMode === CockpitOverlayMode.Zen ? CockpitOverlayMode.Companion : overlayMode,
   );
@@ -105,6 +124,8 @@ export function SeraphPixelApp({
   const [worldCaption, setWorldCaption] = useState("");
   const overlayModeRef = useRef<CockpitOverlayMode>(overlayMode);
   overlayModeRef.current = overlayMode;
+  const zoomModeRef = useRef<VillageZoomMode>(zoomMode);
+  zoomModeRef.current = zoomMode;
   const [reconnectingVpn, setReconnectingVpn] = useState(false);
   const [inboxUnreadCount, setInboxUnreadCount] = useState(0);
   const [prefillDraft, setPrefillDraft] = useState<string | null>(null);
@@ -151,6 +172,19 @@ export function SeraphPixelApp({
     }
     try {
       window.localStorage.setItem(OVERLAY_MODE_STORAGE_KEY, next);
+    } catch {
+      // Storage unavailable (private/restricted WebView).
+    }
+  }, []);
+
+  const toggleZoomMode = useCallback(() => {
+    const next = zoomModeRef.current === VillageZoomMode.Wide
+      ? VillageZoomMode.Cozy
+      : VillageZoomMode.Wide;
+    zoomModeRef.current = next;
+    setZoomMode(next);
+    try {
+      window.localStorage.setItem(VILLAGE_ZOOM_STORAGE_KEY, next);
     } catch {
       // Storage unavailable (private/restricted WebView).
     }
@@ -438,11 +472,13 @@ export function SeraphPixelApp({
       className={`px-root px-shell px-shell--world px-shell--mode-${overlayMode}`}
       data-testid="seraph-pixel-app"
       data-overlay-mode={overlayMode}
+      data-zoom-mode={zoomMode}
       data-view={activeView}
     >
       <div className="px-world-layer">
         <SeraphVillageCanvas
           variant={VillageCanvasVariant.Fullscreen}
+          zoomMode={zoomMode}
           state={companionState}
           activityKind={villageActivity}
           theme={snapshot.theme}
@@ -509,6 +545,23 @@ export function SeraphPixelApp({
               </button>
             ))}
           </div>
+          <PixelButton
+            variant={ButtonVariant.Ghost}
+            data-testid="village-zoom-toggle"
+            aria-label={
+              zoomMode === VillageZoomMode.Wide
+                ? "Village zoom: Wide. Switch to Cozy close-up view"
+                : "Village zoom: Cozy. Switch to Wide expanded glade view"
+            }
+            title={
+              zoomMode === VillageZoomMode.Wide
+                ? "Switch to Cozy close-up village view"
+                : "Switch to Wide expanded glade village view"
+            }
+            onClick={toggleZoomMode}
+          >
+            <span>{zoomMode === VillageZoomMode.Wide ? "Wide" : "Cozy"}</span>
+          </PixelButton>
           <PixelButton
             variant={ButtonVariant.Ghost}
             onClick={() => bridge.setTheme(nextTheme)}

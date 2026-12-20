@@ -26,6 +26,24 @@ describe("humanErrors", () => {
     expect(conflict.kind).toBe(HumanErrorKind.Conflict);
     expect(conflict.action).toBe(HumanErrorAction.Reload);
 
+    const revoked = humanizeError("browser_profile_revoked", 409);
+    expect(revoked.kind).toBe(HumanErrorKind.Forbidden);
+    expect(revoked.title).toBe("Browser Profile Revoked");
+    expect(revoked.retryable).toBe(false);
+
+    const killSwitch = humanizeError("browser_profile_kill_switch_active", 409);
+    expect(killSwitch.kind).toBe(HumanErrorKind.Forbidden);
+    expect(killSwitch.title).toBe("Browser Kill Switch Active");
+    expect(killSwitch.retryable).toBe(false);
+
+    const active = humanizeError("browser_profile_session_active", 409);
+    expect(active.kind).toBe(HumanErrorKind.Conflict);
+    expect(active.title).toBe("Browser Session Active");
+
+    const unclosed = humanizeError("browser_profile_session_unclosed", 409);
+    expect(unclosed.kind).toBe(HumanErrorKind.Conflict);
+    expect(unclosed.title).toBe("Previous Session Unclosed");
+
     const notFound = humanizeError("Not found", 404);
     expect(notFound.kind).toBe(HumanErrorKind.NotFound);
 

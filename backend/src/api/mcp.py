@@ -19,6 +19,7 @@ from src.audit.formatting import redact_for_audit
 from src.auth.service import bind_operator_principal
 from src.audit.runtime import log_integration_event
 from src.observer.manager import context_manager
+from src.tools.mcp_client import ManagedMCPClient
 from src.tools.mcp_manager import MCPManager, mcp_manager
 
 router = APIRouter()
@@ -650,13 +651,12 @@ async def test_server(name: str, request: Request):
         # seam may close while the handler resolves credentials.
         from src.runtime_plugins.external_adapters import require_http
         require_http()
-        client = None
+        client: ManagedMCPClient | None = None
         try:
-            from smolagents import MCPClient
             params: dict = {"url": url, "transport": "streamable-http"}
             if resolved_headers:
                 params["headers"] = resolved_headers
-            client = MCPClient(params, structured_output=False)
+            client = ManagedMCPClient(params, structured_output=False)
             tools = client.get_tools()
             tool_names = [t.name for t in tools]
             await log_integration_event(

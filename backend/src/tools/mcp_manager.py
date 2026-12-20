@@ -24,7 +24,7 @@ from types import MethodType
 from pathlib import Path
 from urllib.parse import urlparse
 
-from smolagents import MCPClient
+from src.tools.mcp_client import ManagedMCPClient
 import httpx
 
 from src.audit.formatting import redact_for_audit
@@ -440,7 +440,7 @@ class MCPManager:
     """Connects to multiple named MCP servers and provides their tools."""
 
     def __init__(self) -> None:
-        self._clients: dict[str, MCPClient] = {}
+        self._clients: dict[str, ManagedMCPClient] = {}
         self._tools: dict[str, list] = {}
         self._config_path: str | None = None
         self._config: dict[str, dict] = {}
@@ -896,53 +896,65 @@ class MCPManager:
             params["httpx_client_factory"] = bounded_factory
             if resolved_headers:
                 params["headers"] = resolved_headers
-            client = MCPClient(params, structured_output=False)
+            client: ManagedMCPClient | None = None
+            stored = False
             try:
-                adapter = vars(client).get("_adapter")
-                sessions = vars(adapter).get("sessions") if adapter is not None else None
-            except TypeError:
-                sessions = None
-            if isinstance(sessions, list) and len(sessions) == 1 and output_guard.bind_session(sessions[0]):
-                self._task_output_guards[name] = output_guard
-                self._task_output_block_reasons.pop(name, None)
-            else:
-                self._task_output_guards.pop(name, None)
-                self._task_output_block_reasons[name] = (
-                    "mcp_task_stateless_inline_transport_required" if not output_guard.inline_supported
-                    else "mcp_task_transport_sdk_unavailable")
-            source_context = self._build_source_context(
-                name=name,
-                url=url,
-                auth_hint=str(self._config.get(name, {}).get("auth_hint") or ""),
-                source=str(self._config.get(name, {}).get("source") or "manual"),
-                extension_id=(
-                    str(self._config.get(name, {}).get("extension_id"))
-                    if self._config.get(name, {}).get("extension_id") is not None
-                    else None
-                ),
-                extension_reference=(
-                    str(self._config.get(name, {}).get("extension_reference"))
-                    if self._config.get(name, {}).get("extension_reference") is not None
-                    else None
-                ),
-                extension_display_name=(
-                    str(self._config.get(name, {}).get("extension_display_name"))
-                    if self._config.get(name, {}).get("extension_display_name") is not None
-                    else None
-                ),
-                credential_sources=credential_sources,
-                used_headers=bool(resolved_headers),
-            )
-            source_context["connection_revision"] = self._connection_revisions[name]
-            tools = [
-                self._instrument_mcp_tool(tool, source_context)
-                for tool in client.get_tools()
-            ]
-            self._retain_advertised_task_schemas(client, tools,
-                guarded_session=name in self._task_output_guards)
-            self._clients[name] = client
-            self._tools[name] = tools
-            self._status[name] = {"status": "connected", "error": None}
+                client = ManagedMCPClient(params, structured_output=False)
+                try:
+                    adapter = vars(client).get("_adapter")
+                    sessions = vars(adapter).get("sessions") if adapter is not None else None
+                except TypeError:
+                    sessions = None
+                if isinstance(sessions, list) and len(sessions) == 1 and output_guard.bind_session(sessions[0]):
+                    self._task_output_guards[name] = output_guard
+                    self._task_output_block_reasons.pop(name, None)
+                else:
+                    self._task_output_guards.pop(name, None)
+                    self._task_output_block_reasons[name] = (
+                        "mcp_task_stateless_inline_transport_required" if not output_guard.inline_supported
+                        else "mcp_task_transport_sdk_unavailable")
+                source_context = self._build_source_context(
+                    name=name,
+                    url=url,
+                    auth_hint=str(self._config.get(name, {}).get("auth_hint") or ""),
+                    source=str(self._config.get(name, {}).get("source") or "manual"),
+                    extension_id=(
+                        str(self._config.get(name, {}).get("extension_id"))
+                        if self._config.get(name, {}).get("extension_id") is not None
+                        else None
+                    ),
+                    extension_reference=(
+                        str(self._config.get(name, {}).get("extension_reference"))
+                        if self._config.get(name, {}).get("extension_reference") is not None
+                        else None
+                    ),
+                    extension_display_name=(
+                        str(self._config.get(name, {}).get("extension_display_name"))
+                        if self._config.get(name, {}).get("extension_display_name") is not None
+                        else None
+                    ),
+                    credential_sources=credential_sources,
+                    used_headers=bool(resolved_headers),
+                )
+                source_context["connection_revision"] = self._connection_revisions[name]
+                tools = [
+                    self._instrument_mcp_tool(tool, source_context)
+                    for tool in client.get_tools()
+                ]
+                self._retain_advertised_task_schemas(client, tools,
+                    guarded_session=name in self._task_output_guards)
+                self._clients[name] = client
+                stored = True
+                self._tools[name] = tools
+                self._status[name] = {"status": "connected", "error": None}
+            finally:
+                if client is not None and not stored:
+                    self._task_output_guards.pop(name, None)
+                    self._task_output_block_reasons.pop(name, None)
+                    try:
+                        client.disconnect()
+                    except Exception:
+                        pass
             logger.info("Connected to MCP server '%s': %d tools loaded", name, len(tools))
             log_integration_event_sync(
                 integration_type="mcp_server",
@@ -1301,6 +1313,16 @@ class MCPManager:
             return True
         return name in self._host_synced_servers and self._status.get(name, {}).get("status") == "connected"
 
+    def server_location(self, name: str) -> str:
+        """Return ``core`` or ``edge`` for a server, defaulting to ``core``."""
+        status_loc = self._status.get(name, {}).get("location")
+        if isinstance(status_loc, str) and status_loc.strip():
+            return status_loc.strip().lower()
+        config_loc = self._config.get(name, {}).get("location")
+        if isinstance(config_loc, str) and config_loc.strip():
+            return config_loc.strip().lower()
+        return "core"
+
     def get_config(self) -> list[dict]:
         """Return current server states for the API."""
         result = []
@@ -1323,6 +1345,7 @@ class MCPManager:
                 "extension_reference": server.get("extension_reference"),
                 "extension_display_name": server.get("extension_display_name"),
                 "source": server.get("source", "manual"),
+                "location": self.server_location(name),
             }
             result.append(entry)
         return result
@@ -1776,6 +1799,7 @@ class MCPManager:
                     "enabled": bool(srv.get("enabled", True)),
                     "description": f"{srv.get('transport', 'streamable-http')} ({srv.get('location', 'core')})",
                     "source": "seraph_mcp_host",
+                    "location": str(srv.get("location") or "core"),
                 }
 
         self._host_synced_servers = next_host_servers

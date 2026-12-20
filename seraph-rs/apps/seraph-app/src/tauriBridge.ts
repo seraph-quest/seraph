@@ -1,6 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
+  ALLOWED_BINARY_ERROR_MIME_TYPES,
+  ALLOWED_BINARY_MIME_TYPES,
   AudioOwnership,
   CompanionState,
   HostPlatform,
@@ -26,6 +28,33 @@ interface ProxyResponsePayload {
   status: number;
   body: string;
   contentType?: string;
+}
+
+interface ProxyBinaryResponsePayload {
+  status: number;
+  body_base64: string;
+  contentType?: string;
+  contentDisposition?: string;
+  byteLength: number;
+}
+
+const NULL_BODY_STATUSES = new Set([204, 205, 304]);
+
+function decodeBase64Bytes(encoded: string): Uint8Array {
+  if (!encoded) {
+    return new Uint8Array(0);
+  }
+  const binary = atob(encoded);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+function normalizeMime(raw: string | undefined): string {
+  if (!raw) return "";
+  return raw.split(";", 1)[0]?.trim().toLowerCase() ?? "";
 }
 
 interface DesktopStatusPayload {
@@ -333,6 +362,55 @@ export function createTauriHostBridge(options?: CreateTauriHostBridgeOptions): {
       headers: {
         "Content-Type": result.contentType || "application/json",
       },
+    });
+  };
+
+  const apiFetchBinary = async (path: string, init?: RequestInit): Promise<Response> => {
+    const method = (init?.method || "GET").toUpperCase();
+    if (method !== "GET" && method !== "HEAD") {
+      throw new Error("Binary proxy only permits GET or HEAD requests.");
+    }
+    const headers: Record<string, string> = {};
+    if (init?.headers instanceof Headers) {
+      init.headers.forEach((value, key) => {
+        headers[key] = value;
+      });
+    } else if (Array.isArray(init?.headers)) {
+      for (const [key, value] of init.headers) {
+        headers[key] = value;
+      }
+    } else if (init?.headers) {
+      Object.assign(headers, init.headers);
+    }
+    const result = await invoke<ProxyBinaryResponsePayload>("backend_proxy_binary", {
+      path,
+      method,
+      headers,
+    });
+    const mime = normalizeMime(result.contentType);
+    const isSuccess = result.status >= 200 && result.status < 300;
+    if (isSuccess) {
+      if (!ALLOWED_BINARY_MIME_TYPES.has(mime)) {
+        throw new Error(`Blocked unsafe binary content type: ${mime || "unknown"}`);
+      }
+    } else if (!ALLOWED_BINARY_ERROR_MIME_TYPES.has(mime)) {
+      throw new Error(`Blocked unsafe binary error content type: ${mime}`);
+    }
+    const isNullBody = method === "HEAD" || NULL_BODY_STATUSES.has(result.status);
+    const bodyBytes = isNullBody ? null : decodeBase64Bytes(result.body_base64);
+    if (bodyBytes !== null && bodyBytes.length !== result.byteLength) {
+      throw new Error(`Binary response length mismatch (expected ${result.byteLength}, got ${bodyBytes.length}).`);
+    }
+    const respHeaders: Record<string, string> = {
+      "Content-Type": result.contentType || (isSuccess ? "application/octet-stream" : "text/plain"),
+      "X-Content-Type-Options": "nosniff",
+    };
+    if (result.contentDisposition) {
+      respHeaders["Content-Disposition"] = result.contentDisposition;
+    }
+    return new Response(bodyBytes as BodyInit | null, {
+      status: result.status,
+      headers: respHeaders,
     });
   };
 
@@ -907,6 +985,7 @@ export function createTauriHostBridge(options?: CreateTauriHostBridgeOptions): {
           : HostPlatform.TauriLinux,
     audioOwnership: AudioOwnership.Native,
     apiFetch,
+    apiFetchBinary,
     getSnapshot: () => state,
     subscribe: (listener) => {
       listeners.add(listener);

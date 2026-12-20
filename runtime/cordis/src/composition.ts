@@ -111,7 +111,7 @@ export const BUILD_FILES = [
   'src/plugins/github/index.ts',
   'src/contracts/connectors.ts',
   'src/plugins/connectors/index.ts',
-  // #1553 M1: each reviewed connector's manifest (connectors/<id>.json); JSON has no compiled twin.
+  // #1553 M1: each reviewed connector manifest (connectors/<id>.json); JSON has no compiled twin.
   'connectors/gmail.json',
   'connectors/google_calendar.json',
   'connectors/github.json',

@@ -26,6 +26,8 @@ import {
 import { TodayStrip } from "../components/TodayStrip";
 import { PixelBadge, PixelButton, PixelFrame, PixelIcon, PixelTabs } from "../components/primitives";
 import { RoutinesTab } from "../components/RoutinesTab";
+import { WorkBoardNewTaskMenu } from "../components/WorkBoardNewTaskMenu";
+import { WorkBoardTaskInspector } from "../components/WorkBoardTaskInspector";
 
 enum QuestLogTab {
   Quests = "quests",
@@ -532,14 +534,20 @@ export function QuestLogView({
   const [newTaskBody, setNewTaskBody] = useState("");
   const [newTaskGoalId, setNewTaskGoalId] = useState("");
   const [workBusyId, setWorkBusyId] = useState<string | null>(null);
+  const [showNewTaskMenu, setShowNewTaskMenu] = useState(false);
+  const [inspectedTaskId, setInspectedTaskId] = useState<string | null>(null);
+  const [workMobileLocked, setWorkMobileLocked] = useState(false);
 
   const loadWorkBoard = useCallback(async () => {
     setWorkLoading(true);
     setWorkError(null);
     try {
       const mobilePaired = await isMobilePairingActive(bridge);
+      setWorkMobileLocked(mobilePaired);
       if (mobilePaired) {
         setWorkTasks([]);
+        setShowNewTaskMenu(false);
+        setInspectedTaskId(null);
         return;
       }
       const query = workStatusFilter
@@ -723,6 +731,14 @@ export function QuestLogView({
                   </option>
                 ))}
               </select>
+              <PixelButton
+                variant={ButtonVariant.Secondary}
+                disabled={Boolean(mobileScopeNote) || workMobileLocked}
+                onClick={() => setShowNewTaskMenu((v) => !v)}
+              >
+                <PixelIcon name={PixelIconName.Plus} />
+                <span>{showNewTaskMenu ? "Hide Typed Menu" : "New Typed Task"}</span>
+              </PixelButton>
               <PixelButton variant={ButtonVariant.Ghost} onClick={() => void loadWorkBoard()}>
                 <PixelIcon name={PixelIconName.Refresh} />
                 <span>Refresh</span>
@@ -736,6 +752,22 @@ export function QuestLogView({
           ) : (
             <>
               {workError ? <div className="px-muted">{workError}</div> : null}
+              {showNewTaskMenu && !workMobileLocked ? (
+                <WorkBoardNewTaskMenu
+                  bridge={bridge}
+                  goals={flatGoals}
+                  onCreated={loadWorkBoard}
+                  onClose={() => setShowNewTaskMenu(false)}
+                />
+              ) : null}
+              {inspectedTaskId && !workMobileLocked ? (
+                <WorkBoardTaskInspector
+                  bridge={bridge}
+                  taskId={inspectedTaskId}
+                  onUpdated={loadWorkBoard}
+                  onClose={() => setInspectedTaskId(null)}
+                />
+              ) : null}
               <form onSubmit={(e) => void handleCreateWorkTask(e)} className="px-editor-card">
                 <div className="px-editor-grid">
                   <label className="px-form-row">
@@ -816,20 +848,24 @@ export function QuestLogView({
                           </div>
                         </div>
                         {task.body ? <div className="px-muted">{task.body}</div> : null}
-                        {actions.length > 0 ? (
-                          <div className="px-row-gap">
-                            {actions.map((item) => (
-                              <PixelButton
-                                key={item.action}
-                                variant={item.variant}
-                                disabled={workBusyId === task.task_id}
-                                onClick={() => void handleWorkTaskAction(task, item.action)}
-                              >
-                                <span>{item.label}</span>
-                              </PixelButton>
-                            ))}
-                          </div>
-                        ) : null}
+                        <div className="px-row-gap" style={{ flexWrap: "wrap" }}>
+                          <PixelButton
+                            variant={ButtonVariant.Ghost}
+                            onClick={() => setInspectedTaskId(task.task_id)}
+                          >
+                            <span>Inspect</span>
+                          </PixelButton>
+                          {actions.map((item) => (
+                            <PixelButton
+                              key={item.action}
+                              variant={item.variant}
+                              disabled={workBusyId === task.task_id}
+                              onClick={() => void handleWorkTaskAction(task, item.action)}
+                            >
+                              <span>{item.label}</span>
+                            </PixelButton>
+                          ))}
+                        </div>
                       </li>
                     );
                   })}

@@ -156,9 +156,11 @@ async def test_installing_a_card_grants_no_authority_and_changes_no_tool(client,
     assert await _authority_rows() == rows
     assert _agent_tool_names(monkeypatch) == tools and mcp.manager.get_tools() == manager_tools == []
     assert mcp.made == [] and not mcp.manager.is_connected("tracker")
-    # The persisted entry: off, nothing allowed, no credential header.
+    # The persisted entry: off, nothing allowed, empty #1553 pin tables, no credential header.
     assert mcp.manager.server_config("tracker") == {"url": URL, "enabled": False, "description": "",
-                                                   "allowed_tools": []}
+                                                   "allowed_tools": [],
+                                                   "allowed_tool_digests": {},
+                                                   "allowed_tool_pin_meta": {}}
     assert (card["state"], card["enabled"], card["connected"], card["allowed_count"], card["tools"]) == (
         "installed_off", False, False, 0, [])
     assert card["sends_always_ask"] is True and card["packaged"] is False
@@ -192,8 +194,27 @@ async def test_turning_on_connects_through_the_manager_and_allows_no_tool(client
     assert mcp.made == [URL] and mcp.manager.is_connected("tracker")
     assert card["state"] == "on_no_tools" and card["allowed_count"] == 0
     # Both listed tools are on the card; the pack classified neither, so both are sends.
-    assert card["tools"] == [{"name": "create_issue", "kind": "send", "allowed": False},
-                             {"name": "search_issues", "kind": "send", "allowed": False}]
+    from src.tools.mcp_manager import compute_tool_object_digest
+    assert card["tools"] == [
+        {
+            "name": "create_issue",
+            "kind": "send",
+            "allowed": False,
+            "schema_drifted": False,
+            "pinned_digest": None,
+            "current_digest": compute_tool_object_digest(mcp.send),
+            "requires_reallow": False,
+        },
+        {
+            "name": "search_issues",
+            "kind": "send",
+            "allowed": False,
+            "schema_drifted": False,
+            "pinned_digest": None,
+            "current_digest": compute_tool_object_digest(mcp.read),
+            "requires_reallow": False,
+        },
+    ]
     assert mcp.manager.get_tools() == [] and _agent_tool_names(monkeypatch) == tools
     assert await _authority_rows() == rows
 

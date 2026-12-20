@@ -72,7 +72,7 @@ async def _owner_status_or_unavailable(
 async def _chat_runtime_or_unavailable() -> dict:
     """Runtime status never fails because the composition inventory is unreadable."""
     return await _owner_status_or_unavailable(
-        lambda: chat_runtime_status(cordis_host),
+        lambda: chat_runtime_status(_active_runtime_host()),
         reason="chat_runtime_status_unavailable",
         log_message="Chat runtime status unavailable",
         shape_extras={"loop": "blocked", "route": "chat_agent", "owner_epoch": None, "owner_kind": None},
@@ -87,7 +87,7 @@ from src.runtime_plugins.management_only import management_only_status
 async def _guardian_runtime_or_unavailable() -> dict:
     """Runtime status never fails because guardian routing cannot read its owner rows (#1020)."""
     return await _owner_status_or_unavailable(
-        lambda: guardian_runtime_status(cordis_host),
+        lambda: guardian_runtime_status(_active_runtime_host()),
         reason="guardian_runtime_status_unavailable",
         log_message="Guardian runtime status unavailable",
         shape_extras={"loop": "blocked", "owner_epoch": None},
@@ -99,7 +99,7 @@ async def _guardian_runtime_or_unavailable() -> dict:
 async def _board_worker_runtime_or_unavailable() -> dict:
     """Runtime status never fails because draft routing cannot read its owner rows (#1144)."""
     return await _owner_status_or_unavailable(
-        lambda: board_worker_runtime_status(cordis_host),
+        lambda: board_worker_runtime_status(_active_runtime_host()),
         reason="board_worker_runtime_status_unavailable",
         log_message="Board worker runtime status unavailable",
         shape_extras={"loop": "blocked", "owner_epoch": None},
@@ -116,19 +116,23 @@ async def _legacy_retirement_status() -> dict:
 async def _runtime_domains_or_unavailable() -> list[dict]:
     """Every runtime domain owner row; the fallback stays a per-domain list (#1587)."""
     try:
-        return await runtime_domains_status(cordis_host)
+        return await runtime_domains_status(_active_runtime_host())
     except Exception:
         logging.getLogger(__name__).warning("Runtime domain status unavailable", exc_info=True)
         from src.runtime_plugins.ownership import DOMAINS
         return [{"domain": domain, "owner_kind": None, "epoch": None, "state": "unavailable",
                  "reason": "runtime_domains_status_unavailable",
                  "recovery": _RUNTIME_INVENTORY_RECOVERY} for domain in DOMAINS]
-from src.runtime_plugins.bridge import cordis_host
+from src.runtime_plugins.bridge import cordis_host, select_composition_host
+
+
+def _active_runtime_host():
+    return select_composition_host(override=cordis_host)
 
 
 async def _composition_dump_owner_status() -> dict:
     from src.runtime_plugins.composition_dump import live_composition_dump
-    return await live_composition_dump(cordis_host)
+    return await live_composition_dump(_active_runtime_host())
 
 
 async def _composition_dump_or_unavailable() -> dict:
@@ -820,7 +824,7 @@ def create_app() -> FastAPI:
             "provider_profiles": _sanitize_runtime_endpoints(provider_profile_statuses()),
             "vlm_runtime": vlm_status,
             "model_fabric": fabric_status,
-            "cordis_runtime": await cordis_host.refresh_status(),
+            "cordis_runtime": await _active_runtime_host().refresh_status(),
             # Python-hosted providers, rechecked now (#1024).
             "providers": await _provider_readiness(app),
             # Which agent loop chat runs on, from the agent-loop owner row (#1019).

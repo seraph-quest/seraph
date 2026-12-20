@@ -11,17 +11,18 @@ import re
 from typing import Any
 from urllib.parse import urlparse
 
-from fastapi import APIRouter, HTTPException, Request
-from pydantic import BaseModel
+from fastapi import APIRouter, HTTPException, Request, Response
+from pydantic import BaseModel, ConfigDict, Field
 
 from src.api.capabilities import _require_authenticated_capability_operator
 from src.approval.runtime import reset_runtime_context, set_runtime_context
 from src.audit.formatting import redact_for_audit
 from src.auth.service import bind_operator_principal
 from src.audit.runtime import log_integration_event
+from src.connectors.mcp_cards import build_card
 from src.observer.manager import context_manager
 from src.tools.mcp_client import ManagedMCPClient
-from src.tools.mcp_manager import MCPManager, mcp_manager
+from src.tools.mcp_manager import MCPManager, MCPToolReallowConflict, mcp_manager
 
 router = APIRouter()
 
@@ -76,6 +77,11 @@ class UpdateServerRequest(BaseModel):
 
 class SetTokenRequest(BaseModel):
     token: str
+
+
+class ReallowDriftedToolRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expected_current_digest: str = Field(min_length=64, max_length=64, pattern=r"^[a-f0-9]{64}$")
 
 
 class PluginsConfigValidateRequest(BaseModel):
@@ -566,6 +572,75 @@ async def set_server_token(name: str, req: SetTokenRequest, request: Request):
         configs = mcp_manager.get_config()
         entry = next((c for c in configs if c["name"] == name), None)
         return {"status": "updated", "server": entry}
+    finally:
+        reset_runtime_context(tokens)
+
+
+@router.post("/mcp/servers/{name}/tools/{tool_name}/reallow")
+async def reallow_drifted_tool(
+    name: str,
+    tool_name: str,
+    req: ReallowDriftedToolRequest,
+    request: Request,
+    response: Response,
+):
+    """Explicitly re-pin a drifted MCP tool after operator review (#1553).
+
+    Requires ``expected_current_digest`` matching the live discovered tool's
+    canonical SHA-256 digest; fails closed with HTTP 409 on TOCTOU mismatch.
+    """
+    no_store = {"Cache-Control": "no-store"}
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        operator = _require_authenticated_capability_operator(request)
+    except HTTPException as exc:
+        merged_headers = {**(exc.headers or {}), **no_store}
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail, headers=merged_headers) from exc
+    active_session_id = operator.session_id
+    tokens = set_runtime_context(
+        active_session_id,
+        context_manager.get_context().approval_mode,
+        trust_principal=bind_operator_principal(operator, active_session_id),
+    )
+    try:
+        config = mcp_manager._config.get(name)
+        if isinstance(config, dict) and config.get("source") == "extension":
+            raise HTTPException(
+                status_code=409,
+                detail=_packaged_server_detail(name, config, action="tool re-allow"),
+                headers=no_store,
+            )
+        if isinstance(config, dict) and config.get("source") == "seraph_mcp_host":
+            raise HTTPException(
+                status_code=409,
+                detail=_managed_host_server_detail(name, action="tool re-allow"),
+                headers=no_store,
+            )
+        try:
+            receipt = mcp_manager.reallow_drifted_tool(
+                name,
+                tool_name,
+                expected_current_digest=req.expected_current_digest,
+            )
+        except MCPToolReallowConflict as exc:
+            status_code = 404 if exc.code == "mcp_server_not_found" else 409
+            raise HTTPException(
+                status_code=status_code,
+                detail={
+                    "code": exc.code,
+                    "server": exc.server_name,
+                    "tool_name": exc.tool_name,
+                    "current_digest": exc.current_digest,
+                    "expected_digest": exc.expected_digest,
+                    "message": str(exc),
+                },
+                headers=no_store,
+            ) from exc
+        return {
+            "status": "reallowed",
+            **receipt,
+            "card": build_card(name, mcp_manager),
+        }
     finally:
         reset_runtime_context(tokens)
 

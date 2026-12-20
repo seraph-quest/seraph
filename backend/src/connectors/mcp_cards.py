@@ -141,10 +141,26 @@ def build_card(server_name: str, manager: Any) -> dict[str, Any]:
     manifest: ConnectorManifest = validate_manifest(manifest_value)
     allow_list = manager.allowed_tool_names(server_name)
     managed = allow_list is not None
+    drifts = list(getattr(manager, "detect_tool_schema_drift", lambda _name: [])(server_name))
+    drift_by_tool = {drift.tool_name: drift for drift in drifts}
+    pinned_digests = dict(getattr(manager, "allowed_tool_digests", lambda _name: {})(server_name))
+    current_digest_fn = getattr(manager, "tool_current_digest", lambda _server, _tool: None)
     tools = []
     for capability in manifest.capabilities:
-        allowed = capability.tool in allow_list if managed else connected
-        tools.append({"name": capability.tool, "kind": capability.kind, "allowed": bool(allowed)})
+        drift = drift_by_tool.get(capability.tool)
+        schema_drifted = drift is not None
+        pinned_digest = drift.pinned_digest if drift is not None else pinned_digests.get(capability.tool)
+        current_digest = drift.current_digest if drift is not None else current_digest_fn(server_name, capability.tool)
+        allowed = (capability.tool in allow_list and not schema_drifted) if managed else connected
+        tools.append({
+            "name": capability.tool,
+            "kind": capability.kind,
+            "allowed": bool(allowed),
+            "schema_drifted": bool(schema_drifted),
+            "pinned_digest": pinned_digest,
+            "current_digest": current_digest,
+            "requires_reallow": bool(schema_drifted),
+        })
     shown = {tool["name"] for tool in tools}
     counts: dict[str, int] = {}
     for name in discovered:
@@ -173,6 +189,7 @@ def build_card(server_name: str, manager: Any) -> dict[str, Any]:
         "packaged": config.get("source") == "extension",
         "package": config.get("extension_display_name") if config.get("source") == "extension" else None,
         "allowed_count": allowed_count,
+        "drifted_tools": [drift.to_dict() for drift in drifts],
         "left_off": {"name_collisions": collided, "unshowable": unshown, "look_alike": confusable},
         "tools": tools,
         "manifest": manifest.summary(),

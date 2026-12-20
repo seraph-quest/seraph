@@ -353,13 +353,21 @@ async def _management_only_services(cause: str):
     from src.runtime_plugins.repository_seam import repository_seam
     from src.runtime_plugins.sandbox_seam import sandbox_seam
 
+    from src.runtime_plugins.bridge import select_composition_host
+    from src.runtime_plugins.native_host import native_host
+
     reason = management_only_reason(cause)
+    active_host = select_composition_host(override=cordis_host)
     seams = (browser_seam, documents_seam, sandbox_seam, repository_seam, external_adapters_seam, mail_seam,
              calendar_seam, github_seam, connectors_seam, coach_seam)
     adapter_gate.begin(declined=reason)
     for seam in seams:
         seam.begin(reason)
     cordis_host.decline(cause)
+    if active_host is not cordis_host:
+        active_host.decline(cause)
+    elif native_host is not active_host and not native_host.admitting:
+        native_host.decline(cause)
     runtime_lifecycle.decline(reason)
     logging.getLogger(__name__).error("%s", management_only_recovery(reason))
     try:
@@ -393,7 +401,7 @@ async def _management_only_services(cause: str):
             logging.getLogger(__name__).warning("Removal of disconnected accounts' stored reads deferred at startup", exc_info=True)
         init_scheduler(retention_only=True)
         booted = booted_profile()
-        await interface_gate.attach(cordis_host, bundles=None if booted is None else booted.profile.bundles,
+        await interface_gate.attach(active_host, bundles=None if booted is None else booted.profile.bundles,
                                     management_only=cause)
         yield
     finally:
@@ -402,6 +410,10 @@ async def _management_only_services(cause: str):
         adapter_gate.detach()
         runtime_lifecycle.decline(None)
         cordis_host.decline(None)
+        if active_host is not cordis_host:
+            active_host.decline(None)
+        elif native_host is not active_host and not native_host.admitting:
+            native_host.decline(None)
         for seam in seams:
             await seam.detach()
 
@@ -634,22 +646,26 @@ async def _full_services(app: FastAPI):
                 connectors_seam.begin()
                 from src.runtime_plugins.coach_seam import coach_seam
                 coach_seam.begin()
+                from src.runtime_plugins.bridge import CordisHost, select_composition_host
+                active_host = select_composition_host(override=cordis_host)
+                app.state.composition_host = active_host
                 try:
-                    # Optional native owners remain inside the current Python lifecycle.
+                    # ADR-026 D3 (#1622): default native Python + Rust host boots
+                    # without Node.js; `cordis_legacy` keeps the retired Node host.
                     try:
-                        if settings.cordis_node_path and cordis_host.node_path is None:
-                            cordis_host.node_path = Path(settings.cordis_node_path)
+                        if isinstance(active_host, CordisHost) and settings.cordis_node_path and active_host.node_path is None:
+                            active_host.node_path = Path(settings.cordis_node_path)
                         # Every (re)start reports what Python hosts to the facades (#1024).
-                        cordis_host.provider_reports_source = app.state.provider_worker.current_reports
+                        active_host.provider_reports_source = app.state.provider_worker.current_reports
                         # ... then asks each Cordis-owned facade domain's facade to activate.
-                        cordis_host.facade_activation_source = app.state.provider_worker.activate_facades
-                        await cordis_host.start()
-                        if not cordis_host.admitting:
+                        active_host.facade_activation_source = app.state.provider_worker.activate_facades
+                        await active_host.start()
+                        if not active_host.admitting:
                             # Said in the log too: a tree that did not start (#1211) names why on stderr just above.
-                            logging.getLogger(__name__).warning("Cordis blocked at boot: %s (%s)",
-                                                                cordis_host.reason, cordis_host.state)
+                            logging.getLogger(__name__).warning("Runtime composition host blocked at boot: %s (%s)",
+                                                                active_host.reason, active_host.state)
                     except Exception:
-                        logging.getLogger(__name__).exception("Optional Cordis lifecycle host unavailable")
+                        logging.getLogger(__name__).exception("Runtime composition host unavailable")
                     # Unprepared stays ``pending``, so status still reads a retired workspace from its database.
                     retirement_prepared = {"state": "pending", "reason": "legacy_retirement_not_prepared"}
                     try:
@@ -662,15 +678,15 @@ async def _full_services(app: FastAPI):
                             # and a backup refuses one without it; create it as a production start does.
                             await _ensure_unused_vault_key()
                             return await app.state.provider_worker.maintenance_backup()
-                        retirement_prepared = await prepare_legacy_retirement(pre_retirement_backup, cordis_host)
+                        retirement_prepared = await prepare_legacy_retirement(pre_retirement_backup, active_host)
                     except Exception:
                         logging.getLogger(__name__).exception("Legacy owner retirement not prepared")
                     cutover_ran = False
                     try:
                         # Default Cordis owner cutover (#1019): once per workspace and domain,
-                        # forward-only; a missing runtime leaves the domain blocked with its fix.
+                        # forward-only; in native mode domains remain Python-owned.
                         from src.runtime_plugins.cutover import FACADE_CUTOVER_DOMAINS, run_boot_cutover
-                        receipts = await run_boot_cutover(cordis_host)
+                        receipts = await run_boot_cutover(active_host)
                         cutover_ran = True
                         for receipt in receipts:
                             logging.getLogger(__name__).warning("Cordis owner cutover: %s", receipt)
@@ -678,7 +694,7 @@ async def _full_services(app: FastAPI):
                                for receipt in receipts):
                             # #1211: a facade domain moved in this boot, after the host asked its facades;
                             # ask again so the provider serves under the new owner now, not next start.
-                            await app.state.provider_worker.activate_facades(cordis_host)
+                            await app.state.provider_worker.activate_facades(active_host)
                     except Exception:
                         logging.getLogger(__name__).exception("Cordis owner cutover deferred")
                     try:
@@ -699,7 +715,7 @@ async def _full_services(app: FastAPI):
                     from src.runtime_plugins.profiles import booted_profile
                     booted = booted_profile()
                     adapter_status = await adapter_gate.attach(
-                        cordis_host, bundles=None if booted is None else booted.profile.bundles)
+                        active_host, bundles=None if booted is None else booted.profile.bundles)
                     for status in (*adapter_status["domains"], *adapter_status["adapters"]):
                         if status.get("state") == "degraded":
                             logging.getLogger(__name__).warning(
@@ -713,7 +729,7 @@ async def _full_services(app: FastAPI):
                     await sync_scheduled_jobs()
                     from src.runtime_plugins.lifecycle import runtime_lifecycle
                     from src.runtime_plugins.profiles import scheduler_enabled as profile_scheduler_enabled
-                    for status in await runtime_lifecycle.start(cordis_host,
+                    for status in await runtime_lifecycle.start(active_host,
                                                                 scheduler_enabled=profile_scheduler_enabled()):
                         if status.get("state") != "active":
                             logging.getLogger(__name__).warning("Runtime lifecycle %s: %s (%s)", status["domain"],
@@ -722,7 +738,7 @@ async def _full_services(app: FastAPI):
                     # after the boot cutover, under the booted profile's bundles.
                     from src.runtime_plugins.interfaces import interface_gate
                     for status in await interface_gate.attach(
-                            cordis_host, bundles=None if booted is None else booted.profile.bundles):
+                            active_host, bundles=None if booted is None else booted.profile.bundles):
                         if status.get("state") != "active":
                             logging.getLogger(__name__).warning("Runtime interface %s: %s (%s)", status["domain"],
                                                                 status["state"], status.get("reason"))
@@ -732,7 +748,7 @@ async def _full_services(app: FastAPI):
                     # or management.
                     try:
                         seam_status = await browser_seam.attach(
-                            cordis_host, bundles=None if booted is None else booted.profile.bundles)
+                            active_host, bundles=None if booted is None else booted.profile.bundles)
                         if seam_status.get("state") != "active":
                             logging.getLogger(__name__).warning(
                                 "Capability seam %s: %s (%s)", seam_status["domain"], seam_status["state"],
@@ -741,7 +757,7 @@ async def _full_services(app: FastAPI):
                         logging.getLogger(__name__).exception("Browser capability seam unavailable")
                     try:
                         seam_status = await documents_seam.attach(
-                            cordis_host, bundles=None if booted is None else booted.profile.bundles)
+                            active_host, bundles=None if booted is None else booted.profile.bundles)
                         if seam_status.get("state") != "active":
                             logging.getLogger(__name__).warning(
                                 "Capability seam %s: %s (%s)", seam_status["domain"], seam_status["state"],
@@ -751,7 +767,7 @@ async def _full_services(app: FastAPI):
                     # #1329: the sandbox, process and tool-package seam, the same way.
                     try:
                         seam_status = await sandbox_seam.attach(
-                            cordis_host, bundles=None if booted is None else booted.profile.bundles)
+                            active_host, bundles=None if booted is None else booted.profile.bundles)
                         if seam_status.get("state") != "active":
                             logging.getLogger(__name__).warning(
                                 "Capability seam %s: %s (%s)", seam_status["domain"], seam_status["state"],
@@ -761,7 +777,7 @@ async def _full_services(app: FastAPI):
                     # #1328 (ADR-036 §5): the optional repository-work seam, the same way.
                     try:
                         seam_status = await repository_seam.attach(
-                            cordis_host, bundles=None if booted is None else booted.profile.bundles)
+                            active_host, bundles=None if booted is None else booted.profile.bundles)
                         if seam_status.get("state") != "active":
                             logging.getLogger(__name__).warning(
                                 "Capability seam %s: %s (%s)", seam_status["domain"], seam_status["state"],
@@ -772,7 +788,7 @@ async def _full_services(app: FastAPI):
                         # #1331: attaching connects the MCP servers deferred at load. Last of the
                         # capability seams (its begin() precedes load_config, see above).
                         seam_status = await external_adapters_seam.attach(
-                            cordis_host, bundles=None if booted is None else booted.profile.bundles)
+                            active_host, bundles=None if booted is None else booted.profile.bundles)
                         if seam_status.get("state") != "active":
                             logging.getLogger(__name__).warning(
                                 "Capability seam %s: %s (%s)", seam_status["domain"], seam_status["state"],
@@ -783,7 +799,7 @@ async def _full_services(app: FastAPI):
                     try:
                         # #1333: the mail seam.
                         seam_status = await mail_seam.attach(
-                            cordis_host, bundles=None if booted is None else booted.profile.bundles)
+                            active_host, bundles=None if booted is None else booted.profile.bundles)
                         if seam_status.get("state") != "active":
                             logging.getLogger(__name__).warning(
                                 "Capability seam %s: %s (%s)", seam_status["domain"], seam_status["state"],
@@ -793,7 +809,7 @@ async def _full_services(app: FastAPI):
                     try:
                         # #1334: the calendar seam, after the mail seam.
                         seam_status = await calendar_seam.attach(
-                            cordis_host, bundles=None if booted is None else booted.profile.bundles)
+                            active_host, bundles=None if booted is None else booted.profile.bundles)
                         if seam_status.get("state") != "active":
                             logging.getLogger(__name__).warning(
                                 "Capability seam %s: %s (%s)", seam_status["domain"], seam_status["state"],
@@ -803,7 +819,7 @@ async def _full_services(app: FastAPI):
                     try:
                         # #1335: the GitHub execution seam, last of the capability seams.
                         seam_status = await github_seam.attach(
-                            cordis_host, bundles=None if booted is None else booted.profile.bundles)
+                            active_host, bundles=None if booted is None else booted.profile.bundles)
                         if seam_status.get("state") != "active":
                             logging.getLogger(__name__).warning(
                                 "Capability seam %s: %s (%s)", seam_status["domain"], seam_status["state"],
@@ -813,7 +829,7 @@ async def _full_services(app: FastAPI):
                     try:
                         # #1309: the connector SDK seam, last of the capability seams.
                         seam_status = await connectors_seam.attach(
-                            cordis_host, bundles=None if booted is None else booted.profile.bundles)
+                            active_host, bundles=None if booted is None else booted.profile.bundles)
                         if seam_status.get("state") != "active":
                             logging.getLogger(__name__).warning(
                                 "Capability seam %s: %s (%s)", seam_status["domain"], seam_status["state"],
@@ -822,7 +838,7 @@ async def _full_services(app: FastAPI):
                         logging.getLogger(__name__).exception("Connectors capability seam unavailable")
                     # #1471: selection alone is inert until the reviewed Coach plugin proves this boot.
                     try:
-                        await coach_seam.attach(cordis_host, bundles=None if booted is None else booted.profile.bundles,
+                        await coach_seam.attach(active_host, bundles=None if booted is None else booted.profile.bundles,
                                                 audit=booted is not None and coach_seam.bundle in booted.profile.bundles)
                     except Exception:
                         logging.getLogger(__name__).exception("Coach service unavailable")
@@ -848,10 +864,10 @@ async def _full_services(app: FastAPI):
                     # #1209: only after the lifecycle stopped, so no tick ever meets a detached gate.
                     from src.runtime_plugins.adapters import adapter_gate
                     adapter_gate.detach()
-                    cordis_host.provider_reports_source = None
-                    cordis_host.facade_activation_source = None
+                    active_host.provider_reports_source = None
+                    active_host.facade_activation_source = None
                     try:
-                        await cordis_host.stop()
+                        await active_host.stop()
                     finally:
                         try:
                             await browser_seam.detach()

@@ -957,5 +957,37 @@ class CordisHost:
             self._plugins = [{**plugin, "state": "stopped", "reason": None} for plugin in self._plugins]
 
 
-# The application's host: it attaches to the managed supervisor's channel, and is blocked without one.
+# The application's legacy Node.js Cordis host: kept for explicit `cordis_legacy` opt-in and migration tests.
 cordis_host = CordisHost(native_services=True)
+
+
+def select_composition_host(*, override: Any = None) -> Any:
+    """Select the active runtime composition host (ADR-026 D3 / #1622).
+
+    Single contract aligned with ``manage.sh``:
+    - An explicit non-default ``override`` (e.g. a fresh ``CordisHost()`` or test
+      monkeypatch) is returned verbatim.
+    - ``RuntimeCompositionMode.CORDIS_LEGACY`` selects ``cordis_host``.
+    - A ``cordis_host`` singleton explicitly started or wired in a legacy test
+      (``admitting``, ``node_path``, or ``channel`` set) is honored.
+    - In ``RuntimeCompositionMode.NATIVE`` (the default), ``native_host`` is
+      selected unconditionally — even if a stale ``CORDIS_NODE_PATH`` exists in
+      settings. ``manage.sh`` explicitly sets ``SERAPH_RUNTIME_COMPOSITION_MODE``
+      to ``cordis_legacy`` only when unset + ``CORDIS_NODE_PATH`` is configured.
+    """
+    if override is not None and override is not cordis_host:
+        return override
+    from config.settings import RuntimeCompositionMode, settings
+    from .native_host import native_host
+
+    if (
+        settings.runtime_composition_mode == RuntimeCompositionMode.CORDIS_LEGACY
+        or cordis_host.admitting
+        or cordis_host.node_path is not None
+        or cordis_host.channel is not None
+    ):
+        return cordis_host
+    return native_host
+
+
+active_composition_host = select_composition_host

@@ -196,7 +196,23 @@
    "category": "model_owner",
    "count": 1
   },
+  "llm_runtime.py::consume_attested_stream::stream_completion_with_fallback": {
+   "category": "model_owner",
+   "count": 1
+  },
   "memory/consolidator.py::consolidate_session::completion_with_fallback": {
+   "category": "guardian_turn",
+   "count": 1
+  },
+  "memory/dreaming.py::extract_dreaming_memories::build_canonical_inference_context": {
+   "category": "guardian_turn",
+   "count": 1
+  },
+  "memory/dreaming.py::extract_dreaming_memories::completion_with_fallback": {
+   "category": "guardian_turn",
+   "count": 1
+  },
+  "memory/dreaming.py::run_dreaming_synthesis::completion_with_fallback": {
    "category": "guardian_turn",
    "count": 1
   },

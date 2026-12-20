@@ -1,9 +1,10 @@
 import os
 from collections.abc import Mapping
+from enum import StrEnum
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import AliasChoices, BaseModel, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -30,6 +31,19 @@ def resolve_settings_env_file(environ: Mapping[str, str] | None = None) -> Path 
 
 
 RepoSandboxExecutorKind = Literal["local", "docker_rootless", "docker_rootful"]
+
+
+class RuntimeCompositionMode(StrEnum):
+    """ADR-026 D3 runtime composition host mode (#1622).
+
+    ``native`` boots the two-tier Python + Rust composition host without
+    requiring Node.js or a built ``runtime/cordis`` package.
+    ``cordis_legacy`` keeps the deprecated Node.js Cordis child host available
+    for explicit legacy opt-in and migration compatibility tests.
+    """
+
+    NATIVE = "native"
+    CORDIS_LEGACY = "cordis_legacy"
 
 
 class RepoSandboxSettings(BaseModel):
@@ -170,6 +184,31 @@ class Settings(BaseSettings):
     browser_site_allowlist: str = ""  # comma-separated hostname patterns allowed for browse/search
     # Reviewed Node 22.12+/24 for the Cordis host (goal research); empty uses `node` on PATH.
     cordis_node_path: str = ""
+    # ADR-026 D3 (#1622): default native Python + Rust plugin composition host;
+    # set SERAPH_RUNTIME_COMPOSITION_MODE=cordis_legacy for the deprecated Node host.
+    runtime_composition_mode: RuntimeCompositionMode = Field(
+        default=RuntimeCompositionMode.NATIVE,
+        validation_alias=AliasChoices(
+            "SERAPH_RUNTIME_COMPOSITION_MODE",
+            "RUNTIME_COMPOSITION_MODE",
+            "seraph_runtime_composition_mode",
+            "runtime_composition_mode",
+        ),
+    )
+
+    @field_validator("runtime_composition_mode", mode="before")
+    @classmethod
+    def _normalize_runtime_composition_mode(cls, value: object) -> object:
+        if value is None:
+            return RuntimeCompositionMode.NATIVE
+        if isinstance(value, RuntimeCompositionMode):
+            return value
+        if isinstance(value, str):
+            normalized = value.strip().lower()
+            if not normalized:
+                return RuntimeCompositionMode.NATIVE
+            return normalized
+        return value
     # ADR-036 §6 named composition profile (#1204): local, prod or headless.
     # Empty derives it from DEPLOYMENT_ENVIRONMENT (production -> prod, else local).
     composition_profile: str = ""

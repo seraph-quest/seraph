@@ -619,7 +619,21 @@ async def choose_mcp_tools(name: str, body: McpToolsBody, request: Request):
         listed = {tool["name"] for tool in _mcp_card(name)["tools"]}
         if not set(body.allowed) <= listed:
             raise HTTPException(status_code=409, detail={"code": "mcp_tool_not_listed"})
-        manager.set_allowed_tools(name, list(body.allowed))
+        from src.tools.mcp_manager import MCPToolReallowConflict
+
+        try:
+            manager.set_allowed_tools(name, list(body.allowed))
+        except MCPToolReallowConflict as exc:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": exc.code,
+                    "server": exc.server_name,
+                    "tool_name": exc.tool_name,
+                    "current_digest": exc.current_digest,
+                    "message": str(exc),
+                },
+            ) from exc
         await _mcp_event(name, "tools_chosen", {"allowed_tools": sorted(set(body.allowed))})
         return {"card": _mcp_card(name)}
 

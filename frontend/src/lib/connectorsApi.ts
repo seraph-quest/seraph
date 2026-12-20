@@ -77,8 +77,26 @@ export interface ConnectorItem {
   capabilities: ConnectorCapability[];
   connections: ConnectorConnection[];
 }
-/** One tool an installed MCP server listed, as its card shows it (#1309 slice 6). */
-export interface McpCardTool { name: string; kind: "read" | "send"; allowed: boolean }
+/** Typed schema/description drift record for one allowed MCP tool (#1553). */
+export interface McpToolSchemaDrift {
+  server_name: string;
+  tool_name: string;
+  pinned_digest: string | null;
+  current_digest: string;
+  description_changed: boolean;
+  input_schema_changed: boolean;
+  reason: string;
+}
+/** One tool an installed MCP server listed, as its card shows it (#1309 slice 6, #1553 drift pins). */
+export interface McpCardTool {
+  name: string;
+  kind: "read" | "send";
+  allowed: boolean;
+  schema_drifted?: boolean;
+  pinned_digest?: string | null;
+  current_digest?: string | null;
+  requires_reallow?: boolean;
+}
 /** An installed MCP server as an Accounts card: a view of it, never a new path (#1309 slice 6, design §5). */
 export interface McpCard {
   /** The server's config key, used only in request paths; never shown. */
@@ -97,6 +115,8 @@ export interface McpCard {
   package: string | null;
   /** Tools the agent can use: on a server the card does not manage, every tool it listed. */
   allowed_count: number;
+  /** Allowed tools blocked because their description or input schema drifted since pinning (#1553). */
+  drifted_tools?: McpToolSchemaDrift[];
   /** Tools left off the card: names listed more than once, names it can't show plainly, and names that can
    * pass for letters of another script (#1553 carry-over, confusable names). */
   left_off: { name_collisions: number; unshowable: number; look_alike: number };
@@ -168,6 +188,19 @@ export const connectorsApi = {
   turnOnMcp: (server: string) => post<{ card: McpCard }>(`/api/connectors/mcp/${enc(server)}/turn-on`),
   chooseMcpTools: (server: string, allowed: string[]) =>
     post<{ card: McpCard }>(`/api/connectors/mcp/${enc(server)}/tools`, { allowed }),
+  /** Explicitly re-pin a drifted allowed MCP tool using its reviewed current SHA-256 digest (#1553). */
+  reallowMcpTool: (server: string, toolName: string, expectedCurrentDigest: string) =>
+    post<{
+      status: string;
+      server: string;
+      tool_name: string;
+      previous_digest: string | null;
+      pinned_digest: string;
+      allowed_tools_revision: number;
+      card: McpCard;
+    }>(`/api/mcp/servers/${enc(server)}/tools/${enc(toolName)}/reallow`, {
+      expected_current_digest: expectedCurrentDigest,
+    }),
   checkMcpAgain: (server: string) => post<{ card: McpCard }>(`/api/connectors/mcp/${enc(server)}/check-again`),
 };
 

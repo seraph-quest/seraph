@@ -292,6 +292,7 @@ PROCESS_STATE: dict[str, Entry] = {
     "src.operator.home_projection:home_projection": Entry("singleton", RESTORE),
     "src.runbooks.manager:runbook_manager": Entry("singleton", RESTORE),
     "src.runtime_plugins.bridge:cordis_host": Entry("singleton", RESTORE),
+    "src.runtime_plugins.native_host:native_host": Entry("singleton", RESTORE),
     "src.runtime_plugins.cutover:legacy_turns": Entry("singleton", RESTORE),
     "src.runtime_plugins.lifecycle:runtime_lifecycle": Entry("singleton", RESTORE),
     "src.runtime_plugins.documents:documents_seam": Entry("singleton", RESTORE),

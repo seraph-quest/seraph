@@ -79,7 +79,7 @@ class TestMCPManager:
         assert mgr._clients == {}
         assert mgr._tools == {}
 
-    @patch("src.tools.mcp_manager.MCPClient")
+    @patch("src.tools.mcp_manager.ManagedMCPClient")
     def test_connect_success(self, MockMCPClient):
         mock_client = MagicMock()
         tool = MagicMock()
@@ -97,7 +97,7 @@ class TestMCPManager:
         approval_context = connected_tool.get_approval_context({})
         assert approval_context["execution_boundaries"] == ["external_mcp"]
 
-    @patch("src.tools.mcp_manager.MCPClient")
+    @patch("src.tools.mcp_manager.ManagedMCPClient")
     def test_connect_authenticated_server_instruments_tool_context(self, MockMCPClient, fixture_dns):
         mock_client = MagicMock()
         tool = MagicMock()
@@ -134,7 +134,7 @@ class TestMCPManager:
         assert "github" in call_summary
         assert call_details["source_context"]["authenticated_source"] is True
 
-    @patch("src.tools.mcp_manager.MCPClient")
+    @patch("src.tools.mcp_manager.ManagedMCPClient")
     def test_connect_failure(self, MockMCPClient):
         MockMCPClient.side_effect = ConnectionError("refused")
 
@@ -143,7 +143,7 @@ class TestMCPManager:
         assert mgr.get_tools() == []
         assert "things" not in mgr._clients
 
-    @patch("src.tools.mcp_manager.MCPClient")
+    @patch("src.tools.mcp_manager.ManagedMCPClient")
     def test_connect_multiple_servers(self, MockMCPClient):
         mock_client_a = MagicMock()
         mock_client_a.get_tools.return_value = [MagicMock(name="tool_a")]
@@ -158,7 +158,7 @@ class TestMCPManager:
         assert len(mgr.get_server_tools("things")) == 1
         assert len(mgr.get_server_tools("github")) == 2
 
-    @patch("src.tools.mcp_manager.MCPClient")
+    @patch("src.tools.mcp_manager.ManagedMCPClient")
     def test_disconnect_one_server(self, MockMCPClient):
         mock_client_a = MagicMock()
         mock_client_a.get_tools.return_value = [MagicMock(name="tool_a")]
@@ -177,7 +177,7 @@ class TestMCPManager:
         mock_client_a.disconnect.assert_called_once()
         mock_client_b.disconnect.assert_not_called()
 
-    @patch("src.tools.mcp_manager.MCPClient")
+    @patch("src.tools.mcp_manager.ManagedMCPClient")
     def test_disconnect_all(self, MockMCPClient):
         mock_client_a = MagicMock()
         mock_client_a.get_tools.return_value = [MagicMock()]
@@ -195,7 +195,7 @@ class TestMCPManager:
         mock_client_a.disconnect.assert_called_once()
         mock_client_b.disconnect.assert_called_once()
 
-    @patch("src.tools.mcp_manager.MCPClient")
+    @patch("src.tools.mcp_manager.ManagedMCPClient")
     def test_get_tools_merges_all(self, MockMCPClient):
         tool1 = MagicMock(name="t1")
         tool2 = MagicMock(name="t2")
@@ -237,7 +237,7 @@ class TestMCPManager:
         result = mgr._resolve_env_vars("Bearer ${NONEXISTENT_VAR_12345}")
         assert result == "Bearer ${NONEXISTENT_VAR_12345}"
 
-    @patch("src.tools.mcp_manager.MCPClient")
+    @patch("src.tools.mcp_manager.ManagedMCPClient")
     def test_connect_with_headers(self, MockMCPClient, monkeypatch):
         mock_client = MagicMock()
         mock_client.get_tools.return_value = []
@@ -252,7 +252,7 @@ class TestMCPManager:
         params = call_args[0][0]
         assert params["headers"]["Authorization"] == "Bearer ghp_abc123"
 
-    @patch("src.tools.mcp_manager.MCPClient")
+    @patch("src.tools.mcp_manager.ManagedMCPClient")
     def test_connect_without_headers(self, MockMCPClient):
         mock_client = MagicMock()
         mock_client.get_tools.return_value = []
@@ -265,7 +265,7 @@ class TestMCPManager:
         params = call_args[0][0]
         assert "headers" not in params
 
-    @patch("src.tools.mcp_manager.MCPClient")
+    @patch("src.tools.mcp_manager.ManagedMCPClient")
     def test_connect_blocks_private_network_endpoint(self, MockMCPClient):
         mgr = MCPManager()
 
@@ -277,7 +277,7 @@ class TestMCPManager:
         assert "internal_private" in mgr._status["local"]["error"]
         MockMCPClient.assert_not_called()
 
-    @patch("src.tools.mcp_manager.MCPClient")
+    @patch("src.tools.mcp_manager.ManagedMCPClient")
     def test_load_config_passes_headers(self, MockMCPClient, tmp_path, monkeypatch):
         mock_client = MagicMock()
         mock_client.get_tools.return_value = []
@@ -294,7 +294,7 @@ class TestMCPManager:
         params = call_args[0][0]
         assert params["headers"]["Authorization"] == "Bearer tok_xyz"
 
-    @patch("src.tools.mcp_manager.MCPClient")
+    @patch("src.tools.mcp_manager.ManagedMCPClient")
     def test_add_server_with_headers(self, MockMCPClient, tmp_path):
         mock_client = MagicMock()
         mock_client.get_tools.return_value = []
@@ -328,7 +328,7 @@ class TestMCPManager:
 
         assert mgr._config["gh"]["url"] == "https://example.com/mcp"
 
-    @patch("src.tools.mcp_manager.MCPClient")
+    @patch("src.tools.mcp_manager.ManagedMCPClient")
     def test_get_config_includes_has_headers(self, MockMCPClient):
         mock_client = MagicMock()
         mock_client.get_tools.return_value = []
@@ -457,7 +457,7 @@ class TestMCPManager:
         assert mgr._status["gh"]["status"] == "auth_required"
         assert "mcp.server.gh.1041179cbd.bearer_token" in mgr._status["gh"]["error"]
 
-    @patch("src.tools.mcp_manager.MCPClient")
+    @patch("src.tools.mcp_manager.ManagedMCPClient")
     def test_connect_401_in_exception_group_sets_auth_required(self, MockMCPClient):
         inner = Exception("Client error '401 Unauthorized' for url 'https://api.githubcopilot.com/mcp/'")
         MockMCPClient.side_effect = ExceptionGroup("unhandled errors in a TaskGroup", [inner])
@@ -467,7 +467,7 @@ class TestMCPManager:
         assert "gh" not in mgr._clients
         assert mgr._status["gh"]["status"] == "auth_required"
 
-    @patch("src.tools.mcp_manager.MCPClient")
+    @patch("src.tools.mcp_manager.ManagedMCPClient")
     def test_connect_401_sets_auth_required(self, MockMCPClient):
         MockMCPClient.side_effect = Exception("HTTP 401 Unauthorized")
 
@@ -476,7 +476,7 @@ class TestMCPManager:
         assert "gh" not in mgr._clients
         assert mgr._status["gh"]["status"] == "auth_required"
 
-    @patch("src.tools.mcp_manager.MCPClient")
+    @patch("src.tools.mcp_manager.ManagedMCPClient")
     def test_connect_other_error_sets_error(self, MockMCPClient):
         MockMCPClient.side_effect = ConnectionError("Connection refused")
 
@@ -486,7 +486,7 @@ class TestMCPManager:
         assert mgr._status["gh"]["status"] == "error"
         assert "Connection refused" in mgr._status["gh"]["error"]
 
-    @patch("src.tools.mcp_manager.MCPClient")
+    @patch("src.tools.mcp_manager.ManagedMCPClient")
     def test_connect_success_sets_connected(self, MockMCPClient):
         mock_client = MagicMock()
         mock_client.get_tools.return_value = [MagicMock(name="tool1")]
@@ -497,7 +497,7 @@ class TestMCPManager:
         assert mgr._status["svc"]["status"] == "connected"
         assert mgr._status["svc"]["error"] is None
 
-    @patch("src.tools.mcp_manager.MCPClient")
+    @patch("src.tools.mcp_manager.ManagedMCPClient")
     def test_connect_success_logs_runtime_audit_event(self, MockMCPClient, async_db):
         mock_client = MagicMock()
         mock_client.get_tools.return_value = [MagicMock(name="tool1")]
@@ -515,7 +515,7 @@ class TestMCPManager:
         )
 
     @pytest.mark.asyncio
-    @patch("src.tools.mcp_manager.MCPClient")
+    @patch("src.tools.mcp_manager.ManagedMCPClient")
     async def test_connect_success_logs_runtime_audit_event_inside_async_context(self, MockMCPClient, async_db):
         mock_client = MagicMock()
         mock_client.get_tools.return_value = [MagicMock(name="tool1")]
@@ -542,7 +542,7 @@ class TestMCPManager:
         mgr.disconnect("svc")
         assert mgr._status["svc"]["status"] == "disconnected"
 
-    @patch("src.tools.mcp_manager.MCPClient")
+    @patch("src.tools.mcp_manager.ManagedMCPClient")
     def test_disconnect_logs_runtime_audit_event(self, MockMCPClient, async_db):
         mock_client = MagicMock()
         mock_client.get_tools.return_value = [MagicMock(name="tool1")]
@@ -563,7 +563,7 @@ class TestMCPManager:
     @patch("src.tools.mcp_manager.vault_repository.exists", new_callable=AsyncMock)
     @patch("src.tools.mcp_manager.vault_repository.get", new_callable=AsyncMock)
     @patch("src.tools.mcp_manager.vault_repository.store", new_callable=AsyncMock)
-    @patch("src.tools.mcp_manager.MCPClient")
+    @patch("src.tools.mcp_manager.ManagedMCPClient")
     def test_set_token_stores_in_vault_and_reconnects(
         self,
         MockMCPClient,
@@ -632,7 +632,7 @@ class TestMCPManager:
             for event in events
         )
 
-    @patch("src.tools.mcp_manager.MCPClient")
+    @patch("src.tools.mcp_manager.ManagedMCPClient")
     def test_connect_error_logs_runtime_audit_event(self, MockMCPClient, async_db):
         MockMCPClient.side_effect = ConnectionError("Connection refused")
 

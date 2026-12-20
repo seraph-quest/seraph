@@ -240,7 +240,7 @@ def contacts(monkeypatch):
     from src.tools import mcp_manager as module
     _Client.made = []
     events = []
-    monkeypatch.setattr(module, "MCPClient", _Client)
+    monkeypatch.setattr(module, "ManagedMCPClient", _Client)
     monkeypatch.setattr(module, "log_integration_event_sync",
                         lambda **event: events.append((event["name"], event["outcome"], event["details"])))
     return SimpleNamespace(made=_Client.made, events=events)

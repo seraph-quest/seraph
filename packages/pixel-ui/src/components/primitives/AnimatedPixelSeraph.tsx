@@ -4,7 +4,7 @@ import { CompanionState } from "../../types";
 import { SeraphMark } from "./PixelIcon";
 
 export type CompanionActivity = "stand" | "walk_left" | "walk_right";
-export type SeraphEmblemSize = 28 | 48 | 56 | 64 | 96 | 128 | 140 | 160;
+export type SeraphEmblemSize = 28 | 48 | 56 | 64 | 72 | 96 | 128 | 140 | 160;
 
 export interface AnimatedPixelSeraphProps {
   state: CompanionState;
@@ -135,14 +135,14 @@ export function AnimatedPixelSeraph({
       style={rootStyle}
     >
       <defs>
-        <radialGradient id={emberGradId} cx="50%" cy="56%" r="22%">
+        <radialGradient id={emberGradId} cx="50%" cy="50%" r="50%">
           <stop offset="0%" stopColor="var(--px-gold-fill)" stopOpacity="0.9" />
           <stop offset="48%" stopColor="var(--px-accent)" stopOpacity="0.22" />
           <stop offset="100%" stopColor="var(--px-gold-fill)" stopOpacity="0" />
         </radialGradient>
       </defs>
 
-      {/* Outer rotating Euclidean vernier ring */}
+      {/* Outer rotating Euclidean vernier ring + symmetric orbital telemetry nodes */}
       <g className="px-angel-vernier" data-layer="vernier-ring" aria-hidden="true">
         <circle
           cx="50"
@@ -150,14 +150,14 @@ export function AnimatedPixelSeraph({
           r="46"
           fill="none"
           stroke={haloStroke}
-          strokeWidth="0.9"
+          strokeWidth="1.35"
           strokeDasharray="6 4"
-          opacity="0.72"
+          opacity="0.88"
         />
         {VERNIER_ANGLES.map((deg) => {
           const rad = (deg * Math.PI) / 180;
           const isMajor = deg % 45 === 0;
-          const r1 = isMajor ? 42.5 : 44;
+          const r1 = isMajor ? 42.2 : 44;
           const r2 = 46;
           return (
             <line
@@ -167,11 +167,13 @@ export function AnimatedPixelSeraph({
               x2={50 + Math.cos(rad) * r2}
               y2={50 + Math.sin(rad) * r2}
               stroke={isMajor ? haloStroke : "var(--px-line-strong)"}
-              strokeWidth={isMajor ? "1.1" : "0.65"}
-              opacity={isMajor ? "0.78" : "0.42"}
+              strokeWidth={isMajor ? "1.35" : "0.75"}
+              opacity={isMajor ? "0.9" : "0.52"}
             />
           );
         })}
+        <circle cx="50" cy="4" r="2.2" fill={haloStroke} />
+        <circle cx="50" cy="96" r="2.2" fill={haloStroke} />
       </g>
 
       {/* Counter-rotating Platonic wireframe hexagram behind the angel */}
@@ -180,16 +182,18 @@ export function AnimatedPixelSeraph({
           points="50,11 83.8,69.5 16.2,69.5"
           fill="none"
           stroke="var(--px-pcb-cobalt)"
-          strokeWidth="0.85"
-          opacity={state === CompanionState.Thinking ? "0.9" : "0.48"}
+          strokeWidth="1.3"
+          opacity={state === CompanionState.Thinking ? "0.95" : "0.62"}
         />
         <polygon
           points="50,89 16.2,30.5 83.8,30.5"
           fill="none"
           stroke="var(--px-pcb-gold)"
-          strokeWidth="0.85"
-          opacity={state === CompanionState.Thinking ? "0.85" : "0.44"}
+          strokeWidth="1.3"
+          opacity={state === CompanionState.Thinking ? "0.9" : "0.56"}
         />
+        <circle cx="50" cy="11" r="1.9" fill="var(--px-accent)" />
+        <circle cx="50" cy="89" r="1.9" fill="var(--px-accent)" />
       </g>
 
       {/* Harmonic listening / speaking wave ring */}
@@ -202,42 +206,64 @@ export function AnimatedPixelSeraph({
           r={40 + clampedRms * 3.5}
           fill="none"
           stroke={haloStroke}
-          strokeWidth={1 + clampedRms * 1.1}
+          strokeWidth={1.5 + clampedRms * 1.2}
           strokeDasharray={state === CompanionState.Thinking ? "4 4" : undefined}
           aria-hidden="true"
         />
       ) : null}
 
-      {/* Dual theme-matched @2x transparent Male 6-Winged Marble Angel artwork */}
-      <image
-        className="px-angel-img px-angel-img--light"
-        href={SERAPH_ANGEL_LIGHT}
-        x="4"
-        y="4"
-        width="92"
-        height="92"
-        preserveAspectRatio="xMidYMid meet"
-      />
-      <image
-        className="px-angel-img px-angel-img--dark"
-        href={SERAPH_ANGEL_DARK}
-        x="4"
-        y="4"
-        width="92"
-        height="92"
-        preserveAspectRatio="xMidYMid meet"
-      />
+      {/* Dual theme-matched @2x transparent Male 6-Winged Marble Angel + coupled wing rays + aligned solar core */}
+      <g className="px-angel-body" data-layer="angel-body">
+        <g data-layer="wing-rays" aria-hidden="true">
+          <g className="px-angel-wings-left">
+            <path d="M 38 42 Q 20 26 14 14" fill="none" stroke={haloStroke} strokeWidth="1.25" strokeLinecap="round" opacity="0.62" />
+            <path d="M 36 48 Q 16 46 6 42" fill="none" stroke="var(--px-accent)" strokeWidth="1.2" strokeLinecap="round" opacity="0.58" />
+            <path d="M 38 56 Q 22 68 15 80" fill="none" stroke={haloStroke} strokeWidth="1.15" strokeLinecap="round" opacity="0.54" />
+          </g>
+          <g className="px-angel-wings-right">
+            <path d="M 62 42 Q 80 26 86 14" fill="none" stroke={haloStroke} strokeWidth="1.25" strokeLinecap="round" opacity="0.62" />
+            <path d="M 64 48 Q 84 46 94 42" fill="none" stroke="var(--px-accent)" strokeWidth="1.2" strokeLinecap="round" opacity="0.58" />
+            <path d="M 62 56 Q 78 68 85 80" fill="none" stroke={haloStroke} strokeWidth="1.15" strokeLinecap="round" opacity="0.54" />
+          </g>
+        </g>
 
-      {/* Warm incandescent solar ember luminance centered over the held icosahedron */}
-      <circle
-        className="px-angel-ember"
-        data-layer="solar-core"
-        cx="50"
-        cy="56"
-        r="13"
-        fill={`url(#${emberGradId})`}
-        aria-hidden="true"
-      />
+        <image
+          className="px-angel-img px-angel-img--light"
+          href={SERAPH_ANGEL_LIGHT}
+          x="4"
+          y="4"
+          width="92"
+          height="92"
+          preserveAspectRatio="xMidYMid meet"
+        />
+        <image
+          className="px-angel-img px-angel-img--dark"
+          href={SERAPH_ANGEL_DARK}
+          x="4"
+          y="4"
+          width="92"
+          height="92"
+          preserveAspectRatio="xMidYMid meet"
+        />
+
+        {/* Warm incandescent solar ember + equilateral rotating Platonic core aligned to each asset's cupped hands */}
+        <g data-layer="solar-core" aria-hidden="true">
+          <g className="px-angel-core--light" transform="translate(53.1 48.5)">
+            <circle className="px-angel-ember" cx="0" cy="0" r="14" fill={`url(#${emberGradId})`} />
+            <g className="px-angel-core-spin">
+              <polygon points="0,-7.5 7.5,0 0,7.5 -7.5,0" fill="none" stroke="var(--px-gold-stroke)" strokeWidth="1.0" opacity="0.86" />
+              <polygon points="-5.3,-5.3 5.3,-5.3 5.3,5.3 -5.3,5.3" fill="none" stroke="var(--px-accent)" strokeWidth="0.75" opacity="0.66" />
+            </g>
+          </g>
+          <g className="px-angel-core--dark" transform="translate(50.2 58.1)">
+            <circle className="px-angel-ember" cx="0" cy="0" r="14" fill={`url(#${emberGradId})`} />
+            <g className="px-angel-core-spin">
+              <polygon points="0,-7.5 7.5,0 0,7.5 -7.5,0" fill="none" stroke="var(--px-gold-stroke)" strokeWidth="1.0" opacity="0.88" />
+              <polygon points="-5.3,-5.3 5.3,-5.3 5.3,5.3 -5.3,5.3" fill="none" stroke="var(--px-accent)" strokeWidth="0.75" opacity="0.68" />
+            </g>
+          </g>
+        </g>
+      </g>
 
       {/* High-contrast geometric diamond lock on Alert / Needs You */}
       {state === CompanionState.Alert ? (

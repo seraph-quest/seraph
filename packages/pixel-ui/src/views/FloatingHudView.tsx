@@ -245,7 +245,7 @@ export function FloatingHudView({ bridge, snapshot, inboxUnreadCount = 0 }: Floa
   return (
     <div className="px-hud-shell" data-testid="floating-hud-view">
       <div ref={stackRef} className="px-hud-stack px-hud-pop">
-        {/* Perched Utter-inspired radiant Fantasy RPG stage + walking companion sprite */}
+        {/* Perched kinetic 6-winged marble angel emblem */}
         <div className="px-hud-stage">
           <button
             type="button"
@@ -259,8 +259,8 @@ export function FloatingHudView({ bridge, snapshot, inboxUnreadCount = 0 }: Floa
               <CompanionPortrait
                 state={companionState}
                 rms={snapshot.voiceRms}
-                size={64}
-                walkRangePx={56}
+                size={72}
+                walkRangePx={0}
                 paused={snapshot.hudVisible === false}
                 showHalo
               />
@@ -482,7 +482,7 @@ export function FloatingHudView({ bridge, snapshot, inboxUnreadCount = 0 }: Floa
                     onMouseDown={(e) => e.preventDefault()}
                     onClick={() => void bridge.expandToConsole?.(isAuthError ? RpgView.Armory : undefined)}
                   >
-                    <span>{isAuthError ? "Open Armory" : "Open Console"}</span>
+                    <span>{isAuthError ? "Open System" : "Open Console"}</span>
                   </PixelButton>
                 ) : null}
               </div>

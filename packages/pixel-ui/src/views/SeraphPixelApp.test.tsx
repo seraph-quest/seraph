@@ -434,7 +434,19 @@ describe("SeraphPixelApp 4-view cockpit and Floating HUD", () => {
     expect(screen.getByTestId("hud-partial-transcript")).toHaveTextContent("Check today's");
     expect(screen.getByText("Here is your focused sprint plan.")).toBeInTheDocument();
 
-    // Clicking the animated pixel Seraph sprite starts push-to-talk.
+    // Floating HUD keeps Seraph centered and animated in place (no horizontal left-right patrol).
+    const hudPortrait = screen.getByTestId("floating-hud-view").querySelector("[data-companion-state]");
+    expect(hudPortrait).toHaveAttribute("data-companion-activity", "stand");
+    expect(hudPortrait?.getAttribute("style") ?? "").not.toContain("translateX");
+    const hudSvg = screen.getByRole("img", { name: /Seraph companion/i });
+    expect(hudSvg).toHaveAttribute("width", "72");
+    expect(hudSvg).toHaveAttribute("height", "72");
+    expect(hudSvg.querySelector('[data-layer="angel-body"]')).not.toBeNull();
+    expect(hudSvg.querySelector('[data-layer="angel-body"] [data-layer="wing-rays"]')).not.toBeNull();
+    expect(hudSvg.querySelector('[data-layer="angel-body"] [data-layer="solar-core"]')).not.toBeNull();
+    expect(hudSvg.querySelector(".px-angel-core-spin")).not.toBeNull();
+
+    // Clicking the animated Seraph angel starts push-to-talk.
     fireEvent.click(screen.getByRole("button", { name: "Push to Talk" }));
     expect(startVoiceInput).toHaveBeenCalledTimes(1);
 
@@ -510,9 +522,9 @@ describe("SeraphPixelApp 4-view cockpit and Floating HUD", () => {
     sockRender.unmount();
 
     const { bridge: authBridge, snapshot: authSnap, expandToConsole: openArmory } = createMockBridge();
-    authSnap.voiceError = "Sign in required — click Open Armory and enter your Operator Password.";
+    authSnap.voiceError = "Sign in required — click Open System and enter your Operator Password.";
     const authRender = render(<SeraphPixelApp bridge={authBridge} mode="hud" />);
-    fireEvent.click(screen.getByRole("button", { name: "Open Armory" }));
+    fireEvent.click(screen.getByRole("button", { name: "Open System" }));
     expect(openArmory).toHaveBeenCalledWith(RpgView.Armory);
     authRender.unmount();
 
@@ -931,8 +943,8 @@ describe("SeraphPixelApp 4-view cockpit and Floating HUD", () => {
     const { unmount } = render(<SeraphPixelApp bridge={bridge} mode="hud" />);
     expect(screen.getByTestId("floating-hud-view")).toHaveTextContent("Needs You");
     expect(screen.queryByRole("button", { name: "Try Again" })).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Open Armory" })).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Open Armory" }));
+    expect(screen.getByRole("button", { name: "Open System" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Open System" }));
     expect(expandToConsole).toHaveBeenCalledWith(RpgView.Armory);
     unmount();
 

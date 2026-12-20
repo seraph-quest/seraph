@@ -411,6 +411,8 @@ describe("SystemMapCanvas", () => {
     expect(screen.getByTestId("sysmap-pcb-traces")).toBeInTheDocument();
     expect(screen.getByTestId("sysmap-center-badge")).toHaveTextContent("Offline");
     expect(screen.getByTestId("sysmap-center-badge")).not.toHaveTextContent("Ready");
+    expect(screen.getByTestId("sysmap-stat")).toHaveTextContent("2 linked · 0 active · 1 offline");
+    expect(screen.getByTestId("sysmap-stat")).not.toHaveTextContent("2 offline");
     expect(screen.getByTestId("sysmap-node-seraph-core").querySelector("svg")).toBeInTheDocument();
 
     // Floating inspector starts collapsed in CompanionCanvas

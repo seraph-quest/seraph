@@ -217,31 +217,30 @@ html.px-console-document #root > :not(.px-shell) {
 .px-mode-switcher {
   display: inline-flex;
   align-items: center;
-  border: 2px solid var(--px-line-strong);
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--px-btn-border);
+  border-radius: var(--px-radius-sm);
   background-color: var(--px-bg-1);
-  box-shadow: 2px 2px 0 var(--px-shadow);
+  box-shadow: 0 1px 2px var(--px-shadow-soft);
   flex-shrink: 0;
 }
 
 .px-mode-btn {
   appearance: none;
   border: 0;
-  border-right: 1px solid var(--px-line);
+  border-radius: 4px;
   background: transparent;
   color: var(--px-ink-2);
   font-family: var(--px-font-display);
-  font-size: 11px;
-  font-weight: 700;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-  padding: 5px 9px;
-  min-height: 30px;
+  font-size: var(--px-text-xs);
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  padding: 4px 10px;
+  min-height: 26px;
   cursor: pointer;
   white-space: nowrap;
-}
-
-.px-mode-btn:last-child {
-  border-right: 0;
+  transition: background-color 140ms ease, color 140ms ease;
 }
 
 .px-mode-btn:hover:not([aria-pressed="true"]) {
@@ -933,13 +932,22 @@ html.px-console-document #root > :not(.px-shell) {
 .px-textarea {
   width: 100%;
   box-sizing: border-box;
-  padding: 8px 10px;
-  border: 2px solid var(--px-line-strong);
-  background-color: var(--px-bg-0);
+  padding: 7px 10px;
+  border: 1px solid var(--px-btn-border);
+  border-radius: var(--px-radius-sm);
+  background-color: var(--px-bg-1);
   color: var(--px-ink);
   font-family: var(--px-font-body);
   font-size: var(--px-text-md);
   line-height: 1.45;
+  transition: border-color 140ms ease, box-shadow 140ms ease;
+}
+
+.px-input:focus-visible,
+.px-select:focus-visible,
+.px-textarea:focus-visible {
+  border-color: var(--px-accent);
+  box-shadow: 0 0 0 2px var(--px-glow-accent);
 }
 
 .px-panel-grid {
@@ -967,8 +975,9 @@ html.px-console-document #root > :not(.px-shell) {
 
 .px-list-item {
   padding: var(--px-space-2) var(--px-space-3);
-  border: 2px solid var(--px-line);
-  background-color: var(--px-bg-2);
+  border: 1px solid var(--px-line);
+  border-radius: var(--px-radius-sm);
+  background-color: var(--px-bg-1);
   display: flex;
   flex-direction: column;
   gap: var(--px-space-1);
@@ -1310,14 +1319,20 @@ html.px-console-document #root > :not(.px-shell) {
   min-width: 0;
 }
 
-/* Movable & resizable Companion dock */
+/* Movable & resizable unified frosted marble Companion dock */
 .px-dock-panel {
   display: flex;
   flex-direction: column;
-  gap: var(--px-space-2);
+  gap: 0;
   pointer-events: auto;
   box-sizing: border-box;
   min-height: 0;
+  border: 1px solid var(--px-line);
+  border-radius: var(--px-radius-lg);
+  background-color: var(--px-glass-bg);
+  backdrop-filter: blur(18px) saturate(1.1);
+  -webkit-backdrop-filter: blur(18px) saturate(1.1);
+  box-shadow: 0 12px 32px var(--px-shadow);
 }
 
 .px-dock-compact-header {
@@ -1325,9 +1340,9 @@ html.px-console-document #root > :not(.px-shell) {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 4px 8px;
-  border: 2px solid var(--px-line-strong);
-  background-color: var(--px-glass-bg);
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--px-line);
+  background-color: transparent;
 }
 
 .px-dock-drag-bar {
@@ -1335,11 +1350,11 @@ html.px-console-document #root > :not(.px-shell) {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 5px 8px;
-  border: 2px solid var(--px-line-strong);
-  background-color: var(--px-glass-bg);
-  backdrop-filter: blur(10px);
-  box-shadow: 2px 2px 0 var(--px-shadow);
+  padding: 10px 14px;
+  border: 0;
+  border-bottom: 1px solid var(--px-line);
+  background-color: transparent;
+  box-shadow: none;
   cursor: grab;
   user-select: none;
   touch-action: none;
@@ -1372,30 +1387,63 @@ html.px-console-document #root > :not(.px-shell) {
 }
 
 .px-dock-action-btn {
-  min-width: 24px;
-  height: 24px;
+  min-width: 26px;
+  height: 26px;
   padding: 0 6px;
-  border: 1px solid var(--px-line);
+  border: 1px solid var(--px-btn-border);
+  border-radius: var(--px-radius-sm);
   background-color: var(--px-bg-1);
   color: var(--px-ink);
   font-family: var(--px-font-display);
   font-size: 12px;
-  font-weight: 700;
+  font-weight: 600;
   cursor: pointer;
+  transition: border-color 140ms ease, background-color 140ms ease;
 }
 
 .px-dock-action-btn:hover {
-  border-color: var(--px-line-strong);
-  background-color: var(--px-gold-fill);
-  color: var(--px-btn-primary-ink);
+  border-color: var(--px-accent);
+  background-color: var(--px-bg-2);
+  color: var(--px-ink);
 }
 
 .px-dock-content {
   flex: 1 1 0;
   min-height: 0;
+  overflow-y: auto;
+  padding: var(--px-space-3);
   display: flex;
   flex-direction: column;
-  gap: var(--px-space-2);
+  gap: var(--px-space-3);
+}
+
+.px-dock-content > .px-frame {
+  border: 0;
+  border-radius: var(--px-radius-sm);
+  box-shadow: none;
+  background-color: transparent;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+.px-dock-content > .px-companion-header {
+  padding: 0 0 var(--px-space-2);
+  border-bottom: 1px solid var(--px-line);
+  border-radius: 0;
+}
+
+.px-dock-content > .px-chat-stream-wrap > .px-frame {
+  border: 0;
+  box-shadow: none;
+  background-color: transparent;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+.px-dock-content > .px-composer {
+  padding: var(--px-space-2) 0 0;
+  border-top: 1px solid var(--px-line);
+  border-radius: 0;
 }
 
 .px-dock-resize-edge {

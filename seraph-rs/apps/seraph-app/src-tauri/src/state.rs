@@ -545,10 +545,10 @@ fn format_voice_socket_error(raw: &str, is_mobile: bool) -> String {
         || lower.contains("forbidden")
     {
         return if is_mobile {
-            "Tailscale pairing expired or rejected — open Armory and paste a fresh pairing code."
+            "Tailscale pairing expired or rejected — open System and paste a fresh pairing code."
                 .to_string()
         } else {
-            "Sign in required — click Open Armory and enter your Operator Password.".to_string()
+            "Sign in required — click Open System and enter your Operator Password.".to_string()
         };
     }
     if lower.contains("502") || lower.contains("bad gateway") {
@@ -757,10 +757,10 @@ pub async fn start_voice_ws_manager(
                         }
                         if had_active_or_pending_turn {
                             let friendly = if is_mobile {
-                                "Tailscale pairing expired or rejected — open Armory and paste a fresh pairing code."
+                                "Tailscale pairing expired or rejected — open System and paste a fresh pairing code."
                                     .to_string()
                             } else {
-                                "Sign in required — click Open Armory and enter your Operator Password."
+                                "Sign in required — click Open System and enter your Operator Password."
                                     .to_string()
                             };
                             let _ = app_pump.emit(
@@ -1138,7 +1138,7 @@ mod tests {
         assert!(format_voice_socket_error("websocket error: HTTP error: 502 Bad Gateway", false).contains("502"));
         assert!(format_voice_socket_error("websocket error: HTTP error: 503 Service Unavailable", false).contains("503"));
         assert!(format_voice_socket_error("websocket error: HTTP error: 504 Gateway Timeout", false).contains("504"));
-        assert!(format_voice_socket_error("HTTP error: 403 Forbidden", false).contains("Open Armory"));
+        assert!(format_voice_socket_error("HTTP error: 403 Forbidden", false).contains("Open System"));
         assert!(format_voice_socket_error("HTTP error: 401 Unauthorized", true).contains("Tailscale pairing"));
         assert!(format_voice_socket_error("Connection refused (os error 61)", false).contains("connection refused"));
         assert!(format_voice_socket_error("request timed out", false).contains("timed out"));

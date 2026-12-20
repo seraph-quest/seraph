@@ -24,7 +24,7 @@ import {
   type WorkBoardTaskSummary,
 } from "../types";
 import { TodayStrip } from "../components/TodayStrip";
-import { PixelBadge, PixelButton, PixelFrame, PixelIcon, PixelTabs } from "../components/primitives";
+import { PixelBadge, PixelButton, PixelFrame, PixelIcon, PixelSelect, PixelTabs } from "../components/primitives";
 import { RoutinesTab } from "../components/RoutinesTab";
 import { WorkBoardNewTaskMenu } from "../components/WorkBoardNewTaskMenu";
 import { WorkBoardTaskInspector } from "../components/WorkBoardTaskInspector";
@@ -718,8 +718,8 @@ export function QuestLogView({
           <div className="px-row-between">
             <h2 className="px-title">Durable WorkBoard</h2>
             <div className="px-row-gap">
-              <select
-                className="px-select px-select--compact"
+              <PixelSelect
+                compact
                 aria-label="Filter WorkBoard Status"
                 value={workStatusFilter}
                 onChange={(e) => setWorkStatusFilter(e.target.value)}
@@ -730,7 +730,7 @@ export function QuestLogView({
                     {status}
                   </option>
                 ))}
-              </select>
+              </PixelSelect>
               <PixelButton
                 variant={ButtonVariant.Secondary}
                 disabled={Boolean(mobileScopeNote) || workMobileLocked}

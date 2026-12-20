@@ -435,12 +435,14 @@ async def test_a_vault_seeded_workspace_leaks_nothing_into_dump_status_reports_o
     snapshot = await worker.readiness(probe_writes=True)
     assert worker.status["vault"].state == "active"
     reports = await worker.provider_reports()
+    from src.runtime_plugins.native_host import build_native_composition
     live = await live_composition_dump(CordisHost())
     workspace = Path(settings.workspace_dir)
-    offline = offline_composition_dump(workspace)
+    offline = offline_composition_dump(workspace, composition_mode="native")
+    offline_legacy = offline_composition_dump(workspace, composition_mode="cordis_legacy")
     assert dump_main(["dump", "--workspace", str(workspace)]) == 0
     printed = capsys.readouterr().out
-    for dump in (live, offline):
+    for dump in (live, offline_legacy):
         entry = _dump_domains(dump)[VAULT_DOMAIN]
         assert (entry["pinned"], entry["owner_kind"], entry["epoch"], entry["state"]) == (True, "legacy", 1, "ready")
         assert entry["owner_digest"] == legacy_composition_digest(VAULT_DOMAIN)
@@ -448,6 +450,15 @@ async def test_a_vault_seeded_workspace_leaks_nothing_into_dump_status_reports_o
         assert VAULT_DOMAIN in dump["pinned_domains"]
         [vault] = [item for item in dump["trust_services"] if item["service"] == "credential_vault"]
         assert vault["owner_row_frozen"] is True and vault["runtime_domain"] == VAULT_DOMAIN
+    native_entry = _dump_domains(offline)[VAULT_DOMAIN]
+    assert (native_entry["pinned"], native_entry["owner_kind"], native_entry["epoch"], native_entry["state"]) == (
+        True, "legacy", 1, "ready")
+    assert native_entry["owner_digest"] == legacy_composition_digest(VAULT_DOMAIN)
+    expected_native_digest = build_native_composition(profile_id="native:local").plugin_digests[VAULT_DOMAIN]
+    assert native_entry["provider_digest"] == expected_native_digest
+    assert VAULT_DOMAIN in offline["pinned_domains"]
+    [native_vault] = [item for item in offline["trust_services"] if item["service"] == "credential_vault"]
+    assert native_vault["owner_row_frozen"] is True and native_vault["runtime_domain"] == VAULT_DOMAIN
     monkeypatch.setattr(bridge, "cordis_host", CordisHost())
     monkeypatch.setattr(app_module, "cordis_host", CordisHost())
     app = FastAPI()
@@ -463,7 +474,7 @@ async def test_a_vault_seeded_workspace_leaks_nothing_into_dump_status_reports_o
     status_parts = [await app_module._composition_dump_or_unavailable(), await runtime_domains_status(CordisHost()),
                     await app_module._provider_readiness(type("App", (), {"state": type("S", (), {
                         "provider_worker": worker})()})())]
-    texts = [json.dumps(item, sort_keys=True) for item in (live, offline, snapshot, reports, *status_parts)]
+    texts = [json.dumps(item, sort_keys=True) for item in (live, offline, offline_legacy, snapshot, reports, *status_parts)]
     texts += [printed, served.text, domains.text, caplog.text]
     for blob in texts:
         for value in forbidden:

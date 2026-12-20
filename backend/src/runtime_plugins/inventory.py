@@ -179,6 +179,9 @@ OWNERS: tuple[Owner, ...] = (
         "src.runtime_plugins.worker_entry:_Session._dispatch": "background_task",
         # #1210: the managed worker's server and readiness tasks end before the application's shutdown.
         "src.runtime_plugins.managed_serving:serve_application": "background_task composition",
+        # #1622: the ADR-026 D3 native Python + Rust serving entry and its signal stop handlers.
+        "src.runtime_plugins.managed_serving:serve_native_application": "background_task composition",
+        "src.runtime_plugins.managed_serving:_stop_native_on_signals": "lifecycle_method process_hook",
         # #1211: the management-only server's stop handlers end its server before the composition's shutdown.
         "src.runtime_plugins.management_serving:_stop_on_signals": "lifecycle_method process_hook",
         # The one-line serving announcement, and the management-only boot's one composition.
@@ -223,9 +226,29 @@ OWNERS: tuple[Owner, ...] = (
             "thread",
         # The due full ledger verification pass, on one tracked thread the shutdown joins.
         "src.workflows.inference_ledger:start_due_full_pass": "thread",
+        # ADR-040 D2: opt-in local llama.cpp server pack and local_onnx embedding bundle lifecycle.
+        f"{_PW}_stop_local_model_packs]": "lifespan_step",
+        "src.model_fabric.local_model_pack:_spawn_default_process": "subprocess",
+        "src.model_fabric.local_model_pack:LocalLlamaServerManager._download_to_temp_at": "thread",
+        "src.model_fabric.local_model_pack:LocalLlamaServerManager._download_to_temp_at._consume": "thread",
+        "src.model_fabric.local_model_pack:LocalLlamaServerManager.install_onnx": "thread",
+        "src.model_fabric.local_model_pack:LocalLlamaServerManager.install_pack": "thread",
+        "src.model_fabric.local_model_pack:LocalLlamaServerManager.shutdown": "thread",
+        "src.model_fabric.local_model_pack:LocalLlamaServerManager.start_pack": "thread",
+        "src.model_fabric.local_model_pack:LocalLlamaServerManager.stop_pack": "thread",
+        "src.model_fabric.local_model_pack:LocalLlamaServerManager.uninstall_onnx": "thread",
+        "src.model_fabric.local_model_pack:LocalLlamaServerManager.uninstall_pack": "thread",
+        # ADR-040: own-server streaming pump and cancellation watcher tasks.
+        "src.model_fabric.own_server:own_server_tool_stream_transport": "background_task",
     }, required=True),
     # seraph-agent.
     *_owned("seraph.agent-loop.v1", "seraph-agent", {"src.agent.direct_chat:run_direct_local_chat": "thread"}),
+    *_owned("seraph.delegation.v1", "seraph-agent", {
+        # #1322: bounded specialist team execution layered on delegation.
+        "src.agent.team_runner:DelegationBackedRoleExecutor.execute_role": "thread",
+        "src.agent.team_runner:SpecialistTeamRunner.execute": "background_task",
+        "src.agent.team_runner:TeamRunManager.start_run": "background_task",
+    }),
     *_owned("seraph.guardian.v1", "seraph-agent", {
         f"{_LS}current_goal_discovery]": "lifespan_step",
         "src.guardian.goal_discovery:GoalDiscoveryService": "lifecycle_method",
@@ -239,6 +262,10 @@ OWNERS: tuple[Owner, ...] = (
         "src.native_tools.task_adapters:ToolRegistry": "lifecycle_method",
         "src.native_tools.task_adapters:ToolRegistry.begin_invocation": "background_task thread",
         "src.runtime_plugins.governed_services:_invoke_capability": "thread",
+        # #1315/#1676: governed desktop accessibility control service and cleanup tasks.
+        "src.desktop_control.service:DesktopControlService.act": "thread",
+        "src.desktop_control.service:DesktopControlService._record_cancelled_nonblocking": "background_task",
+        "src.desktop_control.service:DesktopControlService._record_cancelled_nonblocking._run_cleanup": "thread",
     }),
     # seraph-capabilities.
     *_owned("seraph.research.v1", "seraph-capabilities",
@@ -249,6 +276,7 @@ OWNERS: tuple[Owner, ...] = (
         f"{_LS}goal_programme_service.stop]": "lifespan_step",
         "src.guardian.goal_programmes:GoalProgrammeService": "lifecycle_method",
         "src.guardian.goal_snapshot_to_file:GoalSnapshotToFileAdapter._invoke_workflow": "thread",
+        "src.goals.standing_contracts:PolicyGatedSubprocessRunner.run": "thread",
     }),
     *_owned("seraph.memory.v1", "seraph-domains", {
         f"{_LS}ensure_soul_exists]": "lifespan_step", f"{_MO}ensure_soul_exists]": "lifespan_step",
@@ -273,6 +301,10 @@ OWNERS: tuple[Owner, ...] = (
         "src.memory.hybrid_retrieval:_retrieve_hybrid_memory": "thread",
         "src.memory.pipeline.merge:_write_embedding": "thread",
         "src.memory.repository:MemoryRepository.purge_pending_derived_vectors": "thread",
+        # External MCP memory provider sync and bounded off-loop retrieve/writeback.
+        f"{_LS}sync_mcp_memory_providers]": "lifespan_step",
+        "src.memory.mcp_provider:McpMemoryProviderAdapter.retrieve": "thread",
+        "src.memory.mcp_provider:McpMemoryProviderAdapter.writeback": "thread",
     }),
     *_owned("seraph.artifacts.v1", "seraph-domains",
             {f"{_LS}cleanup_retired_audio_quarantine_at_startup]": "lifespan_step"}),
@@ -337,10 +369,10 @@ OWNERS: tuple[Owner, ...] = (
 
 _HTTP_ROUTERS = (
     "activity", "approvals", "audit", "auth", "automation", "browser", "calendar", "calendar_reschedule", "canvas",
-    "capabilities", "capability_packs", "catalog", "chat", "connectors", "documents", "evolution", "extensions",
-    "forgejo",
-    "goals", "guardian_inbox", "mail", "mcp", "memory", "moltbook", "nodes", "operator", "reports", "sessions",
-    "skills", "task_evidence", "tools", "work_board", "workflows",
+    "capabilities", "capability_packs", "catalog", "chat", "connectors", "desktop_control", "documents", "evolution",
+    "extensions", "forgejo", "goals", "guardian_inbox", "local_drafts", "local_model_pack", "mail", "mcp", "memory",
+    "moltbook", "nodes", "operator", "reports", "sessions", "skills", "task_evidence", "teams", "tools", "voice",
+    "work_board", "workflows",
 )
 _COCKPIT = "seraph-cockpit"
 
@@ -391,8 +423,17 @@ OWNERS = (*OWNERS,
         "src.api.evolution:_run_evolution_thread_cancel_safe": "background_task thread",
         "src.api.activity:get_activity_ledger": "thread",
         "src.api.capabilities:get_capability_overview": "thread",
+        "src.api.desktop_control:get_ledger": "thread",
+        "src.api.desktop_control:get_status": "thread",
+        "src.api.desktop_control:post_reset": "thread",
+        "src.api.desktop_control:post_revoke": "thread",
+        "src.api.desktop_control:post_toggle": "thread",
+        "src.api.desktop_control:put_grants": "thread",
         "src.api.extension_metadata:bounded_extension_metadata": "thread",
-        "src.api.mcp:reload_mcp_host": "thread",
+        "src.api.local_model_pack:list_local_model_packs": "thread",
+        "src.api.mcp:update_plugins_config": "thread",
+        f"{_LS}voice_service_client.aclose]": "lifespan_step",
+        "src.voice.client:_schedule_client_close": "background_task",
         **{f"src.api.operator:{name}": "thread" for name in (
             "get_operator_background_sessions", "get_operator_benchmark_proof", "get_operator_control_plane",
             "get_operator_m5_operating_layer", "get_operator_m7_cockpit")},
@@ -412,6 +453,10 @@ OWNERS = (*OWNERS,
         "src.api.ws:websocket_work_board_events": "websocket background_task",
         "src.api.ws:_authorized_with_timeout": "background_task",
         "src.api.ws:_await_authorized": "background_task",
+        "src.api.voice:ws_router": "router",
+        "src.api.voice:websocket_voice": "websocket background_task",
+        "src.api.voice:websocket_voice._execute_voice_turn": "background_task thread",
+        "src.api.voice:websocket_voice._receive_authorized": "background_task",
         # #1352: the gate's per-socket receive wrapper, live only while its socket is admitted.
         "src.runtime_plugins.interfaces:_LiveSocket.wrap.gated_receive": "background_task"}),
 )
@@ -462,7 +507,13 @@ OWNERS = (*OWNERS,
               for step in ("use_saved_modes", "use_strictest_modes")},
            f"{_JOB}screen_cleanup]": "scheduler_job",
            "src.scheduler.jobs.screen_cleanup:_cleanup_capture_uploads": "thread"}),
-    *_owned("seraph.channels.v1", "seraph-channels", {"src.api.telegram:router": "router"}),
+    *_owned("seraph.channels.v1", "seraph-channels", {
+        "src.api.telegram:router": "router",
+        # #1685: bidirectional Slack Socket Mode and Discord Gateway adapters (disabled by default).
+        "src.integrations.discord_bot:DiscordGatewayBot": "lifecycle_method",
+        "src.integrations.discord_bot:DiscordGatewayBot.start_gateway_loop": "background_task",
+        "src.integrations.slack_bot:SlackSocketModeBot": "lifecycle_method",
+        "src.integrations.slack_bot:SlackSocketModeBot.start_envelope_loop": "background_task"}),
     # The gate itself: begun first in the lifespan (the boot window refuses adapter jobs),
     # attached after the boot cutover and before the scheduler, detached after the lifecycle stops.
     *_owned("seraph.observer.v1", "seraph-edge", {f"{_LS}_boot_adapter_gate.begin]": "lifespan_step",
@@ -501,6 +552,8 @@ OWNERS = (*OWNERS,
         "src.browser.moltbook_private_read:MoltbookPrivateBrowserReader.read.deny_page": "background_task",
         "src.tools.browser_tool:browse_webpage": "thread",
         "src.api.browser:_capture_or_raise": "thread",
+        "src.api.browser:list_dedicated_browser_profile_handoffs": "thread",
+        "src.api.browser:resolve_dedicated_browser_profile_handoff": "thread",
         f"{_LS}browser_seam.begin]": "lifespan_step",
         f"{_LS}browser_seam.attach]": "lifespan_step",
         f"{_LS}browser_seam.detach]": "lifespan_step"}),
@@ -534,8 +587,13 @@ OWNERS = (*OWNERS,
     *_owned("seraph.external-adapters.v1", _CAP, {
         f"{_LS}mcp_manager.load_config]": "lifespan_step",
         f"{_LS}mcp_manager.configure_mcp_host]": "lifespan_step",
+        f"{_LS}McpHostClient]": "lifespan_step",
+        f"{_LS}mcp_manager.start_mcp_host_watcher]": "lifespan_step",
+        f"{_LS}mcp_manager.stop_mcp_host_watcher]": "lifespan_step",
         f"{_PW}mcp_manager.disconnect_all]": "lifespan_step",
         "src.tools.mcp_manager:MCPManager._run_async": "thread",
+        "src.tools.mcp_manager:MCPManager.resync_mcp_host": "thread",
+        "src.tools.mcp_manager:MCPManager.start_mcp_host_watcher": "background_task",
         f"{_LS}external_adapters_seam.begin]": "lifespan_step",
         f"{_LS}external_adapters_seam.attach]": "lifespan_step",
         f"{_LS}external_adapters_seam.detach]": "lifespan_step"}),
@@ -563,6 +621,8 @@ OWNERS = (*OWNERS,
         # and shutdown stops every command before the owner lease is released.
         "src.tools.process_tools:_LauncherThread.run": "thread",
         "src.tools.process_tools:_fork_into_network": "subprocess",
+        "src.tools.process_tools:_fork_offline": "subprocess",
+        "src.tools.execute_code_rpc:ExecuteCodeRpcBroker.execute": "subprocess",
         "src.execution.process_isolation:bwrap_flags": "subprocess",
         "src.execution.process_isolation:_run_probe_launch": "subprocess",
         # #1130 (ADR-039): the agent network's anchor, a bwrap with a fixed
@@ -586,6 +646,11 @@ OWNERS = (*OWNERS,
         "src.tools.process_tools:_fork_seatbelt": "subprocess",
         "src.execution.seatbelt_supervisor:main": "subprocess",
         "src.execution.process_seatbelt:_probe_launch": "subprocess",
+        # #1129/#1684: host-side 127.0.0.1 <-> Unix-socket loopback forwarder for macOS Seatbelt.
+        "src.execution.macos_socket_forwarder:MacOsLoopbackSocketForwarder": "lifecycle_method",
+        "src.execution.macos_socket_forwarder:MacOsLoopbackSocketForwarder._on_client_connected": "background_task",
+        "src.execution.macos_socket_forwarder:SyncMacOsLoopbackSocketForwarder": "lifecycle_method",
+        "src.execution.macos_socket_forwarder:SyncMacOsLoopbackSocketForwarder.start": "thread",
         "src.runtime_plugins.application:_stop_agent_processes": "thread",
         f"{_PW}_stop_agent_processes]": "lifespan_step",
         f"{_PW}_log_agent_command_host]": "lifespan_step",
@@ -725,8 +790,13 @@ EXCLUSIONS: tuple[Exclusion, ...] = (
         # #1211 PR B: the managed supervisor runs the plugin tree; the worker's host only opens sessions on its channel.
         "src.runtime_plugins.bridge:CordisHost": ("lifecycle_method", _BOOTSTRAP + "the worker's session on the supervisor's plugin tree; it starts no tree"),
         "src.runtime_plugins.bridge:CordisHost._task": ("background_task", _BOOTSTRAP + "that session's frame reader, opening, native callbacks and cleanup"),
-        f"{_LS}cordis_host.start]": ("lifespan_step", _BOOTSTRAP + "opens the session on the supervisor's channel"),
-        f"{_LS}cordis_host.stop]": ("lifespan_step", _BOOTSTRAP + "ends that session with the orderly shutdown"),
+        "src.runtime_plugins.native_host:NativeCompositionHost": ("lifecycle_method", _BOOTSTRAP + "ADR-026 D3 native Python + Rust composition host (#1622)"),
+        f"{_LS}select_composition_host]": ("lifespan_step", _BOOTSTRAP + "selects native Python + Rust host or retired Cordis legacy host (#1622)"),
+        f"{_LS}active_host.start]": ("lifespan_step", _BOOTSTRAP + "starts the selected composition host (#1622)"),
+        f"{_LS}active_host.stop]": ("lifespan_step", _BOOTSTRAP + "stops the selected composition host (#1622)"),
+        f"{_MO}select_composition_host]": ("lifespan_step", _BOOTSTRAP + "selects composition host in management-only boot (#1622)"),
+        f"{_MO}active_host.decline]": ("lifespan_step", _BOOTSTRAP + "records why a management-only boot declines the active composition host (#1622)"),
+        f"{_MO}native_host.decline]": ("lifespan_step", _BOOTSTRAP + "records why a management-only boot declines the native host (#1622)"),
         f"{_MO}cordis_host.decline]": ("lifespan_step", _BOOTSTRAP + "records why a management-only boot opens no session"),
         "src.runtime_plugins.application:compose_application[step=boot_profile]": ("lifespan_step", _BOOTSTRAP + "validates the named profile and patch layers"),
         "src.runtime_plugins.application:compose_application[step=release_profile]": ("lifespan_step", _BOOTSTRAP + "clears the booted profile record"),
@@ -776,9 +846,11 @@ EXCLUSIONS: tuple[Exclusion, ...] = (
         "src.workflows.manager:_run_async": ("thread", "sync-to-async bridge for workflow coroutines"),
         "src.security.http_transport:default_resolver": ("thread", "blocking getaddrinfo offload for the egress resolver"),
         "src.nodes.mesh:_invoke_tool_with_timeout": ("thread", "runs sync MCP tool calls off the event loop under a bounded timeout"),
+        "src.tools._personal_ops_auth:run_async": ("thread", _BRIDGE),
+        "src.tools.goal_tools:_run_coro": ("thread", _BRIDGE),
         **{f"src.tools.{module}:_run": ("thread", _BRIDGE) for module in (
-            "artifact_tools", "goal_tools", "guardian_routine_tools", "mesh_tools", "routine_tools", "scheduled_job_tools", "session_search_tool", "todo_tool",
-            "vault_tools", "work_board_tools")},
+            "artifact_tools", "coach_tools", "github_tools", "guardian_routine_tools", "mesh_tools", "routine_tools",
+            "scheduled_job_tools", "session_search_tool", "todo_tool", "vault_tools", "work_board_tools")},
     }),
     *_excluded("test_helper", {
         "src.utils.clock:FakeClock.wait": ("background_task", "explicit-advance test clock (#1225)"),
@@ -903,6 +975,11 @@ ENV_FLAGS: tuple[EnvFlag, ...] = (
     _flag("SMTP_USE_TLS", "security_switch", "mail transport security"),
     _flag("REPO_SANDBOX__ENABLED", "security_switch", "execution authority: the governed repository executor"),
     _flag("REPO_SANDBOX__REQUIRE_ISOLATION", "security_switch", "execution isolation for repository commands"),
+    # #1675: native connector opt-ins and write-authority switches.
+    _flag("SLACK_CONNECTOR_ENABLED", "security_switch", _EGRESS + "enables the native Slack connector"),
+    _flag("SLACK_CONNECTOR_WRITES_ENABLED", "security_switch", _EGRESS + "permits write actions in the Slack connector"),
+    _flag("M365_CONNECTOR_ENABLED", "security_switch", _EGRESS + "enables the native Microsoft 365 connector"),
+    _flag("M365_CONNECTOR_WRITES_ENABLED", "security_switch", _EGRESS + "permits write actions in the Microsoft 365 connector"),
     # String selectors (not found by the boolean scan; listed by review).
     _flag("SCREEN_ANALYSIS_PROVIDER", "security_switch",
           _PINNED_INFERENCE + "selects the screenshot analysis provider, behind its consent"),

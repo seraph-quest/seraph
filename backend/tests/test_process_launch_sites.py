@@ -148,8 +148,14 @@ _REVIEWED_SANDBOX_SPAWNS = {
     # Agent commands: always the OS sandbox (#1103).
     "src.tools.process_tools:_fork_into_network": "the one agent-command fork, on the launcher thread, "
                                                   "joined to its agent network (#1130)",
+    "src.tools.process_tools:_fork_offline": "offline bwrap (--unshare-net) agent-command fork, "
+                                             "called only from _spawn_sandboxed (#1130/#1694)",
     "src.tools.process_tools:run_owned_argv": "sandboxed for run_command; unsandboxed only for the "
                                               "reviewed GitHub CLI reader (#1335), pinned in test_sandbox_seam_1329",
+    "src.tools.execute_code_rpc:ExecuteCodeRpcBroker.execute": "OS-sandboxed (sandbox-exec/bwrap) execute_code v2 "
+                                                               "child with empty env and Unix RPC socket (#1684); "
+                                                               "relies on caller-enforced require_sandbox() via "
+                                                               "shell_tool.py:102 (_require_sandbox_unless_admitted)",
     "src.tools.process_limit_bootstrap:main": "the bootstrap's exec of bwrap inside an agent-command launch",
     "src.tools.process_tools:_fork_seatbelt": "the macOS agent-command fork (#1129), on the launcher thread: "
                                               "bootstrap -> Seatbelt supervisor -> sandbox-exec",

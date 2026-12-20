@@ -3,6 +3,7 @@ import importlib
 import os
 import sys
 from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock
 import time
 
@@ -525,15 +526,25 @@ def skip_agent_commands_without_the_process_sandbox(request, monkeypatch):
         if current == posture:
             isolation_unavailable(f"agent process sandbox: {posture.code}")
 
-    def require_or_skip(*args):
+    def require_or_skip(
+        tool: str = "run_command",
+        *,
+        forward_loopback: bool = False,
+    ):
         skip_on_the_host_posture()
-        return original(*args)
+        return original(tool, forward_loopback=forward_loopback)
 
-    def preflight_or_skip(*args):
-        # The approval wrapper answers the typed block before any approval:
-        # a test that reaches it on this host skips the same way.
-        skip_on_the_host_posture()
-        return original_preflight(*args)
+    def preflight_or_skip(
+        tool: str = "run_command",
+        *,
+        arguments: dict[str, Any] | None = None,
+    ) -> str | None:
+        # Run argument validation first; skip only when the host's own unavailable posture blocks.
+        result = original_preflight(tool, arguments=arguments)
+        from src.execution import process_isolation as process_sandbox
+        if result == f"Error: {process_sandbox.blocked(posture.reason or 'probe_failed')}":
+            skip_on_the_host_posture()
+        return result
 
     monkeypatch.setattr(process_tools, "_require_sandbox_posture", require_or_skip)
     monkeypatch.setattr(process_tools, "_sandbox_preflight_error", preflight_or_skip)

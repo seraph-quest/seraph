@@ -21,7 +21,7 @@ html.px-console-document #root > :not(.px-shell) {
   flex: 0 0 auto;
 }
 
-/* Responsive 4-View RPG Console + Panoramic Kingdom Shrine + Theme-Aware Floating HUD */
+/* Responsive 4-View Seraph Marble Cockpit + Ambient Marble Backdrop + Floating HUD */
 
 .px-shell {
   flex: 1 1 0;
@@ -41,61 +41,65 @@ html.px-console-document #root > :not(.px-shell) {
   justify-content: space-between;
   gap: var(--px-space-3);
   padding: var(--px-space-2) var(--px-space-4);
-  background: linear-gradient(180deg, var(--px-bg-1) 0%, var(--px-bg-2) 100%);
-  border-top: 3px solid var(--px-gold-fill);
-  border-bottom: 3px solid var(--px-line-strong);
-  box-shadow: 0 3px 0 var(--px-shadow);
+  background: var(--px-glass-topbar);
+  border-bottom: 1px solid var(--px-line);
+  box-shadow: 0 1px 10px var(--px-shadow-soft);
 }
 
 .px-brand {
   display: flex;
   align-items: center;
-  gap: var(--px-space-3);
+  gap: var(--px-space-2);
+}
+
+.px-brand-mark {
+  color: var(--px-gold-stroke);
+  flex-shrink: 0;
 }
 
 .px-brand-wordmark {
-  font-family: var(--px-font-display);
+  font-family: var(--px-font-serif);
   font-size: var(--px-text-lg);
-  letter-spacing: 0.16em;
+  letter-spacing: 0.14em;
   text-transform: uppercase;
-  font-weight: 800;
-  color: var(--px-gold);
-  text-shadow: 1px 1px 0 var(--px-bevel-dark);
+  font-weight: 700;
+  color: var(--px-ink);
 }
 
 .px-tabs {
   display: flex;
   flex-wrap: wrap;
-  gap: var(--px-space-2);
+  gap: var(--px-space-1);
 }
 
 .px-tab {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: 7px;
   min-height: 36px;
-  padding: 6px 12px;
-  border: 2px solid var(--px-line);
-  background-color: var(--px-bg-1);
-  color: var(--px-ink-2);
-  font-family: var(--px-font-display);
-  font-size: var(--px-text-xs);
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  font-weight: 700;
+  padding: 6px 14px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  border-radius: var(--px-radius-sm) var(--px-radius-sm) 0 0;
+  background-color: transparent;
+  color: var(--px-ink-3);
+  font-family: var(--px-font-body);
+  font-size: var(--px-text-sm);
+  letter-spacing: 0.02em;
+  font-weight: 500;
   cursor: pointer;
+  transition: color 140ms ease, border-color 140ms ease, background-color 140ms ease;
 }
 
 .px-tab:hover:not([aria-selected="true"]) {
-  border-color: var(--px-accent);
   color: var(--px-ink);
+  background-color: var(--px-bg-2);
 }
 
 .px-tab[aria-selected="true"] {
-  border-color: var(--px-line-strong);
-  background-color: var(--px-gold-fill);
-  color: var(--px-btn-primary-ink);
-  box-shadow: inset 1px 1px 0 var(--px-bevel-light), 2px 2px 0 var(--px-shadow);
+  border-bottom-color: var(--px-gold-stroke);
+  color: var(--px-ink);
+  font-weight: 600;
 }
 
 .px-topbar-actions {
@@ -158,47 +162,7 @@ html.px-console-document #root > :not(.px-shell) {
   text-align: center;
 }
 
-.px-companion-shrine {
-  position: relative;
-  width: 100%;
-  height: 156px;
-  border: 2px solid var(--px-gold-fill);
-  background-color: var(--px-bg-2);
-  overflow: hidden;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: flex-end;
-  padding: 0 0 10px 0;
-  box-shadow: inset 0 0 0 2px var(--px-bevel-dark);
-}
-
-.px-shrine-banner {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-  object-position: center bottom;
-  image-rendering: pixelated;
-  opacity: 1;
-}
-
-:root[data-theme="dark"] .px-shrine-banner--sunlit {
-  display: none;
-}
-
-:root:not([data-theme="dark"]) .px-shrine-banner--starlight {
-  display: none;
-}
-
-.px-shrine-guardian {
-  position: relative;
-  z-index: 1;
-  filter: drop-shadow(0 4px 8px var(--px-shadow));
-}
-
-/* Calm Sunlit / Starlight Ambient Sanctuary Backdrop + Companion-First Cockpit */
+/* Honed Pentelic Marble (Light) / Nero Marquina Obsidian Marble (Dark) Ambient Backdrop */
 .px-shell--world {
   position: relative;
   background-color: var(--px-bg-0);
@@ -210,18 +174,18 @@ html.px-console-document #root > :not(.px-shell) {
   z-index: 0;
   pointer-events: none;
   background:
-    radial-gradient(60% 48% at 18% 22%, rgba(240, 180, 41, 0.16) 0%, transparent 72%),
-    radial-gradient(55% 45% at 82% 16%, rgba(56, 189, 248, 0.12) 0%, transparent 70%),
-    radial-gradient(50% 45% at 62% 88%, rgba(45, 212, 160, 0.08) 0%, transparent 72%),
-    linear-gradient(180deg, var(--px-bg-1) 0%, var(--px-bg-0) 58%, var(--px-bg-2) 100%);
+    radial-gradient(64% 52% at 24% 38%, var(--px-marble-sheen) 0%, transparent 72%),
+    linear-gradient(128deg, transparent 0%, transparent 22%, var(--px-marble-vein-a) 24%, transparent 28%, transparent 52%, var(--px-marble-vein-b) 55%, transparent 58%, transparent 78%, var(--px-marble-vein-a) 81%, transparent 84%),
+    linear-gradient(38deg, transparent 0%, transparent 32%, var(--px-marble-vein-b) 34%, transparent 37%, transparent 66%, var(--px-marble-vein-a) 68%, transparent 72%),
+    linear-gradient(180deg, var(--px-bg-1) 0%, var(--px-bg-0) 56%, var(--px-bg-2) 100%);
 }
 
 :root[data-theme="dark"] .px-ambient-sanctuary {
   background:
-    radial-gradient(60% 48% at 20% 24%, rgba(125, 211, 252, 0.12) 0%, transparent 72%),
-    radial-gradient(56% 46% at 80% 18%, rgba(226, 183, 20, 0.10) 0%, transparent 70%),
-    radial-gradient(52% 48% at 50% 90%, rgba(91, 75, 148, 0.24) 0%, transparent 74%),
-    linear-gradient(180deg, var(--px-bg-1) 0%, var(--px-bg-0) 60%, #141226 100%);
+    radial-gradient(58% 48% at 32% 44%, var(--px-marble-vein-b) 0%, transparent 72%),
+    linear-gradient(126deg, transparent 0%, transparent 20%, var(--px-marble-vein-a) 22%, transparent 24%, transparent 56%, var(--px-marble-vein-b) 58%, transparent 60%, transparent 82%, var(--px-marble-vein-a) 84%, transparent 86%),
+    linear-gradient(42deg, transparent 0%, transparent 34%, var(--px-marble-vein-b) 35%, transparent 37%, transparent 68%, var(--px-marble-vein-a) 70%, transparent 72%),
+    linear-gradient(180deg, var(--px-bg-1) 0%, var(--px-bg-0) 64%, var(--px-bg-0) 100%);
 }
 
 .px-topbar--floating {
@@ -360,7 +324,7 @@ html.px-console-document #root > :not(.px-shell) {
     box-shadow: 0 8px 28px var(--px-shadow);
   }
   50% {
-    box-shadow: 0 10px 32px var(--px-shadow), 0 0 0 1px rgba(240, 180, 41, 0.22);
+    box-shadow: 0 10px 32px var(--px-shadow), 0 0 0 1px var(--px-glow-gold);
   }
 }
 

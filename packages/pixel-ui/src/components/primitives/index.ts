@@ -2,12 +2,14 @@ export { PixelFrame, type PixelFrameProps } from "./PixelFrame";
 export { PixelButton, type PixelButtonProps } from "./PixelButton";
 export { PixelBadge, type PixelBadgeProps } from "./PixelBadge";
 export { PixelTabs, type PixelTabsProps, type PixelTabItem } from "./PixelTabs";
-export { PixelIcon, type PixelIconProps } from "./PixelIcon";
+export { PixelIcon, SeraphMark, type PixelIconProps, type SeraphMarkProps } from "./PixelIcon";
 export { PixelRmsMeter, type PixelRmsMeterProps } from "./PixelRmsMeter";
 export { PixelWaveform, type PixelWaveformProps } from "./PixelWaveform";
 export {
   AnimatedPixelSeraph,
+  useReducedMotion,
   type AnimatedPixelSeraphProps,
+  type SeraphEmblemSize,
 } from "./AnimatedPixelSeraph";
 export {
   CompanionPortrait,

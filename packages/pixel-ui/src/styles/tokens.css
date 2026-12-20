@@ -1,14 +1,25 @@
 /* @seraph/pixel-ui Design Tokens
- * Vibrant 16-bit Fantasy RPG aesthetic ("Sunlit Kingdom" Light + "Royal Starlight" Dark).
- * Zero external font network requests (local-first).
+ * Classical Pentelic Marble ("Marble" Light) + Nero Marquina Observatory ("Obsidian" Dark).
+ * 100% zero-network local-first OS typography stacks (Tauri CSP-safe).
  */
 
-:root,
-:root[data-theme="light"] {
+:root {
   --px-unit: 2px;
-  --px-font-body: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto,
-    "Helvetica Neue", Arial, sans-serif;
-  --px-font-display: ui-monospace, "SFMono-Regular", "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+
+  /* Classical editorial serif (wordmark & hero/drawer titles only) */
+  --px-font-serif: "New York", "Iowan Old Style", "Palatino Linotype", Palatino, Georgia,
+    "Liberation Serif", "DejaVu Serif", ui-serif, serif;
+
+  /* High-clarity UI sans */
+  --px-font-body: ui-sans-serif, -apple-system, BlinkMacSystemFont, "SF Pro Text",
+    "Segoe UI", "Noto Sans", "Ubuntu", Roboto, "Helvetica Neue", Arial, sans-serif;
+
+  /* Technical & telemetry mono (pair with font-variant-numeric: tabular-nums) */
+  --px-font-mono: ui-monospace, "SF Mono", "SFMono-Regular", Menlo, Consolas,
+    "Liberation Mono", "DejaVu Sans Mono", monospace;
+
+  /* Display slot uses crisp UI sans for dense cockpit chrome; serif is applied explicitly */
+  --px-font-display: var(--px-font-body);
 
   --px-text-xs: 12px;
   --px-text-sm: 13px;
@@ -23,67 +34,125 @@
   --px-space-6: 24px;
   --px-space-8: 32px;
 
-  /* Sunlit Kingdom palette (warm sunlit parchment, gilded oak, spring meadow emerald, azure sky) */
-  --px-bg-0: #efe4ca;
-  --px-bg-1: #fffbf0;
-  --px-bg-2: #f6ebd1;
-  --px-hud-bg: rgba(255, 251, 240, 0.95);
-  --px-line: #cfa86a;
-  --px-line-strong: #5a3418;
-  --px-bevel-light: #fffef7;
-  --px-bevel-dark: #c9a468;
-  --px-ink: #24160d;
-  --px-ink-2: #4b311e;
-  --px-ink-3: #63442a;
-  --px-accent: #0f5f9c;
-  --px-good: #126b46;
-  --px-warn: #8c4b00;
-  --px-bad: #ad1f26;
-  --px-gold: #7a4f00;
-  --px-gold-fill: #f0b429;
-  --px-sky-bright: #38bdf8;
-  --px-sky-deep: #0284c7;
-  --px-emerald-bright: #2dd4a0;
-  --px-coral-bright: #fb7185;
-  --px-user-scroll: #e8f3ff;
-  --px-agent-scroll: #fff8e4;
-  --px-shadow: rgba(66, 39, 14, 0.24);
-  --px-btn-primary-ink: #24160d;
-  --px-glass-bg: rgba(255, 251, 240, 0.89);
-  --px-glass-recessed: rgba(246, 235, 209, 0.82);
-  --px-glass-topbar: rgba(255, 251, 240, 0.88);
-  --px-world-scrim: rgba(42, 30, 14, 0.34);
+  --px-radius-sm: 6px;
+  --px-radius-md: 10px;
+  --px-radius-lg: 14px;
+  --px-radius-pill: 9999px;
+}
+
+:root,
+:root[data-theme="light"] {
+  color-scheme: light;
+
+  /* Honed Pentelic Marble Light palette */
+  --px-bg-0: #f5f3ee;
+  --px-bg-1: #fcfbf8;
+  --px-bg-2: #eae6dc;
+  --px-hud-bg: rgba(252, 251, 248, 0.94);
+  --px-line: #d4cec2;
+  --px-line-strong: #6b5b43;
+  --px-btn-border: #827664;
+  --px-bevel-light: rgba(255, 255, 255, 0.85);
+  --px-bevel-dark: rgba(107, 91, 67, 0.22);
+  --px-ink: #141820;
+  --px-ink-2: #343c4a;
+  --px-ink-3: #505a6a;
+  --px-accent: #1d4ed8;
+  --px-good: #156e4d;
+  --px-warn: #9a4b20;
+  --px-bad: #b4232c;
+  --px-gold: #78591c;
+  --px-gold-stroke: #78591c;
+  --px-gold-fill: #c59d47;
+  --px-wave-listening: #156e4d;
+  --px-sky-bright: #3b82f6;
+  --px-sky-deep: #1d4ed8;
+  --px-emerald-bright: #10b981;
+  --px-coral-bright: #e11d48;
+  --px-user-scroll: #e6eefc;
+  --px-agent-scroll: #f9f6ee;
+  --px-shadow: rgba(20, 24, 32, 0.12);
+  --px-shadow-soft: rgba(20, 24, 32, 0.08);
+  --px-btn-primary-ink: #141820;
+  --px-glass-bg: rgba(252, 251, 248, 0.88);
+  --px-glass-recessed: rgba(234, 230, 220, 0.82);
+  --px-glass-topbar: rgba(252, 251, 248, 0.9);
+  --px-world-scrim: rgba(20, 24, 32, 0.24);
+
+  /* Prominent Motherboard / PCB telemetry trace tokens (crisp on light marble) */
+  --px-pcb-cobalt: rgba(29, 78, 216, 0.36);
+  --px-pcb-gold: rgba(138, 102, 36, 0.42);
+  --px-pcb-via: #1d4ed8;
+  --px-pcb-via-gold: #b8934a;
+  --px-pcb-signal: #1d4ed8;
+
+  /* Halo & ambient glow tokens */
+  --px-glow-accent: rgba(29, 78, 216, 0.24);
+  --px-glow-warn: rgba(154, 75, 32, 0.26);
+  --px-glow-good: rgba(21, 110, 77, 0.26);
+  --px-glow-bad: rgba(180, 35, 44, 0.24);
+  --px-glow-gold: rgba(197, 157, 71, 0.36);
+  --px-marble-vein-a: rgba(168, 152, 122, 0.13);
+  --px-marble-vein-b: rgba(122, 134, 156, 0.09);
+  --px-marble-sheen: rgba(255, 255, 255, 0.52);
+  --px-hud-highlight: rgba(255, 255, 255, 0.55);
+  --px-ground-shadow: rgba(20, 24, 32, 0.24);
 }
 
 :root[data-theme="dark"] {
-  /* Royal Starlight palette (Seraph's signature royal amethyst, celestial sapphire, antique gold & emerald aurora) */
-  --px-bg-0: #1a1a2e;
-  --px-bg-1: #231e42;
-  --px-bg-2: #2e2657;
-  --px-hud-bg: rgba(30, 25, 62, 0.94);
-  --px-line: #5b4b94;
-  --px-line-strong: #f0c24b;
-  --px-bevel-light: #6d59b3;
-  --px-bevel-dark: #110e24;
-  --px-ink: #faf7ff;
-  --px-ink-2: #e2daf8;
-  --px-ink-3: #c3b6ea;
-  --px-accent: #7dd3fc;
-  --px-good: #5eead4;
-  --px-warn: #fde047;
+  color-scheme: dark;
+
+  /* Nero Marquina Obsidian Marble Dark palette */
+  --px-bg-0: #0b101b;
+  --px-bg-1: #111827;
+  --px-bg-2: #182235;
+  --px-hud-bg: rgba(17, 24, 39, 0.94);
+  --px-line: #283650;
+  --px-line-strong: #c9a662;
+  --px-btn-border: #607294;
+  --px-bevel-light: rgba(212, 175, 106, 0.2);
+  --px-bevel-dark: rgba(4, 8, 16, 0.6);
+  --px-ink: #e8ecf2;
+  --px-ink-2: #cbd5e1;
+  --px-ink-3: #9fb0c7;
+  --px-accent: #60a5fa;
+  --px-good: #34d399;
+  --px-warn: #fbbf24;
   --px-bad: #fda4af;
-  --px-gold: #fcd34d;
-  --px-gold-fill: #e2b714;
+  --px-gold: #d4af6a;
+  --px-gold-stroke: #d4af6a;
+  --px-gold-fill: #d4af6a;
+  --px-wave-listening: #34d399;
   --px-sky-bright: #38bdf8;
-  --px-sky-deep: #0ea5e9;
-  --px-emerald-bright: #2dd4a0;
+  --px-sky-deep: #2563eb;
+  --px-emerald-bright: #34d399;
   --px-coral-bright: #fb7185;
-  --px-user-scroll: #3b2568;
-  --px-agent-scroll: #25204a;
-  --px-shadow: rgba(8, 6, 22, 0.52);
-  --px-btn-primary-ink: #1a1a2e;
-  --px-glass-bg: rgba(28, 24, 56, 0.88);
-  --px-glass-recessed: rgba(20, 16, 44, 0.8);
-  --px-glass-topbar: rgba(24, 20, 50, 0.88);
-  --px-world-scrim: rgba(12, 10, 28, 0.42);
+  --px-user-scroll: #192844;
+  --px-agent-scroll: #141b2c;
+  --px-shadow: rgba(2, 6, 16, 0.56);
+  --px-shadow-soft: rgba(2, 6, 16, 0.34);
+  --px-btn-primary-ink: #0b101b;
+  --px-glass-bg: rgba(17, 24, 39, 0.88);
+  --px-glass-recessed: rgba(11, 16, 27, 0.84);
+  --px-glass-topbar: rgba(11, 16, 27, 0.9);
+  --px-world-scrim: rgba(4, 8, 16, 0.48);
+
+  /* Prominent Motherboard / PCB telemetry trace tokens (Obsidian Dark) */
+  --px-pcb-cobalt: rgba(96, 165, 250, 0.34);
+  --px-pcb-gold: rgba(212, 175, 106, 0.42);
+  --px-pcb-via: #60a5fa;
+  --px-pcb-via-gold: #d4af6a;
+  --px-pcb-signal: #7dd3fc;
+
+  /* Halo & ambient glow tokens */
+  --px-glow-accent: rgba(96, 165, 250, 0.28);
+  --px-glow-warn: rgba(251, 191, 36, 0.28);
+  --px-glow-good: rgba(52, 211, 153, 0.28);
+  --px-glow-bad: rgba(253, 164, 175, 0.26);
+  --px-glow-gold: rgba(212, 175, 106, 0.38);
+  --px-marble-vein-a: rgba(212, 175, 106, 0.08);
+  --px-marble-vein-b: rgba(96, 165, 250, 0.09);
+  --px-marble-sheen: rgba(148, 163, 184, 0.08);
+  --px-hud-highlight: rgba(255, 255, 255, 0.2);
+  --px-ground-shadow: rgba(0, 0, 0, 0.52);
 }

@@ -230,23 +230,23 @@ public func seraph_mac_setup_status_bar(
             menu.addItem(talkKeyRoot)
 
             let themeMenu = NSMenu()
-            let sunlitItem = NSMenuItem(
-                title: "Sunlit (Light)",
+            let marbleItem = NSMenuItem(
+                title: "Marble (Light)",
                 action: #selector(StatusBarDelegate.onSelectTheme(_:)),
                 keyEquivalent: ""
             )
-            sunlitItem.target = delegate
-            sunlitItem.representedObject = "light"
-            themeMenu.addItem(sunlitItem)
+            marbleItem.target = delegate
+            marbleItem.representedObject = "light"
+            themeMenu.addItem(marbleItem)
 
-            let starlightItem = NSMenuItem(
-                title: "Starlight (Dark)",
+            let obsidianItem = NSMenuItem(
+                title: "Obsidian (Dark)",
                 action: #selector(StatusBarDelegate.onSelectTheme(_:)),
                 keyEquivalent: ""
             )
-            starlightItem.target = delegate
-            starlightItem.representedObject = "dark"
-            themeMenu.addItem(starlightItem)
+            obsidianItem.target = delegate
+            obsidianItem.representedObject = "dark"
+            themeMenu.addItem(obsidianItem)
 
             let systemItem = NSMenuItem(
                 title: "Follow System",
@@ -257,7 +257,7 @@ public func seraph_mac_setup_status_bar(
             systemItem.representedObject = "system"
             themeMenu.addItem(systemItem)
 
-            StatusBarState.shared.themeItems = [sunlitItem, starlightItem, systemItem]
+            StatusBarState.shared.themeItems = [marbleItem, obsidianItem, systemItem]
 
             let themeRoot = NSMenuItem(title: "Theme", action: nil, keyEquivalent: "")
             themeRoot.submenu = themeMenu

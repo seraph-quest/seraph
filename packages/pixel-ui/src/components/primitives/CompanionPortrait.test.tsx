@@ -4,25 +4,25 @@ import { AnimatedPixelSeraph, CompanionPortrait, PixelRmsMeter, PixelWaveform } 
 import { CompanionState } from "../../types";
 
 describe("AnimatedPixelSeraph, CompanionPortrait, PixelRmsMeter, and PixelWaveform", () => {
-  it("renders crisp integer-scaled animated pixel sprite SVG across states and RMS", () => {
+  it("renders crisp kinetic Male 6-Winged Marble Angel SVG layers across states and RMS", () => {
     const { container, rerender } = render(
-      <CompanionPortrait state={CompanionState.Idle} rms={0} size={128} />,
+      <CompanionPortrait state={CompanionState.Idle} rms={0} size={140} />,
     );
     const sprite = screen.getByRole("img", { name: /Seraph companion/i });
     expect(sprite.tagName.toLowerCase()).toBe("svg");
-    expect(sprite).toHaveAttribute("width", "128");
-    expect(sprite).toHaveAttribute("height", "128");
+    expect(sprite).toHaveAttribute("width", "140");
+    expect(sprite).toHaveAttribute("height", "140");
     expect(sprite).toHaveAttribute("shape-rendering", "geometricPrecision");
     expect(sprite).toHaveAttribute("data-pixel-state", CompanionState.Idle);
     expect(sprite).not.toHaveClass("px-sprite");
     expect(sprite).toHaveClass("px-pixel-seraph");
-    const spriteImage = sprite.querySelector("image");
-    expect(spriteImage).not.toBeNull();
-    expect(spriteImage).toHaveAttribute("x", "0");
-    expect(spriteImage).toHaveAttribute("y", "0");
-    expect(spriteImage).toHaveAttribute("width", "64");
-    expect(spriteImage).toHaveAttribute("height", "64");
-    expect(spriteImage).toHaveStyle({ imageRendering: "auto" });
+    const lightImg = sprite.querySelector("image.px-angel-img--light");
+    const darkImg = sprite.querySelector("image.px-angel-img--dark");
+    expect(lightImg).not.toBeNull();
+    expect(darkImg).not.toBeNull();
+    expect(sprite.querySelector('[data-layer="vernier-ring"]')).not.toBeNull();
+    expect(sprite.querySelector('[data-layer="platonic-wireframe"]')).not.toBeNull();
+    expect(sprite.querySelector('[data-layer="solar-core"]')).not.toBeNull();
     expect(container.firstChild).toHaveAttribute("data-companion-state", CompanionState.Idle);
 
     rerender(<CompanionPortrait state={CompanionState.Speaking} rms={0.75} size={56} />);
@@ -30,49 +30,66 @@ describe("AnimatedPixelSeraph, CompanionPortrait, PixelRmsMeter, and PixelWavefo
     expect(updated).toHaveAttribute("width", "56");
     expect(updated).toHaveAttribute("height", "56");
     expect(updated).toHaveAttribute("data-pixel-state", CompanionState.Speaking);
+    expect(updated.querySelector('[data-layer="harmonic-ring"]')).not.toBeNull();
     expect(container.firstChild).toHaveAttribute("data-companion-state", CompanionState.Speaking);
     expect(container.firstChild).toHaveStyle({ transform: "translateY(-4px)" });
   });
 
-  it("renders AnimatedPixelSeraph directly in Listening, Thinking, and Alert states", () => {
+  it("renders AnimatedPixelSeraph directly in Listening, Thinking, and Alert states and compact SeraphMark at 28px", () => {
     const { rerender } = render(<AnimatedPixelSeraph state={CompanionState.Listening} rms={0.6} size={48} />);
-    expect(screen.getByRole("img")).toHaveAttribute("data-pixel-state", CompanionState.Listening);
+    const listeningSvg = screen.getByRole("img");
+    expect(listeningSvg).toHaveAttribute("data-pixel-state", CompanionState.Listening);
+    expect(listeningSvg.querySelector('[data-layer="harmonic-ring"]')).not.toBeNull();
 
     rerender(<AnimatedPixelSeraph state={CompanionState.Thinking} rms={0} size={48} />);
     expect(screen.getByRole("img")).toHaveAttribute("data-pixel-state", CompanionState.Thinking);
 
     rerender(<AnimatedPixelSeraph state={CompanionState.Alert} rms={0} size={48} />);
-    expect(screen.getByRole("img")).toHaveAttribute("data-pixel-state", CompanionState.Alert);
+    const alertSvg = screen.getByRole("img");
+    expect(alertSvg).toHaveAttribute("data-pixel-state", CompanionState.Alert);
+    expect(alertSvg.querySelector('[data-layer="alert-lock"]')).not.toBeNull();
+
+    rerender(<AnimatedPixelSeraph state={CompanionState.Idle} rms={0} size={28} />);
+    const compactSvg = screen.getByRole("img");
+    expect(compactSvg).toHaveAttribute("width", "28");
+    expect(compactSvg.querySelector("image")).toBeNull();
   });
 
-  it("cycles through multiple distinct living pixel frames per companion state", () => {
-    vi.useFakeTimers();
+  it("freezes kinetic animations when prefers-reduced-motion changes live", () => {
+    const listeners = new Set<(event: MediaQueryListEvent) => void>();
+    const originalMatchMedia = window.matchMedia;
+    window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+      matches: false,
+      media: query,
+      addEventListener: (_: string, cb: (event: MediaQueryListEvent) => void) => listeners.add(cb),
+      removeEventListener: (_: string, cb: (event: MediaQueryListEvent) => void) => listeners.delete(cb),
+    })) as typeof window.matchMedia;
     try {
-      const states: Array<[CompanionState, number]> = [
-        [CompanionState.Idle, 560],
-        [CompanionState.Listening, 200],
-        [CompanionState.Thinking, 240],
-        [CompanionState.Speaking, 190],
-        [CompanionState.Alert, 280],
-      ];
-      const { rerender } = render(<AnimatedPixelSeraph state={CompanionState.Idle} size={64} />);
-
-      for (const [state, stepMs] of states) {
-        rerender(<AnimatedPixelSeraph state={state} size={64} />);
-        const img = screen.getByRole("img").querySelector("image");
-        const firstHref = img?.getAttribute("href");
-        expect(firstHref).toBeTruthy();
-
-        act(() => {
-          vi.advanceTimersByTime(stepMs);
-        });
-        const secondHref = img?.getAttribute("href");
-        expect(secondHref).toBeTruthy();
-        expect(secondHref).not.toBe(firstHref);
-      }
+      render(<CompanionPortrait state={CompanionState.Thinking} size={96} walkRangePx={40} />);
+      expect(screen.getByRole("img")).toHaveAttribute("data-reduced-motion", "false");
+      act(() => {
+        for (const cb of listeners) {
+          cb({ matches: true } as MediaQueryListEvent);
+        }
+      });
+      expect(screen.getByRole("img")).toHaveAttribute("data-reduced-motion", "true");
     } finally {
-      vi.useRealTimers();
+      window.matchMedia = originalMatchMedia;
     }
+  });
+
+  it("generates unique SVG gradient IDs across multiple mounted instances", () => {
+    const { container } = render(
+      <div>
+        <CompanionPortrait state={CompanionState.Idle} size={64} />
+        <CompanionPortrait state={CompanionState.Speaking} size={96} rms={0.4} />
+      </div>,
+    );
+    const grads = Array.from(container.querySelectorAll("radialGradient"));
+    expect(grads).toHaveLength(2);
+    expect(grads[0].id).toBeTruthy();
+    expect(grads[1].id).toBeTruthy();
+    expect(grads[0].id).not.toBe(grads[1].id);
   });
 
   it("renders 8 stepped RMS meter bars synced to audio level", () => {

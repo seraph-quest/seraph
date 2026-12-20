@@ -101,11 +101,13 @@ describe("SystemMapCanvas", () => {
 
     render(<SystemMapCanvas projection={projection} />);
 
-    const sprite = screen.getByTestId("sysmap-node-seraph-core").querySelector("img") as HTMLImageElement;
-    expect(sprite.getAttribute("alt")).toBe("");
-    expect(sprite.getAttribute("width")).toBe("64");
-    expect(sprite.getAttribute("height")).toBe("64");
-    expect(sprite.style.imageRendering).toBe("auto");
+    const portrait = screen.getByTestId("sysmap-node-seraph-core").querySelector("svg") as SVGElement;
+    expect(portrait).not.toBeNull();
+    expect(portrait.getAttribute("width")).toBe("64");
+    expect(portrait.getAttribute("height")).toBe("64");
+    expect(portrait.querySelector("image.px-angel-img--light")).not.toBeNull();
+    expect(portrait.querySelector("image.px-angel-img--dark")).not.toBeNull();
+    expect(portrait.querySelector('[data-layer="vernier-ring"]')).not.toBeNull();
 
     expect(screen.getByTestId("sysmap-pulse-model-route")).toHaveAttribute("data-pulse", "true");
     expect(screen.getByTestId("sysmap-pulse-connector:mail")).toHaveClass(
@@ -406,6 +408,7 @@ describe("SystemMapCanvas", () => {
     const canvas = screen.getByTestId("system-map-canvas");
     expect(canvas).toHaveAttribute("data-variant", SystemMapVariant.CompanionCanvas);
     expect(screen.getByTestId("sysmap-astrolabe")).toBeInTheDocument();
+    expect(screen.getByTestId("sysmap-pcb-traces")).toBeInTheDocument();
     expect(screen.getByTestId("sysmap-center-badge")).toHaveTextContent("Offline");
     expect(screen.getByTestId("sysmap-center-badge")).not.toHaveTextContent("Ready");
     expect(screen.getByTestId("sysmap-node-seraph-core").querySelector("svg")).toBeInTheDocument();
@@ -446,10 +449,36 @@ describe("SystemMapCanvas", () => {
     fireEvent.keyDown(window, { key: "Escape" });
     expect(screen.queryByTestId("sysmap-inspector")).not.toBeInTheDocument();
 
-    // Reopen and close via button
+    // Reopen and verify pre-preventDefault'd Escape is respected
     fireEvent.click(screen.getByTestId("sysmap-node-model-route"));
     expect(screen.getByTestId("sysmap-inspector")).toBeInTheDocument();
+    const preventedEscape = new KeyboardEvent("keydown", { key: "Escape", cancelable: true });
+    preventedEscape.preventDefault();
+    window.dispatchEvent(preventedEscape);
+    expect(screen.getByTestId("sysmap-inspector")).toBeInTheDocument();
+
+    // Close via button
     fireEvent.click(screen.getByTestId("sysmap-inspector-close"));
     expect(screen.queryByTestId("sysmap-inspector")).not.toBeInTheDocument();
+  });
+
+  it("clamps non-finite rms values to finite oscilloscope SVG coordinates", () => {
+    const projection = buildRuntimeTelemetryProjection({ snapshot: BASE_SNAPSHOT });
+    const { container } = render(
+      <SystemMapCanvas
+        variant={SystemMapVariant.CompanionCanvas}
+        projection={projection}
+        companionState={CompanionState.Listening}
+        rms={Number.NaN}
+      />,
+    );
+    const bars = Array.from(container.querySelectorAll(".px-sysmap-osc-bar"));
+    expect(bars.length).toBe(60);
+    for (const bar of bars) {
+      const x2 = Number(bar.getAttribute("x2"));
+      const y2 = Number(bar.getAttribute("y2"));
+      expect(Number.isFinite(x2)).toBe(true);
+      expect(Number.isFinite(y2)).toBe(true);
+    }
   });
 });

@@ -97,7 +97,7 @@ describe("CompanionStage", () => {
     expect(onOpenSystemMap).toHaveBeenCalledTimes(1);
   });
 
-  it("pauses portrait frame timers when paused is true", () => {
+  it("propagates paused state to portrait without spawning frame timers", () => {
     vi.useFakeTimers();
     const setIntervalSpy = vi.spyOn(window, "setInterval");
     try {
@@ -109,6 +109,7 @@ describe("CompanionStage", () => {
         />,
       );
       expect(screen.getByTestId("companion-stage")).toHaveAttribute("data-paused", "true");
+      expect(screen.getByRole("img", { name: /Seraph companion/i })).toHaveAttribute("data-paused", "true");
       expect(setIntervalSpy).not.toHaveBeenCalled();
 
       rerender(
@@ -119,7 +120,8 @@ describe("CompanionStage", () => {
         />,
       );
       expect(screen.getByTestId("companion-stage")).toHaveAttribute("data-paused", "false");
-      expect(setIntervalSpy).toHaveBeenCalled();
+      expect(screen.getByRole("img", { name: /Seraph companion/i })).toHaveAttribute("data-paused", "false");
+      expect(setIntervalSpy).not.toHaveBeenCalled();
     } finally {
       setIntervalSpy.mockRestore();
       vi.useRealTimers();

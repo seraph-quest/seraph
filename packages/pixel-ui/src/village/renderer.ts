@@ -1,6 +1,6 @@
 import { CompanionState } from "../types";
 import { getLandmarkById, isTileWalkable, VILLAGE_FX_ANCHORS, VILLAGE_LANDMARKS } from "./map";
-import { drawEmoteSprite, drawSeraphSprite } from "./sprites";
+import { drawEmoteSprite } from "./sprites";
 import {
   VILLAGE_HEIGHT,
   VILLAGE_TILE_SIZE,
@@ -261,11 +261,16 @@ export function renderVillageFrame(ctx: PixelRenderSurface, params: RenderVillag
 
   const lift =
     (companionState === CompanionState.Listening || companionState === CompanionState.Speaking) && rms > 0.25
-      ? -1
+      ? -2
       : 0;
-  drawSeraphSprite(ctx, agent.pxX, agent.pxY + lift, agent.facing, agent.moving, agent.walkPhase, palette);
+  // Soft ground shadow anchored underneath the Option C DOM <img> sprite.
+  const footCx = agent.pxX + VILLAGE_TILE_SIZE / 2;
+  const footCy = agent.pxY + VILLAGE_TILE_SIZE - 4;
+  rect(ctx, footCx - 12, footCy - 2, 24, 6, palette.outline, 0.28);
+  rect(ctx, footCx - 9, footCy - 3, 18, 8, palette.outline, 0.2);
+
   const emote = emoteForState(companionState, pendingApprovals, activityKind);
-  drawEmoteSprite(ctx, emote, agent.pxX, agent.pxY + lift, tick, palette);
+  drawEmoteSprite(ctx, emote, agent.pxX + 4, agent.pxY - 22 + lift, tick, palette);
 
   drawAmbientParticles(ctx, timeOfDay, tick, palette);
 

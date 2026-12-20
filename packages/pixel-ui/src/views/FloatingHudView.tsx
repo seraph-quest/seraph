@@ -137,9 +137,10 @@ export function FloatingHudView({ bridge, snapshot, inboxUnreadCount = 0 }: Floa
 
   useEffect(() => {
     if (composerOpen) {
+      void bridge.focusHudPanel?.().catch(() => {});
       inputRef.current?.focus();
     }
-  }, [composerOpen]);
+  }, [bridge, composerOpen]);
 
   useEffect(() => {
     const el = stackRef.current;

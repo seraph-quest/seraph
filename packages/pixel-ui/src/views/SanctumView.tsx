@@ -32,6 +32,7 @@ import {
   stripInlineMarkdown,
 } from "../components/primitives";
 import { ActionApprovalCard } from "../components/ActionApprovalCard";
+import { DockablePanel } from "../components/DockablePanel";
 
 export interface SanctumViewProps {
   bridge: SeraphHostBridge;
@@ -163,10 +164,14 @@ export function SanctumView({
   const [voiceMetadata, setVoiceMetadata] = useState<VoiceMetadataItem[]>([]);
   const [voiceSidecarReady, setVoiceSidecarReady] = useState(false);
   const [sampleBusy, setSampleBusy] = useState(false);
+  const [voiceTrayOpen, setVoiceTrayOpen] = useState(false);
   const [editingMsgId, setEditingMsgId] = useState<string | null>(null);
   const [editingDraft, setEditingDraft] = useState("");
   const errorBoxRef = useRef<HTMLDivElement | null>(null);
   const composerInputRef = useRef<HTMLInputElement | null>(null);
+  const chatStreamRef = useRef<HTMLDivElement | null>(null);
+  const pinnedToBottomRef = useRef(true);
+  const [showJumpLatest, setShowJumpLatest] = useState(false);
   const sampleAudioRef = useRef<HTMLAudioElement | null>(null);
   const sampleUrlRef = useRef<string | null>(null);
   const mountedRef = useRef(true);
@@ -548,12 +553,59 @@ export function SanctumView({
     }
   };
 
+  const handleChatScroll = useCallback(() => {
+    const el = chatStreamRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const pinned = distanceFromBottom <= 48;
+    pinnedToBottomRef.current = pinned;
+    setShowJumpLatest((prev) => (prev === !pinned ? prev : !pinned));
+  }, []);
+
+  const scrollChatToBottom = useCallback((smooth = true) => {
+    const el = chatStreamRef.current;
+    if (!el) return;
+    if (typeof el.scrollTo === "function") {
+      el.scrollTo({ top: el.scrollHeight, behavior: smooth ? "smooth" : "auto" });
+    } else {
+      el.scrollTop = el.scrollHeight;
+    }
+    pinnedToBottomRef.current = true;
+    setShowJumpLatest(false);
+  }, []);
+
+  const lastMessageContentLen = snapshot.messages.length > 0
+    ? snapshot.messages[snapshot.messages.length - 1]?.content.length ?? 0
+    : 0;
+
+  useEffect(() => {
+    pinnedToBottomRef.current = true;
+    setShowJumpLatest(false);
+    const el = chatStreamRef.current;
+    if (el) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [snapshot.sessionId]);
+
+  useEffect(() => {
+    if (pinnedToBottomRef.current) {
+      const el = chatStreamRef.current;
+      if (el) {
+        el.scrollTop = el.scrollHeight;
+      }
+    } else if (snapshot.messages.length > 0) {
+      setShowJumpLatest(true);
+    }
+  }, [snapshot.messages.length, lastMessageContentLen]);
+
   const handleSubmit = async (event: FormEvent) => {
     event.preventDefault();
     const trimmed = draft.trim();
-    if (!trimmed) return;
+    if (!trimmed || snapshot.busy) return;
     setDraft("");
     setActionError(null);
+    pinnedToBottomRef.current = true;
+    setShowJumpLatest(false);
     try {
       await bridge.sendMessage(trimmed);
     } catch {
@@ -872,7 +924,13 @@ export function SanctumView({
   );
 
   const chatStreamEl = (
-    <PixelFrame variant={FrameVariant.Recessed} className="px-chat-stream" role="log" aria-live="polite">
+    <div className="px-chat-stream-wrap">
+      <PixelFrame variant={FrameVariant.Recessed} className="px-chat-stream" role="log" aria-live="polite">
+        <div
+          ref={chatStreamRef}
+          className="px-chat-stream-inner"
+          onScroll={handleChatScroll}
+        >
           {snapshot.messages.length === 0 ? (
             <div className="px-empty-chat-prompts">
               <div className="px-muted">
@@ -1134,7 +1192,20 @@ export function SanctumView({
               );
             })
           )}
-        </PixelFrame>
+        </div>
+      </PixelFrame>
+      {showJumpLatest ? (
+        <button
+          type="button"
+          className="px-btn px-btn--secondary px-jump-latest-btn"
+          data-testid="jump-latest-btn"
+          aria-label="Jump to latest message"
+          onClick={() => scrollChatToBottom(true)}
+        >
+          <span>↓ Latest</span>
+        </button>
+      ) : null}
+    </div>
   );
 
   const attachmentsEl = (
@@ -1310,13 +1381,34 @@ export function SanctumView({
                 <span>Save Draft</span>
               </PixelButton>
             ) : null}
-            <PixelButton type="submit" variant={ButtonVariant.Primary} disabled={!draft.trim()}>
+            {supportsVoiceSettings ? (
+              <button
+                type="button"
+                className={`px-btn px-btn--ghost px-voice-tray-toggle${voiceTrayOpen ? " px-voice-tray-toggle--open" : ""}`}
+                data-testid="voice-tray-toggle"
+                aria-expanded={voiceTrayOpen}
+                aria-label="Voice controls"
+                title="Voice, speed, language & sample"
+                onClick={() => setVoiceTrayOpen((open) => !open)}
+              >
+                <PixelIcon name={snapshot.speakEnabled ? PixelIconName.Speaker : PixelIconName.SpeakerOff} />
+                <span>Voice</span>
+                {voiceMismatchWarning ? (
+                  <span className="px-voice-warning-dot" data-testid="voice-warning-dot" aria-label="Language mismatch warning" />
+                ) : null}
+              </button>
+            ) : null}
+            <PixelButton
+              type="submit"
+              variant={ButtonVariant.Primary}
+              disabled={!draft.trim() || snapshot.busy}
+            >
               <PixelIcon name={PixelIconName.Send} />
               <span>Send</span>
             </PixelButton>
           </form>
-          {supportsVoiceSettings ? (
-            <>
+          {supportsVoiceSettings && voiceTrayOpen ? (
+            <div className="px-voice-tray" data-testid="voice-settings-tray">
               <div className="px-voice-settings-row" data-testid="voice-settings-row">
                 <label className="px-voice-setting">
                   <span className="px-label">Voice</span>
@@ -1389,7 +1481,7 @@ export function SanctumView({
                   {voiceMismatchWarning}
                 </div>
               ) : null}
-            </>
+            </div>
           ) : null}
         </PixelFrame>
     </>
@@ -1468,25 +1560,37 @@ export function SanctumView({
   }
 
   if (overlayMode === CockpitOverlayMode.Companion) {
+    const dockTone =
+      effectiveCompanionState === CompanionState.Alert
+        ? "alert"
+        : isVoiceActive || snapshot.busy
+          ? "working"
+          : "ready";
     return (
       <div className="px-sanctum-companion" data-testid="sanctum-view" data-overlay-mode={overlayMode}>
-        <section className="px-companion-dock" aria-label="Seraph Chat">
+        <DockablePanel
+          ariaLabel="Seraph Chat"
+          collapsedLabel="Seraph · Chat"
+          statusTone={dockTone}
+          headerLeading={
+            <div className="px-row-gap">
+              <span className="px-title">Seraph</span>
+              {statusBadgeEl}
+            </div>
+          }
+        >
           <PixelFrame variant={FrameVariant.Gold} className="px-companion-header">
             <div className="px-row-between">
-              <div className="px-row-gap">
-                <span className="px-title">Seraph</span>
-                {statusBadgeEl}
-              </div>
               {snapshot.runtimeStatus.detail ? (
                 <span className="px-muted px-companion-detail">{snapshot.runtimeStatus.detail}</span>
-              ) : null}
+              ) : <span />}
             </div>
             {sessionSelectEl}
           </PixelFrame>
           {alertsEl}
           {chatStreamEl}
           {attachmentsEl}
-        </section>
+        </DockablePanel>
       </div>
     );
   }

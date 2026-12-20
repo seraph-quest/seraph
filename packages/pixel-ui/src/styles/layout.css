@@ -5,6 +5,8 @@ body.px-console-document {
   padding: 0;
   height: 100%;
   background-color: var(--px-bg-0);
+  color: var(--px-ink);
+  font-family: var(--px-font-body);
   overflow: hidden;
 }
 
@@ -324,33 +326,32 @@ html.px-console-document #root > :not(.px-shell) {
   width: 100%;
   height: 100%;
   overflow: hidden;
-  container-type: size;
+  touch-action: none;
+  user-select: none;
 }
 
-.px-world-stage-box {
+.px-world-backdrop--pannable {
+  cursor: grab;
+}
+
+.px-world-backdrop--dragging {
+  cursor: grabbing;
+}
+
+.px-world-backdrop:focus-visible {
+  outline: 2px solid var(--px-gold-fill);
+  outline-offset: -2px;
+}
+
+.px-world-transform-layer {
   position: absolute;
-  left: 50%;
-  top: 50%;
-  transform: translate(-50%, -50%);
-  width: max(100cqw, calc(100cqh * 16 / 9));
-  height: max(100cqh, calc(100cqw * 9 / 16));
+  left: 0;
+  top: 0;
+  will-change: transform;
+  transform-origin: 0 0;
 }
 
-.px-world-stage-box--wide {
-  width: min(100cqw, calc(100cqh * 16 / 9));
-  height: min(100cqh, calc(100cqw * 9 / 16));
-}
-
-.px-world-stage-box--cozy {
-  width: max(100cqw, calc(100cqh * 16 / 9));
-  height: max(100cqh, calc(100cqw * 9 / 16));
-}
-
-.px-world-stage-box--strollable {
-  cursor: pointer;
-}
-
-.px-village-backdrop,
+.px-village-terrain-canvas,
 .px-village-canvas {
   position: absolute;
   inset: 0;
@@ -361,6 +362,77 @@ html.px-console-document #root > :not(.px-shell) {
   image-rendering: crisp-edges;
   user-select: none;
   pointer-events: none;
+}
+
+.px-village-backdrop {
+  position: absolute;
+  display: block;
+  image-rendering: pixelated;
+  image-rendering: crisp-edges;
+  user-select: none;
+  pointer-events: none;
+}
+
+.px-village-seraph-sprite {
+  position: absolute;
+  display: block;
+  image-rendering: pixelated;
+  image-rendering: crisp-edges;
+  pointer-events: none;
+  user-select: none;
+  z-index: 2;
+  filter: drop-shadow(0 2px 2px rgba(20, 14, 10, 0.38));
+}
+
+.px-camera-pill {
+  position: fixed;
+  left: var(--px-space-3);
+  bottom: 48px;
+  z-index: 12;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border: 2px solid var(--px-line-strong);
+  background-color: var(--px-glass-bg);
+  backdrop-filter: blur(8px);
+  box-shadow: 2px 2px 0 var(--px-shadow);
+  pointer-events: auto;
+}
+
+.px-camera-btn {
+  min-height: 24px;
+  min-width: 24px;
+  padding: 2px 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--px-ink);
+  font-family: var(--px-font-display);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  cursor: pointer;
+}
+
+.px-camera-btn:hover:not(:disabled) {
+  border-color: var(--px-line);
+  background-color: var(--px-bg-2);
+}
+
+.px-camera-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.px-camera-btn--active {
+  border-color: var(--px-line-strong);
+  background-color: var(--px-gold-fill);
+  color: var(--px-btn-primary-ink);
+}
+
+.px-camera-btn--readout {
+  min-width: 46px;
 }
 
 .px-village-hotspots {
@@ -495,6 +567,12 @@ html.px-console-document #root > :not(.px-shell) {
   min-width: 0;
 }
 
+.px-companion-dock .px-chat-stream-wrap {
+  flex: 1 1 0;
+  min-height: 0;
+  max-height: none;
+}
+
 .px-companion-dock .px-chat-stream {
   flex: 1 1 0;
   min-height: 0;
@@ -614,20 +692,6 @@ html.px-console-document #root > :not(.px-shell) {
     pointer-events: auto;
   }
 
-  .px-world-stage-box--cozy {
-    left: calc(-1 * var(--px-cam-norm, 0.5) * (max(100cqw, calc(100cqh * 16 / 9)) - 100cqw));
-    top: 50%;
-    transform: translateY(-50%);
-    transition: left 240ms linear;
-  }
-
-  .px-world-stage-box--wide {
-    left: 50%;
-    top: 50%;
-    transform: translate(-50%, -50%);
-    transition: none;
-  }
-
   .px-main-inner--sanctum {
     padding: var(--px-space-2);
   }
@@ -649,7 +713,8 @@ html.px-console-document #root > :not(.px-shell) {
     gap: 4px;
   }
 
-  .px-village-caption-pill {
+  .px-village-caption-pill,
+  .px-camera-pill {
     display: none;
   }
 }
@@ -708,11 +773,7 @@ html.px-console-document #root > :not(.px-shell) {
   }
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .px-world-stage-box {
-    transition: none;
-  }
-}
+/* Dead rule removed: full-bleed village transform layer handles reduced-motion naturally. */
 
 .px-chat-column {
   display: flex;
@@ -722,17 +783,49 @@ html.px-console-document #root > :not(.px-shell) {
   min-width: 0;
 }
 
-.px-chat-stream {
+.px-chat-stream-wrap {
+  position: relative;
   flex: 1 1 auto;
   min-height: 260px;
   min-width: 0;
-  box-sizing: border-box;
-  padding: var(--px-space-4);
-  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
   max-height: 62vh;
+}
+
+.px-chat-stream {
+  flex: 1 1 0;
+  min-height: 0;
+  min-width: 0;
+  box-sizing: border-box;
+  padding: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.px-chat-stream-inner {
+  flex: 1 1 0;
+  min-height: 0;
+  min-width: 0;
+  box-sizing: border-box;
+  padding: var(--px-space-3) var(--px-space-4);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
   gap: var(--px-space-3);
+}
+
+.px-jump-latest-btn {
+  position: absolute;
+  right: 16px;
+  bottom: 14px;
+  z-index: 4;
+  min-height: 28px;
+  padding: 4px 10px;
+  font-size: var(--px-text-xs);
+  box-shadow: 2px 2px 0 var(--px-shadow);
 }
 
 .px-empty-chat-prompts {
@@ -1245,6 +1338,8 @@ html.px-console-document #root > :not(.px-shell) {
   justify-content: flex-end;
   padding: var(--px-space-3);
   box-sizing: border-box;
+  font-family: var(--px-font-body);
+  color: var(--px-ink);
 }
 
 .px-drawer-panel {
@@ -1256,6 +1351,7 @@ html.px-console-document #root > :not(.px-shell) {
   padding: var(--px-space-4);
   background-color: var(--px-bg-1);
   color: var(--px-ink);
+  font-family: var(--px-font-body);
   box-sizing: border-box;
   overflow: hidden;
 }
@@ -1278,11 +1374,14 @@ html.px-console-document #root > :not(.px-shell) {
 
 .px-editor-card {
   padding: var(--px-space-3);
-  border: 2px solid var(--px-line);
   background-color: var(--px-bg-2);
   display: flex;
   flex-direction: column;
   gap: var(--px-space-2);
+}
+
+.px-editor-card:not(.px-frame) {
+  border: 2px solid var(--px-line);
 }
 
 .px-editor-grid {
@@ -1296,4 +1395,224 @@ html.px-console-document #root > :not(.px-shell) {
   flex-direction: column;
   gap: 4px;
   min-width: 0;
+}
+
+/* Movable & resizable Companion dock */
+.px-dock-panel {
+  display: flex;
+  flex-direction: column;
+  gap: var(--px-space-2);
+  pointer-events: auto;
+  box-sizing: border-box;
+  min-height: 0;
+}
+
+.px-dock-compact-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 8px;
+  border: 2px solid var(--px-line-strong);
+  background-color: var(--px-glass-bg);
+}
+
+.px-dock-drag-bar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 8px;
+  border: 2px solid var(--px-line-strong);
+  background-color: var(--px-glass-bg);
+  backdrop-filter: blur(10px);
+  box-shadow: 2px 2px 0 var(--px-shadow);
+  cursor: grab;
+  user-select: none;
+  touch-action: none;
+}
+
+.px-dock-drag-bar:active {
+  cursor: grabbing;
+}
+
+.px-dock-grip {
+  font-family: var(--px-font-display);
+  font-size: 13px;
+  color: var(--px-ink-3);
+  letter-spacing: -1px;
+  line-height: 1;
+}
+
+.px-dock-drag-leading {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.px-dock-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.px-dock-action-btn {
+  min-width: 24px;
+  height: 24px;
+  padding: 0 6px;
+  border: 1px solid var(--px-line);
+  background-color: var(--px-bg-1);
+  color: var(--px-ink);
+  font-family: var(--px-font-display);
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.px-dock-action-btn:hover {
+  border-color: var(--px-line-strong);
+  background-color: var(--px-gold-fill);
+  color: var(--px-btn-primary-ink);
+}
+
+.px-dock-content {
+  flex: 1 1 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--px-space-2);
+}
+
+.px-dock-resize-edge {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 8px;
+  cursor: col-resize;
+  touch-action: none;
+  z-index: 3;
+}
+
+.px-dock-resize-edge--right {
+  left: -4px;
+}
+
+.px-dock-resize-edge--left {
+  right: -4px;
+}
+
+.px-dock-resize-corner {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  width: 14px;
+  height: 14px;
+  cursor: nwse-resize;
+  touch-action: none;
+  z-index: 4;
+  background: linear-gradient(
+    135deg,
+    transparent 50%,
+    var(--px-line-strong) 50%,
+    var(--px-line-strong) 65%,
+    transparent 65%,
+    transparent 80%,
+    var(--px-line-strong) 80%
+  );
+}
+
+.px-dock-snap-preview {
+  position: fixed;
+  top: 68px;
+  bottom: 12px;
+  width: 420px;
+  max-width: 45vw;
+  z-index: 13;
+  pointer-events: none;
+  border: 3px dashed var(--px-gold-fill);
+  background-color: rgba(240, 180, 41, 0.14);
+}
+
+.px-dock-snap-preview--left {
+  left: 12px;
+}
+
+.px-dock-snap-preview--right {
+  right: 12px;
+}
+
+.px-dock-pill {
+  position: fixed;
+  bottom: 12px;
+  z-index: 14;
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 14px;
+  border: 2px solid var(--px-line-strong);
+  background-color: var(--px-glass-bg);
+  color: var(--px-ink);
+  font-family: var(--px-font-display);
+  font-size: var(--px-text-xs);
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  box-shadow: 3px 3px 0 var(--px-shadow);
+  cursor: pointer;
+}
+
+.px-dock-pill--right {
+  right: 12px;
+}
+
+.px-dock-pill--left {
+  left: 12px;
+}
+
+.px-dock-pill-dot {
+  width: 8px;
+  height: 8px;
+  display: inline-block;
+  border: 1px solid var(--px-line-strong);
+  background-color: var(--px-good);
+}
+
+.px-dock-pill-dot--working {
+  background-color: var(--px-gold-fill);
+}
+
+.px-dock-pill-dot--alert {
+  background-color: var(--px-bad);
+}
+
+/* Collapsible voice settings tray */
+.px-voice-tray-toggle {
+  position: relative;
+}
+
+.px-voice-tray-toggle--open {
+  border-color: var(--px-line-strong);
+  background-color: var(--px-bg-2);
+}
+
+.px-voice-warning-dot {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  width: 7px;
+  height: 7px;
+  background-color: var(--px-warn);
+  border: 1px solid var(--px-line-strong);
+}
+
+.px-voice-tray {
+  margin-top: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--px-line);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
 }

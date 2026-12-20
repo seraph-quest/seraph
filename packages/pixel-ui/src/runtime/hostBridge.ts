@@ -74,7 +74,9 @@ export interface SeraphHostBridge {
   onNavigateView?: (listener: (view: RpgView) => void) => () => void;
 
   expandToConsole?: (view?: RpgView) => Promise<void>;
+  toggleHud?: () => Promise<void>;
   hideHud?: () => Promise<void>;
+  focusHudPanel?: () => Promise<void>;
   setHudHeight?: (height: number) => Promise<void>;
   getEdgeStatus?: () => Promise<EdgeRuntimeStatus>;
   updateHudConfig?: (config: Partial<HudConfig>) => Promise<EdgeRuntimeStatus>;

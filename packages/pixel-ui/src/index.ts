@@ -78,5 +78,16 @@ export {
   formatTruncatedDigest,
   type ActionApprovalCardProps,
 } from "./components/ActionApprovalCard";
+export {
+  DockablePanel,
+  DockAnchor,
+  DOCK_PANEL_STORAGE_KEY,
+  defaultDockLayout,
+  clampDockLayout,
+  loadDockLayout,
+  saveDockLayout,
+  type DockPanelLayout,
+  type DockablePanelProps,
+} from "./components/DockablePanel";
 export * from "./lib/voiceCatalog";
 export * from "./lib/humanErrors";

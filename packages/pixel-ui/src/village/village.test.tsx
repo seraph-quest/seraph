@@ -2,16 +2,22 @@ import { act, fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { CompanionState, ThemeMode } from "../types";
 import {
+  clampCamera,
+  computeMaxZoom,
+  computeMinZoom,
   createInitialAgentState,
   findNearestWalkableTile,
   findTilePath,
   getTileAt,
   isTileWalkable,
+  loadStoredCamera,
   preferredLandmarkForState,
   renderVillageFrame,
   resolveVillageTimeOfDay,
+  screenToWorld,
   SeraphVillageCanvas,
   stepVillageAgent,
+  VILLAGE_CAMERA_STORAGE_KEY,
   VILLAGE_COLS,
   VILLAGE_FX_ANCHORS,
   VILLAGE_HEIGHT,
@@ -19,11 +25,12 @@ import {
   VILLAGE_MAP,
   VILLAGE_PALETTES,
   VILLAGE_ROWS,
+  VILLAGE_TILE_SIZE,
   VILLAGE_WIDTH,
   VillageActivityKind,
   VillageLandmarkId,
   VillageTimeOfDay,
-  VillageZoomMode,
+  zoomAboutPoint,
   type PixelRenderSurface,
 } from "./index";
 
@@ -53,7 +60,7 @@ function createMockSurface(): { surface: PixelRenderSurface; drawCount: () => nu
   };
 }
 
-describe("GBA Living RPG Village", () => {
+describe("Big Fantasy D Living RPG Village", () => {
   it("keeps every time-of-day palette strictly <= 32 unique hex colors", () => {
     for (const tod of Object.values(VillageTimeOfDay)) {
       const palette = VILLAGE_PALETTES[tod];
@@ -77,16 +84,17 @@ describe("GBA Living RPG Village", () => {
     expect(resolveVillageTimeOfDay(ThemeMode.Night, 12, true, VillageTimeOfDay.Dawn)).toBe(VillageTimeOfDay.Dawn);
   });
 
-  it("defines a 16x9 Fantasy D map where all 5 landmarks have walkable, mutually reachable approaches", () => {
-    expect(VILLAGE_ROWS).toBe(9);
-    expect(VILLAGE_COLS).toBe(16);
-    expect(VILLAGE_WIDTH).toBe(256);
-    expect(VILLAGE_HEIGHT).toBe(144);
+  it("defines a 48x27 big world where all 9 landmarks have walkable, mutually reachable approaches", () => {
+    expect(VILLAGE_ROWS).toBe(27);
+    expect(VILLAGE_COLS).toBe(48);
+    expect(VILLAGE_TILE_SIZE).toBe(24);
+    expect(VILLAGE_WIDTH).toBe(1152);
+    expect(VILLAGE_HEIGHT).toBe(648);
     expect(VILLAGE_MAP).toHaveLength(VILLAGE_ROWS);
     for (const row of VILLAGE_MAP) {
       expect(row).toHaveLength(VILLAGE_COLS);
     }
-    expect(VILLAGE_LANDMARKS).toHaveLength(5);
+    expect(VILLAGE_LANDMARKS).toHaveLength(9);
 
     for (const lm of VILLAGE_LANDMARKS) {
       expect(isTileWalkable(lm.approach.col, lm.approach.row)).toBe(true);
@@ -101,10 +109,10 @@ describe("GBA Living RPG Village", () => {
     expect(findTilePath({ col: 0, row: 0 }, VILLAGE_LANDMARKS[0].approach)).toEqual([]);
     expect(getTileAt(Number.NaN, 0)).toBeNull();
     expect(getTileAt(1.5, 1)).toBeNull();
-    expect(findNearestWalkableTile(7, 4)).toEqual({ col: 7, row: 3 });
+    expect(findNearestWalkableTile(23, 10)).toEqual({ col: 23, row: 10 });
     expect(findNearestWalkableTile(0, 0)).toBeNull();
 
-    // Every data-driven FX anchor stays strictly inside 256×144 logical bounds.
+    // Every data-driven FX anchor stays strictly inside 1152×648 logical bounds.
     expect(VILLAGE_FX_ANCHORS.fountain.cx).toBeGreaterThanOrEqual(0);
     expect(VILLAGE_FX_ANCHORS.fountain.cx).toBeLessThan(VILLAGE_WIDTH);
     expect(VILLAGE_FX_ANCHORS.fountain.cy).toBeGreaterThanOrEqual(0);
@@ -136,7 +144,59 @@ describe("GBA Living RPG Village", () => {
     }
   });
 
-  it("maps all 5 real-state activities to their Fantasy D landmarks and honors strollGoal only when idle", () => {
+  it("enforces zero-letterbox camera invariants, fixed-point zoom, clamping, and corrupt storage fallback", () => {
+    const viewports = [
+      { w: 1024, h: 768 }, // 4:3
+      { w: 1280, h: 800 }, // 16:10
+      { w: 1920, h: 1080 }, // 16:9
+      { w: 2560, h: 1080 }, // ultrawide
+    ];
+    for (const vp of viewports) {
+      const zMin = computeMinZoom(vp.w, vp.h, VILLAGE_WIDTH, VILLAGE_HEIGHT);
+      expect(VILLAGE_WIDTH * zMin).toBeGreaterThanOrEqual(vp.w - 0.01);
+      expect(VILLAGE_HEIGHT * zMin).toBeGreaterThanOrEqual(vp.h - 0.01);
+      expect(computeMaxZoom(zMin)).toBeGreaterThan(zMin);
+    }
+
+    const rect = { left: 0, top: 0, width: 1200, height: 800 };
+    const start = clampCamera({ cx: 576, cy: 324, zoom: 1.8, follow: true }, rect.width, rect.height, VILLAGE_WIDTH, VILLAGE_HEIGHT);
+    const before = screenToWorld(450, 300, rect, start);
+    const zoomed = zoomAboutPoint(start, 2.5, 450, 300, rect, VILLAGE_WIDTH, VILLAGE_HEIGHT);
+    const after = screenToWorld(450, 300, rect, zoomed);
+    expect(after.x).toBeCloseTo(before.x, 1);
+    expect(after.y).toBeCloseTo(before.y, 1);
+
+    const oob = clampCamera({ cx: -9999, cy: 9999, zoom: 0.1, follow: false }, rect.width, rect.height, VILLAGE_WIDTH, VILLAGE_HEIGHT);
+    expect(oob.zoom).toBeCloseTo(computeMinZoom(rect.width, rect.height, VILLAGE_WIDTH, VILLAGE_HEIGHT), 4);
+    expect(oob.cx).toBeGreaterThanOrEqual(0);
+    expect(oob.cy).toBeLessThanOrEqual(VILLAGE_HEIGHT);
+
+    const origStorageDesc = Object.getOwnPropertyDescriptor(window, "localStorage");
+    const store = new Map<string, string>();
+    Object.defineProperty(window, "localStorage", {
+      configurable: true,
+      value: {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => { store.set(k, String(v)); },
+        removeItem: (k: string) => { store.delete(k); },
+        clear: () => { store.clear(); },
+        key: (i: number) => Array.from(store.keys())[i] ?? null,
+        get length() { return store.size; },
+      },
+    });
+    try {
+      window.localStorage.setItem(VILLAGE_CAMERA_STORAGE_KEY, "{broken");
+      const recovered = loadStoredCamera(1200, 800, 576, 324, VILLAGE_WIDTH, VILLAGE_HEIGHT);
+      expect(Number.isFinite(recovered.zoom)).toBe(true);
+      expect(recovered.follow).toBe(true);
+    } finally {
+      if (origStorageDesc) {
+        Object.defineProperty(window, "localStorage", origStorageDesc);
+      }
+    }
+  });
+
+  it("maps real-state activities to Fantasy D landmarks and honors strollGoal only when idle", () => {
     expect(preferredLandmarkForState(CompanionState.Alert, 0, VillageActivityKind.ToolForge)).toBe(
       VillageLandmarkId.GuildBoard,
     );
@@ -158,19 +218,17 @@ describe("GBA Living RPG Village", () => {
     expect(preferredLandmarkForState(CompanionState.Idle, 0, VillageActivityKind.None)).toBeNull();
 
     const start = createInitialAgentState(77);
-    const strolling = stepVillageAgent(start, CompanionState.Idle, 0, VillageActivityKind.None, {
-      col: 11,
-      row: 7,
-    });
+    const goal = { col: 23, row: 22 }; // Lantern Gate approach
+    const strolling = stepVillageAgent(start, CompanionState.Idle, 0, VillageActivityKind.None, goal);
     expect(strolling.moving).toBe(true);
-    expect(strolling.path[strolling.path.length - 1]).toEqual({ col: 11, row: 7 });
+    expect(strolling.path[strolling.path.length - 1]).toEqual(goal);
 
     const preempted = stepVillageAgent(
       strolling,
       CompanionState.Idle,
       0,
       VillageActivityKind.ToolForge,
-      { col: 11, row: 7 },
+      goal,
     );
     expect(preempted.targetLandmark).toBe(VillageLandmarkId.ForgeArmory);
   });
@@ -194,14 +252,14 @@ describe("GBA Living RPG Village", () => {
 
     let idleAgent = createInitialAgentState(98765);
     const visited = new Set<VillageLandmarkId>([idleAgent.targetLandmark]);
-    for (let i = 0; i < 200; i += 1) {
+    for (let i = 0; i < 400; i += 1) {
       idleAgent = stepVillageAgent(idleAgent, CompanionState.Idle, 0);
       visited.add(idleAgent.targetLandmark);
     }
     expect(visited.size).toBeGreaterThanOrEqual(2);
   });
 
-  it("renders all 4 palettes and all 5 companion states cleanly without NaN coords", () => {
+  it("renders all 4 palettes and all 5 companion states cleanly without NaN coords (FX + shadow)", () => {
     const agent = createInitialAgentState();
     for (const tod of Object.values(VillageTimeOfDay)) {
       for (const state of Object.values(CompanionState)) {
@@ -216,14 +274,14 @@ describe("GBA Living RPG Village", () => {
           pendingApprovals: state === CompanionState.Alert ? 1 : 0,
           rms: 0.4,
         });
-        expect(mock.drawCount()).toBeGreaterThan(150);
+        expect(mock.drawCount()).toBeGreaterThan(40);
         expect(mock.hasNaN()).toBe(false);
         expect(mock.surface.imageSmoothingEnabled).toBe(false);
       }
     }
   });
 
-  it("renders 5 accessible hotspots, invokes onSelectLandmark, and pauses interval when paused or hidden", () => {
+  it("renders 9 landmark hotspots, real Option C sprite img, camera controls, and pauses when hidden", () => {
     vi.useFakeTimers();
     const setIntervalSpy = vi.spyOn(window, "setInterval");
     const onSelect = vi.fn();
@@ -240,8 +298,16 @@ describe("GBA Living RPG Village", () => {
       expect(screen.getByTestId("seraph-village-world")).toHaveAttribute("data-time-of-day", "day");
       const sunlitSrc = screen.getByTestId("seraph-village-backdrop").getAttribute("src");
       expect(sunlitSrc).toBeTruthy();
-      const buttons = screen.getAllByRole("button");
-      expect(buttons).toHaveLength(5);
+
+      // Real Option C sprite img rendered (no crude ASCII blob canvas).
+      const spriteImg = screen.getByTestId("seraph-village-sprite");
+      expect(spriteImg.tagName).toBe("IMG");
+      expect(spriteImg.getAttribute("src")).toBeTruthy();
+
+      // 9 interactive landmark hotspots + camera control pill present.
+      const hotspots = screen.getByTestId("seraph-village-world").querySelectorAll(".px-village-hotspot");
+      expect(hotspots).toHaveLength(9);
+      expect(screen.getByTestId("village-camera-controls")).toBeInTheDocument();
       expect(setIntervalSpy).toHaveBeenCalledTimes(1);
 
       fireEvent.mouseEnter(screen.getByRole("button", { name: /Arcane Library/i }));
@@ -329,7 +395,6 @@ describe("GBA Living RPG Village", () => {
       );
       expect(setIntervalSpy).toHaveBeenCalledTimes(1);
 
-      // Simulate ~25 Hz voice RMS updates across 320ms (>2 animation ticks).
       for (let i = 1; i <= 8; i += 1) {
         act(() => {
           vi.advanceTimersByTime(40);
@@ -348,7 +413,6 @@ describe("GBA Living RPG Village", () => {
       expect(setIntervalSpy).toHaveBeenCalledTimes(1);
       expect(clearIntervalSpy).not.toHaveBeenCalled();
 
-      // Advance one full tick with ZERO rerenders to prove the interval itself fires.
       const drawsBeforeTick = mock.drawCount();
       act(() => {
         vi.advanceTimersByTime(125);
@@ -395,7 +459,6 @@ describe("GBA Living RPG Village", () => {
       expect(setIntervalSpy).not.toHaveBeenCalled();
       unmountReduced();
 
-      // Verify an active interval is cleared when visibilityState transitions visible -> hidden.
       window.matchMedia = vi.fn().mockImplementation((query: string) => ({
         matches: false,
         media: query,
@@ -447,12 +510,12 @@ describe("GBA Living RPG Village", () => {
 
   it("walks back onto the exact approach tile when state targets the current tile mid-step", () => {
     const fountain = VILLAGE_LANDMARKS.find((lm) => lm.id === VillageLandmarkId.SanctumFountain)!;
-    const originX = fountain.approach.col * 16;
-    const originY = fountain.approach.row * 16;
+    const originX = fountain.approach.col * VILLAGE_TILE_SIZE;
+    const originY = fountain.approach.row * VILLAGE_TILE_SIZE;
     let agent = {
       ...createInitialAgentState(123),
       tile: fountain.approach,
-      pxX: originX - 10,
+      pxX: originX - 15,
       pxY: originY,
       targetLandmark: VillageLandmarkId.CampfireHearth,
       path: [{ col: fountain.approach.col - 1, row: fountain.approach.row }],
@@ -471,7 +534,7 @@ describe("GBA Living RPG Village", () => {
     expect(agent.pxY).toBe(originY);
   });
 
-  it("ignores click-to-stroll when paused and updates caption immediately when active", () => {
+  it("disambiguates drag-to-pan (>6px) from click-to-stroll (<6px), respects paused, and supports Follow toggle", () => {
     const { rerender } = render(
       <SeraphVillageCanvas
         state={CompanionState.Idle}
@@ -482,20 +545,22 @@ describe("GBA Living RPG Village", () => {
         onSelectLandmark={vi.fn()}
       />,
     );
-    const stageBox = screen.getByTestId("seraph-village-world").querySelector(".px-world-stage-box") as HTMLElement;
-    vi.spyOn(stageBox, "getBoundingClientRect").mockReturnValue({
+    const backdrop = screen.getByTestId("seraph-village-world").querySelector(".px-world-backdrop") as HTMLElement;
+    vi.spyOn(backdrop, "getBoundingClientRect").mockReturnValue({
       x: 0,
       y: 0,
       left: 0,
       top: 0,
-      right: 256,
-      bottom: 144,
-      width: 256,
-      height: 144,
+      right: 1200,
+      bottom: 720,
+      width: 1200,
+      height: 720,
       toJSON: () => ({}),
     });
 
-    fireEvent.click(stageBox, { clientX: 200, clientY: 120 });
+    // Ignored when paused.
+    fireEvent.pointerDown(backdrop, { pointerId: 9, button: 0, clientX: 620, clientY: 380 });
+    fireEvent.pointerUp(backdrop, { pointerId: 9, clientX: 620, clientY: 380 });
     expect(screen.getByTestId("seraph-village-caption")).not.toHaveTextContent("Strolling across the glade");
 
     rerender(
@@ -508,37 +573,24 @@ describe("GBA Living RPG Village", () => {
         onSelectLandmark={vi.fn()}
       />,
     );
-    fireEvent.click(stageBox, { clientX: 200, clientY: 120 });
+
+    const followBtn = screen.getByRole("button", { name: "Follow Seraph" });
+    expect(followBtn).toHaveAttribute("aria-pressed", "true");
+
+    // Drag > 6px pans and disables Follow without strolling.
+    fireEvent.pointerDown(backdrop, { pointerId: 1, button: 0, clientX: 600, clientY: 360 });
+    fireEvent.pointerMove(backdrop, { pointerId: 1, clientX: 520, clientY: 340 });
+    fireEvent.pointerUp(backdrop, { pointerId: 1, clientX: 520, clientY: 340 });
+    expect(followBtn).toHaveAttribute("aria-pressed", "false");
+    expect(screen.getByTestId("seraph-village-caption")).not.toHaveTextContent("Strolling across the glade");
+
+    // Re-enable Follow.
+    fireEvent.click(followBtn);
+    expect(followBtn).toHaveAttribute("aria-pressed", "true");
+
+    // Short click (<6px) triggers stroll cleanly.
+    fireEvent.pointerDown(backdrop, { pointerId: 2, button: 0, clientX: 620, clientY: 380 });
+    fireEvent.pointerUp(backdrop, { pointerId: 2, clientX: 621, clientY: 381 });
     expect(screen.getByTestId("seraph-village-caption")).toHaveTextContent("Strolling across the glade");
-  });
-
-  it("applies Wide and Cozy zoom mode classes and data-zoom-mode attribute", () => {
-    const { rerender } = render(
-      <SeraphVillageCanvas
-        state={CompanionState.Idle}
-        theme={ThemeMode.Paper}
-        zoomMode={VillageZoomMode.Wide}
-        timeOfDayOverride={VillageTimeOfDay.Day}
-        onSelectLandmark={vi.fn()}
-      />,
-    );
-    expect(screen.getByTestId("seraph-village-world")).toHaveAttribute("data-zoom-mode", "wide");
-    expect(
-      screen.getByTestId("seraph-village-world").querySelector(".px-world-stage-box--wide"),
-    ).not.toBeNull();
-
-    rerender(
-      <SeraphVillageCanvas
-        state={CompanionState.Idle}
-        theme={ThemeMode.Night}
-        zoomMode={VillageZoomMode.Cozy}
-        timeOfDayOverride={VillageTimeOfDay.Starlight}
-        onSelectLandmark={vi.fn()}
-      />,
-    );
-    expect(screen.getByTestId("seraph-village-world")).toHaveAttribute("data-zoom-mode", "cozy");
-    expect(
-      screen.getByTestId("seraph-village-world").querySelector(".px-world-stage-box--cozy"),
-    ).not.toBeNull();
   });
 });

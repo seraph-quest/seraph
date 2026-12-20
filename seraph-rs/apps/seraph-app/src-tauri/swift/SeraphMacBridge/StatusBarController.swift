@@ -20,7 +20,11 @@ private let talkKeyPresets: [String] = [
     "F5",
 ]
 
-private final class StatusBarDelegate: NSObject {
+private final class StatusBarDelegate: NSObject, NSMenuDelegate {
+    func menuWillOpen(_ menu: NSMenu) {
+        refreshDynamicMenuState()
+    }
+
     @objc func onToggleHud(_ sender: Any?) {
         StatusBarState.shared.emit(StatusBarActionCode.toggleHud.rawValue, nil)
     }
@@ -53,8 +57,12 @@ private final class StatusBarState {
     let delegate = StatusBarDelegate()
     var statusItem: NSStatusItem?
     var toggleHudItem: NSMenuItem?
+    var hotkeyConflictItem: NSMenuItem?
     var presetItems: [NSMenuItem] = []
+    var themeItems: [NSMenuItem] = []
     var activeHotkey: String = "Option+Space"
+    var hotkeyConflict: String?
+    var activeTheme: String = "light"
     var callback: SeraphStatusActionCallback?
 
     func emit(_ code: Int32, _ arg: String?) {
@@ -86,12 +94,42 @@ private func formatHotkeyLabel(_ hotkey: String) -> String {
 
 private func refreshMenuHotkey(_ hotkey: String) {
     StatusBarState.shared.activeHotkey = hotkey
-    StatusBarState.shared.toggleHudItem?.title = "Toggle Voice HUD  (\(formatHotkeyLabel(hotkey)))"
+    let hudVisible = seraph_mac_is_hud_visible()
+    let verb = hudVisible ? "Hide Voice HUD" : "Show Voice HUD"
+    StatusBarState.shared.toggleHudItem?.title = "\(verb)  (\(formatHotkeyLabel(hotkey)))"
     let normalized = hotkey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     for item in StatusBarState.shared.presetItems {
         let preset = (item.representedObject as? String ?? "").lowercased()
         item.state = (preset == normalized) ? .on : .off
     }
+}
+
+private func refreshMenuTheme(_ theme: String) {
+    let normalized = theme.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    StatusBarState.shared.activeTheme = normalized
+    for item in StatusBarState.shared.themeItems {
+        let itemTheme = (item.representedObject as? String ?? "").lowercased()
+        item.state = (itemTheme == normalized) ? .on : .off
+    }
+}
+
+private func refreshHotkeyConflict(_ conflict: String?) {
+    StatusBarState.shared.hotkeyConflict = conflict
+    guard let conflictItem = StatusBarState.shared.hotkeyConflictItem else { return }
+    if let msg = conflict, !msg.isEmpty {
+        conflictItem.isHidden = false
+        conflictItem.title = "⚠ Shortcut Conflict: \(StatusBarState.shared.activeHotkey)"
+        conflictItem.toolTip = msg
+    } else {
+        conflictItem.isHidden = true
+        conflictItem.toolTip = nil
+    }
+}
+
+private func refreshDynamicMenuState() {
+    refreshMenuHotkey(StatusBarState.shared.activeHotkey)
+    refreshMenuTheme(StatusBarState.shared.activeTheme)
+    refreshHotkeyConflict(StatusBarState.shared.hotkeyConflict)
 }
 
 @_cdecl("seraph_mac_setup_status_bar")
@@ -109,6 +147,8 @@ public func seraph_mac_setup_status_bar(
         StatusBarState.shared.callback = callback
         if StatusBarState.shared.statusItem == nil {
             let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+            item.autosaveName = "quest.seraph.desktop.statusbar"
+            item.isVisible = true
             if let button = item.button {
                 if let data = iconData, let customIcon = NSImage(data: data) {
                     customIcon.size = NSSize(width: 18, height: 18)
@@ -130,15 +170,26 @@ public func seraph_mac_setup_status_bar(
 
             let menu = NSMenu()
             let delegate = StatusBarState.shared.delegate
+            menu.delegate = delegate
 
             let toggleItem = NSMenuItem(
-                title: "Toggle Voice HUD",
+                title: "Show Voice HUD",
                 action: #selector(StatusBarDelegate.onToggleHud(_:)),
                 keyEquivalent: ""
             )
             toggleItem.target = delegate
             menu.addItem(toggleItem)
             StatusBarState.shared.toggleHudItem = toggleItem
+
+            let conflictItem = NSMenuItem(
+                title: "⚠ Shortcut Conflict",
+                action: #selector(StatusBarDelegate.onOpenTalkKeySettings(_:)),
+                keyEquivalent: ""
+            )
+            conflictItem.target = delegate
+            conflictItem.isHidden = true
+            menu.addItem(conflictItem)
+            StatusBarState.shared.hotkeyConflictItem = conflictItem
 
             let consoleItem = NSMenuItem(
                 title: "Open Seraph",
@@ -206,6 +257,8 @@ public func seraph_mac_setup_status_bar(
             systemItem.representedObject = "system"
             themeMenu.addItem(systemItem)
 
+            StatusBarState.shared.themeItems = [sunlitItem, starlightItem, systemItem]
+
             let themeRoot = NSMenuItem(title: "Theme", action: nil, keyEquivalent: "")
             themeRoot.submenu = themeMenu
             menu.addItem(themeRoot)
@@ -235,6 +288,38 @@ public func seraph_mac_update_status_bar_hotkey(_ hotkeyPtr: UnsafePointer<CChar
     }
 }
 
+@_cdecl("seraph_mac_update_status_bar_hotkey_status")
+public func seraph_mac_update_status_bar_hotkey_status(
+    _ hotkeyPtr: UnsafePointer<CChar>?,
+    _ conflictPtr: UnsafePointer<CChar>?
+) {
+    let hotkeyArg = hotkeyPtr.map { String(cString: $0) }
+    let conflict = conflictPtr.map { String(cString: $0) }
+    runOnMainSync {
+        let resolvedHotkey = hotkeyArg ?? StatusBarState.shared.activeHotkey
+        StatusBarState.shared.activeHotkey = resolvedHotkey
+        refreshMenuHotkey(resolvedHotkey)
+        refreshHotkeyConflict(conflict)
+    }
+}
+
+@_cdecl("seraph_mac_update_status_bar_theme")
+public func seraph_mac_update_status_bar_theme(_ themePtr: UnsafePointer<CChar>?) {
+    let theme = themePtr.map { String(cString: $0) } ?? "light"
+    runOnMainSync {
+        refreshMenuTheme(theme)
+    }
+}
+
+@_cdecl("seraph_mac_ensure_status_bar_visible")
+public func seraph_mac_ensure_status_bar_visible() {
+    runOnMainSync {
+        if let item = StatusBarState.shared.statusItem {
+            item.isVisible = true
+        }
+    }
+}
+
 @_cdecl("seraph_mac_teardown_status_bar")
 public func seraph_mac_teardown_status_bar() {
     runOnMainSync {
@@ -243,7 +328,10 @@ public func seraph_mac_teardown_status_bar() {
             StatusBarState.shared.statusItem = nil
         }
         StatusBarState.shared.toggleHudItem = nil
+        StatusBarState.shared.hotkeyConflictItem = nil
         StatusBarState.shared.presetItems = []
+        StatusBarState.shared.themeItems = []
+        StatusBarState.shared.hotkeyConflict = nil
         StatusBarState.shared.callback = nil
     }
 }

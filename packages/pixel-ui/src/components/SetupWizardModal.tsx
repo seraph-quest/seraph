@@ -13,6 +13,7 @@ import {
 } from "../types";
 import type { ChatSnapshot, SeraphHostBridge } from "../runtime/hostBridge";
 import { QrCodeSvg, encodePairingUrl } from "../lib/qrSvg";
+import { humanizeReadinessReason } from "../lib/humanErrors";
 import { describeVoiceItem, samplePhraseForLanguage } from "../lib/voiceCatalog";
 import { PixelBadge, PixelButton, PixelFrame, PixelIcon } from "./primitives";
 
@@ -65,6 +66,7 @@ export function SetupWizardModal({
   const [step, setStep] = useState(0);
   const [hostDraft, setHostDraft] = useState(edgeStatus?.backendOrigin ?? "");
   const [password, setPassword] = useState("");
+  const [showReauthForm, setShowReauthForm] = useState(false);
   const [stepBusy, setStepBusy] = useState(false);
   const [stepMessage, setStepMessage] = useState<string | null>(null);
   const [stepError, setStepError] = useState<string | null>(null);
@@ -86,6 +88,7 @@ export function SetupWizardModal({
   const mountedRef = useRef(true);
   const openRef = useRef(open);
   openRef.current = open;
+  const handleCloseRef = useRef<() => void>(() => {});
 
   const invalidatePairingSecret = () => {
     const hadPending = pairAbortRef.current !== null;
@@ -119,6 +122,7 @@ export function SetupWizardModal({
       cleanupSampleAudio();
       return;
     }
+    setShowReauthForm(false);
     setStepMessage(null);
     setStepError(null);
     const clearCode = () => invalidatePairingSecret();
@@ -127,7 +131,7 @@ export function SetupWizardModal({
       if (event.key === "Escape") {
         event.preventDefault();
         invalidatePairingSecret();
-        onClose();
+        handleCloseRef.current();
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -180,7 +184,8 @@ export function SetupWizardModal({
           detail: ready
             ? "Your active inference slot is configured."
             : eff?.inference_readiness?.reasons?.[0]
-              || "Choose Private Cloud (NEAR AI) or My Own Server in Model Settings.",
+              ? humanizeReadinessReason(eff.inference_readiness.reasons[0])
+              : "Choose Private Cloud (NEAR AI) or My Own Server in Model Settings.",
         });
       } catch {
         if (!cancelled) {
@@ -231,13 +236,17 @@ export function SetupWizardModal({
 
   if (!open) return null;
 
-  const markSetupDone = async () => {
+  const markSetupDone = async (closeOnError = false) => {
     invalidatePairingSecret();
     let updated: EdgeRuntimeStatus | null = null;
     if (bridge.updateHudConfig) {
       try {
         updated = await bridge.updateHudConfig({ setupCompleted: true });
       } catch (err) {
+        if (closeOnError) {
+          onClose();
+          return;
+        }
         setStepError(
           err instanceof Error
             ? `Could not save setup state: ${err.message}`
@@ -406,6 +415,16 @@ export function SetupWizardModal({
 
   const isDesktop =
     bridge.platform === HostPlatform.TauriMacos || bridge.platform === HostPlatform.TauriLinux;
+  const alreadySignedIn = snapshot.connected || edgeStatus?.hasOperatorSession === true;
+
+  const handleClose = () => {
+    if (alreadySignedIn && edgeStatus?.setupCompleted === false && bridge.updateHudConfig) {
+      void markSetupDone(true);
+      return;
+    }
+    onClose();
+  };
+  handleCloseRef.current = handleClose;
 
   return (
     <div
@@ -413,7 +432,7 @@ export function SetupWizardModal({
       data-testid="setup-wizard-backdrop"
       onClick={(event) => {
         if (event.target === event.currentTarget) {
-          onClose();
+          handleClose();
         }
       }}
     >
@@ -428,7 +447,7 @@ export function SetupWizardModal({
         <div className="px-drawer-header">
           <div className="px-row-between">
             <h2 className="px-title">Welcome to Seraph — Step {step + 1} of 4: {STEP_TITLES[step]}</h2>
-            <PixelButton variant={ButtonVariant.Ghost} onClick={onClose}>
+            <PixelButton variant={ButtonVariant.Ghost} onClick={handleClose}>
               <PixelIcon name={PixelIconName.Close} />
               <span>Close</span>
             </PixelButton>
@@ -482,19 +501,35 @@ export function SetupWizardModal({
                 </form>
               ) : null}
               {bridge.desktopLogin ? (
-                <form onSubmit={(e) => void handleSignIn(e)} className="px-composer-row">
-                  <input
-                    type="password"
-                    className="px-input"
-                    aria-label="Your Seraph password"
-                    placeholder="Your Seraph password..."
-                    value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                  />
-                  <PixelButton type="submit" variant={ButtonVariant.Primary} disabled={stepBusy || !password}>
-                    <span>Sign In</span>
-                  </PixelButton>
-                </form>
+                alreadySignedIn && !showReauthForm ? (
+                  <PixelFrame className="px-editor-card" data-testid="wizard-already-signed-in">
+                    <div className="px-row-between">
+                      <span className="px-muted">
+                        Signed in to <strong>{candidateOrigin || "Seraph"}</strong>.
+                      </span>
+                      <PixelButton
+                        variant={ButtonVariant.Ghost}
+                        onClick={() => setShowReauthForm(true)}
+                      >
+                        <span>Sign in with a different password</span>
+                      </PixelButton>
+                    </div>
+                  </PixelFrame>
+                ) : (
+                  <form onSubmit={(e) => void handleSignIn(e)} className="px-composer-row">
+                    <input
+                      type="password"
+                      className="px-input"
+                      aria-label="Your Seraph password"
+                      placeholder="Your Seraph password..."
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                    />
+                    <PixelButton type="submit" variant={ButtonVariant.Primary} disabled={stepBusy || !password}>
+                      <span>Sign In</span>
+                    </PixelButton>
+                  </form>
+                )
               ) : (
                 <div className="px-muted">
                   Already connected through this browser session.

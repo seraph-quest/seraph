@@ -128,6 +128,12 @@ describe("Slice 9 onboarding, checkup, voice catalog & pairing link UX", () => {
       />,
     );
 
+    // Voice tray starts collapsed with warning dot badge; expand to tune voice & hear sample.
+    expect(screen.queryByTestId("voice-settings-tray")).toBeNull();
+    expect(screen.getByTestId("voice-warning-dot")).toBeTruthy();
+    fireEvent.click(screen.getByTestId("voice-tray-toggle"));
+    expect(screen.getByTestId("voice-settings-tray")).toBeTruthy();
+
     expect(await screen.findByRole("option", { name: "Heart (Warm US) — Warm & expressive" })).toBeTruthy();
     expect(screen.getByTestId("voice-language-mismatch").textContent).toContain("EN");
     expect(screen.getByTestId("voice-language-mismatch").textContent).toContain("FR");
@@ -191,7 +197,7 @@ describe("Slice 9 onboarding, checkup, voice catalog & pairing link UX", () => {
     render(
       <SetupWizardModal
         bridge={bridge}
-        snapshot={baseSnapshot()}
+        snapshot={baseSnapshot({ connected: true })}
         edgeStatus={baseEdgeStatus({
           setupCompleted: false,
           hotkeyError: "Option+Space conflict",
@@ -203,6 +209,9 @@ describe("Slice 9 onboarding, checkup, voice catalog & pairing link UX", () => {
     );
 
     expect(screen.getByTestId("wizard-step-host")).toBeTruthy();
+    expect(screen.getByTestId("wizard-already-signed-in")).toBeTruthy();
+    expect(screen.queryByLabelText("Your Seraph password")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Sign in with a different password" }));
     expect(screen.getByLabelText("Your Seraph password")).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: "Next" }));
@@ -281,17 +290,20 @@ describe("Slice 9 onboarding, checkup, voice catalog & pairing link UX", () => {
     expect(await screen.findByTestId("checkup-mobile-lockout")).toBeTruthy();
   });
 
-  it("shows hotkey-conflict banner, auto-opens wizard when setupCompleted=false, and confirms seraph://pair#", async () => {
+  it("shows hotkey-conflict banner, auto-opens wizard when unauthenticated and setupCompleted=false, and confirms seraph://pair#", async () => {
     const holder: { listener: ((link: string) => void) | null } = { listener: null };
     const saveMobilePairing = vi.fn(async () => ({
       configured: true,
       origin: "https://jupyter.tailc2cf6a.ts.net",
       pairing_id_prefix: "pairing-abcd",
     }));
+    const disconnected = baseSnapshot({ connected: false });
     const bridge = makeBridge({
+      getSnapshot: () => disconnected,
       getEdgeStatus: vi.fn(async () =>
         baseEdgeStatus({
           setupCompleted: false,
+          hasOperatorSession: false,
           hotkeyError: "Talk key Option+Space is busy.",
         }),
       ),
@@ -328,6 +340,75 @@ describe("Slice 9 onboarding, checkup, voice catalog & pairing link UX", () => {
       expect(saveMobilePairing).toHaveBeenCalledWith("seraph://pair#v=1&data=fake");
     });
     expect(screen.queryByTestId("pairing-link-confirm-modal")).toBeNull();
+  });
+
+  it("does not auto-open SetupWizardModal when already signed in and persists setupCompleted on Close", async () => {
+    const bridge = makeBridge({
+      getEdgeStatus: vi.fn(async () =>
+        baseEdgeStatus({ setupCompleted: false, hasOperatorSession: true }),
+      ),
+    });
+    const { unmount } = render(<SeraphPixelApp bridge={bridge} mode="console" />);
+    await waitFor(() => {
+      expect(bridge.getEdgeStatus).toHaveBeenCalled();
+    });
+    expect(screen.queryByTestId("setup-wizard-modal")).toBeNull();
+    unmount();
+
+    const updateHudConfig = vi.fn(async () => baseEdgeStatus({ setupCompleted: true }));
+    const onClose = vi.fn();
+    render(
+      <SetupWizardModal
+        bridge={makeBridge({ updateHudConfig })}
+        snapshot={baseSnapshot({ connected: true })}
+        edgeStatus={baseEdgeStatus({ setupCompleted: false, hasOperatorSession: true })}
+        open
+        onClose={onClose}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    await waitFor(() => {
+      expect(updateHudConfig).toHaveBeenCalledWith({ setupCompleted: true });
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    cleanup();
+    const escUpdate = vi.fn(async () => baseEdgeStatus({ setupCompleted: true }));
+    const escClose = vi.fn();
+    render(
+      <SetupWizardModal
+        bridge={makeBridge({ updateHudConfig: escUpdate })}
+        snapshot={baseSnapshot({ connected: true })}
+        edgeStatus={baseEdgeStatus({ setupCompleted: false, hasOperatorSession: true })}
+        open
+        onClose={escClose}
+      />,
+    );
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => {
+      expect(escUpdate).toHaveBeenCalledWith({ setupCompleted: true });
+      expect(escClose).toHaveBeenCalledTimes(1);
+    });
+
+    cleanup();
+    const failingUpdate = vi.fn(async () => {
+      throw new Error("disk full");
+    });
+    const failClose = vi.fn();
+    render(
+      <SetupWizardModal
+        bridge={makeBridge({ updateHudConfig: failingUpdate })}
+        snapshot={baseSnapshot({ connected: true })}
+        edgeStatus={baseEdgeStatus({ setupCompleted: false, hasOperatorSession: true })}
+        open
+        onClose={failClose}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    await waitFor(() => {
+      expect(failingUpdate).toHaveBeenCalledWith({ setupCompleted: true });
+      expect(failClose).toHaveBeenCalledTimes(1);
+    });
   });
 
   it("drops an in-flight pairing QR response if window blurs before it resolves", async () => {

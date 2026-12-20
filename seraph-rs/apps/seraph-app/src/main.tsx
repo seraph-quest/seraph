@@ -46,14 +46,16 @@ function DesktopRoot() {
   return (
     <>
       <SeraphPixelApp bridge={bridge} mode={mode} />
-      {mode === "console" ? (
-        <SettingsDrawer
-          bridge={bridge}
-          open={settingsOpen}
-          section={settingsSection}
-          onSectionChange={setSettingsSection}
-          onClose={() => setSettingsOpen(false)}
-        />
+      {mode === "console" && settingsOpen ? (
+        <div className="px-root" style={{ backgroundColor: "transparent" }}>
+          <SettingsDrawer
+            bridge={bridge}
+            open={settingsOpen}
+            section={settingsSection}
+            onSectionChange={setSettingsSection}
+            onClose={() => setSettingsOpen(false)}
+          />
+        </div>
       ) : null}
     </>
   );

@@ -8,6 +8,7 @@ use std::sync::atomic::Ordering;
 use seraph_core::config::{VocabularyConfig, apply_vocabulary_corrections};
 use seraph_core::voice_ws::{VoiceClientFrame, encode_audio_frame};
 use tauri::{AppHandle, Emitter};
+use uuid::Uuid;
 
 use crate::state::{
     AppState, RmsEventPayload, StateEventPayload, TextEventPayload, VoiceErrorPayload,
@@ -123,11 +124,12 @@ extern "C" fn on_transcript(text_ptr: *const c_char, is_final: bool) {
             return;
         }
         let session_id = state.active_session_id.read().await.clone();
+        let client_msg_id = Uuid::new_v4().to_string();
         let _ = app.emit(
             "seraph://voice-transcript",
             TextEventPayload {
                 text: corrected.clone(),
-                client_msg_id: None,
+                client_msg_id: Some(client_msg_id.clone()),
                 session_id: session_id.clone(),
             },
         );
@@ -138,7 +140,7 @@ extern "C" fn on_transcript(text_ptr: *const c_char, is_final: bool) {
             VoiceClientFrame::Turn {
                 text: corrected,
                 session_id,
-                client_msg_id: None,
+                client_msg_id: Some(client_msg_id),
                 speak,
                 voice: None,
                 speed: 1.0,

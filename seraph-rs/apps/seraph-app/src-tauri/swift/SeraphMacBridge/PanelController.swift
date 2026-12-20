@@ -127,6 +127,7 @@ public func seraph_mac_bring_main_window_to_front() -> Bool {
             mainWin.deminiaturize(nil)
         }
         NSApp.setActivationPolicy(.regular)
+        seraph_mac_ensure_status_bar_visible()
         NSApp.activate(ignoringOtherApps: true)
         mainWin.makeKeyAndOrderFront(nil)
         return true
@@ -137,15 +138,9 @@ private func animateShowPanel(_ panel: NSPanel) {
     PanelState.shared.lock.lock()
     PanelState.shared.transitionToken &+= 1
     PanelState.shared.isShowing = true
-    let mainWin = PanelState.shared.mainWindow
     PanelState.shared.lock.unlock()
 
-    // Enforce mutual exclusion: never show the HUD alongside the main app window.
-    if let mainWin = mainWin, mainWin.isVisible || mainWin.isMiniaturized {
-        mainWin.orderOut(nil)
-        NSApp.setActivationPolicy(.accessory)
-    }
-
+    // Float cleanly above the main window without hiding it or demoting activation policy.
     guard let target = targetTopCenterOrigin(panel) else {
         panel.alphaValue = 1.0
         panel.orderFrontRegardless()
@@ -207,6 +202,18 @@ public func seraph_mac_show_hud_panel() -> Double {
         PanelState.shared.lastToggleMs = elapsedMs
         PanelState.shared.lock.unlock()
         return elapsedMs
+    }
+}
+
+@_cdecl("seraph_mac_focus_hud_panel")
+public func seraph_mac_focus_hud_panel() {
+    runOnMainSync {
+        PanelState.shared.lock.lock()
+        let panel = PanelState.shared.hudPanel
+        let showing = PanelState.shared.isShowing
+        PanelState.shared.lock.unlock()
+        guard showing, let panel = panel else { return }
+        panel.makeKeyAndOrderFront(nil)
     }
 }
 
@@ -323,6 +330,7 @@ public func seraph_mac_expand_main_window(_ mainWindowPtr: UnsafeMutableRawPoint
             mainWin.deminiaturize(nil)
         }
         NSApp.setActivationPolicy(.regular)
+        seraph_mac_ensure_status_bar_visible()
         NSApp.activate(ignoringOtherApps: true)
         mainWin.makeKeyAndOrderFront(nil)
     }
@@ -336,5 +344,6 @@ public func seraph_mac_hide_main_window(_ mainWindowPtr: UnsafeMutableRawPointer
             mainWin.orderOut(nil)
         }
         NSApp.setActivationPolicy(.accessory)
+        seraph_mac_ensure_status_bar_visible()
     }
 }

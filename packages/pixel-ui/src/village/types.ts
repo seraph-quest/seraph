@@ -1,10 +1,22 @@
 import type { RpgView } from "../types";
 
-export const VILLAGE_TILE_SIZE = 16;
-export const VILLAGE_COLS = 16;
-export const VILLAGE_ROWS = 9;
-export const VILLAGE_WIDTH = VILLAGE_COLS * VILLAGE_TILE_SIZE; // 256
-export const VILLAGE_HEIGHT = VILLAGE_ROWS * VILLAGE_TILE_SIZE; // 144
+export const VILLAGE_TILE_SIZE = 24;
+export const VILLAGE_COLS = 48;
+export const VILLAGE_ROWS = 27;
+export const VILLAGE_WIDTH = VILLAGE_COLS * VILLAGE_TILE_SIZE; // 1152
+export const VILLAGE_HEIGHT = VILLAGE_ROWS * VILLAGE_TILE_SIZE; // 648
+
+/** Central Theme D2 Sanctum Glade placement inside the 48×27 world (tile-aligned). */
+export const GLADE_ORIGIN_COL = 10;
+export const GLADE_ORIGIN_ROW = 5;
+export const GLADE_SPAN_COLS = 28;
+export const GLADE_SPAN_ROWS = 16;
+export const GLADE_RECT = {
+  x: GLADE_ORIGIN_COL * VILLAGE_TILE_SIZE, // 240
+  y: GLADE_ORIGIN_ROW * VILLAGE_TILE_SIZE, // 120
+  w: GLADE_SPAN_COLS * VILLAGE_TILE_SIZE, // 672
+  h: GLADE_SPAN_ROWS * VILLAGE_TILE_SIZE, // 384
+} as const;
 
 export enum VillageCanvasVariant {
   Fullscreen = "fullscreen",
@@ -60,6 +72,10 @@ export enum VillageLandmarkId {
   ForgeArmory = "forge_armory",
   SanctumFountain = "sanctum_fountain",
   CampfireHearth = "campfire_hearth",
+  StarObservatory = "star_observatory",
+  RiverDock = "river_dock",
+  MeadowOrchard = "meadow_orchard",
+  LanternGate = "lantern_gate",
 }
 
 export enum VillageFacing {
@@ -165,11 +181,10 @@ export interface VillagePalette {
   colors: ReadonlyArray<string>;
 }
 
-/** Minimal pixel-only 2D rendering surface (zero blur, arcs, or subpixel text). */
 export interface PixelRenderSurface {
-  fillStyle: string;
+  fillStyle: string | CanvasGradient | CanvasPattern;
   globalAlpha: number;
   imageSmoothingEnabled: boolean;
-  fillRect: (x: number, y: number, width: number, height: number) => void;
-  clearRect: (x: number, y: number, width: number, height: number) => void;
+  fillRect(x: number, y: number, w: number, h: number): void;
+  clearRect(x: number, y: number, w: number, h: number): void;
 }

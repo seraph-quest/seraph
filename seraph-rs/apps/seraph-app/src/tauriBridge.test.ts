@@ -337,6 +337,43 @@ describe("createTauriHostBridge", () => {
         usersBefore + 1,
       );
 
+      // Fallback short-window dedup when client_msg_id is absent.
+      emitEvent("seraph://voice-transcript", {
+        text: "No id spoken turn",
+        client_msg_id: null,
+        session_id: null,
+      });
+      emitEvent("seraph://voice-transcript", {
+        text: "No id spoken turn",
+        client_msg_id: null,
+        session_id: null,
+      });
+      expect(
+        bridge.getSnapshot().messages.filter((m) => m.kind === MessageKind.User && m.content === "No id spoken turn"),
+      ).toHaveLength(1);
+
+      // Stale streamingId clears cleanly on voice-state: idle (prevents composer lockout)
+      // and on new voice-transcript / approval-requested (prevents cross-turn text splicing).
+      emitEvent("seraph://voice-delta", { content: "Interrupted ", session_id: null });
+      emitEvent("seraph://voice-state", { state: "idle" });
+      expect(bridge.getSnapshot().busy).toBe(false);
+      emitEvent("seraph://voice-delta", { content: "Fresh reply.", session_id: null });
+      const freshAgent = bridge
+        .getSnapshot()
+        .messages.filter((m) => m.kind === MessageKind.Agent && m.content === "Fresh reply.");
+      expect(freshAgent).toHaveLength(1);
+      emitEvent("seraph://voice-final", { content: "Fresh reply.", session_id: null });
+
+      // Theme sync + HUD controls.
+      bridge.setTheme(ThemeMode.Night);
+      expect(invokeMock).toHaveBeenCalledWith("set_theme", { theme: ThemeMode.Night });
+      emitEvent("seraph://theme-changed", ThemeMode.Paper);
+      expect(bridge.getSnapshot().theme).toBe(ThemeMode.Paper);
+      await bridge.toggleHud?.();
+      expect(invokeMock).toHaveBeenCalledWith("toggle_hud");
+      await bridge.focusHudPanel?.();
+      expect(invokeMock).toHaveBeenCalledWith("focus_hud_panel");
+
       // Running tool card settles to error on voice-error.
       emitEvent("seraph://voice-tool", {
         phase: "call",

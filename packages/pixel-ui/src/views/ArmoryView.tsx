@@ -31,6 +31,7 @@ import {
 import { humanizeError, humanizeToolName } from "../lib/humanErrors";
 import { PixelBadge, PixelButton, PixelFrame, PixelIcon } from "../components/primitives";
 import { DeviceMeshGrid } from "../components/DeviceMeshGrid";
+import { SkillDiffReviewer } from "../components/SkillDiffReviewer";
 import { SpecialistTeamPanel } from "../components/SpecialistTeamPanel";
 
 export interface ArmoryViewProps {
@@ -1403,6 +1404,14 @@ export function ArmoryView({
             </ul>
           )}
         </PixelFrame>
+
+        {pairingChecked && !isMobilePaired ? (
+          <SkillDiffReviewer
+            bridge={bridge}
+            mobileLocked={false}
+            onSkillActivated={() => loadArmory({ preserveStatus: true })}
+          />
+        ) : null}
 
         <PixelFrame className="px-card" data-testid="native-edge-panel">
           <div className="px-row-between">

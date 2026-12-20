@@ -35,6 +35,7 @@ from src.memory.control import (
     restore_memory_recovery as restore_memory_recovery_control,
 )
 from src.memory.decay import summarize_memory_reconciliation_state
+from src.memory.entity_wiki import WikiCategory, get_entity_wiki_service
 from src.memory.providers import list_memory_provider_inventory
 from src.memory.repository import memory_repository
 from src.memory.procedure_preferences import ProcedurePreferenceActionRequest
@@ -234,6 +235,108 @@ async def get_entity_facts(
     async with _fact_errors():
         return await read_entity_facts(http_request.state.operator, entity_id, include_history=include_history,
                                        limit=limit, cursor=cursor)
+
+
+class WikiFactEditRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    value_text: str = Field(min_length=1, max_length=500)
+    expected_revision: int = Field(ge=1)
+    request_id: str | None = Field(default=None, min_length=1, max_length=128)
+    object_entity_id: str | None = Field(default=None, min_length=1, max_length=64)
+    update_object_entity: bool = False
+
+
+@router.get("/memory/wiki/entities")
+async def get_wiki_entities(
+    http_request: Request,
+    category: WikiCategory | None = None,
+    q: str | None = Query(default=None, max_length=200),
+    limit: int = Query(default=50, ge=1, le=50),
+):
+    """List owner-anchored Entity Wiki summaries grouped by People/Projects/Repos/Decisions (#1313)."""
+    authenticated_memory_context(http_request)
+    async with _fact_errors():
+        return await get_entity_wiki_service().list_entities(
+            http_request.state.operator,
+            category=category,
+            query=q,
+            limit=limit,
+        )
+
+
+@router.get("/memory/wiki/graph")
+async def get_wiki_graph(
+    http_request: Request,
+    category: WikiCategory | None = None,
+    entity_id: str | None = Query(default=None, max_length=64),
+):
+    """Return typed EntityGraphEdge knowledge-graph links for owner-anchored entities (#1318)."""
+    authenticated_memory_context(http_request)
+    async with _fact_errors():
+        return await get_entity_wiki_service().get_entity_graph(
+            http_request.state.operator,
+            category=category,
+            entity_id=entity_id,
+        )
+
+
+@router.get("/memory/wiki/entities/{entity_id}")
+async def get_wiki_entity_page(
+    http_request: Request,
+    entity_id: str,
+    include_history: bool = True,
+):
+    """Render one owner-anchored Entity Wiki Markdown page with inline provenance citations (#1313)."""
+    authenticated_memory_context(http_request)
+    async with _fact_errors():
+        return await get_entity_wiki_service().get_entity_page(
+            http_request.state.operator,
+            entity_id,
+            include_history=include_history,
+        )
+
+
+@router.patch("/memory/wiki/entities/{entity_id}/facts/{fact_id}")
+async def patch_wiki_entity_fact(
+    http_request: Request,
+    entity_id: str,
+    fact_id: str,
+    request: WikiFactEditRequest,
+):
+    """Operator-reviewed correction of one active Entity Wiki fact through canonical memory/facts.py."""
+    authenticated_memory_context(http_request)
+    async with _fact_errors():
+        return await get_entity_wiki_service().edit_entity_fact(
+            http_request.state.operator,
+            entity_id,
+            fact_id,
+            value_text=request.value_text,
+            expected_revision=request.expected_revision,
+            request_id=request.request_id,
+            object_entity_id=request.object_entity_id,
+            keep_object_entity=not request.update_object_entity,
+        )
+
+
+@router.delete("/memory/wiki/entities/{entity_id}/facts/{fact_id}")
+async def delete_wiki_entity_fact(
+    http_request: Request,
+    entity_id: str,
+    fact_id: str,
+    expected_revision: int = Query(..., ge=1),
+    reason: str = Query(default="operator_forget", min_length=1, max_length=64),
+):
+    """Operator-reviewed retraction (forget) of one active Entity Wiki fact."""
+    authenticated_memory_context(http_request)
+    async with _fact_errors():
+        return await get_entity_wiki_service().forget_entity_fact(
+            http_request.state.operator,
+            entity_id,
+            fact_id,
+            expected_revision=expected_revision,
+            reason=reason,
+        )
 
 
 class MemoryCorrectionRequest(BaseModel):
@@ -1071,5 +1174,146 @@ async def post_memory_dreaming_suggestion_disposition(
         }:
             raise HTTPException(status_code=409, detail={"code": code}) from exc
         raise HTTPException(status_code=500, detail={"code": "suggestion_disposition_failed"}) from exc
+    finally:
+        reset_runtime_context(tokens)
+
+
+class JudgmentRuleTransitionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    action: str = Field(min_length=1, max_length=32)
+    expected_revision: int = Field(ge=1)
+    expected_preview_digest: str = Field(min_length=64, max_length=64, pattern=r"^[0-9a-fA-F]{64}$")
+    edited_rule_text: str | None = Field(default=None, max_length=500)
+    reason: str | None = Field(default=None, max_length=200)
+
+
+async def _verify_live_judgment_rule_operator(http_request: Request) -> str:
+    """Verify the operator's session is live (not revoked/expired) and return verified identity ID."""
+    from src.db.engine import get_session
+    from src.memory.facts import _owner
+
+    async with get_session() as db:
+        return await _owner(db, http_request.state.operator)
+
+
+@router.get("/memory/dreaming/judgment-rules")
+async def get_judgment_rule_drafts_route(
+    http_request: Request,
+    status: str | None = Query(
+        default=None,
+        pattern="^(pending_review|accepted|rejected|reverted)$",
+    ),
+):
+    """List owner-scoped nightly Drafted Judgment Rules (#1314)."""
+    context = authenticated_memory_context(http_request)
+    from src.memory.dreaming_promotion import JudgmentRuleStatus, list_judgment_rule_drafts
+
+    operator = http_request.state.operator
+    tokens = set_runtime_context(
+        context.session_id,
+        "high_risk",
+        trust_principal=bind_operator_principal(operator, context.session_id),
+    )
+    try:
+        assert_runtime_not_revoked()
+        async with _fact_errors():
+            await _verify_live_judgment_rule_operator(http_request)
+        parsed_status = JudgmentRuleStatus(status) if status is not None else None
+        drafts = await list_judgment_rule_drafts(
+            owner_session_id=context.session_id,
+            owner_principal_id=context.actor,
+            status=parsed_status,
+        )
+        return {"drafts": drafts}
+    except RuntimeRevokedError as exc:
+        raise HTTPException(
+            status_code=401,
+            detail={"code": "session_revoked", "message": "Operator session was revoked."},
+        ) from exc
+    finally:
+        reset_runtime_context(tokens)
+
+
+@router.post("/memory/dreaming/judgment-rules/draft")
+async def post_draft_judgment_rules_route(http_request: Request):
+    """Run a deterministic sweep of explicit operator rejections/corrections into pending rule drafts."""
+    context = authenticated_memory_context(http_request)
+    from src.memory.dreaming_promotion import draft_nightly_judgment_rules
+
+    operator = http_request.state.operator
+    tokens = set_runtime_context(
+        context.session_id,
+        "high_risk",
+        trust_principal=bind_operator_principal(operator, context.session_id),
+    )
+    try:
+        assert_runtime_not_revoked()
+        async with _fact_errors():
+            owner_identity_id = await _verify_live_judgment_rule_operator(http_request)
+        drafts = await draft_nightly_judgment_rules(
+            owner_session_id=context.session_id,
+            owner_principal_id=context.actor,
+            owner_identity_id=owner_identity_id,
+        )
+        return {"drafts": drafts, "count": len(drafts)}
+    except RuntimeRevokedError as exc:
+        raise HTTPException(
+            status_code=401,
+            detail={"code": "session_revoked", "message": "Operator session was revoked."},
+        ) from exc
+    finally:
+        reset_runtime_context(tokens)
+
+
+@router.post("/memory/dreaming/judgment-rules/{draft_id}/transition")
+async def post_judgment_rule_transition_route(
+    draft_id: str,
+    http_request: Request,
+    request: JudgmentRuleTransitionRequest,
+):
+    """Apply an explicit Accept, Edit & Accept, Reject, or Revert transition on one judgment rule draft."""
+    context = authenticated_memory_context(http_request)
+    from src.memory.dreaming_promotion import (
+        JudgmentRuleAction,
+        JudgmentRuleError,
+        transition_judgment_rule_draft,
+    )
+
+    try:
+        action = JudgmentRuleAction(request.action.strip().lower())
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "judgment_rule_action_unknown"},
+        ) from exc
+
+    operator = http_request.state.operator
+    tokens = set_runtime_context(
+        context.session_id,
+        "high_risk",
+        trust_principal=bind_operator_principal(operator, context.session_id),
+    )
+    try:
+        assert_runtime_not_revoked()
+        async with _fact_errors():
+            await _verify_live_judgment_rule_operator(http_request)
+        return await transition_judgment_rule_draft(
+            owner_session_id=context.session_id,
+            owner_principal_id=context.actor,
+            draft_id=draft_id,
+            action=action,
+            expected_revision=request.expected_revision,
+            expected_preview_digest=request.expected_preview_digest,
+            edited_rule_text=request.edited_rule_text,
+            reason=request.reason,
+        )
+    except RuntimeRevokedError as exc:
+        raise HTTPException(
+            status_code=401,
+            detail={"code": "session_revoked", "message": "Operator session was revoked."},
+        ) from exc
+    except JudgmentRuleError as exc:
+        raise HTTPException(status_code=exc.status_code, detail={"code": exc.code}) from exc
     finally:
         reset_runtime_context(tokens)

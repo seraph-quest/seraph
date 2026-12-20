@@ -237,13 +237,27 @@ async def test_another_owner_sees_nothing_and_gets_no_existence_hint(fact_owners
     assert [fact["predicate"] for fact in (await read_entity_facts(operator, ada.id))["facts"]] == ["note"]
 
 
-async def test_only_enabled_sources_and_closed_vocabulary(fact_owners, ada):
+async def test_only_enabled_sources_and_closed_vocabulary(fact_owners, ada, monkeypatch):
+    import src.memory.facts as facts_module
+
     operator, _ = fact_owners
-    # Memory sources wait for the memory tombstone cascade (#1313 slice 2b).
+    unknown_source = FactCandidate(entity_id=ada.id, predicate="role", value_text="Mathematician",
+                                   source_kind="external_url", source_ref="url-1",
+                                   source_excerpt="Ada is a mathematician", extractor="conversation.v1")
+    assert await _code(propose_fact(operator, unknown_source)) == "fact_source_kind_unknown"
+    # Both memory and connector_item are enabled with atomic deletion cascades (#1313); missing rows fail closed.
     memory_source = FactCandidate(entity_id=ada.id, predicate="role", value_text="Mathematician",
                                   source_kind="memory", source_ref="memory-1",
-                                  source_excerpt="Ada is a mathematician", extractor="conversation.v1")
-    assert await _code(propose_fact(operator, memory_source)) == "fact_source_kind_not_enabled"
+                                  source_excerpt="Ada is a mathematician", extractor="deterministic.memory.v1")
+    assert await _code(propose_fact(operator, memory_source)) == "fact_source_unavailable"
+    connector_source = FactCandidate(entity_id=ada.id, predicate="role", value_text="Mathematician",
+                                     source_kind="connector_item", source_ref="evidence-1",
+                                     source_excerpt="Ada is a mathematician", extractor="deterministic.connector.slack.v1")
+    assert await _code(propose_fact(operator, connector_source)) == "fact_source_unavailable"
+    # The enabled-source gate still refuses any kind temporarily removed from ENABLED_SOURCE_KINDS.
+    with monkeypatch.context() as scoped:
+        scoped.setattr(facts_module, "ENABLED_SOURCE_KINDS", frozenset({"operator", "conversation_message"}))
+        assert await _code(propose_fact(operator, memory_source)) == "fact_source_kind_not_enabled"
     assert await _code(propose_fact(operator, _stated(ada.id, "role", "x", "req-1",
                                                       source_excerpt="copied"))) == "fact_source_excerpt_invalid"
     assert await _code(propose_fact(operator, _stated(ada.id, "age", "36", "req-1"))) == "fact_predicate_unknown"

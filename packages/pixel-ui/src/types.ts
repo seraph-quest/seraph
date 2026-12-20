@@ -1241,6 +1241,7 @@ export interface GovernedScheduleBindingItem {
 
 export enum CodexTab {
   Memory = "memory",
+  EntityWiki = "entity_wiki",
   Artifacts = "artifacts",
 }
 
@@ -1456,4 +1457,128 @@ export interface MeshDispatchResponse {
   capabilities: string[];
   mcp_servers: string[];
   reason_code: string | null;
+}
+
+// ─── S5: Entity Wiki, Knowledge Graph, Judgment Rules & Reviewed SKILL.md ──
+
+export enum WikiCategory {
+  People = "People",
+  Projects = "Projects",
+  Repos = "Repos",
+  Decisions = "Decisions",
+}
+
+export interface EntityWikiCitation {
+  source_kind: string;
+  source_id: string;
+  excerpt: string | null;
+  proposal_id?: string;
+  added_by?: string;
+}
+
+export interface EntityWikiFactItem {
+  fact_id: string;
+  entity_id: string;
+  predicate: string;
+  value_text: string;
+  object_entity_id: string | null;
+  object_entity_name: string | null;
+  status: string;
+  revision: number;
+  operator_edited: boolean;
+  superseded_by_fact_id: string | null;
+  origin_proposal_id?: string;
+  citations: EntityWikiCitation[];
+}
+
+export interface EntityGraphEdgeItem {
+  source_entity_id: string;
+  target_entity_id: string;
+  source_entity_name: string;
+  target_entity_name: string;
+  source_category: string;
+  target_category: string;
+  predicate: string;
+  evidence_count: number;
+  fact_ids: string[];
+}
+
+export interface EntityWikiSummaryItem {
+  entity_id: string;
+  canonical_name: string;
+  entity_type: string;
+  category: WikiCategory | string;
+  active_fact_count: number;
+  edge_count: number;
+  updated_at: string | null;
+}
+
+export interface EntityWikiPageItem {
+  entity_id: string;
+  canonical_name: string;
+  entity_type: string;
+  category: WikiCategory | string;
+  markdown: string;
+  facts: EntityWikiFactItem[];
+  history: EntityWikiFactItem[];
+  neighbors: EntityGraphEdgeItem[];
+  content_digest: string;
+}
+
+export enum SkillDraftStatus {
+  PendingReview = "pending_review",
+  Activated = "activated",
+  Rejected = "rejected",
+}
+
+export interface SkillDraftItem {
+  draft_id: string;
+  skill_name: string;
+  file_name: string;
+  description: string;
+  provenance_trace_id: string;
+  required_permissions: string[];
+  declared_permissions: string[];
+  requires_tools: string[];
+  elevated_permissions?: string[];
+  draft_content: string;
+  unified_diff: string;
+  is_update: boolean;
+  status: SkillDraftStatus | string;
+  revision: number;
+  draft_digest: string;
+  created_at: string;
+  updated_at: string;
+  activated_path?: string | null;
+  rejection_reason?: string | null;
+}
+
+export enum JudgmentRuleStatus {
+  PendingReview = "pending_review",
+  Accepted = "accepted",
+  Rejected = "rejected",
+  Reverted = "reverted",
+}
+
+export enum JudgmentRuleAction {
+  Accept = "accept",
+  EditAndAccept = "edit_and_accept",
+  Reject = "reject",
+  Revert = "revert",
+}
+
+export interface JudgmentRuleDraftItem {
+  draft_id: string;
+  clue_kind: string;
+  scope: string;
+  proposed_rule_text: string;
+  accepted_rule_text: string | null;
+  evidence_ids: string[];
+  clue_count: number;
+  status: JudgmentRuleStatus | string;
+  revision: number;
+  preview_digest: string;
+  active_memory_id: string | null;
+  created_at: string;
+  updated_at: string;
 }

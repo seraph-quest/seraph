@@ -22,6 +22,7 @@ import {
 } from "../types";
 import { COMMUNICATION_TONE_OPTIONS, humanizeError } from "../lib/humanErrors";
 import { ArtifactsDeskTab } from "../components/ArtifactsDeskTab";
+import { EntityWikiTab } from "../components/EntityWikiTab";
 import {
   PixelBadge,
   PixelButton,
@@ -33,6 +34,7 @@ import {
 
 const CODEX_TABS = [
   { id: CodexTab.Memory, label: "Memory & Profile", icon: <PixelIcon name={PixelIconName.Codex} /> },
+  { id: CodexTab.EntityWiki, label: "Entity Wiki", icon: <PixelIcon name={PixelIconName.Codex} /> },
   { id: CodexTab.Artifacts, label: "Artifacts & Builds", icon: <PixelIcon name={PixelIconName.QuestLog} /> },
 ];
 
@@ -1132,7 +1134,9 @@ export function CodexView({ bridge }: CodexViewProps) {
           />
         </div>
       ) : null}
-      {isDesktopReady && activeTab === CodexTab.Artifacts ? (
+      {isDesktopReady && activeTab === CodexTab.EntityWiki ? (
+        <EntityWikiTab bridge={bridge} mobileLocked={mobilePaired} />
+      ) : isDesktopReady && activeTab === CodexTab.Artifacts ? (
         <ArtifactsDeskTab bridge={bridge} mobileLocked={mobilePaired} />
       ) : (
         memoryGrid

@@ -37,6 +37,26 @@ if str(ROOT) not in sys.path:
 # The supervisor's whole environment; managed.ts refuses any other name.
 SUPERVISOR_ENV = {"LANG": "C.UTF-8", "TZ": "UTC"}
 EXIT_USAGE, EXIT_RUNTIME_UNAVAILABLE = 64, 69
+CORDIS_LEGACY_MODE = "cordis_legacy"
+_RUNTIME_COMPOSITION_MODE_KEYS = (
+    "SERAPH_RUNTIME_COMPOSITION_MODE",
+    "RUNTIME_COMPOSITION_MODE",
+    "seraph_runtime_composition_mode",
+    "runtime_composition_mode",
+)
+
+
+def _explicit_composition_mode(environment: dict[str, str]) -> str | None:
+    """Return the normalized operator-configured composition mode, or None if unset/empty.
+
+    Mirrors ``config.settings.Settings.runtime_composition_mode`` alias precedence
+    and normalization without importing ``config.settings`` before ``LaunchRecord``.
+    """
+    for key in _RUNTIME_COMPOSITION_MODE_KEYS:
+        if key in environment:
+            normalized = environment[key].strip().lower()
+            return normalized or None
+    return None
 
 
 def _fail(message: str, code: int) -> int:
@@ -97,6 +117,14 @@ def main(argv: list[str] | None = None) -> int:
     if not 1 <= args.port <= 65535:
         return _fail("--port must be between 1 and 65535.", EXIT_USAGE)
     environment = backend_environment(os.environ)
+    explicit_mode = _explicit_composition_mode(environment)
+    if explicit_mode is not None and explicit_mode != CORDIS_LEGACY_MODE:
+        return _fail(
+            f"managed_entry.py starts the deprecated Node Cordis supervisor and cannot run with "
+            f"runtime composition mode '{explicit_mode}' (expected '{CORDIS_LEGACY_MODE}' or unset); "
+            "use 'python -B -m src.runtime_plugins.managed_serving' for native mode.",
+            EXIT_USAGE,
+        )
     if args.ready_file is not None:
         # An earlier process's answer; this start has not answered yet.
         args.ready_file.unlink(missing_ok=True)
@@ -112,8 +140,12 @@ def main(argv: list[str] | None = None) -> int:
         if args.management_only_file is not None:
             args.management_only_file.write_text(exc.reason + "\n", encoding="ascii")
         return _become(args.otherwise, {**environment, "SERAPH_MANAGEMENT_ONLY": exc.reason})
+    # ADR-026 D3 (#1622): this entrypoint execs the deprecated Node Cordis supervisor,
+    # which spawns both the Python worker and tree_process.js. Pin the worker to
+    # cordis_legacy when unset/empty so the two never split-brain with native_host.
+    launch_env = {**environment, "SERAPH_RUNTIME_COMPOSITION_MODE": CORDIS_LEGACY_MODE}
     try:
-        reader = launch_pipe(encode_record(LaunchRecord(environment, args.host, args.port)))
+        reader = launch_pipe(encode_record(LaunchRecord(launch_env, args.host, args.port)))
     except OverflowError:
         return _fail("the backend's environment is too large to hand over; shorten the values in the env file.",
                      EXIT_USAGE)

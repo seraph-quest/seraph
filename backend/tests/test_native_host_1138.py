@@ -140,15 +140,25 @@ def test_host_up_refuses_before_starting_anything(tmp_path, stub, message):
 
 @POSIX_ONLY
 def test_server_argv_is_loopback_single_worker_with_loopback_proxy_trust_and_no_reload(tmp_path):
-    result = _manage(tmp_path, "PROD_HOST_BACKEND_PORT=8123\nhost_backend_argv\nprintf '%s\\n' \"${HOST_BACKEND_ARGV[@]}\"")
-    assert result.returncode == 0, result.stderr
+    # ADR-026 D3 (#1622): default native Python + Rust mode runs managed_serving directly without Node.js.
+    native = _manage(tmp_path, "PROD_HOST_BACKEND_PORT=8123\nhost_backend_argv\nprintf '%s\\n' \"${HOST_BACKEND_ARGV[@]}\"")
+    assert native.returncode == 0, native.stderr
+    assert native.stdout.splitlines() == [
+        sys.executable, "-B", "-m", "src.runtime_plugins.managed_serving", "--launcher", "host",
+        "--host", "127.0.0.1", "--port", "8123", "--ready-file", str(tmp_path / "pids" / "host.ready")]
     # #1211: the management-only server (one process, no server header, proxy headers trusted
     # from FORWARDED_ALLOW_IPS, which host_backend_env sets to loopback only).
     direct = [sys.executable, "-B", "-m", "src.runtime_plugins.management_serving", "--launcher", "host",
               "--host", "127.0.0.1", "--port", "8123"]
-    # #1210: the managed entry, which trusts FORWARDED_ALLOW_IPS from the environment; the
-    # management-only server is only its management-only answer.
-    assert result.stdout.splitlines() == [
+    # #1210: in cordis_legacy mode, the managed entry trusts FORWARDED_ALLOW_IPS from the environment;
+    # the management-only server is only its management-only answer.
+    legacy = _manage(
+        tmp_path,
+        "SERAPH_RUNTIME_COMPOSITION_MODE=cordis_legacy PROD_HOST_BACKEND_PORT=8123\n"
+        "host_backend_argv\nprintf '%s\\n' \"${HOST_BACKEND_ARGV[@]}\"",
+    )
+    assert legacy.returncode == 0, legacy.stderr
+    assert legacy.stdout.splitlines() == [
         sys.executable, "-I", "-B", str(BACKEND / "managed_entry.py"), "--host", "127.0.0.1", "--port", "8123",
         "--ready-file", str(tmp_path / "pids" / "host.ready"),
         "--management-only-file", str(tmp_path / "pids" / "host-management-only"), "--otherwise", *direct]

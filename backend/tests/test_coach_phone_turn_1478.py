@@ -156,8 +156,10 @@ async def test_paired_phone_runs_and_confirms_a_private_coach_turn(
                                    if run.run_identity.startswith(("cordis-turn:", "cordis-svc:", "inference:"))]
                     assert authorities and all(
                         item.get("coach_phone", {}).get("pairing_id") == pair["pairing_id"] for item in authorities)
-                    # A general route stays closed to the same pairing.
-                    assert (await phone.get("/api/sessions")).status_code == 403
+                    # Non-allowlisted general routes stay closed to the same pairing
+                    # (#1624 opened GET /api/sessions for paired iPhone voice).
+                    assert (await phone.get("/api/goals")).status_code == 403
+                    assert (await phone.delete("/api/sessions/phone-thread")).status_code == 403
             finally:
                 await seam.detach()
     finally:

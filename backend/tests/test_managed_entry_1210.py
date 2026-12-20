@@ -1,6 +1,7 @@
 """#1210: the managed Node entry, its scrubbed environment, signals, and the profile-scoped Cordis child."""
 from __future__ import annotations
 
+import errno
 import json
 import os
 from pathlib import Path
@@ -376,6 +377,85 @@ def test_the_launch_record_fits_its_pipe_or_the_start_is_refused():
         managed_entry.launch_pipe(b"x" * 64_000_000)
 
 
+def test_managed_entry_pins_cordis_legacy_in_the_supervisor_launch_record(monkeypatch, tmp_path):
+    """ADR-026 D3 (#1622): launching the Node Cordis supervisor pins its worker to cordis_legacy."""
+    from types import SimpleNamespace
+    from src.runtime_plugins import composition
+
+    captured: dict = {}
+
+    monkeypatch.setattr(
+        composition,
+        "reviewed_composition",
+        lambda **_kwargs: SimpleNamespace(node=Path("/opt/node"), managed_entrypoint=Path("/opt/managed.js")),
+    )
+
+    def fake_become(command, env):
+        captured["command"] = command
+        captured["env"] = env
+        return 0
+
+    opened: list[int] = []
+
+    def fake_launch_pipe(data):
+        captured["record"] = decode_record(data)
+        reader, writer = os.pipe()
+        opened.append(reader)
+        os.close(writer)
+        return reader
+
+    monkeypatch.setattr(managed_entry, "_become", fake_become)
+    monkeypatch.setattr(managed_entry, "launch_pipe", fake_launch_pipe)
+    monkeypatch.setattr(managed_entry.os, "dup2", lambda src, _dst: src)
+    monkeypatch.setattr(managed_entry.os, "set_inheritable", lambda *_args: None)
+    for key in (
+        "SERAPH_RUNTIME_COMPOSITION_MODE",
+        "RUNTIME_COMPOSITION_MODE",
+        "seraph_runtime_composition_mode",
+        "runtime_composition_mode",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    try:
+        assert managed_entry.main(["--host", "127.0.0.1", "--port", "8003", "--ready-file", str(tmp_path / "r")]) == 0
+    finally:
+        for fd in opened:
+            try:
+                os.close(fd)
+            except OSError as exc:
+                if exc.errno != errno.EBADF:
+                    raise
+    assert captured["record"].env["SERAPH_RUNTIME_COMPOSITION_MODE"] == "cordis_legacy"
+    assert captured["command"][:2] == ["/opt/node", "/opt/managed.js"]
+    assert captured["env"] == managed_entry.SUPERVISOR_ENV
+
+
+@pytest.mark.parametrize("env_key", ["SERAPH_RUNTIME_COMPOSITION_MODE", "RUNTIME_COMPOSITION_MODE"])
+def test_managed_entry_refuses_explicit_native_mode_before_touching_ready_file(monkeypatch, tmp_path, capsys, env_key):
+    """Explicit non-cordis_legacy mode fails closed before unlinking ready_file or spawning Node."""
+    from src.runtime_plugins import composition
+
+    ready_file = tmp_path / "backend.ready"
+    ready_file.write_text("existing", encoding="utf-8")
+    for key in (
+        "SERAPH_RUNTIME_COMPOSITION_MODE",
+        "RUNTIME_COMPOSITION_MODE",
+        "seraph_runtime_composition_mode",
+        "runtime_composition_mode",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv(env_key, "  NATIVE ")
+
+    def fail_if_called(*_args, **_kwargs):
+        raise AssertionError("should not be called when explicit mode is native")
+
+    monkeypatch.setattr(composition, "reviewed_composition", fail_if_called)
+    monkeypatch.setattr(managed_entry, "launch_pipe", fail_if_called)
+    monkeypatch.setattr(managed_entry, "_become", fail_if_called)
+    assert managed_entry.main(["--host", "127.0.0.1", "--port", "8003", "--ready-file", str(ready_file)]) == managed_entry.EXIT_USAGE
+    assert "native" in capsys.readouterr().err
+    assert ready_file.read_text(encoding="utf-8") == "existing"
+
+
 @pytest.mark.parametrize("data", [
     b"", b"{", b"[]", b'{"schema":"seraph.managed-launch.v1"}',
     b'{"schema":"other","env":{},"host":"127.0.0.1","port":1}',
@@ -585,8 +665,10 @@ def test_local_up_and_down_run_the_managed_backend(tmp_path):
 @pytest.mark.parametrize("function", ["local_backend_argv", "host_backend_argv"])
 def test_both_launchers_start_the_managed_entry_unless_the_runtime_is_missing(tmp_path, function):
     show = f"{function}\nprintf '%s\\n' \"${{HOST_BACKEND_ARGV[@]}}\""
-    managed = _manage(tmp_path, show).stdout.splitlines()
+    native = _manage(tmp_path, show).stdout.splitlines()
+    managed = _manage(tmp_path, f"SERAPH_RUNTIME_COMPOSITION_MODE=cordis_legacy\n{show}").stdout.splitlines()
     direct = _manage(tmp_path, f"MANAGEMENT_ONLY_REASON=node_missing\n{show}").stdout.splitlines()
+    assert native[1:4] == ["-B", "-m", "src.runtime_plugins.managed_serving"]
     assert managed[1:4] == ["-I", "-B", str(BACKEND / "managed_entry.py")]
     assert managed[4:8][:2] == ["--host", "127.0.0.1"]
     assert direct[1:4] == ["-B", "-m", "src.runtime_plugins.management_serving"] and managed[managed.index("--otherwise") + 1:] == direct

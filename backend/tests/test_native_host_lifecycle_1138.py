@@ -368,9 +368,11 @@ def test_native_install_builds_serves_stops_and_restores(install):
 
 
 @pytest.mark.parametrize("install", [
-    {"full_runtime": False},
-    {"full_runtime": False, "CAPABILITY_JOURNAL_SECRET": "fixture-journal-secret-1138-0123456789abcdef"},
-    {"VAULT_ENCRYPTION_KEY": "Zml4dHVyZS12YXVsdC1rZXktMTEzOC0wMTIzNDU2Nzg="},
+    {"full_runtime": False, "SERAPH_RUNTIME_COMPOSITION_MODE": "cordis_legacy"},
+    {"full_runtime": False, "SERAPH_RUNTIME_COMPOSITION_MODE": "cordis_legacy",
+     "CAPABILITY_JOURNAL_SECRET": "fixture-journal-secret-1138-0123456789abcdef"},
+    {"VAULT_ENCRYPTION_KEY": "Zml4dHVyZS12YXVsdC1rZXktMTEzOC0wMTIzNDU2Nzg=",
+     "SERAPH_RUNTIME_COMPOSITION_MODE": "cordis_legacy"},
 ], ids=["management-only", "configured-journal-secret", "configured-vault-key"], indirect=True)
 def test_a_new_install_can_be_backed_up_and_restored_after_its_first_start(install):
     """Also without the Cordis runtime, and when the operator configures the keys a start would create."""

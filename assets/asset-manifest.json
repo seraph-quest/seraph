@@ -3,6 +3,7 @@
   "governed_directories": [
     "packages/pixel-ui/src/assets/pixel",
     "seraph-rs/apps/seraph-app/src-tauri/icons",
+    "seraph-rs/apps/seraph-app/public",
     "frontend/public/pixel"
   ],
   "assets": [
@@ -71,146 +72,26 @@
       "render_mode": "retina_smooth"
     },
     {
-      "path": "packages/pixel-ui/src/assets/pixel/seraph-alert-1.png",
-      "role": "companion_sprite_frame",
-      "width": 128,
-      "height": 128,
+      "path": "packages/pixel-ui/src/assets/pixel/seraph-angel-dark.png",
+      "role": "companion_hero_artwork",
+      "width": 512,
+      "height": 512,
       "mode": "RGBA",
       "render_mode": "retina_smooth"
     },
     {
-      "path": "packages/pixel-ui/src/assets/pixel/seraph-alert.png",
-      "role": "companion_sprite_frame",
-      "width": 128,
-      "height": 128,
+      "path": "packages/pixel-ui/src/assets/pixel/seraph-angel-light.png",
+      "role": "companion_hero_artwork",
+      "width": 512,
+      "height": 512,
       "mode": "RGBA",
       "render_mode": "retina_smooth"
     },
     {
-      "path": "packages/pixel-ui/src/assets/pixel/seraph-idle-1.png",
-      "role": "companion_sprite_frame",
-      "width": 128,
-      "height": 128,
-      "mode": "RGBA",
-      "render_mode": "retina_smooth"
-    },
-    {
-      "path": "packages/pixel-ui/src/assets/pixel/seraph-idle-2.png",
-      "role": "companion_sprite_frame",
-      "width": 128,
-      "height": 128,
-      "mode": "RGBA",
-      "render_mode": "retina_smooth"
-    },
-    {
-      "path": "packages/pixel-ui/src/assets/pixel/seraph-idle-wonder.png",
-      "role": "companion_sprite_frame",
-      "width": 128,
-      "height": 128,
-      "mode": "RGBA",
-      "render_mode": "retina_smooth"
-    },
-    {
-      "path": "packages/pixel-ui/src/assets/pixel/seraph-idle.png",
-      "role": "companion_sprite_frame",
-      "width": 128,
-      "height": 128,
-      "mode": "RGBA",
-      "render_mode": "retina_smooth"
-    },
-    {
-      "path": "packages/pixel-ui/src/assets/pixel/seraph-listening-1.png",
-      "role": "companion_sprite_frame",
-      "width": 128,
-      "height": 128,
-      "mode": "RGBA",
-      "render_mode": "retina_smooth"
-    },
-    {
-      "path": "packages/pixel-ui/src/assets/pixel/seraph-listening.png",
-      "role": "companion_sprite_frame",
-      "width": 128,
-      "height": 128,
-      "mode": "RGBA",
-      "render_mode": "retina_smooth"
-    },
-    {
-      "path": "packages/pixel-ui/src/assets/pixel/seraph-speaking-1.png",
-      "role": "companion_sprite_frame",
-      "width": 128,
-      "height": 128,
-      "mode": "RGBA",
-      "render_mode": "retina_smooth"
-    },
-    {
-      "path": "packages/pixel-ui/src/assets/pixel/seraph-speaking.png",
-      "role": "companion_sprite_frame",
-      "width": 128,
-      "height": 128,
-      "mode": "RGBA",
-      "render_mode": "retina_smooth"
-    },
-    {
-      "path": "packages/pixel-ui/src/assets/pixel/seraph-thinking-1.png",
-      "role": "companion_sprite_frame",
-      "width": 128,
-      "height": 128,
-      "mode": "RGBA",
-      "render_mode": "retina_smooth"
-    },
-    {
-      "path": "packages/pixel-ui/src/assets/pixel/seraph-thinking.png",
-      "role": "companion_sprite_frame",
-      "width": 128,
-      "height": 128,
-      "mode": "RGBA",
-      "render_mode": "retina_smooth"
-    },
-    {
-      "path": "packages/pixel-ui/src/assets/pixel/seraph-walk-l1.png",
-      "role": "companion_sprite_frame",
-      "width": 128,
-      "height": 128,
-      "mode": "RGBA",
-      "render_mode": "retina_smooth"
-    },
-    {
-      "path": "packages/pixel-ui/src/assets/pixel/seraph-walk-l2.png",
-      "role": "companion_sprite_frame",
-      "width": 128,
-      "height": 128,
-      "mode": "RGBA",
-      "render_mode": "retina_smooth"
-    },
-    {
-      "path": "packages/pixel-ui/src/assets/pixel/seraph-walk-l3.png",
-      "role": "companion_sprite_frame",
-      "width": 128,
-      "height": 128,
-      "mode": "RGBA",
-      "render_mode": "retina_smooth"
-    },
-    {
-      "path": "packages/pixel-ui/src/assets/pixel/seraph-walk-r1.png",
-      "role": "companion_sprite_frame",
-      "width": 128,
-      "height": 128,
-      "mode": "RGBA",
-      "render_mode": "retina_smooth"
-    },
-    {
-      "path": "packages/pixel-ui/src/assets/pixel/seraph-walk-r2.png",
-      "role": "companion_sprite_frame",
-      "width": 128,
-      "height": 128,
-      "mode": "RGBA",
-      "render_mode": "retina_smooth"
-    },
-    {
-      "path": "packages/pixel-ui/src/assets/pixel/seraph-walk-r3.png",
-      "role": "companion_sprite_frame",
-      "width": 128,
-      "height": 128,
+      "path": "seraph-rs/apps/seraph-app/public/icon.png",
+      "role": "app_icon",
+      "width": 256,
+      "height": 256,
       "mode": "RGBA",
       "render_mode": "retina_smooth"
     },

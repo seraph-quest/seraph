@@ -1,11 +1,16 @@
 import { useEffect, useState } from "react";
 import { CompanionState } from "../../types";
-import { AnimatedPixelSeraph, type CompanionActivity } from "./AnimatedPixelSeraph";
+import {
+  AnimatedPixelSeraph,
+  useReducedMotion,
+  type CompanionActivity,
+  type SeraphEmblemSize,
+} from "./AnimatedPixelSeraph";
 
 export interface CompanionPortraitProps {
   state: CompanionState;
   rms?: number;
-  size?: 48 | 56 | 64 | 96 | 128;
+  size?: SeraphEmblemSize;
   walkRangePx?: number;
   showGroundShadow?: boolean;
   showHalo?: boolean;
@@ -73,10 +78,7 @@ export function CompanionPortrait({
     return () => document.removeEventListener("visibilitychange", onVisibilityChange);
   }, []);
 
-  const reducedMotion =
-    typeof window !== "undefined"
-    && typeof window.matchMedia === "function"
-    && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const reducedMotion = useReducedMotion();
   const effectivePaused = paused || !documentVisible;
   const shouldPatrol = state === CompanionState.Idle && walkRangePx > 0 && !reducedMotion && !effectivePaused;
 

@@ -1091,13 +1091,13 @@ export function ArmoryView({
             variant={currentTheme === ThemeMode.Paper ? ButtonVariant.Primary : ButtonVariant.Ghost}
             onClick={() => bridge.setTheme(ThemeMode.Paper)}
           >
-            <span>Sunlit</span>
+            <span>Marble</span>
           </PixelButton>
           <PixelButton
             variant={currentTheme === ThemeMode.Night ? ButtonVariant.Primary : ButtonVariant.Ghost}
             onClick={() => bridge.setTheme(ThemeMode.Night)}
           >
-            <span>Starlight</span>
+            <span>Obsidian</span>
           </PixelButton>
           <PixelButton
             variant={currentTheme === ThemeMode.System ? ButtonVariant.Primary : ButtonVariant.Ghost}

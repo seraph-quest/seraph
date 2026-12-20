@@ -3,18 +3,18 @@
 @tailwind utilities;
 
 :root {
-  --app-bg: #0a0a1a;
-  --app-text: #e0e0e0;
-  --app-glass-bg: rgba(255, 255, 255, 0.03);
-  --app-glass-border: rgba(255, 255, 255, 0.1);
+  --app-bg: #0b101b;
+  --app-text: #e8ecf2;
+  --app-glass-bg: rgba(17, 24, 39, 0.72);
+  --app-glass-border: rgba(212, 175, 106, 0.18);
   color-scheme: dark;
 }
 
 :root[data-theme="light"] {
-  --app-bg: #e8f0f4;
-  --app-text: #1a3140;
-  --app-glass-bg: rgba(255, 255, 255, 0.72);
-  --app-glass-border: rgba(37, 92, 122, 0.14);
+  --app-bg: #f5f3ee;
+  --app-text: #141820;
+  --app-glass-bg: rgba(252, 251, 248, 0.82);
+  --app-glass-border: rgba(107, 91, 67, 0.18);
   color-scheme: light;
 }
 

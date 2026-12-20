@@ -38,11 +38,12 @@ function extractVars(block: string): Record<string, string> {
 
 describe("@seraph/pixel-ui WCAG AA token contrast", () => {
   const css = readFileSync(new URL("./tokens.css", import.meta.url), "utf8");
+  const lightStart = css.indexOf(':root[data-theme="light"]');
   const darkStart = css.indexOf(':root[data-theme="dark"]');
-  const sunlitBlock = css.slice(0, darkStart);
-  const starlightBlock = css.slice(darkStart);
-  const sunlit = extractVars(sunlitBlock);
-  const starlight = extractVars(starlightBlock);
+  const marbleBlock = css.slice(lightStart, darkStart);
+  const obsidianBlock = css.slice(darkStart);
+  const marble = extractVars(marbleBlock);
+  const obsidian = extractVars(obsidianBlock);
 
   const surfaces = ["--px-bg-0", "--px-bg-1", "--px-bg-2", "--px-user-scroll", "--px-agent-scroll"];
   const textTokens = [
@@ -56,21 +57,36 @@ describe("@seraph/pixel-ui WCAG AA token contrast", () => {
     "--px-gold",
   ];
 
-  it("maintains >= 4.5:1 contrast for Sunlit Kingdom text/status tokens and >= 3:1 for strong lines", () => {
-    for (const bg of surfaces) {
-      for (const fg of textTokens) {
-        expect(contrastRatio(sunlit[fg], sunlit[bg])).toBeGreaterThanOrEqual(4.5);
-      }
-      expect(contrastRatio(sunlit["--px-line-strong"], sunlit[bg])).toBeGreaterThanOrEqual(3.0);
-    }
+  it("declares color-scheme and local-first serif/mono font tokens", () => {
+    expect(marbleBlock).toContain("color-scheme: light;");
+    expect(obsidianBlock).toContain("color-scheme: dark;");
+    expect(css).toContain("--px-font-serif:");
+    expect(css).toContain("--px-font-mono:");
   });
 
-  it("maintains >= 4.5:1 contrast for Starlight Kingdom text/status tokens and >= 3:1 for strong lines", () => {
+  const nonTextTokens = ["--px-line-strong", "--px-btn-border", "--px-gold-stroke", "--px-wave-listening"];
+
+  it("maintains >= 4.5:1 contrast for Marble Light text/status tokens, primary buttons, and >= 3:1 for controls/strokes", () => {
     for (const bg of surfaces) {
       for (const fg of textTokens) {
-        expect(contrastRatio(starlight[fg], starlight[bg])).toBeGreaterThanOrEqual(4.5);
+        expect(contrastRatio(marble[fg], marble[bg])).toBeGreaterThanOrEqual(4.5);
       }
-      expect(contrastRatio(starlight["--px-line-strong"], starlight[bg])).toBeGreaterThanOrEqual(3.0);
+      for (const token of nonTextTokens) {
+        expect(contrastRatio(marble[token], marble[bg])).toBeGreaterThanOrEqual(3.0);
+      }
     }
+    expect(contrastRatio(marble["--px-btn-primary-ink"], marble["--px-gold-fill"])).toBeGreaterThanOrEqual(4.5);
+  });
+
+  it("maintains >= 4.5:1 contrast for Obsidian Dark text/status tokens, primary buttons, and >= 3:1 for controls/strokes", () => {
+    for (const bg of surfaces) {
+      for (const fg of textTokens) {
+        expect(contrastRatio(obsidian[fg], obsidian[bg])).toBeGreaterThanOrEqual(4.5);
+      }
+      for (const token of nonTextTokens) {
+        expect(contrastRatio(obsidian[token], obsidian[bg])).toBeGreaterThanOrEqual(3.0);
+      }
+    }
+    expect(contrastRatio(obsidian["--px-btn-primary-ink"], obsidian["--px-gold-fill"])).toBeGreaterThanOrEqual(4.5);
   });
 });

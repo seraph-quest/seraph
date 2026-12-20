@@ -23,6 +23,7 @@ import {
   PixelFrame,
   PixelIcon,
   PixelTabs,
+  SeraphMark,
   VpnConnectivityBanner,
   type PixelTabItem,
 } from "../components/primitives";
@@ -462,6 +463,7 @@ export function SeraphPixelApp({
 
       <header className="px-topbar px-topbar--floating">
         <div className="px-brand">
+          <SeraphMark size={22} className="px-brand-mark" />
           <span className="px-brand-wordmark">SERAPH</span>
           {!snapshot.runtimeStatus.ready ? (
             <button
@@ -510,7 +512,7 @@ export function SeraphPixelApp({
             variant={ButtonVariant.Ghost}
             onClick={() => bridge.setTheme(nextTheme)}
           >
-            <span>{snapshot.theme === ThemeMode.Night ? "Sunlit" : "Starlight"}</span>
+            <span>{snapshot.theme === ThemeMode.Night ? "Marble" : "Obsidian"}</span>
           </PixelButton>
           {bridge.openSettings ? (
             <PixelButton

@@ -1,5 +1,6 @@
 /* Live System Map canvas styles (@seraph/pixel-ui)
- * Theme-compatible with Sunlit Kingdom (light) and Royal Starlight (dark) tokens.
+ * Classical Pentelic Marble (light) + Nero Marquina Obsidian Observatory (dark).
+ * Prominent PCB / motherboard telemetry bus traces in BOTH Light and Dark themes.
  */
 
 .px-sysmap-subtabs {
@@ -293,12 +294,12 @@
 }
 
 .px-sysmap-node--center.px-sysmap-node--active {
-  box-shadow: 0 0 0 4px rgba(125, 211, 252, 0.25), 3px 3px 0 var(--px-shadow);
+  box-shadow: 0 0 0 4px var(--px-glow-accent), 0 12px 28px var(--px-shadow);
 }
 
 .px-sysmap-node--center.px-sysmap-node--attention {
   border-color: var(--px-warn);
-  box-shadow: 0 0 0 4px rgba(253, 224, 71, 0.25), 3px 3px 0 var(--px-shadow);
+  box-shadow: 0 0 0 4px var(--px-glow-warn), 0 12px 28px var(--px-shadow);
 }
 
 .px-sysmap-node-sprite {
@@ -430,43 +431,142 @@
 }
 
 .px-sysmap-node--companion-center {
-  min-width: 148px;
-  max-width: 176px;
-  padding: 12px 14px;
+  min-width: 176px;
+  max-width: 210px;
+  padding: 10px 14px 12px;
   border-radius: 999px;
-  border-width: 2px;
-  background: radial-gradient(circle at 50% 40%, var(--px-bg-1) 0%, var(--px-glass-bg) 100%);
-  box-shadow: 0 10px 28px var(--px-shadow);
+  border: 1.5px solid var(--px-gold-fill);
+  background: radial-gradient(circle at 50% 42%, var(--px-bg-1) 0%, var(--px-glass-bg) 100%);
+  box-shadow:
+    0 0 0 1px var(--px-glow-gold),
+    0 12px 32px var(--px-shadow);
+}
+
+/* Prominent Motherboard / PCB Bus Traces (clearly visible on BOTH Light Marble & Dark Obsidian) */
+.px-sysmap-pcb-trace {
+  fill: none;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.px-sysmap-pcb-trace--cobalt {
+  stroke: var(--px-pcb-cobalt);
+  stroke-width: 1.35;
+}
+
+.px-sysmap-pcb-trace--gold {
+  stroke: var(--px-pcb-gold);
+  stroke-width: 1.25;
+}
+
+.px-sysmap-pcb-via {
+  fill: var(--px-bg-1);
+  stroke: var(--px-pcb-via);
+  stroke-width: 1.5;
+}
+
+.px-sysmap-pcb-via--gold {
+  fill: var(--px-bg-1);
+  stroke: var(--px-pcb-via-gold);
+  stroke-width: 1.5;
+}
+
+.px-sysmap-pcb-signal {
+  fill: none;
+  stroke: var(--px-pcb-signal);
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-dasharray: 12 110;
+  opacity: 0.78;
+  animation: px-pcb-flow 4.4s linear infinite;
+}
+
+.px-sysmap-pcb-signal--gold {
+  stroke: var(--px-gold-fill);
+  animation-duration: 5.6s;
+  animation-direction: reverse;
+}
+
+@keyframes px-pcb-flow {
+  from {
+    stroke-dashoffset: 122;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
 }
 
 .px-sysmap-astrolabe-ring {
   fill: none;
-  stroke: var(--px-line);
+  stroke: var(--px-pcb-gold);
   stroke-width: 1;
-  opacity: 0.42;
+  opacity: 0.72;
 }
 
 .px-sysmap-astrolabe-ring--inner {
-  stroke: var(--px-gold-fill);
-  opacity: 0.48;
-  stroke-dasharray: 4 5;
+  stroke: var(--px-gold-stroke);
+  stroke-width: 1.25;
+  opacity: 0.72;
+  stroke-dasharray: 5 5;
 }
 
 .px-sysmap-astrolabe-ring--outer {
-  stroke: var(--px-line-strong);
-  opacity: 0.25;
+  stroke: var(--px-pcb-cobalt);
+  stroke-width: 1.25;
+  opacity: 0.78;
 }
 
 .px-sysmap-astrolabe-spoke {
-  stroke: var(--px-line);
+  stroke: var(--px-pcb-gold);
   stroke-width: 1;
   stroke-dasharray: 3 7;
-  opacity: 0.28;
+  opacity: 0.45;
+}
+
+.px-sysmap-vernier-tick {
+  stroke: var(--px-pcb-gold);
+  stroke-width: 1;
+  opacity: 0.55;
+}
+
+.px-sysmap-vernier-tick--major {
+  stroke: var(--px-line-strong);
+  stroke-width: 1.35;
+  opacity: 0.78;
+}
+
+.px-sysmap-degree-label {
+  fill: var(--px-ink-3);
+  font-family: var(--px-font-mono);
+  font-size: 9px;
+  font-variant-numeric: tabular-nums;
+  text-anchor: middle;
+  dominant-baseline: central;
+}
+
+.px-sysmap-math-callout {
+  fill: var(--px-gold);
+  font-family: var(--px-font-mono);
+  font-size: 9.5px;
+  letter-spacing: 0.06em;
+  font-variant-numeric: tabular-nums;
+}
+
+.px-sysmap-osc-bar {
+  stroke: var(--px-pcb-cobalt);
+  stroke-width: 1.2;
+  stroke-linecap: round;
+  opacity: 0.52;
+}
+
+.px-sysmap-osc-bar--gold {
+  stroke: var(--px-pcb-gold);
+  opacity: 0.62;
 }
 
 .px-sysmap-compass-star {
   fill: var(--px-gold-fill);
-  opacity: 0.45;
+  opacity: 0.72;
 }
 
 .px-sysmap--companion {
@@ -610,10 +710,11 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .px-sysmap-pulse {
+  .px-sysmap-pulse,
+  .px-sysmap-pcb-signal {
     animation: none;
     stroke-dasharray: none;
-    opacity: 0.85;
+    opacity: 0.72;
   }
 
   .px-sysmap-node {

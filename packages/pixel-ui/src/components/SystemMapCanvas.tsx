@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
-import { PIXEL_SPRITES } from "../assets";
 import { isMobilePairingActive, type ChatSnapshot, type SeraphHostBridge } from "../runtime/hostBridge";
 import {
   buildRuntimeTelemetryProjection,
@@ -122,27 +121,49 @@ function statusToBadgeTone(status: SystemNodeStatus): BadgeTone {
   }
 }
 
-function resolveCenterSprite(
-  centerStatus: SystemNodeStatus,
-  voiceState: CompanionState | undefined,
-): string {
-  if (centerStatus === SystemNodeStatus.Attention || voiceState === CompanionState.Alert) {
-    return PIXEL_SPRITES.alert;
-  }
-  if (voiceState === CompanionState.Listening) {
-    return PIXEL_SPRITES.listening;
-  }
-  if (voiceState === CompanionState.Speaking) {
-    return PIXEL_SPRITES.speaking;
-  }
-  if (voiceState === CompanionState.Thinking) {
-    return PIXEL_SPRITES.thinking;
-  }
-  if (centerStatus === SystemNodeStatus.Active) {
-    return PIXEL_SPRITES.active;
-  }
-  return PIXEL_SPRITES.idle;
+enum PcbTraceTone {
+  Cobalt = "cobalt",
+  Gold = "gold",
 }
+
+interface PcbTraceSpec {
+  id: string;
+  d: string;
+  tone: PcbTraceTone;
+  vias: ReadonlyArray<readonly [number, number]>;
+  signal?: boolean;
+}
+
+const PCB_BUS_TRACES: ReadonlyArray<PcbTraceSpec> = [
+  // Left upper/mid/lower multi-lane motherboard buses
+  { id: "l-top-c", d: "M 155 154 L 118 154 L 84 120 L 22 120", tone: PcbTraceTone.Cobalt, vias: [[84, 120], [22, 120]], signal: true },
+  { id: "l-top-g", d: "M 164 170 L 112 170 L 76 134 L 22 134", tone: PcbTraceTone.Gold, vias: [[112, 170], [22, 134]] },
+  { id: "l-mid-c", d: "M 134 252 L 72 252 L 46 226 L 16 226", tone: PcbTraceTone.Cobalt, vias: [[72, 252], [16, 226]], signal: true },
+  { id: "l-mid-g", d: "M 134 268 L 78 268 L 52 294 L 16 294", tone: PcbTraceTone.Gold, vias: [[78, 268], [16, 294]], signal: true },
+  { id: "l-bot-c", d: "M 162 350 L 114 350 L 82 382 L 24 382", tone: PcbTraceTone.Cobalt, vias: [[114, 350], [24, 382]] },
+  { id: "l-bot-g", d: "M 176 368 L 124 368 L 92 400 L 24 400", tone: PcbTraceTone.Gold, vias: [[92, 400], [24, 400]] },
+  // Right upper/mid/lower multi-lane motherboard buses
+  { id: "r-top-c", d: "M 605 154 L 642 154 L 676 120 L 738 120", tone: PcbTraceTone.Cobalt, vias: [[676, 120], [738, 120]], signal: true },
+  { id: "r-top-g", d: "M 596 170 L 648 170 L 684 134 L 738 134", tone: PcbTraceTone.Gold, vias: [[648, 170], [738, 134]] },
+  { id: "r-mid-c", d: "M 626 252 L 688 252 L 714 226 L 744 226", tone: PcbTraceTone.Cobalt, vias: [[688, 252], [744, 226]], signal: true },
+  { id: "r-mid-g", d: "M 626 268 L 682 268 L 708 294 L 744 294", tone: PcbTraceTone.Gold, vias: [[682, 268], [744, 294]], signal: true },
+  { id: "r-bot-c", d: "M 598 350 L 646 350 L 678 382 L 736 382", tone: PcbTraceTone.Cobalt, vias: [[646, 350], [736, 382]] },
+  { id: "r-bot-g", d: "M 584 368 L 636 368 L 668 400 L 736 400", tone: PcbTraceTone.Gold, vias: [[668, 400], [736, 400]] },
+  // Vertical north/south trunk rails
+  { id: "n-trunk-c", d: "M 372 48 L 372 24 L 348 10", tone: PcbTraceTone.Cobalt, vias: [[372, 24]] },
+  { id: "n-trunk-g", d: "M 388 48 L 388 24 L 412 10", tone: PcbTraceTone.Gold, vias: [[388, 24]] },
+  { id: "s-trunk-c", d: "M 372 472 L 372 496 L 348 510", tone: PcbTraceTone.Cobalt, vias: [[372, 496]] },
+  { id: "s-trunk-g", d: "M 388 472 L 388 496 L 412 510", tone: PcbTraceTone.Gold, vias: [[388, 496]] },
+  // Corner framing PCB rails
+  { id: "nw-rail", d: "M 18 68 L 132 68 L 182 118", tone: PcbTraceTone.Gold, vias: [[18, 68], [132, 68]] },
+  { id: "ne-rail", d: "M 742 68 L 628 68 L 578 118", tone: PcbTraceTone.Gold, vias: [[742, 68], [628, 68]] },
+  { id: "sw-rail", d: "M 18 452 L 132 452 L 182 402", tone: PcbTraceTone.Cobalt, vias: [[18, 452], [132, 452]] },
+  { id: "se-rail", d: "M 742 452 L 628 452 L 578 402", tone: PcbTraceTone.Cobalt, vias: [[742, 452], [628, 452]] },
+];
+
+const VERNIER_TICKS = Array.from({ length: 72 }, (_, idx) => idx * 5);
+const DEGREE_LABELS = [0, 60, 120, 180, 240, 300];
+const OSC_BARS = Array.from({ length: 60 }, (_, idx) => idx * 6);
 
 function computeRadialPositions(nodes: ReadonlyArray<SystemTelemetryNode>): Map<string, NodePosition> {
   const positions = new Map<string, NodePosition>();
@@ -265,6 +286,7 @@ export function SystemMapCanvas({
   className,
 }: SystemMapCanvasProps) {
   const isCompanionCanvas = variant === SystemMapVariant.CompanionCanvas;
+  const clampedRms = Number.isFinite(rms) ? Math.min(1, Math.max(0, rms)) : 0;
   const [bridgeSnapshot, setBridgeSnapshot] = useState<ChatSnapshot | undefined>(() =>
     bridge?.getSnapshot(),
   );
@@ -286,7 +308,7 @@ export function SystemMapCanvas({
   useEffect(() => {
     if (!isCompanionCanvas || !inspectorOpen || typeof window === "undefined") return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
+      if (event.key === "Escape" && !event.defaultPrevented) {
         event.preventDefault();
         setInspectorOpen(false);
       }
@@ -574,9 +596,7 @@ export function SystemMapCanvas({
     setInspectorOpen(true);
   };
 
-  const centerSprite = resolveCenterSprite(projection.center.status, effectiveSnapshot?.voiceState);
   const metaEntries = selectedNode.meta ? Object.entries(selectedNode.meta) : [];
-  const showAnimatedPortrait = isCompanionCanvas || companionState !== undefined;
   const effectiveCompanionState = companionState ?? effectiveSnapshot?.voiceState ?? CompanionState.Idle;
   const centerVoiceState =
     effectiveCompanionState === CompanionState.Idle && projection.center.status === SystemNodeStatus.Attention
@@ -824,9 +844,97 @@ export function SystemMapCanvas({
               aria-hidden="true"
             >
               <g className="px-sysmap-astrolabe" data-testid="sysmap-astrolabe">
-                <circle cx={CENTER_X} cy={CENTER_Y} r={96} className="px-sysmap-astrolabe-ring px-sysmap-astrolabe-ring--inner" />
-                <circle cx={CENTER_X} cy={CENTER_Y} r={176} className="px-sysmap-astrolabe-ring" />
-                <circle cx={CENTER_X} cy={CENTER_Y} r={246} className="px-sysmap-astrolabe-ring px-sysmap-astrolabe-ring--outer" />
+                {/* Prominent Motherboard / PCB Bus Traces (Cobalt + Gold, visible in Light & Dark) */}
+                <g className="px-sysmap-pcb" data-testid="sysmap-pcb-traces">
+                  {PCB_BUS_TRACES.map((trace) => (
+                    <g key={trace.id}>
+                      <path
+                        d={trace.d}
+                        className={`px-sysmap-pcb-trace px-sysmap-pcb-trace--${trace.tone}`}
+                      />
+                      {trace.signal ? (
+                        <path
+                          d={trace.d}
+                          className={
+                            trace.tone === PcbTraceTone.Gold
+                              ? "px-sysmap-pcb-signal px-sysmap-pcb-signal--gold"
+                              : "px-sysmap-pcb-signal"
+                          }
+                        />
+                      ) : null}
+                      {trace.vias.map(([vx, vy], viaIdx) => (
+                        <circle
+                          key={`${trace.id}-${viaIdx}`}
+                          cx={vx}
+                          cy={vy}
+                          r={3}
+                          className={
+                            trace.tone === PcbTraceTone.Gold
+                              ? "px-sysmap-pcb-via px-sysmap-pcb-via--gold"
+                              : "px-sysmap-pcb-via"
+                          }
+                        />
+                      ))}
+                    </g>
+                  ))}
+                </g>
+
+                {/* Concentric Euclidean & Keplerian Astrolabe Rings */}
+                <circle cx={CENTER_X} cy={CENTER_Y} r={104} className="px-sysmap-astrolabe-ring px-sysmap-astrolabe-ring--inner" />
+                <circle cx={CENTER_X} cy={CENTER_Y} r={150} className="px-sysmap-astrolabe-ring" />
+                <circle cx={CENTER_X} cy={CENTER_Y} r={206} className="px-sysmap-astrolabe-ring px-sysmap-astrolabe-ring--outer" />
+                <circle cx={CENTER_X} cy={CENTER_Y} r={218} className="px-sysmap-astrolabe-ring" />
+
+                {/* 72 Euclidean Vernier Degree Ticks */}
+                {VERNIER_TICKS.map((deg) => {
+                  const rad = ((deg - 90) * Math.PI) / 180;
+                  const isMajor = deg % 30 === 0;
+                  const r1 = isMajor ? 196 : deg % 10 === 0 ? 200 : 203;
+                  const r2 = 208;
+                  return (
+                    <line
+                      key={deg}
+                      x1={CENTER_X + Math.cos(rad) * r1}
+                      y1={CENTER_Y + Math.sin(rad) * r1}
+                      x2={CENTER_X + Math.cos(rad) * r2}
+                      y2={CENTER_Y + Math.sin(rad) * r2}
+                      className={isMajor ? "px-sysmap-vernier-tick px-sysmap-vernier-tick--major" : "px-sysmap-vernier-tick"}
+                    />
+                  );
+                })}
+
+                {DEGREE_LABELS.map((deg) => {
+                  const rad = ((deg - 90) * Math.PI) / 180;
+                  return (
+                    <text
+                      key={`deg-${deg}`}
+                      x={CENTER_X + Math.cos(rad) * 228}
+                      y={CENTER_Y + Math.sin(rad) * 228}
+                      className="px-sysmap-degree-label"
+                    >
+                      {deg}°
+                    </text>
+                  );
+                })}
+
+                {/* Concentric Harmonic Oscilloscope Ring */}
+                {OSC_BARS.map((deg, idx) => {
+                  const rad = ((deg - 90) * Math.PI) / 180;
+                  const harmonic = 3 + ((idx * 7) % 5) * (1 + clampedRms * 2.2);
+                  const r1 = 154;
+                  const r2 = r1 + harmonic;
+                  return (
+                    <line
+                      key={`osc-${deg}`}
+                      x1={CENTER_X + Math.cos(rad) * r1}
+                      y1={CENTER_Y + Math.sin(rad) * r1}
+                      x2={CENTER_X + Math.cos(rad) * r2}
+                      y2={CENTER_Y + Math.sin(rad) * r2}
+                      className={idx % 3 === 0 ? "px-sysmap-osc-bar px-sysmap-osc-bar--gold" : "px-sysmap-osc-bar"}
+                    />
+                  );
+                })}
+
                 {astrolabeSpokes.map((spoke, idx) => (
                   <line
                     key={idx}
@@ -837,9 +945,17 @@ export function SystemMapCanvas({
                     className="px-sysmap-astrolabe-spoke"
                   />
                 ))}
+
+                {/* Minimal truthful geometric & sync markers */}
+                <text x={CENTER_X - 188} y={CENTER_Y - 114} className="px-sysmap-math-callout">45° SYM</text>
+                <text x={CENTER_X + 150} y={CENTER_Y + 122} className="px-sysmap-math-callout">60° ARC</text>
+                <text x={CENTER_X - 196} y={CENTER_Y + 122} className="px-sysmap-math-callout">
+                  {projection.activeCount}/{projection.nodes.length} ACTIVE
+                </text>
+
                 <g className="px-sysmap-compass" transform="translate(88, 434)">
-                  <circle cx="0" cy="0" r="24" className="px-sysmap-astrolabe-ring" />
-                  <path d="M 0 -20 L 4 -4 L 20 0 L 4 4 L 0 20 L -4 4 L -20 0 L -4 -4 Z" className="px-sysmap-compass-star" />
+                  <circle cx="0" cy="0" r="22" className="px-sysmap-astrolabe-ring" />
+                  <path d="M 0 -18 L 3.5 -3.5 L 18 0 L 3.5 3.5 L 0 18 L -3.5 3.5 L -18 0 L -3.5 -3.5 Z" className="px-sysmap-compass-star" />
                 </g>
               </g>
               {projection.edges.map((edge) => {
@@ -890,26 +1006,14 @@ export function SystemMapCanvas({
               style={{ left: `${CENTER_X}px`, top: `${CENTER_Y}px` }}
               onClick={() => handleNodeSelect(projection.center.id)}
             >
-              {showAnimatedPortrait ? (
-                <CompanionPortrait
-                  state={centerVoiceState}
-                  rms={rms}
-                  size={isCompanionCanvas ? 96 : 64}
-                  walkRangePx={0}
-                  showGroundShadow={false}
-                  showHalo={true}
-                />
-              ) : (
-                <img
-                  src={centerSprite}
-                  alt=""
-                  width={64}
-                  height={64}
-                  draggable={false}
-                  className="px-sysmap-node-sprite"
-                  style={{ imageRendering: "auto" }}
-                />
-              )}
+              <CompanionPortrait
+                state={centerVoiceState}
+                rms={clampedRms}
+                size={isCompanionCanvas ? 140 : 64}
+                walkRangePx={0}
+                showGroundShadow={false}
+                showHalo={true}
+              />
               <span className="px-sysmap-node-label">{projection.center.label}</span>
               <span className="px-sysmap-node-sub">
                 {isCompanionCanvas ? projection.activityLabel : projection.center.summary}

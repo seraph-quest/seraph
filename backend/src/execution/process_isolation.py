@@ -225,6 +225,19 @@ SEATBELT_NETWORK_NOTE = ("Network: none. The command cannot reach Seraph, other 
                          "folder work.")
 SEATBELT_MEMORY_NOTE = ("Memory is not capped: macOS refuses address-space limits. The CPU time and file size "
                         "limits still apply.")
+SEATBELT_FORWARDED_LISTENER_NOTE = (
+    "Forwarded loopback listener: host-side 127.0.0.1 forwarder bridged to a single private Unix socket "
+    "(no IP bind or listen inside Seatbelt)."
+)
+
+
+def macos_listener_dispatch(posture: "ProcessIsolationPosture", *, forward_loopback: bool = False) -> str | None:
+    """macOS listener dispatch hook (#1129, #1684): permit start_process only via governed loopback forwarder."""
+    if not getattr(posture, "seatbelt", False):
+        return None
+    if forward_loopback:
+        return None
+    return "macos_listeners_not_supported"
 
 
 # No wall-clock bound decides a launch or the probe (the operator rejects
@@ -2285,9 +2298,11 @@ def host_report(posture: ProcessIsolationPosture) -> dict:
     network = {"status": payload["status"], "scope": "per_session", "egress": posture.egress,
                "egress_note": posture.internet_note}
     if posture.seatbelt or (not posture.isolated and sys.platform == "darwin"):
-        # #1129: no IP network on macOS, and no start_process.
+        # #1129: no IP network on macOS; unforwarded start_process stays refused,
+        # while governed loopback forwarding bridges 127.0.0.1 <-> private Unix socket (#1684).
         network.update({"egress_reason": "seatbelt_no_ip_network", "loopback": "none",
                         "background_processes": "process_isolation_unavailable:macos_listeners_not_supported",
+                        "forwarded_loopback_listener": "unix_socket_forwarder",
                         "egress_note": SEATBELT_INTERNET_NOTE})
         payload["agent_network"] = network
         return payload
@@ -2304,7 +2319,8 @@ def host_report(posture: ProcessIsolationPosture) -> dict:
 
 def approval_lines(tool: Literal["run_command", "start_process"], view_counts: Mapping[str, int] | None = None, *,
                    session_scoped: bool = True, internet_note: str | None = None,
-                   allowlist_note: str | None = None, seatbelt: bool = False) -> list[str]:
+                   allowlist_note: str | None = None, seatbelt: bool = False,
+                   forwarded_loopback: bool = False) -> list[str]:
     """Operator-visible approval text for a sandboxed process launch.
 
     Both tools join the same agent network (#1130), so they get the same
@@ -2315,13 +2331,15 @@ def approval_lines(tool: Literal["run_command", "start_process"], view_counts: M
     """
     counts = view_counts or {}
     if seatbelt:
-        # #1129: the macOS Seatbelt adapter (run_command only).
+        # #1129: the macOS Seatbelt adapter (run_command, or start_process with governed forwarder).
         lines = ["Runs in an OS sandbox (macOS Seatbelt).",
                  ("Runtime-owned workspace state is unreadable"
                   + (f" ({counts['denied']})" if "denied" in counts else "")
                   + " or read-only" + (f" ({counts['read_only']})" if "read_only" in counts else "") + "."),
                  READ_ONLY_LEVEL_NOTE, SEATBELT_NOT_VISIBLE_NOTE,
                  SEATBELT_NETWORK_NOTE, SEATBELT_INTERNET_NOTE, SEATBELT_MEMORY_NOTE]
+        if forwarded_loopback:
+            lines.append(SEATBELT_FORWARDED_LISTENER_NOTE)
         return lines
     lines = ["Runs in an OS sandbox (bubblewrap, all capabilities dropped).",
              ("Runtime-owned workspace state is unreadable"

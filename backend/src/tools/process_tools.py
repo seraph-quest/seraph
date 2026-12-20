@@ -29,6 +29,7 @@ from smolagents import Tool
 from config.settings import settings
 from src.approval.runtime import get_current_session_id
 from src.execution import agent_network_allowlist
+from src.execution import macos_socket_forwarder
 from src.execution import process_isolation as process_sandbox
 from src.execution import process_seatbelt
 from src.execution import seatbelt_supervisor
@@ -1336,19 +1337,28 @@ def _approved_posture_digest() -> str | None:
 _SEATBELT_START_PROCESS_REASON = "macos_listeners_not_supported"
 
 
-def _tool_refusal(posture: process_sandbox.ProcessIsolationPosture, tool: str) -> str | None:
+def _tool_refusal(
+    posture: process_sandbox.ProcessIsolationPosture,
+    tool: str,
+    *,
+    forward_loopback: bool = False,
+) -> str | None:
     """The typed reason this tool cannot run under an isolated posture, or None."""
-    if tool == "start_process" and getattr(posture, "seatbelt", False):
-        return _SEATBELT_START_PROCESS_REASON
+    if tool == "start_process":
+        return process_sandbox.macos_listener_dispatch(posture, forward_loopback=forward_loopback)
     return None
 
 
-def _require_sandbox_posture(tool: str = "run_command") -> process_sandbox.ProcessIsolationPosture:
+def _require_sandbox_posture(
+    tool: str = "run_command",
+    *,
+    forward_loopback: bool = False,
+) -> process_sandbox.ProcessIsolationPosture:
     """Fail closed unless the OS sandbox is available, runs ``tool`` and matches the approval."""
     posture = _sandbox_posture()
     if not posture.isolated:
         raise process_sandbox.blocked(posture.reason or "probe_failed")
-    refusal = _tool_refusal(posture, tool)
+    refusal = _tool_refusal(posture, tool, forward_loopback=forward_loopback)
     if refusal is not None:
         raise process_sandbox.blocked(refusal)
     approved = _approved_posture_digest()
@@ -1411,6 +1421,7 @@ def _prepare_sandbox(
     network: Callable[[], process_sandbox.AgentNetwork],
     session_scoped: bool,
     posture: process_sandbox.ProcessIsolationPosture,
+    forwarded_socket: Path | None = None,
 ) -> _PreparedSandbox:
     """Build this launch's workspace view and argv (bootstrap -> bwrap -> guard -> target).
 
@@ -1418,8 +1429,15 @@ def _prepare_sandbox(
     the launcher thread right before the fork, which then joins it.
     """
     if posture.seatbelt:
-        return _prepare_seatbelt(executable, args, cwd, worker_root, session_scoped=session_scoped,
-                                 posture=posture)
+        return _prepare_seatbelt(
+            executable,
+            args,
+            cwd,
+            worker_root,
+            session_scoped=session_scoped,
+            posture=posture,
+            forwarded_socket=forwarded_socket,
+        )
     root, protected, access_for = _sandbox_view_policy()
     # Only the probed runtime is bound read-only. Nothing is derived from
     # agent-writable state (a workspace .venv's pyvenv.cfg, a worker root):
@@ -1461,22 +1479,33 @@ def _prepare_seatbelt(
     *,
     session_scoped: bool,
     posture: process_sandbox.ProcessIsolationPosture,
+    forwarded_socket: Path | None = None,
 ) -> _PreparedSandbox:
     """macOS (#1129): this launch's Seatbelt profile and argv (bootstrap -> supervisor -> sandbox-exec -> guard).
 
-    There is no network to resolve: macOS commands have no IP network.
+    There is no network to resolve: macOS commands have no IP network; when
+    ``forwarded_socket`` is provided (#1684), Seatbelt admits ONLY that single
+    private Unix socket and the child receives it via ``SERAPH_FORWARDED_SOCKET``.
     """
     root, protected, access_for = _sandbox_view_policy()
     runtime, executables = _sandbox_runtime()
     view = process_seatbelt.build_seatbelt_view(root, protected, access_for)
     try:
-        launch = process_seatbelt.launch([executable, *args], interpreter=runtime.interpreter,
-                                         runtime=runtime.read_only_paths, view=view, worker_root=worker_root)
+        launch = process_seatbelt.launch(
+            [executable, *args],
+            interpreter=runtime.interpreter,
+            runtime=runtime.read_only_paths,
+            view=view,
+            worker_root=worker_root,
+            forwarded_socket=forwarded_socket,
+        )
     except process_seatbelt.SeatbeltUnrepresentable:
         raise process_sandbox.blocked("workspace_view_unsafe:path_unrepresentable") from None
     try:
         launch.argv = _process_launch_argv(launch.argv[0], launch.argv[1:])
         env = _command_env(worker_root=worker_root, path=process_sandbox.sandbox_path(executables))
+        if forwarded_socket is not None:
+            env[macos_socket_forwarder.FORWARDED_SOCKET_ENV_VAR] = str(forwarded_socket)
     except BaseException:
         # Nothing was forked: the launch's token goes with it.
         launch.close()
@@ -1667,8 +1696,29 @@ def _display_command(argv: list[str]) -> str:
     return shlex.join(argv)
 
 
+def _parse_forward_loopback(raw_value: Any) -> bool:
+    if raw_value is None:
+        return False
+    if not isinstance(raw_value, bool):
+        raise ValueError(f"forward_loopback must be a boolean, got {raw_value!r}.")
+    return raw_value
+
+
+def _parse_forward_port(raw_port: Any) -> int:
+    if raw_port is None or raw_port == "":
+        return 0
+    if isinstance(raw_port, bool) or not isinstance(raw_port, int):
+        raise macos_socket_forwarder.LoopbackForwarderError(
+            macos_socket_forwarder.LoopbackForwarderErrorCode.INVALID_PORT,
+            f"forward_port must be an integer between 0 and 65535, got {raw_port!r}",
+        )
+    return raw_port
+
+
 def _sanitized_process_arguments(arguments: dict[str, Any]) -> dict[str, Any]:
     args = _parse_args_json(str(arguments.get("args_json", "") or ""))
+    forward_loopback = arguments.get("forward_loopback")
+    forward_enabled = forward_loopback is True
     payload = {
         "command": str(arguments.get("command", "") or "").strip() or None,
         "arg_count": len(args),
@@ -1677,6 +1727,8 @@ def _sanitized_process_arguments(arguments: dict[str, Any]) -> dict[str, Any]:
         "process_id": str(arguments.get("process_id", "") or "").strip() or None,
         "max_chars": arguments.get("max_chars"),
         "force": bool(arguments.get("force", False)),
+        "forward_loopback": True if forward_enabled else None,
+        "forward_port": arguments.get("forward_port") if forward_enabled else None,
     }
     return {key: value for key, value in payload.items() if value not in {None, ""}}
 
@@ -1717,11 +1769,16 @@ def _process_approval_context(
         context["confirmation_scope"] = "bounded_command_execution"
     if tool_name in {"run_command", "start_process"}:
         context["command"] = _sanitized_process_arguments(arguments).get("command")
-        context.update(_sandbox_approval_context(tool_name))
+        context.update(
+            _sandbox_approval_context(
+                tool_name,
+                forward_loopback=arguments.get("forward_loopback") is True,
+            )
+        )
     return context
 
 
-def _sandbox_approval_context(tool_name: str) -> dict[str, Any]:
+def _sandbox_approval_context(tool_name: str, *, forward_loopback: bool = False) -> dict[str, Any]:
     """Sandbox posture bound into the approval fingerprint (#1103).
 
     A posture change after approval changes the fingerprint, so the earlier
@@ -1745,7 +1802,8 @@ def _sandbox_approval_context(tool_name: str) -> dict[str, Any]:
         "approval_notes": process_sandbox.approval_lines(tool_name, counts, session_scoped=session_scoped,
                                                          internet_note=posture.internet_note,
                                                          allowlist_note=posture.allowlist_note,
-                                                         seatbelt=posture.seatbelt),
+                                                         seatbelt=posture.seatbelt,
+                                                         forwarded_loopback=forward_loopback),
     }
 
 
@@ -1777,7 +1835,15 @@ def process_call_admission(arguments: dict[str, Any], tool: str = "run_command")
             cwd=str(arguments.get("cwd", "") or ""),
         )
         del cwd
-        _require_sandbox_posture(tool)
+        forward_loopback = _parse_forward_loopback(arguments.get("forward_loopback", False))
+        if tool == "start_process" and forward_loopback:
+            port = _parse_forward_port(arguments.get("forward_port", 0))
+            macos_socket_forwarder.validate_loopback_bind(macos_socket_forwarder.LOOPBACK_HOST, port)
+            posture = _require_sandbox_posture(tool, forward_loopback=True)
+            if not posture.seatbelt:
+                raise ValueError("forward_loopback is only supported on macOS Seatbelt.")
+        else:
+            _require_sandbox_posture(tool)
         if process_runtime_manager.launches_refused():
             raise ValueError("workspace maintenance is in progress; agent commands are temporarily unavailable.")
         root, protected, access_for = _sandbox_view_policy()
@@ -1801,12 +1867,30 @@ def _require_sandbox_unless_admitted() -> None:
     require_sandbox()
 
 
-def _sandbox_preflight_error(tool: str = "run_command") -> str | None:
+def _sandbox_preflight_error(
+    tool: str = "run_command",
+    *,
+    arguments: dict[str, Any] | None = None,
+) -> str | None:
     """The typed block to answer before any approval is created, or None."""
+    try:
+        forward_loopback = _parse_forward_loopback((arguments or {}).get("forward_loopback", False))
+    except ValueError as exc:
+        return f"Error: {exc}"
     posture = _sandbox_posture()
     if posture.isolated:
-        refusal = _tool_refusal(posture, tool)
-        return None if refusal is None else f"Error: {process_sandbox.blocked(refusal)}"
+        if tool == "start_process" and forward_loopback and not posture.seatbelt:
+            return "Error: forward_loopback is only supported on macOS Seatbelt."
+        refusal = _tool_refusal(posture, tool, forward_loopback=forward_loopback)
+        if refusal is not None:
+            return f"Error: {process_sandbox.blocked(refusal)}"
+        if tool == "start_process" and forward_loopback:
+            try:
+                port = _parse_forward_port((arguments or {}).get("forward_port", 0))
+                macos_socket_forwarder.validate_loopback_bind(macos_socket_forwarder.LOOPBACK_HOST, port)
+            except macos_socket_forwarder.LoopbackForwarderError as exc:
+                return f"Error: {exc}"
+        return None
     return f"Error: {process_sandbox.blocked(posture.reason or 'probe_failed')}"
 
 
@@ -2902,10 +2986,15 @@ class ManagedProcess:
     descendant_identities: tuple[_ProcessDescendantIdentity, ...] | None = None
     # #1130 slice 2: "pasta" when its agent network has internet, else "none".
     network_egress: str = "none"
+    # #1129/#1684: optional host-side 127.0.0.1 <-> Unix-socket forwarder on macOS.
+    loopback_forwarder: macos_socket_forwarder.SyncMacOsLoopbackSocketForwarder | None = field(
+        default=None,
+        repr=False,
+    )
 
     def status_payload(self) -> dict[str, Any]:
         exit_code = self.popen.poll()
-        return {
+        payload: dict[str, Any] = {
             "process_id": self.process_id,
             "pid": self.popen.pid,
             "command": self.command,
@@ -2928,6 +3017,9 @@ class ManagedProcess:
             "stop_requested": self.stop_requested,
             "cleanup_status": self.cleanup_status,
         }
+        if self.loopback_forwarder is not None and self.loopback_forwarder.endpoint is not None:
+            payload["forwarded_loopback"] = self.loopback_forwarder.endpoint.as_payload()
+        return payload
 
 
 class SessionProcessCleanupError(RuntimeError):
@@ -3049,6 +3141,13 @@ class ProcessRuntimeManager:
 
     @staticmethod
     def _stop_managed_process(process: ManagedProcess, *, force: bool) -> dict[str, Any]:
+        # Close any host-side loopback forwarder immediately on stop entry so
+        # no further traffic enters the sandbox while the child is stopping.
+        if process.loopback_forwarder is not None:
+            try:
+                process.loopback_forwarder.close()
+            except Exception:
+                logger.debug("Failed to close macOS loopback forwarder on stop entry for %s", process.process_id, exc_info=True)
         process_group_id = process.process_group_id
         current_descendant_identities = _snapshot_process_descendants(
             process.popen,
@@ -3143,6 +3242,12 @@ class ProcessRuntimeManager:
     @staticmethod
     def _delete_process_artifacts(process: ManagedProcess) -> bool:
         removed = True
+        if process.loopback_forwarder is not None:
+            try:
+                process.loopback_forwarder.close()
+            except Exception:
+                removed = False
+                logger.debug("Failed to close macOS loopback forwarder for %s", process.process_id, exc_info=True)
         token = getattr(process.popen, "_seraph_seatbelt_token", None)
         if token is not None:
             # #1129: the launch token goes with its stopped processes.
@@ -3657,15 +3762,30 @@ class ProcessRuntimeManager:
         command: str,
         args_json: str = "",
         cwd: str = "",
+        forward_loopback: bool = False,
+        forward_port: int = 0,
     ) -> dict[str, Any]:
         executable, args, resolved_cwd = _normalize_command_invocation(
             command=command,
             args_json=args_json,
             cwd=cwd,
         )
+        forward_enabled = _parse_forward_loopback(forward_loopback)
+        checked_port = _parse_forward_port(forward_port) if forward_enabled else 0
+        if forward_enabled:
+            macos_socket_forwarder.validate_loopback_bind(
+                macos_socket_forwarder.LOOPBACK_HOST,
+                checked_port,
+            )
         # #1103: no OS sandbox, no process; decided before any state exists.
-        # #1129: refused on macOS (macos_listeners_not_supported).
-        posture = _require_sandbox_posture("start_process")
+        # #1129/#1684: refused on macOS unless governed loopback forwarding is requested.
+        posture = (
+            _require_sandbox_posture("start_process", forward_loopback=True)
+            if forward_enabled
+            else _require_sandbox_posture("start_process")
+        )
+        if forward_enabled and not posture.seatbelt:
+            raise ValueError("forward_loopback is only supported on macOS Seatbelt.")
         owner_session_id = get_current_session_id()
         # The sandbox is built and started outside the manager lock (startup
         # reads the guard's report); the launch fence and the registration
@@ -3675,15 +3795,42 @@ class ProcessRuntimeManager:
             process_id = uuid.uuid4().hex
             output_path = _process_runtime_root() / f"{process_id}.log"
             worker_root = _worker_runtime_root(process_id)
+            loopback_forwarder: macos_socket_forwarder.SyncMacOsLoopbackSocketForwarder | None = None
+            forwarded_socket: Path | None = None
             try:
+                if posture.seatbelt and forward_enabled:
+                    loopback_forwarder = macos_socket_forwarder.SyncMacOsLoopbackSocketForwarder(
+                        config=macos_socket_forwarder.ForwarderConfig(bind_port=checked_port),
+                        peer_pid_verifier=lambda _pid: False,
+                    )
+                    forwarded_socket = loopback_forwarder.start().unix_socket_path
                 # #1130: background servers run in the session's private agent
                 # network, where this session's commands reach them on 127.0.0.1.
-                sandbox = _prepare_sandbox(
-                    executable, args, resolved_cwd, worker_root,
-                    network=self._network_for(owner_session_id, posture),
-                    session_scoped=owner_session_id is not None, posture=posture,
-                )
+                if forwarded_socket is not None:
+                    sandbox = _prepare_sandbox(
+                        executable, args, resolved_cwd, worker_root,
+                        network=self._network_for(owner_session_id, posture),
+                        session_scoped=owner_session_id is not None, posture=posture,
+                        forwarded_socket=forwarded_socket,
+                    )
+                    launch_token = getattr(sandbox.launch, "token", None)
+                    if loopback_forwarder is not None and launch_token is not None:
+                        tok_path = launch_token.path
+                        tok_canary = launch_token.canary
+
+                        def _verify_peer(peer_pid: int) -> bool:
+                            return seatbelt_supervisor.is_member(peer_pid, tok_path, tok_canary)
+
+                        loopback_forwarder.set_peer_pid_verifier(_verify_peer)
+                else:
+                    sandbox = _prepare_sandbox(
+                        executable, args, resolved_cwd, worker_root,
+                        network=self._network_for(owner_session_id, posture),
+                        session_scoped=owner_session_id is not None, posture=posture,
+                    )
             except BaseException:
+                if loopback_forwarder is not None:
+                    loopback_forwarder.close()
                 _delete_runtime_dir(worker_root)
                 raise
             popen: subprocess.Popen[Any] | None = None
@@ -3746,6 +3893,7 @@ class ProcessRuntimeManager:
                         leader_identity=leader_identity,
                         descendant_identities=descendant_identities,
                         network_egress=posture.egress,
+                        loopback_forwarder=loopback_forwarder,
                     )
                     with self._lock:
                         if ticket.fenced:
@@ -3765,6 +3913,8 @@ class ProcessRuntimeManager:
                 # Anything after the fork that did not register the process
                 # stops it here (#1399 review S3): an unregistered child must
                 # never outlive this call. Nothing forked: just reclaim.
+                if loopback_forwarder is not None:
+                    loopback_forwarder.close()
                 if ticket.manager_stopping:
                     # The manager's own stop of this launch is in progress;
                     # its outcome decides the cleanup (it ends: the stop is
@@ -4214,12 +4364,35 @@ class StartProcessTool(Tool):
             "command": {"type": "string", "description": "Allowlisted executable name; workspace scripts must be interpreter arguments."},
             "args_json": {"type": "string", "description": "JSON array of command arguments.", "nullable": True},
             "cwd": {"type": "string", "description": "Workspace-relative working directory.", "nullable": True},
+            "forward_loopback": {
+                "type": "boolean",
+                "description": "On macOS Seatbelt, allocate a governed 127.0.0.1 <-> Unix-socket forwarder exposed via SERAPH_FORWARDED_SOCKET.",
+                "nullable": True,
+            },
+            "forward_port": {
+                "type": "integer",
+                "description": "Optional host loopback port (0 for ephemeral; reserved Seraph ports are refused) when forward_loopback is true.",
+                "nullable": True,
+            },
         }
         self.output_type = "string"
         self.is_initialized = True
 
-    def forward(self, command: str, args_json: str = "", cwd: str = "") -> str:
-        return self.__call__(command=command, args_json=args_json, cwd=cwd)
+    def forward(
+        self,
+        command: str,
+        args_json: str = "",
+        cwd: str = "",
+        forward_loopback: bool = False,
+        forward_port: int = 0,
+    ) -> str:
+        return self.__call__(
+            command=command,
+            args_json=args_json,
+            cwd=cwd,
+            forward_loopback=forward_loopback,
+            forward_port=forward_port,
+        )
 
     def __call__(self, *args, sanitize_inputs_outputs: bool = False, **kwargs):
         arguments = self._normalize_invocation(args, kwargs)
@@ -4229,16 +4402,26 @@ class StartProcessTool(Tool):
             _start_process_audit_payload.set(None)
             return f"Error: {exc}"
 
+        forwarded = payload.get("forwarded_loopback")
+        audit_details: dict[str, Any] = {
+            "process_id": payload["process_id"],
+            "pid": payload["pid"],
+            "command": payload["command"],
+            "cwd": payload["cwd"],
+            "leader_identity_verified": payload["leader_identity_verified"],
+        }
+        if isinstance(forwarded, dict):
+            audit_details["forwarded_loopback_port"] = forwarded.get("port")
         _start_process_audit_payload.set((
             f"start_process launched {Path(payload['command']).name} as {payload['process_id']}",
-            {
-                "process_id": payload["process_id"],
-                "pid": payload["pid"],
-                "command": payload["command"],
-                "cwd": payload["cwd"],
-                "leader_identity_verified": payload["leader_identity_verified"],
-            },
+            audit_details,
         ))
+        if isinstance(forwarded, dict) and forwarded.get("port"):
+            return (
+                f"Started process '{Path(payload['command']).name}' "
+                f"(process={payload['process_id']}, pid={payload['pid']}, "
+                f"loopback={forwarded.get('host', '127.0.0.1')}:{forwarded['port']})."
+            )
         return (
             f"Started process '{Path(payload['command']).name}' "
             f"(process={payload['process_id']}, pid={payload['pid']})."
@@ -4266,8 +4449,8 @@ class StartProcessTool(Tool):
             persistent_background_execution=True,
         )
 
-    def get_approval_preflight_error(self, _arguments: dict[str, Any]) -> str | None:
-        return _sandbox_preflight_error("start_process")
+    def get_approval_preflight_error(self, arguments: dict[str, Any]) -> str | None:
+        return _sandbox_preflight_error("start_process", arguments=arguments)
 
     def get_capability_admission(self, arguments: dict[str, Any]) -> Callable[[], None]:
         return process_call_admission(arguments, "start_process")
@@ -4281,6 +4464,8 @@ class StartProcessTool(Tool):
             "command": str(payload.get("command", "") or "").strip(),
             "args_json": str(payload.get("args_json", "") or ""),
             "cwd": str(payload.get("cwd", "") or ""),
+            "forward_loopback": payload.get("forward_loopback", False),
+            "forward_port": payload.get("forward_port", 0),
         }
 
 

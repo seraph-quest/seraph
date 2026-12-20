@@ -39,6 +39,7 @@ import json
 import os
 import select
 import signal
+import stat
 import struct
 import sys
 
@@ -290,6 +291,22 @@ def _exit_status(returncode):
     return 128 - returncode if returncode < 0 else returncode
 
 
+def _unlink_forwarded_socket(socket_path):
+    """Best-effort unlink of a forwarded AF_UNIX socket owned by this user (never follow symlinks)."""
+    if not isinstance(socket_path, str) or not socket_path:
+        return
+    try:
+        info = os.lstat(socket_path)
+    except OSError:
+        return
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.geteuid():
+        return
+    try:
+        os.unlink(socket_path)
+    except OSError:
+        pass
+
+
 def main(argv=None):
     """``seatbelt_supervisor.py <spec-json> -- <sandbox-exec argv>``; see the module docstring."""
     import subprocess
@@ -301,6 +318,9 @@ def main(argv=None):
         spec = json.loads(argv[0])
         token, canary, parent = spec["token"], spec["canary"], int(spec["parent"])
         pass_fds = [int(fd) for fd in spec["pass_fds"]]
+        forwarded_socket = spec.get("forwarded_socket")
+        if forwarded_socket is not None and not isinstance(forwarded_socket, str):
+            raise ValueError
     except (ValueError, KeyError, TypeError):
         print("seatbelt_supervisor_invalid", file=sys.stderr)
         return 125
@@ -346,6 +366,7 @@ def main(argv=None):
             pass
     returncode = child.wait()
     remaining = kill_members(token, canary)
+    _unlink_forwarded_socket(forwarded_socket)
     if remaining:
         print("seatbelt_members_remaining:%d" % remaining, file=sys.stderr)
     return 137 if parent_gone else _exit_status(returncode)

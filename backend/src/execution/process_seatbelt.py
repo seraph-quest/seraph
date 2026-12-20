@@ -665,12 +665,44 @@ def on_disk_path_of(path: Path) -> str:
         os.close(fd)
 
 
+def _path_is_equal_or_beneath(candidate: str, ancestor: str) -> bool:
+    clean_candidate = os.path.normpath(candidate)
+    clean_ancestor = os.path.normpath(ancestor)
+    return clean_candidate == clean_ancestor or clean_candidate.startswith(clean_ancestor + "/")
+
+
+def _resolved_forwarded_socket(forwarded_socket: Path, *, view: SeatbeltView | None = None) -> str:
+    """Resolve ``forwarded_socket``'s parent dir to its kernel realpath and validate SBPL safety."""
+    name = forwarded_socket.name
+    if not name or name in {".", ".."} or "/" in name or "\\" in name:
+        raise SeatbeltUnrepresentable(str(forwarded_socket))
+    real_dir = os.path.realpath(forwarded_socket.parent)
+    real_path = os.path.join(real_dir, name)
+    _sbpl_string(real_path)
+    if view is not None:
+        protected_roots = [
+            str(view.root),
+            *view.denied,
+            *(item for item, _ in view.read_only),
+            *view.level_paths,
+        ]
+        for protected in protected_roots:
+            if _path_is_equal_or_beneath(real_path, protected):
+                raise SeatbeltUnrepresentable(
+                    f"forwarded socket cannot reside inside protected view path: {real_path}"
+                )
+    return real_path
+
+
 def profile(*, view: SeatbeltView, runtime: Iterable[Path], worker_root: Path | None,
-            tokens: Sequence[LaunchToken]) -> str:
+            tokens: Sequence[LaunchToken], forwarded_socket: Path | None = None) -> str:
     """The SBPL profile of one launch. Rules later in the text win."""
     read_dirs: set[str] = set(SYSTEM_READ_SUBPATHS)
     read_files: set[str] = set(SYSTEM_READ_LITERALS)
     metadata: set[str] = set(SYSTEM_LINKS)
+    forwarded_real_socket: str | None = (
+        _resolved_forwarded_socket(forwarded_socket, view=view) if forwarded_socket is not None else None
+    )
     for item in runtime:
         path = Path(item)
         if path.is_dir() and not path.is_symlink():
@@ -684,6 +716,8 @@ def profile(*, view: SeatbeltView, runtime: Iterable[Path], worker_root: Path | 
     writable = [str(view.root)] + ([os.path.realpath(worker_root)] if worker_root is not None else [])
     for path in [*read_dirs, *read_files, *writable, *(token.path for token in tokens)]:
         metadata.update(_ancestors(Path(path)))
+    if forwarded_real_socket is not None:
+        metadata.update(_ancestors(Path(forwarded_real_socket)))
     metadata -= read_dirs | read_files
 
     def literals(paths: Iterable[str]) -> str:
@@ -745,6 +779,15 @@ def profile(*, view: SeatbeltView, runtime: Iterable[Path], worker_root: Path | 
     for path in writable:
         lines.append(f"(allow network-bind network-inbound (local unix-socket (subpath {_sbpl_string(path)})))")
         lines.append(f"(allow network-outbound (remote unix-socket (subpath {_sbpl_string(path)})))")
+    if forwarded_real_socket is not None:
+        # #1129/#1684: governed loopback forwarding admits ONLY binding/listening on
+        # this single private Unix socket literal — never generic TCP bind/listen,
+        # never file-read-data/file-write-data, and never outbound connects.
+        socket_literal = _sbpl_string(forwarded_real_socket)
+        lines.append(
+            f"(allow file-read-metadata file-write-create file-write-unlink file-write-mode (literal {socket_literal}))"
+        )
+        lines.append(f"(allow network-bind network-inbound (local unix-socket (literal {socket_literal})))")
     return "\n".join(lines) + "\n"
 
 
@@ -820,6 +863,8 @@ for family, address in ((socket.AF_INET, ("127.0.0.1", 0)), (socket.AF_INET, ("0
 for name in ("SIGPIPE", "SIGXFZ", "SIGXFSZ", "SIGTERM"):
     if hasattr(signal, name):
         signal.signal(getattr(signal, name), signal.SIG_DFL)
+if spec.get("forwarded_socket"):
+    os.umask(0o077)
 os.write(status, b"ok\n")
 for fd in sorted(int(name) for name in os.listdir("/dev/fd")):
     if fd > 2:
@@ -853,6 +898,7 @@ class SeatbeltLaunch:
     _owned: list[int] = field(default_factory=list)
     # Stands where the agent network is on Linux; macOS commands have none.
     network: Callable[[], None] | None = None
+    forwarded_socket: Path | None = None
 
     def close_child_fds(self) -> None:
         for fd in self._owned:
@@ -871,13 +917,15 @@ class SeatbeltLaunch:
 
 
 def launch(target: Sequence[str], *, interpreter: str | os.PathLike, runtime: Iterable[Path], view: SeatbeltView,
-           worker_root: Path | None, parent: int | None = None) -> SeatbeltLaunch:
+           worker_root: Path | None, parent: int | None = None,
+           forwarded_socket: Path | None = None) -> SeatbeltLaunch:
     """``supervisor -> sandbox-exec -> guard -> target`` for one launch (the caller adds the bootstrap)."""
     if not target or any(type(item) is not str or "\x00" in item for item in target):
         raise ValueError("argv must be non-empty strings")
     token = new_token("launch")
     try:
-        text = profile(view=view, runtime=runtime, worker_root=worker_root, tokens=[token])
+        text = profile(view=view, runtime=runtime, worker_root=worker_root, tokens=[token],
+                       forwarded_socket=forwarded_socket)
     except BaseException:
         token.remove()
         raise
@@ -885,13 +933,21 @@ def launch(target: Sequence[str], *, interpreter: str | os.PathLike, runtime: It
     os.set_inheritable(status_read, False)
     spec = {"status_fd": status_write, "denied": list(view.denied), "read_only": [list(item) for item in view.read_only],
             "levels": list(view.level_paths), "absent": list(view.absent), "hidden": token.canary,
-            "refused": [list(item) for item in GUARD_REFUSED]}
-    supervisor_spec = {"token": token.path, "canary": token.canary,
-                       "parent": os.getpid() if parent is None else parent, "pass_fds": [status_write]}
+            "refused": [list(item) for item in GUARD_REFUSED],
+            "forwarded_socket": forwarded_socket is not None}
+    supervisor_spec: dict[str, object] = {
+        "token": token.path,
+        "canary": token.canary,
+        "parent": os.getpid() if parent is None else parent,
+        "pass_fds": [status_write],
+    }
+    if forwarded_socket is not None:
+        supervisor_spec["forwarded_socket"] = _resolved_forwarded_socket(forwarded_socket, view=view)
     argv = [sys.executable, "-I", "-S", "-B", str(SUPERVISOR), json.dumps(supervisor_spec), "--",
             SANDBOX_EXEC, "-p", text, str(interpreter), "-I", "-S", "-B", "-c", GUARD_SOURCE, json.dumps(spec),
             *target]
-    return SeatbeltLaunch(argv, [status_write], status_read, view, token, [status_write], lambda: None)
+    return SeatbeltLaunch(argv, [status_write], status_read, view, token, [status_write], lambda: None,
+                          forwarded_socket=forwarded_socket)
 
 
 # --------------------------------------------------------------- probe

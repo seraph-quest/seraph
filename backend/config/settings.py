@@ -277,6 +277,9 @@ class Settings(BaseSettings):
     # Vault
     vault_encryption_key: str = ""  # Fernet key; auto-generates key file when empty
 
+    # Optional Connector OAuth client identifiers
+    slack_oauth_client_id: str = ""
+
     # LLM Call Logging
     llm_log_enabled: bool = True
     llm_log_content: bool = False          # include messages/response (large)

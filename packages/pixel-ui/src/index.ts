@@ -36,6 +36,10 @@ export {
   type TodayStripProps,
 } from "./components/TodayStrip";
 export {
+  DedicatedBrowserProfileCard,
+  type DedicatedBrowserProfileCardProps,
+} from "./components/DedicatedBrowserProfileCard";
+export {
   encodeQrMatrix,
   encodePairingUrl,
   decodePairingUrlBase64,

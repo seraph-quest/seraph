@@ -33,12 +33,12 @@ READY_STATUS_LINE = "Chat is using DeepSeek V4.1 Flash via NEAR."
 def _make_sync_client_with_db():
     """Create a sync TestClient with an isolated DB patched in.
 
-    Patches init_db (so the lifespan creates tables on the test engine),
-    close_db (so the lifespan drains tasks and disposes the test engine),
+    Patches init_db (so the composition creates tables on the test engine),
+    close_db (so the composition drains tasks and disposes the test engine),
     and get_session everywhere (so queries use the test DB).
 
     Returns (client, cleanup_list). The TestClient is already entered as a
-    context manager so the lifespan has run. Call p.stop() on each item in
+    context manager so the composition has run. Call p.stop() on each item in
     cleanup_list when done.
     """
     tmpdir = tempfile.mkdtemp(prefix="seraph-ws-test-")
@@ -62,8 +62,8 @@ def _make_sync_client_with_db():
                patch.object(db_engine, "async_session_factory", factory)]
     patches.append(patch("src.runtime_plugins.worker.init_db", _test_init_db))
     patches.append(patch("src.runtime_plugins.worker.close_db", _test_close_db))
-    patches.append(patch("src.app.init_scheduler", return_value=None))
-    patches.append(patch("src.app.shutdown_scheduler"))
+    patches.append(patch("src.runtime_plugins.application.init_scheduler", return_value=None))
+    patches.append(patch("src.runtime_plugins.application.shutdown_scheduler"))
     patches.append(patch("src.memory.flush.flush_session_memory", AsyncMock(return_value=None)))
     patches.append(
         patch(
@@ -81,10 +81,10 @@ def _make_sync_client_with_db():
     for p in patches:
         p.start()
 
-    from src.app import create_app
-    app = create_app()
+    from tests.support.application import composed_app
+    app = composed_app()
 
-    # Enter TestClient as context manager so the lifespan runs (init_db, etc.)
+    # Enter TestClient as context manager so the composition runs (init_db, etc.)
     stack = ExitStack()
     stack.callback(lambda: shutil.rmtree(tmpdir, ignore_errors=True))
     client = stack.enter_context(TestClient(app))
@@ -355,7 +355,6 @@ class TestWebSocket:
         try:
             with (
                 patch("src.api.ws.should_use_direct_local_chat", side_effect=real_should_use_direct_local_chat),
-                patch("src.agent.direct_chat._uses_local_gemma_profile", return_value=True),
                 patch("src.api.ws.direct_local_chat_route_error", new=AsyncMock(return_value=None)),
                 patch("src.api.ws.stream_direct_local_chat", _fake_stream),
                 patch("src.api.ws.run_direct_local_chat", new=AsyncMock(return_value="Unused.")),
@@ -406,8 +405,70 @@ class TestWebSocket:
             assert received[1]["type"] == "status"
             assert received[1]["content"] == READY_STATUS_LINE
             assert received[2]["type"] == "error"
-            assert "outcome is uncertain" in received[2]["content"]
-            assert "did not retry automatically" in received[2]["content"]
+            assert "can't tell how far NEAR got" in received[2]["content"]
+            assert "Seraph didn't retry on its own" in received[2]["content"]
+            assert "Settings → Model" in received[2]["content"]
+            mock_direct.assert_not_awaited()
+        finally:
+            stack.close()
+            for p in patches:
+                p.stop()
+
+    def test_websocket_direct_chat_uncertain_stream_names_your_own_server(self):
+        client, patches, stack = _make_sync_client_with_db()
+
+        async def _fake_stream(*args, **kwargs):
+            raise RuntimeError("streaming endpoint failed")
+            yield "unreachable"
+
+        own_route = {**READY_NEAR_ROUTE, "provider": "own_server", "provider_label": "your own server"}
+        try:
+            with (
+                patch("src.api.ws.should_use_direct_local_chat", return_value=True),
+                patch("src.api.ws.direct_local_chat_route_error", new=AsyncMock(return_value=None)),
+                patch("src.api.ws.stream_direct_local_chat", _fake_stream),
+                patch("src.api.ws.current_chat_route", return_value=own_route),
+                patch("src.api.ws.run_direct_local_chat", new=AsyncMock(return_value="Fallback ready.")) as mock_direct,
+                client.websocket_connect("/ws/chat") as ws,
+            ):
+                _ = ws.receive_text()
+                ws.send_text(json.dumps({"type": "message", "message": "Hello"}))
+                received = [json.loads(ws.receive_text()) for _ in range(3)]
+
+            assert received[2]["type"] == "error"
+            assert received[2]["content"].startswith("Your own server's answer stopped")
+            assert "Check that it is running" in received[2]["content"]
+            assert "NEAR" not in received[2]["content"]
+            mock_direct.assert_not_awaited()
+        finally:
+            stack.close()
+            for p in patches:
+                p.stop()
+
+    def test_websocket_direct_chat_timeout_names_your_own_server(self):
+        client, patches, stack = _make_sync_client_with_db()
+
+        async def _timed_out_stream(*args, **kwargs):
+            raise asyncio.TimeoutError
+            yield "unreachable"
+
+        own_route = {**READY_NEAR_ROUTE, "provider": "own_server", "provider_label": "your own server"}
+        try:
+            with (
+                patch("src.api.ws.should_use_direct_local_chat", return_value=True),
+                patch("src.api.ws.direct_local_chat_route_error", new=AsyncMock(return_value=None)),
+                patch("src.api.ws.stream_direct_local_chat", _timed_out_stream),
+                patch("src.api.ws.current_chat_route", return_value=own_route),
+                patch("src.api.ws.run_direct_local_chat", new=AsyncMock(return_value="Fallback ready.")) as mock_direct,
+                client.websocket_connect("/ws/chat") as ws,
+            ):
+                _ = ws.receive_text()
+                ws.send_text(json.dumps({"type": "message", "message": "Hello"}))
+                received = [json.loads(ws.receive_text()) for _ in range(3)]
+
+            assert received[2]["type"] == "error"
+            assert received[2]["content"] == (
+                "Your own server took too long to answer. Check that it is running, then see Settings → Model.")
             mock_direct.assert_not_awaited()
         finally:
             stack.close()
@@ -440,7 +501,7 @@ class TestWebSocket:
             assert received[2]["code"] == "no_compliant_route"
             assert received[2]["recovery_action"] == "open_model_settings"
             assert received[2]["settings_section"] == "model"
-            assert "outcome is uncertain" not in received[2]["content"]
+            assert "Seraph didn't retry on its own" not in received[2]["content"]
         finally:
             stack.close()
             for p in patches:
@@ -689,7 +750,7 @@ class TestWebSocket:
                         break
 
             error = next(msg for msg in received if msg["type"] == "error")
-            assert "outcome is uncertain" in error["content"]
+            assert "can't tell how far NEAR got" in error["content"]
             mock_direct.assert_not_awaited()
             messages_response = client.get(f"/api/sessions/{error['session_id']}/messages")
             assert messages_response.status_code == 200

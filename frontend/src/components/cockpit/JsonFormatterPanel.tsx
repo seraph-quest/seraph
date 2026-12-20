@@ -1,7 +1,7 @@
 import {useEffect,useRef,useState} from "react";
 import {createPortal} from "react-dom";
 import type {GoalInfo,WorkBoardTask} from "../../types";
-import {TOOL_CAPABILITY,isAuthoredCapability,readAuthoredProfile,readToolProfile,readToolState,readToolOutput,readToolPending,reconcileToolCancel,submitTool,toolStorageKey} from "../../lib/toolPackage";
+import {TOOL_CAPABILITY,ToolRequestError,discardToolPending,isAuthoredCapability,readAuthoredProfile,readToolProfile,readToolState,readToolOutput,readToolPending,reconcileToolCancel,submitTool,toolStorageKey} from "../../lib/toolPackage";
 import type {ToolProfile,ToolState,ToolPending} from "../../lib/toolPackage";
 interface Props {authored?:boolean;ownerPrincipalId?:string|null;ownerSessionId?:string|null;task?:WorkBoardTask;goals?:GoalInfo[];onClose?:()=>void;onCreated?:(task:WorkBoardTask)=>void|Promise<void>;onChanged?:()=>void|Promise<void>}
 export function JsonFormatterPanel({authored=false,ownerPrincipalId,ownerSessionId,task,goals=[],onClose,onCreated,onChanged}:Props){
@@ -10,22 +10,22 @@ export function JsonFormatterPanel({authored=false,ownerPrincipalId,ownerSession
  const [packagePath,setPackagePath]=useState("");
  const [loadedScope,setLoadedScope]=useState<string|null>(null);
  const [storedProfile,setProfile]=useState<ToolProfile|null>(null),[storedState,setState]=useState<ToolState|null>(null),[pending,setPending]=useState<ToolPending|null>(null);
- const [error,setError]=useState<string|null>(null),[storageError,setStorageError]=useState(false),[busy,setBusy]=useState(false),[output,setOutput]=useState<{scope:string|null;text:string}|null>(null);
+ const [error,setError]=useState<string|null>(null),[storageError,setStorageError]=useState(false),[busy,setBusy]=useState(false),[reviewRequired,setReviewRequired]=useState(false),[output,setOutput]=useState<{scope:string|null;text:string}|null>(null);
  const [staticReview,setStaticReview]=useState<{scope:string|null;goalId:string;digest:string}|null>(null);
  const [goalId,setGoalId]=useState(""),[json,setJson]=useState('{"example": true}'),[ack,setAck]=useState(false);
  const generation=useRef(0),controller=useRef<AbortController|null>(null);let key:string|null=null;
  try{if(ownerPrincipalId&&ownerSessionId)key=toolStorageKey(ownerPrincipalId,ownerSessionId,task?.task_id??(authoredMode?"authored-create":"create"));}catch{/* effect fails closed */}
  const profile=loadedScope===key?storedProfile:null,state=loadedScope===key?storedState:null;
  const goal=goals.find(g=>g.id===goalId&&g.ownership_access!=="recovered_read_only");const readOnly=task?.ownership_access==="recovered_read_only";
- useEffect(()=>{const version=++generation.current;controller.current?.abort();controller.current=null;setBusy(false);setLoadedScope(key);setProfile(null);setState(null);setOutput(null);setPending(null);setError(null);setStorageError(false);setAck(false);
+ useEffect(()=>{const version=++generation.current;controller.current?.abort();controller.current=null;setBusy(false);setLoadedScope(key);setProfile(null);setState(null);setOutput(null);setPending(null);setError(null);setReviewRequired(false);setStorageError(false);setAck(false);
   if(!key){setStorageError(true);return;}try{setPending(readToolPending(key));}catch{setStorageError(true);return;}
   const abort=new AbortController();if(!task&&authoredMode)return()=>{++generation.current;abort.abort();controller.current?.abort();};void (task?readToolState(task.task_id,abort.signal).then(s=>{if(version===generation.current)setState(s);}):readToolProfile(abort.signal).then(p=>{if(version===generation.current)setProfile(p);})).catch(()=>{if(!abort.signal.aborted&&version===generation.current)setError("Current package admission or dependencies are unavailable. Refresh to inspect the block reason.");});
   return()=>{++generation.current;abort.abort();controller.current?.abort();};
  },[key,task?.task_id,authoredMode]);
  async function refresh(){const version=generation.current;try{if(task){const result=await readToolState(task.task_id);if(version===generation.current){setState(result);if(!result.report_available)setOutput(null);if(key&&reconcileToolCancel(key,result))setPending(null);}}else{const result=authoredMode?await readAuthoredProfile(packagePath):await readToolProfile();if(version===generation.current)setProfile(result);}if(version===generation.current)setError(null);}catch{if(version===generation.current){setOutput(null);setProfile(null);setError("Package state requires current readback.");}}}
- async function submit(value:ToolPending){if(!key||busy||storageError||readOnly)return;const version=generation.current;const abort=new AbortController();controller.current=abort;setBusy(true);setPending(value);setError(null);
+ async function submit(value:ToolPending){if(!key||busy||storageError||readOnly)return;const version=generation.current;const abort=new AbortController();controller.current=abort;setBusy(true);setPending(value);setError(null);setReviewRequired(false);
   try{const created=await submitTool(key,value,abort.signal);if(version!==generation.current)return;setPending(null);if(value.kind==="review"){setStaticReview({scope:key,goalId:value.goal_id,digest:value.packet.content_digest});return;}if(created)await onCreated?.(created);else{await refresh();await onChanged?.();}}
-  catch(reason){if(version===generation.current){setError(reason instanceof Error?reason.message:"Formatter response uncertain");try{const retained=readToolPending(key);setPending(retained);if(retained===null)setStorageError(true);}catch{setStorageError(true);}}}
+  catch(reason){if(version===generation.current){setError(reason instanceof Error?reason.message:"Formatter response uncertain");setReviewRequired(reason instanceof ToolRequestError&&reason.reviewRequired&&value.kind==="create");try{const retained=readToolPending(key);setPending(retained);if(retained===null)setStorageError(true);}catch{setStorageError(true);}}}
   finally{if(version===generation.current)setBusy(false);}
  }
  const disabled=busy||storageError||readOnly||Boolean(pending);const active=profile?.lifecycle.active as Record<string,unknown>|undefined;
@@ -36,7 +36,8 @@ export function JsonFormatterPanel({authored=false,ownerPrincipalId,ownerSession
   <p className="text-xs">{authoredMode?"Unsigned local Python runs only after review and approval in the fixed isolated profile. Static inspection does not execute code or verify the publisher. ":"One fixed reviewed package. "}No network, credentials, model calls or learning. Input ≤32 KiB; output ≤64 KiB; one attempt within its original 10 seconds. Native Linux x86_64 isolation is optional; {authoredMode?"unavailable dependencies block execution, while static review remains available.":"unavailable dependencies block this feature."}</p>
   {error&&<div role="alert">{error}</div>}{storageError&&<div role="alert">Exact request retention is corrupt or unavailable. No mutation can be sent.</div>}
   {staticReview?.scope===key&&<div role="status" className="break-all text-xs">Static package review recorded for Goal {staticReview.goalId}, package SHA-256 {staticReview.digest}. Approval and activation remain separate.</div>}
-  {pending&&<div><p>Uncertain request retained in this owner/session scope.</p><button type="button" disabled={busy||storageError||readOnly} onClick={()=>void submit(pending)}>Retry exact {noun} request</button></div>}
+  {pending&&<div><p>Uncertain request retained in this owner/session scope.</p><button type="button" disabled={busy||storageError||readOnly} onClick={()=>void submit(pending)}>Retry exact {noun} request</button>
+   {reviewRequired&&pending.kind==="create"&&<button type="button" disabled={busy||storageError} onClick={()=>{if(!key)return;try{discardToolPending(key);setPending(null);setReviewRequired(false);setError(null);}catch{setStorageError(true);}}}>Discard pending task request</button>}</div>}
   {!task&&<>
    {authoredMode&&<label>Selected package directory<input aria-label="Selected package directory" value={packagePath} disabled={disabled} maxLength={4096} onChange={e=>{setPackagePath(e.target.value);setProfile(null);setAck(false);}}/></label>}
    <button type="button" disabled={busy} onClick={()=>void refresh()}>Refresh manifest and dependencies</button>

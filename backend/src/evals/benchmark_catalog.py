@@ -681,6 +681,7 @@ class BenchmarkSuiteDefinition:
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
+        payload["scenario_names"] = list(self.scenario_names)
         payload["scenario_count"] = len(self.scenario_names)
         return payload
 

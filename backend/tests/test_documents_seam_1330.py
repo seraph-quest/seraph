@@ -1,7 +1,7 @@
 """#1330: the documents capability seam ``seraph.documents.v1``.
 
 The domain row and its additive optional-domain introduction, its bundle and
-operator-only cutover, the inventory mapping, the shared capability-seam
+proof-gated boot cutover (#1211), the inventory mapping, the shared capability-seam
 activation rules (``capability_seams.CapabilitySeam``) and every consumer
 check: a blocked seam stops a new read, compare or render launch before any
 child, claim or Unknown effect, answers its routes with the shared typed 503,
@@ -21,7 +21,7 @@ from sqlmodel import SQLModel
 
 from src.db.models import RuntimeCompositionState
 from src.runtime_plugins import inventory
-from src.runtime_plugins.cutover import OPERATOR_ONLY_DOMAINS, PROOF_GATED_DOMAINS, cutover_manifest
+from src.runtime_plugins.cutover import PROOF_GATED_DOMAINS, cutover_manifest
 from src.runtime_plugins import documents
 from src.runtime_plugins.capability_seams import ACTIVATED_EVENT, CapabilitySeam, seam, seam_for_path
 from src.runtime_plugins.documents import (EXEMPT_ROUTES, PROVIDER_ROLES, ROUTE_PREFIXES, TASK_TOOLS,
@@ -68,10 +68,10 @@ def test_the_documents_row_is_an_optional_capability_seam_in_the_capabilities_bu
     assert all(BUNDLE in profile.bundles for profile in PROFILES.values())
 
 
-def test_boot_never_cuts_the_seam_over_and_it_needs_no_other_domain():
+def test_boot_cuts_the_seam_over_only_on_its_proof_and_it_needs_no_other_domain():
     entry = next(item for item in cutover_manifest() if item.domain == DOCUMENTS_DOMAIN)
     assert entry.prerequisites == ()
-    assert DOCUMENTS_DOMAIN in OPERATOR_ONLY_DOMAINS and DOCUMENTS_DOMAIN not in PROOF_GATED_DOMAINS
+    assert DOCUMENTS_DOMAIN in PROOF_GATED_DOMAINS  # #1211: boot cuts it over on its own proof
     # No other manifest domain depends on the seam: losing it degrades only documents.
     assert not any(DOCUMENTS_DOMAIN in item.prerequisites for item in cutover_manifest())
 

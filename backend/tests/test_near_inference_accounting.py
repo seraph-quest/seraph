@@ -5,9 +5,10 @@ import uuid
 
 import pytest
 
-from tests.test_inference_accounting import accounting_db, setup_configuration, request
-from src.model_fabric.accounting import capture_near_billing_evidence, current_near_accounting_operation_id
+from tests.test_inference_accounting import accounting_db, request
+from src.model_fabric.accounting import bind_accounting_profile, capture_near_billing_evidence, current_near_accounting_operation_id
 from src.model_fabric.near_text_billing import derive_near_inference_id, parse_near_billing_evidence
+from tests.near_tee_support import write_near_tee_text_configuration
 from src.model_fabric.remote_inference_admission import RemoteInferenceAdmissionBroker, RemoteInferenceBindingError
 from src.workflows.job_runtime import DurableJobRepository
 from src.workflows.inference_accounting import InferenceAccountingError
@@ -27,28 +28,33 @@ def test_billing_capture_requires_actual_near_callback():
         capture_near_billing_evidence(billing("foreign-operation"))
 
 
-@pytest.mark.openrouter_legacy  # ADR-035: creates a historical OpenRouter row
 @pytest.mark.asyncio
-@pytest.mark.parametrize("unsealed", [False, True])
-async def test_near_evidence_cannot_settle_openrouter_row(accounting_db, unsealed):
-    setup_configuration()
+@pytest.mark.parametrize("invalid_evidence", ["unsealed", "foreign_operation"])
+async def test_near_evidence_cannot_settle_without_valid_billing_context(accounting_db, invalid_evidence):
+    # #1484: the charged OpenRouter-shaped row this boundary used to reject can
+    # no longer be produced (the route is retired and no charged non-NEAR row
+    # exists), so the settlement boundary is guarded on the live NEAR TEE route:
+    # NEAR billing evidence that is not the operation's valid billing context is
+    # rejected and the ledger is left untouched. The rejection is the teeth — if
+    # the boundary were removed the settle would not raise.
+    write_near_tee_text_configuration()
     jobs = DurableJobRepository()
     await jobs.ensure_inference_ledger()
     broker = RemoteInferenceAdmissionBroker(durable_accounting=True)
     calls = []
-    async def actual_callback():
+    async def no_cost():
         calls.append(1)
-        return {"id": "gen-original", "usage": {"cost": "0.000007"}}
-    await broker.execute(request("original-openrouter"), actual_callback)
+        return {"id": "gen-original", "usage": {"prompt_tokens": 5}}
+    bind_accounting_profile("op-settle-boundary", "near_tee.text")
+    await broker.execute(request("op-settle-boundary"), no_cost)
     before = await jobs.inference_accounting_snapshot()
-    evidence = {"cost_microusd": 0} if unsealed else billing("original-openrouter")
+    evidence = {"cost_microusd": 0} if invalid_evidence == "unsealed" else billing("foreign-operation")
     with pytest.raises(InferenceAccountingError, match="near_billing_(evidence|operation)_invalid"):
-        await jobs.settle_inference_cost("original-openrouter", near_billing_evidence=evidence)
+        await jobs.settle_inference_cost("op-settle-boundary", near_billing_evidence=evidence)
     after = await jobs.inference_accounting_snapshot()
     assert after["ledger_digest"] == before["ledger_digest"]
     assert after["revision"] == before["revision"]
-    assert after["spent_microusd"] == 7
-    assert after["operations"][0]["provider_operation_id"] == "gen-original"
+    assert after["unpriced_requests"] == before["unpriced_requests"]
     assert calls == [1]
 
 

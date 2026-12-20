@@ -1,3 +1,4 @@
+from tests.support.composition import delegation_default
 import asyncio
 from unittest.mock import MagicMock, patch
 
@@ -26,7 +27,7 @@ class TestAgentFactory:
     @patch("src.tools.policy.context_manager.get_context", return_value=CurrentContext(tool_policy_mode="full", mcp_policy_mode="full"))
     def test_get_tools_returns_list(self, _mock_context, mock_mcp):
         mock_mcp.get_tools.return_value = []
-        with patch("src.agent.factory.settings.use_delegation", False):
+        with delegation_default(False):
             tools = get_tools()
         assert isinstance(tools, list)
         assert len(tools) >= 10
@@ -40,7 +41,7 @@ class TestAgentFactory:
     @patch("src.tools.policy.context_manager.get_context", return_value=CurrentContext(tool_policy_mode="full", mcp_policy_mode="full"))
     def test_get_tools_includes_delegate_task_when_delegation_is_enabled(self, _mock_context, mock_mcp):
         mock_mcp.get_tools.return_value = []
-        with patch("src.agent.factory.settings.use_delegation", True):
+        with delegation_default(True):
             tools = get_tools()
 
         assert "delegate_task" in {tool.name for tool in tools}
@@ -65,7 +66,7 @@ class TestAgentFactory:
         assert model is not None
 
     @patch("src.agent.factory.LiteLLMModel")
-    def test_get_model_uses_openrouter_for_chat_runtime_path_when_local_profile_is_configured(self, mock_litellm_cls):
+    def test_get_model_uses_openrouter_for_chat_runtime_path(self, mock_litellm_cls):
         mock_litellm_cls.return_value = MagicMock()
 
         from config.settings import settings
@@ -73,10 +74,6 @@ class TestAgentFactory:
             patch.object(settings, "default_model", "openrouter/anthropic/claude-sonnet-4"),
             patch.object(settings, "llm_api_key", "primary-key"),
             patch.object(settings, "llm_api_base", "https://openrouter.ai/api/v1"),
-            patch.object(settings, "local_model", "ollama/llama3.2"),
-            patch.object(settings, "local_llm_api_key", ""),
-            patch.object(settings, "local_llm_api_base", "http://localhost:11434/v1"),
-            patch.object(settings, "local_runtime_paths", "chat_agent"),
         ):
             get_model()
 
@@ -261,8 +258,9 @@ class TestAgentFactory:
         create_agent()
         call_kwargs = mock_agent_cls.call_args[1]
         assert "Available Skills" in call_kwargs["instructions"]
-        assert "### Skill: test-skill [user-invocable]" in call_kwargs["instructions"]
-        assert "Do the thing." in call_kwargs["instructions"]
+        assert "- **test-skill** [user-invocable]: A test skill" in call_kwargs["instructions"]
+        assert "skill_read" in call_kwargs["instructions"]
+        assert "Do the thing." not in call_kwargs["instructions"]
 
     @patch("src.agent.factory.skill_manager")
     @patch("src.agent.factory.ToolCallingAgent")

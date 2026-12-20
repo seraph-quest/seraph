@@ -1,4 +1,5 @@
 """Disposable actual Board children; scripted final inference transport only."""
+from tests.support.composition import set_delegation_default
 from tests.general_task_method_lifecycle import native_admission_lifecycle
 from dataclasses import replace
 
@@ -10,8 +11,6 @@ from tests.test_general_task_persistence import task_runtime
 from tests.test_work_board_m6_provider_free_journey import isolated_runtime
 from tests.test_general_task_specialist_planning import specialist_fixture
 
-# ADR-035: pins specialist delegation Work mechanics whose planner/model steps run over the intercepted historical OpenRouter route
-pytestmark = pytest.mark.openrouter_legacy
 
 
 @pytest.mark.asyncio
@@ -79,14 +78,13 @@ async def test_actual_specialist_board_child_output_is_read_back(task_runtime, m
 @pytest.mark.asyncio
 @pytest.mark.parametrize("second_failure", [None, "proposal", "tool"])
 async def test_actual_parent_adopts_two_original_specialist_children(task_runtime, monkeypatch, second_failure, native_admission_lifecycle):
-    from config.settings import settings
     from src.native_tools.registry import ToolRegistry
     from src.work_board.general_task import GeneralTaskService, digest
     from src.work_board.contracts import GeneralTaskCreate, GeneralTaskInput, PlanSpec, TaskLimits, WorkBoardOwner
     from tests.test_general_task_native_guard import running_task
-    from tests.general_task_test_transport import prepare_literal_planner
+    from tests.support.live_planning import prepare_own_server_literal_planner
     from src.auth.service import authenticate_session
-    monkeypatch.setattr(settings, "use_delegation", True)
+    set_delegation_default(monkeypatch, True)
     registry = ToolRegistry()
     registry.start()
     bootstrap = GeneralTaskService(registry)
@@ -116,7 +114,7 @@ async def test_actual_parent_adopts_two_original_specialist_children(task_runtim
         session_id=envelope.proposal_group.owner_session_id)
     child_plan = PlanSpec(revision=1,steps=[{"step_id":"read","tool_id":"read_file",
         "input":{"file_path":"notes.txt"},"output_contract":by_id["read_file"].output_schema}])
-    planner, transport = await prepare_literal_planner(sessions,task_runtime[1],monkeypatch,owner,child_plan)
+    planner, transport = await prepare_own_server_literal_planner(sessions,task_runtime[1],monkeypatch,owner,child_plan)
     import json
     remaining_parent = creation.plan.model_copy(update={"revision":2,"steps":[creation.plan.steps[1]]})
     class ScriptedContacts(list):

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import json
-import time
 from types import SimpleNamespace
 
 import pytest
@@ -25,17 +24,6 @@ from src.integrations.google_calendar import (
     event_revision,
     persist_calendar_event_binding,
 )
-from src.model_fabric.configuration import (
-    ModelFabricConfiguration,
-    OpenRouterSetup,
-    openrouter_profile_for_setup,
-    write_model_fabric_configuration,
-)
-from src.model_fabric.contracts import EndpointClass
-from src.model_fabric.proofs import build_model_route_proof
-from src.model_fabric.repository import model_fabric_repository
-from src.model_fabric.receipts import RouteReceipt
-from src.security.trust_contract import EgressClass
 from src.vault import encrypt
 from src.work_board.contracts import (
     WorkBoardInputArtifactCreate,
@@ -49,8 +37,6 @@ from src.workflows.job_runtime import DurableJobRepository
 from tests.test_inference_accounting import accounting_db
 from tests.support.brokers import use_inference_broker
 
-# ADR-035: pins the calendar vertical whose model step runs over the intercepted historical OpenRouter route
-pytestmark = pytest.mark.openrouter_legacy
 
 
 def _provider_event() -> dict[str, object]:
@@ -83,7 +69,6 @@ async def test_calendar_dispatcher_real_durable_two_reads_model_and_readback(
     monkeypatch.setattr(settings, "operator_auth_allow_unauthenticated_tests", False)
     monkeypatch.setattr(settings, "operator_auth_secret", "calendar-vertical-auth-secret")
     monkeypatch.setattr(settings, "operator_auth_secret_hash", "")
-    monkeypatch.setattr(settings, "openrouter_provider_only", True)
     from src.auth.service import create_session
 
     _token, operator = await create_session()
@@ -91,75 +76,15 @@ async def test_calendar_dispatcher_real_durable_two_reads_model_and_readback(
         principal_id=operator.principal.principal_id,
         session_id=operator.session_id,
     )
-    setup = OpenRouterSetup(
-        model_ids=("openrouter/z-ai/glm-5.3-flash",),
-        capabilities=("text", "structured_output"),
-        allowed_upstreams=("z-ai",),
-        egress_class=EgressClass.CLOUD_ALLOWED_FULL,
-        cloud_egress_acknowledged=True,
-        spend_ceiling_microusd=25_000,
-        credential_ref="env:OPENROUTER_API_KEY",
-    )
-    write_model_fabric_configuration(
-        ModelFabricConfiguration(
-            profiles=(openrouter_profile_for_setup(setup),),
-            openrouter_setup=setup,
-            status="ready",
-        )
-    )
-    await DurableJobRepository().ensure_inference_ledger()
     from src.model_fabric.remote_inference_admission import RemoteInferenceAdmissionBroker
+    from tests.near_tee_support import prepare_scripted_near_text_route, route_governed_transport
     broker = RemoteInferenceAdmissionBroker(durable_accounting=True)
     use_inference_broker(monkeypatch, broker)
-    # Seed the same bounded, hashed capability proofs consumed by the real
-    # governed preflight selector.  The test intercepts only the final model
-    # transport; it does not replace route admission or its policy decision.
-    from src.llm_runtime import _provider_profile
-
-    proof_profile = _provider_profile("openrouter")
-    assert proof_profile is not None
-    checked_at = time.time() - 1.0
-    probe_started = datetime.now(timezone.utc) - timedelta(seconds=1)
-    probe_receipt = RouteReceipt(
-        receipt_id="calendar-vertical-probe-route",
-        request_id="calendar-vertical-probe-request",
-        route_decision_id="calendar-vertical-probe-decision",
-        runtime_path="strategist_agent",
-        workload="background",
-        outcome="succeeded",
-        egress_class=setup.egress_class.value,
-        started_at=probe_started,
-        finished_at=probe_started + timedelta(milliseconds=100),
-        latency_ms=100,
-        actual_profile_id=proof_profile.id,
-        actual_model=proof_profile.model,
-        actual_adapter=proof_profile.transport_adapter,
-        destination_class="remote",
-        trust_decision_id="calendar-vertical-probe-trust",
-    )
-    probe_persisted = await model_fabric_repository.persist_route_receipt(probe_receipt)
-    assert probe_persisted.persisted is True
-    for capability, proven_value in (
-        ("text", "present"),
-        ("structured_output", "json"),
-        ("health", "healthy"),
-        ("latency_ms", 100),
-    ):
-        proof = build_model_route_proof(
-            profile=proof_profile,
-            endpoint_class=EndpointClass.REMOTE,
-            adapter=proof_profile.transport_adapter,
-            capability=capability,
-            canary_version="calendar-vertical-v1",
-            outcome="passed",
-            checked_at=checked_at,
-            expires_at=checked_at + 3600,
-            probe_receipt_id=probe_receipt.receipt_id,
-            probe_receipt_hash=probe_receipt.receipt_hash,
-            proven_value=proven_value,
-        )
-        persisted = await model_fabric_repository.persist_capability_proof(proof)
-        assert persisted.persisted is True
+    # The live NEAR TEE text slot (OpenRouter is retired, #1484) with the real
+    # catalog receipt and bounded capability proofs consumed by the governed
+    # preflight selector. Only the NEAR gateway is intercepted; route
+    # admission and its policy decision are not replaced. NEAR bills 11 µUSD.
+    near = await prepare_scripted_near_text_route(monkeypatch, jobs=DurableJobRepository(), cost_nano=11_000)
 
     event = _provider_event()
     selected = {
@@ -321,7 +246,14 @@ async def test_calendar_dispatcher_real_durable_two_reads_model_and_readback(
 
     provider_requests: list[tuple[str, str]] = []
 
-    async def vault_get(key: str) -> str:
+    from src.integrations.google_calendar import vault_repository
+    vault_read = vault_repository.get
+
+    async def vault_get(key: str, *args, **kwargs) -> str:
+        # The shared vault object also serves the NEAR key; only the Calendar
+        # OAuth secret is a fixture.
+        if key == "near_api_key":
+            return await vault_read(key, *args, **kwargs)
         assert key == "vault:calendar-vertical"
         return json.dumps(
             {
@@ -363,9 +295,9 @@ async def test_calendar_dispatcher_real_durable_two_reads_model_and_readback(
         model_calls.append(dict(kwargs["body"]))
         message = SimpleNamespace(role="assistant", content=json.dumps(model_output))
         response = SimpleNamespace(choices=[SimpleNamespace(message=message)])
-        return response, {"usage": {"cost": "0.0000101"}, "choices": [{"message": {"role": "assistant", "content": json.dumps(model_output)}}]}
+        return response, {"choices": [{"message": {"role": "assistant", "content": json.dumps(model_output)}}]}
 
-    monkeypatch.setattr("src.llm_runtime._governed_openai_chat_completion", governed_transport)
+    route_governed_transport(near, governed_transport)
     # The provider and model transport remain intercepted, while the real
     # FallbackLiteLLMModel, durable job repository, board link, queue claim,
     # artifact, readback, and terminal receipt paths execute.
@@ -518,10 +450,10 @@ async def test_calendar_dispatcher_real_durable_two_reads_model_and_readback(
         "status",
         "cost_microusd",
     }
-    assert effective_route["runtime_path"] == "strategist_agent"
-    assert effective_route["provider"] == "openrouter"
+    assert effective_route["runtime_path"] == "meeting_prep"  # #1111
+    assert effective_route["provider"] == "near_tee"
     assert effective_route["status"] == "succeeded"
-    assert effective_route["profile_id"]
+    assert effective_route["profile_id"] == "near_tee.text"
     assert effective_route["model"]
     assert effective_route["admission_digest"]
     assert effective_route["cost_microusd"] is None or effective_route["cost_microusd"] >= 0

@@ -34,6 +34,7 @@ from starlette.requests import Request
 from starlette.testclient import TestClient
 
 from config.settings import settings
+from src.evals.offline_proof import refuse_in_serving_process
 from src.evals.benchmark_catalog import (
     CHANNELS_PRESENCE_DEVICE_PAIRING_BENCHMARK_SCENARIO_NAMES,
     CHANNELS_PRESENCE_DEVICE_PAIRING_BENCHMARK_SUITE_NAME,
@@ -803,9 +804,9 @@ from src.security.trust_contract import AuthorityGrant, EgressClass, PrincipalTy
 from src.model_fabric.configuration import WorkloadPolicy
 from src.agent.session import SessionManager, session_manager
 from src.agent.context_window import _summarize_middle, _summary_cache
-from src.agent.factory import create_agent, create_orchestrator, get_model
+from src.agent.factory import create_agent, get_model
 from src.agent.onboarding import create_onboarding_agent
-from src.agent.specialists import build_all_specialists, create_mcp_specialist, create_specialist, mcp_specialist_runtime_path
+from src.agent.specialists import build_all_specialists
 from src.agent.strategist import create_strategist_agent
 from src.guardian.state import build_guardian_state
 from src.guardian.feedback import GuardianLearningSignal
@@ -837,7 +838,6 @@ from src.db.models import MemoryKind
 from src.llm_runtime import (
     FallbackLiteLLMModel,
     _reset_target_health,
-    build_completion_kwargs,
     completion_with_fallback_sync,
 )
 from src.memory import embedder as embedder_module
@@ -989,7 +989,6 @@ from src.scheduler.jobs.activity_digest import run_activity_digest
 from src.scheduler.jobs.daily_briefing import run_daily_briefing
 from src.scheduler.jobs.evening_review import run_evening_review
 from src.scheduler.jobs.strategist_tick import run_strategist_tick
-from src.scheduler.jobs.weekly_activity_review import run_weekly_activity_review
 from src.scheduler.connection_manager import BroadcastResult
 from src.scheduler.engine import _async_job_wrapper
 from src.tools.audit import wrap_tools_for_audit
@@ -1273,10 +1272,6 @@ async def _run_governed_completion_fixture(
         "fallback_models": "",
         "fallback_llm_api_key": "",
         "fallback_llm_api_base": "",
-        "local_model": "ollama/llama3.2",
-        "local_llm_api_key": "",
-        "local_llm_api_base": "http://localhost:11434/v1",
-        "local_runtime_paths": "",
         "runtime_model_overrides": "",
         "runtime_fallback_overrides": "",
         "runtime_profile_preferences": "",
@@ -1724,8 +1719,8 @@ def _make_sync_client_with_db():
     # pointing later callers at this removed temporary database (#1223).
     patches = [_SessionFactoryScope(factory), patch("src.runtime_plugins.worker.init_db", _test_init_db)]
     patches.append(patch("src.runtime_plugins.worker.close_db", _test_close_db))
-    patches.append(patch("src.app.init_scheduler", return_value=None))
-    patches.append(patch("src.app.shutdown_scheduler"))
+    patches.append(patch("src.runtime_plugins.application.init_scheduler", return_value=None))
+    patches.append(patch("src.runtime_plugins.application.shutdown_scheduler"))
     patches.append(patch.object(settings, "workspace_dir", tmpdir))
     patches.append(patch.object(settings, "llm_log_dir", os.path.join(tmpdir, "logs")))
     patches.append(patch.object(soul_mod, "_soul_path", os.path.join(tmpdir, settings.soul_file)))
@@ -1739,7 +1734,11 @@ def _make_sync_client_with_db():
     try:
         for item in patches:
             item.start()
-        client = stack.enter_context(TestClient(create_app()))
+        # create_app() starts nothing (#1211): the client's lifespan runs the real composition.
+        from src.runtime_plugins.application import compose_application
+        app = create_app()
+        app.router.lifespan_context = compose_application
+        client = stack.enter_context(TestClient(app))
         return client, patches, stack
     except Exception:
         stack.close()
@@ -1881,7 +1880,6 @@ def _eval_chat_model_wrapper() -> dict[str, Any]:
         patch.object(settings, "fallback_llm_api_key", ""),
         patch.object(settings, "fallback_llm_api_base", "http://localhost:11434/v1"),
         patch.object(settings, "runtime_profile_preferences", ""),
-        patch.object(settings, "local_runtime_paths", ""),
     ):
         model = get_model()
 
@@ -2165,7 +2163,7 @@ def _eval_websocket_chat_timeout_contract() -> dict[str, Any]:
         )
         return {
             "final_type": final_msg["type"],
-            "final_contains_timeout_copy": "taking too long" in final_msg["content"],
+            "final_contains_timeout_copy": "took too long to answer" in final_msg["content"],
             "timeout_seconds": timeout_event["details"]["timeout_seconds"],
             "succeeded_event_present": any(
                 event["event_type"] == "agent_run_succeeded"
@@ -2465,8 +2463,8 @@ def _eval_provider_fallback_chain() -> dict[str, Any]:
                 temperature=0.2,
                 max_tokens=128,
             )
-        except PermissionError as exc:
-            blocked_reason = str(exc)
+        except NoCompliantModelRouteError as exc:
+            blocked_reason = ",".join(exc.reason_codes) or str(exc)
         else:
             raise AssertionError("unregistered fallback chain was not blocked")
 
@@ -2496,8 +2494,8 @@ def _eval_provider_health_reroute() -> dict[str, Any]:
                 temperature=0.2,
                 max_tokens=128,
             )
-        except PermissionError as exc:
-            blocked_reason = str(exc)
+        except NoCompliantModelRouteError as exc:
+            blocked_reason = ",".join(exc.reason_codes) or str(exc)
         else:
             raise AssertionError("unregistered health reroute was not blocked")
 
@@ -2509,76 +2507,6 @@ def _eval_provider_health_reroute() -> dict[str, Any]:
         "attempted_models": attempted_models,
         "blocked_reason": blocked_reason,
         "response_excerpt": None,
-    }
-
-
-def _eval_local_runtime_profile() -> dict[str, Any]:
-    with (
-        patch.object(settings, "default_model", "openrouter/anthropic/claude-sonnet-4"),
-        patch.object(settings, "llm_api_key", "primary-key"),
-        patch.object(settings, "llm_api_base", "https://openrouter.ai/api/v1"),
-        patch.object(settings, "local_model", "ollama/llama3.2"),
-        patch.object(settings, "local_llm_api_key", ""),
-        patch.object(settings, "local_llm_api_base", "http://localhost:11434/v1"),
-        patch.object(
-            settings,
-            "local_runtime_paths",
-            "context_window_summary,session_title_generation,session_consolidation",
-        ),
-        patch.object(settings, "fallback_model", ""),
-        patch.object(settings, "fallback_models", ""),
-    ):
-        completion_kwargs = build_completion_kwargs(
-            messages=[{"role": "user", "content": "keep helper work local"}],
-            temperature=0.2,
-            max_tokens=128,
-            runtime_path="session_consolidation",
-        )
-
-    assert completion_kwargs["model"] == "openrouter/anthropic/claude-sonnet-4"
-    assert completion_kwargs["api_base"] == "https://openrouter.ai/api/v1"
-    return {
-        "runtime_path": "session_consolidation",
-        "runtime_profile": "openrouter",
-        "routed_model": completion_kwargs["model"],
-        "response_excerpt": "route configuration verified without transport",
-    }
-
-
-def _eval_helper_local_runtime_paths() -> dict[str, Any]:
-    with (
-        patch.object(settings, "default_model", "openrouter/anthropic/claude-sonnet-4"),
-        patch.object(settings, "llm_api_key", "primary-key"),
-        patch.object(settings, "llm_api_base", "https://openrouter.ai/api/v1"),
-        patch.object(settings, "local_model", "ollama/llama3.2"),
-        patch.object(settings, "local_llm_api_key", ""),
-        patch.object(settings, "local_llm_api_base", "http://localhost:11434/v1"),
-        patch.object(
-            settings,
-            "local_runtime_paths",
-            "context_window_summary,session_title_generation,session_consolidation",
-        ),
-        patch.object(settings, "fallback_model", ""),
-        patch.object(settings, "fallback_models", ""),
-    ):
-        routed_models: dict[str, str] = {}
-        for runtime_path in (
-            "context_window_summary",
-            "session_title_generation",
-            "session_consolidation",
-        ):
-            completion_kwargs = build_completion_kwargs(
-                messages=[{"role": "user", "content": f"keep {runtime_path} local"}],
-                temperature=0.2,
-                max_tokens=128,
-                runtime_path=runtime_path,
-            )
-            routed_models[runtime_path] = completion_kwargs["model"]
-
-    assert set(routed_models.values()) == {"openrouter/anthropic/claude-sonnet-4"}
-    return {
-        "runtime_profile": "openrouter",
-        "routed_models": routed_models,
     }
 
 
@@ -2602,10 +2530,6 @@ async def _eval_context_window_summary_audit() -> dict[str, Any]:
             patch.object(settings, "default_model", "openrouter/anthropic/claude-sonnet-4"),
             patch.object(settings, "llm_api_key", "primary-key"),
             patch.object(settings, "llm_api_base", "https://openrouter.ai/api/v1"),
-            patch.object(settings, "local_model", "ollama/llama3.2"),
-            patch.object(settings, "local_llm_api_key", ""),
-            patch.object(settings, "local_llm_api_base", "http://localhost:11434/v1"),
-            patch.object(settings, "local_runtime_paths", "context_window_summary"),
             patch.object(settings, "fallback_model", ""),
             patch.object(settings, "fallback_models", ""),
             patch(
@@ -2643,105 +2567,9 @@ async def _eval_context_window_summary_audit() -> dict[str, Any]:
         _summary_cache.clear()
 
 
-def _eval_agent_local_runtime_profile() -> dict[str, Any]:
-    with (
-        patch.object(settings, "default_model", "openrouter/anthropic/claude-sonnet-4"),
-        patch.object(settings, "llm_api_key", "primary-key"),
-        patch.object(settings, "llm_api_base", "https://openrouter.ai/api/v1"),
-        patch.object(settings, "local_model", "ollama/llama3.2"),
-        patch.object(settings, "local_llm_api_key", ""),
-        patch.object(settings, "local_llm_api_base", "http://localhost:11434/v1"),
-        patch.object(
-            settings,
-            "local_runtime_paths",
-            "chat_agent,onboarding_agent,strategist_agent,memory_keeper",
-        ),
-    ):
-        chat_model = get_model()
-        onboarding_agent = create_onboarding_agent()
-        strategist_agent = create_strategist_agent("Time: morning\nGoals: 2 active")
-        specialist = create_specialist(
-            "memory_keeper",
-            "Memory specialist",
-            [],
-            temperature=0.5,
-            max_steps=3,
-        )
-
-    routed_models = {
-        "chat_agent": chat_model.model_id,
-        "onboarding_agent": onboarding_agent.model.model_id,
-        "strategist_agent": strategist_agent.model.model_id,
-        "memory_keeper": specialist.model.model_id,
-    }
-    assert set(routed_models.values()) == {"openrouter/anthropic/claude-sonnet-4"}
-    return {
-        "runtime_profile": "openrouter",
-        "routed_models": routed_models,
-    }
-
-
-def _eval_delegation_local_runtime_profile() -> dict[str, Any]:
-    with (
-        patch.object(settings, "default_model", "openrouter/anthropic/claude-sonnet-4"),
-        patch.object(settings, "llm_api_key", "primary-key"),
-        patch.object(settings, "llm_api_base", "https://openrouter.ai/api/v1"),
-        patch.object(settings, "local_model", "ollama/llama3.2"),
-        patch.object(settings, "local_llm_api_key", ""),
-        patch.object(settings, "local_llm_api_base", "http://localhost:11434/v1"),
-        patch.object(
-            settings,
-            "local_runtime_paths",
-            "orchestrator_agent,vault_keeper,goal_planner,web_researcher,file_worker",
-        ),
-        patch("src.agent.specialists.build_all_specialists", return_value=[]),
-        patch("src.agent.factory.skill_manager.get_active_skills", return_value=[]),
-    ):
-        orchestrator = create_orchestrator()
-        vault_keeper = create_specialist(
-            "vault_keeper",
-            "Vault specialist",
-            [],
-            temperature=0.2,
-            max_steps=3,
-        )
-        goal_planner = create_specialist(
-            "goal_planner",
-            "Goal planner specialist",
-            [],
-            temperature=0.4,
-            max_steps=5,
-        )
-        web_researcher = create_specialist(
-            "web_researcher",
-            "Web researcher specialist",
-            [],
-            temperature=0.3,
-            max_steps=8,
-        )
-        file_worker = create_specialist(
-            "file_worker",
-            "File worker specialist",
-            [],
-            temperature=0.3,
-            max_steps=6,
-        )
-
-    routed_models = {
-        "orchestrator_agent": orchestrator.model.model_id,
-        "vault_keeper": vault_keeper.model.model_id,
-        "goal_planner": goal_planner.model.model_id,
-        "web_researcher": web_researcher.model.model_id,
-        "file_worker": file_worker.model.model_id,
-    }
-    assert set(routed_models.values()) == {"openrouter/anthropic/claude-sonnet-4"}
-    return {
-        "runtime_profile": "openrouter",
-        "routed_models": routed_models,
-    }
-
-
 def _eval_delegation_secret_boundary_behavior() -> dict[str, Any]:
+    from dataclasses import replace
+    from src.runtime_plugins.profiles import DELEGATION_ROW, PATCH_ROWS
     from src.tools.delegate_task_tool import delegate_task
 
     def _tool(name: str) -> MagicMock:
@@ -2793,7 +2621,8 @@ def _eval_delegation_secret_boundary_behavior() -> dict[str, Any]:
     ]
 
     with (
-        patch("src.tools.delegate_task_tool.settings.use_delegation", True),
+        # USE_DELEGATION is retired (#1338): turn the seraph.delegation.v1#enabled row on for this scenario.
+        patch.dict(PATCH_ROWS, {DELEGATION_ROW: replace(PATCH_ROWS[DELEGATION_ROW], default=True)}),
         patch("src.agent.specialists.build_all_specialists", return_value=routed_specialists),
     ):
         secret_result = delegate_task("Remember this password for later.")
@@ -4754,40 +4583,6 @@ def _eval_secure_host_live_workflow_replay_trust_drift_behavior() -> dict[str, A
     }
 
 
-def _eval_mcp_specialist_local_runtime_profile() -> dict[str, Any]:
-    runtime_path = mcp_specialist_runtime_path("github-actions")
-    tool = MagicMock()
-    tool.name = "list_workflows"
-
-    with (
-        patch.object(settings, "default_model", "openrouter/anthropic/claude-sonnet-4"),
-        patch.object(settings, "llm_api_key", "primary-key"),
-        patch.object(settings, "llm_api_base", "https://openrouter.ai/api/v1"),
-        patch.object(settings, "local_model", "ollama/llama3.2"),
-        patch.object(settings, "local_llm_api_key", ""),
-        patch.object(settings, "local_llm_api_base", "http://localhost:11434/v1"),
-        patch.object(settings, "local_runtime_paths", runtime_path),
-        patch("src.agent.specialists.ToolCallingAgent") as mock_agent_cls,
-    ):
-        def _make_agent(**kwargs: Any) -> MagicMock:
-            agent = MagicMock()
-            agent.name = kwargs["name"]
-            agent.model = kwargs["model"]
-            agent.description = kwargs["description"]
-            return agent
-
-        mock_agent_cls.side_effect = _make_agent
-        specialist = create_mcp_specialist("github-actions", [tool], description="GitHub workflows MCP")
-
-    assert specialist.name == runtime_path
-    assert specialist.model.model_id == "openrouter/anthropic/claude-sonnet-4"
-    return {
-        "runtime_profile": "openrouter",
-        "runtime_path": runtime_path,
-        "routed_model": specialist.model.model_id,
-    }
-
-
 async def _eval_embedding_runtime_audit() -> dict[str, Any]:
     embedding_name = "openrouter/openai/text-embedding-3-small"
     policy = WorkloadPolicy(
@@ -5162,7 +4957,6 @@ async def _eval_vault_runtime_audit() -> dict[str, Any]:
 
 async def _eval_runtime_model_overrides() -> dict[str, Any]:
     overrides = {
-        "local_runtime_paths": "chat_agent,session_consolidation",
         "runtime_model_overrides": (
             "chat_agent=default:openai/gpt-4.1-mini,"
             "session_consolidation=default:openai/gpt-4o-mini"
@@ -5236,7 +5030,6 @@ async def _eval_runtime_fallback_overrides() -> dict[str, Any]:
 async def _eval_runtime_profile_preferences() -> dict[str, Any]:
     overrides = {
         "runtime_profile_preferences": "chat_agent=local|default;session_consolidation=local|default",
-        "local_model": "ollama/llama3.2",
         "fallback_model": "openai/gpt-4.1-mini",
     }
     with ExitStack() as stack:
@@ -5276,9 +5069,6 @@ def _eval_runtime_path_patterns() -> dict[str, Any]:
         patch.object(settings, "llm_api_key", "primary-key"),
         patch.object(settings, "openrouter_api_key", "primary-key"),
         patch.object(settings, "llm_api_base", "https://openrouter.ai/api/v1"),
-        patch.object(settings, "local_model", "ollama/llama3.2"),
-        patch.object(settings, "local_llm_api_key", ""),
-        patch.object(settings, "local_llm_api_base", "http://localhost:11434/v1"),
         patch.object(settings, "runtime_profile_preferences", "mcp_*=local|default"),
         patch.object(
             settings,
@@ -5323,8 +5113,6 @@ def _eval_runtime_path_patterns() -> dict[str, Any]:
 
 async def _eval_provider_policy_capabilities() -> dict[str, Any]:
     overrides = {
-        "local_model": "ollama/llama3.2",
-        "local_runtime_paths": "chat_agent",
         "fallback_models": "openai/gpt-4.1-nano,openai/gpt-4o-mini,openai/gpt-4.1-mini",
         "provider_capability_overrides": (
             "openrouter/anthropic/claude-sonnet-4=reasoning|tool_use;"
@@ -5333,7 +5121,7 @@ async def _eval_provider_policy_capabilities() -> dict[str, Any]:
             "openai/gpt-4o-mini=fast|cheap"
         ),
         "runtime_policy_intents": (
-            "chat_agent=local_first|reasoning|tool_use;"
+            "chat_agent=reasoning|tool_use;"
             "session_title_generation=fast|cheap"
         ),
     }
@@ -6002,142 +5790,6 @@ async def _eval_evening_review_degraded_delivery_behavior() -> dict[str, Any]:
         "data_quality": succeeded["details"]["data_quality"],
         "degraded_inputs": succeeded["details"]["degraded_inputs"],
         "message_count": succeeded["details"]["message_count"],
-    }
-
-
-async def _eval_scheduled_local_runtime_profile() -> dict[str, Any]:
-    ctx = _make_context(upcoming_events=[{"summary": "Ship local routing", "start": "09:30"}])
-    mock_context_manager = MagicMock()
-    mock_context_manager.refresh = AsyncMock(return_value=ctx)
-    mock_deliver = AsyncMock(return_value=DeliveryDecision.deliver)
-    daily_summary = {
-        "total_observations": 4,
-        "total_tracked_minutes": 180,
-        "switch_count": 7,
-        "by_activity": {"coding": 7200},
-        "by_project": {"seraph": 7200},
-        "longest_streaks": [{"activity": "coding", "duration_minutes": 90, "started_at": "2026-03-17T09:00:00Z"}],
-    }
-    weekly_summary = {
-        "week_start": "2026-03-16",
-        "week_end": "2026-03-22",
-        "total_observations": 19,
-        "total_tracked_minutes": 840,
-        "by_activity": {"coding": 32400},
-        "by_project": {"seraph": 28800},
-        "daily_breakdown": [{"date": "2026-03-17", "tracked_minutes": 180, "observations": 4}],
-    }
-    transport_responses = [
-        _make_litellm_response("Morning briefing via the governed OpenRouter route."),
-        _make_litellm_response("Evening review via the governed OpenRouter route."),
-        _make_litellm_response("Activity digest via the governed OpenRouter route."),
-        _make_litellm_response("Weekly review via the governed OpenRouter route."),
-    ]
-    transport_targets: list[dict[str, Any]] = []
-    route_events: list[dict[str, Any]] = []
-    policy = WorkloadPolicy(
-        runtime_path="daily_briefing",
-        egress_class=EgressClass.CLOUD_ALLOWED_FULL,
-        cloud_egress_acknowledged=True,
-        allowed_provider_kinds=("openrouter",),
-        fallback_allowed=False,
-        max_cost_microusd=500,
-    )
-
-    def _preflight(target: dict[str, Any], context: Any) -> tuple[Any, tuple[str, ...]]:
-        transport_targets.append(
-            {
-                "model_id": str(target.get("model_id") or ""),
-                "profile": str(target.get("profile") or ""),
-                "api_base": str(target.get("api_base") or ""),
-                "source": str(target.get("source") or ""),
-                "runtime_path": context.runtime_path,
-            }
-        )
-        if target.get("source") != "primary":
-            return types.SimpleNamespace(allowed=False, selected=None), ()
-        if target.get("profile") != "openrouter" or "openrouter.ai" not in str(target.get("api_base") or ""):
-            raise AssertionError("scheduled eval fixture received a non-OpenRouter primary target")
-        if tuple(context.allowed_provider_kinds) != ("openrouter",) or context.fallback_allowed:
-            raise AssertionError("scheduled eval fixture lost the governed OpenRouter policy")
-        return types.SimpleNamespace(allowed=True, selected=types.SimpleNamespace()), ("fixture-proof",)
-
-    def _transport(**_kwargs: Any) -> tuple[Any, dict[str, Any]]:
-        if not transport_responses:
-            raise AssertionError("scheduled eval fixture made more transport calls than expected")
-        return transport_responses.pop(0), {"usage": {"prompt_tokens": 1, "completion_tokens": 1}}
-
-    def _route_event(**kwargs: Any) -> None:
-        route_events.append(kwargs)
-
-    with ExitStack() as stack:
-        for name, value in {
-            "default_model": "openrouter/anthropic/claude-sonnet-4",
-            "llm_api_key": "primary-key",
-            "openrouter_api_key": "primary-key",
-            "llm_api_base": "https://openrouter.ai/api/v1",
-            "openrouter_provider_only": True,
-            "openrouter_allowed_upstreams": "openai",
-            "openrouter_allow_fallbacks": False,
-            "openrouter_require_parameters": True,
-            "openrouter_data_collection": "deny",
-            "openrouter_zero_data_retention": True,
-            "local_model": "ollama/llama3.2",
-            "local_llm_api_key": "",
-            "local_llm_api_base": "http://localhost:11434/v1",
-            "local_runtime_paths": "daily_briefing,evening_review,activity_digest,weekly_activity_review",
-            "fallback_model": "",
-            "fallback_models": "",
-        }.items():
-            stack.enter_context(patch.object(settings, name, value))
-        for target, replacement in (
-            ("src.model_fabric.caller_context.effective_workload_policy", patch("src.model_fabric.caller_context.effective_workload_policy", return_value=policy)),
-            ("src.llm_runtime._governed_preflight_target", patch("src.llm_runtime._governed_preflight_target", side_effect=_preflight)),
-            ("src.llm_runtime._governed_openai_chat_completion", patch("src.llm_runtime._governed_openai_chat_completion", side_effect=_transport)),
-            ("src.llm_runtime._new_route_receipt_session", patch("src.llm_runtime._new_route_receipt_session", return_value=None)),
-            ("src.llm_runtime._log_llm_runtime_event_sync", patch("src.llm_runtime._log_llm_runtime_event_sync", side_effect=_route_event)),
-            ("src.observer.manager.context_manager", patch("src.observer.manager.context_manager", mock_context_manager)),
-            ("src.observer.screen_repository.screen_observation_repo.get_daily_summary", patch("src.observer.screen_repository.screen_observation_repo.get_daily_summary", AsyncMock(return_value=daily_summary))),
-            ("src.observer.screen_repository.screen_observation_repo.get_weekly_summary", patch("src.observer.screen_repository.screen_observation_repo.get_weekly_summary", AsyncMock(return_value=weekly_summary))),
-            ("src.memory.soul.read_soul", patch("src.memory.soul.read_soul", return_value="# Soul\nName: Hero")),
-            ("src.scheduler.jobs.evening_review._count_messages_today", patch("src.scheduler.jobs.evening_review._count_messages_today", AsyncMock(return_value=(5, False)))),
-            ("src.scheduler.jobs.evening_review._get_completed_goals_today", patch("src.scheduler.jobs.evening_review._get_completed_goals_today", AsyncMock(return_value=(["Close routing gap"], False)))),
-            (
-                "src.scheduler.jobs.daily_briefing.retrieve_hybrid_memory",
-                patch(
-                    "src.scheduler.jobs.daily_briefing.retrieve_hybrid_memory",
-                    new=AsyncMock(
-                        return_value=_make_hybrid_memory_fixture(("Prefer local summaries",)),
-                    ),
-                ),
-            ),
-            ("src.observer.delivery.deliver_or_queue", patch("src.observer.delivery.deliver_or_queue", mock_deliver)),
-        ):
-            stack.enter_context(replacement)
-        await _run_scheduler_eval_job("daily_briefing", run_daily_briefing)
-        await _run_scheduler_eval_job("evening_review", run_evening_review)
-        await _run_scheduler_eval_job("activity_digest", run_activity_digest)
-        await _run_scheduler_eval_job("weekly_activity_review", run_weekly_activity_review)
-
-    assert len(transport_targets) == 4
-    routed_models = {
-        target["runtime_path"]: target["model_id"]
-        for target in transport_targets
-    }
-    routed_api_bases = {
-        target["runtime_path"]: target["api_base"]
-        for target in transport_targets
-    }
-    assert set(routed_models.values()) == {"openrouter/anthropic/claude-sonnet-4"}
-    assert set(routed_api_bases.values()) == {"https://openrouter.ai/api/v1"}
-    assert all(target["profile"] == "openrouter" for target in transport_targets)
-    return {
-        "runtime_profile": "openrouter",
-        "routed_models": routed_models,
-        "routed_api_bases": routed_api_bases,
-        "delivery_count": mock_deliver.await_count,
-        "fallback_forbidden": all(target["source"] == "primary" for target in transport_targets),
-        "route_event_count": len([event for event in route_events if event.get("event_type") == "llm_primary_success"]),
     }
 
 
@@ -8035,10 +7687,26 @@ async def _eval_memory_provider_writeback_behavior() -> dict[str, Any]:
                 session_id="provider-writeback-session",
             ),
         )
+        def near_tee_route_policy(runtime_path: str) -> WorkloadPolicy:
+            # OpenRouter is retired (#1484): the consolidation call's canonical
+            # context binds to the live NEAR TEE text route. The completion
+            # itself stays mocked, so nothing is contacted.
+            return WorkloadPolicy(
+                runtime_path=runtime_path,
+                egress_class=EgressClass.CLOUD_ALLOWED_FULL,
+                cloud_egress_acknowledged=True,
+                allowed_provider_kinds=("near_tee",),
+                allowed_profile_ids=("near_tee.text",),
+            )
+
         try:
             vector_ids = itertools.count(1)
             with (
                 patch.object(settings, "workspace_dir", workspace_dir),
+                patch(
+                    "src.model_fabric.caller_context.effective_workload_policy",
+                    near_tee_route_policy,
+                ),
                 patch(
                     "src.memory.consolidator.completion_with_fallback",
                     AsyncMock(return_value=mock_resp),
@@ -25815,10 +25483,10 @@ async def _eval_mcp_test_api_audit() -> dict[str, Any]:
 
         auth_required = await test_mcp_server("gh", test_request)
 
-        with patch("smolagents.MCPClient", return_value=mock_client):
+        with patch("src.api.mcp.ManagedMCPClient", return_value=mock_client):
             success = await test_mcp_server("gh", test_request)
 
-        with patch("smolagents.MCPClient", side_effect=ConnectionError("refused")):
+        with patch("src.api.mcp.ManagedMCPClient", side_effect=ConnectionError("refused")):
             try:
                 await test_mcp_server("gh", test_request)
             except HTTPException as exc:
@@ -26252,34 +25920,10 @@ _SCENARIOS: tuple[EvalScenario, ...] = (
         runner=_eval_provider_health_reroute,
     ),
     EvalScenario(
-        name="local_runtime_profile",
-        category="runtime",
-        description="Bounded helper completions can route through a first-class local runtime profile.",
-        runner=_eval_local_runtime_profile,
-    ),
-    EvalScenario(
-        name="helper_local_runtime_paths",
-        category="runtime",
-        description="The helper runtime-path matrix can route context window, title generation, and consolidation completions through the local profile.",
-        runner=_eval_helper_local_runtime_paths,
-    ),
-    EvalScenario(
         name="context_window_summary_audit",
         category="observability",
         description="Context window summarization records success and degraded truncation outcomes while still routing through the named helper path.",
         runner=_eval_context_window_summary_audit,
-    ),
-    EvalScenario(
-        name="agent_local_runtime_profile",
-        category="runtime",
-        description="Core agent model factories can route through the first-class local runtime profile.",
-        runner=_eval_agent_local_runtime_profile,
-    ),
-    EvalScenario(
-        name="delegation_local_runtime_profile",
-        category="runtime",
-        description="Delegation paths can route the orchestrator and remaining built-in specialists through the local profile.",
-        runner=_eval_delegation_local_runtime_profile,
     ),
     EvalScenario(
         name="delegation_secret_boundary_behavior",
@@ -28281,12 +27925,6 @@ _SCENARIOS: tuple[EvalScenario, ...] = (
         runner=_eval_imported_capability_surface_behavior,
     ),
     EvalScenario(
-        name="mcp_specialist_local_runtime_profile",
-        category="runtime",
-        description="Dynamic MCP specialists can route through the local profile using their sanitized runtime path.",
-        runner=_eval_mcp_specialist_local_runtime_profile,
-    ),
-    EvalScenario(
         name="embedding_runtime_audit",
         category="observability",
         description="The OpenRouter embedding boundary records governed load success and provider failures without live dependencies.",
@@ -30103,12 +29741,6 @@ _SCENARIOS: tuple[EvalScenario, ...] = (
         runner=_eval_evening_review_degraded_inputs_audit,
     ),
     EvalScenario(
-        name="scheduled_local_runtime_profile",
-        category="runtime",
-        description="All current scheduled completion-based jobs use the governed OpenRouter profile and forbid local runtime fallback.",
-        runner=_eval_scheduled_local_runtime_profile,
-    ),
-    EvalScenario(
         name="shell_tool_timeout_contract",
         category="tool",
         description="Shell tool returns a clear timeout contract when sandbox execution stalls.",
@@ -30506,6 +30138,8 @@ async def _run_scenario(scenario: EvalScenario) -> EvalResult:
 
 
 async def run_runtime_evals(selected_names: Sequence[str] | None = None) -> EvalSummary:
+    # Never inside a serving backend (#1026): scenarios patch process globals and compose apps.
+    refuse_in_serving_process()
     scenarios = _select_scenarios(selected_names)
     started = time.perf_counter()
     results = []
@@ -30515,6 +30149,8 @@ async def run_runtime_evals(selected_names: Sequence[str] | None = None) -> Eval
 
 
 async def run_benchmark_suites(selected_suite_names: Sequence[str] | None = None) -> EvalSummary:
+    # Never inside a serving backend (#1026): the operator benchmark routes reach this entry point.
+    refuse_in_serving_process()
     scenarios = _select_benchmark_scenarios(selected_suite_names)
     started = time.perf_counter()
     results = []

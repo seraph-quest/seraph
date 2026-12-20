@@ -256,7 +256,13 @@ export function useOptionalOperatorAuth(): OperatorAuthContextValue | null {
   return useContext(OperatorAuthContext);
 }
 
-export function OperatorAuthGate({ children }: { children: ReactNode }) {
+export function OperatorAuthGate({
+  children,
+  showLocalNoLoginBadge = true,
+}: {
+  children: ReactNode;
+  showLocalNoLoginBadge?: boolean;
+}) {
   const [view, setView] = useState<AuthView>("checking");
   const [session, setSession] = useState<OperatorSession | null>(null);
   const [loginError, setLoginError] = useState<string | null>(null);
@@ -548,9 +554,11 @@ export function OperatorAuthGate({ children }: { children: ReactNode }) {
   return (
     <OperatorAuthContext.Provider value={contextValue}>
       {isLocalNoLoginSession(session) ? (
-        <div className="cockpit-auth-local-strip border-b border-amber-400/30 px-4 py-1 text-xs">
-          <LocalNoLoginBadge />
-        </div>
+        showLocalNoLoginBadge ? (
+          <div className="cockpit-auth-local-strip border-b border-amber-400/30 px-4 py-1 text-xs">
+            <LocalNoLoginBadge />
+          </div>
+        ) : null
       ) : (
         <OperatorOwnershipRecovery key={session.session_id} session={session} onSessionChanged={refreshSession} />
       )}

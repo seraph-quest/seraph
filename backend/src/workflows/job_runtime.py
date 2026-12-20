@@ -16,7 +16,7 @@ import re
 from contextlib import asynccontextmanager
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from typing import Any, Iterable
 
 from sqlalchemy import and_, false, func, or_, text, true, update
@@ -27,7 +27,7 @@ from sqlmodel import select
 from src.artifacts.registry import build_artifact_record
 from src.db.models import ApprovalRequest, Goal, GuardianRoutine, GuardianRoutineVersion, WorkflowRunState
 from src.db.session_refs import ensure_sessions_exist
-from src.utils.clock import get_clock
+from src.utils.canonical import as_utc, canonical, digest, utc_now
 from src.workflows.inference_accounting import InferenceAccountingRepositoryMixin
 
 
@@ -350,28 +350,14 @@ class DurableJobLeaseError(DurableJobError):
     pass
 
 
-def _utc_now() -> datetime:
-    return get_clock().now(timezone.utc)
-
-
-def _as_utc(value: datetime | str | None) -> datetime | None:
-    if value is None:
-        return None
-    if isinstance(value, datetime):
-        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
-    try:
-        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-    except ValueError as exc:
-        raise ValueError("deadline_at must be an ISO timestamp") from exc
-    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
-
-
-def _canonical(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=True, separators=(",", ":"), sort_keys=True, default=str)
-
-
-def _digest(value: Any) -> str:
-    return hashlib.sha256(_canonical(value).encode("utf-8")).hexdigest()
+# The generic canonicalization, digest and UTC helpers moved to the shared
+# owner src/utils/canonical.py (#1587).  The historical private names stay
+# as aliases so every existing import site keeps working and the digest
+# bytes are unchanged; new code imports the owner.
+_utc_now = utc_now
+_as_utc = as_utc
+_canonical = canonical
+_digest = digest
 
 
 def _native_physical_witness(kind: str, witness: Any, binding: NativePhysicalCleanupBinding) -> None:
@@ -7846,11 +7832,12 @@ class DurableJobRepository(InferenceAccountingRepositoryMixin):
             if previous is not None:
                 previous_details = previous.get("details")
                 previous_details = previous_details if isinstance(previous_details, Mapping) else {}
-                route_fields = ("runtime_path", "profile_id")
-                if any(
-                    _text(previous_details.get(field_name)) != _text(intent_details[field_name])
-                    for field_name in route_fields
-                ):
+                from src.model_fabric.caller_context import stored_route_matches
+                # #1111: an intent recorded before its caller moved off
+                # strategist_agent still binds the same operation.
+                if (not stored_route_matches(_text(previous_details.get("runtime_path")),
+                        _text(intent_details["runtime_path"]))
+                        or _text(previous_details.get("profile_id")) != _text(intent_details["profile_id"])):
                     raise DurableJobIdempotencyConflict(
                         "remote inference operation identity is bound to a different route/profile"
                     )

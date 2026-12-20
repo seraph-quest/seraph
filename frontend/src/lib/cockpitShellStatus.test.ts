@@ -18,7 +18,7 @@ import {
 // no-login): the top-level provider/model are a stale configured default
 // (OpenRouter/Grok) while chat runs on the NEAR TEE text slot.
 const nearRuntime = {
-  build_id: "SERAPH_PRIME_v2026.12.2",
+  build_id: "SERAPH_PRIME_v2026.12.3",
   provider: "openrouter",
   model: "x-ai/grok-4.1-fast",
   model_label: "grok-4.1-fast",
@@ -92,6 +92,24 @@ describe("deriveChatRuntimeIdentity", () => {
     expect(identity.reason).toBe("Chat inference is blocked: credential missing, proof missing health.");
   });
 
+  it("names the own server as the chat route, and its plain blocked reason (ADR-040)", () => {
+    const ownRoute = {
+      runtime_path: "chat_agent", active_profile: "own_server.text", provider_label: "your own server",
+      model: "qwen3-32b", model_label: "qwen3-32b", route_label: "Your own server (gpu-host)", inference_ready: true,
+      inference_readiness: { status: "ready", reasons: [], reason_label: null },
+    };
+    const ready = deriveChatRuntimeIdentity({ build_id: "x", effective_runtime: ownRoute }, "runtime_status");
+    expect(ready.tone).toBe("ok");
+    expect(ready.label).toBe("Your own server (gpu-host) · qwen3-32b");
+    const blocked = deriveChatRuntimeIdentity({ build_id: "x", effective_runtime: { ...ownRoute, active_profile: "",
+      provider_label: "none", model: "", model_label: "", route_label: "blocked", inference_ready: false,
+      inference_readiness: { status: "blocked", reasons: ["own_server_address_changed"],
+        reason_label: "The address of your own server at gpu-host changed since you checked it. Check the server again in Settings → Model." } } },
+    "runtime_status");
+    expect(blocked.tone).toBe("error");
+    expect(blocked.reason).toBe("Chat inference is blocked. The address of your own server at gpu-host changed since you checked it. Check the server again in Settings → Model.");
+  });
+
   it("says why it cannot name a route rather than falling back to the default", () => {
     const identity = deriveChatRuntimeIdentity({ build_id: "x" }, "runtime_status");
     expect(identity.tone).toBe("unknown");
@@ -102,19 +120,19 @@ describe("deriveChatRuntimeIdentity", () => {
 
 describe("deriveVersionItem", () => {
   it("reports one version when UI and backend agree", () => {
-    const item = deriveVersionItem("SERAPH_PRIME_v2026.12.2", nearRuntime, "runtime_status");
-    expect(item).toMatchObject({ tone: "ok", value: "SERAPH_PRIME_v2026.12.2" });
+    const item = deriveVersionItem("SERAPH_PRIME_v2026.12.3", nearRuntime, "runtime_status");
+    expect(item).toMatchObject({ tone: "ok", value: "SERAPH_PRIME_v2026.12.3" });
   });
 
   it("never shows a retained earlier build as the backend version", () => {
-    const item = deriveVersionItem("SERAPH_PRIME_v2026.12.2", { ...nearRuntime, build_id: "SERAPH_PRIME_v2026.4.11" }, "retained");
-    expect(item.value).toBe("SERAPH_PRIME_v2026.12.2");
+    const item = deriveVersionItem("SERAPH_PRIME_v2026.12.3", { ...nearRuntime, build_id: "SERAPH_PRIME_v2026.4.11" }, "retained");
+    expect(item.value).toBe("SERAPH_PRIME_v2026.12.3");
     expect(item.tone).toBe("unknown");
     expect(item.value).not.toContain("2026.4.11");
   });
 
   it("flags a real mismatch with what to do", () => {
-    const item = deriveVersionItem("SERAPH_PRIME_v2026.12.2", { ...nearRuntime, build_id: "SERAPH_PRIME_v2026.11.0" }, "runtime_status");
+    const item = deriveVersionItem("SERAPH_PRIME_v2026.12.3", { ...nearRuntime, build_id: "SERAPH_PRIME_v2026.11.0" }, "runtime_status");
     expect(item.tone).toBe("warning");
     expect(item.reason).toMatch(/Reload the page/);
   });
@@ -125,7 +143,7 @@ describe("expected configuration vs faults", () => {
     connected: false,
     daemon_state: "disabled",
     last_error_kind: "configured_off",
-    status_reason: "Native desktop presence is disabled by DAEMON_ENABLED=false.",
+    status_reason: "The desktop link is turned off (DAEMON_ENABLED=false).",
     recovery_hint: "Set DAEMON_ENABLED=true in .env.dev and start it with ./manage.sh -e dev daemon start when native desktop presence is wanted.",
   };
 

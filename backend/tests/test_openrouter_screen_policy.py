@@ -11,8 +11,6 @@ from src.security.trust_contract import EgressClass
 
 # ADR-035 retired OpenRouter by policy. This module pins historical OpenRouter
 # mechanics behind the explicit legacy fixture; retirement-blocked behavior is
-# asserted in tests/test_openrouter_retirement.py.
-pytestmark = pytest.mark.openrouter_legacy
 
 
 def _cloud_policy() -> WorkloadPolicy:
@@ -28,7 +26,6 @@ def _cloud_policy() -> WorkloadPolicy:
 
 @pytest.mark.asyncio
 async def test_digest_gate_is_independent_of_end_of_day_report_flag(monkeypatch):
-    monkeypatch.setattr(settings, "screenshot_observation_digest_enabled", True)
     monkeypatch.setattr(settings, "end_of_day_report_llm_enabled", False)
     monkeypatch.setattr(settings, "openrouter_api_key", "test-key")
     monkeypatch.setattr(settings, "openrouter_allowed_upstreams", "anthropic")
@@ -48,7 +45,6 @@ async def test_digest_gate_is_independent_of_end_of_day_report_flag(monkeypatch)
 
 @pytest.mark.asyncio
 async def test_legacy_provider_flag_cannot_reactivate_local_screen_route(monkeypatch):
-    monkeypatch.setattr(settings, "screenshot_observation_digest_enabled", True)
     monkeypatch.setattr(settings, "openrouter_provider_only", False)
     monkeypatch.setattr(module, "resolve_runtime_profile", lambda **_kwargs: "local-gemma-report-thinking")
     ready = AsyncMock(return_value=(True, "unexpected"))
@@ -59,3 +55,105 @@ async def test_legacy_provider_flag_cannot_reactivate_local_screen_route(monkeyp
     assert decision.allowed is False
     assert decision.reason == "openrouter_profile_required"
     ready.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_own_server_text_slot_admitted_when_ready_and_consented(monkeypatch):
+    from types import SimpleNamespace
+    from src.model_fabric.configuration import (
+        ModelFabricConfiguration,
+        OwnServerEndpoint,
+        OwnServerSetup,
+        OwnServerSlot,
+    )
+
+    monkeypatch.setattr(settings, "end_of_day_report_llm_enabled", True)
+    monkeypatch.setattr(
+        "src.scheduler.background_inference.background_inference_job_enabled",
+        lambda _path: True,
+    )
+    own_policy = WorkloadPolicy(
+        runtime_path="end_of_day_goal_report",
+        egress_class=EgressClass.CLOUD_ALLOWED_FULL,
+        cloud_egress_acknowledged=True,
+        allowed_profile_ids=("own_server.text",),
+        allowed_provider_kinds=("own_server",),
+        fallback_allowed=False,
+    )
+    monkeypatch.setattr(module, "effective_workload_policy", lambda _path: own_policy)
+
+    endpoint = OwnServerEndpoint(
+        base_url="http://127.0.0.1:18081/v1",
+        scheme="http",
+        host="127.0.0.1",
+        port=18081,
+        path="/v1",
+        addresses=("127.0.0.1",),
+        checked_at="2026-12-17T00:00:00+00:00",
+        revision=1,
+        models=("qwen4-35b-a3b",),
+        last_revision=1,
+    )
+    config = ModelFabricConfiguration(
+        status="ready",
+        egress_revision=1,
+        own_server=OwnServerSetup(
+            base_url="http://127.0.0.1:18081/v1",
+            slot_providers={"text": "own_server"},
+            endpoint_revision_floor=1,
+            slots={
+                "text": OwnServerSlot(
+                    model_id="qwen4-35b-a3b",
+                    max_input_tokens=32768,
+                    max_output_tokens=2048,
+                    enabled=True,
+                    timeout_seconds=120.0,
+                    purpose_consent_revision=1,
+                    consent_endpoint_revision=1,
+                )
+            },
+        ),
+    )
+    fake_profile = SimpleNamespace(id="own_server.text", model="qwen4-35b-a3b", provider_kind="own_server")
+    monkeypatch.setattr("src.model_fabric.configuration.read_model_fabric_configuration", lambda *_args: config)
+    monkeypatch.setattr("src.model_fabric.configuration.own_server_endpoint_for", lambda *_args: endpoint)
+    monkeypatch.setattr("src.llm_runtime.provider_profiles", lambda: {"own_server.text": fake_profile})
+    monkeypatch.setattr(module, "active_provider_exclusion_reason", lambda _p: None)
+
+    decision = await module.screen_derived_llm_decision("end_of_day_goal_report")
+    assert decision.allowed is True
+    assert decision.reason == "own_server_text_ready"
+    assert decision.runtime_profile == "own_server.text"
+
+    disabled_config = ModelFabricConfiguration(
+        status="ready",
+        egress_revision=1,
+        own_server=OwnServerSetup(
+            base_url="http://127.0.0.1:18081/v1",
+            slot_providers={"text": "own_server"},
+            endpoint_revision_floor=1,
+            slots={
+                "text": OwnServerSlot(
+                    model_id="qwen4-35b-a3b",
+                    max_input_tokens=32768,
+                    max_output_tokens=2048,
+                    enabled=False,
+                    timeout_seconds=120.0,
+                    purpose_consent_revision=1,
+                    consent_endpoint_revision=1,
+                )
+            },
+        ),
+    )
+    # Undo effective_workload_policy mock to prove real empty policy still yields own_server_slot_disabled.
+    monkeypatch.undo()
+    monkeypatch.setattr(settings, "end_of_day_report_llm_enabled", True)
+    monkeypatch.setattr(
+        "src.scheduler.background_inference.background_inference_job_enabled",
+        lambda _path: True,
+    )
+    monkeypatch.setattr("src.model_fabric.configuration.read_model_fabric_configuration", lambda *_args: disabled_config)
+    monkeypatch.setattr("src.model_fabric.configuration.own_server_endpoint_for", lambda *_args: endpoint)
+    blocked_decision = await module.screen_derived_llm_decision("end_of_day_goal_report")
+    assert blocked_decision.allowed is False
+    assert blocked_decision.reason == "own_server_slot_disabled"

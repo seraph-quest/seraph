@@ -8,13 +8,14 @@ import pytest
 @pytest.mark.parametrize("failure", ["partial_start", "late_stop"])
 @pytest.mark.asyncio
 async def test_actual_app_public_discovery_failure_releases_exact_owner(client, monkeypatch, tmp_path, failure):
-    import src.app as app_module
+    import src.runtime_plugins.application as app_module
     from config.settings import settings
     from src.runtime_plugins.bridge import CordisHost
     from src.guardian.goal_discovery import goal_discovery_service
     from src.work_board.dispatcher import _dispatcher
     host = CordisHost(node_path=tmp_path / "owned-absent-node")
     monkeypatch.setattr(app_module, "cordis_host", host)
+    monkeypatch.setattr("src.app.cordis_host", app_module.cordis_host)
     monkeypatch.setattr(settings, "workspace_dir", str(tmp_path))
     for name in ("sync_scheduled_jobs", "drain_tracked_tasks"):
         monkeypatch.setattr(app_module, name, AsyncMock())
@@ -55,7 +56,7 @@ async def test_actual_app_public_discovery_failure_releases_exact_owner(client, 
     monkeypatch.setattr(goal_discovery_service, "stop", stop)
     assert _dispatcher.goal_discovery is None
     with pytest.raises(RuntimeError, match="owned discovery"):
-        async with app_module.lifespan(client._transport.app):
+        async with app_module.compose_application(client._transport.app):
             assert failure == "late_stop" and _dispatcher.goal_discovery is goal_discovery_service
     assert stops == [True] and not goal_discovery_service.started
     assert _dispatcher.goal_discovery is None and _dispatcher.general_tasks is None

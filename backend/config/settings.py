@@ -1,9 +1,10 @@
 import os
 from collections.abc import Mapping
+from enum import StrEnum
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import AliasChoices, BaseModel, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -30,6 +31,19 @@ def resolve_settings_env_file(environ: Mapping[str, str] | None = None) -> Path 
 
 
 RepoSandboxExecutorKind = Literal["local", "docker_rootless", "docker_rootful"]
+
+
+class RuntimeCompositionMode(StrEnum):
+    """ADR-026 D3 runtime composition host mode (#1622).
+
+    ``native`` boots the two-tier Python + Rust composition host without
+    requiring Node.js or a built ``runtime/cordis`` package.
+    ``cordis_legacy`` keeps the deprecated Node.js Cordis child host available
+    for explicit legacy opt-in and migration compatibility tests.
+    """
+
+    NATIVE = "native"
+    CORDIS_LEGACY = "cordis_legacy"
 
 
 class RepoSandboxSettings(BaseModel):
@@ -86,10 +100,6 @@ class Settings(BaseSettings):
     fallback_models: str = ""  # comma-separated ordered fallback chain
     fallback_llm_api_key: str = ""
     fallback_llm_api_base: str = ""
-    local_model: str = ""
-    local_llm_api_key: str = ""
-    local_llm_api_base: str = ""
-    local_runtime_paths: str = ""  # comma-separated runtime paths that should prefer local profile
     runtime_profile_preferences: str = ""  # semicolon-separated runtime_path=profile_a|profile_b entries
     runtime_model_overrides: str = ""  # comma-separated runtime_path=model or runtime_path=profile:model entries
     runtime_fallback_overrides: str = ""  # semicolon-separated runtime_path=model_a|model_b entries
@@ -165,10 +175,6 @@ class Settings(BaseSettings):
     context_window_token_budget: int = 12000  # max tokens for conversation history
     context_window_keep_first: int = 2        # always keep first N messages
     context_window_keep_recent: int = 20      # always keep last N messages
-    local_runtime_context_window_tokens: int = 32768  # configured ctx-size for local Gemma-compatible backends
-    local_runtime_prompt_safety_ratio: float = 0.9    # keep prompt+output below ctx to leave tokenizer/server margin
-    local_runtime_tool_reserve_tokens: int = 14000    # reserve for smolagents tool schemas and step traces
-    local_runtime_min_section_tokens: int = 256       # minimum retained text budget per compacted section
 
     # Phase 2 — Capable Executor
     sandbox_url: str = "http://sandbox:8060"
@@ -178,6 +184,31 @@ class Settings(BaseSettings):
     browser_site_allowlist: str = ""  # comma-separated hostname patterns allowed for browse/search
     # Reviewed Node 22.12+/24 for the Cordis host (goal research); empty uses `node` on PATH.
     cordis_node_path: str = ""
+    # ADR-026 D3 (#1622): default native Python + Rust plugin composition host;
+    # set SERAPH_RUNTIME_COMPOSITION_MODE=cordis_legacy for the deprecated Node host.
+    runtime_composition_mode: RuntimeCompositionMode = Field(
+        default=RuntimeCompositionMode.NATIVE,
+        validation_alias=AliasChoices(
+            "SERAPH_RUNTIME_COMPOSITION_MODE",
+            "RUNTIME_COMPOSITION_MODE",
+            "seraph_runtime_composition_mode",
+            "runtime_composition_mode",
+        ),
+    )
+
+    @field_validator("runtime_composition_mode", mode="before")
+    @classmethod
+    def _normalize_runtime_composition_mode(cls, value: object) -> object:
+        if value is None:
+            return RuntimeCompositionMode.NATIVE
+        if isinstance(value, RuntimeCompositionMode):
+            return value
+        if isinstance(value, str):
+            normalized = value.strip().lower()
+            if not normalized:
+                return RuntimeCompositionMode.NATIVE
+            return normalized
+        return value
     # ADR-036 §6 named composition profile (#1204): local, prod or headless.
     # Empty derives it from DEPLOYMENT_ENVIRONMENT (production -> prod, else local).
     composition_profile: str = ""
@@ -192,7 +223,10 @@ class Settings(BaseSettings):
     web_search_timeout: int = 15  # DDGS web search per-call
 
     # Phase 4 — Recursive Delegation
-    use_delegation: bool = False             # feature flag: orchestrator + specialists
+    # USE_DELEGATION is retired (#1338): the seraph.delegation.v1#enabled patch
+    # row selects the orchestrator and specialists. The field stays only so boot
+    # can see a stale value and ignore (default) or refuse (non-default) it.
+    use_delegation: bool = False
     delegation_max_depth: int = 1            # 1 = orchestrator → specialists
     orchestrator_max_steps: int = 8          # max delegation steps for orchestrator
 
@@ -227,6 +261,8 @@ class Settings(BaseSettings):
     screen_analysis_max_daily_captures: int = 0
     screen_capture_archive_retention_days: int = 365
     screen_capture_archive_max_mb: int = 0
+    # Retired (#1339): the disable-only seraph.scheduler.v1#screenshot_folder_ingest
+    # row; the field stays only so boot can see a stale value.
     screenshot_folder_ingest_enabled: bool = True
     screenshot_folder_ingest_interval_min: int = 1
     screenshot_folder_ingest_limit: int = 100
@@ -237,6 +273,8 @@ class Settings(BaseSettings):
     # timeout would cancel a queued/active remote request while its provider
     # outcome is still uncertain.
     screenshot_folder_analysis_job_timeout_seconds: int = 120
+    # Retired (#1340): the disable-only seraph.scheduler.v1#screenshot_observation_digest
+    # row; the field stays only so boot can see a stale value.
     screenshot_observation_digest_enabled: bool = True
     screenshot_observation_digest_interval_min: int = 15
     screenshot_observation_digest_window_min: int = 30
@@ -245,16 +283,9 @@ class Settings(BaseSettings):
     screen_derived_llm_require_profile_proof: bool = True
     screen_analysis_provider: str = ""  # openrouter enables governed semantic screenshot analysis
     screen_analysis_model: str = ""
-    seraph_vlm_mode: str = ""  # gpu-server, mac-wrapper, or empty for legacy local VLM config
-    seraph_vlm_base_url: str = ""  # wrapper base URL, e.g. http://192.168.1.26:8001
-    seraph_vlm_backend_url: str = ""  # model backend behind the wrapper, e.g. http://192.168.1.26:8000/v1
-    seraph_vlm_api_key: str = ""
-    seraph_vlm_feeder_window: int = 2  # active + queued jobs Seraph may keep in the one-GPU wrapper
-    local_vlm_base_url: str = ""
-    local_vlm_model: str = ""
-    local_vlm_api_key: str = ""
-    local_vlm_timeout_seconds: int = 120
     report_archive_dir: str = ""
+    # Retired (#1341): the disable-only seraph.scheduler.v1#end_of_day_report
+    # row; the field stays only so boot can see a stale value.
     end_of_day_report_enabled: bool = True
     end_of_day_report_hour: int = 21
     end_of_day_report_llm_enabled: bool = True
@@ -273,8 +304,25 @@ class Settings(BaseSettings):
     resend_api_url: str = "https://api.resend.com/emails"
     resend_template_id: str = ""
 
+    # Local CPU-only Voice Sidecar (Phase 1 #1624)
+    voice_service_url: str = "http://127.0.0.1:7221"
+    voice_default_tts_voice: str = "af_heart"
+
+    # Native Rust MCP Host & Plugins Config (Phase 2 #1625)
+    mcp_host_url: str = ""
+    mcp_host_token: str = ""
+    plugins_config_path: str = ""
+
     # Vault
     vault_encryption_key: str = ""  # Fernet key; auto-generates key file when empty
+
+    # Optional Connector OAuth client identifiers and native opt-ins (#1675; IMAP/SMTP excluded)
+    slack_oauth_client_id: str = ""
+    slack_connector_enabled: bool = False
+    slack_connector_writes_enabled: bool = False
+    m365_oauth_client_id: str = ""
+    m365_connector_enabled: bool = False
+    m365_connector_writes_enabled: bool = False
 
     # LLM Call Logging
     llm_log_enabled: bool = True
@@ -289,6 +337,30 @@ class Settings(BaseSettings):
         env_nested_delimiter="__",
         extra="ignore",
     )
+
+
+# ADR-040: the env-driven local model path is retired. These names are
+# ignored (they create no route); a value left in the environment or the
+# dotenv file is reported by name at startup, never by value.
+RETIRED_LOCAL_MODEL_ENV_NAMES: tuple[str, ...] = (
+    "LOCAL_MODEL",
+    "LOCAL_LLM_API_KEY",
+    "LOCAL_LLM_API_BASE",
+    "LOCAL_RUNTIME_PATHS",
+    "LOCAL_RUNTIME_CONTEXT_WINDOW_TOKENS",
+    "LOCAL_RUNTIME_PROMPT_SAFETY_RATIO",
+    "LOCAL_RUNTIME_TOOL_RESERVE_TOKENS",
+    "LOCAL_RUNTIME_MIN_SECTION_TOKENS",
+    "SERAPH_VLM_MODE",
+    "SERAPH_VLM_BASE_URL",
+    "SERAPH_VLM_BACKEND_URL",
+    "SERAPH_VLM_API_KEY",
+    "SERAPH_VLM_FEEDER_WINDOW",
+    "LOCAL_VLM_BASE_URL",
+    "LOCAL_VLM_MODEL",
+    "LOCAL_VLM_API_KEY",
+    "LOCAL_VLM_TIMEOUT_SECONDS",
+)
 
 
 settings = Settings()

@@ -15,6 +15,7 @@ pytestmark = [pytest.mark.usefixtures("mocked_canonical_inference_context"), pyt
 
 from config.settings import settings
 from src.audit.repository import audit_repository
+from tests.support.http_clients import async_client_with_transport, no_caller_transport
 
 
 def _llm_response(content: str) -> MagicMock:
@@ -103,7 +104,6 @@ async def test_build_report_uses_llm_over_screen_observations_and_goals(async_db
     assert "Critical Goal Comparison" not in prompt
     assert report["body"] == "Useful LLM-authored report with token=hidden-value"
     assert completion.await_args.kwargs["runtime_path"] == "end_of_day_goal_report"
-    assert completion.await_args.kwargs["local_runtime_only"] is False
     assert report["analysis_provider"].startswith("llm:")
 
 
@@ -150,22 +150,12 @@ async def test_build_report_ignores_retired_local_routing_preferences(async_db):
         "src.scheduler.screen_llm_policy.settings.runtime_profile_preferences",
         "",
     ), patch(
-        "src.scheduler.screen_llm_policy.settings.local_runtime_paths",
-        "",
-    ), patch(
-        "src.scheduler.screen_llm_policy.settings.local_model",
-        "",
-    ), patch(
-        "src.scheduler.screen_llm_policy.settings.local_llm_api_base",
-        "",
-    ), patch(
         "src.scheduler.jobs.end_of_day_goal_report.completion_with_fallback",
         new=AsyncMock(return_value=_llm_response("OpenRouter report")),
     ) as completion:
         report = await build_end_of_day_goal_report(date(2026, 6, 20))
 
     completion.assert_awaited_once()
-    assert completion.await_args.kwargs["local_runtime_only"] is False
     assert report["body"] == "OpenRouter report"
     assert report["analysis_provider"].startswith("llm:openrouter:")
 
@@ -181,12 +171,6 @@ async def test_build_report_blocks_generic_local_profile_even_with_safe_proof(as
     ), patch(
         "src.scheduler.screen_llm_policy.settings.runtime_profile_preferences",
         "end_of_day_goal_report=local",
-    ), patch(
-        "src.scheduler.screen_llm_policy.settings.local_model",
-        "openai/unsloth/gemma-4-26B-A4B-it-qat-GGUF",
-    ), patch(
-        "src.scheduler.screen_llm_policy.settings.local_llm_api_base",
-        "http://127.0.0.1:8000/v1",
     ), patch(
         "src.scheduler.jobs.end_of_day_goal_report.screen_derived_llm_decision",
         new=AsyncMock(
@@ -220,7 +204,6 @@ async def test_build_report_labels_governed_openrouter_profile(async_db):
         report = await build_end_of_day_goal_report(date(2026, 6, 20))
 
     completion.assert_awaited_once()
-    assert completion.await_args.kwargs["local_runtime_only"] is False
     assert report["analysis_provider"].startswith("llm:openrouter:")
 
 
@@ -746,7 +729,7 @@ async def test_run_report_stores_episode_and_keeps_email_preview_only(async_db):
     from sqlmodel import select
     from src.scheduler.jobs.end_of_day_goal_report import run_end_of_day_goal_report
 
-    with patch.object(settings, "end_of_day_report_enabled", True), patch.object(
+    with patch.object(
         settings, "email_reports_enabled", True
     ), patch.object(settings, "email_reports_preview_required", True), patch(
         "src.scheduler.jobs.end_of_day_goal_report.build_end_of_day_goal_report",
@@ -940,7 +923,8 @@ async def test_email_delivery_uses_resend_template_when_configured():
         settings, "resend_api_url", "https://api.resend.test/emails"
     ), patch(
         "src.scheduler.jobs.end_of_day_goal_report.httpx.AsyncClient",
-        lambda **kwargs: async_client_cls(transport=transport, **kwargs),
+        async_client_with_transport(lambda: transport, base=async_client_cls, replace=True,
+                                    check=no_caller_transport),
     ):
         result = await deliver_report_email(
             {
@@ -1100,8 +1084,8 @@ async def test_a_guardian_blocked_report_records_blocked_and_sends_no_email(asyn
     deliver = AsyncMock()
     blocked = AsyncMock()
     with patch.object(settings, "report_archive_dir", str(tmp_path / "reports")), patch.object(
-        settings, "end_of_day_report_enabled", True
-    ), patch.object(settings, "email_reports_enabled", True), patch.object(
+        settings, "email_reports_enabled", True
+    ), patch.object(
         settings, "email_reports_preview_required", False
     ), patch.object(settings, "user_timezone", "UTC"), patch.object(
         job, "_collect_github_activity", AsyncMock(return_value=None)
@@ -1133,3 +1117,85 @@ async def test_a_guardian_blocked_report_records_blocked_and_sends_no_email(asyn
         assert result["status"] == "blocked"
         assert result["email"] == {"status": "blocked", "reason": "guardian_blocked", "recipient_hash": None}
         assert result["receipt"]["status"] == "blocked"
+
+
+@pytest.mark.asyncio
+async def test_build_end_of_day_goal_report_populates_structured_goal_alignment_and_own_server_label(async_db):
+    from src.db.models import Goal, GoalDomain, GoalLevel, GoalStatus
+    from src.integrations.github_activity import REPORT_FIXED_SENTENCES
+    from src.scheduler.jobs.end_of_day_goal_report import _report_llm_label, build_end_of_day_goal_report
+
+    async with async_db() as db:
+        db.add(
+            Goal(
+                id="goal-align-1",
+                title="Ship Seraph companion loop",
+                level=GoalLevel.weekly,
+                domain=GoalDomain.productivity,
+                status=GoalStatus.active,
+            )
+        )
+        db.add(
+            Goal(
+                id="goal-done-2",
+                title="Fix screenshot queue",
+                level=GoalLevel.daily,
+                domain=GoalDomain.productivity,
+                status=GoalStatus.completed,
+                completed_at=datetime(2026, 6, 20, 14, 0, tzinfo=timezone.utc),
+                updated_at=datetime(2026, 6, 20, 14, 0, tzinfo=timezone.utc),
+            )
+        )
+
+    fake_github = {
+        "status": "complete",
+        "message": REPORT_FIXED_SENTENCES["complete"],
+        "reason_code": None,
+        "limitations": [],
+        "run_id": "run-1",
+        "collected_until": "2026-06-20T23:00:00+00:00",
+        "identity_login": "pawel",
+        "model_context_allowed": True,
+        "counts": {"commit": 1},
+        "repositories": ["seraph-quest/seraph"],
+        "items": [
+            {
+                "ref": "G1",
+                "repository": "seraph-quest/seraph",
+                "kind": "commit",
+                "number": None,
+                "short_sha": "abc1234",
+                "title": "Fix core companion loop",
+                "url": "https://github.com/seraph-quest/seraph/commit/abc1234",
+                "occurred_at": "2026-06-20T15:00:00+00:00",
+                "same_title_count": 1,
+            }
+        ],
+        "items_total": 1,
+    }
+    llm_body = (
+        "## Goals vs day\nShipped the core loop [G1].\n\n"
+        "<goal_evidence>\n"
+        "A1: G1, SCREEN\n"
+        "</goal_evidence>"
+    )
+    fake_profile = MagicMock(model="qwen4-35b-a3b")
+
+    with (
+        patch.object(settings, "user_timezone", "UTC"),
+        patch("src.integrations.github_activity.github_activity_for_report", new=AsyncMock(return_value=fake_github)),
+        patch("src.scheduler.jobs.end_of_day_goal_report.provider_profiles", return_value={"own_server.text": fake_profile}),
+        patch(
+            "src.scheduler.jobs.end_of_day_goal_report.completion_with_fallback",
+            new=AsyncMock(return_value=_llm_response(llm_body)),
+        ),
+    ):
+        assert _report_llm_label("own_server.text") == "own_server.text:qwen4-35b-a3b"
+        report = await build_end_of_day_goal_report(date(2026, 6, 20))
+
+    alignment = {row["goal_id"]: row for row in report["goal_alignment"]}
+    assert alignment["goal-align-1"]["status"] == "aligned"
+    assert alignment["goal-align-1"]["github_refs"] == ["G1"]
+    assert alignment["goal-align-1"]["screen_evidence"] is True
+    assert alignment["goal-done-2"]["status"] == "completed"
+    assert alignment["goal-done-2"]["completed"] is True

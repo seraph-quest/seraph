@@ -15,6 +15,7 @@ import pytest
 from src.runtime_plugins.browser_seam import UNAVAILABLE_CODE, browser_seam
 from src.runtime_plugins.capability_seams import SeamBlock
 from src.work_board.general_task import digest
+from tests.support.network import deny_sockets, fixture_dns  # noqa: F401 - fixtures
 from tests.general_task_method_lifecycle import native_admission_lifecycle  # noqa: F401 - fixture
 from tests.test_general_task_native_guard import running_task
 from tests.test_general_task_persistence import task_runtime  # noqa: F401 - fixture
@@ -57,7 +58,7 @@ async def _admitted_browse_step(task_runtime, request, monkeypatch, key):
 
 @pytest.mark.asyncio
 async def test_a_browse_step_is_held_untouched_at_its_claim_then_admitted_once_and_run_to_the_end(
-        task_runtime, monkeypatch, request, native_admission_lifecycle):
+        task_runtime, monkeypatch, request, native_admission_lifecycle, fixture_dns):
     from src.work_board.general_task_native import _execute_interpreter_child
     service, jobs, binding, principal, launched = await _admitted_browse_step(
         task_runtime, request, monkeypatch, "browse-seam")

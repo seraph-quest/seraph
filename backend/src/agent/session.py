@@ -152,6 +152,8 @@ class SessionManager:
 
     async def context_principal(self, session_id: str | None, *, trust_principal: TrustPrincipal | None = None) -> TrustPrincipal | None:
         """Current chat transcript authority, never recovered task read scope."""
+        from src.approval.runtime import get_current_operator
+        from src.auth.coach_phone import CoachPhoneOperator, require_current_coach_phone_owner
         from src.auth.service import AuthFailure, authenticate_session
         from src.security.trust_contract import AuthorityGrant, PrincipalType
 
@@ -162,7 +164,12 @@ class SessionManager:
             or AuthorityGrant.MODEL_INFERENCE not in principal.grants):
             return None
         try:
-            operator = await authenticate_session(principal.operator_session_id, touch=False)
+            runtime_op = get_current_operator()
+            if isinstance(runtime_op, CoachPhoneOperator) and runtime_op.principal.principal_id == principal.principal_id:
+                async with get_session() as db:
+                    operator = await require_current_coach_phone_owner(db, runtime_op)
+            else:
+                operator = await authenticate_session(principal.operator_session_id, touch=False)
             if operator.principal.principal_id != principal.principal_id:
                 return None
             conversation = await self.get(session_id, owner_principal_id=principal.principal_id)
@@ -360,6 +367,9 @@ class SessionManager:
             )
             for episode in episodes.scalars().all():
                 await db.delete(episode)
+            # Facts cited from these messages lose that evidence with them (#1313).
+            from src.memory.facts import remove_conversation_sources_in_session
+            await remove_conversation_sources_in_session(db, message_ids)
             # Delete associated messages first
             for msg in session_messages:
                 await db.delete(msg)
@@ -437,6 +447,8 @@ class SessionManager:
             )
             await db.delete(session)
         revoke_session_secret_refs(session_id)
+        from src.approval.grant_scopes import session_low_risk_grant_store
+        session_low_risk_grant_store.end_session(session_id)
         return True
 
     async def list_sessions(
@@ -1528,9 +1540,6 @@ class SessionManager:
                 temperature=0.3,
                 max_tokens=20,
                 runtime_path="session_title_generation",
-                # Active inference is OpenRouter-only; legacy local preference
-                # settings must not reintroduce a local model dependency.
-                local_runtime_only=False,
                 request_context=build_canonical_inference_context(
                     "session_title_generation",
                     payload=transport_messages,

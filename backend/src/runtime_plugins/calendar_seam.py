@@ -89,8 +89,8 @@ admitted contact clears it. It has no admitting commit (a bounded read with no
 job, approval or lease), so that check is its one check.
 
 Not gated: connection revocation and consent revocation (local data
-management). There are no calendar agent tools, so no tool list changes. The boot cutover never moves
-this domain (``cutover.OPERATOR_ONLY_DOMAINS``).
+management). There are no calendar agent tools, so no tool list changes. The boot cutover moves
+this domain only on that boot's proof (``cutover.PROOF_GATED_DOMAINS``, #1211).
 
 Authority still comes only from ``seraph-trust``: consent, exact approvals, the
 durable job ledger (at-most-once intent and fencing) and the audit trail are

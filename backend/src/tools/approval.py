@@ -344,6 +344,7 @@ class AuthorityTool(Tool):
         # #1331: one admission scope per invocation; nothing resolved here outlives it.
         with admission_scope():
             assert_runtime_not_revoked()
+            _refuse_card_tool_not_allowed(self.wrapped_tool, self.name, is_mcp=self.is_mcp)
             session_id = get_current_session_id()
             principal = get_current_trust_principal()
             arguments = self._normalize_invocation(args, kwargs)
@@ -404,6 +405,44 @@ def _requires_authority_gate(tool: Tool, *, is_mcp: bool) -> bool:
     )
 
 
+def _card_server(tool: object, *, is_mcp: bool) -> str | None:
+    if not is_mcp:
+        return None
+    from src.tools.policy import get_tool_source_context
+    context = get_tool_source_context(tool)
+    server = context.get("server_name") if isinstance(context, dict) else None
+    return server if isinstance(server, str) and server else None
+
+
+def _card_always_asks(tool: object, tool_name: str, *, is_mcp: bool) -> bool:
+    """#1309 S6: every tool of an MCP server the Accounts card manages asks every time.
+
+    Read from the server's current config at call time. A server the card does
+    not manage keeps the approval mode's answer.
+    """
+    server = _card_server(tool, is_mcp=is_mcp)
+    if server is None:
+        return False
+    from src.tools.mcp_manager import mcp_manager
+    return mcp_manager.tool_always_asks(server, tool_name)
+
+
+def _refuse_card_tool_not_allowed(tool: object, tool_name: str, *, is_mcp: bool) -> None:
+    """#1309 S6: a card-managed server's tool runs only while it is on the allow list.
+
+    Checked on every invocation, so taking a tool off the card refuses the very
+    next call, even in a turn that already holds the tool. Nothing is asked,
+    approved or contacted.
+    """
+    server = _card_server(tool, is_mcp=is_mcp)
+    if server is None:
+        return
+    from src.tools.mcp_manager import MCPToolNotAllowed, mcp_manager
+    code = mcp_manager.card_tool_refusal(server, tool_name)
+    if code is not None:
+        raise MCPToolNotAllowed(code, server, tool_name)
+
+
 class ApprovalTool(Tool):
     """Tool wrapper that pauses high-risk actions pending approval."""
 
@@ -440,6 +479,7 @@ class ApprovalTool(Tool):
         # #1331: one admission scope per invocation; nothing resolved here outlives it.
         with admission_scope():
             assert_runtime_not_revoked()
+            _refuse_card_tool_not_allowed(self.wrapped_tool, self.name, is_mcp=self.is_mcp)
             approval_mode = get_current_approval_mode()
             session_id = get_current_session_id()
             arguments = self._normalize_invocation(args, kwargs)
@@ -452,7 +492,11 @@ class ApprovalTool(Tool):
             )
             assert_runtime_not_revoked()
 
-            approval_behavior = "always" if self.force_approval else get_tool_approval_behavior(self.name, is_mcp=self.is_mcp)
+            approval_behavior = (
+                "always"
+                if self.force_approval or _card_always_asks(self.wrapped_tool, self.name, is_mcp=self.is_mcp)
+                else get_tool_approval_behavior(self.name, is_mcp=self.is_mcp)
+            )
             # #1331: the capability admission of this call (the MCP seam for an MCP
             # tool, or the wrapped tool's own declared check).
             mcp_admission = _admission_for(self.wrapped_tool, arguments, is_mcp=self.is_mcp)

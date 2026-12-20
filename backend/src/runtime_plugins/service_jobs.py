@@ -17,7 +17,7 @@ from types import MappingProxyType
 from sqlalchemy import select
 from sqlalchemy.exc import OperationalError, TimeoutError as PoolTimeoutError
 
-from .dispatch import (CONTEXT_TAG, READ_JOB_KIND, TASK_JOB_KIND, WITNESS_PREFIX, NativeServiceBlocked,
+from .dispatch import (CONTEXT_TAG, MEMORY_MUTATION_METHODS, READ_JOB_KIND, TASK_JOB_KIND, WITNESS_PREFIX, NativeServiceBlocked,
                        NativeServiceDispatcher, OriginalServiceInvocation, _canonical, _checked_witness, _digest,
                        _ms, _stored_witness, _writer, cas_run, checkpoint_receipt, transient_storage_error)
 from .ownership import RuntimeCompositionBinding, bind_invocation
@@ -45,8 +45,8 @@ async def admit_service_job(*, operator, origin_method: str, native_branch: str,
                             deadline_at: datetime | None = None,
                             admission_authority_check=None) -> tuple[dict, bool]:
     """Admit one Cordis-bound job; returns (job, replayed)."""
-    from src.auth.ownership import _current_root
-    from src.auth.service import authenticate_principal
+    from src.auth.coach_phone import CoachPhoneOperator, coach_phone_authority
+    from src.auth.ownership import _current_root, reauthenticate_operator
     from src.db.engine import get_session
     from src.db.models import WorkflowRunState
     from src.workflows.job_runtime import DurableJobIdempotencyConflict, DurableJobIdentity, DurableJobSpec
@@ -72,9 +72,9 @@ async def admit_service_job(*, operator, origin_method: str, native_branch: str,
         if candidate["method"] != origin_method:
             raise NativeServiceBlocked("native_governed_candidate_changed")
         job_kind = GOVERNED_JOB_KIND
-    elif native_branch == "agent_loop":
+    elif native_branch in {"agent_loop", "coach_turn"}:
         from .agent_turns import STEP_JOB_KIND, validate_step_candidate
-        candidate = validate_step_candidate(candidate)
+        candidate = validate_step_candidate(candidate, coach=native_branch == "coach_turn")
         if candidate["method"] != origin_method:
             raise NativeServiceBlocked("native_turn_candidate_changed")
         job_kind = STEP_JOB_KIND
@@ -85,13 +85,25 @@ async def admit_service_job(*, operator, origin_method: str, native_branch: str,
         if candidate["method"] != origin_method:
             raise NativeServiceBlocked("native_turn_candidate_changed")
         job_kind = DELEGATION_STEP_JOB_KIND
+    elif native_branch == "base" and origin_method in MEMORY_MUTATION_METHODS:
+        # #1064: the operator gate runs here, inside admission, and the branch
+        # installs its own current-row recheck in admit_job's insert writer.
+        from .memory_mutations import MEMORY_JOB_KIND, memory_admission
+        if (admission_authority_check is not None or extra_authority or goal_id is not None
+                or goal_revision is not None or deadline_at is not None):
+            raise NativeServiceBlocked("native_memory_admission_invalid")
+        candidate, admission_authority_check = memory_admission(operator, origin_method, candidate)
+        job_kind = MEMORY_JOB_KIND
     else:
         raise NativeServiceBlocked("native_branch_unsupported")
+    if isinstance(operator, CoachPhoneOperator) and native_branch not in {"coach_turn", "agent_loop", "delegation"}:
+        # A paired phone (#1478, #1624) admits only its Coach or interactive chat/delegation steps.
+        raise NativeServiceBlocked("coach_phone_scope_forbidden")
     job_id = "cordis-svc:" + _digest({"root": operator.session_id, "kind": job_kind, "key": idempotency_key})
     for attempt in range(2):
         async with get_session() as db:
             await _current_root(db, operator)
-            current = await authenticate_principal(operator.principal.principal_id, db=db)
+            current = await reauthenticate_operator(db, operator)
             if current.session_id != operator.session_id or _grants(current.principal) != _grants(operator.principal):
                 raise NativeServiceBlocked("native_original_policy_changed")
             binding = await bind_invocation(db, method=origin_method, native_branch=native_branch,
@@ -105,7 +117,9 @@ async def admit_service_job(*, operator, origin_method: str, native_branch: str,
                 # An exact retry carries the original cutoff; it never renews it.
                 deadline = prior.deadline_at.replace(tzinfo=prior.deadline_at.tzinfo or timezone.utc)
         authority = {"principal": operator.principal.principal_id, "owner_kind": "user",
-                     "session_id": operator.session_id, "grants": _grants(current.principal)}
+                     "session_id": operator.session_id, "grants": _grants(current.principal),
+                     # A Coach phone's pairing proof (#1478), rechecked in place of its login at every step.
+                     **coach_phone_authority(operator)}
         if extra_authority:
             if native_branch != "governed" or set(extra_authority) != {"adapter_scope"}:
                 raise NativeServiceBlocked("native_authority_extension_invalid")
@@ -249,9 +263,9 @@ async def _block(jobs, scope, reason: str) -> None:
 
 async def execute_native_read(*, operator, candidate: dict, idempotency_key: str, host=None, jobs=None) -> dict:
     """Temporary-state read -> job -> artifact -> readback, with explicit no_learning."""
-    from .bridge import HostBlocked, cordis_host
+    from .bridge import HostBlocked, cordis_host, select_composition_host
     from .service_artifacts import assert_artifact_completion, assert_child_echo, next_wire_inputs
-    host = host or cordis_host
+    host = host or select_composition_host(override=cordis_host)
     jobs = _jobs(jobs)
     if not host.admitting or host.reviewed is None:
         raise NativeServiceBlocked("native_read_host_unavailable")

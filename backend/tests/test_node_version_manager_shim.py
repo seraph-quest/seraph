@@ -319,8 +319,10 @@ def test_the_native_host_names_a_refused_build_instead_of_the_missing_package(tm
               f"printf '%s\\n' {shlex.quote(status)}; return 1; }}\n")
     # The build step of `host build` alone (the rest needs uv, npm and a lock).
     script = (BACKEND.parent / "manage.sh").read_text()
-    build_step = script[script.index("    local build_output build_reason\n    mkdir -p"):
-                        script.index('    "$HOST_VENV_PYTHON" -B "$SCRIPT_DIR/backend/native_host.py" stamp-write')]
+    start = script.index("    local build_output build_reason\n    mkdir -p")
+    end = script.index('    "$HOST_VENV_PYTHON" -B "$SCRIPT_DIR/backend/native_host.py" stamp-write', start)
+    build_step = script[start:end]
+    assert build_step.strip()
     built = _manage(tmp_path, common + "node_args=()\nhost_build_step() {\n" + build_step + "}\nhost_build_step")
     assert receipt_file.read_text() == refusal + "\n", built.stderr
     assert f"the Cordis build was refused ({refusal})" in built.stderr and "host build' again" in built.stderr

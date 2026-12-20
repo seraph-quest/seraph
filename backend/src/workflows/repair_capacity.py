@@ -48,6 +48,11 @@ class RepoRepairCapacityLane:
         return self._descriptor is not None
 
     @property
+    def lock_identity(self) -> tuple[int, int] | None:
+        """``(st_dev, st_ino)`` of the lock file this lane holds, if acquired."""
+        return self._lock_identity
+
+    @property
     def quarantined(self) -> bool:
         return self._quarantine_job_id is not None
 

@@ -10,6 +10,7 @@
 import { createHash } from 'node:crypto';
 import { Context, Service, type Plugin } from 'cordis';
 import type { ResolvedPreset, SeraphAgentPresets } from '../../contracts/agent_presets.js';
+import type {} from '../../contracts/coach.js';
 import type { ScopedRequestClient } from '../../contracts/client.js';
 import type { Json } from '../../protocol.js';
 
@@ -25,9 +26,10 @@ const specialist = (name: string, temperature: string, max_steps: number, tools:
 const guardian = (preset_id: string, runtime_path: string, temperature: string, max_tokens: string, context_purpose = 'guardian_report') =>
   preset(preset_id, 'unattended', context_purpose, runtime_path, temperature, max_tokens, 1, 'none', ['job_prompt'], 'text');
 
-// The WorkBoard drafts keep today's route and parameters (D5: strategist_agent).
-const worker = (preset_id: string) =>
-  preset(preset_id, 'worker', 'worker_draft', 'strategist_agent', '0.2', '2048', 1, 'none', ['worker_prompt'], 'json_object');
+// The WorkBoard drafts keep today's parameters; since #1111 each runs on its own route
+// (external content as untrusted data), no longer on strategist_agent (D5).
+const worker = (preset_id: string, runtime_path: string) =>
+  preset(preset_id, 'worker', 'worker_draft', runtime_path, '0.2', '2048', 1, 'none', ['worker_prompt'], 'json_object');
 
 /** Mirror of backend/src/agent/presets.py; the two tables must be identical. */
 export const PRESETS: Readonly<Record<string, Preset>> = Object.freeze({
@@ -54,11 +56,11 @@ export const PRESETS: Readonly<Record<string, Preset>> = Object.freeze({
   'guardian.evening_review': guardian('guardian.evening_review', 'evening_review', '0.6', '512'),
   'guardian.activity_digest': guardian('guardian.activity_digest', 'activity_digest', '0.6', '768'),
   'guardian.weekly_activity_review': guardian('guardian.weekly_activity_review', 'weekly_activity_review', '0.6', '1024'),
-  'guardian.end_of_day_goal_report': guardian('guardian.end_of_day_goal_report', 'end_of_day_goal_report', '0.4', '900'),
+  'guardian.end_of_day_goal_report': guardian('guardian.end_of_day_goal_report', 'end_of_day_goal_report', '0.4', '2048'),
   'guardian.screenshot_observation_digest': guardian('guardian.screenshot_observation_digest', 'screenshot_observation_digest', '0.2', '800'),
   'guardian.memory_consolidation': guardian('guardian.memory_consolidation', 'session_consolidation', '0.3', '1024', 'memory'),
-  'worker.mail_reply_draft': worker('worker.mail_reply_draft'),
-  'worker.meeting_prep': worker('worker.meeting_prep'),
+  'worker.mail_reply_draft': worker('worker.mail_reply_draft', 'mail_reply_draft'),
+  'worker.meeting_prep': worker('worker.meeting_prep', 'meeting_prep'),
 });
 
 /** Python's ``json.dumps(sort_keys=True, separators=(",", ":"), ensure_ascii=False)``; kept local so the
@@ -73,7 +75,8 @@ export function presetDigest(value: Preset): string { return createHash('sha256'
 export class SeraphAgentPresetsService extends Service implements SeraphAgentPresets {
   constructor(ctx: Context) { super(ctx, 'seraphAgentPresets'); }
   resolve(preset_id: string): ResolvedPreset | undefined {
-    if (typeof preset_id !== 'string' || !Object.hasOwn(PRESETS, preset_id)) return undefined;
+    if (typeof preset_id !== 'string') return undefined;
+    if (!Object.hasOwn(PRESETS, preset_id)) return this.ctx.get('seraphCoach')?.resolvePreset(preset_id);
     const value = PRESETS[preset_id]!;
     return { preset: value, digest: presetDigest(value) };
   }

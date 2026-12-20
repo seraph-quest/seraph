@@ -1,0 +1,41 @@
+# Canonical Hermes-simple MCP & Skills plugin configuration for Seraph
+# Place active config at `<workspace_dir>/seraph.plugins.yaml` (or set SERAPH_PLUGINS_CONFIG).
+# Secrets must use `${vault:<key>}` or `${ENV_VAR}` references — never plain inline tokens.
+
+version: 1
+
+mcp_servers:
+  github:
+    enabled: false
+    transport: streamable-http
+    location: core
+    description: GitHub official remote MCP
+    url: https://api.githubcopilot.com/mcp/
+    headers:
+      Authorization: "Bearer ${vault:mcp.github.token}"
+
+  http_request:
+    enabled: false
+    transport: streamable-http
+    location: core
+    description: Sandboxed HTTP fetch helper
+    url: https://example.com/mcp
+
+  things3:
+    enabled: false
+    transport: stdio
+    location: edge
+    description: Local macOS Things 3 MCP hosted by seraph-daemon mcp-bridge
+    command: uvx
+    args: ["--from", "things-mcp", "things-mcp"]
+    env:
+      THINGS_AUTH_TOKEN: "${vault:things.auth_token}"
+
+skills:
+  dirs:
+    - ./skills
+
+site_policy:
+  allowlist: []
+  blocklist: []
+  allow_loopback_edge: false

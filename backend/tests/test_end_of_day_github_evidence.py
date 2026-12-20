@@ -271,7 +271,11 @@ async def test_goal_mapping_is_validated_rolled_up_and_lists_goals_without_evide
     assert goals["A1"]["github"] == ["G1", "G2"] and goals["A1"]["rolled_up_from"] == ["A2"]
     assert goals["A3"]["github"] == [] and evidence["goals_without_evidence"] == ["A3"]
     assert evidence["github_without_goal"] == ["G3", "G4"]
-    assert report["goal_alignment"] == []
+    alignment_by_ref = {entry["ref"]: entry for entry in report["goal_alignment"]}
+    assert alignment_by_ref["A1"]["status"] == "aligned"
+    assert alignment_by_ref["A1"]["github_refs"] == ["G1", "G2"]
+    assert alignment_by_ref["A2"]["status"] == "aligned"
+    assert alignment_by_ref["A3"]["status"] == "no_evidence"
     body = report["body"]
     assert "<goal_evidence>" not in body and body.startswith("Summary:")
     assert "[G1]" in body and "[G7]" not in body and "[unverified reference]" in body
@@ -465,7 +469,6 @@ async def test_scheduled_run_collects_before_building(clock, decision, completio
 
     seed_activity(world)
     await enable(service)
-    monkeypatch.setattr(settings, "end_of_day_report_enabled", True)
     monkeypatch.setattr(settings, "report_archive_dir", str(tmp_path / "archive"))
     monkeypatch.setattr(github_activity, "collect_github_activity_for_report", collect)
     monkeypatch.setattr(report_module, "build_end_of_day_goal_report", build)

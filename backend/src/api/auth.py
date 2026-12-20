@@ -1,9 +1,7 @@
 from sqlalchemy.exc import SQLAlchemyError
 from fastapi import APIRouter, HTTPException, Request, Response
-from collections import OrderedDict
 from datetime import datetime, timezone
 import ipaddress
-import time
 from pydantic import BaseModel, ConfigDict, Field
 
 from config.settings import settings
@@ -11,22 +9,19 @@ from src.auth.service import (
     AUTH_MODE_LOCAL_NO_LOGIN,
     AuthFailure,
     auth_enabled,
+    consume_login_attempt,
     create_session,
     local_no_login_active,
+    reset_login_throttle_for_tests,
     revoke_session,
     verify_secret,
 )
 
 router = APIRouter()
 
-_LOGIN_ATTEMPTS: OrderedDict[str, list[float]] = OrderedDict()
-_LOGIN_WINDOW_SECONDS = 60.0
-_LOGIN_LIMIT = 5
-_LOGIN_BUCKET_LIMIT = 1024
-
-
 def _reset_login_throttle_for_tests() -> None:
-    _LOGIN_ATTEMPTS.clear()
+    """Test hook: the auth owner (#1587) holds the attempt window."""
+    reset_login_throttle_for_tests()
 
 
 def _trusted_proxy_ips() -> set[str]:
@@ -46,18 +41,9 @@ def _login_source(request: Request) -> str:
 
 
 def _consume_login_attempt(source: str) -> None:
-    now = time.monotonic()
-    attempts = [
-        value for value in _LOGIN_ATTEMPTS.pop(source, [])
-        if now - value < _LOGIN_WINDOW_SECONDS
-    ]
-    if len(attempts) >= _LOGIN_LIMIT:
-        _LOGIN_ATTEMPTS[source] = attempts
+    """The transport edge answers a full window with its own typed 429."""
+    if not consume_login_attempt(source):
         raise HTTPException(status_code=429, detail={"code": "login_rate_limited"})
-    attempts.append(now)
-    _LOGIN_ATTEMPTS[source] = attempts
-    while len(_LOGIN_ATTEMPTS) > _LOGIN_BUCKET_LIMIT:
-        _LOGIN_ATTEMPTS.popitem(last=False)
 
 
 def _require_configured() -> None:
@@ -101,11 +87,12 @@ def _set_continuity_cookie(response, token):
 
 def _remaining_cookie_age(absolute_expires_at: datetime) -> int:
     """Keep the browser cookie no longer-lived than server authority."""
+    from src.utils.clock import get_clock
 
     expiry = absolute_expires_at
     if expiry.tzinfo is None or expiry.utcoffset() is None:
         expiry = expiry.replace(tzinfo=timezone.utc)
-    remaining = (expiry.astimezone(timezone.utc) - datetime.now(timezone.utc)).total_seconds()
+    remaining = (expiry.astimezone(timezone.utc) - get_clock().now(timezone.utc)).total_seconds()
     return max(0, int(remaining))
 
 

@@ -2,7 +2,6 @@
 import json
 import asyncio
 import pytest
-from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
@@ -10,25 +9,54 @@ import httpx
 from fastapi import FastAPI
 from sqlalchemy import select, func
 
-from tests.test_inference_accounting import accounting_db, setup_configuration
+from tests.near_tee_support import NEAR_TEE_TEXT_PROFILE_ID, prepare_near_tee_vertical
+from tests.test_inference_accounting import accounting_db
+from tests.test_near_tee_text_slot import NearFixture
 from tests.test_research_native_vertical import real_auth, ResponseBytes
 from src.auth.middleware import OperatorAuthMiddleware
 from src.db.models import GuardianOpportunity, GuardianIntervention, InferenceCostReservation, NativeNotificationOutbox
 from src.guardian.opportunity_runtime import execute_assessment, admit_assessment, assessment_context, read_snapshot
 from src.workflows.job_runtime import durable_job_repository
 
-# ADR-035: pins the guardian opportunity vertical whose setup saves the historical OpenRouter route
-pytestmark = pytest.mark.openrouter_legacy
 
 
-class OpportunityHttpBoundary(httpx.AsyncBaseTransport):
+# The live text slot these journeys run on (#1484: the retired OpenRouter
+# route they used is gone). Capability checks and assessments reach the
+# intercepted NEAR TEE gateway only.
+OPPORTUNITY_PROFILE_ID = NEAR_TEE_TEXT_PROFILE_ID
+# NEAR bills 2 µUSD per intercepted completion (the retired usage cost).
+OPPORTUNITY_COST_NANO = 2_000
+
+
+class OpportunityHttpBoundary(NearFixture):
+    """The intercepted NEAR TEE gateway of the actual opportunity journeys.
+
+    Every chat completion (the capability checks and the assessment) is
+    recorded in ``calls`` and answered here, steered by ``controls``; catalog
+    and billing reads are the shared NEAR fixture's, and any other host,
+    OpenRouter included, fails the test. ``handle_async_request`` is the one
+    entry point, so subclasses and observers wrap it as before.
+    """
+
     def __init__(self, calls, controls):
+        super().__init__()
         self.calls = calls
         self.controls = controls
+        self.cost_nano = OPPORTUNITY_COST_NANO
+
+    def handler(self, request):
+        return self.handle_async_request(request)
+
+    def answered(self, request, content):
+        """The NEAR completion for ``content``; billed under its own identity."""
+        self.body_id = "intercepted-opportunity-" + str(len(self.calls))
+        self.answer = dict(role="assistant", content=content)
+        return NearFixture.handler(self, request)
 
     async def handle_async_request(self, request):
-        assert request.url.host == "openrouter.ai"
-        assert request.method == "POST" and request.url.path == "/api/v1/chat/completions"
+        if not (request.method == "POST" and request.url.raw_path.decode() == "/v1/chat/completions"):
+            return NearFixture.handler(self, request)
+        assert request.url.host == "cloud-api.near.ai"
         body = json.loads(request.content)
         self.calls.append(body)
         if len(body["messages"]) == 1:
@@ -59,11 +87,17 @@ class OpportunityHttpBoundary(httpx.AsyncBaseTransport):
             elif scenario == "secret_output":
                 model["summary"] = "Secret value is correcthorse956batterystaple."
             content = json.dumps(model)
-        payload = dict(id="intercepted-opportunity-"+str(len(self.calls)),
-            choices=[dict(message=dict(role="assistant", content=content))],
-            usage=dict(cost="0.000002", prompt_tokens=10, completion_tokens=10))
-        return httpx.Response(200, request=request, headers={"content-type": "application/json"},
-            stream=ResponseBytes(json.dumps(payload).encode()))
+        return self.answered(request, content)
+
+
+async def install_opportunity_near_route(monkeypatch, boundary):
+    """A ready NEAR TEE text slot behind ``boundary``; no inference yet.
+
+    The configuration, write-only key, catalog receipt and durable ledger of
+    ``prepare_near_tee_vertical``. ``boundary`` replaces ``httpx.AsyncClient``'s
+    default transport, so capture the real client before calling this.
+    """
+    return await prepare_near_tee_vertical(monkeypatch, near=boundary)
 
 
 @pytest.mark.parametrize("scenario", ["completed", "paused_resume", "silent", "citation_tampered", "invented_reference",
@@ -75,17 +109,11 @@ async def test_actual_http_goal_watch_native_cited_inbox(accounting_db, real_aut
     from src.api import auth, goals, model_fabric_settings
     from src.guardian import source_watch, inbox
     from src.db.models import Goal
-    from src.model_fabric.configuration import write_model_fabric_configuration
     from src.security.http_transport import fetch_pinned_https
     from src.security.trust_contract import ContentOrigin
     from src.model_fabric.gpu_admission import GpuPriority
     from src.model_fabric import remote_inference_admission
     root, _, factory = accounting_db
-    configured = setup_configuration()
-    write_model_fabric_configuration(replace(model_fabric_settings._setup_configuration(
-        replace(configured.openrouter_setup, timeout_seconds=30, capabilities=("text", "structured_output")),
-        profiles=(), policies=()), egress_revision=configured.egress_revision+1))
-    await durable_job_repository.ensure_inference_ledger()
     calls, source_calls = [], []
     controls = {"scenario": scenario}
     if scenario in {"completed", "paused_resume"}:
@@ -94,11 +122,8 @@ async def test_actual_http_goal_watch_native_cited_inbox(accounting_db, real_aut
         from config.settings import settings
         monkeypatch.setattr(settings, "operator_auth_idle_seconds", 3600)
     original_client = httpx.AsyncClient
-    def clients(**kwargs):
-        if kwargs.get("transport") is None:
-            kwargs["transport"] = OpportunityHttpBoundary(calls, controls)
-        return original_client(**kwargs)
-    monkeypatch.setattr(httpx, "AsyncClient", clients)
+    await install_opportunity_near_route(monkeypatch, OpportunityHttpBoundary(calls, controls))
+    await durable_job_repository.ensure_inference_ledger()
     versions = iter(("Stable public line\nPrevious public release\n",
         "Stable public line\nA relevant new public release\n",
         "Stable public line\nA newer relevant public release with material detail\n"))
@@ -130,7 +155,7 @@ async def test_actual_http_goal_watch_native_cited_inbox(accounting_db, real_aut
                 owner_principal_id=owner["principal_id"])
         for capability in ("text", "structured_output", "latency_ms", "health"):
             proof = await client.post("/api/settings/model-fabric/canary", json=dict(
-                profile_id="openrouter", capability=capability, timeout_seconds=30))
+                profile_id=OPPORTUNITY_PROFILE_ID, capability=capability, timeout_seconds=30))
             assert proof.status_code == 200, proof.text
             assert proof.json()["outcome"] == "passed", proof.json()
         current = datetime.now(timezone.utc)
@@ -212,7 +237,7 @@ async def test_actual_http_goal_watch_native_cited_inbox(accounting_db, real_aut
                 await release.wait()
             controls["hold_canary"] = hold_canary
             canary = asyncio.create_task(client.post("/api/settings/model-fabric/canary", json=dict(
-                profile_id="openrouter", capability="health", timeout_seconds=30)))
+                profile_id=OPPORTUNITY_PROFILE_ID, capability="health", timeout_seconds=30)))
             await asyncio.wait_for(entered.wait(), timeout=20)
             assert (await run_opportunity_tick())["started"] == 1
             active = _executions[row.id]

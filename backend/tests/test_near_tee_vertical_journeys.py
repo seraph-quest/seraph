@@ -26,6 +26,7 @@ from config.settings import settings
 from src.model_fabric import retirement
 from tests.near_tee_support import (
     NEAR_TEE_TEXT_MODEL,
+    assert_external_route_receipt,
     NEAR_TEE_VERTICAL_KEY,
     near_inference_requests,
     near_settled_rows,
@@ -236,7 +237,7 @@ async def _card_proposal_world(accounting_db, monkeypatch, *, key="card-near", *
     operator, owner = await operator_owner(monkeypatch)
     jobs = DurableJobRepository()
     near = await prepare_near_tee_vertical(monkeypatch, jobs=jobs, **near_options)
-    assert retirement.inactive_route_reason("strategist_agent") is None
+    assert retirement.inactive_route_reason("work_board_proposal") is None
     goal = _goal("goal-card-near", "Specify a card on NEAR TEE")
     goal.owner_principal_id, goal.owner_session_id = owner.principal_id, owner.session_id
     async with sessions() as db:
@@ -268,9 +269,10 @@ async def test_work_board_card_proposal_reaches_near_and_settles_from_near_billi
     assert "Seraph work-board proposal" in body["messages"][0]["content"]
     assert json.loads(body["messages"][1]["content"])["kind"] == "specify"
     snapshot = await jobs.inference_accounting_snapshot()
-    rows = near_settled_rows(snapshot, "strategist_agent")
+    rows = near_settled_rows(snapshot, "work_board_proposal")
     assert len(rows) == 1 and rows[0]["state"] == "settled" and rows[0]["profile_id"] == "near_tee.text"
     assert rows[0]["actual_cost_microusd"] == NEAR_COST_MICROUSD and snapshot["unpriced_requests"] == 0
+    await assert_external_route_receipt("work_board_proposal", "interactive")  # #1111
     async with sessions() as db:
         proposal = (await db.execute(select(WorkBoardProposal))).scalar_one()
         cards = list((await db.execute(select(WorkBoardTask))).scalars())
@@ -315,7 +317,7 @@ async def test_a_scheduled_proposal_accepted_through_specify_is_not_returned_to_
 
 def retirement_near_contract():
     from src.model_fabric.near_tee_vertical import near_tee_vertical_route
-    return near_tee_vertical_route("strategist_agent").profile_contract_hash
+    return near_tee_vertical_route("work_board_proposal").profile_contract_hash
 
 
 @pytest.mark.asyncio
@@ -329,7 +331,7 @@ async def test_work_board_card_proposal_near_echo_mismatch_blocks_with_settled_c
         operator=operator)
     assert result["status"] == "blocked" and result["blocked_reason"] == "near_tee_model_mismatch", result
     assert result["proposed_tasks"] == []
-    rows = near_settled_rows(await jobs.inference_accounting_snapshot(), "strategist_agent")
+    rows = near_settled_rows(await jobs.inference_accounting_snapshot(), "work_board_proposal")
     assert len(rows) == 1 and rows[0]["state"] == "settled"
     assert rows[0]["actual_cost_microusd"] == NEAR_COST_MICROUSD
 
@@ -409,9 +411,15 @@ async def test_guardian_assessment_reaches_near_and_settles_from_near_billing(is
     body = assert_near_contract(near_inference_requests(near))
     assert body["temperature"] == 0 and body["response_format"] == {"type": "json_object"}
     assert "seraph.opportunity.assessment.v1" in body["messages"][0]["content"]
-    rows = near_settled_rows(await jobs.inference_accounting_snapshot(), "strategist_agent")
+    rows = near_settled_rows(await jobs.inference_accounting_snapshot(), "guardian_opportunity_assessment")
     assert len(rows) == 1 and rows[0]["state"] == "settled" and rows[0]["profile_id"] == "near_tee.text"
     assert rows[0]["actual_cost_microusd"] == NEAR_COST_MICROUSD and rows[0]["job_id"] == final.job_id
+    receipt = await assert_external_route_receipt("guardian_opportunity_assessment", "background")  # #1111
+    assert receipt.content_origins == (
+        "canonical_memory",
+        "external_untrusted",
+        "seraph_control",
+    )  # Goal, public snapshot, and finalized transport payload (bind_final_inference_payload)
     job = await jobs.get_job(final.job_id)
     # The broker's admission receipt is adopted into the assessment job, then
     # the verified assessment write.
@@ -435,7 +443,7 @@ async def test_guardian_assessment_near_echo_mismatch_blocks_with_settled_cost(i
         final = await db.get(GuardianOpportunity, row.id)
     # Contact happened and its known NEAR cost settled: an honest block.
     assert (final.status, final.reason_code) == ("blocked", "near_tee_model_mismatch")
-    rows = near_settled_rows(await jobs.inference_accounting_snapshot(), "strategist_agent")
+    rows = near_settled_rows(await jobs.inference_accounting_snapshot(), "guardian_opportunity_assessment")
     assert len(rows) == 1 and rows[0]["state"] == "settled"
 
 
@@ -536,7 +544,7 @@ async def test_guardian_plan_generation_reaches_near_and_settles_from_near_billi
     assert proposal.status == "proposed" and proposal.provider_contact_state == "succeeded", (
         proposal.status, proposal.provider_contact_state, proposal.proposal_json)
     assert json.loads(proposal.proposal_json)["blueprint_id"] == "public-browser-check"
-    rows = [row for row in near_settled_rows(await jobs.inference_accounting_snapshot(), "strategist_agent")
+    rows = [row for row in near_settled_rows(await jobs.inference_accounting_snapshot(), "work_board_proposal")
         if row["job_id"] == proposal.admission_job_id]
     assert len(rows) == 1 and rows[0]["state"] == "settled"
     assert rows[0]["actual_cost_microusd"] == NEAR_COST_MICROUSD
@@ -606,10 +614,16 @@ class ResearchNearFixture:
 
 
 def install_research_source(monkeypatch):
-    """The named public source resolves to its fixed pin (no live DNS)."""
+    """The named public source resolves to its fixed pin (no live DNS).
+
+    Both lookups are answered: the pinned transport's resolver and the site
+    policy's ``resolve_dns`` preflight (#1496).
+    """
     from src.browser import pinned_transport
+    from tests.support.network import answer_dns
     from tests.test_research_native_vertical import SOURCE_HOST, SOURCE_PIN
     monkeypatch.setattr(settings, "browser_site_allowlist", SOURCE_HOST)
+    answer_dns(monkeypatch, {SOURCE_HOST: SOURCE_PIN})
 
     def named_source_dns(host, port):
         assert host == SOURCE_HOST and port == 443
@@ -729,9 +743,10 @@ async def test_mail_reply_reaches_near_and_settles_from_near_billing(accounting_
     body = assert_near_contract(near_inference_requests(near))
     assert body["response_format"] == {"type": "json_object"}
     assert "Draft a safe email reply" in body["messages"][0]["content"]
-    rows = near_settled_rows(await jobs.inference_accounting_snapshot(), "strategist_agent")
+    rows = near_settled_rows(await jobs.inference_accounting_snapshot(), "mail_reply_draft")
     assert len(rows) == 1 and rows[0]["state"] == "settled" and rows[0]["profile_id"] == "near_tee.text"
     assert rows[0]["actual_cost_microusd"] == NEAR_COST_MICROUSD
+    await assert_external_route_receipt("mail_reply_draft", "interactive")  # #1111
     job = await jobs.get_job(rows[0]["job_id"])
     assert job["job_kind"] == "mail_reply_draft" and job["status"] == "succeeded"
 
@@ -747,7 +762,7 @@ async def test_mail_reply_truncated_near_answer_is_named_and_settled(accounting_
     near.answer = {"role": "assistant", "content": '{"subject": "Re: Archi'}
     receipt = await dispatcher.run_pass()
     task = await _task(sessions, task_id)
-    rows = near_settled_rows(await jobs.inference_accounting_snapshot(), "strategist_agent")
+    rows = near_settled_rows(await jobs.inference_accounting_snapshot(), "mail_reply_draft")
     assert len(rows) == 1 and rows[0]["state"] == "settled", rows
     assert task.status is WorkBoardStatus.blocked and task.block_reason == "near_tee_output_truncated"
 
@@ -764,7 +779,7 @@ async def test_mail_reply_missing_near_billing_is_unpriced_and_adopted(accountin
     task = await _task(sessions, task_id)
     assert receipt["completed"] == 1 and task.status is WorkBoardStatus.done, (receipt, task.block_reason)
     await assert_unpriced_answer_frees_lane(await jobs.inference_accounting_snapshot(), isolated_broker,
-        "strategist_agent")
+        "mail_reply_draft")
 
 
 @pytest.mark.asyncio
@@ -810,7 +825,7 @@ async def test_mail_reply_near_reservation_resumes_after_crash_before_contact(ac
     task = await _task(sessions, task_id)
     assert task.status is WorkBoardStatus.done, (task.status, task.block_reason)
     assert len(near_inference_requests(near)) == 2  # one NEAR call + its billing readback
-    rows = near_settled_rows(await DurableJobRepository().inference_accounting_snapshot(), "strategist_agent")
+    rows = near_settled_rows(await DurableJobRepository().inference_accounting_snapshot(), "mail_reply_draft")
     assert len(rows) == 1 and rows[0]["state"] == "settled"
     assert (rows[0]["operation_id"], rows[0]["sequence"]) == (before[0]["operation_id"], before[0]["sequence"])
 
@@ -917,7 +932,7 @@ def assert_calendar_on_near(near, calendar_reads, snapshot, *, event_reads=2):
     assert len([read for read in calendar_reads if read[0] == "GET"]) == event_reads
     body = assert_near_contract(near_inference_requests(near))
     assert body["response_format"] == {"type": "json_object"} and body["max_tokens"] == 1024
-    rows = near_settled_rows(snapshot, "strategist_agent")
+    rows = near_settled_rows(snapshot, "meeting_prep")
     assert len(rows) == 1 and rows[0]["state"] == "settled" and rows[0]["profile_id"] == "near_tee.text"
     assert rows[0]["actual_cost_microusd"] == NEAR_COST_MICROUSD
     return rows[0]
@@ -932,6 +947,7 @@ async def test_calendar_meeting_prep_reaches_near_and_settles_from_near_billing(
     task = await _task(sessions, task_id)
     assert result["completed"] is True and task.status is WorkBoardStatus.done, (result, task.block_reason)
     row = assert_calendar_on_near(near, calendar_reads, await jobs.inference_accounting_snapshot())
+    await assert_external_route_receipt("meeting_prep", "interactive")  # #1111
     job = await jobs.get_job(row["job_id"])
     assert job["job_kind"] == "calendar_meeting_prep" and job["status"] == "succeeded"
 
@@ -1183,7 +1199,7 @@ async def test_calendar_meeting_prep_missing_near_billing_is_unpriced_and_adopte
     task = await _task(sessions, task_id)
     assert result["completed"] is True and task.status is WorkBoardStatus.done, (result, task.block_reason)
     await assert_unpriced_answer_frees_lane(await jobs.inference_accounting_snapshot(), isolated_broker,
-        "strategist_agent")
+        "meeting_prep")
 
 
 @pytest.mark.asyncio
@@ -1241,8 +1257,13 @@ def test_every_route_block_reason_has_work_board_text():
     panel = (Path(__file__).resolve().parents[2] / "frontend" / "src" / "components" / "cockpit"
         / "WorkBoardPanel.tsx").read_text()
     block = panel[panel.index("const BLOCK_REASON_TEXT"):panel.index("const blockReasonText")]
-    missing = sorted(code for code in retirement.ROUTE_BLOCK_REASONS if f"  {code}: \"{code} · " not in block)
+    # ADR-040: the own-server codes carry their plain host-naming label from
+    # the backend (``own_server_reason_label``); their cockpit text lands with
+    # the Settings → Model frontend (ADR-040 PR 3).
+    missing = sorted(code for code in retirement.ROUTE_BLOCK_REASONS - retirement.OWN_SERVER_SLOT_BLOCK_REASONS
+        if f"  {code}: \"{code} · " not in block)
     assert missing == []
+    assert sorted(retirement.OWN_SERVER_SLOT_BLOCK_REASONS - set(retirement.OWN_SERVER_SLOT_LABELS)) == []
 
 
 # ── Communication preparation (Mail source inside a general task) ─
@@ -1346,7 +1367,7 @@ async def test_communication_preparation_mail_source_reaches_near_and_settles(ac
         async with sessions() as db:
             plan = await read_plan(db, owner, task_id, service=service)
             paid = list((await db.execute(select(InferenceCostReservation).where(
-                InferenceCostReservation.runtime_path == "strategist_agent"))).scalars())
+                InferenceCostReservation.runtime_path == "mail_reply_draft"))).scalars())
     finally:
         service.stop()
         registry.stop()
@@ -1375,7 +1396,7 @@ async def test_work_board_card_proposal_missing_near_billing_is_unpriced_and_ado
     assert result["status"] == "proposed" and result["provider_contact_state"] == "succeeded", result
     assert result["proposed_tasks"][0]["title"] == "Specified operator task"
     await assert_unpriced_answer_frees_lane(await jobs.inference_accounting_snapshot(), isolated_broker,
-        "strategist_agent")
+        "work_board_proposal")
 
 
 @pytest.mark.asyncio
@@ -1396,7 +1417,7 @@ async def test_guardian_assessment_missing_near_billing_is_unpriced_and_adopted(
     assert final.status == "proposed", (final.status, final.reason_code)
     assert (await jobs.get_job(final.job_id))["status"] == "succeeded"
     await assert_unpriced_answer_frees_lane(await jobs.inference_accounting_snapshot(), isolated_broker,
-        "strategist_agent")
+        "guardian_opportunity_assessment")
 
 
 @pytest.mark.asyncio
@@ -1481,7 +1502,7 @@ async def test_research_near_body_mismatch_fails_closed_before_contact(accountin
 @pytest.mark.asyncio
 async def test_repository_repair_is_offered_on_near_with_near_consent(accounting_db, monkeypatch):
     """#1184: the repair iteration runs on the NEAR TEE text slot serving
-    strategist_agent, so the stock selector offers repository_work and the
+    repository_repair (#1111), so the stock selector offers repository_work and the
     code-egress consent names NEAR. Its full journey (exact consented NEAR
     body, settled from NEAR billing) is pinned in the repository suites
     (test_repo_work_task_publication and dependents); without a usable slot
@@ -1491,7 +1512,7 @@ async def test_repository_repair_is_offered_on_near_with_near_consent(accounting
     from src.workflows.repo_repair import repo_repair_effective_route
     near = await prepare_near_tee_vertical(monkeypatch)
     assert near_tee_vertical.repository_repair_route_block() is None
-    assert retirement.inactive_route_reason("strategist_agent") is None
+    assert retirement.inactive_route_reason("repository_repair") is None
     monkeypatch.setattr(settings, "repo_sandbox", settings.repo_sandbox.model_copy(update={"enabled": True}))
     with monkeypatch.context() as scoped:
         scoped.setattr("src.tools.policy.is_tool_allowed", lambda tool, mode: True)

@@ -1,6 +1,8 @@
 """Actual authenticated Board/native/SQLite/source/artifact vertical.
 
-OpenRouter HTTP and one named public-source DNS/HTTP boundary are intercepted.
+The NEAR TEE HTTP gateway and one named public-source DNS/HTTP boundary are
+intercepted (#1484: the retired OpenRouter vehicle is gone; NEAR is the live
+uncertain-on-error provider, settled from its own billing readback).
 Source reads retain the existing pinned transport and stream a finite labeled
 fixture, never the live upstream license. This is backend acceptance, not a
 managed UI or live-source semantic receipt.
@@ -8,7 +10,6 @@ managed UI or live-source semantic receipt.
 import json
 import ipaddress
 import socket
-from dataclasses import replace
 from datetime import datetime, timezone
 
 import httpx
@@ -17,7 +18,8 @@ from fastapi import FastAPI
 from sqlalchemy import select
 
 from config.settings import settings
-from tests.test_inference_accounting import accounting_db, setup_configuration
+from tests.support.network import answer_dns
+from tests.test_inference_accounting import accounting_db
 from src.auth.middleware import OperatorAuthMiddleware
 from src.db.models import Goal, WorkBoardAttempt, WorkBoardTask, WorkflowRunState
 from src.goals.contracts import GoalAdmissionBudget
@@ -26,8 +28,6 @@ from src.work_board.dispatcher import WorkBoardDispatcher
 from src.workflows.job_runtime import DurableJobRepository
 from tests.support.brokers import use_inference_broker
 
-# ADR-035: pins the native research vertical whose setup saves the historical OpenRouter route
-pytestmark = pytest.mark.openrouter_legacy
 
 
 @pytest.fixture
@@ -45,7 +45,6 @@ def real_auth(monkeypatch):
     # Isolate the named research fixture from a copied managed example.com
     # allowlist. Opportunity/browser fixtures explicitly override their host.
     monkeypatch.setattr(settings, "browser_site_allowlist", SOURCE_HOST)
-    monkeypatch.setattr(settings, "openrouter_api_key", "intercepted-provider-boundary-only")
     # Each accounting_db fixture is a distinct deployment/Root. Its real
     # process-local broker must also be distinct, as on an actual fresh
     # launcher. The canonical financial ledger/witness is never reset or
@@ -82,60 +81,89 @@ SOURCE_FIXTURE = b"\n".join([
 ]) + b"\n"
 
 
-class ProviderBoundary(httpx.AsyncBaseTransport):
-    def __init__(self, calls, controls):
-        self.calls = calls
-        self.controls = controls
+RESEARCH_NEAR_KEY = "private-intercepted-near-research-key"
 
-    async def handle_async_request(self, request):
-        if request.url.host == "openrouter.ai":
-            assert request.method == "POST" and request.url.path == "/api/v1/chat/completions"
-            body = json.loads(request.content)
-            self.calls.append(body)
-            if len(body["messages"]) == 1:
-                content = "CANARY_OK"
-            else:
-                if len(self.calls) == 4 and self.controls.get("after_first_contact"):
-                    await self.controls["after_first_contact"]()
-                supplied = json.loads(body["messages"][1]["content"])
-                source = supplied["untrusted_quoted_sources"][0]
-                content = json.dumps({"schema_version": 1, "perspective": supplied["perspective_instruction"],
-                    "claims": [{"text": "The selected public text establishes this attributed evidence.",
-                        "citations": [{key: source[key] for key in ("source_id", "first_line", "last_line", "span_sha256")}]}],
-                    "uncertainty": ["Mechanical citation validation does not establish semantic truth."],
-                    "contradictions": [], "no_learning": True})
-            usage = {"cost": "0.000150" if len(self.calls) == 4 and self.controls.get("overrun") else "0.000002",
-                "prompt_tokens": 10, "completion_tokens": 10}
-            if self.controls.get("unpriced") and len(body["messages"]) != 1:
-                del usage["cost"]  # answered, but the provider has not priced it (#1295)
-            payload = {"id": "intercepted-"+str(len(self.calls)),
-                "choices": [{"message": {"role": "assistant", "content": content}}], "usage": usage}
-            return httpx.Response(200, request=request, headers={"content-type": "application/json"},
-                stream=ResponseBytes(json.dumps(payload).encode()))
-        # Intercept the HTTP response after production DNS/IP policy and
-        # pinning have constructed its numeric URL, Host and TLS SNI.
-        assert request.method == "GET" and request.url.scheme == "https"
-        assert request.url.host == SOURCE_PIN and request.url.port in {None, 443}
-        assert request.url.path == SOURCE_PATH and not request.url.query
-        assert request.headers["host"] == SOURCE_HOST
-        assert request.extensions.get("sni_hostname") == SOURCE_HOST
-        self.controls.setdefault("named_source_http", []).append(str(request.url))
-        return httpx.Response(200, request=request, headers={"content-type": "text/plain;charset=utf-8"},
-            stream=ResponseBytes(SOURCE_FIXTURE))
 
-    async def aclose(self):
-        pass
+def research_provider_boundary(calls, controls):
+    """The intercepted NEAR TEE gateway plus the one named public source.
+
+    Every NEAR chat completion body is appended to ``calls`` (three canaries,
+    then one per research child). A research answer cites its quoted source
+    exactly. NEAR bills 2 µUSD per request, 150 µUSD for the first research
+    request under ``overrun``; under ``unpriced`` a research request has no
+    NEAR billing record (#1295). Every other host fails the test.
+    """
+    from tests.test_near_tee_text_slot import NearFixture
+
+    class _Boundary(NearFixture):
+        async def handler(self, request):
+            if request.url.host == "cloud-api.near.ai" and request.url.raw_path.decode() == "/v1/chat/completions":
+                assert request.method == "POST"
+                body = json.loads(request.content)
+                calls.append(body)
+                research = len(body["messages"]) != 1
+                if research:
+                    if len(calls) == 4 and controls.get("after_first_contact"):
+                        await controls["after_first_contact"]()
+                    supplied = json.loads(body["messages"][1]["content"])
+                    source = supplied["untrusted_quoted_sources"][0]
+                    content = json.dumps({"schema_version": 1, "perspective": supplied["perspective_instruction"],
+                        "claims": [{"text": "The selected public text establishes this attributed evidence.",
+                            "citations": [{key: source[key] for key in ("source_id", "first_line", "last_line", "span_sha256")}]}],
+                        "uncertainty": ["Mechanical citation validation does not establish semantic truth."],
+                        "contradictions": [], "no_learning": True})
+                    self.answer = {"role": "assistant", "content": content}
+                else:
+                    self.answer = {"role": "assistant", "content": "CANARY_OK"}
+                self.body_id = "chatcmpl-intercepted-" + str(len(calls))
+                self.cost_nano = 150_000 if len(calls) == 4 and controls.get("overrun") else 2_000
+                # Answered, but NEAR has not priced it (#1295).
+                self.billing_missing = bool(controls.get("unpriced") and research)
+                return super().handler(request)
+            if request.url.host == "cloud-api.near.ai":
+                return super().handler(request)
+            # Intercept the HTTP response after production DNS/IP policy and
+            # pinning have constructed its numeric URL, Host and TLS SNI.
+            assert request.method == "GET" and request.url.scheme == "https"
+            assert request.url.host == SOURCE_PIN and request.url.port in {None, 443}
+            assert request.url.path == SOURCE_PATH and not request.url.query
+            assert request.headers["host"] == SOURCE_HOST
+            assert request.extensions.get("sni_hostname") == SOURCE_HOST
+            controls.setdefault("named_source_http", []).append(str(request.url))
+            return httpx.Response(200, request=request, headers={"content-type": "text/plain;charset=utf-8"},
+                stream=ResponseBytes(SOURCE_FIXTURE))
+    return _Boundary()
+
+
+async def configure_near_research_route():
+    """A consented NEAR TEE text slot with its key and a real catalog-check
+    receipt; no capability proof. The vertical proves the slot itself through
+    the authenticated canary endpoint."""
+    import hashlib
+    from src.model_fabric.configuration import read_model_fabric_configuration
+    from src.model_fabric.near_tee_catalog import read_catalog_receipts, run_catalog_check, write_catalog_receipts
+    from src.vault.repository import vault_repository
+    from tests.near_tee_support import write_near_tee_text_configuration
+    write_near_tee_text_configuration(credential_fingerprint=hashlib.sha256(RESEARCH_NEAR_KEY.encode()).hexdigest()[:12],
+        timeout_seconds=30.0)
+    await vault_repository.store("near_api_key", RESEARCH_NEAR_KEY)
+    receipts = await run_catalog_check(read_model_fabric_configuration())
+    assert receipts["text"]["outcome"] == "passed", receipts
+    stored = read_catalog_receipts()
+    stored.update(receipts)
+    write_catalog_receipts(stored)
 
 
 @pytest.mark.asyncio
 async def test_authenticated_parent_two_children_real_public_source_and_dossier(accounting_db, real_auth, monkeypatch, *, scenario="completed"):
     from src.api import auth, work_board, model_fabric_settings, goals
-    from src.model_fabric.configuration import write_model_fabric_configuration
     from src.browser import pinned_transport
     def named_source_dns(host, port):
         assert host == SOURCE_HOST and port == 443
         return [SOURCE_PIN]
     monkeypatch.setattr(pinned_transport, "_blocking_default_resolver", named_source_dns)
+    # The site policy's resolve_dns preflight looks the source up too (#1496).
+    answer_dns(monkeypatch, {SOURCE_HOST: SOURCE_PIN})
     original_connect = socket.socket.connect
     original_connect_ex = socket.socket.connect_ex
     def local_connect(sock, address):
@@ -149,20 +177,14 @@ async def test_authenticated_parent_two_children_real_public_source_and_dossier(
         return original_connect_ex(sock, address)
     monkeypatch.setattr(socket.socket, "connect_ex", local_connect_ex)
     root, engine, factory = accounting_db
-    configured = setup_configuration()
-    write_model_fabric_configuration(replace(model_fabric_settings._setup_configuration(replace(configured.openrouter_setup, timeout_seconds=30),
-        profiles=(), policies=()), egress_revision=configured.egress_revision+1))
-    jobs = DurableJobRepository()
-    await jobs.ensure_inference_ledger()
     calls = []
     controls = {"overrun": scenario == "large_first_charge", "unpriced": scenario in {"restart_written_outputs_unpriced", "cancel_after_unpriced_child"}}
     written_outputs = {"restart_written_outputs", "restart_written_outputs_unpriced", "written_outputs_lapsed_leases"}
     original_client = httpx.AsyncClient
-    def clients(**kwargs):
-        if "transport" not in kwargs:
-            kwargs["transport"] = ProviderBoundary(calls, controls)
-        return original_client(**kwargs)
-    monkeypatch.setattr(httpx, "AsyncClient", clients)
+    research_provider_boundary(calls, controls).install(monkeypatch)
+    await configure_near_research_route()
+    jobs = DurableJobRepository()
+    await jobs.ensure_inference_ledger()
     app = FastAPI()
     app.add_middleware(OperatorAuthMiddleware)
     app.include_router(auth.router, prefix="/api/auth")
@@ -179,7 +201,7 @@ async def test_authenticated_parent_two_children_real_public_source_and_dossier(
         assert owner["principal_id"].startswith("operator:root:")
         for capability in ("text", "latency_ms", "health"):
             proof = await client.post("/api/settings/model-fabric/canary", json={
-                "profile_id": "openrouter", "capability": capability, "timeout_seconds": 30})
+                "profile_id": "near_tee.text", "capability": capability, "timeout_seconds": 30})
             assert proof.status_code == 200, proof.text
             assert proof.json()["outcome"] == "passed" and proof.json()["proof_persistence"] == "persisted", proof.json()
         async with factory.accounting_sessions() as db:
@@ -221,7 +243,7 @@ async def test_authenticated_parent_two_children_real_public_source_and_dossier(
                 (root/source["file_path"]).write_bytes(b"tampered source after first provider contact")
         controls["after_first_contact"] = change_current_authority
         if scenario == "cancel_policy_denial":
-            # The provider policy reads as changed exactly at the prefunded
+            # The NEAR TEE slot policy reads as changed exactly at the prefunded
             # sibling's contact recheck: it is durably denied and never
             # contacted (ADR-037 keeps consent/policy as the only contact denial).
             from src.model_fabric import effective_policy
@@ -231,9 +253,9 @@ async def test_authenticated_parent_two_children_real_public_source_and_dossier(
                 contacts.append(args)
                 if len(contacts) < 2:
                     return await original_contact(self, *args, **kwargs)
-                current = effective_policy.current_inference_policy
+                current = effective_policy.current_near_tee_policy
                 with monkeypatch.context() as changed:
-                    changed.setattr(effective_policy, "current_inference_policy",
+                    changed.setattr(effective_policy, "current_near_tee_policy",
                         lambda *a, **k: (current(*a, **k)[0], "f" * 64))
                     return await original_contact(self, *args, **kwargs)
             monkeypatch.setattr(DurableJobRepository, "contact_inference_provider", contact_after_policy_change)

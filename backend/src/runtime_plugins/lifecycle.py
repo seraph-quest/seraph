@@ -76,6 +76,7 @@ SCHEDULER_GATED_JOBS = frozenset({
     "end_of_day_goal_report", "weekly_activity_review", "screenshot_folder_ingest", "screenshot_folder_analysis",
     "screenshot_observation_digest", "inference_ledger_verification",
 })
+OPTIONAL_SCHEDULER_GATED_JOBS = frozenset({"coach_trash_retention", "coach_checkins"})
 USER_CRON_PREFIX = "user_cron:"
 # Original bounds (never new ones): an in-flight scheduler wrapper (at most one
 # per job, ``max_instances=1``) and a WorkBoard attempt (its runtime bound plus
@@ -108,7 +109,8 @@ def lifecycle_recovery(reason: str) -> str:
                 "./manage.sh local up); scheduled work resumes on the next tick once it reports ready. "
                 "Or roll the domain back to the legacy owner in Settings or with POST "
                 "/api/runtime/composition/domains/<domain>/owner {\"target\": \"legacy\"} (dispatch before "
-                "scheduler); the legacy owner runs the same Python scheduler and dispatcher.")
+                "scheduler); the legacy owner runs the same Python scheduler and dispatcher. That rollback exists "
+                "only until the legacy owner retirement (#1211); after it, start the runtime.")
     if reason.endswith("_drain_cleanup_unknown"):
         return ("Work cancelled past its drain bound has unproven cleanup; reconcile the unknown attempts on the "
                 "Work Board (their durable jobs keep their recovery text), then retry the transition.")
@@ -146,7 +148,7 @@ def job_domain(job_id: str) -> str | None:
         return None
     if job_id in DISPATCH_JOBS:
         return DISPATCH_DOMAIN
-    if job_id in SCHEDULER_GATED_JOBS or job_id.startswith(USER_CRON_PREFIX):
+    if job_id in SCHEDULER_GATED_JOBS or job_id in OPTIONAL_SCHEDULER_GATED_JOBS or job_id.startswith(USER_CRON_PREFIX):
         return SCHEDULER_DOMAIN
     raise LifecycleBlocked("lifecycle_job_unclassified", "Classify the scheduler job in runtime_plugins.lifecycle.")
 
@@ -653,7 +655,7 @@ class RuntimeLifecycle:
         if self.closing:
             raise LifecycleBlocked("dispatch_owner_not_active", lifecycle_recovery("lifecycle_shutdown"))
         if not self.managed:
-            return  # a process that never ran the lifespan (tests, host CLIs) has no lifecycle
+            return  # a process that never composed the application (tests, host CLIs) has no lifecycle
         if self.current(DISPATCH_DOMAIN) is None:
             raise LifecycleBlocked("dispatch_owner_not_active",
                                    (self._status.get(DISPATCH_DOMAIN) or {}).get("recovery")
@@ -674,7 +676,7 @@ class RuntimeLifecycle:
     # ------------------------------------------------------------ process lifecycle
 
     async def start(self, host, *, scheduler_enabled: bool) -> list[dict[str, Any]]:
-        """Called once by the lifespan after the host started and the boot cutover ran."""
+        """Called once by the application's composition after the host started and the boot cutover ran."""
         self.host = host
         self.closing = False
         self.managed = True

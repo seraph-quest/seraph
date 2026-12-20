@@ -21,9 +21,13 @@ from src.starter_packs.manager import starter_pack_manager
 from src.tools.mcp_manager import mcp_manager
 from src.workflows.manager import workflow_manager
 from src.security.trust_contract import PrincipalType
+from tests.support.network import deny_sockets, fixture_dns  # noqa: F401 - fixtures
 
-# Every test here reaches the database (#1222).
-pytestmark = pytest.mark.usefixtures("db")
+# Every test here reaches the database (#1222). Packaged MCP connectors are
+# checked by the endpoint site policy, which resolves their hosts; fixture_dns
+# answers with a public address (#1496). It is set up before db, so its
+# deny_sockets check of attempts runs after db teardown and covers it too.
+pytestmark = pytest.mark.usefixtures("fixture_dns", "db")
 
 
 def _extension_mutator_request(operator, path: str):
@@ -4434,7 +4438,7 @@ async def test_extension_connector_test_endpoint_uses_packaged_mcp_runtime(clien
         "src.api.extensions.log_integration_event",
         AsyncMock(),
     ), patch(
-        "src.api.extensions.MCPClient",
+        "src.api.extensions.ManagedMCPClient",
         return_value=mock_client,
     ) as client_factory, patch.object(
         mcp_manager,
@@ -4486,7 +4490,7 @@ async def test_extension_connector_test_endpoint_refuses_before_any_probe_while_
         "src.api.extensions.log_integration_event",
         AsyncMock(),
     ), patch(
-        "src.api.extensions.MCPClient",
+        "src.api.extensions.ManagedMCPClient",
     ) as client_factory, patch.object(
         mcp_manager,
         "connect",

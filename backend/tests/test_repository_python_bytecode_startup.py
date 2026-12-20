@@ -15,12 +15,6 @@ import sys
 import pytest
 
 
-_BASE = Path('/home/pawel/.local/share/uv/python/cpython-3.12.8-linux-x86_64-gnu')
-_PYTHON_SHA = '0dc3a692fa85fcdb7f1a5877d2adf179809ac417a07ffde2373c832863800a15'
-_LIBPYTHON_SHA = 'b8f547cdf6a3b892600cc9eb5151ff893ad4525ff5b0b3dc595533a624777048'
-_BASE_INPUTS_SHA = '234e022221460d42251a36dfa27a18c923f3220dd63176637b573eafb23cb2ea'
-
-
 def _sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -32,39 +26,59 @@ def _private_file(path, data, *, executable=False):
         stream.write(data)
 
 
+def _captured_runtime():
+    """The base interpreter the product selects and attests (``capture()``), never a host path."""
+    if sys.platform != 'linux':
+        pytest.skip('publication runtime capture proves the loaded libpython on Linux only')
+    from src.execution.repo_publication_runtime import BOUNDS, capture
+    return capture(), BOUNDS
+
+
 def _base_inputs():
-    assert sys.version_info[:3] == (3, 12, 8), 'requires reviewed cached CPython 3.12.8 route'
-    assert Path(sys.executable).resolve() == _BASE / 'bin/python3.12'
-    assert _sha(_BASE / 'bin/python3.12') == _PYTHON_SHA
-    assert _sha(_BASE / 'lib/libpython3.12.so.1.0') == _LIBPYTHON_SHA
-    paths = [_BASE / 'bin/python3.12', _BASE / 'lib/libpython3.12.so.1.0']
-    paths.extend(sorted(path for path in (_BASE / 'lib/python3.12').rglob('*')
-                        if path.is_file() and 'site-packages' not in path.relative_to(_BASE).parts
-                        and '__pycache__' not in path.relative_to(_BASE).parts
-                        and path.suffix not in {'.pyc', '.pyo'}))
-    assert len(paths) <= 1024
-    assert sum(path.stat().st_size for path in paths) <= 64 * 1024 * 1024
+    # The clone below lays out bin/, lib/<libpython> and lib/python3.12/ beneath a private base.
+    assert sys.version_info[:2] == (3, 12), 'requires the CPython 3.12 runtime layout this oracle clones'
+    captured, bounds = _captured_runtime()
+    proof = captured['proof']
+    base = Path(sys.base_prefix).resolve()
+    sources = {record['file']['path']: Path(record['source']) for record in captured['records']}
+    digests = {record['file']['path']: record['file']['sha256'] for record in captured['records']}
+    version = f'python{sys.version_info.major}.{sys.version_info.minor}'
+    executable = sources['bin/python']
+    library = sources['lib/' + proof['libpython_name']]
+    assert Path(sys.executable).resolve() == executable
+    assert executable.is_relative_to(base) and library.is_relative_to(base)
+    assert _sha(executable) == proof['interpreter_sha256']
+    assert _sha(library) == proof['libpython_sha256']
+    paths = [executable, library]
+    stdlib = sorted(sources[target] for target in sources if target.startswith('lib/' + version + '/'))
+    # A layout mismatch must not leave an empty stdlib that makes the digest check vacuous.
+    assert base / 'lib' / version / 'os.py' in stdlib
+    paths.extend(stdlib)
+    assert len(paths) <= bounds['max_files']
+    assert sum(path.stat().st_size for path in paths) <= bounds['max_bytes']
     for path in paths:
-        assert not path.is_symlink() and path.resolve().is_relative_to(_BASE)
-    inputs = {path.relative_to(_BASE).as_posix(): _sha(path) for path in paths}
-    assert hashlib.sha256(json.dumps(inputs, sort_keys=True,
-                                    separators=(',', ':')).encode()).hexdigest() == _BASE_INPUTS_SHA
-    return inputs
+        assert not path.is_symlink() and path.resolve().is_relative_to(base)
+    inputs = {path.relative_to(base).as_posix(): _sha(path) for path in paths}
+    targets = ['bin/python', 'lib/' + proof['libpython_name']]
+    targets.extend(sorted(target for target in sources if target.startswith('lib/' + version + '/')))
+    attested = {sources[target].relative_to(base).as_posix(): digests[target] for target in targets}
+    assert inputs == attested
+    return base, executable.relative_to(base).as_posix(), library.relative_to(base).as_posix(), inputs
 
 
-def _clone_runtime(directory, inputs):
+def _clone_runtime(directory, source_base, executable, inputs):
     base = directory / 'base'
     base.mkdir(mode=0o700)
     for relative, digest in inputs.items():
-        source = _BASE / relative
+        source = source_base / relative
         target = base / relative
         target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         raw = source.read_bytes()
         assert hashlib.sha256(raw).hexdigest() == digest
-        _private_file(target, raw, executable=relative == 'bin/python3.12')
+        _private_file(target, raw, executable=relative == executable)
     venv = directory / 'venv'
     (venv / 'bin').mkdir(parents=True, mode=0o700)
-    (venv / 'bin/python').symlink_to(base / 'bin/python3.12')
+    (venv / 'bin/python').symlink_to(base / executable)
     _private_file(venv / 'pyvenv.cfg',
                   ('home = ' + str(base / 'bin') + '\ninclude-system-site-packages = false\n').encode())
     site = venv / 'lib/python3.12/site-packages'
@@ -88,14 +102,12 @@ def _clone_runtime(directory, inputs):
 
 
 def test_bytecode_flag_precedes_pth_and_negative_control_is_private(tmp_path):
-    if not _BASE.exists():
-        pytest.skip('exact pinned CPython 3.12.8 runtime fixture unavailable; host canary not accepted')
-    inputs = _base_inputs()
+    source_base, executable, library, inputs = _base_inputs()
     before = dict(inputs)
     for flag, expected in ((True, True), (False, False)):
         directory = tmp_path / ('with-B' if flag else 'without-B')
         directory.mkdir(mode=0o700)
-        base, venv, site, script = _clone_runtime(directory, inputs)
+        base, venv, site, script = _clone_runtime(directory, source_base, executable, inputs)
         assert not list(directory.rglob('*.pyc'))
         argv = [str(venv / 'bin/python'), '-I']
         if flag:
@@ -110,7 +122,7 @@ def test_bytecode_flag_precedes_pth_and_negative_control_is_private(tmp_path):
         paths = actual.pop('paths')
         assert paths and all(Path(path).is_relative_to(base) or Path(path).is_relative_to(venv)
                              for path in paths)
-        assert actual.pop('libraries') == [str(base / 'lib/libpython3.12.so.1.0')]
+        assert actual.pop('libraries') == [str(base / library)]
         assert actual == {'prefix': str(venv), 'base_prefix': str(base),
                           'isolated': 1, 'no_site': 0,
                           'dont_write_bytecode': expected, 'value': 'actual source import'}
@@ -122,5 +134,5 @@ def test_bytecode_flag_precedes_pth_and_negative_control_is_private(tmp_path):
             assert list((site / '__pycache__').glob('startup_probe.*.pyc'))
             assert list((site / '__pycache__').glob('later_source.*.pyc'))
             assert all(path.resolve().is_relative_to(directory) for path in pycs)
-        assert {relative: _sha(_BASE / relative) for relative in inputs} == before
+        assert {relative: _sha(source_base / relative) for relative in inputs} == before
         assert {relative: _sha(base / relative) for relative in inputs} == before

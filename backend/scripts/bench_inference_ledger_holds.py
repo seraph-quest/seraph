@@ -82,13 +82,13 @@ from sqlalchemy import event, select, text  # noqa: E402
 
 from src.db.models import WorkflowRunState  # noqa: E402
 from src.utils.background import join_tracked_threads  # noqa: E402
+from src.model_fabric.accounting import bind_accounting_profile  # noqa: E402
 from src.workflows import inference_ledger  # noqa: E402
 from src.workflows.job_runtime import DurableJobRepository  # noqa: E402
 from tests.test_inference_accounting import accounting_db, request  # noqa: E402,F401
 from tests.test_inference_ledger_v2 import _ledger, _scoped, _seed_rows, _sql  # noqa: E402
 from tests.test_research_native_vertical import real_auth  # noqa: E402,F401
 
-pytestmark = pytest.mark.openrouter_legacy
 ROWS = int(os.environ.get("BENCH_ROWS", "0"))
 OWNERS = int(os.environ.get("BENCH_OWNERS", "20"))
 REPS = int(os.environ.get("BENCH_REPS", "1"))
@@ -231,6 +231,9 @@ async def lose(root, broker, factory, operation_id):
     """A contacted call whose worker crashed: one stale open record."""
     async def fail():
         raise RuntimeError("dropped")
+    # ADR-035 (#1484): the contacted record is on the NEAR TEE text slot; the
+    # retired OpenRouter vehicle is gone.
+    bind_accounting_profile(operation_id, "near_tee.text")
     with pytest.raises(RuntimeError, match="dropped"):
         await broker.execute(request(operation_id, owner=f"service:{operation_id}"), fail, uncertain_on_error=False)
     job_id = _sql(root, "SELECT job_id FROM inference_cost_reservations WHERE operation_id = ?", operation_id)[0][0]

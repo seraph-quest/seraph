@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDisplayName</key>
+  <string>Seraph</string>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Seraph uses the microphone for push-to-talk and Action Button voice turns.</string>
+  <key>NSSpeechRecognitionUsageDescription</key>
+  <string>Seraph uses on-device speech recognition when transcribing your voice turns.</string>
+  <key>NSCameraUsageDescription</key>
+  <string>Seraph uses the camera to scan your desktop pairing QR code.</string>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>Seraph connects over your Tailscale network to your own Seraph host.</string>
+  <key>UIBackgroundModes</key>
+  <array>
+    <string>audio</string>
+  </array>
+  <key>CFBundleURLTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleURLSchemes</key>
+      <array>
+        <string>seraph</string>
+      </array>
+    </dict>
+  </array>
+</dict>
+</plist>

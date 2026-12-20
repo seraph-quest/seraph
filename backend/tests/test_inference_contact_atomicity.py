@@ -5,15 +5,16 @@ import json
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from tests.test_inference_accounting import accounting_db, request, setup_configuration
+from tests.test_inference_accounting import accounting_db, request
+from tests.near_tee_support import capture_fixture_near_billing, write_near_tee_text_configuration
+from src.model_fabric import accounting
+from src.model_fabric.accounting import bind_accounting_profile
 from tests.support.sync import Signal, assert_blocked
 from src.model_fabric.remote_inference_admission import RemoteInferenceAdmissionBroker
 from src.workflows.inference_accounting import InferenceAccountingError, InferenceProviderContactDenied
 from src.workflows.job_runtime import DurableJobRepository
 from src.workspace.production import ProductionWorkspace, read_accounting_checkpoint
 
-# ADR-035: pins historical OpenRouter broker, ledger and settlement mechanics that still settle retained liabilities
-pytestmark = pytest.mark.openrouter_legacy
 
 
 def change_policy(configuration):
@@ -25,10 +26,11 @@ def change_policy(configuration):
 @pytest.mark.asyncio
 async def test_prefunded_contact_rechecks_actual_current_policy(accounting_db, monkeypatch):
     # #1284: the month (period) half is gone; a new month never denies contact.
-    configuration = setup_configuration()
+    configuration = write_near_tee_text_configuration()
     repository = DurableJobRepository()
     await repository.ensure_inference_ledger()
     broker = RemoteInferenceAdmissionBroker(durable_accounting=True)
+    bind_accounting_profile("current-authority", "near_tee.text")
     handle = await broker._prepare_accounting(request("current-authority"))
     change_policy(configuration)
     expected = "provider_policy_revision_changed"
@@ -55,11 +57,13 @@ async def test_prefunded_contact_rechecks_actual_current_policy(accounting_db, m
 async def test_settlement_writer_barrier_precedes_prefunded_sibling_contact(accounting_db, monkeypatch):
     # #1284: the large settled charge no longer denies the sibling; it still
     # contacts only after the settlement transaction commits.
-    setup_configuration()
+    write_near_tee_text_configuration()
     repository = DurableJobRepository()
     await repository.ensure_inference_ledger()
     broker = RemoteInferenceAdmissionBroker(durable_accounting=True)
+    bind_accounting_profile("writer-first", "near_tee.text")
     first = await broker._prepare_accounting(request("writer-first"))
+    bind_accounting_profile("writer-sibling", "near_tee.text")
     sibling = await broker._prepare_accounting(request("writer-sibling"))
     await broker._contact_accounting(first)
     entered, release = asyncio.Event(), asyncio.Event()
@@ -80,7 +84,14 @@ async def test_settlement_writer_barrier_precedes_prefunded_sibling_contact(acco
         if entered.is_set() and statement.strip().upper().startswith("BEGIN IMMEDIATE"):
             contact_requested_writer_lock.set()
     event.listen(accounting_db[1].sync_engine, "before_cursor_execute", observe)
-    settle = asyncio.create_task(broker._finish_accounting(first, payload={"usage":{"cost":"0.000150"}}))
+    # A NEAR TEE row settles from its own billing readback (#1484); the direct
+    # replay of the contacted handle sets the runtime/profile/billing context
+    # the broker would set around a provider callback.
+    runtime_token = accounting._current_runtime.set("chat_agent")
+    profile_token = accounting._current_profile.set("near_tee.text")
+    billing_token = accounting._near_billing.set({"operation_id": "writer-first"})
+    capture_fixture_near_billing("writer-first", 150)
+    settle = asyncio.create_task(broker._finish_accounting(first, payload=None))
     contact = None
     try:
         await asyncio.wait_for(entered.wait(), 3)
@@ -93,6 +104,9 @@ async def test_settlement_writer_barrier_precedes_prefunded_sibling_contact(acco
         await asyncio.wait_for(settle, 5)
         await asyncio.wait_for(contact, 5)
     finally:
+        accounting._near_billing.reset(billing_token)
+        accounting._current_profile.reset(profile_token)
+        accounting._current_runtime.reset(runtime_token)
         release.set()
         await asyncio.gather(settle, *([contact] if contact is not None else []), return_exceptions=True)
         event.remove(accounting_db[1].sync_engine, "before_cursor_execute", observe)
@@ -106,14 +120,25 @@ async def test_settlement_writer_barrier_precedes_prefunded_sibling_contact(acco
 @pytest.mark.asyncio
 async def test_denial_witness_commit_failure_cannot_issue_completion_authority(accounting_db, monkeypatch):
     root, engine, _factory = accounting_db
-    configuration = setup_configuration()
+    configuration = write_near_tee_text_configuration()
     repository = DurableJobRepository()
     await repository.ensure_inference_ledger()
     broker = RemoteInferenceAdmissionBroker(durable_accounting=True)
+    bind_accounting_profile("crash-first", "near_tee.text")
     first = await broker._prepare_accounting(request("crash-first"))
+    bind_accounting_profile("crash-sibling", "near_tee.text")
     sibling = await broker._prepare_accounting(request("crash-sibling"))
     await broker._contact_accounting(first)
-    await broker._finish_accounting(first, payload={"usage":{"cost":"0.000150"}})
+    runtime_token = accounting._current_runtime.set("chat_agent")
+    profile_token = accounting._current_profile.set("near_tee.text")
+    billing_token = accounting._near_billing.set({"operation_id": "crash-first"})
+    try:
+        capture_fixture_near_billing("crash-first", 150)
+        await broker._finish_accounting(first, payload=None)
+    finally:
+        accounting._near_billing.reset(billing_token)
+        accounting._current_profile.reset(profile_token)
+        accounting._current_runtime.reset(runtime_token)
     change_policy(configuration)
     original = AsyncSession.commit
     fail_once = True

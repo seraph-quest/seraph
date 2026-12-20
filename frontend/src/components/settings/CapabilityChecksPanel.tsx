@@ -88,7 +88,7 @@ export function CapabilityChecksPanel({ modelFabric, modelFabricStale, onRefresh
     }
   }
 
-  // Runs every capability the selected route needs, one billed canary at a
+  // Runs every capability the selected route needs, one canary at a
   // time on the shared single-flight lane, and stops at the first failure so
   // a broken route does not keep spending.
   async function proveRoute() {
@@ -125,7 +125,7 @@ export function CapabilityChecksPanel({ modelFabric, modelFabricStale, onRefresh
   return (
               <div className="border border-retro-text/10 px-2 py-2">
                 <div className="text-[9px] text-retro-text/50 mb-1">
-                  Manual exact-route canaries. Each canary is one real, billed OpenRouter call and runs only when you press a button; status refreshes never probe.
+                  Manual exact-route canaries. Each canary is one real call to the selected profile: NEAR bills it; a call to your own server costs whatever your server costs. It runs only when you press a button; status refreshes never probe.
                   Prove route runs every capability the selected route needs ({availableCanaryCapabilities.length} calls).
                 </div>
                 <div className="flex flex-wrap items-center gap-1">
@@ -190,7 +190,7 @@ export function CapabilityChecksPanel({ modelFabric, modelFabricStale, onRefresh
                 </div>
                 {proveProgress && (
                   <div role="status" className="mt-1 text-[9px] text-retro-text/60">
-                    Running billed canary {proveProgress.done + 1} of {proveProgress.total}: {proveProgress.current.replace(/_/g, " ")}
+                    Running canary {proveProgress.done + 1} of {proveProgress.total}: {proveProgress.current.replace(/_/g, " ")}
                   </div>
                 )}
                 {proveResults.length > 0 && (

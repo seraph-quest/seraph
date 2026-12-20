@@ -17,8 +17,6 @@ from tests.test_work_board_m6_provider_free_journey import _goal
 from tests.test_document_build_native_capacity import build_admission_lifecycle
 from tests.support.brokers import use_inference_broker
 
-# ADR-035: pins general-task planning/continuation/accounting mechanics whose model step runs over the intercepted historical OpenRouter route
-pytestmark = pytest.mark.openrouter_legacy
 
 
 @pytest.mark.asyncio
@@ -33,7 +31,10 @@ async def test_http_governed_intent_plan_accept_native_readback_and_restart(acco
     from src.work_board.dispatcher import WorkBoardDispatcher
     from src.model_fabric.remote_inference_admission import RemoteInferenceAdmissionBroker
 
-    jobs, owner = await prepare(accounting_db, monkeypatch)
+    # #1484: the planning reply comes from the operator's own server, not the
+    # retired OpenRouter route.
+    from tests.support.live_planning import prepare_own_server_planning
+    jobs, owner, server = await prepare_own_server_planning(accounting_db, monkeypatch)
     await build_admission_lifecycle.start()
     workspace, _engine, factory = accounting_db
     sessions = factory.accounting_sessions
@@ -61,30 +62,16 @@ async def test_http_governed_intent_plan_accept_native_readback_and_restart(acco
         request.state.operator = await authenticate_session(operator.session_id, touch=False)
         return await call_next(request)
     app.include_router(module.router, prefix="/api")
-    contacts = []
     plan = {"schema_version": 1, "revision": 1, "steps": [{"step_id": "read-notes",
         "tool_id": "read_file", "input": {"file_path": "notes.txt"}, "depends_on": [],
         "output_contract": read_descriptor.output_schema}]}
-    class Bytes(httpx.AsyncByteStream):
-        async def __aiter__(self):
-            yield json.dumps({"id": "gen-literal-journey", "usage": {"cost": "0"},
-                "choices": [{"message": {"role": "assistant", "content": json.dumps(plan)}}]}).encode()
-    class InferenceBoundary(httpx.AsyncBaseTransport):
-        async def handle_async_request(self, request):
-            assert str(request.url) == "https://openrouter.ai/api/v1/chat/completions"
-            assert request.method == "POST"
-            body = json.loads(request.content)
-            contacts.append(body)
-            assert source not in json.dumps(body)
-            public = json.loads(body["messages"][1]["content"])
-            assert "read_file" in [item["tool_id"] for item in public["registered_tools"]]
-            return httpx.Response(200, request=request, stream=Bytes())
-    original_client = httpx.AsyncClient
-    def intercepted_client(*args, **kwargs):
-        if "transport" not in kwargs:
-            kwargs["transport"] = InferenceBoundary()
-        return original_client(*args, **kwargs)
-    monkeypatch.setattr(httpx, "AsyncClient", intercepted_client)
+    server["content"] = json.dumps(plan)
+    contacts = server["contacts"]
+    async def inspect_contact(body):
+        assert source not in json.dumps(body)
+        public = json.loads(body["messages"][1]["content"])
+        assert "read_file" in [item["tool_id"] for item in public["registered_tools"]]
+    server["before_reply"] = inspect_contact
     body = {"goal_revision": 1, "idempotency_key": "ordinary-governed-journey",
         "input": {"goal_ref": goal.id, "intent": "Read notes.txt and return its content and SHA-256",
             "requested_output": read_descriptor.output_schema, "inference_egress_acknowledged": True}}

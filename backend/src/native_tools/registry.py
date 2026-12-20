@@ -160,6 +160,51 @@ TOOL_METADATA: dict[str, dict] = {
         "policy_modes": ["safe", "balanced", "full"],
         "execution_boundaries": ["guardian_state_read"],
     },
+    "coach_search_records": {
+        "description": "Search the user's saved Coach journal records",
+        "policy_modes": ["safe", "balanced", "full"],
+        "execution_boundaries": ["guardian_state_read"],
+    },
+    "coach_save_pain": {
+        "description": "Save a Coach pain reflection entry",
+        "policy_modes": ["safe", "balanced", "full"],
+        "execution_boundaries": ["guardian_state_write"],
+    },
+    "coach_save_issue": {
+        "description": "Log an open issue in the Coach Issue Log",
+        "policy_modes": ["safe", "balanced", "full"],
+        "execution_boundaries": ["guardian_state_write"],
+    },
+    "coach_save_principle": {
+        "description": "Draft an if-then principle in the Coach journal",
+        "policy_modes": ["safe", "balanced", "full"],
+        "execution_boundaries": ["guardian_state_write"],
+    },
+    "coach_save_decision": {
+        "description": "Draft a falsifiable decision with confidence % in the Coach journal",
+        "policy_modes": ["safe", "balanced", "full"],
+        "execution_boundaries": ["guardian_state_write"],
+    },
+    "coach_save_self_image": {
+        "description": "Draft a self-image statement in the Coach journal",
+        "policy_modes": ["safe", "balanced", "full"],
+        "execution_boundaries": ["guardian_state_write"],
+    },
+    "coach_save_win": {
+        "description": "Save a concrete win as Coach evidence",
+        "policy_modes": ["safe", "balanced", "full"],
+        "execution_boundaries": ["guardian_state_write"],
+    },
+    "coach_log_exercise": {
+        "description": "Log a daily Coach mental or reflection exercise",
+        "policy_modes": ["safe", "balanced", "full"],
+        "execution_boundaries": ["guardian_state_write"],
+    },
+    "coach_keep_draft": {
+        "description": "Confirm and keep a drafted Coach principle, decision, or self-image",
+        "policy_modes": ["safe", "balanced", "full"],
+        "execution_boundaries": ["guardian_state_write"],
+    },
     # Phase 2 tools
     "execute_code": {
         "description": "Execute bounded code in a sandboxed environment",
@@ -251,6 +296,16 @@ TOOL_METADATA: dict[str, dict] = {
         "policy_modes": ["safe", "balanced", "full"],
         "execution_boundaries": ["external_read"],
     },
+    "github_recent_activity": {
+        "description": "Read recent GitHub commits, pull requests, reviews, and issues from the operator's connected GitHub Activity source",
+        "policy_modes": ["safe", "balanced", "full"],
+        "execution_boundaries": ["external_read"],
+    },
+    "github_repo_summary": {
+        "description": "Summarize recently active GitHub repositories and activity counts for the connected operator",
+        "policy_modes": ["safe", "balanced", "full"],
+        "execution_boundaries": ["external_read"],
+    },
     "collect_source_evidence": {
         "description": "Collect normalized evidence through provider-neutral source contracts",
         "policy_modes": ["safe", "balanced", "full"],
@@ -277,7 +332,7 @@ TOOL_METADATA: dict[str, dict] = {
         "execution_boundaries": ["external_read"],
     },
     "propose_capability_evolution": {
-        "description": "Generate an eval-gated review candidate for a declarative skill, runbook, starter pack, or prompt pack",
+        "description": "Generate a review candidate for a declarative skill, runbook, starter pack, or prompt pack",
         "policy_modes": ["balanced", "full"],
         "execution_boundaries": ["workspace_write", "local_compute"],
     },
@@ -318,6 +373,9 @@ TOOL_METADATA: dict[str, dict] = {
         "description": "Store an encrypted secret in the vault",
         "policy_modes": ["balanced", "full"],
         "execution_boundaries": ["secret_management"],
+        # #1096: per-argument sensitivity. A sensitive argument's value is sealed at the
+        # agent loop's tool-call choke point and reaches only the tool itself.
+        "sensitive_arguments": ["value"],
     },
     "get_secret": {
         "description": "Legacy raw-secret retrieval stub; returns a scoped-ref migration denial",
@@ -338,6 +396,115 @@ TOOL_METADATA: dict[str, dict] = {
         "description": "Delete a secret from the vault",
         "policy_modes": ["full"],
         "execution_boundaries": ["secret_management"],
+    },
+    "tool_search": {
+        "description": "Search and activate deferred Seraph tools on demand",
+        "policy_modes": ["safe", "balanced", "full"],
+        "execution_boundaries": ["local_compute"],
+    },
+    "skill_read": {
+        "description": "Load full SKILL.md instructions for an active skill on demand",
+        "policy_modes": ["safe", "balanced", "full"],
+        "execution_boundaries": ["local_compute"],
+    },
+    # P2 personal ops and memory tools
+    "memory_search": {
+        "description": "Search canonical memory (facts, episodes, and approved memories) using hybrid FTS5 retrieval",
+        "policy_modes": ["safe", "balanced", "full"],
+        "execution_boundaries": ["memory_read"],
+    },
+    "memory_propose_fact": {
+        "description": "Propose a sourced entity fact for operator review without writing canonical memory silently",
+        "policy_modes": ["balanced", "full"],
+        "execution_boundaries": ["memory_proposal"],
+    },
+    "mail_list_connections": {
+        "description": "List the operator's Gmail connections, label counts, and active read-consent status without contacting Gmail",
+        "policy_modes": ["safe", "balanced", "full"],
+        "execution_boundaries": ["connector_state_read"],
+    },
+    "mail_list_messages": {
+        "description": "List metadata for locally bound Gmail messages under active read consent without contacting Gmail",
+        "policy_modes": ["safe", "balanced", "full"],
+        "execution_boundaries": ["connector_state_read"],
+    },
+    "calendar_list_connections": {
+        "description": "List the operator's Google Calendar connections and active read-consent status without contacting Google",
+        "policy_modes": ["safe", "balanced", "full"],
+        "execution_boundaries": ["connector_state_read"],
+    },
+    "calendar_list_events": {
+        "description": "List metadata for locally bound Google Calendar events under active read consent without contacting Google",
+        "policy_modes": ["safe", "balanced", "full"],
+        "execution_boundaries": ["connector_state_read"],
+    },
+    "forgejo_connection_status": {
+        "description": "Inspect the operator's Forgejo connection and consent status without contacting Forgejo",
+        "policy_modes": ["safe", "balanced", "full"],
+        "execution_boundaries": ["connector_state_read"],
+    },
+    "telegram_status": {
+        "description": "Inspect Telegram pairing, consent, transport mode, and recent outbox states",
+        "policy_modes": ["safe", "balanced", "full"],
+        "execution_boundaries": ["connector_state_read"],
+    },
+    "telegram_queue_message": {
+        "description": "Queue an outbound Telegram message for the paired operator chat (always requires approval)",
+        "policy_modes": ["full"],
+        "approval_behavior": "always",
+        "execution_boundaries": ["external_send_queue"],
+    },
+    # P3 routines, source watches, and governed schedules read tools
+    "routine_list": {
+        "description": "List the operator's Guardian routines and current lifecycle states (read-only)",
+        "policy_modes": ["safe", "balanced", "full"],
+        "execution_boundaries": ["routine_state_read"],
+    },
+    "source_watch_list": {
+        "description": "List the operator's Guardian source watches and latest run status (read-only)",
+        "policy_modes": ["safe", "balanced", "full"],
+        "execution_boundaries": ["routine_state_read"],
+    },
+    "governed_schedule_list": {
+        "description": "List the operator's governed schedule bindings and latest occurrence status (read-only)",
+        "policy_modes": ["safe", "balanced", "full"],
+        "execution_boundaries": ["schedule_state_read"],
+    },
+    # P4 screen artifact and document build read tools
+    "screen_artifact_list": {
+        "description": "List recent preserved screen capture artifacts without leaking host paths",
+        "policy_modes": ["safe", "balanced", "full"],
+        "execution_boundaries": ["local_state_read"],
+    },
+    "document_build_list": {
+        "description": "List the signed-in operator's private document build records and states",
+        "policy_modes": ["safe", "balanced", "full"],
+        "execution_boundaries": ["owner_private_read"],
+    },
+    # P6 multi-device mesh tool
+    "device_mesh_list": {
+        "description": "List paired devices, liveness status, platform, and advertised MCP servers (read-only)",
+        "policy_modes": ["safe", "balanced", "full"],
+        "execution_boundaries": ["local_compute"],
+    },
+    # Release 3 S2 governed write bus tools (#1683, ADR-044)
+    "draft_external_action": {
+        "description": "Create a local-only draft and exact ActionApprovalCard for an external write without provider contact",
+        "policy_modes": ["safe", "balanced", "full"],
+        "execution_boundaries": ["local_draft_only"],
+    },
+    "list_pending_action_cards": {
+        "description": "List pending or approved-unconsumed ActionApprovalCard records for the active operator session",
+        "policy_modes": ["safe", "balanced", "full"],
+        "execution_boundaries": ["approval_state_read"],
+    },
+    "execute_approved_action": {
+        "description": "Consume an exact operator-approved ActionApprovalCard once and execute with readback receipt",
+        "policy_modes": ["full"],
+        # Exact SHA-256 digest-bound approval is enforced fail-closed inside execute_approved_action
+        # via approval_repository.consume_exact_in_session (no second blind approval prompt).
+        "approval_behavior": "never",
+        "execution_boundaries": ["external_write", "exact_approval_consume"],
     },
 }
 

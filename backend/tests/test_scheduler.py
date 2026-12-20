@@ -6,8 +6,9 @@ import pytest_asyncio
 
 from src.models.schemas import WSResponse
 from src.scheduler.connection_manager import BroadcastResult, ConnectionManager
-from tests.support.composition import set_scheduler_default
-from tests.test_openrouter_setup_api import model_fabric_workspace  # noqa: F401
+from src.runtime_plugins.profiles import SCREENSHOT_FOLDER_INGEST_ROW, SCREENSHOT_OBSERVATION_DIGEST_ROW
+from tests.support.composition import set_row_default, set_scheduler_default
+from tests.model_fabric_support import model_fabric_workspace  # noqa: F401
 
 
 # ── ConnectionManager ──────────────────────────────────────
@@ -117,9 +118,10 @@ class TestSchedulerEngine:
             mock_settings.activity_digest_hour = 20
             mock_settings.weekly_review_hour = 18
             mock_settings.user_timezone = "UTC"
-            mock_settings.screenshot_folder_ingest_enabled = False
             mock_settings.screenshot_folder_analysis_interval_seconds = 1
-            mock_settings.screenshot_observation_digest_enabled = False
+            # The retired env flags (#1339, #1340) are not read: the rows keep these startup runs unarmed.
+            set_row_default(monkeypatch, SCREENSHOT_FOLDER_INGEST_ROW, False)
+            set_row_default(monkeypatch, SCREENSHOT_OBSERVATION_DIGEST_ROW, False)
 
             from src.scheduler.engine import init_scheduler, shutdown_scheduler
             scheduler = init_scheduler()
@@ -325,9 +327,10 @@ class TestSchedulerEngine:
             mock_settings.activity_digest_hour = 20
             mock_settings.weekly_review_hour = 18
             mock_settings.user_timezone = "UTC"
-            mock_settings.screenshot_folder_ingest_enabled = False
             mock_settings.screenshot_folder_analysis_interval_seconds = 1
-            mock_settings.screenshot_observation_digest_enabled = False
+            # The retired env flags (#1339, #1340) are not read: the rows keep these startup runs unarmed.
+            set_row_default(monkeypatch, SCREENSHOT_FOLDER_INGEST_ROW, False)
+            set_row_default(monkeypatch, SCREENSHOT_OBSERVATION_DIGEST_ROW, False)
 
             scheduler = init_scheduler()
             assert scheduler is not None

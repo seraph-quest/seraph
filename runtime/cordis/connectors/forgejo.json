@@ -1,0 +1,49 @@
+{
+  "schema": "seraph-connector-manifest.v1",
+  "connector_id": "forgejo",
+  "version": 1,
+  "display_name": "Forgejo",
+  "provider_kind": "native",
+  "auth_methods": [
+    {
+      "id": "session",
+      "kind": "password_session",
+      "scopes": [],
+      "revoke": {"supported": false}
+    }
+  ],
+  "egress": [],
+  "data_classes": ["issue_text"],
+  "capabilities": [
+    {
+      "id": "forgejo.issue.read",
+      "kind": "read",
+      "auth_method": "session",
+      "scopes": [],
+      "data_classes": ["issue_text"],
+      "grant_selectors": ["repository"]
+    },
+    {
+      "id": "forgejo.issue.title.write",
+      "kind": "write",
+      "auth_method": "session",
+      "scopes": [],
+      "data_classes": ["issue_text"],
+      "effect": "external_write",
+      "approval": "exact",
+      "at_most_once": true,
+      "readback": "forgejo.issue.observe",
+      "payload_fields": ["repository", "title"],
+      "target_fields": ["repository"]
+    },
+    {
+      "id": "forgejo.issue.observe",
+      "kind": "read",
+      "auth_method": "session",
+      "scopes": [],
+      "data_classes": ["issue_text"],
+      "grant_selectors": ["repository"],
+      "effect_readback": true
+    }
+  ]
+}

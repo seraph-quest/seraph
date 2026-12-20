@@ -11,8 +11,6 @@ from tests.test_inference_accounting import accounting_db
 from tests.general_task_method_lifecycle import native_admission_lifecycle
 from tests.test_document_build_native_capacity import build_admission_lifecycle
 
-# ADR-035: pins communication-preparation Work mechanics whose model step runs over the intercepted historical OpenRouter route
-pytestmark = pytest.mark.openrouter_legacy
 
 
 @pytest.mark.asyncio
@@ -121,11 +119,15 @@ async def test_actual_original_task_prepares_mail_owner(accounting_db, monkeypat
         return result
     monkeypatch.setattr(auth_service, "create_session", capture_session)
     await mail._seed(sessions, monkeypatch)
-    if include_calendar:
-        setup_type = mail.OpenRouterSetup
-        monkeypatch.setattr(mail, "OpenRouterSetup", lambda **values: setup_type(**{
-            **values, "spend_ceiling_microusd": 50_000, "request_cost_bound_microusd": 25_000}))
-    await mail._configure_model_route(sessions, monkeypatch, workspace)
+    # #1484: the source model steps run on the live NEAR TEE text slot
+    # (OpenRouter is retired). Its scripted gateway answers through
+    # ``inference_boundary`` below and bills 2 µUSD per completion.
+    from src.workflows.job_runtime import DurableJobRepository
+    from tests.near_tee_support import NEAR_TEE_VERTICAL_KEY, prepare_near_tee_vertical, scripted_near_gateway
+    async def answer(body):
+        return await inference_boundary(body)
+    await prepare_near_tee_vertical(monkeypatch, jobs=DurableJobRepository(),
+        near=scripted_near_gateway(answer, cost_nano=2_000))
     await build_admission_lifecycle.start()
     if include_calendar:
         from src.workflows.job_runtime import DurableJobRepository
@@ -158,13 +160,13 @@ async def test_actual_original_task_prepares_mail_owner(accounting_db, monkeypat
         return SimpleNamespace(status_code=200, headers={"content-type": "application/json"},
             content=json.dumps(value).encode())
     async def vault_get(key):
+        if key == "near_api_key":
+            return NEAR_TEE_VERTICAL_KEY  # the NEAR TEE slot's write-only key, read at each contact
         assert key in {"mail-reply-vertical-secret", "vault:communication-calendar"}
         return json.dumps({"client_id": "fixture-client", "refresh_token": "fixture-refresh"})
     calls = []
     # #1367: the mail seam closed before publication, or inside the source's admission guard.
     seam_mode = failure_mode if failure_mode in {"mail_seam_before", "mail_seam_inside"} else None
-    import asyncio
-    loop = asyncio.get_running_loop()
     async def revoke_during_original_call():
         from src.db.models import MailReadConsent
         async with sessions() as db:
@@ -173,25 +175,22 @@ async def test_actual_original_task_prepares_mail_owner(accounting_db, monkeypat
             consent.source_read_allowed = False
             consent.source_revision += 1
             consent.revision += 1
-    def inference_boundary(**kwargs):
-        calls.append(kwargs["body"])
+    async def inference_boundary(body):
+        calls.append(body)
         assert len(calls) <= (2 if include_calendar else 1)
         if len(calls) == 1 and failure_mode == "unknown":
             raise TimeoutError("scripted response lost after original provider callback")
         if len(calls) == 1 and failure_mode == "revoked_closed":
-            asyncio.run_coroutine_threadsafe(revoke_during_original_call(), loop).result(timeout=10)
+            await revoke_during_original_call()
         value = ({"subject": "Private reply", "body": "Review this exact reply", "caveats": []}
             if len(calls) == 1 and not seam_mode else meeting_output)
         if len(calls) == 1 and failure_mode in {"closed", "revoked_closed"}:
             value = {"subject": "", "body": "Invalid model reply", "caveats": []}
         if len(calls) == 2:
-            assert "Review this exact reply" not in json.dumps(kwargs["body"])
-        content = json.dumps(value)
-        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(role="assistant", content=content))]), {
-            "choices": [{"message": {"role": "assistant", "content": content}}], "usage": {"cost": "0.000002"}}
+            assert "Review this exact reply" not in json.dumps(body)
+        return json.dumps(value)
     monkeypatch.setattr("src.integrations.gmail_read.request_pinned_https", source_transport)
     monkeypatch.setattr("src.integrations.gmail_read.vault_repository.get", vault_get)
-    monkeypatch.setattr("src.llm_runtime._governed_openai_chat_completion", inference_boundary)
     registry = ToolRegistry()
     service = GeneralTaskService(registry)
     dispatcher = WorkBoardDispatcher(session_provider=sessions, general_tasks=service)

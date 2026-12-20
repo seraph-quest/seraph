@@ -12,12 +12,12 @@ from unittest.mock import AsyncMock, MagicMock
 
 from config.settings import settings
 from src.approval.runtime import reset_runtime_context, set_runtime_context
-from src.security.trust_contract import AuthorityGrant, PrincipalType, TrustPrincipal
+from src.model_fabric.configuration import WorkloadPolicy
+from src.security.trust_contract import AuthorityGrant, EgressClass, PrincipalType, TrustPrincipal
 from src.utils.clock import FakeClock, set_clock
 from tests.support.clock import install_clock
 
 
-@pytest.mark.openrouter_legacy  # ADR-035: screenshot analysis loop over the intercepted historical OpenRouter vision route
 @pytest.mark.asyncio
 async def test_screenshot_folder_analysis_digest_report_and_status_loop(
     async_db,
@@ -120,14 +120,29 @@ async def test_screenshot_folder_analysis_digest_report_and_status_loop(
     async def admitted_screen_llm_decision(runtime_path: str) -> ScreenDerivedLlmDecision:
         return ScreenDerivedLlmDecision(
             allowed=True,
-            reason="test_openrouter_profile_ready",
+            reason="test_near_tee_profile_ready",
             runtime_path=runtime_path,
-            runtime_profile="openrouter",
+            runtime_profile="near_tee.text",
         )
 
-    # The loop uses a deterministic analyzer stub.  Admit the governed route
-    # explicitly so the test does not depend on live OpenRouter credentials or
-    # a persisted proof bundle.
+    def near_tee_route_policy(runtime_path: str) -> WorkloadPolicy:
+        # OpenRouter is retired (#1484): the digest and report summaries run on
+        # the live NEAR TEE text route, so the canonical context binds to it.
+        return WorkloadPolicy(
+            runtime_path,
+            egress_class=EgressClass.CLOUD_ALLOWED_FULL,
+            cloud_egress_acknowledged=True,
+            allowed_provider_kinds=("near_tee",),
+            allowed_profile_ids=("near_tee.text",),
+        )
+
+    # The loop uses a deterministic analyzer stub and a stubbed completion.
+    # Admit the governed NEAR TEE route explicitly so the test does not depend
+    # on a NEAR credential or a persisted proof bundle.
+    monkeypatch.setattr(
+        "src.model_fabric.caller_context.effective_workload_policy",
+        near_tee_route_policy,
+    )
     monkeypatch.setattr(
         "src.observer.screenshot_folder_source.screenshot_semantic_analysis_enabled",
         lambda: True,
@@ -141,11 +156,10 @@ async def test_screenshot_folder_analysis_digest_report_and_status_loop(
         admitted_screen_llm_decision,
     )
     monkeypatch.setenv("SERAPH_SCREENSHOT_FOLDER", str(screenshot_root))
-    monkeypatch.setattr("src.api.settings.settings.screen_analysis_provider", "openrouter")
-    monkeypatch.setattr(
-        "src.api.settings.settings.screen_analysis_model",
-        "openrouter/google/gemini-2.5-flash",
-    )
+    monkeypatch.setattr("src.api.settings.settings.screen_analysis_provider", "near_tee")
+    monkeypatch.setattr("src.observer.screen_analysis_settings.settings.workspace_dir", str(tmp_path / "workspace"))
+    resp = await client.put("/api/settings/screen-analysis", json={"delete_after_analysis": False})
+    assert resp.status_code == 200 and resp.json()["delete_after_analysis"] is False
     async with async_db() as db:
         db.add(
             Goal(
@@ -245,6 +259,8 @@ async def test_screenshot_folder_analysis_digest_report_and_status_loop(
     assert completion.await_count == 2
     assert completion.await_args_list[0].kwargs["runtime_path"] == "screenshot_observation_digest"
     assert completion.await_args_list[1].kwargs["runtime_path"] == "end_of_day_goal_report"
+    for call in completion.await_args_list:
+        assert call.kwargs["request_context"].allowed_provider_kinds == ("near_tee",)
     report_prompt = completion.await_args_list[1].kwargs["messages"][0]["content"]
     assert digest_episode.content in report_prompt
     assert "screenshot intelligence loop" in report_prompt
@@ -253,3 +269,158 @@ async def test_screenshot_folder_analysis_digest_report_and_status_loop(
     assert status["screenshot_folder"]["analysis"]["analysis_failures"] == 0
     assert status["screenshot_folder"]["analysis"]["analysis_backlog"] == 0
     assert status["screenshot_folder"]["analysis"]["digest_count"] == 1
+    assert image.exists() and duplicate_image.exists()
+
+
+@pytest.mark.asyncio
+async def test_screenshot_folder_default_deletes_images_after_analysis_and_preserves_report(
+    async_db,
+    client,
+    tmp_path,
+    monkeypatch,
+):
+    from sqlmodel import select
+
+    from src.db.models import MemoryEpisode, ScreenObservation
+    from src.observer.screenshot_analysis_contract import parse_screenshot_analysis_output
+    from src.observer.screenshot_folder_source import (
+        analyze_pending_screenshot_folder_observations,
+        scan_screenshot_folder,
+    )
+    from src.scheduler.jobs.end_of_day_goal_report import build_end_of_day_goal_report
+    from src.scheduler.jobs.screenshot_observation_digest import build_screenshot_observation_digest
+    from src.scheduler.screen_llm_policy import ScreenDerivedLlmDecision
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    screenshot_root = tmp_path / "screenshots"
+    screenshot_root.mkdir()
+    image_bytes = b"fake png bytes for deletion loop"
+    image = screenshot_root / "seraph-delete.png"
+    duplicate = screenshot_root / "seraph-delete-dup.png"
+    image.write_bytes(image_bytes)
+    duplicate.write_bytes(image_bytes)
+    captured_at = datetime(2026, 6, 30, 10, 5, tzinfo=timezone.utc)
+    os.utime(image, (captured_at.timestamp(), captured_at.timestamp()))
+    os.utime(duplicate, (captured_at.timestamp(), captured_at.timestamp()))
+
+    analysis = parse_screenshot_analysis_output(
+        {
+            "schema_version": "seraph.screenshot_analysis.v1",
+            "prompt_version": "seraph.screenshot_analysis.prompt.v1",
+            "summary": "Analyzed screenshot before safe cleanup.",
+            "activity_type": "coding",
+            "project": "seraph",
+            "confidence": 0.9,
+        }
+    )
+
+    async def fake_analyze(_image_path, _artifacts):
+        return analysis
+
+    digest_response = MagicMock(
+        choices=[MagicMock(message=MagicMock(content="LLM digest from deleted-after-analysis screenshot."))]
+    )
+    report_response = MagicMock(
+        choices=[MagicMock(message=MagicMock(content="LLM report preserving analyzed screenshot evidence."))]
+    )
+    completion = AsyncMock(side_effect=[digest_response, report_response])
+
+    async def admitted_screen_llm_decision(runtime_path: str) -> ScreenDerivedLlmDecision:
+        return ScreenDerivedLlmDecision(
+            allowed=True,
+            reason="test_own_server_ready",
+            runtime_path=runtime_path,
+            runtime_profile="own_server.text",
+        )
+
+    def own_server_route_policy(runtime_path: str) -> WorkloadPolicy:
+        return WorkloadPolicy(
+            runtime_path,
+            egress_class=EgressClass.LOCAL_ONLY,
+            cloud_egress_acknowledged=False,
+            allowed_provider_kinds=("own_server",),
+            allowed_profile_ids=("own_server.text",),
+        )
+
+    monkeypatch.setattr("src.observer.screen_analysis_settings.settings.workspace_dir", str(workspace))
+    monkeypatch.setattr("src.api.settings.settings.workspace_dir", str(workspace))
+    monkeypatch.setattr("src.api.observer.settings.workspace_dir", str(workspace))
+    monkeypatch.setattr("src.observer.screenshot_folder_source.settings.workspace_dir", str(workspace))
+    monkeypatch.setenv("SERAPH_SCREENSHOT_FOLDER", str(screenshot_root))
+    monkeypatch.setattr("src.observer.screenshot_folder_source.analyze_screenshot_image", fake_analyze)
+    monkeypatch.setattr("src.observer.screenshot_folder_source.screenshot_semantic_analysis_enabled", lambda: True)
+    monkeypatch.setattr("src.scheduler.jobs.screenshot_observation_digest.completion_with_fallback", completion)
+    monkeypatch.setattr("src.scheduler.jobs.end_of_day_goal_report.completion_with_fallback", completion)
+    monkeypatch.setattr("src.model_fabric.caller_context.effective_workload_policy", own_server_route_policy)
+    monkeypatch.setattr(
+        "src.scheduler.jobs.screenshot_observation_digest.screen_derived_llm_decision",
+        admitted_screen_llm_decision,
+    )
+    monkeypatch.setattr(
+        "src.scheduler.jobs.end_of_day_goal_report.screen_derived_llm_decision",
+        admitted_screen_llm_decision,
+    )
+
+    scan_result = await scan_screenshot_folder(screenshot_root, limit=10)
+    assert scan_result.ingested == 1
+    assert scan_result.skipped_duplicates == 1
+    assert image.exists() != duplicate.exists()
+
+    analysis_result = await analyze_pending_screenshot_folder_observations(limit=10)
+    assert analysis_result.analyzed == 1
+    assert analysis_result.failed == 0
+    assert not image.exists() and not duplicate.exists()
+
+    tokens = set_runtime_context(
+        "screenshot-delete-loop",
+        "high_risk",
+        trust_principal=TrustPrincipal(
+            principal_id="service:screenshot-delete-test",
+            principal_type=PrincipalType.SERVICE,
+            grants=(AuthorityGrant.MODEL_INFERENCE,),
+            session_id="screenshot-delete-loop",
+        ),
+    )
+    try:
+        digest_result = await build_screenshot_observation_digest(
+            window_start=datetime(2026, 6, 30, 10, 0, tzinfo=timezone.utc),
+            window_end=datetime(2026, 6, 30, 10, 30, tzinfo=timezone.utc),
+        )
+        with monkeypatch.context() as report_patch:
+            report_patch.setattr(settings, "user_timezone", "UTC")
+            report = await build_end_of_day_goal_report(date(2026, 6, 30))
+    finally:
+        reset_runtime_context(tokens)
+
+    async with async_db() as db:
+        obs = (await db.execute(select(ScreenObservation))).scalar_one()
+        episodes = list((await db.execute(select(MemoryEpisode))).scalars().all())
+
+    assert "screenshot_analysis:" in (obs.details_json or "")
+    details = json.loads(obs.details_json or "[]")
+    capture_artifacts = next(
+        json.loads(item.removeprefix("capture_artifacts:"))
+        for item in details
+        if item.startswith("capture_artifacts:")
+    )
+    assert capture_artifacts["image_deleted"] is True
+    assert bool(capture_artifacts.get("image_deleted_at"))
+    assert digest_result.status == "created"
+    assert report["screenshot_digests"]["count"] == 1
+    assert any(ep.content == "LLM digest from deleted-after-analysis screenshot." for ep in episodes)
+
+    analysis_resp = await client.get(f"/api/observer/screen-artifacts/{obs.id}/analysis")
+    assert analysis_resp.status_code == 200
+    assert analysis_resp.json()["image_available"] is False
+    assert (await client.get(f"/api/observer/screen-artifacts/{obs.id}/image")).status_code == 404
+
+    previous_clock = install_clock(FakeClock())
+    try:
+        storage = (await client.get("/api/settings/artifact-storage")).json()
+    finally:
+        set_clock(previous_clock)
+    assert storage["screenshot_folder"]["delete_after_analysis"] is True
+    assert storage["screenshot_folder"]["image_count"] == 0
+    assert storage["screenshot_folder"]["analysis"]["analysis_status"]["succeeded"] == 1
+    assert storage["screenshot_folder"]["analysis"]["source_missing_count"] == 0

@@ -5,7 +5,6 @@ import { InferenceAccountingPanel } from "./InferenceAccountingPanel";
 import { ModelRoutesPanel } from "./ModelRoutesPanel";
 import { NearTeePanel } from "./NearTeePanel";
 import { NearTextPanel } from "./NearTextPanel";
-import { OpenRouterSetupPanel } from "./OpenRouterSetupPanel";
 import { SettingsFold } from "./settingsLayout";
 import { useArtifactStorageSettings, useModelFabric } from "./settingsData";
 
@@ -45,16 +44,7 @@ export function DiagnosticsTab({ openAnchor }: { openAnchor?: string | null }) {
           onRefreshed={() => { void fabric.refresh(); }}
           policyRevision={settings?.egress_revision}
           policyRevoked={settings?.egress_revoked}
-        />
-      </SettingsFold>
-      <SettingsFold anchor="openrouter" title="Retired OpenRouter" openAnchor={openAnchor}>
-        <OpenRouterSetupPanel
-          setup={settings?.openrouter_setup}
-          stale={fabric.stale}
-          onSave={fabric.save}
-          policyRevision={settings?.egress_revision}
-          policyRevoked={settings?.egress_revoked}
-          retired={settings?.openrouter_retired ?? true}
+          ownServerSlots={(["text", "vision", "embedding"] as const).filter(name => settings?.own_server?.slot_providers[name] === "own_server")}
         />
       </SettingsFold>
       <SettingsFold anchor="near-text" title="NEAR text (legacy)" openAnchor={openAnchor}>

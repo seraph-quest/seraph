@@ -1,7 +1,30 @@
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
+
+
+ChatUISection = Literal[
+    "home",
+    "inbox",
+    "today",
+    "work",
+    "goals",
+    "library",
+    "reports",
+    "coach",
+    "settings",
+    "connections",
+    "approvals",
+]
+
+
+class ChatUIContext(BaseModel):
+    """Closed, sanitized UI context attached to an interactive chat turn."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    active_section: ChatUISection | None = None
 
 
 class ChatRequest(BaseModel):
@@ -24,6 +47,7 @@ class ChatRequest(BaseModel):
         max_length=32,
         description="Optional public attachment metadata; private file references are discarded",
     )
+    ui_context: ChatUIContext | None = None
 
 
 class ChatIngressEnvelope(BaseModel):
@@ -86,6 +110,7 @@ class WSMessage(BaseModel):
     message_id: str | None = Field(None, min_length=1, max_length=128)
     idempotency_key: str | None = Field(None, min_length=1, max_length=256)
     attachments: list[dict[str, Any]] = Field(default_factory=list, max_length=32)
+    ui_context: ChatUIContext | None = None
 
 
 class WSResponse(BaseModel):

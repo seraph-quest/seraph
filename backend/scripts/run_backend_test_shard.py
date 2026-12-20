@@ -224,6 +224,32 @@ SPECIALIZED_TEST_INVOCATIONS: dict[str, list[tuple[str, list[str]]]] = {
                 "capability_preflight_returns_workflow_and_runbook_repair_metadata or capability_bootstrap_can_apply_low_risk_toggle_actions or capability_bootstrap_does_not_reclassify_low_risk_actions_as_manual_after_failed_apply or workflow_draft_validation_and_save",
             ],
         ),
+        # Catch-all (#1587): tests added or renamed after the buckets above were
+        # written land here instead of falling out of every bucket silently.
+        (
+            "tests/test_capabilities_api.py::remaining",
+            [
+                "tests/test_capabilities_api.py",
+                "-k",
+                (
+                    "not (load_starter_packs or attach_ or mcp_status or doctor_reports or capabilities_overview "
+                    "or activate_starter_pack_enables_seeded_assets or activate_manifest_backed_starter_pack_works "
+                    "or ensure_bundled_workflow_available "
+                    "or activate_bundled_core_capability_pack_uses_manifest_runtime "
+                    "or activate_bundled_core_capability_pack_uses_real_catalog_install "
+                    "or activate_starter_pack_requires_catalog_install_approval "
+                    "or activate_starter_pack_preflights_all_approvals_without_consuming_them "
+                    "or activate_starter_pack_reports_degraded_when_enable_fails "
+                    "or capability_bootstrap_leaves_policy_changes_manual "
+                    "or capability_bootstrap_leaves_mcp_enable_actions_manual "
+                    "or capability_bootstrap_leaves_extension_enable_actions_manual "
+                    "or capability_preflight_returns_workflow_and_runbook_repair_metadata "
+                    "or capability_bootstrap_can_apply_low_risk_toggle_actions "
+                    "or capability_bootstrap_does_not_reclassify_low_risk_actions_as_manual_after_failed_apply "
+                    "or workflow_draft_validation_and_save)"
+                ),
+            ],
+        ),
     ],
     "tests/test_delivery.py": [
         (
@@ -296,6 +322,24 @@ SPECIALIZED_TEST_INVOCATIONS: dict[str, list[tuple[str, list[str]]]] = {
             "tests/test_e2e_conversation.py::test_resume_message_does_not_duplicate_user_turn",
             [
                 "tests/test_e2e_conversation.py::TestE2EConversation::test_resume_message_does_not_duplicate_user_turn",
+            ],
+        ),
+        # Catch-all (#1587): tests added or renamed after the node IDs above were
+        # written land here instead of falling out of every invocation silently.
+        (
+            "tests/test_e2e_conversation.py::remaining",
+            [
+                "tests/test_e2e_conversation.py",
+                "-k",
+                (
+                    "not (test_full_message_flow or test_seq_numbers_monotonically_increase "
+                    "or test_tool_name_in_step_content or test_agent_run_success_is_written_to_audit_log "
+                    "or test_high_risk_tool_sends_approval_required_message "
+                    "or test_missing_input_sends_clarification_required_message "
+                    "or test_timeout_logs_only_timed_out_runtime_event "
+                    "or test_secret_values_are_redacted_in_streamed_messages "
+                    "or test_resume_message_does_not_duplicate_user_turn)"
+                ),
             ],
         ),
     ],
@@ -488,7 +532,9 @@ SPECIALIZED_TEST_INVOCATIONS: dict[str, list[tuple[str, list[str]]]] = {
             [
                 "tests/test_operator_api.py",
                 "-k",
-                "orchestration or workflow or durable or sla",
+                # ``not timeline`` keeps the split a partition (#1587): timeline
+                # workflow surfaces belong to the timeline bucket, not both.
+                "(orchestration or (workflow and not timeline) or durable or sla)",
             ],
         ),
         (
@@ -496,8 +542,10 @@ SPECIALIZED_TEST_INVOCATIONS: dict[str, list[tuple[str, list[str]]]] = {
             [
                 "tests/test_operator_api.py",
                 "-k",
+                # ``not control_plane`` keeps the split a partition (#1587):
+                # control-plane surfaces belong to the timeline bucket, not both.
                 (
-                    "cockpit or operator_control or operator_debugging or dense_operator "
+                    "cockpit or (operator_control and not control_plane) or operator_debugging or dense_operator "
                     "or control_population or control_certification"
                 ),
             ],
@@ -573,6 +621,30 @@ SPECIALIZED_TEST_INVOCATIONS: dict[str, list[tuple[str, list[str]]]] = {
                 "surfaces_workflow_execution_boundaries",
             ],
         ),
+        # Catch-all (#1587): tests added or renamed after the buckets above were
+        # written land here instead of falling out of every bucket silently.
+        (
+            "tests/test_tools_api.py::remaining",
+            [
+                "tests/test_tools_api.py",
+                "-k",
+                (
+                    "not (full_mode_includes_execute_code or safe_mode_keeps_clarify_available "
+                    "or safe_mode_keeps_todo_available or safe_mode_keeps_session_search_available "
+                    "or safe_mode_keeps_browser_session_available "
+                    "or safe_mode_keeps_get_scheduled_jobs_available "
+                    "or balanced_mode_hides_full_only_tools "
+                    "or balanced_mode_keeps_delegate_task_available "
+                    "or balanced_mode_keeps_manage_scheduled_job_available "
+                    "or hides_delegate_task_when_delegation_is_disabled "
+                    "or hides_mcp_tools_when_disabled "
+                    "or marks_mcp_tools_as_approval_required_in_approval_mode "
+                    "or marks_authenticated_mcp_tools_with_narrower_boundary "
+                    "or allows_mcp_tools_with_balanced_native_policy_when_mcp_approval_enabled "
+                    "or surfaces_workflow_execution_boundaries)"
+                ),
+            ],
+        ),
     ],
     "tests/test_workflows.py": [
         (
@@ -596,7 +668,9 @@ SPECIALIZED_TEST_INVOCATIONS: dict[str, list[tuple[str, list[str]]]] = {
             [
                 "tests/test_workflows.py",
                 "-k",
-                "delegated_specialist or delegated_tool_inventory",
+                # ``not approval_context`` keeps the split a partition (#1587):
+                # the approval-context delegation test belongs to the first bucket.
+                "(delegated_specialist or delegated_tool_inventory) and not approval_context",
             ],
         ),
         (

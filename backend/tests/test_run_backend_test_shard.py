@@ -1,5 +1,8 @@
 import ast
+import json
+import subprocess
 import sys
+from collections import Counter
 from pathlib import Path
 from subprocess import CompletedProcess, TimeoutExpired
 from unittest.mock import patch
@@ -15,9 +18,13 @@ from scripts.run_backend_test_shard import (
     main,
     pytest_invocations_for_target,
     run_shard_files,
+    SPECIALIZED_TEST_INVOCATIONS,
     stale_duration_warnings,
     timeout_for_file,
 )
+
+
+BACKEND = Path(__file__).resolve().parents[1]
 
 
 def test_ci_retirement_skips_exact_module_before_invocation(tmp_path, capsys):
@@ -405,9 +412,21 @@ def test_pytest_invocations_for_target_splits_e2e_conversation_contract():
         "tests/test_e2e_conversation.py::test_timeout_logs_only_timed_out_runtime_event",
         "tests/test_e2e_conversation.py::test_secret_values_are_redacted_in_streamed_messages",
         "tests/test_e2e_conversation.py::test_resume_message_does_not_duplicate_user_turn",
+        "tests/test_e2e_conversation.py::remaining",
     ]
     assert invocations[4][1] == [
         "tests/test_e2e_conversation.py::TestE2EConversation::test_high_risk_tool_sends_approval_required_message",
+    ]
+    assert invocations[-1][1] == [
+        "tests/test_e2e_conversation.py",
+        "-k",
+        "not (test_full_message_flow or test_seq_numbers_monotonically_increase "
+        "or test_tool_name_in_step_content or test_agent_run_success_is_written_to_audit_log "
+        "or test_high_risk_tool_sends_approval_required_message "
+        "or test_missing_input_sends_clarification_required_message "
+        "or test_timeout_logs_only_timed_out_runtime_event "
+        "or test_secret_values_are_redacted_in_streamed_messages "
+        "or test_resume_message_does_not_duplicate_user_turn)",
     ]
 
 
@@ -461,16 +480,18 @@ def test_run_shard_files_executes_specialized_tools_targets_in_order(tmp_path: P
             CompletedProcess(args=["pytest"], returncode=0),
             CompletedProcess(args=["pytest"], returncode=0),
             CompletedProcess(args=["pytest"], returncode=0),
+            CompletedProcess(args=["pytest"], returncode=0),
         ]
 
         result = run_shard_files(tmp_path, files, file_timeout_seconds=900)
 
     assert result == 0
-    assert mock_run.call_count == 4
+    assert mock_run.call_count == 5
     first_command = mock_run.call_args_list[0].args[0]
     second_command = mock_run.call_args_list[1].args[0]
     third_command = mock_run.call_args_list[2].args[0]
     fourth_command = mock_run.call_args_list[3].args[0]
+    fifth_command = mock_run.call_args_list[4].args[0]
     assert first_command[4:7] == [
         "tests/test_tools_api.py",
         "-k",
@@ -490,6 +511,11 @@ def test_run_shard_files_executes_specialized_tools_targets_in_order(tmp_path: P
         "tests/test_tools_api.py",
         "-k",
         "surfaces_workflow_execution_boundaries",
+    ]
+    assert fifth_command[4:7] == [
+        "tests/test_tools_api.py",
+        "-k",
+        "not (full_mode_includes_execute_code or safe_mode_keeps_clarify_available or safe_mode_keeps_todo_available or safe_mode_keeps_session_search_available or safe_mode_keeps_browser_session_available or safe_mode_keeps_get_scheduled_jobs_available or balanced_mode_hides_full_only_tools or balanced_mode_keeps_delegate_task_available or balanced_mode_keeps_manage_scheduled_job_available or hides_delegate_task_when_delegation_is_disabled or hides_mcp_tools_when_disabled or marks_mcp_tools_as_approval_required_in_approval_mode or marks_authenticated_mcp_tools_with_narrower_boundary or allows_mcp_tools_with_balanced_native_policy_when_mcp_approval_enabled or surfaces_workflow_execution_boundaries)",
     ]
     assert mock_run.call_args_list[0].kwargs["timeout"] == 1_500
 
@@ -519,7 +545,7 @@ def test_pytest_invocations_for_target_splits_workflows_contract():
             [
                 "tests/test_workflows.py",
                 "-k",
-                "delegated_specialist or delegated_tool_inventory",
+                "(delegated_specialist or delegated_tool_inventory) and not approval_context",
             ],
         ),
         (
@@ -608,6 +634,14 @@ def test_pytest_invocations_for_target_splits_tools_api_contract():
                 "surfaces_workflow_execution_boundaries",
             ],
         ),
+        (
+            "tests/test_tools_api.py::remaining",
+            [
+                "tests/test_tools_api.py",
+                "-k",
+                "not (full_mode_includes_execute_code or safe_mode_keeps_clarify_available or safe_mode_keeps_todo_available or safe_mode_keeps_session_search_available or safe_mode_keeps_browser_session_available or safe_mode_keeps_get_scheduled_jobs_available or balanced_mode_hides_full_only_tools or balanced_mode_keeps_delegate_task_available or balanced_mode_keeps_manage_scheduled_job_available or hides_delegate_task_when_delegation_is_disabled or hides_mcp_tools_when_disabled or marks_mcp_tools_as_approval_required_in_approval_mode or marks_authenticated_mcp_tools_with_narrower_boundary or allows_mcp_tools_with_balanced_native_policy_when_mcp_approval_enabled or surfaces_workflow_execution_boundaries)",
+            ],
+        ),
     ]
 
 
@@ -661,6 +695,14 @@ def test_pytest_invocations_for_target_splits_capabilities_api_contract():
                 "tests/test_capabilities_api.py",
                 "-k",
                 "capability_preflight_returns_workflow_and_runbook_repair_metadata or capability_bootstrap_can_apply_low_risk_toggle_actions or capability_bootstrap_does_not_reclassify_low_risk_actions_as_manual_after_failed_apply or workflow_draft_validation_and_save",
+            ],
+        ),
+        (
+            "tests/test_capabilities_api.py::remaining",
+            [
+                "tests/test_capabilities_api.py",
+                "-k",
+                "not (load_starter_packs or attach_ or mcp_status or doctor_reports or capabilities_overview or activate_starter_pack_enables_seeded_assets or activate_manifest_backed_starter_pack_works or ensure_bundled_workflow_available or activate_bundled_core_capability_pack_uses_manifest_runtime or activate_bundled_core_capability_pack_uses_real_catalog_install or activate_starter_pack_requires_catalog_install_approval or activate_starter_pack_preflights_all_approvals_without_consuming_them or activate_starter_pack_reports_degraded_when_enable_fails or capability_bootstrap_leaves_policy_changes_manual or capability_bootstrap_leaves_mcp_enable_actions_manual or capability_bootstrap_leaves_extension_enable_actions_manual or capability_preflight_returns_workflow_and_runbook_repair_metadata or capability_bootstrap_can_apply_low_risk_toggle_actions or capability_bootstrap_does_not_reclassify_low_risk_actions_as_manual_after_failed_apply or workflow_draft_validation_and_save)",
             ],
         ),
     ]
@@ -1065,3 +1107,93 @@ def test_shard_run_warns_on_stale_duration_but_not_for_a_red_file(tmp_path, caps
     output = capsys.readouterr().out
     assert "::warning title=Stale backend test duration::tests/test_green.py ran 600s" in output
     assert "Stale backend test duration::tests/test_red.py" not in output
+
+
+# #1587: the specialized -k/node-id splits hand-pick tests, so a renamed or
+# newly added test in a specialized file can fall out of every bucket and never
+# run in CI while the shard stays green (the blocking lanes do not tolerate
+# exit-5 emptiness, so an emptied bucket is red, but a node nobody picks is not).
+# The guard collects each specialized file for real and asks pytest itself, with
+# its own keyword matcher, which bucket selects which node. It mirrors the
+# retired-node guard in tests/test_determinism_lanes.py, over collection.
+SPECIALIZED_GUARD_PLUGIN = """
+import json
+import os
+from pathlib import Path
+
+from _pytest.mark import KeywordMatcher
+from _pytest.mark.expression import Expression
+
+
+def pytest_collection_modifyitems(session, config, items):
+    spec = json.loads(Path(os.environ["SERAPH_GUARD_SPEC"]).read_text(encoding="utf-8"))
+    selections = {}
+    for label, kind, payload in spec:
+        if kind == "keyword":
+            expression = Expression.compile(payload)
+            selections[label] = [
+                item.nodeid for item in items if expression.evaluate(KeywordMatcher.from_item(item))
+            ]
+        else:
+            wanted = set(payload)
+            selections[label] = [item.nodeid for item in items if item.nodeid in wanted]
+    Path(os.environ["SERAPH_GUARD_OUT"]).write_text(
+        json.dumps({"all": [item.nodeid for item in items], "selections": selections}),
+        encoding="utf-8",
+    )
+"""
+
+
+@pytest.mark.parametrize("path", sorted(SPECIALIZED_TEST_INVOCATIONS))
+def test_every_collected_node_of_a_specialized_file_is_selected_by_exactly_one_bucket(
+        path: str, tmp_path: Path, monkeypatch) -> None:
+    invocations = pytest_invocations_for_target(path)
+    spec = [
+        [label, "keyword", args[args.index("-k") + 1]] if "-k" in args else [label, "nodeid", list(args)]
+        for label, args in invocations
+    ]
+    (tmp_path / "specialized_coverage_guard.py").write_text(SPECIALIZED_GUARD_PLUGIN, encoding="utf-8")
+    spec_file = tmp_path / "spec.json"
+    spec_file.write_text(json.dumps(spec), encoding="utf-8")
+    out_file = tmp_path / "selections.json"
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+    monkeypatch.setenv("SERAPH_GUARD_SPEC", str(spec_file))
+    monkeypatch.setenv("SERAPH_GUARD_OUT", str(out_file))
+    completed = subprocess.run(
+        [sys.executable, "-m", "pytest", "--collect-only", "-q", "--no-cov",
+         "-p", "no:cacheprovider", "-p", "specialized_coverage_guard", path],
+        cwd=BACKEND, capture_output=True, text=True, check=False, timeout=300,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    data = json.loads(out_file.read_text(encoding="utf-8"))
+    collected = set(data["all"])
+    assert collected, f"{path}: pytest collected no test nodes"
+    selections = {label: set(nodes) for label, nodes in data["selections"].items()}
+    assert set(selections) == {label for label, _ in invocations}
+
+    # Model what the blocking lanes actually execute (#1220 retirement): a
+    # fully retired invocation never runs, and cancelled nodes are deselected
+    # from every invocation, so neither can lose or duplicate coverage.
+    retired = {label for retired_path, label in FULLY_RETIRED_EVAL_INVOCATIONS if retired_path == path}
+    live = collected - set(CANCELLED_EVAL_CONSUMER_NODES.get(path, []))
+    runnable = {label: nodes for label, nodes in selections.items() if label not in retired}
+
+    # Every runnable invocation selects at least one node the lanes execute: an
+    # invocation that collects nothing fails a blocking lane with exit 5.
+    empty = sorted(label for label, nodes in runnable.items() if not nodes & live)
+    assert not empty, f"{path}: buckets select no executed test (exit-5 in a blocking lane): {empty}"
+
+    covered = set().union(*runnable.values()) if runnable else set()
+    uncovered = sorted(live - covered)
+    assert not uncovered, (
+        f"{path}: collected tests selected by no bucket never run in CI; add them to a bucket "
+        f"or add a catch-all: {uncovered}"
+    )
+
+    # A node picked by two runnable buckets runs twice; the splits are meant to
+    # partition the file, so name the overlap instead of paying for it silently.
+    counts: Counter[str] = Counter()
+    for nodes in runnable.values():
+        counts.update(nodes & live)
+    overlaps = sorted(node for node, count in counts.items() if count > 1)
+    assert not overlaps, f"{path}: tests selected by more than one bucket run twice: {overlaps}"

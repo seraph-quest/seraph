@@ -1,0 +1,15 @@
+{
+ "revision": 1,
+ "record": {
+  "id": "decision1",
+  "title": "Switch the backup schedule",
+  "confirmed": 1,
+  "type": "decision",
+  "status": "open",
+  "data": "{\"prediction\": \"the weekly backup finishes by Sunday\", \"review_by\": \"2026-12-14\"}",
+  "thread_id": null,
+  "due_at": 1797238800000,
+  "created_at": 1796983200000,
+  "updated_at": 1796983200000
+ }
+}

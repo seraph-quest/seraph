@@ -1,0 +1,16 @@
+[project]
+name = "seraph-voice-local"
+version = "0.1.0"
+description = "CPU-only local STT (faster-whisper int8) and neural TTS (kokoro-onnx) sidecar for Seraph, reserving 100% GPU VRAM for Hangar."
+requires-python = ">=3.12"
+dependencies = [
+  "fastapi>=0.115.0",
+  "uvicorn[standard]>=0.32.0",
+  "python-multipart>=0.0.12",
+  "faster-whisper>=1.1.0",
+  "kokoro-onnx>=0.4.3",
+  "onnxruntime>=1.20.0",
+  "soundfile>=0.12.1",
+  "numpy>=1.26.0",
+  "httpx>=0.27.2",
+]

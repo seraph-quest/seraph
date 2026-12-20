@@ -406,7 +406,8 @@ file is not agent-writable.
   - a live allow-list change resets every connection through pasta of each
     live network, internet connections included.
 - **Follow-ups:** IPv6; macOS (#1129) must meet this policy
-  or stay blocked; containers (#1135) will need `/dev/net/tun` for slice 2.
+  or stay blocked; containers (#1135) will need `/dev/net/tun` for slice 2
+  (#1135 shipped without agent internet: the image has no pasta).
 
 ## Verification
 

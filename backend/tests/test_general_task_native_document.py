@@ -104,7 +104,7 @@ async def test_actual_document_child_private_readback_and_precontact_denials(acc
         return await call_next(request)
     app.include_router(documents.router, prefix="/api")
     try:
-        async with documents.lifespan(app):
+        async with documents.document_service_lifecycle(app):
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://fixture") as client:
                 raw = fixture_bytes("csv")
                 created = await client.post("/api/documents/sources", json={"format": "csv",

@@ -41,6 +41,13 @@ from .gpu_admission import (
     priority_for_inference_context,
 )
 from .accounting import DurableInferenceBrokerMixin, bind_accounting_profile
+from .configuration import (
+    DEFAULT_CONCURRENT_REMOTE_INTERACTIVE_RESERVE,
+    DEFAULT_CONCURRENT_REMOTE_MAX_INFLIGHT,
+    InferenceLaneConfig,
+    LaneConcurrencyMode,
+    _MAX_REMOTE_INFLIGHT,
+)
 
 
 REMOTE_INFERENCE_ADMISSION_SCHEMA_VERSION = "seraph.remote-inference-admission.v1"
@@ -289,12 +296,11 @@ async def prepare_bound_remote_inference(
 
 
 class RemoteInferenceAdmissionBroker(DurableInferenceBrokerMixin, GpuAdmissionBroker[Any]):
-    """One bounded remote slot with owner-scoped admission reservations."""
+    """Bounded remote-inference pool with interactive reserve and serial GPU preemption."""
 
     admission_schema_version = REMOTE_INFERENCE_ADMISSION_SCHEMA_VERSION
     resource_class = REMOTE_INFERENCE_RESOURCE_CLASS
     serial_gpu = False
-    serial_remote_inference = True
     uncertain_on_callback_error = True
     release_completed_uncertain_callbacks = True
 
@@ -302,11 +308,29 @@ class RemoteInferenceAdmissionBroker(DurableInferenceBrokerMixin, GpuAdmissionBr
         self,
         *,
         max_queued: int = REMOTE_INFERENCE_DEFAULT_QUEUE,
+        max_inflight: int | None = None,
+        interactive_reserve: int | None = None,
+        concurrency_mode: LaneConcurrencyMode | str | None = None,
         max_outstanding_per_owner: int | None = REMOTE_INFERENCE_DEFAULT_OWNER_OUTSTANDING,
         max_retries: int = REMOTE_INFERENCE_DEFAULT_RETRIES,
         durable_accounting: bool = False,
         **kwargs: Any,
     ) -> None:
+        normalized_inflight, normalized_reserve, normalized_mode, preemption_enabled = (
+            self._resolve_concurrency_policy(
+                max_inflight=max_inflight,
+                interactive_reserve=interactive_reserve,
+                concurrency_mode=concurrency_mode,
+            )
+        )
+        if "preemption_enabled" in kwargs:
+            explicit_preemption = bool(kwargs["preemption_enabled"])
+            if explicit_preemption and normalized_mode is not LaneConcurrencyMode.SERIAL_LOCAL_GPU:
+                raise ValueError("preemption_enabled is only supported in serial_local_gpu mode")
+            effective_preemption = explicit_preemption
+        else:
+            effective_preemption = preemption_enabled
+        kwargs["preemption_enabled"] = effective_preemption
         super().__init__(
             max_queued=max_queued,
             max_outstanding_per_owner=max_outstanding_per_owner,
@@ -315,8 +339,15 @@ class RemoteInferenceAdmissionBroker(DurableInferenceBrokerMixin, GpuAdmissionBr
         # False is only for isolated provider-free broker fixtures. The one
         # production instance always accounts; no server setting selects this.
         self.durable_accounting = durable_accounting
-        self.max_inflight = REMOTE_INFERENCE_DEFAULT_MAX_INFLIGHT
+        self.max_inflight = normalized_inflight
+        self.interactive_reserve = normalized_reserve
+        self.concurrency_mode = normalized_mode
+        self._preemption_enabled = effective_preemption
         self.max_retries = self._validate_retry_limit(max_retries)
+
+    @property
+    def serial_remote_inference(self) -> bool:  # type: ignore[override]
+        return self.max_inflight == 1
 
     @staticmethod
     def _validate_retry_limit(value: int) -> int:
@@ -325,17 +356,119 @@ class RemoteInferenceAdmissionBroker(DurableInferenceBrokerMixin, GpuAdmissionBr
             raise ValueError("max_retries must be between 0 and 2")
         return normalized
 
+    @staticmethod
+    def _resolve_concurrency_policy(
+        *,
+        max_inflight: int | None,
+        interactive_reserve: int | None,
+        concurrency_mode: LaneConcurrencyMode | str | None,
+    ) -> tuple[int, int, LaneConcurrencyMode, bool]:
+        mode: LaneConcurrencyMode | None
+        if concurrency_mode is None:
+            mode = None
+        elif isinstance(concurrency_mode, LaneConcurrencyMode):
+            mode = concurrency_mode
+        elif isinstance(concurrency_mode, str):
+            try:
+                mode = LaneConcurrencyMode(concurrency_mode)
+            except ValueError as exc:
+                raise ValueError("invalid concurrency_mode") from exc
+        else:
+            raise ValueError("invalid concurrency_mode")
+
+        if max_inflight is None:
+            inflight = (
+                DEFAULT_CONCURRENT_REMOTE_MAX_INFLIGHT
+                if mode is LaneConcurrencyMode.CONCURRENT_REMOTE
+                else REMOTE_INFERENCE_DEFAULT_MAX_INFLIGHT
+            )
+        else:
+            if isinstance(max_inflight, bool):
+                raise ValueError("max_inflight must be an integer between 1 and 8")
+            inflight = int(max_inflight)
+            if not 1 <= inflight <= _MAX_REMOTE_INFLIGHT:
+                raise ValueError(f"max_inflight must be between 1 and {_MAX_REMOTE_INFLIGHT}")
+
+        resolved_mode = (
+            mode
+            if mode is not None
+            else LaneConcurrencyMode.CONCURRENT_REMOTE
+        )
+        if resolved_mode is LaneConcurrencyMode.SERIAL_LOCAL_GPU and inflight != 1:
+            raise ValueError("serial_local_gpu mode requires max_inflight == 1")
+
+        if interactive_reserve is None:
+            reserve = (
+                min(DEFAULT_CONCURRENT_REMOTE_INTERACTIVE_RESERVE, inflight - 1)
+                if resolved_mode is LaneConcurrencyMode.CONCURRENT_REMOTE and inflight > 1
+                else 0
+            )
+        else:
+            if isinstance(interactive_reserve, bool):
+                raise ValueError("interactive_reserve must be a non-negative integer")
+            reserve = int(interactive_reserve)
+            if inflight == 1:
+                if reserve != 0:
+                    raise ValueError("interactive_reserve must be 0 when max_inflight == 1")
+            elif not 0 <= reserve < inflight:
+                raise ValueError("interactive_reserve must satisfy 0 <= interactive_reserve < max_inflight")
+
+        preemption_enabled = resolved_mode is LaneConcurrencyMode.SERIAL_LOCAL_GPU and inflight == 1
+        return inflight, reserve, resolved_mode, preemption_enabled
+
+    def _is_operation_eligible_locked(self, op_id: str) -> bool:
+        operation = self._operations.get(op_id)
+        if operation is None or operation.status != "queued":
+            return False
+        free_total = self.max_inflight - len(self._active_operations)
+        if free_total <= 0:
+            return False
+        if operation.request.priority is GpuPriority.INTERACTIVE_CHAT:
+            return True
+        active_non_interactive = sum(
+            1
+            for active in self._active_operations.values()
+            if active.request.priority is not GpuPriority.INTERACTIVE_CHAT
+        )
+        # Dedicated interactive capacity: non-interactive work may occupy at
+        # most (max_inflight - interactive_reserve) slots, so at least
+        # interactive_reserve slots remain available whenever fewer than
+        # interactive_reserve interactive calls are active, without holding
+        # spare slots permanently idle while interactive chat is already running.
+        return active_non_interactive < (self.max_inflight - self.interactive_reserve)
+
+    def _select_next_locked(self) -> str | None:
+        eligible = [op_id for op_id in self._queue if self._is_operation_eligible_locked(op_id)]
+        if not eligible:
+            return None
+        return min(eligible, key=lambda item: self._sort_key_locked(self._operations[item]))
+
+    def _can_acquire_locked(self, op_id: str) -> bool:
+        return self._is_operation_eligible_locked(op_id) and self._select_next_locked() == op_id
+
+    async def status(self) -> dict[str, object]:
+        snapshot = await super().status()
+        snapshot["concurrency_mode"] = self.concurrency_mode.value
+        return snapshot
+
     def configure_policy(
         self,
         *,
         max_queued: int = REMOTE_INFERENCE_DEFAULT_QUEUE,
-        max_inflight: int = REMOTE_INFERENCE_DEFAULT_MAX_INFLIGHT,
+        max_inflight: int | None = None,
+        interactive_reserve: int | None = None,
+        concurrency_mode: LaneConcurrencyMode | str | None = None,
         max_outstanding_per_owner: int | None = REMOTE_INFERENCE_DEFAULT_OWNER_OUTSTANDING,
         max_retries: int = REMOTE_INFERENCE_DEFAULT_RETRIES,
     ) -> None:
         """Apply persisted queue and concurrency bounds to the process-local lane."""
-        if int(max_inflight) != REMOTE_INFERENCE_DEFAULT_MAX_INFLIGHT:
-            raise ValueError("remote inference admission supports exactly one in-flight request")
+        normalized_inflight, normalized_reserve, normalized_mode, preemption_enabled = (
+            self._resolve_concurrency_policy(
+                max_inflight=max_inflight,
+                interactive_reserve=interactive_reserve,
+                concurrency_mode=concurrency_mode,
+            )
+        )
         normalized_queue = int(max_queued)
         normalized_owner = (
             None if max_outstanding_per_owner is None else int(max_outstanding_per_owner)
@@ -347,7 +480,10 @@ class RemoteInferenceAdmissionBroker(DurableInferenceBrokerMixin, GpuAdmissionBr
         normalized_retries = self._validate_retry_limit(max_retries)
         with self._condition:
             self.max_queued = normalized_queue
-            self.max_inflight = REMOTE_INFERENCE_DEFAULT_MAX_INFLIGHT
+            self.max_inflight = normalized_inflight
+            self.interactive_reserve = normalized_reserve
+            self.concurrency_mode = normalized_mode
+            self._preemption_enabled = preemption_enabled
             self.max_outstanding_per_owner = normalized_owner
             self.max_retries = normalized_retries
             self._notify_all_locked()
@@ -491,14 +627,26 @@ def install_remote_inference_admission_broker(
 def configure_remote_inference_admission(
     *,
     max_queued: int = REMOTE_INFERENCE_DEFAULT_QUEUE,
-    max_inflight: int = REMOTE_INFERENCE_DEFAULT_MAX_INFLIGHT,
+    max_inflight: int | None = None,
+    interactive_reserve: int | None = None,
+    concurrency_mode: LaneConcurrencyMode | str | None = None,
     max_outstanding_per_owner: int | None = REMOTE_INFERENCE_DEFAULT_OWNER_OUTSTANDING,
     max_retries: int = REMOTE_INFERENCE_DEFAULT_RETRIES,
+    lane: InferenceLaneConfig | None = None,
 ) -> None:
     """Apply canonical setup limits to the process-local remote lane."""
+    if lane is not None:
+        max_queued = lane.max_queued
+        max_inflight = lane.max_inflight
+        interactive_reserve = lane.interactive_reserve
+        concurrency_mode = lane.concurrency_mode
+        max_outstanding_per_owner = lane.max_outstanding_per_owner
+        max_retries = lane.max_retries
     get_remote_inference_admission_broker().configure_policy(
         max_queued=max_queued,
         max_inflight=max_inflight,
+        interactive_reserve=interactive_reserve,
+        concurrency_mode=concurrency_mode,
         max_outstanding_per_owner=max_outstanding_per_owner,
         max_retries=max_retries,
     )

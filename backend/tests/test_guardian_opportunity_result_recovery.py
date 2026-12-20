@@ -20,8 +20,6 @@ from src.guardian import opportunity_runtime as runtime
 from src.guardian.opportunities import now
 from src.workflows.job_runtime import durable_job_repository
 
-# ADR-035: pins guardian result recovery whose model step runs over the intercepted historical OpenRouter route
-pytestmark = pytest.mark.openrouter_legacy
 
 
 @asynccontextmanager
@@ -39,7 +37,11 @@ async def persisted_result(accounting_db, real_auth, monkeypatch, *, silent=Fals
     boundary = vertical.OpportunityHttpBoundary
     class CountingBoundary(boundary):
         async def handle_async_request(self, request):
-            contacts.append(str(request.url))
+            # One provider contact per chat completion; the NEAR catalog read
+            # and the billing readback inside the same lease are not new
+            # contacts (#1484 moved this journey onto the NEAR TEE slot).
+            if request.method == "POST" and request.url.raw_path.decode() == "/v1/chat/completions":
+                contacts.append(str(request.url))
             return await super().handle_async_request(request)
     monkeypatch.setattr(vertical, "OpportunityHttpBoundary", CountingBoundary)
     async def terminal(job_id, status, **kwargs):

@@ -9,6 +9,8 @@ export class HostProviderReports {
   record(report: ProviderReport): void { this.entries.set(report.domain, Object.freeze({ ...report })); }
   get(domain: ProviderDomain): ProviderReport | undefined { return this.entries.get(domain); }
   list(): ProviderReport[] { return [...this.entries.values()]; }
+  /** A new session on the supervisor's channel starts with no reports (#1211). */
+  clear(): void { this.entries.clear(); }
 }
 export const hostProviderReports = new HostProviderReports();
 

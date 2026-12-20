@@ -1,7 +1,7 @@
 """#1333: the mail capability seam ``seraph.mail.v1``.
 
 The domain row and its additive optional-domain introduction, its bundle and
-operator-only cutover, the inventory mapping, the shared capability-seam
+proof-gated boot cutover (#1211), the inventory mapping, the shared capability-seam
 activation rules and every admission point: a closed seam refuses new mail
 work at (or inside) its admitting commit, before any job, lease, approval use,
 send-once intent or Gmail contact, answers its routes with the shared typed
@@ -20,14 +20,14 @@ from src.db.models import RuntimeCompositionState, WorkflowRunState
 from src.integrations.gmail_read import GmailReadError
 from src.runtime_plugins import inventory, mail_seam as seam_module
 from src.runtime_plugins.capability_seams import CapabilitySeam, seam, seam_for_path
-from src.runtime_plugins.cutover import OPERATOR_ONLY_DOMAINS, PROOF_GATED_DOMAINS, cutover_manifest
+from src.runtime_plugins.cutover import PROOF_GATED_DOMAINS, cutover_manifest
 from src.runtime_plugins.mail_seam import (ADAPTER_OPERATIONS, EXEMPT_ROUTES, PROVIDER_ROLES, ROUTE_PREFIXES,
                                            UNAVAILABLE_CODE, mail_seam)
 from src.runtime_plugins.ownership import (CAPABILITY_SEAM_DOMAINS, DOMAIN_PROVIDERS, DOMAINS, MAIL_DOMAIN,
                                            OPTIONAL_DOMAIN_INTRODUCTIONS, OPTIONAL_DOMAINS, PRE_OPTIONAL_DOMAINS,
                                            introduce_optional_domains_sync, legacy_composition_digest)
 from src.runtime_plugins.profiles import BUNDLES, PROFILES
-from src.runtime_plugins.trust import DOMAIN_BUNDLES, is_pinned_domain
+from src.runtime_plugins.trust import COACH_DOMAIN, DOMAIN_BUNDLES, is_pinned_domain
 from tests.test_inference_accounting import accounting_db  # noqa: F401 - fixture
 from tests.test_research_native_vertical import real_auth  # noqa: F401 - fixture
 
@@ -53,7 +53,7 @@ def test_the_mail_row_is_an_optional_capability_seam_in_the_capabilities_bundle(
     # Appended after the MCP seam; only the later #1334 calendar, #1335 GitHub and #1309 connectors seams follow (the order is additive).
     from src.runtime_plugins.ownership import CALENDAR_DOMAIN, CONNECTORS_DOMAIN, GITHUB_DOMAIN
     assert OPTIONAL_DOMAIN_INTRODUCTIONS[MAIL_DOMAIN] == "1333"
-    assert OPTIONAL_DOMAINS[-4:] == (MAIL_DOMAIN, CALENDAR_DOMAIN, GITHUB_DOMAIN, CONNECTORS_DOMAIN)
+    assert OPTIONAL_DOMAINS[-5:] == (MAIL_DOMAIN, CALENDAR_DOMAIN, GITHUB_DOMAIN, CONNECTORS_DOMAIN, COACH_DOMAIN)
     assert MAIL_DOMAIN in CAPABILITY_SEAM_DOMAINS and DOMAINS == (*PRE_OPTIONAL_DOMAINS, *OPTIONAL_DOMAINS)
     assert DOMAIN_BUNDLES[MAIL_DOMAIN] == BUNDLE == mail_seam.bundle
     assert seam(MAIL_DOMAIN) is mail_seam
@@ -67,18 +67,18 @@ def test_the_mail_row_is_an_optional_capability_seam_in_the_capabilities_bundle(
     assert all(BUNDLE in profile.bundles for profile in PROFILES.values())
 
 
-def test_boot_never_cuts_the_seam_over_and_it_needs_no_other_domain():
+def test_boot_cuts_the_seam_over_only_on_its_proof_and_it_needs_no_other_domain():
     entry = next(item for item in cutover_manifest() if item.domain == MAIL_DOMAIN)
     assert entry.prerequisites == ()
-    assert MAIL_DOMAIN in OPERATOR_ONLY_DOMAINS and MAIL_DOMAIN not in PROOF_GATED_DOMAINS
+    assert MAIL_DOMAIN in PROOF_GATED_DOMAINS  # #1211: boot cuts it over on its own proof
     assert not any(MAIL_DOMAIN in item.prerequisites for item in cutover_manifest())
 
 
 def test_every_mail_inventory_row_has_the_seam_as_its_owner_and_no_gap_is_left():
     owned = {row.key for row in inventory.OWNERS if row.domain == MAIL_DOMAIN}
     assert MAIL_ROWS <= owned
-    assert {key for key in owned if "_lifespan_services" in key} == {
-        f"src.app:_lifespan_services[step=mail_seam.{step}]" for step in ("begin", "attach", "detach")}
+    assert {key for key in owned if "_full_services" in key} == {
+        f"src.runtime_plugins.application:_full_services[step=mail_seam.{step}]" for step in ("begin", "attach", "detach")}
     assert all(row.bundle == BUNDLE and row.provider == "python" and not row.required
                for row in inventory.OWNERS if row.domain == MAIL_DOMAIN)
     assert not any(row.target == MAIL_DOMAIN for row in inventory.GAPS)
@@ -368,7 +368,6 @@ def _sends(google):
 
 
 @pytest.mark.asyncio
-@pytest.mark.openrouter_legacy  # the shared operator flow drafts over the intercepted historical route
 async def test_a_closed_seam_refuses_the_send_at_entry_and_leaves_it_paused_and_approved(
         accounting_db, real_auth, monkeypatch):  # noqa: F811
     from tests.test_mail_reply_operator_vertical import prepared_flow
@@ -394,7 +393,6 @@ async def test_a_closed_seam_refuses_the_send_at_entry_and_leaves_it_paused_and_
 
 
 @pytest.mark.asyncio
-@pytest.mark.openrouter_legacy  # the shared operator flow drafts over the intercepted historical route
 async def test_a_seam_closed_inside_the_admitting_queue_transition_leaves_the_reply_untouched(
         accounting_db, real_auth, monkeypatch):  # noqa: F811
     """The send attempt's admission is its paused -> queued transition. A seam that
@@ -434,7 +432,6 @@ async def test_a_seam_closed_inside_the_admitting_queue_transition_leaves_the_re
 
 
 @pytest.mark.asyncio
-@pytest.mark.openrouter_legacy  # the shared operator flow drafts over the intercepted historical route
 async def test_a_seam_closed_during_the_pre_send_reads_still_sends_exactly_once(
         accounting_db, real_auth, monkeypatch):  # noqa: F811
     """Admitted work runs to the end: the seam closes after the queue transition (here
@@ -465,7 +462,6 @@ async def test_a_seam_closed_during_the_pre_send_reads_still_sends_exactly_once(
 
 
 @pytest.mark.asyncio
-@pytest.mark.openrouter_legacy  # the shared operator flow drafts over the intercepted historical route
 async def test_a_send_admitted_by_its_caller_runs_with_the_seam_closed(accounting_db, real_auth, monkeypatch):  # noqa: F811
     """``seam_admitted=True`` (the Cordis governed job already admitted it) is never re-decided."""
     from config.settings import settings
@@ -486,7 +482,6 @@ async def test_a_send_admitted_by_its_caller_runs_with_the_seam_closed(accountin
 
 
 @pytest.mark.asyncio
-@pytest.mark.openrouter_legacy  # the shared operator flow drafts over the intercepted historical route
 async def test_a_generic_resume_never_queues_an_approved_reply_around_the_seam(
         accounting_db, real_auth, monkeypatch):  # noqa: F811
     """#1386 (parity with #1335): the generic typed workflow control refuses a reply send,

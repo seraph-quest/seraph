@@ -311,7 +311,11 @@ async def test_actual_host_local_command_exact_fixture_and_compatibility_guard(t
         rejected=await asyncio.to_thread(subprocess.run,args,capture_output=True,text=True,timeout=15)
         assert rejected.returncode!=0 and 'Compatible migrated workspace required' in rejected.stderr
         assert load_extension_state_payload()['revision']==revision
-        async with engine.begin() as conn:await conn.execute(text('PRAGMA user_version=900'))
+        async with engine.begin() as conn:await conn.execute(text('PRAGMA user_version=902'))
+        newer=await asyncio.to_thread(subprocess.run,args,capture_output=True,text=True,timeout=15)
+        assert newer.returncode!=0 and 'Compatible migrated workspace required' in newer.stderr
+        # #1211: a workspace past the legacy owner retirement (901) is compatible too.
+        async with engine.begin() as conn:await conn.execute(text('PRAGMA user_version=901'))
         result=await asyncio.to_thread(subprocess.run,args,capture_output=True,text=True,timeout=15)
         assert result.returncode==0,result.stderr
         assert json.loads(result.stdout)['state']=='fresh_pairing_required'
@@ -474,3 +478,40 @@ async def test_disabled_goal_has_no_revoke_but_enabled_blocked_goal_retains_stop
     assert stop.status_code==200 and stop.json()['status']=='local_revocation_confirmed'
     after=next(x for x in stop.json()['readback']['grants'] if x['grant_id']==disabled['grant_id'])
     assert after['controls']==[] and after['revision']==blocked['revision']+1
+
+@pytest.mark.asyncio
+async def test_mcp_allow_list_rows_show_the_card_allow_list_and_its_revision(client,async_db,monkeypatch):
+    """#1553 carry-over: each card-managed MCP server is an effective grant row with
+    its allow list and its persisted revision; a server the card does not manage is not."""
+    await login(client)
+    from src.tools import mcp_manager as module
+    manager=module.mcp_manager
+    for attribute in ('_config','_tools','_clients','_status','_connection_revisions','_task_output_guards',
+                      '_task_output_block_reasons','_seam_deferred'):
+        monkeypatch.setattr(manager,attribute,{})
+    monkeypatch.setattr(manager,'_config_path',None)
+    manager._config['tracker']={'url':'https://mcp.example.com/mcp','enabled':False,'description':'','allowed_tools':[]}
+    manager._config['legacy']={'url':'https://mcp.example.com/legacy','enabled':False}
+    view=(await client.get('/api/extensions/effective-grants')).json()
+    assert 'mcp_server' not in view['unavailable']
+    row=next(g for g in view['grants'] if g['grant_id']=='mcp_server:tracker')
+    assert row['kind']=='mcp_server' and row['record_id']=='tracker'
+    assert row['boundary']=='external_mutation' and row['purpose']=='connector_card_allow_list'
+    assert row['state']=='active' and row['controls']==[] and row['revision']==0
+    assert row['limits']['allowed_tools']=='' and row['limits']['allowed_tool_count']==0
+    assert row['limits']['server_enabled'] is False and row['limits']['server_connected'] is False
+    assert not any(g['grant_id'].startswith('mcp_server:legacy') for g in view['grants'])
+    # The row offers no revoke control: its allow list is edited on the Accounts card.
+    assert (await client.post('/api/extensions/effective-grants/revoke',headers=HEADERS,json={
+        'grant_id':row['grant_id'],'expected_revision':row['revision'],'idempotency_key':'mcp-row-no-revoke'})).status_code==404
+    # Every edit that changes the stored list bumps the displayed revision.
+    assert manager.set_allowed_tools('tracker',['search_issues'])
+    view=(await client.get('/api/extensions/effective-grants')).json()
+    row=next(g for g in view['grants'] if g['grant_id']=='mcp_server:tracker')
+    assert row['revision']==1
+    assert row['limits']['allowed_tools']=='search_issues' and row['limits']['allowed_tool_count']==1
+    # Saving the same list again is not an edit: the revision does not move.
+    manager.set_allowed_tools('tracker',['search_issues'])
+    view=(await client.get('/api/extensions/effective-grants')).json()
+    row=next(g for g in view['grants'] if g['grant_id']=='mcp_server:tracker')
+    assert row['revision']==1

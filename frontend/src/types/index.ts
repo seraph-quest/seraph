@@ -29,10 +29,28 @@ export interface ChatMessage {
   settingsSection?: SettingsSectionId;
 }
 
+export type ChatUISection =
+  | "home"
+  | "inbox"
+  | "today"
+  | "work"
+  | "goals"
+  | "library"
+  | "reports"
+  | "coach"
+  | "settings"
+  | "connections"
+  | "approvals";
+
+export interface ChatUIContext {
+  active_section?: ChatUISection;
+}
+
 export interface WSMessage {
   type: "message" | "resume_message" | "ping" | "skip_onboarding";
   message: string;
   session_id: string | null;
+  ui_context?: ChatUIContext;
 }
 
 export interface WSResponse {
@@ -1693,8 +1711,10 @@ export interface CalendarReadReceipt {
 }
 
 export interface CalendarEffectiveRoute {
-  runtime_path: "strategist_agent";
-  provider: "openrouter";
+  // #1111: meeting_prep; a brief recorded before #1111 names strategist_agent, and one recorded
+  // before #1484 may name openrouter.
+  runtime_path: "meeting_prep" | "strategist_agent";
+  provider: "near_tee" | "own_server" | "openrouter";
   model: string;
   upstream_provider: string;
   profile_id: string;

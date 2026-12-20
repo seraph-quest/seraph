@@ -1,3 +1,4 @@
+from tests.support.composition import delegation_default
 import asyncio
 from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
@@ -9,6 +10,8 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from fastapi import HTTPException
 from sqlalchemy import text
+
+from tests.support.network import deny_sockets, fixture_dns  # noqa: F401 - fixtures
 
 from src.cockpit.production_operator_control import (
     PRODUCTION_OPERATOR_CONTROL_BLOCKED_CLAIMS,
@@ -1030,7 +1033,7 @@ async def test_operator_timeline_uses_persisted_queued_insight_session_id_when_r
 @pytest.mark.asyncio
 async def test_operator_control_plane_synthesizes_governance_usage_runtime_and_handoff(client):
     with (
-        patch("src.api.operator.settings.use_delegation", True),
+        delegation_default(True),
         patch(
             "src.api.operator.context_manager.get_context",
             return_value=SimpleNamespace(
@@ -1486,7 +1489,6 @@ async def test_operator_benchmark_proof_does_not_block_event_loop(client):
     assert response.json()["summary"]["benchmark_posture"] == "test"
 
 
-@pytest.mark.openrouter_legacy  # ADR-035: the deterministic memory suite behind benchmark proof runs consolidation over the scripted historical OpenRouter route
 @pytest.mark.asyncio
 async def test_operator_benchmark_proof_surfaces_suite_coverage_and_evolution_gates(client):
     with ExitStack() as stack:
@@ -8483,7 +8485,13 @@ async def test_operator_durable_workflow_engine_v2_surface_delegates_to_report(c
 
 @pytest.mark.asyncio
 async def test_operator_trust_boundary_benchmark_surface_reports_policy_and_receipts(client):
-    resp = await client.get("/api/operator/trust-boundary-benchmark")
+    # #1484/no-evals: the surface reports the deterministic suite's posture; the
+    # suite's own scenarios are not run here (no eval campaign). A healthy run
+    # maps to the visible states asserted below.
+    healthy_run = SimpleNamespace(total=7, passed=7, failed=0, duration_ms=0, results=[])
+    with patch("src.security.benchmark._run_trust_boundary_benchmark_suite",
+               AsyncMock(return_value=healthy_run)):
+        resp = await client.get("/api/operator/trust-boundary-benchmark")
 
     assert resp.status_code == 200
     payload = resp.json()
@@ -8498,7 +8506,13 @@ async def test_operator_trust_boundary_benchmark_surface_reports_policy_and_rece
 
 @pytest.mark.asyncio
 async def test_operator_secure_capability_host_benchmark_surface_reports_policy_and_receipts(client):
-    resp = await client.get("/api/operator/secure-capability-host-benchmark")
+    # #1484/no-evals: the surface reports the deterministic suite's posture; the
+    # suite's own scenarios are not run here (no eval campaign). A healthy run
+    # maps to the visible states asserted below.
+    healthy_run = SimpleNamespace(total=7, passed=7, failed=0, duration_ms=0, results=[])
+    with patch("src.security.secure_host_benchmark._run_secure_capability_host_benchmark_suite",
+               AsyncMock(return_value=healthy_run)):
+        resp = await client.get("/api/operator/secure-capability-host-benchmark")
 
     assert resp.status_code == 200
     payload = resp.json()
@@ -8989,7 +9003,13 @@ async def test_operator_trust_boundary_benchmark_surface_degrades_summary_on_fai
 
 @pytest.mark.asyncio
 async def test_operator_computer_use_benchmark_surface_reports_policy_and_receipts(client):
-    resp = await client.get("/api/operator/computer-use-benchmark")
+    # #1484/no-evals: the surface reports the deterministic suite's posture; the
+    # suite's own scenarios are not run here (no eval campaign). A healthy run
+    # maps to the visible states asserted below.
+    healthy_run = SimpleNamespace(total=7, passed=7, failed=0, duration_ms=0, results=[])
+    with patch("src.browser.benchmark._run_computer_use_benchmark_suite",
+               AsyncMock(return_value=healthy_run)):
+        resp = await client.get("/api/operator/computer-use-benchmark")
 
     assert resp.status_code == 200
     payload = resp.json()
@@ -9004,7 +9024,13 @@ async def test_operator_computer_use_benchmark_surface_reports_policy_and_receip
 
 @pytest.mark.asyncio
 async def test_operator_m2_execution_benchmark_surface_reports_completion_policy(client):
-    resp = await client.get("/api/operator/m2-execution-benchmark")
+    # #1484/no-evals: the surface reports the deterministic suite's posture; the
+    # suite's own scenarios are not run here (no eval campaign). A healthy run
+    # maps to the visible states asserted below.
+    healthy_run = SimpleNamespace(total=7, passed=7, failed=0, duration_ms=0, results=[])
+    with patch("src.execution.benchmark._run_m2_execution_benchmark_suite",
+               AsyncMock(return_value=healthy_run)):
+        resp = await client.get("/api/operator/m2-execution-benchmark")
 
     assert resp.status_code == 200
     payload = resp.json()
@@ -9048,7 +9074,9 @@ async def test_operator_computer_use_benchmark_surface_degrades_summary_on_failu
 
 
 @pytest.mark.asyncio
-async def test_operator_benchmark_proof_degrades_top_level_posture_when_child_benchmark_is_red(client):
+async def test_operator_benchmark_proof_degrades_top_level_posture_when_child_benchmark_is_red(client, fixture_dns):
+    # The unpatched benchmark reports run eval scenarios whose site-policy
+    # checks resolve example hosts; fixture_dns answers them (#1496).
     with patch(
         "src.api.operator.build_computer_use_benchmark_report",
         AsyncMock(

@@ -596,12 +596,30 @@ def test_active_deadline_watchdog_blocks_before_sync_callback_returns():
     assert asyncio.run(broker.status())["active"] is None
 
 
-@pytest.mark.openrouter_legacy  # ADR-035: canonical sync completion admission over the intercepted historical OpenRouter route
+def _near_tee_sync_call(context, decision):
+    """A prepared NEAR TEE text-slot call (#1484: the live canonical sync
+    route; the retired OpenRouter target is gone). Its precontact gates are
+    proven in test_near_tee_text_slot; here only the shared sync admission
+    around its transport is under test."""
+    from tests.near_tee_support import NEAR_TEE_TEXT_MODEL
+    return SimpleNamespace(context=context, decision=decision, proof_hashes=("a" * 64,),
+        body={"model": NEAR_TEE_TEXT_MODEL, "messages": [{"role": "user", "content": "hello"}],
+            "max_tokens": 64, "temperature": 0.2, "n": 1, "stream": False},
+        stream=False, tool_names=(), slot_name="text")
+
+
+def _near_tee_canonical_context(*, request_id: str) -> SimpleNamespace:
+    context = _canonical_context(request_id=request_id)
+    context.allowed_provider_kinds = ("near_tee",)
+    return context
+
+
 def test_canonical_sync_completion_admits_provider_and_finishes_receipt():
+    from src.model_fabric.near_tee import NearTeeOutcome
     # Production always installs a remote-inference broker, which profile
     # resolution configures on this path.
     broker = RemoteInferenceAdmissionBroker()
-    context = _canonical_context(request_id="sync-success")
+    context = _near_tee_canonical_context(request_id="sync-success")
     decision = MagicMock(allowed=True, attempt_id="attempt-sync-success")
     session = MagicMock()
     session.workload = None
@@ -611,16 +629,19 @@ def test_canonical_sync_completion_admits_provider_and_finishes_receipt():
         receipt_id="route-sync-success",
         error_code=None,
     ))
-    response = MagicMock()
+    call = _near_tee_sync_call(context, decision)
+
+    async def prepared(**_kwargs):
+        return call
 
     with (
         patch.object(settings, "fallback_model", ""),
         patch.object(settings, "fallback_models", ""),
         patch("src.llm_runtime._can_log_request", return_value=False),
-        patch("src.model_fabric.bind_final_inference_payload", side_effect=lambda value, _payload: value),
-        patch("src.llm_runtime._governed_preflight_target", return_value=(decision, ("a" * 64,))),
+        patch("src.model_fabric.near_tee.prepare_near_tee_call", side_effect=prepared),
         patch("src.llm_runtime._new_route_receipt_session", return_value=session),
-        patch("src.llm_runtime._governed_openai_chat_completion", return_value=(response, {})) as provider,
+        patch("src.model_fabric.near_tee.near_tee_transport", new=AsyncMock(return_value=NearTeeOutcome(
+            text="literal answer", failure_code=None, provider_request_id="near-request", cost_microusd=2))) as provider,
         patch("src.model_fabric.remote_inference_admission._process_broker", broker),
     ):
         result = completion_with_fallback_sync(
@@ -631,8 +652,8 @@ def test_canonical_sync_completion_admits_provider_and_finishes_receipt():
             request_context=context,
         )
 
-    assert result is response
-    provider.assert_called_once()
+    assert result.choices[0].message.content == "literal answer"
+    provider.assert_awaited_once_with(call)
     assert broker._operations["attempt-sync-success"].status == "succeeded"
     session.attempt_started.assert_called_once_with(
         decision,
@@ -646,21 +667,24 @@ def test_canonical_sync_completion_admits_provider_and_finishes_receipt():
     )
 
 
-@pytest.mark.openrouter_legacy  # ADR-035: canonical sync completion admission over the intercepted historical OpenRouter route
 def test_canonical_sync_admission_denial_stops_fallback_and_persists_denial():
     broker = MagicMock()
     broker.execute_sync.side_effect = _capacity_error("attempt-denied")
-    context = _canonical_context(request_id="sync-denied")
+    context = _near_tee_canonical_context(request_id="sync-denied")
     decision = MagicMock(allowed=True, attempt_id="attempt-denied")
+    call = _near_tee_sync_call(context, decision)
+
+    async def prepared(**_kwargs):
+        return call
 
     with (
         patch.object(settings, "fallback_model", "ollama/fallback"),
         patch.object(settings, "fallback_models", ""),
         patch("src.llm_runtime._can_log_request", return_value=False),
-        patch("src.model_fabric.bind_final_inference_payload", side_effect=lambda value, _payload: value),
-        patch("src.llm_runtime._governed_preflight_target", return_value=(decision, ())),
-        patch("src.llm_runtime._new_route_receipt_session", return_value=None),
-        patch("src.llm_runtime._governed_openai_chat_completion") as provider,
+        patch("src.model_fabric.near_tee.prepare_near_tee_call", side_effect=prepared),
+        patch("src.llm_runtime._new_route_receipt_session", return_value=MagicMock()),
+        patch("src.model_fabric.near_tee.near_tee_transport", new=AsyncMock()) as provider,
+        patch("src.llm_runtime._governed_openai_chat_completion") as fallback_provider,
         patch("src.llm_runtime._persist_denied_route_sync") as denied,
         patch("src.model_fabric.remote_inference_admission._process_broker", broker),
     ):
@@ -674,6 +698,7 @@ def test_canonical_sync_admission_denial_stops_fallback_and_persists_denial():
             )
 
     provider.assert_not_called()
+    fallback_provider.assert_not_called()  # the configured fallback model is never tried
     assert broker.execute_sync.call_count == 1
     denied.assert_called_once()
     assert denied.call_args.args[2] == (

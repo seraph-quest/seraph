@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from contextlib import aclosing, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -139,6 +140,20 @@ def is_near_operation(runtime_path, profile_id) -> bool:
     return runtime_path == "near_text_native" or near_tee_profile_slot(runtime_path, profile_id) is not None
 
 
+def own_server_profile_slot(runtime_path, profile_id):
+    """The own-server slot of an accounting operation, or None (ADR-040)."""
+    if runtime_path == "near_text_native":
+        return None
+    from .configuration import own_server_slot_for_profile
+    return own_server_slot_for_profile(profile_id)
+
+
+def is_slot_operation(runtime_path, profile_id) -> bool:
+    """An operation of an active slot provider (NEAR or the operator's own
+    server); every other broker path is retired OpenRouter (ADR-035)."""
+    return is_near_operation(runtime_path, profile_id) or own_server_profile_slot(runtime_path, profile_id) is not None
+
+
 def _policy_for_runtime(runtime_path, profile_id=None):
     if runtime_path == "near_text_native":
         from .effective_policy import current_near_text_policy
@@ -146,6 +161,9 @@ def _policy_for_runtime(runtime_path, profile_id=None):
     if (slot := near_tee_profile_slot(runtime_path, profile_id)) is not None:
         from .effective_policy import current_near_tee_policy
         return current_near_tee_policy(slot)
+    if (slot := own_server_profile_slot(runtime_path, profile_id)) is not None:
+        from .effective_policy import current_own_server_policy
+        return current_own_server_policy(slot)
     return current_inference_policy()
 
 
@@ -207,7 +225,7 @@ def assert_current_inference_policy() -> None:
         from .retirement import OPENROUTER_RETIRED_REASON, openrouter_retired
         # ADR-035: the retirement fence covers OpenRouter (every non-NEAR
         # broker path); NEAR text and NEAR TEE operations are not fenced.
-        if not is_near_operation(_current_runtime.get(), _current_profile.get()) and openrouter_retired():
+        if not is_slot_operation(_current_runtime.get(), _current_profile.get()) and openrouter_retired():
             raise InferenceAccountingError(OPENROUTER_RETIRED_REASON)
         _configured, actual = _policy_for_runtime(_current_runtime.get(), _current_profile.get())
         if expected != actual:
@@ -227,6 +245,7 @@ class _AccountingHandle:
     contacted: bool = False
     committed_denial: object | None = None
     profile_id: str | None = None
+    attested_write_authorizer: Callable[[], Awaitable[bool]] | None = None
 
 
 @dataclass
@@ -243,6 +262,44 @@ class _SettlementContext:
 _current_settlement: ContextVar[_SettlementContext | None] = ContextVar("inference_settlement_owner", default=None)
 
 
+def require_attested_near_accounting_operation(
+    *, runtime_path: str, profile_id: str, data_digest: str, deadline_at: float,
+    authorize_write: Callable[[], Awaitable[bool]],
+) -> str:
+    """Bind the attested transport to the actual durable lease and approved body."""
+    from .near_attestation_policy import NearAttestationDenied
+
+    settlement = _current_settlement.get()
+    handle = settlement.handle if settlement is not None else None
+    if (
+        handle is None or handle.attested_write_authorizer is not authorize_write
+        or handle.request.runtime_path != runtime_path or handle.profile_id != profile_id
+        or handle.request.data_digest != data_digest or handle.request.deadline_at != deadline_at
+    ):
+        raise NearAttestationDenied("near_attestation_accounting_binding_required")
+    return handle.request.operation_id
+
+
+def assert_attested_near_preflight_authority(*, deadline_at: float) -> None:
+    """Allow content-free evidence reads under the original active lease."""
+    from .near_attestation_policy import NearAttestationDenied
+    from src.utils.clock import get_clock
+
+    settlement = _current_settlement.get()
+    handle = settlement.handle if settlement is not None else None
+    if (
+        handle is None or handle.attested_write_authorizer is None or handle.contacted
+        or handle.request.deadline_at != deadline_at
+    ):
+        raise NearAttestationDenied("near_attestation_accounting_binding_required")
+    if deadline_at <= get_clock().time():
+        raise NearAttestationDenied("near_attestation_deadline_expired")
+    try:
+        assert_current_inference_policy()
+    except Exception as exc:
+        raise NearAttestationDenied(getattr(exc, "code", None) or "provider_policy_revision_changed") from None
+
+
 class DurableInferenceBrokerMixin:
     """No independent executor: delegates scheduling to the existing broker."""
 
@@ -253,7 +310,7 @@ class DurableInferenceBrokerMixin:
         handle = context.handle
         with self._condition:
             operation = self._operations.get(lease.operation_id)
-            if (operation is None or self._active_operation_id != lease.operation_id
+            if (operation is None or not self._is_active_operation_locked(lease.operation_id)
                 or operation.request is not handle.request or not operation.callback_completed
                 or operation.request.job_id != lease.job_id or operation.request.owner_id != lease.owner_id
                 or operation.fencing_token != lease.fencing_token):
@@ -359,7 +416,8 @@ class DurableInferenceBrokerMixin:
             from .retirement import OPENROUTER_RETIRED_REASON, openrouter_retired
             bound_profile = _profile_bindings.get().get(request.operation_id)
             tee_slot = near_tee_profile_slot(request.runtime_path, bound_profile)
-            if request.runtime_path != "near_text_native" and tee_slot is None and openrouter_retired():
+            own_slot = own_server_profile_slot(request.runtime_path, bound_profile)
+            if request.runtime_path != "near_text_native" and tee_slot is None and own_slot is None and openrouter_retired():
                 # ADR-035: every non-NEAR broker path is an OpenRouter route.
                 # Deny before any reservation, so no Unknown liability arises.
                 raise InferenceAccountingError(OPENROUTER_RETIRED_REASON)
@@ -370,11 +428,28 @@ class DurableInferenceBrokerMixin:
             try:
                 configured, policy_digest = _policy_for_runtime(request.runtime_path, bound_profile)
             except PermissionError as exc:
+                if own_slot is not None:
+                    raise InferenceAccountingError(str(exc) or "own_server_policy_unavailable") from None
                 if tee_slot is None:
                     raise
                 raise InferenceAccountingError(str(exc) or "near_tee_policy_unavailable") from None
             near = request.runtime_path == "near_text_native"
-            if tee_slot is not None:
+            if own_slot is not None:
+                # Exact own-server slot binding (ADR-040): the canonical
+                # route's slot, or the Test's exact profile.
+                from .configuration import own_server_slot, route_slot_for_task_class
+                from .caller_context import canonical_route_spec
+                if request.runtime_path != "capability_probe":
+                    try:
+                        route_slot = route_slot_for_task_class(canonical_route_spec(request.runtime_path).task_class)
+                    except ValueError:
+                        route_slot = None
+                    if route_slot != own_slot:
+                        raise InferenceAccountingError("accounting_profile_binding_invalid")
+                setup = configured.own_server
+                if own_server_slot(configured, own_slot) is None:
+                    raise InferenceAccountingError("accounting_profile_binding_invalid")
+            elif tee_slot is not None:
                 # Exact NEAR TEE slot binding: the canonical route's slot (or
                 # the capability check's exact profile). No amount (#1284).
                 from .configuration import near_tee_slot, route_slot_for_task_class
@@ -392,7 +467,7 @@ class DurableInferenceBrokerMixin:
             else:
                 setup = configured.near_text if near else configured.openrouter_setup
             from .configuration import OPENROUTER_SETUP_V2_SCHEMA_VERSION, OPENROUTER_SETUP_V3_SCHEMA_VERSION, route_slot_for_task_class
-            if tee_slot is not None:
+            if tee_slot is not None or own_slot is not None:
                 pass
             elif near:
                 if _profile_bindings.get().get(request.operation_id) != "near.text":
@@ -411,8 +486,12 @@ class DurableInferenceBrokerMixin:
                     raise InferenceAccountingError("accounting_profile_binding_invalid")
             task_binding = _task_group.get()
             repository_witness = current_repository_iteration_accounting_witness()
-            expected_task_route = ("strategist_agent" if repository_witness is not None
-                or (task_binding is not None and task_binding.get("role") == "communication_preparation")
+            # #1111: repository iterations and communication sources run on
+            # their own routes, no longer on strategist_agent.
+            from src.work_board.communication_contracts import communication_source_route
+            expected_task_route = ("repository_repair" if repository_witness is not None
+                else communication_source_route(task_binding)
+                if task_binding is not None and task_binding.get("role") == "communication_preparation"
                 else "general_task_planner")
             if task_binding is not None and request.runtime_path != expected_task_route:
                 raise InferenceAccountingError("general_task_group_runtime_invalid")
@@ -456,6 +535,7 @@ class DurableInferenceBrokerMixin:
                 job_id = "inference:" + hashlib.sha256(request.operation_id.encode()).hexdigest()[:40]
                 owner = "model-fabric:" + hashlib.sha256(request.operation_id.encode()).hexdigest()[:24]
                 owner_kind = "user" if request.owner_id.startswith("operator:") else "service"
+                from src.auth.coach_phone import coach_phone_inference_authority
                 spec = DurableJobSpec(
                     identity=DurableJobIdentity(job_id=job_id, owner_kind=owner_kind,
                         owner_principal_id=request.owner_id, job_kind="model_inference_ephemeral_v1",
@@ -466,7 +546,9 @@ class DurableInferenceBrokerMixin:
                     operator_session_id=request.session_id if task_binding else None,
                     goal_id=task_binding["group"].goal_id if task_binding else None,
                     goal_revision=task_binding["group"].goal_revision if task_binding else None,
-                    declared_authority={"principal": request.owner_id, **({"service_id": request.owner_id} if owner_kind == "service" else {})},
+                    declared_authority={"principal": request.owner_id, **({"service_id": request.owner_id} if owner_kind == "service" else {}),
+                                        # A phone Coach turn's pairing proof (#1478), digest-covered with the job.
+                                        **(coach_phone_inference_authority(request.owner_id) if owner_kind == "user" else {})},
                     service_id=request.owner_id if owner_kind == "service" else None,
                     deadline_at=datetime.fromtimestamp(request.deadline_at, timezone.utc),
                     resource_claims=("remote_inference",), max_attempts=1,
@@ -506,14 +588,16 @@ class DurableInferenceBrokerMixin:
                 rejected.code = getattr(exc, "code", "accounting_admission_blocked")
             raise rejected from exc
 
-    async def _contact_accounting(self, handle):
+    async def _contact_accounting(self, handle, *, denial_reason: str | None = None):
         from src.workflows.inference_accounting import InferenceProviderContactDenied
         try:
             contact_kwargs = {"near_contact_witness": _near_contact.get()} if handle.request.runtime_path == "near_text_native" else {}
             if _task_group.get() is not None:
                 contact_kwargs["general_task_binding"] = _task_group.get()
             guard = _precontact_guard.get()
-            if guard is not None:
+            if denial_reason is not None:
+                contact_kwargs["precontact_denial"] = denial_reason
+            elif guard is not None:
                 try:
                     reason = guard()
                 except Exception as exc:
@@ -563,7 +647,18 @@ class DurableInferenceBrokerMixin:
                 if handle.request.runtime_path == "audio_transcription":
                     # #1179: a retired audio route can never adopt a result.
                     raise InferenceAccountingError("audio_route_retired")
-                operator = await authenticate_session(root_id, touch=False)
+                job = await handle.repository.get_job(handle.job_id) if handle.ephemeral else None
+                authority = (job or {}).get("declared_authority") or {}
+                if isinstance(authority, dict) and "coach_phone" in authority:
+                    # A phone Coach turn (#1478): the pairing proof sealed in the job stands in
+                    # for the paired login, which may have ended.
+                    from src.auth.coach_phone import current_coach_phone_authority
+                    from src.db.engine import get_session
+                    async with get_session() as db:
+                        operator = await current_coach_phone_authority(
+                            db, authority, principal_id=handle.request.owner_id, session_id=None)
+                else:
+                    operator = await authenticate_session(root_id, touch=False)
                 adoption_allowed = adoption_allowed and operator.principal.principal_id == handle.request.owner_id
         except Exception:
             adoption_allowed = False
@@ -609,6 +704,22 @@ class DurableInferenceBrokerMixin:
             self._durable_order[handle.request.operation_id] = handle.sequence
 
     async def execute(self, request, operation, **kwargs):
+        return await self._execute_accounted(request, operation, attested_near=False, **kwargs)
+
+    async def execute_attested_near(self, request, operation, **kwargs):
+        """Run an attested nonstreaming transport inside the existing serial lease.
+
+        The owning transport receives the one-shot authorization callback and
+        invokes it on the verified TLS connection immediately before writing
+        HTTP headers. Evidence fetch and preparation happen under the same lease
+        and deadline, outside the durable contact writer.
+        """
+        profile_id = _profile_bindings.get().get(request.operation_id)
+        if not self.durable_accounting or near_tee_profile_slot(request.runtime_path, profile_id) is None:
+            raise InferenceAccountingError("near_attestation_accounting_binding_required")
+        return await self._execute_accounted(request, operation, attested_near=True, **kwargs)
+
+    async def _execute_accounted(self, request, operation, *, attested_near: bool, **kwargs):
         if not self.durable_accounting:
             return await super().execute(request, operation, **kwargs)
         handle = await self._prepare_accounting(request)
@@ -624,8 +735,36 @@ class DurableInferenceBrokerMixin:
         settlement_token = _current_settlement.set(settlement_context)
 
         async def callback():
-            await self._contact_accounting(handle)
-            result = await operation()
+            if attested_near:
+                from .near_attestation_policy import NearAttestationDenied
+
+                owner_task = asyncio.current_task()
+                active = True
+                attempted = False
+
+                async def authorize_write() -> bool:
+                    nonlocal attempted
+                    if not active or asyncio.current_task() is not owner_task or attempted:
+                        raise NearAttestationDenied("near_attestation_contact_authority_invalid")
+                    attempted = True
+                    await self._contact_accounting(handle)
+                    return True
+
+                handle.attested_write_authorizer = authorize_write
+                try:
+                    result = await operation(authorize_write)
+                    if not handle.contacted:
+                        raise NearAttestationDenied("near_attestation_contact_authority_unused")
+                except NearAttestationDenied as error:
+                    if not handle.contacted and handle.committed_denial is None:
+                        await self._contact_accounting(handle, denial_reason=error.code)
+                    raise
+                finally:
+                    active = False
+                    handle.attested_write_authorizer = None
+            else:
+                await self._contact_accounting(handle)
+                result = await operation()
             settlement_context.answered = True
             capture_inference_usage(result)
             if isinstance(result, tuple):

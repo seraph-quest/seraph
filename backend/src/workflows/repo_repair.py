@@ -58,7 +58,7 @@ from src.execution.repo_sandbox import (
 )
 from src.llm_runtime import FallbackLiteLLMModel, build_model_kwargs
 from src.model_fabric import bind_remote_inference_receipt
-from src.model_fabric.caller_context import build_canonical_inference_context
+from src.model_fabric.caller_context import build_canonical_inference_context, route_lineage, stored_route_matches
 from src.model_fabric.near_tee_egress import bind_near_tee_egress
 from src.security.trust_contract import TrustPrincipal, canonical_digest
 from src.vault.redaction import redact_secrets_in_text
@@ -74,7 +74,12 @@ RepoRepairProposal = RepoRepairProposalRow
 
 
 REPO_REPAIR_CAPABILITY = "engineering.repo-repair.v1"
-REPO_REPAIR_RUNTIME_PATH = "strategist_agent"
+# #1111: repository repair sends repository source and diagnostics (external
+# content, treated as data) on its own route, no longer on strategist_agent.
+# Rows recorded before #1111 (consents, proposals, response checkpoints) name
+# strategist_agent and stay valid (``stored_route_matches``); a new request
+# and its consented route digest name only this route.
+REPO_REPAIR_RUNTIME_PATH = "repository_repair"
 REPO_REPAIR_APPROVAL_TOOL = REPO_REPAIR_CAPABILITY
 REPO_REPAIR_APPROVAL_ACTION = "repo_repair.resolve"
 REPO_REPAIR_SCHEMA_VERSION = 1
@@ -936,10 +941,10 @@ def _unpinned_consent_error() -> "RepoRepairError":
 
 
 def repo_repair_effective_route() -> tuple[str, str]:
-    """``(profile_id, upstream)`` of the strategist route repair contacts (#1184).
+    """``(profile_id, upstream)`` of the route repair contacts (#1184, #1111).
 
-    Repository repair runs only on the governed NEAR TEE text slot serving
-    ``strategist_agent``: the profile is that slot's profile and the upstream
+    Repository repair runs only on the governed text slot serving
+    ``repository_repair``: the profile is that slot's profile and the upstream
     is ``near_tee`` (NEAR receives the consented source as plaintext).
     Local and provider-free; raises when no NEAR TEE slot serves the route.
     """
@@ -1202,6 +1207,9 @@ class RepoRepairService:
         self._iterative_model_callbacks: dict[str, Any] = {}
         self._iterative_process_callbacks: dict[str, Any] = {}
         self._iterative_process_jobs: dict[str, Any] = {}
+        # Roots the previous process left with open work (#1063); computed once
+        # by ``repo_restart_recovery.record_boot_orphans``. None: not computed.
+        self._restart_orphans: frozenset[str] | None = None
 
     async def native_iteration_adapter(self, **kwargs):
         from src.workflows.repo_repair_source import run_repository_iteration
@@ -1745,7 +1753,7 @@ class RepoRepairService:
                 or consent_row.input_digest != input_row.payload_sha256
                 or consent_row.goal_id != goal_key
                 or int(consent_row.goal_revision) != int(goal_revision)
-                or consent_row.runtime_path != REPO_REPAIR_RUNTIME_PATH
+                or not stored_route_matches(consent_row.runtime_path, REPO_REPAIR_RUNTIME_PATH)
             ):
                 raise RepoRepairError("egress_consent_authority_invalid", "The source-code egress consent is unavailable or stale", status_code=409)
 
@@ -2463,7 +2471,7 @@ class RepoRepairService:
             intent_route = intent_payload.get("effective_route")
             if (
                 not isinstance(intent_route, Mapping)
-                or str(intent_route.get("runtime_path")) != REPO_REPAIR_RUNTIME_PATH
+                or not stored_route_matches(str(intent_route.get("runtime_path")), REPO_REPAIR_RUNTIME_PATH)
                 or str(intent_route.get("profile")) != str(consent.effective_profile_id)
             ):
                 raise RepoRepairError(
@@ -2602,7 +2610,7 @@ class RepoRepairService:
         ):
             raise RepoRepairError("repair_response_checkpoint_conflict", "The repair response checkpoint is bound to different authority", status_code=409)
         route = payload.get("effective_route")
-        if not isinstance(route, Mapping) or str(route.get("runtime_path")) != REPO_REPAIR_RUNTIME_PATH:
+        if not isinstance(route, Mapping) or not stored_route_matches(str(route.get("runtime_path")), REPO_REPAIR_RUNTIME_PATH):
             raise RepoRepairError("repair_response_checkpoint_conflict", "The repair response route checkpoint is invalid", status_code=409)
         if str(route.get("profile")) != str(consent.effective_profile_id):
             raise RepoRepairError("model_route_consent_mismatch", "The recovered response route is not consented", status_code=409)
@@ -3177,17 +3185,17 @@ class RepoRepairService:
         model: Any | None = None,
         expires_at: datetime | None = None,
     ) -> RepoRepairProposalRow:
-        """Ask one explicitly consented strategist route for one patch proposal."""
+        """Ask one explicitly consented repository repair route for one patch proposal."""
 
         intent = request if isinstance(request, RepoRepairInput) else RepoRepairInput.model_validate(request)
         now = _utc(self.clock())
         if not principal.authenticated or principal.revoked:
-            raise RepoRepairError("model_principal_invalid", "The strategist principal is not active", status_code=403)
+            raise RepoRepairError("model_principal_invalid", "The repository repair principal is not active", status_code=403)
         principal_job_id = _safe_identifier(principal.job_id, field="principal_job_id")
         if principal.principal_id != owner.principal_id or principal_job_id != packet.workflow_run_id:
-            raise RepoRepairError("model_principal_binding_changed", "The strategist principal is not bound to this repair job", status_code=409)
+            raise RepoRepairError("model_principal_binding_changed", "The repository repair principal is not bound to this repair job", status_code=409)
         if principal.operator_session_id and principal.operator_session_id != owner.session_id:
-            raise RepoRepairError("model_session_binding_changed", "The strategist principal is not bound to this operator session", status_code=409)
+            raise RepoRepairError("model_session_binding_changed", "The repository repair principal is not bound to this operator session", status_code=409)
         async with self._db(db) as authority_db:
             authority = await self._resolve_canonical_authority(
                 authority_db,
@@ -3354,7 +3362,7 @@ class RepoRepairService:
                 redaction_applied=True,
             )
         except Exception as exc:
-            raise RepoRepairError("model_route_blocked", "The governed strategist route is unavailable", status_code=409) from exc
+            raise RepoRepairError("model_route_blocked", "The governed repository repair route is unavailable", status_code=409) from exc
         # The sandbox preflight is a service-boundary fence, not a caller
         # responsibility.  Its receipt is tied to the same durable lease
         # before model construction or any provider contact is possible.
@@ -3412,7 +3420,7 @@ class RepoRepairService:
             )
             observed_profile, observed_upstream = repo_repair_effective_route()
         except Exception as exc:
-            raise RepoRepairError("model_route_blocked", "The consented strategist profile is unavailable", status_code=409) from exc
+            raise RepoRepairError("model_route_blocked", "The consented repository repair profile is unavailable", status_code=409) from exc
         expected_upstream = str(consent.effective_upstream or "").strip().rstrip("/")
         if recovered_response is not None and (
             observed_profile != str(recovered_response.get("profile"))
@@ -3433,7 +3441,7 @@ class RepoRepairService:
             try:
                 transport = single_shot_transport(self, packet, intent)
             except PermissionError as exc:
-                raise RepoRepairError("model_route_blocked", "The consented strategist route is unavailable", status_code=409) from exc
+                raise RepoRepairError("model_route_blocked", "The consented repository repair route is unavailable", status_code=409) from exc
             if (transport["messages"] != messages
                     or transport["body_digest"] != consent.serialized_request_sha256
                     or transport["route_digest"] != consent.request_route_digest):
@@ -3903,8 +3911,8 @@ class RepoRepairService:
                 raise RepoRepairError("proposal_not_replayable", "The repair proposal is no longer executable", status_code=409)
             if _utc(row.expires_at) <= now:
                 raise RepoRepairError("proposal_expired", "The repair proposal has expired", status_code=409)
-            if row.model_runtime_path != REPO_REPAIR_RUNTIME_PATH:
-                raise RepoRepairError("proposal_route_invalid", "The repair proposal route is not the registered strategist route", status_code=409)
+            if not stored_route_matches(row.model_runtime_path, REPO_REPAIR_RUNTIME_PATH):
+                raise RepoRepairError("proposal_route_invalid", "The repair proposal route is not the registered repository repair route", status_code=409)
             authority = await self._resolve_canonical_authority(
                 session,
                 owner=owner,
@@ -3963,7 +3971,7 @@ class RepoRepairService:
                         RepoRepairEgressConsentRow.input_digest == authority.input_digest,
                         RepoRepairEgressConsentRow.goal_id == row.goal_id,
                         RepoRepairEgressConsentRow.goal_revision == int(row.goal_revision),
-                        RepoRepairEgressConsentRow.runtime_path == REPO_REPAIR_RUNTIME_PATH,
+                        RepoRepairEgressConsentRow.runtime_path.in_(route_lineage(REPO_REPAIR_RUNTIME_PATH)),
                         RepoRepairEgressConsentRow.state == "active",
                     )
                 )
@@ -3984,7 +3992,7 @@ class RepoRepairService:
             try:
                 current_profile, current_upstream = repo_repair_effective_route()
             except Exception as exc:
-                raise RepoRepairError("model_route_blocked", "The governed strategist route is unavailable", status_code=409) from exc
+                raise RepoRepairError("model_route_blocked", "The governed repository repair route is unavailable", status_code=409) from exc
             expected_upstream = str(current_consent.effective_upstream or "").strip().rstrip("/")
             if (
                 current_profile != str(row.model_profile_id)

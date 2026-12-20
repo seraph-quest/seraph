@@ -1,7 +1,7 @@
 """#1334: the calendar capability seam ``seraph.calendar.v1``.
 
 The domain row and its additive optional-domain introduction, its bundle and
-operator-only cutover, the inventory mapping, the shared capability-seam
+proof-gated boot cutover (#1211), the inventory mapping, the shared capability-seam
 activation rules and every admission point: a closed seam refuses new
 Calendar work at (or inside) its admitting commit, before any job, lease,
 approval use, write-once intent or Google contact, answers its routes with the
@@ -24,12 +24,12 @@ from src.runtime_plugins import calendar_seam as seam_module, inventory
 from src.runtime_plugins.calendar_seam import (ADAPTER_OPERATIONS, EXEMPT_ROUTES, PROVIDER_ROLES, ROUTE_PREFIXES,
                                                UNAVAILABLE_CODE, calendar_seam)
 from src.runtime_plugins.capability_seams import CapabilitySeam, seam, seam_for_path
-from src.runtime_plugins.cutover import OPERATOR_ONLY_DOMAINS, PROOF_GATED_DOMAINS, cutover_manifest
+from src.runtime_plugins.cutover import PROOF_GATED_DOMAINS, cutover_manifest
 from src.runtime_plugins.ownership import (CALENDAR_DOMAIN, CAPABILITY_SEAM_DOMAINS, DOMAIN_PROVIDERS, DOMAINS,
                                            OPTIONAL_DOMAIN_INTRODUCTIONS, OPTIONAL_DOMAINS, PRE_OPTIONAL_DOMAINS,
                                            introduce_optional_domains_sync, legacy_composition_digest)
 from src.runtime_plugins.profiles import BUNDLES, PROFILES
-from src.runtime_plugins.trust import DOMAIN_BUNDLES, is_pinned_domain
+from src.runtime_plugins.trust import COACH_DOMAIN, DOMAIN_BUNDLES, is_pinned_domain
 from tests.test_inference_accounting import accounting_db  # noqa: F401 - fixture
 from tests.test_research_native_vertical import real_auth  # noqa: F401 - fixture
 
@@ -50,10 +50,10 @@ def _new_seam() -> CapabilitySeam:
 # ------------------------------------------------------------------ tables
 
 def test_the_calendar_row_is_an_optional_capability_seam_in_the_capabilities_bundle():
-    # Appended after mail; only the later #1335 GitHub and #1309 connectors seams follow (the order is additive).
+    # Appended after mail; #1335 GitHub, #1309 connectors and #1471 Coach follow (the order is additive).
     from src.runtime_plugins.ownership import CONNECTORS_DOMAIN, GITHUB_DOMAIN
     assert OPTIONAL_DOMAIN_INTRODUCTIONS[CALENDAR_DOMAIN] == "1334"
-    assert OPTIONAL_DOMAINS[-3:] == (CALENDAR_DOMAIN, GITHUB_DOMAIN, CONNECTORS_DOMAIN)
+    assert OPTIONAL_DOMAINS[-4:] == (CALENDAR_DOMAIN, GITHUB_DOMAIN, CONNECTORS_DOMAIN, COACH_DOMAIN)
     assert CALENDAR_DOMAIN in CAPABILITY_SEAM_DOMAINS and DOMAINS == (*PRE_OPTIONAL_DOMAINS, *OPTIONAL_DOMAINS)
     assert DOMAIN_BUNDLES[CALENDAR_DOMAIN] == BUNDLE == calendar_seam.bundle
     assert seam(CALENDAR_DOMAIN) is calendar_seam
@@ -68,18 +68,18 @@ def test_the_calendar_row_is_an_optional_capability_seam_in_the_capabilities_bun
     assert all(BUNDLE in profile.bundles for profile in PROFILES.values())
 
 
-def test_boot_never_cuts_the_seam_over_and_it_needs_no_other_domain():
+def test_boot_cuts_the_seam_over_only_on_its_proof_and_it_needs_no_other_domain():
     entry = next(item for item in cutover_manifest() if item.domain == CALENDAR_DOMAIN)
     assert entry.prerequisites == ()
-    assert CALENDAR_DOMAIN in OPERATOR_ONLY_DOMAINS and CALENDAR_DOMAIN not in PROOF_GATED_DOMAINS
+    assert CALENDAR_DOMAIN in PROOF_GATED_DOMAINS  # #1211: boot cuts it over on its own proof
     assert not any(CALENDAR_DOMAIN in item.prerequisites for item in cutover_manifest())
 
 
 def test_every_calendar_inventory_row_has_the_seam_as_its_owner_and_no_gap_is_left():
     owned = {row.key for row in inventory.OWNERS if row.domain == CALENDAR_DOMAIN}
     assert CALENDAR_ROWS <= owned
-    assert {key for key in owned if "_lifespan_services" in key} == {
-        f"src.app:_lifespan_services[step=calendar_seam.{step}]" for step in ("begin", "attach", "detach")}
+    assert {key for key in owned if "_full_services" in key} == {
+        f"src.runtime_plugins.application:_full_services[step=calendar_seam.{step}]" for step in ("begin", "attach", "detach")}
     assert all(row.bundle == BUNDLE and row.provider == "python" and not row.required
                for row in inventory.OWNERS if row.domain == CALENDAR_DOMAIN)
     assert not any(row.target == CALENDAR_DOMAIN for row in inventory.GAPS)

@@ -1,0 +1,8 @@
+{
+ "id": "thread1",
+ "title": "Testing assumptions",
+ "revision": 2,
+ "about_record": null,
+ "created_at": 1797069600000,
+ "messages": "[{\"id\": \"m1\", \"role\": \"user\", \"parts\": [{\"type\": \"text\", \"text\": \"How do I test my assumptions before I act on them?\"}]}, {\"id\": \"reply-m1\", \"role\": \"assistant\", \"parts\": [{\"type\": \"text\", \"text\": \"What evidence would change your mind? Write the principle as an if-then rule and keep it where the next decision will meet it.\"}, {\"type\": \"coach-record\", \"record_id\": \"principle1\"}]}]"
+}

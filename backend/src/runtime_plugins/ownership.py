@@ -21,6 +21,7 @@ from sqlalchemy import select, text, update
 from src.db.models import AuditEvent, RuntimeCompositionState, WorkflowRunState
 
 from .contracts import METHOD_DOMAINS
+from .trust import COACH_DOMAIN
 from .trust import PIN_REFUSED_REASON, PINNED_DOMAINS, is_pinned_domain
 
 # Every domain an inventory held before #1024, frozen as a literal: the
@@ -95,6 +96,7 @@ OPTIONAL_DOMAIN_INTRODUCTIONS = MappingProxyType({
     CALENDAR_DOMAIN: "1334",
     GITHUB_DOMAIN: "1335",
     CONNECTORS_DOMAIN: "1309",
+    COACH_DOMAIN: "1471",
 })
 OPTIONAL_DOMAINS = tuple(OPTIONAL_DOMAIN_INTRODUCTIONS)
 # The ``seraph-capabilities`` seams (ADR-036 §5, one slice each) among them:
@@ -107,7 +109,8 @@ CAPABILITY_SEAM_DOMAINS = (BROWSER_DOMAIN, DOCUMENTS_DOMAIN,
                            MAIL_DOMAIN,  # #1333
                            CALENDAR_DOMAIN,  # #1334
                            GITHUB_DOMAIN,  # #1335
-                           CONNECTORS_DOMAIN)  # #1309
+                           CONNECTORS_DOMAIN,  # #1309
+                           COACH_DOMAIN)  # #1471
 DOMAINS = (*PRE_OPTIONAL_DOMAINS, *OPTIONAL_DOMAINS)
 # The pinned ``seraph-trust`` domains (ADR-036 §3, ``trust.PINNED_DOMAINS``):
 # state, authority and audit (#1024), tasks (#1198) and vault (#1199). Python always hosts
@@ -184,7 +187,7 @@ class CompositionDependency:
 # Finite branch closures. A branch names the methods one original invocation
 # may forward; it never grants the authority those methods check.
 NATIVE_BRANCHES = frozenset({"base", "artifact", "workflow", "programme_planning", "programme_discovery", "governed",
-                             "agent_loop", "guardian", "delegation", "board_workers"})
+                             "agent_loop", "coach_turn", "guardian", "delegation", "board_workers"})
 READ_ORIGINS = frozenset({"capabilities.list", "capabilities.describe", "connections.inspect", "memory.retrieve"})
 ARTIFACT_CHILDREN = ("artifacts.stage", "artifacts.adopt", "artifacts.read", "audit.append")
 WORKFLOW_CHILDREN = ("authority.resolve", "goals.read", "tasks.inspect", "tasks.checkpoint", "tasks.cancel")
@@ -215,7 +218,7 @@ def method_closure(origin_method: str, native_branch: str) -> tuple[str, ...]:
         return tuple(sorted({origin_method, *DISCOVERY_CHILDREN}))
     if native_branch == "governed" and origin_method in GOVERNED_ORIGINS:
         return (origin_method,)
-    if native_branch == "agent_loop" and origin_method == "agent-loop.startTurn":
+    if native_branch in {"agent_loop", "coach_turn"} and origin_method == "agent-loop.startTurn":
         return tuple(sorted({origin_method, *AGENT_LOOP_CHILDREN}))
     if native_branch == "delegation" and origin_method == "delegation.startChild":
         # #1020 PR2 child admission: the same sealed-projection children as a chat step.
@@ -338,6 +341,10 @@ def closure_dependencies(origin_method: str, native_branch: str, *, goal_bound: 
     domains: set[str] = set()
     for method in method_closure(origin_method, native_branch):
         domains.update(method_dependencies(method, goal_bound=goal_bound, presets=presets, state=state))
+    if native_branch == "coach_turn":
+        if not state:
+            raise CompositionBindingError("composition_binding_invalid")
+        domains.add(COACH_DOMAIN)
     return tuple(sorted(domains))
 
 
@@ -348,6 +355,8 @@ def method_manifest_digest(origin_method: str, native_branch: str, *, presets: b
               "native_branch": native_branch, "allowed_child_methods": list(methods),
               "child_dependencies": [[method, list(method_dependencies(method, presets=presets, state=state))]
                                      for method in methods]}
+    if native_branch == "coach_turn":
+        source["branch_dependencies"] = [COACH_DOMAIN]
     return hashlib.sha256(_canonical(source).encode()).hexdigest()
 
 

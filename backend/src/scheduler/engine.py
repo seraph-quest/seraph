@@ -301,7 +301,7 @@ def init_scheduler(*, retention_only: bool = False) -> AsyncIOScheduler | None:
             "id": "screenshot_folder_ingest",
             "name": "Screenshot folder image ingest",
             "next_run_time": _startup_next_run(
-                screenshot_folder_ingest_enabled(settings.screenshot_folder_ingest_enabled)),
+                screenshot_folder_ingest_enabled()),
             "misfire_grace_time": 120,
         },
         {
@@ -312,7 +312,7 @@ def init_scheduler(*, retention_only: bool = False) -> AsyncIOScheduler | None:
             "id": "screenshot_folder_analysis",
             "name": "Screenshot folder semantic analysis",
             "next_run_time": _startup_next_run(
-                screenshot_folder_ingest_enabled(settings.screenshot_folder_ingest_enabled), delay_seconds=10),
+                screenshot_folder_ingest_enabled(), delay_seconds=10),
             "misfire_grace_time": 120,
         },
         {
@@ -323,7 +323,7 @@ def init_scheduler(*, retention_only: bool = False) -> AsyncIOScheduler | None:
             "id": "screenshot_observation_digest",
             "name": "Screenshot observation digest",
             "next_run_time": _startup_next_run(
-                screenshot_observation_digest_enabled(settings.screenshot_observation_digest_enabled)),
+                screenshot_observation_digest_enabled()),
             "misfire_grace_time": 120,
         },
         {
@@ -385,6 +385,38 @@ def shutdown_scheduler() -> None:
 
 def get_scheduler() -> AsyncIOScheduler | None:
     return _scheduler
+
+
+
+def _install_coach_job(job_id: str, run, *, minutes: int, name: str) -> None:
+    if _scheduler is None or _scheduler_loop is None:
+        return
+    from src.runtime_plugins.lifecycle import job_domain
+
+    job_domain(job_id)
+    _scheduler.add_job(
+        _lifecycle_job(_async_job_wrapper(run, _scheduler_loop, job_id=job_id), job_id=job_id),
+        trigger="interval", minutes=minutes, id=job_id, name=name,
+        coalesce=True, max_instances=1,
+    )
+
+
+def install_coach_trash_retention(run) -> None:
+    """Register the optional Coach retention tick under the live scheduler owner."""
+    _install_coach_job("coach_trash_retention", run, minutes=60, name="Coach Trash retention")
+
+
+def install_coach_checkins(run) -> None:
+    """Stage private check-ins under the live scheduler owner."""
+    _install_coach_job("coach_checkins", run, minutes=1, name="Coach check-ins")
+
+
+def remove_coach_jobs() -> None:
+    if _scheduler is None:
+        return
+    for job_id in ("coach_trash_retention", "coach_checkins"):
+        if _scheduler.get_job(job_id) is not None:
+            _scheduler.remove_job(job_id)
 
 
 async def sync_scheduled_jobs() -> None:

@@ -6,8 +6,8 @@ export const DOMAIN = 'seraph.connectors.v1' as const;
  * providers, grants, exact approvals, the send-once intent, the vault, fencing and audit. It is optional: losing
  * it degrades only connectors. It has no service methods, timers, queue or storage. */
 export const METHODS = Object.freeze(['manifest', 'read', 'draft', 'send'] as const);
-/** Reviewed connector providers (mirror of backend/src/connectors/manifest.py ``CONNECTOR_PROVIDERS``). */
-export const CONNECTOR_PROVIDERS: readonly string[] = Object.freeze([]);
+/** Reviewed connector providers (mirror of backend/src/connectors/manifest.py ``CONNECTOR_PROVIDERS``). #1553 M1. */
+export const CONNECTOR_PROVIDERS: readonly string[] = Object.freeze(['forgejo', 'github', 'gmail', 'google_calendar']);
 export interface ConnectorsSeamFacade {
   readonly domain: typeof DOMAIN;
   readonly methods: typeof METHODS;

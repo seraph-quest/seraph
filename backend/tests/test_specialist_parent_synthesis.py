@@ -4,6 +4,7 @@ Only the fixture origin's DNS and final HTTP transport are simulated. The MCP
 handshake, advertisement, guarded session, typed registry, approval wrapper,
 CPU concatenation, filesystem effects and readbacks remain their actual owners.
 """
+from tests.support.composition import set_delegation_default
 from tests.general_task_method_lifecycle import native_admission_lifecycle
 import asyncio
 from contextlib import asynccontextmanager
@@ -21,8 +22,6 @@ from src.security.trust_contract import AuthorityGrant, PrincipalType, TrustPrin
 from tests.test_general_task_persistence import task_runtime
 from tests.test_work_board_m6_provider_free_journey import isolated_runtime
 
-# ADR-035: pins specialist delegation Work mechanics whose planner/model steps run over the intercepted historical OpenRouter route
-pytestmark = pytest.mark.openrouter_legacy
 
 
 ORIGIN = "https://specialist-mcp.functional-fixture.example"
@@ -160,15 +159,14 @@ async def test_genuine_mcp_protocol_consumes_actual_workspace_bodies(task_runtim
 
 
 async def charged_parent(task_runtime, monkeypatch, registry, mcp_descriptor):
-    from config.settings import settings
     from src.work_board.contracts import GeneralTaskCreate, GeneralTaskInput, PlanSpec, TaskLimits, WorkBoardOwner, WorkBoardActionRequest
     from src.work_board.general_task import GeneralTaskService
     from src.work_board.dispatcher import WorkBoardDispatcher
-    from tests.general_task_test_transport import prepare_literal_planner
+    from tests.support.live_planning import prepare_own_server_literal_planner
     from tests.test_work_board_m6_provider_free_journey import OWNER, SESSION
 
     sessions, workspace = task_runtime
-    monkeypatch.setattr(settings, "use_delegation", True)
+    set_delegation_default(monkeypatch, True)
     owner = WorkBoardOwner(principal_id=OWNER, session_id=SESSION)
     service = GeneralTaskService(registry)
     service.start()
@@ -195,7 +193,7 @@ async def charged_parent(task_runtime, monkeypatch, registry, mcp_descriptor):
     child_plans = {which: PlanSpec(revision=1, steps=[step("write-" + which, "write_file",
         {"file_path": "child-" + which + ".txt", "content": content})])
         for which, content in (("A", "physical first\n"), ("B", "distinct second\n"))}
-    planner, transport = await prepare_literal_planner(sessions, workspace, monkeypatch, owner, initial_plan)
+    planner, transport = await prepare_own_server_literal_planner(sessions, workspace, monkeypatch, owner, initial_plan)
     service.planner = planner
     class FinalModelCalls(list):
         def append(self, body):

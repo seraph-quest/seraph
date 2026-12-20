@@ -12,9 +12,8 @@ from src.workflows.job_runtime import DurableJobRepository
 from tests.test_inference_accounting import accounting_db
 from tests import test_mail_reply_vertical as mail
 from tests.connected_source_native_fixture import synchronized_related_source
+from tests.near_tee_support import prepare_near_tee_vertical, scripted_near_gateway
 
-# ADR-035: pins connected-source task fences whose model step runs over the intercepted historical OpenRouter route
-pytestmark = pytest.mark.openrouter_legacy
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('change', ['item_before','grant_before','goal_before','root_before','runtime_missing','grant_after_model','item_terminal'])
@@ -22,7 +21,14 @@ async def test_selected_related_source_native_fences(accounting_db, monkeypatch,
     tmp, _, factory = accounting_db
     db_factory = factory.accounting_sessions
     await mail._seed(db_factory, monkeypatch)
-    await mail._configure_model_route(db_factory, monkeypatch, tmp)
+    # #1484: the mail draft model step runs on the live NEAR TEE text slot
+    # (OpenRouter is retired); the scripted gateway records each draft body.
+    monkeypatch.setattr(mail.vault_crypto, "_fernet", None)
+    models=[]
+    def draft(body):
+        models.append(body)
+        return json.dumps({'subject':'Re: Architecture review','body':'Bounded draft','caveats':[]})
+    await prepare_near_tee_vertical(monkeypatch, jobs=DurableJobRepository(), near=scripted_near_gateway(draft))
     owner = WorkBoardOwner(principal_id=mail.OWNER, session_id=mail.SESSION)
     runtime, source_provider, selections = await synchronized_related_source(db_factory, monkeypatch, owner, mail._operator(), mail.GOAL, 1)
     contacts = len(source_provider.calls)
@@ -52,13 +58,7 @@ async def test_selected_related_source_native_fences(accounting_db, monkeypatch,
             if change == 'grant_after_model' and type(self).reads == 2:
                 await mutate(change)
             return mail._body(type(self).reads)
-    models=[]
-    def transport(**kwargs):
-        models.append(kwargs['body'])
-        content=json.dumps({'subject':'Re: Architecture review','body':'Bounded draft','caveats':[]})
-        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(role='assistant',content=content))]), {'choices':[{'message':{'role':'assistant','content':content}}],'usage':{'cost':'0.000002'}}
     monkeypatch.setattr('src.integrations.gmail_read.GoogleGmailReadonlyAdapter', Adapter)
-    monkeypatch.setattr('src.llm_runtime._governed_openai_chat_completion', transport)
     jobs=DurableJobRepository()
     if change == 'item_terminal':
         original_transition=jobs.transition_job

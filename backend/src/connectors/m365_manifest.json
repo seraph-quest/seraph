@@ -1,0 +1,50 @@
+{
+  "schema": "seraph-connector-manifest.v1",
+  "connector_id": "m365",
+  "version": 1,
+  "display_name": "Microsoft 365",
+  "provider_kind": "native",
+  "auth_methods": [
+    {
+      "id": "m365_oauth",
+      "kind": "oauth2_pkce",
+      "authorize_host": "login.microsoftonline.com",
+      "token_host": "login.microsoftonline.com",
+      "scopes": [
+        {"scope": "Mail.Read", "why": "Read Outlook messages only from folders you select."},
+        {"scope": "Calendars.Read", "why": "Read Outlook calendar events only from calendars you select."},
+        {"scope": "User.Read", "why": "Identify your signed-in Microsoft account for provenance."},
+        {"scope": "offline_access", "why": "Keep your read-only connection signed in between refreshes."}
+      ],
+      "revoke": {"supported": false}
+    }
+  ],
+  "egress": ["login.microsoftonline.com", "graph.microsoft.com"],
+  "data_classes": ["message_metadata", "message_body", "calendar_event"],
+  "capabilities": [
+    {
+      "id": "m365.mail.read",
+      "kind": "read",
+      "auth_method": "m365_oauth",
+      "scopes": ["Mail.Read", "User.Read", "offline_access"],
+      "data_classes": ["message_metadata", "message_body"],
+      "grant_selectors": ["label", "how_far_back"],
+      "evidence": {
+        "provenance": ["tenant_id", "item_id", "received_at"],
+        "dedupe_key": ["tenant_id", "item_id"]
+      }
+    },
+    {
+      "id": "m365.calendar.read",
+      "kind": "read",
+      "auth_method": "m365_oauth",
+      "scopes": ["Calendars.Read", "User.Read", "offline_access"],
+      "data_classes": ["calendar_event"],
+      "grant_selectors": ["calendar", "how_far_back"],
+      "evidence": {
+        "provenance": ["tenant_id", "item_id", "start_at"],
+        "dedupe_key": ["tenant_id", "item_id"]
+      }
+    }
+  ]
+}

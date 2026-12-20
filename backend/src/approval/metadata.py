@@ -8,13 +8,18 @@ field and never infers a host permission from a summary string.
 
 from __future__ import annotations
 
+import hmac
 import re
 from collections.abc import Mapping
 from typing import Any
 
+from src.approval.grant_scopes import GrantScope, WriteRiskTier
+
 
 _EXECUTOR_KINDS = frozenset({"local", "docker_rootless", "docker_rootful"})
 _STATUS_VALUES = frozenset({"pending", "approved", "consumed", "expired", "rejected"})
+_GRANT_SCOPE_VALUES = frozenset(item.value for item in GrantScope)
+_RISK_TIER_VALUES = frozenset(item.value for item in WriteRiskTier)
 _DIGEST_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _SAFE_TEXT_RE = re.compile(r"^[A-Za-z0-9_.:/-]{1,256}$")
 
@@ -41,6 +46,31 @@ def _safe_permissions(value: Any) -> list[str]:
         if text not in result:
             result.append(text)
     return result
+
+
+def _safe_action_approval_card(details: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Validate and project a closed ``ActionApprovalCard`` for governed write approvals."""
+    tool_name = details.get("tool_name")
+    if tool_name is not None and tool_name != "governed_write.execute":
+        return None
+    raw_card = details.get("action_approval_card")
+    if not isinstance(raw_card, Mapping):
+        return None
+    from pydantic import ValidationError
+    from src.connectors.write_contract import ActionApprovalCard
+
+    try:
+        card = ActionApprovalCard.model_validate(raw_card)
+    except ValidationError:
+        return None
+    row_id = details.get("id") or details.get("approval_id")
+    if isinstance(row_id, str) and row_id and card.approval_id != row_id:
+        return None
+    bound_digest = details.get("payload_digest")
+    if isinstance(bound_digest, str) and bound_digest:
+        if not hmac.compare_digest(card.payload_digest, bound_digest):
+            return None
+    return card.model_dump(mode="json")
 
 
 def approval_wire_metadata(details: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -88,6 +118,16 @@ def approval_wire_metadata(details: Mapping[str, Any] | None) -> dict[str, Any]:
         value = _nested_value(details, field_name)
         if type(value) is bool:
             output[field_name] = value
+
+    grant_scope = _nested_value(details, "grant_scope")
+    if isinstance(grant_scope, str) and grant_scope in _GRANT_SCOPE_VALUES:
+        output["grant_scope"] = grant_scope
+    risk_tier = _nested_value(details, "risk_tier")
+    if isinstance(risk_tier, str) and risk_tier in _RISK_TIER_VALUES:
+        output["risk_tier"] = risk_tier
+    safe_card = _safe_action_approval_card(details)
+    if safe_card is not None:
+        output["action_approval_card"] = safe_card
 
     expires = _nested_value(details, "expires_at")
     if expires is not None:

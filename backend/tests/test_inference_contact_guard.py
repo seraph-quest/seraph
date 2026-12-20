@@ -11,7 +11,10 @@ from unittest.mock import patch
 
 import pytest
 
-from tests.test_inference_accounting import accounting_db, request, setup_configuration
+from tests.test_inference_accounting import accounting_db, capture_current_near_billing, request
+from tests.near_tee_support import capture_fixture_near_billing, write_near_tee_text_configuration
+from src.model_fabric import accounting
+from src.model_fabric.accounting import bind_accounting_profile
 from src.model_fabric.remote_inference_admission import RemoteInferenceAdmissionBroker
 from src.workflows.inference_accounting import InferenceAccountingError
 from src.utils.clock import get_clock
@@ -19,10 +22,27 @@ from src.workflows.job_runtime import DurableJobRepository
 from src.workspace.production import ProductionWorkspace, read_lifecycle_receipt
 from tests.support.clock import use_fake_clock
 
-# ADR-035: pins historical OpenRouter broker, ledger and settlement mechanics that still settle retained liabilities
-pytestmark = pytest.mark.openrouter_legacy
 
 DENIAL = "provider_policy_revision_changed"
+
+
+async def settle_contacted_handle(broker, handle, operation_id, cost_microusd):
+    """Settle a directly-prepared contacted handle from fixture billing (#1484).
+
+    A NEAR TEE row settles from its own billing readback; the broker sets the
+    runtime/profile/billing context around a provider callback, so a direct
+    replay of a contacted handle sets that context here.
+    """
+    runtime_token = accounting._current_runtime.set(handle.request.runtime_path)
+    profile_token = accounting._current_profile.set(handle.profile_id)
+    billing_token = accounting._near_billing.set({"operation_id": operation_id})
+    try:
+        capture_fixture_near_billing(operation_id, cost_microusd)
+        return await broker._finish_accounting(handle, payload=None)
+    finally:
+        accounting._near_billing.reset(billing_token)
+        accounting._current_profile.reset(profile_token)
+        accounting._current_runtime.reset(runtime_token)
 
 
 def change_policy(configuration):
@@ -35,16 +55,18 @@ def change_policy(configuration):
 @pytest.mark.parametrize("mode", ["async", "sync", "stream"])
 async def test_prefunded_ordinary_broker_denial_survives_finally_reopen_and_recovery(accounting_db, monkeypatch, mode):
     root, engine, factory = accounting_db
-    configuration = setup_configuration()
+    configuration = write_near_tee_text_configuration()
     repository = DurableJobRepository()
     await repository.ensure_inference_ledger()
     broker = RemoteInferenceAdmissionBroker(durable_accounting=True)
     # Both handles come from the actual canonical broker admission/reservation,
     # before the first settlement. No admission or accounting fixture receipts.
+    bind_accounting_profile("first-slot", "near_tee.text")
     first = await broker._prepare_accounting(request("first-slot"))
+    bind_accounting_profile("prefunded-sibling", "near_tee.text")
     sibling = await broker._prepare_accounting(request("prefunded-sibling"))
     await broker._contact_accounting(first)
-    await broker._finish_accounting(first, payload={"usage": {"cost": "0.000150"}})
+    await settle_contacted_handle(broker, first, "first-slot", 150)
     change_policy(configuration)
     calls = []
     prepare = broker._prepare_accounting
@@ -99,13 +121,15 @@ async def test_prefunded_ordinary_broker_denial_survives_finally_reopen_and_reco
 
 @pytest.mark.asyncio
 async def test_normal_contact_still_settles_under_current_policy(accounting_db):
-    setup_configuration()
+    write_near_tee_text_configuration()
     repository = DurableJobRepository()
     await repository.ensure_inference_ledger()
     calls = []
     async def callback():
         calls.append("contact")
+        capture_current_near_billing(2)
         return {"usage": {"cost": "0.000002"}}
+    bind_accounting_profile("normal-contact", "near_tee.text")
     await RemoteInferenceAdmissionBroker(durable_accounting=True).execute(request("normal-contact"), callback)
     snapshot = await repository.inference_accounting_snapshot()
     assert calls == ["contact"]
@@ -119,7 +143,7 @@ async def test_normal_contact_still_settles_under_current_policy(accounting_db):
 async def test_contacted_or_forged_denial_preserves_unknown_lane_and_debt(accounting_db, lookalike):
     from src.workflows.inference_accounting import InferenceProviderContactDenied
     from src.model_fabric.gpu_admission import GpuAdmissionUncertainError
-    setup_configuration()
+    write_near_tee_text_configuration()
     repository = DurableJobRepository()
     await repository.ensure_inference_ledger()
     broker = RemoteInferenceAdmissionBroker(durable_accounting=True)
@@ -128,6 +152,7 @@ async def test_contacted_or_forged_denial_preserves_unknown_lane_and_debt(accoun
         calls.append("actual callback started")
         error = InferenceProviderContactDenied("provider_charge_exceeded_reservation") if lookalike else RuntimeError("provider_contact_denied")
         raise error
+    bind_accounting_profile("forged-denial", "near_tee.text")
     with pytest.raises(GpuAdmissionUncertainError):
         await broker.execute(request("forged-denial"), callback)
     snapshot = await repository.inference_accounting_snapshot()
@@ -153,12 +178,14 @@ def accounting_at(timestamp):
 
 
 async def prepare_denied_broker(repository, monkeypatch, *, run_broker=True):
-    configuration = setup_configuration()
+    configuration = write_near_tee_text_configuration()
     await repository.ensure_inference_ledger()
     broker = RemoteInferenceAdmissionBroker(durable_accounting=True)
+    bind_accounting_profile("first-slot", "near_tee.text")
     first = await broker._prepare_accounting(request("first-slot"))
     await broker._contact_accounting(first)
-    await broker._finish_accounting(first, payload={"usage": {"cost": "0.000150"}})
+    await settle_contacted_handle(broker, first, "first-slot", 150)
+    bind_accounting_profile("held-slot", "near_tee.text")
     sibling = await broker._prepare_accounting(request("held-slot"))
     change_policy(configuration)
     calls = []

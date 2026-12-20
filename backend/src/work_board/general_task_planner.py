@@ -172,7 +172,7 @@ class GeneralTaskPlanner:
         if (any(item.tool_id == "repository_work" for item in descriptors)
                 and (reason := repository_repair_route_block())):
             # #1184: repository repair runs only on the NEAR TEE text slot
-            # serving strategist_agent; without it, refuse planning before any
+            # serving repository_repair (#1111); without it, refuse planning before any
             # group, job, reservation or contact so no planning money is spent
             # on work that cannot run.
             raise BoardError(reason, inactive_route_label(reason), status_code=409, reason_code=reason,
@@ -184,8 +184,8 @@ class GeneralTaskPlanner:
             raise BoardError(reason, inactive_route_label(reason), status_code=409, reason_code=reason,
                 route_block=True, provider_contact="not_started")
         from src.model_fabric.near_tee_vertical import near_tee_vertical_route
-        # #1159: the governed NEAR TEE text slot serves planning. OpenRouter
-        # is reachable only in the explicit legacy test mode; never a fallback.
+        # #1159: the governed NEAR TEE text slot serves planning. OpenRouter is
+        # retired (#1484), so it is never a fallback.
         near_route = near_tee_vertical_route("general_task_planner")
         if near_route is None and openrouter_retired():
             reason = NO_ACTIVE_PROVIDER_REASON
@@ -201,7 +201,7 @@ class GeneralTaskPlanner:
             setup = configured.openrouter_setup
             route = (setup.routes or {}).get("text") if setup.schema_version == OPENROUTER_SETUP_V2_SCHEMA_VERSION else setup
             if route is None or not getattr(route, "enabled", True):
-                raise BoardError("general_task_planning_route_unavailable", "Reviewed text route is unavailable", status_code=409)
+                raise BoardError("general_task_planning_route_unavailable", "The text model for planning isn't available, so nothing was sent. Check Settings → Model.", status_code=409)
         operator = await authenticate_session(owner.session_id, touch=False)
         if operator.session_id != owner.session_id or operator.principal.principal_id != owner.principal_id:
             raise BoardError("general_task_planning_owner_changed", "Original operator session changed", status_code=403)
@@ -220,7 +220,7 @@ class GeneralTaskPlanner:
             profile_id = "openrouter.text" if setup.schema_version == OPENROUTER_SETUP_V2_SCHEMA_VERSION else setup.profile_id
             profile = _provider_profile(profile_id)
             if profile is None or profile.provider_kind != "openrouter" or profile.transport_adapter != "openai_compatible_chat":
-                raise BoardError("general_task_planning_route_unavailable", "Planning requires the governed OpenRouter text adapter", status_code=409)
+                raise BoardError("general_task_planning_route_unavailable", "Planning needs a text model that Seraph can use, so nothing was sent. Check Settings → Model.", status_code=409)
             options = _profile_options(profile_id)
             if set(options) - {"provider", "_seraph_openrouter"}:
                 raise BoardError("general_task_planning_options_invalid", "Unsupported provider request options", status_code=409)
@@ -273,7 +273,9 @@ class GeneralTaskPlanner:
             body = {"model": near_route.model_id, "messages": messages, "temperature": 0,
                 "max_tokens": min(4096, near_route.max_output_tokens), "stream": False,
                 "response_format": near_response_format}
-            timeout_seconds = min(45, near_route.timeout_seconds + 16, task_input.limits.wall_seconds)
+            # NEAR adds its billing readback window; the own server (ADR-040) has none.
+            billing_window = 16 if near_route.provider_kind == "near_tee" else 0
+            timeout_seconds = min(45, near_route.timeout_seconds + billing_window, task_input.limits.wall_seconds)
         else:
             body = finalized_openai_compatible_body(model_id=profile.model,
                 messages=messages,
@@ -383,6 +385,19 @@ class GeneralTaskPlanner:
             from src.model_fabric.remote_inference_admission import RemoteInferenceAdmissionError, RemoteInferenceBindingError
             if isinstance(exc, (RemoteInferenceAdmissionError, RemoteInferenceBindingError)):
                 raise BoardError("general_task_planning_admission_blocked", str(exc), status_code=409) from exc
+            from src.model_fabric.near_tee_vertical import is_own_server_context
+            from src.workflows.inference_accounting import InferenceAccountingError
+            from src.workflows.job_runtime import DurableJobLeaseError
+            if (not started and near_call is not None and is_own_server_context(context)
+                    and isinstance(exc, (InferenceAccountingError, DurableJobLeaseError))):
+                # ADR-040: the own server is never uncertain-on-error, so a
+                # contact the canonical accounting writer refused (a changed
+                # lease, fence or group binding) arrives here as the writer's
+                # own error. The provider callback never began and nothing was
+                # sent: a certain blocked-planning outcome, as on NEAR.
+                raise BoardError("general_task_planning_admission_blocked", str(exc), status_code=409,
+                    reason_code=getattr(exc, "code", None) or "provider_contact_refused",
+                    provider_contact="not_started") from exc
             from src.model_fabric.near_tee import NearTeeError
             if isinstance(exc, NearTeeError):
                 # Contact happened; no output is adopted and no task execution

@@ -6,7 +6,7 @@ import pytest
 @pytest.mark.asyncio
 @pytest.mark.parametrize('failure', [None, 'cordis_start', 'cordis_stop', 'goal_stop', 'sync_stop', 'replacement', 'real_host', 'real_host_stop'])
 async def test_combined_lifecycle_keeps_native_owners_and_exact_pointer_fenced(app, async_db, monkeypatch, tmp_path, failure):
-    import src.app as application
+    import src.runtime_plugins.application as application
     import src.guardian.goal_programmes as programmes
     import src.integrations.connection_sync as sources
     from src.work_board.dispatcher import _dispatcher
@@ -77,7 +77,7 @@ async def test_combined_lifecycle_keeps_native_owners_and_exact_pointer_fenced(a
     replacement = object()
     async def lifespan():
         nonlocal process
-        async with app.router.lifespan_context(app):
+        async with application.compose_application(app):
             assert service._running and app.state.connection_sync_runtime.started
             assert _dispatcher.connection_sync_runtime is app.state.connection_sync_runtime
             assert events == ['sync:start', 'goal:start', 'cordis:start']

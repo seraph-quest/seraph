@@ -1,6 +1,6 @@
-import { useState, useEffect, useCallback, useLayoutEffect, useRef, type ReactNode } from "react";
-import { API_URL } from "../config/constants";
-import { apiFetch } from "../lib/api";
+import { useState, useEffect, useLayoutEffect, useRef } from "react";
+import type React from "react";
+import { Button, Fold } from "./ui";
 import { useChatStore } from "../stores/chatStore";
 import { InterruptionModeToggle } from "./settings/InterruptionModeToggle";
 import { DaemonStatus } from "./settings/DaemonStatus";
@@ -18,11 +18,17 @@ import { AgentNetworkAllowListPanel } from "./settings/AgentNetworkAllowListPane
 import { BackgroundInferencePanel } from "./settings/BackgroundInferencePanel";
 import { TelegramPairingPanel } from "./settings/TelegramPairingPanel";
 import { CalendarConnectionPanel } from "./settings/CalendarConnectionPanel";
+import { SettingsAnchorTargetContext, SettingsDetails, SettingsGroup } from "./settings/settingsLayout";
+import { ExtensionsTab } from "./settings/ExtensionsCards";
 import { CalendarRescheduleProfiles } from "./settings/CalendarRescheduleProfiles";
 import { SelectedContextPairing } from "./settings/SelectedContextPairing";
+import { MemorySettingsPanel } from "./settings/MemorySettingsPanel";
+import { CoachPhonePairing } from "./settings/CoachPhonePairing";
+import { DesktopDaemonPairing } from "./settings/DesktopDaemonPairing";
 import { GitHubConnectionPanel } from "./settings/GitHubConnectionPanel";
 import { GitHubActivityPanel } from "./settings/GitHubActivityPanel";
 import { ConnectorAccounts } from "./settings/ConnectorAccounts";
+import { CoachEvidencePanel } from "./settings/CoachEvidencePanel";
 import { MoltbookConnectionPanel } from "./settings/MoltbookConnectionPanel";
 import { ForgejoTitlePanel } from "./settings/ForgejoTitlePanel";
 import { RepoSandboxPanel } from "./settings/RepoSandboxPanel";
@@ -41,413 +47,104 @@ import {
   type SettingsTabId,
 } from "../lib/settingsNavigation";
 import { appEventBus } from "../lib/appEventBus";
+import { SERAPH_RELEASE_VERSION } from "../config/release";
 
-interface SkillInfo {
-  name: string;
-  description: string;
-  requires_tools: string[];
-  user_invocable: boolean;
-  enabled: boolean;
+type OperatorAuth = NonNullable<ReturnType<typeof useOptionalOperatorAuth>>;
+
+const ADVANCED_MODE_STORAGE_KEY = "seraph.settings.advanced";
+const SIMPLE_SETTINGS_TABS: ReadonlySet<SettingsTabId> = new Set(["model", "general", "accounts", "automation"]);
+const OTHER_ACCOUNT_ANCHORS: ReadonlySet<string> = new Set(["telegram", "calendar", "mail", "forgejo", "moltbook", "connectors"]);
+const ADVANCED_AUTOMATION_ANCHORS: ReadonlySet<string> = new Set(["background-jobs", "workflows", "guardian", "repo-sandbox", "agent-network"]);
+
+function readAdvancedMode(): boolean {
+  try { return typeof window !== "undefined" && window.localStorage.getItem(ADVANCED_MODE_STORAGE_KEY) === "1"; }
+  catch { return false; }
 }
 
-function SkillRow({
-  skill,
-  onToggle,
-}: {
-  skill: SkillInfo;
-  onToggle: (name: string, enabled: boolean) => void;
+function SettingsFoldGroup({ testId, summary, forceOpen, forceOpenKey, children }: {
+  testId: string;
+  summary: string;
+  forceOpen: boolean;
+  forceOpenKey: number;
+  children: React.ReactNode;
 }) {
-  const statusColor = skill.enabled ? "bg-green-400" : "bg-retro-text/30";
-
+  const [open, setOpen] = useState(forceOpen);
+  useEffect(() => {
+    setOpen(forceOpen);
+  }, [forceOpen]);
+  useEffect(() => {
+    if (forceOpen && forceOpenKey > 0) setOpen(true);
+  }, [forceOpen, forceOpenKey]);
   return (
-    <div className="flex items-center gap-1 px-1 py-0.5 border-b border-retro-text/10 last:border-b-0">
-      <div className={`w-1.5 h-1.5 rounded-full flex-shrink-0 ${statusColor}`} />
-      <div className="flex-1 min-w-0">
-        <div className="text-[10px] font-bold text-retro-text truncate">
-          {skill.name}
-          {skill.user_invocable && (
-            <span className="text-retro-highlight/60 ml-1 font-normal">invocable</span>
-          )}
-        </div>
-        <div className="text-[9px] text-retro-text/40 truncate">
-          {skill.description}
-          {skill.requires_tools.length > 0 && (
-            <span> · needs: {skill.requires_tools.join(", ")}</span>
-          )}
-        </div>
-      </div>
-      <button
-        onClick={() => onToggle(skill.name, !skill.enabled)}
-        className={`text-[9px] px-0.5 ${skill.enabled ? "text-green-400 hover:text-red-400" : "text-retro-text/40 hover:text-green-400"}`}
-      >
-        {skill.enabled ? "on" : "off"}
-      </button>
-    </div>
+    <Fold
+      data-testid={testId}
+      framed
+      summary={summary}
+      open={open}
+      onOpenChange={setOpen}
+      bodyClassName="mt-2 flex flex-col gap-4"
+    >
+      {children}
+    </Fold>
   );
-}
-
-interface CatalogItem {
-  name: string;
-  catalog_id?: string;
-  type: "skill" | "mcp_server" | "extension_pack";
-  description: string;
-  category: string;
-  requires_tools: string[];
-  installed: boolean;
-  bundled: boolean;
-  contribution_types?: string[];
-  update_available?: boolean;
-  status?: string;
-}
-
-function CatalogRow({
-  item,
-  onInstall,
-  installing,
-}: {
-  item: CatalogItem;
-  onInstall: (item: CatalogItem) => void;
-  installing: string | null;
-}) {
-  const statusColor = item.installed ? "bg-green-400" : "bg-retro-text/30";
-  const itemKey = item.catalog_id ?? item.name;
-  const typeBadge = item.type === "skill" ? "skill" : item.type === "mcp_server" ? "mcp" : "pack";
-  const actionable = item.type !== "extension_pack" || item.status === undefined || item.status === "ready";
-  const installLabel = item.installed && item.update_available ? "update" : "install";
-
-  return (
-    <div className="flex items-center gap-1 px-1 py-0.5 border-b border-retro-text/10 last:border-b-0">
-      <div className={`w-1.5 h-1.5 rounded-full flex-shrink-0 ${statusColor}`} />
-      <div className="flex-1 min-w-0">
-        <div className="text-[10px] font-bold text-retro-text truncate">
-          {item.name}
-          <span className="text-retro-highlight/50 ml-1 font-normal">{typeBadge}</span>
-        </div>
-        <div className="text-[9px] text-retro-text/40 truncate">
-          {item.description}
-          {item.requires_tools.length > 0 && (
-            <span> · needs: {item.requires_tools.join(", ")}</span>
-          )}
-          {item.type === "extension_pack" && item.contribution_types?.length ? (
-            <span> · {item.contribution_types.join(", ")}</span>
-          ) : null}
-        </div>
-      </div>
-      {item.installed && !item.update_available ? (
-        <span className="text-[9px] text-green-400/60 px-0.5">installed</span>
-      ) : !actionable ? (
-        <span className="text-[9px] text-red-400/60 px-0.5">invalid</span>
-      ) : (
-        <button
-          onClick={() => onInstall(item)}
-          disabled={installing === itemKey}
-          className="text-[9px] text-retro-highlight hover:text-retro-text px-0.5 disabled:text-retro-text/20"
-        >
-          {installing === itemKey ? "..." : installLabel}
-        </button>
-      )}
-    </div>
-  );
-}
-
-interface McpServer {
-  name: string;
-  url: string;
-  enabled: boolean;
-  connected: boolean;
-  tool_count: number;
-  description: string;
-  status: "disconnected" | "connected" | "auth_required" | "error";
-  status_message: string | null;
-  has_headers: boolean;
-  auth_hint: string;
 }
 
 /**
- * One old tab's content inside a merged tab (#1280 PR 2). The anchor keeps the
- * old deep link working; the heading is added only where the moved panel does
- * not already carry the old tab's name.
+ * The operator session sits under a closed Details on the General tab
+ * (#1280, design section 3): who is signed in, when the session ends, and
+ * Refresh and Sign out. It opens only when you open it: a deep link to the
+ * General group does not unfold it.
  */
-function SettingsGroup({ anchor, title, children }: { anchor: string; title?: string; children: ReactNode }) {
+function OperatorSessionDetails({ operatorAuth }: { operatorAuth: OperatorAuth }) {
+  const [open, setOpen] = useState(false);
+  const localNoLogin = isLocalNoLoginSession(operatorAuth.session);
   return (
-    <section id={settingsAnchorId(anchor)} data-settings-anchor={anchor} aria-label={title} className="flex flex-col gap-4">
-      {title && (
-        <div className="px-1 text-[10px] uppercase tracking-wider text-retro-border font-bold">{title}</div>
-      )}
-      {children}
-    </section>
-  );
-}
-
-function McpServerRow({
-  server,
-  onToggle,
-  onRemove,
-  onTest,
-  onSetup,
-}: {
-  server: McpServer;
-  onToggle: (name: string, enabled: boolean) => void;
-  onRemove: (name: string) => void;
-  onTest: (name: string) => void;
-  onSetup: (server: McpServer) => void;
-}) {
-  const statusColor = !server.enabled
-    ? "bg-retro-text/30"
-    : server.status === "connected"
-      ? "bg-green-400"
-      : server.status === "auth_required"
-        ? "bg-yellow-400 animate-pulse"
-        : server.status === "error"
-          ? "bg-red-400"
-          : "bg-retro-text/30";
-
-  const statusLabel = !server.enabled
-    ? null
-    : server.status === "connected"
-      ? `${server.tool_count} tools`
-      : server.status === "auth_required"
-        ? "token needed"
-        : server.status === "error"
-          ? server.status_message || "error"
-          : null;
-
-  const showSetup = server.status === "auth_required" || server.has_headers;
-
-  return (
-    <div className="flex items-center gap-1 px-1 py-0.5 border-b border-retro-text/10 last:border-b-0">
-      <div className={`w-1.5 h-1.5 rounded-full flex-shrink-0 ${statusColor}`} />
-      <div className="flex-1 min-w-0">
-        <div className="text-[10px] font-bold text-retro-text truncate">{server.name}</div>
-        <div className="text-[9px] text-retro-text/40 truncate">
-          {server.description || server.url}
-          {statusLabel && ` · ${statusLabel}`}
+    <div className="px-1">
+      <SettingsDetails open={open} onToggle={setOpen} summary="Session details" testId="operator-session-details">
+        <div className="cockpit-settings-inline-row">
+          <div className="cockpit-settings-copy">
+            <div className="cockpit-settings-label">Operator session</div>
+            <div className="cockpit-settings-note">
+              {localNoLogin
+                ? <>{operatorAuth.session.principal_id} · <LocalNoLoginBadge /></>
+                : <>{operatorAuth.session.principal_id} · expires {new Date(operatorAuth.session.idle_expires_at).toLocaleString()}</>}
+            </div>
+          </div>
+          {!localNoLogin && <div className="flex gap-1">
+            <button
+              type="button"
+              className="cockpit-settings-choice"
+              onClick={() => void operatorAuth.refreshSession()}
+            >
+              Refresh
+            </button>
+            <button
+              type="button"
+              className="cockpit-settings-choice"
+              onClick={() => void operatorAuth.logout()}
+            >
+              Sign out
+            </button>
+          </div>}
         </div>
-      </div>
-      {showSetup && (
-        <button
-          onClick={() => onSetup(server)}
-          className="text-[9px] text-yellow-400 hover:text-retro-highlight px-0.5"
-          title="Configure auth token"
-        >
-          {server.status === "auth_required" ? "setup" : "key"}
-        </button>
-      )}
-      <button
-        onClick={() => onTest(server.name)}
-        className="text-[9px] text-retro-text/40 hover:text-retro-highlight px-0.5"
-        title="Test connection"
-      >
-        test
-      </button>
-      <button
-        onClick={() => onToggle(server.name, !server.enabled)}
-        className={`text-[9px] px-0.5 ${!server.enabled ? "text-retro-text/40 hover:text-green-400" : server.status === "connected" ? "text-green-400 hover:text-red-400" : server.status === "auth_required" ? "text-yellow-400 hover:text-red-400" : server.status === "error" ? "text-red-400 hover:text-red-400" : "text-retro-text/40 hover:text-red-400"}`}
-      >
-        {server.enabled ? "on" : "off"}
-      </button>
-      <button
-        onClick={() => onRemove(server.name)}
-        className="text-[9px] text-retro-text/30 hover:text-red-400 px-0.5"
-        title="Remove server"
-      >
-        x
-      </button>
+      </SettingsDetails>
     </div>
   );
 }
 
-function TokenConfigForm({
-  server,
-  onClose,
-  onSaved,
-}: {
-  server: McpServer;
-  onClose: () => void;
-  onSaved: () => void;
-}) {
-  const [token, setToken] = useState("");
-  const [status, setStatus] = useState<string | null>(null);
-  const [saving, setSaving] = useState(false);
-
-  const handleSaveAndTest = async () => {
-    if (!token.trim()) return;
-    setSaving(true);
-    setStatus("Saving...");
-    try {
-      const saveRes = await apiFetch(`${API_URL}/api/mcp/servers/${server.name}/token`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ token: token.trim() }),
-      });
-      if (!saveRes.ok) {
-        const data = await saveRes.json();
-        setStatus(data.detail || "Failed to save token");
-        setSaving(false);
-        return;
-      }
-      setStatus("Testing...");
-      const testRes = await apiFetch(`${API_URL}/api/mcp/servers/${server.name}/test`, { method: "POST" });
-      const testData = await testRes.json();
-      if (testData.status === "ok") {
-        setStatus(`Connected — ${testData.tool_count} tools`);
-        setTimeout(() => { onClose(); onSaved(); }, 1500);
-      } else {
-        setStatus(testData.message || testData.detail || "Connection failed");
-      }
-    } catch {
-      setStatus("Connection failed");
-    }
-    setSaving(false);
-  };
-
-  return (
-    <div className="px-1 py-1 border border-retro-text/10 rounded space-y-1 mx-1 mb-1 bg-retro-bg/50">
-      {server.auth_hint && (
-        <div className="text-[9px] text-retro-highlight/70">
-          {server.auth_hint.split(/(https?:\/\/[^\s)]+)/).map((part, i) =>
-            part.match(/^https?:\/\//) ? (
-              <a key={i} href={part} target="_blank" rel="noopener noreferrer" className="underline hover:text-retro-text">{part}</a>
-            ) : (
-              <span key={i}>{part}</span>
-            )
-          )}
-        </div>
-      )}
-      <input
-        type="password"
-        placeholder="Paste token here"
-        value={token}
-        onChange={(e) => setToken(e.target.value)}
-        className="w-full bg-transparent text-[9px] text-retro-text border-b border-retro-text/20 px-0.5 py-0.5 outline-none focus:border-retro-highlight"
-      />
-      {status && (
-        <div className={`text-[9px] ${status.startsWith("Connected") ? "text-green-400" : "text-retro-highlight"}`}>
-          {status}
-        </div>
-      )}
-      <div className="flex gap-1">
-        <button
-          onClick={handleSaveAndTest}
-          disabled={saving || !token.trim()}
-          className="text-[9px] text-retro-highlight hover:text-retro-text uppercase tracking-wider disabled:text-retro-text/20"
-        >
-          Save & Test
-        </button>
-        <button
-          onClick={onClose}
-          className="text-[9px] text-retro-text/40 hover:text-retro-text uppercase tracking-wider"
-        >
-          Cancel
-        </button>
-      </div>
-    </div>
-  );
-}
-
-function AddServerForm({ onAdd }: { onAdd: () => void }) {
-  const [show, setShow] = useState(false);
-  const [name, setName] = useState("");
-  const [url, setUrl] = useState("");
-  const [description, setDescription] = useState("");
-  const [authToken, setAuthToken] = useState("");
-  const [error, setError] = useState("");
-
-  const handleSubmit = async () => {
-    if (!name.trim() || !url.trim()) {
-      setError("Name and URL required");
-      return;
-    }
-    try {
-      const body: Record<string, unknown> = {
-        name: name.trim(),
-        url: url.trim(),
-        description: description.trim(),
-        enabled: true,
-      };
-      if (authToken.trim()) {
-        body.headers = { Authorization: `Bearer ${authToken.trim()}` };
-      }
-      const res = await apiFetch(`${API_URL}/api/mcp/servers`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-      });
-      if (!res.ok) {
-        const data = await res.json();
-        setError(data.detail || "Failed to add server");
-        return;
-      }
-      setName("");
-      setUrl("");
-      setDescription("");
-      setAuthToken("");
-      setError("");
-      setShow(false);
-      onAdd();
-    } catch {
-      setError("Connection failed");
-    }
-  };
-
-  if (!show) {
-    return (
-      <button
-        onClick={() => setShow(true)}
-        className="text-[9px] text-retro-text/40 hover:text-retro-highlight px-1 py-0.5 uppercase tracking-wider"
-      >
-        + Add server
-      </button>
-    );
-  }
-
-  return (
-    <div className="px-1 py-1 border border-retro-text/10 rounded space-y-1">
-      <input
-        type="text"
-        placeholder="Server name"
-        value={name}
-        onChange={(e) => setName(e.target.value)}
-        className="w-full bg-transparent text-[9px] text-retro-text border-b border-retro-text/20 px-0.5 py-0.5 outline-none focus:border-retro-highlight"
-      />
-      <input
-        type="text"
-        placeholder="URL (e.g. http://host.docker.internal:9100/mcp)"
-        value={url}
-        onChange={(e) => setUrl(e.target.value)}
-        className="w-full bg-transparent text-[9px] text-retro-text border-b border-retro-text/20 px-0.5 py-0.5 outline-none focus:border-retro-highlight"
-      />
-      <input
-        type="text"
-        placeholder="Description (optional)"
-        value={description}
-        onChange={(e) => setDescription(e.target.value)}
-        className="w-full bg-transparent text-[9px] text-retro-text border-b border-retro-text/20 px-0.5 py-0.5 outline-none focus:border-retro-highlight"
-      />
-      <input
-        type="password"
-        placeholder="Auth token (optional)"
-        value={authToken}
-        onChange={(e) => setAuthToken(e.target.value)}
-        className="w-full bg-transparent text-[9px] text-retro-text border-b border-retro-text/20 px-0.5 py-0.5 outline-none focus:border-retro-highlight"
-      />
-      {error && <div className="text-[9px] text-red-400">{error}</div>}
-      <div className="flex gap-1">
-        <button
-          onClick={handleSubmit}
-          className="text-[9px] text-retro-highlight hover:text-retro-text uppercase tracking-wider"
-        >
-          Add
-        </button>
-        <button
-          onClick={() => { setShow(false); setError(""); }}
-          className="text-[9px] text-retro-text/40 hover:text-retro-text uppercase tracking-wider"
-        >
-          Cancel
-        </button>
-      </div>
-    </div>
-  );
+/**
+ * Scroll a sideways-scrolling tab bar so its active tab is visible. Only the
+ * bar's scrollLeft moves; scrollIntoView would also scroll the Settings body.
+ */
+function keepActiveTabInView(bar: HTMLElement) {
+  if (bar.scrollWidth <= bar.clientWidth) return;
+  const active = bar.querySelector<HTMLElement>('button[aria-pressed="true"]');
+  if (!active) return;
+  // Position inside the bar's scrolled content, from the rendered boxes.
+  const left = active.getBoundingClientRect().left - bar.getBoundingClientRect().left + bar.scrollLeft;
+  const right = left + active.getBoundingClientRect().width;
+  if (left < bar.scrollLeft) bar.scrollLeft = left;
+  else if (right > bar.scrollLeft + bar.clientWidth) bar.scrollLeft = right - bar.clientWidth;
 }
 
 export function SettingsPanel() {
@@ -462,13 +159,9 @@ export function SettingsPanel() {
   const loadSessions = useChatStore((s) => s.loadSessions);
   const operatorAuth = useOptionalOperatorAuth();
 
-  const [skills, setSkills] = useState<SkillInfo[]>([]);
-  const [servers, setServers] = useState<McpServer[]>([]);
-  const [testResult, setTestResult] = useState<string | null>(null);
-  const [catalogItems, setCatalogItems] = useState<CatalogItem[]>([]);
-  const [installing, setInstalling] = useState<string | null>(null);
-  const [configuringServer, setConfiguringServer] = useState<McpServer | null>(null);
   const [activeSection, setActiveSection] = useState<SettingsTabId>("model");
+  const [advancedMode, setAdvancedMode] = useState<boolean>(readAdvancedMode);
+  const [activeAnchorName, setActiveAnchorName] = useState<string | null>(null);
   const accountingSessionRef = useRef(operatorAuth?.session);
   accountingSessionRef.current = operatorAuth?.session;
   useEffect(() => {
@@ -502,6 +195,7 @@ export function SettingsPanel() {
       const target = resolveSettingsSection(section);
       requestedSectionRef.current = target.tab;
       setActiveSection(target.tab);
+      setActiveAnchorName(target.anchor ?? null);
       setSettingsPanelOpen(true);
       const elementId = event?.focus === "model-card"
         ? SETTINGS_MODEL_CARD_ID
@@ -519,10 +213,32 @@ export function SettingsPanel() {
     } else if (!settingsPanelOpen && wasOpenRef.current) {
       setActiveSection("model");
       setAnchor(null);
+      setActiveAnchorName(null);
     }
     requestedSectionRef.current = null;
     wasOpenRef.current = settingsPanelOpen;
   }, [settingsPanelOpen]);
+
+  useEffect(() => {
+    if (!settingsPanelOpen || typeof window === "undefined") return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setSettingsPanelOpen(false);
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [settingsPanelOpen, setSettingsPanelOpen]);
+  // On a narrow screen the tab bar scrolls sideways (#1280): keep the active
+  // tab in view when the tab changes and when the bar resizes.
+  useEffect(() => {
+    const bar = tabBarRef.current;
+    if (!settingsPanelOpen || !bar) return;
+    keepActiveTabInView(bar);
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(() => keepActiveTabInView(bar));
+    observer?.observe(bar);
+    return () => observer?.disconnect();
+  }, [activeSection, settingsPanelOpen]);
   // Panels above the target load their data after the tab mounts and push it
   // down. Re-place the target whenever the tab content (or the sticky tab bar)
   // changes size, until the operator scrolls, types, touches or clicks inside
@@ -549,140 +265,20 @@ export function SettingsPanel() {
     };
   }, [anchor, settingsPanelOpen, activeSection]);
 
-  const fetchSkills = useCallback(async () => {
-    try {
-      const res = await apiFetch(`${API_URL}/api/skills`);
-      if (res.ok) {
-        const data = await res.json();
-        setSkills(data.skills ?? []);
-      }
-    } catch {
-      // ignore
-    }
-  }, []);
-
-  const fetchServers = useCallback(async () => {
-    try {
-      const res = await apiFetch(`${API_URL}/api/mcp/servers`);
-      if (res.ok) {
-        const data = await res.json();
-        setServers(data.servers ?? []);
-      }
-    } catch {
-      // ignore
-    }
-  }, []);
-
-  const fetchCatalog = useCallback(async () => {
-    try {
-      const res = await apiFetch(`${API_URL}/api/catalog`);
-      if (res.ok) {
-        const data = await res.json();
-        setCatalogItems(data.items ?? []);
-      }
-    } catch {
-      // ignore
-    }
-  }, []);
-
-  useEffect(() => {
-    if (!settingsPanelOpen) return;
-    if (activeSection === "extensions") {
-      fetchSkills();
-      fetchCatalog();
-      fetchServers();
-    }
-  }, [settingsPanelOpen, activeSection, fetchSkills, fetchServers, fetchCatalog]);
-
-  // Poll MCP servers only while the Extensions tab (which holds MCP) is visible.
-  useEffect(() => {
-    if (!settingsPanelOpen || activeSection !== "extensions") return;
-    const id = setInterval(fetchServers, 5000);
-    return () => clearInterval(id);
-  }, [settingsPanelOpen, activeSection, fetchServers]);
-
-  const handleSkillToggle = async (name: string, enabled: boolean) => {
-    try {
-      await apiFetch(`${API_URL}/api/skills/${name}`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ enabled }),
-      });
-      fetchSkills();
-    } catch {
-      // ignore
-    }
-  };
-
-  const handleSkillReload = async () => {
-    try {
-      await apiFetch(`${API_URL}/api/skills/reload`, { method: "POST" });
-      fetchSkills();
-    } catch {
-      // ignore
-    }
-  };
-
-  const handleInstall = async (item: CatalogItem) => {
-    const identifier = item.catalog_id ?? item.name;
-    setInstalling(identifier);
-    try {
-      const res = await apiFetch(`${API_URL}/api/catalog/install/${encodeURIComponent(identifier)}`, { method: "POST" });
-      if (res.ok) {
-        fetchCatalog();
-        fetchSkills();
-        fetchServers();
-      }
-    } catch {
-      // ignore
-    }
-    setInstalling(null);
-  };
-
-  const handleToggle = async (name: string, enabled: boolean) => {
-    try {
-      await apiFetch(`${API_URL}/api/mcp/servers/${name}`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ enabled }),
-      });
-      fetchServers();
-      useChatStore.getState().fetchToolRegistry();
-    } catch {
-      // ignore
-    }
-  };
-
-  const handleRemove = async (name: string) => {
-    try {
-      await apiFetch(`${API_URL}/api/mcp/servers/${name}`, { method: "DELETE" });
-      fetchServers();
-      useChatStore.getState().fetchToolRegistry();
-    } catch {
-      // ignore
-    }
-  };
-
-  const handleTest = async (name: string) => {
-    setTestResult(`Testing ${name}...`);
-    try {
-      const res = await apiFetch(`${API_URL}/api/mcp/servers/${name}/test`, { method: "POST" });
-      const data = await res.json();
-      if (res.ok) {
-        setTestResult(`${name}: OK — ${data.tool_count} tools`);
-      } else {
-        setTestResult(`${name}: ${data.detail}`);
-      }
-    } catch {
-      setTestResult(`${name}: connection failed`);
-    }
-    setTimeout(() => setTestResult(null), 5000);
-  };
-
   if (!settingsPanelOpen) return null;
 
+  const visibleTabs = advancedMode
+    ? SETTINGS_TABS
+    : SETTINGS_TABS.filter((tab) => SIMPLE_SETTINGS_TABS.has(tab.id) || tab.id === activeSection);
+
+  const toggleAdvancedMode = () => {
+    const next = !advancedMode;
+    setAdvancedMode(next);
+    try { window.localStorage.setItem(ADVANCED_MODE_STORAGE_KEY, next ? "1" : "0"); } catch { /* ignore storage errors */ }
+  };
+
   return (
-    <div className="cockpit-modal-shell">
+    <div className="cockpit-modal-shell" data-hud="rpg">
       <button
         type="button"
         className="cockpit-modal-backdrop"
@@ -693,37 +289,49 @@ export function SettingsPanel() {
         <div className="cockpit-modal-header">
           <div>
             <div className="cockpit-card-title">Settings</div>
-            <div className="cockpit-card-meta">system controls</div>
+            <div className="cockpit-card-meta">AI, devices &amp; preferences</div>
           </div>
-          <button
-            type="button"
-            className="cockpit-modal-close"
-            aria-label="Close settings"
-            title="Close settings"
-            onClick={() => setSettingsPanelOpen(false)}
-          >
-            x
-          </button>
+          <div className="flex items-center gap-2">
+            <Button
+              variant="quiet"
+              size="compact"
+              data-testid="settings-advanced-toggle"
+              aria-pressed={advancedMode}
+              onClick={toggleAdvancedMode}
+            >
+              {advancedMode ? "Hide advanced" : "Show advanced"}
+            </Button>
+            <button
+              type="button"
+              className="cockpit-modal-close"
+              aria-label="Close settings"
+              title="Close settings"
+              onClick={() => setSettingsPanelOpen(false)}
+            >
+              x
+            </button>
+          </div>
         </div>
         <div ref={bodyRef} className="cockpit-modal-body cockpit-tone-scope cockpit-settings-scope flex flex-col gap-4">
           <div ref={tabBarRef} className="cockpit-settings-tabbar flex flex-wrap gap-1 px-1">
-            {SETTINGS_TABS.map((section) => (
+            {visibleTabs.map((section) => (
               <button
                 key={section.id}
                 type="button"
-                className={`border px-2 py-1 text-[9px] uppercase tracking-wider ${
+                className={`border px-2 py-1 text-[12px] uppercase tracking-wider ${
                   activeSection === section.id
                     ? "border-retro-highlight text-retro-highlight"
                     : "border-retro-text/15 text-retro-text/45 hover:text-retro-text"
                 }`}
                 aria-pressed={activeSection === section.id}
-                onClick={() => { setAnchor(null); setActiveSection(section.id); }}
+                onClick={() => { setAnchor(null); setActiveAnchorName(null); setActiveSection(section.id); }}
               >
                 {section.label}
               </button>
             ))}
           </div>
 
+          <SettingsAnchorTargetContext.Provider value={anchor}>
           <div ref={tabContentRef} className="flex flex-col gap-4">
           {activeSection === "general" && (
           <>
@@ -782,96 +390,102 @@ export function SettingsPanel() {
                 </button>
               </div>
 
-              {operatorAuth && (
-                <div className="cockpit-settings-inline-row">
-                  <div className="cockpit-settings-copy">
-                    <div className="cockpit-settings-label">Operator session</div>
-                    <div className="cockpit-settings-note">
-                      {isLocalNoLoginSession(operatorAuth.session)
-                        ? <>{operatorAuth.session.principal_id} · <LocalNoLoginBadge /></>
-                        : <>{operatorAuth.session.principal_id} · expires {new Date(operatorAuth.session.idle_expires_at).toLocaleString()}</>}
-                    </div>
-                  </div>
-                  {!isLocalNoLoginSession(operatorAuth.session) && <div className="flex gap-1">
-                    <button
-                      type="button"
-                      className="cockpit-settings-choice"
-                      onClick={() => void operatorAuth.refreshSession()}
-                    >
-                      Refresh
-                    </button>
-                    <button
-                      type="button"
-                      className="cockpit-settings-choice"
-                      onClick={() => void operatorAuth.logout()}
-                    >
-                      Sign out
-                    </button>
-                  </div>}
-                </div>
-              )}
             </div>
             <InterruptionModeToggle />
+            {operatorAuth && <OperatorSessionDetails operatorAuth={operatorAuth} />}
           </SettingsGroup>
-          <SettingsGroup anchor="policies" title="Policies">
-            <ToolPolicyModeToggle />
-            <McpPolicyModeToggle />
-            <ApprovalModeToggle />
+          {operatorAuth?.session.session_id && (
+            <CoachEvidencePanel key={operatorAuth.session.session_id} />
+          )}
+          <SettingsGroup anchor="memory">
+            <MemorySettingsPanel />
           </SettingsGroup>
+          {/* "Permissions" was "Policies" (#1280); the "policies" deep link still lands here. */}
+          <SettingsFoldGroup
+            testId="settings-advanced-permissions"
+            summary="Advanced permissions"
+            forceOpen={advancedMode || activeAnchorName === "policies"}
+            forceOpenKey={anchor?.count ?? 0}
+          >
+            <SettingsGroup anchor="policies" title="Permissions">
+              <ToolPolicyModeToggle />
+              <McpPolicyModeToggle />
+              <ApprovalModeToggle />
+            </SettingsGroup>
+          </SettingsFoldGroup>
           </>
           )}
 
           {activeSection === "accounts" && (
           <>
-          <SettingsGroup anchor="telegram" title="Telegram">
-            <TelegramPairingPanel />
-          </SettingsGroup>
-          <SettingsGroup anchor="calendar" title="Calendar">
-            <CalendarConnectionPanel
-              service="calendar_readonly"
-              ownerPrincipalId={operatorAuth?.session.principal_id ?? null}
-              ownerSessionId={operatorAuth?.session.session_id ?? null}
+          {operatorAuth && !isLocalNoLoginSession(operatorAuth.session) &&
+            <CoachPhonePairing key={operatorAuth.session.session_id} ownerSessionId={operatorAuth.session.session_id} />}
+          {operatorAuth?.session.session_id && (
+            <DesktopDaemonPairing
+              key={operatorAuth.session.session_id}
+              ownerSessionId={operatorAuth.session.session_id}
             />
-            <CalendarRescheduleProfiles
-              ownerPrincipalId={operatorAuth?.session.principal_id ?? null}
-              ownerSessionId={operatorAuth?.session.session_id ?? null}
-            />
+          )}
+          <SettingsGroup anchor="native">
+            <DaemonStatus>
+              <SelectedContextPairing ownerPrincipalId={operatorAuth?.session.principal_id} ownerSessionId={operatorAuth?.session.session_id}/>
+            </DaemonStatus>
           </SettingsGroup>
-          <SettingsGroup anchor="mail" title="Mail">
-            <MailConnectionPanel
-              ownerPrincipalId={operatorAuth?.session.principal_id ?? null}
-              ownerSessionId={operatorAuth?.session.session_id ?? null}
-            />
-          </SettingsGroup>
-          <SettingsGroup anchor="github" title="GitHub">
+          <SettingsGroup anchor="github">
             <GitHubConnectionPanel
               ownerPrincipalId={operatorAuth?.session.principal_id ?? null}
               ownerSessionId={operatorAuth?.session.session_id ?? null}
-            />
-            <GitHubActivityPanel
-              ownerPrincipalId={operatorAuth?.session.principal_id ?? null}
-              ownerSessionId={operatorAuth?.session.session_id ?? null}
-            />
+            >
+              <GitHubActivityPanel
+                ownerPrincipalId={operatorAuth?.session.principal_id ?? null}
+                ownerSessionId={operatorAuth?.session.session_id ?? null}
+              />
+            </GitHubConnectionPanel>
           </SettingsGroup>
-          <SettingsGroup anchor="forgejo" title="Forgejo">
-            <ForgejoTitlePanel
-              ownerPrincipalId={operatorAuth?.session.principal_id ?? null}
-              ownerSessionId={operatorAuth?.session.session_id ?? null}
-            />
-          </SettingsGroup>
-          <SettingsGroup anchor="moltbook" title="Moltbook">
-            <MoltbookConnectionPanel
-              ownerPrincipalId={operatorAuth?.session.principal_id ?? null}
-              ownerSessionId={operatorAuth?.session.session_id ?? null}
-            />
-          </SettingsGroup>
-          <SettingsGroup anchor="connectors">
-            <ConnectorAccounts />
-          </SettingsGroup>
-          <SettingsGroup anchor="native" title="Native">
-            <DaemonStatus />
-            <SelectedContextPairing ownerPrincipalId={operatorAuth?.session.principal_id} ownerSessionId={operatorAuth?.session.session_id}/>
-          </SettingsGroup>
+          <SettingsFoldGroup
+            testId="settings-other-accounts"
+            summary="Other connected services (Telegram, Calendar, Mail…)"
+            forceOpen={advancedMode || OTHER_ACCOUNT_ANCHORS.has(activeAnchorName ?? "")}
+            forceOpenKey={anchor?.count ?? 0}
+          >
+            {/* One card per account (#1280 PR 4): a status line, at most one button, a closed Details. */}
+            <SettingsGroup anchor="telegram">
+              <TelegramPairingPanel />
+            </SettingsGroup>
+            <SettingsGroup anchor="calendar">
+              <CalendarConnectionPanel
+                service="calendar_readonly"
+                ownerPrincipalId={operatorAuth?.session.principal_id ?? null}
+                ownerSessionId={operatorAuth?.session.session_id ?? null}
+              >
+                <CalendarRescheduleProfiles
+                  ownerPrincipalId={operatorAuth?.session.principal_id ?? null}
+                  ownerSessionId={operatorAuth?.session.session_id ?? null}
+                />
+              </CalendarConnectionPanel>
+            </SettingsGroup>
+            <SettingsGroup anchor="mail">
+              <MailConnectionPanel
+                ownerPrincipalId={operatorAuth?.session.principal_id ?? null}
+                ownerSessionId={operatorAuth?.session.session_id ?? null}
+              />
+            </SettingsGroup>
+            <SettingsGroup anchor="forgejo">
+              <ForgejoTitlePanel
+                ownerPrincipalId={operatorAuth?.session.principal_id ?? null}
+                ownerSessionId={operatorAuth?.session.session_id ?? null}
+              />
+            </SettingsGroup>
+            <SettingsGroup anchor="moltbook">
+              <MoltbookConnectionPanel
+                ownerPrincipalId={operatorAuth?.session.principal_id ?? null}
+                ownerSessionId={operatorAuth?.session.session_id ?? null}
+              />
+            </SettingsGroup>
+            <SettingsGroup anchor="connectors">
+              <ConnectorAccounts />
+            </SettingsGroup>
+          </SettingsFoldGroup>
           </>
           )}
 
@@ -879,135 +493,53 @@ export function SettingsPanel() {
 
           {activeSection === "automation" && (
           <>
-          <SettingsGroup anchor="workflows">
-            <WorkflowPanel />
-          </SettingsGroup>
-          <SettingsGroup anchor="guardian" title="Guardian">
-            <SourceWatchPanel />
-          </SettingsGroup>
-          <SettingsGroup anchor="repo-sandbox">
-            <RepoSandboxPanel />
-          </SettingsGroup>
-          <SettingsGroup anchor="agent-network">
-            <AgentNetworkAllowListPanel />
-          </SettingsGroup>
           {/* The screenshot folder and reports share one artifact-storage read (#1280 PR 3). */}
           <ArtifactStorageScope>{(storage) => (
           <>
           <SettingsGroup anchor="screenshot-folder">
             <ScreenshotFolderPanel storage={storage} />
           </SettingsGroup>
-          <SettingsGroup anchor="background-jobs">
-            <BackgroundInferencePanel />
-          </SettingsGroup>
-          <SettingsGroup anchor="reports" title="Reports">
+          <SettingsGroup anchor="reports">
             <ReportDeliveryPanel storage={storage} />
           </SettingsGroup>
           </>
           )}</ArtifactStorageScope>
+          <SettingsFoldGroup
+            testId="settings-advanced-automation"
+            summary="Advanced automation & developer sandboxes"
+            forceOpen={advancedMode || ADVANCED_AUTOMATION_ANCHORS.has(activeAnchorName ?? "")}
+            forceOpenKey={anchor?.count ?? 0}
+          >
+            <SettingsGroup anchor="background-jobs">
+              <BackgroundInferencePanel />
+            </SettingsGroup>
+            <SettingsGroup anchor="workflows">
+              <WorkflowPanel />
+            </SettingsGroup>
+            <SettingsGroup anchor="guardian">
+              <SourceWatchPanel />
+            </SettingsGroup>
+            <SettingsGroup anchor="repo-sandbox">
+              <RepoSandboxPanel />
+            </SettingsGroup>
+            <SettingsGroup anchor="agent-network">
+              <AgentNetworkAllowListPanel />
+            </SettingsGroup>
+          </SettingsFoldGroup>
           </>
           )}
 
-          {activeSection === "extensions" && (
-          <>
-          <SettingsGroup anchor="skills">
-            <div className="px-1">
-              <div className="text-[10px] uppercase tracking-wider text-retro-border font-bold mb-1">
-                Skills
-              </div>
-              {skills.length > 0 ? (
-                <div className="border border-retro-text/10 rounded mb-1">
-                  {skills.map((s) => (
-                    <SkillRow
-                      key={s.name}
-                      skill={s}
-                      onToggle={handleSkillToggle}
-                    />
-                  ))}
-                </div>
-              ) : (
-                <div className="text-[9px] text-retro-text/30 mb-1 px-1">No skills loaded</div>
-              )}
-              <button
-                onClick={handleSkillReload}
-                className="text-[9px] text-retro-text/40 hover:text-retro-highlight px-1 py-0.5 uppercase tracking-wider"
-              >
-                Reload skills
-              </button>
-            </div>
-          </SettingsGroup>
-          <SettingsGroup anchor="discover">
-            <div className="px-1">
-              <div className="text-[10px] uppercase tracking-wider text-retro-border font-bold mb-1">
-                Discover
-              </div>
-              {catalogItems.length > 0 ? (
-                <div className="border border-retro-text/10 rounded mb-1">
-                  {catalogItems.map((item) => (
-                    <CatalogRow
-                      key={item.catalog_id ?? `${item.type}:${item.name}`}
-                      item={item}
-                      onInstall={handleInstall}
-                      installing={installing}
-                    />
-                  ))}
-                </div>
-              ) : (
-                <div className="text-[9px] text-retro-text/30 mb-1 px-1">No catalog items available</div>
-              )}
-            </div>
-          </SettingsGroup>
-          <SettingsGroup anchor="mcp">
-            <div className="px-1">
-              <div className="text-[10px] uppercase tracking-wider text-retro-border font-bold mb-1">
-                MCP Servers
-              </div>
-              {servers.length > 0 ? (
-                <div className="border border-retro-text/10 rounded mb-1">
-                  {servers.map((s) => (
-                    <div key={s.name}>
-                      <McpServerRow
-                        server={s}
-                        onToggle={handleToggle}
-                        onRemove={handleRemove}
-                        onTest={handleTest}
-                        onSetup={setConfiguringServer}
-                      />
-                      {configuringServer?.name === s.name && (
-                        <TokenConfigForm
-                          server={s}
-                          onClose={() => setConfiguringServer(null)}
-                          onSaved={() => {
-                            fetchServers();
-                            useChatStore.getState().fetchToolRegistry();
-                          }}
-                        />
-                      )}
-                    </div>
-                  ))}
-                </div>
-              ) : (
-                <div className="text-[9px] text-retro-text/30 mb-1 px-1">No servers configured</div>
-              )}
-              {testResult && (
-                <div className="text-[9px] text-retro-highlight px-1 mb-1">{testResult}</div>
-              )}
-              <AddServerForm onAdd={() => {
-                fetchServers();
-                useChatStore.getState().fetchToolRegistry();
-              }} />
-            </div>
-          </SettingsGroup>
-          </>
-          )}
+          {/* Mounted only while Extensions is shown, so its reads wait for the tab (#1280). */}
+          {activeSection === "extensions" && <ExtensionsTab />}
 
           {activeSection === "diagnostics" && <DiagnosticsTab openAnchor={anchor?.elementId ?? null} />}
 
           </div>
+          </SettingsAnchorTargetContext.Provider>
 
           <div className="flex-1" />
-          <div className="text-[9px] text-retro-text/20 px-1 pb-1">
-            Seraph v0.1
+          <div className="text-[9px] text-retro-text/50 px-1 pb-1" data-testid="settings-version">
+            Seraph {SERAPH_RELEASE_VERSION}
           </div>
         </div>
       </section>

@@ -12,12 +12,22 @@ spec.loader.exec_module(helper)
 
 
 class FakeRoot:
-    """Explicit root fixture metadata; synthetic APT modes remain real."""
-    def __init__(self, original, ancestors=()):
+    """Explicit root fixture metadata; synthetic APT modes remain real.
+
+    ``ancestors`` maps each host directory above the synthetic tree to its
+    timestamps when the fixture was built. Those directories (the shared
+    TMPDIR, /tmp, ...) are modelled as the hosted runner's quiescent
+    root-owned 0755 ancestry: other processes creating or removing their own
+    entries there must not look like APT directory drift. Every directory
+    inside the synthetic tree keeps its real identity and timestamps.
+    """
+    def __init__(self, original, ancestors=None):
         self.original = original
         self.st_uid = self.st_gid = 0
-        if (original.st_dev, original.st_ino) in ancestors:
+        frozen = (ancestors or {}).get((original.st_dev, original.st_ino))
+        if frozen is not None:
             self.st_mode = stat.S_IFDIR | 0o755
+            self.st_mtime_ns, self.st_ctime_ns = frozen
     def __getattr__(self, name):
         return getattr(self.original, name)
 
@@ -37,7 +47,13 @@ def apt(monkeypatch, tmp_path):
     (directory / helper.DEB822).chmod(0o644)
     # Model the hosted root-owned 0755 ancestry above our synthetic tree;
     # do not change host permissions or mask unsafe modes inside the fixture.
-    ancestors = {(path.stat().st_dev, path.stat().st_ino) for path in directory.parents}
+    # The ancestry is shared with every other process on the host (parallel
+    # test runs create and remove entries in /tmp), so its timestamps are
+    # frozen at fixture time; see FakeRoot.
+    ancestors = {}
+    for path in directory.parents:
+        info = path.stat()
+        ancestors[(info.st_dev, info.st_ino)] = (info.st_mtime_ns, info.st_ctime_ns)
     monkeypatch.setattr(helper, '_fstat', lambda fd: FakeRoot(os.fstat(fd), ancestors))
     monkeypatch.setattr(helper, '_stat', lambda *a, **kw: FakeRoot(os.stat(*a, **kw), ancestors))
     monkeypatch.setattr(helper.os, 'fchown', lambda fd, uid, gid: None if (uid, gid) == (0, 0) else pytest.fail('unexpected chown'))

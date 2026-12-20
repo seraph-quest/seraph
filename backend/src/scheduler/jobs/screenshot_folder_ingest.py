@@ -40,7 +40,7 @@ async def run_screenshot_folder_ingest() -> None:
         )
         return
     from src.runtime_plugins.profiles import screenshot_folder_ingest_enabled
-    if not screenshot_folder_ingest_enabled(settings.screenshot_folder_ingest_enabled):
+    if not screenshot_folder_ingest_enabled():
         await log_scheduler_job_event(
             job_name="screenshot_folder_ingest",
             outcome="skipped",

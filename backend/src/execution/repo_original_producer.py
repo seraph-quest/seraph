@@ -26,7 +26,7 @@ import subprocess
 import sys
 import time
 import threading
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 import weakref
 
 DOMAIN = b"seraph.repository.original_producer_completion.v1\0"
@@ -39,16 +39,102 @@ DURABILITY = "repository.original_producer_durability.v1"
 DURABILITY_DOMAIN = b"seraph.repository.original_producer_durability.v1\0"
 DURABILITY_FILE = "durability.json"
 MAX_DURABILITY = 16 * 1024
+# Written once by the producer after the backend's ACK and before any command
+# can start (#1063, ADR-043): its absence proves no command ran.
+DISPATCH = "repository.original_producer_dispatch.v1"
+DISPATCH_DOMAIN = b"seraph.repository.original_producer_dispatch.v1\0"
+DISPATCH_FILE = "dispatch.json"
+MAX_DISPATCH = 4 * 1024
 MAX_MESSAGE = 16 * 1024
 MAX_ENVELOPE = 2 * 1024 * 1024
-_OWNERS = weakref.WeakKeyDictionary()
-_READIES = weakref.WeakKeyDictionary()
-_COMMANDS = weakref.WeakKeyDictionary()
-_LIVE_COMPLETIONS = weakref.WeakKeyDictionary()
-_ENABLED_SERVICES = weakref.WeakKeyDictionary()
-_PHYSICAL_COMPLETIONS = weakref.WeakKeyDictionary()
-_PHYSICAL_SCOPES = weakref.WeakKeyDictionary()
-_PHYSICAL_GROUPS = weakref.WeakKeyDictionary()
+_KEY_STATE = "_original_producer_state"
+
+
+class _KeyStateSlot:
+    """The slot where a key object carries its own private map values."""
+    __slots__ = (_KEY_STATE,)
+
+
+class KeyOwnedMap:
+    """Weak-keyed module map whose values live on their keys.
+
+    A ``WeakKeyDictionary`` holds every value strongly from this module. Here
+    a value reaches its own key through other maps (a live completion's
+    result holds its ready record, whose entry holds the owner, whose entry
+    holds that result), so with ``WeakKeyDictionary`` no key ever died and a
+    long-running server kept every completed iteration and its outputs.
+
+    Storing each value on its key gives it the key's lifetime: the module
+    keeps only a ``WeakSet`` of members, so a cycle through values is an
+    ordinary object cycle that the garbage collector frees once nothing
+    outside it holds a key. Membership is by identity. A copied key carries
+    no entry: dataclass ``__getstate__`` copies declared fields only, and a
+    state dict shared by a shallow ``__dict__`` copy names its original
+    holder, so the copy is given its own. The values are reachable through
+    the key object; like the old maps, this is in-process bookkeeping, not
+    a trust boundary.
+    """
+
+    def __init__(self, name):
+        self._name = name
+        self._keys = weakref.WeakSet()
+
+    def __contains__(self, key):
+        return key in self._keys
+
+    @staticmethod
+    def _state(key):
+        state = getattr(key, _KEY_STATE, None)
+        return state if state is not None and state["holder"]() is key else None
+
+    def __getitem__(self, key):
+        state = self._state(key) if key in self._keys else None
+        if state is None or self._name not in state:
+            raise KeyError(key)
+        return state[self._name]
+
+    def get(self, key, default=None):
+        try:
+            return self[key]
+        except (KeyError, TypeError):
+            return default
+
+    def __setitem__(self, key, value):
+        state = self._state(key)
+        if state is None:
+            state = {"holder": weakref.ref(key)}
+            object.__setattr__(key, _KEY_STATE, state)
+        state[self._name] = value
+        self._keys.add(key)
+
+    def pop(self, key, default=None):
+        if key not in self._keys:
+            return default
+        self._keys.discard(key)
+        state = self._state(key)
+        return state.pop(self._name, default) if state is not None else default
+
+    def items(self):
+        missing = object()
+        return [(key, value) for key in list(self._keys)
+                for value in [self.get(key, missing)] if value is not missing]
+
+    def clear(self):
+        for key in list(self._keys):
+            self.pop(key)
+
+    def __len__(self):
+        return len(self._keys)
+
+
+_OWNERS = KeyOwnedMap("owners")
+_READIES = KeyOwnedMap("readies")
+_COMMANDS = KeyOwnedMap("commands")
+_LIVE_COMPLETIONS = KeyOwnedMap("live_completions")
+_ENABLED_SERVICES = KeyOwnedMap("enabled_services")
+_PHYSICAL_COMPLETIONS = KeyOwnedMap("physical_completions")
+_PHYSICAL_SCOPES = KeyOwnedMap("physical_scopes")
+_PHYSICAL_GROUPS = KeyOwnedMap("physical_groups")
 
 
 def canonical(value):
@@ -139,7 +225,7 @@ COMMAND_CLEANUP_RESERVE_SECONDS = 1.0
 
 
 @dataclass(frozen=True, slots=True, eq=False, weakref_slot=True)
-class OriginalProducerReady:
+class OriginalProducerReady(_KeyStateSlot):
     admission_digest: str
     public_key: str
     nonce: str
@@ -162,7 +248,7 @@ class OriginalProducerRegistrationAck:
 
 
 @dataclass(frozen=True, slots=True, eq=False, weakref_slot=True)
-class OriginalProducerCommand:
+class OriginalProducerCommand(_KeyStateSlot):
     registration_digest: str
     ordinal: int
     argv_digest: str
@@ -209,7 +295,7 @@ def assert_original_producer_live_completion(owner, result):
 
 
 @dataclass(frozen=True, slots=True, eq=False, weakref_slot=True)
-class _OriginalProducerPhysicalCompletion:
+class _OriginalProducerPhysicalCompletion(_KeyStateSlot):
     """Physical facts only; the Source owner supplies current-row authority."""
 
 
@@ -558,7 +644,7 @@ def stage_original_producer_completion(registration, *, owner=None, result=None)
 
 
 @dataclass(frozen=True, slots=True, eq=False, weakref_slot=True)
-class OriginalProducerOwner:
+class OriginalProducerOwner(_KeyStateSlot):
     job_id: str
     iteration_id: str
     guard_fd: int
@@ -653,6 +739,7 @@ def run_original_producer(executor, job, *, stage, payload, posture, owner, obse
     if _OWNERS[owner][4] == PROFILE_V2:
         payload["original_producer"].update(schema=PROFILE_V2,
             original_deadline_at=_OWNERS[owner][5], durability_filename=DURABILITY_FILE)
+    payload["original_producer"]["dispatch_marker"] = DISPATCH_FILE
     admission = canonical(payload)
     write_once(directory, "admission.json", admission, maximum=MAX_ENVELOPE)
     os.fsync(directory)
@@ -980,6 +1067,93 @@ class ProducerControl:
 def verify_completion(directory_path, ready, registration_digest, *, maximum_output, expected_deadline=None,
                       expected_wall_cutoff=None, expected_registration=None):
     """Read original registered identity only; signature is never self-issued."""
+    return _verify_completion(directory_path, ready, registration_digest, maximum_output=maximum_output,
+        expected_deadline=expected_deadline, expected_wall_cutoff=expected_wall_cutoff,
+        expected_registration=expected_registration, restart=False)
+
+
+def verify_completion_for_restart(registration, *, maximum_output):
+    """Clock-free verification of a completion found after a restart (#1063, ADR-043).
+
+    Keeps every check of ``verify_completion`` (identity, signature, output
+    digests, directory identity, and the signed body's own finished-before-
+    deadline values, which compare recorded values, never the current time),
+    and also binds the admission and ready digests. Drops only the
+    ``durability.json`` attestation, whose observations are clock readings.
+    A result found after a cutoff or after a reboot is evidence of what
+    happened; the existing limits still decide what it may authorize. Grants
+    no authority by itself.
+    """
+    if type(registration) is not dict or registration.get("schema") != PROFILE_V2:
+        raise ValueError("original_producer_ownerless_v2_required")
+    try:
+        values = dict(registration["ready"])
+        for name in ("directory_identity", "guard_identity"):
+            values[name] = tuple(values[name])
+        ready = OriginalProducerReady(**values)
+        directory_path = registration["directory_path"]
+        expected_deadline = registration["monotonic_deadline"]
+        expected_wall_cutoff = registration["execution_deadline_at"]
+        if "original_deadline_at" not in registration:
+            raise KeyError("original_deadline_at")
+    except (KeyError, TypeError) as exc:
+        raise ValueError("original_producer_completion_registration") from exc
+    return _verify_completion(directory_path, ready, digest(canonical(registration)),
+        maximum_output=maximum_output, expected_deadline=expected_deadline,
+        expected_wall_cutoff=expected_wall_cutoff, expected_registration=registration, restart=True)
+
+
+def extract_restart_provenance(registration: Mapping[str, Any]):
+    """Validate durable producer registration provenance and extract ``(ProducerFacts, registration_digest)``.
+
+    Clock-free helper used by ``RepoRestartReconciler`` (ADR-043) to verify
+    committed producer provenance before consulting kernel liveness proofs.
+    """
+    from src.execution.process_gone import ProducerFacts
+
+    if not isinstance(registration, Mapping):
+        raise ValueError("original_producer_registration_required")
+    schema = registration.get("schema")
+    if schema not in {PROFILE, PROFILE_V2}:
+        raise ValueError("original_producer_registration_schema")
+    ready_payload = registration.get("ready")
+    if not isinstance(ready_payload, Mapping):
+        raise ValueError("original_producer_registration_ready_missing")
+    computed_ready_digest = digest(canonical(dict(ready_payload)))
+    recorded_ready_digest = registration.get("ready_digest")
+    if not isinstance(recorded_ready_digest, str) or not recorded_ready_digest or recorded_ready_digest != computed_ready_digest:
+        raise ValueError("original_producer_ready_digest_mismatch")
+    reg_admission_digest = registration.get("admission_digest")
+    ready_admission_digest = ready_payload.get("admission_digest")
+    if (
+        not isinstance(reg_admission_digest, str)
+        or len(reg_admission_digest) != 64
+        or not isinstance(ready_admission_digest, str)
+        or len(ready_admission_digest) != 64
+        or reg_admission_digest != ready_admission_digest
+    ):
+        raise ValueError("original_producer_admission_digest_mismatch")
+    facts = ProducerFacts.from_registration(registration)
+    registration_digest = digest(canonical(dict(registration)))
+    return facts, registration_digest
+
+
+def completion_cleanup_proven(body: Mapping[str, Any]) -> bool:
+    """Return True when a verified completion body carries Linux subreaper ECHILD cleanup proof."""
+    manifest = body.get("manifest") if isinstance(body, Mapping) else None
+    if not isinstance(manifest, Mapping):
+        return False
+    cleanup = manifest.get("process_cleanup")
+    if not isinstance(cleanup, Mapping):
+        return False
+    return (
+        cleanup.get("oracle") == "linux_subreaper_waitpid_echild"
+        and cleanup.get("cleanup_proven") is True
+    )
+
+
+def _verify_completion(directory_path, ready, registration_digest, *, maximum_output, expected_deadline,
+                       expected_wall_cutoff, expected_registration, restart):
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
     from cryptography.exceptions import InvalidSignature
     from src.execution.repo_sandbox import _open_trusted_directory
@@ -1063,11 +1237,117 @@ def verify_completion(directory_path, ready, registration_digest, *, maximum_out
             if (durable.get("schema") != PROFILE_V2 or durable.get("durability_filename") != DURABILITY_FILE
                     or durable.get("original_deadline_at") != expected_registration["original_deadline_at"]):
                 raise ValueError("original_producer_admission_version")
-            _verify_durability(read_file(directory, DURABILITY_FILE, MAX_DURABILITY),
-                completion_raw, expected_registration, ready, admission_raw)
+            if restart:
+                # Restart binds the exact admission instead of the clock attestation.
+                if (digest(admission_raw) != ready.admission_digest
+                        or expected_registration.get("admission_digest") != ready.admission_digest):
+                    raise ValueError("original_producer_admission_changed")
+                if expected_registration.get("ready_digest") != digest(canonical(ready.projection())):
+                    raise ValueError("original_producer_completion_registration")
+            else:
+                _verify_durability(read_file(directory, DURABILITY_FILE, MAX_DURABILITY),
+                    completion_raw, expected_registration, ready, admission_raw)
         return body, outputs
     finally:
         os.close(directory)
+
+
+def _dispatch_body(registration_digest, ready_digest, nonce):
+    return {"schema": DISPATCH, "registration_digest": registration_digest,
+        "ready_digest": ready_digest, "nonce": nonce}
+
+
+def dispatch_marker_present(directory_path, *, directory_identity=None):
+    """Whether any ``dispatch.json`` entry exists; validity is not considered.
+
+    A present marker, even one that does not verify, means commands may have
+    been dispatched. Only an absent marker (with a producer-gone proof and an
+    admission that carries ``dispatch_marker``) means no command ran.
+    """
+    from src.execution.repo_sandbox import _open_trusted_directory
+    directory = _open_trusted_directory(Path(directory_path))
+    try:
+        if directory_identity is not None:
+            identity = os.fstat(directory)
+            if (identity.st_dev, identity.st_ino) != tuple(directory_identity):
+                raise ValueError("original_producer_directory_changed")
+        try:
+            os.stat(DISPATCH_FILE, dir_fd=directory, follow_symlinks=False)
+        except FileNotFoundError:
+            return False
+        return True
+    finally:
+        os.close(directory)
+
+
+def dispatch_marker_state(directory_path, admission, *, directory_identity=None):
+    """``"absent"``, ``"present"`` or ``"unknown"``; never guesses ``absent``.
+
+    ``admission`` is the parsed ``admission.json`` of this producer directory.
+    ``"absent"`` needs an admission that asked for the marker
+    (``original_producer.dispatch_marker == "dispatch.json"``), a trusted,
+    readable directory (with the recorded identity when one is given) and no
+    ``dispatch.json`` entry. A pre-marker admission, an unreadable or replaced
+    directory, or any other error is ``"unknown"``. Any entry, valid or not,
+    is ``"present"``. Absence alone never proves anything about commands that
+    run without isolation: they can delete the file (ADR-043).
+    """
+    from src.execution.repo_sandbox import _open_trusted_directory
+    durable = admission.get("original_producer") if type(admission) is dict else None
+    if type(durable) is not dict or durable.get("dispatch_marker") != DISPATCH_FILE:
+        return "unknown"
+    try:
+        directory = _open_trusted_directory(Path(directory_path))
+    except (OSError, ValueError):
+        return "unknown"
+    try:
+        identity = os.fstat(directory)
+        if (identity.st_uid != os.getuid() or stat.S_IMODE(identity.st_mode) != 0o700
+                or directory_identity is not None
+                and (identity.st_dev, identity.st_ino) != tuple(directory_identity)):
+            return "unknown"
+        try:
+            os.stat(DISPATCH_FILE, dir_fd=directory, follow_symlinks=False)
+        except FileNotFoundError:
+            return "absent"
+        except OSError:
+            return "unknown"
+        return "present"
+    finally:
+        os.close(directory)
+
+
+def verify_dispatch_marker(directory_path, ready, registration_digest):
+    """Verify the producer's signed dispatch marker against its registered ready record."""
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    from cryptography.exceptions import InvalidSignature
+    from src.execution.repo_sandbox import _open_trusted_directory
+    if type(ready) is not OriginalProducerReady:
+        raise ValueError("original_registered_ready_required")
+    directory = _open_trusted_directory(Path(directory_path))
+    try:
+        identity = os.fstat(directory)
+        if ((identity.st_dev, identity.st_ino) != ready.directory_identity or identity.st_uid != os.getuid()
+                or stat.S_IMODE(identity.st_mode) != 0o700):
+            raise ValueError("original_producer_directory_changed")
+        raw = read_file(directory, DISPATCH_FILE, MAX_DISPATCH)
+    finally:
+        os.close(directory)
+    envelope = _closed_json(raw)
+    if type(envelope) is not dict or set(envelope) != {"dispatch", "signature"} or canonical(envelope) != raw:
+        raise ValueError("original_producer_dispatch_envelope")
+    expected = _dispatch_body(registration_digest, digest(canonical(ready.projection())), ready.nonce)
+    if envelope["dispatch"] != expected:
+        raise ValueError("original_producer_dispatch_binding")
+    try:
+        signature = base64.b64decode(envelope["signature"], validate=True)
+        if len(signature) != 64 or base64.b64encode(signature).decode() != envelope["signature"]:
+            raise ValueError("noncanonical original dispatch signature")
+        key = Ed25519PublicKey.from_public_bytes(base64.b64decode(ready.public_key, validate=True))
+        key.verify(signature, DISPATCH_DOMAIN + canonical(expected))
+    except (ValueError, TypeError, AttributeError, InvalidSignature) as exc:
+        raise ValueError("original_producer_dispatch_signature_invalid") from exc
+    return expected
 
 
 def child_main(request, control_fd, guard_fd):
@@ -1082,6 +1362,8 @@ def child_main(request, control_fd, guard_fd):
     if "schema" in durable and not selected_v2:
         raise ValueError("original_producer_admission_version")
     if selected_v2 and durable.get("durability_filename") != DURABILITY_FILE:
+        raise ValueError("original_producer_admission_version")
+    if "dispatch_marker" in durable and durable["dispatch_marker"] != DISPATCH_FILE:
         raise ValueError("original_producer_admission_version")
     if Path(durable["directory"]) != Path(request).parent:
         raise ValueError("original_producer_admission_directory")
@@ -1106,6 +1388,13 @@ def child_main(request, control_fd, guard_fd):
             or ack["ready_digest"] != digest(canonical(ready.projection()))
             or len(ack["registration_digest"]) != 64):
         raise ValueError("original_producer_registration_ack")
+    if "dispatch_marker" in durable:
+        # Durable BEFORE the token is read and any command can be authorized.
+        marker = _dispatch_body(ack["registration_digest"], ack["ready_digest"], ready.nonce)
+        write_once(directory, DISPATCH_FILE, canonical({"dispatch": marker,
+            "signature": base64.b64encode(key.sign(DISPATCH_DOMAIN + canonical(marker))).decode()}),
+            maximum=MAX_DISPATCH)
+        os.fsync(directory)
     controller = ProducerControl(control, ack["registration_digest"], job["deadline_at"] - FINALIZATION_RESERVE_SECONDS)
     repo_supervisor.ORIGINAL_PRODUCER = controller
     try:
@@ -1165,7 +1454,12 @@ def child_main(request, control_fd, guard_fd):
         controller.no_spawn = True
         control.close()
         os.close(directory)
-        os.close(guard_fd)
+        # guard_fd is deliberately NOT closed here (#1063, ADR-043): the kernel
+        # closes it when this process exits, so a free lane proves the producer
+        # has exited, not merely that it reached this cleanup. Commands never
+        # inherit it (run_command's Popen closes every other descriptor): a
+        # command holding it could keep the lane forever, or LOCK_UN it for
+        # everyone while the producer still runs.
 
 
 if __name__ == "__main__":

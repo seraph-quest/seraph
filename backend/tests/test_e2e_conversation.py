@@ -336,6 +336,38 @@ class TestE2EConversation:
         finally:
             _close_sync_client_with_db(patches, stack)
 
+    def test_agent_timeout_names_your_own_server(self):
+        client, patches, stack = _make_sync_client_with_db()
+        own_route = {"mode": "remote_provider", "provider": "own_server", "provider_label": "your own server",
+                     "model": "local/model", "model_label": "local/model", "inference_ready": True}
+        try:
+            mock_agent = MagicMock()
+            mock_agent.run.return_value = iter(_make_agent_steps())
+
+            with (
+                patch("src.api.ws._build_agent", return_value=(mock_agent, False, set())),
+                patch("src.api.ws.asyncio.wait_for", new=AsyncMock(side_effect=asyncio.TimeoutError)),
+                patch("src.api.ws.current_chat_route", return_value=own_route),
+                patch("src.memory.consolidator.consolidate_session"),
+            ):
+                with client.websocket_connect("/ws/chat") as ws:
+                    _ = _receive_text(ws)
+                    ws.send_text(json.dumps({"type": "skip_onboarding"}))
+                    _ = _receive_text(ws)
+                    ws.send_text(json.dumps({"type": "message", "message": "search for weather", "session_id": None}))
+
+                    for _ in range(10):
+                        msg = json.loads(_receive_text(ws))
+                        if msg["type"] == "final":
+                            assert msg["content"] == (
+                                "Your own server took too long to answer. Check that it is running, then see "
+                                "Settings → Model. You can also rephrase or narrow your request.")
+                            break
+                    else:
+                        raise AssertionError("Expected timeout final message")
+        finally:
+            _close_sync_client_with_db(patches, stack)
+
     def test_timeout_logs_only_timed_out_runtime_event(self):
         client, patches, stack = _make_sync_client_with_db()
         try:
@@ -365,7 +397,10 @@ class TestE2EConversation:
                         raw = _receive_text(ws)
                         msg = json.loads(raw)
                         if msg["type"] == "final":
-                            assert "taking too long" in msg["content"]
+                            # The fixture pins a ready NEAR route (#1280).
+                            assert msg["content"] == (
+                                "NEAR took too long to answer. Try again; if it keeps happening, check "
+                                "Settings → Model. You can also rephrase or narrow your request.")
                             break
                     else:
                         raise AssertionError("Expected timeout final message")

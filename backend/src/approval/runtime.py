@@ -22,6 +22,7 @@ _current_trust_principal: ContextVar[TrustPrincipal | None] = ContextVar(
     "trust_principal",
     default=None,
 )
+_current_operator: ContextVar[Any | None] = ContextVar("authenticated_operator", default=None)
 _current_fencing_token: ContextVar[str | None] = ContextVar("capability_fencing_token", default=None)
 _current_lease_owner: ContextVar[str | None] = ContextVar("durable_lease_owner", default=None)
 
@@ -222,6 +223,20 @@ def set_runtime_trust_principal(principal: TrustPrincipal | None) -> Token:
 
 def reset_runtime_trust_principal(token: Token) -> None:
     _current_trust_principal.reset(token)
+
+
+def set_runtime_operator(operator: Any | None) -> Token:
+    """Bind the verified AuthenticatedOperator for the current agent turn."""
+    return _current_operator.set(operator)
+
+
+def reset_runtime_operator(token: Token) -> None:
+    _current_operator.reset(token)
+
+
+def get_current_operator() -> Any | None:
+    """Return the verified AuthenticatedOperator bound to the current turn, if any."""
+    return _current_operator.get()
 
 
 def set_runtime_fencing_token(token: str | None) -> Token:

@@ -448,14 +448,18 @@ def _select_exact_approval_rows(
     ]
 
 
-# #1309 slice 4: a connector send approval is decided only by a caller that showed the
-# operator the exact payload and passes its digest back (no blind approvals).
+# #1309 slice 4 & #1683 (ADR-044): a connector send or governed external write
+# approval is decided only by a caller that showed the operator the exact
+# payload and passes its digest back (no blind approvals).
 CONNECTOR_SEND_TOOL = "connector.send"
+GOVERNED_WRITE_TOOL = "governed_write.execute"
+EXACT_PAYLOAD_APPROVAL_TOOLS = frozenset({CONNECTOR_SEND_TOOL, GOVERNED_WRITE_TOOL})
+_EXACT_PAYLOAD_APPROVAL_TOOLS = EXACT_PAYLOAD_APPROVAL_TOOLS
 
 
 def _check_connector_send_decision(row: ApprovalRequest, decision: str, expected_payload_digest: str | None) -> None:
-    """Refuse approving a connector send without the exact payload digest the operator was shown."""
-    if decision != "approved" or row.tool_name != CONNECTOR_SEND_TOOL:
+    """Refuse approving an exact-payload send/write without the exact payload digest the operator was shown."""
+    if decision != "approved" or row.tool_name not in _EXACT_PAYLOAD_APPROVAL_TOOLS:
         return
     if not isinstance(expected_payload_digest, str) or not expected_payload_digest:
         raise ValueError("connector_send_payload_digest_required")

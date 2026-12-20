@@ -1,5 +1,6 @@
 """Tests for the delegate_task runtime tool."""
 
+from tests.support.composition import delegation_default
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -21,7 +22,7 @@ class TestDelegateTask:
             file_worker,
         ]
 
-        with patch("src.tools.delegate_task_tool.settings.use_delegation", True):
+        with delegation_default(True):
             result = delegate_task("Patch the workspace file.", specialist="files")
 
         assert result == "patched file"
@@ -35,7 +36,7 @@ class TestDelegateTask:
             _specialist("web_researcher", "researched"),
         ]
 
-        with patch("src.tools.delegate_task_tool.settings.use_delegation", True):
+        with delegation_default(True):
             result = delegate_task("Review my priorities and update the plan.")
 
         assert result == "priorities updated"
@@ -49,7 +50,7 @@ class TestDelegateTask:
             vault_keeper,
         ]
 
-        with patch("src.tools.delegate_task_tool.settings.use_delegation", True):
+        with delegation_default(True):
             result = delegate_task("Store this API key in the vault.")
 
         assert result == "secret stored"
@@ -64,7 +65,7 @@ class TestDelegateTask:
             vault_keeper,
         ]
 
-        with patch("src.tools.delegate_task_tool.settings.use_delegation", True):
+        with delegation_default(True):
             result = delegate_task("Remember this password for later.")
 
         assert result == "secret stored"
@@ -79,7 +80,7 @@ class TestDelegateTask:
             _specialist("web_researcher", "ok"),
         ]
 
-        with patch("src.tools.delegate_task_tool.settings.use_delegation", True):
+        with delegation_default(True):
             result = delegate_task("Do the thing.", specialist="unknown")
 
         assert result.startswith("Error: Unknown specialist 'unknown'")
@@ -95,7 +96,7 @@ class TestDelegateTask:
             _specialist("web_researcher", "ok"),
         ]
 
-        with patch("src.tools.delegate_task_tool.settings.use_delegation", True):
+        with delegation_default(True):
             result = delegate_task("Handle this.")
 
         assert result.startswith("Error: Unable to infer a specialist")
@@ -104,7 +105,7 @@ class TestDelegateTask:
         assert "web_researcher" in result
 
     def test_delegate_task_errors_when_delegation_is_disabled(self):
-        with patch("src.tools.delegate_task_tool.settings.use_delegation", False):
+        with delegation_default(False):
             result = delegate_task("Patch the workspace file.", specialist="files")
 
         assert result == "Error: Delegation runtime is disabled."
@@ -119,7 +120,7 @@ class TestDelegateTask:
         nested.run.side_effect = _run
         mock_build_all_specialists.return_value = [nested]
 
-        with patch("src.tools.delegate_task_tool.settings.use_delegation", True):
+        with delegation_default(True):
             result = delegate_task("Top-level task", specialist="files")
 
         assert result == "Error: Nested delegation is not allowed."

@@ -15,6 +15,11 @@ def apply_process_limits(ceilings):
     for name, requested in zip(
         ("RLIMIT_CPU", "RLIMIT_AS", "RLIMIT_NPROC", "RLIMIT_FSIZE"), ceilings
     ):
+        if name == "RLIMIT_AS" and sys.platform == "darwin":
+            # macOS refuses any finite address-space limit (#1129): agent
+            # commands there have no memory ceiling, which the approval and
+            # the Current App Guide state.
+            continue
         try:
             limit = getattr(resource, name)
             current_soft, current_hard = resource.getrlimit(limit)

@@ -36,6 +36,7 @@ import { createPlugin as mail } from "./mail/index.js";
 import { createPlugin as calendar } from "./calendar/index.js";
 import { createPlugin as github } from "./github/index.js";
 import { createPlugin as connectors } from "./connectors/index.js";
+import { createPlugin as coach } from "./coach/index.js";
 import { createPlugin as goal_plan } from "../providers/goal-plan.js";
 import { createPlugin as guardian_research } from "./research/guardian.js";
 export const SERVICE_KEYS = [
@@ -76,6 +77,7 @@ export const SERVICE_KEYS = [
   "seraphCalendar",
   "seraphGitHub",
   "seraphConnectors",
+  "seraphCoach",
 ] as const;
 /** Literal registry order. ``digests`` are the reviewed per-plugin build digests. */
 export function servicePlugins(client: ScopedRequestClient, digests: Readonly<Record<string, string>> = {}) { return {
@@ -116,6 +118,7 @@ export function servicePlugins(client: ScopedRequestClient, digests: Readonly<Re
   "seraph.calendar.v1": calendar(client),
   "seraph.github.v1": github(client),
   "seraph.connectors.v1": connectors(client),
+  "seraph.coach.v1": coach(),
 } as const; }
 const invokers: {[M in ServiceMethod]: (ctx: Context, input: Input<ServiceMethod>) => Promise<Result<ServiceMethod>>} = {
   "authority.resolve": (ctx, input) => ctx.seraphAuthority.resolve(input as Input<"authority.resolve">),

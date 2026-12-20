@@ -17,6 +17,7 @@ from sqlmodel import SQLModel
 
 from config.settings import settings
 from src.model_fabric.configuration import ModelFabricConfiguration, OpenRouterSetup, write_model_fabric_configuration
+from src.model_fabric.accounting import bind_accounting_profile, current_near_accounting_operation_id
 from src.model_fabric.remote_inference_admission import RemoteInferenceAdmissionBroker, RemoteInferenceAdmissionRequest, RemoteInferencePriority
 from src.security.trust_contract import EgressClass
 from src.workflows.job_runtime import DurableJobRepository
@@ -26,11 +27,11 @@ from tests.support.db import install_database
 from tests.support.sync import Gate, settle, started_or_raise, wait_until, within
 from src.utils.background import drain_tracked_tasks, join_tracked_threads
 from tests.support.brokers import use_inference_broker
+from tests.near_tee_support import capture_fixture_near_billing, write_near_tee_text_configuration
 
-# ADR-035: these pin the historical OpenRouter broker, ledger, settlement and
-# witness mechanics that still settle retained liabilities; retired-route
-# denial is covered in test_openrouter_retirement.py.
-pytestmark = pytest.mark.openrouter_legacy
+# ADR-035 (#1484): these pin the broker, ledger, settlement and witness
+# mechanics on the NEAR TEE text slot; the historical OpenRouter vehicle is
+# retired and its re-enable seam is gone.
 
 
 # Database and lifecycle plumbing shared by many files (#1284): it lives in
@@ -49,14 +50,24 @@ async def test_accounting_db_materializes_all_canonical_model_tables(accounting_
     assert set(SQLModel.metadata.tables).issubset(tables)
 
 
-def setup_configuration(*, ceiling=1000, bound=100):
+def setup_configuration(*, ceiling=1000, bound=100, egress_revision=1):
     setup = OpenRouterSetup(model_ids=("openai/gpt-4o-mini",), capabilities=("text",),
         allowed_upstreams=("openai",), egress_class=EgressClass.CLOUD_ALLOWED_FULL,
         cloud_egress_acknowledged=True, spend_ceiling_microusd=ceiling,
         request_cost_bound_microusd=bound, credential_ref="env:OPENROUTER_API_KEY")
-    configuration = ModelFabricConfiguration(status="ready", openrouter_setup=setup)
+    configuration = ModelFabricConfiguration(status="ready", openrouter_setup=setup, egress_revision=egress_revision)
     write_model_fabric_configuration(configuration)
     return configuration
+
+
+def capture_current_near_billing(cost_microusd: int) -> None:
+    """Capture fixture NEAR billing evidence for the operation the broker runs.
+
+    A NEAR TEE slot operation settles from its own billing readback (#1484:
+    the OpenRouter usage vehicle is retired). Call inside the provider
+    callback, where the broker's billing context is active.
+    """
+    capture_fixture_near_billing(current_near_accounting_operation_id(), cost_microusd)
 
 
 def request(operation_id, *, owner="service:accounting", priority=RemoteInferencePriority.INTERACTIVE_CHAT):
@@ -90,14 +101,16 @@ def test_container_accounting_requires_managed_mount_proof(tmp_path, monkeypatch
 @pytest.mark.asyncio
 async def test_actual_broker_execution_settles_and_reopens_file_db(accounting_db):
     root, engine, _factory = accounting_db
-    setup_configuration()
+    write_near_tee_text_configuration()
     repository = DurableJobRepository()
     await repository.ensure_inference_ledger()
     broker = RemoteInferenceAdmissionBroker(durable_accounting=True)
     calls = []
     async def transport():
         calls.append("actual intercepted callback")
+        capture_current_near_billing(7)
         return {"id": "gen-test", "usage": {"cost": "0.0000061"}, "choices": [{"message": {"content": "result"}}]}
+    bind_accounting_profile("operation-one", "near_tee.text")
     result = await broker.execute(request("operation-one"), transport)
     assert result["choices"][0]["message"]["content"] == "result"
     before = await repository.inference_accounting_snapshot()
@@ -118,12 +131,13 @@ async def test_actual_broker_execution_settles_and_reopens_file_db(accounting_db
 
 @pytest.mark.asyncio
 async def test_unknown_cost_explicit_revision_settlement(accounting_db):
-    setup_configuration()
+    write_near_tee_text_configuration()
     repository = DurableJobRepository()
     await repository.ensure_inference_ledger()
     broker = RemoteInferenceAdmissionBroker(durable_accounting=True)
     async def no_cost():
         return {"id": "embd-fixture", "usage": {"prompt_tokens": 5}}
+    bind_accounting_profile("embedding", "near_tee.text")
     await broker.execute(request("embedding", owner="service:embedding"), no_cost)
     snapshot = await repository.inference_accounting_snapshot()
     row = snapshot["operations"][0]
@@ -154,7 +168,7 @@ async def test_restart_recovery_leaves_an_answered_unpriced_request_finished(acc
     # becomes a lost outcome. Neither is ever sent again.
     from src.db.models import WorkflowRunState
     root, engine, factory = accounting_db
-    setup_configuration()
+    write_near_tee_text_configuration()
     repository = DurableJobRepository()
     await repository.ensure_inference_ledger()
     broker = RemoteInferenceAdmissionBroker(durable_accounting=True)
@@ -165,7 +179,9 @@ async def test_restart_recovery_leaves_an_answered_unpriced_request_finished(acc
     async def failing_after_contact():
         calls.append("failed")
         raise RuntimeError("provider connection dropped after the request was sent")
+    bind_accounting_profile("answered-unpriced", "near_tee.text")
     await broker.execute(request("answered-unpriced"), no_cost)
+    bind_accounting_profile("failed-after-contact", "near_tee.text")
     with pytest.raises(RuntimeError, match="dropped"):
         await broker.execute(request("failed-after-contact"), failing_after_contact, uncertain_on_error=False)
     before = {row["operation_id"]: row for row in (await repository.inference_accounting_snapshot())["operations"]}
@@ -202,7 +218,7 @@ async def test_restart_recovery_does_not_treat_a_pre_1284_classified_row_as_answ
     from sqlalchemy import select
     from src.db.models import InferenceCostReservation, WorkflowRunState
     root, engine, factory = accounting_db
-    setup_configuration()
+    write_near_tee_text_configuration()
     repository = DurableJobRepository()
     await repository.ensure_inference_ledger()
     broker = RemoteInferenceAdmissionBroker(durable_accounting=True)
@@ -210,6 +226,7 @@ async def test_restart_recovery_does_not_treat_a_pre_1284_classified_row_as_answ
     async def no_cost():
         calls.append("answered")
         return {"id": "gen-legacy", "usage": {"prompt_tokens": 5}, "choices": [{"message": {"content": "ok"}}]}
+    bind_accounting_profile("legacy-classified", "near_tee.text")
     await broker.execute(request("legacy-classified"), no_cost)
     lapsed = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(seconds=1)
     async with factory.accounting_sessions() as db:
@@ -242,7 +259,7 @@ async def test_typed_resumed_then_answered_unpriced_row_still_skips_restart_reco
     from src.db.models import InferenceCostReservation, WorkflowRunState
     from src.workflows.inference_accounting import _answered_unpriced, _operator_operation
     root, engine, factory = accounting_db
-    setup_configuration()
+    write_near_tee_text_configuration()
     repository = DurableJobRepository()
     await repository.ensure_inference_ledger()
     broker = RemoteInferenceAdmissionBroker(durable_accounting=True)
@@ -250,6 +267,7 @@ async def test_typed_resumed_then_answered_unpriced_row_still_skips_restart_reco
     async def no_cost():
         calls.append("answered")
         return {"id": "gen-resumed", "usage": {"prompt_tokens": 5}, "choices": [{"message": {"content": "ok"}}]}
+    bind_accounting_profile("typed-resumed", "near_tee.text")
     await broker.execute(request("typed-resumed"), no_cost)
     lapsed = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(seconds=1)
     async with factory.accounting_sessions() as db:
@@ -292,7 +310,7 @@ async def test_startup_recovery_reseals_every_reclassified_row(accounting_db):
     from src.workflows import inference_ledger
     assert inference_ledger.SHADOW_FULL_LEDGER is True
     root, engine, factory = accounting_db
-    setup_configuration()
+    write_near_tee_text_configuration()
     repository = DurableJobRepository()
     await repository.ensure_inference_ledger()
     broker = RemoteInferenceAdmissionBroker(durable_accounting=True)
@@ -302,6 +320,7 @@ async def test_startup_recovery_reseals_every_reclassified_row(accounting_db):
         raise RuntimeError("provider connection dropped after the request was sent")
     operations = ("lost-one", "lost-two", "lost-three")
     for operation_id in operations:
+        bind_accounting_profile(operation_id, "near_tee.text")
         with pytest.raises(RuntimeError, match="dropped"):
             await broker.execute(request(operation_id), failing_after_contact, uncertain_on_error=False)
     before = {row["operation_id"]: row for row in (await repository.inference_accounting_snapshot())["operations"]}
@@ -334,12 +353,13 @@ async def test_failed_call_after_contact_is_recorded_as_no_answer_not_succeeded(
     # "no answer"; its ephemeral job is never reported as succeeded. The
     # failure is declared certain here, so the serial lane (whose uncertain
     # result hold is unchanged) is free and the next request is answered.
-    setup_configuration()
+    write_near_tee_text_configuration()
     repository = DurableJobRepository()
     await repository.ensure_inference_ledger()
     broker = RemoteInferenceAdmissionBroker(durable_accounting=True)
     async def failing_after_contact():
         raise RuntimeError("provider connection dropped after the request was sent")
+    bind_accounting_profile("failed-after-contact", "near_tee.text")
     with pytest.raises(RuntimeError, match="dropped"):
         await broker.execute(request("failed-after-contact"), failing_after_contact, uncertain_on_error=False)
     snapshot = await repository.inference_accounting_snapshot()
@@ -350,7 +370,9 @@ async def test_failed_call_after_contact_is_recorded_as_no_answer_not_succeeded(
     job = await repository.get_job(row["job_id"])
     assert job["status"] != "succeeded"
     async def answered():
+        capture_current_near_billing(2)
         return {"id": "gen-after-failure", "usage": {"cost": "0.000002"}, "choices": [{"message": {"content": "ok"}}]}
+    bind_accounting_profile("answered-after-failure", "near_tee.text")
     assert (await broker.execute(request("answered-after-failure"), answered))["choices"][0]["message"]["content"] == "ok"
     after = await repository.inference_accounting_snapshot()
     answered_row = next(item for item in after["operations"] if item["operation_id"] == "answered-after-failure")
@@ -361,7 +383,7 @@ async def test_failed_call_after_contact_is_recorded_as_no_answer_not_succeeded(
 @pytest.mark.asyncio
 async def test_old_database_and_settings_cannot_erase_outside_root_witness(accounting_db):
     root, engine, _factory = accounting_db
-    setup_configuration()
+    write_near_tee_text_configuration()
     repository = DurableJobRepository()
     await repository.ensure_inference_ledger()
     await engine.dispose()
@@ -369,7 +391,9 @@ async def test_old_database_and_settings_cannot_erase_outside_root_witness(accou
     shutil.copy2(root / "seraph.db", old_db)
     old_metadata = (root / "model-fabric-settings.json").read_bytes()
     async def contacted():
+        capture_current_near_billing(10)
         return {"usage": {"cost": "0.000010"}}
+    bind_accounting_profile("new-contact", "near_tee.text")
     await RemoteInferenceAdmissionBroker(durable_accounting=True).execute(request("new-contact"), contacted)
     await engine.dispose()
     shutil.copy2(old_db, root / "seraph.db")
@@ -378,6 +402,7 @@ async def test_old_database_and_settings_cannot_erase_outside_root_witness(accou
     assert snapshot["status"] == "unavailable"
     calls = []
     with pytest.raises(ValueError, match="continuity_unavailable"):
+        bind_accounting_profile("rollback-replay", "near_tee.text")
         await RemoteInferenceAdmissionBroker(durable_accounting=True).execute(request("rollback-replay"), lambda: calls.append("forbidden"))
     assert calls == []
     with pytest.raises(InferenceAccountingError, match="continuity_unavailable"):
@@ -387,17 +412,19 @@ async def test_old_database_and_settings_cannot_erase_outside_root_witness(accou
 @pytest.mark.asyncio
 async def test_missing_witness_blocks_sync_and_stream_before_transport(accounting_db):
     root, _engine, _factory = accounting_db
-    setup_configuration()
+    write_near_tee_text_configuration()
     repository = DurableJobRepository()
     await repository.ensure_inference_ledger()
     lifecycle_receipt_path(ProductionWorkspace(host_root=root)).unlink()
     calls = []
     broker = RemoteInferenceAdmissionBroker(durable_accounting=True)
+    bind_accounting_profile("sync-no-witness", "near_tee.text")
     with pytest.raises(ValueError, match="continuity_unavailable"):
         broker.execute_sync(request("sync-no-witness"), lambda: calls.append("sync"))
     async def stream():
         calls.append("stream")
         yield "delta"
+    bind_accounting_profile("stream-no-witness", "near_tee.text")
     with pytest.raises(ValueError, match="continuity_unavailable"):
         async for _delta in broker.stream(request("stream-no-witness"), stream):
             pass
@@ -406,15 +433,17 @@ async def test_missing_witness_blocks_sync_and_stream_before_transport(accountin
 
 @pytest.mark.asyncio
 async def test_duplicate_concurrent_reservations_execute_at_most_once(accounting_db):
-    setup_configuration()
+    write_near_tee_text_configuration()
     await DurableJobRepository().ensure_inference_ledger()
     broker = RemoteInferenceAdmissionBroker(durable_accounting=True)
     calls = []
     in_contact = Gate("first contact")
     async def transport():
         calls.append("contact")
+        capture_current_near_billing(1)
         await in_contact.arrive()
         return {"usage": {"cost": "0.000001"}}
+    bind_accounting_profile("concurrent", "near_tee.text")
     duplicates = [asyncio.create_task(broker.execute(request("concurrent"), transport)) for _ in range(2)]
     async with in_contact:
         # Hold the first contact open until the duplicate has been decided
@@ -432,94 +461,12 @@ async def test_duplicate_concurrent_reservations_execute_at_most_once(accounting
 
 
 @pytest.mark.asyncio
-async def test_authenticated_settings_canary_unknown_manual_readback(accounting_db, monkeypatch):
-    root, _engine, _factory = accounting_db
-    from src.app import create_app
-    from src.api.auth import _reset_login_throttle_for_tests
-    monkeypatch.setattr(settings, "operator_auth_secret", "accounting-api-password")
-    monkeypatch.setattr(settings, "operator_auth_secret_hash", "")
-    monkeypatch.setattr(settings, "operator_auth_allow_unauthenticated_tests", False)
-    monkeypatch.setattr(settings, "operator_auth_allowed_hosts", "test")
-    monkeypatch.setattr(settings, "operator_auth_allowed_origins", "http://localhost:3001")
-    monkeypatch.setattr(settings, "operator_auth_cookie_secure", False)
-    monkeypatch.setattr(settings, "openrouter_api_key", "intercepted-test-key")
-    _reset_login_throttle_for_tests()
-    broker = RemoteInferenceAdmissionBroker(durable_accounting=True)
-    use_inference_broker(monkeypatch, broker)
-    calls = []
-    async def intercepted_post(client, url, **kwargs):
-        calls.append(str(url))
-        assert str(url) == "https://openrouter.ai/api/v1/chat/completions"
-        return httpx.Response(200, json={"id": "gen-api", "choices": [{"message": {"content": "CANARY_OK"}}],
-            "usage": {"prompt_tokens": 1}}, request=httpx.Request("POST", url))
-    # ASGI requests use a separate method; patch only the final provider call.
-    original_post = httpx.AsyncClient.post
-    async def route_post(client, url, **kwargs):
-        if str(url).startswith("https://openrouter.ai/"):
-            return await intercepted_post(client, url, **kwargs)
-        return await original_post(client, url, **kwargs)
-    monkeypatch.setattr(httpx.AsyncClient, "post", route_post)
-    headers = {"origin": "http://localhost:3001"}
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app()), base_url="http://test") as client:
-        login = await client.post("/api/auth/login", headers=headers, json={"password": "accounting-api-password"})
-        assert login.status_code == 200, login.text
-        setup = {"model_ids": ["openai/gpt-4o-mini"], "capabilities": ["text"], "allowed_upstreams": ["openai"],
-            "data_collection": "deny", "data_retention_policy": "deny", "egress_class": "cloud_allowed_full",
-            "cloud_egress_acknowledged": True, "spend_ceiling_microusd": 1000,
-            "request_cost_bound_microusd": 100, "credential_ref": "env:OPENROUTER_API_KEY"}
-        saved = await client.put("/api/settings/model-fabric", headers=headers, json={"openrouter_setup": setup})
-        assert saved.status_code == 200, saved.text
-        assert saved.json()["inference_accounting"]["status"] == "ready"
-        from src.api.model_fabric_settings import model_fabric_runtime_status
-        runtime = await model_fabric_runtime_status("openrouter")
-        assert runtime["inference_accounting"]["status"] == "ready"
-        assert "operations" not in runtime["inference_accounting"]
-        canary = await client.post("/api/settings/model-fabric/canary", headers=headers,
-            json={"profile_id": "openrouter", "capability": "text", "timeout_seconds": 120})
-        assert canary.status_code == 200, canary.text
-        assert len(calls) == 1, canary.text
-        readback = (await client.get("/api/settings/model-fabric/accounting")).json()
-        row = readback["operations"][0]
-        assert row["state"] == "unknown" and readback["unpriced_requests"] == 1
-        assert row["owner_id"] == login.json()["principal_id"]
-        await client.post("/api/auth/logout", headers=headers)
-        relogin = await client.post("/api/auth/login", headers=headers, json={"password": "accounting-api-password"})
-        assert relogin.status_code == 200
-        assert relogin.json()["principal_id"] != login.json()["principal_id"]
-        retained = (await client.get("/api/settings/model-fabric/accounting")).json()
-        assert retained["deployment_id"] == readback["deployment_id"]
-        assert retained["unpriced_requests"] == 1
-        assert retained["operations"][0]["owner_id"] == login.json()["principal_id"]
-        body = {"operation_id": row["operation_id"], "job_id": row["job_id"], "expected_revision": row["revision"],
-            "actual_cost_microusd": 9, "evidence_digest": "e" * 64, "idempotency_key": "api-manual-1"}
-        foreign = await client.post(row["controls"][0]["endpoint"], headers=headers, json={**body, "job_id": "foreign-job"})
-        assert foreign.status_code == 409
-        stale = await client.post(row["controls"][0]["endpoint"], headers=headers, json={**body, "expected_revision": row["revision"] - 1})
-        assert stale.status_code == 409
-        settled = await client.post(row["controls"][0]["endpoint"], headers=headers, json=body)
-        assert settled.status_code == 200, settled.text
-        assert settled.json()["job_authority_changed"] is False
-        repeated = await client.post(row["controls"][0]["endpoint"], headers=headers, json=body)
-        assert repeated.json() == settled.json()
-        final = (await client.get("/api/settings/model-fabric/accounting")).json()
-        assert final["spent_microusd"] == 9 and final["unpriced_requests"] == 0
-        evidence = json.loads(final["operations"][0]["evidence_json"])[-1]
-        assert evidence["provenance"] == "manual_externally_unverified"
-        assert evidence["provider_charge_verified"] is False
-        assert (await DurableJobRepository().get_job(row["job_id"]))["status"] == "succeeded"
-        lifecycle_receipt_path(ProductionWorkspace(host_root=root)).unlink()
-        blocked_runtime = await model_fabric_runtime_status("openrouter")
-        assert blocked_runtime["inference_readiness"]["status"] == "blocked"
-        assert blocked_runtime["openrouter_setup"]["status"] == "blocked"
-
-
-@pytest.mark.asyncio
 async def test_restore_carries_latest_ledger_and_missing_witness_refuses(accounting_db):
     import sqlite3
     from src.workspace.accounting_continuity import retain_inference_accounting
     from src.workspace.production import ProductionWorkspaceReconciliationError
     root, engine, _factory = accounting_db
-    setup_configuration()
+    write_near_tee_text_configuration()
     repository = DurableJobRepository()
     await repository.ensure_inference_ledger()
     await engine.dispose()
@@ -527,7 +474,9 @@ async def test_restore_carries_latest_ledger_and_missing_witness_refuses(account
     restored.mkdir()
     shutil.copy2(root / "seraph.db", restored / "seraph.db")
     async def provider():
+        capture_current_near_billing(13)
         return {"usage": {"cost": "0.000013"}}
+    bind_accounting_profile("restore-latest", "near_tee.text")
     await RemoteInferenceAdmissionBroker(durable_accounting=True).execute(request("restore-latest"), provider)
     await engine.dispose()
     receipt = retain_inference_accounting(active=root, target=restored, database_path="seraph.db")
@@ -554,7 +503,7 @@ async def test_restore_carries_latest_ledger_and_missing_witness_refuses(account
 async def test_retired_audio_and_invalid_owner_never_contact(accounting_db):
     # #1284: a missing ledger is created on the first request, so it no
     # longer denies; the retired audio route and owner authority still do.
-    setup_configuration()
+    write_near_tee_text_configuration()
     calls = []
     async def provider():
         calls.append("forbidden")
@@ -578,7 +527,7 @@ async def test_priority_serial_execution_cancel_and_revocation_retain_cost(accou
     import sys
     from src.model_fabric.configuration import read_model_fabric_configuration
     root, engine, _factory = accounting_db
-    setup_configuration()
+    write_near_tee_text_configuration()
     repository = DurableJobRepository()
     await repository.ensure_inference_ledger()
     broker = RemoteInferenceAdmissionBroker(durable_accounting=True)
@@ -590,6 +539,8 @@ async def test_priority_serial_execution_cancel_and_revocation_retain_cost(accou
         "background": request("background", priority=RemoteInferencePriority.SCREENSHOT_BACKGROUND),
         "foreground": request("foreground"),
     }
+    for operation_id in requests:
+        bind_accounting_profile(operation_id, "near_tee.text")
     # Convert the earliest original deadline once; preparation receives no extra time.
     barrier_deadline = loop.time() + min(item.deadline_at for item in requests.values()) - time.time()
     prepared, enqueued, failures, trace, tasks = {}, {}, [], [], []
@@ -655,12 +606,14 @@ async def test_priority_serial_execution_cancel_and_revocation_retain_cost(accou
     order = []
     async def active():
         order.append("active")
+        capture_current_near_billing(1)
         started.set()
         changed.set()
         await release.wait()
         return {"usage": {"cost": "0.000001"}}
     async def queued(name):
         order.append(name)
+        capture_current_near_billing(1)
         return {"usage": {"cost": "0.000001"}}
     succeeded = False
     try:
@@ -692,10 +645,12 @@ async def test_priority_serial_execution_cancel_and_revocation_retain_cost(accou
         async def revoke_after_charge():
             from src.model_fabric.accounting import capture_inference_usage
             capture_inference_usage({"usage": {"cost": "0.000005"}})
+            capture_current_near_billing(5)
             configured = read_model_fabric_configuration()
             write_model_fabric_configuration(replace(configured, egress_revoked=True, egress_revision=configured.egress_revision + 1))
             return {"content": "must not adopt"}
         with pytest.raises((PermissionError, InferenceAccountingError)):
+            bind_accounting_profile("revoked-after-contact", "near_tee.text")
             await broker.execute(request("revoked-after-contact"), revoke_after_charge)
         assert (await repository.inference_accounting_snapshot())["spent_microusd"] == 8
         observe("assertions", "passed", order=order, spent_microusd=8)
@@ -742,7 +697,7 @@ async def test_witness_before_commit_crash_explicit_maintenance_retains_contact(
     from src.workspace import canonical_workspace_registry
     from src.workspace.accounting_continuity import reconcile_accounting_checkpoint
     root, engine, _factory = accounting_db
-    setup_configuration()
+    write_near_tee_text_configuration()
     repository = DurableJobRepository()
     await repository.ensure_inference_ledger()
     workspace = ProductionWorkspace(host_root=root)
@@ -759,11 +714,13 @@ async def test_witness_before_commit_crash_explicit_maintenance_retains_contact(
     calls = []
     async def forbidden():
         calls.append("provider")
+    bind_accounting_profile("commit-gap", "near_tee.text")
     with pytest.raises(Exception):
         await RemoteInferenceAdmissionBroker(durable_accounting=True).execute(request("commit-gap"), forbidden)
     assert not fail_once and calls == []
     await engine.dispose()
     assert (await repository.inference_accounting_snapshot())["status"] == "unavailable"
+    bind_accounting_profile("commit-gap-new", "near_tee.text")
     with pytest.raises(ValueError, match="continuity_unavailable"):
         await RemoteInferenceAdmissionBroker(durable_accounting=True).execute(request("commit-gap-new"), forbidden)
     registry = canonical_workspace_registry(root)
@@ -789,19 +746,22 @@ async def test_witness_before_commit_crash_explicit_maintenance_retains_contact(
 @pytest.mark.asyncio
 async def test_charge_above_legacy_bound_settles_and_next_admission_proceeds(accounting_db):
     # #1284: a legacy stored bound is read past; no overrun latch exists.
-    setup_configuration(ceiling=1000, bound=1)
+    write_near_tee_text_configuration(ceiling_microusd=1000, request_cost_bound_microusd=1)
     repository = DurableJobRepository()
     await repository.ensure_inference_ledger()
     calls = []
     async def charged():
         calls.append("provider")
+        capture_current_near_billing(6)
         return {"usage": {"cost": "0.0000051"}}
     broker = RemoteInferenceAdmissionBroker(durable_accounting=True)
+    bind_accounting_profile("over-bound", "near_tee.text")
     await broker.execute(request("over-bound"), charged)
     snapshot = await repository.inference_accounting_snapshot()
     assert snapshot["spent_microusd"] == 6
     assert snapshot["operations"][0]["state"] == "settled"
     assert snapshot["operations"][0]["recovery_reason"] is None
+    bind_accounting_profile("over-bound-next", "near_tee.text")
     await broker.execute(request("over-bound-next"), charged)
     assert len(calls) == 2
     assert (await repository.inference_accounting_snapshot())["spent_microusd"] == 12
@@ -809,7 +769,7 @@ async def test_charge_above_legacy_bound_settles_and_next_admission_proceeds(acc
 
 @pytest.mark.asyncio
 async def test_shared_sync_async_stream_broker_one_active(accounting_db):
-    setup_configuration()
+    write_near_tee_text_configuration()
     repository = DurableJobRepository()
     await repository.ensure_inference_ledger()
     broker = RemoteInferenceAdmissionBroker(durable_accounting=True)
@@ -817,20 +777,26 @@ async def test_shared_sync_async_stream_broker_one_active(accounting_db):
     order = []
     async def stream_provider():
         order.append("stream")
+        capture_current_near_billing(1)
         started.set()
         await release.wait()
         yield {"usage": {"cost": "0.000001"}}
     async def consume():
         return [part async for part in broker.stream(request("mixed-stream"), stream_provider)]
+    bind_accounting_profile("mixed-stream", "near_tee.text")
     streaming = asyncio.create_task(consume())
     await started_or_raise(started, streaming)
     def sync_provider():
         order.append("sync")
+        capture_current_near_billing(1)
         return {"usage": {"cost": "0.000001"}}
+    bind_accounting_profile("mixed-sync", "near_tee.text")
     syncing = asyncio.create_task(asyncio.to_thread(broker.execute_sync, request("mixed-sync"), sync_provider))
     async def async_provider():
         order.append("async")
+        capture_current_near_billing(1)
         return {"usage": {"cost": "0.000001"}}
+    bind_accounting_profile("mixed-async", "near_tee.text")
     executing = asyncio.create_task(broker.execute(request("mixed-async"), async_provider))
     # Both later callers are parked in the one shared admission queue behind
     # the active stream (their durable reservations precede enqueue).
@@ -855,18 +821,21 @@ async def test_early_stopped_broker_stream_releases_lease_before_aclose_returns(
     accounting) the operation is settled before ``aclose()`` returns, so none
     of it waits for the collector's finalizer task at loop close.
     """
-    setup_configuration()
+    write_near_tee_text_configuration()
     repository = DurableJobRepository()
     await repository.ensure_inference_ledger()
     broker = RemoteInferenceAdmissionBroker(durable_accounting=durable)
     events = []
     async def provider():
         try:
+            if durable:
+                capture_current_near_billing(2)
             yield {"usage": {"cost": "0.000002"}}
             events.append("second delta requested")
             yield {"usage": {"cost": "0.000003"}}
         finally:
             events.append("provider closed")
+    bind_accounting_profile(f"early-stop-{durable}", "near_tee.text")
     stream = broker.stream(request(f"early-stop-{durable}"), provider)
     first = await anext(stream)
     assert first == {"usage": {"cost": "0.000002"}}
@@ -890,7 +859,7 @@ async def test_early_stopped_broker_stream_releases_lease_before_aclose_returns(
 @pytest.mark.asyncio
 async def test_cancel_before_and_after_contact_retains_unknown_without_replay(accounting_db):
     _root, engine, _factory = accounting_db
-    setup_configuration()
+    write_near_tee_text_configuration()
     repository = DurableJobRepository()
     await repository.ensure_inference_ledger()
     broker = RemoteInferenceAdmissionBroker(durable_accounting=True)
@@ -902,8 +871,10 @@ async def test_cancel_before_and_after_contact_retains_unknown_without_replay(ac
         await asyncio.Event().wait()
     async def forbidden():
         calls.append("must not contact")
+    bind_accounting_profile("cancel-contacted", "near_tee.text")
     active = asyncio.create_task(broker.execute(request("cancel-contacted"), contacted))
     await started_or_raise(started, active)
+    bind_accounting_profile("cancel-queued", "near_tee.text")
     queued = asyncio.create_task(broker.execute(request("cancel-queued"), forbidden))
     await wait_until(lambda: broker._queue == ["cancel-queued"], what="second request queued behind the contact",
                      task=queued, state=lambda: list(broker._queue))
@@ -938,7 +909,7 @@ async def test_status_snapshot_never_takes_the_writer_lock_or_writes(accounting_
     from sqlalchemy import event
     from src.workspace.production import read_lifecycle_receipt, write_lifecycle_receipt
     root, engine, _factory = accounting_db
-    setup_configuration()
+    write_near_tee_text_configuration()
     repository = DurableJobRepository()
     await repository.ensure_inference_ledger()
     statements = []
@@ -1007,7 +978,7 @@ async def test_status_snapshot_falls_back_to_serialized_read_when_witness_moves(
     from sqlalchemy import event
     from src.workflows import inference_accounting
     root, engine, _factory = accounting_db
-    setup_configuration()
+    write_near_tee_text_configuration()
     repository = DurableJobRepository()
     await repository.ensure_inference_ledger()
     ready = await repository.inference_accounting_snapshot()

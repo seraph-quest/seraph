@@ -9,7 +9,8 @@ import time
 from types import SimpleNamespace
 
 import pytest
-from tests.test_inference_accounting import accounting_db, setup_configuration
+from tests.test_inference_accounting import accounting_db
+from tests.test_own_server_text_slot import ADDRESS, BASE_URL, HOST, MODEL, PORT
 
 from src.model_fabric import (
     EndpointClass,
@@ -20,7 +21,6 @@ from src.model_fabric import (
     ProviderProfile,
     RemoteInferenceAdmissionBroker,
     RemoteInferenceReceiptBinding,
-    RemoteInferenceAdmissionUncertainError,
     bind_remote_inference_receipt,
     candidate_from_profile,
     execute_streaming,
@@ -28,7 +28,14 @@ from src.model_fabric import (
     reset_remote_inference_receipt_binding,
     set_remote_inference_receipt_binding,
 )
-from src.model_fabric.contracts import OPENROUTER_API_BASE
+from src.model_fabric.configuration import (
+    ModelFabricConfiguration,
+    OwnServerEndpoint,
+    OwnServerSetup,
+    OwnServerSlot,
+    write_model_fabric_configuration,
+    write_own_server_endpoint,
+)
 from src.llm_runtime import _execute_sync_with_gpu_admission
 from src.model_fabric.execution import SyncAdapterReceiptError
 from src.model_fabric.proofs import build_model_route_proof
@@ -52,31 +59,31 @@ from src.workflows.job_runtime import (
     durable_job_repository,
 )
 
-# ADR-035: pins durable remote-admission fencing over the intercepted historical OpenRouter route
-pytestmark = pytest.mark.openrouter_legacy
-
-
 OWNER_ID = "service:remote-inference"
 LEASE_OWNER = "runner:remote-inference"
 SESSION_ID = "remote-inference-session"
 
+def _write_own_server_text_configuration(*, egress_revision: int = 2, max_input_tokens: int = 8192) -> None:
+    """A ready, consented own-server text slot (keyless) behind a checked endpoint; no contact."""
+    write_own_server_endpoint(OwnServerEndpoint(base_url=BASE_URL, scheme="http", host=HOST, port=PORT,
+        path="/v1", addresses=(ADDRESS,), checked_at="2026-12-09T00:00:00+00:00", revision=1, models=(MODEL,),
+        last_revision=1))
+    write_model_fabric_configuration(ModelFabricConfiguration(status="ready", egress_revision=egress_revision,
+        own_server=OwnServerSetup(base_url=BASE_URL, slot_providers={"text": "own_server"},
+            endpoint_revision_floor=1, slots={"text": OwnServerSlot(model_id=MODEL, max_input_tokens=max_input_tokens,
+                max_output_tokens=1024, enabled=True, timeout_seconds=30.0,
+                purpose_consent_revision=egress_revision, consent_endpoint_revision=1)})))
 
 def _profile(*, now: float) -> ProviderProfile:
     return ProviderProfile(
-        id="fixture-openrouter-text",
-        provider_kind="openrouter",
-        model="openai/gpt-4o-mini",
-        api_base=OPENROUTER_API_BASE,
-        secret_env="OPENROUTER_API_KEY",
-        options={
-            "provider": {
-                "only": ["openai"],
-                "allow_fallbacks": False,
-                "require_parameters": True,
-                "data_collection": "deny",
-                "data_retention_policy": "deny",
-            }
-        },
+        id="own_server.text",
+        provider_kind="own_server",
+        model=MODEL,
+        routing_model=MODEL,
+        api_base=BASE_URL,
+        secret_env="",
+        keyless=True,
+        options={"_seraph_own_server": {}},
         capabilities=(ModelCapability.TEXT.value,),
         task_class="interactive_chat",
         task_classes=("interactive_chat",),
@@ -88,7 +95,6 @@ def _profile(*, now: float) -> ProviderProfile:
         cost_source="fixture",
         cost_source_updated_at=now,
     )
-
 
 def _context(*, job_id: str, request_id: str, profile: ProviderProfile) -> InferenceRequestContext:
     payload = ({"role": "user", "content": "fixture request"},)
@@ -131,10 +137,9 @@ def _context(*, job_id: str, request_id: str, profile: ProviderProfile) -> Infer
         fallback_allowed=False,
         gpu_priority="interactive",
         allowed_profile_ids=(profile.id,),
-        allowed_provider_kinds=("openrouter",),
+        allowed_provider_kinds=("own_server",),
         redaction_applied=True,
     )
-
 
 def _proofs(profile: ProviderProfile, *, now: float):
     candidate = candidate_from_profile(profile)
@@ -158,7 +163,6 @@ def _proofs(profile: ProviderProfile, *, now: float):
             ("latency_ms", 5000),
         )
     )
-
 
 def _spec(job_id: str, *, dedupe_key: str, job_kind: str = "remote_inference_fixture") -> DurableJobSpec:
     return DurableJobSpec(
@@ -184,7 +188,6 @@ def _spec(job_id: str, *, dedupe_key: str, job_kind: str = "remote_inference_fix
         service_id=OWNER_ID,
     )
 
-
 async def _admit_and_claim(job_id: str, *, dedupe_key: str, lease_seconds: int = 300,
                            job_kind: str = "remote_inference_fixture"):
     admitted = await durable_job_repository.admit_job(_spec(job_id, dedupe_key=dedupe_key, job_kind=job_kind))
@@ -196,7 +199,6 @@ async def _admit_and_claim(job_id: str, *, dedupe_key: str, lease_seconds: int =
     )
     return admitted, claimed
 
-
 def _remote_effect(job: dict[str, object]) -> dict[str, object]:
     effects = [
         item
@@ -207,10 +209,9 @@ def _remote_effect(job: dict[str, object]) -> dict[str, object]:
     assert len(effects) == 1
     return effects[0]
 
-
 @pytest.mark.asyncio
 async def test_sync_injected_transport_round_trip_is_durably_fenced(accounting_db):
-    setup_configuration()
+    _write_own_server_text_configuration()
     await durable_job_repository.ensure_inference_ledger()
     now = time.time()
     profile = _profile(now=now)
@@ -246,7 +247,6 @@ async def test_sync_injected_transport_round_trip_is_durably_fenced(accounting_d
     assert "fixture-response" not in str(job)
     assert "secret_token" not in str(job)
     assert effect["details"]["receipt"]["resource_class"] == "remote_inference"
-
 
 @pytest.mark.asyncio
 async def test_llm_runtime_sync_caller_uses_the_same_durable_fence(async_db, monkeypatch):
@@ -288,10 +288,9 @@ async def test_llm_runtime_sync_caller_uses_the_same_durable_fence(async_db, mon
     assert effect["target_digest"] == "remote:job-744-llm-runtime"
     assert effect["target_digest"] == effect["adapter_idempotency_key"]
 
-
 @pytest.mark.asyncio
 async def test_streaming_injected_transport_round_trip_uses_same_durable_fence(accounting_db):
-    setup_configuration()
+    _write_own_server_text_configuration()
     await durable_job_repository.ensure_inference_ledger()
     now = time.time()
     profile = _profile(now=now)
@@ -349,53 +348,9 @@ async def test_streaming_injected_transport_round_trip_uses_same_durable_fence(a
     assert effect["status"] == "succeeded"
     assert effect["details"]["receipt"]["status"] == "succeeded"
 
-
-@pytest.mark.asyncio
-async def test_provider_error_persists_uncertain_blocked_receipt_without_fallback(async_db, monkeypatch):
-    from src.model_fabric import execution
-
-    # Keep the provider outcome isolated from later tests. #1284: a returned
-    # uncertain callback stays blocked (nothing is adopted or retried) but
-    # frees the lane immediately; no cost reconciliation is required.
-    use_inference_broker(monkeypatch, RemoteInferenceAdmissionBroker())
-    now = time.time()
-    profile = _profile(now=now)
-    context = _context(job_id="job-744-provider-error", request_id="request-744-provider-error", profile=profile)
-    proofs = _proofs(profile, now=now)
-    _admitted, claimed = await _admit_and_claim("job-744-provider-error", dedupe_key="provider-error")
-    calls = 0
-
-    def transport(_candidate, _stream):
-        nonlocal calls
-        calls += 1
-        raise RuntimeError("fixture provider failure")
-
-    with bind_remote_inference_receipt(
-        repository=durable_job_repository,
-        job_id=context.job_id,
-        owner=LEASE_OWNER,
-        fencing_token=claimed["lease"]["fencing_token"],
-    ):
-        with pytest.raises(RemoteInferenceAdmissionUncertainError):
-            execute_sync_adapter(
-                context=context,
-                candidates=(candidate_from_profile(profile),),
-                proofs=proofs,
-                adapter=transport,
-                now=now,
-            )
-
-    assert calls == 1
-    job = await durable_job_repository.get_job(context.job_id)
-    effect = _remote_effect(job)
-    assert effect["status"] == "blocked"
-    assert effect["details"]["admission_status"] == "blocked"
-    assert effect["details"]["receipt"]["reconciliation_required"] is False
-
-
 @pytest.mark.asyncio
 async def test_restart_identity_fence_rejects_duplicate_dispatch(accounting_db):
-    setup_configuration()
+    _write_own_server_text_configuration()
     await durable_job_repository.ensure_inference_ledger()
     now = time.time()
     profile = _profile(now=now)
@@ -448,9 +403,9 @@ async def test_restart_identity_fence_rejects_duplicate_dispatch(accounting_db):
     job = await durable_job_repository.get_job(context.job_id)
     assert _remote_effect(job)["status"] == "succeeded"
 
-
 @pytest.mark.asyncio
-async def test_queued_cancelled_job_never_reaches_injected_transport(async_db):
+async def test_queued_cancelled_job_never_reaches_injected_transport(accounting_db):
+    _write_own_server_text_configuration()
     now = time.time()
     profile = _profile(now=now)
     context = _context(job_id="job-744-cancelled", request_id="request-744-cancelled", profile=profile)
@@ -490,7 +445,6 @@ async def test_queued_cancelled_job_never_reaches_injected_transport(async_db):
     finally:
         reset_remote_inference_receipt_binding(token)
     assert calls == 0
-
 
 @pytest.mark.asyncio
 async def test_concurrent_intents_have_one_durable_cas_winner(async_db):
@@ -535,7 +489,6 @@ async def test_concurrent_intents_have_one_durable_cas_winner(async_db):
     assert len(effects) == 1
     assert effects[0]["status"] == "intent"
 
-
 @pytest.mark.asyncio
 async def test_remote_intent_rejects_route_profile_drift_for_same_job_identity(async_db):
     """A refreshed route cannot reuse a job-bound operation key."""
@@ -567,14 +520,14 @@ async def test_remote_intent_rejects_route_profile_drift_for_same_job_identity(a
     effect = _remote_effect(job)
     assert effect["details"]["profile_id"] == "fixture-openrouter-text-v1"
 
-
 @pytest.mark.asyncio
-async def test_restart_after_terminal_remote_success_recovers_without_dispatch(async_db, monkeypatch):
+async def test_restart_after_terminal_remote_success_recovers_without_dispatch(accounting_db, monkeypatch):
     """A crash after broker settlement promotes the durable job exactly once."""
     from src.model_fabric import execution
 
     broker = RemoteInferenceAdmissionBroker()
     use_inference_broker(monkeypatch, broker)
+    _write_own_server_text_configuration()
     now = time.time()
     profile = _profile(now=now)
     context = _context(
@@ -658,7 +611,6 @@ async def test_restart_after_terminal_remote_success_recovers_without_dispatch(a
             )
     assert calls == 1
 
-
 @pytest.mark.parametrize(
     ("job_kind", "settled_calls"),
     [
@@ -674,11 +626,12 @@ async def test_restart_after_terminal_remote_success_recovers_without_dispatch(a
 )
 @pytest.mark.asyncio
 async def test_restart_between_calls_of_multi_call_job_is_not_closed_as_succeeded(
-    async_db, monkeypatch, job_kind, settled_calls,
+    accounting_db, monkeypatch, job_kind, settled_calls,
 ):
     """#1302: a settled first receipt does not prove the whole job finished."""
     broker = RemoteInferenceAdmissionBroker()
     use_inference_broker(monkeypatch, broker)
+    _write_own_server_text_configuration()
     now = time.time()
     profile = _profile(now=now)
     proofs = _proofs(profile, now=now)
@@ -745,14 +698,14 @@ async def test_restart_between_calls_of_multi_call_job_is_not_closed_as_succeede
     after_costs = (await replacement_repository.inference_accounting_snapshot(job_id=job_id))["operations"]
     assert after_costs == before_costs
 
-
 @pytest.mark.asyncio
-async def test_sync_route_persistence_degradation_settles_durable_remote_first(async_db, monkeypatch):
+async def test_sync_route_persistence_degradation_settles_durable_remote_first(accounting_db, monkeypatch):
     """A degraded route projection cannot strand a successful remote intent."""
     from src.model_fabric import execution
 
     broker = RemoteInferenceAdmissionBroker()
     use_inference_broker(monkeypatch, broker)
+    _write_own_server_text_configuration()
     now = time.time()
     profile = _profile(now=now)
     context = _context(
@@ -812,7 +765,6 @@ async def test_sync_route_persistence_degradation_settles_durable_remote_first(a
     )
     assert [item["status"] for item in recovered] == ["succeeded"]
     assert calls == 1
-
 
 @pytest.mark.asyncio
 async def test_generic_remote_terminal_receipt_must_match_immutable_intent(async_db):

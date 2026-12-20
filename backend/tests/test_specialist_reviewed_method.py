@@ -1,11 +1,12 @@
 """Genuine native delegation source -> reviewed method -> narrowed children."""
+from tests.support.composition import set_delegation_default
 import json
 import pytest
 from sqlalchemy import select
 from src.memory import task_methods as methods
 
-# ADR-035 (openrouter_legacy): pins specialist delegation Work mechanics whose planner/model steps run over the intercepted historical OpenRouter route
-pytestmark = [pytest.mark.parametrize('async_db', ['file'], indirect=True), pytest.mark.openrouter_legacy]
+# Planner/model steps run over the intercepted own-server text slot (ADR-040), settled at zero cost (#1484).
+pytestmark = pytest.mark.parametrize('async_db', ['file'], indirect=True)
 
 
 @pytest.mark.asyncio
@@ -23,7 +24,7 @@ async def test_reviewed_parent_method_keeps_two_specialists_narrow(async_db, mon
     from src.memory.task_lessons import LessonRequest, LessonScope, create_task_lesson, eligible_lesson_source
     from src.work_board.review import complete_review
     from tests.test_task_methods import review
-    from tests.general_task_test_transport import prepare_literal_planner
+    from tests.support.live_planning import prepare_own_server_literal_planner
     from src.work_board.repository import BoardError
     workspace=tmp_path/'workspace'; workspace.mkdir(mode=0o700)
     monkeypatch.setattr(settings,'workspace_dir',str(workspace))
@@ -32,7 +33,7 @@ async def test_reviewed_parent_method_keeps_two_specialists_narrow(async_db, mon
     monkeypatch.setattr(settings,'operator_auth_allow_unauthenticated_tests',False)
     monkeypatch.setattr(settings,'operator_auth_allowed_hosts','test,localhost')
     monkeypatch.setattr(settings,'operator_auth_allowed_origins','http://test')
-    monkeypatch.setattr(settings,'use_delegation',True)
+    set_delegation_default(monkeypatch, True)
     token,operator=await create_session(); await enroll(operator)
     owner=WorkBoardOwner(principal_id=operator.principal.principal_id,session_id=operator.session_id)
     async with async_db() as db:
@@ -57,7 +58,7 @@ async def test_reviewed_parent_method_keeps_two_specialists_narrow(async_db, mon
             steps.append({'step_id':'read-'+which,'tool_id':'read_file','input':{'file_path':prefix+'-'+which+'.txt'},
                 'depends_on':['delegate-'+which],'output_contract':by_id['read_file'].output_schema})
         return PlanSpec(revision=1,steps=steps)
-    planner,transport=await prepare_literal_planner(async_db,workspace,monkeypatch,owner,plan('source'))
+    planner,transport=await prepare_own_server_literal_planner(async_db,workspace,monkeypatch,owner,plan('source'))
     service.planner=planner
     class ScriptedCalls(list):
         def append(self,body):

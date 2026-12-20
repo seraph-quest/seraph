@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -383,3 +384,68 @@ def test_lanes_carry_no_leak_warning_exception() -> None:
         invocations = lanes.invocations_for([path])
         assert invocations
         assert not any(arg.startswith("-W") for _, args in invocations for arg in args)
+
+
+def test_classify_writes_its_verdicts_for_the_daily_report(tmp_path: Path, monkeypatch) -> None:
+    junit = tmp_path / "junit"
+    junit.mkdir()
+    (junit / "r.xml").write_text(
+        '<testsuites><testsuite name="s">'
+        '<testcase classname="tests.test_chat_api" name="test_a"><failure message="x"/></testcase>'
+        '<testcase classname="tests.test_chat_api" name="test_b"><failure message="x"/></testcase>'
+        "</testsuite></testsuites>", encoding="utf-8")
+    monkeypatch.setattr(lanes, "run_pytest", lambda command, *, timeout: 1)
+    report = tmp_path / "lane-report" / "report.json"
+    assert lanes.main(["classify", "--junit-dir", str(junit), "--runs", "2", "--max-nodes", "1",
+                       "--report-json", str(report), "--report-job", "lanes (timezone, 4)"]) == 1
+    assert json.loads(report.read_text(encoding="utf-8")) == {
+        "job": "lanes (timezone, 4)",
+        "classified": [{"node": "tests/test_chat_api.py::test_a",
+                        "verdict": "deterministic (2 of 2 failed alone without added load)"}],
+        "not_classified": ["tests/test_chat_api.py::test_b"],
+        "note": None,
+    }
+
+
+def test_classify_with_nothing_to_classify_still_writes_a_report_that_says_so(tmp_path: Path) -> None:
+    report = tmp_path / "report.json"
+    assert lanes.main(["classify", "--junit-dir", str(tmp_path / "absent"), "--expect-failure",
+                       "--report-json", str(report), "--report-job", "lanes (random-order, 1)"]) == 1
+    data = json.loads(report.read_text(encoding="utf-8"))
+    assert data["classified"] == [] and data["not_classified"] == []
+    assert data["note"].startswith("no failed test case in the JUnit reports")
+
+
+def test_classify_without_report_json_writes_nothing(tmp_path: Path) -> None:
+    assert lanes.main(["classify", "--junit-dir", str(tmp_path), "--expect-failure"]) == 1
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_failing_stress_run_writes_its_verdicts_for_the_daily_report(tmp_path: Path, monkeypatch) -> None:
+    calls: list[list[str]] = []
+
+    def fake_run(command: list[str], *, timeout: int) -> int:
+        calls.append(command)
+        return 1
+
+    monkeypatch.setattr(lanes, "run_pytest", fake_run)
+    monkeypatch.setattr(lanes, "failed_nodes", lambda reports: ["tests/test_a.py::test_x"])
+    report = tmp_path / "report.json"
+    code = lanes.main(["stress", "--files", "tests/test_check_test_determinism.py", "--runs", "1",
+                       "--seed", "1", "--contention", "0", "--classify-runs", "3",
+                       "--junit-dir", str(tmp_path / "junit"),
+                       "--report-json", str(report), "--report-job", "realtime-under-contention"])
+    assert code == 1
+    data = json.loads(report.read_text(encoding="utf-8"))
+    assert data["job"] == "realtime-under-contention"
+    assert data["classified"] == [{"node": "tests/test_a.py::test_x",
+                                   "verdict": "deterministic (3 of 3 failed alone without added load)"}]
+
+
+def test_a_passing_stress_run_writes_no_report(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(lanes, "run_pytest", lambda command, *, timeout: 0)
+    report = tmp_path / "report.json"
+    assert lanes.main(["stress", "--files", "tests/test_check_test_determinism.py", "--runs", "1",
+                       "--seed", "1", "--contention", "0", "--junit-dir", str(tmp_path / "junit"),
+                       "--report-json", str(report)]) == 0
+    assert not report.exists()

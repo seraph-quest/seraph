@@ -4,9 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 import hashlib
-import ipaddress
 import json
 from decimal import Decimal
 import logging
@@ -19,7 +18,7 @@ from threading import Lock
 from time import monotonic
 from types import SimpleNamespace
 from typing import Any
-from urllib.parse import urlparse, urlsplit, urlunsplit
+from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
 from smolagents import LiteLLMModel as BaseLiteLLMModel, Tool
@@ -32,13 +31,11 @@ from smolagents.models import (
 )
 
 from config.settings import settings
-from src.agent.prompt_compaction import compact_messages_for_local_runtime
 from src.utils.clock import get_clock
 from src.utils.http_body import closing_body
 from src.approval.runtime import get_current_session_id, get_current_trust_principal
 from src.auth.cancellation import RuntimeRevokedError, assert_runtime_not_revoked
 from src.audit.repository import audit_repository
-from src.local_runtime_profiles import local_runtime_profile
 from src.model_fabric.contracts import (
     InferenceRequestContext,
     NoCompliantModelRouteError,
@@ -60,18 +57,7 @@ from src.model_fabric.remote_inference_admission import (
 )
 from src.operators.local_codex import reject_legacy_external_agent_model
 from src.utils.background import track_task
-from src.security.trust_contract import (
-    DestinationClass,
-    TrustDecision,
-    TrustDestination,
-    evaluate_trust,
-    strict_local_inference_request,
-)
-from src.vlm_runtime import (
-    SCREENSHOT_VLM_PROFILE_ID,
-    effective_vlm_api_key,
-    effective_vlm_chat_api_base,
-)
+from src.vlm_runtime import SCREENSHOT_VLM_PROFILE_ID
 
 logger = logging.getLogger(__name__)
 _runtime_request_lock = Lock()
@@ -83,7 +69,11 @@ _runtime_request_contacts: set[str] = set()
 _target_health_lock = Lock()
 _unhealthy_targets: dict[tuple[str, str | None, str | None], float] = {}
 _target_feedback_lock = Lock()
-_BUILT_IN_RUNTIME_PROFILES = {"default", "local"}
+_BUILT_IN_RUNTIME_PROFILES = {"default"}
+# The context window the built-in (retired) profiles declare.
+_DEFAULT_CONTEXT_WINDOW_TOKENS = 32768
+# ADR-040: provider kinds of the retired env-driven local path.
+_RETIRED_PROVIDER_KINDS = frozenset({"local", "ollama"})
 _GUARDRAIL_TIERS = {"low": 0, "medium": 1, "high": 2}
 _RECENT_FEEDBACK_WINDOW_SECONDS = 900.0
 _FAILURE_KIND_SCORES = {
@@ -140,9 +130,6 @@ def _redact_text(value: str | None) -> str | None:
         settings.openrouter_api_key,
         settings.openai_api_key,
         settings.anthropic_api_key,
-        settings.local_llm_api_key,
-        settings.local_vlm_api_key,
-        settings.seraph_vlm_api_key,
         settings.fallback_llm_api_key,
     ):
         if secret:
@@ -188,10 +175,6 @@ def _secret_value(env_name: str) -> str:
         return settings.anthropic_api_key or os.getenv(env_name, "")
     if env_name == "LLM_API_KEY":
         return settings.llm_api_key or os.getenv(env_name, "")
-    if env_name == "LOCAL_LLM_API_KEY":
-        return settings.local_llm_api_key or os.getenv(env_name, "")
-    if env_name == "SERAPH_VLM_API_KEY":
-        return settings.seraph_vlm_api_key or settings.local_vlm_api_key or settings.local_llm_api_key or os.getenv(env_name, "")
     raise ProviderProfileConfigurationError("provider profile references an unsupported secret")
 
 
@@ -226,8 +209,6 @@ def _provider_default_api_base(provider_kind: str) -> str:
         return "https://api.openai.com/v1"
     if provider_kind == "openrouter":
         return "https://openrouter.ai/api/v1"
-    if provider_kind in {"local", "ollama"}:
-        return "http://localhost:11434/v1"
     return ""
 
 
@@ -318,6 +299,10 @@ def _profile_from_payload(profile_id: str, payload: Any) -> ProviderProfile | No
     model = str(payload.get("model") or payload.get("default_model") or "").strip()
     if not provider_kind or not model:
         return None
+    if provider_kind in _RETIRED_PROVIDER_KINDS:
+        # ADR-040: the local/ollama provider kinds are retired; a leftover
+        # configured profile of that kind never creates a route.
+        return None
     options = payload.get("options")
     if not isinstance(options, dict):
         options = {}
@@ -371,7 +356,7 @@ def _profile_from_payload(profile_id: str, payload: Any) -> ProviderProfile | No
         budget_class=_normalize_guardrail_tier(str(payload.get("budget") or payload.get("budget_class") or "")),
         fallback_models=_profile_models(payload.get("fallback", payload.get("fallback_models"))),
         enabled=_profile_bool(payload.get("enabled"), default=True),
-        keyless=_profile_bool(payload.get("keyless"), default=provider_kind in {"local", "ollama"}),
+        keyless=_profile_bool(payload.get("keyless"), default=False),
         safety_notes=str(payload.get("safety_notes") or "").strip(),
         transport_adapter=_normalize_policy_tag(
             str(payload.get("transport_adapter") or "openai_compatible_chat")
@@ -563,7 +548,7 @@ def _builtin_provider_profiles() -> dict[str, ProviderProfile]:
                 "capability proofs, and cloud-egress consent."
             ),
             transport_adapter="openai_compatible_embeddings",
-            context_window_tokens=int(settings.local_runtime_context_window_tokens),
+            context_window_tokens=_DEFAULT_CONTEXT_WINDOW_TOKENS,
             max_output_tokens=1,
             max_latency_ms=max(int(settings.consolidation_llm_timeout * 1000), 1),
         )
@@ -588,77 +573,10 @@ def _builtin_provider_profiles() -> dict[str, ProviderProfile]:
             options=_openrouter_policy_options(vision=True),
             safety_notes="Governed OpenRouter screenshot profile; requires explicit vision consent and ZDR policy.",
             transport_adapter="openai_compatible_chat",
-            context_window_tokens=int(settings.local_runtime_context_window_tokens),
+            context_window_tokens=_DEFAULT_CONTEXT_WINDOW_TOKENS,
             max_output_tokens=int(settings.model_max_tokens),
             max_latency_ms=max(int(settings.agent_chat_timeout * 1000), 1),
         )
-    if has_local_model_profile():
-        local_chat_api_base = effective_vlm_chat_api_base()
-        profiles["local-ollama"] = ProviderProfile(
-            id="local-ollama",
-            provider_kind="local",
-            model=settings.local_model.strip(),
-            api_base=settings.local_llm_api_base.strip() or "http://localhost:11434/v1",
-            capabilities=("text", "streaming", "local", "private"),
-            cost_tier="low",
-            latency_tier="low",
-            task_class="general",
-            task_classes=(
-                "interactive_chat",
-                "report_synthesis",
-                "memory_synthesis",
-                "agent_reasoning",
-            ),
-            budget_class="low",
-            keyless=True,
-            safety_notes="Local Ollama-compatible profile.",
-            context_window_tokens=int(settings.local_runtime_context_window_tokens),
-            max_output_tokens=int(settings.model_max_tokens),
-            local_resource_ms=max(int(settings.agent_chat_timeout * 1000), 1),
-            max_latency_ms=max(int(settings.agent_chat_timeout * 1000), 1),
-        )
-        if local_chat_api_base:
-            for profile_id in ("screenshot_fast", "report_thinking", "chat_thinking", "strategist_fast"):
-                runtime_profile = local_runtime_profile(profile_id)
-                profiles[f"local-gemma-{profile_id.replace('_', '-')}"] = ProviderProfile(
-                    id=f"local-gemma-{profile_id.replace('_', '-')}",
-                    provider_kind="local",
-                    model=settings.local_model.strip(),
-                    api_base=local_chat_api_base,
-                    capabilities=(
-                        "text",
-                        "streaming",
-                        "structured_output",
-                        "local",
-                        "private",
-                        "reasoning_profile",
-                        runtime_profile.reasoning,
-                    ),
-                    cost_tier="low",
-                    latency_tier="low" if runtime_profile.priority != "background" else "medium",
-                    task_class=runtime_profile.runtime_path,
-                    task_classes=(
-                        "vision_analysis"
-                        if profile_id == "screenshot_fast"
-                        else "interactive_chat"
-                        if profile_id == "chat_thinking"
-                        else "agent_reasoning"
-                        if profile_id == "strategist_fast"
-                        else "report_synthesis",
-                    ) + (("memory_synthesis",) if profile_id == "report_thinking" else ()),
-                    budget_class="low",
-                    keyless=not bool(effective_vlm_api_key()),
-                    secret_env="SERAPH_VLM_API_KEY",
-                    options=_local_gemma_profile_options(profile_id),
-                    safety_notes=(
-                        "Local Gemma profile contract. Treat as unsafe for production "
-                        "profile routing until the local runtime proof receipt says safe."
-                    ),
-                    context_window_tokens=int(settings.local_runtime_context_window_tokens),
-                    max_output_tokens=int(runtime_profile.max_tokens),
-                    local_resource_ms=max(int(runtime_profile.timeout_seconds * 1000), 1),
-                    max_latency_ms=max(int(runtime_profile.timeout_seconds * 1000), 1),
-                )
     return {
         profile_id: replace(
             profile,
@@ -667,66 +585,6 @@ def _builtin_provider_profiles() -> dict[str, ProviderProfile]:
         )
         for profile_id, profile in profiles.items()
     }
-
-
-def _local_gemma_profile_options(profile_id: str) -> dict[str, Any]:
-    options = dict(local_runtime_profile(profile_id).options)
-    options.pop("response_shape", None)
-    return options
-
-
-def _local_gemma_runtime_profile_id(profile: str | None) -> str | None:
-    if not profile:
-        return None
-    normalized = _normal_profile_id(profile)
-    prefix = "local-gemma-"
-    if not normalized.startswith(prefix):
-        return None
-    profile_id = normalized.removeprefix(prefix).replace("-", "_")
-    try:
-        local_runtime_profile(profile_id)
-    except ValueError:
-        return None
-    return profile_id
-
-
-def _apply_local_runtime_request_metadata(kwargs: dict[str, Any], profile: str | None) -> None:
-    profile_id = _local_gemma_runtime_profile_id(profile)
-    if not profile_id:
-        return
-    runtime_profile = local_runtime_profile(profile_id)
-    metadata = dict(kwargs.get("metadata") or {})
-    metadata.update(
-        {
-            "runtime_profile": runtime_profile.id,
-            "runtime_path": runtime_profile.runtime_path,
-            "priority": runtime_profile.priority,
-        }
-    )
-    kwargs["metadata"] = metadata
-    extra_headers = dict(kwargs.get("extra_headers") or {})
-    extra_headers.setdefault("X-Seraph-Runtime-Profile", runtime_profile.id)
-    extra_headers.setdefault("X-Seraph-Runtime-Path", runtime_profile.runtime_path)
-    extra_headers.setdefault("X-Seraph-Priority", runtime_profile.priority)
-    extra_headers.setdefault("X-Seraph-Reasoning", runtime_profile.reasoning)
-    kwargs["extra_headers"] = extra_headers
-
-
-def _local_runtime_profile_max_tokens(profile: str | None) -> int | None:
-    profile_id = _local_gemma_runtime_profile_id(profile)
-    if not profile_id:
-        return None
-    runtime_profile = local_runtime_profile(profile_id)
-    if runtime_profile.id == "chat_thinking":
-        return int(settings.model_max_tokens)
-    return int(runtime_profile.max_tokens)
-
-
-def _effective_max_tokens_for_profile(max_tokens: int, profile: str | None) -> int:
-    local_max_tokens = _local_runtime_profile_max_tokens(profile)
-    if local_max_tokens is None:
-        return max_tokens
-    return min(max_tokens, max(local_max_tokens, 1))
 
 
 def provider_profiles() -> dict[str, ProviderProfile]:
@@ -740,26 +598,12 @@ def provider_profiles() -> dict[str, ProviderProfile]:
 def _provider_profile(profile: str | None) -> ProviderProfile | None:
     if not profile:
         return None
+    all_profiles = provider_profiles()
+    exact = all_profiles.get(profile.strip().lower())
+    if exact is not None:
+        return exact
     normalized = _normal_profile_id(profile)
-    return provider_profiles().get(normalized)
-
-
-def _is_local_profile(profile: str | None) -> bool:
-    if profile == "local":
-        return True
-    provider_profile = _provider_profile(profile)
-    return bool(
-        provider_profile is not None
-        and (
-            provider_profile.provider_kind in {"local", "ollama"}
-            or "local" in provider_profile.capabilities
-        )
-    )
-
-
-def is_local_runtime_profile(profile: str | None) -> bool:
-    """Return whether a resolved runtime profile stays on a local provider."""
-    return _is_local_profile(profile)
+    return all_profiles.get(normalized)
 
 
 def provider_profile_statuses() -> list[dict[str, Any]]:
@@ -815,46 +659,8 @@ def provider_profile_statuses() -> list[dict[str, Any]]:
         exclusion_reason = active_provider_exclusion_reason(profile)
         status["model_fabric_eligible"] = exclusion_reason is None
         status["model_fabric_exclusion_reason"] = exclusion_reason
-        profile_id = _local_gemma_runtime_profile_id(profile.id)
-        if profile_id:
-            runtime_profile = local_runtime_profile(profile_id)
-            safe_ctx = math.floor(
-                max(int(settings.local_runtime_context_window_tokens), 1024)
-                * min(max(float(settings.local_runtime_prompt_safety_ratio), 0.25), 1.0)
-            )
-            effective_max_tokens = _effective_max_tokens_for_profile(
-                int(settings.model_max_tokens),
-                profile.id,
-            )
-            status.update({
-                "context_window_tokens": int(settings.local_runtime_context_window_tokens),
-                "prompt_safety_ratio": float(settings.local_runtime_prompt_safety_ratio),
-                "tool_reserve_tokens": int(settings.local_runtime_tool_reserve_tokens),
-                "prompt_budget_tokens": max(
-                    safe_ctx
-                    - effective_max_tokens
-                    - max(int(settings.local_runtime_tool_reserve_tokens), 0),
-                    0,
-                ),
-                "runtime_path": runtime_profile.runtime_path,
-                "runtime_priority": runtime_profile.priority,
-            })
         statuses.append(status)
     return statuses
-
-
-def has_local_model_profile() -> bool:
-    """Return whether a local-model profile is configured."""
-    return bool(settings.local_model.strip())
-
-
-def local_runtime_paths() -> set[str]:
-    """Return the configured runtime-path names that should prefer the local profile."""
-    return {
-        path.strip()
-        for path in settings.local_runtime_paths.split(",")
-        if path.strip()
-    }
 
 
 def _runtime_path_match_kind(pattern: str, runtime_path: str | None) -> str | None:
@@ -906,14 +712,6 @@ def _select_runtime_entry(raw_entries: str, *, runtime_path: str | None, separat
     return wildcard_value
 
 
-def prefers_local_runtime_path(runtime_path: str | None) -> bool:
-    """Return whether the runtime path should prefer the local profile."""
-    return any(
-        _runtime_path_match_kind(path, runtime_path)
-        for path in local_runtime_paths()
-    )
-
-
 def _runtime_model_override(runtime_path: str | None) -> tuple[str | None, str] | None:
     """Return an optional runtime-path-specific profile/model override."""
     value = _select_runtime_entry(
@@ -935,8 +733,6 @@ def _runtime_model_override(runtime_path: str | None) -> tuple[str | None, str] 
 def _normalize_runtime_profile(profile: str) -> str | None:
     normalized = _normal_profile_id(profile)
     if normalized in _BUILT_IN_RUNTIME_PROFILES:
-        if normalized == "local" and not has_local_model_profile():
-            return None
         return normalized
     provider_profile = _provider_profile(normalized)
     if provider_profile is None or not provider_profile.enabled:
@@ -1068,8 +864,6 @@ def provider_capabilities(
     provider_profile = _provider_profile(profile)
     if provider_profile is not None:
         capabilities = list(provider_profile.capabilities)
-        if provider_profile.provider_kind == "ollama" and "local" not in capabilities:
-            capabilities.append("local")
         return capabilities
     capabilities = _parse_policy_tags(
         _select_runtime_entry(
@@ -1078,8 +872,6 @@ def provider_capabilities(
             separator=";",
         )
     )
-    if profile == "local" and "local" not in capabilities:
-        capabilities.append("local")
     return capabilities
 
 
@@ -1158,8 +950,14 @@ def runtime_profile_candidates(
 ) -> list[str]:
     """Return the ordered runtime profiles to try for an implicit runtime path."""
     from src.model_fabric.caller_context import is_canonical_inference_route
-    from src.model_fabric.configuration import openrouter_profile_id_for_runtime_path
+    from src.model_fabric.configuration import (
+        effective_workload_policy,
+        openrouter_profile_id_for_runtime_path,
+    )
     if runtime_path and is_canonical_inference_route(runtime_path):
+        policy = effective_workload_policy(runtime_path)
+        if policy.allowed_profile_ids:
+            return list(policy.allowed_profile_ids)
         canonical_profile = openrouter_profile_id_for_runtime_path(runtime_path)
         if canonical_profile != "openrouter":
             return [canonical_profile]
@@ -1187,7 +985,6 @@ def runtime_profile_candidates(
     override_profile = override[0] if override else None
     configured_preferences = runtime_profile_preferences(runtime_path)
     ordered_preferences = configured_preferences
-    policy_intents = runtime_policy_intents(runtime_path)
 
     if override_profile:
         if override_profile in configured_preferences:
@@ -1206,17 +1003,7 @@ def runtime_profile_candidates(
             candidates.append(normalized)
 
     if not candidates:
-        if (
-            not override_profile
-            and not configured_preferences
-            and "local_first" in policy_intents
-            and has_local_model_profile()
-        ):
-            candidates.extend(["local", "default"])
-        elif prefers_local_runtime_path(runtime_path) and has_local_model_profile():
-            candidates.append("local")
-        else:
-            candidates.append("default")
+        candidates.append("default")
 
     return candidates
 
@@ -1265,8 +1052,6 @@ def reject_removed_external_agent_route(*, runtime_path: str, profile: str | Non
 
 
 def _profile_model_id(profile: str) -> str:
-    if profile == "local" and has_local_model_profile():
-        return settings.local_model
     provider_profile = _provider_profile(profile)
     if provider_profile is not None:
         return provider_profile.routing_model or provider_profile.model
@@ -1276,8 +1061,6 @@ def _profile_model_id(profile: str) -> str:
 
 
 def _profile_api_key(profile: str) -> str:
-    if profile == "local" and has_local_model_profile():
-        return settings.local_llm_api_key or _primary_api_key()
     provider_profile = _provider_profile(profile)
     if provider_profile is not None:
         if not provider_profile.enabled:
@@ -1298,8 +1081,6 @@ def _profile_api_key(profile: str) -> str:
 
 
 def _profile_api_base(profile: str) -> str:
-    if profile == "local" and has_local_model_profile():
-        return _sanitized_api_base(settings.local_llm_api_base or settings.llm_api_base)
     provider_profile = _provider_profile(profile)
     if provider_profile is not None:
         return _sanitized_api_base(provider_profile.api_base)
@@ -1409,6 +1190,37 @@ def _profile_fallback_targets(profile: str | None) -> list[dict[str, Any]]:
     return targets
 
 
+def _resolve_build_api_key(
+    *,
+    resolved_profile: str,
+    runtime_path: str | None,
+    profile: str | None,
+) -> str:
+    """Resolve the credential for build_*_kwargs without failing on vault-backed or retired canonical slots."""
+    try:
+        return _profile_api_key(resolved_profile)
+    except ProviderProfileConfigurationError:
+        if resolved_profile.startswith(("own_server.", "near_tee.")):
+            # Governed own_server and NEAR TEE vault credentials hydrate
+            # asynchronously at transport preparation time.
+            return ""
+        if (
+            runtime_path
+            and resolved_profile == "openrouter"
+            and profile is None
+            and not settings.runtime_profile_preferences.strip()
+            and not _runtime_model_override(runtime_path)
+        ):
+            from src.model_fabric.caller_context import is_canonical_inference_route
+            from src.model_fabric.retirement import openrouter_retired
+
+            if is_canonical_inference_route(runtime_path) and openrouter_retired():
+                raise ProviderProfileConfigurationError(
+                    "No active model slot is configured. Open Settings → Model to configure your own server (e.g. Hangar) or NEAR AI TEE."
+                )
+        raise
+
+
 def build_model_kwargs(
     *,
     temperature: float,
@@ -1427,7 +1239,7 @@ def build_model_kwargs(
             profile=resolved_profile,
         )
     )
-    effective_max_tokens = _effective_max_tokens_for_profile(max_tokens, resolved_profile)
+    effective_max_tokens = max_tokens
     kwargs: dict[str, Any] = {
         "model_id": model_id or resolved_model_id,
         "temperature": temperature,
@@ -1441,8 +1253,11 @@ def build_model_kwargs(
         profile=resolved_profile,
         requested_max_tokens=max_tokens,
     )
-    _apply_local_runtime_request_metadata(kwargs, resolved_profile)
-    api_key = _profile_api_key(resolved_profile)
+    api_key = _resolve_build_api_key(
+        resolved_profile=resolved_profile,
+        runtime_path=runtime_path,
+        profile=profile,
+    )
     if api_key:
         kwargs["api_key"] = api_key
     api_base = _profile_api_base(resolved_profile)
@@ -1466,7 +1281,7 @@ def build_completion_kwargs(
     runtime_path: str | None = None,
     profile: str | None = None,
 ) -> dict[str, Any]:
-    """Build litellm.completion kwargs for either the primary or fallback path."""
+    """Build completion kwargs for either the primary or fallback route."""
     if use_fallback:
         fallback_model = fallback_model_id or next(iter(fallback_model_ids(runtime_path=runtime_path)), "")
         if not fallback_model:
@@ -1475,7 +1290,7 @@ def build_completion_kwargs(
             "model": model_id or fallback_model,
             "messages": messages,
             "temperature": temperature,
-            "max_tokens": _effective_max_tokens_for_profile(max_tokens, fallback_profile),
+            "max_tokens": max_tokens,
         }
         kwargs.update(_transport_options(fallback_options or {}))
         api_key = (
@@ -1502,7 +1317,7 @@ def build_completion_kwargs(
             "model": model_id or resolved_model_id,
             "messages": messages,
             "temperature": temperature,
-            "max_tokens": _effective_max_tokens_for_profile(max_tokens, resolved_profile),
+            "max_tokens": max_tokens,
         }
         kwargs.update(_transport_options(_profile_options(resolved_profile)))
         _apply_openrouter_runtime_controls(
@@ -1510,8 +1325,11 @@ def build_completion_kwargs(
             profile=resolved_profile,
             requested_max_tokens=max_tokens,
         )
-        _apply_local_runtime_request_metadata(kwargs, resolved_profile)
-        api_key = _profile_api_key(resolved_profile)
+        api_key = _resolve_build_api_key(
+        resolved_profile=resolved_profile,
+        runtime_path=runtime_path,
+        profile=profile,
+    )
         api_base = _profile_api_base(resolved_profile)
 
     if api_key:
@@ -1631,7 +1449,7 @@ def _transport_options(kwargs: dict[str, Any]) -> dict[str, Any]:
 
 def _target_transport_model(target: dict[str, Any]) -> str:
     profile_id = str(target.get("profile") or "")
-    resolved_id = "local-ollama" if profile_id == "local" else profile_id
+    resolved_id = profile_id
     profile = _provider_profile(resolved_id)
     if profile is not None:
         return profile.model
@@ -1641,8 +1459,6 @@ def _target_transport_model(target: dict[str, Any]) -> str:
         if "openrouter.ai" in api_base
         else "openai"
         if "api.openai.com" in api_base
-        else "local"
-        if _strict_local_endpoint(api_base)
         else "openai_compatible"
     )
     return transport_model_for_provider(provider_kind, str(target.get("model_id") or ""))
@@ -1857,16 +1673,12 @@ def has_fallback_model(*, runtime_path: str | None = None) -> bool:
 def _fallback_api_key(primary_api_key: str | None, *, primary_profile: str = "default") -> str:
     if settings.fallback_llm_api_key:
         return settings.fallback_llm_api_key
-    if _is_local_profile(primary_profile):
-        return _primary_api_key()
     return primary_api_key or _primary_api_key()
 
 
 def _fallback_api_base(primary_api_base: str | None, *, primary_profile: str = "default") -> str:
     if settings.fallback_llm_api_base:
         return settings.fallback_llm_api_base
-    if _is_local_profile(primary_profile):
-        return settings.llm_api_base
     return primary_api_base or settings.llm_api_base
 
 
@@ -1971,95 +1783,6 @@ def _fallback_targets(
             }
         )
     return _order_targets_by_policy(targets, runtime_path=runtime_path)
-
-
-def _target_uses_local_runtime_profile(target: dict[str, Any]) -> bool:
-    profile = target.get("profile")
-    if not profile:
-        return False
-    profile_id = _normal_profile_id(str(profile))
-    if profile_id == "local":
-        return True
-    resolved = _provider_profile(profile_id)
-    if resolved is None:
-        return False
-    if resolved.provider_kind in {"local", "ollama"}:
-        return True
-    builtin = _builtin_provider_profiles().get(profile_id)
-    return bool(
-        profile_id.startswith("local-gemma-")
-        and builtin is not None
-        and resolved == builtin
-    )
-
-
-_STRICT_LOCAL_PRIVATE_NETWORKS = tuple(
-    ipaddress.ip_network(cidr)
-    for cidr in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7")
-)
-
-
-def _strict_local_endpoint(api_base: object) -> bool:
-    """Return whether an inference endpoint is a literal local/private target."""
-    parsed = urlparse(str(api_base or ""))
-    hostname = (parsed.hostname or "").strip().lower()
-    if parsed.scheme not in {"http", "https"} or not hostname:
-        return False
-    if hostname == "localhost":
-        return True
-    try:
-        address = ipaddress.ip_address(hostname)
-    except ValueError:
-        return False
-    if address.is_unspecified:
-        return False
-    return (
-        address.is_loopback
-        or address.is_link_local
-        or any(address in network for network in _STRICT_LOCAL_PRIVATE_NETWORKS)
-    )
-
-
-def _strict_local_target_destination_class(target: dict[str, Any]) -> DestinationClass:
-    if _target_uses_local_runtime_profile(target) and _strict_local_endpoint(target.get("api_base")):
-        return DestinationClass.TRUSTED_LAN_RUNTIME
-    return DestinationClass.REMOTE_PROVIDER
-
-
-def _strict_local_inference_decision(
-    target: dict[str, Any],
-    *,
-    messages: list[dict[str, Any]],
-    runtime_path: str,
-) -> TrustDecision:
-    """Evaluate one candidate for a caller that declared a strict-local boundary."""
-    data_digest = hashlib.sha256(
-        json.dumps(messages, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
-    ).hexdigest()
-    destination_identity = hashlib.sha256(
-        json.dumps(
-            {
-                "profile": str(target.get("profile") or ""),
-                "model_id": str(target.get("model_id") or ""),
-                "api_base": str(target.get("api_base") or ""),
-            },
-            sort_keys=True,
-            separators=(",", ":"),
-        ).encode("utf-8")
-    ).hexdigest()
-    destination = TrustDestination(
-        destination_id=f"model:{destination_identity}",
-        destination_class=_strict_local_target_destination_class(target),
-        endpoint=str(target.get("api_base") or ""),
-    )
-    request = strict_local_inference_request(
-        principal_id=f"seraph-runtime:{runtime_path}",
-        capability_id=f"llm:{runtime_path}",
-        data_digest=data_digest,
-        destination=destination,
-        source_id=runtime_path,
-    )
-    return evaluate_trust(request)
 
 
 def _target_cooldown_seconds() -> int:
@@ -2437,8 +2160,7 @@ def _order_targets_by_policy(
     ):
         return [target for _, target in annotated_targets]
 
-    desired_capabilities = [intent for intent in intents if intent != "local_first"]
-    prefer_local = "local_first" in intents
+    desired_capabilities = _desired_capabilities(intents)
 
     def _sort_key(item: tuple[int, dict[str, Any]]) -> tuple[int, int, float, tuple[int, ...], float, float, int]:
         index, target = item
@@ -2452,7 +2174,6 @@ def _order_targets_by_policy(
             target=target,
             policy_intents=intents,
             score_weights=score_weights,
-            prefer_local=prefer_local,
             desired_capabilities=desired_capabilities,
             any_compliant=any_compliant,
             healthy=healthy,
@@ -2462,7 +2183,7 @@ def _order_targets_by_policy(
         return (
             int(priority["compliance_penalty"] > 0.0),
             int(priority["guardrail_penalty"]),
-            -float(priority["local_preference_score"] + priority["policy_score"]),
+            -float(priority["policy_score"]),
             tuple(int(value) for value in priority["capability_priority"]),
             float(priority["live_feedback_penalty"]),
             -float(priority["budget_preference_score"]),
@@ -2475,6 +2196,15 @@ def _order_targets_by_policy(
     ]
 
 
+# ADR-040: a leftover "local_first" intent from old settings is ignored; no
+# profile is local, so it must add no capability gap penalty.
+_RETIRED_POLICY_INTENTS = frozenset({"local_first"})
+
+
+def _desired_capabilities(intents: list[str]) -> list[str]:
+    return [intent for intent in intents if intent not in _RETIRED_POLICY_INTENTS]
+
+
 def _matched_policy_intents(
     *,
     model_id: str,
@@ -2483,12 +2213,10 @@ def _matched_policy_intents(
 ) -> list[str]:
     capabilities = provider_capabilities(model_id, profile=profile)
     matched: list[str] = []
-    if "local_first" in policy_intents and _is_local_profile(profile):
-        matched.append("local_first")
     matched.extend(
         intent
         for intent in policy_intents
-        if intent != "local_first" and intent in capabilities
+        if intent in capabilities
     )
     return matched
 
@@ -2537,18 +2265,12 @@ def _candidate_priority_components(
     target: dict[str, Any],
     policy_intents: list[str],
     score_weights: dict[str, float],
-    prefer_local: bool,
     desired_capabilities: list[str],
     any_compliant: bool,
     healthy: bool,
     live_feedback: dict[str, Any],
 ) -> dict[str, Any]:
     assessment = target["policy_assessment"]
-    local_preference_score = (
-        score_weights.get("local_first", 1.0)
-        if prefer_local and _is_local_profile(target.get("profile"))
-        else 0.0
-    )
     capability_priority = _capability_priority(
         model_id=str(target["model_id"]),
         profile=target.get("profile"),
@@ -2578,7 +2300,7 @@ def _candidate_priority_components(
         if not assessment["within_budget_guardrail"]:
             guardrail_penalty += 1.0
         compliance_penalty = 100.0
-    preference_score = local_preference_score + policy_score + budget_preference_score
+    preference_score = policy_score + budget_preference_score
     planning_score = (
         preference_score
         - capability_gap_penalty
@@ -2588,7 +2310,6 @@ def _candidate_priority_components(
         - compliance_penalty
     )
     return {
-        "local_preference_score": local_preference_score,
         "policy_score": policy_score,
         "capability_priority": capability_priority,
         "capability_gap_count": capability_gap_count,
@@ -2754,8 +2475,7 @@ def _build_routing_decision_details(
         policy_intents=policy_intents,
         max_budget_class=max_budget_class,
     )
-    prefer_local = "local_first" in policy_intents
-    desired_capabilities = [intent for intent in policy_intents if intent != "local_first"]
+    desired_capabilities = _desired_capabilities(policy_intents)
     primary_unhealthy = not _is_target_healthy(
         model_id=primary_model,
         api_base=primary_api_base,
@@ -2809,7 +2529,6 @@ def _build_routing_decision_details(
                 target=target,
                 policy_intents=policy_intents,
                 score_weights=policy_scores,
-                prefer_local=prefer_local,
                 desired_capabilities=desired_capabilities,
                 any_compliant=compliant_targets_present,
                 healthy=healthy,
@@ -2851,7 +2570,6 @@ def _build_routing_decision_details(
                 "budget_steering_mode": budget_steering_mode,
                 "budget_headroom": budget_headroom,
                 "budget_preference_score": priority["budget_preference_score"],
-                "local_preference_score": priority["local_preference_score"],
                 "preference_score": priority["preference_score"],
                 "capability_gap_count": priority["capability_gap_count"],
                 "capability_gap_penalty": priority["capability_gap_penalty"],
@@ -3107,7 +2825,7 @@ async def _governed_preflight_target_async(
     from src.model_fabric.repository import model_fabric_repository
 
     profile_id = str(target.get("profile") or "")
-    resolved_id = "local-ollama" if profile_id == "local" else profile_id
+    resolved_id = profile_id
     base_profile = _provider_profile(resolved_id)
     if base_profile is None:
         return None, ()
@@ -3230,7 +2948,7 @@ def _openrouter_retired_target(target: dict[str, Any]) -> bool:
     if not openrouter_retired():
         return False
     profile_id = str(target.get("profile") or "")
-    resolved_id = "local-ollama" if profile_id == "local" else profile_id
+    resolved_id = profile_id
     profile = _provider_profile(resolved_id) if resolved_id else None
     if profile is not None and profile.provider_kind == "openrouter":
         return True
@@ -3270,6 +2988,7 @@ def _near_tee_completion_sync(
     fallback to another slot, model or provider exists.
     """
     from src.model_fabric.accounting import bind_precontact_guard
+    from src.model_fabric.near_attestation_policy import StreamVerificationState
     from src.model_fabric.near_tee import (
         NearTeeDenied, NearTeeError, near_tee_precontact_reason, near_tee_transport, prepare_near_tee_call,
     )
@@ -3318,8 +3037,15 @@ def _near_tee_completion_sync(
             _finalize_route_receipt_sync(receipt_session, outcome="failed", request_id=request_id,
                 degradation_codes=("near_tee_transport_failed",))
         raise
-    if outcome.failure_code is not None or (outcome.text is None and outcome.message is None):
-        code = outcome.failure_code or "near_tee_empty_output"
+    receipt_failed = outcome.verification_state is StreamVerificationState.RECEIPT_FAILED
+    if (
+        outcome.failure_code is not None
+        or receipt_failed
+        or (outcome.text is None and outcome.message is None)
+    ):
+        code = outcome.failure_code or (
+            "near_tee_receipt_verification_failed" if receipt_failed else "near_tee_empty_output"
+        )
         receipt_session.attempt_finished(outcome="failed", error_code=code, decision=call.decision,
             degradation_code="near_tee_output_not_adopted")
         _finalize_route_receipt_sync(receipt_session, outcome="failed", request_id=request_id,
@@ -3329,10 +3055,22 @@ def _near_tee_completion_sync(
     receipt_session.attempt_finished(outcome="succeeded", error_code=None, decision=call.decision)
     _finalize_route_receipt_sync(receipt_session, outcome="succeeded", request_id=request_id)
     if _can_log_request(request_id):
+        success_details: dict[str, Any] = {
+            "runtime_path": runtime_path,
+            "runtime_profile": call.decision.selected.profile.id,
+            "primary_model": str(call.body["model"]),
+            "used_fallback": False,
+            "provider": "near_tee",
+            "tcb_status": outcome.tcb_status.value,
+            "tee_verified": bool(outcome.tee_verified),
+        }
+        if outcome.amber_disclosure is not None:
+            success_details["amber_disclosure"] = outcome.amber_disclosure
+        if outcome.verification_state is not None:
+            success_details["verification_state"] = outcome.verification_state.value
         _log_llm_runtime_event_sync(event_type="llm_primary_success",
             summary=f"NEAR TEE completion succeeded via {call.body['model']}",
-            details={"runtime_path": runtime_path, "runtime_profile": call.decision.selected.profile.id,
-                "primary_model": str(call.body["model"]), "used_fallback": False, "provider": "near_tee"},
+            details=success_details,
             request_id=request_id)
     if agent:
         payload = dict(outcome.message or {"role": "assistant", "content": outcome.text})
@@ -3371,29 +3109,42 @@ async def _near_tee_stream(
     request_context: Any,
     request_id: str | None,
     runtime_path: str,
+    on_verification_event: Callable[[Any], None] | None = None,
+    attested_recipient: Any | None = None,
+    read_receipt: Callable[[str], Any] | None = None,
+    e2ee_v4: bool = False,
 ):
-    """ADR-035 NEAR TEE text-slot streaming through the one shared broker.
+    """ADR-035 / ADR-042 D4 NEAR TEE text-slot streaming through the one shared broker.
 
     The same precontact gates as the non-streaming slot run before admission
-    (a denial is durable and never contacted). The stream runs inside the
-    admitted lease with its accounting reservation; it is ended no later
-    than the billing reserve before the original deadline and NEAR billing
-    is read back in that lease. Deltas already yielded are never retracted.
-    A known-cost failure settles the charge and releases the lease, then
-    fails the operation; a missing cost is an Unknown liability that keeps
-    the lease blocked. Caller cancellation follows the existing streaming
-    semantics (an uncertain provider outcome). No fallback exists.
+    (a denial is durable and never contacted). When an attested recipient is
+    provided, plaintext SSE deltas emit immediately tagged
+    ``StreamVerificationState.UNVERIFIED_STREAM`` (excluded from TTS, caches,
+    follow-up context, and tool execution) and terminal Ed25519 receipt
+    verification promotes to ``RECEIPT_VERIFIED`` or retracts via
+    ``RECEIPT_FAILED`` (``retract_stream=True``). E2EE v4 streaming fails
+    closed before admission with ``e2ee_v4_streaming_unsupported``.
     """
     from src.model_fabric import persist_denied_route
     from src.model_fabric.accounting import bind_precontact_guard
     from src.model_fabric.execution import _persist_bound_admission_receipt
     from src.model_fabric.hooks import RouteReceiptSession
+    from src.model_fabric.near_attestation_policy import NearAttestationDenied, StreamVerificationState
     from src.model_fabric.near_tee import (
-        NearTeeDenied, NearTeeError, NearTeeStreamState, near_tee_precontact_reason, near_tee_stream_transport,
+        AttestedStreamEvent,
+        NearTeeDenied,
+        NearTeeError,
+        NearTeeStreamState,
+        assert_near_attested_stream_call_allowed,
+        assert_near_streaming_mode_supported,
+        near_tee_attested_plaintext_stream_transport,
+        near_tee_precontact_reason,
+        near_tee_stream_transport,
         prepare_near_tee_call,
     )
 
     assert_runtime_not_revoked()
+    assert_near_streaming_mode_supported(e2ee_v4=e2ee_v4)
     try:
         call = await prepare_near_tee_call(context=request_context, messages=messages, temperature=temperature,
             max_tokens=max_tokens, stream=True)
@@ -3405,6 +3156,11 @@ async def _near_tee_stream(
                 details={"runtime_path": runtime_path, "provider": "near_tee", "reason": denied.code},
                 request_id=request_id)
         raise
+    if attested_recipient is not None:
+        # Enforce model binding and OutOfDate TCB sensitive-route/payload gate
+        # BEFORE accounting reservation or broker contact so denied calls record
+        # zero provider contact and never block the serial lease.
+        assert_near_attested_stream_call_allowed(call, recipient=attested_recipient)
     session = RouteReceiptSession(context=call.context)
     profile_id = call.decision.selected.profile.id
     request = GpuAdmissionRequest.from_inference_context(
@@ -3423,7 +3179,27 @@ async def _near_tee_stream(
         session.attempt_started(call.decision, capability_proof_hashes=call.proof_hashes)
         started = True
         _note_provider_contact()
+        if attested_recipient is not None:
+            async for event in near_tee_attested_plaintext_stream_transport(
+                call,
+                state,
+                recipient=attested_recipient,
+                read_receipt=read_receipt,
+                e2ee_v4=e2ee_v4,
+            ):
+                if on_verification_event is not None:
+                    on_verification_event(event)
+                if not event.is_terminal and event.delta:
+                    yield event.delta
+            return
         async for delta in near_tee_stream_transport(call, state):
+            if on_verification_event is not None:
+                on_verification_event(
+                    AttestedStreamEvent(
+                        verification_state=StreamVerificationState.UNVERIFIED_STREAM,
+                        delta=delta,
+                    )
+                )
             yield delta
 
     error_receipt = None
@@ -3464,10 +3240,313 @@ async def _near_tee_stream(
             raise asyncio.CancelledError() from error
         error_receipt = getattr(error, "receipt", None)
         if started:
-            code = getattr(error, "code", None) if isinstance(error, NearTeeError) else "transport_failed"
+            if attested_recipient is not None and (
+                state.retract_stream
+                or state.verification_state is StreamVerificationState.RECEIPT_FAILED
+            ):
+                code = (
+                    state.failure_code
+                    or (getattr(error, "code", None) if isinstance(error, (NearTeeError, NearAttestationDenied)) else None)
+                    or "near_tee_receipt_verification_failed"
+                )
+                session.attempt_finished(
+                    outcome="failed",
+                    error_code=code,
+                    decision=call.decision,
+                    degradation_code="near_tee_output_not_adopted",
+                )
+                await session.finalize(outcome="failed", degradation_codes=(code,))
+            else:
+                code = getattr(error, "code", None) if isinstance(error, (NearTeeError, NearAttestationDenied)) else "transport_failed"
+                session.attempt_finished(outcome="failed", error_code=code or "transport_failed",
+                    decision=call.decision, degradation_code="transport_failed")
+                await session.finalize(outcome="failed", degradation_codes=("near_tee_transport_failed",))
+        elif isinstance(error, Exception):
+            await session.finalize_denied(decision=call.decision,
+                reason_codes=("gpu_admission_rejected", f"gpu_admission_{getattr(error, 'code', 'failed')}"),
+                fallback_reason_code="gpu_admission_rejected")
+        raise
+    finally:
+        await _persist_bound_admission_receipt(request.operation_id, receipt=error_receipt, readback=True)
+    if (
+        state.failure_code is not None
+        or state.retract_stream
+        or state.verification_state is StreamVerificationState.RECEIPT_FAILED
+    ):
+        failure_code = state.failure_code or "near_tee_receipt_verification_failed"
+        session.attempt_finished(outcome="failed", error_code=failure_code, decision=call.decision,
+            degradation_code="near_tee_output_not_adopted")
+        await session.finalize(outcome="failed", degradation_codes=(failure_code,))
+        # Contact happened and its cost was settled; unverified/failed stream
+        # is never adopted as a completed answer.
+        if attested_recipient is not None:
+            raise NearAttestationDenied(failure_code)
+        raise NearTeeError(failure_code)
+    session.attempt_finished(outcome="succeeded", error_code=None, decision=call.decision)
+    await session.finalize(outcome="succeeded")
+    if _can_log_request(request_id):
+        stream_details: dict[str, Any] = {
+            "runtime_path": runtime_path,
+            "runtime_profile": profile_id,
+            "primary_model": str(call.body["model"]),
+            "used_fallback": False,
+            "provider": "near_tee",
+            "streaming": True,
+            "verification_state": state.verification_state.value,
+            "tcb_status": state.tcb_status.value,
+            "tee_verified": bool(state.tee_verified),
+        }
+        if state.amber_disclosure is not None:
+            stream_details["amber_disclosure"] = state.amber_disclosure
+        await _log_llm_runtime_event(event_type="llm_primary_success",
+            summary=f"NEAR TEE stream succeeded via {call.body['model']}",
+            details=stream_details,
+            request_id=request_id)
+
+
+def _own_server_context(request_context: Any | None) -> bool:
+    """True when the caller's canonical context resolved to an own-server slot (ADR-040)."""
+    from src.model_fabric.contracts import OWN_SERVER_PROVIDER_KIND
+
+    return tuple(getattr(request_context, "allowed_provider_kinds", ()) or ()) == (OWN_SERVER_PROVIDER_KIND,)
+
+
+def _own_server_runtime_controls(runtime_path: str) -> dict[str, Any] | None:
+    """The usable own-server slot's output/timeout bounds for a canonical route."""
+    try:
+        from src.model_fabric.caller_context import canonical_route_spec
+        from src.model_fabric.configuration import (
+            own_server_policy_for_runtime, own_server_slot, read_model_fabric_configuration, route_slot_for_task_class,
+        )
+
+        configured = read_model_fabric_configuration()
+        if configured.egress_revoked or own_server_policy_for_runtime(configured, runtime_path) is None:
+            return None
+        slot = own_server_slot(configured, route_slot_for_task_class(canonical_route_spec(runtime_path).task_class))
+    except Exception:
+        return None
+    if slot is None:
+        return None
+    return {"output_limit": int(slot.max_output_tokens), "timeout_seconds": float(slot.timeout_seconds)}
+
+
+def _own_server_completion_sync(
+    *,
+    messages: list[dict[str, Any]],
+    temperature: float,
+    max_tokens: int,
+    request_context: Any,
+    request_id: str | None,
+    runtime_path: str,
+    tools: list[dict[str, Any]] | None = None,
+    tool_choice: Any = None,
+    stop: list[str] | None = None,
+    response_format: dict[str, Any] | None = None,
+    agent: bool = False,
+    stream: bool = False,
+    on_delta=None,
+    before_provider_contact=None,
+) -> Any:
+    """ADR-040 own-server text slot through the existing governed sync path.
+
+    Precontact gates (slot policy, consent, checked endpoint, listed model,
+    unchanged addresses, input bound, selector) run before admission; the
+    transport runs inside the one shared broker lease with its accounting
+    reservation and settles at zero cost. A failure fails the request; no
+    fallback to NEAR, another slot or another model exists.
+    """
+    from src.model_fabric.accounting import bind_precontact_guard
+    from src.model_fabric.execution import _run_awaitable_sync
+    from src.model_fabric.own_server import (
+        OwnServerDenied,
+        OwnServerError,
+        own_server_precontact_reason,
+        own_server_tool_stream_transport,
+        own_server_transport,
+        prepare_own_server_call,
+    )
+
+    from src.model_fabric.near_tee_egress import slot_egress_reason
+
+    assert_runtime_not_revoked()
+    use_stream = bool(stream and on_delta is not None)
+    receipt_session = _new_route_receipt_session(request_context)
+    try:
+        call = _run_receipt_hook_sync(prepare_own_server_call(
+            context=request_context, messages=messages, temperature=temperature, max_tokens=max_tokens,
+            stream=use_stream, allow_tool_streaming=use_stream,
+            tools=tools, tool_choice=tool_choice, stop=stop, response_format=response_format))
+        if reason := slot_egress_reason(call):
+            # #1184: consented code egress leaves only as its exact body to
+            # the consented own-server target; refused before admission.
+            raise OwnServerDenied(reason, call.decision)
+    except OwnServerDenied as denied:
+        _persist_denied_route_sync(request_context, denied.decision, (denied.code,))
+        if _can_log_request(request_id):
+            _log_llm_runtime_event_sync(event_type="llm_target_policy_denied",
+                summary="Own-server route denied before contact",
+                details={"runtime_path": runtime_path, "provider": "own_server", "reason": denied.code},
+                request_id=request_id)
+        raise
+    # #1184: a repository iteration sends only its consented exact body to
+    # the consented own-server target; anything else is refused before admission.
+    from src.workflows.repo_repair_source import verify_repository_iteration_near_call
+    verify_repository_iteration_near_call(call, runtime_path=runtime_path)
+    started = False
+
+    def operation():
+        nonlocal started
+        receipt_session.attempt_started(call.decision, capability_proof_hashes=call.proof_hashes)
+        started = True
+        _note_provider_contact()
+        if use_stream:
+            return _run_awaitable_sync(own_server_tool_stream_transport(call, on_delta=on_delta))
+        return _run_awaitable_sync(own_server_transport(call))
+
+    def precontact():
+        if before_provider_contact is not None:
+            reason = before_provider_contact()
+            if reason:
+                return reason
+        return own_server_precontact_reason(call)
+
+    try:
+        with bind_precontact_guard(precontact):
+            outcome = _execute_sync_with_gpu_admission(
+                context=call.context,
+                decision=call.decision,
+                operation_id=str(call.decision.attempt_id or f"{call.context.request_id}:own_server"),
+                operation=operation,
+            )
+    except BaseException as error:
+        if started:
+            code = getattr(error, "code", None) if isinstance(error, OwnServerError) else "transport_failed"
+            receipt_session.attempt_finished(outcome="failed", error_code=code or "transport_failed",
+                decision=call.decision, degradation_code="transport_failed")
+            _finalize_route_receipt_sync(receipt_session, outcome="failed", request_id=request_id,
+                degradation_codes=("own_server_transport_failed",))
+        raise
+    if outcome.failure_code is not None or (outcome.text is None and outcome.message is None):
+        code = outcome.failure_code or "own_server_empty_output"
+        receipt_session.attempt_finished(outcome="failed", error_code=code, decision=call.decision,
+            degradation_code="own_server_output_not_adopted")
+        _finalize_route_receipt_sync(receipt_session, outcome="failed", request_id=request_id,
+            degradation_codes=(code,))
+        raise OwnServerError(code)
+    receipt_session.attempt_finished(outcome="succeeded", error_code=None, decision=call.decision)
+    _finalize_route_receipt_sync(receipt_session, outcome="succeeded", request_id=request_id)
+    if _can_log_request(request_id):
+        _log_llm_runtime_event_sync(event_type="llm_primary_success",
+            summary=f"Own-server completion succeeded via {call.body['model']}",
+            details={"runtime_path": runtime_path, "runtime_profile": call.decision.selected.profile.id,
+                "primary_model": str(call.body["model"]), "response_model": outcome.response_model,
+                "used_fallback": False, "provider": "own_server"},
+            request_id=request_id)
+    if agent:
+        payload = dict(outcome.message or {"role": "assistant", "content": outcome.text})
+        if isinstance(payload.get("content"), str):
+            payload["content"] = _trim_after_stop_sequences(payload["content"], stop)
+        return ChatMessage.from_dict(payload)
+    message = ChatMessage.from_dict({"role": "assistant", "content": outcome.text})
+    return SimpleNamespace(choices=[SimpleNamespace(message=message)], model=str(call.body["model"]))
+
+
+async def _own_server_stream(
+    *,
+    messages: list[dict[str, Any]],
+    temperature: float,
+    max_tokens: int,
+    request_context: Any,
+    request_id: str | None,
+    runtime_path: str,
+):
+    """ADR-040 own-server text-slot streaming through the one shared broker.
+
+    The same precontact gates as the non-streaming slot run before admission.
+    The stream runs inside the admitted lease; deltas already yielded are
+    never retracted; a failure fails the request at zero cost. No fallback.
+    """
+    from src.model_fabric import persist_denied_route
+    from src.model_fabric.accounting import bind_precontact_guard
+    from src.model_fabric.execution import _persist_bound_admission_receipt
+    from src.model_fabric.hooks import RouteReceiptSession
+    from src.model_fabric.own_server import (
+        OwnServerDenied, OwnServerError, OwnServerStreamState, own_server_precontact_reason,
+        own_server_stream_transport, prepare_own_server_call,
+    )
+
+    assert_runtime_not_revoked()
+    _refuse_bound_near_tee_egress()
+    try:
+        call = await prepare_own_server_call(context=request_context, messages=messages, temperature=temperature,
+            max_tokens=max_tokens, stream=True)
+    except OwnServerDenied as denied:
+        await persist_denied_route(context=request_context, decision=denied.decision, reason_codes=(denied.code,))
+        if _can_log_request(request_id):
+            await _log_llm_runtime_event(event_type="llm_target_policy_denied",
+                summary="Own-server streaming route denied before contact",
+                details={"runtime_path": runtime_path, "provider": "own_server", "reason": denied.code},
+                request_id=request_id)
+        raise
+    session = RouteReceiptSession(context=call.context)
+    profile_id = call.decision.selected.profile.id
+    request = GpuAdmissionRequest.from_inference_context(
+        call.context,
+        operation_id=stable_remote_inference_operation_id(call.context, profile_id=profile_id,
+            fallback=str(call.decision.attempt_id or f"{call.context.request_id}:own_server")),
+        uncertain_on_error=provider_uncertain_on_error(call.decision.selected.profile.provider_kind),
+    )
+    bind_accounting_profile(request.operation_id, profile_id)
+    await prepare_bound_remote_inference(request, profile_id=profile_id)
+    state = OwnServerStreamState()
+    started = False
+
+    async def admitted():
+        nonlocal started
+        session.attempt_started(call.decision, capability_proof_hashes=call.proof_hashes)
+        started = True
+        _note_provider_contact()
+        async for delta in own_server_stream_transport(call, state):
+            yield delta
+
+    error_receipt = None
+    broker_stream = get_remote_inference_admission_broker().stream(request, admitted)
+    try:
+        with bind_precontact_guard(lambda: own_server_precontact_reason(call)):
+            try:
+                async for delta in broker_stream:
+                    yield delta
+            except GeneratorExit:
+                if not started:
+                    raise
+                # The consumer stopped reading: end the server stream and
+                # drain it in this task so the lease releases normally.
+                state.stop_requested = True
+                try:
+                    async for _delta in broker_stream:
+                        pass
+                except Exception as drained:
+                    error_receipt = getattr(drained, "receipt", None)
+                outcome_code = state.failure_code or "own_server_stream_cancelled"
+                session.attempt_finished(outcome="failed", error_code=outcome_code, decision=call.decision,
+                    degradation_code="own_server_output_not_adopted")
+                await session.finalize(outcome="failed", degradation_codes=(outcome_code,))
+                raise
+    except GeneratorExit:
+        raise
+    except BaseException as error:
+        if state.caller_cancelled and not isinstance(error, asyncio.CancelledError):
+            error_receipt = getattr(error, "receipt", None)
+            session.attempt_finished(outcome="failed", error_code="own_server_stream_cancelled",
+                decision=call.decision, degradation_code="own_server_output_not_adopted")
+            await session.finalize(outcome="failed", degradation_codes=("own_server_stream_cancelled",))
+            raise asyncio.CancelledError() from error
+        error_receipt = getattr(error, "receipt", None)
+        if started:
+            code = getattr(error, "code", None) if isinstance(error, OwnServerError) else "transport_failed"
             session.attempt_finished(outcome="failed", error_code=code or "transport_failed",
                 decision=call.decision, degradation_code="transport_failed")
-            await session.finalize(outcome="failed", degradation_codes=("near_tee_transport_failed",))
+            await session.finalize(outcome="failed", degradation_codes=("own_server_transport_failed",))
         elif isinstance(error, Exception):
             await session.finalize_denied(decision=call.decision,
                 reason_codes=("gpu_admission_rejected", f"gpu_admission_{getattr(error, 'code', 'failed')}"),
@@ -3477,19 +3556,17 @@ async def _near_tee_stream(
         await _persist_bound_admission_receipt(request.operation_id, receipt=error_receipt, readback=True)
     if state.failure_code is not None:
         session.attempt_finished(outcome="failed", error_code=state.failure_code, decision=call.decision,
-            degradation_code="near_tee_output_not_adopted")
+            degradation_code="own_server_output_not_adopted")
         await session.finalize(outcome="failed", degradation_codes=(state.failure_code,))
-        # Contact happened and its cost was settled; already-delivered
-        # deltas stand, but the answer is not adopted as complete.
-        raise NearTeeError(state.failure_code)
+        raise OwnServerError(state.failure_code)
     session.attempt_finished(outcome="succeeded", error_code=None, decision=call.decision)
     await session.finalize(outcome="succeeded")
     if _can_log_request(request_id):
         await _log_llm_runtime_event(event_type="llm_primary_success",
-            summary=f"NEAR TEE stream succeeded via {call.body['model']}",
+            summary=f"Own-server stream succeeded via {call.body['model']}",
             details={"runtime_path": runtime_path, "runtime_profile": profile_id,
-                "primary_model": str(call.body["model"]), "used_fallback": False, "provider": "near_tee",
-                "streaming": True},
+                "primary_model": str(call.body["model"]), "response_model": state.response_model,
+                "used_fallback": False, "provider": "own_server", "streaming": True},
             request_id=request_id)
 
 
@@ -3753,29 +3830,6 @@ def _reserved_output_tokens_from_kwargs(
         return max(int(settings.model_max_tokens), 0)
 
 
-def _messages_for_local_target(
-    messages: list[Any],
-    *,
-    target: dict[str, Any],
-    runtime_path: str,
-    reserved_output_tokens: int,
-) -> list[Any]:
-    profile = target.get("profile")
-    if not is_local_runtime_profile(str(profile) if profile else None):
-        return messages
-    profile_max_tokens = _local_runtime_profile_max_tokens(str(profile) if profile else None)
-    if profile_max_tokens is not None:
-        reserved_output_tokens = min(reserved_output_tokens, profile_max_tokens)
-    compacted, _receipt = compact_messages_for_local_runtime(
-        list(messages),
-        runtime_path=runtime_path,
-        runtime_profile=str(profile or "local"),
-        reserved_output_tokens=reserved_output_tokens,
-        session_id=get_current_session_id(),
-    )
-    return compacted
-
-
 def _register_request(request_id: str) -> None:
     with _runtime_request_lock:
         _runtime_requests[request_id] = False
@@ -3958,14 +4012,14 @@ class FallbackLiteLLMModel(BaseLiteLLMModel):
             flatten_messages_as_text=flatten_messages_as_text,
             **kwargs,
         )
-        self._fallback_models: tuple[BaseLiteLLMModel, ...] = ()
-        self._fallback_model: BaseLiteLLMModel | None = None
+        self._fallback_models: tuple[SimpleNamespace, ...] = ()
+        self._fallback_model: SimpleNamespace | None = None
         fallback_kwargs = dict(kwargs)
         fallback_kwargs.pop("runtime_path", None)
         if flatten_messages_as_text is not None:
             fallback_kwargs["flatten_messages_as_text"] = flatten_messages_as_text
 
-        fallback_models: list[BaseLiteLLMModel] = []
+        fallback_models: list[SimpleNamespace] = []
         for target in _fallback_targets(
             primary_model_id=self.model_id,
             primary_api_base=self.api_base,
@@ -3973,32 +4027,23 @@ class FallbackLiteLLMModel(BaseLiteLLMModel):
             primary_profile=self._runtime_profile,
             runtime_path=self._runtime_path,
         ):
-            target_kwargs = {
-                **fallback_kwargs,
-                **dict(target.get("options") or {}),
-            }
-            # BaseLiteLLMModel is retained only as the transitional, ungoverned
-            # completion transport.  Its model id must remain the provider-
-            # prefixed routing label expected by LiteLLM.  Governed requests do
-            # not trust this value: they resolve the canonical profile and use
-            # profile.model when finalizing and proving the transport body.
+            # ADR-040: a fallback is only a route descriptor. No model object
+            # that could send a request itself is built; governed requests
+            # resolve the canonical profile and use profile.model.
             fallback_profile = _provider_profile(str(target.get("profile") or ""))
             legacy_model_id = (
                 fallback_profile.routing_model
                 if fallback_profile is not None and fallback_profile.routing_model
                 else str(target["model_id"])
             )
-            fallback_model = BaseLiteLLMModel(
+            fallback_models.append(SimpleNamespace(
                 model_id=legacy_model_id,
                 api_base=target["api_base"] or None,
                 api_key=target["api_key"] or None,
-                custom_role_conversions=custom_role_conversions,
-                **target_kwargs,
-            )
-            setattr(fallback_model, "runtime_profile", target.get("profile"))
-            setattr(fallback_model, "runtime_source", target.get("source"))
-            setattr(fallback_model, "runtime_options", dict(target.get("options") or {}))
-            fallback_models.append(fallback_model)
+                runtime_profile=target.get("profile"),
+                runtime_source=target.get("source"),
+                runtime_options=dict(target.get("options") or {}),
+            ))
 
         self._fallback_models = tuple(fallback_models)
         self._fallback_model = self._fallback_models[0] if self._fallback_models else None
@@ -4028,13 +4073,16 @@ class FallbackLiteLLMModel(BaseLiteLLMModel):
         owner stages and consents these bytes; the NEAR sync path verifies
         its sealed binding against the actual final body and target before
         broker admission. The body is the one ``generate`` sends for these
-        messages on the NEAR TEE text slot serving ``strategist_agent``
-        (same temperature and output bound); OpenRouter is never a target.
+        messages on the NEAR TEE text slot serving ``repository_repair``
+        (#1111; same temperature and output bound); OpenRouter is never a target.
         """
-        if (self._runtime_path != "strategist_agent"
+        if (self._runtime_path != "repository_repair"
                 or type(max_tokens) is not int or not 1 <= max_tokens <= 4096):
-            raise PermissionError("fixed governed repository strategist route required")
-        near_controls = _near_tee_runtime_controls("strategist_agent")
+            raise PermissionError("fixed governed repository repair route required")
+        # The governed text slot serving the route: NEAR TEE or, under
+        # ADR-040, the operator's own server (same body, its own target).
+        near_controls = (_near_tee_runtime_controls("repository_repair")
+            or _own_server_runtime_controls("repository_repair"))
         if not near_controls:
             from src.model_fabric.near_tee_vertical import repository_repair_route_block
             raise PermissionError(repository_repair_route_block() or "near_tee_slot_unconfigured")
@@ -4054,6 +4102,17 @@ class FallbackLiteLLMModel(BaseLiteLLMModel):
         return (float(settings.model_temperature if temperature is None else temperature),
             min(reserved, int(near_controls["output_limit"])))
 
+    def generate_stream(self, *args, **kwargs):
+        """Refuse before contact: there is no governed streaming agent turn.
+
+        The inherited smolagents ``generate_stream`` calls LiteLLM directly,
+        which is an ungoverned transport (ADR-040). Streaming chat runs
+        through ``stream_completion_with_fallback`` instead.
+        """
+        from src.model_fabric.retirement import NO_GOVERNED_ROUTE_REASON
+
+        raise NoCompliantModelRouteError((NO_GOVERNED_ROUTE_REASON,))
+
     def generate(
         self,
         messages,
@@ -4071,6 +4130,15 @@ class FallbackLiteLLMModel(BaseLiteLLMModel):
         # supplied its context; retired OpenRouter controls never do.
         near_controls = (_near_tee_runtime_controls(runtime_path)
             if request_context is None or _near_tee_context(request_context) else None)
+        # ADR-040: a usable own-server slot shapes the turn the same way.
+        own_controls = (_own_server_runtime_controls(runtime_path)
+            if not near_controls and (request_context is None or _own_server_context(request_context)) else None)
+        # The context timeout: the NEAR TEE slot timeout plus its reserved
+        # billing window, or the own-server slot timeout alone (no billing).
+        slot_timeout_seconds = (float(own_controls["timeout_seconds"]) if own_controls
+            else float(near_controls["timeout_seconds"]) + 16.0 if near_controls else None)
+        if own_controls:
+            near_controls = own_controls
         # A usable NEAR TEE slot owns the route; retired OpenRouter controls never apply.
         runtime_controls = {} if near_controls else _openrouter_runtime_controls(self._runtime_profile)
         if runtime_controls:
@@ -4099,11 +4167,21 @@ class FallbackLiteLLMModel(BaseLiteLLMModel):
                 principal = get_current_trust_principal()
                 if principal is None:
                     raise PermissionError("canonical agent inference requires explicit runtime principal")
+                from src.model_fabric.own_server_stream_tools import get_own_server_stream_delta_callback
+
+                is_root_stream_route = runtime_path in {"chat_agent", "onboarding_agent", "orchestrator_agent"}
+                stream_cb = (
+                get_own_server_stream_delta_callback()
+                if runtime_path in {"chat_agent", "onboarding_agent", "orchestrator_agent"}
+                else None
+            ) if (own_controls and is_root_stream_route) else None
                 extra_capabilities = []
                 if tools_to_call_from:
                     extra_capabilities.append(ModelCapability.TOOL_USE)
                 if response_format is not None:
                     extra_capabilities.append(ModelCapability.STRUCTURED_OUTPUT)
+                if stream_cb is not None:
+                    extra_capabilities.append(ModelCapability.STREAMING)
                 from src.model_fabric.retirement import retired_as_route_error
                 with retired_as_route_error():
                     request_context = build_canonical_inference_context(
@@ -4118,9 +4196,8 @@ class FallbackLiteLLMModel(BaseLiteLLMModel):
                     timeout_seconds=(
                         float(runtime_controls["timeout_seconds"])
                         if runtime_controls
-                        # The slot timeout plus the reserved NEAR billing window.
-                        else near_controls["timeout_seconds"] + 16.0
-                        if near_controls
+                        else slot_timeout_seconds
+                        if slot_timeout_seconds is not None
                         else float(settings.agent_chat_timeout)
                     ),
                     principal=principal,
@@ -4129,14 +4206,41 @@ class FallbackLiteLLMModel(BaseLiteLLMModel):
                     extra_capabilities=tuple(extra_capabilities),
                 )
             else:
-                # An unregistered route has no caller-owned authority
-                # envelope and must not fall through to raw LiteLLM transport
-                # during the OpenRouter-only phase.
-                if bool(getattr(settings, "openrouter_provider_only", True)):
-                    raise PermissionError(
-                        "active OpenRouter-only inference requires a registered canonical runtime path"
-                    )
+                # ADR-040: an unregistered route has no governed context, so
+                # it has no route; it is refused before any contact.
+                _refuse_ungoverned_request(None)
         request_id = _current_llm_request_id()
+        if _own_server_context(request_context):
+            # ADR-040: the chat agent's tool turns on the operator's own
+            # server; no other provider, slot or model is consulted.
+            from src.model_fabric.contracts import ModelCapability
+            from src.model_fabric.own_server_stream_tools import get_own_server_stream_delta_callback
+
+            temperature = kwargs.get("temperature", dict(getattr(self, "kwargs", {}) or {}).get("temperature"))
+            tools = _transport_json_value(tools_to_call_from) if tools_to_call_from else None
+            stream_cb = (
+                get_own_server_stream_delta_callback()
+                if runtime_path in {"chat_agent", "onboarding_agent", "orchestrator_agent"}
+                else None
+            )
+            has_streaming_cap = ModelCapability.STREAMING.value in set(
+                getattr(getattr(request_context, "requirements", None), "capabilities", ()) or ()
+            )
+            return _own_server_completion_sync(
+                messages=self._provider_messages(messages),
+                temperature=float(settings.model_temperature if temperature is None else temperature),
+                max_tokens=reserved_output_tokens,
+                request_context=request_context,
+                request_id=request_id,
+                runtime_path=runtime_path,
+                tools=tools,
+                tool_choice="required" if tools else None,
+                stop=list(stop_sequences) if stop_sequences else None,
+                response_format=_transport_json_value(response_format) if response_format is not None else None,
+                agent=True,
+                stream=bool(stream_cb is not None and has_streaming_cap),
+                on_delta=stream_cb if has_streaming_cap else None,
+            )
         if _near_tee_context(request_context):
             # ADR-035 PR3c: the chat agent's tool turns use the NEAR TEE text
             # slot only; no OpenRouter target and no fallback is consulted.
@@ -4269,12 +4373,7 @@ class FallbackLiteLLMModel(BaseLiteLLMModel):
                 continue
             route_attempt_started = False
             try:
-                target_messages = _messages_for_local_target(
-                    messages,
-                    target=target,
-                    runtime_path=runtime_path,
-                    reserved_output_tokens=reserved_output_tokens,
-                )
+                target_messages = messages
                 effective_temperature = kwargs.get(
                     "temperature",
                     dict(getattr(self, "kwargs", {}) or {}).get("temperature"),
@@ -4300,15 +4399,11 @@ class FallbackLiteLLMModel(BaseLiteLLMModel):
                 from src.workflows.repo_repair_source import verify_repository_iteration_transport_body
                 verify_repository_iteration_transport_body(transport_body, target=target,
                     runtime_path=runtime_path)
-                governed_context = request_context
-                if request_context is not None:
-                    from src.model_fabric import bind_final_inference_payload
+                from src.model_fabric import bind_final_inference_payload
 
-                    governed_context = bind_final_inference_payload(request_context, transport_body)
+                governed_context = bind_final_inference_payload(request_context, transport_body)
                 route_decision, proof_hashes = _governed_preflight_target(target, governed_context)
-                if request_context is not None and (
-                    route_decision is None or not route_decision.allowed
-                ):
+                if route_decision is None or not route_decision.allowed:
                     if is_primary:
                         primary_preflight_rejected = True
                     denied_decision = route_decision
@@ -4332,33 +4427,21 @@ class FallbackLiteLLMModel(BaseLiteLLMModel):
                                 capability_proof_hashes=proof_hashes,
                             )
                             route_attempt_started = True
-                        governed_attempted = request_context is not None
+                        governed_attempted = True
                         _note_provider_contact()
-                        if governed_context is not None:
-                            governed_response, raw_payload = _governed_openai_chat_completion(
-                                decision=route_decision,
-                                context=governed_context,
-                                body=transport_body,
-                                api_key=target.get("api_key"),
-                            )
-                            return (
-                                _governed_agent_chat_message(
-                                    governed_response,
-                                    raw=raw_payload,
-                                    stop_sequences=stop_sequences,
-                                ),
-                                raw_payload,
-                            )
+                        governed_response, raw_payload = _governed_openai_chat_completion(
+                            decision=route_decision,
+                            context=governed_context,
+                            body=transport_body,
+                            api_key=target.get("api_key"),
+                        )
                         return (
-                            BaseLiteLLMModel.generate(
-                                self,
-                                target_messages,
+                            _governed_agent_chat_message(
+                                governed_response,
+                                raw=raw_payload,
                                 stop_sequences=stop_sequences,
-                                response_format=response_format,
-                                tools_to_call_from=tools_to_call_from,
-                                **kwargs,
                             ),
-                            None,
+                            raw_payload,
                         )
 
                     response, raw_payload = _execute_sync_with_gpu_admission(
@@ -4412,32 +4495,21 @@ class FallbackLiteLLMModel(BaseLiteLLMModel):
                             capability_proof_hashes=proof_hashes,
                         )
                         route_attempt_started = True
-                    governed_attempted = request_context is not None
+                    governed_attempted = True
                     _note_provider_contact()
-                    if governed_context is not None:
-                        governed_response, raw_payload = _governed_openai_chat_completion(
-                            decision=route_decision,
-                            context=governed_context,
-                            body=transport_body,
-                            api_key=target.get("api_key"),
-                        )
-                        return (
-                            _governed_agent_chat_message(
-                                governed_response,
-                                raw=raw_payload,
-                                stop_sequences=stop_sequences,
-                            ),
-                            raw_payload,
-                        )
+                    governed_response, raw_payload = _governed_openai_chat_completion(
+                        decision=route_decision,
+                        context=governed_context,
+                        body=transport_body,
+                        api_key=target.get("api_key"),
+                    )
                     return (
-                        fallback_model.generate(
-                            target_messages,
+                        _governed_agent_chat_message(
+                            governed_response,
+                            raw=raw_payload,
                             stop_sequences=stop_sequences,
-                            response_format=response_format,
-                            tools_to_call_from=tools_to_call_from,
-                            **kwargs,
                         ),
-                        None,
+                        raw_payload,
                     )
 
                 response, raw_payload = _execute_sync_with_gpu_admission(
@@ -4573,7 +4645,7 @@ class FallbackLiteLLMModel(BaseLiteLLMModel):
                         exc_info=True,
                     )
 
-        if request_context is not None and not governed_attempted:
+        if not governed_attempted:
             _persist_denied_route_sync(
                 request_context,
                 denied_decision,
@@ -4626,6 +4698,19 @@ class FallbackLiteLLMModel(BaseLiteLLMModel):
         raise last_error
 
 
+def _refuse_ungoverned_request(request_context: Any | None) -> None:
+    """Refuse, before any contact, a request that has no governed context (ADR-040).
+
+    Only the NEAR TEE and own-server adapters and the selector-gated governed
+    transport carry inference. A caller without a governed request context
+    (a non-canonical route) gets no route: there is no ungoverned LiteLLM
+    transport any more.
+    """
+    if request_context is None:
+        from src.model_fabric.retirement import NO_GOVERNED_ROUTE_REASON
+        raise NoCompliantModelRouteError((NO_GOVERNED_ROUTE_REASON,))
+
+
 def _refuse_bound_near_tee_egress() -> None:
     """Refuse a non-NEAR-TEE provider call made under a consented egress binding.
 
@@ -4647,12 +4732,9 @@ def completion_with_fallback_sync(
     request_id: str | None = None,
     runtime_path: str = "completion",
     profile: str | None = None,
-    local_runtime_only: bool = False,
     request_context: Any | None = None,
 ):
-    """Execute a completion with governed canonical or transitional legacy routing."""
-    import litellm
-
+    """Execute a completion on the governed route only (ADR-035, ADR-040)."""
     assert_runtime_not_revoked()
     resolved_profile = resolve_runtime_profile(runtime_path=runtime_path, profile=profile)
     runtime_controls = _openrouter_runtime_controls(resolved_profile)
@@ -4699,10 +4781,23 @@ def completion_with_fallback_sync(
                 job_id=principal.job_id,
             )
         else:
-            if bool(getattr(settings, "openrouter_provider_only", True)):
-                raise PermissionError(
-                    "active OpenRouter-only inference requires a registered canonical runtime path"
-                )
+            # ADR-040: an unregistered route has no governed context, so it
+            # has no route; it is refused before any contact.
+            _refuse_ungoverned_request(None)
+
+    if _own_server_context(request_context):
+        try:
+            return _own_server_completion_sync(
+                messages=messages,
+                temperature=float(temperature),
+                max_tokens=int(max_tokens),
+                request_context=request_context,
+                request_id=request_id,
+                runtime_path=runtime_path,
+            )
+        finally:
+            if request_id is not None:
+                _finish_request(request_id)
 
     if _near_tee_context(request_context):
         try:
@@ -4748,40 +4843,6 @@ def completion_with_fallback_sync(
             runtime_path=runtime_path,
             profile=profile,
         )
-        if local_runtime_only:
-            allowed_fallback_targets: list[dict[str, Any]] = []
-            for target in [primary_target, *fallback_targets]:
-                decision = _strict_local_inference_decision(
-                    target,
-                    messages=messages,
-                    runtime_path=runtime_path,
-                )
-                if decision.allowed:
-                    if target is not primary_target:
-                        allowed_fallback_targets.append(target)
-                    continue
-                if _can_log_request(request_id):
-                    _log_llm_runtime_event_sync(
-                        event_type="llm_target_policy_denied",
-                        summary=f"Strict-local inference denied {target['model_id']}",
-                        details={
-                            "runtime_path": runtime_path,
-                            "runtime_profile": resolved_profile,
-                            "model": str(target["model_id"]),
-                            "target_source": str(target.get("source") or "unknown"),
-                            "trust_schema_version": decision.schema_version,
-                            "trust_decision_id": decision.decision_id,
-                            "trust_reason": decision.reason_code,
-                            "destination_class": decision.destination_class,
-                        },
-                        request_id=request_id,
-                    )
-                if target is primary_target:
-                    raise ProviderProfileConfigurationError(
-                        f"Runtime path '{runtime_path}' strict-local inference denied primary target: "
-                        f"{decision.reason_code}"
-                    )
-            fallback_targets = allowed_fallback_targets
         ordered_targets = _ordered_candidate_targets(
             primary_target=primary_target,
             fallback_targets=fallback_targets,
@@ -4872,12 +4933,7 @@ def completion_with_fallback_sync(
                 continue
             route_attempt_started = False
             try:
-                target_messages = _messages_for_local_target(
-                    messages,
-                    target=target,
-                    runtime_path=runtime_path,
-                    reserved_output_tokens=effective_max_tokens,
-                )
+                target_messages = messages
                 transport_body = finalized_openai_compatible_body(
                     model_id=_target_transport_model(target),
                     messages=[_openai_message_payload(message) for message in target_messages],
@@ -4885,15 +4941,11 @@ def completion_with_fallback_sync(
                     temperature=effective_temperature,
                     max_tokens=effective_max_tokens,
                 )
-                governed_context = request_context
-                if request_context is not None:
-                    from src.model_fabric import bind_final_inference_payload
+                from src.model_fabric import bind_final_inference_payload
 
-                    governed_context = bind_final_inference_payload(request_context, transport_body)
+                governed_context = bind_final_inference_payload(request_context, transport_body)
                 route_decision, proof_hashes = _governed_preflight_target(target, governed_context)
-                if request_context is not None and (
-                    route_decision is None or not route_decision.allowed
-                ):
+                if route_decision is None or not route_decision.allowed:
                     if is_primary:
                         primary_preflight_rejected = True
                     denied_decision = route_decision
@@ -4917,20 +4969,13 @@ def completion_with_fallback_sync(
                                 capability_proof_hashes=proof_hashes,
                             )
                             route_attempt_started = True
-                        governed_attempted = request_context is not None
+                        governed_attempted = True
                         _note_provider_contact()
-                        if governed_context is not None:
-                            return _governed_openai_chat_completion(
-                                decision=route_decision,
-                                context=governed_context,
-                                body=transport_body,
-                                api_key=target.get("api_key"),
-                            )
-                        return (
-                            litellm.completion(
-                                **{**primary_kwargs, "messages": target_messages}
-                            ),
-                            None,
+                        return _governed_openai_chat_completion(
+                            decision=route_decision,
+                            context=governed_context,
+                            body=transport_body,
+                            api_key=target.get("api_key"),
                         )
 
                     response, _raw_payload = _execute_sync_with_gpu_admission(
@@ -4997,16 +5042,14 @@ def completion_with_fallback_sync(
                             capability_proof_hashes=proof_hashes,
                         )
                         route_attempt_started = True
-                    governed_attempted = request_context is not None
+                    governed_attempted = True
                     _note_provider_contact()
-                    if governed_context is not None:
-                        return _governed_openai_chat_completion(
-                            decision=route_decision,
-                            context=governed_context,
-                            body=transport_body,
-                            api_key=target.get("api_key"),
-                        )
-                    return litellm.completion(**fallback_kwargs), None
+                    return _governed_openai_chat_completion(
+                        decision=route_decision,
+                        context=governed_context,
+                        body=transport_body,
+                        api_key=target.get("api_key"),
+                    )
 
                 response, _raw_payload = _execute_sync_with_gpu_admission(
                     context=governed_context,
@@ -5130,7 +5173,7 @@ def completion_with_fallback_sync(
                         exc_info=True,
                     )
 
-        if request_context is not None and not governed_attempted:
+        if not governed_attempted:
             _persist_denied_route_sync(
                 request_context,
                 denied_decision,
@@ -5197,7 +5240,6 @@ async def completion_with_fallback(
     model_id: str | None = None,
     runtime_path: str = "completion",
     profile: str | None = None,
-    local_runtime_only: bool = False,
     request_context: Any | None = None,
 ):
     """Async wrapper around the shared completion fallback flow."""
@@ -5213,7 +5255,6 @@ async def completion_with_fallback(
         request_id=request_id,
         runtime_path=runtime_path,
         profile=profile,
-        local_runtime_only=local_runtime_only,
         request_context=request_context,
     )
     try:
@@ -5254,27 +5295,60 @@ async def stream_completion_with_fallback(
     runtime_path: str,
     request_context: Any,
     request_id: str | None = None,
+    *,
+    on_verification_event: Callable[[Any], None] | None = None,
+    attested_recipient: Any | None = None,
+    read_receipt: Callable[[str], Any] | None = None,
+    e2ee_v4: bool = False,
 ):
     """Yield governed inference deltas without reconstructing caller authority."""
     from src.model_fabric import RouteReceiptSession, candidate_from_profile, execute_streaming
+    from src.model_fabric.near_attestation_policy import NearAttestationDenied
+    from src.model_fabric.near_tee import assert_near_streaming_mode_supported
     from src.model_fabric.repository import ModelFabricRepository
 
+    assert_near_streaming_mode_supported(e2ee_v4=e2ee_v4)
     if request_context is None:
         raise ProviderProfileConfigurationError("governed streaming requires explicit request context")
     if request_id is not None and request_id != request_context.request_id:
         raise ProviderProfileConfigurationError("request id does not match inference context")
-    if _near_tee_context(request_context):
-        # ADR-035 PR3c: the NEAR TEE text slot streams through the same broker.
+    if _own_server_context(request_context):
+        if attested_recipient is not None:
+            raise NearAttestationDenied("near_attestation_route_mismatch")
+        # ADR-040: the operator's own server streams through the same broker.
         from contextlib import aclosing
 
-        # aclosing: a consumer that stops early closes the NEAR stream in this
-        # task, so its billing readback runs before the lease is released.
-        async with aclosing(_near_tee_stream(messages=messages, temperature=float(temperature),
+        async with aclosing(_own_server_stream(messages=messages, temperature=float(temperature),
                 max_tokens=int(max_tokens), request_context=request_context, request_id=request_id,
                 runtime_path=runtime_path)) as stream:
             async for delta in stream:
                 yield delta
         return
+    if _near_tee_context(request_context):
+        # ADR-035 PR3c / ADR-042 D4: the NEAR TEE text slot streams through the same broker.
+        from contextlib import aclosing
+
+        # aclosing: a consumer that stops early closes the NEAR stream in this
+        # task, so its billing readback runs before the lease is released.
+        async with aclosing(
+            _near_tee_stream(
+                messages=messages,
+                temperature=float(temperature),
+                max_tokens=int(max_tokens),
+                request_context=request_context,
+                request_id=request_id,
+                runtime_path=runtime_path,
+                on_verification_event=on_verification_event,
+                attested_recipient=attested_recipient,
+                read_receipt=read_receipt,
+                e2ee_v4=e2ee_v4,
+            )
+        ) as stream:
+            async for delta in stream:
+                yield delta
+        return
+    if attested_recipient is not None:
+        raise NearAttestationDenied("near_attestation_route_mismatch")
     # #1184/#1195: a bound consented request never streams to another target.
     _refuse_bound_near_tee_egress()
 
@@ -5285,7 +5359,7 @@ async def stream_completion_with_fallback(
     )
     candidates = []
     for index, profile_id in enumerate(profile_ids):
-        resolved_id = "local-ollama" if profile_id == "local" else profile_id
+        resolved_id = profile_id
         provider_profile = _provider_profile(resolved_id)
         if provider_profile is None:
             continue
@@ -5369,6 +5443,156 @@ async def stream_completion_with_fallback(
         hooks=hooks,
     ):
         yield delta
+
+
+@dataclass(frozen=True)
+class VerifiedStreamResult:
+    """Typed consumer outcome for an ADR-042 D4 attested plaintext SSE stream.
+
+    Incremental ``UNVERIFIED_STREAM`` deltas are strictly excluded from TTS,
+    caches, follow-up turn context assembly, and tool release. Only terminal
+    ``RECEIPT_VERIFIED`` results unlock durable adoption and downstream outputs.
+    """
+
+    verification_state: Any
+    retract_stream: bool
+    durable_output_adopted: bool
+    tcb_status: Any
+    tee_verified: bool
+    amber_disclosure: str | None = None
+    reason_code: str | None = None
+    completion_id: str | None = None
+    emitted_events: tuple[Any, ...] = ()
+    verified_text: str | None = field(default=None, repr=False)
+    tool_calls: tuple[dict[str, object], ...] = field(default=(), repr=False)
+
+    @property
+    def tts_output(self) -> str | None:
+        return self.verified_text if self.durable_output_adopted and not self.retract_stream else None
+
+    @property
+    def cache_output(self) -> str | None:
+        return self.verified_text if self.durable_output_adopted and not self.retract_stream else None
+
+    @property
+    def followup_context_output(self) -> str | None:
+        return self.verified_text if self.durable_output_adopted and not self.retract_stream else None
+
+    @property
+    def released_tool_calls(self) -> tuple[dict[str, object], ...]:
+        return self.tool_calls if self.durable_output_adopted and not self.retract_stream else ()
+
+
+async def consume_attested_stream(
+    *,
+    messages: list[dict[str, Any]],
+    temperature: float,
+    max_tokens: int,
+    runtime_path: str,
+    request_context: Any,
+    attested_recipient: Any,
+    request_id: str | None = None,
+    on_delta: Callable[[Any], None] | None = None,
+    on_verification_event: Callable[[Any], None] | None = None,
+    read_receipt: Callable[[str], Any] | None = None,
+    e2ee_v4: bool = False,
+) -> VerifiedStreamResult:
+    """Consume ``stream_completion_with_fallback`` under strict D4 retraction & adoption gating."""
+    from contextlib import aclosing
+    from src.model_fabric.near_attestation_policy import (
+        NearAttestationDenied,
+        StreamVerificationState,
+        TcbVerificationStatus,
+    )
+    from src.model_fabric.near_tee import AttestedStreamEvent, NearTeeError
+
+    events: list[AttestedStreamEvent] = []
+
+    def _handle_event(event: Any) -> None:
+        if isinstance(event, AttestedStreamEvent):
+            events.append(event)
+            if not event.is_terminal and on_delta is not None:
+                on_delta(event)
+        if on_verification_event is not None:
+            on_verification_event(event)
+
+    stream_error: BaseException | None = None
+    try:
+        async with aclosing(
+            stream_completion_with_fallback(
+                messages=messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                runtime_path=runtime_path,
+                request_context=request_context,
+                request_id=request_id,
+                on_verification_event=_handle_event,
+                attested_recipient=attested_recipient,
+                read_receipt=read_receipt,
+                e2ee_v4=e2ee_v4,
+            )
+        ) as stream:
+            async for _delta in stream:
+                pass
+    except (NearAttestationDenied, NearTeeError, GpuAdmissionError) as exc:
+        stream_error = exc
+
+    terminal = next((ev for ev in reversed(events) if ev.is_terminal), None)
+    if (
+        stream_error is None
+        and terminal is not None
+        and terminal.verification_state is StreamVerificationState.RECEIPT_VERIFIED
+        and terminal.durable_output_adopted is True
+        and terminal.retract_stream is False
+    ):
+        return VerifiedStreamResult(
+            verification_state=StreamVerificationState.RECEIPT_VERIFIED,
+            retract_stream=False,
+            durable_output_adopted=True,
+            tcb_status=terminal.tcb_status,
+            tee_verified=terminal.tee_verified,
+            amber_disclosure=terminal.amber_disclosure,
+            reason_code=None,
+            completion_id=terminal.completion_id,
+            emitted_events=tuple(events),
+            verified_text=terminal.verified_text,
+            tool_calls=terminal.tool_calls,
+        )
+
+    if not events and stream_error is not None:
+        raise stream_error
+
+    cause = getattr(stream_error, "__cause__", None)
+    reason = (
+        (terminal.reason_code if terminal is not None else None)
+        or getattr(stream_error, "code", None)
+        or getattr(cause, "code", None)
+        or "near_tee_receipt_verification_failed"
+    )
+    tcb_status = (
+        terminal.tcb_status
+        if terminal is not None
+        else getattr(attested_recipient, "tcb_status", TcbVerificationStatus.UNVERIFIED)
+    )
+    amber_disclosure = (
+        terminal.amber_disclosure
+        if terminal is not None
+        else getattr(attested_recipient, "amber_disclosure", None)
+    )
+    completion_id = terminal.completion_id if terminal is not None else None
+    return VerifiedStreamResult(
+        verification_state=StreamVerificationState.RECEIPT_FAILED,
+        retract_stream=True,
+        durable_output_adopted=False,
+        tcb_status=tcb_status,
+        tee_verified=False,
+        amber_disclosure=amber_disclosure,
+        reason_code=reason,
+        completion_id=completion_id,
+        emitted_events=tuple(events),
+        verified_text=None,
+        tool_calls=(),
+    )
 
 
 def _is_managed_agent(value: Any) -> bool:

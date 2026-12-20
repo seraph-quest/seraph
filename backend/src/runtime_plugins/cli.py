@@ -12,6 +12,7 @@ import subprocess
 import sys
 
 from .bridge import CordisHost
+from .tree_channel import SpawnedTree
 from .composition import (CHILD_ENV, CORDIS_VERSION, NODE_PROBE_LIVENESS_SECONDS, NPM_VERSION, PACKAGE_ROOT,
                           CompositionBlocked, _trusted_file, reviewed_composition, reviewed_node, version_manager_shim)
 
@@ -156,7 +157,8 @@ def build(node_path: Path | None) -> int:
 
 
 async def probe(node_path: Path | None) -> int:
-    host = CordisHost(node_path=node_path)
+    # A diagnostic: it runs bootstrap.js as its own program for one session, never inside the application (#1211).
+    host = CordisHost(node_path=node_path, channel=SpawnedTree())
     try:
         if not await host.start():
             print(json.dumps(host.snapshot()))

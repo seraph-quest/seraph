@@ -33,7 +33,6 @@ from .trust_contract import (
     effective_egress_class,
     evaluate_trust,
     principal_operation_reason,
-    strict_local_inference_request,
     trust_request_digest,
 )
 
@@ -74,6 +73,5 @@ __all__ = [
     "prompt_injection_receipt",
     "scan_text_for_suspicious_context",
     "site_policy_summary",
-    "strict_local_inference_request",
     "trust_request_digest",
 ]

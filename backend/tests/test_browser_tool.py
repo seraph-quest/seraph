@@ -10,6 +10,12 @@ from src.audit.repository import audit_repository
 from src.audit.runtime import reset_integration_timeout_rate_limit_state
 from src.tools.browser_tool import browse_webpage
 from src.tools.browser_tool import _route_guarded_browser_request
+from tests.support.network import deny_sockets, fixture_dns  # noqa: F401 - fixtures
+
+# browse_webpage and its route guard check URLs with resolve_dns=True;
+# fixture_dns answers with a public address. Tests of private resolution
+# patch getaddrinfo themselves on top of it (#1496).
+pytestmark = pytest.mark.usefixtures("fixture_dns")
 
 
 class _ImmediateFuture:
@@ -32,15 +38,11 @@ class _ImmediateExecutor:
 
 
 @pytest.fixture(autouse=True)
-def reset_browser_site_policy():
-    original_allowlist = settings.browser_site_allowlist
-    original_blocklist = settings.browser_site_blocklist
-    settings.browser_site_allowlist = ""
-    settings.browser_site_blocklist = ""
+def reset_browser_site_policy(monkeypatch):
+    monkeypatch.setattr(settings, "browser_site_allowlist", "")
+    monkeypatch.setattr(settings, "browser_site_blocklist", "")
     reset_integration_timeout_rate_limit_state()
     yield
-    settings.browser_site_allowlist = original_allowlist
-    settings.browser_site_blocklist = original_blocklist
     reset_integration_timeout_rate_limit_state()
 
 
@@ -79,8 +81,8 @@ def test_browse_webpage_logs_success_runtime_audit(async_db):
     assert events[0]["details"]["action"] == "extract"
 
 
-def test_browse_webpage_blocks_site_policy_domain(async_db):
-    settings.browser_site_blocklist = "example.com"
+def test_browse_webpage_blocks_site_policy_domain(async_db, monkeypatch):
+    monkeypatch.setattr(settings, "browser_site_blocklist", "example.com")
 
     result = browse_webpage("https://docs.example.com/guide")
 

@@ -1,0 +1,23 @@
+{
+ "items": [
+  {
+   "collection": "records",
+   "document": {
+    "id": "draft2",
+    "title": "An abandoned first attempt",
+    "confirmed": 0,
+    "type": "principle",
+    "status": "draft",
+    "data": "{\"if_trigger\": \"an old habit\", \"then_action\": \"an old fix\"}",
+    "thread_id": null,
+    "due_at": null,
+    "created_at": 1796983200000,
+    "updated_at": 1797242400000
+   },
+   "revision": 2,
+   "deleted_at": 1797328800000
+  }
+ ],
+ "total": 1,
+ "confirmation_digest": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+}

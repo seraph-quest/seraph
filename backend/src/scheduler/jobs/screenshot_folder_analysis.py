@@ -15,6 +15,7 @@ from src.observer.screenshot_folder_source import (
 )
 from src.observer.screenshot_semantic_analysis import (screenshot_semantic_analysis_background_slots,
                                                            screenshot_semantic_analysis_enabled)
+from src.utils.background import track_task
 
 logger = logging.getLogger(__name__)
 _ANALYSIS_LOCK = asyncio.Lock()
@@ -69,7 +70,7 @@ async def run_screenshot_folder_analysis() -> None:
         logger.info("screenshot_folder_analysis: skipped; previous analysis still running")
         return
     from src.runtime_plugins.profiles import screenshot_folder_ingest_enabled
-    if not screenshot_folder_ingest_enabled(settings.screenshot_folder_ingest_enabled):
+    if not screenshot_folder_ingest_enabled():
         logger.info("screenshot_folder_analysis: skipped; screenshot folder ingest disabled")
         await log_scheduler_job_event(
             job_name="screenshot_folder_analysis",
@@ -119,11 +120,12 @@ async def run_screenshot_folder_analysis() -> None:
                     available_slots,
                     timeout_seconds,
                 )
-                analysis_task = asyncio.create_task(
+                analysis_task = track_task(
                     analyze_pending_screenshot_folder_observations(
                         limit=batch_limit,
                         concurrency=batch_concurrency,
-                    )
+                    ),
+                    name="screenshot_folder_analysis",
                 )
                 done, pending = await asyncio.wait({analysis_task}, timeout=timeout_seconds)
                 if pending:

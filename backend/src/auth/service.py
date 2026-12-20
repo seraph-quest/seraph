@@ -3,18 +3,21 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import base64
+from collections import OrderedDict
 import re
 import hashlib
 import hmac
 import secrets
 import asyncio
-import time
 import logging
 import threading
 import weakref
+from typing import cast
 
 from sqlalchemy import select, update
 from sqlalchemy.exc import OperationalError
+
+from fastapi import HTTPException, Request
 
 from config.settings import settings
 from src.db.engine import bound_lock_wait, get_session, is_database_locked
@@ -47,6 +50,18 @@ class AuthenticatedOperator:
 _OWNERSHIP_STABLE = "stable"
 _OWNERSHIP_LEGACY = "legacy_rebind_required"
 _OWNERSHIP_RECOVERY_ACTION = "review_and_recreate_work_in_current_scope"
+
+
+def _now() -> datetime:
+    from src.utils.clock import get_clock
+
+    return get_clock().now(timezone.utc)
+
+
+def _monotonic() -> float:
+    from src.utils.clock import get_clock
+
+    return get_clock().monotonic()
 
 
 def auth_enabled() -> bool:
@@ -367,6 +382,43 @@ async def verify_secret(value: str) -> bool:
         return await asyncio.to_thread(_verify_secret_sync, value)
 
 
+# Login throttle (#1587): the auth owner holds the attempt window; the
+# transport edge turns a full window into its own typed 429.  Window, limit,
+# bucket bound and monotonic timing are unchanged from the previous
+# api/auth.py module state, moved here so the owner holds its own state.
+_LOGIN_ATTEMPTS: OrderedDict[str, list[float]] = OrderedDict()
+_LOGIN_WINDOW_SECONDS = 60.0
+_LOGIN_LIMIT = 5
+_LOGIN_BUCKET_LIMIT = 1024
+
+
+def consume_login_attempt(source: str) -> bool:
+    """Record one login attempt for ``source`` inside the window.
+
+    Returns ``False`` when the source already spent its attempts in the
+    window; the caller decides the denial.  The bucket is bounded
+    oldest-first so an unbounded source set cannot grow without limit.
+    """
+    now = _monotonic()
+    attempts = [
+        value for value in _LOGIN_ATTEMPTS.pop(source, [])
+        if now - value < _LOGIN_WINDOW_SECONDS
+    ]
+    if len(attempts) >= _LOGIN_LIMIT:
+        _LOGIN_ATTEMPTS[source] = attempts
+        return False
+    attempts.append(now)
+    _LOGIN_ATTEMPTS[source] = attempts
+    while len(_LOGIN_ATTEMPTS) > _LOGIN_BUCKET_LIMIT:
+        _LOGIN_ATTEMPTS.popitem(last=False)
+    return True
+
+
+def reset_login_throttle_for_tests() -> None:
+    """Clear the whole attempt window (test isolation only)."""
+    _LOGIN_ATTEMPTS.clear()
+
+
 def _token_hash(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 
@@ -417,7 +469,7 @@ def test_bypass_operator() -> AuthenticatedOperator:
         and settings.operator_auth_allow_unauthenticated_tests
     ):
         raise AuthFailure("authentication_required")
-    now = datetime.now(timezone.utc)
+    now = _now()
     return AuthenticatedOperator(
         "test-auth-bypass",
         TrustPrincipal(
@@ -454,7 +506,7 @@ async def create_session(
     """
 
     require_auth_configured()
-    now = datetime.now(timezone.utc)
+    now = _now()
     token = secrets.token_urlsafe(32)
     token_hash = _token_hash(token)
     if replace_session_id and not expected_token_hash:
@@ -734,7 +786,7 @@ async def _commit_auth_bookkeeping(db) -> bool:
         if not is_database_locked(exc):
             raise
         await db.rollback()
-        _auth_touch_retry_after = time.monotonic() + _AUTH_TOUCH_BACKOFF_SECONDS
+        _auth_touch_retry_after = _monotonic() + _AUTH_TOUCH_BACKOFF_SECONDS
         logger.info("operator session bookkeeping deferred: database busy")
         return False
     return True
@@ -742,7 +794,7 @@ async def _commit_auth_bookkeeping(db) -> bool:
 
 def _touch_admitted() -> bool:
     """A touch is neither in flight nor backing off after a deferral."""
-    return not _auth_touch_lock().locked() and time.monotonic() >= _auth_touch_retry_after
+    return not _auth_touch_lock().locked() and _monotonic() >= _auth_touch_retry_after
 
 
 async def _touch_record(
@@ -782,7 +834,7 @@ async def _touch_record(
 
 async def _touch_token(token_hash: str) -> AuthenticatedOperator:
     async with _auth_touch_lock():
-        now = datetime.now(timezone.utc)
+        now = _now()
         async with get_session() as db:
             record, error = await _find_token_record(db, token_hash, now)
             operator = await _touch_record(db, record, now, token_hash=token_hash)
@@ -797,7 +849,7 @@ async def authenticate_home_token_readonly(token: str | None) -> AuthenticatedOp
     if not token:
         raise AuthFailure("authentication_required")
     token_hash = _token_hash(token)
-    now = datetime.now(timezone.utc)
+    now = _now()
     async with get_session() as db:
         from sqlalchemy import text
         await db.execute(text("BEGIN"))
@@ -817,7 +869,7 @@ async def authenticate_token(token: str | None, *, touch: bool = True) -> Authen
     if not token:
         raise AuthFailure("authentication_required")
     token_hash = _token_hash(token)
-    now = datetime.now(timezone.utc)
+    now = _now()
     async with get_session() as db:
         record, error = await _find_token_record(db, token_hash, now)
         if record is None:
@@ -875,7 +927,7 @@ async def _authenticate_session(
 ) -> AuthenticatedOperator:
     if not session_id:
         raise AuthFailure("authentication_required")
-    now = datetime.now(timezone.utc)
+    now = _now()
     async with get_session() as db:
         record, error = await _find_session_record(
             db,
@@ -901,7 +953,7 @@ async def _touch_session(
     follow_replacements: bool = False,
 ) -> AuthenticatedOperator:
     async with _auth_touch_lock():
-        now = datetime.now(timezone.utc)
+        now = _now()
         async with get_session() as db:
             record, error = await _find_session_record(
                 db,
@@ -921,12 +973,14 @@ async def revoke_session(session_id: str) -> None:
     async with get_session() as db:
         record = await db.get(OperatorSession, session_id)
         if record and record.is_bearer_tombstone is False and record.revoked_at is None:
-            record.revoked_at = datetime.now(timezone.utc)
+            record.revoked_at = _now()
             db.add(record)
             ended = record.principal_id
     if ended is not None:  # after the commit, so no new reference can follow a logout that is still pending
         from src.vault.refs import revoke_owner_secret_refs
         revoke_owner_secret_refs(ended)
+    from src.approval.grant_scopes import session_low_risk_grant_store
+    session_low_risk_grant_store.end_session(session_id)
 
 
 async def drop_ended_login_secret_refs() -> None:
@@ -954,7 +1008,7 @@ async def authenticate_principal(principal_id: str, *, db=None) -> Authenticated
         OperatorSession.principal_id == principal_id,
         OperatorSession.is_bearer_tombstone.is_(False),
     ).execution_options(populate_existing=True))).scalar_one_or_none()
-    now = datetime.now(timezone.utc)
+    now = _now()
     if record is None or record.revoked_at is not None or now >= _aware(record.idle_expires_at) or now >= _aware(record.absolute_expires_at):
         raise AuthFailure('session_revoked')
     if _is_local_root(record) and not local_no_login_active():
@@ -1039,7 +1093,7 @@ async def authenticate_local_operator() -> AuthenticatedOperator:
     """
     if not local_no_login_active():
         raise AuthFailure("auth_not_configured")
-    now = datetime.now(timezone.utc)
+    now = _now()
     async with get_session() as db:
         record = await _read_local_root(db)
         if record is not None and _local_root_usable(record, now):
@@ -1055,7 +1109,7 @@ async def _ensure_local_root() -> tuple[AuthenticatedOperator, bool]:
         return await _create_local_root()
     except IntegrityError:
         # Another process won the unique marker; adopt its root.
-        now = datetime.now(timezone.utc)
+        now = _now()
         async with get_session() as db:
             record = await _read_local_root(db)
             if record is not None and _local_root_usable(record, now):
@@ -1067,7 +1121,7 @@ async def _create_local_root() -> tuple[AuthenticatedOperator, bool]:
     from src.db.models import OperatorIdentity
 
     async with _local_root_lock():
-        now = datetime.now(timezone.utc)
+        now = _now()
         async with get_session() as db:
             record = await _read_local_root(db)
             if record is not None and _local_root_usable(record, now):
@@ -1147,10 +1201,66 @@ async def reconcile_local_operator_root() -> dict:
     async with get_session() as db:
         record = await _read_local_root(db)
         if record is not None:
-            now = datetime.now(timezone.utc)
+            now = _now()
             if record.revoked_at is None:
                 record.revoked_at = now
             record.token_hash = f"{LOCAL_ROOT_TOKEN_MARKER}:retired:{record.id}"
             db.add(record)
             status["local_root_retired"] = record.id
     return status
+
+
+def _operator_bound(operator, *, required_grant: str | None = None) -> bool:
+    """The shared middleware-bound operator predicate (#1587).
+
+    An ``AuthenticatedOperator`` holding an authenticated, unrevoked
+    ``operator`` principal bound to its own session, optionally holding one
+    more named grant.  HTTP gates raise their own typed 401 around this
+    predicate; the Cordis memory-mutation admission uses it directly.
+    """
+    principal = getattr(operator, "principal", None)
+    principal_id = str(getattr(principal, "principal_id", "") or "").strip()
+    session_id = str(getattr(operator, "session_id", "") or "").strip()
+    principal_type = getattr(getattr(principal, "principal_type", None), "value", None) or str(
+        getattr(principal, "principal_type", "") or ""
+    ).strip()
+    principal_session_id = str(getattr(principal, "session_id", "") or "").strip()
+    grants = {str(getattr(grant, "value", grant)) for grant in getattr(principal, "grants", ())}
+    return not (
+        not isinstance(operator, AuthenticatedOperator)
+        or principal is None
+        or principal_type != PrincipalType.OPERATOR.value
+        or not bool(getattr(principal, "authenticated", False))
+        or bool(getattr(principal, "revoked", False))
+        or not principal_id
+        or not session_id
+        or principal_session_id != session_id
+        or (required_grant is not None and required_grant not in grants)
+    )
+
+
+def is_memory_operator(operator) -> bool:
+    """The one operator gate for memory mutations (#1064).
+
+    An authenticated, unrevoked ``operator`` principal bound to its own Root
+    session and holding ``capability_execute``. The memory HTTP routes and the
+    Cordis memory-mutation admission both call this predicate.
+    """
+    return _operator_bound(operator, required_grant=AuthorityGrant.CAPABILITY_EXECUTE.value)
+
+
+def require_authenticated_operator(request: Request, *, required_grant: str | None = None) -> AuthenticatedOperator:
+    """One public operator-auth gate for HTTP routes (#1587).
+
+    ``request.state.operator`` must be an authenticated, unrevoked ``operator``
+    principal bound to its own session; ``required_grant`` adds one grant the
+    principal must also hold.  Failure is the typed 401
+    ``{"code": "authentication_required"}``.  Stricter per-endpoint predicates
+    (two-stage session-binding codes, weaker owner reads) stay verbatim in
+    their own modules; new code calls this gate.
+    """
+    operator = getattr(request.state, "operator", None)
+    if not _operator_bound(operator, required_grant=required_grant):
+        raise HTTPException(status_code=401, detail={"code": "authentication_required"})
+    # The predicate above guarantees the bound operator type.
+    return cast(AuthenticatedOperator, operator)

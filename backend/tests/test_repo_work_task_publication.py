@@ -24,7 +24,7 @@ from tests.test_repo_work_contracts import selection
 
 async def actual_publication(accounting_db, monkeypatch, *, goal_capacity=None, language='test_python', node_build=False, ordinary_prior=False, publication_profile=False, task_limits=None, work_limits=None, goal_limits=None):
     # #1184: repository repair runs on the intercepted NEAR TEE text slot
-    # serving strategist_agent; its gateway is ``factory.repository_near_gateway``.
+    # serving repository_repair (#1111); its gateway is ``factory.repository_near_gateway``.
     from tests.near_tee_support import prepare_repository_near_route
     _, owner = await prepare(accounting_db, monkeypatch)
     accounting_db[2].repository_near_gateway = await prepare_repository_near_route(monkeypatch)

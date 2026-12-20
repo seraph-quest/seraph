@@ -4,16 +4,16 @@ from __future__ import annotations
 
 import json
 from datetime import datetime, timezone
-from typing import Any
+from typing import Annotated, Any
 from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from sqlmodel import col, select
 
 from config.settings import settings
-from src.auth.service import AuthenticatedOperator
+from src.auth.service import AuthenticatedOperator, AuthFailure, auth_enabled
 from src.db.engine import get_session
 from src.db.models import PairedEdgeArtifact
 from src.extensions.node_pairing import (
@@ -25,6 +25,7 @@ from src.extensions.node_adapters import NodeAdapterInventoryEntry, list_node_ad
 from src.extensions.paired_edge import (
     DEFAULT_NODE_EXTENSION_ID,
     DEFAULT_NODE_REFERENCE,
+    PairingLifecycleState,
     artifact_metadata,
     authenticate_edge_request,
     content_hash,
@@ -91,6 +92,8 @@ class EdgeIngressRequest(BaseModel):
     spool_oldest_at: datetime | None = None
     recovery_state: str | None = Field(default=None, max_length=64)
     degraded_state: str | None = Field(default=None, max_length=160)
+    platform: str | None = Field(default=None, max_length=32)
+    edge_mcp_servers: list[Annotated[str, Field(max_length=64)]] | None = Field(default=None, max_length=32)
 
 
 class EdgeHeartbeatRequest(EdgeIngressRequest):
@@ -237,6 +240,290 @@ async def list_node_pairings(request: Request):
             }
             for item in inventory
         ]
+    }
+
+
+class CoachPhonePairRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    label: str = Field(default="iPhone", min_length=1, max_length=80)
+
+
+def _require_coach_pairing_operator(
+    request: Request, response: Response, *, coach_active: bool = False,
+) -> AuthenticatedOperator:
+    """Listing and revoking work with Coach off, so a lost phone can always be cut off."""
+    from src.api.coach import _journal_errors
+    from src.runtime_plugins.coach_seam import coach_seam
+
+    response.headers["Cache-Control"] = "no-store"
+    if coach_active:
+        with _journal_errors():
+            coach_seam.journal()
+    from src.auth.coach_phone import CoachPhoneOperator
+
+    operator = getattr(request.state, "operator", None)
+    if isinstance(operator, CoachPhoneOperator):
+        # A phone never lists, pairs or revokes phones; only the cockpit does.
+        raise HTTPException(status_code=403, detail={"code": "coach_phone_scope_forbidden"})
+    if not isinstance(operator, AuthenticatedOperator):
+        raise HTTPException(status_code=401, detail={"code": "authentication_required"})
+    return operator
+
+
+@router.get("/nodes/pairings/coach-phone")
+async def list_coach_phones(request: Request, response: Response):
+    from src.auth.coach_phone import list_coach_phone_pairings
+
+    operator = _require_coach_pairing_operator(request, response)
+    return {"pairings": list_coach_phone_pairings(operator)}
+
+
+@router.post("/nodes/pairings/coach-phone")
+async def pair_coach_phone(request: Request, response: Response, body: CoachPhonePairRequest):
+    from src.auth.coach_phone import pair_coach_phone as pair
+
+    operator = _require_coach_pairing_operator(request, response, coach_active=True)
+    if (
+        not auth_enabled()
+        or request.url.scheme != "https"
+        or not (request.url.hostname or "").endswith(".ts.net")
+    ):
+        raise HTTPException(status_code=403, detail={"code": "coach_phone_open_tailnet_https"})
+
+    try:
+        return await pair(operator, body.label.strip() or "iPhone")
+    except ExtensionStateRevisionConflict as exc:
+        raise HTTPException(status_code=409, detail={"code": "revision_conflict"}) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail={"code": str(exc)}) from exc
+
+
+@router.post("/nodes/pairings/coach-phone/{pairing_id}/revoke")
+async def revoke_coach_phone(request: Request, response: Response, pairing_id: str):
+    from src.auth.coach_phone import revoke_coach_phone as revoke
+
+    operator = _require_coach_pairing_operator(request, response)
+    try:
+        return await revoke(operator, pairing_id)
+    except ExtensionStateRevisionConflict as exc:
+        raise HTTPException(status_code=409, detail={"code": "revision_conflict"}) from exc
+    except AuthFailure as exc:
+        if exc.code != "coach_phone_pairing_invalid":
+            raise
+        raise HTTPException(status_code=404, detail={"code": "node_pairing_not_found"}) from exc
+
+
+class DesktopDaemonPairRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    label: str = Field(default="Mac", max_length=160)
+
+
+class DesktopDaemonRevokeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    pairing_id: str | None = Field(default=None, min_length=1, max_length=128)
+
+
+def _require_desktop_pairing_operator(
+    request: Request,
+    response: Response,
+) -> tuple[AuthenticatedOperator, str]:
+    from src.auth.coach_phone import CoachPhoneOperator
+
+    response.headers["Cache-Control"] = "no-store"
+    operator = getattr(request.state, "operator", None)
+    if isinstance(operator, CoachPhoneOperator):
+        raise HTTPException(status_code=403, detail={"code": "coach_phone_scope_forbidden"})
+    if not isinstance(operator, AuthenticatedOperator):
+        raise HTTPException(status_code=401, detail={"code": "authentication_required"})
+    return operator, _operator_principal_id(request)
+
+
+async def _ensure_desktop_bridge_adapter(
+    state_payload: dict[str, Any],
+) -> tuple[dict[str, Any], NodeAdapterInventoryEntry]:
+    try:
+        adapter = _find_adapter(
+            _node_inventory(state_payload),
+            extension_id=DEFAULT_NODE_EXTENSION_ID,
+            reference=DEFAULT_NODE_REFERENCE,
+        )
+        return state_payload, adapter
+    except HTTPException as exc:
+        if exc.status_code != 404:
+            raise
+
+    from src.api.catalog import install_catalog_item_by_name
+
+    # Authenticated cockpit click on Pair a Mac authorizes installing the
+    # bundled local bridge pack without a separate approval round-trip.
+    result = install_catalog_item_by_name(DEFAULT_NODE_EXTENSION_ID)
+    if not result.get("ok") and result.get("status") != "already_installed":
+        raise HTTPException(
+            status_code=500,
+            detail={
+                "code": "desktop_bridge_install_failed",
+                "status": str(result.get("status") or "install_failed"),
+            },
+        )
+    refreshed_payload = load_extension_state_payload()
+    adapter = _find_adapter(
+        _node_inventory(refreshed_payload),
+        extension_id=DEFAULT_NODE_EXTENSION_ID,
+        reference=DEFAULT_NODE_REFERENCE,
+    )
+    return refreshed_payload, adapter
+
+
+@router.get("/nodes/pairings/desktop-daemon")
+async def list_desktop_daemon_pairings(request: Request, response: Response):
+    _, owner_principal_id = _require_desktop_pairing_operator(request, response)
+    state_payload = load_extension_state_payload()
+    try:
+        adapter = _find_adapter(
+            _node_inventory(state_payload),
+            extension_id=DEFAULT_NODE_EXTENSION_ID,
+            reference=DEFAULT_NODE_REFERENCE,
+        )
+    except HTTPException as exc:
+        if exc.status_code == 404:
+            return {"pairings": []}
+        raise
+    entry, state = current_pairing(
+        state_payload,
+        extension_id=adapter.extension_id,
+        reference=adapter.reference,
+        name=adapter.name,
+    )
+    if (
+        not entry
+        or str(entry.get("owner_principal_id") or "").strip() != owner_principal_id
+        or state.lifecycle is not PairingLifecycleState.PAIRED
+    ):
+        return {"pairings": []}
+    return {
+        "pairings": [
+            {
+                "extension_id": adapter.extension_id,
+                "reference": adapter.reference,
+                "device_id": state.device_id,
+                "pairing_id": state.pairing_id,
+                "label": str(entry.get("label") or "Mac"),
+                "paired_at": str(entry.get("paired_at") or ""),
+                "revoked": False,
+            }
+        ]
+    }
+
+
+@router.post("/nodes/pairings/desktop-daemon")
+async def pair_desktop_daemon(
+    request: Request,
+    response: Response,
+    body: DesktopDaemonPairRequest | None = None,
+):
+    """Auto-install the local bridge if needed and pair a Mac desktop daemon in one click."""
+    _, owner_principal_id = _require_desktop_pairing_operator(request, response)
+    request_body = body or DesktopDaemonPairRequest()
+    state_payload = load_extension_state_payload()
+    state_payload, adapter = await _ensure_desktop_bridge_adapter(state_payload)
+    existing, _ = current_pairing(
+        state_payload,
+        extension_id=adapter.extension_id,
+        reference=adapter.reference,
+        name=adapter.name,
+    )
+    if existing and str(existing.get("owner_principal_id") or "").strip() != owner_principal_id:
+        raise HTTPException(status_code=404, detail={"code": "node_pairing_not_found"})
+
+    label = request_body.label.strip() or "Mac"
+    device_id = f"mac-{uuid4().hex[:12]}"
+    pairing_id = f"pairing-{uuid4().hex[:16]}"
+    expected_revision = int(state_payload.get("revision") or 0)
+    try:
+        entry, credential, revision = await create_pairing(
+            state_payload,
+            extension_id=adapter.extension_id,
+            reference=adapter.reference,
+            name=adapter.name,
+            device_id=device_id,
+            pairing_id=pairing_id,
+            owner_principal_id=owner_principal_id,
+            label=label,
+            capability_scope="media.ingest",
+            data_purpose="screen_capture",
+            expected_revision=expected_revision,
+        )
+    except ExtensionStateRevisionConflict as exc:
+        raise HTTPException(status_code=409, detail={"code": "revision_conflict"}) from exc
+
+    return {
+        "extension_id": adapter.extension_id,
+        "reference": adapter.reference,
+        "device_id": device_id,
+        "pairing_id": pairing_id,
+        "label": str(entry.get("label") or label),
+        "paired_at": str(entry.get("paired_at") or ""),
+        "revoked": False,
+        "revision": revision,
+        "credential": credential,
+    }
+
+
+@router.post("/nodes/pairings/desktop-daemon/revoke")
+async def revoke_desktop_daemon(
+    request: Request,
+    response: Response,
+    body: DesktopDaemonRevokeRequest | None = None,
+):
+    """Revoke the active Mac desktop daemon pairing for this operator."""
+    _, owner_principal_id = _require_desktop_pairing_operator(request, response)
+    state_payload = load_extension_state_payload()
+    try:
+        adapter = _find_adapter(
+            _node_inventory(state_payload),
+            extension_id=DEFAULT_NODE_EXTENSION_ID,
+            reference=DEFAULT_NODE_REFERENCE,
+        )
+    except HTTPException as exc:
+        if exc.status_code == 404:
+            raise HTTPException(status_code=404, detail={"code": "node_pairing_not_found"}) from exc
+        raise
+    _require_pairing_owner(state_payload, adapter, owner_principal_id)
+    entry, state = current_pairing(
+        state_payload,
+        extension_id=adapter.extension_id,
+        reference=adapter.reference,
+        name=adapter.name,
+    )
+    if state.lifecycle is not PairingLifecycleState.PAIRED:
+        raise HTTPException(status_code=404, detail={"code": "node_pairing_not_found"})
+    if body and body.pairing_id and body.pairing_id != state.pairing_id:
+        raise HTTPException(status_code=404, detail={"code": "node_pairing_not_found"})
+
+    revoke_node_adapter_pairing_entry(
+        state_payload,
+        extension_id=adapter.extension_id,
+        reference=adapter.reference,
+        name=adapter.name,
+        reason="desktop_daemon_revoked",
+        revoked_at=datetime.now(timezone.utc).isoformat(),
+    )
+    try:
+        revision = save_extension_state_payload(
+            state_payload,
+            expected_revision=int(state_payload.get("revision") or 0),
+        )
+    except ExtensionStateRevisionConflict as exc:
+        raise HTTPException(status_code=409, detail={"code": "revision_conflict"}) from exc
+    return {
+        "extension_id": adapter.extension_id,
+        "reference": adapter.reference,
+        "device_id": state.device_id,
+        "pairing_id": state.pairing_id,
+        "label": str(entry.get("label") or "Mac"),
+        "revoked": True,
+        "revision": revision,
     }
 
 
@@ -749,6 +1036,10 @@ async def _edge_ingest(body: EdgeIngressRequest, request: Request, *, heartbeat:
         policy=authenticated.policy,
     )
     now_iso = datetime.now(timezone.utc).isoformat()
+    from src.nodes.mesh import MeshPlatform, normalize_platform, sanitize_edge_mcp_servers
+
+    normalized_platform = normalize_platform(body.platform)
+    sanitized_edge_servers = sanitize_edge_mcp_servers(body.edge_mcp_servers)
     updated_entry.update(
         {
             "last_seen_at": now_iso,
@@ -764,6 +1055,10 @@ async def _edge_ingest(body: EdgeIngressRequest, request: Request, *, heartbeat:
             "degraded_state": body.degraded_state,
         }
     )
+    if normalized_platform is not MeshPlatform.UNKNOWN:
+        updated_entry["platform"] = normalized_platform.value
+    if body.edge_mcp_servers is not None:
+        updated_entry["advertised_mcp_servers"] = sanitized_edge_servers
     set_node_adapter_pairing_entry(
         state_payload,
         extension_id=adapter.extension_id,
@@ -861,3 +1156,51 @@ async def get_edge_artifact_content(artifact_id: str, request: Request):
             "X-Seraph-Content-Hash": artifact.content_hash,
         },
     )
+
+
+# ─── Multi-device mesh inventory & targeted node dispatch (P6) ──────────────
+
+
+class MeshDispatchRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    action: str = Field(min_length=1, max_length=32)
+    tool_name: str | None = Field(default=None, max_length=128)
+    arguments: dict[str, Any] = Field(default_factory=dict)
+    confirmed: bool = False
+
+
+@router.get("/nodes/mesh")
+async def get_device_mesh(request: Request, response: Response):
+    from src.nodes.mesh import build_device_mesh
+
+    operator, _ = _require_desktop_pairing_operator(request, response)
+    return build_device_mesh(operator).to_dict()
+
+
+@router.post("/nodes/mesh/{node_id}/dispatch")
+async def dispatch_mesh_node(
+    node_id: str,
+    body: MeshDispatchRequest,
+    request: Request,
+    response: Response,
+):
+    from src.nodes.mesh import MeshDispatchAction, MeshError, dispatch_to_mesh_node
+
+    operator, _ = _require_desktop_pairing_operator(request, response)
+    try:
+        parsed_action = MeshDispatchAction(body.action.strip().lower())
+    except ValueError:
+        raise HTTPException(status_code=400, detail={"code": "node_dispatch_action_invalid"}) from None
+    try:
+        result = await dispatch_to_mesh_node(
+            operator,
+            node_id,
+            action=parsed_action,
+            tool_name=body.tool_name,
+            arguments=body.arguments,
+            confirmed=body.confirmed,
+        )
+    except MeshError as exc:
+        raise HTTPException(status_code=exc.status_code, detail={"code": exc.code}) from None
+    return result.to_dict()

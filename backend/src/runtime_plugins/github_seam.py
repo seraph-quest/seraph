@@ -85,8 +85,8 @@ Consumers (a never-attached seam serves as before):
 
 Authority still comes only from ``seraph-trust``: consent, grants, exact
 approvals, the durable job ledger (at-most-once intent and fencing) and the
-audit trail are unchanged. The boot cutover never moves this domain
-(``cutover.OPERATOR_ONLY_DOMAINS``).
+audit trail are unchanged. The boot cutover moves this domain only
+on that boot's proof (``cutover.PROOF_GATED_DOMAINS``, #1211).
 
 Importing this module creates nothing: no task, timer, session or file.
 """

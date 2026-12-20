@@ -112,7 +112,7 @@ async def test_actual_authenticated_stop_and_task_discovery_capture(accounting_d
     import httpx
     from config.settings import settings
     from src.api import workflows as workflows_api, work_board as board_api
-    from src.app import create_app
+    from tests.support.application import serving_app
     from src.auth import service as auth_service
     credentials = {}
     create_session = auth_service.create_session
@@ -211,7 +211,7 @@ async def test_actual_authenticated_stop_and_task_discovery_capture(accounting_d
     forbid_private_metadata_reads(monkeypatch, source)
     captures = []
     prefix = "/api/workflows/repo-repair/" + root_id
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app()),
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=serving_app()),
             base_url="http://localhost", headers={"Origin": "http://localhost:3001"}) as client:
         async def get(path, expected):
             response = await client.get(path)

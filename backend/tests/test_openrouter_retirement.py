@@ -34,7 +34,7 @@ from src.model_fabric.contracts import NoCompliantModelRouteError
 from src.model_fabric.retirement import OPENROUTER_RETIRED_REASON, ProviderRetiredError
 from src.security.trust_contract import AuthorityGrant, EgressClass, PrincipalType, TrustPrincipal
 from tests.test_model_fabric_openrouter_policy import _context, _profile, _proofs
-from tests.test_openrouter_setup_api import _v2_setup_payload, keyless_openrouter, model_fabric_workspace  # noqa: F401
+from tests.model_fabric_support import _v2_setup_payload, keyless_openrouter, model_fabric_workspace  # noqa: F401
 
 
 def _principal() -> TrustPrincipal:
@@ -66,14 +66,6 @@ def _no_provider_contact():
     ):
         yield calls
     assert calls == []
-
-
-def _legacy_context(runtime_path="chat_agent", **kwargs):
-    """Build a context the way a pre-retirement caller (or a stale one) would."""
-    with patch.object(retirement, "_OPENROUTER_RETIRED", False):
-        return build_canonical_inference_context(runtime_path, payload={"message": "hello"},
-            output_tokens=64, timeout_seconds=5, principal=_principal(),
-            session_id="session-retirement", **kwargs)
 
 
 # ── Policy surface ───────────────────────────────────────────────
@@ -134,9 +126,13 @@ def test_effective_policy_has_no_active_provider_even_with_stored_openrouter(mod
     "cordis_interactive_inference", "cordis_background_inference"])
 async def test_completion_with_fallback_never_contacts_openrouter(async_db, runtime_path):
     from src.llm_runtime import completion_with_fallback
-    context = _legacy_context(runtime_path)
     with _no_provider_contact():
         with pytest.raises(NoCompliantModelRouteError) as raised:
+            # #1484: with the seam gone the canonical context fails closed
+            # before identity, admission or transport; completion never runs.
+            context = build_canonical_inference_context(runtime_path, payload={"message": "hello"},
+                output_tokens=64, timeout_seconds=5, principal=_principal(),
+                session_id="session-retirement")
             await completion_with_fallback(messages=[{"role": "user", "content": "hello"}],
                 temperature=0.1, max_tokens=64, runtime_path=runtime_path, request_context=context)
     assert OPENROUTER_RETIRED_REASON in raised.value.reason_codes
@@ -145,9 +141,11 @@ async def test_completion_with_fallback_never_contacts_openrouter(async_db, runt
 @pytest.mark.asyncio
 async def test_stream_completion_never_contacts_openrouter(async_db):
     from src.llm_runtime import stream_completion_with_fallback
-    context = _legacy_context("chat_agent", streaming=True)
     with _no_provider_contact():
         with pytest.raises(NoCompliantModelRouteError) as raised:
+            context = build_canonical_inference_context("chat_agent", payload={"message": "hello"},
+                output_tokens=64, timeout_seconds=5, streaming=True, principal=_principal(),
+                session_id="session-retirement")
             async for _delta in stream_completion_with_fallback([{"role": "user", "content": "hello"}],
                     0.1, 64, "chat_agent", context):
                 pytest.fail("a retired route must not yield")
@@ -212,17 +210,21 @@ def test_governed_transport_fence_refuses_openrouter_endpoint():
 async def test_admission_denies_new_openrouter_and_old_unknown_still_settles(accounting_db):
     from src.model_fabric.remote_inference_admission import RemoteInferenceAdmissionBroker
     from src.workflows.job_runtime import DurableJobRepository
-    from tests.test_inference_accounting import request, setup_configuration
+    from src.model_fabric.accounting import bind_accounting_profile
+    from tests.test_inference_accounting import request
+    from tests.near_tee_support import write_near_tee_text_configuration
     repository = DurableJobRepository()
-    # Historical state: an OpenRouter call contacted the provider before
-    # retirement and returned no authoritative cost.
-    with patch.object(retirement, "_OPENROUTER_RETIRED", False):
-        setup_configuration(ceiling=100, bound=100)
-        await repository.ensure_inference_ledger()
+    # Historical state (#1484): a contacted call that returned no authoritative
+    # cost stays an Unknown liability. The seam that used to create such rows
+    # over a live OpenRouter route is gone; the contacted-no-cost row is
+    # produced through the current route's real admission path instead.
+    write_near_tee_text_configuration()
+    await repository.ensure_inference_ledger()
 
-        async def no_cost():
-            return {"id": "gen-fixture", "usage": {"prompt_tokens": 5}}
-        await RemoteInferenceAdmissionBroker(durable_accounting=True).execute(request("historical"), no_cost)
+    async def no_cost():
+        return {"id": "gen-fixture", "usage": {"prompt_tokens": 5}}
+    bind_accounting_profile("historical", "near_tee.text")
+    await RemoteInferenceAdmissionBroker(durable_accounting=True).execute(request("historical"), no_cost)
     before = await repository.inference_accounting_snapshot()
     row = before["operations"][0]
     assert row["state"] == "unknown" and before["unpriced_requests"] == 1
@@ -259,9 +261,10 @@ async def test_retired_denial_on_every_broker_entry_leaves_no_waiter_or_lease(ac
     from src.model_fabric.remote_inference_admission import RemoteInferenceAdmissionBroker
     from src.workflows.job_runtime import DurableJobRepository
     from tests.test_inference_accounting import request, setup_configuration
-    with patch.object(retirement, "_OPENROUTER_RETIRED", False):
-        setup_configuration()
-        await DurableJobRepository().ensure_inference_ledger()
+    # #1484: the retained legacy configuration is written directly (the write
+    # path accepts it); every broker entry denies it as retired.
+    setup_configuration()
+    await DurableJobRepository().ensure_inference_ledger()
     broker = RemoteInferenceAdmissionBroker(durable_accounting=True)
     calls = []
 
@@ -319,11 +322,18 @@ def test_lane_migration_is_pure_and_copies_values():
     assert effective_inference_lane(configured) == lane
     payload = _configuration_payload(replace(configured, inference_lane=lane))
     assert payload["inference_lane"] == {key: value for key, value in asdict(lane).items()
-        if key not in ("spend_ceiling_microusd", "request_reserve_review_microusd")}
+        if key not in ("spend_ceiling_microusd", "request_reserve_review_microusd",
+            "interactive_reserve", "concurrency_mode")}
     assert _configuration_from_payload(payload).inference_lane == lane
     assert "spend_ceiling_microusd" not in payload["inference_lane"]
-    for malformed in ({**asdict(lane), "extra": 1}, {**asdict(lane), "max_inflight": 2},
-            {**asdict(lane), "spend_ceiling_microusd": True}):
+    assert "interactive_reserve" not in payload["inference_lane"]
+    assert "concurrency_mode" not in payload["inference_lane"]
+    for malformed in (
+        {**asdict(lane), "extra": 1},
+        {**asdict(lane), "max_inflight": 9},
+        {**asdict(lane), "max_inflight": 2, "concurrency_mode": "serial_local_gpu"},
+        {**asdict(lane), "spend_ceiling_microusd": True},
+    ):
         with pytest.raises(ValueError):
             _configuration_from_payload({**payload, "inference_lane": malformed})
     # A legacy stored lane amount is read past and written back unchanged.
@@ -355,12 +365,14 @@ def test_route_scoped_revoke_keeps_readable_state():
 async def test_lane_publication_preserves_ledger_and_revokes_openrouter_routes(client, model_fabric_workspace, keyless_openrouter):
     from src.model_fabric.remote_inference_admission import get_remote_inference_admission_broker
     from src.workflows.job_runtime import durable_job_repository
-    with patch.object(retirement, "_OPENROUTER_RETIRED", False):
-        saved = await client.put("/api/settings/model-fabric", json={"expected_policy_revision": 1,
-            "openrouter_setup": _v2_setup_payload(api_key="sk-or-retained")})
-        assert saved.status_code == 200, saved.text
+    # #1484: the historical state is written directly; the settings API refuses
+    # new OpenRouter contact.
+    _stored_historical_setup()
     path = model_fabric_workspace / "model-fabric-settings.json"
     stored = path.read_bytes()
+    # The historical API save used to initialize the ledger here; the direct
+    # write does not, so initialize it explicitly before the baseline read.
+    await durable_job_repository.ensure_inference_ledger()
     before = await durable_job_repository.inference_accounting_snapshot()
     configured = read_model_fabric_configuration()
     assert configured.inference_lane is None
@@ -381,19 +393,19 @@ async def test_lane_publication_preserves_ledger_and_revokes_openrouter_routes(c
     assert payload["inference_block_reason"] == OPENROUTER_RETIRED_REASON and payload["status"] == "blocked"
 
     # New OpenRouter activation is refused without mutating anything.
-    refused = await client.put("/api/settings/model-fabric", json={"expected_policy_revision": 3,
+    refused = await client.put("/api/settings/model-fabric", json={"expected_policy_revision": 1,
         "openrouter_setup": _v2_setup_payload()})
     assert refused.status_code == 409 and refused.json()["detail"]["code"] == OPENROUTER_RETIRED_REASON
     canary = await client.post("/api/settings/model-fabric/canary", json={"profile_id": "openrouter.text", "capability": "text"})
     assert canary.status_code == 409 and canary.json()["detail"]["code"] == OPENROUTER_RETIRED_REASON
     assert path.read_bytes() == stored
 
-    published = await client.put("/api/settings/model-fabric", json={"expected_policy_revision": 3,
+    published = await client.put("/api/settings/model-fabric", json={"expected_policy_revision": 1,
         "inference_lane": {"spend_ceiling_microusd": 25_000, "max_queued": 8, "max_inflight": 1,
             "max_outstanding_per_owner": 4, "max_retries": 1}})
     assert published.status_code == 200, published.text
     active = read_model_fabric_configuration()
-    assert active.status == "ready" and active.egress_revision == 5 and active.egress_revoked is False
+    assert active.status == "ready" and active.egress_revision == 3 and active.egress_revoked is False
     assert active.inference_lane == effective_inference_lane(configured)
     assert active.openrouter_setup.cloud_egress_acknowledged is False
     assert active.openrouter_setup.purpose_consents == {}
@@ -411,7 +423,7 @@ async def test_lane_publication_preserves_ledger_and_revokes_openrouter_routes(c
 
     # A lane save from an older client still carrying an amount is accepted;
     # the amount is dropped and the same ledger is kept (#1284).
-    raised = await client.put("/api/settings/model-fabric", json={"expected_policy_revision": 5,
+    raised = await client.put("/api/settings/model-fabric", json={"expected_policy_revision": 3,
         "inference_lane": {"spend_ceiling_microusd": 30_000, "max_queued": 6}})
     assert raised.status_code == 200, raised.text
     assert "spend_ceiling_microusd" not in raised.json()["inference_lane"]
@@ -419,7 +431,7 @@ async def test_lane_publication_preserves_ledger_and_revokes_openrouter_routes(c
     assert final.inference_lane.spend_ceiling_microusd is None and final.inference_lane.max_queued == 6
     snapshot = await durable_job_repository.inference_accounting_snapshot()
     assert snapshot["deployment_id"] == before["deployment_id"]
-    stale = await client.put("/api/settings/model-fabric", json={"expected_policy_revision": 5,
+    stale = await client.put("/api/settings/model-fabric", json={"expected_policy_revision": 3,
         "inference_lane": {"max_queued": 6}})
     assert stale.status_code == 409
 
@@ -478,22 +490,17 @@ async def test_screen_analysis_refuses_openrouter_and_tells_daemon_no_cloud_prov
     assert "provider_blocked_reason" not in stored
 
 
-def test_legacy_fixture_is_explicit_opt_in(openrouter_legacy_reenabled):
-    assert retirement.openrouter_retired() is False
-
-
 # ── Critic follow-ups ────────────────────────────────────────────
 
 
 @pytest.mark.asyncio
 async def test_audio_documentation_metadata_reads_never_contact_openrouter(client):
-    from src.model_fabric.audio_documentation import DocumentationError, metadata_get, stage
+    from src.model_fabric import audio_documentation
+    # #1484 removed the retired OpenRouter metadata producer: no reader or
+    # stager remains that could contact OpenRouter.
+    assert not any(hasattr(audio_documentation, name) for name in
+        ("metadata_get", "stage", "select_metadata", "current_access", "review"))
     with _no_provider_contact():
-        with pytest.raises(DocumentationError) as raised:
-            await metadata_get("https://openrouter.ai/api/v1/key", "sk-management-fixture", 16384)
-        assert raised.value.code == OPENROUTER_RETIRED_REASON and raised.value.status == 409
-        with pytest.raises(DocumentationError, match=OPENROUTER_RETIRED_REASON):
-            await stage(None, None, None)
         # #1179 removed the audio documentation endpoint with voice input.
         response = await client.post("/api/settings/model-fabric/audio-documentation", json={
             "action": "acquire_selected_profile_metadata", "expected_egress_revision": 1,
@@ -503,19 +510,46 @@ async def test_audio_documentation_metadata_reads_never_contact_openrouter(clien
     assert response.status_code in {404, 405}, response.text
 
 
+def _stored_historical_setup():
+    """The state a pre-retirement install carried (#1484).
+
+    An acknowledged v2 OpenRouter setup with enabled routes and purpose
+    consents, beside an enabled NEAR text slot with current consent. The
+    settings API refuses new OpenRouter contact, so the historical state is
+    written directly, as the stored file of an older install is.
+    """
+    from src.model_fabric.configuration import NearTextSetup, OpenRouterRoute, write_model_fabric_configuration
+
+    def route(slot):
+        return OpenRouterRoute(model_id=f"openrouter/fixture/{slot}", enabled=True,
+            capabilities={"text": ("text",), "vision": ("text", "vision", "structured_output"),
+                "embedding": ("embedding",)}[slot], allowed_upstreams=("fixture",),
+            temperature=0.4, max_output_tokens=2048, timeout_seconds=45,
+            zero_data_retention=slot != "text", request_cost_bound_microusd=100)
+
+    configuration = ModelFabricConfiguration(status="ready",
+        openrouter_setup=OpenRouterSetup(schema_version="seraph.openrouter.setup.v2",
+            routes={slot: route(slot) for slot in ("text", "vision", "embedding")},
+            purpose_consents={"vision": 1, "embedding": 1},
+            data_collection="deny", data_retention_policy="deny",
+            egress_class=EgressClass.CLOUD_ALLOWED_FULL, cloud_egress_acknowledged=True,
+            spend_ceiling_microusd=25_000, max_queued=8, max_inflight=1,
+            max_outstanding_per_owner=4, max_retries=1, credential_fingerprint="0123456789ab"),
+        near_text=NearTextSetup(enabled=True, plaintext_egress_consent_revision=1,
+            credential_fingerprint="0123456789ab"))
+    write_model_fabric_configuration(configuration)
+    return read_model_fabric_configuration()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("async_db", ["file"], indirect=True)
 async def test_boot_publishes_route_revoke_once_without_touching_ledger(client, model_fabric_workspace, keyless_openrouter):
     from src.model_fabric.configuration import openrouter_route_revoke_status, run_openrouter_route_revoke_at_boot
     from src.model_fabric.effective_policy import current_near_text_policy
     from src.workflows.job_runtime import durable_job_repository
-    from tests.test_near_text_setup_api import save
-    with patch.object(retirement, "_OPENROUTER_RETIRED", False):
-        saved = await client.put("/api/settings/model-fabric", json={"expected_policy_revision": 1,
-            "openrouter_setup": _v2_setup_payload(api_key="sk-or-retained")})
-        assert saved.status_code == 200, saved.text
-        assert (await save(client, 3, api_key="sk-near-kept")).status_code == 200
-    stored = read_model_fabric_configuration()
+    # #1484: the historical state is written directly; the settings API refuses
+    # new OpenRouter contact.
+    stored = _stored_historical_setup()
     assert stored.openrouter_setup.cloud_egress_acknowledged is True
     assert stored.openrouter_setup.purpose_consents and stored.openrouter_setup.routes["text"].enabled
     before = await durable_job_repository.inference_accounting_snapshot()
@@ -551,9 +585,8 @@ async def test_boot_publishes_route_revoke_once_without_touching_ledger(client, 
 @pytest.mark.parametrize("async_db", ["file"], indirect=True)
 async def test_boot_revoke_failure_is_visible_and_never_crashes(client, model_fabric_workspace, keyless_openrouter, monkeypatch):
     from src.model_fabric import configuration
-    with patch.object(retirement, "_OPENROUTER_RETIRED", False):
-        assert (await client.put("/api/settings/model-fabric", json={"expected_policy_revision": 1,
-            "openrouter_setup": _v2_setup_payload()})).status_code == 200
+    # #1484: the historical state is written directly.
+    _stored_historical_setup()
     path = model_fabric_workspace / "model-fabric-settings.json"
     stored = path.read_bytes()
 
@@ -628,13 +661,9 @@ async def test_scheduler_caller_records_openrouter_retired(async_db, monkeypatch
     assert events[0]["details"]["error"] == OPENROUTER_RETIRED_REASON
 
 
-async def _stored_openrouter_and_near(client):
-    from tests.test_near_text_setup_api import save
-    with patch.object(retirement, "_OPENROUTER_RETIRED", False):
-        assert (await client.put("/api/settings/model-fabric", json={"expected_policy_revision": 1,
-            "openrouter_setup": _v2_setup_payload()})).status_code == 200
-        assert (await save(client, 3, api_key="sk-near-kept")).status_code == 200
-    return read_model_fabric_configuration()
+def _stored_openrouter_and_near():
+    # #1484: the historical state is written directly (no settings API needed).
+    return _stored_historical_setup()
 
 
 @pytest.mark.asyncio
@@ -642,7 +671,7 @@ async def _stored_openrouter_and_near(client):
 async def test_boot_revoke_completes_its_own_interrupted_publication(client, model_fabric_workspace, keyless_openrouter, monkeypatch):
     from src.model_fabric import configuration
     from src.model_fabric.effective_policy import current_near_text_policy
-    stored = await _stored_openrouter_and_near(client)
+    stored = _stored_openrouter_and_near()
     original = configuration.write_model_fabric_configuration
     writes = []
 
@@ -676,7 +705,7 @@ async def test_boot_revoke_completes_its_own_interrupted_publication(client, mod
 @pytest.mark.parametrize("async_db", ["file"], indirect=True)
 async def test_boot_revoke_reports_foreign_interruption_as_degraded(client, model_fabric_workspace, keyless_openrouter):
     from src.model_fabric import configuration
-    stored = await _stored_openrouter_and_near(client)
+    stored = _stored_openrouter_and_near()
     # A revoked intermediate carrying this publication's key whose stored
     # routes were not actually retired is not this publication: refuse it.
     configuration.write_model_fabric_configuration(replace(stored, egress_revision=stored.egress_revision + 1,
@@ -695,7 +724,7 @@ async def test_boot_revoke_reports_foreign_interruption_as_degraded(client, mode
 @pytest.mark.parametrize("async_db", ["file"], indirect=True)
 async def test_boot_revoke_rereads_under_lock_and_noops_when_another_worker_won(client, model_fabric_workspace, keyless_openrouter, monkeypatch):
     from src.model_fabric import configuration
-    await _stored_openrouter_and_near(client)
+    _stored_openrouter_and_near()
     assert configuration.publish_openrouter_route_revoke()["status"] == "published"
     published = (model_fabric_workspace / "model-fabric-settings.json").read_bytes()
     # A second worker that read the pre-revoke state before taking the lock
@@ -751,6 +780,40 @@ def test_boot_revoke_carries_current_near_tee_slot_consent():
     assert completed == "complete" and completed_base == 8 and completed_final.egress_revision == 9
     assert completed_final.near_tee == final.near_tee
     assert near_tee_slot_block_reason(completed_final, "text") is None
+
+
+def test_boot_revoke_publishes_near_tee_consent_with_retired_route(model_fabric_workspace):
+    """#1281/#1484: the real boot publication carries the current NEAR TEE
+    consent, so a later release does not pause chat or ask for consent again."""
+    from src.model_fabric.configuration import (
+        near_tee_slot_block_reason,
+        publish_openrouter_route_revoke,
+        read_model_fabric_configuration,
+        write_model_fabric_configuration,
+    )
+
+    before = _boot_revoke_with_near_tee(vision_consent=6)
+    write_model_fabric_configuration(before)
+    # The write normalizes profiles (routing model, contract hash); the
+    # persisted state is the baseline the revoke compares against.
+    written = read_model_fabric_configuration()
+    with _no_provider_contact():
+        assert publish_openrouter_route_revoke() == {"status": "published", "reason_code": None, "revision": 9}
+        after = read_model_fabric_configuration()
+        assert after.status == "ready"
+        assert after.egress_revision == 9
+        assert after.openrouter_setup is not None and after.openrouter_setup.cloud_egress_acknowledged is False
+        assert after.profiles == tuple(replace(profile, enabled=False) for profile in written.profiles)
+        # The consented text slot keeps its consent moved to the final
+        # revision: chat is not paused and consent is not asked again. The
+        # stale vision consent stays fenced — consent is preserved, never
+        # created.
+        assert near_tee_slot_block_reason(after, "text") is None
+        assert after.near_tee.slots["text"].purpose_consent_revision == after.egress_revision
+        assert near_tee_slot_block_reason(after, "vision") == "near_tee_purpose_consent_required"
+        # Idempotent: the published state is a noop and stays readable.
+        assert publish_openrouter_route_revoke()["status"] == "noop"
+        assert read_model_fabric_configuration() == after
 
 
 def test_boot_revoke_never_creates_near_tee_slot_consent():

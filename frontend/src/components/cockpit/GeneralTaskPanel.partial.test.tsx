@@ -1,15 +1,17 @@
+import { useRef, useState } from "react";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { apiFetch } from "../../lib/api";
-import { CockpitView } from "./CockpitView";
-import { useChatStore } from "../../stores/chatStore";
-import { useCockpitLayoutStore } from "../../stores/cockpitLayoutStore";
-import { usePanelLayoutStore } from "../../stores/panelLayoutStore";
-import { getDefaultPaneVisibility } from "./layouts";
 import { GeneralTaskPanel } from "./GeneralTaskPanel";
+import { PartialArtifactReceiptPanel } from "./PartialArtifactReceiptPanel";
 import { WorkBoardPanel } from "./WorkBoardPanel";
 import { validateGeneralTaskPlan } from "../../lib/generalTask";
-import type { PartialArtifactInspectionRequest, PartialArtifactInspectionReceipt } from "./partialArtifactInspection";
+import {
+  partialJobHasExactReceipt,
+  type PartialArtifactInspectionBinding,
+  type PartialArtifactInspectionRequest,
+  type PartialArtifactInspectionReceipt,
+} from "./partialArtifactInspection";
 import type { WorkBoardTask } from "../../types";
 
 vi.mock("../../lib/api", () => ({ apiFetch: vi.fn() }));
@@ -259,11 +261,7 @@ it("times out unresolved inspection without unlocking or automatic retry", async
 });
 
 
-it.each(["success", "http failure", "missing artifact", "wrong digest", "wrong size", "wrong lineage", "wrong job"])("actual Cockpit partial inspector gates DOM presentation: %s", async mutation => {
-  useChatStore.setState({ messages: [], sessionId: "session-one", sessions: [], connectionStatus: "connected", isAgentBusy: false, onboardingCompleted: true });
-  useCockpitLayoutStore.setState({ activeSection: "work", activeLayoutId: "default", inspectorVisible: true,
-    paneVisibility: getDefaultPaneVisibility("default"), savedPaneVisibility: { default: getDefaultPaneVisibility("default") } });
-  usePanelLayoutStore.setState(usePanelLayoutStore.getInitialState(), true);
+it.each(["success", "http failure", "missing artifact", "wrong digest", "wrong size", "wrong lineage", "wrong job"])("WorkBoard partial inspector gates DOM presentation: %s", async mutation => {
   let finish!: (value: Response) => void;
   const job = { job_id: output.child_job_id, parent_job_id: output.delegation_invocation_id, status: "succeeded", job_kind: "general-task",
     artifacts: [{ artifact_id: output.artifact_id, file_path: "artifacts/private/specialist.json", content_sha256: output.content_sha256, size_bytes: output.size_bytes, exists: true }], effects: [],
@@ -271,24 +269,54 @@ it.each(["success", "http failure", "missing artifact", "wrong digest", "wrong s
   const transport = vi.fn(async (input: RequestInfo | URL, _init?: RequestInit) => {
     const url = String(input);
     if (url.endsWith(`/api/workflows/jobs/${output.child_job_id}`)) return new Promise<Response>(resolve => { finish = resolve; });
-    if (url.endsWith("/api/auth/session")) return response({ authenticated: true, principal_id: owner.ownerPrincipalId, session_id: owner.ownerSessionId, absolute_expires_at: "2099-01-01T00:00:00Z", idle_expires_at: "2099-01-01T00:00:00Z" });
     if (url.endsWith(`/api/work-board/tasks/${task.task_id}/plan`)) return response(plan);
     if (url.includes("/api/work-board/tasks?")) return response({ tasks: [task], next_after: null, last_event_id: 1 });
     if (url.endsWith(`/api/work-board/tasks/${task.task_id}`)) return response({ task, events: [], attempts: [task.latest_attempt], parents: [], children: [], comments: [], revision: task.task_revision });
     if (url.includes("/api/work-board/events")) return response({ events: [], last_event_id: 1, gap: false });
-    if (url.includes("/api/sessions") || url.includes("/api/goals/tree") || url.includes("/api/audit/events") || url.includes("/api/approvals/pending")) return response([]);
-    if (url.includes("/api/goals/dashboard")) return response({ domains: {}, active_count: 0, completed_count: 0, total_count: 0 });
+    if (url.endsWith("/api/goals/tree")) return response([]);
     return response({});
   });
   vi.stubGlobal("fetch", transport); vi.mocked(apiFetch).mockImplementation(transport);
   vi.stubGlobal("WebSocket", class { readyState = 0; close() {} send() {} });
-  await act(async () => { render(<CockpitView onSend={() => {}} />); });
-  await act(async () => { fireEvent.click(screen.getByTestId("cockpit-section-work")); });
-  // #1172: the Windows manager moved into More → Workspace windows.
-  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "More actions" })); });
-  await act(async () => { fireEvent.click(screen.getByRole("menuitem", { name: "Workspace windows" })); });
-  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Show all" })); });
-  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Close windows menu" })); });
+  function WorkBoardPartialHarness() {
+    const [presented, setPresented] = useState<PartialArtifactInspectionBinding | null>(null);
+    const [errorAlert, setErrorAlert] = useState<string | null>(null);
+    const receiptRef = useRef<HTMLDivElement | null>(null);
+    const inspect = async ({ binding, signal }: PartialArtifactInspectionRequest): Promise<PartialArtifactInspectionReceipt | null> => {
+      setErrorAlert(null);
+      const resp = await apiFetch(`/api/workflows/jobs/${encodeURIComponent(binding.output.child_job_id)}`, { signal });
+      if (!resp.ok) {
+        setPresented(null);
+        setErrorAlert("Partial artifact receipt blocked.");
+        return null;
+      }
+      const payload = await resp.json() as { job?: Record<string, unknown> };
+      if (payload.job && partialJobHasExactReceipt(payload.job, binding)) {
+        setPresented(binding);
+        return { binding, presented: true };
+      }
+      setPresented(null);
+      setErrorAlert("Partial artifact receipt mismatch.");
+      return null;
+    };
+    return (
+      <>
+        <WorkBoardPanel {...owner} onInspectPartialArtifact={inspect} />
+        {errorAlert ? <div role="alert">{errorAlert}</div> : null}
+        {presented ? (
+          <PartialArtifactReceiptPanel
+            binding={presented}
+            artifactId={presented.output.artifact_id}
+            sizeBytes={presented.output.size_bytes}
+            contentSha256={presented.output.content_sha256}
+            runId={presented.output.child_job_id}
+            receiptRef={receiptRef}
+          />
+        ) : null}
+      </>
+    );
+  }
+  render(<WorkBoardPartialHarness />);
   fireEvent.click(await screen.findByRole("button", { name: "Open task Stopped specialist work" }));
   await selectAndInspect(false);
   fireEvent.click(screen.getByRole("button", { name: `Inspect partial artifact ${output.artifact_id}` }));

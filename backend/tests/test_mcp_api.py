@@ -11,6 +11,11 @@ from src.approval.runtime import get_current_session_id, get_current_trust_princ
 from src.audit.repository import audit_repository
 from src.auth.service import test_bypass_operator as _test_bypass_operator
 from src.security.trust_contract import PrincipalType
+from tests.support.network import deny_sockets, fixture_dns  # noqa: F401 - fixtures
+
+# The endpoint validator resolves DNS through the site policy; fixture_dns
+# answers with a public address so no result depends on the runner (#1496).
+pytestmark = pytest.mark.usefixtures("fixture_dns")
 
 
 def _mcp_request(operator) -> Request:
@@ -234,7 +239,7 @@ async def test_test_server_denies_invalid_operator_before_credentials_or_externa
     operator = _test_bypass_operator()
     with (
         patch("src.api.mcp.mcp_manager") as mock_mgr,
-        patch("smolagents.MCPClient") as mock_client,
+        patch("src.api.mcp.ManagedMCPClient") as mock_client,
     ):
         mock_mgr._config = {
             "gh": {
@@ -543,7 +548,7 @@ async def test_test_server_success_logs_runtime_audit(async_db, client):
 
     with (
         patch("src.api.mcp.mcp_manager") as mock_mgr,
-        patch("smolagents.MCPClient", return_value=mock_client),
+        patch("src.api.mcp.ManagedMCPClient", return_value=mock_client),
     ):
         mock_mgr._config = {
             "gh": {
@@ -580,7 +585,7 @@ async def test_test_server_success_logs_runtime_audit(async_db, client):
 async def test_test_server_auth_failed_logs_runtime_audit(async_db, client):
     with (
         patch("src.api.mcp.mcp_manager") as mock_mgr,
-        patch("smolagents.MCPClient", side_effect=Exception("HTTP 401 Unauthorized")),
+        patch("src.api.mcp.ManagedMCPClient", side_effect=Exception("HTTP 401 Unauthorized")),
     ):
         mock_mgr._config = {
             "gh": {
@@ -608,7 +613,7 @@ async def test_test_server_auth_failed_logs_runtime_audit(async_db, client):
 async def test_test_server_connection_failure_logs_runtime_audit(async_db, client):
     with (
         patch("src.api.mcp.mcp_manager") as mock_mgr,
-        patch("smolagents.MCPClient", side_effect=ConnectionError("refused")),
+        patch("src.api.mcp.ManagedMCPClient", side_effect=ConnectionError("refused")),
     ):
         mock_mgr._config = {
             "gh": {
@@ -629,6 +634,36 @@ async def test_test_server_connection_failure_logs_runtime_audit(async_db, clien
             and event["details"]["error"] == "refused"
             for event in events
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("error", "status_code", "status"), [
+    (ConnectionError("tools listing refused"), 502, "connection_failed"),
+    (RuntimeError("HTTP 401 Unauthorized"), 200, "auth_failed"),
+])
+async def test_test_server_disconnects_a_client_whose_probe_failed_after_connecting(
+        async_db, client, error, status_code, status):
+    """#1026: a probe that connected and then failed closes its client, as the extension connector test does."""
+    mock_client = MagicMock()
+    mock_client.get_tools.side_effect = error
+    mock_client.disconnect.side_effect = RuntimeError("disconnect failed too")
+    with (
+        patch("src.api.mcp.mcp_manager") as mock_mgr,
+        patch("src.api.mcp.ManagedMCPClient", return_value=mock_client),
+    ):
+        mock_mgr._config = {"gh": {"url": "http://gh/mcp", "headers": None}}
+        mock_mgr.resolve_headers.return_value = (None, [], [], [])
+
+        resp = await client.post("/api/mcp/servers/gh/test")
+
+    mock_client.disconnect.assert_called_once_with()
+    # The disconnect failure never replaces the probe's own result.
+    assert resp.status_code == status_code
+    if status_code == 200:
+        assert resp.json()["status"] == status
+    events = await audit_repository.list_events(limit=10)
+    assert any(event["event_type"] == "integration_failed" and event["tool_name"] == "mcp_test:gh"
+               and event["details"]["status"] == status for event in events)
 
 
 @pytest.mark.asyncio

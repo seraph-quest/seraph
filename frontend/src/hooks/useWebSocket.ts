@@ -10,11 +10,12 @@ import {
   parseInterfaceDomainBlock,
 } from "../lib/interfaceDomainBlock";
 import { useChatStore } from "../stores/chatStore";
+import { useCoachDockStore } from "../stores/coachDockStore";
 import { detectToolFromStep } from "../lib/toolParser";
 import { getIdleState, getThinkingState } from "../lib/animationStateMachine";
 import { appEventBus } from "../lib/appEventBus";
 import { settingsSectionFrom } from "../lib/settingsNavigation";
-import type { AmbientState, ChatMessage, ConnectionStatus, SessionContinuityState, WSResponse } from "../types";
+import type { AmbientState, ChatMessage, ChatUIContext, ConnectionStatus, SessionContinuityState, WSResponse } from "../types";
 
 function makeId(): string {
   return Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
@@ -204,6 +205,7 @@ export function useWebSocket() {
   const blockedRef = useRef(false);
   const pendingResumeRef = useRef<{ sessionId: string | null; message: string } | null>(null);
   const streamingMessageRef = useRef<StreamingMessageState>(null);
+  const pendingCoachJournalRefreshRef = useRef(false);
   const onboardingSkipResolverRef = useRef<((completed: boolean) => void) | null>(null);
   const onboardingSkipTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -340,12 +342,14 @@ export function useWebSocket() {
       message: string,
       sessionId: string | null,
       echoUser: boolean,
-      messageType: "message" | "resume_message" = "message"
+      messageType: "message" | "resume_message" = "message",
+      uiContext?: ChatUIContext,
     ) => {
       if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return false;
 
       try {
         setAgentBusy(true);
+        pendingCoachJournalRefreshRef.current = false;
         onThinking();
 
         if (echoUser) {
@@ -357,6 +361,7 @@ export function useWebSocket() {
             type: messageType,
             message,
             session_id: sessionId,
+            ...(uiContext !== undefined ? { ui_context: uiContext } : {}),
           })
         );
         clearResponseTimeout();
@@ -386,7 +391,7 @@ export function useWebSocket() {
     sendSocketMessageRef.current = sendSocketMessage;
   }, [sendSocketMessage]);
 
-  const sendRestMessage = useCallback(async (message: string, sessionId: string | null) => {
+  const sendRestMessage = useCallback(async (message: string, sessionId: string | null, uiContext?: ChatUIContext) => {
     setAgentBusy(true);
     onThinking();
     addMessage(buildUserMessage(message));
@@ -401,6 +406,7 @@ export function useWebSocket() {
         body: JSON.stringify({
           message,
           session_id: sessionId,
+          ...(uiContext !== undefined ? { ui_context: uiContext } : {}),
         }),
       });
 
@@ -575,9 +581,19 @@ export function useWebSocket() {
           };
           addMessage(statusMsg);
         } else if (data.type === "step") {
+          clearStreamingMessage();
           const tool = detectToolFromStep(data.content);
           if (tool) {
             onToolDetectedRef.current(tool, data.content);
+          }
+          const isMutatingCoachCall = (tool && /^coach_(?:save_|keep_|log_)/.test(tool))
+            || /\bcoach_(?:save_|keep_|log_)/i.test(data.content);
+          const isMutatingCoachObservation = /^(?:Coach (?:pain|issue|win|principle|decision|self_image) (?:saved|draft):|Logged Coach exercise |Kept Coach )/i.test(data.content);
+          if (isMutatingCoachCall) {
+            pendingCoachJournalRefreshRef.current = true;
+          } else if (pendingCoachJournalRefreshRef.current && isMutatingCoachObservation) {
+            pendingCoachJournalRefreshRef.current = false;
+            useCoachDockStore.getState().bumpJournalVersion();
           }
 
           const stepMsg: ChatMessage = {
@@ -595,6 +611,10 @@ export function useWebSocket() {
         } else if (data.type === "final") {
           clearResponseTimeout();
           setAgentBusy(false);
+          if (pendingCoachJournalRefreshRef.current) {
+            pendingCoachJournalRefreshRef.current = false;
+            useCoachDockStore.getState().bumpJournalVersion();
+          }
           onFinalAnswerRef.current(data.content);
 
           if (isOnboardingSkipAcknowledgement(data)) {
@@ -628,6 +648,7 @@ export function useWebSocket() {
         } else if (data.type === "error") {
           clearResponseTimeout();
           setAgentBusy(false);
+          pendingCoachJournalRefreshRef.current = false;
           clearStreamingMessage();
 
           const errorMsg = buildWsErrorMessage(data, makeId(), Date.now());
@@ -635,6 +656,7 @@ export function useWebSocket() {
         } else if (data.type === "approval_required") {
           clearResponseTimeout();
           setAgentBusy(false);
+          pendingCoachJournalRefreshRef.current = false;
           clearStreamingMessage();
 
           const approvalMsg: ChatMessage = {
@@ -670,7 +692,7 @@ export function useWebSocket() {
             interventionType: data.intervention_type ?? undefined,
           };
 
-          if (data.intervention_type === "alert" || data.intervention_type === "advisory") {
+          if (["alert", "advisory", "coach_checkin"].includes(data.intervention_type ?? "")) {
             setChatPanelOpen(true);
             addMessage(proactiveMsg);
           } else if (data.intervention_type === "nudge") {
@@ -765,16 +787,16 @@ export function useWebSocket() {
   }, [fallbackPendingOnboardingSkip, settleOnboardingSkip]);
 
   const sendMessage = useCallback(
-    async (message: string) => {
+    async (message: string, uiContext?: ChatUIContext) => {
       const sessionId = useChatStore.getState().sessionId;
       if (useChatStore.getState().connectionStatus !== "connected") {
-        return sendRestMessage(message, sessionId);
+        return sendRestMessage(message, sessionId, uiContext);
       }
-      if (sendSocketMessage(message, sessionId, true)) {
+      if (sendSocketMessage(message, sessionId, true, "message", uiContext)) {
         return true;
       }
 
-      return sendRestMessage(message, sessionId);
+      return sendRestMessage(message, sessionId, uiContext);
     },
     [sendRestMessage, sendSocketMessage]
   );

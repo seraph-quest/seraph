@@ -62,7 +62,9 @@ def _env_file(tmp_path: Path, workspace: Path, **extra: str) -> Path:
         "SERAPH_SETTINGS_ENV_FILE": "/should/be/overridden",
         "LD_PRELOAD": "/should/not/pass",
         "PYTHONPATH": "/should/not/pass",
-        "LOCAL_LLM_API_BASE": "http://should-be-emptied",
+        # ADR-040: a retired local-model name is no longer pinned by the
+        # launcher; the backend ignores it (and names it in a notice).
+        "LOCAL_LLM_API_BASE": "http://retired-and-ignored",
         "NODE_OPTIONS": "--require=/should/not/pass.js",
         "GCONV_PATH": "/should/not/pass",
         **extra,
@@ -138,15 +140,25 @@ def test_host_up_refuses_before_starting_anything(tmp_path, stub, message):
 
 @POSIX_ONLY
 def test_server_argv_is_loopback_single_worker_with_loopback_proxy_trust_and_no_reload(tmp_path):
-    result = _manage(tmp_path, "PROD_HOST_BACKEND_PORT=8123\nhost_backend_argv\nprintf '%s\\n' \"${HOST_BACKEND_ARGV[@]}\"")
-    assert result.returncode == 0, result.stderr
-    direct = [
-        sys.executable, "-B", "-m", "uvicorn", "src.app:create_app", "--factory",
-        "--host", "127.0.0.1", "--port", "8123", "--workers", "1", "--no-server-header",
-        "--proxy-headers", "--forwarded-allow-ips", "127.0.0.1,::1"]
-    # #1210: the managed entry, which trusts FORWARDED_ALLOW_IPS from the environment; the direct
-    # server is only its management-only answer.
-    assert result.stdout.splitlines() == [
+    # ADR-026 D3 (#1622): default native Python + Rust mode runs managed_serving directly without Node.js.
+    native = _manage(tmp_path, "PROD_HOST_BACKEND_PORT=8123\nhost_backend_argv\nprintf '%s\\n' \"${HOST_BACKEND_ARGV[@]}\"")
+    assert native.returncode == 0, native.stderr
+    assert native.stdout.splitlines() == [
+        sys.executable, "-B", "-m", "src.runtime_plugins.managed_serving", "--launcher", "host",
+        "--host", "127.0.0.1", "--port", "8123", "--ready-file", str(tmp_path / "pids" / "host.ready")]
+    # #1211: the management-only server (one process, no server header, proxy headers trusted
+    # from FORWARDED_ALLOW_IPS, which host_backend_env sets to loopback only).
+    direct = [sys.executable, "-B", "-m", "src.runtime_plugins.management_serving", "--launcher", "host",
+              "--host", "127.0.0.1", "--port", "8123"]
+    # #1210: in cordis_legacy mode, the managed entry trusts FORWARDED_ALLOW_IPS from the environment;
+    # the management-only server is only its management-only answer.
+    legacy = _manage(
+        tmp_path,
+        "SERAPH_RUNTIME_COMPOSITION_MODE=cordis_legacy PROD_HOST_BACKEND_PORT=8123\n"
+        "host_backend_argv\nprintf '%s\\n' \"${HOST_BACKEND_ARGV[@]}\"",
+    )
+    assert legacy.returncode == 0, legacy.stderr
+    assert legacy.stdout.splitlines() == [
         sys.executable, "-I", "-B", str(BACKEND / "managed_entry.py"), "--host", "127.0.0.1", "--port", "8123",
         "--ready-file", str(tmp_path / "pids" / "host.ready"),
         "--management-only-file", str(tmp_path / "pids" / "host-management-only"), "--otherwise", *direct]
@@ -191,7 +203,7 @@ def test_backend_environment_is_the_base_the_env_file_keys_and_the_native_overri
     assert environment["LLM_LOG_DIR"] == str(tmp_path / "logs")
     assert environment["SERAPH_WORKSPACE_LIFECYCLE_PATH"] == "/life"
     assert environment["SERAPH_PRODUCTION_BIND_IDENTITY"] == "abc123"
-    assert environment["LOCAL_LLM_API_BASE"] == ""
+    assert environment["LOCAL_LLM_API_BASE"] == "http://retired-and-ignored"
     assert environment["BACKEND_BIND_HOST"] == "127.0.0.1"
     assert environment["OPERATOR_AUTH_TRUSTED_PROXY_IPS"] == environment["FORWARDED_ALLOW_IPS"] == "127.0.0.1,::1"
     base = {"PATH", "HOME", "USER", "LANG", "TZ", "CORDIS_NODE_PATH"}
@@ -224,8 +236,8 @@ def test_every_compose_forced_key_has_a_native_override_or_is_named_container_on
     assert not missing, f"Compose forces these keys with no native override: {missing}"
     assert set(CONTAINER_ONLY) <= forced
     # The literal pins agree with Compose.
-    for name in ("DEPLOYMENT_ENVIRONMENT", "SERAPH_LAUNCHER_ENV_FILE", "LLM_API_BASE", "OPENROUTER_PROVIDER_ONLY", "OPENROUTER_ALLOW_FALLBACKS",
-                 "LOCAL_LLM_API_BASE", "SERAPH_VLM_BASE_URL", "SERAPH_VLM_BACKEND_URL", "SERAPH_VLM_MODE"):
+    for name in ("DEPLOYMENT_ENVIRONMENT", "SERAPH_LAUNCHER_ENV_FILE", "LLM_API_BASE", "OPENROUTER_PROVIDER_ONLY",
+                 "OPENROUTER_ALLOW_FALLBACKS"):
         value = re.search(rf"^      {name}: (.*)$", environment, re.M).group(1).strip().strip('"')
         assert overrides[name] == value, name
 
@@ -271,7 +283,8 @@ def _fake_server_script(tmp_path: Path, mode: str) -> str:
         f"mkdir -p {shlex.quote(str(tmp_path / 'pids'))}",
         f"mkfifo {shlex.quote(str(fifo))}",
         f"( cd {shlex.quote(str(ROOT / 'backend'))}; {shlex.quote(sys.executable)} {shlex.quote(str(script))} {shlex.quote(str(tmp_path))} "
-        f"src.app:create_app {mode} --workers 1 --no-server-header --proxy-headers --forwarded-allow-ips 127.0.0.1,::1 "
+        # The management-only server's own command line (#1211), which host_backend_running knows.
+        f"fake-server {mode} src.runtime_plugins.management_serving --launcher host --host 127.0.0.1 --port 8003 "
         f"> {shlex.quote(str(fifo))} 2>/dev/null & echo $! > {shlex.quote(str(pid_file))} )",
         f"read -r ready < {shlex.quote(str(fifo))}",
         "[ \"$ready\" = ready ] || exit 9",
@@ -325,7 +338,7 @@ def test_a_development_backend_is_never_taken_for_the_native_one(tmp_path):
     """A stale PID file whose number the dev backend now has stops nothing."""
     pid_file = tmp_path / "pids" / "host.pid"
     body = "\n".join((
-        "process_command() { echo 'python -B -m uvicorn src.app:create_app --factory --host 127.0.0.1 --port 8004'; }",
+        "process_command() { echo 'python -B -m src.runtime_plugins.management_serving --launcher local --host 127.0.0.1 --port 8004'; }",
         f"mkdir -p {shlex.quote(str(pid_file.parent))}; echo $$ > {shlex.quote(str(pid_file))}",
         "kill() { [ \"$1\" = -0 ] || echo \"signalled $*\"; }", "host_report_lease() { :; }", "host_command down"))
     result = _manage(tmp_path, body)
@@ -562,7 +575,7 @@ def test_daemon_and_proxy_are_known_by_one_path_also_through_a_symbolic_link(tmp
     script = f"export SERAPH_MANAGE_SOURCE_ONLY=true; source {shlex.quote(str(link / 'manage.sh'))}; echo $DAEMON_DIR; echo $PROXY_DIR"
     result = subprocess.run(["bash", "-c", script], text=True, capture_output=True, check=True)
     real = ROOT.resolve()
-    assert result.stdout.splitlines()[-2:] == [str(real / "daemon"), str(real / "mcp-servers/stdio-proxy")]
+    assert result.stdout.splitlines()[-2:] == [str(real / "daemon"), str(real / "seraph-rs")]
 
 
 @POSIX_ONLY
@@ -617,7 +630,7 @@ def test_prod_local_names_both_production_paths(tmp_path):
     result = _manage(tmp_path, "local_up")
     assert result.returncode == 1
     assert "-e prod host up' (native host, recommended" in result.stderr
-    assert "-e prod up -d' (Docker, no agent commands until #1135)" in result.stderr
+    assert "-e prod up -d' (Docker; agent commands need the seraph-backend AppArmor profile on AppArmor hosts)" in result.stderr
 
 
 # ---------------------------------------------------------------- preflight
@@ -1114,6 +1127,8 @@ def test_create_app_installs_the_native_host_middlewares_outermost():
     source = (BACKEND / "src" / "app.py").read_text()
     create = source[source.index("def create_app()"):]
     install = create.index("install_native_host(app, host_mode=settings.seraph_host_mode")
-    assert create.rindex("app.add_middleware(") < install
+    # Only the composition guard (#1211) comes after it: an application that is not composed serves nothing.
+    after = create[install:]
+    assert after.count("app.add_middleware(") == 1
+    assert "app.add_middleware(ApplicationCompositionMiddleware)" in after
     assert create.index("app.add_middleware(\n        CORSMiddleware") < install
-

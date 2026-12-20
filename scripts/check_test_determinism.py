@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 """Ratchet backend test-determinism hazards against a checked-in per-file baseline.
 
-The check parses every Python file under ``backend/tests`` with ``ast`` (so
-code inside child-script strings is not counted) and counts these hazards:
+The check parses every Python file under ``backend/tests`` — plus the
+``conftest.py`` files pytest loads outside it, starting at ``backend/``
+(#1587: the root conftest runs before every test module and writes ambient
+state directly, so its import-time writes are ratcheted with their own
+baseline entries rather than exempt by path) — with ``ast`` (so code inside
+child-script strings is not counted) and counts these hazards:
 
 ``sleep``
     ``time.sleep(...)`` and ``asyncio.sleep(x)`` where ``x`` is not a literal 0.
@@ -76,6 +80,7 @@ from __future__ import annotations
 import argparse
 import ast
 import json
+import os
 import re
 import sys
 from collections import Counter
@@ -147,10 +152,13 @@ ISSUE_REFERENCE = re.compile(r"#?[1-9][0-9]*")
 
 # Production modules adopted onto the clock seam (#1225), relative to backend/src.
 CLOCK_SEAM_MODULES = (
+    "api/auth.py",
     "api/extension_metadata.py",
     "api/settings.py",
     "api/ws.py",
     "approval/repository.py",
+    "auth/ownership.py",
+    "auth/service.py",
     "browser/task_runner.py",
     "connectors/connections.py",
     "connectors/credentials.py",
@@ -160,12 +168,17 @@ CLOCK_SEAM_MODULES = (
     "connectors/sender.py",
     "connectors/store.py",
     "conversation/identity.py",
+    "execution/crashpoints.py",
+    "execution/process_gone.py",
+    "execution/repo_restart_reconciler.py",
     "integrations/connection_sync.py",
     "integrations/disconnected_reads.py",
     "integrations/github_activity.py",
     "integrations/gmail_read.py",
     "memory/consolidator.py",
+    "memory/facts.py",
     "model_fabric/near_client.py",
+    "model_fabric/near_attestation_evidence.py",
     "model_fabric/near_tee.py",
     "model_fabric/near_tee_catalog.py",
     "observer/insight_queue.py",
@@ -188,8 +201,16 @@ CLOCK_SEAM_MODULES = (
     "scheduler/jobs/weekly_activity_review.py",
     "security/http_transport.py",
     "work_board/dispatcher.py",
+    "work_board/dispatcher_admission.py",
+    "work_board/dispatcher_contracts.py",
+    "work_board/dispatcher_direct_adapters.py",
+    "work_board/dispatcher_direct_identity.py",
+    "work_board/dispatcher_lifecycle.py",
+    "work_board/dispatcher_reconciliation.py",
+    "work_board/dispatcher_v2_leaves.py",
     "work_board/pipelines.py",
     "workflows/repo_repair_source.py",
+    "workflows/repo_restart_recovery.py",
 )
 CLOCK_SEAM_READS = frozenset(
     {f"time.{name}" for name in CLOCK_FUNCTIONS}
@@ -834,16 +855,19 @@ def scan(tests_dir: Path, root: Path) -> ScanResult:
     errors: list[str] = []
     quarantined: list[tuple[str, int, str]] = []
     realtime_files: list[str] = []
-    for path in sorted(tests_dir.rglob("*.py")):
+    for path in sorted(tests_dir.rglob("*.py")) + non_test_conftests(tests_dir, root):
         display_path = path.relative_to(root).as_posix()
-        relative = path.relative_to(tests_dir).parts
+        if path.is_relative_to(tests_dir):
+            support = path.relative_to(tests_dir).parts[:1] == (SUPPORT_PACKAGE,)
+        else:
+            support = False
         try:
             source = path.read_text(encoding="utf-8")
             tree = ast.parse(source, filename=str(path))
         except SyntaxError as error:
             errors.append(f"{display_path}:{error.lineno}: cannot parse: {error.msg}")
             continue
-        scanner = Scanner(display_path, tree, source, support=relative[:1] == (SUPPORT_PACKAGE,))
+        scanner = Scanner(display_path, tree, source, support=support)
         scanner.visit(tree)
         scanner.check_stray_quarantine(tree)
         for node, unresolvable in unresolvable_dynamic_imports(tree):
@@ -865,6 +889,29 @@ def scan(tests_dir: Path, root: Path) -> ScanResult:
     return ScanResult(findings, exempt, errors, quarantined, realtime_files)
 
 
+def non_test_conftests(tests_dir: Path, root: Path) -> list[Path]:
+    """``conftest.py`` files outside the tests directory that pytest loads (#1587).
+
+    The backend root conftest runs before every test module and writes ambient
+    state directly, so it is scanned with its own baseline entries instead of
+    staying invisible behind the tests-only path filter. Hidden directories
+    (``.venv`` and the like) are never walked: installed packages are not test
+    sources. Anything under ``tests_dir`` is already covered by the rglob scan.
+    """
+    backend_dir = root / "backend"
+    found: list[Path] = []
+    if not backend_dir.is_dir():
+        return found
+    for dirpath, dirnames, filenames in os.walk(backend_dir):
+        dirnames[:] = [name for name in dirnames if not name.startswith(".")]
+        if "conftest.py" not in filenames:
+            continue
+        path = Path(dirpath) / "conftest.py"
+        if not path.is_relative_to(tests_dir):
+            found.append(path)
+    return sorted(found)
+
+
 def load_baseline(path: Path) -> dict[str, dict[str, int]]:
     data = json.loads(path.read_text(encoding="utf-8"))
     files = data.get("files")
@@ -884,7 +931,8 @@ def write_baseline(path: Path, counts: dict[str, dict[str, int]]) -> None:
         "description": (
             "Per-file test-determinism hazard counts for scripts/check_test_determinism.py (#1218). "
             "Counts may only go down: lower them with --update after removing a hazard. "
-            "The only exemption is @pytest.mark.realtime(reason=...)."
+            "The only exemption is @pytest.mark.realtime(reason=...). The scan covers backend/tests "
+            "and the conftest.py files pytest loads outside it, starting at backend/ (#1587)."
         ),
         "categories": list(CATEGORIES),
         "files": counts,

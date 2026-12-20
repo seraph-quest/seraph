@@ -278,7 +278,6 @@ async def test_screenshot_folder_analysis_job_drains_pending_backlog_with_bounde
         "src.scheduler.jobs.screenshot_folder_analysis.log_scheduler_job_event",
         fake_log_scheduler_job_event,
     )
-    monkeypatch.setattr("src.scheduler.jobs.screenshot_folder_analysis.settings.screenshot_folder_ingest_enabled", True)
     monkeypatch.setattr("src.scheduler.jobs.screenshot_folder_analysis.settings.screenshot_folder_analysis_limit", 999)
     monkeypatch.setattr(
         "src.scheduler.jobs.screenshot_folder_analysis.settings.screenshot_folder_analysis_concurrency",
@@ -337,7 +336,6 @@ async def test_screenshot_folder_analysis_timeout_releases_scheduler_slot(monkey
         fake_log_scheduler_job_event,
     )
     monkeypatch.setattr("src.scheduler.jobs.screenshot_folder_analysis._analysis_job_timeout_seconds", lambda **_: 0.01)
-    monkeypatch.setattr("src.scheduler.jobs.screenshot_folder_analysis.settings.screenshot_folder_ingest_enabled", True)
 
     await asyncio.wait_for(run_screenshot_folder_analysis(), timeout=0.2)
     await asyncio.wait_for(cancel_seen.wait(), timeout=0.2)
@@ -376,7 +374,6 @@ async def test_screenshot_folder_analysis_job_skips_when_vlm_has_no_capacity(mon
         "src.scheduler.jobs.screenshot_folder_analysis.log_scheduler_job_event",
         fake_log_scheduler_job_event,
     )
-    monkeypatch.setattr("src.scheduler.jobs.screenshot_folder_analysis.settings.screenshot_folder_ingest_enabled", True)
 
     await run_screenshot_folder_analysis()
 
@@ -449,7 +446,6 @@ async def test_screenshot_folder_analysis_job_reports_degraded_backlog(monkeypat
         "src.scheduler.jobs.screenshot_folder_analysis.log_scheduler_job_event",
         fake_log_scheduler_job_event,
     )
-    monkeypatch.setattr("src.scheduler.jobs.screenshot_folder_analysis.settings.screenshot_folder_ingest_enabled", True)
     monkeypatch.setattr("src.scheduler.jobs.screenshot_folder_analysis.settings.screenshot_folder_analysis_limit", 1)
     monkeypatch.setattr("src.scheduler.jobs.screenshot_folder_analysis.settings.screenshot_folder_analysis_concurrency", 1)
 
@@ -489,7 +485,6 @@ async def test_screenshot_folder_analysis_job_times_out_stuck_analysis(monkeypat
         "src.scheduler.jobs.screenshot_folder_analysis.log_scheduler_job_event",
         fake_log_scheduler_job_event,
     )
-    monkeypatch.setattr("src.scheduler.jobs.screenshot_folder_analysis.settings.screenshot_folder_ingest_enabled", True)
     monkeypatch.setattr("src.scheduler.jobs.screenshot_folder_analysis.settings.screenshot_folder_analysis_concurrency", 2)
     monkeypatch.setattr(
         "src.scheduler.jobs.screenshot_folder_analysis.settings.screenshot_folder_analysis_job_timeout_seconds",
@@ -573,7 +568,6 @@ async def test_screenshot_folder_analysis_drains_older_pending_rows_behind_newer
             )
 
     monkeypatch.setattr("src.observer.screenshot_folder_source.settings.screen_analysis_provider", "local-vlm")
-    monkeypatch.setattr("src.observer.screenshot_folder_source.settings.local_vlm_base_url", "http://gpu:8088")
     monkeypatch.setattr("src.observer.screenshot_folder_source.screenshot_semantic_analysis_enabled", lambda: True)
     monkeypatch.setattr("src.observer.screenshot_folder_source.analyze_screenshot_image", fake_analyze)
 
@@ -646,7 +640,6 @@ async def test_screenshot_folder_analysis_counts_persistence_lock_as_failed(
         )
 
     monkeypatch.setattr("src.observer.screenshot_folder_source.settings.screen_analysis_provider", "local-vlm")
-    monkeypatch.setattr("src.observer.screenshot_folder_source.settings.local_vlm_base_url", "http://gpu:8088")
     monkeypatch.setattr("src.observer.screenshot_folder_source.screenshot_semantic_analysis_enabled", lambda: True)
     monkeypatch.setattr("src.observer.screenshot_folder_source.analyze_screenshot_image", fake_analyze)
     monkeypatch.setattr("src.observer.screenshot_folder_source._persist_analysis_details_with_retry", locked_persist)
@@ -679,14 +672,306 @@ async def test_screenshot_folder_analysis_counts_persistence_lock_as_failed(
     assert "screenshot_analysis:" in (drained.details_json or "")
 
 
-def _capture_artifacts(path, index):
-    return "capture_artifacts:" + json.dumps(
-        {
-            "provider": "screenshot_folder",
-            "source": "local_image_directory",
-            "image_path": str(path),
-            "image_sha256": f"sha-{index}",
-        },
-        sort_keys=True,
-        separators=(",", ":"),
+def _capture_artifacts(path, index, *, screenshot_folder=None):
+    payload = {
+        "provider": "screenshot_folder",
+        "source": "local_image_directory",
+        "image_path": str(path),
+        "image_sha256": f"sha-{index}",
+    }
+    if screenshot_folder is not None:
+        payload["screenshot_folder"] = str(screenshot_folder)
+    return "capture_artifacts:" + json.dumps(payload, sort_keys=True, separators=(",", ":"))
+
+
+@pytest.mark.asyncio
+async def test_delete_after_analysis_retains_on_failure_block_or_opt_out(async_db, tmp_path, monkeypatch):
+    from src.model_fabric import NoCompliantModelRouteError
+    from src.observer.screen_analysis_settings import (
+        LIMITS_UNKNOWN_KEY,
+        effective_delete_after_analysis,
+        write_screen_analysis_settings,
     )
+    from src.observer.screenshot_analysis_contract import parse_screenshot_analysis_output
+    from src.observer.screenshot_folder_source import (
+        _delete_screenshot_file_safely,
+        analyze_pending_screenshot_folder_observations,
+    )
+    from src.observer.screenshot_semantic_analysis import (
+        ScreenshotSemanticAnalysisError,
+        screenshot_analysis_status_detail,
+    )
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    folder = tmp_path / "screenshots"
+    folder.mkdir()
+    monkeypatch.setattr("src.observer.screen_analysis_settings.settings.workspace_dir", str(workspace))
+    monkeypatch.setattr("src.observer.screenshot_folder_source.settings.workspace_dir", str(workspace))
+
+    # Default is True, and corrupt/unreadable settings fail safe to False.
+    assert effective_delete_after_analysis() is True
+    (workspace / "screen-analysis-settings.json").write_text("{bad json", encoding="utf-8")
+    assert effective_delete_after_analysis() is False
+    write_screen_analysis_settings({LIMITS_UNKNOWN_KEY: True, "delete_after_analysis": True})
+    assert effective_delete_after_analysis() is False
+
+    # Symlink and out-of-root deletion refusals.
+    outside = tmp_path / "outside.png"
+    outside.write_bytes(b"keep-outside")
+    symlink = folder / "escape.png"
+    symlink.symlink_to(outside)
+    assert _delete_screenshot_file_safely(symlink, root=folder) == (False, "symlink_refused")
+    assert _delete_screenshot_file_safely(outside, root=folder) == (False, "outside_screenshot_folder")
+    assert outside.exists()
+
+    # Failed or blocked analysis never deletes the source image.
+    failed_img = folder / "fail.png"
+    blocked_img = folder / "block.png"
+    kept_img = folder / "opt-out.png"
+    for path in (failed_img, blocked_img, kept_img):
+        path.write_bytes(b"png")
+
+    async with async_db() as db:
+        for idx, (title, img) in enumerate((("fail.png", failed_img), ("block.png", blocked_img), ("opt-out.png", kept_img))):
+            db.add(
+                ScreenObservation(
+                    app_name="Screenshot Folder",
+                    window_title=title,
+                    activity_type="screen",
+                    summary="pending",
+                    details_json=json.dumps([
+                        _capture_artifacts(img, idx, screenshot_folder=folder),
+                        screenshot_analysis_status_detail("pending", reason="queued"),
+                    ]),
+                    blocked=False,
+                    timestamp=datetime.now(timezone.utc) + timedelta(seconds=idx),
+                )
+            )
+
+    analysis = parse_screenshot_analysis_output({"summary": "ok", "activity_type": "coding", "confidence": 0.9})
+
+    async def mixed_analyze(image_path, _artifacts):
+        if image_path.name == "fail.png":
+            raise ScreenshotSemanticAnalysisError("provider_timeout")
+        if image_path.name == "block.png":
+            raise NoCompliantModelRouteError()
+        return analysis
+
+    write_screen_analysis_settings({"delete_after_analysis": False})
+    monkeypatch.setattr("src.observer.screenshot_folder_source.screenshot_semantic_analysis_enabled", lambda: True)
+    monkeypatch.setattr("src.observer.screenshot_folder_source.analyze_screenshot_image", mixed_analyze)
+
+    result = await analyze_pending_screenshot_folder_observations(limit=10)
+    assert result.analyzed == 1 and result.failed == 2
+    assert failed_img.exists() and blocked_img.exists() and kept_img.exists()
+
+    # Enable delete_after_analysis=True and re-run only failed/blocked: still untouched.
+    write_screen_analysis_settings({"delete_after_analysis": True})
+    monkeypatch.setattr("src.observer.screenshot_folder_source._FAILED_ANALYSIS_RETRY_AFTER", timedelta(0))
+    second = await analyze_pending_screenshot_folder_observations(limit=10)
+    assert second.analyzed == 0
+    assert failed_img.exists() and blocked_img.exists()
+
+
+@pytest.mark.asyncio
+async def test_screen_analysis_settings_round_trips_delete_after_analysis(client, tmp_path, monkeypatch):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    monkeypatch.setattr("src.observer.screen_analysis_settings.settings.workspace_dir", str(workspace))
+    monkeypatch.setattr("src.api.settings.settings.workspace_dir", str(workspace))
+
+    initial = await client.get("/api/settings/screen-analysis")
+    assert initial.status_code == 200
+    assert initial.json()["delete_after_analysis"] is True
+
+    updated = await client.put("/api/settings/screen-analysis", json={"delete_after_analysis": False})
+    assert updated.status_code == 200
+    assert updated.json()["delete_after_analysis"] is False
+    assert (await client.get("/api/settings/screen-analysis")).json()["delete_after_analysis"] is False
+
+    # Unreadable settings fail safe on both API projection and effective helper (#1599).
+    from src.observer.screen_analysis_settings import (
+        effective_delete_after_analysis,
+        screen_analysis_settings_path,
+    )
+    from src.observer.screenshot_folder_source import _delete_screenshot_file_safely
+
+    screen_analysis_settings_path().write_text("{corrupt json", encoding="utf-8")
+    unreadable_get = await client.get("/api/settings/screen-analysis")
+    assert unreadable_get.status_code == 200
+    assert unreadable_get.json()["settings_unreadable"] is True
+    assert unreadable_get.json()["delete_after_analysis"] is False
+    assert effective_delete_after_analysis() is False
+
+    # Ancestor symlinks inside the screenshot root are refused safely.
+    shot_root = tmp_path / "shots"
+    real_dir = shot_root / "real"
+    real_dir.mkdir(parents=True)
+    target_img = real_dir / "cap.png"
+    target_img.write_bytes(b"png")
+    (shot_root / "linkdir").symlink_to(real_dir)
+    deleted, error = _delete_screenshot_file_safely(shot_root / "linkdir" / "cap.png", root=shot_root)
+    assert deleted is False and error == "symlink_refused"
+    assert target_img.exists()
+
+
+@pytest.mark.asyncio
+async def test_exhausted_failed_observations_do_not_starve_newer_pending_observation(
+    async_db,
+    tmp_path,
+    monkeypatch,
+):
+    from src.observer.screen_analysis_settings import write_screen_analysis_settings
+    from src.observer.screenshot_analysis_contract import parse_screenshot_analysis_output
+    from src.observer.screenshot_folder_source import (
+        _MAX_ANALYSIS_ATTEMPTS,
+        analyze_pending_screenshot_folder_observations,
+    )
+    from src.observer.screenshot_semantic_analysis import screenshot_analysis_status_detail
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    folder = tmp_path / "screenshots"
+    folder.mkdir()
+    monkeypatch.setattr("src.observer.screen_analysis_settings.settings.workspace_dir", str(workspace))
+    monkeypatch.setattr("src.observer.screenshot_folder_source.settings.workspace_dir", str(workspace))
+    write_screen_analysis_settings({"delete_after_analysis": False})
+
+    pending_img = folder / "newer-pending.png"
+    pending_img.write_bytes(b"pending png")
+    failed_img = folder / "old-failed.png"
+    failed_img.write_bytes(b"failed png")
+
+    now = datetime.now(timezone.utc)
+    async with async_db() as db:
+        for index in range(25):
+            db.add(
+                ScreenObservation(
+                    app_name="Screenshot Folder",
+                    window_title=f"old-failed-{index}.png",
+                    activity_type="screen",
+                    summary="exhausted failed",
+                    details_json=json.dumps([
+                        _capture_artifacts(failed_img, index, screenshot_folder=folder),
+                        screenshot_analysis_status_detail(
+                            "failed",
+                            reason="own_server_http_error",
+                            attempts=_MAX_ANALYSIS_ATTEMPTS,
+                        ),
+                    ]),
+                    blocked=False,
+                    timestamp=now - timedelta(hours=2) + timedelta(seconds=index),
+                )
+            )
+        db.add(
+            ScreenObservation(
+                app_name="Screenshot Folder",
+                window_title="newer-pending.png",
+                activity_type="screen",
+                summary="pending",
+                details_json=json.dumps([
+                    _capture_artifacts(pending_img, 999, screenshot_folder=folder),
+                    screenshot_analysis_status_detail("pending", reason="queued_for_analysis"),
+                ]),
+                blocked=False,
+                timestamp=now,
+            )
+        )
+
+    analysis = parse_screenshot_analysis_output({"summary": "ok", "activity_type": "coding", "confidence": 0.9})
+    calls: list[str] = []
+
+    async def fake_analyze(image_path, _artifacts):
+        calls.append(image_path.name)
+        return analysis
+
+    monkeypatch.setattr("src.observer.screenshot_folder_source.screenshot_semantic_analysis_enabled", lambda: True)
+    monkeypatch.setattr("src.observer.screenshot_folder_source.analyze_screenshot_image", fake_analyze)
+
+    result = await analyze_pending_screenshot_folder_observations(limit=1)
+
+    assert result.scanned == 1
+    assert result.analyzed == 1
+    assert calls == ["newer-pending.png"]
+
+
+@pytest.mark.asyncio
+async def test_retryable_failed_cooldown_does_not_starve_pending_and_expired_retry_runs_when_clear(
+    async_db,
+    tmp_path,
+    monkeypatch,
+):
+    from src.observer.screen_analysis_settings import write_screen_analysis_settings
+    from src.observer.screenshot_analysis_contract import parse_screenshot_analysis_output
+    from src.observer.screenshot_folder_source import analyze_pending_screenshot_folder_observations
+    from src.observer.screenshot_semantic_analysis import screenshot_analysis_status_detail
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    folder = tmp_path / "screenshots"
+    folder.mkdir()
+    monkeypatch.setattr("src.observer.screen_analysis_settings.settings.workspace_dir", str(workspace))
+    monkeypatch.setattr("src.observer.screenshot_folder_source.settings.workspace_dir", str(workspace))
+    write_screen_analysis_settings({"delete_after_analysis": False})
+
+    pending_img = folder / "newer-pending.png"
+    pending_img.write_bytes(b"pending png")
+    retry_img = folder / "retry-failed.png"
+    retry_img.write_bytes(b"retry png")
+
+    now = datetime.now(timezone.utc)
+    async with async_db() as db:
+        for index in range(25):
+            db.add(
+                ScreenObservation(
+                    app_name="Screenshot Folder",
+                    window_title=f"cooldown-failed-{index}.png",
+                    activity_type="screen",
+                    summary="cooldown failed",
+                    details_json=json.dumps([
+                        _capture_artifacts(retry_img, index, screenshot_folder=folder),
+                        screenshot_analysis_status_detail(
+                            "failed",
+                            reason="own_server_timeout",
+                            attempts=1,
+                        ),
+                    ]),
+                    blocked=False,
+                    timestamp=now - timedelta(minutes=1) + timedelta(seconds=index),
+                )
+            )
+        db.add(
+            ScreenObservation(
+                app_name="Screenshot Folder",
+                window_title="newer-pending.png",
+                activity_type="screen",
+                summary="pending",
+                details_json=json.dumps([
+                    _capture_artifacts(pending_img, 999, screenshot_folder=folder),
+                    screenshot_analysis_status_detail("pending", reason="queued_for_analysis"),
+                ]),
+                blocked=False,
+                timestamp=now + timedelta(minutes=5),
+            )
+        )
+
+    analysis = parse_screenshot_analysis_output({"summary": "ok", "activity_type": "coding", "confidence": 0.9})
+    calls: list[str] = []
+
+    async def fake_analyze(image_path, _artifacts):
+        calls.append(image_path.name)
+        return analysis
+
+    monkeypatch.setattr("src.observer.screenshot_folder_source.screenshot_semantic_analysis_enabled", lambda: True)
+    monkeypatch.setattr("src.observer.screenshot_folder_source.analyze_screenshot_image", fake_analyze)
+
+    first = await analyze_pending_screenshot_folder_observations(limit=1)
+    assert first.scanned == 1 and first.analyzed == 1
+    assert calls == ["newer-pending.png"]
+
+    # Once cooldown expires and no pending rows remain, retryable failed rows still run.
+    monkeypatch.setattr("src.observer.screenshot_folder_source._FAILED_ANALYSIS_RETRY_AFTER", timedelta(0))
+    second = await analyze_pending_screenshot_folder_observations(limit=1)
+    assert second.scanned == 1 and second.analyzed == 1
+    assert calls == ["newer-pending.png", "retry-failed.png"]

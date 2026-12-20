@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import ConfigDict, Field
 from pydantic import BaseModel as PydanticBaseModel
 
-from src.auth.service import AuthenticatedOperator
+from src.auth.service import AuthFailure, AuthenticatedOperator
+from src.coach.checkin_delivery import CockpitHandoff
+from src.coach.checkins import CheckinKind
 from src.guardian import inbox as inbox_service
 
 
@@ -21,7 +23,6 @@ from src.guardian.programme_digest import FindingAction, NotificationPreference
 async def _programme_call(http_request, method, **kwargs):
     from src.guardian import programme_digest
     from src.guardian.goal_programmes import GoalProgrammeError
-    from src.auth.service import AuthFailure
     from src.work_board.repository import BoardError
     try:
         return await getattr(programme_digest, method)(operator=_operator(http_request), **kwargs)
@@ -48,6 +49,97 @@ async def programme_finding_action(finding_id: str, body: FindingAction, request
 @router.post("/programme-notifications")
 async def programme_notifications(body: NotificationPreference, request: Request):
     return await _programme_call(request, "preferences", request=body)
+
+
+class CheckinClaimRequest(PydanticBaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    kind: CheckinKind | None = None
+    day: date | None = None
+
+
+class CheckinFinishRequest(PydanticBaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    kind: CheckinKind
+    day: date
+    receipt: str = Field(min_length=1, max_length=128)
+    outcome: CockpitHandoff
+
+
+def _raise_coach_http_error(exc: Exception) -> None:
+    from src.coach.journal import CoachImportConflict, CoachJournalAccessDenied
+    from src.runtime_plugins.capability_seams import CapabilityUnavailable
+
+    if isinstance(exc, CapabilityUnavailable):
+        raise HTTPException(status_code=503, detail={"code": "coach_unavailable"}) from exc
+    if isinstance(exc, AuthFailure):
+        raise HTTPException(status_code=401, detail={"code": exc.code}) from exc
+    if isinstance(exc, CoachJournalAccessDenied):
+        raise HTTPException(status_code=403, detail={"code": str(exc) or "coach_access_denied"}) from exc
+    if isinstance(exc, CoachImportConflict):
+        raise HTTPException(status_code=409, detail={"code": str(exc) or "coach_conflict"}) from exc
+    raise exc
+
+
+@router.get("/attention")
+async def get_attention_projection(
+    request: Request,
+    limit: int = Query(default=50, ge=1, le=50),
+) -> dict[str, Any]:
+    from src.guardian.attention import build_attention_projection
+
+    operator = _operator(request)
+    return await build_attention_projection(operator=operator, limit=limit)
+
+
+@router.post("/checkins/claim")
+async def claim_due_checkin(
+    request: Request,
+    body: CheckinClaimRequest | None = None,
+) -> dict[str, Any]:
+    from src.coach.journal import CoachImportConflict, CoachJournalAccessDenied
+    from src.runtime_plugins.coach_seam import coach_seam
+    from src.runtime_plugins.capability_seams import CapabilityUnavailable
+
+    operator = _operator(request)
+    try:
+        claim = await coach_seam.journal().reserve_held_checkin(
+            operator,
+            kind=body.kind if body is not None else None,
+            day=body.day if body is not None else None,
+        )
+    except (CapabilityUnavailable, AuthFailure, CoachJournalAccessDenied, CoachImportConflict) as exc:
+        _raise_coach_http_error(exc)
+    if claim is None:
+        return {"claim": None}
+    return {
+        "claim": {
+            "kind": claim.kind.value,
+            "day": claim.day.isoformat(),
+            "receipt": claim.receipt,
+        }
+    }
+
+
+@router.post("/checkins/finish")
+async def finish_due_checkin(body: CheckinFinishRequest, request: Request) -> dict[str, Any]:
+    from src.coach.journal import CoachImportConflict, CoachJournalAccessDenied
+    from src.runtime_plugins.coach_seam import coach_seam
+    from src.runtime_plugins.capability_seams import CapabilityUnavailable
+
+    operator = _operator(request)
+    try:
+        settled = await coach_seam.journal().finish_cockpit_checkin_receipt(
+            operator,
+            kind=body.kind,
+            day=body.day,
+            receipt=body.receipt,
+            outcome=body.outcome,
+        )
+    except (CapabilityUnavailable, AuthFailure, CoachJournalAccessDenied, CoachImportConflict) as exc:
+        _raise_coach_http_error(exc)
+    return {"settled": settled}
 
 
 class GuardianInboxActionRequest(PydanticBaseModel):

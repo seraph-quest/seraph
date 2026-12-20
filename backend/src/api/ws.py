@@ -4,7 +4,7 @@ import json
 import uuid
 import logging
 from threading import Event
-from contextlib import aclosing, suppress
+from contextlib import aclosing, contextmanager, suppress
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from smolagents import ActionStep, ToolCall, FinalAnswerStep
@@ -12,11 +12,23 @@ from smolagents import ActionStep, ToolCall, FinalAnswerStep
 from config.settings import settings
 from src.approval.exceptions import ApprovalRequired
 from src.approval.repository import approval_repository
-from src.approval.runtime import get_current_approval_mode, reset_runtime_context, set_runtime_context
+from src.approval.runtime import (
+    get_current_approval_mode,
+    reset_runtime_context,
+    reset_runtime_operator,
+    set_runtime_context,
+    set_runtime_operator,
+)
+from src.model_fabric.own_server_stream_tools import (
+    reset_own_server_stream_delta_callback,
+    set_own_server_stream_delta_callback,
+)
 from src.auth.cancellation import RuntimeRevokedError, reset_revocation_guard, set_revocation_guard
 from src.agent.exceptions import ClarificationRequired
 from src.agent.direct_chat import (
+    append_ui_context_instructions,
     direct_chat_turn_timeout,
+    own_server_failure_fields,
     route_block_frame_fields,
     route_error_from,
     run_direct_local_chat,
@@ -37,6 +49,8 @@ from src.audit.repository import audit_repository
 from src.api.profile import get_or_create_profile, mark_onboarding_complete, reset_onboarding
 from src.api.chat import (
     ChatAuthorityError,
+    chat_stream_uncertain_message,
+    chat_timeout_message,
     ChatIngressValidationError,
     _bind_chat_principal,
     build_chat_ingress_envelope,
@@ -50,6 +64,7 @@ from src.api.chat import (
 )
 from src.conversation.identity import ConversationIdentityError
 from src.auth.middleware import authenticate_websocket, is_auth_storage_busy
+from src.auth.coach_phone import CoachPhoneOperator, coach_phone_inference, require_current_coach_phone_owner
 from src.auth.service import (
     AuthFailure,
     auth_enabled,
@@ -89,6 +104,7 @@ router = APIRouter()
 
 
 _DONE = object()  # sentinel for queue completion
+_DELTA = object()  # sentinel for live streamed text delta
 _INTERRUPTED_TURN_MESSAGE = (
     "Response interrupted because the browser connection closed before Seraph could finish. "
     "Please send that turn again."
@@ -206,6 +222,43 @@ async def watch_operator_session(
             return
 
 
+async def watch_coach_phone_pairing(
+    websocket,
+    operator: CoachPhoneOperator,
+    revoked_event: asyncio.Event,
+    revocation_guard: Event,
+) -> None:
+    """Poll the paired iPhone authority independently of browser login expiry."""
+    poll_seconds = max(float(settings.operator_auth_revocation_poll_seconds), 0.25)
+    while True:
+        await get_clock().sleep(poll_seconds)
+        try:
+            async with get_session() as db:
+                await require_current_coach_phone_owner(db, operator)
+        except AuthFailure as exc:
+            revoked_event.set()
+            revocation_guard.set()
+            with suppress(Exception):
+                await websocket.close(code=4401, reason=exc.code)
+            return
+        except Exception:
+            logger.exception("WebSocket phone-pairing validation failed; closing fail-closed")
+            revoked_event.set()
+            revocation_guard.set()
+            with suppress(Exception):
+                await websocket.close(code=1011, reason="auth_state_unavailable")
+            return
+
+
+@contextmanager
+def _ws_inference_ctx(operator):
+    if isinstance(operator, CoachPhoneOperator):
+        with coach_phone_inference(operator):
+            yield
+    else:
+        yield
+
+
 async def _authorized_with_timeout(
     awaitable,
     revoked_event: asyncio.Event,
@@ -232,10 +285,13 @@ def _format_tool_step(step_name: str, arguments: dict, specialist_names: set[str
     return format_tool_call_summary(step_name, arguments, specialist_names)
 
 
-def _run_agent_to_queue(agent, message: str, queue: asyncio.Queue, loop: asyncio.AbstractEventLoop):
-    """Run agent with streaming, pushing each step into an asyncio queue."""
+def _run_agent_to_queue(runner, message: str, queue: asyncio.Queue, loop: asyncio.AbstractEventLoop):
+    """Run the loop with streaming, pushing each step into an asyncio queue.
+
+    ``runner`` is a Cordis turn's step executor (#1108) or, on the legacy owner, the agent itself.
+    """
     try:
-        for step in agent.run(message, stream=True):
+        for step in runner.run(message, stream=True):
             loop.call_soon_threadsafe(queue.put_nowait, step)
     except Exception as exc:
         # Surface a wrapped route denial as itself so the operator sees the
@@ -579,7 +635,9 @@ async def websocket_chat(websocket: WebSocket):
     auth_session_id = operator.session_id if (auth_enabled() or local_no_login_active()) else None
 
     revocation_task = asyncio.create_task(
-        watch_operator_session(websocket, auth_session_id, auth_revoked, revocation_guard),
+        watch_coach_phone_pairing(websocket, operator, auth_revoked, revocation_guard)
+        if isinstance(operator, CoachPhoneOperator)
+        else watch_operator_session(websocket, auth_session_id, auth_revoked, revocation_guard),
         name=f"ws-auth-watch:{operator.session_id[:8]}",
     )
     _seq = 0
@@ -661,7 +719,20 @@ async def websocket_chat(websocket: WebSocket):
                 legacy_turn_held = False
             await _ensure_operator_active()
             raw = await websocket.receive_text()
-            if auth_session_id:
+            if isinstance(operator, CoachPhoneOperator):
+                try:
+                    async with get_session() as db:
+                        await require_current_coach_phone_owner(db, operator)
+                except AuthFailure:
+                    auth_revoked.set()
+                    revocation_guard.set()
+                    raise _OperatorSessionRevoked
+                except Exception:
+                    logger.exception("WebSocket phone-pairing refresh failed; closing fail-closed")
+                    auth_revoked.set()
+                    revocation_guard.set()
+                    raise _OperatorSessionRevoked
+            elif auth_session_id:
                 try:
                     operator = await authenticate_websocket_session(operator.session_id, touch=True)
                 except AuthFailure:
@@ -697,6 +768,43 @@ async def websocket_chat(websocket: WebSocket):
                 await websocket.send_text(
                     WSResponse(type="pong", content="pong").model_dump_json()
                 )
+                from src.runtime_plugins.coach_seam import coach_seam
+
+                if coach_seam.evaluate() is None:
+                    from starlette.websockets import WebSocketState
+                    from src.coach.checkin_delivery import CockpitHandoff
+                    from src.coach.journal import CoachImportConflict, CoachJournalAccessDenied
+                    from src.observer.manager import context_manager
+                    from src.runtime_plugins.capability_seams import CapabilityUnavailable
+
+                    try:
+                        journal = coach_seam.journal()
+                        reminder = await journal.reserve_held_checkin(operator)
+                        if reminder is not None:
+                            # Only this authenticated socket gets the generic notice.
+                            # Before a write is attempted we can safely release it.
+                            if (
+                                websocket.client_state is not WebSocketState.CONNECTED
+                                or websocket.application_state is not WebSocketState.CONNECTED
+                                or not context_manager.held_presence_available()
+                            ):
+                                await journal.finish_cockpit_checkin(operator, reminder, CockpitHandoff.not_started)
+                            else:
+                                try:
+                                    await websocket.send_text(WSResponse(
+                                        type="proactive",
+                                        intervention_type="coach_checkin",
+                                        content=f"Your {reminder.kind.value} Coach check-in is ready.",
+                                        urgency=1,
+                                    ).model_dump_json())
+                                except Exception:
+                                    # ASGI may have accepted bytes before reporting failure.
+                                    await journal.finish_cockpit_checkin(operator, reminder, CockpitHandoff.ambiguous)
+                                    raise
+                                else:
+                                    await journal.finish_cockpit_checkin(operator, reminder, CockpitHandoff.sent)
+                    except (AuthFailure, CapabilityUnavailable, CoachImportConflict, CoachJournalAccessDenied):
+                        pass
                 continue
 
             if ws_msg.type == "skip_onboarding":
@@ -797,6 +905,9 @@ async def websocket_chat(websocket: WebSocket):
             # back. Readiness, the direct-route preflight and turn admission all precede the
             # user-row reservation, so a refused message is never a duplicate on retry.
             chat_status, chat_loop, legacy_turn_held = await enter_chat_route()
+            if active_cordis_turn is not None:
+                # #1096: the previous turn is over (its resume text is already scrubbed).
+                active_cordis_turn.sensitive.clear()
             active_cordis_turn = None
             if chat_loop == "blocked":
                 active_turn_completed = True
@@ -1065,6 +1176,7 @@ async def websocket_chat(websocket: WebSocket):
                     get_current_approval_mode(),
                     trust_principal=chat_principal,
                 )
+                direct_operator_token = set_runtime_operator(operator)
                 revocation_guard_token = set_revocation_guard(revocation_guard)
                 try:
                     if route_status_line := chat_runtime_status_text(await current_chat_route()):
@@ -1085,28 +1197,30 @@ async def websocket_chat(websocket: WebSocket):
                         # aclosing: a cancelled or disconnected turn closes the
                         # provider stream in this task, so a NEAR TEE stream
                         # still reads its billing back inside the lease.
-                        async with aclosing(stream_direct_local_chat(
-                            ws_msg.message,
-                            runtime_path=direct_runtime_path,
-                            is_onboarding=direct_is_onboarding,
-                            session_id=session.id,
-                        )) as direct_stream:
-                            async for delta in direct_stream:
-                                streamed_parts.append(delta)
-                                safe_delta, emitted_safe_chars = await redact_secrets_for_streaming_snapshot(
-                                    "".join(streamed_parts),
-                                    emitted_safe_chars,
-                                )
-                                if safe_delta:
-                                    await websocket.send_text(
-                                        WSResponse(
-                                            type="delta",
-                                            content=safe_delta,
-                                            session_id=session.id,
-                                            **_ws_lineage_kwargs(session.id, operator, ingress),
-                                            seq=_next_seq(),
-                                        ).model_dump_json()
+                        with _ws_inference_ctx(operator):
+                            async with aclosing(stream_direct_local_chat(
+                                ws_msg.message,
+                                runtime_path=direct_runtime_path,
+                                is_onboarding=direct_is_onboarding,
+                                session_id=session.id,
+                                **({"ui_context": ws_msg.ui_context} if ws_msg.ui_context is not None else {}),
+                            )) as direct_stream:
+                                async for delta in direct_stream:
+                                    streamed_parts.append(delta)
+                                    safe_delta, emitted_safe_chars = await redact_secrets_for_streaming_snapshot(
+                                        "".join(streamed_parts),
+                                        emitted_safe_chars,
                                     )
+                                    if safe_delta:
+                                        await websocket.send_text(
+                                            WSResponse(
+                                                type="delta",
+                                                content=safe_delta,
+                                                session_id=session.id,
+                                                **_ws_lineage_kwargs(session.id, operator, ingress),
+                                                seq=_next_seq(),
+                                            ).model_dump_json()
+                                        )
                         return "".join(streamed_parts).strip()
 
                     try:
@@ -1154,7 +1268,7 @@ async def websocket_chat(websocket: WebSocket):
                     await websocket.send_text(
                         WSResponse(
                             type="error",
-                            content="OpenRouter chat timed out — try again",
+                            content=chat_timeout_message(await current_chat_route()),
                             session_id=session.id,
                             seq=_next_seq(),
                         ).model_dump_json()
@@ -1200,11 +1314,7 @@ async def websocket_chat(websocket: WebSocket):
                         exc_info=True,
                     )
                     safe_error = await redact_secrets_in_text(str(exc) or "provider stream failed")
-                    uncertain_message = (
-                        "OpenRouter streaming ended before Seraph received a confirmed complete response. "
-                        "The remote outcome is uncertain, so Seraph did not retry automatically. "
-                        "Retry this message explicitly if you want to try again."
-                    )
+                    uncertain_message = chat_stream_uncertain_message(await current_chat_route())
                     await log_agent_run_event(
                         session_id=session.id,
                         transport="websocket",
@@ -1235,7 +1345,9 @@ async def websocket_chat(websocket: WebSocket):
                 except Exception as e:
                     await _cordis_blocked("agent_turn_failed")
                     logger.exception("Direct OpenRouter websocket chat failed")
-                    safe_error = await redact_secrets_in_text(f"Agent error: {e}")
+                    own_fields = own_server_failure_fields(e)
+                    safe_error = await redact_secrets_in_text(
+                        own_fields["content"] if own_fields else f"Agent error: {e}")
                     await log_agent_run_event(
                         session_id=session.id,
                         transport="websocket",
@@ -1254,7 +1366,7 @@ async def websocket_chat(websocket: WebSocket):
                     await websocket.send_text(
                         WSResponse(
                             type="error",
-                            content=safe_error,
+                            **({**own_fields, "content": safe_error} if own_fields else {"content": safe_error}),
                             session_id=session.id,
                             seq=_next_seq(),
                         ).model_dump_json()
@@ -1264,6 +1376,7 @@ async def websocket_chat(websocket: WebSocket):
                     if revocation_guard_token is not None:
                         reset_revocation_guard(revocation_guard_token)
                         revocation_guard_token = None
+                    reset_runtime_operator(direct_operator_token)
                     reset_runtime_context(auth_tokens)
                     _finish_request(llm_request_id)
 
@@ -1346,18 +1459,27 @@ async def websocket_chat(websocket: WebSocket):
                     seq=_next_seq(),
                 ).model_dump_json()
             )
-            agent, is_onboarding, specialist_names = await _build_agent(
-                session.id,
-                ws_msg.message,
-                owner_principal_id=operator.principal.principal_id,
-                owner_session_id=operator.session_id,
-                trust_principal=chat_principal,
-            )
+            build_op_token = set_runtime_operator(operator)
+            try:
+                agent, is_onboarding, specialist_names = await _build_agent(
+                    session.id,
+                    ws_msg.message,
+                    owner_principal_id=operator.principal.principal_id,
+                    owner_session_id=operator.session_id,
+                    trust_principal=chat_principal,
+                )
+            finally:
+                reset_runtime_operator(build_op_token)
+            if not is_onboarding:
+                append_ui_context_instructions(agent, ws_msg.ui_context)
             if active_cordis_turn is not None:
                 if await _cordis_profile_changed({"onboarding" if is_onboarding else "agent"}):
                     active_turn_completed = True
                     continue
-                active_cordis_turn.attach(agent)
+                # #1108: the turn's step executor runs the loop; agent.run is never called on this route.
+                runner = active_cordis_turn.bind(agent)
+            else:
+                runner = agent
             if route_status_line := chat_runtime_status_text(await current_chat_route()):
                 await websocket.send_text(
                     WSResponse(
@@ -1390,13 +1512,27 @@ async def websocket_chat(websocket: WebSocket):
                 )
                 revocation_guard_token = set_revocation_guard(revocation_guard)
                 llm_request_token = set_current_llm_request_id(llm_request_id)
-                run_ctx = contextvars.copy_context()
+                operator_token = set_runtime_operator(operator)
+                stream_closed = Event()
+
+                def _emit_stream_delta(chunk: str) -> None:
+                    if chunk and not auth_revoked.is_set() and not stream_closed.is_set():
+                        with suppress(RuntimeError):
+                            loop.call_soon_threadsafe(queue.put_nowait, (_DELTA, chunk))
+
+                stream_delta_token = set_own_server_stream_delta_callback(_emit_stream_delta)
+                with _ws_inference_ctx(operator):
+                    run_ctx = contextvars.copy_context()
+                reset_own_server_stream_delta_callback(stream_delta_token)
+                reset_runtime_operator(operator_token)
                 reset_runtime_context(tokens)
                 reset_current_llm_request_id(llm_request_token)
-                loop.run_in_executor(None, run_ctx.run, _run_agent_to_queue, agent, ws_msg.message, queue, loop)
+                loop.run_in_executor(None, run_ctx.run, _run_agent_to_queue, runner, ws_msg.message, queue, loop)
 
                 async def _drain_queue():
                     nonlocal step_num, final_result, tool_call_count
+                    agent_streamed_parts: list[str] = []
+                    agent_emitted_chars = 0
                     while True:
                         step = await queue.get()
                         if step is _DONE:
@@ -1404,9 +1540,32 @@ async def websocket_chat(websocket: WebSocket):
                         if isinstance(step, Exception):
                             raise step
 
+                        if isinstance(step, tuple) and len(step) == 2 and step[0] is _DELTA:
+                            agent_streamed_parts.append(str(step[1]))
+                            snapshot = "".join(agent_streamed_parts)
+                            if active_cordis_turn is not None:
+                                snapshot = active_cordis_turn.sensitive.scrub(snapshot)
+                            safe_delta, agent_emitted_chars = await redact_secrets_for_streaming_snapshot(
+                                snapshot,
+                                agent_emitted_chars,
+                            )
+                            if safe_delta:
+                                await websocket.send_text(
+                                    WSResponse(
+                                        type="delta",
+                                        content=safe_delta,
+                                        session_id=session.id,
+                                        **_ws_lineage_kwargs(session.id, operator, ingress),
+                                        seq=_next_seq(),
+                                    ).model_dump_json()
+                                )
+                            continue
+
                         if isinstance(step, ToolCall):
                             if step.name == "final_answer":
                                 continue
+                            agent_streamed_parts.clear()
+                            agent_emitted_chars = 0
                             tool_call_count += 1
                             step_num += 1
                             content = _format_tool_step(step.name, step.arguments, specialist_names)
@@ -1423,6 +1582,8 @@ async def websocket_chat(websocket: WebSocket):
 
                         elif isinstance(step, ActionStep):
                             if step.observations and not step.is_final_answer:
+                                agent_streamed_parts.clear()
+                                agent_emitted_chars = 0
                                 safe_observations = await redact_secrets_in_text(step.observations)
                                 step_num += 1
                                 await websocket.send_text(
@@ -1437,7 +1598,10 @@ async def websocket_chat(websocket: WebSocket):
                                 )
 
                         elif isinstance(step, FinalAnswerStep):
-                            final_result = await redact_secrets_in_text(str(step.output))
+                            raw_final = str(step.output)
+                            if active_cordis_turn is not None:
+                                raw_final = active_cordis_turn.sensitive.scrub(raw_final)
+                            final_result = await redact_secrets_in_text(raw_final, fail_closed=True)
 
                 drain_task = asyncio.create_task(
                     _drain_queue(),
@@ -1455,6 +1619,8 @@ async def websocket_chat(websocket: WebSocket):
                         with suppress(asyncio.CancelledError):
                             await drain_task
                     raise
+                finally:
+                    stream_closed.set()
 
             except _OperatorSessionRevoked:
                 active_turn_completed = True
@@ -1534,13 +1700,21 @@ async def websocket_chat(websocket: WebSocket):
                         "request_id": llm_request_id,
                     },
                 )
-                final_result = "I'm taking too long on this one. Let me try a simpler approach — could you rephrase or narrow your request?"
+                # The reply names where the model runs (#1280) and keeps the old
+                # suggestion to narrow the request.
+                final_result = (f"{chat_timeout_message(await current_chat_route())} "
+                                "You can also rephrase or narrow your request.")
 
             except ApprovalRequired as exc:
+                resume_message = (
+                    active_cordis_turn.build_approval_resume_message(ws_msg.message, paused_tool=exc.tool_name)
+                    if active_cordis_turn is not None else ws_msg.message
+                )
                 await _cordis_blocked("approval_required")
                 await approval_repository.merge_details(
                     exc.approval_id,
-                    {"resume_message": ws_msg.message},
+                    # #1096 / #1561: scrub sealed values and list any already-completed tool calls.
+                    {"resume_message": resume_message},
                 )
                 try:
                     approval_row = await approval_repository.get(exc.approval_id)
@@ -1649,8 +1823,10 @@ async def websocket_chat(websocket: WebSocket):
                 turn_reason = turn_failure_reason(e) if active_cordis_turn is not None else None
                 await _cordis_blocked(turn_reason or "agent_turn_failed")
                 logger.exception("Agent streaming failed")
+                own_fields = None if turn_reason else own_server_failure_fields(e)
                 safe_error = await redact_secrets_in_text(
-                    turn_blocked_message(turn_reason, active_cordis_turn) if turn_reason else f"Agent error: {e}")
+                    turn_blocked_message(turn_reason, active_cordis_turn) if turn_reason
+                    else own_fields["content"] if own_fields else f"Agent error: {e}")
                 await log_agent_run_event(
                     session_id=session.id,
                     transport="websocket",
@@ -1670,7 +1846,7 @@ async def websocket_chat(websocket: WebSocket):
                 await websocket.send_text(
                     WSResponse(
                         type="error",
-                        content=safe_error,
+                        **({**own_fields, "content": safe_error} if own_fields else {"content": safe_error}),
                         session_id=session.id,
                         seq=_next_seq(),
                     ).model_dump_json()
@@ -1794,6 +1970,9 @@ async def websocket_chat(websocket: WebSocket):
             return
         raise
     finally:
+        if active_cordis_turn is not None:
+            # #1096: the socket's last turn is over: forget its live secret values.
+            active_cordis_turn.sensitive.clear()
         if legacy_turn_held:
             legacy_turns.leave(AGENT_LOOP_DOMAIN)
         if not revocation_task.done():

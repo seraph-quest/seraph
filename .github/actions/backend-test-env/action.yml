@@ -46,10 +46,35 @@ runs:
         path: ~/.cache/seraph-ci-tools
         key: ${{ steps.patchelf-cache.outputs.cache-primary-key }}
 
+    # uv sync downloads every wheel on a cold cache, and this action runs in
+    # the 16 shards, the changed-test stress job, the quarantine lane, the
+    # cross-area reads and up to ~40 scheduled lane jobs (#1587). The cache
+    # lives at uv's default location and is keyed by the lockfile hash, so the
+    # cached wheels always match backend/uv.lock; a lockfile change restores
+    # the previous entry by prefix, uv sync fills the gap, and this run saves
+    # under its own key. A miss falls back to today's behaviour; the save is
+    # best-effort like the patchelf and browser caches above.
+    - name: Restore cached uv dependencies
+      id: uv-cache
+      uses: actions/cache/restore@v4
+      with:
+        path: ~/.cache/uv
+        key: uv-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('backend/uv.lock') }}
+        restore-keys: |
+          uv-${{ runner.os }}-${{ runner.arch }}-
+
     - name: Install dependencies
       shell: bash
       working-directory: backend
       run: timeout 600 uv sync --group dev --python "${pythonLocation}/bin/python3.12" --python-preference only-system
+
+    - name: Save uv dependencies to the cache
+      if: steps.uv-cache.outputs.cache-hit != 'true'
+      continue-on-error: true
+      uses: actions/cache/save@v4
+      with:
+        path: ~/.cache/uv
+        key: ${{ steps.uv-cache.outputs.cache-primary-key }}
 
     - name: Install reviewed Node 24.13.1 (npm 11.8.0) for the Cordis runtime
       uses: actions/setup-node@v4

@@ -1,11 +1,11 @@
 """Real auth/SQLite/Vault/Board/model accounting and reply native flow.
 
-Only Google and OpenRouter HTTP transports (and DNS answers) are intercepted.
-Draft setup makes real governed model calls; sending/recovery make none.
+Only Google and NEAR TEE HTTP transports (and DNS answers) are intercepted.
+Draft setup makes one real governed model call on the NEAR TEE text slot
+(OpenRouter is retired, #1484); sending/recovery make none.
 """
 import base64
 import json
-from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
 import httpx
@@ -13,7 +13,7 @@ import pytest
 from fastapi import FastAPI
 from sqlalchemy import select
 
-from tests.test_inference_accounting import accounting_db, setup_configuration
+from tests.test_inference_accounting import accounting_db
 from tests.test_research_native_vertical import real_auth
 from src.auth.middleware import OperatorAuthMiddleware
 from src.db.models import Goal, WorkBoardTask, WorkflowRunState
@@ -26,8 +26,6 @@ from src.work_board.dispatcher import WorkBoardDispatcher
 from src.workflows.job_runtime import DurableJobRepository
 from tests.support.sync import within
 
-# ADR-035: pins the operator mail-reply vertical whose model step runs over the intercepted historical OpenRouter route
-pytestmark = pytest.mark.openrouter_legacy
 
 
 def encoded(value):
@@ -88,33 +86,22 @@ class GoogleBoundary:
         return httpx.Response(200, json=self.full)
 
 
-def model_response(request, calls):
-    assert request.url.host == "openrouter.ai" and request.method == "POST"
-    body = json.loads(request.content)
-    calls.append(body)
-    if len(body["messages"]) == 1:
-        content = '{"ok":true}' if body.get("response_format") else "CANARY_OK"
-    else:
-        content = json.dumps(DRAFT_OUTPUT)
-    return httpx.Response(200, json={"id": "intercepted-"+str(len(calls)),
-        "choices": [{"message": {"role": "assistant", "content": content}}],
-        "usage": {"cost": "0.000002", "prompt_tokens": 20, "completion_tokens": 20}})
-
-
 DRAFT_OUTPUT = {"subject": "Re: Architecture review", "body": "Thanks — <script>alert(1)</script> is literal text.\nI will follow up.", "caveats": ["Review before sending."]}
+# The NEAR catalog read (setup), the governed draft call and its billing
+# readback; sending and recovery add none.
+DRAFT_MODEL_REQUESTS = 3
 
 
-async def prepared_flow(accounting_db, real_auth, monkeypatch, *, approve=True, until=None, near=False):
+async def prepared_flow(accounting_db, real_auth, monkeypatch, *, approve=True, until=None, near=True):
     """The operator mail-reply flow up to the verified draft (and beyond unless ``until``).
 
-    ``near=True`` runs the draft's model step on the ADR-035 NEAR TEE text slot
-    (intercepted gateway via prepare_near_tee_vertical; any other host fails).
-    Its caller is tests/test_cordis_bound_adapters.py::mail_env, which is not
-    under this module's ``openrouter_legacy`` marker (#1186). Without it the
-    flow pins the historical OpenRouter route (this module's tests).
+    The draft's model step runs on the ADR-035 NEAR TEE text slot (intercepted
+    gateway via prepare_near_tee_vertical; any other host, OpenRouter
+    included, fails the test). OpenRouter is retired (#1484), so that is the
+    only route; ``near`` is kept for callers that pass ``near=True``.
     """
+    assert near, "the retired OpenRouter route is gone (#1484); the flow always runs on NEAR TEE"
     from src.api import auth, work_board, model_fabric_settings, goals, mail
-    from src.model_fabric.configuration import write_model_fabric_configuration
     from src.integrations import gmail_read, mail_reply_runtime
     root, engine, factory = accounting_db
     root.chmod(0o700)
@@ -126,15 +113,9 @@ async def prepared_flow(accounting_db, real_auth, monkeypatch, *, approve=True, 
         return original_error(exc)
     monkeypatch.setattr(mail, "_error", traced_error)
     jobs = DurableJobRepository()
-    if near:
-        from tests.near_tee_support import prepare_near_tee_vertical
-        near_fixture = await prepare_near_tee_vertical(monkeypatch, jobs=jobs)
-        near_fixture.answer = {"role": "assistant", "content": json.dumps(DRAFT_OUTPUT)}
-    else:
-        configured = setup_configuration()
-        setup = replace(configured.openrouter_setup, timeout_seconds=30, capabilities=("text", "structured_output"))
-        write_model_fabric_configuration(replace(model_fabric_settings._setup_configuration(setup, profiles=(), policies=()), egress_revision=configured.egress_revision+1))
-        await jobs.ensure_inference_ledger()
+    from tests.near_tee_support import prepare_near_tee_vertical
+    near_fixture = await prepare_near_tee_vertical(monkeypatch, jobs=jobs)
+    near_fixture.answer = {"role": "assistant", "content": json.dumps(DRAFT_OUTPUT)}
     google = GoogleBoundary()
     transport = httpx.MockTransport(google.handle)
     real_google = gmail_read.GoogleGmailReadonlyAdapter
@@ -144,19 +125,8 @@ async def prepared_flow(accounting_db, real_auth, monkeypatch, *, approve=True, 
     real_reply = mail_reply_runtime.GmailReplyAdapter
     monkeypatch.setattr(mail_reply_runtime, "GmailReplyAdapter", lambda *args, **kwargs: real_reply(*args,
         transport=transport, resolver=lambda host, port: ["93.184.216.34"], **kwargs))
-    model_calls = near_fixture.requests if near else []
-    async_client, sync_client = httpx.AsyncClient, httpx.Client
-    if not near:
-        def async_clients(**kwargs):
-            if "transport" not in kwargs:
-                kwargs["transport"] = httpx.MockTransport(lambda req: model_response(req, model_calls))
-            return async_client(**kwargs)
-        def sync_clients(**kwargs):
-            if "transport" not in kwargs:
-                kwargs["transport"] = httpx.MockTransport(lambda req: model_response(req, model_calls))
-            return sync_client(**kwargs)
-        monkeypatch.setattr(httpx, "AsyncClient", async_clients)
-        monkeypatch.setattr(httpx, "Client", sync_clients)
+    model_calls = near_fixture.requests
+    async_client = httpx.AsyncClient
     app = FastAPI()
     app.add_middleware(OperatorAuthMiddleware)
     for router, prefix in ((auth.router,"/api/auth"), (work_board.router,"/api"),
@@ -166,9 +136,6 @@ async def prepared_flow(accounting_db, real_auth, monkeypatch, *, approve=True, 
     login = await client.post("/api/auth/login", json={"password":"research-vertical-private-secret"})
     assert login.status_code == 200, login.text
     owner = login.json()
-    for capability in (() if near else ("text", "structured_output", "latency_ms", "health")):
-        response = await client.post("/api/settings/model-fabric/canary", json={"profile_id":"openrouter", "capability":capability, "timeout_seconds":30})
-        assert response.status_code == 200 and response.json()["outcome"] == "passed", response.text
     async with factory.accounting_sessions() as db:
         db.add(Goal(id="mail-actual-goal", title="Finite actual mail reply", status="active", revision=1,
             owner_principal_id=owner["principal_id"], owner_session_id=owner["session_id"],
@@ -197,13 +164,11 @@ async def prepared_flow(accounting_db, real_auth, monkeypatch, *, approve=True, 
     result = await dispatcher.run_pass()
     draft = await client.get("/api/capabilities/mail/reply-tasks/"+task_id+"/draft")
     assert draft.status_code == 200 and draft.json()["status"] == "verified", (result,draft.text)
-    if near:
-        # One governed NEAR draft call and its billing readback (the catalog
-        # GET was setup); no other host was contacted.
-        assert [(r.method, r.url.raw_path.decode()) for r in model_calls] == [("GET", "/v1/model/Qwen%2FQwen3.8-27B"),
-            ("POST", "/v1/chat/completions"), ("POST", "/v1/billing/costs")]
-    else:
-        assert len(model_calls) == 5  # four actual canaries + one governed draft call
+    # One governed NEAR draft call and its billing readback (the catalog
+    # GET was setup); no other host was contacted.
+    assert [(r.method, r.url.raw_path.decode()) for r in model_calls] == [("GET", "/v1/model/Qwen%2FQwen3.8-27B"),
+        ("POST", "/v1/chat/completions"), ("POST", "/v1/billing/costs")]
+    assert len(model_calls) == DRAFT_MODEL_REQUESTS
     if until == "draft":
         # The flow's goal admits one outstanding job; a later paused send would take it.
         return client, post, google, model_calls, None, None, owner, {"consent": consent, "source": source,
@@ -240,7 +205,7 @@ async def test_actual_operator_draft_approval_send_one_post_sqlite_reopen(accoun
         contacts = len(google.calls)
         await post("reply-sends/"+preview["job_id"]+"/execute", {})
         replay = await post("reply-sends/preview", body)
-        assert replay["job_id"] == preview["job_id"] and len(google.calls) == contacts and len(model_calls) == 5
+        assert replay["job_id"] == preview["job_id"] and len(google.calls) == contacts and len(model_calls) == DRAFT_MODEL_REQUESTS
         await engine.dispose()
         reopened = await client.get("/api/capabilities/mail/reply-sends/"+preview["job_id"])
         assert reopened.status_code == 200 and reopened.json()["status"] == "succeeded"
@@ -319,7 +284,7 @@ async def test_actual_readonly_observation_atomicity_and_replay(accounting_db, r
         reopened=(await client.get("/api/capabilities/mail/reply-sends/"+preview["job_id"])).json()
         assert reopened["status"]=="unknown_external_effect"
         assert len(reopened.get("observations", []))==(1 if boundary=="duplicate_observation" else 0)
-        assert len([call for call in google.calls if call[0]=="POST" and call[1].endswith("/messages/send")])==1 and len(model_calls)==5
+        assert len([call for call in google.calls if call[0]=="POST" and call[1].endswith("/messages/send")])==1 and len(model_calls)==DRAFT_MODEL_REQUESTS
         (root/("mail-observation-"+boundary+".json")).write_text(json.dumps({"boundary":boundary,"original_before":original,"original_reopened":reopened,"response_status":result.status_code,"response":result.json(),"contacts":google.calls},indent=2))
     finally:
         release.set()
@@ -338,7 +303,7 @@ async def test_unknown_send_readonly_recovery_old_goal_deadline_preserved(accoun
         original = (await client.get("/api/capabilities/mail/reply-sends/"+preview["job_id"])).json()
         assert original["status"] == "unknown_external_effect" and original["transport_quiescent"] is True
         posts = [call for call in google.calls if call[0]=="POST" and call[1].endswith("/messages/send")]
-        assert len(posts)==1 and len(model_calls)==5
+        assert len(posts)==1 and len(model_calls)==DRAFT_MODEL_REQUESTS
         async with factory.accounting_sessions() as db:
             run = await db.scalar(select(WorkflowRunState).where(WorkflowRunState.run_identity==preview["job_id"]))
             closed = json.loads(run.checkpoint_context_json)
@@ -378,7 +343,7 @@ async def test_unknown_send_readonly_recovery_old_goal_deadline_preserved(accoun
         after=(await client.get("/api/capabilities/mail/reply-sends/"+preview["job_id"])).json()
         assert after["status"]=="unknown_external_effect" and after["observations"][0]["outcome"]=="verified_sent_observation"
         await post("reply-sends/"+preview["job_id"]+"/execute",{})
-        assert len(google.calls)==contacts and len(model_calls)==5
+        assert len(google.calls)==contacts and len(model_calls)==DRAFT_MODEL_REQUESTS
         (root/"mail-unknown-recovery-readback.json").write_text(json.dumps({"unknown":original,"auxiliary":recovered,"original_after":after,"contacts":google.calls,"send_posts":len(posts),"model_setup_calls":5},indent=2))
     finally:
         await client.aclose()
@@ -462,7 +427,7 @@ async def test_original_transport_closure_blocks_recovery_before_staging(account
             "expected_original_revision": original["revision"], "read_connection_id": read["connection_id"], "expected_read_revision": read["revision"],
             "goal_id": "mail-closure-recovery-goal", "goal_revision": 1, "acknowledge_readonly_recovery": True, "request_uuid": "closure-denied-once"})
         assert response.status_code == 409, response.text
-        assert len(google.calls) == contacts and len(model_calls) == 5
+        assert len(google.calls) == contacts and len(model_calls) == DRAFT_MODEL_REQUESTS
         async with factory.accounting_sessions() as db:
             run = await db.scalar(select(WorkflowRunState).where(WorkflowRunState.run_identity==preview["job_id"]))
             assert all(str(getattr(run, key)) == value for key, value in immutable.items())
@@ -564,7 +529,7 @@ async def test_actual_reply_precontact_authority_and_pure_writer_negatives(accou
         contacts=len(google.calls)
         denied=await client.post("/api/capabilities/mail/reply-sends/"+preview["job_id"]+"/execute",json={})
         assert denied.status_code>=400
-        assert google.sent is None and len(model_calls)==5
+        assert google.sent is None and len(model_calls)==DRAFT_MODEL_REQUESTS
         if fault in {"goal_revision","logout","vault_rotation"}:assert len(google.calls)==contacts
         async with factory.accounting_sessions() as db:
             run=await db.scalar(select(WorkflowRunState).where(WorkflowRunState.run_identity==preview["job_id"]))

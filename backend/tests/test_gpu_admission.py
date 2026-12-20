@@ -615,12 +615,17 @@ async def test_stream_holds_gpu_lease_until_final_delta():
     assert second_called is True
 
 
-@pytest.mark.openrouter_legacy  # ADR-035: canonical context over the historical OpenRouter route
 @pytest.mark.asyncio
-async def test_inference_context_derives_interactive_identity_and_priority():
+async def test_inference_context_derives_interactive_identity_and_priority(monkeypatch):
     from src.model_fabric.caller_context import build_canonical_inference_context
-    from src.security.trust_contract import AuthorityGrant, PrincipalType, TrustPrincipal
+    from src.model_fabric.configuration import WorkloadPolicy
+    from src.security.trust_contract import AuthorityGrant, EgressClass, PrincipalType, TrustPrincipal
 
+    # #1484: the route is a usable NEAR TEE text slot (the retired OpenRouter
+    # default is gone); the values mirror near_tee_policy_for_runtime (ADR-035).
+    monkeypatch.setattr("src.model_fabric.caller_context.effective_workload_policy",
+        lambda runtime_path: WorkloadPolicy(runtime_path, egress_class=EgressClass.CLOUD_ALLOWED_FULL,
+            cloud_egress_acknowledged=True, allowed_provider_kinds=("near_tee",)))
     principal = TrustPrincipal(
         principal_id="operator-1",
         principal_type=PrincipalType.OPERATOR,
@@ -651,6 +656,13 @@ async def test_inference_context_derives_interactive_identity_and_priority():
     [
         ("chat_agent", "interactive", GpuPriority.INTERACTIVE_CHAT),
         ("strategist_agent", "background", GpuPriority.ACCEPTED_SCHEDULED_GOAL),
+        # #1111: the routes that moved off strategist_agent keep its priority,
+        # whatever workload label they now carry.
+        ("mail_reply_draft", "interactive", GpuPriority.ACCEPTED_SCHEDULED_GOAL),
+        ("meeting_prep", "interactive", GpuPriority.ACCEPTED_SCHEDULED_GOAL),
+        ("guardian_opportunity_assessment", "background", GpuPriority.ACCEPTED_SCHEDULED_GOAL),
+        ("work_board_proposal", "interactive", GpuPriority.ACCEPTED_SCHEDULED_GOAL),
+        ("repository_repair", "interactive", GpuPriority.ACCEPTED_SCHEDULED_GOAL),
         ("daily_briefing", "report", GpuPriority.REPORTS_RESEARCH_MEMORY),
         ("session_consolidation", "background", GpuPriority.REPORTS_RESEARCH_MEMORY),
         ("screenshot_image_analysis", "vision", GpuPriority.SCREENSHOT_BACKGROUND),

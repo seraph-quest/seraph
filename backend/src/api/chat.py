@@ -20,14 +20,18 @@ from src.approval.runtime import (
     get_current_approval_mode,
     get_current_trust_principal,
     reset_runtime_context,
+    reset_runtime_operator,
     set_runtime_context,
+    set_runtime_operator,
 )
 from src.agent.exceptions import ClarificationRequired
 from config.settings import settings
 from src.agent.direct_chat import (
+    append_ui_context_instructions,
     direct_chat_turn_timeout,
     openrouter_route_block_reason,
     openrouter_route_block_recovery,
+    own_server_failure_fields,
     route_error_from,
     run_direct_local_chat,
     should_use_direct_local_chat,
@@ -72,7 +76,8 @@ from src.vault.redaction import redact_secrets_in_text
 from src.vlm_runtime import direct_local_chat_route_error
 from src.runtime_plugins.cutover import legacy_turns
 from src.runtime_plugins.agent_turns import (AGENT_LOOP_DOMAIN, CordisTurn, TurnBlocked, enter_chat_route,
-                                             chat_runtime_unavailable_message, replayed_ingress_is_duplicate,
+                                             chat_runtime_unavailable_message, current_chat_route,
+                                             replayed_ingress_is_duplicate,
                                              turn_blocked_message,
                                              turn_failure_reason)
 from src.security.trust_contract import AuthorityGrant, PrincipalType, TrustPrincipal
@@ -89,6 +94,48 @@ from src.model_fabric import NoCompliantModelRouteError
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
+
+
+# Chat failures name where the model runs (#1280): NEAR, your own server, or,
+# when the route can't be read, a neutral "the model". Each points to Settings → Model.
+_CHAT_TIMEOUT_TEXT = {
+    "near_tee": "NEAR took too long to answer. Try again; if it keeps happening, check Settings → Model.",
+    "own_server": "Your own server took too long to answer. Check that it is running, then see Settings → Model.",
+    None: "The model took too long to answer. Try again; if it keeps happening, check Settings → Model.",
+}
+_CHAT_STREAM_UNCERTAIN_TEXT = {
+    "near_tee": (
+        "NEAR's answer stopped before Seraph knew it was complete. "
+        "Seraph didn't retry on its own, because it can't tell how far NEAR got. "
+        "Send the message again if you want to retry; if it keeps happening, check Settings → Model."
+    ),
+    "own_server": (
+        "Your own server's answer stopped before Seraph knew it was complete. "
+        "Seraph didn't retry on its own, because it can't tell how far your server got. "
+        "Check that it is running, then send the message again; see Settings → Model."
+    ),
+    None: (
+        "The model's answer stopped before Seraph knew it was complete. "
+        "Seraph didn't retry on its own, because it can't tell how far the model got. "
+        "Send the message again if you want to retry; if it keeps happening, check Settings → Model."
+    ),
+}
+
+
+def _chat_provider(route: object) -> str | None:
+    """``near_tee`` or ``own_server`` from the effective chat route; None when unknown."""
+    provider = str(route.get("provider") or "").strip() if isinstance(route, dict) else ""
+    return provider if provider in {"near_tee", "own_server"} else None
+
+
+def chat_timeout_message(route: object) -> str:
+    """Text for a chat timeout on ``route`` (callers pass the route read after the failure)."""
+    return _CHAT_TIMEOUT_TEXT[_chat_provider(route)]
+
+
+def chat_stream_uncertain_message(route: object) -> str:
+    """Text for a chat stream that ended early on ``route`` (callers pass the route read after the failure)."""
+    return _CHAT_STREAM_UNCERTAIN_TEXT[_chat_provider(route)]
 
 
 async def _route_block_detail(error: BaseException, *, provider_contacted: bool = False) -> dict[str, object]:
@@ -273,7 +320,7 @@ def _bind_chat_principal(
         principal = get_current_trust_principal()
     if principal is None:
         raise ChatAuthorityError(
-            "Chat requires an authenticated operator before OpenRouter inference.",
+            "Sign in to Seraph before you chat.",
             status_code=401,
             code="chat_authentication_required",
         )
@@ -821,6 +868,7 @@ async def chat(request: ChatRequest, http_request: HttpRequest):
                         is_onboarding=is_onboarding,
                         session_id=session.id,
                         request_id=llm_request_id,
+                        **({"ui_context": request.ui_context} if request.ui_context is not None else {}),
                     ),
                     timeout=direct_chat_turn_timeout(),
                 )
@@ -849,7 +897,7 @@ async def chat(request: ChatRequest, http_request: HttpRequest):
                         "runtime": "direct-openrouter-chat",
                     },
                 )
-                raise HTTPException(status_code=504, detail="OpenRouter chat timed out — try again")
+                raise HTTPException(status_code=504, detail=chat_timeout_message(await current_chat_route()))
             except NoCompliantModelRouteError as exc:
                 await cordis_blocked(NoCompliantModelRouteError.code)
                 safe_reason = await redact_secrets_in_text(str(exc) or NoCompliantModelRouteError.code)
@@ -890,7 +938,9 @@ async def chat(request: ChatRequest, http_request: HttpRequest):
             except Exception as e:
                 await cordis_blocked("agent_turn_failed")
                 logger.exception("Direct OpenRouter chat failed")
-                safe_detail = await redact_secrets_in_text(f"Agent error: {e}")
+                own_fields = own_server_failure_fields(e)
+                safe_detail = await redact_secrets_in_text(
+                    own_fields["content"] if own_fields else f"Agent error: {e}")
                 await log_agent_run_event(
                     session_id=session.id,
                     transport="rest",
@@ -975,12 +1025,16 @@ async def chat(request: ChatRequest, http_request: HttpRequest):
                     exc_info=True,
                 )
                 agent = build_agent()
+            append_ui_context_instructions(agent, request.ui_context)
         if cordis_turn is not None:
             if cordis_turn.profile != ("onboarding" if is_onboarding else "agent"):
                 await cordis_blocked("agent_turn_profile_changed")
                 raise HTTPException(status_code=503, detail={"code": "agent_turn_profile_changed",
                                                              "message": turn_blocked_message("agent_turn_profile_changed")})
-            cordis_turn.attach(agent)
+            # #1108: the turn's step executor runs the loop; agent.run is never called on this route.
+            runner = cordis_turn.bind(agent)
+        else:
+            runner = agent
 
         revocation_scope = None
         try:
@@ -998,12 +1052,14 @@ async def chat(request: ChatRequest, http_request: HttpRequest):
                 trust_principal=chat_principal,
             )
             llm_request_token = set_current_llm_request_id(llm_request_id)
+            operator_token = set_runtime_operator(operator)
             run_ctx = contextvars.copy_context()
+            reset_runtime_operator(operator_token)
             reset_runtime_context(tokens)
             reset_current_llm_request_id(llm_request_token)
             try:
                 result = await asyncio.wait_for(
-                    asyncio.to_thread(run_ctx.run, agent.run, request.message),
+                    asyncio.to_thread(run_ctx.run, runner.run, request.message),
                     timeout=settings.agent_chat_timeout,
                 )
             except Exception as exc:
@@ -1020,11 +1076,16 @@ async def chat(request: ChatRequest, http_request: HttpRequest):
                 detail={"code": "session_revoked", "message": "Operator session was revoked during inference."},
             ) from exc
         except ApprovalRequired as exc:
+            resume_message = (
+                cordis_turn.build_approval_resume_message(request.message, paused_tool=exc.tool_name)
+                if cordis_turn is not None else request.message
+            )
             await cordis_blocked("approval_required")
             await ensure_authorized(revocation_scope)
             await approval_repository.merge_details(
                 exc.approval_id,
-                {"resume_message": request.message},
+                # #1096 / #1561: scrub sealed values and list any already-completed tool calls.
+                {"resume_message": resume_message},
             )
             try:
                 approval_row = await approval_repository.get(exc.approval_id)
@@ -1156,7 +1217,7 @@ async def chat(request: ChatRequest, http_request: HttpRequest):
                     "request_id": llm_request_id,
                 },
             )
-            raise HTTPException(status_code=504, detail="Agent timed out — try a simpler request")
+            raise HTTPException(status_code=504, detail=chat_timeout_message(await current_chat_route()))
         except asyncio.CancelledError:
             if cordis_turn is not None:
                 cordis_turn.cancel()
@@ -1166,8 +1227,10 @@ async def chat(request: ChatRequest, http_request: HttpRequest):
             turn_reason = turn_failure_reason(e) if cordis_turn is not None else None
             await cordis_blocked(turn_reason or "agent_turn_failed")
             logger.exception("Agent execution failed")
+            own_fields = None if turn_reason else own_server_failure_fields(e)
             safe_detail = await redact_secrets_in_text(
-                turn_blocked_message(turn_reason, cordis_turn) if turn_reason else f"Agent error: {e}")
+                turn_blocked_message(turn_reason, cordis_turn) if turn_reason
+                else own_fields["content"] if own_fields else f"Agent error: {e}")
             await log_agent_run_event(
                 session_id=session.id,
                 transport="rest",
@@ -1256,6 +1319,9 @@ async def chat(request: ChatRequest, http_request: HttpRequest):
             await asyncio.shield(cordis_blocked("agent_turn_cancelled" if cancelled else "agent_turn_failed"))
         raise
     finally:
+        if cordis_turn is not None:
+            # #1096: the turn is over (settled, refused or failed): forget its live secret values.
+            cordis_turn.sensitive.clear()
         if legacy_turn_held:
             legacy_turns.leave(AGENT_LOOP_DOMAIN)
 

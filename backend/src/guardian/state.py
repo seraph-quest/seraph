@@ -62,12 +62,31 @@ class GuardianState:
     judgment_proof_lines: tuple[str, ...] = ()
     restraint_reasons: tuple[str, ...] = ()
     user_model_benchmark_diagnostics: tuple[str, ...] = ()
+    bounded_guardian_snapshot: str = ""
+    session_todos_summary: str = ""
 
     @property
     def active_goals_summary(self) -> str:
         return self.observer_context.active_goals_summary
 
-    def to_prompt_block(self) -> str:
+    def to_dynamic_prompt_block(
+        self,
+        *,
+        include_snapshot: bool = False,
+        include_memories: bool = False,
+    ) -> str:
+        """Render volatile guardian state without duplicating top-level snapshot/memories."""
+        return self.to_prompt_block(
+            include_snapshot=include_snapshot,
+            include_memories=include_memories,
+        )
+
+    def to_prompt_block(
+        self,
+        *,
+        include_snapshot: bool = True,
+        include_memories: bool = True,
+    ) -> str:
         """Render the synthesized guardian state as one operator-facing block."""
         lines = [
             f"Overall confidence: {self.confidence.overall}",
@@ -87,10 +106,13 @@ class GuardianState:
         if self.active_goals_summary:
             lines.extend(["", "Active goals:", self.active_goals_summary])
 
-        if self.bounded_memory_context:
-            lines.extend(["", "Bounded recall:", self.bounded_memory_context])
+        if include_snapshot:
+            if self.bounded_memory_context:
+                lines.extend(["", "Bounded recall:", self.bounded_memory_context])
+        elif self.session_todos_summary:
+            lines.extend(["", "Bounded recall:", self.session_todos_summary])
 
-        if self.memory_context:
+        if include_memories and self.memory_context:
             lines.extend(["", "Relevant memories:", self.memory_context])
 
         if self.episodic_memory_context:
@@ -929,6 +951,7 @@ async def _build_guardian_state(
     from src.memory.procedural_guidance import load_procedural_memory_guidance
     from src.memory.retrieval_planner import plan_memory_retrieval
     from src.memory.snapshots import (
+        get_cached_chat_guardian_prefix,
         get_or_create_bounded_guardian_snapshot,
         render_bounded_guardian_snapshot,
     )
@@ -1018,6 +1041,7 @@ async def _build_guardian_state(
     retrieval = await plan_memory_retrieval(
         query=query,
         active_projects=active_projects,
+        trust_principal=trust_principal,
     )
     memory_context = retrieval.semantic_context
     episodic_memory_context = retrieval.episodic_context
@@ -1040,20 +1064,28 @@ async def _build_guardian_state(
                 snapshot_session_key = f"{session_id}:{created_at.isoformat()}"
             else:
                 snapshot_session_key = session_id
-        bounded_snapshot = await get_or_create_bounded_guardian_snapshot(
-            soul_context=soul_context,
-            session_id=snapshot_session_key,
-        )
+        if snapshot_session_key:
+            prefix = await get_cached_chat_guardian_prefix(
+                snapshot_session_key,
+                soul_context=soul_context,
+            )
+            bounded_snapshot = prefix.content
+        else:
+            bounded_snapshot = await get_or_create_bounded_guardian_snapshot(
+                soul_context=soul_context,
+                session_id=None,
+            )
     except Exception:
         logger.debug("Failed to load bounded guardian snapshot", exc_info=True)
         bounded_snapshot, _ = await render_bounded_guardian_snapshot(
             soul_context=soul_context,
         )
+    todos_summary = _summarize_bounded_todos(
+        todos=session_todos,
+    )
     bounded_memory_context = _merge_memory_contexts(
         bounded_snapshot,
-        _summarize_bounded_todos(
-        todos=session_todos,
-        ),
+        todos_summary,
     )
     world_model = build_guardian_world_model(
         observer_context=observer_context,
@@ -1159,5 +1191,7 @@ async def _build_guardian_state(
         judgment_proof_lines=judgment_proof_lines,
         restraint_reasons=restraint_reasons,
         user_model_benchmark_diagnostics=user_model_benchmark_diagnostics,
+        bounded_guardian_snapshot=bounded_snapshot,
+        session_todos_summary=todos_summary,
         confidence=confidence,
     )

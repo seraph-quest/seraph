@@ -1996,7 +1996,7 @@ async def test_shutdown_stops_agent_commands_before_the_owner_lease_is_released(
     command under the launch fence first, long before the workspace owner lease is released."""
     from contextlib import asynccontextmanager
 
-    import src.app as app_module
+    import src.runtime_plugins.application as app_module
     from src.runtime_plugins import worker as worker_module
 
     order: list[str] = []
@@ -2018,9 +2018,9 @@ async def test_shutdown_stops_agent_commands_before_the_owner_lease_is_released(
         return original_release(self)
 
     monkeypatch.setattr(process_runtime_manager, "stop_all_processes", stop_all)
-    monkeypatch.setattr(app_module, "_lifespan_services", services)
+    monkeypatch.setattr(app_module, "_full_services", services)
     monkeypatch.setattr(worker_module.ProviderWorker, "release_workspace", release)
-    async with app_module._provider_worker_lifespan(SimpleNamespace(state=SimpleNamespace())):
+    async with app_module._provider_worker(SimpleNamespace(state=SimpleNamespace())):
         assert order == []
     assert order == ["agent_commands_stopped", "lease_released"]
     assert process_runtime_manager._launches_blocked == 0
@@ -2032,7 +2032,7 @@ def test_start_process_stops_a_child_it_could_not_register(monkeypatch, spawned)
     from src.execution import process_isolation
 
     posture = process_isolation.ProcessIsolationPosture("isolated", bwrap_path="/usr/bin/bwrap")
-    monkeypatch.setattr(process_tools_module, "_require_sandbox_posture", lambda: posture)
+    monkeypatch.setattr(process_tools_module, "_require_sandbox_posture", lambda *_tool: posture)
     monkeypatch.setattr(process_tools_module, "_prepare_sandbox", lambda *a, **k: process_tools_module._PreparedSandbox(
         launch=SimpleNamespace(argv=["bwrap"], network=None, pass_fds=[], status_read_fd=-1, close=lambda: None,
                                close_child_fds=lambda: None), env={}, view_summary={}))
@@ -2067,7 +2067,7 @@ def test_session_teardown_ends_a_start_process_still_waiting_for_its_guard(monke
     from src.execution import process_isolation
 
     posture = process_isolation.ProcessIsolationPosture("isolated", bwrap_path="/usr/bin/bwrap")
-    monkeypatch.setattr(process_tools_module, "_require_sandbox_posture", lambda: posture)
+    monkeypatch.setattr(process_tools_module, "_require_sandbox_posture", lambda *_tool: posture)
     status_read, status_write = os.pipe()
     closed = []
 
@@ -2129,8 +2129,9 @@ def test_run_command_cancellation_ends_a_launch_still_waiting_for_its_guard(monk
     status_read, status_write = os.pipe()
     children = []
 
-    def fork(argv, *, network, **kwargs):
+    def fork(argv, *, network, seatbelt_token=None, network_mode="joined", **kwargs):
         assert network is None  # this stand-in sandbox names no agent network
+        assert network_mode == "joined"
         child = spawned.popen(argv, **kwargs)
         children.append(child)
         return child
@@ -2159,7 +2160,7 @@ def _unforked_launch_stand_ins(monkeypatch, spawned, *, prepare_gate=None, on_fo
     from src.execution import process_isolation
 
     posture = process_isolation.ProcessIsolationPosture("isolated", bwrap_path="/usr/bin/bwrap")
-    monkeypatch.setattr(process_tools_module, "_require_sandbox_posture", lambda: posture)
+    monkeypatch.setattr(process_tools_module, "_require_sandbox_posture", lambda *_tool: posture)
     status_read, status_write = os.pipe()
     closed = []
 

@@ -12,7 +12,8 @@ import json
 from sqlalchemy import select
 
 from src.work_board.contracts import GeneralTaskEnvelope, WorkBoardOwner
-from src.work_board.communication_contracts import CommunicationPreparationBinding, TOOL_ID, METADATA_MAX_BYTES
+from src.work_board.communication_contracts import (COMMUNICATION_SOURCE_ROUTES, CommunicationPreparationBinding,
+    TOOL_ID, METADATA_MAX_BYTES)
 from src.work_board.general_task import canonical, digest
 from src.work_board.repository import BoardError
 
@@ -154,8 +155,8 @@ def assert_current_preparation_policy(binding):
     if type(binding) is not CommunicationPreparationBinding or binding._seal is not _PREPARATION_SEAL:
         raise BoardError("communication_preparation_seal_required", "Original source producer required", status_code=409)
     try:
-        current = vertical_inference_policy("strategist_agent")[1]
-    except (PermissionError, ValueError) as error:
+        current = vertical_inference_policy(COMMUNICATION_SOURCE_ROUTES[binding.capability_id])[1]
+    except (KeyError, PermissionError, ValueError) as error:
         raise BoardError("communication_preparation_policy_changed", "Review original source policy", status_code=409) from error
     if current != binding.policy_digest:
         raise BoardError("communication_preparation_policy_changed", "Original source policy changed", status_code=409)
@@ -605,11 +606,12 @@ async def _publish_source(principal, child_id, fence, ordinal, dispatcher):
         # Stage the actual reviewed route before the SQL writer. The governed
         # accounting writer compares this exact policy digest before reserving.
         from src.model_fabric.near_tee_vertical import near_tee_vertical_route, vertical_inference_policy
-        if near_tee_vertical_route("strategist_agent") is not None:
+        source_route = COMMUNICATION_SOURCE_ROUTES[capability]
+        if near_tee_vertical_route(source_route) is not None:
             # #1159: the Mail/Calendar source step runs on the NEAR TEE text
             # slot. No route amount is read (ADR-037, #1284).
             try:
-                _configured, source_policy_digest, near_setup = vertical_inference_policy("strategist_agent")
+                _configured, source_policy_digest, near_setup = vertical_inference_policy(source_route)
             except PermissionError as error:
                 raise BoardError("communication_source_policy_unavailable", "Review source inference policy",
                     status_code=409) from error
@@ -619,8 +621,8 @@ async def _publish_source(principal, child_id, fence, ordinal, dispatcher):
             setup = configured.openrouter_setup
             if setup is None or configured.status != "ready" or configured.egress_revoked:
                 raise BoardError("communication_source_policy_unavailable", "Review source inference policy", status_code=409)
-            policy = openrouter_policy_for_setup(setup, "strategist_agent")
-            route = ((setup.routes or {}).get(route_slot_for_task_class(canonical_route_spec("strategist_agent").task_class))
+            policy = openrouter_policy_for_setup(setup, source_route)
+            route = ((setup.routes or {}).get(route_slot_for_task_class(canonical_route_spec(source_route).task_class))
                 if setup.schema_version == OPENROUTER_SETUP_V2_SCHEMA_VERSION else setup)
             if route is None or getattr(route, "enabled", True) is not True:
                 raise BoardError("communication_source_policy_unavailable", "Current source route required", status_code=409)

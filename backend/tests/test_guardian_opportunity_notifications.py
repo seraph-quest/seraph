@@ -12,8 +12,6 @@ from src.guardian.opportunities import now
 from src.guardian.opportunity_contracts import OpportunityError
 from src.observer.native_notification_queue import NativeNotificationQueue
 
-# ADR-035: pins guardian opportunity notifications whose setup saves the historical OpenRouter route
-pytestmark = pytest.mark.openrouter_legacy
 
 
 async def test_opportunity_outbox_default_opt_in_idempotency_unknown_cap(isolated_runtime):
@@ -89,14 +87,14 @@ async def test_an_unreadable_calendar_alone_never_holds_an_opportunity_notificat
 
 # Unlike the historical admission-only fixture above, these regressions run
 # real auth/Goal/watch/policy/proofs/native assessment; only HTTP is intercepted.
-from tests.test_inference_accounting import accounting_db, setup_configuration
+from tests.test_inference_accounting import accounting_db
 from tests.test_research_native_vertical import real_auth, ResponseBytes
-from tests.test_guardian_opportunity_vertical import OpportunityHttpBoundary
+from tests.test_guardian_opportunity_vertical import (OPPORTUNITY_PROFILE_ID, OpportunityHttpBoundary,
+    install_opportunity_near_route)
 
 
 async def _actual_notification_intent(accounting_db, monkeypatch, *, auth_cookies=None):
     import httpx
-    from dataclasses import replace
     from datetime import datetime, timezone
     from uuid import uuid4
     from fastapi import FastAPI
@@ -104,25 +102,16 @@ async def _actual_notification_intent(accounting_db, monkeypatch, *, auth_cookie
     from src.auth.middleware import OperatorAuthMiddleware
     from src.guardian import source_watch
     from src.guardian.opportunity_runtime import execute_assessment
-    from src.model_fabric.configuration import write_model_fabric_configuration
     from src.model_fabric import remote_inference_admission
     from src.security.http_transport import fetch_pinned_https
     from src.workflows.job_runtime import durable_job_repository
     from config.settings import settings
     monkeypatch.setattr(settings, "operator_auth_idle_seconds", 3600)
     root, _, factory = accounting_db
-    configured = setup_configuration()
-    write_model_fabric_configuration(replace(model_fabric_settings._setup_configuration(
-        replace(configured.openrouter_setup, timeout_seconds=30, capabilities=("text", "structured_output")),
-        profiles=(), policies=()), egress_revision=configured.egress_revision+1))
-    await durable_job_repository.ensure_inference_ledger()
     calls, sources = [], []
     original_client = httpx.AsyncClient
-    def clients(**kwargs):
-        if kwargs.get("transport") is None:
-            kwargs["transport"] = OpportunityHttpBoundary(calls, {})
-        return original_client(**kwargs)
-    monkeypatch.setattr(httpx, "AsyncClient", clients)
+    await install_opportunity_near_route(monkeypatch, OpportunityHttpBoundary(calls, {}))
+    await durable_job_repository.ensure_inference_ledger()
     versions = iter(("Previous public release\n", "A relevant new public release\n"))
     async def public_http(request):
         sources.append(str(request.url))
@@ -152,7 +141,7 @@ async def _actual_notification_intent(accounting_db, monkeypatch, *, auth_cookie
                 assert auth_cookies[name]
         for capability in ("text","structured_output","health","latency_ms"):
             response=await client.post("/api/settings/model-fabric/canary",json=dict(
-                profile_id="openrouter",capability=capability,timeout_seconds=30))
+                profile_id=OPPORTUNITY_PROFILE_ID,capability=capability,timeout_seconds=30))
             assert response.status_code==200 and response.json()["outcome"]=="passed",response.text
         current=datetime.now(timezone.utc)
         response=await client.post("/api/goals",json=dict(title="Actual notification review",

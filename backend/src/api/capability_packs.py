@@ -274,8 +274,10 @@ def _lifecycle_http_error(exc: Exception) -> HTTPException:
     """Return a redacted error; paths and approval internals never cross API."""
 
     from src.extensions.capability_pack import CapabilityPackLifecycleBusy
+    from src.work_board.authored_packages import LIFECYCLE_BUSY_RECOVERY
     if isinstance(exc, CapabilityPackLifecycleBusy):
-        return HTTPException(status_code=409,detail={"code":"capability_pack_lifecycle_busy","recovery":"Retry the exact request after the current short authority commit finishes."})
+        # Retryable contention: the same 503 the Work Board entry stage reports.
+        return HTTPException(status_code=503,detail={"code":"capability_pack_lifecycle_busy","recovery":LIFECYCLE_BUSY_RECOVERY})
     message = str(exc).lower()
     # Expiry and CAS races are retryable state conflicts even though their
     # internal messages contain the word approval. Keep binding details redacted.

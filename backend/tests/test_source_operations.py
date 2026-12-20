@@ -5,7 +5,7 @@ from fastapi import HTTPException
 from httpx import ASGITransport, AsyncClient
 from starlette.requests import Request
 
-from src.app import create_app
+from tests.support.application import serving_app
 from src.auth.cancellation import RuntimeRevokedError
 from src.api.capabilities import SourceEvidenceRequest, source_evidence
 from src.approval.runtime import reset_runtime_context, set_runtime_context
@@ -86,7 +86,7 @@ async def test_source_adapters_endpoint_exposes_ready_public_adapters_and_degrad
         patch("src.extensions.source_operations.mcp_manager.get_config", return_value=mcp_entries),
         patch("src.extensions.source_operations.mcp_manager.get_server_tools", return_value=[]),
     ):
-        async with AsyncClient(transport=ASGITransport(app=create_app()), base_url="http://test") as client:
+        async with AsyncClient(transport=ASGITransport(app=serving_app()), base_url="http://test") as client:
             response = await client.get("/api/capabilities/source-adapters")
 
     assert response.status_code == 200
@@ -120,7 +120,7 @@ async def test_source_evidence_endpoint_collects_search_results_in_normalized_sh
     ]
 
     with patch("src.extensions.source_operations.search_web_records", return_value=(records, [])):
-        async with AsyncClient(transport=ASGITransport(app=create_app()), base_url="http://test") as client:
+        async with AsyncClient(transport=ASGITransport(app=serving_app()), base_url="http://test") as client:
             response = await client.post(
                 "/api/capabilities/source-evidence",
                 headers={"X-Seraph-Session-Id": "test-auth-bypass"},
@@ -142,7 +142,7 @@ async def test_source_evidence_endpoint_collects_public_page_content():
         "src.extensions.source_operations.browse_webpage",
         return_value="Seraph can inspect public webpages and summarize them.",
     ):
-        async with AsyncClient(transport=ASGITransport(app=create_app()), base_url="http://test") as client:
+        async with AsyncClient(transport=ASGITransport(app=serving_app()), base_url="http://test") as client:
             response = await client.post(
                 "/api/capabilities/source-evidence",
                 headers={"X-Seraph-Session-Id": "test-auth-bypass"},
@@ -322,7 +322,7 @@ async def test_source_evidence_endpoint_reads_existing_browser_snapshot():
         content="Snapshot content from an existing browser session.",
     )
 
-    async with AsyncClient(transport=ASGITransport(app=create_app()), base_url="http://test") as client:
+    async with AsyncClient(transport=ASGITransport(app=serving_app()), base_url="http://test") as client:
         response = await client.post(
             "/api/capabilities/source-evidence",
             headers={"X-Seraph-Session-Id": "test-auth-bypass"},
@@ -354,7 +354,7 @@ async def test_source_evidence_endpoint_denies_cross_session_browser_snapshot_ow
         content="Snapshot content from another browser session.",
     )
 
-    async with AsyncClient(transport=ASGITransport(app=create_app()), base_url="http://test") as client:
+    async with AsyncClient(transport=ASGITransport(app=serving_app()), base_url="http://test") as client:
         response = await client.post(
             "/api/capabilities/source-evidence",
             headers={"X-Seraph-Session-Id": "test-auth-bypass"},
@@ -401,7 +401,7 @@ async def test_source_evidence_endpoint_reports_degraded_managed_connector_with_
         patch("src.extensions.source_operations.mcp_manager.get_config", return_value=mcp_entries),
         patch("src.extensions.source_operations.mcp_manager.get_server_tools", return_value=[]),
     ):
-        async with AsyncClient(transport=ASGITransport(app=create_app()), base_url="http://test") as client:
+        async with AsyncClient(transport=ASGITransport(app=serving_app()), base_url="http://test") as client:
             response = await client.post(
                 "/api/capabilities/source-evidence",
                 headers={"X-Seraph-Session-Id": "test-auth-bypass"},
@@ -479,7 +479,7 @@ async def test_source_adapters_endpoint_promotes_managed_connector_when_runtime_
         patch("src.extensions.source_operations.mcp_manager.get_config", return_value=mcp_entries),
         patch("src.extensions.source_operations.mcp_manager.get_server_tools", return_value=server_tools),
     ):
-        async with AsyncClient(transport=ASGITransport(app=create_app()), base_url="http://test") as client:
+        async with AsyncClient(transport=ASGITransport(app=serving_app()), base_url="http://test") as client:
             response = await client.get("/api/capabilities/source-adapters")
 
     assert response.status_code == 200
@@ -574,7 +574,7 @@ async def test_source_evidence_endpoint_collects_github_work_items_via_bound_run
         patch("src.extensions.source_operations.mcp_manager.get_config", return_value=mcp_entries),
         patch("src.extensions.source_operations.mcp_manager.get_server_tools", return_value=server_tools),
     ):
-        async with AsyncClient(transport=ASGITransport(app=create_app()), base_url="http://test") as client:
+        async with AsyncClient(transport=ASGITransport(app=serving_app()), base_url="http://test") as client:
             response = await client.post(
                 "/api/capabilities/source-evidence",
                 headers={"X-Seraph-Session-Id": "test-auth-bypass"},
@@ -743,7 +743,7 @@ async def test_source_review_plan_endpoint_returns_structured_steps(tmp_path):
         patch("src.extensions.source_operations.mcp_manager.get_config", return_value=mcp_entries),
         patch("src.extensions.source_operations.mcp_manager.get_server_tools", return_value=server_tools),
     ):
-        async with AsyncClient(transport=ASGITransport(app=create_app()), base_url="http://test") as client:
+        async with AsyncClient(transport=ASGITransport(app=serving_app()), base_url="http://test") as client:
             response = await client.post(
                 "/api/capabilities/source-review-plan",
                 json={
@@ -2131,7 +2131,7 @@ async def test_source_mutation_plan_endpoint_returns_structured_scope():
     }
 
     with patch("src.api.capabilities.build_source_mutation_plan", return_value=mutation_plan):
-        async with AsyncClient(transport=ASGITransport(app=create_app()), base_url="http://test") as client:
+        async with AsyncClient(transport=ASGITransport(app=serving_app()), base_url="http://test") as client:
             response = await client.post(
                 "/api/capabilities/source-mutation-plan",
                 json={
@@ -2166,7 +2166,7 @@ async def test_source_report_plan_endpoint_returns_review_and_publish_plan():
     }
 
     with patch("src.api.capabilities.build_source_report_plan", return_value=report_plan):
-        async with AsyncClient(transport=ASGITransport(app=create_app()), base_url="http://test") as client:
+        async with AsyncClient(transport=ASGITransport(app=serving_app()), base_url="http://test") as client:
             response = await client.post(
                 "/api/capabilities/source-report-plan",
                 json={

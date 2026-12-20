@@ -5,9 +5,18 @@ reviewed and where their manifests live. The routes also need, per
 connector, the provider object (``read``, ``draft``, ``send``), its OAuth
 endpoints for the cockpit's callback and the one transport every contact
 crosses. ``CONNECTOR_RUNTIMES`` is that closed, reviewed table: an immutable
-mapping, empty until a provider is reviewed (Slack is #1310). A connector
-with a manifest but no runtime entry shows on the Accounts card and can be
-disconnected, but cannot connect, read or send (``connector_runtime_missing``).
+mapping, still empty — no native SDK provider is reviewed yet (Slack is #1310) —
+so the SDK's generic connect/read/draft/send route path serves no connector. A
+connector with a manifest but no runtime entry shows on the Accounts card and
+can be disconnected, but cannot connect, read or send (``connector_runtime_missing``).
+The four reviewed manifest providers (#1553 M1) are wired through three
+coexisting mechanisms instead of this table: Gmail and Calendar through the
+Cordis bound adapter (``runtime_plugins.bound_adapters``, whose operations
+``mail_seam``/``calendar_seam`` declare in ``ADAPTER_OPERATIONS``); GitHub and
+Forgejo through route delegation (their work-admitting HTTP routes delegate
+through the provider wrappers to the existing owners and their own seams); and
+Forgejo's browser write runtime, additionally seam-gated inside the browser
+owner (``src.browser.forgejo_profile``'s ``browser_seam`` fast-fail).
 
 Nothing here decides authority: every call still goes through the binding,
 connection, grant, approval and seam checks of the SDK modules.
@@ -36,8 +45,22 @@ class ConnectorRuntimeEntry:
     account_label: Callable[[Any], Any] | None = None
 
 
-# The closed, reviewed table. Tests replace it with fakes; no provider is reviewed yet.
-CONNECTOR_RUNTIMES: Mapping[str, ConnectorRuntimeEntry] = MappingProxyType({})
+# The closed, reviewed runtime table (#1675, #1683). Tests replace it with fakes.
+# Registered entries construct fresh provider/transport objects per call and
+# perform zero I/O or settings reads at import time.
+def _build_connector_runtimes() -> Mapping[str, ConnectorRuntimeEntry]:
+    from .m365_provider import m365_runtime_entry
+    from .slack_provider import slack_runtime_entry
+
+    return MappingProxyType(
+        {
+            "slack": slack_runtime_entry(),
+            "m365": m365_runtime_entry(),
+        }
+    )
+
+
+CONNECTOR_RUNTIMES: Mapping[str, ConnectorRuntimeEntry] = _build_connector_runtimes()
 
 
 def runtime_for(connector_id: str) -> ConnectorRuntimeEntry:

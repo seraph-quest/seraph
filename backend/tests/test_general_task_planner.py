@@ -5,7 +5,6 @@ import json
 import socket
 import time
 
-import httpx
 import pytest
 
 from config.settings import settings
@@ -15,8 +14,6 @@ from src.work_board.general_task_planner import GeneralTaskPlanner, planner_mess
 from src.work_board.repository import BoardError
 from tests.support.brokers import use_inference_broker
 
-# ADR-035: pins general-task planning/continuation/accounting mechanics whose model step runs over the intercepted historical OpenRouter route
-pytestmark = pytest.mark.openrouter_legacy
 
 
 def descriptor():
@@ -109,6 +106,8 @@ async def test_missing_authority_denies_before_policy_and_contact(changes, reaso
 
 
 async def prepare(accounting_db, monkeypatch, *, existing_owner=None):
+    # Writes the retired OpenRouter route (#1484): kept only for callers that
+    # never plan through it. Planning tests use tests.support.live_planning.
     from src.auth.service import create_session
     from src.api.model_fabric_settings import _setup_configuration
     from src.model_fabric.configuration import write_model_fabric_configuration
@@ -170,33 +169,24 @@ async def prepare(accounting_db, monkeypatch, *, existing_owner=None):
     ("not JSON", False),
 ])
 async def test_real_serial_broker_records_planning_contact_without_task_execution(accounting_db, monkeypatch, content, valid):
+    # #1484: the literal planner reply comes from the operator's own server
+    # (zero cost), not the retired OpenRouter route.
     from sqlalchemy import select
     from src.db.models import WorkflowRunState, WorkBoardTask
-    jobs, owner = await prepare(accounting_db, monkeypatch)
-    calls = []
-    class Bytes(httpx.AsyncByteStream):
-        async def __aiter__(self):
-            yield json.dumps({"id": "gen-planner-fixture", "usage": {"cost": "0"},
-                "choices": [{"message": {"role": "assistant", "content": content}}]}).encode()
-    class Boundary(httpx.AsyncBaseTransport):
-        async def handle_async_request(self, request):
-            assert str(request.url) == "https://openrouter.ai/api/v1/chat/completions"
-            snapshot = await jobs.inference_accounting_snapshot()
-            assert len(snapshot["operations"]) == 1
-            entry = json.loads(snapshot["operations"][0]["evidence_json"])[1]
-            assert entry["kind"] == "general_task_group_reservation.v1"
-            assert entry["role"] == "initial_proposal" and entry["call_ordinal"] == 1
-            assert entry["group"]["owner_session_id"] == owner.session_id
-            assert entry["group"]["goal_id"] == "goal:fixture"
-            assert entry["group"]["max_inference_calls"] == 12
-            assert entry["selected_grant_digest"] is None
-            calls.append(json.loads(request.content))
-            return httpx.Response(200, request=request, stream=Bytes())
-    original = httpx.AsyncClient
-    def intercepted(*args, **kwargs):
-        kwargs["transport"] = Boundary()
-        return original(*args, **kwargs)
-    monkeypatch.setattr(httpx, "AsyncClient", intercepted)
+    from tests.support.live_planning import prepare_own_server_planning
+    jobs, owner, server = await prepare_own_server_planning(accounting_db, monkeypatch, content=content)
+    async def inspect_reservation(_body):
+        snapshot = await jobs.inference_accounting_snapshot()
+        assert len(snapshot["operations"]) == 1
+        entry = json.loads(snapshot["operations"][0]["evidence_json"])[1]
+        assert entry["kind"] == "general_task_group_reservation.v1"
+        assert entry["role"] == "initial_proposal" and entry["call_ordinal"] == 1
+        assert entry["group"]["owner_session_id"] == owner.session_id
+        assert entry["group"]["goal_id"] == "goal:fixture"
+        assert entry["group"]["max_inference_calls"] == 12
+        assert entry["selected_grant_digest"] is None
+    server["before_reply"] = inspect_reservation
+    calls = server["contacts"]
     if valid:
         plan = await propose(accounting_db, owner)
         assert plan.steps[0].tool_id == "fixture.read"
@@ -235,9 +225,13 @@ async def test_real_serial_broker_records_planning_contact_without_task_executio
 
 @pytest.mark.asyncio
 async def test_missing_structured_output_proof_creates_no_contact_or_job(accounting_db, monkeypatch):
+    # #1484: capability proofs gate the NEAR TEE text slot (the own server
+    # carries none), so this guard runs on NEAR.
     from sqlalchemy import delete, select
     from src.db.models import ModelCapabilityProofRecord, WorkflowRunState
-    jobs, owner = await prepare(accounting_db, monkeypatch)
+    from tests.near_tee_support import near_inference_requests
+    from tests.support.live_planning import prepare_near_tee_planning
+    jobs, owner, near = await prepare_near_tee_planning(accounting_db, monkeypatch)
     async with accounting_db[2]() as db:
         await db.execute(delete(ModelCapabilityProofRecord).where(ModelCapabilityProofRecord.capability == "structured_output"))
         await db.commit()
@@ -245,6 +239,7 @@ async def test_missing_structured_output_proof_creates_no_contact_or_job(account
         await propose(accounting_db, owner)
     assert error.value.code == "general_task_planning_route_denied"
     assert "proof_missing:structured_output" in str(error.value)
+    assert near_inference_requests(near) == []
     assert (await jobs.inference_accounting_snapshot())["operations"] == []
     async with accounting_db[2]() as db:
         assert list((await db.execute(select(WorkflowRunState))).scalars()) == []
@@ -253,18 +248,26 @@ async def test_missing_structured_output_proof_creates_no_contact_or_job(account
 @pytest.mark.asyncio
 async def test_revoked_policy_creates_no_contact_or_job(accounting_db, monkeypatch):
     from src.model_fabric.configuration import read_model_fabric_configuration, write_model_fabric_configuration
-    jobs, owner = await prepare(accounting_db, monkeypatch)
+    from tests.support.live_planning import prepare_own_server_planning
+    jobs, owner, server = await prepare_own_server_planning(accounting_db, monkeypatch)
     configured = read_model_fabric_configuration()
     write_model_fabric_configuration(replace(configured, egress_revoked=True, egress_revision=3))
-    with pytest.raises(BoardError, match="provider_policy_revoked_or_unavailable"):
+    # #1484: on a live slot a revoked egress is the stable route block
+    # ``provider_policy_revoked`` (the retired OpenRouter path reported
+    # ``provider_policy_revoked_or_unavailable`` from its policy lookup).
+    with pytest.raises(BoardError, match="provider_policy_revoked") as error:
         await GeneralTaskPlanner().propose(None, owner, task_input(), [descriptor()], 1, "intent")
+    assert error.value.code == "provider_policy_revoked"
+    assert server["contacts"] == []
     assert (await jobs.inference_accounting_snapshot())["operations"] == []
 
 
 @pytest.mark.asyncio
 async def test_unavailable_vault_redaction_blocks_before_contact(accounting_db, monkeypatch):
-    jobs, owner = await prepare(accounting_db, monkeypatch)
+    from tests.support.live_planning import prepare_own_server_planning
+    jobs, owner, server = await prepare_own_server_planning(accounting_db, monkeypatch)
     with pytest.raises(BoardError) as error:
         await GeneralTaskPlanner().propose(None, owner, task_input(), [descriptor()], 1, "intent")
     assert error.value.code == "general_task_planning_secret_input"
+    assert server["contacts"] == []
     assert (await jobs.inference_accounting_snapshot())["operations"] == []

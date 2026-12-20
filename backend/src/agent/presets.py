@@ -81,13 +81,14 @@ PRESETS = MappingProxyType({item["preset_id"]: item for item in (
     _guardian("guardian.evening_review", "evening_review", "0.6", "512"),
     _guardian("guardian.activity_digest", "activity_digest", "0.6", "768"),
     _guardian("guardian.weekly_activity_review", "weekly_activity_review", "0.6", "1024"),
-    _guardian("guardian.end_of_day_goal_report", "end_of_day_goal_report", "0.4", "900"),
+    _guardian("guardian.end_of_day_goal_report", "end_of_day_goal_report", "0.4", "2048"),
     _guardian("guardian.screenshot_observation_digest", "screenshot_observation_digest", "0.2", "800"),
     _guardian("guardian.memory_consolidation", "session_consolidation", "0.3", "1024", "memory"),
-    # The WorkBoard drafts keep today's route and parameters (D5: strategist_agent).
-    _preset("worker.mail_reply_draft", "worker", "worker_draft", "strategist_agent", "0.2", "2048", 1, "none",
+    # The WorkBoard drafts keep today's parameters; since #1111 each runs on its own
+    # route (external content as untrusted data), no longer on strategist_agent (D5).
+    _preset("worker.mail_reply_draft", "worker", "worker_draft", "mail_reply_draft", "0.2", "2048", 1, "none",
             ("worker_prompt",), "json_object"),
-    _preset("worker.meeting_prep", "worker", "worker_draft", "strategist_agent", "0.2", "2048", 1, "none",
+    _preset("worker.meeting_prep", "worker", "worker_draft", "meeting_prep", "0.2", "2048", 1, "none",
             ("worker_prompt",), "json_object"),
 )})
 # The chat turn profiles of #1019 are these presets.

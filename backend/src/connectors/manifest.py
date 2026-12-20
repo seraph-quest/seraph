@@ -30,6 +30,19 @@ Rules (design #1309 §1.3), each refusal naming its rule code:
 * free text is only ``display_name`` and each scope's ``why``, length-bounded,
   with no control, format (bidi override) or separator characters.
 
+A ``provider_kind: mcp`` manifest (slice 6, design §5) is generated from an
+installed MCP server and has its own closed shape, because Seraph does not
+run its calls: they stay on the external-adapters seam
+(``seraph.external-adapters.v1``) with its endpoint policy, approvals and
+audit. It declares no egress (the endpoint policy owns the server's host), one
+``mcp_server`` auth method with no scopes, the data class
+``external_tool_data`` only, and one capability per tool the server lists:
+``read``, or ``send`` with ``effect: external_write`` and ``approval:
+ask_every_time``. A tool the installed pack does not classify is a ``send``
+(design question 13); the generator decides that, the validator only checks
+the shape. A server whose tools are not known yet (it is off) has no
+capabilities and no data classes.
+
 This module is pure: no I/O beyond reading the bytes it is handed, no clock,
 no network and no process-wide mutable state.
 """
@@ -41,7 +54,7 @@ import json
 import re
 from types import MappingProxyType
 import unicodedata
-from typing import Any, Mapping
+from typing import Any, Mapping, cast
 
 SCHEMA = "seraph-connector-manifest.v1"
 MAX_MANIFEST_BYTES = 64 * 1024
@@ -54,7 +67,17 @@ LOCAL_CLI_CONNECTORS = frozenset({"github"})
 # Owned by the SDK; every class is owner_private.
 DATA_CLASSES = frozenset({"message_metadata", "message_body", "attachment", "calendar_event", "contact_identity",
                           "channel_list", "channel_message", "direct_message", "repository_activity", "issue_text",
-                          "file_content", "account_identity"})
+                          "file_content", "account_identity", "external_tool_data"})
+# What an MCP server's tools read and send: only ``provider_kind: mcp`` manifests name it, and they name nothing else.
+MCP_DATA_CLASS = "external_tool_data"
+# An MCP send is never exact-approved or at-most-once through the SDK: every call asks on the external-adapters path.
+MCP_SEND_APPROVAL = "ask_every_time"
+MCP_CAPABILITY_KINDS = frozenset({"read", "send"})
+MAX_MCP_TOOLS = 256
+MAX_MCP_TOOL_NAME = 128
+_MCP_AUTH_FIELDS = frozenset({"id", "kind", "scopes", "revoke"})
+_MCP_READ_FIELDS = frozenset({"id", "kind", "auth_method", "scopes", "data_classes", "tool"})
+_MCP_SEND_FIELDS = _MCP_READ_FIELDS | {"effect", "approval"}
 GRANT_SELECTORS = frozenset({"label", "channel", "conversation", "calendar", "repository", "how_far_back"})
 # Selectors that pick items (as opposed to ``how_far_back``, which bounds them in time).
 ITEM_GRANT_SELECTORS = GRANT_SELECTORS - {"how_far_back"}
@@ -128,6 +151,9 @@ class ConnectorCapability:
     # ``kind: send`` / ``write`` only (slice 5): the payload fields that say where the
     # effect goes, each named like an item grant selector of the readback.
     target_fields: tuple[str, ...] = ()
+    # ``provider_kind: mcp`` only (slice 6): the server's own tool name and, for a send, its approval.
+    tool: str | None = None
+    approval: str | None = None
 
     @property
     def stores_evidence(self) -> bool:
@@ -188,9 +214,36 @@ class ConnectorProviderEntry:
     default_enabled: bool
 
 
-# The closed, reviewed provider registry. Slice 1 reviews no provider; the
-# Cordis mirror is ``CONNECTOR_PROVIDERS`` in runtime/cordis/src/contracts/connectors.ts.
-CONNECTOR_PROVIDERS: Mapping[str, ConnectorProviderEntry] = MappingProxyType({})
+# The closed, reviewed provider registry. #1553 M1 reviews the four migrated
+# connectors; each defaults on (design question 12) and its manifest is pinned in
+# the reviewed profile. The Cordis mirror is ``CONNECTOR_PROVIDERS`` in
+# runtime/cordis/src/contracts/connectors.ts.
+_CORDIS_CONNECTOR_PROVIDERS: Mapping[str, ConnectorProviderEntry] = MappingProxyType({
+    "gmail": ConnectorProviderEntry("connectors/gmail.json", True),
+    "google_calendar": ConnectorProviderEntry("connectors/google_calendar.json", True),
+    "github": ConnectorProviderEntry("connectors/github.json", True),
+    "forgejo": ConnectorProviderEntry("connectors/forgejo.json", True),
+})
+CONNECTOR_PROVIDERS: Mapping[str, ConnectorProviderEntry] = _CORDIS_CONNECTOR_PROVIDERS
+
+# Python-native two-tier connector providers (#1675, ADR-026 D3): reviewed
+# manifests shipped under ``backend/src/connectors/``, default off (design
+# question 12), kept separate from the frozen Cordis M1 pin table above until
+# Node.js ``runtime/cordis`` retires.
+NATIVE_CONNECTOR_PROVIDERS: Mapping[str, ConnectorProviderEntry] = MappingProxyType({
+    "slack": ConnectorProviderEntry("slack_manifest.json", False),
+    "m365": ConnectorProviderEntry("m365_manifest.json", False),
+})
+
+
+def registered_connector_providers() -> Mapping[str, ConnectorProviderEntry]:
+    """Return all reviewed connector providers across Cordis M1 and Python-native tables.
+
+    Preserves test isolation when ``CONNECTOR_PROVIDERS`` is replaced by a fixture.
+    """
+    if CONNECTOR_PROVIDERS is not _CORDIS_CONNECTOR_PROVIDERS:
+        return CONNECTOR_PROVIDERS
+    return MappingProxyType({**CONNECTOR_PROVIDERS, **NATIVE_CONNECTOR_PROVIDERS})
 
 
 def manifest_digest(data: bytes) -> str:
@@ -272,6 +325,8 @@ def validate_manifest(value: Any) -> ConnectorManifest:
     provider_kind = top["provider_kind"]
     if type(provider_kind) is not str or provider_kind not in PROVIDER_KINDS:
         _fail("provider_kind_unknown")
+    if provider_kind == "mcp":
+        return _validate_mcp(top, connector_id, display_name)
 
     egress_items = _list(top["egress"], where="egress")
     egress = tuple(_host(item) for item in egress_items)
@@ -281,6 +336,8 @@ def validate_manifest(value: Any) -> ConnectorManifest:
     declared_classes = _list(top["data_classes"], where="data_classes", empty=False)
     if any(type(item) is not str or item not in DATA_CLASSES for item in declared_classes):
         _fail("data_class_unknown")
+    if MCP_DATA_CLASS in declared_classes:
+        _fail("mcp_data_class_native")
     if len(set(declared_classes)) != len(declared_classes):
         _fail("data_classes_duplicate")
 
@@ -430,6 +487,70 @@ def validate_manifest(value: Any) -> ConnectorManifest:
                              tuple(declared_classes), tuple(capabilities), tuple(auth_methods))
 
 
+def _validate_mcp(top: dict, connector_id: str, display_name: str) -> ConnectorManifest:
+    """The closed ``provider_kind: mcp`` shape (slice 6): a view of an installed server, never a path."""
+    if _list(top["egress"], where="egress"):
+        # The external-adapters endpoint policy owns the server's host; the manifest grants no egress.
+        _fail("mcp_egress_not_empty")
+    methods = _list(top["auth_methods"], where="auth_methods", empty=False)
+    if len(methods) != 1:
+        _fail("mcp_auth_method_count")
+    method = _fields(methods[0], _MCP_AUTH_FIELDS, where="auth_method")
+    if type(method["id"]) is not str or not _NAME.fullmatch(method["id"]):
+        _fail("auth_method_invalid")
+    if type(method["kind"]) is not str or method["kind"] not in AUTH_KINDS:
+        _fail("auth_kind_unknown")
+    if method["kind"] != "mcp_server":
+        _fail("mcp_auth_mismatch")
+    if _list(method["scopes"], where="scopes"):
+        _fail("mcp_scopes_not_empty")
+    revoke = _fields(method["revoke"], frozenset({"supported"}), where="revoke")
+    if revoke["supported"] is not False:
+        _fail("mcp_revoke_invalid")
+    raw_capabilities = top["capabilities"]
+    if type(raw_capabilities) is not list or len(raw_capabilities) > MAX_MCP_TOOLS:
+        _fail("capabilities_invalid")
+    declared = top["data_classes"]
+    if declared != ([MCP_DATA_CLASS] if raw_capabilities else []):
+        _fail("mcp_data_classes_invalid")
+    capabilities: list[ConnectorCapability] = []
+    seen_ids: set[str] = set()
+    seen_tools: set[str] = set()
+    for raw in raw_capabilities:
+        kind = raw.get("kind") if type(raw) is dict else None
+        if type(kind) is not str or kind not in MCP_CAPABILITY_KINDS:
+            _fail("mcp_capability_kind_unknown")
+        if kind == "send":
+            if raw.get("effect") != "external_write":
+                _fail("send_effect_required")
+            if raw.get("approval") != MCP_SEND_APPROVAL:
+                _fail("mcp_send_approval_required")
+        elif _EFFECT_ONLY & set(raw):
+            _fail("read_has_effect")
+        raw = _fields(raw, _MCP_SEND_FIELDS if kind == "send" else _MCP_READ_FIELDS, where="capability")
+        capability_id = raw["id"]
+        if (type(capability_id) is not str or len(capability_id) > 96 or not _CAPABILITY_ID.fullmatch(capability_id)
+                or not capability_id.startswith(connector_id + ".")):
+            _fail("capability_id_invalid")
+        tool = _text(raw["tool"], MAX_MCP_TOOL_NAME, where="mcp_tool")
+        if capability_id in seen_ids or tool in seen_tools:
+            _fail("capability_duplicate")
+        if raw["auth_method"] != method["id"]:
+            _fail("capability_auth_method_unknown")
+        if raw["scopes"] != []:
+            _fail("scope_undeclared")
+        if raw["data_classes"] != [MCP_DATA_CLASS]:
+            _fail("mcp_data_classes_invalid")
+        seen_ids.add(capability_id)
+        seen_tools.add(tool)
+        # ``kind`` passed the gate above, so it is one of ``MCP_CAPABILITY_KINDS``; the checker cannot narrow it.
+        capabilities.append(ConnectorCapability(capability_id, cast(str, kind), method["id"], (), (MCP_DATA_CLASS,),
+                                                tool=tool, approval=MCP_SEND_APPROVAL if kind == "send" else None))
+    auth = ConnectorAuthMethod(method["id"], "mcp_server", (), None, None, False, ())
+    return ConnectorManifest(connector_id, top["version"], display_name, "mcp", ("mcp_server",), (),
+                             tuple(declared), tuple(capabilities), (auth,))
+
+
 def _pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     result: dict[str, Any] = {}
     for key, value in pairs:
@@ -461,8 +582,8 @@ def load_manifest(data: bytes, *, connector_id: str | None = None) -> ConnectorM
     return manifest
 
 
-__all__ = ["AUTH_KINDS", "BODY_DATA_CLASSES", "CAPABILITY_KINDS", "ITEM_GRANT_SELECTORS", "CONNECTOR_PROVIDERS", "DATA_CLASSES", "GRANT_SELECTORS",
-           "LOCAL_CLI_CONNECTORS", "MAX_MANIFEST_BYTES", "PROVIDER_KINDS", "SCHEMA", "ConnectorAuthMethod",
+__all__ = ["AUTH_KINDS", "BODY_DATA_CLASSES", "CAPABILITY_KINDS", "ITEM_GRANT_SELECTORS", "CONNECTOR_PROVIDERS", "NATIVE_CONNECTOR_PROVIDERS", "DATA_CLASSES", "GRANT_SELECTORS",
+           "LOCAL_CLI_CONNECTORS", "MAX_MANIFEST_BYTES", "MCP_DATA_CLASS", "MCP_SEND_APPROVAL", "PROVIDER_KINDS", "SCHEMA", "ConnectorAuthMethod",
            "ConnectorCapability",
            "ConnectorManifest", "ConnectorManifestInvalid", "ConnectorProviderEntry", "load_manifest",
-           "manifest_digest", "validate_manifest"]
+           "manifest_digest", "registered_connector_providers", "validate_manifest"]

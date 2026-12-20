@@ -161,7 +161,6 @@ function settingsFromScreenAnalysisFixture(screen: {
       inspection_visibility: "localhost_only",
       control_env: {
         path: "SERAPH_SCREENSHOT_FOLDER",
-        auto_ingest_enabled: "SCREENSHOT_FOLDER_INGEST_ENABLED",
         auto_ingest_interval: "SCREENSHOT_FOLDER_INGEST_INTERVAL_MIN",
         auto_ingest_limit: "SCREENSHOT_FOLDER_INGEST_LIMIT",
       },
@@ -180,7 +179,6 @@ function settingsFromScreenAnalysisFixture(screen: {
       last_receipt_at: null,
       control_env: {
         archive_dir: "REPORT_ARCHIVE_DIR",
-        enabled: "END_OF_DAY_REPORT_ENABLED",
         llm: "END_OF_DAY_REPORT_LLM_ENABLED",
       },
     },
@@ -217,7 +215,7 @@ describe("Panels moved out of the old first tab (#1280 PR 3)", () => {
     vi.restoreAllMocks();
   });
 
-  it("mounts optional NEAR settings beside all OpenRouter controls and excludes NEAR from generic canaries", async () => {
+  it("mounts optional NEAR settings and excludes NEAR from generic canaries", async () => {
     const artifactStorage = settingsFromScreenAnalysisFixture({ enabled: false, provider: "inactive", model: "",
       preserve_captures: false, archive_dir: "/tmp/seraph/artifacts", capture_mode: "manual",
       cadence_seconds: null, daemon_connected: false, artifact_count: 0, last_artifact_at: null });
@@ -232,9 +230,8 @@ describe("Panels moved out of the old first tab (#1280 PR 3)", () => {
     });
     renderDiagnostics();
     await screen.findByRole("region", { name: "NEAR text settings" });
-    // ADR-035: OpenRouter is retired; its controls are present but cannot activate it.
-    for (const slot of ["text", "vision", "embedding"]) expect(screen.getByLabelText("OpenRouter " + slot + " model ID")).toBeDisabled();
-    expect(screen.getByTestId("openrouter-retired-banner")).toBeInTheDocument();
+    // #1484: the retired OpenRouter setup surface is gone from diagnostics.
+    expect(screen.queryByTestId("openrouter-setup-panel")).toBeNull();
     // #1284: no lane panel with money inputs; spend history replaces the accounting budget view.
     expect(screen.queryByRole("region", { name: "Shared inference lane" })).toBeNull();
     expect(screen.getByLabelText("Spend history")).toBeInTheDocument();
@@ -272,7 +269,7 @@ describe("Panels moved out of the old first tab (#1280 PR 3)", () => {
       routable: true,
       non_routable_reasons: [],
     };
-    const vlmProfile = { ...profile, id: "local-vlm", model: "gemma-vlm", transport_adapter: "vlm_analyze_file" };
+    const vlmProfile = { ...profile, id: "local-vlm", model: "gemma-vlm", transport_adapter: "openai_compatible_chat" };
     const settingsPayload = {
       schema_version: "seraph.model-fabric.settings.v1",
       status: "ready",
@@ -441,7 +438,7 @@ describe("Panels moved out of the old first tab (#1280 PR 3)", () => {
 
     renderDiagnostics();
     const prove = await screen.findByRole("button", { name: "Prove route" });
-    expect(screen.getByText(/Each canary is one real, billed OpenRouter call/)).toBeInTheDocument();
+    expect(screen.getByText(/Each canary is one real call to the selected profile: NEAR bills it; a call to your own server costs whatever your server costs\./)).toBeInTheDocument();
     await waitFor(() => expect(prove).toBeEnabled());
     expect(screen.getByRole("option", { name: "24 hours" })).toBeInTheDocument();
     fireEvent.change(screen.getByLabelText("Proof lifetime"), { target: { value: "86400" } });
@@ -456,116 +453,6 @@ describe("Panels moved out of the old first tab (#1280 PR 3)", () => {
     expect(bodies.map((body) => body.capability)).toEqual(["text", "streaming"]);
     expect(bodies.every((body) => body.proof_ttl_seconds === 86400 && body.profile_id === "openrouter.text")).toBe(true);
     expect(screen.getByTestId("prove-route-results")).toHaveTextContent("text · passed · expires 2026-10-16T12:00:00Z");
-  });
-
-  it.each([
-    "egress_revision_conflict",
-    { code: "egress_revision_conflict", message: "Review the current policy revision." },
-  ])("preserves a conflicting setup draft without retrying mutation URLs, then explicitly refreshes and saves (%j)", async (detail) => {
-    const artifactStorage = settingsFromScreenAnalysisFixture({
-      enabled: false, provider: "openrouter", model: "", preserve_captures: true,
-      archive_dir: "/tmp/seraph-fixture/artifacts", capture_mode: "on_switch", cadence_seconds: null,
-      daemon_connected: false, artifact_count: 0, last_artifact_at: null,
-    });
-    // Explicit synthetic route; this mounted journey has no provider transport.
-    const textRoute = {
-      model_id: "fixture/text", enabled: true, capabilities: ["text", "structured_output"],
-      allowed_upstreams: ["fixture-upstream"], temperature: 0.7, max_output_tokens: 4096,
-      timeout_seconds: 120, zero_data_retention: false, request_cost_bound_microusd: 500,
-      status: "configuration_required", error_code: "credential_missing", proof_expires_at: null,
-    };
-    const slotStatuses = {
-      text: { status: "configuration_required", error_code: "credential_missing", proof_expires_at: null },
-      vision: { status: "configuration_required", error_code: "route_missing", proof_expires_at: null },
-      embedding: { status: "configuration_required", error_code: "route_missing", proof_expires_at: null },
-    };
-    const setup = {
-      schema_version: "seraph.openrouter.setup.v2", profile_id: "openrouter",
-      api_base: "https://openrouter.ai/api/v1", provider_kind: "openrouter",
-      routes: { text: textRoute, vision: null, embedding: null }, slot_statuses: slotStatuses,
-      allow_fallbacks: false, require_parameters: true, data_collection: "deny", data_retention_policy: "deny",
-      egress_class: "cloud_allowed_full", cloud_egress_acknowledged: true,
-      spend_ceiling_microusd: 10_000, max_queued: 64, max_inflight: 1, max_outstanding_per_owner: 16, max_retries: 2,
-      credential_ref: "vault:openrouter_api_key", credential_fingerprint: null, credential_configured: false,
-      status: "configuration_required", error_code: "credential_missing", provider_calls: "manual_canary_only",
-    };
-    const settingsPayload = {
-      schema_version: "seraph.model-fabric.settings.v1", status: "configuration_required", error_code: null,
-      profiles: [], persisted_profile_ids: [], workload_policies: [],
-      defaults: { egress_class: "cloud_allowed_full", fallback_allowed: false },
-      canary_endpoint: "/api/settings/model-fabric/canary", egress_revision: 7, egress_revoked: false,
-      openrouter_setup: setup,
-      // Pins the historical (pre-ADR-035) save journey with an explicit
-      // "active" report; the default retired state is asserted separately.
-      provider_retirement: { openrouter: { state: "active" } },
-    };
-    let currentSettings = settingsPayload;
-    let rejectSave = true;
-    const endpoint = `${API_URL}/api/settings/model-fabric`;
-    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      if (init?.method === "PUT") {
-        if (url !== endpoint) return Promise.reject(new Error("Unexpected alternate mutation destination"));
-        return Promise.resolve(rejectSave ? mockResponse({ detail }, false, 409) : mockResponse(currentSettings));
-      }
-      if (url.includes("/api/settings/artifact-storage")) return Promise.resolve(mockResponse(artifactStorage));
-      if (url.endsWith("/api/settings/model-fabric")) {
-        // Keep the existing metadata GET fallback: same-origin failure can be
-        // recovered through the configured address, without extending writes.
-        if (url === "/api/settings/model-fabric" && endpoint !== url) return Promise.reject(new Error("metadata proxy unavailable"));
-        if (url === endpoint) return Promise.resolve(mockResponse(currentSettings));
-      }
-      if (url.includes("/api/runtime/status")) return Promise.resolve(mockResponse({ model_fabric: { status: "configuration_required" } }));
-      return Promise.reject(new Error(`unexpected ${url}`));
-    });
-
-    renderDiagnostics();
-    await waitFor(() => expect(screen.getByLabelText("OpenRouter text model ID")).toHaveValue("fixture/text"));
-    const mutationCalls = () => fetchMock.mock.calls.filter(([, init]) => init?.method === "PUT");
-    const settingsReads = () => fetchMock.mock.calls.filter(([input, init]) => String(input).endsWith("/api/settings/model-fabric") && init?.method !== "PUT");
-    if (endpoint !== "/api/settings/model-fabric") {
-      expect(settingsReads().map(([input]) => String(input))).toEqual(["/api/settings/model-fabric", endpoint]);
-    }
-    expect(mutationCalls()).toHaveLength(0);
-    expect(fetchMock.mock.calls.some(([, init]) => init?.method === "POST")).toBe(false);
-    fireEvent.change(screen.getByLabelText("OpenRouter text model ID"), { target: { value: "fixture/retained-choice" } });
-    const readsBeforeSave = settingsReads().length;
-    fireEvent.click(screen.getByRole("button", { name: "Save OpenRouter setup" }));
-
-    const alert = await screen.findByRole("alert");
-    expect(alert).toHaveTextContent("Request failed: 409");
-    expect(alert).toHaveTextContent("egress_revision_conflict");
-    if (typeof detail !== "string") expect(alert).toHaveTextContent(detail.message);
-    expect(alert).not.toHaveTextContent("Failed to fetch");
-    await waitFor(() => expect(screen.getByRole("button", { name: "Save OpenRouter setup" })).toBeEnabled());
-    expect(mutationCalls()).toHaveLength(1);
-    expect(mutationCalls()[0][0]).toBe(endpoint);
-    expect(mutationCalls()[0][1]).toMatchObject({ method: "PUT", credentials: "include" });
-    expect(JSON.parse(String(mutationCalls()[0][1].body)).expected_policy_revision).toBe(7);
-    expect(screen.getByLabelText("OpenRouter text model ID")).toHaveValue("fixture/retained-choice");
-    expect(settingsReads()).toHaveLength(readsBeforeSave);
-
-    currentSettings = { ...settingsPayload, egress_revision: 9 };
-    fireEvent.click(screen.getByRole("button", { name: "Refresh current OpenRouter settings" }));
-    expect(await screen.findByText("Current settings loaded; edits retained. Review routes and acknowledgments before saving.")).toBeInTheDocument();
-    expect(settingsReads()).toHaveLength(readsBeforeSave + 1);
-    expect(settingsReads()[settingsReads().length - 1][0]).toBe(endpoint);
-    expect(mutationCalls()).toHaveLength(1);
-    expect(screen.getByLabelText("OpenRouter text model ID")).toHaveValue("fixture/retained-choice");
-    expect(screen.getByLabelText("OpenRouter vision model ID")).toBeEnabled();
-
-    rejectSave = false;
-    currentSettings = { ...currentSettings, egress_revision: 11,
-      openrouter_setup: { ...setup, routes: { ...setup.routes, text: { ...textRoute, model_id: "fixture/retained-choice" } } } };
-    fireEvent.click(screen.getByRole("button", { name: "Save OpenRouter setup" }));
-    await waitFor(() => expect(mutationCalls()).toHaveLength(2));
-    const request = JSON.parse(String(mutationCalls()[1][1].body));
-    expect(mutationCalls()[1][0]).toBe(endpoint);
-    expect(request.expected_policy_revision).toBe(9);
-    expect(request.openrouter_setup.routes.text.model_id).toBe("fixture/retained-choice");
-    expect(request.openrouter_setup.routes.vision).toBeNull();
-    expect(request.openrouter_setup.routes.embedding).toBeNull();
-    await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
   });
 
   it("keeps retained model-fabric controls visible but disables canaries while metadata is stale", async () => {
@@ -702,7 +589,6 @@ describe("Panels moved out of the old first tab (#1280 PR 3)", () => {
           inspection_visibility: "localhost_only",
           control_env: {
             path: "SERAPH_SCREENSHOT_FOLDER",
-            auto_ingest_enabled: "SCREENSHOT_FOLDER_INGEST_ENABLED",
             auto_ingest_interval: "SCREENSHOT_FOLDER_INGEST_INTERVAL_MIN",
             auto_ingest_limit: "SCREENSHOT_FOLDER_INGEST_LIMIT",
           },
@@ -719,43 +605,8 @@ describe("Panels moved out of the old first tab (#1280 PR 3)", () => {
           stored_artifacts: ["report_text", "report_json"],
           control_env: {
             archive_dir: "REPORT_ARCHIVE_DIR",
-            enabled: "END_OF_DAY_REPORT_ENABLED",
             llm: "END_OF_DAY_REPORT_LLM_ENABLED",
           },
-        },
-        local_runtime: {
-          gateway_configured: true,
-          llm_base_url_configured: true,
-          vlm_base_url_configured: true,
-          model: "openai/unsloth/gemma-4-26B-A4B-it-qat-GGUF",
-          profiles: [
-            {
-              id: "screenshot_fast",
-              runtime_path: "screenshot_image_analysis",
-              priority: "background",
-              reasoning: "off",
-              max_tokens: 1400,
-              timeout_seconds: 120,
-            },
-            {
-              id: "chat_thinking",
-              runtime_path: "chat_agent",
-              priority: "interactive",
-              reasoning: "on",
-              max_tokens: 4096,
-              timeout_seconds: 120,
-            },
-          ],
-          profile_proof: {
-            status: "unsafe",
-            per_request_reasoning_control: "failed",
-            safe_for_single_backend_profile_routing: false,
-            receipt_count: 2,
-            last_receipt_at: "2026-07-01T15:38:40Z",
-            last_receipt_sha256: "b1254d311dd78e92c3b7681dca2885d224e03523add6f856ea34f6bf49832748",
-            notes: ["screenshot_fast emitted visible reasoning markers"],
-          },
-          proof_command: "PYTHONPATH=. uv run python ../scripts/verify_local_gemma_profiles.py",
         },
         email: {
           enabled: false,
@@ -778,14 +629,10 @@ describe("Panels moved out of the old first tab (#1280 PR 3)", () => {
     renderDiagnostics();
 
     expect(await screen.findByText("Seraph analysis")).toBeInTheDocument();
-    // The Diagnostics tab reads artifact storage through its own hook instance. Until that
-    // response lands it renders the placeholder local_runtime (same "Local Gemma runtime"
-    // title, empty model), so wait for the real model row instead of racing it (#1336).
-    expect(await screen.findByText("openai/unsloth/gemma-4-26B-A4B-it-qat-GGUF")).toBeInTheDocument();
     // The plain first line (#1280 PR 3); the counters moved under Details.
     expect(await screen.findByTestId("screenshot-folder-status")).toHaveTextContent(/^On\. 15 images, \d+ waiting for analysis\.$/);
     expect(screen.getByTestId("screenshot-folder-details")).not.toHaveAttribute("open");
-    expect(screen.getByText("Screenshot Folder")).toBeInTheDocument();
+    expect(screen.getByText("Screenshot folder")).toBeInTheDocument();
     expect(screen.getByText("scans a local screenshot folder; reports stay in Seraph")).toBeInTheDocument();
     expect(screen.getByText("Local screenshot images")).toBeInTheDocument();
     expect(screen.getByText("every 5m · up to 100 images")).toBeInTheDocument();
@@ -793,10 +640,6 @@ describe("Panels moved out of the old first tab (#1280 PR 3)", () => {
     expect(screen.getByText("Stored captures")).toBeInTheDocument();
     expect(screen.getByText("242 MiB of 10240 MiB cap · kept 90 days")).toBeInTheDocument();
     expect(screen.getByText("openrouter · openrouter/google/gemini-2.5-flash")).toBeInTheDocument();
-    expect(screen.getByText("Local Gemma runtime")).toBeInTheDocument();
-    expect(screen.getByText("openai/unsloth/gemma-4-26B-A4B-it-qat-GGUF")).toBeInTheDocument();
-    expect(screen.getByText("single backend profile routing not safe")).toBeInTheDocument();
-    expect(screen.getByText("screenshot_fast emitted visible reasoning markers")).toBeInTheDocument();
     expect(screen.getByText("12 / 15 · remaining 3")).toBeInTheDocument();
     expect(screen.getByText("9 analyzed · 3 queued")).toBeInTheDocument();
     expect(screen.getByText("12 observations · 2 backlog · 1 failed · 0 blocked")).toBeInTheDocument();
@@ -805,81 +648,24 @@ describe("Panels moved out of the old first tab (#1280 PR 3)", () => {
     expect(screen.getByText("provider unavailable")).toBeInTheDocument();
     expect(screen.queryByText("/api/observer/screenshot-folder/scan")).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Scan folder" })).toBeInTheDocument();
-    expect(screen.getByDisplayValue("openrouter")).toBeInTheDocument();
+    // #1484: the retired provider is no longer a choice, and a stored
+    // legacy provider is not presented as selectable.
+    expect(screen.queryByRole("option", { name: "openrouter" })).toBeNull();
+    expect(screen.queryByDisplayValue("openrouter")).toBeNull();
     expect(screen.queryByDisplayValue("detailed / 60s")).not.toBeInTheDocument();
     expect(screen.queryByText("offline - no new captures")).not.toBeInTheDocument();
     expect(screen.queryByText("Grant Screen Recording permission to the terminal/app running Seraph.")).not.toBeInTheDocument();
     expect(screen.queryByText(/1 captures/)).not.toBeInTheDocument();
     expect(screen.getAllByText("/api/observer/screen-artifacts (localhost only)")).toHaveLength(1);
     expect(screen.queryByText("SERAPH_PRESERVE_SCREEN_CAPTURES")).not.toBeInTheDocument();
-    expect(screen.getAllByText("ready")).toHaveLength(2);
+    await waitFor(() => expect(screen.getAllByText("ready")).toHaveLength(2));
+    // ADR-040: the env-driven local runtime card is gone (checked once the panel has loaded).
+    expect(screen.queryByText("Local Gemma runtime")).not.toBeInTheDocument();
     expect(screen.getByText("End-of-day reports")).toBeInTheDocument();
     expect(screen.getByText("llm")).toBeInTheDocument();
     expect(screen.getByText("Email delivery")).toBeInTheDocument();
     expect(screen.getByText("SMTP")).toBeInTheDocument();
     expect(screen.getAllByText("Missing")).toHaveLength(3);
-  });
-
-  it("does not mark VLM direct route healthy without chat readiness proof", async () => {
-    const artifactStorage = settingsFromScreenAnalysisFixture({
-      enabled: true,
-      provider: "local-vlm",
-      model: "gemma-4-26b",
-      preserve_captures: true,
-      archive_dir: "/tmp/seraph-dev-data/artifacts/screen-captures",
-      screenshot_folder: "/Users/test/Pictures/Screenshots",
-      capture_mode: "on_switch",
-      cadence_seconds: null,
-      daemon_connected: true,
-      artifact_count: 1,
-      last_artifact_at: null,
-    });
-    (artifactStorage as any).local_runtime = {
-      gateway_configured: true,
-      llm_base_url_configured: true,
-      vlm_base_url_configured: true,
-      model: "openai/unsloth/gemma-4-26B-A4B-it-qat-GGUF",
-      profiles: [],
-      profile_proof: {
-        status: "safe",
-        per_request_reasoning_control: "passed",
-        safe_for_single_backend_profile_routing: true,
-        receipt_count: 1,
-        last_receipt_at: "2026-07-03T18:00:00Z",
-        last_receipt_sha256: "abc123",
-        notes: [],
-      },
-      proof_command: "PYTHONPATH=. uv run python ../scripts/verify_local_gemma_profiles.py",
-    };
-    (artifactStorage as any).local_runtime.vlm_runtime = {
-      mode: "gpu-server",
-      configured: true,
-      base_url: "http://192.168.1.26:8001",
-      backend_url: "http://192.168.1.26:8000/v1",
-      chat_api_base: "http://192.168.1.26:8001/v1",
-      chat_completion_endpoint: "http://192.168.1.26:8001/v1/chat/completions",
-      chat_health_endpoint: "http://192.168.1.26:8001/health/chat",
-      queue_status_endpoint: "http://192.168.1.26:8001/queue/status",
-      health_endpoint: "http://192.168.1.26:8001/health",
-      backend_health_endpoint: "http://192.168.1.26:8001/health/backend",
-      api_key_configured: true,
-      feeder_window: 2,
-      live_probe: {
-        checked: true,
-        reachable: true,
-        health: { checked: true, ok: true, status_code: 200, error: "" },
-        backend_health: { checked: true, ok: true, status_code: 200, error: "" },
-        queue_status: { checked: true, ok: true, status_code: 200, error: "" },
-      },
-    };
-    fetchMock.mockImplementation((input: RequestInfo | URL) => String(input).includes("/api/settings/artifact-storage")
-      ? Promise.resolve(mockResponse(artifactStorage)) : Promise.reject(new Error("offline")));
-
-    renderDiagnostics();
-
-    expect(await screen.findByText("openai/unsloth/gemma-4-26B-A4B-it-qat-GGUF")).toBeInTheDocument();
-    expect(screen.getByText("direct route failing · chat:missing")).toBeInTheDocument();
-    expect(screen.queryByText("direct route ok")).not.toBeInTheDocument();
   });
 
   it("runs manual report preview and shows safe receipt metadata", async () => {
@@ -979,7 +765,6 @@ describe("Panels moved out of the old first tab (#1280 PR 3)", () => {
         inspection_visibility: "localhost_only",
         control_env: {
           path: "SERAPH_SCREENSHOT_FOLDER",
-          auto_ingest_enabled: "SCREENSHOT_FOLDER_INGEST_ENABLED",
           auto_ingest_interval: "SCREENSHOT_FOLDER_INGEST_INTERVAL_MIN",
           auto_ingest_limit: "SCREENSHOT_FOLDER_INGEST_LIMIT",
         },
@@ -1246,7 +1031,6 @@ describe("Panels moved out of the old first tab (#1280 PR 3)", () => {
         stored_artifacts: ["report_text", "report_json"],
         control_env: {
           archive_dir: "REPORT_ARCHIVE_DIR",
-          enabled: "END_OF_DAY_REPORT_ENABLED",
           llm: "END_OF_DAY_REPORT_LLM_ENABLED",
         },
       },
@@ -1312,10 +1096,13 @@ describe("Panels moved out of the old first tab (#1280 PR 3)", () => {
 
     expect(await screen.findByText("Seraph analysis", undefined, { timeout: 1_000 })).toBeInTheDocument();
     expect(await screen.findByText("Folder metadata is unavailable; analysis controls are live.")).toBeInTheDocument();
-    expect(await screen.findByDisplayValue("openrouter")).toBeInTheDocument();
+    // #1484: the retired provider is no longer a choice.
+    expect(screen.queryByRole("option", { name: "openrouter" })).toBeNull();
     expect(screen.queryByDisplayValue("on_switch")).not.toBeInTheDocument();
     expect(screen.queryByText("Artifact storage settings unavailable.")).not.toBeInTheDocument();
-    expect(screen.queryByText("Screenshot folder settings unavailable.")).not.toBeInTheDocument();
+    // Only the screen-analysis fallback answered: the card says the folder details are missing, not that nothing could be read.
+    expect(screen.getByText("Seraph can't read the folder details right now.")).toBeInTheDocument();
+    expect(screen.queryByText("Seraph can't read the screenshot folder settings.")).not.toBeInTheDocument();
     // Fallback metadata carries no capture_store: the row is omitted, not invented.
     expect(screen.queryByText("Stored captures")).not.toBeInTheDocument();
   });
@@ -1350,7 +1137,9 @@ describe("Panels moved out of the old first tab (#1280 PR 3)", () => {
       await screen.findByText("Folder metadata is unavailable; analysis controls are live."),
     ).toBeInTheDocument();
     expect(screen.queryByText("Folder metadata loading; analysis controls are live.")).not.toBeInTheDocument();
-    expect(screen.queryByText("Screenshot folder settings unavailable.")).not.toBeInTheDocument();
+    // Only the screen-analysis fallback answered: the card says the folder details are missing, not that nothing could be read.
+    expect(screen.getByText("Seraph can't read the folder details right now.")).toBeInTheDocument();
+    expect(screen.queryByText("Seraph can't read the screenshot folder settings.")).not.toBeInTheDocument();
   });
 
   it("aborts hung artifact metadata and keeps analysis controls visible", async () => {
@@ -1388,10 +1177,15 @@ describe("Panels moved out of the old first tab (#1280 PR 3)", () => {
         { timeout: 5_000 },
       ),
     ).toBeInTheDocument();
-    expect(screen.getByDisplayValue("openrouter")).toBeInTheDocument();
+    // #1484: the retired provider is no longer a choice, and a stored
+    // legacy provider is not presented as selectable.
+    expect(screen.queryByRole("option", { name: "openrouter" })).toBeNull();
+    expect(screen.queryByDisplayValue("openrouter")).toBeNull();
     expect(artifactSignal?.aborted).toBe(true);
     expect(screen.queryByText("Artifact storage settings unavailable.")).not.toBeInTheDocument();
-    expect(screen.queryByText("Screenshot folder settings unavailable.")).not.toBeInTheDocument();
+    // Only the screen-analysis fallback answered: the card says the folder details are missing, not that nothing could be read.
+    expect(screen.getByText("Seraph can't read the folder details right now.")).toBeInTheDocument();
+    expect(screen.queryByText("Seraph can't read the screenshot folder settings.")).not.toBeInTheDocument();
   }, 7_000);
 
   it("does not present fallback screenshot folder metadata as editable truth", async () => {
@@ -1400,7 +1194,7 @@ describe("Panels moved out of the old first tab (#1280 PR 3)", () => {
     render(<ArtifactStorageScope>{(storage) => <ScreenshotFolderPanel storage={storage} />}</ArtifactStorageScope>);
 
     expect(await screen.findByText("Seraph analysis", undefined, { timeout: 1_000 })).toBeInTheDocument();
-    expect(screen.getByLabelText("Screenshot folder")).toBeDisabled();
+    expect(screen.getByRole("textbox", { name: "Screenshot folder" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "Scan folder" })).toBeDisabled();
     expect(screen.queryByText("Seraph workspace artifacts/screenshot-folder")).not.toBeInTheDocument();
@@ -1408,6 +1202,8 @@ describe("Panels moved out of the old first tab (#1280 PR 3)", () => {
     expect(
       await screen.findByText("Settings metadata is unavailable; folder controls are disabled."),
     ).toBeInTheDocument();
-    expect(screen.queryByText("Screenshot folder settings unavailable.")).not.toBeInTheDocument();
+    // Nothing ever answered: the card says so in red and offers Try again.
+    expect(screen.getByText("Seraph can't read the screenshot folder settings.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Try again for Screenshot folder" })).toBeInTheDocument();
   });
 });

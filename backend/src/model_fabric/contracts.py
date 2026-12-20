@@ -26,7 +26,6 @@ SUPPORTED_TRANSPORT_ADAPTERS = frozenset(
     {
         "openai_compatible_chat",
         "openai_compatible_embeddings",
-        "vlm_analyze_file",
     }
 )
 SUPPORTED_SECRET_REFS = frozenset(
@@ -35,24 +34,24 @@ SUPPORTED_SECRET_REFS = frozenset(
         "OPENROUTER_API_KEY",
         "ANTHROPIC_API_KEY",
         "LLM_API_KEY",
-        "LOCAL_LLM_API_KEY",
-        "SERAPH_VLM_API_KEY",
         "NEAR_API_KEY",
+        "OWN_SERVER_API_KEY",
     }
 )
 NEAR_TEE_PROVIDER_KIND = "near_tee"
+# ADR-040: the operator's own OpenAI-compatible server, one checked and
+# pinned endpoint; its optional key lives write-only in the vault.
+OWN_SERVER_PROVIDER_KIND = "own_server"
 NEAR_TEE_API_BASE = "https://cloud-api.near.ai/v1"
 PROVIDER_CREDENTIAL_REFS: dict[str, frozenset[str]] = {
-    "local": frozenset({"LOCAL_LLM_API_KEY", "SERAPH_VLM_API_KEY"}),
-    "ollama": frozenset({"LOCAL_LLM_API_KEY"}),
     "openai": frozenset({"OPENAI_API_KEY"}),
     "openrouter": frozenset({"OPENROUTER_API_KEY"}),
     # ADR-035: the write-only vault key, captured per request by the caller;
     # never read from settings or the environment.
     "near_tee": frozenset({"NEAR_API_KEY"}),
-    "openai_compatible": frozenset(
-        {"LLM_API_KEY", "LOCAL_LLM_API_KEY", "SERAPH_VLM_API_KEY"}
-    ),
+    # ADR-040: the optional write-only vault key, captured per request.
+    "own_server": frozenset({"OWN_SERVER_API_KEY"}),
+    "openai_compatible": frozenset({"LLM_API_KEY"}),
 }
 
 
@@ -137,8 +136,8 @@ class ProviderProfile:
     def api_key(self) -> str:
         if self.secret_env and self.secret_env not in SUPPORTED_SECRET_REFS:
             raise ValueError("provider profile references an unsupported secret")
-        if self.secret_env == "NEAR_API_KEY":
-            # No environment or settings fallback (ADR-035); the NEAR TEE
+        if self.secret_env in {"NEAR_API_KEY", "OWN_SERVER_API_KEY"}:
+            # No environment or settings fallback (ADR-035, ADR-040); the
             # caller captures the vault key with a fingerprint fence.
             return ""
         configured = {
@@ -146,10 +145,6 @@ class ProviderProfile:
             "OPENROUTER_API_KEY": settings.openrouter_api_key,
             "ANTHROPIC_API_KEY": settings.anthropic_api_key,
             "LLM_API_KEY": settings.llm_api_key,
-            "LOCAL_LLM_API_KEY": settings.local_llm_api_key,
-            "SERAPH_VLM_API_KEY": (
-                settings.seraph_vlm_api_key or settings.local_vlm_api_key or settings.local_llm_api_key
-            ),
         }
         return str(configured.get(self.secret_env) or os.getenv(self.secret_env, "")) if self.secret_env else ""
 
@@ -322,8 +317,6 @@ def transport_model_for_provider(provider_kind: str, configured_model: str) -> s
     allowed_prefixes = {
         "openrouter": {"openrouter"},
         "openai": {"openai"},
-        "ollama": {"ollama"},
-        "local": {"ollama", "openai"},
     }.get(str(provider_kind), set())
     return remainder if separator and prefix in allowed_prefixes and remainder else model
 
@@ -420,9 +413,7 @@ def transport_endpoint(profile: ProviderProfile) -> str:
         raise ValueError("model api_base must be an absolute HTTP(S) URL")
     base_path = parsed.path.rstrip("/")
     expected = (
-        "/analyze-file"
-        if profile.transport_adapter == "vlm_analyze_file"
-        else "/embeddings"
+        "/embeddings"
         if profile.transport_adapter == "openai_compatible_embeddings"
         else "/chat/completions"
     )

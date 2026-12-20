@@ -19,6 +19,7 @@ from src.execution import repo_original_producer as producer
 from src.execution import repo_supervisor
 from tests.test_general_task_planner import accounting_db, forbid_external_inference
 from tests.repository_admission_lifecycle import repository_admission_signer
+from tests.support.processes import spawned  # noqa: F401  (fixture)
 
 
 def test_original_producer_requires_committed_registration_before_any_command(tmp_path):
@@ -33,7 +34,7 @@ def test_original_producer_requires_committed_registration_before_any_command(tm
     request.write_bytes(producer.canonical({"deadline_at": time.monotonic() + 5,
         "original_producer": {"schema": producer.PROFILE_V2,
             "original_deadline_at": wall_cutoff, "durability_filename": producer.DURABILITY_FILE,
-            "directory": str(directory), "nonce": producer.secrets.token_hex(32),
+            "dispatch_marker": producer.DISPATCH_FILE, "directory": str(directory), "nonce": producer.secrets.token_hex(32),
             "sources": producer.original_producer_sources(),
             "job": {"execution_deadline_at": wall_cutoff}}}))
     request.chmod(0o600)
@@ -79,7 +80,10 @@ def test_original_producer_requires_committed_registration_before_any_command(tm
             os.close(contender)
         assert b"original_producer_parent_eof" in stderr
         assert not stdout
+        # No ACK, so no dispatch marker: provably no command could start (#1063).
         assert sorted(path.name for path in directory.iterdir()) == ["admission.json"]
+        assert not (directory / producer.DISPATCH_FILE).exists()
+        assert not producer.dispatch_marker_present(directory)
         assert not (directory / "completion.json").exists()
         # An attacker cannot adopt this actual producer's public ready record
         # into a self-issued completion after the real signing process dies.
@@ -746,3 +750,311 @@ def test_durability_writer_storage_failure_stops_without_retry(tmp_path, monkeyp
         assert operations == sequence[:sequence.index(failed_operation) + 1]
     finally:
         os.close(directory)
+
+
+# ── Dispatch marker and clock-free restart verification (#1063, ADR-043) ──
+
+
+@pytest.mark.asyncio
+async def test_actual_producer_writes_signed_dispatch_marker_before_the_first_command(
+        accounting_db, monkeypatch, repository_admission_signer):
+    from tests.test_repo_work_task_publication import _actual_source_callback_journey
+    from src.workflows.repo_repair_source_recovery import read_registered_repository_producer
+    real_run = producer.run_original_producer
+    real_receive = producer.receive
+    first_command = []
+
+    def run(executor, job, *, stage, owner, **kwargs):
+        directory = stage.parent / "original-producers" / owner.iteration_id
+
+        def receive(control, deadline):
+            message = real_receive(control, deadline)
+            # Synchronised on the producer's first real command request: the
+            # marker must already be durable when it arrives.
+            if message.get("kind") == "command" and not first_command:
+                first_command.append((message["ordinal"], (directory / producer.DISPATCH_FILE).is_file()))
+            return message
+        monkeypatch.setattr(producer, "receive", receive)
+        try:
+            return real_run(executor, job, stage=stage, owner=owner, **kwargs)
+        finally:
+            monkeypatch.setattr(producer, "receive", real_receive)
+
+    monkeypatch.setattr(producer, "run_original_producer", run)
+    flow = await _actual_source_callback_journey(accounting_db, monkeypatch, False, "test_python")
+    assert first_command == [(1, True)]
+    async with flow["factory"]() as db:
+        run_row = await flow["jobs"]._fetch(db, flow["root_id"])
+        registration = read_registered_repository_producer(run_row, iteration_index=1)
+    directory = Path(registration["directory_path"])
+    admission = json.loads((directory / "admission.json").read_bytes())
+    assert admission["original_producer"]["dispatch_marker"] == producer.DISPATCH_FILE
+    values = dict(registration["ready"])
+    for name in ("directory_identity", "guard_identity"):
+        values[name] = tuple(values[name])
+    ready = producer.OriginalProducerReady(**values)
+    registration_digest = producer.digest(producer.canonical(registration))
+    assert producer.dispatch_marker_present(directory, directory_identity=ready.directory_identity)
+    assert producer.verify_dispatch_marker(directory, ready, registration_digest) == {
+        "schema": producer.DISPATCH, "registration_digest": registration_digest,
+        "ready_digest": registration["ready_digest"], "nonce": ready.nonce}
+    with pytest.raises(ValueError, match="original_producer_dispatch_binding"):
+        producer.verify_dispatch_marker(directory, ready, "f" * 64)
+    marker = directory / producer.DISPATCH_FILE
+    raw = marker.read_bytes()
+    try:
+        envelope = json.loads(raw)
+        envelope["signature"] = base64.b64encode(b"x" * 64).decode()
+        marker.write_bytes(producer.canonical(envelope))
+        with pytest.raises(ValueError, match="original_producer_dispatch_signature_invalid"):
+            producer.verify_dispatch_marker(directory, ready, registration_digest)
+        # An unverifiable marker is still present: possibly dispatched.
+        assert producer.dispatch_marker_present(directory)
+    finally:
+        marker.write_bytes(raw)
+    # The restart verifier accepts the actual completion, also without durability.json.
+    maximum = admission["original_producer"]["max_output_bytes"]
+    body, outputs = producer.verify_completion_for_restart(registration, maximum_output=maximum)
+    assert body["registration_digest"] == registration_digest and "manifest.json" in outputs
+    proof = directory / producer.DURABILITY_FILE
+    hidden = proof.with_name("hidden-durability-for-restart")
+    proof.rename(hidden)
+    try:
+        assert producer.verify_completion_for_restart(registration, maximum_output=maximum)[0] == body
+        # The live path still requires the attestation.
+        with pytest.raises(FileNotFoundError) as missing:
+            with producer.stage_original_producer_completion(registration):
+                pytest.fail("missing original proof accepted")
+        assert missing.value.filename == producer.DURABILITY_FILE
+    finally:
+        hidden.rename(proof)
+
+
+def _restart_bundle(tmp_path, *, late=False, registration_changes=None):
+    """A signed v2 bundle with no durability.json; ``late`` signs a body finished after its cutoffs."""
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+    directory = tmp_path / "producer"
+    directory.mkdir(mode=0o700)
+    directory.chmod(0o700)
+    cutoff, original = "2026-01-01T00:00:01+00:00", "2026-01-01T00:00:02+00:00"
+    admission = producer.canonical({"deadline_at": 100.0, "original_producer": {"schema": producer.PROFILE_V2,
+        "durability_filename": producer.DURABILITY_FILE, "original_deadline_at": original,
+        "dispatch_marker": producer.DISPATCH_FILE, "max_output_bytes": 4096}})
+    key = Ed25519PrivateKey.generate()
+    metadata = os.stat(directory)
+    ready = producer.OriginalProducerReady(producer.digest(admission),
+        base64.b64encode(key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)).decode(),
+        "a" * 64, 4242, "1234", "boot", (metadata.st_dev, metadata.st_ino), (1, 2))
+    registration = {"schema": producer.PROFILE_V2, "directory_path": str(directory),
+        "ready": ready.projection(), "ready_digest": producer.digest(producer.canonical(ready.projection())),
+        "admission_digest": producer.digest(admission), "monotonic_deadline": 100.0,
+        "execution_deadline_at": cutoff, "original_deadline_at": original, **(registration_changes or {})}
+    manifest = {"status": "succeeded", "supervisor_transport": {"transport_kind": "original_producer_durable_v2"}}
+    outputs = {"manifest.json": producer.canonical(manifest), "readback.json": producer.canonical(manifest),
+        "diff.patch": b"", "pytest.stdout": b"1 passed\n", "pytest.stderr": b""}
+    body = {"schema": producer.COMPLETION_V2, "ready": ready.projection(),
+        "registration_digest": producer.digest(producer.canonical(registration)),
+        "admission_digest": ready.admission_digest, "outcome": "completed_requested_checks",
+        "manifest": manifest,
+        "outputs": {name: {"sha256": producer.digest(raw), "size_bytes": len(raw)} for name, raw in outputs.items()},
+        "finished_monotonic": 150.0 if late else 50.0, "deadline_monotonic": 100.0,
+        "finished_wall": "2026-01-01T00:00:05+00:00" if late else "2026-01-01T00:00:00+00:00",
+        "execution_wall_cutoff": cutoff}
+    completion = producer.canonical({"completion": body,
+        "signature": base64.b64encode(key.sign(producer.DOMAIN_V2 + producer.canonical(body))).decode()})
+    root = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        producer.write_once(root, "admission.json", admission, maximum=producer.MAX_ENVELOPE)
+        for name, raw in outputs.items():
+            producer.write_once(root, name, raw, maximum=4096)
+        producer.write_once(root, "completion.json", completion, maximum=producer.MAX_ENVELOPE)
+    finally:
+        os.close(root)
+    return directory, ready, registration, body
+
+
+def test_restart_verifier_accepts_a_completion_without_durability(tmp_path):
+    directory, ready, registration, body = _restart_bundle(tmp_path)
+    assert not (directory / producer.DURABILITY_FILE).exists()
+    verified, outputs = producer.verify_completion_for_restart(registration, maximum_output=4096)
+    assert verified == body
+    assert outputs["pytest.stdout"] == b"1 passed\n"
+    # The live verifier still requires the durability attestation.
+    with pytest.raises(FileNotFoundError) as missing:
+        producer.verify_completion(directory, ready, producer.digest(producer.canonical(registration)),
+            maximum_output=4096, expected_deadline=100.0, expected_registration=registration)
+    assert missing.value.filename == producer.DURABILITY_FILE
+
+
+def test_restart_verifier_still_refuses_a_body_signed_after_its_own_cutoffs(tmp_path):
+    # These compare values inside the signed body, never the current time; a
+    # real producer refuses to sign such a body, so it is never adopted.
+    _directory, _ready, registration, _body = _restart_bundle(tmp_path, late=True)
+    with pytest.raises(ValueError, match="original_producer_completion_binding"):
+        producer.verify_completion_for_restart(registration, maximum_output=4096)
+
+
+def test_restart_verifier_binds_the_registered_ready_digest(tmp_path):
+    # Even a completion signed over this registration is refused when the
+    # registration's ready digest is not the ready record's.
+    _directory, _ready, registration, _body = _restart_bundle(tmp_path,
+        registration_changes={"ready_digest": "f" * 64})
+    with pytest.raises(ValueError, match="original_producer_completion_registration"):
+        producer.verify_completion_for_restart(registration, maximum_output=4096)
+
+
+def _resign_with_other_key(directory, registration):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    path = directory / "completion.json"
+    body = json.loads(path.read_bytes())["completion"]
+    other = Ed25519PrivateKey.generate()
+    path.write_bytes(producer.canonical({"completion": body,
+        "signature": base64.b64encode(other.sign(producer.DOMAIN_V2 + producer.canonical(body))).decode()}))
+    return registration
+
+
+def _change_output(directory, registration):
+    (directory / "pytest.stdout").write_bytes(b"0 passed\n")
+    return registration
+
+
+def _replace_directory(directory, registration):
+    import shutil
+    moved = directory.with_name("moved-producer")
+    directory.rename(moved)
+    directory.mkdir(mode=0o700)
+    directory.chmod(0o700)
+    for entry in moved.iterdir():
+        shutil.copy2(entry, directory / entry.name)
+    return registration
+
+
+def _change_registration(directory, registration):
+    return {**registration, "execution_deadline_at": "2026-01-01T00:00:09+00:00"}
+
+
+def _change_registered_ready(directory, registration):
+    return {**registration, "ready": {**registration["ready"], "pid": 4243}}
+
+
+def _change_admission(directory, registration):
+    path = directory / "admission.json"
+    path.write_bytes(path.read_bytes().replace(b"100.0", b"101.0"))
+    return registration
+
+
+def _v1_registration(directory, registration):
+    return {**registration, "schema": producer.PROFILE}
+
+
+@pytest.mark.parametrize("tamper,code", [
+    (_resign_with_other_key, "original_producer_signature_invalid"),
+    (_change_output, "original_producer_output_changed"),
+    (_replace_directory, "original_producer_directory_changed"),
+    (_change_registration, "original_producer_completion_binding"),
+    (_change_registered_ready, "original_producer_completion_binding"),
+    (_change_admission, "original_producer_admission_changed"),
+    (_v1_registration, "original_producer_ownerless_v2_required"),
+])
+def test_restart_verifier_rejects_tampering(tmp_path, tamper, code):
+    directory, _ready, registration, _body = _restart_bundle(tmp_path)
+    changed = tamper(directory, registration)
+    with pytest.raises(ValueError, match=code):
+        producer.verify_completion_for_restart(changed, maximum_output=4096)
+
+
+def test_dispatch_marker_verifier_rejects_a_marker_signed_by_another_key(tmp_path):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    directory, ready, registration, _body = _restart_bundle(tmp_path)
+    assert not producer.dispatch_marker_present(directory)
+    registration_digest = producer.digest(producer.canonical(registration))
+    marker = {"schema": producer.DISPATCH, "registration_digest": registration_digest,
+        "ready_digest": registration["ready_digest"], "nonce": ready.nonce}
+    other = Ed25519PrivateKey.generate()
+    root = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        producer.write_once(root, producer.DISPATCH_FILE, producer.canonical({"dispatch": marker,
+            "signature": base64.b64encode(other.sign(producer.DISPATCH_DOMAIN + producer.canonical(marker))).decode()}),
+            maximum=producer.MAX_DISPATCH)
+    finally:
+        os.close(root)
+    assert producer.dispatch_marker_present(directory, directory_identity=ready.directory_identity)
+    with pytest.raises(ValueError, match="original_producer_dispatch_signature_invalid"):
+        producer.verify_dispatch_marker(directory, ready, registration_digest)
+
+
+def _start_marker_producer(tmp_path, spawned, *, dispatch_marker):
+    """A real producer process on a minimal v2 admission (as in the first test), via ``spawned``."""
+    from datetime import datetime, timezone, timedelta
+    directory = tmp_path / "durable"
+    directory.mkdir(mode=0o700)
+    guard = os.open(tmp_path / "guard", os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
+    fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    request = directory / "admission.json"
+    wall_cutoff = (datetime.now(timezone.utc) + timedelta(seconds=30)).isoformat()
+    request.write_bytes(producer.canonical({"deadline_at": time.monotonic() + 30,
+        "original_producer": {"schema": producer.PROFILE_V2, "original_deadline_at": wall_cutoff,
+            "durability_filename": producer.DURABILITY_FILE, "dispatch_marker": dispatch_marker,
+            "directory": str(directory), "nonce": producer.secrets.token_hex(32),
+            "sources": producer.original_producer_sources(),
+            "job": {"execution_deadline_at": wall_cutoff}}}))
+    request.chmod(0o600)
+    try:
+        process = spawned.popen([sys.executable, "-I", "-B", producer.__file__, str(request),
+            str(child.fileno()), str(guard)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, pass_fds=(child.fileno(), guard), start_new_session=True)
+    finally:
+        child.close()
+        os.close(guard)
+    return directory, parent, process
+
+
+def test_planted_dispatch_marker_stops_the_producer_before_any_command(tmp_path, spawned):
+    directory, parent, process = _start_marker_producer(tmp_path, spawned, dispatch_marker=producer.DISPATCH_FILE)
+    planted = directory / producer.DISPATCH_FILE
+    planted.write_bytes(b"planted-not-the-producer-marker")
+    planted.chmod(0o600)
+    try:
+        ready = producer.receive(parent, time.monotonic() + 30)
+        assert ready["kind"] == "ready"
+        projection = {key: value for key, value in ready.items() if key != "kind"}
+        producer.send(parent, {"kind": "registered", "registration_digest": "a" * 64,
+            "ready_digest": producer.digest(producer.canonical(projection))})
+        # The next thing the producer does is exit: never a command request.
+        with pytest.raises(ValueError, match="original_producer_parent_eof"):
+            producer.receive(parent, time.monotonic() + 30)
+        _stdout, stderr = process.communicate(timeout=30)
+    finally:
+        parent.close()
+    assert process.returncode != 0
+    assert b"original_producer_immutable_output_changed" in stderr
+    assert planted.read_bytes() == b"planted-not-the-producer-marker"
+    assert not (directory / "completion.json").exists()
+
+
+def test_wrong_dispatch_marker_value_is_refused_before_ready(tmp_path, spawned):
+    directory, parent, process = _start_marker_producer(tmp_path, spawned, dispatch_marker="other.json")
+    try:
+        with pytest.raises(ValueError, match="original_producer_parent_eof"):
+            producer.receive(parent, time.monotonic() + 30)
+        _stdout, stderr = process.communicate(timeout=30)
+    finally:
+        parent.close()
+    assert process.returncode != 0
+    assert b"original_producer_admission_version" in stderr
+    assert sorted(path.name for path in directory.iterdir()) == ["admission.json"]
+
+
+def test_the_producer_keeps_its_lane_guard_until_the_kernel_closes_it_at_exit():
+    """#1063 slice 3, ADR-043: a free lane must mean the producer exited, not that
+    it reached its cleanup. Nothing in ``child_main`` closes or unlocks the guard."""
+    import ast
+    import inspect
+    import textwrap
+    tree = ast.parse(textwrap.dedent(inspect.getsource(producer.child_main)))
+    touching = [ast.unparse(node) for node in ast.walk(tree) if isinstance(node, ast.Call)
+        and any(isinstance(arg, ast.Name) and arg.id == "guard_fd" for arg in node.args)
+        and ast.unparse(node.func) not in {"os.fstat"}]
+    assert touching == []

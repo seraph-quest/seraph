@@ -1,0 +1,48 @@
+{
+  "schema": "seraph-connector-manifest.v1",
+  "connector_id": "slack",
+  "version": 1,
+  "display_name": "Slack",
+  "provider_kind": "native",
+  "auth_methods": [
+    {
+      "id": "slack_oauth",
+      "kind": "oauth2_pkce",
+      "authorize_host": "slack.com",
+      "token_host": "slack.com",
+      "scopes": [
+        {"scope": "channels:read", "why": "List public channels so you can choose which ones Seraph may read."},
+        {"scope": "channels:history", "why": "Read messages only in the public channels you select."},
+        {"scope": "groups:read", "why": "List private channels so you can choose which ones Seraph may read."},
+        {"scope": "groups:history", "why": "Read messages only in the private channels you select."},
+        {"scope": "im:read", "why": "List direct messages so you can choose which ones Seraph may read."},
+        {"scope": "im:history", "why": "Read messages only in the direct messages you select."}
+      ],
+      "revoke": {"supported": true}
+    }
+  ],
+  "egress": ["slack.com"],
+  "data_classes": ["channel_list", "channel_message", "direct_message"],
+  "capabilities": [
+    {
+      "id": "slack.channels.list",
+      "kind": "read",
+      "auth_method": "slack_oauth",
+      "scopes": ["channels:read", "groups:read", "im:read"],
+      "data_classes": ["channel_list"],
+      "grant_selectors": []
+    },
+    {
+      "id": "slack.messages.read",
+      "kind": "read",
+      "auth_method": "slack_oauth",
+      "scopes": ["channels:history", "groups:history", "im:history"],
+      "data_classes": ["channel_message", "direct_message"],
+      "grant_selectors": ["channel", "how_far_back"],
+      "evidence": {
+        "provenance": ["workspace", "channel", "ts"],
+        "dedupe_key": ["workspace", "channel", "ts"]
+      }
+    }
+  ]
+}

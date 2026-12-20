@@ -19,7 +19,7 @@ def _row(**changes):
     contacted = datetime(2026, 11, 20, 12, 0, 0)
     values = dict(operation_id="remote:repo-work:iteration-2", deployment_id="deployment-1",
         job_id="repository-root", owner_id="operator:one", goal_id="goal-1", goal_revision=3,
-        payload_digest="a" * 64, policy_digest="b" * 64, runtime_path="strategist_agent",
+        payload_digest="a" * 64, policy_digest="b" * 64, runtime_path="repository_repair",
         profile_id="near_tee.text", period_id="2026-11", settings_revision=7, ceiling_microusd=0,
         bound_microusd=0, sequence=4, priority=50, deadline_at=contacted + timedelta(minutes=5),
         state="unknown", job_fencing_token=9, contact_started_at=contacted,

@@ -22,10 +22,15 @@ vault key is captured per request with a fingerprint/revision fence.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import aclosing
 from dataclasses import dataclass, field
+from hashlib import sha256
 import json
 import re
+import ssl
+from typing import TYPE_CHECKING
+from urllib.parse import quote
 
 from src.utils.clock import get_clock
 
@@ -37,7 +42,20 @@ from .contracts import (
     RouteDecision,
     bind_final_inference_payload,
 )
+from .near_attestation_policy import (
+    OUTDATED_TCB_AMBER_DISCLOSURE,
+    OUTDATED_TCB_REFUSAL_MESSAGE,
+    AttestedNearRecipient,
+    NearAttestationDenied,
+    StreamVerificationState,
+    TcbVerificationStatus,
+    is_non_overridable_sensitive_route,
+)
 from .near_client import NO_ALIASING_HEADER, near_request_headers
+
+if TYPE_CHECKING:
+    from .near_attestation_evidence import VerifiedGatewayReport, VerifiedModelReport
+    from .near_e2ee_v4 import PrepareSdkV4
 
 
 # Extra time a caller adds to a request's own deadline so the best-effort
@@ -53,6 +71,7 @@ NEAR_TEE_MAX_TOOL_CALLS = 16
 NEAR_TEE_TOOL_ARGUMENTS_CAP = 65536
 _TOOL_NAME = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _TOOL_CALL_ID = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
+_COMPLETION_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
 
 
 class NearTeeError(RuntimeError):
@@ -96,16 +115,21 @@ class NearTeeOutcome:
     provider_request_id: str | None
     cost_microusd: int | None
     message: dict | None = field(default=None, repr=False)
+    tcb_status: TcbVerificationStatus = TcbVerificationStatus.UNVERIFIED
+    tee_verified: bool = False
+    amber_disclosure: str | None = None
+    verification_state: StreamVerificationState | None = None
 
 
 @dataclass
 class NearTeeStreamState:
     """Outcome of one admitted NEAR TEE stream, read after the lease closes.
 
-    Deltas already yielded are never retracted; a known-cost failure (echo
-    mismatch, deadline cut, protocol error, overrun) is recorded here so the
-    broker settles the charge and releases the lease, and the caller then
-    fails the operation without adopting it as a completed answer.
+    Deltas already yielded are never retracted on the unattested legacy path;
+    under ADR-042 D4 attested plaintext SSE streaming, terminal receipt failure
+    sets ``verification_state = StreamVerificationState.RECEIPT_FAILED`` and
+    ``retract_stream = True`` so unverified tokens are retracted/quarantined
+    and excluded from TTS, caches, follow-up context, and tool execution.
     """
 
     failure_code: str | None = None
@@ -120,6 +144,13 @@ class NearTeeStreamState:
     # The caller's task was cancelled while the stream was open; billing
     # was still read back and the cancellation is re-raised by the caller.
     caller_cancelled: bool = False
+    verification_state: StreamVerificationState = StreamVerificationState.UNVERIFIED_STREAM
+    retract_stream: bool = False
+    tcb_status: TcbVerificationStatus = TcbVerificationStatus.UNVERIFIED
+    tee_verified: bool = False
+    amber_disclosure: str | None = None
+    durable_output_adopted: bool = False
+    verified_tool_calls: tuple[dict[str, object], ...] = ()
 
 
 def assert_no_aliasing(headers: dict[str, str]) -> None:
@@ -513,15 +544,13 @@ def precontact_reason(*, headers: dict[str, str], deadline_at: float, inference_
 
 async def near_tee_transport(call: NearTeeCall) -> NearTeeOutcome:
     """The admitted provider callback; runs only inside the broker lease."""
-    from .accounting import capture_near_billing_evidence, current_near_accounting_operation_id
-    from .near_client import near_http_client, read_near_billing, read_near_response, strict_json_object
-    from .near_text_billing import NearTextBillingError, derive_near_inference_id
+    from .accounting import current_near_accounting_operation_id
+    from .near_client import near_http_client, read_near_response, strict_json_object
 
     # The precontact guard already ran under the contact writer; the header
     # is fixed here and the accounting layer rechecks policy after contact.
     operation_id = current_near_accounting_operation_id()
     encoded = json.dumps(call.body, ensure_ascii=False, separators=(",", ":")).encode()
-    model = str(call.body["model"])
     deadline = call.context.deadline_at
     async with near_http_client() as client:
         # The guard proved >= 1s at contact; never let elapsed contact
@@ -533,35 +562,173 @@ async def near_tee_transport(call: NearTeeCall) -> NearTeeOutcome:
             payload = strict_json_object(raw)
         except (ValueError, UnicodeDecodeError, RecursionError):
             raise NearTeeError("near_tee_response_invalid") from None
-        try:
-            identity = derive_near_inference_id(
-                body_id=payload.get("id") if isinstance(payload, dict) else None,
-                inference_id_header=headers.get("inference-id"))
-        except NearTextBillingError:
-            raise NearTeeError("near_tee_billing_identity_invalid") from None
-        message = None
-        if call.tool_names:
-            message, failure = near_tee_agent_message(payload, model, tool_names=call.tool_names,
-                tool_choice=call.tool_choice)
-            text = message.get("content") if message is not None else None
-        else:
-            text, failure = near_tee_answer(payload, model)
-        if failure is None and near_tee_finish_reason(payload) == "length" \
-                and ("response_format" in call.body or call.slot_name == "vision"):
-            # A JSON answer (response_format, or the vision slot's strict
-            # JSON either mode) cut at the output bound is never a valid
-            # object; name it instead of a later parse error (#1159, #1167).
-            failure = "near_tee_output_truncated"
-        del raw, payload
-        evidence = await read_near_billing(client, key=call.key, identity=identity, operation_id=operation_id,
-            deadline_at=deadline, no_aliasing=True, error=NearTeeError, prefix="near_tee",
-            capture=capture_near_billing_evidence)
+        del raw
+        return await _finish_near_tee_json(call, payload, headers.get("inference-id"), client, operation_id)
+
+
+async def near_tee_attested_completion(
+    call: NearTeeCall,
+    *,
+    authorize_write: Callable[[], Awaitable[bool]],
+    verify_gateway: Callable[[bytes, bytes, float], Awaitable[VerifiedGatewayReport]],
+    verify_model: Callable[[bytes, bytes, float], Awaitable[VerifiedModelReport]],
+    prepare_sdk: PrepareSdkV4,
+) -> NearTeeOutcome:
+    """Prepared JSON entry point for the reviewed verifier and codec composition.
+
+    Run only as the callback to `execute_attested_near`. The current plaintext
+    owner does not select this entry point. Evidence must be bound to the
+    requested model, without passing the approved body to the resolver.
+    """
+    import httpx
+    from src.security.trust_contract import canonical_digest
+    from src.utils.http_body import closing_body
+    from .accounting import assert_current_inference_policy, require_attested_near_accounting_operation
+    from .near_attestation_evidence import resolve_attested_near_recipient
+    from .near_attestation_policy import NearAttestationDenied
+    from .near_attestation_transport import NearAttestedWriteTransport
+    from .near_client import near_http_client, read_near_response
+    from .near_e2ee_v4 import prepare_near_v4_write
+
+    selected = call.decision.selected
+    if call.stream or call.body.get("stream", False) is not False:
+        raise NearAttestationDenied("e2ee_v4_streaming_unsupported")
+    if (
+        selected is None or selected.profile.provider_kind != NEAR_TEE_PROVIDER_KIND
+        or call.slot_name not in {"text", "vision"}
+        or call.body.get("model") != selected.profile.model
+        or call.context.data_digest != canonical_digest(call.body)
+    ):
+        raise NearAttestationDenied("near_attestation_call_binding_invalid")
+    if reason := near_tee_precontact_reason(call):
+        raise NearAttestationDenied(reason)
+    operation_id = require_attested_near_accounting_operation(
+        runtime_path=call.context.runtime_path, profile_id=selected.profile.id,
+        data_digest=call.context.data_digest, deadline_at=call.context.deadline_at,
+        authorize_write=authorize_write,
+    )
+    plaintext = json.dumps(call.body, ensure_ascii=True, separators=(",", ":"), allow_nan=False).encode("ascii")
+    if len(plaintext) > NEAR_TEE_REQUEST_CAP:
+        raise NearAttestationDenied("near_tee_request_too_large")
+    model = selected.profile.model
+    deadline = call.context.deadline_at
+    recipient = await resolve_attested_near_recipient(
+        model=model, key=call.key, deadline_at=deadline, verify_gateway=verify_gateway, verify_model=verify_model
+    )
+    approval_digest = sha256(plaintext).digest()
+    prepared = await prepare_near_v4_write(
+        plaintext=plaintext, approved_sha256=approval_digest, operation_id=operation_id,
+        profile_hash=selected.profile.contract_hash, path="/chat/completions", recipient=recipient,
+        credential_sha256=sha256(call.key.encode("ascii")).digest(), prepare_sdk=prepare_sdk,
+    )
+    remaining = min(call.inference_timeout_seconds, deadline - get_clock().time())
+    if remaining <= 0:
+        raise NearAttestationDenied("near_tee_deadline_insufficient")
+    transport = NearAttestedWriteTransport(
+        plan=prepared.write_plan, operation_id=operation_id, profile_hash=selected.profile.contract_hash,
+        approved_body_sha256=approval_digest, authorize_write=authorize_write, get_bearer_credential=lambda: call.key,
+    )
+    try:
+        async with get_clock().timeout(remaining):
+            async with httpx.AsyncClient(transport=transport, trust_env=False, timeout=remaining) as client:
+                response = await client.send(prepared.request, stream=True, follow_redirects=False)
+                async with aclosing(response):
+                    if response.status_code != 200 or response.headers.get("content-encoding", "identity") != "identity":
+                        raise NearAttestationDenied("near_attestation_response_invalid")
+                    wire = bytearray()
+                    async with closing_body(response.aiter_raw()) as chunks:
+                        async for chunk in chunks:
+                            if len(wire) + len(chunk) > NEAR_TEE_RESPONSE_CAP:
+                                raise NearAttestationDenied("near_e2ee_response_size_invalid")
+                            wire.extend(chunk)
+    except (httpx.HTTPError, TimeoutError):
+        raise NearAttestationDenied("near_attestation_transport_failed") from None
+
+    async with near_http_client() as client:
+        async def read_receipt(completion_id: str) -> bytes:
+            assert_current_inference_policy()
+            receipt, _headers = await read_near_response(
+                client, "/signature/" + quote(completion_id, safe=""), body=None, key=call.key,
+                timeout=deadline - get_clock().time(), cap=8192, no_aliasing=True,
+                error=NearAttestationDenied, prefix="near_attestation_signature", method="GET",
+                query={"signing_algo": "ed25519"},
+            )
+            return receipt
+
+        payload = await prepared.open_signed_completion(
+            bytes(wire), status_code=response.status_code, content_type=response.headers.get("content-type", ""),
+            byte_limit=NEAR_TEE_RESPONSE_CAP, read_receipt=read_receipt,
+        )
+        return await _finish_near_tee_json(
+            call, payload, response.headers.get("inference-id"), client, operation_id, recipient=recipient,
+        )
+
+
+async def _finish_near_tee_json(
+    call: NearTeeCall,
+    payload: object,
+    inference_id: str | None,
+    client,
+    operation_id: str,
+    *,
+    recipient: AttestedNearRecipient | None = None,
+) -> NearTeeOutcome:
+    from .accounting import capture_near_billing_evidence
+    from .near_client import read_near_billing
+    from .near_text_billing import NearTextBillingError, derive_near_inference_id
+
+    model = str(call.body["model"])
+    try:
+        identity = derive_near_inference_id(
+            body_id=payload.get("id") if isinstance(payload, dict) else None, inference_id_header=inference_id)
+    except NearTextBillingError:
+        raise NearTeeError("near_tee_billing_identity_invalid") from None
+    message = None
+    if call.tool_names:
+        message, failure = near_tee_agent_message(payload, model, tool_names=call.tool_names,
+            tool_choice=call.tool_choice)
+        text = message.get("content") if message is not None else None
+    else:
+        text, failure = near_tee_answer(payload, model)
+    if failure is None and near_tee_finish_reason(payload) == "length" \
+            and ("response_format" in call.body or call.slot_name == "vision"):
+        # A JSON answer cut at the output bound is never a valid object (#1159, #1167).
+        failure = "near_tee_output_truncated"
+    evidence = await read_near_billing(client, key=call.key, identity=identity,
+        operation_id=operation_id, deadline_at=call.context.deadline_at,
+        no_aliasing=True, error=NearTeeError, prefix="near_tee", capture=capture_near_billing_evidence)
     # ADR-037 (#1284): the answer is delivered whatever NEAR reports. No
     # charge recorded means the request is "not priced yet" (cost None).
     if failure is not None:
         text = message = None
-    return NearTeeOutcome(text=text, failure_code=failure, provider_request_id=identity.provider_request_id,
-        cost_microusd=evidence.cost_microusd if evidence is not None else None, message=message)
+    tcb_status = recipient.tcb_status if recipient is not None else TcbVerificationStatus.UNVERIFIED
+    tee_verified = bool(
+        recipient is not None
+        and recipient.tcb_status is TcbVerificationStatus.UP_TO_DATE
+        and recipient.tee_verified
+        and failure is None
+    )
+    amber_disclosure = (
+        OUTDATED_TCB_AMBER_DISCLOSURE
+        if recipient is not None and recipient.tcb_status is TcbVerificationStatus.OUT_OF_DATE
+        else None
+    )
+    verification_state = (
+        StreamVerificationState.RECEIPT_VERIFIED
+        if recipient is not None and failure is None
+        else StreamVerificationState.RECEIPT_FAILED if recipient is not None else None
+    )
+    return NearTeeOutcome(
+        text=text,
+        failure_code=failure,
+        provider_request_id=identity.provider_request_id,
+        cost_microusd=evidence.cost_microusd if evidence is not None else None,
+        message=message,
+        tcb_status=tcb_status,
+        tee_verified=tee_verified,
+        amber_disclosure=amber_disclosure,
+        verification_state=verification_state,
+    )
 
 
 class _StreamReader:
@@ -715,6 +882,788 @@ async def near_tee_stream_transport(call: NearTeeCall, state: NearTeeStreamState
     state.failure_code = failure
     state.provider_request_id = identity.provider_request_id
     state.cost_microusd = evidence.cost_microusd if evidence is not None else None
+
+
+def assert_near_streaming_mode_supported(*, e2ee_v4: bool = False) -> None:
+    """Fail closed when E2EE v4 streaming is requested before a reviewed codec exists."""
+    if e2ee_v4:
+        raise NearAttestationDenied("e2ee_v4_streaming_unsupported")
+
+
+@dataclass(frozen=True)
+class AttestedStreamEvent:
+    """Typed incremental or terminal event emitted by ``AttestedStreamController`` (ADR-042 D4)."""
+
+    verification_state: StreamVerificationState
+    delta: str = ""
+    is_terminal: bool = False
+    retract_stream: bool = False
+    reason_code: str | None = None
+    tcb_status: TcbVerificationStatus = TcbVerificationStatus.UNVERIFIED
+    tee_verified: bool = False
+    amber_disclosure: str | None = None
+    tts_eligible: bool = False
+    cache_eligible: bool = False
+    context_eligible: bool = False
+    durable_output_adopted: bool = False
+    verified_text: str | None = field(default=None, repr=False)
+    tool_calls: tuple[dict[str, object], ...] = field(default=(), repr=False)
+    completion_id: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.verification_state is StreamVerificationState.UNVERIFIED_STREAM:
+            if (
+                self.is_terminal
+                or self.retract_stream
+                or self.tts_eligible
+                or self.cache_eligible
+                or self.context_eligible
+                or self.durable_output_adopted
+                or self.tee_verified
+                or self.tool_calls
+                or self.verified_text is not None
+            ):
+                raise NearAttestationDenied("near_attestation_stream_state_invalid")
+        elif self.verification_state is StreamVerificationState.RECEIPT_FAILED:
+            if (
+                not self.is_terminal
+                or not self.retract_stream
+                or self.tts_eligible
+                or self.cache_eligible
+                or self.context_eligible
+                or self.durable_output_adopted
+                or self.tee_verified
+                or self.tool_calls
+                or self.verified_text is not None
+            ):
+                raise NearAttestationDenied("near_attestation_stream_state_invalid")
+        elif self.verification_state is StreamVerificationState.RECEIPT_VERIFIED:
+            if self.tcb_status not in (
+                TcbVerificationStatus.UP_TO_DATE,
+                TcbVerificationStatus.OUT_OF_DATE,
+            ):
+                raise NearAttestationDenied("near_attestation_stream_state_invalid")
+            expected_tee_verified = self.tcb_status is TcbVerificationStatus.UP_TO_DATE
+            expected_disclosure = (
+                OUTDATED_TCB_AMBER_DISCLOSURE
+                if self.tcb_status is TcbVerificationStatus.OUT_OF_DATE
+                else None
+            )
+            if (
+                not self.is_terminal
+                or self.retract_stream
+                or not self.durable_output_adopted
+                or self.tee_verified is not expected_tee_verified
+                or self.amber_disclosure != expected_disclosure
+            ):
+                raise NearAttestationDenied("near_attestation_stream_state_invalid")
+        else:
+            raise NearAttestationDenied("near_attestation_stream_state_invalid")
+
+
+class AttestedStreamController:
+    """Release 3 D4 plaintext SSE controller with incremental badge + terminal receipt gate.
+
+    - Incremental text deltas are emitted immediately tagged
+      ``StreamVerificationState.UNVERIFIED_STREAM`` with ``tts_eligible=False``,
+      ``cache_eligible=False``, and ``context_eligible=False``.
+    - Bounded exact request/response wire bytes are retained for terminal Ed25519
+      provider-TEE receipt verification.
+    - Tool calls and durable output are strictly withheld until terminal receipt
+      verification succeeds; on any verification failure, tampered bytes, wrong
+      signer, or gateway-only signature, ``RECEIPT_FAILED`` is emitted with
+      ``retract_stream=True`` and all buffered tokens/tool calls are quarantined
+      and cleared.
+    - E2EE v4 streaming fails closed immediately with ``e2ee_v4_streaming_unsupported``.
+    """
+
+    def __init__(
+        self,
+        *,
+        recipient: AttestedNearRecipient,
+        wire_request: bytes,
+        tool_names: tuple[str, ...] = (),
+        tool_choice: object = None,
+        wire_cap: int = NEAR_TEE_STREAM_CAP,
+        e2ee_v4: bool = False,
+        slot_name: str | None = None,
+    ) -> None:
+        assert_near_streaming_mode_supported(e2ee_v4=e2ee_v4)
+        if not isinstance(wire_request, bytes) or not 0 < len(wire_request) <= NEAR_TEE_REQUEST_CAP:
+            raise NearAttestationDenied("near_attestation_stream_request_invalid")
+        if not 1 <= wire_cap <= NEAR_TEE_STREAM_CAP:
+            raise NearAttestationDenied("near_attestation_stream_cap_invalid")
+        self._recipient = recipient
+        self._slot_name = slot_name
+        self._wire_request = wire_request
+        self._wire_response = bytearray()
+        self._wire_cap = wire_cap
+        self._tool_names = tuple(tool_names)
+        self._tool_choice = tool_choice
+        self._completion_id: str | None = None
+        self._echo_checked = False
+        self._finish_reason: str | None = None
+        self._content_parts: list[str] = []
+        self._answer_bytes = 0
+        self._pending_tool_calls: dict[int, dict[str, object]] = {}
+        self._tool_arg_bytes: dict[int, int] = {}
+        self._verification_state: StreamVerificationState = StreamVerificationState.UNVERIFIED_STREAM
+        self._terminal_event: AttestedStreamEvent | None = None
+        self._retracted = False
+        self._quarantined_reason: str | None = None
+        self._verified_text: str | None = None
+        self._verified_tool_calls: tuple[dict[str, object], ...] = ()
+
+    @property
+    def recipient(self) -> AttestedNearRecipient:
+        return self._recipient
+
+    @property
+    def completion_id(self) -> str | None:
+        return self._completion_id
+
+    @property
+    def finish_reason(self) -> str | None:
+        return self._finish_reason
+
+    @property
+    def wire_sink(self) -> bytearray:
+        """Bounded raw wire byte buffer passed into ``stream_near_events``."""
+        return self._wire_response
+
+    @property
+    def wire_request_bytes(self) -> bytes:
+        return self._wire_request
+
+    @property
+    def wire_response_bytes(self) -> bytes:
+        return bytes(self._wire_response)
+
+    @property
+    def verification_state(self) -> StreamVerificationState:
+        return self._verification_state
+
+    @property
+    def is_retracted(self) -> bool:
+        return self._retracted
+
+    @property
+    def durable_output_adopted(self) -> bool:
+        return self._verification_state is StreamVerificationState.RECEIPT_VERIFIED
+
+    @property
+    def terminal_event(self) -> AttestedStreamEvent | None:
+        return self._terminal_event
+
+    def record_wire_chunk(self, chunk: bytes) -> None:
+        """Append exact incoming SSE wire bytes within the bounded capture cap."""
+        if self._terminal_event is not None:
+            raise NearAttestationDenied("near_attestation_stream_already_finalized")
+        if len(self._wire_response) + len(chunk) > self._wire_cap:
+            raise NearAttestationDenied("near_attestation_stream_wire_too_large")
+        self._wire_response.extend(chunk)
+
+    def consume_sse_event(self, event: object) -> AttestedStreamEvent | None:
+        """Process one parsed SSE event; emit unverified text deltas immediately, withhold tools."""
+        if self._terminal_event is not None:
+            raise NearAttestationDenied("near_attestation_stream_already_finalized")
+        if not isinstance(event, dict):
+            raise NearTeeError("near_tee_stream_invalid")
+        if "error" in event:
+            raise NearTeeError("near_tee_stream_error")
+        event_id = event.get("id")
+        if event_id is not None:
+            if not isinstance(event_id, str) or (
+                self._completion_id is not None and event_id != self._completion_id
+            ):
+                raise NearTeeError("near_tee_stream_invalid")
+            self._completion_id = event_id
+        if "model" in event:
+            if event["model"] != self._recipient.model:
+                raise NearTeeError("near_tee_model_mismatch")
+            self._echo_checked = True
+        choices = event.get("choices", [])
+        if not isinstance(choices, list) or len(choices) > 1:
+            raise NearTeeError("near_tee_stream_invalid")
+        if not choices:
+            return None
+        choice = choices[0]
+        if not isinstance(choice, dict) or choice.get("index", 0) != 0:
+            raise NearTeeError("near_tee_stream_invalid")
+        delta = choice.get("delta") or {}
+        if not isinstance(delta, dict) or delta.get("role", "assistant") not in ("assistant", None):
+            raise NearTeeError("near_tee_stream_invalid")
+        if delta.get("function_call") is not None:
+            raise NearTeeError("near_tee_tools_unavailable")
+        if delta.get("refusal") is not None:
+            raise NearTeeError("near_tee_answer_refused")
+        finish = choice.get("finish_reason")
+        if finish is not None:
+            self._finish_reason = str(finish)
+
+        raw_tool_calls = delta.get("tool_calls")
+        if raw_tool_calls is not None:
+            if not self._tool_names:
+                raise NearTeeError("near_tee_tools_unavailable")
+            if not self._echo_checked:
+                raise NearTeeError("near_tee_model_echo_missing")
+            if not isinstance(raw_tool_calls, list):
+                raise NearTeeError("near_tee_tool_call_invalid")
+            self._buffer_tool_call_deltas(raw_tool_calls)
+
+        # Reasoning fields are never emitted or retained.
+        content = delta.get("content")
+        if content is None or content == "":
+            return None
+        if not isinstance(content, str):
+            raise NearTeeError("near_tee_stream_invalid")
+        if not self._echo_checked:
+            raise NearTeeError("near_tee_model_echo_missing")
+        try:
+            self._answer_bytes += len(content.encode("utf-8"))
+        except UnicodeEncodeError:
+            raise NearTeeError("near_tee_stream_invalid") from None
+        if self._answer_bytes > NEAR_TEE_ANSWER_CAP:
+            raise NearTeeError("near_tee_answer_invalid")
+        self._content_parts.append(content)
+        return AttestedStreamEvent(
+            verification_state=StreamVerificationState.UNVERIFIED_STREAM,
+            delta=content,
+            is_terminal=False,
+            retract_stream=False,
+            reason_code=None,
+            tcb_status=self._recipient.tcb_status,
+            tee_verified=False,
+            amber_disclosure=self._recipient.amber_disclosure,
+            tts_eligible=False,
+            cache_eligible=False,
+            context_eligible=False,
+            durable_output_adopted=False,
+            verified_text=None,
+            tool_calls=(),
+            completion_id=self._completion_id,
+        )
+
+    def _buffer_tool_call_deltas(self, raw_tool_calls: list[object]) -> None:
+        """Buffer streamed tool calls internally; never released until terminal receipt verifies."""
+        for item in raw_tool_calls:
+            if not isinstance(item, dict):
+                raise NearTeeError("near_tee_tool_call_invalid")
+            raw_index = item.get("index", 0)
+            if type(raw_index) is not int or not 0 <= raw_index < NEAR_TEE_MAX_TOOL_CALLS:
+                raise NearTeeError("near_tee_tool_call_invalid")
+            entry = self._pending_tool_calls.setdefault(
+                raw_index,
+                {"id": "", "type": "function", "function": {"name": "", "arguments": []}},
+            )
+            if len(self._pending_tool_calls) > NEAR_TEE_MAX_TOOL_CALLS:
+                raise NearTeeError("near_tee_answer_invalid")
+            raw_id = item.get("id")
+            if raw_id is not None:
+                if not isinstance(raw_id, str):
+                    raise NearTeeError("near_tee_tool_call_invalid")
+                if raw_id:
+                    if _TOOL_CALL_ID.fullmatch(raw_id) is None:
+                        raise NearTeeError("near_tee_tool_call_invalid")
+                    existing_id = entry["id"]
+                    if isinstance(existing_id, str) and existing_id and existing_id != raw_id:
+                        raise NearTeeError("near_tee_tool_call_invalid")
+                    entry["id"] = raw_id
+            raw_type = item.get("type")
+            if raw_type is not None:
+                if raw_type != "function":
+                    raise NearTeeError("near_tee_tool_call_invalid")
+                entry["type"] = raw_type
+            fn_delta = item.get("function")
+            if fn_delta is not None:
+                if not isinstance(fn_delta, dict):
+                    raise NearTeeError("near_tee_tool_call_invalid")
+                fn_entry = entry["function"]
+                if not isinstance(fn_entry, dict):
+                    raise NearTeeError("near_tee_tool_call_invalid")
+                raw_name = fn_delta.get("name")
+                if raw_name is not None:
+                    if not isinstance(raw_name, str):
+                        raise NearTeeError("near_tee_tool_call_invalid")
+                    if raw_name:
+                        if _TOOL_NAME.fullmatch(raw_name) is None:
+                            raise NearTeeError("near_tee_tool_call_invalid")
+                        existing_name = fn_entry["name"]
+                        if isinstance(existing_name, str) and existing_name and existing_name != raw_name:
+                            raise NearTeeError("near_tee_tool_call_invalid")
+                        fn_entry["name"] = raw_name
+                raw_arguments = fn_delta.get("arguments")
+                if raw_arguments is not None:
+                    if not isinstance(raw_arguments, str):
+                        raise NearTeeError("near_tee_tool_call_invalid")
+                    if raw_arguments:
+                        encoded_len = len(raw_arguments.encode("utf-8", errors="strict"))
+                        total_arg_bytes = self._tool_arg_bytes.get(raw_index, 0) + encoded_len
+                        if total_arg_bytes > NEAR_TEE_TOOL_ARGUMENTS_CAP:
+                            raise NearTeeError("near_tee_tool_arguments_invalid")
+                        self._tool_arg_bytes[raw_index] = total_arg_bytes
+                        arg_chunks = fn_entry["arguments"]
+                        if isinstance(arg_chunks, list):
+                            arg_chunks.append(raw_arguments)
+
+    def _assemble_agent_payload(self) -> dict[str, object]:
+        content = "".join(self._content_parts)
+        message: dict[str, object] = {
+            "role": "assistant",
+            "content": content if content else None,
+        }
+        if self._pending_tool_calls:
+            assembled_calls: list[dict[str, object]] = []
+            for idx in sorted(self._pending_tool_calls):
+                raw = self._pending_tool_calls[idx]
+                fn = raw["function"]
+                if not isinstance(fn, dict):
+                    raise NearTeeError("near_tee_tool_call_invalid")
+                arg_parts = fn["arguments"]
+                arguments_text = "".join(arg_parts) if isinstance(arg_parts, list) else ""
+                assembled_calls.append(
+                    {
+                        "id": raw["id"],
+                        "type": raw["type"],
+                        "function": {
+                            "name": fn["name"],
+                            "arguments": arguments_text or "{}",
+                        },
+                    }
+                )
+            message["tool_calls"] = assembled_calls
+        return {
+            "id": self._completion_id,
+            "model": self._recipient.model,
+            "choices": [
+                {
+                    "index": 0,
+                    "message": message,
+                    "finish_reason": self._finish_reason,
+                }
+            ],
+        }
+
+    def fail(self, reason_code: str, *, force: bool = False) -> AttestedStreamEvent:
+        """Emit terminal ``RECEIPT_FAILED``, retract stream, and quarantine all buffered data."""
+        if self._terminal_event is not None and not force:
+            return self._terminal_event
+        self._verification_state = StreamVerificationState.RECEIPT_FAILED
+        self._retracted = True
+        self._quarantined_reason = reason_code
+        self._wire_response.clear()
+        self._content_parts.clear()
+        self._pending_tool_calls.clear()
+        self._tool_arg_bytes.clear()
+        self._verified_text = None
+        self._verified_tool_calls = ()
+        event = AttestedStreamEvent(
+            verification_state=StreamVerificationState.RECEIPT_FAILED,
+            delta="",
+            is_terminal=True,
+            retract_stream=True,
+            reason_code=reason_code,
+            tcb_status=self._recipient.tcb_status,
+            tee_verified=False,
+            amber_disclosure=self._recipient.amber_disclosure,
+            tts_eligible=False,
+            cache_eligible=False,
+            context_eligible=False,
+            durable_output_adopted=False,
+            verified_text=None,
+            tool_calls=(),
+            completion_id=self._completion_id,
+        )
+        self._terminal_event = event
+        return event
+
+    def finalize_with_receipt(
+        self,
+        receipt: bytes | None,
+        *,
+        wire_response: bytes | None = None,
+    ) -> AttestedStreamEvent:
+        """Verify the terminal Ed25519 provider-TEE receipt over exact wire bytes.
+
+        Releases verified text and verified tool calls ONLY if the cryptographic
+        provider-TEE receipt passes; otherwise retracts and quarantines the stream.
+        """
+        from .near_attested_signature import verify_near_completion_signature
+
+        if self._terminal_event is not None:
+            return self._terminal_event
+        if not isinstance(self._completion_id, str) or _COMPLETION_ID.fullmatch(self._completion_id) is None:
+            return self.fail("near_attestation_signature_completion_id_invalid")
+        if wire_response is not None and len(self._wire_response) > 0:
+            return self.fail("near_attestation_signature_body_mismatch")
+        raw_wire = bytes(self._wire_response) if wire_response is None else wire_response
+        if not 0 < len(raw_wire) <= self._wire_cap:
+            return self.fail("near_attestation_signature_body_mismatch")
+        if not isinstance(receipt, bytes) or not receipt:
+            return self.fail("near_attestation_signature_missing")
+        try:
+            verify_near_completion_signature(
+                receipt=receipt,
+                wire_request=self._wire_request,
+                wire_response=raw_wire,
+                recipient=self._recipient,
+                slot_name=self._slot_name,
+                model=self._recipient.model,
+            )
+        except NearAttestationDenied as denied:
+            return self.fail(denied.code)
+
+        validated_calls: tuple[dict[str, object], ...] = ()
+        verified_text: str | None = "".join(self._content_parts) if self._content_parts else None
+        if self._tool_names:
+            assembled = self._assemble_agent_payload()
+            message, failure = near_tee_agent_message(
+                assembled,
+                self._recipient.model,
+                tool_names=self._tool_names,
+                tool_choice=self._tool_choice,
+            )
+            if failure is not None or message is None:
+                return self.fail(failure or "near_tee_answer_invalid")
+            raw_verified_content = message.get("content")
+            verified_text = raw_verified_content if isinstance(raw_verified_content, str) else None
+            raw_verified_calls = message.get("tool_calls")
+            if isinstance(raw_verified_calls, list):
+                validated_calls = tuple(
+                    item for item in raw_verified_calls if isinstance(item, dict)
+                )
+        else:
+            if not verified_text or not verified_text.strip():
+                failure = "near_tee_output_truncated" if self._finish_reason == "length" else "near_tee_empty_output"
+                return self.fail(failure)
+            if self._finish_reason not in ("stop", "length"):
+                return self.fail("near_tee_stream_incomplete")
+
+        tee_verified = bool(
+            self._recipient.tcb_status is TcbVerificationStatus.UP_TO_DATE
+            and self._recipient.tee_verified
+        )
+        amber_disclosure = (
+            OUTDATED_TCB_AMBER_DISCLOSURE
+            if self._recipient.tcb_status is TcbVerificationStatus.OUT_OF_DATE
+            else None
+        )
+        self._verification_state = StreamVerificationState.RECEIPT_VERIFIED
+        self._verified_text = verified_text
+        self._verified_tool_calls = validated_calls
+        self._pending_tool_calls.clear()
+        event = AttestedStreamEvent(
+            verification_state=StreamVerificationState.RECEIPT_VERIFIED,
+            delta="",
+            is_terminal=True,
+            retract_stream=False,
+            reason_code=None,
+            tcb_status=self._recipient.tcb_status,
+            tee_verified=tee_verified,
+            amber_disclosure=amber_disclosure,
+            tts_eligible=True,
+            cache_eligible=True,
+            context_eligible=True,
+            durable_output_adopted=True,
+            verified_text=self._verified_text,
+            tool_calls=self._verified_tool_calls,
+            completion_id=self._completion_id,
+        )
+        self._terminal_event = event
+        return event
+
+    async def verify_and_finalize(
+        self,
+        read_receipt: Callable[[str], Awaitable[bytes]],
+        *,
+        wire_response: bytes | None = None,
+    ) -> AttestedStreamEvent:
+        """Fetch detached receipt by completion ID and run terminal signature verification."""
+        if self._terminal_event is not None:
+            return self._terminal_event
+        if not isinstance(self._completion_id, str) or _COMPLETION_ID.fullmatch(self._completion_id) is None:
+            return self.fail("near_attestation_signature_completion_id_invalid")
+        try:
+            receipt = await read_receipt(self._completion_id)
+        except NearAttestationDenied as denied:
+            return self.fail(denied.code)
+        except NearTeeError as error:
+            return self.fail(error.code)
+        except Exception:
+            return self.fail("near_attestation_signature_unavailable")
+        return self.finalize_with_receipt(receipt, wire_response=wire_response)
+
+    def tts_output(self) -> str | None:
+        """Return text for voice/TTS readout ONLY after terminal receipt verification."""
+        return self._verified_text if self._verification_state is StreamVerificationState.RECEIPT_VERIFIED else None
+
+    def cache_output(self) -> str | None:
+        """Return text for client caching ONLY after terminal receipt verification."""
+        return self._verified_text if self._verification_state is StreamVerificationState.RECEIPT_VERIFIED else None
+
+    def followup_context_output(self) -> str | None:
+        """Return text for follow-up turn context assembly ONLY after terminal receipt verification."""
+        return self._verified_text if self._verification_state is StreamVerificationState.RECEIPT_VERIFIED else None
+
+    def released_tool_calls(self) -> tuple[dict[str, object], ...]:
+        """Return verified tool calls ONLY after terminal receipt verification."""
+        return self._verified_tool_calls if self._verification_state is StreamVerificationState.RECEIPT_VERIFIED else ()
+
+    def durable_adoption_payload(self) -> dict[str, object] | None:
+        """Return durable output payload ONLY after terminal receipt verification."""
+        if self._verification_state is not StreamVerificationState.RECEIPT_VERIFIED:
+            return None
+        return {
+            "text": self._verified_text,
+            "tool_calls": [dict(call) for call in self._verified_tool_calls],
+            "tcb_status": self._recipient.tcb_status.value,
+            "tee_verified": bool(
+                self._recipient.tcb_status is TcbVerificationStatus.UP_TO_DATE
+                and self._recipient.tee_verified
+            ),
+            "amber_disclosure": self._recipient.amber_disclosure,
+            "verification_state": StreamVerificationState.RECEIPT_VERIFIED.value,
+            "completion_id": self._completion_id,
+        }
+
+
+def assert_near_attested_stream_call_allowed(
+    call: NearTeeCall,
+    *,
+    recipient: AttestedNearRecipient,
+    encoded_body: bytes | None = None,
+) -> bytes:
+    """Validate model identity and OutOfDate TCB route/payload eligibility before contact."""
+    from .configuration import near_tee_slot, read_model_fabric_configuration
+
+    if not call.stream or call.body.get("stream") is not True:
+        raise NearTeeError("near_tee_stream_request_invalid")
+    if call.body.get("model") != recipient.model:
+        raise NearAttestationDenied("near_attestation_model_mismatch")
+    encoded = (
+        encoded_body
+        if encoded_body is not None
+        else json.dumps(call.body, ensure_ascii=False, separators=(",", ":")).encode()
+    )
+    if recipient.tcb_status is not TcbVerificationStatus.UP_TO_DATE:
+        if recipient.tcb_status is not TcbVerificationStatus.OUT_OF_DATE:
+            raise NearAttestationDenied("near_attestation_tcb_rejected")
+        configured = read_model_fabric_configuration()
+        active_slot = near_tee_slot(configured, call.slot_name)
+        if active_slot is None or active_slot.allow_outdated_tcb is not True:
+            raise NearAttestationDenied(
+                "near_attestation_tcb_rejected",
+                operator_message=OUTDATED_TCB_REFUSAL_MESSAGE,
+            )
+        requirements = getattr(call.context, "requirements", None)
+        task_class = getattr(requirements, "task_class", None)
+        runtime_path = getattr(call.context, "runtime_path", None)
+        if is_non_overridable_sensitive_route(
+            task_class,
+            payload_text=encoded.decode("utf-8", errors="replace"),
+            payload=call.body,
+            runtime_path=runtime_path,
+        ):
+            raise NearAttestationDenied(
+                "near_attestation_tcb_sensitive_route_denied",
+                operator_message=OUTDATED_TCB_REFUSAL_MESSAGE,
+            )
+    return encoded
+
+
+async def near_tee_attested_plaintext_stream_transport(
+    call: NearTeeCall,
+    state: NearTeeStreamState,
+    *,
+    recipient: AttestedNearRecipient,
+    read_receipt: Callable[[str], Awaitable[bytes]] | None = None,
+    e2ee_v4: bool = False,
+    verify: ssl.SSLContext | bool = True,
+) -> AsyncIterator[AttestedStreamEvent]:
+    """Admitted plaintext SSE stream with immediate unverified deltas and terminal receipt gate.
+
+    Pins TLS peer SPKI pre-write via ``NearPinnedGatewayTransport`` and reuses the
+    single reviewed ``stream_near_events`` and ``read_near_response`` leaves in
+    ``near_client.py`` inside the existing broker lease.
+    """
+    import httpx
+
+    from .accounting import (
+        assert_current_inference_policy,
+        capture_near_billing_evidence,
+        current_near_accounting_operation_id,
+    )
+    from .near_attestation_transport import NearPinnedGatewayTransport
+    from .near_client import read_near_billing, read_near_response, stream_near_events
+    from .near_text_billing import NearTextBillingError, derive_near_inference_id
+
+    assert_near_streaming_mode_supported(e2ee_v4=e2ee_v4)
+    encoded = assert_near_attested_stream_call_allowed(call, recipient=recipient)
+
+    operation_id = current_near_accounting_operation_id()
+    deadline = call.context.deadline_at
+    controller = AttestedStreamController(
+        recipient=recipient,
+        wire_request=encoded,
+        tool_names=call.tool_names,
+        tool_choice=call.tool_choice,
+        e2ee_v4=e2ee_v4,
+        slot_name=call.slot_name,
+    )
+    pinned_transport = NearPinnedGatewayTransport(
+        expected_spki=recipient.gateway_spki,
+        verify=verify,
+    )
+    state.tcb_status = recipient.tcb_status
+    state.amber_disclosure = recipient.amber_disclosure
+    state.tee_verified = False
+    state.verification_state = StreamVerificationState.UNVERIFIED_STREAM
+    opened: list[object] = []
+    failure: str | None = None
+    post_open_error: BaseException | None = None
+    terminal: AttestedStreamEvent | None = None
+    identity = None
+    evidence = None
+    async with httpx.AsyncClient(
+        transport=pinned_transport,
+        trust_env=False,
+        follow_redirects=False,
+    ) as client:
+        stream_seconds = max(0.5, min(call.inference_timeout_seconds, deadline - get_clock().time()))
+        stream_deadline = get_clock().monotonic() + stream_seconds
+        try:
+            async with aclosing(
+                stream_near_events(
+                    client,
+                    "/chat/completions",
+                    body=encoded,
+                    key=call.key,
+                    stream_deadline=stream_deadline,
+                    cap=NEAR_TEE_STREAM_CAP,
+                    error=NearTeeError,
+                    prefix="near_tee",
+                    on_open=opened.append,
+                    wire_sink=controller.wire_sink,
+                )
+            ) as events:
+                async for sse_event in events:
+                    emitted = controller.consume_sse_event(sse_event)
+                    if emitted is not None:
+                        state.delivered = True
+                        yield emitted
+                    if state.stop_requested:
+                        failure = "near_tee_stream_cancelled"
+                        break
+        except NearTeeError as exc:
+            if not opened:
+                raise
+            failure = exc.code
+        except asyncio.CancelledError:
+            if not opened:
+                raise
+            state.caller_cancelled = True
+            failure = "near_tee_stream_cancelled"
+        except Exception as exc:
+            if not opened:
+                raise
+            post_open_error = exc
+            error_code = getattr(exc, "code", None)
+            failure = (
+                error_code
+                if isinstance(error_code, str) and error_code
+                else "near_attestation_stream_post_open_failed"
+            )
+        state.stream_ended_at = get_clock().time()
+
+        try:
+            if failure is not None:
+                terminal = controller.fail(failure, force=True)
+            else:
+                async def _fetch_receipt(completion_id: str) -> bytes:
+                    assert_current_inference_policy()
+                    raw_receipt, _headers = await read_near_response(
+                        client,
+                        "/signature/" + quote(completion_id, safe=""),
+                        body=None,
+                        key=call.key,
+                        timeout=deadline - get_clock().time(),
+                        cap=8192,
+                        no_aliasing=True,
+                        error=NearAttestationDenied,
+                        prefix="near_attestation_signature",
+                        method="GET",
+                        query={"signing_algo": "ed25519"},
+                    )
+                    return raw_receipt
+
+                receipt_reader = read_receipt if read_receipt is not None else _fetch_receipt
+                terminal = await controller.verify_and_finalize(receipt_reader)
+                if terminal.verification_state is StreamVerificationState.RECEIPT_FAILED:
+                    failure = terminal.reason_code or "near_attestation_signature_invalid"
+
+            header_inference_id = None
+            if opened:
+                first_headers = opened[0]
+                getter = getattr(first_headers, "get", None)
+                if callable(getter):
+                    header_value = getter("inference-id")
+                    header_inference_id = header_value if isinstance(header_value, str) else None
+            try:
+                identity = derive_near_inference_id(
+                    body_id=controller.completion_id,
+                    inference_id_header=header_inference_id,
+                )
+            except NearTextBillingError:
+                raise NearTeeError("near_tee_billing_identity_invalid") from None
+            billing = read_near_billing(
+                client,
+                key=call.key,
+                identity=identity,
+                operation_id=operation_id,
+                deadline_at=deadline,
+                no_aliasing=True,
+                error=NearTeeError,
+                prefix="near_tee",
+                capture=capture_near_billing_evidence,
+            )
+            evidence = (
+                await asyncio.shield(billing)
+                if (state.caller_cancelled or state.stop_requested)
+                else await billing
+            )
+        except Exception as exc:
+            if post_open_error is None:
+                post_open_error = exc
+            error_code = getattr(exc, "code", None)
+            fail_reason = (
+                failure
+                or (
+                    error_code
+                    if isinstance(error_code, str) and error_code
+                    else "near_attestation_stream_post_open_failed"
+                )
+            )
+            failure = fail_reason
+            terminal = controller.fail(fail_reason, force=True)
+
+    if terminal is None:
+        fail_reason = failure or "near_attestation_stream_post_open_failed"
+        failure = fail_reason
+        terminal = controller.fail(fail_reason, force=True)
+    state.verification_state = terminal.verification_state
+    state.retract_stream = terminal.retract_stream
+    state.tcb_status = terminal.tcb_status
+    state.tee_verified = terminal.tee_verified
+    state.amber_disclosure = terminal.amber_disclosure
+    state.durable_output_adopted = terminal.durable_output_adopted
+    state.verified_tool_calls = terminal.tool_calls
+    state.failure_code = failure
+    state.provider_request_id = identity.provider_request_id if identity is not None else None
+    state.cost_microusd = evidence.cost_microusd if evidence is not None else None
+    if not state.caller_cancelled:
+        yield terminal
+    if post_open_error is not None:
+        raise post_open_error
 
 
 # Capability checks each chat-completions slot may run (mechanics only,

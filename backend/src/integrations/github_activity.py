@@ -1495,7 +1495,10 @@ async def get_github_activity(request: Request):
 async def check_github_activity_gh(body: GhLoginCheckRequest, request: Request):
     _owner(request)
     try:
-        return await _service().check_gh_login(gh_entry_path=body.gh_entry_path)
+        # M4 (#1553): the work-admitting entry point delegates through the connector
+        # provider wrapper, which resolves this module's service at call time.
+        from src.connectors.github_provider import github_provider
+        return await github_provider.check_gh_login(gh_entry_path=body.gh_entry_path)
     except GitHubActivityError as exc:
         raise _http(exc) from exc
 
@@ -1505,7 +1508,10 @@ async def enable_github_activity(body: GitHubActivityEnableRequest, request: Req
     owner = _owner(request)
     identity = owner.require_identity()
     try:
-        return await _service().enable_source(
+        # M4 (#1553): the work-admitting entry point delegates through the connector
+        # provider wrapper, which resolves this module's service at call time.
+        from src.connectors.github_provider import github_provider
+        return await github_provider.enable_source(
             owner_identity_id=identity, enabled_principal_id=owner.principal_id, owner_session_id=owner.session_id,
             expected_revision=body.expected_revision,
             scope=body.scope, acknowledged=body.acknowledge_gh_ambient_login,
@@ -1532,10 +1538,12 @@ async def collect_github_activity(body: GitHubActivityCollectRequest, request: R
     identity = owner.require_identity()
     tz = user_timezone()
     try:
-        return await _service().collect_day(owner_identity_id=identity, report_day=_day(body.report_date, tz),
-                                            tz=tz, trigger="operator",
-                                            requested_by=RequestLineage(principal_id=owner.principal_id,
-                                                                        session_id=owner.session_id))
+        # M4 (#1553): the work-admitting entry point delegates through the connector
+        # provider wrapper, which resolves this module's service at call time.
+        from src.connectors.github_provider import github_provider
+        return await github_provider.collect_day(
+            owner_identity_id=identity, report_day=_day(body.report_date, tz), tz=tz, trigger="operator",
+            requested_by=RequestLineage(principal_id=owner.principal_id, session_id=owner.session_id))
     except GitHubActivityError as exc:
         raise _http(exc) from exc
 

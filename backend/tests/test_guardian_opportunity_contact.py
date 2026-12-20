@@ -2,12 +2,12 @@
 import json
 import time
 from datetime import datetime, timedelta, timezone
-from dataclasses import replace
 
 import pytest
 from sqlalchemy import select
 
-from tests.test_inference_accounting import accounting_db, setup_configuration
+from tests.near_tee_support import NEAR_TEE_TEXT_PROFILE_ID, write_near_tee_text_configuration
+from tests.test_inference_accounting import accounting_db
 from tests.test_guardian_opportunity_policy import publish_source
 from tests.test_work_board_m6_provider_free_journey import OWNER, SESSION
 from src.db.models import OperatorSession, GuardianOpportunity, GuardianSourceWatch, Goal, InferenceCostReservation
@@ -16,21 +16,18 @@ from src.workflows.job_runtime import durable_job_repository
 from src.workflows.inference_accounting import InferenceAccountingError
 
 
-@pytest.mark.openrouter_legacy  # ADR-035: guardian contact writer over the intercepted historical OpenRouter route
 @pytest.mark.parametrize("change", ["source_grant", "source_expiry", "root", "policy", "watch", "valid"])
 async def test_actual_contact_writer_current_permissions(accounting_db, monkeypatch, change):
-    from src.api import model_fabric_settings
-    from src.model_fabric.configuration import write_model_fabric_configuration
-    from src.model_fabric.accounting import current_inference_policy
+    from src.model_fabric.effective_policy import current_near_tee_policy
     root, _, factory = accounting_db
     current = datetime.now(timezone.utc)
     sessions = factory.accounting_sessions
     async with sessions() as db:
         db.add(OperatorSession(id=SESSION, principal_id=OWNER, token_hash="a"*64,
             idle_expires_at=current+timedelta(hours=1), absolute_expires_at=current+timedelta(hours=2)))
-    configured = setup_configuration()
-    write_model_fabric_configuration(replace(model_fabric_settings._setup_configuration(
-        configured.openrouter_setup, profiles=(), policies=()), egress_revision=configured.egress_revision+1))
+    # The assessment's live route: the NEAR TEE text slot (#1484 retired the
+    # OpenRouter route this writer was first exercised on).
+    write_near_tee_text_configuration()
     await durable_job_repository.ensure_inference_ledger()
     _, goal, watch, _, row, _ = await publish_source((sessions, root))
     queued = await admit_assessment(row.id)
@@ -41,11 +38,11 @@ async def test_actual_contact_writer_current_permissions(accounting_db, monkeypa
         db.add(current)
     native = await durable_job_repository.claim_job(queued["job_id"], owner=RUNNER,
         expected_revision=queued["revision"], claim_authority_check=claim)
-    policy_digest = current_inference_policy()[1]
+    policy_digest = current_near_tee_policy("text")[1]
     operation_id = "contact-guard:"+row.id
     await durable_job_repository.reserve_inference_cost(operation_id=operation_id, job_id=native["job_id"],
-        owner_id=native["owner"]["principal_id"], payload_digest="b"*64, policy_digest=policy_digest, runtime_path="strategist_agent",
-        profile_id="openrouter", priority=2,
+        owner_id=native["owner"]["principal_id"], payload_digest="b"*64, policy_digest=policy_digest, runtime_path="guardian_opportunity_assessment",
+        profile_id=NEAR_TEE_TEXT_PROFILE_ID, priority=2,
         deadline_at=time.time()+60, owner=RUNNER, fencing_token=native["lease"]["fencing_token"])
     async with sessions() as db:
         if change == "source_grant":

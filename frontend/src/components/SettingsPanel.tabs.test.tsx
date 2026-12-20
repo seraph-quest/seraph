@@ -13,11 +13,21 @@ import {
   type SettingsTabId,
 } from "../lib/settingsNavigation";
 import { useChatStore } from "../stores/chatStore";
+import { SERAPH_RELEASE_VERSION } from "../config/release";
 
 // #1280 PR 2: the 17 old tabs become 6. Every panel is a stub here; the test
 // checks where each one lands, not what it renders.
-vi.mock("./auth/OperatorAuthGate", () => ({ useOptionalOperatorAuth: () => null }));
-const { stub } = vi.hoisted(() => ({ stub: (name: string) => () => <div data-testid={`panel-${name}`} /> }));
+// No operator by default; the General tab test signs one in.
+const operator = vi.hoisted(() => ({ value: null as null | {
+  session: { principal_id: string; session_id: string; idle_expires_at: string; absolute_expires_at: string };
+  refreshSession: () => Promise<boolean>;
+  logout: () => Promise<void>;
+} }));
+vi.mock("./auth/OperatorAuthGate", () => ({ useOptionalOperatorAuth: () => operator.value }));
+// A stub keeps the children a card holds under its Details (#1280 PR 4).
+const { stub } = vi.hoisted(() => ({
+  stub: (name: string) => ({ children }: { children?: unknown }) => <div data-testid={`panel-${name}`}>{children as never}</div>,
+}));
 vi.mock("./settings/ModelTab", () => ({ ModelTab: stub("model-tab") }));
 vi.mock("./settings/ScreenshotFolderPanel", () => ({ ScreenshotFolderPanel: stub("screenshot-folder") }));
 vi.mock("./settings/ReportDeliveryPanel", () => ({ ReportDeliveryPanel: stub("reports") }));
@@ -25,7 +35,6 @@ vi.mock("./settings/ReportDeliveryPanel", () => ({ ReportDeliveryPanel: stub("re
 vi.mock("./settings/CordisRuntimePanel", () => ({ CordisRuntimePanel: stub("runtime-host") }));
 vi.mock("./settings/ModelRoutesPanel", () => ({ ModelRoutesPanel: stub("model-routes") }));
 vi.mock("./settings/NearTeePanel", () => ({ NearTeePanel: stub("near-slots") }));
-vi.mock("./settings/OpenRouterSetupPanel", () => ({ OpenRouterSetupPanel: stub("openrouter") }));
 vi.mock("./settings/NearTextPanel", () => ({ NearTextPanel: stub("near-text") }));
 vi.mock("./settings/InferenceAccountingPanel", () => ({ InferenceAccountingPanel: stub("cost-ledger") }));
 vi.mock("./settings/CapabilityChecksPanel", () => ({ CapabilityChecksPanel: stub("capability-checks") }));
@@ -41,8 +50,18 @@ vi.mock("./settings/GitHubConnectionPanel", () => ({ GitHubConnectionPanel: stub
 vi.mock("./settings/GitHubActivityPanel", () => ({ GitHubActivityPanel: stub("github-activity") }));
 vi.mock("./settings/ForgejoTitlePanel", () => ({ ForgejoTitlePanel: stub("forgejo") }));
 vi.mock("./settings/MoltbookConnectionPanel", () => ({ MoltbookConnectionPanel: stub("moltbook") }));
-vi.mock("./settings/DaemonStatus", () => ({ DaemonStatus: stub("native") }));
+// Desktop keeps a real card shell, so a deep link can be seen opening its Details.
+vi.mock("./settings/DaemonStatus", async () => {
+  const { AccountCard, useCardDetails } = await import("./settings/settingsLayout");
+  return {
+    DaemonStatus: ({ children }: { children?: unknown }) => {
+      const details = useCardDetails();
+      return <div data-testid="panel-native"><AccountCard label="Desktop" status="Stub." tone="off" details={details}>{children as never}</AccountCard></div>;
+    },
+  };
+});
 vi.mock("./settings/SelectedContextPairing", () => ({ SelectedContextPairing: stub("selected-context") }));
+vi.mock("./settings/MemorySettingsPanel", () => ({ MemorySettingsPanel: stub("memory-settings") }));
 vi.mock("./settings/WorkflowPanel", () => ({ WorkflowPanel: stub("workflows") }));
 vi.mock("./settings/SourceWatchPanel", () => ({ SourceWatchPanel: stub("guardian") }));
 vi.mock("./settings/RepoSandboxPanel", () => ({ RepoSandboxPanel: stub("repo-sandbox") }));
@@ -71,9 +90,9 @@ const OLD_SECTIONS: ReadonlyArray<[SettingsSectionId, SettingsTabId, string | nu
   ["guardian", "automation", "guardian", "panel-guardian"],
   ["repo-sandbox", "automation", "repo-sandbox", "panel-repo-sandbox"],
   ["background-jobs", "automation", "background-jobs", "panel-background-jobs"],
-  ["skills", "extensions", "skills", "text:No skills loaded"],
-  ["discover", "extensions", "discover", "text:No catalog items available"],
-  ["mcp", "extensions", "mcp", "text:No servers configured"],
+  ["skills", "extensions", "skills", "text:No skills yet."],
+  ["discover", "extensions", "discover", "text:Nothing to add right now."],
+  ["mcp", "extensions", "mcp", "text:No MCP servers yet."],
   ["audit", "diagnostics", "audit", "panel-audit"],
 ];
 
@@ -85,26 +104,28 @@ const MOVED_SECTIONS: ReadonlyArray<[SettingsSectionId, SettingsTabId, string, s
   ["runtime-host", "diagnostics", "runtime-host", "panel-runtime-host"],
   ["model-routes", "diagnostics", "model-routes", "panel-model-routes"],
   ["near-slots", "diagnostics", "near-slots", "panel-near-slots"],
-  ["openrouter", "diagnostics", "openrouter", "panel-openrouter"],
   ["near-text", "diagnostics", "near-text", "panel-near-text"],
   ["cost-ledger", "diagnostics", "cost-ledger", "panel-cost-ledger"],
   ["capability-checks", "diagnostics", "capability-checks", "panel-capability-checks"],
 ];
 
-const DIAGNOSTICS_FOLDS = ["runtime-host", "model-routes", "near-slots", "openrouter", "near-text", "cost-ledger", "capability-checks", "audit"];
+const DIAGNOSTICS_FOLDS = ["runtime-host", "model-routes", "near-slots", "near-text", "cost-ledger", "capability-checks", "audit"];
 
 const scrollIntoView = vi.fn();
 const original = Element.prototype.scrollIntoView;
 
 beforeEach(() => {
+  window.localStorage.clear();
   useChatStore.setState({ settingsPanelOpen: false });
   scrollIntoView.mockReset();
   Element.prototype.scrollIntoView = scrollIntoView;
   vi.stubGlobal("fetch", vi.fn().mockResolvedValue({ ok: true, json: async () => ({}) }));
 });
 afterEach(() => {
+  window.localStorage.clear();
   Element.prototype.scrollIntoView = original;
   vi.unstubAllGlobals();
+  operator.value = null;
 });
 
 function tabLabel(tab: SettingsTabId): string {
@@ -116,13 +137,63 @@ function tabBar(): HTMLElement {
 }
 
 describe("Settings tabs (#1280 PR 2)", () => {
-  it("shows six tabs in order and opens on Model", () => {
+  it("shows four everyday tabs by default and reveals Extensions and Diagnostics with Show advanced", () => {
     useChatStore.setState({ settingsPanelOpen: true });
     render(<SettingsPanel />);
-    const tabs = within(tabBar()).getAllByRole("button").map((button) => button.textContent);
-    expect(tabs).toEqual(["Model", "General", "Accounts", "Automation", "Extensions", "Diagnostics"]);
+    const simpleTabs = within(tabBar()).getAllByRole("button").map((button) => button.textContent);
+    expect(simpleTabs).toEqual(["Model", "General", "Accounts", "Automation"]);
     expect(screen.getByRole("button", { name: "Model" })).toHaveAttribute("aria-pressed", "true");
     expect(screen.getByTestId("panel-model-tab")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("settings-advanced-toggle"));
+    const allTabs = within(tabBar()).getAllByRole("button").map((button) => button.textContent);
+    expect(allTabs).toEqual(["Model", "General", "Accounts", "Automation", "Extensions", "Diagnostics"]);
+    expect(window.localStorage.getItem("seraph.settings.advanced")).toBe("1");
+  });
+
+  it("folds geek sections by default and surfaces Coach/Desktop/Screenshots/Reports first", () => {
+    useChatStore.setState({ settingsPanelOpen: true });
+    render(<SettingsPanel />);
+
+    fireEvent.click(screen.getByRole("button", { name: "General" }));
+    expect((screen.getByTestId("settings-advanced-permissions") as HTMLDetailsElement).open).toBe(false);
+
+    fireEvent.click(screen.getByRole("button", { name: "Accounts" }));
+    const otherAccounts = screen.getByTestId("settings-other-accounts") as HTMLDetailsElement;
+    expect(otherAccounts.open).toBe(false);
+    const desktopAnchor = document.getElementById(settingsAnchorId("native"))!;
+    expect(desktopAnchor.compareDocumentPosition(otherAccounts) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Automation" }));
+    const advAutomation = screen.getByTestId("settings-advanced-automation") as HTMLDetailsElement;
+    expect(advAutomation.open).toBe(false);
+    const screenshotsAnchor = document.getElementById(settingsAnchorId("screenshot-folder"))!;
+    const reportsAnchor = document.getElementById(settingsAnchorId("reports"))!;
+    expect(screenshotsAnchor.compareDocumentPosition(advAutomation) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(reportsAnchor.compareDocumentPosition(advAutomation) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it("opens folded sections on deep links and re-opens after manual collapse on repeat deep links", () => {
+    render(<SettingsPanel />);
+    act(() => openSettingsSection("policies"));
+    expect((screen.getByTestId("settings-advanced-permissions") as HTMLDetailsElement).open).toBe(true);
+
+    act(() => openSettingsSection("workflows"));
+    expect((screen.getByTestId("settings-advanced-automation") as HTMLDetailsElement).open).toBe(true);
+
+    act(() => openSettingsSection("mail"));
+    const otherAccounts = screen.getByTestId("settings-other-accounts") as HTMLDetailsElement;
+    expect(otherAccounts.open).toBe(true);
+
+    fireEvent.click(otherAccounts.querySelector("summary")!);
+    expect(otherAccounts.open).toBe(false);
+
+    act(() => openSettingsSection("github"));
+    expect(screen.getByTestId("panel-github")).toBeInTheDocument();
+    expect((screen.getByTestId("settings-other-accounts") as HTMLDetailsElement).open).toBe(false);
+
+    act(() => openSettingsSection("mail"));
+    expect((screen.getByTestId("settings-other-accounts") as HTMLDetailsElement).open).toBe(true);
   });
 
   it("uses Accounts, not Connections, because the cockpit already has a Connections page", () => {
@@ -130,7 +201,7 @@ describe("Settings tabs (#1280 PR 2)", () => {
   });
 
   it.each([
-    ["General", ["panel-interruption", "panel-tool-policy", "panel-mcp-policy", "panel-approval"]],
+    ["General", ["panel-interruption", "panel-memory-settings", "panel-tool-policy", "panel-mcp-policy", "panel-approval"]],
     ["Accounts", ["panel-telegram", "panel-calendar", "panel-calendar-reschedule", "panel-mail", "panel-github", "panel-github-activity", "panel-forgejo", "panel-moltbook", "panel-native", "panel-selected-context"]],
     ["Automation", ["panel-workflows", "panel-guardian", "panel-repo-sandbox", "panel-agent-network", "panel-screenshot-folder", "panel-background-jobs", "panel-reports"]],
     ["Extensions", ["settings-section-skills", "settings-section-discover", "settings-section-mcp"]],
@@ -138,6 +209,7 @@ describe("Settings tabs (#1280 PR 2)", () => {
   ])("%s holds every panel it absorbs", (label, panels) => {
     useChatStore.setState({ settingsPanelOpen: true });
     render(<SettingsPanel />);
+    fireEvent.click(screen.getByTestId("settings-advanced-toggle"));
     fireEvent.click(screen.getByRole("button", { name: label }));
     for (const panel of panels) {
       expect(document.querySelector(`[data-testid="${panel}"], #${panel}`)).not.toBeNull();
@@ -156,6 +228,7 @@ describe("Settings tabs (#1280 PR 2)", () => {
   it("opens Diagnostics with every fold closed and nothing inside mounted", () => {
     useChatStore.setState({ settingsPanelOpen: true });
     render(<SettingsPanel />);
+    fireEvent.click(screen.getByTestId("settings-advanced-toggle"));
     fireEvent.click(screen.getByRole("button", { name: "Diagnostics" }));
     for (const fold of DIAGNOSTICS_FOLDS) {
       const element = document.getElementById(settingsAnchorId(fold))!;
@@ -219,6 +292,14 @@ describe("Settings tabs (#1280 PR 2)", () => {
     expect(scrollIntoView.mock.contexts[scrollIntoView.mock.contexts.length - 1]).toBe(document.getElementById(settingsAnchorId("native")));
   });
 
+  it("opens the linked card's Details, so a deep link lands on its controls", () => {
+    useChatStore.setState({ settingsPanelOpen: true });
+    render(<SettingsPanel />);
+    act(() => openSettingsSection("native"));
+    const details = screen.getByLabelText("Desktop details").closest("details") as HTMLDetailsElement;
+    expect(details.open).toBe(true);
+  });
+
   it("does not scroll again when the operator just switches tabs after a deep link", () => {
     render(<SettingsPanel />);
     act(() => openSettingsSection("mail"));
@@ -267,6 +348,7 @@ describe("Settings tabs (#1280 PR 2)", () => {
     (label) => {
       useChatStore.setState({ settingsPanelOpen: true });
       render(<SettingsPanel />);
+      fireEvent.click(screen.getByTestId("settings-advanced-toggle"));
       fireEvent.click(screen.getByRole("button", { name: label }));
       const urls = vi.mocked(fetch).mock.calls.map(([input]) => String(input));
       expect(urls.filter((url) => /\/api\/(skills|catalog|mcp\/servers)/.test(url))).toEqual([]);
@@ -276,8 +358,9 @@ describe("Settings tabs (#1280 PR 2)", () => {
   it("fetches skills, catalog and MCP servers once Extensions opens", async () => {
     useChatStore.setState({ settingsPanelOpen: true });
     render(<SettingsPanel />);
+    fireEvent.click(screen.getByTestId("settings-advanced-toggle"));
     fireEvent.click(screen.getByRole("button", { name: "Extensions" }));
-    expect(await screen.findByText("No servers configured")).toBeInTheDocument();
+    expect(await screen.findByText("No MCP servers yet.")).toBeInTheDocument();
     const urls = vi.mocked(fetch).mock.calls.map(([input]) => String(input));
     for (const path of ["/api/skills", "/api/catalog", "/api/mcp/servers"]) {
       expect(urls.some((url) => url.includes(path))).toBe(true);
@@ -291,6 +374,104 @@ describe("Settings tabs (#1280 PR 2)", () => {
     const group = document.getElementById(settingsAnchorId("workflows"))!;
     expect(group.getAttribute("aria-label")).toBeNull();
     expect(within(group).queryByText("Workflows")).not.toBeInTheDocument();
+  });
+
+  it("scrolls a narrow tab bar sideways to the active tab, never the body", () => {
+    useChatStore.setState({ settingsPanelOpen: true });
+    render(<SettingsPanel />);
+    fireEvent.click(screen.getByTestId("settings-advanced-toggle"));
+    const bar = tabBar();
+    // A 300px bar holding 600px of tabs; each tab is 100px wide.
+    Object.defineProperty(bar, "scrollWidth", { configurable: true, value: 600 });
+    Object.defineProperty(bar, "clientWidth", { configurable: true, value: 300 });
+    Object.defineProperty(bar, "scrollLeft", { configurable: true, writable: true, value: 0 });
+    bar.getBoundingClientRect = () => ({ left: 0, width: 300 } as DOMRect);
+    within(bar).getAllByRole("button").forEach((button, index) => {
+      button.getBoundingClientRect = () => ({ left: index * 100 - bar.scrollLeft, width: 100 } as DOMRect);
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Diagnostics" }));
+    expect(bar.scrollLeft).toBe(300);
+    fireEvent.click(screen.getByRole("button", { name: "Model" }));
+    expect(bar.scrollLeft).toBe(0);
+    expect(scrollIntoView).not.toHaveBeenCalled();
+  });
+
+  it("keeps the active tab in view when the narrow tab bar resizes", () => {
+    const observers: Array<{ callback: ResizeObserverCallback; live: boolean }> = [];
+    vi.stubGlobal("ResizeObserver", class {
+      private entry: { callback: ResizeObserverCallback; live: boolean };
+      constructor(callback: ResizeObserverCallback) {
+        this.entry = { callback, live: true };
+        observers.push(this.entry);
+      }
+      observe() {}
+      unobserve() {}
+      disconnect() { this.entry.live = false; }
+    });
+    useChatStore.setState({ settingsPanelOpen: true });
+    render(<SettingsPanel />);
+    fireEvent.click(screen.getByTestId("settings-advanced-toggle"));
+    const bar = tabBar();
+    let width = 600;
+    Object.defineProperty(bar, "scrollWidth", { configurable: true, value: 600 });
+    Object.defineProperty(bar, "clientWidth", { configurable: true, get: () => width });
+    Object.defineProperty(bar, "scrollLeft", { configurable: true, writable: true, value: 0 });
+    bar.getBoundingClientRect = () => ({ left: 0, width } as DOMRect);
+    within(bar).getAllByRole("button").forEach((button, index) => {
+      button.getBoundingClientRect = () => ({ left: index * 100 - bar.scrollLeft, width: 100 } as DOMRect);
+    });
+    // Wide enough: choosing Diagnostics needs no scroll.
+    fireEvent.click(screen.getByRole("button", { name: "Diagnostics" }));
+    expect(bar.scrollLeft).toBe(0);
+    // The bar narrows (a rotated phone): the resize brings Diagnostics back into view.
+    width = 300;
+    // Only observers still connected run: the ones from earlier tabs were disconnected.
+    act(() => { for (const o of observers) if (o.live) o.callback([], {} as ResizeObserver); });
+    expect(bar.scrollLeft).toBe(300);
+    expect(observers.some((o) => o.live)).toBe(true);
+    // Closing Settings disconnects the tab bar's observer.
+    act(() => { useChatStore.setState({ settingsPanelOpen: false }); });
+    expect(observers.every((o) => !o.live)).toBe(true);
+  });
+
+  it("shows the release version in the footer, not a fixed v0.1", () => {
+    useChatStore.setState({ settingsPanelOpen: true });
+    render(<SettingsPanel />);
+    expect(screen.getByTestId("settings-version")).toHaveTextContent(`Seraph ${SERAPH_RELEASE_VERSION}`);
+    expect(screen.queryByText("Seraph v0.1")).not.toBeInTheDocument();
+  });
+
+  it("calls the old Policies group Permissions, and the policies link still lands on it", () => {
+    useChatStore.setState({ settingsPanelOpen: true });
+    render(<SettingsPanel />);
+    fireEvent.click(screen.getByRole("button", { name: "General" }));
+    const group = document.getElementById(settingsAnchorId("policies"))!;
+    expect(group).toHaveAttribute("aria-label", "Permissions");
+    expect(within(group).getByText("Permissions")).toBeInTheDocument();
+    expect(screen.queryByText("Policies")).not.toBeInTheDocument();
+    expect(resolveSettingsSection("policies")).toEqual({ tab: "general", anchor: "policies" });
+  });
+
+  it("keeps the operator session under a closed Session details, where Refresh and Sign out still work", () => {
+    const refreshSession = vi.fn().mockResolvedValue(true);
+    const logout = vi.fn().mockResolvedValue(undefined);
+    operator.value = {
+      session: { principal_id: "owner", session_id: "root", idle_expires_at: "2099-01-01T00:00:00Z", absolute_expires_at: "2099-01-02T00:00:00Z" },
+      refreshSession,
+      logout,
+    };
+    useChatStore.setState({ settingsPanelOpen: true });
+    render(<SettingsPanel />);
+    fireEvent.click(screen.getByRole("button", { name: "General" }));
+    const fold = screen.getByTestId("operator-session-details");
+    expect(fold).not.toHaveAttribute("open");
+    fireEvent.click(within(fold).getByText("Session details"));
+    expect(fold).toHaveAttribute("open");
+    expect(within(fold).getByText(/^owner · expires/)).toBeInTheDocument();
+    fireEvent.click(within(fold).getByRole("button", { name: "Refresh" }));
+    fireEvent.click(within(fold).getByRole("button", { name: "Sign out" }));
+    expect(refreshSession).toHaveBeenCalledTimes(1);
+    expect(logout).toHaveBeenCalledTimes(1);
   });
 
   describe("anchored deep link", () => {

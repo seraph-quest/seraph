@@ -17,8 +17,13 @@
 // operator_continuation (the Home snapshot fixture from src/lib), goals_*,
 // and work-board_* are synthetic and labelled as
 // preview data. observer_state.data_quality_reason ("unscoped_fallback") was
-// added by hand to show the #1172 backend field. Fixtures do not have to
-// agree with each other.
+// added by hand to show the #1172 backend field. The coach_* fixtures are
+// synthetic preview data added for the #1475 Coach cockpit screenshots, and
+// runtime_status.capability_runtime was added by hand the same way to show the
+// opt-in Coach bundle offline (#1204's operator patch does not apply here: the
+// preview composes no plugins and activates no capability). Fixtures do not
+// have to agree with each other. The Coach journal fixture simulates the
+// Drafts flag through a separate file; the kind filter is not simulated.
 import { readFileSync, existsSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -29,8 +34,11 @@ const here = dirname(fileURLToPath(import.meta.url));
 const fixturesDir = join(here, "fixtures");
 const missing = new Set();
 
-function fixtureName(pathname) {
-  return pathname.replace(/^\/api\//, "").replace(/\/+$/, "").replace(/[^A-Za-z0-9_.-]+/g, "_") + ".json";
+function fixtureName(pathname, search = "") {
+  const base = pathname.replace(/^\/api\//, "").replace(/\/+$/, "").replace(/[^A-Za-z0-9_.-]+/g, "_");
+  // The Coach journal fixture simulates the drafts flag; other query filters are not simulated.
+  if (base === "coach_journal_records" && search.includes("drafts_only=true")) return "coach_journal_records_drafts.json";
+  return base + ".json";
 }
 
 function previewMockApi() {
@@ -46,7 +54,7 @@ function previewMockApi() {
           res.end(JSON.stringify({ detail: "preview_mock_read_only" }));
           return;
         }
-        const file = join(fixturesDir, fixtureName(url.pathname));
+        const file = join(fixturesDir, fixtureName(url.pathname, url.search));
         if (existsSync(file)) {
           res.statusCode = 200;
           res.end(readFileSync(file));

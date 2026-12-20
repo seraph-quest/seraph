@@ -12,22 +12,22 @@ PROFILE = "json-python-bwrap-v1"
 PACKAGE_ID = "seraph.tool.json-format"
 CAPABILITY = "work.json-format.v1"
 JOB_KIND = "local_json_format"
-BWRAP_SHA256 = "95a4c13e9652537a941aea7c714516f199f477312eadd4f172845e0e0b4f87f5"
+BWRAP_SHA256 = "c0dc10821e9dcc031535bac21100880c11cc50aceb32a877e6482fbeade80036"
 BWRAP_SOURCE = "2a76602a8c71f36c1527cf9fc3417d9149822e0c"
-EMBEDDING_SHA256 = "409611f20b3c59146155e6dad7e274e062bc9b756085c81d479bd6365da8fb54"
-EMBEDDING_SOURCE_SHA256 = "79d92a7f7888116c0e3bc6ad1358419877b82e59127ed0d35091bc75c8d65d69"
+EMBEDDING_SHA256 = "7712249fa2c8210edf803b94fe882cd2b7dbd2237af6172d8e5de3da94617b4c"
+EMBEDDING_SOURCE_SHA256 = "37f4a2f47ecfcfb99440f3169ada7a392614be19a7aba97d2d764a822d468321"
 MAX_INPUT = 32768
 MAX_OUTPUT = 65536
 MAX_STREAM = 8192
 MAX_SECONDS = 10
 STDLIB_FILES = (
     "_collections_abc.py", "abc.py", "codecs.py", "collections/__init__.py",
-    "copyreg.py", "ctypes/__init__.py", "ctypes/_endian.py", "encodings/__init__.py",
+    "copyreg.py", "encodings/__init__.py",
     "encodings/aliases.py", "encodings/utf_8.py", "enum.py", "functools.py",
     "genericpath.py", "importlib/_bootstrap_external.py", "io.py", "json/__init__.py",
     "json/decoder.py", "json/encoder.py", "json/scanner.py", "keyword.py", "operator.py",
     "os.py", "posixpath.py", "re/__init__.py", "re/_casefix.py", "re/_compiler.py",
-    "re/_constants.py", "re/_parser.py", "reprlib.py", "stat.py", "struct.py",
+    "re/_constants.py", "re/_parser.py", "reprlib.py", "stat.py",
     "types.py", "zipimport.py",
 )
 SYSTEM_LIBRARIES = ("libpthread.so.0", "libdl.so.2", "libutil.so.1", "libm.so.6",

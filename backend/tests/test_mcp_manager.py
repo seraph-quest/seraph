@@ -8,9 +8,15 @@ import pytest
 from src.audit.repository import audit_repository
 from src.tools.mcp_manager import MCPManager
 from src.utils.background import drain_tracked_tasks
+from tests.support.network import deny_sockets, fixture_dns  # noqa: F401 - fixtures
 
-# Every test here reaches the database (#1222).
-pytestmark = pytest.mark.usefixtures("db")
+# Every test here reaches the database (#1222). Endpoint policy checks in
+# connect, add_server and update_server resolve DNS; fixture_dns answers them
+# with a public address (#1496). It is set up before db, so its deny_sockets
+# check of attempts runs after db teardown and covers it too. Private
+# endpoints in these tests are literal addresses or blocked names such as
+# localhost, refused before any lookup.
+pytestmark = pytest.mark.usefixtures("fixture_dns", "db")
 
 
 @pytest.mark.parametrize("case", ["valid", "missing", "malformed", "duplicate", "sanitized_collision", "sanitized_name", "cross_session", "unguarded", "unsafe_schema", "oversized_schema", "missing_output_schema", "open_input", "unbounded_input", "reference_input"])
@@ -73,7 +79,7 @@ class TestMCPManager:
         assert mgr._clients == {}
         assert mgr._tools == {}
 
-    @patch("src.tools.mcp_manager.MCPClient")
+    @patch("src.tools.mcp_manager.ManagedMCPClient")
     def test_connect_success(self, MockMCPClient):
         mock_client = MagicMock()
         tool = MagicMock()
@@ -91,8 +97,8 @@ class TestMCPManager:
         approval_context = connected_tool.get_approval_context({})
         assert approval_context["execution_boundaries"] == ["external_mcp"]
 
-    @patch("src.tools.mcp_manager.MCPClient")
-    def test_connect_authenticated_server_instruments_tool_context(self, MockMCPClient):
+    @patch("src.tools.mcp_manager.ManagedMCPClient")
+    def test_connect_authenticated_server_instruments_tool_context(self, MockMCPClient, fixture_dns):
         mock_client = MagicMock()
         tool = MagicMock()
         tool.name = "mcp_list_issues"
@@ -113,6 +119,7 @@ class TestMCPManager:
             headers={"Authorization": "Bearer token"},
         )
 
+        assert fixture_dns == ["api.github.com"]
         connected_tool = mgr.get_tools()[0]
         assert connected_tool.seraph_source_context["server_name"] == "github"
         assert connected_tool.seraph_source_context["authenticated_source"] is True
@@ -127,7 +134,7 @@ class TestMCPManager:
         assert "github" in call_summary
         assert call_details["source_context"]["authenticated_source"] is True
 
-    @patch("src.tools.mcp_manager.MCPClient")
+    @patch("src.tools.mcp_manager.ManagedMCPClient")
     def test_connect_failure(self, MockMCPClient):
         MockMCPClient.side_effect = ConnectionError("refused")
 
@@ -136,7 +143,7 @@ class TestMCPManager:
         assert mgr.get_tools() == []
         assert "things" not in mgr._clients
 
-    @patch("src.tools.mcp_manager.MCPClient")
+    @patch("src.tools.mcp_manager.ManagedMCPClient")
     def test_connect_multiple_servers(self, MockMCPClient):
         mock_client_a = MagicMock()
         mock_client_a.get_tools.return_value = [MagicMock(name="tool_a")]
@@ -151,7 +158,7 @@ class TestMCPManager:
         assert len(mgr.get_server_tools("things")) == 1
         assert len(mgr.get_server_tools("github")) == 2
 
-    @patch("src.tools.mcp_manager.MCPClient")
+    @patch("src.tools.mcp_manager.ManagedMCPClient")
     def test_disconnect_one_server(self, MockMCPClient):
         mock_client_a = MagicMock()
         mock_client_a.get_tools.return_value = [MagicMock(name="tool_a")]
@@ -170,7 +177,7 @@ class TestMCPManager:
         mock_client_a.disconnect.assert_called_once()
         mock_client_b.disconnect.assert_not_called()
 
-    @patch("src.tools.mcp_manager.MCPClient")
+    @patch("src.tools.mcp_manager.ManagedMCPClient")
     def test_disconnect_all(self, MockMCPClient):
         mock_client_a = MagicMock()
         mock_client_a.get_tools.return_value = [MagicMock()]
@@ -188,7 +195,7 @@ class TestMCPManager:
         mock_client_a.disconnect.assert_called_once()
         mock_client_b.disconnect.assert_called_once()
 
-    @patch("src.tools.mcp_manager.MCPClient")
+    @patch("src.tools.mcp_manager.ManagedMCPClient")
     def test_get_tools_merges_all(self, MockMCPClient):
         tool1 = MagicMock(name="t1")
         tool2 = MagicMock(name="t2")
@@ -220,40 +227,32 @@ class TestMCPManager:
         # Should not raise
         mgr.disconnect("nonexistent")
 
-    def test_resolve_env_vars(self):
+    def test_resolve_env_vars(self, monkeypatch):
         mgr = MCPManager()
-        import os
-        os.environ["TEST_TOKEN_XYZ"] = "my-secret"
-        try:
-            assert mgr._resolve_env_vars("Bearer ${TEST_TOKEN_XYZ}") == "Bearer my-secret"
-        finally:
-            del os.environ["TEST_TOKEN_XYZ"]
+        monkeypatch.setenv("TEST_TOKEN_XYZ", "my-secret")
+        assert mgr._resolve_env_vars("Bearer ${TEST_TOKEN_XYZ}") == "Bearer my-secret"
 
     def test_resolve_env_vars_missing_kept(self):
         mgr = MCPManager()
         result = mgr._resolve_env_vars("Bearer ${NONEXISTENT_VAR_12345}")
         assert result == "Bearer ${NONEXISTENT_VAR_12345}"
 
-    @patch("src.tools.mcp_manager.MCPClient")
-    def test_connect_with_headers(self, MockMCPClient):
+    @patch("src.tools.mcp_manager.ManagedMCPClient")
+    def test_connect_with_headers(self, MockMCPClient, monkeypatch):
         mock_client = MagicMock()
         mock_client.get_tools.return_value = []
         MockMCPClient.return_value = mock_client
 
         mgr = MCPManager()
-        import os
-        os.environ["TEST_GH_TOKEN"] = "ghp_abc123"
-        try:
-            mgr.connect("github", "http://example.com/mcp",
-                        headers={"Authorization": "Bearer ${TEST_GH_TOKEN}"})
-        finally:
-            del os.environ["TEST_GH_TOKEN"]
+        monkeypatch.setenv("TEST_GH_TOKEN", "ghp_abc123")
+        mgr.connect("github", "http://example.com/mcp",
+                    headers={"Authorization": "Bearer ${TEST_GH_TOKEN}"})
 
         call_args = MockMCPClient.call_args
         params = call_args[0][0]
         assert params["headers"]["Authorization"] == "Bearer ghp_abc123"
 
-    @patch("src.tools.mcp_manager.MCPClient")
+    @patch("src.tools.mcp_manager.ManagedMCPClient")
     def test_connect_without_headers(self, MockMCPClient):
         mock_client = MagicMock()
         mock_client.get_tools.return_value = []
@@ -266,7 +265,7 @@ class TestMCPManager:
         params = call_args[0][0]
         assert "headers" not in params
 
-    @patch("src.tools.mcp_manager.MCPClient")
+    @patch("src.tools.mcp_manager.ManagedMCPClient")
     def test_connect_blocks_private_network_endpoint(self, MockMCPClient):
         mgr = MCPManager()
 
@@ -278,8 +277,8 @@ class TestMCPManager:
         assert "internal_private" in mgr._status["local"]["error"]
         MockMCPClient.assert_not_called()
 
-    @patch("src.tools.mcp_manager.MCPClient")
-    def test_load_config_passes_headers(self, MockMCPClient, tmp_path):
+    @patch("src.tools.mcp_manager.ManagedMCPClient")
+    def test_load_config_passes_headers(self, MockMCPClient, tmp_path, monkeypatch):
         mock_client = MagicMock()
         mock_client.get_tools.return_value = []
         MockMCPClient.return_value = mock_client
@@ -287,19 +286,15 @@ class TestMCPManager:
         config_file = tmp_path / "mcp-servers.json"
         config_file.write_text('{"mcpServers": {"gh": {"url": "http://gh/mcp", "enabled": true, "headers": {"Authorization": "Bearer ${TEST_LH_TOKEN}"}}}}')
 
-        import os
-        os.environ["TEST_LH_TOKEN"] = "tok_xyz"
-        try:
-            mgr = MCPManager()
-            mgr.load_config(str(config_file))
-        finally:
-            del os.environ["TEST_LH_TOKEN"]
+        monkeypatch.setenv("TEST_LH_TOKEN", "tok_xyz")
+        mgr = MCPManager()
+        mgr.load_config(str(config_file))
 
         call_args = MockMCPClient.call_args
         params = call_args[0][0]
         assert params["headers"]["Authorization"] == "Bearer tok_xyz"
 
-    @patch("src.tools.mcp_manager.MCPClient")
+    @patch("src.tools.mcp_manager.ManagedMCPClient")
     def test_add_server_with_headers(self, MockMCPClient, tmp_path):
         mock_client = MagicMock()
         mock_client.get_tools.return_value = []
@@ -333,7 +328,7 @@ class TestMCPManager:
 
         assert mgr._config["gh"]["url"] == "https://example.com/mcp"
 
-    @patch("src.tools.mcp_manager.MCPClient")
+    @patch("src.tools.mcp_manager.ManagedMCPClient")
     def test_get_config_includes_has_headers(self, MockMCPClient):
         mock_client = MagicMock()
         mock_client.get_tools.return_value = []
@@ -369,15 +364,11 @@ class TestMCPManager:
         missing = mgr._check_unresolved_vars({"Authorization": "Bearer ${MY_TOKEN}"})
         assert missing == ["MY_TOKEN"]
 
-    def test_check_unresolved_vars_returns_empty_when_resolved(self):
-        import os
-        os.environ["TEST_RESOLVED_VAR"] = "value"
-        try:
-            mgr = MCPManager()
-            missing = mgr._check_unresolved_vars({"Authorization": "Bearer ${TEST_RESOLVED_VAR}"})
-            assert missing == []
-        finally:
-            del os.environ["TEST_RESOLVED_VAR"]
+    def test_check_unresolved_vars_returns_empty_when_resolved(self, monkeypatch):
+        monkeypatch.setenv("TEST_RESOLVED_VAR", "value")
+        mgr = MCPManager()
+        missing = mgr._check_unresolved_vars({"Authorization": "Bearer ${TEST_RESOLVED_VAR}"})
+        assert missing == []
 
     def test_check_unresolved_vars_no_headers(self):
         mgr = MCPManager()
@@ -393,51 +384,36 @@ class TestMCPManager:
         assert missing == ["mcp.server.gh.bearer_token"]
 
     @patch("src.tools.mcp_manager.vault_repository.exists", new_callable=AsyncMock)
-    def test_check_missing_vault_secrets_resolves_env_backed_vault_placeholders(self, mock_exists):
+    def test_check_missing_vault_secrets_resolves_env_backed_vault_placeholders(self, mock_exists, monkeypatch):
         mock_exists.return_value = False
 
-        import os
-
-        os.environ["MCP_TOKEN_REF"] = "${vault:mcp.server.gh.bearer_token}"
-        try:
-            mgr = MCPManager()
-            missing = mgr._check_missing_vault_secrets({"Authorization": "Bearer ${MCP_TOKEN_REF}"})
-        finally:
-            del os.environ["MCP_TOKEN_REF"]
+        monkeypatch.setenv("MCP_TOKEN_REF", "${vault:mcp.server.gh.bearer_token}")
+        mgr = MCPManager()
+        missing = mgr._check_missing_vault_secrets({"Authorization": "Bearer ${MCP_TOKEN_REF}"})
 
         assert missing == ["mcp.server.gh.bearer_token"]
 
     @patch("src.tools.mcp_manager.vault_repository.exists", new_callable=AsyncMock)
-    def test_inspect_headers_reports_env_backed_missing_vault_secrets(self, mock_exists):
+    def test_inspect_headers_reports_env_backed_missing_vault_secrets(self, mock_exists, monkeypatch):
         mock_exists.return_value = False
 
-        import os
-
-        os.environ["MCP_TOKEN_REF"] = "${vault:mcp.server.gh.bearer_token}"
-        try:
-            missing_env, missing_vault, credential_sources = MCPManager.inspect_headers(
-                {"Authorization": "Bearer ${MCP_TOKEN_REF}"}
-            )
-        finally:
-            del os.environ["MCP_TOKEN_REF"]
+        monkeypatch.setenv("MCP_TOKEN_REF", "${vault:mcp.server.gh.bearer_token}")
+        missing_env, missing_vault, credential_sources = MCPManager.inspect_headers(
+            {"Authorization": "Bearer ${MCP_TOKEN_REF}"}
+        )
 
         assert missing_env == []
         assert missing_vault == ["mcp.server.gh.bearer_token"]
         assert credential_sources == ["env", "vault"]
 
     @patch("src.tools.mcp_manager.vault_repository.exists", new_callable=AsyncMock)
-    def test_resolve_headers_reports_env_backed_missing_vault_secrets(self, mock_exists):
+    def test_resolve_headers_reports_env_backed_missing_vault_secrets(self, mock_exists, monkeypatch):
         mock_exists.return_value = False
 
-        import os
-
-        os.environ["MCP_TOKEN_REF"] = "${vault:mcp.server.gh.bearer_token}"
-        try:
-            resolved, missing_env, missing_vault, credential_sources = MCPManager.resolve_headers(
-                {"Authorization": "Bearer ${MCP_TOKEN_REF}"}
-            )
-        finally:
-            del os.environ["MCP_TOKEN_REF"]
+        monkeypatch.setenv("MCP_TOKEN_REF", "${vault:mcp.server.gh.bearer_token}")
+        resolved, missing_env, missing_vault, credential_sources = MCPManager.resolve_headers(
+            {"Authorization": "Bearer ${MCP_TOKEN_REF}"}
+        )
 
         assert resolved == {"Authorization": "Bearer ${MCP_TOKEN_REF}"}
         assert missing_env == []
@@ -481,7 +457,7 @@ class TestMCPManager:
         assert mgr._status["gh"]["status"] == "auth_required"
         assert "mcp.server.gh.1041179cbd.bearer_token" in mgr._status["gh"]["error"]
 
-    @patch("src.tools.mcp_manager.MCPClient")
+    @patch("src.tools.mcp_manager.ManagedMCPClient")
     def test_connect_401_in_exception_group_sets_auth_required(self, MockMCPClient):
         inner = Exception("Client error '401 Unauthorized' for url 'https://api.githubcopilot.com/mcp/'")
         MockMCPClient.side_effect = ExceptionGroup("unhandled errors in a TaskGroup", [inner])
@@ -491,7 +467,7 @@ class TestMCPManager:
         assert "gh" not in mgr._clients
         assert mgr._status["gh"]["status"] == "auth_required"
 
-    @patch("src.tools.mcp_manager.MCPClient")
+    @patch("src.tools.mcp_manager.ManagedMCPClient")
     def test_connect_401_sets_auth_required(self, MockMCPClient):
         MockMCPClient.side_effect = Exception("HTTP 401 Unauthorized")
 
@@ -500,7 +476,7 @@ class TestMCPManager:
         assert "gh" not in mgr._clients
         assert mgr._status["gh"]["status"] == "auth_required"
 
-    @patch("src.tools.mcp_manager.MCPClient")
+    @patch("src.tools.mcp_manager.ManagedMCPClient")
     def test_connect_other_error_sets_error(self, MockMCPClient):
         MockMCPClient.side_effect = ConnectionError("Connection refused")
 
@@ -510,7 +486,7 @@ class TestMCPManager:
         assert mgr._status["gh"]["status"] == "error"
         assert "Connection refused" in mgr._status["gh"]["error"]
 
-    @patch("src.tools.mcp_manager.MCPClient")
+    @patch("src.tools.mcp_manager.ManagedMCPClient")
     def test_connect_success_sets_connected(self, MockMCPClient):
         mock_client = MagicMock()
         mock_client.get_tools.return_value = [MagicMock(name="tool1")]
@@ -521,7 +497,7 @@ class TestMCPManager:
         assert mgr._status["svc"]["status"] == "connected"
         assert mgr._status["svc"]["error"] is None
 
-    @patch("src.tools.mcp_manager.MCPClient")
+    @patch("src.tools.mcp_manager.ManagedMCPClient")
     def test_connect_success_logs_runtime_audit_event(self, MockMCPClient, async_db):
         mock_client = MagicMock()
         mock_client.get_tools.return_value = [MagicMock(name="tool1")]
@@ -539,7 +515,7 @@ class TestMCPManager:
         )
 
     @pytest.mark.asyncio
-    @patch("src.tools.mcp_manager.MCPClient")
+    @patch("src.tools.mcp_manager.ManagedMCPClient")
     async def test_connect_success_logs_runtime_audit_event_inside_async_context(self, MockMCPClient, async_db):
         mock_client = MagicMock()
         mock_client.get_tools.return_value = [MagicMock(name="tool1")]
@@ -566,7 +542,7 @@ class TestMCPManager:
         mgr.disconnect("svc")
         assert mgr._status["svc"]["status"] == "disconnected"
 
-    @patch("src.tools.mcp_manager.MCPClient")
+    @patch("src.tools.mcp_manager.ManagedMCPClient")
     def test_disconnect_logs_runtime_audit_event(self, MockMCPClient, async_db):
         mock_client = MagicMock()
         mock_client.get_tools.return_value = [MagicMock(name="tool1")]
@@ -587,7 +563,7 @@ class TestMCPManager:
     @patch("src.tools.mcp_manager.vault_repository.exists", new_callable=AsyncMock)
     @patch("src.tools.mcp_manager.vault_repository.get", new_callable=AsyncMock)
     @patch("src.tools.mcp_manager.vault_repository.store", new_callable=AsyncMock)
-    @patch("src.tools.mcp_manager.MCPClient")
+    @patch("src.tools.mcp_manager.ManagedMCPClient")
     def test_set_token_stores_in_vault_and_reconnects(
         self,
         MockMCPClient,
@@ -656,7 +632,7 @@ class TestMCPManager:
             for event in events
         )
 
-    @patch("src.tools.mcp_manager.MCPClient")
+    @patch("src.tools.mcp_manager.ManagedMCPClient")
     def test_connect_error_logs_runtime_audit_event(self, MockMCPClient, async_db):
         MockMCPClient.side_effect = ConnectionError("Connection refused")
 
@@ -670,3 +646,84 @@ class TestMCPManager:
             and event["details"]["error"] == "Connection refused"
             for event in events
         )
+
+    def test_allow_list_revision_persists_in_the_config_entry(self, tmp_path):
+        """#1553: the revision lives in the JSON entry, so it survives restarts, and
+        every edit that changes the stored list bumps it."""
+        import json
+        path = tmp_path / "mcp.json"
+        path.write_text(json.dumps({"mcpServers": {"tracker": {"url": "https://mcp.example.com/mcp",
+                                                               "enabled": False, "allowed_tools": []}}}))
+        mgr = MCPManager()
+        mgr.load_config(str(path))
+        assert mgr.allow_list_revision("tracker") == 0  # installed, never edited
+        assert mgr.set_allowed_tools("tracker", ["search_issues"])
+        assert mgr.allow_list_revision("tracker") == 1
+        assert json.loads(path.read_text())["mcpServers"]["tracker"]["allowed_tools_revision"] == 1
+        # A restart reads the persisted revision; the next edit bumps it again.
+        restarted = MCPManager()
+        restarted.load_config(str(path))
+        assert restarted.allow_list_revision("tracker") == 1
+        assert restarted.set_allowed_tools("tracker", ["search_issues", "create_issue"])
+        assert restarted.allow_list_revision("tracker") == 2
+        # Saving the same list again is not an edit: the state version does not move.
+        restarted.set_allowed_tools("tracker", ["create_issue", "search_issues"])
+        assert restarted.allow_list_revision("tracker") == 2
+
+    def test_a_malformed_stored_revision_reads_as_none_and_the_next_edit_heals_it(self, tmp_path):
+        import json
+        path = tmp_path / "mcp.json"
+        path.write_text(json.dumps({"mcpServers": {"tracker": {"url": "https://mcp.example.com/mcp",
+                                                               "enabled": False, "allowed_tools": ["search_issues"],
+                                                               "allowed_tools_revision": "garbage"}}}))
+        mgr = MCPManager()
+        mgr.load_config(str(path))
+        assert mgr.allow_list_revision("tracker") is None
+        assert mgr.set_allowed_tools("tracker", ["create_issue"])
+        assert mgr.allow_list_revision("tracker") == 1
+
+    def test_changing_the_url_bumps_the_persisted_revision(self):
+        """The #1309 S6 reset is an edit of the allow list; a description edit is not."""
+        mgr = MCPManager()
+        mgr._config["tracker"] = {"url": "https://mcp.example.com/mcp", "enabled": False,
+                                  "allowed_tools": ["search_issues"]}
+        assert mgr.allow_list_revision("tracker") == 0
+        assert mgr.update_server("tracker", description="Issues")
+        assert mgr.allowed_tool_names("tracker") == frozenset({"search_issues"})
+        assert mgr.allow_list_revision("tracker") == 0
+        assert mgr.update_server("tracker", url="https://other.example.com/mcp")
+        assert mgr.allowed_tool_names("tracker") == frozenset()
+        assert mgr.allow_list_revision("tracker") == 1
+        # A reset over an already empty list changes nothing: the revision does not move.
+        assert mgr.update_server("tracker", url="https://third.example.com/mcp")
+        assert mgr.allow_list_revision("tracker") == 1
+
+    @patch("src.tools.mcp_manager.ManagedMCPClient")
+    def test_connect_preserves_existing_status_location(self, MockMCPClient):
+        mock_client = MagicMock()
+        tool = MagicMock()
+        tool.name = "edge_ping"
+        mock_client.get_tools.return_value = [tool]
+        MockMCPClient.return_value = mock_client
+
+        mgr = MCPManager()
+        mgr._status["edge-tool"] = {"status": "disconnected", "error": None, "location": "edge"}
+        mgr.connect("edge-tool", "https://edge-tool.example/mcp")
+
+        assert mgr._status["edge-tool"] == {"status": "connected", "error": None, "location": "edge"}
+        assert mgr.server_location("edge-tool") == "edge"
+
+        # Failure paths and disconnect also preserve the existing location.
+        MockMCPClient.side_effect = RuntimeError("connection refused")
+        mgr.connect("edge-tool", "https://edge-tool.example/mcp")
+        assert mgr._status["edge-tool"]["status"] == "error"
+        assert mgr._status["edge-tool"]["location"] == "edge"
+
+        mgr.disconnect("edge-tool")
+        assert mgr._status["edge-tool"] == {"status": "disconnected", "error": None, "location": "edge"}
+
+        # A server without a prior location keeps no spurious location key in _status.
+        MockMCPClient.side_effect = None
+        mgr.connect("core-tool", "https://core-tool.example/mcp")
+        assert mgr._status["core-tool"] == {"status": "connected", "error": None}
+        assert mgr.server_location("core-tool") == "core"

@@ -28,7 +28,7 @@ issue that removes it. ``inventory.ENV_FLAGS`` classifies every flag.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import hashlib
 import json
 import os
@@ -39,7 +39,7 @@ from types import MappingProxyType
 from typing import Any, Mapping
 
 from .protocol import ProtocolError, decode_json
-from .trust import DOMAIN_BUNDLES, TRUST_BUNDLE
+from .trust import COACH_BUNDLE, COACH_DOMAIN, DOMAIN_BUNDLES, TRUST_BUNDLE
 
 PATCH_SCHEMA = "seraph-composition-patch.v1"
 OPERATOR_PATCH_FILE = "composition.patch.json"
@@ -89,10 +89,13 @@ BUNDLES: tuple[Bundle, ...] = (
     Bundle("seraph-channels", "app", ("paired_channels", "webhooks")),
     Bundle("seraph-edge", "app", ("screen_daemon", "capture_upload", "selected_text_companion")),
     Bundle("seraph-headless", "app", ("headless_runner",)),
+    Bundle(COACH_BUNDLE, "opt_in", ("coach",)),
 )
 BUNDLE_NAMES = tuple(bundle.name for bundle in BUNDLES)
 _BUNDLES = {bundle.name: bundle for bundle in BUNDLES}
 CORE_BUNDLES = tuple(bundle.name for bundle in BUNDLES if bundle.kind == "core")
+OPT_IN_BUNDLES = MappingProxyType({COACH_BUNDLE: f"{COACH_DOMAIN}#enabled"})
+OPT_IN_ROWS = frozenset(OPT_IN_BUNDLES.values())
 
 
 # The stages of a row's environment base layer (ADR-036 §6 removal path, #1206):
@@ -141,29 +144,33 @@ def _row(row_id: str, env_setting: str, *, values: tuple[bool, ...] = (False, Tr
 
 # The closed patchable-row catalogue. ADR-036 §6: each composition-selecting
 # environment flag gets a row and a removal issue; SCHEDULER_ENABLED was the
-# first row (#1204) and the first retired (#1337): its env value is no longer
-# read. Every other boolean setting and launcher flag is classified in
-# ``inventory.ENV_FLAGS``.
+# first row (#1204) and the first retired (#1337). The other four were
+# deprecated in v2026.12.2 (#1434) and are retired too (#1338-#1341), so no
+# env value is read for any row. Every other boolean setting and launcher flag
+# is classified in ``inventory.ENV_FLAGS``.
 PATCH_ROWS: dict[str, PatchRow] = {row.row_id: row for row in (
     _row("seraph.scheduler.v1#enabled", "scheduler_enabled", default=True, env_stage="retired",
          removal_issue="#1337"),
-    # Deprecated (#1338-#1341): still the base layer, noticed at each boot that sets them. They can
-    # be retired no earlier than the release after the first one that ships them deprecated.
-    _row("seraph.delegation.v1#enabled", "use_delegation", default=False, env_stage="deprecated",
+    _row("seraph.delegation.v1#enabled", "use_delegation", default=False, env_stage="retired",
          removal_issue="#1338"),
     _row("seraph.scheduler.v1#screenshot_folder_ingest", "screenshot_folder_ingest_enabled", values=(False,),
-         default=True, env_stage="deprecated", removal_issue="#1339"),
+         default=True, env_stage="retired", removal_issue="#1339"),
     _row("seraph.scheduler.v1#screenshot_observation_digest", "screenshot_observation_digest_enabled",
-         values=(False,), default=True, env_stage="deprecated", removal_issue="#1340"),
-    # Disable-only: a patch never undoes an operator's END_OF_DAY_REPORT_ENABLED=false.
+         values=(False,), default=True, env_stage="retired", removal_issue="#1340"),
+    # Disable-only: a patch may turn the report off but never on.
     _row("seraph.scheduler.v1#end_of_day_report", "end_of_day_report_enabled", values=(False,), default=True,
-         env_stage="deprecated", removal_issue="#1341"),
+         env_stage="retired", removal_issue="#1341"),
 )}
 SCHEDULER_ROW = "seraph.scheduler.v1#enabled"
 DELEGATION_ROW = "seraph.delegation.v1#enabled"
 SCREENSHOT_FOLDER_INGEST_ROW = "seraph.scheduler.v1#screenshot_folder_ingest"
 SCREENSHOT_OBSERVATION_DIGEST_ROW = "seraph.scheduler.v1#screenshot_observation_digest"
 END_OF_DAY_REPORT_ROW = "seraph.scheduler.v1#end_of_day_report"
+# What each row turns on, in the recovery text for a refused retired flag.
+_ROW_SUBJECTS = {SCHEDULER_ROW: "the scheduler", DELEGATION_ROW: "delegation (the orchestrator and specialists)",
+                 SCREENSHOT_FOLDER_INGEST_ROW: "screenshot-folder ingest and analysis",
+                 SCREENSHOT_OBSERVATION_DIGEST_ROW: "the screenshot observation digest",
+                 END_OF_DAY_REPORT_ROW: "the end-of-day report"}
 
 # Startup-validated security switches: never a profile or patch row (§6). The
 # authentication and bind settings (#1204), plus the switches #1206 classified:
@@ -179,9 +186,12 @@ SECURITY_SETTINGS = frozenset({
     "openrouter_zero_data_retention", "near_tee_catalog_refresh_enabled", "screen_derived_llm_allow_remote",
     "screen_derived_llm_require_profile_proof", "end_of_day_report_llm_enabled", "email_reports_enabled",
     "email_reports_preview_required", "smtp_use_tls", "llm_log_enabled", "llm_log_content",
-    "repo_sandbox__enabled", "repo_sandbox__require_isolation", "screen_analysis_provider", "seraph_vlm_mode",
+    "repo_sandbox__enabled", "repo_sandbox__require_isolation", "screen_analysis_provider",
     "daemon_enabled", "proxy_enabled", "seraph_screen_analysis_provider", "seraph_screen_analysis_enabled",
     "seraph_preserve_screen_captures", "seraph_host_mode", "seraph_management_only",
+    # #1675: native connector opt-ins and write-authority switches.
+    "slack_connector_enabled", "slack_connector_writes_enabled",
+    "m365_connector_enabled", "m365_connector_writes_enabled",
 })
 _ROW_ID = re.compile(r"(seraph\.[a-z0-9-]+\.v[0-9]+)#([a-z][a-z0-9_]{0,63})\Z")
 # #1309 (ADR-036 §6 "a row that names a reviewed provider for an existing seam"):
@@ -334,6 +344,8 @@ def validate_bundles(bundles: Any) -> tuple[str, ...]:
     for name in bundles:
         if type(name) is not str or name not in _BUNDLES:
             raise CompositionProfileInvalid("profile_bundle_unknown")
+        if name in OPT_IN_BUNDLES:
+            raise CompositionProfileInvalid("profile_opt_in_operator_only")
         if name in seen:
             raise CompositionProfileInvalid("profile_bundle_duplicate")
         seen.add(name)
@@ -374,6 +386,16 @@ def validate_patch(rows: Any, *, layer: str, bundles: tuple[str, ...],
             raise CompositionProfileInvalid("patch_provider_unreviewed", row_id=row_id)
         if set(row) != {"id", "value"}:
             raise CompositionProfileInvalid("patch_row_invalid", row_id=row_id)
+        if row_id in OPT_IN_ROWS:
+            if layer != "operator":
+                raise CompositionProfileInvalid("patch_opt_in_operator_only", row_id=row_id)
+            if type(row["value"]) is not bool:
+                raise CompositionProfileInvalid("patch_value_invalid", row_id=row_id)
+            if row_id in seen:
+                raise CompositionProfileInvalid("patch_row_duplicate", row_id=row_id)
+            seen.add(row_id)
+            applied.append((row_id, row["value"], layer))
+            continue
         connector_id = _connector_row(domain, match[2])
         if connector_id is not None:
             from src.connectors.manifest import CONNECTOR_PROVIDERS
@@ -532,6 +554,10 @@ def compose_profile(requested: str | None, *, deployment_environment: str, local
     applied = validate_patch(list(profile.patch), layer="profile", bundles=bundles, connectors=connectors)
     if operator_patch is not None:
         applied += validate_patch(operator_patch, layer="operator", bundles=bundles, connectors=connectors)
+    enabled = {row_id for row_id, value, _layer in applied if row_id in OPT_IN_ROWS and value}
+    if enabled:
+        profile = replace(profile, bundles=(*bundles, *(name for name, row_id in OPT_IN_BUNDLES.items()
+                                                       if row_id in enabled)))
     env_base = None if env_values is None else env_base_layer(applied, env_values)
     return ComposedProfile(profile, source, tuple(applied), operator_patch is not None, env_base, pins)
 
@@ -542,7 +568,7 @@ def compose_profile(requested: str | None, *, deployment_environment: str, local
 LAUNCHER_ENV_FILE_ENV = "SERAPH_LAUNCHER_ENV_FILE"
 
 # The composition this process booted through (one per process, set by the
-# lifespan before any provider activates and cleared on shutdown).
+# application's composition before any provider activates and cleared on shutdown).
 _booted: ComposedProfile | None = None
 
 
@@ -594,9 +620,9 @@ def effective_row(row_id: str, base: Any = _UNSET) -> Any:
         if set_by_patch:
             return value
     # #1417: with no booted composition (tests, offline tools, a process that
-    # never ran the lifespan) the patch layers are not consulted at all, so an
+    # never composed the application) the patch layers are not consulted at all, so an
     # operator patch row is not applied. Every entry point that serves the app
-    # or runs its jobs must call ``boot_profile`` first, as the lifespan does
+    # or runs its jobs must call ``boot_profile`` first, as the composition does
     # before any provider starts; tests/test_composition_profiles_1204.py pins
     # this fallback.
     if spec.env_stage == "retired":
@@ -614,22 +640,22 @@ def scheduler_enabled(base: Any = _UNSET) -> bool:
 
 
 def delegation_enabled(base: Any = _UNSET) -> bool:
-    """Deprecated USE_DELEGATION (still the base layer), or the ``seraph.delegation.v1#enabled`` row."""
+    """The ``seraph.delegation.v1#enabled`` row; USE_DELEGATION is retired (#1338), so ``base`` is never read."""
     return bool(effective_row(DELEGATION_ROW, base))
 
 
 def screenshot_folder_ingest_enabled(base: Any = _UNSET) -> bool:
-    """Deprecated SCREENSHOT_FOLDER_INGEST_ENABLED (still the base), or the disable-only ingest row."""
+    """The disable-only ingest row; SCREENSHOT_FOLDER_INGEST_ENABLED is retired (#1339), ``base`` is never read."""
     return bool(effective_row(SCREENSHOT_FOLDER_INGEST_ROW, base))
 
 
 def screenshot_observation_digest_enabled(base: Any = _UNSET) -> bool:
-    """Deprecated SCREENSHOT_OBSERVATION_DIGEST_ENABLED (still the base layer), or the disable-only digest row."""
+    """The disable-only digest row; SCREENSHOT_OBSERVATION_DIGEST_ENABLED is retired (#1340), ``base`` is unread."""
     return bool(effective_row(SCREENSHOT_OBSERVATION_DIGEST_ROW, base))
 
 
 def end_of_day_report_enabled(base: Any = _UNSET) -> bool:
-    """Deprecated END_OF_DAY_REPORT_ENABLED (still the base layer), or the end-of-day report row."""
+    """The disable-only end-of-day report row; END_OF_DAY_REPORT_ENABLED is retired (#1341), ``base`` is unread."""
     return bool(effective_row(END_OF_DAY_REPORT_ROW, base))
 
 
@@ -682,12 +708,22 @@ async def record_env_base_layer() -> list[dict[str, Any]]:
 
 
 def recovery_text(error: CompositionProfileInvalid) -> str:
-    """Operator-facing fix for a refused composition; names files and settings, never values."""
+    """Operator-facing fix for a refused composition; names files and settings, never operator file text.
+
+    A retired flag's value is named: boot refuses only the row's one non-default value.
+    """
     if error.reason == "env_flag_retired" and error.row_id in PATCH_ROWS:
         spec = PATCH_ROWS[error.row_id]
-        return (f"Composition refused: {spec.env_name} was removed ({spec.removal_issue}). Add the row "
-                f'{{"id": "{spec.row_id}", "value": ...}} to <workspace>/{OPERATOR_PATCH_FILE} with the value '
-                f"you set, or delete {spec.env_name} from the environment file, then restart.")
+        # Boot refuses only a non-default value, so the value to keep is the row's non-default one.
+        keep = json.dumps(not spec.default)
+        row = f'{{"id": "{spec.row_id}", "value": {keep}}}'
+        subject = _ROW_SUBJECTS.get(spec.row_id, spec.row_id)
+        return (f"Composition refused: {spec.env_name} was removed ({spec.removal_issue}) and is set to {keep}, "
+                f"which Seraph no longer reads. To keep {subject} {'on' if not spec.default else 'off'}, add "
+                f"the row {row} to the \"rows\" list of <workspace>/{OPERATOR_PATCH_FILE} (a new file is "
+                f'{{"schema": "{PATCH_SCHEMA}", "rows": [{row}]}}), then delete {spec.env_name} from the '
+                f"environment file and restart. Deleting {spec.env_name} without adding the row turns {subject} "
+                f"{'off' if not spec.default else 'back on'}.")
     if error.reason == "connector_manifest_missing":
         from src.connectors.manifest import CONNECTOR_PROVIDERS
         reviewed = ", ".join(connector_row_id(item) for item in sorted(CONNECTOR_PROVIDERS)) or "none yet"

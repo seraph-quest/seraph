@@ -20,12 +20,11 @@ from tests.test_inference_accounting import accounting_db, request  # noqa: F401
 from tests.test_inference_ledger_v2 import _assert_sealed_from_content, _history_gaps, _ledger, _seed_rows, _sql
 from tests.test_research_native_vertical import real_auth  # noqa: F401
 from src.db.models import InferenceCostReservation, WorkflowRunState
+from src.model_fabric.accounting import bind_accounting_profile
 from src.workflows import inference_ledger
 from src.workflows.inference_accounting import InferenceAccountingError, _continuity_lock
 from src.workflows.job_runtime import DurableJobRepository
 
-# ADR-035: the ledger fixtures drive the retained OpenRouter broker mechanics.
-pytestmark = pytest.mark.openrouter_legacy
 
 
 async def _research_vertical(*args, **kwargs):
@@ -63,10 +62,16 @@ def _settled_fillers(start, count):
 
 
 async def _lost_contacts(root, broker, factory, operations):
-    """Contacted calls whose worker crashed: stale open rows for recovery."""
+    """Contacted calls whose worker crashed: stale open rows for recovery.
+
+    #1484: the broker's ledger mechanics are provider-neutral; the contacted
+    rows are produced on the live NEAR TEE text slot instead of the retired
+    OpenRouter route, so recovery still has real stale-open rows to load.
+    """
     async def failing_after_contact():
         raise RuntimeError("provider connection dropped after the request was sent")
     for operation_id in operations:
+        bind_accounting_profile(operation_id, "near_tee.text")
         with pytest.raises(RuntimeError, match="dropped"):
             await broker.execute(request(operation_id, owner=f"service:{operation_id}"), failing_after_contact,
                 uncertain_on_error=False)
@@ -154,6 +159,7 @@ async def test_open_set_read_reseals_a_swap_of_open_states(accounting_db, monkey
     repository, broker = await _ledger(root, operations=(("op-a", "0.000020"),))
     monkeypatch.setattr(inference_ledger, "SHADOW_FULL_LEDGER", False)
     await _lost_contacts(root, broker, factory, ["lost-first"])
+    bind_accounting_profile("op-second", "near_tee.text")
     await broker._prepare_accounting(request("op-second", owner="service:op-second"))
     await repository.ensure_inference_ledger()
     _sql(root, "UPDATE inference_cost_reservations SET state = CASE operation_id WHEN 'lost-first' THEN 'reserved' "

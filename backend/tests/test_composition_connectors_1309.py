@@ -7,8 +7,9 @@
   patch row naming a connector with no reviewed manifest, with its row id;
 * the composition dump gains a secret-free ``connectors`` block.
 
-Slice 1 reviews no provider, so the tests compose the one test-only manifest
-by replacing the reviewed registry for the test. No database, clock or network.
+#1553 M1 reviews the four migrated connectors (Gmail, Calendar, GitHub,
+Forgejo); the manifest-schema tests still compose the one test-only manifest by
+replacing the reviewed registry for the test. No database, clock or network.
 """
 from __future__ import annotations
 
@@ -19,7 +20,7 @@ from types import MappingProxyType
 
 import pytest
 
-from src.connectors.manifest import ConnectorProviderEntry, manifest_digest
+from src.connectors.manifest import CONNECTOR_PROVIDERS, ConnectorProviderEntry, manifest_digest
 from src.runtime_plugins import inventory
 from src.runtime_plugins.capability_seams import seam
 from src.runtime_plugins.composition import (CONNECTORS_PLUGIN, EXTRA_PLUGIN_FILES, KNOWN_PLUGINS, PACKAGE_ROOT,
@@ -27,14 +28,14 @@ from src.runtime_plugins.composition import (CONNECTORS_PLUGIN, EXTRA_PLUGIN_FIL
                                              validate_profile)
 from src.runtime_plugins.composition_dump import build_composition_dump, connector_facts, offline_composition_dump
 from src.runtime_plugins.connectors_seam import DOMAIN, available, connectors_seam
-from src.runtime_plugins.cutover import OPERATOR_ONLY_DOMAINS, PROOF_GATED_DOMAINS, cutover_manifest
+from src.runtime_plugins.cutover import PROOF_GATED_DOMAINS, cutover_manifest
 from src.runtime_plugins.ownership import (CAPABILITY_SEAM_DOMAINS, CONNECTORS_DOMAIN, DOMAIN_PROVIDERS,
                                            OPTIONAL_DOMAIN_INTRODUCTIONS, OPTIONAL_DOMAINS)
 from src.runtime_plugins.profiles import (PROFILES, CompositionProfileInvalid, Profile, compose_profile,
                                           composed_connectors, connector_row_id, recovery_text,
                                           reviewed_connector_pins)
 from src.runtime_plugins.protocol import ProtocolError, decode_json
-from src.runtime_plugins.trust import DOMAIN_BUNDLES, is_pinned_domain
+from src.runtime_plugins.trust import COACH_DOMAIN, DOMAIN_BUNDLES, is_pinned_domain
 from tests.support.network import deny_sockets  # noqa: F401 - fixture
 
 FIXTURE = Path(__file__).parent / "fixtures" / "connectors" / "test_connector.json"
@@ -73,32 +74,42 @@ def _digest(root: Path) -> str:
 
 def test_the_row_is_an_optional_capability_seam_last_in_the_capabilities_bundle():
     assert DOMAIN == CONNECTORS_DOMAIN == "seraph.connectors.v1" == CONNECTORS_PLUGIN
-    assert OPTIONAL_DOMAIN_INTRODUCTIONS[DOMAIN] == "1309" and OPTIONAL_DOMAINS[-1] == DOMAIN
+    assert OPTIONAL_DOMAIN_INTRODUCTIONS[DOMAIN] == "1309"
+    assert OPTIONAL_DOMAINS[-2:] == (DOMAIN, COACH_DOMAIN)
     assert DOMAIN in CAPABILITY_SEAM_DOMAINS and DOMAIN_BUNDLES[DOMAIN] == "seraph-capabilities"
     assert not is_pinned_domain(DOMAIN) and DOMAIN_PROVIDERS[DOMAIN] == "python"
-    assert KNOWN_PLUGINS[-1] == DOMAIN and PLUGIN_CONFIG_FIELDS[DOMAIN] == frozenset({"providers"})
+    assert KNOWN_PLUGINS[-2:] == (DOMAIN, COACH_DOMAIN)
+    assert PLUGIN_CONFIG_FIELDS[DOMAIN] == frozenset({"providers"})
     # Decided through this module's own seam object; it gates no route.
     assert seam(DOMAIN) is connectors_seam and connectors_seam.route_prefixes == ()
     assert available() is (connectors_seam.evaluate() is None)
     spec = next(item for item in _reviewed_profile()["plugins"] if item["id"] == DOMAIN)
-    assert spec == {"id": DOMAIN, "required": False, "dependencies": [], "config": {"providers": {}}}
+    assert spec["id"] == DOMAIN and spec["required"] is False and spec["dependencies"] == []
+    # #1553 M1: the reviewed profile pins a manifest digest for every reviewed connector.
+    assert set(spec["config"]["providers"]) == set(CONNECTOR_PROVIDERS)
+    assert all(len(value) == 64 and all(char in "0123456789abcdef" for char in value)
+               for value in spec["config"]["providers"].values())
 
 
-def test_boot_never_cuts_the_seam_over_and_its_inventory_rows_are_its_lifespan_steps():
+def test_boot_cuts_the_seam_over_only_on_its_proof_and_its_inventory_rows_are_its_lifespan_steps():
     entry = next(item for item in cutover_manifest() if item.domain == DOMAIN)
-    assert entry.prerequisites == () and DOMAIN in OPERATOR_ONLY_DOMAINS and DOMAIN not in PROOF_GATED_DOMAINS
+    assert entry.prerequisites == () and DOMAIN in PROOF_GATED_DOMAINS  # #1211: boot cuts it over on its own proof
     owned = {row.key for row in inventory.OWNERS if row.domain == DOMAIN}
-    assert owned == {f"src.app:_lifespan_services[step=connectors_seam.{step}]" for step in ("begin", "attach", "detach")}
+    assert owned == {f"src.runtime_plugins.application:_full_services[step=connectors_seam.{step}]" for step in ("begin", "attach", "detach")}
     assert not any(row.target == DOMAIN for row in inventory.GAPS)
 
 
-def test_the_reviewed_profile_composes_no_connector_and_validates():
-    assert validate_profile(_reviewed_profile())
-    # The manifest files of a connector plugin are hashed as they are: JSON has no compiled twin.
-    assert EXTRA_PLUGIN_FILES[CONNECTORS_PLUGIN] == ()
+def test_the_reviewed_profile_composes_the_four_migrated_connectors_and_validates():
+    profile = _reviewed_profile()
+    assert validate_profile(profile) is profile
+    # #1553 M1: the four manifest files are reviewed build files, hashed as they are (JSON has no twin).
+    assert EXTRA_PLUGIN_FILES[CONNECTORS_PLUGIN] == ("connectors/gmail.json", "connectors/google_calendar.json",
+                                                    "connectors/github.json", "connectors/forgejo.json")
     assert plugin_files(CONNECTORS_PLUGIN)[:4] == (
         "src/plugins/connectors/index.ts", "dist/src/plugins/connectors/index.js",
         "src/contracts/connectors.ts", "dist/src/contracts/connectors.js")
+    assert {"connectors/gmail.json", "connectors/google_calendar.json", "connectors/github.json",
+            "connectors/forgejo.json"} <= set(plugin_files(CONNECTORS_PLUGIN))
 
 
 def test_a_manifest_file_is_hashed_without_a_dist_twin(package):
@@ -124,10 +135,10 @@ def test_an_unknown_provider_or_malformed_map_is_refused(package, providers):
         validate_profile(_with_providers(providers), root=package)
 
 
-def test_without_a_reviewed_provider_any_named_connector_is_unknown():
-    # The production registry is empty in slice 1.
+def test_an_unreviewed_connector_is_still_refused_as_unknown():
+    # #1553 M1 reviews four connectors; anything else is still not a reviewed provider.
     with pytest.raises(ProtocolError, match="unknown connector provider"):
-        validate_profile(_with_providers({"gmail": "a" * 64}))
+        validate_profile(_with_providers({"slack": "a" * 64}))
 
 
 def test_a_profile_naming_a_provider_with_no_manifest_is_refused(package):
@@ -166,6 +177,21 @@ def test_a_manifest_that_breaks_the_schema_is_invalid_even_when_its_digest_match
     assert caught.value.reason == "connector_manifest_invalid"
 
 
+def test_an_mcp_manifest_is_never_a_reviewed_provider_even_when_valid_and_pinned(package):
+    """#1309 S6: a ``provider_kind: mcp`` manifest is a generated view of an installed server only."""
+    from src.connectors.manifest import validate_manifest
+    from src.connectors.mcp_cards import generate_manifest
+    manifest = generate_manifest("test_connector", {}, ["search"])
+    manifest["connector_id"] = "test_connector"
+    manifest["capabilities"][0]["id"] = "test_connector.search"
+    assert validate_manifest(manifest).provider_kind == "mcp"
+    data = json.dumps(manifest).encode()
+    (package / MANIFEST_PATH).write_bytes(data)
+    with pytest.raises(CompositionBlocked) as caught:
+        validate_profile(_with_providers({"test_connector": manifest_digest(data)}), root=package)
+    assert caught.value.reason == "connector_manifest_invalid"
+
+
 def test_a_tampered_manifest_is_changed(package):
     digest = _digest(package)
     manifest = json.loads(FIXTURE.read_text())
@@ -190,16 +216,16 @@ def test_a_patch_row_naming_a_connector_with_no_reviewed_manifest_is_refused_wit
     assert (caught.value.reason, caught.value.row_id) == ("connector_manifest_missing", row_id)
     # The operator's row text is never echoed in the recovery line.
     text = recovery_text(caught.value)
-    assert "connector_manifest_missing" in text and "slack" not in text and "none yet" in text
+    assert "connector_manifest_missing" in text and "slack" not in text and "provider_gmail" in text
 
 
 def test_a_profile_patch_row_is_refused_by_the_same_rule():
     profiles = {"local": Profile("local", PROFILES["local"].bundles, "non_production", ".env.dev",
-                                 patch=({"id": connector_row_id("gmail"), "value": False},))}
+                                 patch=({"id": connector_row_id("slack"), "value": False},))}
     with pytest.raises(CompositionProfileInvalid) as caught:
         compose_profile("local", deployment_environment="development", local_no_login=False, operator_patch=None,
                         profiles=profiles)
-    assert (caught.value.reason, caught.value.row_id) == ("connector_manifest_missing", connector_row_id("gmail"))
+    assert (caught.value.reason, caught.value.row_id) == ("connector_manifest_missing", connector_row_id("slack"))
 
 
 def test_a_row_for_a_reviewed_connector_the_profile_composes_turns_it_on_or_off(package, monkeypatch):
@@ -328,8 +354,16 @@ def test_the_dump_rechecks_the_pinned_digest_and_shows_no_names_for_a_bad_manife
     assert entry["capabilities"] == entry["scopes"] == entry["data_classes"] == []
 
 
-def test_the_dump_of_the_reviewed_profile_has_an_empty_connectors_block():
-    assert _dump(_reviewed_profile(), root=PACKAGE_ROOT)["connectors"] == {"read": True, "providers": []}
+def test_the_dump_of_the_reviewed_profile_lists_the_four_migrated_connectors():
+    dump = _dump(_reviewed_profile(), root=PACKAGE_ROOT)["connectors"]
+    assert dump["read"] is True
+    # connector_facts sorts by connector id; each is valid, on by default, and names its capabilities.
+    assert [item["connector_id"] for item in dump["providers"]] == ["forgejo", "github", "gmail", "google_calendar"]
+    for item in dump["providers"]:
+        assert item["manifest_state"] == "valid" and item["enabled"] is True and item["enabled_by"] == "default"
+        assert item["capabilities"] and item["data_classes"]
+    printed = json.dumps(dump).lower()
+    assert not any(word in printed for word in _SECRET_SHAPED)
 
 
 def test_the_offline_dump_without_a_reviewed_package_reads_no_connectors(tmp_path):

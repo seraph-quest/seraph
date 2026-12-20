@@ -70,12 +70,13 @@ def programme_policy_facts(configured) -> tuple[int, str, str | None]:
     OpenRouter projection applies only in the explicit legacy test mode.
     Returns ``(epoch, digest, blocked_reason)``; never reads credentials.
     """
-    from src.model_fabric.effective_policy import inference_policy_from_configuration, near_tee_policy_from_configuration
-    from src.model_fabric.near_tee_vertical import near_tee_vertical_route
+    from src.model_fabric.effective_policy import inference_policy_from_configuration
+    from src.model_fabric.near_tee_vertical import near_tee_vertical_route, vertical_slot_policy
     from src.model_fabric.retirement import openrouter_retired
     try:
-        if near_tee_vertical_route("readonly_research_child", configured) is not None:
-            _configured, digest = near_tee_policy_from_configuration(configured, "text")
+        if (route := near_tee_vertical_route("readonly_research_child", configured)) is not None:
+            # The governed text slot: NEAR TEE or (ADR-040) the own server.
+            _configured, digest = vertical_slot_policy(configured, route)
             return configured.egress_revision, digest, None
         if openrouter_retired():
             raise PermissionError("no_active_provider")
@@ -98,7 +99,9 @@ def _load(goal: Goal) -> dict:
         return {"revision": 0, "preview": None, "generations": []}
     try:
         stored = json.loads(raw)
-        if (not isinstance(stored, dict) or set(stored) != {"revision", "preview", "generations"}
+        if (not isinstance(stored, dict)
+                or not {"revision", "preview", "generations"}.issubset(stored)
+                or not set(stored).issubset({"revision", "preview", "generations", "standing_contracts"})
                 or type(stored["revision"]) is not int or stored["revision"] < 0
                 or not isinstance(stored["generations"], list) or len(stored["generations"]) > MAX_GENERATIONS):
             raise ValueError("invalid programme storage")
@@ -109,6 +112,14 @@ def _load(goal: Goal) -> dict:
                 raise ValueError("invalid programme preview")
             GoalProgramme.model_validate(preview["programme"])
             GoalProgrammeRequest.model_validate(preview["request"])
+        if "standing_contracts" in stored:
+            from src.goals.standing_contracts import MAX_STANDING_CONTRACTS_PER_GOAL, StandingGoalContract
+            raw_contracts = stored["standing_contracts"]
+            if not isinstance(raw_contracts, list) or len(raw_contracts) > MAX_STANDING_CONTRACTS_PER_GOAL:
+                raise ValueError("invalid standing contracts storage")
+            stored["standing_contracts"] = [
+                StandingGoalContract.model_validate(item).model_dump(mode="json") for item in raw_contracts
+            ]
         return stored
     except (ValueError, TypeError, KeyError):
         raise GoalProgrammeError("programme_storage_invalid") from None
@@ -446,6 +457,13 @@ class GoalProgrammeService:
         if epoch != programme.route_epoch or digest != programme.route_digest:
             return "programme_route_changed"
         return None
+
+    async def inspect_standing_contracts(self, *, operator: AuthenticatedOperator, goal_id: str) -> list[dict]:
+        """Return validated standing /goal contracts attached to an owned canonical goal."""
+        from src.goals.standing_contracts import standing_goal_service
+
+        contracts = await standing_goal_service.list_contracts(operator=operator, goal_id=goal_id)
+        return [contract.model_dump(mode="json") for contract in contracts]
 
 
 goal_programme_service = GoalProgrammeService()

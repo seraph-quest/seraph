@@ -10,7 +10,8 @@ in three roles (``PROVIDER_ROLES``): ``read`` (``DocumentService.parse`` and
 its confined read child), ``compare`` (``document_compare_native.execute``, its
 supervisor and compare child) and ``render`` (``document_build_native.invoke``,
 the build child under the same supervisor). The read provider's lifecycle
-owner stays the documents router lifespan, not this seam: stopping it would
+owner stays ``api.documents.document_service_lifecycle`` (entered by the
+application's composition, #1211), not this seam: stopping it would
 reap children that already run, and recovery, reap, cleanup, readback and stop
 must never depend on the seam. So the seam has no activate/deactivate hook;
 ``DocumentService`` registers itself while started (``provide``/``withdraw``),
@@ -49,7 +50,7 @@ Consumers, each gated on the seam (a never-attached seam serves as before):
 The task descriptors (``document_prepare``, ``document_build``) stay stable
 whatever the seam says, so the general tasks' tool-set digest never changes;
 ``document_prepare`` is a private readback that launches nothing. The boot
-cutover never moves this domain (``cutover.OPERATOR_ONLY_DOMAINS``).
+cutover moves this domain only on that boot's proof (``cutover.PROOF_GATED_DOMAINS``, #1211).
 
 Authority still comes only from ``seraph-trust``: consent, grants, fencing and
 the audit trail stay with it and the existing document owners.

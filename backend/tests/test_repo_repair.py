@@ -2915,7 +2915,7 @@ async def test_generate_quarantines_response_when_authority_changes_after_model_
                     operation_id=operation_id,
                     job_id=job_id,
                     owner_id=owner.principal_id,
-                    runtime_path="strategist_agent",
+                    runtime_path="repository_repair",
                     profile_id="near_tee.text",
                     capability_version="1",
                     owner="worker:repo-repair",

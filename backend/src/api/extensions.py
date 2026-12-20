@@ -15,7 +15,6 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
-from smolagents import MCPClient
 
 from config.settings import settings
 from src.approval.identity import (
@@ -83,6 +82,7 @@ from src.extensions.state import (
 from src.native_tools.registry import canonical_tool_name
 from src.observer.manager import context_manager
 from src.tools.policy import get_tool_execution_boundaries, get_tool_risk_level
+from src.tools.mcp_client import ManagedMCPClient
 from src.tools.mcp_manager import mcp_manager
 
 router = APIRouter()
@@ -1390,7 +1390,7 @@ async def _test_extension_mcp_connector(connector: dict[str, Any]) -> dict[str, 
     # (outside the probe's own failure handling, so it answers the typed 503).
     from src.runtime_plugins.external_adapters import require_http
     require_http()
-    client: MCPClient | None = None
+    client: ManagedMCPClient | None = None
     try:
         params: dict[str, Any] = {"url": url, "transport": "streamable-http"}
         if raw_headers:
@@ -1398,7 +1398,7 @@ async def _test_extension_mcp_connector(connector: dict[str, Any]) -> dict[str, 
                 key: mcp_manager._resolve_env_vars(value)
                 for key, value in raw_headers.items()
             }
-        client = MCPClient(params, structured_output=False)
+        client = ManagedMCPClient(params, structured_output=False)
         tools = client.get_tools()
         tool_names = [tool.name for tool in tools]
         await log_integration_event(

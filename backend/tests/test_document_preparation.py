@@ -85,7 +85,7 @@ async def test_actual_document_preparation_task_private_readback(accounting_db, 
         return await call_next(request)
     app.include_router(documents.router, prefix="/api")
     app.include_router(work_board.router, prefix="/api")
-    async with documents.lifespan(app):
+    async with documents.document_service_lifecycle(app):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://fixture") as client:
             raw = fixture_bytes(fmt)
             response = await client.post("/api/documents/sources", json={"format": fmt,

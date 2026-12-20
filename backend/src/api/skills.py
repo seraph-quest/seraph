@@ -3,14 +3,25 @@
 import os
 import re
 
-from fastapi import APIRouter, HTTPException, Request
-from pydantic import BaseModel
+from fastapi import APIRouter, HTTPException, Query, Request
+from pydantic import BaseModel, ConfigDict, Field
 
 from config.settings import settings
 from src.approval.runtime import reset_runtime_context, set_runtime_context
 from src.audit.runtime import log_integration_event
 from src.agent.factory import get_base_tools_and_active_skills
+from src.auth.cancellation import RuntimeRevokedError, assert_runtime_not_revoked
 from src.auth.service import bind_operator_principal
+from src.evolution.engine import (
+    SkillDraftError,
+    SkillDraftStatus,
+    TraceStepInput,
+    activate_skill_draft,
+    draft_skill_from_trace,
+    get_skill_draft,
+    list_skill_drafts,
+    reject_skill_draft,
+)
 from src.extensions.registry import default_manifest_roots_for_workspace
 from src.extensions.workspace_package import (
     EVOLUTION_CANDIDATE_FILE_NAME_ERROR,
@@ -32,6 +43,42 @@ class UpdateSkillRequest(BaseModel):
 class SkillDraftRequest(BaseModel):
     content: str
     file_name: str | None = None
+
+
+class TraceStepRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    tool_name: str = Field(default="", max_length=128)
+    summary: str = Field(min_length=1, max_length=500)
+    outcome: str = Field(default="succeeded", max_length=32)
+    step_number: int = Field(default=1, ge=1, le=200)
+
+
+class TraceSkillDraftRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    trace_id: str = Field(min_length=1, max_length=96)
+    skill_name: str = Field(min_length=1, max_length=120)
+    description: str = Field(min_length=1, max_length=400)
+    steps: list[TraceStepRequest] = Field(min_length=1, max_length=32)
+    existing_skill_name: str | None = Field(default=None, max_length=120)
+    required_permissions: list[str] | None = None
+    guardrails: list[str] = Field(default_factory=list, max_length=8)
+    file_name: str | None = Field(default=None, max_length=128)
+
+
+class SkillDraftActivateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    expected_revision: int | None = Field(default=None, ge=1)
+    edited_content: str | None = Field(default=None, max_length=16_384)
+
+
+class SkillDraftRejectRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    expected_revision: int | None = Field(default=None, ge=1)
+    reason: str = Field(default="", max_length=200)
 
 
 def _safe_markdown_filename(name: str) -> str:
@@ -117,6 +164,236 @@ async def list_skills():
 @router.get("/skills/diagnostics")
 async def get_skill_diagnostics():
     return skill_manager.get_diagnostics()
+
+
+@router.get("/skills/drafts")
+async def get_skill_drafts_route(
+    request: Request,
+    status: str | None = Query(default=None, pattern="^(pending_review|activated|rejected)$"),
+):
+    """List owner-scoped SKILL.md drafts with real content, diffs, and permissions (#1321)."""
+    operator = _require_authenticated_capability_operator(request)
+    active_session_id = operator.session_id
+    tokens = set_runtime_context(
+        active_session_id,
+        context_manager.get_context().approval_mode,
+        trust_principal=bind_operator_principal(operator, active_session_id),
+    )
+    try:
+        assert_runtime_not_revoked()
+        parsed_status = SkillDraftStatus(status) if status is not None else None
+        drafts = list_skill_drafts(
+            owner_principal_id=str(operator.principal.principal_id),
+            owner_session_id=active_session_id,
+            status=parsed_status,
+        )
+        return {"drafts": drafts}
+    except RuntimeRevokedError as exc:
+        raise HTTPException(
+            status_code=401,
+            detail={"code": "session_revoked", "message": "Operator session was revoked."},
+        ) from exc
+    finally:
+        reset_runtime_context(tokens)
+
+
+@router.post("/skills/drafts/from-trace", status_code=201)
+async def create_skill_draft_from_trace_route(req: TraceSkillDraftRequest, request: Request):
+    """Draft an agentskills.io-compatible SKILL.md from a completed task/tool trace (inert until activated)."""
+    operator = _require_authenticated_capability_operator(request)
+    active_session_id = operator.session_id
+    tokens = set_runtime_context(
+        active_session_id,
+        context_manager.get_context().approval_mode,
+        trust_principal=bind_operator_principal(operator, active_session_id),
+    )
+    try:
+        assert_runtime_not_revoked()
+        _ensure_skill_manager_workspace_extensions_loaded()
+        draft = draft_skill_from_trace(
+            trace_id=req.trace_id,
+            skill_name=req.skill_name,
+            description=req.description,
+            steps=[
+                TraceStepInput(
+                    tool_name=step.tool_name,
+                    summary=step.summary,
+                    outcome=step.outcome,
+                    step_number=step.step_number,
+                )
+                for step in req.steps
+            ],
+            existing_skill_name=req.existing_skill_name,
+            required_permissions=req.required_permissions,
+            guardrails=req.guardrails,
+            file_name=req.file_name,
+            authority_check=assert_runtime_not_revoked,
+        )
+        await log_integration_event(
+            integration_type="skill_draft",
+            name=str(draft["skill_name"]),
+            outcome="succeeded",
+            session_id=active_session_id,
+            actor=str(operator.principal.principal_id),
+            principal_id=str(operator.principal.principal_id),
+            details={
+                "draft_id": draft["draft_id"],
+                "provenance_trace_id": draft["provenance_trace_id"],
+                "declared_permissions": draft["declared_permissions"],
+                "status": draft["status"],
+                "auto_activated": False,
+            },
+        )
+        return {"draft": draft}
+    except RuntimeRevokedError as exc:
+        raise HTTPException(
+            status_code=401,
+            detail={"code": "session_revoked", "message": "Operator session was revoked."},
+        ) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail={"code": "skill_operator_required", "message": str(exc)}) from exc
+    except SkillDraftError as exc:
+        raise HTTPException(status_code=exc.status_code, detail={"code": exc.code, "message": exc.detail}) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail={"code": "skill_draft_invalid", "message": str(exc)}) from exc
+    finally:
+        reset_runtime_context(tokens)
+
+
+@router.get("/skills/drafts/{draft_id}")
+async def get_skill_draft_route(draft_id: str, request: Request):
+    """Inspect one owner-scoped SKILL.md draft with real content, diff, and declared permissions."""
+    operator = _require_authenticated_capability_operator(request)
+    active_session_id = operator.session_id
+    tokens = set_runtime_context(
+        active_session_id,
+        context_manager.get_context().approval_mode,
+        trust_principal=bind_operator_principal(operator, active_session_id),
+    )
+    try:
+        assert_runtime_not_revoked()
+        draft = get_skill_draft(
+            draft_id,
+            owner_principal_id=str(operator.principal.principal_id),
+            owner_session_id=active_session_id,
+        )
+        return {"draft": draft}
+    except RuntimeRevokedError as exc:
+        raise HTTPException(
+            status_code=401,
+            detail={"code": "session_revoked", "message": "Operator session was revoked."},
+        ) from exc
+    except SkillDraftError as exc:
+        raise HTTPException(status_code=exc.status_code, detail={"code": exc.code, "message": exc.detail}) from exc
+    finally:
+        reset_runtime_context(tokens)
+
+
+@router.post("/skills/drafts/{draft_id}/activate")
+async def activate_skill_draft_route(
+    draft_id: str,
+    req: SkillDraftActivateRequest,
+    request: Request,
+):
+    """Validate fail-closed, write atomically (0o600, O_NOFOLLOW), and reload SkillManager."""
+    operator = _require_authenticated_capability_operator(request)
+    active_session_id = operator.session_id
+    tokens = set_runtime_context(
+        active_session_id,
+        context_manager.get_context().approval_mode,
+        trust_principal=bind_operator_principal(operator, active_session_id),
+    )
+    try:
+        assert_runtime_not_revoked()
+        _ensure_skill_manager_workspace_extensions_loaded()
+        result = activate_skill_draft(
+            draft_id,
+            owner_principal_id=str(operator.principal.principal_id),
+            owner_session_id=active_session_id,
+            expected_revision=req.expected_revision,
+            edited_content=req.edited_content,
+            authority_check=assert_runtime_not_revoked,
+        )
+        await log_integration_event(
+            integration_type="skill_draft",
+            name=str(result["draft"]["skill_name"]),
+            outcome="succeeded",
+            session_id=active_session_id,
+            actor=str(operator.principal.principal_id),
+            principal_id=str(operator.principal.principal_id),
+            details={
+                "action": "activate",
+                "draft_id": draft_id,
+                "provenance_trace_id": result["draft"]["provenance_trace_id"],
+                "declared_permissions": result["draft"]["declared_permissions"],
+                "revision": result["draft"]["revision"],
+            },
+        )
+        return result
+    except RuntimeRevokedError as exc:
+        raise HTTPException(
+            status_code=401,
+            detail={"code": "session_revoked", "message": "Operator session was revoked."},
+        ) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail={"code": "skill_operator_required", "message": str(exc)}) from exc
+    except SkillDraftError as exc:
+        raise HTTPException(status_code=exc.status_code, detail={"code": exc.code, "message": exc.detail}) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail={"code": "skill_activation_invalid", "message": str(exc)}) from exc
+    finally:
+        reset_runtime_context(tokens)
+
+
+@router.post("/skills/drafts/{draft_id}/reject")
+async def reject_skill_draft_route(
+    draft_id: str,
+    req: SkillDraftRejectRequest,
+    request: Request,
+):
+    """Reject a pending SKILL.md draft without mutating active skills."""
+    operator = _require_authenticated_capability_operator(request)
+    active_session_id = operator.session_id
+    tokens = set_runtime_context(
+        active_session_id,
+        context_manager.get_context().approval_mode,
+        trust_principal=bind_operator_principal(operator, active_session_id),
+    )
+    try:
+        assert_runtime_not_revoked()
+        result = reject_skill_draft(
+            draft_id,
+            owner_principal_id=str(operator.principal.principal_id),
+            owner_session_id=active_session_id,
+            expected_revision=req.expected_revision,
+            reason=req.reason,
+            authority_check=assert_runtime_not_revoked,
+        )
+        await log_integration_event(
+            integration_type="skill_draft",
+            name=str(result["draft"]["skill_name"]),
+            outcome="succeeded",
+            session_id=active_session_id,
+            actor=str(operator.principal.principal_id),
+            principal_id=str(operator.principal.principal_id),
+            details={
+                "action": "reject",
+                "draft_id": draft_id,
+                "revision": result["draft"]["revision"],
+            },
+        )
+        return result
+    except RuntimeRevokedError as exc:
+        raise HTTPException(
+            status_code=401,
+            detail={"code": "session_revoked", "message": "Operator session was revoked."},
+        ) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail={"code": "skill_operator_required", "message": str(exc)}) from exc
+    except SkillDraftError as exc:
+        raise HTTPException(status_code=exc.status_code, detail={"code": exc.code, "message": exc.detail}) from exc
+    finally:
+        reset_runtime_context(tokens)
 
 
 @router.get("/skills/{name}/source")

@@ -16,10 +16,15 @@ from src.api.capabilities import (
 )
 from src.approval.runtime import get_current_session_id, get_current_trust_principal
 from src.auth.service import test_bypass_operator
-from src.app import create_app
+from tests.support.application import serving_app
+from tests.support.network import deny_sockets, fixture_dns  # noqa: F401 - fixtures
 from src.observer.context import CurrentContext
 from src.extensions.registry import bundled_manifest_root, default_manifest_roots_for_workspace
 from src.security.trust_contract import PrincipalType
+
+# Starter-pack activation installs and enables MCP connectors, whose endpoints
+# the site policy checks with resolve_dns=True; fixture_dns answers (#1496).
+pytestmark = pytest.mark.usefixtures("fixture_dns")
 
 
 @pytest.fixture
@@ -410,7 +415,7 @@ async def test_capabilities_overview_includes_catalog_extension_packs():
         patch("src.api.capabilities.get_base_tools_and_active_skills", return_value=([], [], "disabled")),
     ):
         async with AsyncClient(
-            transport=ASGITransport(app=create_app()),
+            transport=ASGITransport(app=serving_app()),
             base_url="http://test",
         ) as client:
             response = await client.get("/api/capabilities/overview")
@@ -570,7 +575,7 @@ async def test_capabilities_overview_surfaces_extension_pack_update_by_catalog_i
         patch("src.api.capabilities.get_base_tools_and_active_skills", return_value=([], [], "disabled")),
     ):
         async with AsyncClient(
-            transport=ASGITransport(app=create_app()),
+            transport=ASGITransport(app=serving_app()),
             base_url="http://test",
         ) as client:
             response = await client.get("/api/capabilities/overview")
@@ -696,7 +701,7 @@ async def test_capabilities_overview_aggregates_blocked_states_and_starter_packs
         ),
     ):
         async with AsyncClient(
-            transport=ASGITransport(app=create_app()),
+            transport=ASGITransport(app=serving_app()),
             base_url="http://test",
         ) as client:
             resp = await client.get("/api/capabilities/overview")
@@ -801,7 +806,7 @@ async def test_capabilities_overview_includes_manifest_starter_pack_and_explicit
         patch("src.api.capabilities.catalog_skill_by_name", return_value={}),
     ):
         async with AsyncClient(
-            transport=ASGITransport(app=create_app()),
+            transport=ASGITransport(app=serving_app()),
             base_url="http://test",
         ) as client:
             resp = await client.get("/api/capabilities/overview")
@@ -1589,7 +1594,7 @@ async def test_capabilities_overview_runbooks_publish_preflight_for_blocked_work
         patch("src.api.capabilities.catalog_skill_by_name", return_value={}),
     ):
         async with AsyncClient(
-            transport=ASGITransport(app=create_app()),
+            transport=ASGITransport(app=serving_app()),
             base_url="http://test",
         ) as client:
             resp = await client.get("/api/capabilities/overview")
@@ -1662,7 +1667,7 @@ async def test_capabilities_overview_counts_missing_install_items_in_pack_availa
         patch("src.api.capabilities.mcp_manager.get_config", return_value=[]),
     ):
         async with AsyncClient(
-            transport=ASGITransport(app=create_app()),
+            transport=ASGITransport(app=serving_app()),
             base_url="http://test",
         ) as client:
             resp = await client.get("/api/capabilities/overview")
@@ -1794,7 +1799,7 @@ async def test_capabilities_overview_skips_noop_starter_pack_recommendation_for_
         patch("src.api.capabilities.catalog_skill_by_name", return_value={}),
     ):
         async with AsyncClient(
-            transport=ASGITransport(app=create_app()),
+            transport=ASGITransport(app=serving_app()),
             base_url="http://test",
         ) as client:
             resp = await client.get("/api/capabilities/overview")
@@ -1869,7 +1874,7 @@ async def test_capabilities_overview_repairs_starter_pack_skill_only_tool_blocks
         patch("src.api.capabilities.catalog_skill_by_name", return_value={}),
     ):
         async with AsyncClient(
-            transport=ASGITransport(app=create_app()),
+            transport=ASGITransport(app=serving_app()),
             base_url="http://test",
         ) as client:
             resp = await client.get("/api/capabilities/overview")

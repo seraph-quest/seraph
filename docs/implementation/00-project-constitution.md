@@ -104,8 +104,8 @@ Public entry points: [docs](https://docs.seraph.quest),
 | Layer | Responsibility | Must not own |
 | --- | --- | --- |
 | **Guardian kernel** | Goals, policy, planning, prioritization, intervention, memory coordination, audit, and operator-visible state | Provider-specific behavior or unbounded side effects |
-| **Capability runtime** | Typed capabilities, durable jobs, checkpoints, artifacts, approvals, sandbox/policy enforcement, and bounded remote-inference admission | Product goals or hidden provider fallback |
-| **Model fabric** | Per-slot inference on NEAR AI TEE-hosted models (per NEAR catalog, not verified by Seraph) under ADR-035 or on the operator's own checked and pinned OpenAI-compatible server under ADR-040, with explicit routing, consent and receipts (ADR-025's NEAR text capability retained) | Agent identity, durable state, shell orchestration, or product policy |
+| **Capability runtime** | Typed capabilities, durable jobs, checkpoints, artifacts, approvals, sandbox/policy enforcement, and bounded inference admission | Product goals or hidden provider fallback |
+| **Model fabric** | Per-slot inference on NEAR AI TEE-hosted models (per NEAR catalog, not verified by Seraph) under ADR-035 or on the operator's own checked and pinned OpenAI-compatible server under ADR-040 (plus **Planned** Release 3 D2 opt-in Setup Wizard local model pack and `local_onnx` CPU embeddings under ADR-040), with explicit routing, consent and receipts (ADR-025's NEAR text capability retained) | Agent identity, durable state, shell orchestration, or product policy |
 | **Interfaces and edges** | Browser cockpit, API, consented local or paired desktop context, voice, and paired messaging adapters | Canonical memory, authority, or an independent agent runtime |
 
 The guardian kernel decides **why and what**. The capability runtime controls
@@ -118,9 +118,18 @@ available**.
 [ADR-026](./decisions/026-all-plugin-cordis-architecture.md) defines the accepted
 composition target: the agent loop, goals/policy/authority services, capability
 execution and tools, model integration, persistence and memory, scheduling,
-audit, and interface/edge adapters are Cordis plugins. Only necessary
-bootstrap/composition machinery remains outside runtime plugins; shared types
-and pure libraries are not independent runtime components.
+audit, and interface/edge adapters are composed as typed runtime plugins. Under
+ADR-026's 2026-12-20 Release 3 D3 amendment
+([#1622](https://github.com/seraph-quest/seraph/issues/1622),
+[#1671](https://github.com/seraph-quest/seraph/issues/1671),
+[#1672](https://github.com/seraph-quest/seraph/issues/1672)), this target is
+refined to a **two-tier Python + Rust** plugin architecture (Python core/brain +
+Rust `seraph-rs` edge/shell/MCP host) preserving typed services, fenced epochs,
+explicit dependency declarations, three trust boundaries, and fail-closed pinned
+trust services ([ADR-036](./decisions/036-dsh-style-plugin-structure.md)), while
+marking the Node.js `runtime/cordis` child runtime for **Planned** retirement.
+Only necessary bootstrap/composition machinery remains outside runtime plugins;
+shared types and pure libraries are not independent runtime components.
 
 The four layers describe logical responsibilities, not a non-plugin guardian
 kernel or a prescribed package tree. Mandatory trusted enforcement services must
@@ -128,15 +137,16 @@ be ready before dependent work is admitted; plugin loading never grants authorit
 and dependency injection is not sandboxing. Reviewed authored capability packs
 retain ADR-013/020 protections and are not trusted runtime plugins. All existing
 provider, canonical-state, admission, consent, audit, recovery and portability
-boundaries remain in force. Migration capabilities are **Planned**; the current
-Python/FastAPI runtime and React cockpit are not retroactively Cordis-based.
+boundaries remain in force. Release 3 D3 migration and Node.js `runtime/cordis`
+retirement capabilities remain **Planned** until their implementing PRs land on
+`develop`; [Development Status](./STATUS.md) owns current shipped/partial state.
 
 ## Locked Decisions
 
 The following architecture decisions are normative:
 
 1. [ADR-001: Inference-only model providers](./decisions/001-inference-only-model-providers.md)
-2. [ADR-002: One-GPU serial priority scheduling](./decisions/002-one-gpu-serial-priority-scheduling.md)
+2. [ADR-002: One-GPU serial priority scheduling](./decisions/002-one-gpu-serial-priority-scheduling.md) (amended 2026-12-20 for Release 3 D1: `SERIAL_LOCAL_GPU` cooperative preemption and `CONCURRENT_REMOTE` bounded concurrency; [#1671](https://github.com/seraph-quest/seraph/issues/1671), [#1672](https://github.com/seraph-quest/seraph/issues/1672), runtime **Planned**)
 3. [ADR-003: Canonical memory boundary](./decisions/003-canonical-memory-boundary.md)
 4. [ADR-004: GPU core and paired Mac edge](./decisions/004-gpu-core-mac-edge-topology.md) (fixed placement superseded by ADR-008)
 5. [ADR-005: Epic integration branch workflow](./decisions/005-epic-integration-branch-workflow.md)
@@ -160,7 +170,7 @@ The following architecture decisions are normative:
 23. [ADR-023: Evidence-bound guardian opportunities](./decisions/023-evidence-bound-guardian-opportunities.md)
 24. [ADR-024: Purpose-specific OpenRouter routes](./decisions/024-purpose-specific-openrouter-routes.md) (OpenRouter slots superseded by ADR-035)
 25. [ADR-025: Optional NEAR HTTPS text inference](./decisions/025-near-https-text-inference.md) (absorbed by ADR-035)
-26. [ADR-026: All-plugin Cordis agent architecture](./decisions/026-all-plugin-cordis-architecture.md)
+26. [ADR-026: All-plugin Cordis agent architecture](./decisions/026-all-plugin-cordis-architecture.md) (amended 2026-12-20 for Release 3 D3: two-tier Python + Rust plugin architecture and **Planned** Node.js `runtime/cordis` retirement; [#1622](https://github.com/seraph-quest/seraph/issues/1622), [#1671](https://github.com/seraph-quest/seraph/issues/1671), [#1672](https://github.com/seraph-quest/seraph/issues/1672))
 27. [ADR-027: Finite standing public goal programmes](./decisions/027-standing-public-goal-programmes.md)
 28. [ADR-028: Reviewed typed task methods and reusable procedures](./decisions/028-reviewed-task-methods.md)
 29. [ADR-029: Profiled browser interactions](./decisions/029-profiled-browser-interactions.md)
@@ -174,7 +184,9 @@ The following architecture decisions are normative:
 37. [ADR-037: No local cost limits; the provider account holds them](./decisions/037-no-local-cost-limits.md) (supersedes the budget, reserve, period and overrun clauses of ADR-006, 012, 024, 025, 027, 030, 035)
 38. [ADR-038: OS-enforced workspace view for agent commands](./decisions/038-agent-process-sandbox.md) (extends the #1102 classification, the #1065 repository sandbox and the ADR-036 sandbox seam)
 39. [ADR-039: Agent session network](./decisions/039-agent-session-network.md) (supersedes ADR-038's network bullet)
-40. [ADR-040: The operator's own model server as a per-slot choice](./decisions/040-operator-own-model-server.md) (supersedes ADR-035's NEAR-only clause; #1452)
+40. [ADR-040: The operator's own model server as a per-slot choice](./decisions/040-operator-own-model-server.md) (supersedes ADR-035's NEAR-only clause; #1452; amended 2026-12-20 for Release 3 D2 opt-in Setup Wizard local model pack and `local_onnx` CPU embeddings; [#1671](https://github.com/seraph-quest/seraph/issues/1671), [#1672](https://github.com/seraph-quest/seraph/issues/1672), runtime **Planned**)
+41. [ADR-041: Opt-in bundles and the coach service](./decisions/041-opt-in-bundles-and-coach-service.md) (amends ADR-036; #1471)
+44. [ADR-044: Session low-risk write grants and governed write bus](./decisions/044-session-low-risk-write-grants.md) (ADR-042 and ADR-043 remain Proposed; defines `GrantScope`, `WriteRiskTier`, closed 2-item `SESSION_LOW_RISK` allowlist, non-relaxation exclusions, and canonical `ConnectorWriteContract`; [#1671](https://github.com/seraph-quest/seraph/issues/1671), [#1683](https://github.com/seraph-quest/seraph/issues/1683))
 
 ADR-033 extends only the versioned setup.v3 target with one optional disabled
 audio route; under ADR-035 that OpenRouter route is never activated and a NEAR
@@ -193,8 +205,22 @@ ADR-040 lets the operator serve each slot from their own OpenAI-compatible
 server instead (one checked, address-pinned endpoint on loopback, private or
 Tailscale addresses; zero-cost receipts; no fallback between providers); NEAR
 stays the default and nothing is enabled by default.
-These accepted decisions retain the existing authority, serial admission and accounting
-boundaries. [Development Status](./STATUS.md) owns the implemented capability
+These accepted decisions retain the existing authority, bounded admission and accounting
+boundaries. On 2026-12-20, Release 3 Wave 0 ([#1671](https://github.com/seraph-quest/seraph/issues/1671),
+[#1672](https://github.com/seraph-quest/seraph/issues/1672)) recorded four
+operator-approved architectural refinements (**D1–D4**): D1 amends ADR-002
+(`SERIAL_LOCAL_GPU` cooperative preemption + `CONCURRENT_REMOTE` bounded
+concurrency under the single shared broker), D2 amends ADR-040 (explicit
+operator-click Setup Wizard `llama.cpp` local model pack + opt-in `local_onnx`
+CPU embeddings with lexical FTS5 fallback), D3 amends ADR-026 (two-tier
+Python + Rust plugin architecture and **Planned** Node.js `runtime/cordis`
+retirement under [#1622](https://github.com/seraph-quest/seraph/issues/1622)),
+and D4 updates proposed [ADR-042](./decisions/042-near-deployment-attestation.md)
+([#1472](https://github.com/seraph-quest/seraph/issues/1472), still
+**Proposed**, not yet accepted or shipped) with tiered attestation UX plus
+scoped reversible write grants (`SESSION_LOW_RISK`). All D1–D4 runtime changes
+are **Planned** until their implementing PRs land on `develop`.
+[Development Status](./STATUS.md) owns the implemented capability
 scope and its limits; acceptance alone does not establish live provider quality
 or availability.
 
@@ -251,20 +277,46 @@ Open branches describe intended post-merge truth and must be identified as such.
 - Model providers are inference-only. Seraph does not depend on Codex CLI,
   Claude Code, or another coding-agent runtime to operate.
 - Model inference targets, per slot, either NEAR AI TEE-hosted models from
-  ADR-035's closed allowlist or the operator's own server under ADR-040;
-  OpenRouter makes no new contact. For NEAR the exact canonical model, catalog
-  receipt, modalities and policy are checked before dispatch; for the
-  operator's server the checked endpoint, its pinned addresses, the listed
-  model and consent are. Unsupported capabilities and unreachable servers
-  remain blocked or degraded rather than falling back silently to another
-  provider.
-- Remote inference uses one shared bounded admission contract with owner,
-  priority, deadline, cancellation, idempotency, and reconciliation
-  receipts. The initial in-flight limit is one; this is an API admission bound,
-  not a claim about upstream hardware concurrency. The integrated runtime has
-  durable jobs, durable request records and witnessed spend recording. Under
-  ADR-037 Seraph applies no cost limit of its own: spending limits live in the
-  provider account, and recorded spend is history and display only. See the dated
+  ADR-035's closed allowlist or the operator's own server under ADR-040 (plus,
+  under ADR-040's **Planned** 2026-12-20 Release 3 D2 amendment [#1671]/[#1672],
+  an explicit operator-click Setup Wizard loopback `llama.cpp` local model pack
+  — reviewed-manifest SHA-256 pinned, allowlisted HTTPS download with
+  `trust_env=False`/no redirects/byte caps, `--host 127.0.0.1` only with
+  Seraph-owned child reaping, zero startup probing, zero custom kernels, zero
+  ambient credentials — and an opt-in local CPU ONNX embedding provider
+  `local_onnx` with closed allowlist, reviewed-manifest SHA-256 verified
+  bundle, explicit slot-enablement consent, dimension-validated LanceDB
+  namespace, zero external egress, zero automatic download, clean lexical FTS5
+  fallback when uninstalled/disabled, and a visible fail-closed tamper error
+  — never masquerading as uninstalled — on digest/allowlist failure); OpenRouter
+  makes no new contact. NEAR AI stays the default with every slot disabled. For
+  NEAR the exact canonical model, catalog receipt, modalities and policy are
+  checked before dispatch; for the operator's server the checked endpoint, its
+  pinned addresses, the listed model and consent are. Unsupported capabilities
+  and unreachable servers remain blocked or degraded rather than falling back
+  silently to another provider, slot, or model.
+- Inference uses one shared bounded admission broker with owner, priority,
+  deadline, cancellation, idempotency, durable request records, per-slot
+  uncertain/blocked isolation, and reconciliation receipts. Shipped `develop`
+  currently enforces `max_inflight=1` across all providers. Under ADR-002's
+  **Planned** 2026-12-20 Release 3 D1 amendment
+  ([#1671](https://github.com/seraph-quest/seraph/issues/1671),
+  [#1672](https://github.com/seraph-quest/seraph/issues/1672)), mode selection
+  follows provider/endpoint execution class (not URL scheme): `own_server`
+  (`http` or `https` over loopback/LAN/Tailscale) defaults to
+  `SERIAL_LOCAL_GPU` (`max_inflight=1` mutual exclusion with cooperative
+  preemption of active background/scheduled jobs for interactive requests,
+  preserving durable cancellation/accounting receipts and anti-starvation, and
+  excluding only other `SERIAL_LOCAL_GPU` ops); `near_tee` maps to
+  `CONCURRENT_REMOTE` (`max_inflight` 1..8, default `4`, `interactive_reserve`
+  default `1`, enforcing `0 <= interactive_reserve < max_inflight` and
+  rejecting `max_inflight=1, interactive_reserve=1`, partitioned strictly
+  within the `CONCURRENT_REMOTE` pool) under the same single broker; and
+  `local_onnx` CPU embeddings run locally off the GPU mutex and outside remote
+  inference admission. The integrated runtime has durable jobs, durable request
+  records and witnessed spend recording. Under ADR-037 Seraph applies no cost
+  limit of its own: spending limits live in the provider account, and recorded
+  spend is history and display only. See the dated
   [source/test baseline](/research/seraph-capability-baseline-2026-10-05)
   for the develop/main boundary and unresolved focused-test failures. The old
   process-local migration description is historical, not the current target.
@@ -277,8 +329,10 @@ Open branches describe intended post-merge truth and must be identified as such.
   without transferring authority. GPU hardware, local model
   weights, and a VLM wrapper are not active product prerequisites under
   remote inference (ADR-006, ADR-035). The operator's own model server
-  (ADR-040) is an optional per-slot choice, never a prerequisite, never
-  probed at startup and never contacted by implementation or tests.
+  (ADR-040) and its **Planned** Release 3 D2 Setup Wizard local model pack and
+  `local_onnx` embedding provider are strictly opt-in per-slot choices, never
+  prerequisites, never auto-downloaded, never probed at startup and never
+  contacted by implementation or tests.
 - Effective model, queue, edge, and degraded state must be operator-visible.
   Silent fallback that makes the UI lie is a contract violation.
 
@@ -289,6 +343,46 @@ edge does not grant execution authority. Supplying a provider key does not grant
 data-egress approval. A capability must declare filesystem, process, network,
 credential, and external-mutation boundaries, and Seraph must fail closed when
 required policy or approval is absent.
+
+**Write-action grant scoping and attestation UX boundary (Release 3 D4, [#1671](https://github.com/seraph-quest/seraph/issues/1671), [#1672](https://github.com/seraph-quest/seraph/issues/1672) — Planned):**
+- **Non-relaxation exclusions (exact payload-digest approval cards mandatory):**
+  Exact payload-digest approval cards remain mandatory for external sends,
+  remote provider drafts/mutations, deletes, repository edits/commits/pushes,
+  calendar/GitHub/Forgejo/Slack/M365 mutations, vault/secret writes,
+  consent/policy/settings/`allow_outdated_tcb` changes, shell/subprocess
+  execution, unbounded file overwrites, and canonical memory/procedure
+  mutations.
+- **Closed `SESSION_LOW_RISK` reversible grant allowlist (accepted contract in
+  [ADR-044](./decisions/044-session-low-risk-write-grants.md), [#1683](https://github.com/seraph-quest/seraph/issues/1683)):** Scoped
+  session-level reversible grants (`SESSION_LOW_RISK`) are limited strictly to a
+  closed allowlist of ONLY: (a) local-only unsent draft creation (never remote
+  Gmail/M365/Slack provider draft API calls, which are external
+  egress/mutations) and (b) bounded local note appends inside an explicit
+  operator-configured note vault root. Activation requires explicit operator
+  opt-in, and grants expire automatically on revoke, session end, or process
+  restart ([ADR-026](./decisions/026-all-plugin-cordis-architecture.md)).
+- **Proposed NEAR attestation UX ([ADR-042](./decisions/042-near-deployment-attestation.md),
+  [#1472](https://github.com/seraph-quest/seraph/issues/1472), updated for
+  Release 3 D4):**
+  - Incremental plaintext SSE streaming (E2EE v4 streaming requires its own
+    reviewed codec adapter) emits tokens immediately with an explicit UI
+    verification badge (`unverified stream` → `receipt verified`), retracts or
+    quarantines the displayed stream on terminal receipt failure, excludes
+    unverified/failed tokens from voice/TTS readout, client caches, and
+    follow-up turn context assembly, and withholds all tool execution and
+    durable output adoption until terminal receipt verification succeeds.
+  - `UpToDate` TCB stays the fail-closed default and is strictly non-overridable
+    across a closed default-deny sensitive set: any route carrying `vault:`,
+    `vault://`, `secret-ref:`, `secret://`, or bearer/auth credentials, plus
+    screenshot vision, canonical memory embeddings,
+    Mail/Calendar/GitHub/M365/Slack private connector payloads, private document
+    comparison, and repository code. The explicit operator-only per-slot config
+    toggle `allow_outdated_tcb` (never toggleable by an agent, tool, or
+    `SESSION_LOW_RISK` grant; toggling immediately invalidates cached route
+    bindings) applies only to explicit operator-opted non-sensitive chat routes
+    with zero secret/credential references, keeps `tee_verified=false` (never
+    projecting `tee_verified=true`), and surfaces `tcb_status="OutOfDate"` with
+    a persistent amber disclosure banner.
 
 ## Definition Of Product Progress
 

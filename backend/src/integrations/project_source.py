@@ -575,7 +575,10 @@ async def get_project_source_status(request: Request):
 async def sync_project_source(scope: ProjectSourceScope, request: Request):
     try:
         principal, session = _owner(request)
-        return await _service().sync(owner_principal_id=principal, owner_session_id=session, scope=scope)
+        # M4 (#1553): the work-admitting entry point delegates through the connector
+        # provider wrapper, which resolves this module's service at call time.
+        from src.connectors.github_provider import github_provider
+        return await github_provider.sync(owner_principal_id=principal, owner_session_id=session, scope=scope)
     except GitHubFollowthroughError as exc:
         raise _http(exc) from exc
 
@@ -637,7 +640,10 @@ class ProjectResponseRequest(BaseModel):
 async def prepare_project_response(body: ProjectResponseRequest, request: Request):
     try:
         principal, session = _owner(request)
-        return await _service().prepare_response(owner_principal_id=principal, owner_session_id=session,
+        # M4 (#1553): the work-admitting entry point delegates through the connector
+        # provider wrapper, which resolves this module's service at call time.
+        from src.connectors.github_provider import github_provider
+        return await github_provider.prepare_response(owner_principal_id=principal, owner_session_id=session,
             **body.model_dump(exclude={"source_ref"}), source_ref=body.source_ref)
     except GitHubFollowthroughError as exc:
         raise _http(exc) from exc

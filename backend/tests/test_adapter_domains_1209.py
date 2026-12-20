@@ -1,7 +1,7 @@
 """#1209 (A3.3-6): the optional observer and channel interface domains.
 
 Their rows are optional domains added by the shared additive rule (#1327); both are ``required: false``,
-operator-only and degrade only their own adapters. Each adapter runs only while
+proof-gated (#1211) and degrade only their own adapters. Each adapter runs only while
 its domain is active and its own durable consent is current, which survives a
 restart. External transports stay denied: the Telegram state is a database row,
 no provider is contacted and no daemon is started.
@@ -19,17 +19,17 @@ from sqlmodel import SQLModel
 from src.db.models import AuditEvent, RuntimeCompositionState, TelegramTransportState
 from src.runtime_plugins import adapters
 from src.runtime_plugins.adapters import ADAPTER_IDS, AdapterGate, adapter_gate, route_adapter_domain
-from src.runtime_plugins.cutover import OPERATOR_ONLY_DOMAINS, PROOF_GATED_DOMAINS, cutover_manifest
+from src.runtime_plugins.cutover import PROOF_GATED_DOMAINS, cutover_manifest
 from src.runtime_plugins.ownership import (ADAPTER_DOMAINS, BROWSER_DOMAIN, CAPABILITY_SEAM_DOMAINS, CHANNELS_DOMAIN,
                                            DOMAIN_PROVIDERS, DOMAINS, OBSERVER_DOMAIN, OPTIONAL_DOMAIN_INTRODUCTIONS,
                                            OPTIONAL_DOMAINS, PRE_OPTIONAL_DOMAINS, introduce_optional_domains_sync,
                                            legacy_composition_digest)
-from src.runtime_plugins.trust import DOMAIN_BUNDLES, is_pinned_domain
+from src.runtime_plugins.trust import COACH_DOMAIN, DOMAIN_BUNDLES, is_pinned_domain
 
 
 # ------------------------------------------------------------------ tables and migration
 
-def test_the_adapter_rows_are_optional_domains_and_operator_only():
+def test_the_adapter_rows_are_optional_domains_and_proof_gated():
     assert ADAPTER_DOMAINS == (OBSERVER_DOMAIN, CHANNELS_DOMAIN)
     # Added by the shared additive optional-domain rule, after the #1327 browser seam, under #1209
     # (the #1330 documents, #1329 sandbox, #1328 repository, #1331 MCP, #1333 mail, #1334 calendar, #1335 GitHub and #1309 connectors seams follow them).
@@ -38,7 +38,7 @@ def test_the_adapter_rows_are_optional_domains_and_operator_only():
                                                REPOSITORY_DOMAIN, SANDBOX_DOMAIN)
     assert DOMAINS == (*PRE_OPTIONAL_DOMAINS, *OPTIONAL_DOMAINS)
     assert OPTIONAL_DOMAINS == (BROWSER_DOMAIN, *ADAPTER_DOMAINS, DOCUMENTS_DOMAIN, SANDBOX_DOMAIN,
-                                REPOSITORY_DOMAIN, EXTERNAL_ADAPTERS_DOMAIN, MAIL_DOMAIN, CALENDAR_DOMAIN, GITHUB_DOMAIN, CONNECTORS_DOMAIN)
+                                REPOSITORY_DOMAIN, EXTERNAL_ADAPTERS_DOMAIN, MAIL_DOMAIN, CALENDAR_DOMAIN, GITHUB_DOMAIN, CONNECTORS_DOMAIN, COACH_DOMAIN)
     assert {domain: OPTIONAL_DOMAIN_INTRODUCTIONS[domain] for domain in ADAPTER_DOMAINS} == {
         OBSERVER_DOMAIN: "1209", CHANNELS_DOMAIN: "1209"}
     # Adapters, not capability seams: the capability seam gate never manages them.
@@ -47,10 +47,10 @@ def test_the_adapter_rows_are_optional_domains_and_operator_only():
     assert adapters.DOMAIN_BUNDLES == {domain: DOMAIN_BUNDLES[domain] for domain in ADAPTER_DOMAINS}
     assert not any(is_pinned_domain(domain) for domain in ADAPTER_DOMAINS)
     assert {DOMAIN_PROVIDERS[domain] for domain in ADAPTER_DOMAINS} == {"python"}
-    # Review lesson on #1351: boot never moves an optional adapter domain, so a lost child can't take core down.
+    # #1211: boot moves an optional adapter domain only on its own proof; a lost tree ends the worker too.
     manifest = {entry.domain: entry.prerequisites for entry in cutover_manifest()}
     assert all(manifest[domain] == () for domain in ADAPTER_DOMAINS)
-    assert set(ADAPTER_DOMAINS) <= OPERATOR_ONLY_DOMAINS and not set(ADAPTER_DOMAINS) & PROOF_GATED_DOMAINS
+    assert set(ADAPTER_DOMAINS) <= PROOF_GATED_DOMAINS  # #1211: boot cuts them over on its own proof
 
 
 def test_the_reviewed_cordis_profile_lists_both_plugins_as_optional():
@@ -88,7 +88,7 @@ def test_a_post_1327_install_gains_two_audited_legacy_rows_once(tmp_path):
                                                REPOSITORY_DOMAIN, SANDBOX_DOMAIN)
     engine = _sync_db(tmp_path / "post1327.db", (*PRE_OPTIONAL_DOMAINS, BROWSER_DOMAIN, DOCUMENTS_DOMAIN,
                                                  SANDBOX_DOMAIN, REPOSITORY_DOMAIN,
-                                                 EXTERNAL_ADAPTERS_DOMAIN, MAIL_DOMAIN, CALENDAR_DOMAIN, GITHUB_DOMAIN, CONNECTORS_DOMAIN))
+                                                 EXTERNAL_ADAPTERS_DOMAIN, MAIL_DOMAIN, CALENDAR_DOMAIN, GITHUB_DOMAIN, CONNECTORS_DOMAIN, COACH_DOMAIN))
     with engine.begin() as connection:
         connection.execute(text("UPDATE runtime_composition_states SET epoch = 4 "
                                 "WHERE runtime_domain = 'seraph.http.v1'"))
@@ -125,7 +125,7 @@ def test_a_partial_optional_inventory_converges_without_touching_the_present_row
                                                    REPOSITORY_DOMAIN, SANDBOX_DOMAIN)
         assert introduce_optional_domains_sync(connection) == [BROWSER_DOMAIN, CHANNELS_DOMAIN, DOCUMENTS_DOMAIN,
                                                                   SANDBOX_DOMAIN, REPOSITORY_DOMAIN,
-                                                                  EXTERNAL_ADAPTERS_DOMAIN, MAIL_DOMAIN, CALENDAR_DOMAIN, GITHUB_DOMAIN, CONNECTORS_DOMAIN]
+                                                                  EXTERNAL_ADAPTERS_DOMAIN, MAIL_DOMAIN, CALENDAR_DOMAIN, GITHUB_DOMAIN, CONNECTORS_DOMAIN, COACH_DOMAIN]
         epoch = connection.execute(text("SELECT epoch FROM runtime_composition_states WHERE runtime_domain = :o"),
                                    {"o": OBSERVER_DOMAIN}).scalar_one()
         events = _introduced(connection)
@@ -135,7 +135,7 @@ def test_a_partial_optional_inventory_converges_without_touching_the_present_row
         (BROWSER_DOMAIN, "1327"), (CHANNELS_DOMAIN, "1209"), (DOCUMENTS_DOMAIN, "1330"),
         (SANDBOX_DOMAIN, "1329"), (REPOSITORY_DOMAIN, "1328"),
         (EXTERNAL_ADAPTERS_DOMAIN, "1331"), (MAIL_DOMAIN, "1333"),
-        (CALENDAR_DOMAIN, "1334"), (GITHUB_DOMAIN, "1335"), (CONNECTORS_DOMAIN, "1309")]
+        (CALENDAR_DOMAIN, "1334"), (GITHUB_DOMAIN, "1335"), (CONNECTORS_DOMAIN, "1309"), (COACH_DOMAIN, "1471")]
 
 
 @pytest.mark.parametrize("domains", [
@@ -395,10 +395,10 @@ async def test_a_failing_screenshot_scan_is_degraded_with_its_fix_until_a_scan_w
     # A scan that can open none of its images did not work either.
     from src.observer import screenshot_folder_source
 
-    async def unreadable(path, root):
+    async def unreadable(path, root, *, capture=None):
         raise PermissionError("unreadable image")
     (folder / "locked.png").write_bytes(b"image")
-    monkeypatch.setattr(screenshot_folder_source, "_image_to_observation", unreadable)
+    monkeypatch.setattr(screenshot_folder_source, "build_image_observation", unreadable)
     await ingest.run_screenshot_folder_ingest()
     assert await _screenshot_adapter(client) == (True, "degraded", "screenshot_folder_images_rejected")
 
@@ -567,9 +567,11 @@ async def test_revoked_telegram_consent_keeps_the_channel_inactive_across_restar
 
 @pytest.mark.asyncio
 async def test_a_turned_off_screenshot_folder_stays_inactive_across_restart(client, db, monkeypatch):
-    from config.settings import settings
+    from src.runtime_plugins.profiles import SCREENSHOT_FOLDER_INGEST_ROW
+    from tests.support.composition import set_row_default
     await _seed()
-    monkeypatch.setattr(settings, "screenshot_folder_ingest_enabled", False)
+    # SCREENSHOT_FOLDER_INGEST_ENABLED is retired (#1339): the row is off for this test.
+    set_row_default(monkeypatch, SCREENSHOT_FOLDER_INGEST_ROW, False)
     for _ in range(2):
         await _restart()
         assert _states(await adapter_gate.status())["screenshot_folder"] == ("inactive", "adapter_consent_disabled")
@@ -608,7 +610,7 @@ def test_the_adapter_entries_of_the_source_inventory_are_owned():
         "src.observer.screenshot_folder_source:scan_screenshot_folder": OBSERVER_DOMAIN,
         "src.scheduler.jobs.screenshot_folder_analysis:run_screenshot_folder_analysis": OBSERVER_DOMAIN,
         "src.runtime_plugins.adapters:_daemon_ingest_consent": OBSERVER_DOMAIN,
-        "src.app:_lifespan_services[step=adapter_gate.attach]": OBSERVER_DOMAIN,
+        "src.runtime_plugins.application:_full_services[step=adapter_gate.attach]": OBSERVER_DOMAIN,
         "src.api.telegram:router": CHANNELS_DOMAIN}
     for key, domain in owned.items():
         row = rows[key]

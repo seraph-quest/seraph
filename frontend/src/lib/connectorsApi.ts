@@ -77,6 +77,52 @@ export interface ConnectorItem {
   capabilities: ConnectorCapability[];
   connections: ConnectorConnection[];
 }
+/** Typed schema/description drift record for one allowed MCP tool (#1553). */
+export interface McpToolSchemaDrift {
+  server_name: string;
+  tool_name: string;
+  pinned_digest: string | null;
+  current_digest: string;
+  description_changed: boolean;
+  input_schema_changed: boolean;
+  reason: string;
+}
+/** One tool an installed MCP server listed, as its card shows it (#1309 slice 6, #1553 drift pins). */
+export interface McpCardTool {
+  name: string;
+  kind: "read" | "send";
+  allowed: boolean;
+  schema_drifted?: boolean;
+  pinned_digest?: string | null;
+  current_digest?: string | null;
+  requires_reallow?: boolean;
+}
+/** An installed MCP server as an Accounts card: a view of it, never a new path (#1309 slice 6, design §5). */
+export interface McpCard {
+  /** The server's config key, used only in request paths; never shown. */
+  server: string;
+  connector_id: string;
+  display_name: string;
+  /** `off_in_setup`: turned on, but MCP is off in this setup (the external-adapters seam holds it back). */
+  state: "installed_off" | "on_no_tools" | "on" | "server_down" | "off_in_setup";
+  enabled: boolean;
+  connected: boolean;
+  /** The card manages the allow list; a server without one keeps every tool, as before. */
+  card_managed: boolean;
+  sends_always_ask: boolean;
+  /** Managed by an installed package: changed through the package, not here. */
+  packaged: boolean;
+  package: string | null;
+  /** Tools the agent can use: on a server the card does not manage, every tool it listed. */
+  allowed_count: number;
+  /** Allowed tools blocked because their description or input schema drifted since pinning (#1553). */
+  drifted_tools?: McpToolSchemaDrift[];
+  /** Tools left off the card: names listed more than once, names it can't show plainly, and names that can
+   * pass for letters of another script (#1553 carry-over, confusable names). */
+  left_off: { name_collisions: number; unshowable: number; look_alike: number };
+  tools: McpCardTool[];
+  manifest: { provider_kind: "mcp"; data_classes: string[]; scopes: string[]; egress: string[] };
+}
 export interface SendReview { send: ConnectorSend; review: { payload: Record<string, unknown>; payload_digest: string } | null }
 
 export class ConnectorRequestError extends Error {
@@ -132,6 +178,30 @@ export const connectorsApi = {
     post<{ send: ConnectorSend }>(`/api/connectors/sends/${enc(jobId)}/check-again`, { request_key: requestKey }),
   verdict: (jobId: string, verdict: "sent" | "not_sent", expectedRevision: number) =>
     post<{ send: ConnectorSend }>(`/api/connectors/sends/${enc(jobId)}/verdict`, { verdict, expected_revision: expectedRevision }),
+  mcpCards: (signal?: AbortSignal) => call<{ cards: McpCard[] }>("/api/connectors/mcp", { signal }),
+  /** Installs the server off, with no tool allowed and no credential: installing grants nothing. */
+  installMcp: (name: string, url: string, description = "") =>
+    post<{ card: McpCard }>("/api/connectors/mcp", { name, url, description }),
+  /** The existing token route: the token goes to the vault; an installed (off) server is not contacted. */
+  setMcpToken: (server: string, token: string) =>
+    call<unknown>(`/api/mcp/servers/${enc(server)}/token`, { method: "POST", body: { token } }),
+  turnOnMcp: (server: string) => post<{ card: McpCard }>(`/api/connectors/mcp/${enc(server)}/turn-on`),
+  chooseMcpTools: (server: string, allowed: string[]) =>
+    post<{ card: McpCard }>(`/api/connectors/mcp/${enc(server)}/tools`, { allowed }),
+  /** Explicitly re-pin a drifted allowed MCP tool using its reviewed current SHA-256 digest (#1553). */
+  reallowMcpTool: (server: string, toolName: string, expectedCurrentDigest: string) =>
+    post<{
+      status: string;
+      server: string;
+      tool_name: string;
+      previous_digest: string | null;
+      pinned_digest: string;
+      allowed_tools_revision: number;
+      card: McpCard;
+    }>(`/api/mcp/servers/${enc(server)}/tools/${enc(toolName)}/reallow`, {
+      expected_current_digest: expectedCurrentDigest,
+    }),
+  checkMcpAgain: (server: string) => post<{ card: McpCard }>(`/api/connectors/mcp/${enc(server)}/check-again`),
 };
 
 export const CONNECTOR_CALLBACK_PATH = "/connectors/callback";

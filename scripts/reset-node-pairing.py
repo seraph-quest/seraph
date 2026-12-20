@@ -23,7 +23,8 @@ async def main():
     from src.workspace import canonical_workspace_database_path
     path=canonical_workspace_database_path(str(workspace))
     with sqlite3.connect(f"file:{path}?mode=ro",uri=True) as connection:
-        if connection.execute("PRAGMA user_version").fetchone()[0]!=900:
+        # 900: principal-migrated; 901: also past the #1211 legacy owner retirement.
+        if connection.execute("PRAGMA user_version").fetchone()[0] not in (900,901):
             raise SystemExit("Compatible migrated workspace required; run the reviewed managed migration first")
     from src.extensions.pairing_reset import reset_pairing
     receipt=await reset_pairing(extension_id=args.extension_id,reference=args.reference,expected_revision=args.expected_revision)

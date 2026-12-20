@@ -12,7 +12,7 @@ from src.api import workflows as workflows_api
 # Managed create_app registers these routes/models before lifespan init_db.
 # Match that order before accounting_db materializes SQLModel's full inventory.
 from src.api.router import api_router as _registered_api_router
-from src.app import create_app
+from tests.support.application import serving_app
 from src.auth import service as auth_service
 from src.work_board.general_task import GeneralTaskService
 from src.workflows import repo_repair_source_recovery as recovery
@@ -63,7 +63,7 @@ async def _authenticated_original_api(accounting_db, monkeypatch, language, *, f
     monkeypatch.setattr(settings, "operator_auth_allowed_origins", "http://localhost:3001")
     monkeypatch.setattr(settings, "operator_auth_cookie_secure", False)
     try:
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app()),
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=serving_app()),
                 base_url="http://localhost", headers={"Origin": "http://localhost:3001"}) as client:
             client.cookies.set(settings.operator_auth_cookie_name, captured["token"])
             yield flow, tasks, client

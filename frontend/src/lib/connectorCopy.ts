@@ -1,4 +1,4 @@
-import type { ConnectorCapability, ConnectorConnection, ConnectorItem, ConnectorSend } from "./connectorsApi";
+import type { ConnectorCapability, ConnectorConnection, ConnectorItem, ConnectorSend, McpCard } from "./connectorsApi";
 import type { SettingsTone } from "../components/settings/settingsLayout";
 
 /**
@@ -40,6 +40,7 @@ const DATA_CLASS_WORDS: Record<string, string> = {
   issue_text: "issue text",
   file_content: "file contents",
   account_identity: "your account name",
+  external_tool_data: "whatever this server's tools read and send",
 };
 
 const READ_WORDS: Record<string, string> = {
@@ -201,4 +202,57 @@ export function sendLine(item: ConnectorItem, send: ConnectorSend): { text: stri
     return { text: "Not sent. The connection was disconnected before it went out.", needs: null };
   }
   return { text: "Not sent. Nothing left Seraph.", needs: null };
+}
+
+
+// ------------------------------------------------------------------ MCP-backed cards (#1309 slice 6, design §5)
+
+export type McpCardAction = "turn_on" | "choose_tools" | "change" | "check_again";
+
+export interface McpCardView {
+  status: string;
+  tone: SettingsTone;
+  action: { kind: McpCardAction; label: string } | null;
+}
+
+/** Status line and the one button for an installed MCP server, in the design §5 words. */
+export function mcpCardView(card: McpCard): McpCardView {
+  const view = ((): McpCardView => {
+    switch (card.state) {
+      case "installed_off":
+        return { status: "Installed. It can't do anything until you allow it.", tone: "off", action: { kind: "turn_on", label: "Turn on" } };
+      case "on_no_tools":
+        return { status: "Connected. No tools allowed yet.", tone: "warn", action: { kind: "choose_tools", label: "Choose tools" } };
+      case "server_down":
+        return { status: "The server isn't answering. Nothing was sent.", tone: "bad", action: { kind: "check_again", label: "Check again" } };
+      case "off_in_setup":
+        return { status: "Off in this setup.", tone: "off", action: null };
+      case "on": {
+        const count = `${card.allowed_count} ${card.allowed_count === 1 ? "tool" : "tools"} allowed.`;
+        // Only a card-managed server makes every send ask; an older server follows the approval setting, as before.
+        const sends = card.sends_always_ask ? "Sends always ask you first." : "Sends ask you first when approvals are on.";
+        return { status: `${count} ${sends}`, tone: "good", action: { kind: "change", label: "Change" } };
+      }
+    }
+  })();
+  // A packaged server is changed through its package; the card still shows where it stands.
+  return card.packaged ? { ...view, action: null } : view;
+}
+
+/** Nothing says what an MCP tool does, so every tool on a card asks first (design question 13). */
+export const MCP_TOOL_WORDS = "asks you first, every time";
+
+/** Said before the card first takes over a server added elsewhere, which until then offered every tool. */
+export const MCP_TAKE_OVER =
+  "From now on, only the tools you pick here are available, and each one asks you first, every time.";
+
+/** Plain lines for tools left off the card; empty when none were. */
+export function mcpLeftOffLines(card: McpCard): string[] {
+  const lines: string[] = [];
+  const { name_collisions: collided, unshowable, look_alike } = card.left_off ?? { name_collisions: 0, unshowable: 0, look_alike: 0 };
+  const tools = (count: number) => `${count} ${count === 1 ? "tool" : "tools"}`;
+  if (collided) lines.push(`${tools(collided)} left off because their names collide. ${card.card_managed ? "They can't be allowed." : "They are still available until you choose tools here."}`);
+  if (unshowable) lines.push(`${tools(unshowable)} left off because their names can't be shown plainly. ${card.card_managed ? "They can't be allowed." : "They are still available until you choose tools here."}`);
+  if (look_alike) lines.push(`${tools(look_alike)} left off because their names can pass for letters of another script. ${card.card_managed ? "They can't be allowed." : "They are still available until you choose tools here."}`);
+  return lines;
 }

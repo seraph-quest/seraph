@@ -1165,3 +1165,462 @@ async def test_inbox_detail_projects_bounded_owner_fenced_action_history(async_d
         audit_count_after = len(list((await db.execute(select(AuditEvent))).scalars()))
     assert action_count_after == action_count_before
     assert audit_count_after == audit_count_before
+
+
+@pytest.mark.asyncio
+async def test_attention_projection_auth_owner_isolation_and_opaque_coach_marker(
+    async_db, tmp_path, monkeypatch
+):
+    from src.coach.checkin_delivery import HELD_TYPE, held_id
+    from src.coach.checkins import CheckinKind
+    from src.db.coach_models import CoachJournalItem
+    from src.db.models import OperatorIdentity, OperatorSession, QueuedInsight
+
+    unauth_request = SimpleNamespace(state=SimpleNamespace(operator=None))
+    with pytest.raises(HTTPException) as unauth_err:
+        await guardian_inbox_api.get_attention_projection(unauth_request, limit=20)
+    assert unauth_err.value.status_code == 401
+
+    _, _, packet = await _seed_packet(
+        async_db,
+        tmp_path,
+        monkeypatch,
+        packet_id="packet-attention-owned",
+        owner_principal_id=OWNER,
+        owner_session_id=SESSION,
+    )
+    row = await ensure_inbox_disposition(packet_id=packet.id)
+    assert row is not None
+
+    owner_identity = "identity-attention-owner"
+    other_identity = "identity-attention-other"
+    secret_prose = "SUPER_PRIVATE_COACH_JOURNAL_PROSE_NEVER_LEAK"
+    now = datetime.now(timezone.utc)
+    async with async_db() as db:
+        db.add(OperatorIdentity(id=owner_identity))
+        db.add(OperatorIdentity(id=other_identity))
+        await db.flush()
+        db.add(
+            OperatorSession(
+                id=SESSION,
+                token_hash=hashlib.sha256(b"tok-attention-owner").hexdigest(),
+                principal_id=OWNER,
+                operator_identity_id=owner_identity,
+                idle_expires_at=now + timedelta(hours=1),
+                absolute_expires_at=now + timedelta(hours=1),
+            )
+        )
+        db.add(
+            OperatorSession(
+                id="other-attention-session",
+                token_hash=hashlib.sha256(b"tok-attention-other").hexdigest(),
+                principal_id="operator:other",
+                operator_identity_id=other_identity,
+                idle_expires_at=now + timedelta(hours=1),
+                absolute_expires_at=now + timedelta(hours=1),
+            )
+        )
+        db.add(
+            CoachJournalItem(
+                owner_identity_id=owner_identity,
+                collection="entries",
+                item_key="secret-entry-1",
+                document_json=json.dumps({"title": secret_prose, "body": secret_prose}),
+            )
+        )
+        db.add(
+            QueuedInsight(
+                id=held_id(owner_identity, CheckinKind.morning),
+                content="2026-12-19",
+                intervention_type=HELD_TYPE,
+                urgency=1,
+                created_at=now,
+            )
+        )
+
+    from src.runtime_plugins.coach_seam import coach_seam
+
+    owner_req = SimpleNamespace(
+        state=SimpleNamespace(operator=_api_operator(principal_id=OWNER, session_id=SESSION))
+    )
+    # Coach marker must NOT be projected while coach_seam is unavailable.
+    monkeypatch.setattr(coach_seam, "evaluate", lambda: "coach_bundle_not_selected")
+    gated_payload = await guardian_inbox_api.get_attention_projection(owner_req, limit=20)
+    assert gated_payload["counts_by_source"]["coach_checkin"] == 0
+
+    # Once coach_seam is ready, opaque marker projects with zero Coach prose.
+    monkeypatch.setattr(coach_seam, "evaluate", lambda: None)
+    payload = await guardian_inbox_api.get_attention_projection(owner_req, limit=20)
+    assert secret_prose not in json.dumps(payload)
+    assert payload["unread_count"] == len(payload["items"])
+    assert payload["truncated"] is False
+    assert payload["counts_by_source"]["guardian_inbox"] >= 1
+    assert payload["counts_by_source"]["coach_checkin"] == 1
+    assert any(
+        item["source_kind"] == "guardian_inbox" and item["id"] == row.id
+        for item in payload["items"]
+    )
+    coach_items = [item for item in payload["items"] if item["source_kind"] == "coach_checkin"]
+    assert len(coach_items) == 1
+    assert coach_items[0]["kind"] == "morning"
+    assert coach_items[0]["day"] == "2026-12-19"
+    assert coach_items[0]["available_actions"] == ["discuss"]
+
+    # Mismatched principal on session fallback returns zero Coach markers.
+    mismatch_req = SimpleNamespace(
+        state=SimpleNamespace(operator=_api_operator(principal_id="operator:wrong", session_id=SESSION))
+    )
+    mismatch_payload = await guardian_inbox_api.get_attention_projection(mismatch_req, limit=20)
+    assert mismatch_payload["counts_by_source"]["coach_checkin"] == 0
+
+    # Revoked OperatorIdentity returns zero Coach markers.
+    async with async_db() as db:
+        ident = await db.get(OperatorIdentity, owner_identity)
+        ident.revoked_at = now
+    revoked_ident_payload = await guardian_inbox_api.get_attention_projection(owner_req, limit=20)
+    assert revoked_ident_payload["counts_by_source"]["coach_checkin"] == 0
+
+    other_req = SimpleNamespace(
+        state=SimpleNamespace(
+            operator=_api_operator(principal_id="operator:other", session_id="other-attention-session")
+        )
+    )
+    other_payload = await guardian_inbox_api.get_attention_projection(other_req, limit=20)
+    assert all(item["id"] != row.id for item in other_payload["items"])
+    assert other_payload["counts_by_source"]["coach_checkin"] == 0
+
+
+@pytest.mark.asyncio
+async def test_checkin_claim_and_finish_receipt_restore_and_commit(async_db, monkeypatch):
+    from datetime import UTC, date, time
+
+    from src.coach.checkin_delivery import HELD_TYPE, held_id
+    from src.coach.checkins import CheckinKind
+    from src.coach.journal_contracts import CheckinPreferences
+    from src.db.coach_models import CoachJournalItem
+    from src.db.models import OperatorIdentity, OperatorSession, QueuedInsight, RuntimeCompositionState
+    from src.observer.manager import context_manager
+    from src.runtime_plugins.capability_seams import SeamActivation
+    from src.runtime_plugins.coach_seam import coach_seam
+    from src.runtime_plugins.ownership import DOMAIN_PROVIDERS
+    from src.runtime_plugins.trust import COACH_DOMAIN
+    from tests.support.clock import use_fake_clock
+
+    activation = SeamActivation(
+        COACH_DOMAIN, "cordis", 2, "c" * 64, DOMAIN_PROVIDERS[COACH_DOMAIN], "boot"
+    )
+    monkeypatch.setattr(coach_seam, "evaluate", lambda: None)
+    monkeypatch.setattr(coach_seam, "activation", activation)
+    monkeypatch.setattr(coach_seam, "_journal_attached", True)
+    monkeypatch.setattr(settings, "user_timezone", "UTC")
+    monkeypatch.setattr(context_manager, "held_presence_available", lambda: True)
+
+    owner_identity = "identity-checkin-claim"
+    now_dt = datetime(2026, 12, 19, 9, 0, tzinfo=UTC)
+    prior_doc = json.dumps({"day": "2026-12-18", "state": "sent", "receipt": "old-r"})
+    async with async_db() as db:
+        db.add(
+            RuntimeCompositionState(
+                runtime_domain=COACH_DOMAIN,
+                owner_kind=activation.owner_kind,
+                epoch=activation.epoch,
+                composition_digest=activation.composition_digest,
+                state="ready",
+                provider=DOMAIN_PROVIDERS[COACH_DOMAIN],
+            )
+        )
+        db.add(OperatorIdentity(id=owner_identity))
+        await db.flush()
+        db.add(
+            OperatorSession(
+                id="checkin-claim-session",
+                token_hash=hashlib.sha256(b"tok-checkin-claim").hexdigest(),
+                principal_id="operator:checkin-claim",
+                operator_identity_id=owner_identity,
+                idle_expires_at=now_dt + timedelta(hours=2),
+                absolute_expires_at=now_dt + timedelta(hours=2),
+            )
+        )
+        db.add(
+            CoachJournalItem(
+                owner_identity_id=owner_identity,
+                collection="checkin_delivery",
+                item_key=CheckinKind.morning.value,
+                document_json=prior_doc,
+            )
+        )
+        db.add(
+            QueuedInsight(
+                id=held_id(owner_identity, CheckinKind.morning),
+                content="2026-12-19",
+                intervention_type=HELD_TYPE,
+                urgency=1,
+                created_at=now_dt,
+            )
+        )
+
+    base_op = _api_operator(principal_id="operator:checkin-claim", session_id="checkin-claim-session")
+    principal = TrustPrincipal(
+        principal_id=base_op.principal.principal_id,
+        principal_type=base_op.principal.principal_type,
+        authenticated=True,
+        revoked=False,
+        grants=(AuthorityGrant.INGRESS, AuthorityGrant.CAPABILITY_EXECUTE),
+        session_id=base_op.session_id,
+        operator_session_id=base_op.session_id,
+    )
+    operator = AuthenticatedOperator(
+        session_id=base_op.session_id,
+        principal=principal,
+        idle_expires_at=now_dt + timedelta(hours=2),
+        absolute_expires_at=now_dt + timedelta(hours=2),
+        _token_hash=hashlib.sha256(b"tok-checkin-claim").hexdigest(),
+        operator_identity_id=owner_identity,
+    )
+    req = SimpleNamespace(state=SimpleNamespace(operator=operator))
+
+    with use_fake_clock(start=now_dt.timestamp()):
+        await coach_seam.journal().set_checkin_preferences(
+            operator, CheckinPreferences(morning=time(8), evening=None)
+        )
+
+        # 0a. Operator without CAPABILITY_EXECUTE receives HTTP 403 (not 500).
+        ingress_only_req = SimpleNamespace(state=SimpleNamespace(operator=base_op))
+        with pytest.raises(HTTPException) as denied_err:
+            await guardian_inbox_api.claim_due_checkin(ingress_only_req)
+        assert denied_err.value.status_code == 403
+
+        # 0b. Targeted claim for evening does not steal morning check-in.
+        wrong_kind = await guardian_inbox_api.claim_due_checkin(
+            req,
+            guardian_inbox_api.CheckinClaimRequest(kind=CheckinKind.evening, day=date(2026, 12, 19)),
+        )
+        assert wrong_kind == {"claim": None}
+
+        # 1. Claim removes held marker and returns opaque receipt.
+        claimed = await guardian_inbox_api.claim_due_checkin(
+            req,
+            guardian_inbox_api.CheckinClaimRequest(kind=CheckinKind.morning, day=date(2026, 12, 19)),
+        )
+        assert claimed["claim"] is not None
+        claim = claimed["claim"]
+        assert claim["kind"] == "morning"
+        assert claim["day"] == "2026-12-19"
+        assert isinstance(claim["receipt"], str) and claim["receipt"]
+
+        async with async_db() as db:
+            assert await db.get(QueuedInsight, held_id(owner_identity, CheckinKind.morning)) is None
+
+        # 2. Wrong receipt and non-ASCII receipt refuse to settle cleanly (no TypeError 500).
+        bad_finish = await guardian_inbox_api.finish_due_checkin(
+            guardian_inbox_api.CheckinFinishRequest(
+                kind="morning",
+                day=date(2026, 12, 19),
+                receipt="wrong-receipt",
+                outcome="not_started",
+            ),
+            req,
+        )
+        assert bad_finish == {"settled": False}
+        non_ascii_finish = await guardian_inbox_api.finish_due_checkin(
+            guardian_inbox_api.CheckinFinishRequest(
+                kind="morning",
+                day=date(2026, 12, 19),
+                receipt="réçéipt-🚀",
+                outcome="not_started",
+            ),
+            req,
+        )
+        assert non_ascii_finish == {"settled": False}
+
+        # 3. Matching not_started restores QueuedInsight and previous delivery marker.
+        restored = await guardian_inbox_api.finish_due_checkin(
+            guardian_inbox_api.CheckinFinishRequest(
+                kind="morning",
+                day=date(2026, 12, 19),
+                receipt=claim["receipt"],
+                outcome="not_started",
+            ),
+            req,
+        )
+        assert restored == {"settled": True}
+        async with async_db() as db:
+            held_after = await db.get(QueuedInsight, held_id(owner_identity, CheckinKind.morning))
+            assert held_after is not None
+            assert held_after.content == "2026-12-19"
+            marker_after = await db.get(CoachJournalItem, (owner_identity, "checkin_delivery", "morning"))
+            assert marker_after is not None
+            assert json.loads(marker_after.document_json) == json.loads(prior_doc)
+
+        # 4. Re-claim and finish(sent) does NOT restore QueuedInsight.
+        claimed_again = await guardian_inbox_api.claim_due_checkin(req)
+        assert claimed_again["claim"] is not None
+        sent = await guardian_inbox_api.finish_due_checkin(
+            guardian_inbox_api.CheckinFinishRequest(
+                kind="morning",
+                day=date(2026, 12, 19),
+                receipt=claimed_again["claim"]["receipt"],
+                outcome="sent",
+            ),
+            req,
+        )
+        assert sent == {"settled": True}
+        async with async_db() as db:
+            assert await db.get(QueuedInsight, held_id(owner_identity, CheckinKind.morning)) is None
+            marker_final = await db.get(CoachJournalItem, (owner_identity, "checkin_delivery", "morning"))
+            assert marker_final is not None
+            final_doc = json.loads(marker_final.document_json)
+            assert final_doc["state"] == "sent"
+            assert final_doc["day"] == "2026-12-19"
+
+
+@pytest.mark.asyncio
+async def test_settle_held_unwraps_reserved_previous_and_attention_dedups_and_preserves_allowed_actions(
+    async_db, monkeypatch
+):
+    from datetime import UTC, date
+
+    from src.coach.checkin_delivery import CockpitHandoff, finish_cockpit_claim, settle_held
+    from src.coach.checkins import CheckinKind
+    from src.db.coach_models import CoachJournalItem
+    from src.db.models import OperatorIdentity
+    from src.guardian import attention as attention_module
+    from src.runtime_plugins.coach_seam import coach_seam
+
+    owner_identity = "identity-unwrap-reserved"
+    base_doc = json.dumps({"day": "2026-12-15", "state": "sent", "receipt": "orig"})
+    async with async_db() as db:
+        db.add(OperatorIdentity(id=owner_identity))
+        await db.flush()
+        db.add(
+            CoachJournalItem(
+                owner_identity_id=owner_identity,
+                collection="checkin_delivery",
+                item_key=CheckinKind.morning.value,
+                document_json=base_doc,
+            )
+        )
+        await settle_held(db, owner_identity, CheckinKind.morning, date(2026, 12, 18), cockpit=True)
+        await db.flush()
+        claim_19 = await settle_held(db, owner_identity, CheckinKind.morning, date(2026, 12, 19), cockpit=True)
+        await db.flush()
+        marker = await db.get(CoachJournalItem, (owner_identity, "checkin_delivery", "morning"))
+        assert marker is not None
+        doc = json.loads(marker.document_json)
+        assert doc["state"] == "reserved"
+        assert doc["day"] == "2026-12-19"
+        assert json.loads(doc["previous"]) == json.loads(base_doc)
+
+        # Settling a claimed check-in drops "previous" so subsequent days stay O(1).
+        assert claim_19 is not None
+        await finish_cockpit_claim(
+            db,
+            owner_identity,
+            claim_19,
+            CockpitHandoff.sent,
+            datetime(2026, 12, 19, 10, 0, tzinfo=UTC),
+        )
+        await db.flush()
+        settled_doc = json.loads(marker.document_json)
+        assert settled_doc["state"] == "sent"
+        assert "previous" not in settled_doc
+
+        # Next-day reservation stores a flat "previous" with no nested "previous" key.
+        await settle_held(db, owner_identity, CheckinKind.morning, date(2026, 12, 20), cockpit=True)
+        await db.flush()
+        next_doc = json.loads(marker.document_json)
+        assert next_doc["state"] == "reserved"
+        assert "previous" not in json.loads(next_doc["previous"])
+
+        # Legacy settled rows containing nested "previous" self-heal on next reservation.
+        marker.document_json = json.dumps(
+            {"day": "2026-12-20", "state": "sent", "receipt": "legacy", "previous": base_doc}
+        )
+        await db.flush()
+        await settle_held(db, owner_identity, CheckinKind.morning, date(2026, 12, 21), cockpit=True)
+        await db.flush()
+        healed_doc = json.loads(marker.document_json)
+        healed_prev = json.loads(healed_doc["previous"])
+        assert healed_prev["state"] == "sent"
+        assert healed_prev["receipt"] == "legacy"
+        assert "previous" not in healed_prev
+
+    # Attention projection skips guardian_opportunity in inbox loop, filters expired/accepted/silent,
+    # never fabricates available_actions, and computes unread_count before slicing to limit.
+    now_iso = datetime(2026, 12, 19, 10, 0, tzinfo=UTC).isoformat()
+
+    async def _fake_inbox(**_kwargs):
+        return {
+            "items": [
+                {
+                    "id": "opp-1",
+                    "source_kind": "guardian_opportunity",
+                    "title": "Dup opp",
+                    "state": "proposed",
+                    "allowed_actions": ["accept_followup"],
+                    "updated_at": now_iso,
+                },
+                {
+                    "id": "inb-expired",
+                    "source_kind": "guardian_inbox",
+                    "title": "Expired",
+                    "state": "expired",
+                    "allowed_actions": [],
+                    "updated_at": now_iso,
+                },
+                {
+                    "id": "inb-empty-actions",
+                    "source_kind": "guardian_inbox",
+                    "title": "Read only item",
+                    "state": "snoozed",
+                    "allowed_actions": [],
+                    "updated_at": now_iso,
+                },
+            ]
+        }
+
+    async def _fake_digests(**_kwargs):
+        return {"digests": []}
+
+    async def _fake_opps(**_kwargs):
+        return {
+            "items": [
+                {
+                    "id": "opp-1",
+                    "title": "Real opp",
+                    "state": "proposed",
+                    "allowed_actions": [],
+                    "updated_at": now_iso,
+                },
+                {
+                    "id": "opp-accepted",
+                    "title": "Accepted opp",
+                    "state": "accepted",
+                    "allowed_actions": [],
+                    "updated_at": now_iso,
+                },
+                {
+                    "id": "opp-silent",
+                    "title": "Silent opp",
+                    "state": "silent",
+                    "allowed_actions": [],
+                    "updated_at": now_iso,
+                },
+            ]
+        }
+
+    monkeypatch.setattr(attention_module.inbox_service, "list_owned_items", _fake_inbox)
+    monkeypatch.setattr(attention_module.programme_digest_service, "list_digests", _fake_digests)
+    monkeypatch.setattr(attention_module.opportunity_service, "list_history", _fake_opps)
+    monkeypatch.setattr(coach_seam, "evaluate", lambda: "coach_bundle_not_selected")
+
+    payload = await attention_module.build_attention_projection(
+        operator=_api_operator(principal_id=OWNER, session_id=SESSION),
+        limit=1,
+    )
+    assert payload["unread_count"] == 2
+    assert payload["truncated"] is True
+    assert len(payload["items"]) == 1
+    assert payload["counts_by_source"]["guardian_inbox"] == 1
+    assert payload["counts_by_source"]["guardian_opportunity"] == 1
+    assert payload["items"][0]["available_actions"] == []

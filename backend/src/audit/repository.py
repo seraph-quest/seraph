@@ -4,14 +4,30 @@ import json
 from datetime import datetime
 from typing import Any
 
+from sqlalchemy.ext.asyncio import AsyncSession
 from sqlmodel import select, col
 
+from src.coach.evidence import EvidenceReadGrant, SourceEvidence, require_evidence_read
 from src.db.engine import bound_lock_wait, get_session
 from src.db.models import AuditEvent
 from src.db.session_refs import ensure_sessions_exist
 
 
 class AuditRepository:
+    async def coach_briefing_evidence(self, db: AsyncSession, grant: EvidenceReadGrant) -> SourceEvidence | None:
+        # The briefing may contain screen-derived or message content. Only the
+        # occurrence receipt is eligible for Coach, never its body or details.
+        if not await require_evidence_read(db, grant, source="daily_briefing", owner_domain="seraph.audit.v1"):
+            return None
+        observed = await db.scalar(
+            select(AuditEvent.created_at).where(
+                AuditEvent.actor == "system",
+                AuditEvent.event_type == "scheduler_job_succeeded",
+                AuditEvent.tool_name == "daily_briefing",
+            ).order_by(col(AuditEvent.created_at).desc()).limit(1)
+        )
+        return SourceEvidence(source="daily_briefing", observed_at=observed) if observed is not None else None
+
     async def log_event(
         self,
         *,

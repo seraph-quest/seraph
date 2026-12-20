@@ -32,7 +32,7 @@ interface CockpitLayoutStore {
   setChatDockOpen: (open: boolean) => void;
 }
 
-export type CockpitSection = "home" | "inbox" | "work" | "goals" | "library" | "connections" | "reports";
+export type CockpitSection = "home" | "inbox" | "work" | "goals" | "library" | "connections" | "reports" | "coach";
 
 interface PersistedCockpitLayoutStoreState {
   activeSection?: CockpitSection;
@@ -276,7 +276,7 @@ export const useCockpitLayoutStore = create<CockpitLayoutStore>()(
         };
       },
       partialize: (state) => ({
-        activeSection: state.activeSection,
+        activeSection: state.activeSection === "coach" ? "home" : state.activeSection,
         chatDockOpen: state.chatDockOpen,
         activeLayoutId: state.activeLayoutId,
         inspectorVisible: state.inspectorVisible,

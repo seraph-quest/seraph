@@ -374,3 +374,9 @@ backend/test-results/
 
 # Private fixture folders the CI-preparation tests make next to themselves (removed after each test)
 backend/tests/fixture-*/
+
+# Rust build artifacts
+seraph-rs/target/
+seraph-rs/apps/seraph-app/src-tauri/gen/
+seraph-rs/.seraph-proxy.pid
+seraph-rs/seraph-proxy.log

@@ -1,0 +1,3206 @@
+{
+  "components": {
+    "schemas": {
+      "CheckinAnswer": {
+        "properties": {
+          "answered": {
+            "title": "Answered",
+            "type": "boolean"
+          },
+          "day": {
+            "format": "date",
+            "title": "Day",
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/CheckinKind"
+          }
+        },
+        "required": [
+          "kind",
+          "day",
+          "answered"
+        ],
+        "title": "CheckinAnswer",
+        "type": "object"
+      },
+      "CheckinKind": {
+        "enum": [
+          "morning",
+          "evening"
+        ],
+        "title": "CheckinKind",
+        "type": "string"
+      },
+      "CheckinPreferences": {
+        "additionalProperties": false,
+        "properties": {
+          "evening": {
+            "anyOf": [
+              {
+                "format": "time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Evening"
+          },
+          "morning": {
+            "anyOf": [
+              {
+                "format": "time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Morning"
+          }
+        },
+        "title": "CheckinPreferences",
+        "type": "object"
+      },
+      "CoachConfirmation": {
+        "additionalProperties": false,
+        "properties": {
+          "confirmation_digest": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Confirmation Digest",
+            "type": "string"
+          }
+        },
+        "required": [
+          "confirmation_digest"
+        ],
+        "title": "CoachConfirmation",
+        "type": "object"
+      },
+      "CoachConversationStatus": {
+        "properties": {
+          "available": {
+            "title": "Available",
+            "type": "boolean"
+          },
+          "privacy": {
+            "default": "unverified",
+            "enum": [
+              "own_server",
+              "unverified"
+            ],
+            "title": "Privacy",
+            "type": "string"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          }
+        },
+        "required": [
+          "available",
+          "reason"
+        ],
+        "title": "CoachConversationStatus",
+        "type": "object"
+      },
+      "CoachMode": {
+        "enum": [
+          "auto",
+          "capture",
+          "reflect",
+          "diagnose",
+          "decide",
+          "principle",
+          "review",
+          "weekly",
+          "rehearse",
+          "morning",
+          "evening",
+          "guide",
+          "quiet_room",
+          "dry_run",
+          "pause",
+          "forgive",
+          "happiness"
+        ],
+        "title": "CoachMode",
+        "type": "string"
+      },
+      "CoachMorningFocus": {
+        "properties": {
+          "kind": {
+            "enum": [
+              "principle",
+              "self_image"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "record_id": {
+            "title": "Record Id",
+            "type": "string"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "record_id",
+          "kind",
+          "title"
+        ],
+        "title": "CoachMorningFocus",
+        "type": "object"
+      },
+      "CoachProposal": {
+        "additionalProperties": false,
+        "properties": {
+          "confirmation_digest": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Confirmation Digest",
+            "type": "string"
+          },
+          "proposal_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "pattern": "^[a-zA-Z0-9_-]+$",
+            "title": "Proposal Id",
+            "type": "string"
+          },
+          "record": {
+            "$ref": "#/components/schemas/RecordInput"
+          }
+        },
+        "required": [
+          "proposal_id",
+          "confirmation_digest",
+          "record"
+        ],
+        "title": "CoachProposal",
+        "type": "object"
+      },
+      "CoachThreadRead": {
+        "additionalProperties": false,
+        "properties": {
+          "about_record": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "About Record"
+          },
+          "created_at": {
+            "title": "Created At",
+            "type": "integer"
+          },
+          "deleted_at": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Deleted At"
+          },
+          "id": {
+            "minLength": 1,
+            "title": "Id",
+            "type": "string"
+          },
+          "messages": {
+            "title": "Messages",
+            "type": "string"
+          },
+          "mode": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mode"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          },
+          "updated_at": {
+            "title": "Updated At",
+            "type": "integer"
+          },
+          "work_evidence": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/TurnWorkEvidence"
+            },
+            "title": "Work Evidence",
+            "type": "object"
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "messages",
+          "created_at",
+          "updated_at"
+        ],
+        "title": "CoachThreadRead",
+        "type": "object"
+      },
+      "CoachTurnInput": {
+        "additionalProperties": false,
+        "properties": {
+          "about_record_id": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "minLength": 1,
+                "pattern": "^[a-zA-Z0-9_-]+$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "About Record Id"
+          },
+          "about_record_revision": {
+            "anyOf": [
+              {
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "About Record Revision"
+          },
+          "expected_revision": {
+            "minimum": 0.0,
+            "title": "Expected Revision",
+            "type": "integer"
+          },
+          "message_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "pattern": "^[a-zA-Z0-9_-]+$",
+            "title": "Message Id",
+            "type": "string"
+          },
+          "pain_intensity": {
+            "anyOf": [
+              {
+                "maximum": 10.0,
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pain Intensity"
+          },
+          "text": {
+            "maxLength": 12000,
+            "minLength": 1,
+            "title": "Text",
+            "type": "string"
+          },
+          "thread_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "pattern": "^[a-zA-Z0-9_-]+$",
+            "title": "Thread Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "thread_id",
+          "message_id",
+          "expected_revision",
+          "text"
+        ],
+        "title": "CoachTurnInput",
+        "type": "object"
+      },
+      "CoachTurnResult": {
+        "additionalProperties": false,
+        "properties": {
+          "message_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "pattern": "^[a-zA-Z0-9_-]+$",
+            "title": "Message Id",
+            "type": "string"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/CoachMode"
+          },
+          "proposal": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CoachProposal"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "record_id": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "minLength": 1,
+                "pattern": "^[a-zA-Z0-9_-]+$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Record Id"
+          },
+          "reply": {
+            "title": "Reply",
+            "type": "string"
+          },
+          "revision": {
+            "minimum": 1.0,
+            "title": "Revision",
+            "type": "integer"
+          },
+          "thread_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "pattern": "^[a-zA-Z0-9_-]+$",
+            "title": "Thread Id",
+            "type": "string"
+          },
+          "work_evidence": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TurnWorkEvidence"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "thread_id",
+          "message_id",
+          "revision",
+          "mode",
+          "reply"
+        ],
+        "title": "CoachTurnResult",
+        "type": "object"
+      },
+      "DecisionCalibration": {
+        "properties": {
+          "brier": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Brier"
+          },
+          "reviewed": {
+            "title": "Reviewed",
+            "type": "integer"
+          },
+          "total": {
+            "title": "Total",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "total",
+          "reviewed",
+          "brier"
+        ],
+        "title": "DecisionCalibration",
+        "type": "object"
+      },
+      "DeleteTrashBody": {
+        "additionalProperties": false,
+        "properties": {
+          "confirmed": {
+            "const": true,
+            "title": "Confirmed",
+            "type": "boolean"
+          },
+          "revision": {
+            "minimum": 1.0,
+            "title": "Revision",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "revision",
+          "confirmed"
+        ],
+        "title": "DeleteTrashBody",
+        "type": "object"
+      },
+      "EmptyTrashBody": {
+        "additionalProperties": false,
+        "properties": {
+          "confirmed": {
+            "const": true,
+            "title": "Confirmed",
+            "type": "boolean"
+          },
+          "expected_digest": {
+            "pattern": "^[a-f0-9]{64}$",
+            "title": "Expected Digest",
+            "type": "string"
+          }
+        },
+        "required": [
+          "confirmed",
+          "expected_digest"
+        ],
+        "title": "EmptyTrashBody",
+        "type": "object"
+      },
+      "EvidenceFact": {
+        "additionalProperties": false,
+        "description": "Fixed labels and bounded numerical facts. No upstream text belongs here.",
+        "properties": {
+          "count": {
+            "minimum": 0.0,
+            "title": "Count",
+            "type": "integer"
+          },
+          "label": {
+            "enum": [
+              "Active goals",
+              "Completed goals",
+              "Goals past due",
+              "Programme follow-through done",
+              "Programme follow-through blocked",
+              "Work runs done",
+              "Work runs stuck",
+              "Work runs stopped",
+              "Recorded calendar busy minutes"
+            ],
+            "title": "Label",
+            "type": "string"
+          }
+        },
+        "required": [
+          "label",
+          "count"
+        ],
+        "title": "EvidenceFact",
+        "type": "object"
+      },
+      "EvidencePreferences": {
+        "additionalProperties": false,
+        "properties": {
+          "calendar": {
+            "default": false,
+            "title": "Calendar",
+            "type": "boolean"
+          },
+          "daily_briefing": {
+            "default": false,
+            "title": "Daily Briefing",
+            "type": "boolean"
+          },
+          "end_of_day_report": {
+            "default": false,
+            "title": "End Of Day Report",
+            "type": "boolean"
+          },
+          "goals": {
+            "default": false,
+            "title": "Goals",
+            "type": "boolean"
+          },
+          "work": {
+            "default": false,
+            "title": "Work",
+            "type": "boolean"
+          }
+        },
+        "title": "EvidencePreferences",
+        "type": "object"
+      },
+      "EvidenceSourceBody": {
+        "additionalProperties": false,
+        "properties": {
+          "enabled": {
+            "title": "Enabled",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "enabled"
+        ],
+        "title": "EvidenceSourceBody",
+        "type": "object"
+      },
+      "HTTPValidationError": {
+        "properties": {
+          "detail": {
+            "items": {
+              "$ref": "#/components/schemas/ValidationError"
+            },
+            "title": "Detail",
+            "type": "array"
+          }
+        },
+        "title": "HTTPValidationError",
+        "type": "object"
+      },
+      "JsonValue": {},
+      "KeelActivity": {
+        "additionalProperties": false,
+        "properties": {
+          "at": {
+            "title": "At",
+            "type": "integer"
+          },
+          "day": {
+            "title": "Day",
+            "type": "string"
+          },
+          "exercise": {
+            "title": "Exercise",
+            "type": "string"
+          },
+          "id": {
+            "minLength": 1,
+            "title": "Id",
+            "type": "string"
+          },
+          "record_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Record Id"
+          },
+          "thread_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Thread Id"
+          }
+        },
+        "required": [
+          "id",
+          "exercise",
+          "day",
+          "at",
+          "record_id",
+          "thread_id"
+        ],
+        "title": "KeelActivity",
+        "type": "object"
+      },
+      "KeelPractice": {
+        "additionalProperties": false,
+        "properties": {
+          "created_at": {
+            "title": "Created At",
+            "type": "integer"
+          },
+          "id": {
+            "minLength": 1,
+            "title": "Id",
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "rehearsal",
+              "evidence"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Note"
+          },
+          "record_id": {
+            "minLength": 1,
+            "title": "Record Id",
+            "type": "string"
+          },
+          "thread_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Thread Id"
+          }
+        },
+        "required": [
+          "id",
+          "record_id",
+          "kind",
+          "note",
+          "thread_id",
+          "created_at"
+        ],
+        "title": "KeelPractice",
+        "type": "object"
+      },
+      "KeelPrincipleOutcome": {
+        "additionalProperties": false,
+        "properties": {
+          "created_at": {
+            "title": "Created At",
+            "type": "integer"
+          },
+          "id": {
+            "minLength": 1,
+            "title": "Id",
+            "type": "string"
+          },
+          "note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Note"
+          },
+          "principle_id": {
+            "minLength": 1,
+            "title": "Principle Id",
+            "type": "string"
+          },
+          "thread_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Thread Id"
+          },
+          "worked": {
+            "enum": [
+              0,
+              1
+            ],
+            "title": "Worked",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "principle_id",
+          "worked",
+          "note",
+          "thread_id",
+          "created_at"
+        ],
+        "title": "KeelPrincipleOutcome",
+        "type": "object"
+      },
+      "KeelRecord": {
+        "additionalProperties": false,
+        "properties": {
+          "confirmed": {
+            "enum": [
+              0,
+              1
+            ],
+            "title": "Confirmed",
+            "type": "integer"
+          },
+          "created_at": {
+            "title": "Created At",
+            "type": "integer"
+          },
+          "data": {
+            "title": "Data",
+            "type": "string"
+          },
+          "deleted_at": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Deleted At"
+          },
+          "due_at": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Due At"
+          },
+          "id": {
+            "minLength": 1,
+            "title": "Id",
+            "type": "string"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          },
+          "thread_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Thread Id"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          },
+          "type": {
+            "enum": [
+              "pain",
+              "issue",
+              "principle",
+              "decision",
+              "goal",
+              "self_image",
+              "win"
+            ],
+            "title": "Type",
+            "type": "string"
+          },
+          "updated_at": {
+            "title": "Updated At",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "type",
+          "title",
+          "status",
+          "data",
+          "confirmed",
+          "thread_id",
+          "due_at",
+          "created_at",
+          "updated_at"
+        ],
+        "title": "KeelRecord",
+        "type": "object"
+      },
+      "KeelThread": {
+        "additionalProperties": false,
+        "properties": {
+          "about_record": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "About Record"
+          },
+          "created_at": {
+            "title": "Created At",
+            "type": "integer"
+          },
+          "deleted_at": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Deleted At"
+          },
+          "id": {
+            "minLength": 1,
+            "title": "Id",
+            "type": "string"
+          },
+          "messages": {
+            "title": "Messages",
+            "type": "string"
+          },
+          "mode": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mode"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          },
+          "updated_at": {
+            "title": "Updated At",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "messages",
+          "created_at",
+          "updated_at"
+        ],
+        "title": "KeelThread",
+        "type": "object"
+      },
+      "ManualExerciseInput": {
+        "additionalProperties": false,
+        "properties": {
+          "exercise": {
+            "enum": [
+              "quiet_room",
+              "acted_as",
+              "dry_run",
+              "pause",
+              "forgive",
+              "happiness"
+            ],
+            "title": "Exercise",
+            "type": "string"
+          }
+        },
+        "required": [
+          "exercise"
+        ],
+        "title": "ManualExerciseInput",
+        "type": "object"
+      },
+      "PracticeInput": {
+        "additionalProperties": false,
+        "properties": {
+          "kind": {
+            "enum": [
+              "rehearsal",
+              "evidence"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "note": {
+            "anyOf": [
+              {
+                "maxLength": 8192,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Note"
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "title": "PracticeInput",
+        "type": "object"
+      },
+      "PrincipleOutcomeInput": {
+        "additionalProperties": false,
+        "properties": {
+          "note": {
+            "anyOf": [
+              {
+                "maxLength": 8192,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Note"
+          },
+          "worked": {
+            "title": "Worked",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "worked"
+        ],
+        "title": "PrincipleOutcomeInput",
+        "type": "object"
+      },
+      "RecordHistory": {
+        "properties": {
+          "outcomes": {
+            "items": {
+              "$ref": "#/components/schemas/KeelPrincipleOutcome"
+            },
+            "title": "Outcomes",
+            "type": "array"
+          },
+          "practice": {
+            "items": {
+              "$ref": "#/components/schemas/KeelPractice"
+            },
+            "title": "Practice",
+            "type": "array"
+          }
+        },
+        "required": [
+          "practice",
+          "outcomes"
+        ],
+        "title": "RecordHistory",
+        "type": "object"
+      },
+      "RecordInput": {
+        "additionalProperties": false,
+        "properties": {
+          "data": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/JsonValue"
+            },
+            "title": "Data",
+            "type": "object"
+          },
+          "due_at": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Due At"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          },
+          "title": {
+            "maxLength": 2048,
+            "minLength": 1,
+            "title": "Title",
+            "type": "string"
+          },
+          "type": {
+            "enum": [
+              "pain",
+              "issue",
+              "principle",
+              "decision",
+              "self_image",
+              "win"
+            ],
+            "title": "Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "title",
+          "status"
+        ],
+        "title": "RecordInput",
+        "type": "object"
+      },
+      "RecordUpdate": {
+        "additionalProperties": false,
+        "properties": {
+          "data": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/JsonValue"
+            },
+            "title": "Data",
+            "type": "object"
+          },
+          "due_at": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Due At"
+          },
+          "expected_revision": {
+            "minimum": 1.0,
+            "title": "Expected Revision",
+            "type": "integer"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          },
+          "title": {
+            "maxLength": 2048,
+            "minLength": 1,
+            "title": "Title",
+            "type": "string"
+          },
+          "type": {
+            "enum": [
+              "pain",
+              "issue",
+              "principle",
+              "decision",
+              "self_image",
+              "win"
+            ],
+            "title": "Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "title",
+          "status",
+          "expected_revision"
+        ],
+        "title": "RecordUpdate",
+        "type": "object"
+      },
+      "RecordView": {
+        "properties": {
+          "record": {
+            "$ref": "#/components/schemas/KeelRecord"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "record",
+          "revision"
+        ],
+        "title": "RecordView",
+        "type": "object"
+      },
+      "RestoreLinkedTrashBody": {
+        "additionalProperties": false,
+        "properties": {
+          "recovery_id": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Recovery Id"
+          },
+          "revision": {
+            "minimum": 1.0,
+            "title": "Revision",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "revision"
+        ],
+        "title": "RestoreLinkedTrashBody",
+        "type": "object"
+      },
+      "RestoreTrashBody": {
+        "additionalProperties": false,
+        "properties": {
+          "revision": {
+            "minimum": 1.0,
+            "title": "Revision",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "revision"
+        ],
+        "title": "RestoreTrashBody",
+        "type": "object"
+      },
+      "RhythmRule": {
+        "additionalProperties": false,
+        "properties": {
+          "per": {
+            "enum": [
+              "day",
+              "week",
+              "off"
+            ],
+            "title": "Per",
+            "type": "string"
+          },
+          "times": {
+            "anyOf": [
+              {
+                "maximum": 7.0,
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Times"
+          }
+        },
+        "required": [
+          "per"
+        ],
+        "title": "RhythmRule",
+        "type": "object"
+      },
+      "RhythmSettings": {
+        "additionalProperties": false,
+        "properties": {
+          "rest_days": {
+            "items": {
+              "maximum": 6.0,
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "maxItems": 7,
+            "title": "Rest Days",
+            "type": "array"
+          },
+          "rules": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/RhythmRule"
+            },
+            "propertyNames": {
+              "enum": [
+                "morning",
+                "evening",
+                "reflect",
+                "review",
+                "weekly",
+                "capture",
+                "decide",
+                "principle",
+                "diagnose",
+                "quiet_room",
+                "rehearse",
+                "acted_as",
+                "win",
+                "dry_run",
+                "self_image",
+                "pause",
+                "forgive",
+                "happiness"
+              ]
+            },
+            "title": "Rules",
+            "type": "object"
+          }
+        },
+        "required": [
+          "rules",
+          "rest_days"
+        ],
+        "title": "RhythmSettings",
+        "type": "object"
+      },
+      "RhythmState": {
+        "additionalProperties": false,
+        "properties": {
+          "rest_days": {
+            "items": {
+              "maximum": 6.0,
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "maxItems": 7,
+            "title": "Rest Days",
+            "type": "array"
+          },
+          "rules": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/RhythmRule"
+            },
+            "propertyNames": {
+              "enum": [
+                "morning",
+                "evening",
+                "reflect",
+                "review",
+                "weekly",
+                "capture",
+                "decide",
+                "principle",
+                "diagnose",
+                "quiet_room",
+                "rehearse",
+                "acted_as",
+                "win",
+                "dry_run",
+                "self_image",
+                "pause",
+                "forgive",
+                "happiness"
+              ]
+            },
+            "title": "Rules",
+            "type": "object"
+          },
+          "since": {
+            "additionalProperties": {
+              "format": "date",
+              "type": "string"
+            },
+            "propertyNames": {
+              "enum": [
+                "morning",
+                "evening",
+                "reflect",
+                "review",
+                "weekly",
+                "capture",
+                "decide",
+                "principle",
+                "diagnose",
+                "quiet_room",
+                "rehearse",
+                "acted_as",
+                "win",
+                "dry_run",
+                "self_image",
+                "pause",
+                "forgive",
+                "happiness"
+              ]
+            },
+            "title": "Since",
+            "type": "object"
+          },
+          "started": {
+            "anyOf": [
+              {
+                "format": "date",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Started"
+          }
+        },
+        "required": [
+          "rules",
+          "rest_days"
+        ],
+        "title": "RhythmState",
+        "type": "object"
+      },
+      "SearchJournalBody": {
+        "additionalProperties": false,
+        "properties": {
+          "limit": {
+            "default": 50,
+            "maximum": 100.0,
+            "minimum": 1.0,
+            "title": "Limit",
+            "type": "integer"
+          },
+          "query": {
+            "maxLength": 512,
+            "minLength": 1,
+            "title": "Query",
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "title": "SearchJournalBody",
+        "type": "object"
+      },
+      "SourceEvidence": {
+        "additionalProperties": false,
+        "properties": {
+          "facts": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/EvidenceFact"
+            },
+            "title": "Facts",
+            "type": "array"
+          },
+          "observed_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Observed At"
+          },
+          "source": {
+            "enum": [
+              "goals",
+              "work",
+              "daily_briefing",
+              "end_of_day_report",
+              "calendar"
+            ],
+            "title": "Source",
+            "type": "string"
+          }
+        },
+        "required": [
+          "source"
+        ],
+        "title": "SourceEvidence",
+        "type": "object"
+      },
+      "ThreadSummary": {
+        "properties": {
+          "about_record": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "About Record"
+          },
+          "created_at": {
+            "title": "Created At",
+            "type": "integer"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "mode": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mode"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          },
+          "updated_at": {
+            "title": "Updated At",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "created_at",
+          "updated_at",
+          "mode",
+          "about_record"
+        ],
+        "title": "ThreadSummary",
+        "type": "object"
+      },
+      "TrashItem": {
+        "properties": {
+          "collection": {
+            "enum": [
+              "records",
+              "threads",
+              "goal_import_links"
+            ],
+            "title": "Collection",
+            "type": "string"
+          },
+          "deleted_at": {
+            "title": "Deleted At",
+            "type": "integer"
+          },
+          "document": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/KeelRecord"
+              },
+              {
+                "$ref": "#/components/schemas/KeelThread"
+              }
+            ],
+            "title": "Document"
+          },
+          "revision": {
+            "title": "Revision",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "collection",
+          "document",
+          "deleted_at",
+          "revision"
+        ],
+        "title": "TrashItem",
+        "type": "object"
+      },
+      "TrashRetentionBody": {
+        "additionalProperties": false,
+        "properties": {
+          "days": {
+            "anyOf": [
+              {
+                "maximum": 106751991167.0,
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Days"
+          }
+        },
+        "required": [
+          "days"
+        ],
+        "title": "TrashRetentionBody",
+        "type": "object"
+      },
+      "TrashSnapshot": {
+        "properties": {
+          "confirmation_digest": {
+            "title": "Confirmation Digest",
+            "type": "string"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/TrashItem"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "total": {
+            "title": "Total",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items",
+          "total",
+          "confirmation_digest"
+        ],
+        "title": "TrashSnapshot",
+        "type": "object"
+      },
+      "TurnWorkEvidence": {
+        "additionalProperties": false,
+        "properties": {
+          "purpose": {
+            "enum": [
+              "principle_outcome",
+              "decision_review",
+              "reflection"
+            ],
+            "title": "Purpose",
+            "type": "string"
+          },
+          "sources": {
+            "items": {
+              "$ref": "#/components/schemas/SourceEvidence"
+            },
+            "maxItems": 5,
+            "minItems": 1,
+            "title": "Sources",
+            "type": "array"
+          }
+        },
+        "required": [
+          "purpose",
+          "sources"
+        ],
+        "title": "TurnWorkEvidence",
+        "type": "object"
+      },
+      "ValidationError": {
+        "properties": {
+          "ctx": {
+            "title": "Context",
+            "type": "object"
+          },
+          "input": {
+            "title": "Input"
+          },
+          "loc": {
+            "items": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "integer"
+                }
+              ]
+            },
+            "title": "Location",
+            "type": "array"
+          },
+          "msg": {
+            "title": "Message",
+            "type": "string"
+          },
+          "type": {
+            "title": "Error Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "loc",
+          "msg",
+          "type"
+        ],
+        "title": "ValidationError",
+        "type": "object"
+      }
+    }
+  },
+  "info": {
+    "title": "Seraph AI Assistant",
+    "version": "2026.12.2"
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/api/coach/conversation/proposals/{proposal_id}/confirm": {
+      "post": {
+        "operationId": "confirm_conversation_proposal_api_coach_conversation_proposals__proposal_id__confirm_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "proposal_id",
+            "required": true,
+            "schema": {
+              "maxLength": 128,
+              "minLength": 1,
+              "title": "Proposal Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CoachConfirmation"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecordView"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Confirm Conversation Proposal",
+        "tags": [
+          "coach"
+        ]
+      }
+    },
+    "/api/coach/conversation/status": {
+      "get": {
+        "operationId": "get_conversation_status_api_coach_conversation_status_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CoachConversationStatus"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Conversation Status",
+        "tags": [
+          "coach"
+        ]
+      }
+    },
+    "/api/coach/conversation/turns": {
+      "post": {
+        "operationId": "start_conversation_turn_api_coach_conversation_turns_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CoachTurnInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CoachTurnResult"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Start Conversation Turn",
+        "tags": [
+          "coach"
+        ]
+      }
+    },
+    "/api/coach/evidence": {
+      "get": {
+        "operationId": "get_work_evidence_api_coach_evidence_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/SourceEvidence"
+                  },
+                  "title": "Response Get Work Evidence Api Coach Evidence Get",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Work Evidence",
+        "tags": [
+          "coach"
+        ]
+      }
+    },
+    "/api/coach/evidence/settings": {
+      "get": {
+        "operationId": "get_work_evidence_settings_api_coach_evidence_settings_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EvidencePreferences"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Work Evidence Settings",
+        "tags": [
+          "coach"
+        ]
+      }
+    },
+    "/api/coach/evidence/settings/{source}": {
+      "put": {
+        "operationId": "update_work_evidence_settings_api_coach_evidence_settings__source__put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "source",
+            "required": true,
+            "schema": {
+              "enum": [
+                "goals",
+                "work",
+                "daily_briefing",
+                "end_of_day_report",
+                "calendar"
+              ],
+              "title": "Source",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EvidenceSourceBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EvidencePreferences"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Update Work Evidence Settings",
+        "tags": [
+          "coach"
+        ]
+      }
+    },
+    "/api/coach/journal/activity": {
+      "get": {
+        "operationId": "activity_between_api_coach_journal_activity_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "start",
+            "required": true,
+            "schema": {
+              "format": "date",
+              "title": "Start",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "end",
+            "required": true,
+            "schema": {
+              "format": "date",
+              "title": "End",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/KeelActivity"
+                  },
+                  "title": "Response Activity Between Api Coach Journal Activity Get",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Activity Between",
+        "tags": [
+          "coach"
+        ]
+      },
+      "post": {
+        "operationId": "mark_exercise_done_api_coach_journal_activity_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ManualExerciseInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/KeelActivity"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Mark Exercise Done",
+        "tags": [
+          "coach"
+        ]
+      }
+    },
+    "/api/coach/journal/calibration": {
+      "get": {
+        "operationId": "calibration_api_coach_journal_calibration_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DecisionCalibration"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Calibration",
+        "tags": [
+          "coach"
+        ]
+      }
+    },
+    "/api/coach/journal/checkins/morning/focus": {
+      "get": {
+        "operationId": "morning_focus_api_coach_journal_checkins_morning_focus_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/CoachMorningFocus"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "title": "Response Morning Focus Api Coach Journal Checkins Morning Focus Get"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Morning Focus",
+        "tags": [
+          "coach"
+        ]
+      }
+    },
+    "/api/coach/journal/checkins/preferences": {
+      "get": {
+        "operationId": "get_checkin_preferences_api_coach_journal_checkins_preferences_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CheckinPreferences"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Checkin Preferences",
+        "tags": [
+          "coach"
+        ]
+      },
+      "put": {
+        "operationId": "set_checkin_preferences_api_coach_journal_checkins_preferences_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CheckinPreferences"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CheckinPreferences"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Set Checkin Preferences",
+        "tags": [
+          "coach"
+        ]
+      }
+    },
+    "/api/coach/journal/checkins/{kind}/answer": {
+      "get": {
+        "operationId": "get_checkin_answer_api_coach_journal_checkins__kind__answer_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "kind",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/CheckinKind"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CheckinAnswer"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Checkin Answer",
+        "tags": [
+          "coach"
+        ]
+      },
+      "post": {
+        "operationId": "record_checkin_answer_api_coach_journal_checkins__kind__answer_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "kind",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/CheckinKind"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CheckinAnswer"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Record Checkin Answer",
+        "tags": [
+          "coach"
+        ]
+      }
+    },
+    "/api/coach/journal/records": {
+      "get": {
+        "operationId": "list_records_api_coach_journal_records_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "kind",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "pain",
+                    "issue",
+                    "principle",
+                    "decision",
+                    "self_image",
+                    "win"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Kind"
+            }
+          },
+          {
+            "in": "query",
+            "name": "drafts_only",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Drafts Only",
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 100,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/RecordView"
+                  },
+                  "title": "Response List Records Api Coach Journal Records Get",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Records",
+        "tags": [
+          "coach"
+        ]
+      },
+      "post": {
+        "operationId": "create_record_api_coach_journal_records_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RecordInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecordView"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Create Record",
+        "tags": [
+          "coach"
+        ]
+      }
+    },
+    "/api/coach/journal/records/{item_key}/discard": {
+      "post": {
+        "operationId": "discard_draft_api_coach_journal_records__item_key__discard_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "item_key",
+            "required": true,
+            "schema": {
+              "maxLength": 128,
+              "minLength": 1,
+              "title": "Item Key",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TrashItem"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Discard Draft",
+        "tags": [
+          "coach"
+        ]
+      }
+    },
+    "/api/coach/journal/records/{item_key}/keep": {
+      "post": {
+        "operationId": "keep_draft_api_coach_journal_records__item_key__keep_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "item_key",
+            "required": true,
+            "schema": {
+              "maxLength": 128,
+              "minLength": 1,
+              "title": "Item Key",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RestoreTrashBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/KeelRecord"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Keep Draft",
+        "tags": [
+          "coach"
+        ]
+      }
+    },
+    "/api/coach/journal/records/{record_id}": {
+      "get": {
+        "operationId": "get_record_api_coach_journal_records__record_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "record_id",
+            "required": true,
+            "schema": {
+              "maxLength": 128,
+              "minLength": 1,
+              "title": "Record Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/KeelRecord"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Record",
+        "tags": [
+          "coach"
+        ]
+      },
+      "put": {
+        "operationId": "update_record_api_coach_journal_records__record_id__put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "record_id",
+            "required": true,
+            "schema": {
+              "maxLength": 128,
+              "minLength": 1,
+              "title": "Record Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RecordUpdate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecordView"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Update Record",
+        "tags": [
+          "coach"
+        ]
+      }
+    },
+    "/api/coach/journal/records/{record_id}/history": {
+      "get": {
+        "operationId": "read_record_history_api_coach_journal_records__record_id__history_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "record_id",
+            "required": true,
+            "schema": {
+              "maxLength": 128,
+              "minLength": 1,
+              "title": "Record Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecordHistory"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Read Record History",
+        "tags": [
+          "coach"
+        ]
+      }
+    },
+    "/api/coach/journal/records/{record_id}/outcome": {
+      "post": {
+        "operationId": "add_principle_outcome_api_coach_journal_records__record_id__outcome_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "record_id",
+            "required": true,
+            "schema": {
+              "maxLength": 128,
+              "minLength": 1,
+              "title": "Record Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PrincipleOutcomeInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/KeelPrincipleOutcome"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Add Principle Outcome",
+        "tags": [
+          "coach"
+        ]
+      }
+    },
+    "/api/coach/journal/records/{record_id}/practice": {
+      "post": {
+        "operationId": "add_practice_api_coach_journal_records__record_id__practice_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "record_id",
+            "required": true,
+            "schema": {
+              "maxLength": 128,
+              "minLength": 1,
+              "title": "Record Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PracticeInput"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/KeelPractice"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Add Practice",
+        "tags": [
+          "coach"
+        ]
+      }
+    },
+    "/api/coach/journal/records/{record_id}/version": {
+      "get": {
+        "operationId": "read_record_version_api_coach_journal_records__record_id__version_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "record_id",
+            "required": true,
+            "schema": {
+              "maxLength": 128,
+              "minLength": 1,
+              "title": "Record Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RecordView"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Read Record Version",
+        "tags": [
+          "coach"
+        ]
+      }
+    },
+    "/api/coach/journal/rhythm": {
+      "get": {
+        "operationId": "get_rhythm_api_coach_journal_rhythm_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RhythmState"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Rhythm",
+        "tags": [
+          "coach"
+        ]
+      },
+      "put": {
+        "operationId": "set_rhythm_api_coach_journal_rhythm_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RhythmSettings"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RhythmState"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Set Rhythm",
+        "tags": [
+          "coach"
+        ]
+      }
+    },
+    "/api/coach/journal/search": {
+      "post": {
+        "operationId": "search_journal_api_coach_journal_search_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SearchJournalBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/KeelRecord"
+                  },
+                  "title": "Response Search Journal Api Coach Journal Search Post",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Search Journal",
+        "tags": [
+          "coach"
+        ]
+      }
+    },
+    "/api/coach/journal/threads": {
+      "get": {
+        "operationId": "list_threads_api_coach_journal_threads_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 100,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/ThreadSummary"
+                  },
+                  "title": "Response List Threads Api Coach Journal Threads Get",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Threads",
+        "tags": [
+          "coach"
+        ]
+      }
+    },
+    "/api/coach/journal/threads/{thread_id}": {
+      "get": {
+        "operationId": "read_thread_api_coach_journal_threads__thread_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "thread_id",
+            "required": true,
+            "schema": {
+              "maxLength": 128,
+              "minLength": 1,
+              "title": "Thread Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CoachThreadRead"
+                }
+              }
+            },
+            "description": "Successful Response",
+            "headers": {
+              "X-Coach-Thread-Revision": {
+                "description": "The thread revision the next conversation turn must expect.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Read Thread",
+        "tags": [
+          "coach"
+        ]
+      }
+    },
+    "/api/coach/journal/trash": {
+      "get": {
+        "operationId": "list_trash_api_coach_journal_trash_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TrashSnapshot"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "List Trash",
+        "tags": [
+          "coach"
+        ]
+      }
+    },
+    "/api/coach/journal/trash/empty": {
+      "post": {
+        "operationId": "empty_trash_api_coach_journal_trash_empty_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EmptyTrashBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": {
+                    "type": "integer"
+                  },
+                  "title": "Response Empty Trash Api Coach Journal Trash Empty Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Empty Trash",
+        "tags": [
+          "coach"
+        ]
+      }
+    },
+    "/api/coach/journal/trash/retention": {
+      "get": {
+        "operationId": "get_trash_retention_api_coach_journal_trash_retention_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TrashRetentionBody"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Trash Retention",
+        "tags": [
+          "coach"
+        ]
+      },
+      "put": {
+        "operationId": "set_trash_retention_api_coach_journal_trash_retention_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TrashRetentionBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TrashRetentionBody"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Set Trash Retention",
+        "tags": [
+          "coach"
+        ]
+      }
+    },
+    "/api/coach/journal/trash/{collection}/{item_key}/delete": {
+      "post": {
+        "operationId": "delete_trash_api_coach_journal_trash__collection___item_key__delete_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "collection",
+            "required": true,
+            "schema": {
+              "enum": [
+                "records",
+                "threads",
+                "goal_import_links"
+              ],
+              "title": "Collection",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "item_key",
+            "required": true,
+            "schema": {
+              "maxLength": 128,
+              "minLength": 1,
+              "title": "Item Key",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeleteTrashBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": {
+                    "type": "boolean"
+                  },
+                  "title": "Response Delete Trash Api Coach Journal Trash  Collection   Item Key  Delete Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Delete Trash",
+        "tags": [
+          "coach"
+        ]
+      }
+    },
+    "/api/coach/journal/trash/{collection}/{item_key}/restore": {
+      "post": {
+        "operationId": "restore_trash_api_coach_journal_trash__collection___item_key__restore_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "collection",
+            "required": true,
+            "schema": {
+              "enum": [
+                "records",
+                "threads",
+                "goal_import_links"
+              ],
+              "title": "Collection",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "item_key",
+            "required": true,
+            "schema": {
+              "maxLength": 128,
+              "minLength": 1,
+              "title": "Item Key",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RestoreLinkedTrashBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/KeelRecord"
+                    },
+                    {
+                      "$ref": "#/components/schemas/KeelThread"
+                    }
+                  ],
+                  "title": "Response Restore Trash Api Coach Journal Trash  Collection   Item Key  Restore Post"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Restore Trash",
+        "tags": [
+          "coach"
+        ]
+      }
+    },
+    "/api/coach/journal/{collection}/{item_key}/trash": {
+      "post": {
+        "operationId": "move_to_trash_api_coach_journal__collection___item_key__trash_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "collection",
+            "required": true,
+            "schema": {
+              "enum": [
+                "records",
+                "threads",
+                "goal_import_links"
+              ],
+              "title": "Collection",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "item_key",
+            "required": true,
+            "schema": {
+              "maxLength": 128,
+              "minLength": 1,
+              "title": "Item Key",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TrashItem"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Move To Trash",
+        "tags": [
+          "coach"
+        ]
+      }
+    }
+  }
+}

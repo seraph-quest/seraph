@@ -12,7 +12,7 @@ from src.model_fabric.configuration import (
 )
 from src.model_fabric.effective_policy import current_near_text_policy, current_inference_policy
 from src.vault.repository import vault_repository
-from tests.test_openrouter_setup_api import model_fabric_workspace, keyless_openrouter, _v2_setup_payload
+from tests.model_fabric_support import model_fabric_workspace, keyless_openrouter, _v2_setup_payload
 
 
 def near_payload(**changes):
@@ -26,6 +26,39 @@ def near_payload(**changes):
 async def save(client, revision, **changes):
     return await client.put("/api/settings/model-fabric", json={"expected_policy_revision": revision,
         "near_text": near_payload(**changes)})
+
+
+async def _stored_openrouter_state(*, api_key=None):
+    """The historical OpenRouter state a pre-retirement install carried (#1484).
+
+    The settings API refuses new OpenRouter contact, so the stored state is
+    written directly, as the file of an older install is; the vault credential
+    is stored as the historical save did so retained-credential reads work.
+    """
+    from src.model_fabric.configuration import (EgressClass, ModelFabricConfiguration,
+        OpenRouterRoute, OpenRouterSetup)
+    from tests.test_model_fabric_openrouter_policy import _profile
+
+    def route(slot):
+        return OpenRouterRoute(model_id=f"fixture/{slot}", enabled=True,
+            capabilities={"text": ("text",), "vision": ("text", "vision", "structured_output"),
+                "embedding": ("embedding",)}[slot], allowed_upstreams=("fixture",),
+            temperature=0.4, max_output_tokens=2048, timeout_seconds=45,
+            zero_data_retention=slot != "text", request_cost_bound_microusd=100)
+
+    configuration = ModelFabricConfiguration(status="ready",
+        openrouter_setup=OpenRouterSetup(schema_version="seraph.openrouter.setup.v2",
+            routes={slot: route(slot) for slot in ("text", "vision", "embedding")},
+            purpose_consents={"vision": 1, "embedding": 1},
+            data_collection="deny", data_retention_policy="deny",
+            egress_class=EgressClass.CLOUD_ALLOWED_FULL, cloud_egress_acknowledged=True,
+            spend_ceiling_microusd=25_000, max_queued=8, max_inflight=1,
+            max_outstanding_per_owner=4, max_retries=1, credential_fingerprint="0123456789ab"),
+        profiles=(_profile(enabled=True),))
+    write_model_fabric_configuration(configuration)
+    if api_key is not None:
+        await vault_repository.store("openrouter_api_key", api_key)
+    return read_model_fabric_configuration()
 
 
 @pytest.mark.asyncio
@@ -93,31 +126,36 @@ async def test_separate_vault_key_and_capture_revision(client, model_fabric_work
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("async_db", ["file"], indirect=True)
-@pytest.mark.openrouter_legacy  # ADR-035: pins historical OpenRouter+NEAR coexistence
 async def test_near_regrant_does_not_resurrect_revoked_or_consent(client, model_fabric_workspace, keyless_openrouter):
-    assert (await client.put("/api/settings/model-fabric", json={"expected_policy_revision": 1,
-        "openrouter_setup": _v2_setup_payload(api_key="sk-or-kept")})).status_code == 200
-    assert (await save(client, 3, api_key="sk-near-kept")).status_code == 200
+    # #1484: the historical OpenRouter state is written directly (the settings
+    # API refuses new OpenRouter contact); the near regrant flow runs as before.
+    await _stored_openrouter_state(api_key="sk-or-kept")
+    assert (await save(client, 1, api_key="sk-near-kept")).status_code == 200
     original = read_model_fabric_configuration()
-    write_model_fabric_configuration(replace(original, egress_revision=6, egress_revoked=True), expected_revision=5)
-    response = await save(client, 6)
+    write_model_fabric_configuration(replace(original, egress_revision=4, egress_revoked=True), expected_revision=3)
+    response = await save(client, 4)
     assert response.status_code == 200, response.text
     active = read_model_fabric_configuration()
-    assert active.egress_revision == 8 and not active.egress_revoked
+    assert active.egress_revision == 6 and not active.egress_revoked
     assert active.openrouter_setup.routes == original.openrouter_setup.routes
     assert active.profiles == original.profiles
     assert active.openrouter_setup.cloud_egress_acknowledged is False
     assert active.openrouter_setup.purpose_consents == {}
-    assert response.json()["openrouter_setup"]["status"] == "blocked"
+    # #1484: the retained setup stays projected as retired, never reactivated.
+    assert response.json()["openrouter_setup"]["status"] == "retired"
     assert response.json()["near_text"]["consent_current"] is True
     assert effective_workload_policy("chat_agent").allowed_profile_ids == ()
     with pytest.raises(PermissionError):
         current_inference_policy()
     assert await vault_repository.get("openrouter_api_key") == "sk-or-kept"
     assert await vault_repository.get("near_text_api_key") == "sk-near-kept"
-    write_model_fabric_configuration(replace(active, egress_revision=9, egress_revoked=True), expected_revision=8)
-    response = await client.put("/api/settings/model-fabric", json={"expected_policy_revision": 9,
+    write_model_fabric_configuration(replace(active, egress_revision=7, egress_revoked=True), expected_revision=6)
+    # #1484: a further revocation stales the near consent; the refused
+    # OpenRouter save changes nothing and the read reports it blocked.
+    refused = await client.put("/api/settings/model-fabric", json={"expected_policy_revision": 7,
         "openrouter_setup": _v2_setup_payload()})
+    assert refused.status_code == 409 and refused.json()["detail"]["code"] == "openrouter_retired"
+    response = await client.get("/api/settings/model-fabric")
     assert response.status_code == 200, response.text
     assert response.json()["near_text"]["enabled"] is True
     assert response.json()["near_text"]["consent_current"] is False
@@ -142,11 +180,11 @@ async def test_disabled_save_keeps_global_revoke_and_vault(client, model_fabric_
 @pytest.mark.asyncio
 @pytest.mark.parametrize("async_db", ["file"], indirect=True)
 @pytest.mark.parametrize("tamper", ("tampered_legacy_amount", "malformed_near"))
-@pytest.mark.openrouter_legacy  # ADR-035: pins historical OpenRouter+NEAR coexistence
 async def test_persisted_mismatch_and_malformed_near_degrade_without_widening_or(client, model_fabric_workspace, keyless_openrouter, tamper):
-    assert (await client.put("/api/settings/model-fabric", json={"expected_policy_revision": 1,
-        "openrouter_setup": _v2_setup_payload()})).status_code == 200
-    assert (await save(client, 3)).status_code == 200
+    # #1484: the historical OpenRouter state is written directly; the tamper
+    # targets (legacy amount, malformed near) are the stored-file pins.
+    await _stored_openrouter_state()
+    assert (await save(client, 1)).status_code == 200
     path = model_fabric_workspace / "model-fabric-settings.json"
     payload = json.loads(path.read_text())
     if tamper == "tampered_legacy_amount":
@@ -191,24 +229,33 @@ async def test_near_stale_cas_and_missing_ack_do_not_store_key(client, model_fab
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("async_db", ["file"], indirect=True)
-@pytest.mark.openrouter_legacy  # ADR-035: pins historical OpenRouter+NEAR coexistence
 async def test_near_preserves_or_slots(client, model_fabric_workspace, keyless_openrouter):
-    response = await client.put("/api/settings/model-fabric", json={"expected_policy_revision": 1,
-        "openrouter_setup": _v2_setup_payload(api_key="sk-or-original")})
-    assert response.status_code == 200, response.text
+    # #1484: the historical OpenRouter state is written directly (with its
+    # vault credential); a near save retains it, and the refused OpenRouter
+    # save changes nothing.
+    await _stored_openrouter_state(api_key="sk-or-original")
     original = read_model_fabric_configuration()
-    assert (await save(client, 3, api_key="sk-near-own")).status_code == 200
+    assert (await save(client, 1, api_key="sk-near-own")).status_code == 200
     combined = read_model_fabric_configuration()
-    assert combined.profiles == original.profiles
-    assert combined.openrouter_setup.routes == original.openrouter_setup.routes
-    assert combined.openrouter_setup.purpose_consents == {"vision": 5, "embedding": 5}
+    # #1484: the near save retains the stored OpenRouter state readably, but
+    # the route-scoped revoke retires it: routes disabled, consents dropped,
+    # cloud acknowledgement withdrawn, profiles disabled. Model ids, credential
+    # metadata and bounds stay readable for reconciliation.
+    assert combined.openrouter_setup.routes["text"].model_id == original.openrouter_setup.routes["text"].model_id
+    assert combined.openrouter_setup.credential_fingerprint == original.openrouter_setup.credential_fingerprint
+    assert all(route.enabled is False for route in combined.openrouter_setup.routes.values() if route is not None)
+    assert combined.openrouter_setup.purpose_consents == {}
+    assert combined.openrouter_setup.cloud_egress_acknowledged is False
+    assert combined.profiles == tuple(replace(profile, enabled=False) for profile in original.profiles)
     assert await vault_repository.get("openrouter_api_key") == "sk-or-original"
-    changed = await client.put("/api/settings/model-fabric", json={"expected_policy_revision": 5,
+    changed = await client.put("/api/settings/model-fabric", json={"expected_policy_revision": 3,
         "openrouter_setup": _v2_setup_payload(spend_ceiling_microusd=30000,
             vision_egress_acknowledged=False, embedding_egress_acknowledged=False)})
-    assert changed.status_code == 200, changed.text
-    assert "spend_ceiling_microusd" not in changed.json()["near_text"]
-    assert changed.json()["near_text"]["consent_current"] is True
+    assert changed.status_code == 409 and changed.json()["detail"]["code"] == "openrouter_retired"
+    after = await client.get("/api/settings/model-fabric")
+    assert after.status_code == 200, after.text
+    assert "spend_ceiling_microusd" not in after.json()["near_text"]
+    assert after.json()["near_text"]["consent_current"] is True
 
 
 @pytest.mark.asyncio

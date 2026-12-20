@@ -29,17 +29,6 @@ from src.integrations.google_calendar import (
     event_revision,
     persist_calendar_event_binding,
 )
-from src.model_fabric.configuration import (
-    ModelFabricConfiguration,
-    OpenRouterSetup,
-    openrouter_profile_for_setup,
-    write_model_fabric_configuration,
-)
-from src.model_fabric.contracts import EndpointClass
-from src.model_fabric.proofs import build_model_route_proof
-from src.model_fabric.receipts import RouteReceipt
-from src.model_fabric.repository import model_fabric_repository
-from src.security.trust_contract import EgressClass
 from src.vault import encrypt
 from src.work_board.contracts import (
     WorkBoardInputArtifactCreate,
@@ -55,8 +44,6 @@ from tests.support.brokers import use_inference_broker
 from tests.support.clock import fake_clock, timers_pending  # noqa: F401
 from tests.support.sync import Signal, settle, within
 
-# ADR-035: pins calendar vertical negatives whose model step runs over the intercepted historical OpenRouter route
-pytestmark = pytest.mark.openrouter_legacy
 
 
 def _provider_event() -> dict[str, object]:
@@ -77,7 +64,6 @@ async def _seed_vertical(async_db, monkeypatch, tmp_path: Path, *, mode: str) ->
     monkeypatch.setattr(settings, "operator_auth_allow_unauthenticated_tests", False)
     monkeypatch.setattr(settings, "operator_auth_secret", "calendar-negative-auth-secret")
     monkeypatch.setattr(settings, "operator_auth_secret_hash", "")
-    monkeypatch.setattr(settings, "openrouter_provider_only", True)
 
     from src.auth.service import create_session
 
@@ -86,72 +72,13 @@ async def _seed_vertical(async_db, monkeypatch, tmp_path: Path, *, mode: str) ->
         principal_id=operator.principal.principal_id,
         session_id=operator.session_id,
     )
-    setup = OpenRouterSetup(
-        model_ids=("openrouter/z-ai/glm-5.3-flash",),
-        capabilities=("text", "structured_output"),
-        allowed_upstreams=("z-ai",),
-        egress_class=EgressClass.CLOUD_ALLOWED_FULL,
-        cloud_egress_acknowledged=True,
-        spend_ceiling_microusd=25_000,
-        credential_ref="env:OPENROUTER_API_KEY",
-    )
-    write_model_fabric_configuration(
-        ModelFabricConfiguration(
-            profiles=(openrouter_profile_for_setup(setup),),
-            openrouter_setup=setup,
-            status="ready",
-        )
-    )
-    await DurableJobRepository().ensure_inference_ledger()
     from src.model_fabric.remote_inference_admission import RemoteInferenceAdmissionBroker
+    from tests.near_tee_support import prepare_scripted_near_text_route
     broker = RemoteInferenceAdmissionBroker(durable_accounting=True)
     use_inference_broker(monkeypatch, broker)
-    from src.llm_runtime import _provider_profile
-
-    proof_profile = _provider_profile("openrouter")
-    assert proof_profile is not None
-    checked_at = datetime.now(timezone.utc).timestamp() - 1.0
-    probe_started = datetime.now(timezone.utc) - timedelta(seconds=1)
-    probe_receipt = RouteReceipt(
-        receipt_id=f"calendar-negative-{mode}-probe-route",
-        request_id=f"calendar-negative-{mode}-probe-request",
-        route_decision_id=f"calendar-negative-{mode}-probe-decision",
-        runtime_path="strategist_agent",
-        workload="background",
-        outcome="succeeded",
-        egress_class=setup.egress_class.value,
-        started_at=probe_started,
-        finished_at=probe_started + timedelta(milliseconds=100),
-        latency_ms=100,
-        actual_profile_id=proof_profile.id,
-        actual_model=proof_profile.model,
-        actual_adapter=proof_profile.transport_adapter,
-        destination_class="remote",
-        trust_decision_id=f"calendar-negative-{mode}-probe-trust",
-    )
-    probe_persisted = await model_fabric_repository.persist_route_receipt(probe_receipt)
-    assert probe_persisted.persisted is True
-    for capability, proven_value in (
-        ("text", "present"),
-        ("structured_output", "json"),
-        ("health", "healthy"),
-        ("latency_ms", 100),
-    ):
-        proof = build_model_route_proof(
-            profile=proof_profile,
-            endpoint_class=EndpointClass.REMOTE,
-            adapter=proof_profile.transport_adapter,
-            capability=capability,
-            canary_version=f"calendar-negative-{mode}-v1",
-            outcome="passed",
-            checked_at=checked_at,
-            expires_at=checked_at + 3600,
-            probe_receipt_id=probe_receipt.receipt_id,
-            probe_receipt_hash=probe_receipt.receipt_hash,
-            proven_value=proven_value,
-        )
-        persisted = await model_fabric_repository.persist_capability_proof(proof)
-        assert persisted.persisted is True
+    # The live NEAR TEE text slot (OpenRouter is retired, #1484) with the real
+    # catalog receipt and capability proofs; only the NEAR gateway is scripted.
+    near = await prepare_scripted_near_text_route(monkeypatch, jobs=DurableJobRepository())
 
     event = _provider_event()
     selected = {
@@ -330,7 +257,14 @@ async def _seed_vertical(async_db, monkeypatch, tmp_path: Path, *, mode: str) ->
         "preparation_steps": ["Read the current design notes"],
     }
 
-    async def vault_get(key: str) -> str:
+    from src.integrations.google_calendar import vault_repository
+    vault_read = vault_repository.get
+
+    async def vault_get(key: str, *args, **kwargs) -> str:
+        # The shared vault object also serves the NEAR key; only the Calendar
+        # OAuth secret is a fixture.
+        if key == "near_api_key":
+            return await vault_read(key, *args, **kwargs)
         assert key == f"vault:calendar-negative-{mode}"
         return json.dumps({"client_id": "calendar-client", "refresh_token": "calendar-refresh"})
 
@@ -360,7 +294,8 @@ async def _seed_vertical(async_db, monkeypatch, tmp_path: Path, *, mode: str) ->
 
     monkeypatch.setattr("src.integrations.google_calendar.vault_repository.get", vault_get)
     monkeypatch.setattr("src.integrations.google_calendar.request_pinned_https", provider_request)
-    monkeypatch.setattr("src.llm_runtime._governed_openai_chat_completion", governed_transport)
+    from tests.near_tee_support import route_governed_transport
+    route_governed_transport(near, governed_transport)
 
     if mode == "revoke":
         async def revoke_after_model_starts() -> None:
@@ -529,7 +464,9 @@ async def test_calendar_real_vertical_model_timeout_keeps_root_liability_without
         # only then does the dispatcher's 1 s model wait expire (#1247).
         await ctx.model_reached.wait(task=admission)
         assert ctx.model_reached.is_set(), await admission
-        assert await timers_pending(fake_clock, what="the dispatcher parks on its model wait") == [1.0]
+        # The dispatcher's 1 s model wait, and the parked NEAR request's own
+        # 30 s slot timeout (the NEAR TEE route since #1484), which must not fire first.
+        assert sorted(await timers_pending(fake_clock, what="the dispatcher parks on its model wait")) == [1.0, 30.0]
         fake_clock.advance(1)
         result = await within(admission, what="the timed-out admission returns")
         # The model is still parked, so the dispatcher must own its late

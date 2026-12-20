@@ -1,6 +1,7 @@
 import asyncio
 import logging
 from dataclasses import dataclass, replace
+from typing import Protocol
 
 from fastapi import WebSocket
 
@@ -8,6 +9,12 @@ from src.conversation.identity import ConversationIdentityError, validate_attach
 from src.models.schemas import WSResponse
 
 logger = logging.getLogger(__name__)
+
+
+class TextWebSocket(Protocol):
+    """Minimal WebSocket transport contract accepted by ConnectionManager."""
+
+    async def send_text(self, data: str, /) -> None: ...
 
 
 @dataclass(frozen=True)
@@ -24,15 +31,16 @@ class _ConnectionBinding:
     owner_principal_id: str | None = None
     operator_session_id: str | None = None
     conversation_id: str | None = None
+    allowed_types: frozenset[str] | None = None
 
 
 class ConnectionManager:
     """Registry of active WebSocket connections for broadcasting proactive messages."""
 
     def __init__(self) -> None:
-        self._connections: set[WebSocket] = set()
+        self._connections: set[TextWebSocket] = set()
         self.connects = 0  # connections made so far, so a reconnect is recognisable
-        self._bindings: dict[WebSocket, _ConnectionBinding] = {}
+        self._bindings: dict[TextWebSocket, _ConnectionBinding] = {}
         self._work_board_connections: set[WebSocket] = set()
         self._work_board_bindings: dict[WebSocket, _ConnectionBinding] = {}
         self._work_board_queues: dict[WebSocket, asyncio.Queue[dict]] = {}
@@ -43,11 +51,12 @@ class ConnectionManager:
 
     def connect(
         self,
-        ws: WebSocket,
+        ws: TextWebSocket,
         *,
         owner_principal_id: str | None = None,
         operator_session_id: str | None = None,
         conversation_id: str | None = None,
+        allowed_types: frozenset[str] | None = None,
     ) -> None:
         self._connections.add(ws)
         self.connects += 1
@@ -55,15 +64,16 @@ class ConnectionManager:
             owner_principal_id=str(owner_principal_id or "").strip() or None,
             operator_session_id=str(operator_session_id or "").strip() or None,
             conversation_id=str(conversation_id or "").strip() or None,
+            allowed_types=allowed_types,
         )
         logger.debug("WS registered (%d active)", self.active_count)
 
-    def disconnect(self, ws: WebSocket) -> None:
+    def disconnect(self, ws: TextWebSocket) -> None:
         self._connections.discard(ws)
         self._bindings.pop(ws, None)
         logger.debug("WS unregistered (%d active)", self.active_count)
 
-    def bind_conversation(self, ws: WebSocket, conversation_id: str | None) -> None:
+    def bind_conversation(self, ws: TextWebSocket, conversation_id: str | None) -> None:
         """Update the canonical conversation currently selected by a client."""
         if ws not in self._connections:
             return
@@ -75,7 +85,7 @@ class ConnectionManager:
 
     def bind_operator(
         self,
-        ws: WebSocket,
+        ws: TextWebSocket,
         *,
         owner_principal_id: str | None,
         operator_session_id: str | None,
@@ -182,16 +192,22 @@ class ConnectionManager:
                     failed_connections=0,
                 )
         payload = message.model_dump_json()
-        dead: list[WebSocket] = []
+        dead: list[TextWebSocket] = []
         message_owner = str(message.owner_principal_id or "").strip() or None
         message_operator = str(message.operator_session_id or "").strip() or None
         message_conversation = str(
             message.conversation_id or message.session_id or ""
         ).strip() or None
         bound_message = bool(message_owner or message_operator or message_conversation)
-        eligible: list[WebSocket] = []
+        eligible: list[TextWebSocket] = []
         for ws in self._connections:
             binding = self._bindings.get(ws)
+            if (
+                binding is not None
+                and binding.allowed_types is not None
+                and message.type not in binding.allowed_types
+            ):
+                continue
             if not bound_message:
                 eligible.append(ws)
                 continue

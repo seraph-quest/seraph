@@ -53,8 +53,24 @@ def require_operation_seam(operation: str) -> None:
 
 
 def _operation_seam(operation: str):
+    """The seam module declaring ``operation``, or None; fail closed on wiring drift (#1587).
+
+    The declaring seam is derived from the seams' own ``ADAPTER_OPERATIONS``
+    declarations over the reviewed bound-adapter seam modules. An operation listed
+    in ``OPERATIONS`` that zero seams declare, or that two declare, is a wiring
+    defect and is refused with a typed block — it never runs without a capability-
+    seam gate. An operation outside ``OPERATIONS`` has no seam here and yields
+    None; its own validation refused it earlier. The invariant that every
+    ``OPERATIONS`` key resolves to exactly one declaring seam is pinned by
+    ``tests/test_bound_adapter_seam_1587.py``.
+    """
     from . import calendar_seam, mail_seam
-    return next((module for module in (mail_seam, calendar_seam) if operation in module.ADAPTER_OPERATIONS), None)
+    declaring = tuple(module for module in (mail_seam, calendar_seam) if operation in module.ADAPTER_OPERATIONS)
+    if len(declaring) > 1:
+        raise NativeServiceBlocked("native_adapter_seam_ambiguous")
+    if not declaring and operation in OPERATIONS:
+        raise NativeServiceBlocked("native_adapter_seam_unregistered")
+    return declaring[0] if declaring else None
 
 
 def operation_admission_check(operation: str):
@@ -118,9 +134,15 @@ def validate_arguments(operation: str, arguments) -> dict:
                 or not _positive(arguments["expected_consent_revision"])
                 or type(arguments["max_events"]) is not int or not 1 <= arguments["max_events"] <= 50):
             raise NativeServiceBlocked("native_adapter_arguments_invalid")
-    elif (set(arguments) != {"reply_send_job_id", "expected_reply_send_revision"}
-          or not _text(arguments["reply_send_job_id"]) or not _positive(arguments["expected_reply_send_revision"])):
-        raise NativeServiceBlocked("native_adapter_arguments_invalid")
+    elif operation == SEND_OPERATION:
+        if (set(arguments) != {"reply_send_job_id", "expected_reply_send_revision"}
+                or not _text(arguments["reply_send_job_id"]) or not _positive(arguments["expected_reply_send_revision"])):
+            raise NativeServiceBlocked("native_adapter_arguments_invalid")
+    else:
+        # #1587: a future operation added to ``OPERATIONS`` carries its own branch
+        # above; without one it fails loudly here instead of being silently
+        # validated as a send.
+        raise NativeServiceBlocked("native_adapter_operation_unknown")
     return dict(arguments)
 
 
@@ -305,10 +327,11 @@ async def execute(dispatcher, scope, run, candidate) -> tuple[dict, dict]:
     owner = owner_of(run)
     try:
         if operation == "gmail.read_message":
-            from src.api.mail import read_bound_message
-            payload = await read_bound_message(owner, arguments["message_binding_id"],
-                                               _message_read(arguments, request_uuid="cordis:" + run.run_identity),
-                                               outer_check=outer_check, seam_admitted=True)
+            from src.connectors.gmail_provider import gmail_mail_provider
+            payload = await gmail_mail_provider.read_message(
+                owner, arguments["message_binding_id"],
+                _message_read(arguments, request_uuid="cordis:" + run.run_identity),
+                outer_check=outer_check, seam_admitted=True)
             text = await _redacted_value({"subject": payload["subject"], "plain_text": payload["plain_text"]})
             item = _provenance("mail:" + payload["message_key"], text, {
                 "message_key": payload["message_key"], "thread_key": payload["thread_key"],
@@ -319,12 +342,13 @@ async def execute(dispatcher, scope, run, candidate) -> tuple[dict, dict]:
             result = {"operation": operation, "items": [item], "truncated": bool(payload["truncated"]),
                       "consent_id": arguments["mail_consent_id"], "inner_job_id": payload["control_job_id"]}
         else:
-            from src.api.calendar import read_consented_events
-            payload = await read_consented_events(owner, connection_id=arguments["connection_ref"],
-                                                  consent_id=arguments["calendar_consent_id"],
-                                                  max_events=arguments["max_events"], publish_selection=False,
-                                                  outer_check=outer_check,
-                                                  expected_consent_revision=arguments["expected_consent_revision"])
+            from src.connectors.calendar_provider import calendar_provider
+            payload = await calendar_provider.read_events(
+                owner, connection_id=arguments["connection_ref"],
+                consent_id=arguments["calendar_consent_id"],
+                max_events=arguments["max_events"],
+                outer_check=outer_check,
+                expected_consent_revision=arguments["expected_consent_revision"])
             events, capped = cap_events(await _redacted_value(payload["events"]))
             items = [_provenance("calendar:" + event["event_key"], event, {
                 **event, "prompt_injection": _injection(" ".join(str(event.get(name) or "") for name in _TEXT_FIELDS))})
@@ -348,6 +372,7 @@ async def execute(dispatcher, scope, run, candidate) -> tuple[dict, dict]:
 
 
 async def _send(run, arguments, outer_check) -> tuple[dict, dict]:
+    from src.connectors.gmail_provider import gmail_mail_provider
     from src.integrations import mail_reply_runtime as runtime
     from src.integrations.mail_reply_send import state
     operator = await operator_of(run)
@@ -355,8 +380,8 @@ async def _send(run, arguments, outer_check) -> tuple[dict, dict]:
     report: dict = {}
     await outer_check()
     try:
-        await runtime.run_owned(operator, ident, lambda: runtime.execute(operator, ident, report=report,
-                                                                         seam_admitted=True))
+        await runtime.run_owned(operator, ident, lambda: gmail_mail_provider.send_reviewed_reply(
+            operator, ident, report=report, seam_admitted=True))
     except asyncio.CancelledError as exc:
         # The owner's own cancel (not ours) after the send-once intent is in doubt too.
         task = asyncio.current_task()

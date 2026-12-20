@@ -50,7 +50,9 @@ def test_process_tools_launch_agent_commands_only_through_the_sandbox():
     # branch, which only the GitHub CLI reader reaches (#1335; the seam test
     # pins run_owned_argv's callers to run_command and that reader).
     popen = _calls(tree, "subprocess.Popen")
-    assert set(popen) == {"_fork_into_network", "run_owned_argv"}
+    # macOS (#1129) forks the Seatbelt leader in ``_fork_seatbelt``, the same launcher job.
+    # Offline bwrap (--unshare-net) launches fork in ``_fork_offline``, also only from ``_spawn_sandboxed``.
+    assert set(popen) == {"_fork_into_network", "_fork_offline", "_fork_seatbelt", "run_owned_argv"}
     assert len(popen["run_owned_argv"]) == 1
     run_owned = next(node for node in ast.walk(tree)
                      if isinstance(node, ast.FunctionDef) and node.name == "run_owned_argv")
@@ -66,13 +68,19 @@ def test_process_tools_launch_agent_commands_only_through_the_sandbox():
             assert keywords.get("start_new_session") == "True"
             assert keywords.get("pass_fds") in {"sandbox.pass_fds", "sandbox.launch.pass_fds"}
             assert keywords.get("network") in {"sandbox.network", "sandbox.launch.network"}
+            assert keywords.get("network_mode") in {None, "getattr(sandbox, 'network_mode', 'joined')"}
     # The fork itself runs only as the launcher job of ``_spawn_sandboxed``, with the
     # bootstrap's --join-netns argv and the network's held fds: there is no host-network launch.
     assert set(_calls(tree, "_fork_into_network")) == {"_spawn_sandboxed"}
+    assert set(_calls(tree, "_fork_offline")) == {"_spawn_sandboxed"}
+    assert set(_calls(tree, "_fork_seatbelt")) == {"_spawn_sandboxed"}
     fork = popen["_fork_into_network"][0]
     assert ast.unparse(fork.args[0]) == "joined"
     assert {keyword.arg: ast.unparse(keyword.value) for keyword in fork.keywords}["pass_fds"] == (
         "[*pass_fds, *network.join_fds()]")
+    fork_offline = popen["_fork_offline"][0]
+    assert ast.unparse(fork_offline.args[0]) == "argv"
+    assert {keyword.arg: ast.unparse(keyword.value) for keyword in fork_offline.keywords}["pass_fds"] == "pass_fds"
     assert ast.unparse(spawned["ProcessRuntimeManager.start_process"][0].args[0]) == "sandbox.launch.argv"
     # run_command hands run_owned_argv the prepared sandbox, never a bare argv.
     owned = _calls(tree, "run_owned_argv")
@@ -140,9 +148,19 @@ _REVIEWED_SANDBOX_SPAWNS = {
     # Agent commands: always the OS sandbox (#1103).
     "src.tools.process_tools:_fork_into_network": "the one agent-command fork, on the launcher thread, "
                                                   "joined to its agent network (#1130)",
+    "src.tools.process_tools:_fork_offline": "offline bwrap (--unshare-net) agent-command fork, "
+                                             "called only from _spawn_sandboxed (#1130/#1694)",
     "src.tools.process_tools:run_owned_argv": "sandboxed for run_command; unsandboxed only for the "
                                               "reviewed GitHub CLI reader (#1335), pinned in test_sandbox_seam_1329",
+    "src.tools.execute_code_rpc:ExecuteCodeRpcBroker.execute": "OS-sandboxed (sandbox-exec/bwrap) execute_code v2 "
+                                                               "child with empty env and Unix RPC socket (#1684); "
+                                                               "relies on caller-enforced require_sandbox() via "
+                                                               "shell_tool.py:102 (_require_sandbox_unless_admitted)",
     "src.tools.process_limit_bootstrap:main": "the bootstrap's exec of bwrap inside an agent-command launch",
+    "src.tools.process_tools:_fork_seatbelt": "the macOS agent-command fork (#1129), on the launcher thread: "
+                                              "bootstrap -> Seatbelt supervisor -> sandbox-exec",
+    "src.execution.seatbelt_supervisor:main": "starts sandbox-exec with the launch's profile (#1129)",
+    "src.execution.process_seatbelt:_probe_launch": "the fixed macOS probe program in a synthetic view (#1129)",
     # Sandbox self-tests: fixed programs, no agent input.
     "src.execution.process_isolation:bwrap_flags": "bwrap --help, fixed argv",
     "src.execution.process_isolation:_run_probe_launch": "the fixed probe program in a synthetic view",

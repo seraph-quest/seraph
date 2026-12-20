@@ -211,6 +211,7 @@ class RouteReceiptSession:
             finished_at=last.finished_at,
             latency_ms=max(int((last.finished_at - first.started_at).total_seconds() * 1000), 0),
             attempts=tuple(item.receipt for item in self._completed),
+            content_origins=context_content_origins(self._context),
         )
         result = await self._repository.persist_route_receipt(receipt)
         publish_receipt_persistence(
@@ -307,6 +308,9 @@ def _default_cost(endpoint_class: EndpointClass | None) -> CostEstimate:
 def _candidate_cost(candidate: ModelRouteCandidate | None) -> CostEstimate:
     if candidate is None:
         return CostEstimate()
+    if candidate.profile.provider_kind == "own_server":
+        from .receipts import own_server_zero_cost
+        return own_server_zero_cost()
     if candidate.endpoint_class in {EndpointClass.LOCAL, EndpointClass.TRUSTED_LAN}:
         return CostEstimate(kind="local_resource")
     profile = candidate.profile
@@ -336,6 +340,16 @@ def _aggregate_usage(attempts: tuple[RouteAttemptReceipt, ...]) -> TokenUsage:
         output_tokens=total("output_tokens"),
         total_tokens=total("total_tokens"),
     )
+
+
+def context_content_origins(context: InferenceRequestContext) -> tuple[str, ...]:
+    """#1111: the origins of the content a request carries, from its provenance, in order."""
+    origins: list[str] = []
+    for item in getattr(context, "provenance", ()) or ():
+        origin = getattr(item.origin, "value", item.origin)
+        if isinstance(origin, str) and origin and origin not in origins:
+            origins.append(origin)
+    return tuple(origins)
 
 
 async def persist_denied_route(
@@ -371,6 +385,7 @@ async def persist_denied_route(
         degradation_codes=safe_reasons,
         cost=CostEstimate(),
         usage=TokenUsage(),
+        content_origins=context_content_origins(context),
     )
     result = await repository.persist_route_receipt(receipt)
     publish_receipt_persistence(

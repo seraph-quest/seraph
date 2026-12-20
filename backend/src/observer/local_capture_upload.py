@@ -62,12 +62,16 @@ _CAPTURE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
 _PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 _JPEG_MAGIC = b"\xff\xd8\xff"
 
-# Built-in sensitive-app defaults mirrored from daemon/blocklist.py. The
-# backend cannot see the operator's local blocklist file, so it enforces the
-# defaults fail-closed: a local ``allowed_apps`` override never permits upload.
+# Built-in sensitive-app defaults covering seraph-rs/crates/seraph-protocol/src/edge.rs
+# (DEFAULT_SENSITIVE_APPS) plus banking/crypto wallets. The backend cannot see the
+# operator's local blocklist file, so it enforces the defaults fail-closed: a local
+# ``allowed_apps`` override never permits upload.
 DEFAULT_CAPTURE_BLOCKLIST: frozenset[str] = frozenset(
     {
         "1password",
+        "onepassword",
+        "com.agilebits.onepassword",
+        "com.agilebits.onepassword7",
         "bitwarden",
         "lastpass",
         "keepassxc",
@@ -75,6 +79,10 @@ DEFAULT_CAPTURE_BLOCKLIST: frozenset[str] = frozenset(
         "dashlane",
         "enpass",
         "keychain access",
+        "com.apple.keychainaccess",
+        "proton pass",
+        "me.proton.pass",
+        "passwords",
         "chase",
         "bank of america",
         "wells fargo",
@@ -84,6 +92,14 @@ DEFAULT_CAPTURE_BLOCKLIST: frozenset[str] = frozenset(
         "td ameritrade",
         "robinhood",
         "signal",
+        "tor browser",
+        "org.torproject.torbrowser",
+        "system settings",
+        "com.apple.systemsettings",
+        "system preferences",
+        "com.apple.systempreferences",
+        "securityagent",
+        "autoupdate",
         "ledger live",
         "trezor suite",
         "metamask",
@@ -135,9 +151,23 @@ class CaptureStorePruneResult:
     skipped_reason: str | None = None
 
 
+def _normalize_sensitive_token(raw: str) -> str:
+    """Mirror seraph-protocol's normalize_sensitive_token (strip spaces, '.', '-', '_')."""
+    return "".join(ch for ch in raw.strip().lower() if ch not in {" ", ".", "-", "_"})
+
+
 def is_blocked_app(app_name: str) -> bool:
     lowered = app_name.strip().lower()
-    return any(pattern in lowered for pattern in DEFAULT_CAPTURE_BLOCKLIST)
+    if not lowered:
+        return False
+    compact = _normalize_sensitive_token(lowered)
+    for pattern in DEFAULT_CAPTURE_BLOCKLIST:
+        if pattern in lowered:
+            return True
+        compact_pattern = _normalize_sensitive_token(pattern)
+        if compact_pattern and compact_pattern in compact:
+            return True
+    return False
 
 
 def sniff_image_type(content: bytes) -> tuple[str, str] | None:

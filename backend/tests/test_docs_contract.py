@@ -108,7 +108,11 @@ def test_contract_machine_checks_route_and_adr_ownership() -> None:
     source = CHECK.read_text(encoding="utf-8")
     assert "duplicate explicit implementation slug" in source
     assert "sole implementation '/' owner" in source
-    assert "ADR-{index:03d}" in source
+    assert "sidebar_decision_documents()" in source
+    assert 'f"ADR-{int(number.group(1)):03d}"' in source
+    decisions = checker.sidebar_decision_documents()
+    assert decisions
+    assert set(checker.ADRS).issubset(decisions)
     assert "docs/sidebars.implementation.ts" in source
     assert len(checker.ARCHIVED_STUBS) == 4
     assert len(checker.STABLE_PUBLIC_MARKERS) == 5

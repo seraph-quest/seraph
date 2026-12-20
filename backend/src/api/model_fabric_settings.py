@@ -37,6 +37,7 @@ from src.model_fabric import (
     finalized_openai_compatible_embeddings_body,
 )
 from src.model_fabric.caller_context import CANONICAL_ROUTE_SPECS
+from src.model_fabric.caller_context import canonical_route_spec
 from src.model_fabric.configuration import (
     ModelFabricConfiguration,
     OPENROUTER_ENV_CREDENTIAL_REF,
@@ -57,12 +58,24 @@ from src.model_fabric.configuration import (
     NEAR_TEE_SLOT_ALLOWLISTS,
     NEAR_TEE_VAULT_KEY,
     carry_near_tee_consents as _carry_near_tee_consents,
+    carry_own_server_consents as _carry_own_server_consents,
     near_tee_profile_for_slot,
     near_tee_slot_block_reason,
     near_tee_policy_for_runtime,
     validate_near_tee_setup,
+    NEAR_TEE_PROVIDER_KIND,
+    OWN_SERVER_PROVIDER_KIND,
+    near_tee_profile_id,
+    near_tee_slot,
+    own_server_profile_id,
+    own_server_route_block_reason,
+    route_slot_for_task_class,
+    slot_provider,
     InferenceLaneConfig,
     INFERENCE_LANE_SCHEMA_VERSION,
+    LaneConcurrencyMode,
+    DEFAULT_CONCURRENT_REMOTE_INTERACTIVE_RESERVE,
+    DEFAULT_CONCURRENT_REMOTE_MAX_INFLIGHT,
     effective_inference_lane,
     retire_openrouter_setup,
     validate_inference_lane,
@@ -116,8 +129,16 @@ from src.security.trust_contract import (
     ContentOrigin,
     DigestSentinel,
     EgressClass,
+    PrincipalType,
     TrustProvenance,
     canonical_digest,
+)
+from src.model_fabric.near_attestation_evidence import latest_near_attestation_status_for_slot
+from src.model_fabric.near_attestation_policy import (
+    OUTDATED_TCB_AMBER_DISCLOSURE,
+    TcbVerificationStatus,
+    invalidate_near_attestation_cache,
+    project_near_attestation_status,
 )
 
 
@@ -339,6 +360,10 @@ class NearTeeSlotInput(BaseModel):
     # Vision only: the separate screenshot purpose consent. Screenshots reach
     # the NEAR gateway in plaintext (ADR-035); never implied by the text slot.
     screenshot_plaintext_egress_acknowledged: bool = Field(default=False, strict=True)
+    # Release 3 D4 (#1472): operator-only per-slot toggle permitting OutOfDate
+    # TCB ONLY on explicit non-sensitive chat routes (text slot only; keeps
+    # tee_verified=False). Never toggleable by an agent, tool, or SESSION_LOW_RISK grant.
+    allow_outdated_tcb: bool = Field(default=False, strict=True)
 
     @model_validator(mode="before")
     @classmethod
@@ -372,6 +397,72 @@ class NearTeeCatalogCheckInput(BaseModel):
     expected_policy_revision: int = Field(ge=1, strict=True)
 
 
+class OwnServerSlotInput(BaseModel):
+    """One slot served by the operator's own server (ADR-040)."""
+
+    model_config = ConfigDict(extra="forbid")
+    model_id: str = Field(min_length=1, max_length=256)
+    enabled: bool = Field(default=False, strict=True)
+    max_input_tokens: int = Field(strict=True, ge=1, le=2_097_152)
+    max_output_tokens: int = Field(strict=True, ge=1, le=131_072)
+    timeout_seconds: float = Field(default=120, ge=1, le=600, allow_inf_nan=False)
+    temperature: float | None = Field(default=None, ge=0, le=2, allow_inf_nan=False)
+    # Embedding slot only (ADR-040 PR 4): inputs per /embeddings request.
+    max_batch_size: int | None = Field(default=None, strict=True, ge=1, le=64)
+    # Optional OpenAI-compatible reasoning_effort for text/vision slots.
+    reasoning_effort: Literal["none", "low", "medium", "high"] | None = None
+    # The explicit acknowledgement: this slot's data goes to the operator's
+    # server as sent (plain HTTP or HTTPS, as the label says).
+    data_egress_acknowledged: bool = Field(default=False, strict=True)
+
+    @model_validator(mode="before")
+    @classmethod
+    def literal_numbers(cls, value):
+        if isinstance(value, dict):
+            for key in ("timeout_seconds", "temperature"):
+                if key in value and value[key] is not None and type(value[key]) not in (int, float):
+                    raise ValueError("own server numbers must be numeric")
+        return value
+
+
+class OwnServerSlotsInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    # An omitted slot keeps its stored value; an explicit null removes it.
+    text: OwnServerSlotInput | None = None
+    vision: OwnServerSlotInput | None = None
+    embedding: OwnServerSlotInput | None = None
+
+
+class SlotProvidersInput(BaseModel):
+    """The per-slot "Where models run" choice; an omitted slot keeps its choice."""
+
+    model_config = ConfigDict(extra="forbid")
+    text: Literal["near_tee", "own_server"] | None = None
+    vision: Literal["near_tee", "own_server"] | None = None
+    embedding: Literal["near_tee", "own_server", "local_onnx"] | None = None
+
+
+class OwnServerSetupInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    schema_version: Literal["seraph.own_server.setup.v1"] = "seraph.own_server.setup.v1"
+    # Omitted keeps the stored address; null removes it.
+    base_url: str | None = Field(default=None, max_length=512)
+    slot_providers: SlotProvidersInput = Field(default_factory=SlotProvidersInput)
+    slots: OwnServerSlotsInput = Field(default_factory=OwnServerSlotsInput)
+    # Write-only: stored in the vault, never returned (fingerprint only).
+    api_key: SecretStr | None = Field(default=None, repr=False)
+    clear_api_key: bool = Field(default=False, strict=True)
+
+
+class OwnServerCheckInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expected_policy_revision: int = Field(ge=1, strict=True)
+    # Omitted: the saved address. The stored key goes only to the saved
+    # address; a key typed for another address travels with this check only.
+    base_url: str | None = Field(default=None, max_length=512)
+    api_key: SecretStr | None = Field(default=None, repr=False)
+
+
 class InferenceLaneInput(BaseModel):
     """Provider-neutral shared-lane queue bounds (ADR-035); no money (ADR-037)."""
 
@@ -380,10 +471,34 @@ class InferenceLaneInput(BaseModel):
     # Accepted from an older client and dropped (#1284).
     spend_ceiling_microusd: int | None = Field(default=None, strict=True, ge=1, le=1_000_000_000)
     max_queued: int = Field(default=64, strict=True, ge=1, le=64)
-    max_inflight: int = Field(default=1, strict=True, ge=1, le=1)
+    max_inflight: int = Field(default=1, strict=True, ge=1, le=8)
     max_outstanding_per_owner: int = Field(default=16, strict=True, ge=1, le=16)
     max_retries: int = Field(default=2, strict=True, ge=0, le=2)
+    interactive_reserve: int | None = Field(default=None, strict=True, ge=0, le=7)
+    concurrency_mode: LaneConcurrencyMode | None = None
     request_reserve_review_microusd: int | None = Field(default=None, strict=True, ge=1, le=1_000_000_000)
+
+    @model_validator(mode="after")
+    def _validate_concurrency_bounds(self) -> "InferenceLaneInput":
+        if self.concurrency_mode is LaneConcurrencyMode.CONCURRENT_REMOTE:
+            if "max_inflight" not in self.model_fields_set:
+                self.max_inflight = DEFAULT_CONCURRENT_REMOTE_MAX_INFLIGHT
+            if "interactive_reserve" not in self.model_fields_set:
+                self.interactive_reserve = min(
+                    DEFAULT_CONCURRENT_REMOTE_INTERACTIVE_RESERVE,
+                    max(self.max_inflight - 1, 0),
+                )
+        elif self.concurrency_mode is LaneConcurrencyMode.SERIAL_LOCAL_GPU:
+            if self.max_inflight != 1:
+                raise ValueError("serial_local_gpu requires max_inflight == 1")
+            if self.interactive_reserve not in (None, 0):
+                raise ValueError("serial_local_gpu requires interactive_reserve == 0")
+        if self.interactive_reserve is not None:
+            if self.max_inflight == 1 and self.interactive_reserve != 0:
+                raise ValueError("interactive_reserve must be 0 when max_inflight == 1")
+            if self.max_inflight > 1 and not (0 <= self.interactive_reserve < self.max_inflight):
+                raise ValueError("interactive_reserve must satisfy 0 <= interactive_reserve < max_inflight")
+        return self
 
 
 class ModelFabricConfigurationRequest(BaseModel):
@@ -395,6 +510,7 @@ class ModelFabricConfigurationRequest(BaseModel):
     openrouter_setup: OpenRouterSetupInput | None = None
     near_text: NearTextSetupInput | None = None
     near_tee: NearTeeSetupInput | None = None
+    own_server: OwnServerSetupInput | None = None
     inference_lane: InferenceLaneInput | None = None
     expected_policy_revision: int | None = Field(default=None, ge=1, strict=True)
     audio_metadata_access: MetadataSelection | None = None
@@ -413,6 +529,12 @@ class ModelFabricConfigurationRequest(BaseModel):
                 raise ValueError("disable NEAR TEE slots with enabled=false, not null")
             if {"openrouter", "openrouter_setup", "near_text", "inference_lane", "profiles", "workload_policies"}.intersection(self.model_fields_set):
                 raise ValueError("send NEAR TEE as its own mutation")
+        if "own_server" in self.model_fields_set:
+            if self.own_server is None:
+                raise ValueError("move slots back to NEAR AI with slot_providers, not null")
+            if {"openrouter", "openrouter_setup", "near_text", "near_tee", "inference_lane", "profiles",
+                    "workload_policies"}.intersection(self.model_fields_set):
+                raise ValueError("send your own server as its own mutation")
         if "inference_lane" in self.model_fields_set:
             if self.inference_lane is None:
                 raise ValueError("the inference lane cannot be deleted")
@@ -669,7 +791,55 @@ def _consented_near_tee_slots(setup, revision):
         if slot is not None and slot.enabled and slot.purpose_consent_revision == revision]
 
 
-async def _put_near_tee(body, persisted):
+def _require_operator_for_outdated_tcb_toggle(request: Request) -> None:
+    """Enforce that only an authenticated operator may toggle allow_outdated_tcb.
+
+    Agents, tools, service/runtime/anonymous principals, and SESSION_LOW_RISK
+    grants are always refused with HTTP 403 (ADR-042 Release 3 D4).
+    """
+    if not _is_local_request(request):
+        raise HTTPException(status_code=403, detail="near_tee_allow_outdated_tcb_operator_only")
+
+    def _is_direct_operator(principal: object) -> bool:
+        if principal is None:
+            return False
+        if not getattr(principal, "authenticated", False) or getattr(principal, "revoked", False):
+            return False
+        raw_type = getattr(principal, "principal_type", None)
+        try:
+            principal_type = PrincipalType(raw_type)
+        except (TypeError, ValueError):
+            return False
+        if principal_type is not PrincipalType.OPERATOR:
+            return False
+        grants = {
+            str(getattr(grant, "value", grant)).strip().lower()
+            for grant in (getattr(principal, "grants", ()) or ())
+        }
+        if "session_low_risk" in grants:
+            return False
+        return True
+
+    context_principal = get_current_trust_principal()
+    if context_principal is not None and not _is_direct_operator(context_principal):
+        raise HTTPException(status_code=403, detail="near_tee_allow_outdated_tcb_operator_only")
+    request_principal = getattr(getattr(request.state, "operator", None), "principal", None)
+    effective_principal = request_principal or context_principal
+    if not _is_direct_operator(effective_principal):
+        raise HTTPException(status_code=403, detail="near_tee_allow_outdated_tcb_operator_only")
+    raw_grant_scope = getattr(request.state, "grant_scope", None)
+    grant_scope = str(getattr(raw_grant_scope, "value", raw_grant_scope) or "").strip().upper()
+    if (
+        grant_scope == "SESSION_LOW_RISK"
+        or str(request.headers.get("x-seraph-grant-scope", "") or "").strip().upper() == "SESSION_LOW_RISK"
+        or bool(getattr(request.state, "agent_invoked", False))
+        or bool(getattr(request.state, "tool_invoked", False))
+        or str(request.headers.get("x-seraph-agent-tool", "") or "").strip().lower() in {"1", "true", "yes"}
+    ):
+        raise HTTPException(status_code=403, detail="near_tee_allow_outdated_tcb_operator_only")
+
+
+async def _put_near_tee(body, persisted, request):
     """Witnessed revoke (r+1) -> credential/accounting -> activate (r+2), with CAS."""
     from src.workspace.accounting_witness import maintenance_accounting_lock, PolicyRevisionConflict, configuration_digest, policy_continuity
     from src.workspace.production import read_lifecycle_receipt
@@ -696,20 +866,30 @@ async def _put_near_tee(body, persisted):
             if prior_slot is not None:
                 slots[name] = prior_slot
             continue
+        prior_slot = (prior.slots or {}).get(name) if prior is not None else None
         slot_input = getattr(incoming.slots, name)
         if slot_input is None:
+            if prior_slot is not None and prior_slot.allow_outdated_tcb:
+                _require_operator_for_outdated_tcb_toggle(request)
             slots[name] = None
             continue
         if slot_input.model_id not in NEAR_TEE_SLOT_ALLOWLISTS[name]:
             raise HTTPException(status_code=422, detail="near_tee_model_not_allowlisted")
         if name != "vision" and slot_input.screenshot_plaintext_egress_acknowledged:
             raise HTTPException(status_code=422, detail="near_tee_screenshot_consent_vision_only")
+        if slot_input.allow_outdated_tcb and name != "text":
+            raise HTTPException(status_code=422, detail="near_tee_allow_outdated_tcb_text_slot_only")
+        prior_allow_outdated = bool(prior_slot.allow_outdated_tcb) if prior_slot is not None else False
+        if (
+            slot_input.allow_outdated_tcb != prior_allow_outdated
+            or ("allow_outdated_tcb" in slot_input.model_fields_set and slot_input.allow_outdated_tcb)
+        ):
+            _require_operator_for_outdated_tcb_toggle(request)
         fields = slot_input.model_dump(exclude={"plaintext_provider_egress_acknowledged",
             "screenshot_plaintext_egress_acknowledged", "request_cost_bound_microusd"})
         # A sent amount is dropped (#1284). The stored slot's legacy amount is
         # carried while its model is unchanged, so its profile contract (and
         # the proofs and consent bound to it) stay exactly as they were.
-        prior_slot = (prior.slots or {}).get(name) if prior is not None else None
         legacy = (prior_slot.request_cost_bound_microusd
             if prior_slot is not None and prior_slot.model_id == slot_input.model_id else None)
         slots[name] = NearTeeSlot(**fields, request_cost_bound_microusd=legacy)
@@ -759,6 +939,7 @@ async def _put_near_tee(body, persisted):
     near_text = _carry_near_consent(persisted.near_text, persisted, final_revision)
     old_or = retire_openrouter_setup(persisted.openrouter_setup) if openrouter_retired() else persisted.openrouter_setup
     target = replace(persisted, near_tee=setup, near_text=near_text, openrouter_setup=old_or,
+        own_server=_carry_own_server_consents(persisted.own_server, persisted, final_revision),
         profiles=_retired_profiles(persisted.profiles), status="ready", error_code=None,
         egress_revision=final_revision, egress_revoked=persisted.egress_revoked and not any_enabled,
         egress_revocation_key=None, updated_at=datetime.now(timezone.utc).isoformat())
@@ -779,14 +960,201 @@ async def _put_near_tee(body, persisted):
     mutated = False
     root = Path(settings.workspace_dir).resolve()
     try:
+        try:
+            with maintenance_accounting_lock(root) as workspace:
+                write_model_fabric_configuration(replace(target, egress_revision=revision + 1, egress_revoked=True),
+                    expected_revision=revision, publication_workspace=workspace)
+                try:
+                    if raw_key.strip():
+                        mutated = True
+                        await vault_repository.store(NEAR_TEE_VAULT_KEY, raw_key,
+                            description="Seraph NEAR TEE key (write-only settings input)")
+                    await _ensure_spend_ledger(durable_job_repository, workspace)
+                    write_model_fabric_configuration(target, expected_revision=revision + 1, publication_workspace=workspace)
+                except Exception:
+                    if mutated:
+                        path = root / "model-fabric-settings.json"
+                        actual = json.loads(path.read_text()) if path.is_file() else None
+                        witness = read_lifecycle_receipt(workspace) or {}
+                        active = isinstance(actual, dict) and configuration_digest(actual) == configuration_digest(_configuration_payload(target)) and policy_continuity(workspace, actual)[0]
+                        if not active and isinstance(actual, dict) and actual.get("egress_revoked") is True and witness.get("provider_policy", {}).get("state") == "revoked":
+                            if previous_key is None:
+                                await vault_repository.delete(NEAR_TEE_VAULT_KEY)
+                            else:
+                                await vault_repository.store(NEAR_TEE_VAULT_KEY, previous_key)
+                    raise
+        except PolicyRevisionConflict as exc:
+            raise HTTPException(status_code=409, detail="provider_policy_revision_changed") from exc
+        except (RuntimeError, OSError, ValueError) as exc:
+            raise HTTPException(status_code=503, detail="provider_policy_publication_unavailable") from exc
+    finally:
+        # Always invalidate cached route attestation bindings on any two-step
+        # NEAR TEE publication attempt so a partial write or CAS conflict never
+        # leaves stale/revoked or toggled bindings in memory.
+        invalidate_near_attestation_cache()
+    return await model_fabric_settings_payload()
+
+
+def _own_server_key_input(secret: SecretStr | None) -> str:
+    raw = secret.get_secret_value() if secret is not None else ""
+    if raw.strip() and (len(raw) > 512 or any(ord(char) < 32 or ord(char) == 127 for char in raw)):
+        raise HTTPException(status_code=422, detail="own_server_api_key_invalid")
+    return raw if raw.strip() else ""
+
+
+async def _put_own_server(body, persisted):
+    """ADR-040: the operator's own server. Witnessed revoke (r+1) -> key ->
+    activate (r+2) with CAS, exactly like the NEAR TEE save.
+
+    Consent is bound to the provider, the checked endpoint revision and the
+    model: switching a slot's provider, a new endpoint revision or another
+    model withdraws it; a global revoke covers it.
+    """
+    from src.model_fabric.configuration import (LOCAL_ONNX_PROVIDER_KIND, OWN_SERVER_CREDENTIAL_REF,
+        OWN_SERVER_IMPLEMENTED_SLOTS, OWN_SERVER_PROVIDER_KIND, OWN_SERVER_SLOTS, OWN_SERVER_VAULT_KEY,
+        OwnServerSetup, OwnServerSlot, own_server_last_revision, promote_own_server_candidate,
+        read_own_server_candidate, read_own_server_endpoint, validate_own_server_setup)
+    from src.model_fabric.own_server_endpoint import OwnServerError, parse_base_url
+    from src.workspace.accounting_witness import maintenance_accounting_lock, PolicyRevisionConflict, configuration_digest, policy_continuity
+    from src.workspace.production import read_lifecycle_receipt
+    from src.workflows.job_runtime import durable_job_repository
+    revision = persisted.egress_revision
+    if body.expected_policy_revision != revision or persisted.status == "degraded":
+        raise HTTPException(status_code=409, detail="provider_policy_revision_changed")
+    incoming = body.own_server
+    prior = persisted.own_server or OwnServerSetup()
+    base_url = prior.base_url
+    if "base_url" in incoming.model_fields_set:
+        if incoming.base_url is None:
+            base_url = None
+        else:
+            try:
+                base_url = parse_base_url(incoming.base_url).base_url
+            except OwnServerError as exc:
+                raise HTTPException(status_code=422, detail=exc.code) from None
+    providers = dict(prior.slot_providers or {})
+    for name in incoming.slot_providers.model_fields_set:
+        choice = getattr(incoming.slot_providers, name)
+        if choice is None or choice == "near_tee":
+            providers.pop(name, None)
+        elif choice == LOCAL_ONNX_PROVIDER_KIND:
+            raise HTTPException(status_code=422, detail="local_onnx_own_server_save_unsupported")
+        elif name not in OWN_SERVER_IMPLEMENTED_SLOTS:
+            raise HTTPException(status_code=422, detail="own_server_slot_not_implemented")
+        else:
+            providers[name] = OWN_SERVER_PROVIDER_KIND
+    slots = dict(prior.slots or {})
+    acknowledged: dict[str, bool] = {}
+    for name in incoming.slots.model_fields_set:
+        slot_input = getattr(incoming.slots, name)
+        if slot_input is None:
+            slots[name] = None
+            continue
+        if name not in OWN_SERVER_IMPLEMENTED_SLOTS and slot_input.enabled:
+            raise HTTPException(status_code=422, detail="own_server_slot_not_implemented")
+        if name == "embedding" and slot_input.temperature is not None:
+            raise HTTPException(status_code=422, detail="own_server_embedding_temperature_unsupported")
+        if name != "embedding" and slot_input.max_batch_size is not None:
+            raise HTTPException(status_code=422, detail="own_server_batch_size_embedding_only")
+        if name == "embedding" and slot_input.reasoning_effort is not None:
+            raise HTTPException(status_code=422, detail="own_server_embedding_reasoning_unsupported")
+        prior_slot = slots.get(name)
+        fields = slot_input.model_dump(exclude={"data_egress_acknowledged"})
+        slots[name] = OwnServerSlot(**fields,
+            purpose_consent_revision=prior_slot.purpose_consent_revision if prior_slot is not None else None,
+            consent_endpoint_revision=prior_slot.consent_endpoint_revision if prior_slot is not None else None)
+        acknowledged[name] = slot_input.data_egress_acknowledged
+    raw_key = _own_server_key_input(incoming.api_key)
+    if raw_key and incoming.clear_api_key:
+        raise HTTPException(status_code=422, detail="own_server_api_key_conflict")
+    credential_ref, fingerprint = prior.credential_ref, prior.credential_fingerprint
+
+    def origin(url):
+        if url is None:
+            return None
+        parsed = parse_base_url(url)
+        return parsed.scheme, parsed.host, parsed.port
+
+    # The stored key belongs to the address it was entered for: a new scheme,
+    # host or port drops it unless this same save supplies a key.
+    origin_changed = prior.credential_fingerprint is not None and origin(prior.base_url) != origin(base_url)
+    drop_key = bool(incoming.clear_api_key) or (origin_changed and not raw_key)
+    if raw_key:
+        credential_ref, fingerprint = OWN_SERVER_CREDENTIAL_REF, _fingerprint_secret(raw_key)
+    elif drop_key:
+        credential_ref = fingerprint = None
+    record = read_own_server_endpoint()
+    matching = record if record is not None and base_url is not None and record.base_url == base_url else None
+    if matching is None and base_url is not None:
+        # A checked address not saved yet: its candidate record becomes the
+        # saved one only after this save is published.
+        candidate = read_own_server_candidate()
+        matching = candidate if candidate is not None and candidate.base_url == base_url else None
+    floor = max(prior.endpoint_revision_floor, own_server_last_revision())
+    setup = OwnServerSetup(base_url=base_url, credential_ref=credential_ref, credential_fingerprint=fingerprint,
+        slot_providers=providers or None, slots=slots or None, endpoint_revision_floor=floor)
+    final_revision = revision + 2
+    setup = _carry_own_server_consents(setup, persisted, final_revision)
+    if fingerprint != prior.credential_fingerprint:
+        # A new or removed key is a new credential binding: consent again.
+        setup = replace(setup, slots={name: (None if slot is None else replace(slot, purpose_consent_revision=None,
+            consent_endpoint_revision=None)) for name, slot in (setup.slots or {}).items()} or None)
+    consented: dict[str, OwnServerSlot | None] = {}
+    for name, slot in (setup.slots or {}).items():
+        if (slot is not None and slot.enabled and slot.purpose_consent_revision is None
+                and providers.get(name) == OWN_SERVER_PROVIDER_KIND and name in acknowledged):
+            if base_url is None:
+                raise HTTPException(status_code=409, detail="own_server_base_url_required")
+            if matching is None:
+                raise HTTPException(status_code=409, detail="own_server_not_checked")
+            if matching.address_changed:
+                raise HTTPException(status_code=409, detail="own_server_address_changed")
+            if slot.model_id not in matching.models:
+                raise HTTPException(status_code=422, detail="own_server_model_not_listed")
+            if not acknowledged[name]:
+                raise HTTPException(status_code=403, detail="own_server_acknowledgement_required")
+            slot = replace(slot, purpose_consent_revision=final_revision, consent_endpoint_revision=matching.revision)
+        consented[name] = slot
+    setup = replace(setup, slots=consented or None)
+    try:
+        validate_own_server_setup(setup)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    usable = [name for name, slot in consented.items() if slot is not None and slot.enabled
+        and providers.get(name) == OWN_SERVER_PROVIDER_KIND and slot.purpose_consent_revision == final_revision]
+    near_tee = _carry_near_tee_consents(persisted.near_tee, persisted, final_revision)
+    switched = {name for name in OWN_SERVER_SLOTS
+        if (prior.slot_providers or {}).get(name) != providers.get(name)}
+    if near_tee is not None and switched:
+        # Switching a slot's provider withdraws its NEAR consent as well.
+        near_tee = replace(near_tee, slots={name: (replace(slot, purpose_consent_revision=None)
+            if slot is not None and name in switched else slot) for name, slot in (near_tee.slots or {}).items()})
+    old_or = retire_openrouter_setup(persisted.openrouter_setup) if openrouter_retired() else persisted.openrouter_setup
+    stored = setup if setup != OwnServerSetup() else None
+    target = replace(persisted, own_server=stored, near_tee=near_tee,
+        near_text=_carry_near_consent(persisted.near_text, persisted, final_revision), openrouter_setup=old_or,
+        profiles=_retired_profiles(persisted.profiles), status="ready", error_code=None,
+        egress_revision=final_revision, egress_revoked=persisted.egress_revoked and not usable,
+        egress_revocation_key=None, updated_at=datetime.now(timezone.utc).isoformat())
+    try:
+        validate_active_model_fabric_configuration(target)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    previous_key = await vault_repository.get(OWN_SERVER_VAULT_KEY) if raw_key or drop_key else None
+    mutated = False
+    root = Path(settings.workspace_dir).resolve()
+    try:
         with maintenance_accounting_lock(root) as workspace:
             write_model_fabric_configuration(replace(target, egress_revision=revision + 1, egress_revoked=True),
                 expected_revision=revision, publication_workspace=workspace)
             try:
-                if raw_key.strip():
+                if raw_key:
                     mutated = True
-                    await vault_repository.store(NEAR_TEE_VAULT_KEY, raw_key,
-                        description="Seraph NEAR TEE key (write-only settings input)")
+                    await vault_repository.store(OWN_SERVER_VAULT_KEY, raw_key,
+                        description="Seraph own model server key (write-only settings input)")
+                elif drop_key and previous_key is not None:
+                    mutated = True
+                    await vault_repository.delete(OWN_SERVER_VAULT_KEY)
                 await _ensure_spend_ledger(durable_job_repository, workspace)
                 write_model_fabric_configuration(target, expected_revision=revision + 1, publication_workspace=workspace)
             except Exception:
@@ -797,14 +1165,21 @@ async def _put_near_tee(body, persisted):
                     active = isinstance(actual, dict) and configuration_digest(actual) == configuration_digest(_configuration_payload(target)) and policy_continuity(workspace, actual)[0]
                     if not active and isinstance(actual, dict) and actual.get("egress_revoked") is True and witness.get("provider_policy", {}).get("state") == "revoked":
                         if previous_key is None:
-                            await vault_repository.delete(NEAR_TEE_VAULT_KEY)
+                            await vault_repository.delete(OWN_SERVER_VAULT_KEY)
                         else:
-                            await vault_repository.store(NEAR_TEE_VAULT_KEY, previous_key)
+                            await vault_repository.store(OWN_SERVER_VAULT_KEY, previous_key)
                 raise
     except PolicyRevisionConflict as exc:
         raise HTTPException(status_code=409, detail="provider_policy_revision_changed") from exc
     except (RuntimeError, OSError, ValueError) as exc:
         raise HTTPException(status_code=503, detail="provider_policy_publication_unavailable") from exc
+    if base_url is not None and (record is None or record.base_url != base_url):
+        try:
+            # The saved address now has its checked record; a failure leaves the
+            # slot fail-closed (own_server_not_checked) until the next check.
+            promote_own_server_candidate(base_url)
+        except (OSError, ValueError):
+            pass
     return await model_fabric_settings_payload()
 
 
@@ -848,6 +1223,7 @@ async def _put_near_text(body, persisted):
             cloud_egress_acknowledged=old_or.cloud_egress_acknowledged and not persisted.egress_revoked)
     target = replace(persisted, near_text=setup, openrouter_setup=old_or, inference_lane=lane,
         near_tee=_carry_near_tee_consents(persisted.near_tee, persisted, final_revision),
+        own_server=_carry_own_server_consents(persisted.own_server, persisted, final_revision),
         profiles=_retired_profiles(persisted.profiles), status="ready", error_code=None,
         egress_revision=final_revision, egress_revoked=persisted.egress_revoked and not setup.enabled,
         egress_revocation_key=None, updated_at=datetime.now(timezone.utc).isoformat())
@@ -906,8 +1282,12 @@ async def _put_inference_lane(body, persisted):
     revision = persisted.egress_revision
     if body.expected_policy_revision != revision or persisted.status == "degraded":
         raise HTTPException(status_code=409, detail="provider_policy_revision_changed")
-    lane = InferenceLaneConfig(**body.inference_lane.model_dump(
-        exclude={"spend_ceiling_microusd", "request_reserve_review_microusd"}))
+    lane_fields = body.inference_lane.model_dump(
+        exclude={"spend_ceiling_microusd", "request_reserve_review_microusd"}
+    )
+    if isinstance(lane_fields.get("concurrency_mode"), LaneConcurrencyMode):
+        lane_fields["concurrency_mode"] = lane_fields["concurrency_mode"].value
+    lane = InferenceLaneConfig(**lane_fields)
     try:
         validate_inference_lane(lane)
     except ValueError as exc:
@@ -919,6 +1299,7 @@ async def _put_inference_lane(body, persisted):
     old_or = retire_openrouter_setup(persisted.openrouter_setup) if openrouter_retired() else persisted.openrouter_setup
     target = replace(persisted, inference_lane=lane, near_text=near, openrouter_setup=old_or,
         near_tee=_carry_near_tee_consents(persisted.near_tee, persisted, final_revision),
+        own_server=_carry_own_server_consents(persisted.own_server, persisted, final_revision),
         profiles=_retired_profiles(persisted.profiles), status="ready", error_code=None,
         egress_revision=final_revision, egress_revoked=persisted.egress_revoked,
         egress_revocation_key=None, updated_at=datetime.now(timezone.utc).isoformat())
@@ -963,9 +1344,22 @@ def _inference_lane_status(configured):
         return {"status": "blocked", "reason_code": "inference_lane_unreadable"}
     if lane is None:
         return None
-    return {"schema_version": lane.schema_version, "max_queued": lane.max_queued,
-        "max_inflight": lane.max_inflight, "max_outstanding_per_owner": lane.max_outstanding_per_owner,
-        "max_retries": lane.max_retries}
+    payload: dict[str, object] = {
+        "schema_version": lane.schema_version,
+        "max_queued": lane.max_queued,
+        "max_inflight": lane.max_inflight,
+        "max_outstanding_per_owner": lane.max_outstanding_per_owner,
+        "max_retries": lane.max_retries,
+    }
+    if lane.interactive_reserve is not None:
+        payload["interactive_reserve"] = lane.interactive_reserve
+    if lane.concurrency_mode is not None:
+        payload["concurrency_mode"] = (
+            lane.concurrency_mode.value
+            if isinstance(lane.concurrency_mode, LaneConcurrencyMode)
+            else lane.concurrency_mode
+        )
+    return payload
 
 
 def _provider_retirement_status():
@@ -1009,14 +1403,17 @@ async def _put_model_fabric_settings_locked(body: ModelFabricConfigurationReques
         if body.near_text is not None:
             return await _put_near_text(body, persisted)
         if body.near_tee is not None:
-            return await _put_near_tee(body, persisted)
+            return await _put_near_tee(body, persisted, request)
+        if body.own_server is not None:
+            return await _put_own_server(body, persisted)
         if openrouter_retired() and (setup_input is not None or any(
                 item.provider_kind == OPENROUTER_PROVIDER_KIND for item in body.profiles)):
             # ADR-035: no save may activate OpenRouter. Retained state stays
             # readable; settlement uses the accounting endpoints.
             raise HTTPException(status_code=409, detail={"code": OPENROUTER_RETIRED_REASON,
                 "message": OPENROUTER_RETIRED_LABEL})
-        if setup_input is None and (persisted.near_text is not None or persisted.near_tee is not None):
+        if setup_input is None and (persisted.near_text is not None or persisted.near_tee is not None
+                or persisted.own_server is not None):
             if {"profiles", "workload_policies"}.intersection(body.model_fields_set):
                 raise HTTPException(status_code=422, detail="provider setups own their fixed routes")
             # An omitted optional setup is preservation, never deletion/regrant.
@@ -1269,10 +1666,196 @@ async def run_near_tee_catalog_check(body: NearTeeCatalogCheckInput, request: Re
     return payload
 
 
+_OWN_SERVER_CHECK_TIMEOUT_SECONDS = 30.0
+
+
+@router.post("/settings/model-fabric/own-server/check")
+async def run_own_server_check(body: OwnServerCheckInput, request: Request):
+    """"Check server" (ADR-040): validate the address, resolve it, judge every
+    address, then read ``GET <base>/models`` over the pinned client (no
+    inference, no operator content). Stores the endpoint record and the
+    bounded model list. The endpoint revision changes only when the base URL
+    or the address set changes. A failed check stores nothing and leaves an
+    earlier list in place. Bound to the configuration revision like the NEAR
+    catalog check."""
+    from src.auth.service import authenticate_principal
+    from src.model_fabric.configuration import (OwnServerEndpoint, capture_own_server_credential,
+        own_server_last_revision, read_own_server_candidate, read_own_server_endpoint, write_own_server_endpoint)
+    from src.model_fabric.effective_policy import configuration_mutation_lock
+    from src.model_fabric.own_server import check_own_server_with_metadata
+    from src.model_fabric.own_server_endpoint import OwnServerError, parse_base_url
+    from src.model_fabric.retirement import own_server_reason_label
+    if not _is_local_request(request):
+        raise HTTPException(status_code=403, detail="Checking your own server requires a loopback request or an authenticated operator")
+    principal = getattr(getattr(request.state, "operator", None), "principal", None) or get_current_trust_principal()
+    if principal is None or not principal.authenticated:
+        raise HTTPException(status_code=403, detail="authenticated operator required")
+    await authenticate_principal(principal.principal_id)
+    typed_key = _own_server_key_input(body.api_key)
+    async with configuration_mutation_lock:
+        configured = read_model_fabric_configuration()
+        if configured.status == "degraded" or body.expected_policy_revision != configured.egress_revision:
+            raise HTTPException(status_code=409, detail="provider_policy_revision_changed")
+        setup = configured.own_server
+        raw_url = body.base_url if body.base_url is not None else (setup.base_url if setup is not None else None)
+        if raw_url is None:
+            raise HTTPException(status_code=409, detail="own_server_base_url_required")
+        try:
+            base = parse_base_url(raw_url)
+        except OwnServerError as exc:
+            raise HTTPException(status_code=422, detail=exc.code) from None
+        key = typed_key or None
+        if key is None and setup is not None and setup.base_url == base.base_url and setup.credential_fingerprint:
+            # The stored key goes only to the saved address.
+            try:
+                key = await capture_own_server_credential(expected_revision=configured.egress_revision,
+                    expected_fingerprint=setup.credential_fingerprint)
+            except PermissionError as exc:
+                raise HTTPException(status_code=409, detail=str(exc) or "own_server_credential_unavailable") from None
+        started = time.monotonic()
+        try:
+            base, addresses, models, dropped, model_metadata = await check_own_server_with_metadata(
+                base.base_url, key=key, timeout=_OWN_SERVER_CHECK_TIMEOUT_SECONDS,
+            )
+        except OwnServerError as exc:
+            status = 422 if exc.code.startswith(("own_server_address", "own_server_url")) else 502
+            raise HTTPException(status_code=status, detail={"code": exc.code,
+                "message": own_server_reason_label(exc.code, host=base.host,
+                    default="Seraph could not check {server}.")}) from None
+        latency_ms = max(int((time.monotonic() - started) * 1000), 0)
+        current = read_model_fabric_configuration()
+        if current.status == "degraded" or current.egress_revision != configured.egress_revision:
+            raise HTTPException(status_code=409, detail="provider_policy_revision_changed")
+        # A check of an address other than the saved one is a candidate: it
+        # never replaces the record a working saved slot uses; the save
+        # promotes it (ADR-040).
+        saved_url = setup.base_url if setup is not None else None
+        candidate = saved_url is not None and saved_url != base.base_url
+        prior = next((item for item in (read_own_server_endpoint(), read_own_server_candidate())
+            if item is not None and item.base_url == base.base_url), None)
+        # Every check advances the revision floor, saved or not, so a
+        # revision is never handed out twice.
+        last = max(own_server_last_revision(), setup.endpoint_revision_floor if setup is not None else 0) + 1
+        same = prior is not None and prior.addresses == addresses
+        endpoint_revision = prior.revision if same else last
+        record = OwnServerEndpoint(base_url=base.base_url, scheme=base.scheme, host=base.host, port=base.port,
+            path=base.path, addresses=addresses, checked_at=datetime.now(timezone.utc).isoformat(),
+            revision=endpoint_revision, models=models, models_dropped=dropped, last_revision=last,
+            model_metadata=model_metadata or None)
+        try:
+            write_own_server_endpoint(record, candidate=candidate)
+        except (OSError, ValueError) as exc:
+            raise HTTPException(status_code=503, detail="own_server_endpoint_record_unavailable") from exc
+    payload = await model_fabric_settings_payload()
+    payload["own_server_check"] = {"outcome": "passed", "base_url": base.base_url,
+        "endpoint_revision": endpoint_revision, "revision_changed": not same, "models": list(models),
+        "saved": not candidate,
+        "models_dropped": dropped, "latency_ms": latency_ms, "label": _own_server_label(base.base_url),
+        "model_metadata": model_metadata}
+    return payload
+
+
+def _own_server_label(base_url: str | None, slot: str = "text") -> str | None:
+    from src.model_fabric.configuration import own_server_label
+    return own_server_label(base_url, slot)
+
+
+def _own_server_structured_mode(profile) -> str:
+    """The mode screenshots use for ``profile``: json_schema only while the
+    stored passing check is bound to this exact profile (ADR-040)."""
+    from src.model_fabric.configuration import own_server_vision_structured, read_model_fabric_configuration
+    try:
+        entry = own_server_vision_structured(read_model_fabric_configuration())
+    except Exception:
+        return "prompt_json"
+    bound = entry is not None and entry.get("profile_hash") == profile.contract_hash and entry.get("model") == profile.model
+    return "json_schema" if bound else "prompt_json"
+
+
+async def _own_server_setup_status(configured, *, read_key: bool = True) -> dict[str, object]:
+    """Plain-language own-server status (ADR-040). Never says private,
+    local-only, TEE or verified: the label says where the data goes and how."""
+    from src.model_fabric.configuration import (OWN_SERVER_SLOTS, OWN_SERVER_VAULT_KEY, own_server_embedding_test,
+        own_server_endpoint_for, own_server_route_block_reason, own_server_slot_block_reason,
+        own_server_vision_structured, read_own_server_endpoint, slot_provider)
+    from src.model_fabric.retirement import own_server_reason_label
+    setup = configured.own_server
+    record = read_own_server_endpoint()
+    providers = {name: slot_provider(configured, name) for name in OWN_SERVER_SLOTS}
+    if setup is None:
+        return {"status": "not_configured", "base_url": None, "label": None, "key_present": False,
+            "credential_fingerprint": None, "slot_providers": providers, "slots": {}, "endpoint": None,
+            "check_endpoint": "/api/settings/model-fabric/own-server/check"}
+    key_present = False
+    if setup.credential_fingerprint is not None and not read_key:
+        # Runtime status: no vault read per call; the fingerprint stands in.
+        key_present = None
+    elif setup.credential_fingerprint is not None:
+        try:
+            key = await vault_repository.get(OWN_SERVER_VAULT_KEY)
+            key_present = isinstance(key, str) and bool(key) and _fingerprint_secret(key) == setup.credential_fingerprint
+        except Exception:
+            key_present = False
+    matching = own_server_endpoint_for(configured, record)
+    slots = {}
+    for name, slot in sorted((setup.slots or {}).items()):
+        if slot is None:
+            continue
+        selected_here = providers[name] == "own_server"
+        slot_reason = own_server_slot_block_reason(configured, name, record) if selected_here else None
+        reason = own_server_route_block_reason(configured, name, record) if selected_here else None
+        shown = {key: value for key, value in slot.__dict__.items()
+            if key not in {"purpose_consent_revision", "consent_endpoint_revision"}}
+        test = own_server_embedding_test(configured, record) if name == "embedding" else None
+        structured = own_server_vision_structured(configured, record) if name == "vision" else None
+        slots[name] = {**shown, "provider": providers[name], "profile_id": f"own_server.{name}",
+            "status": ("not_selected" if not selected_here else "ready" if reason is None else "blocked"),
+            "reason_code": reason, "reason_label": own_server_reason_label(reason, base_url=setup.base_url) if reason else None,
+            # Consent is a slot gate; the embedding Test is a separate one-time gate.
+            "consent_current": selected_here and slot_reason is None,
+            "label": _own_server_label(setup.base_url, name),
+            "test": None if test is None else {"dimension": test.get("dimension"), "checked_at": test.get("checked_at"),
+                "response_model": test.get("response_model")},
+            "test_required": name == "embedding" and test is None,
+            "structured_output": None if name != "vision" else {
+                "mode": "json_schema" if structured is not None else "prompt_json",
+                "checked_at": structured.get("checked_at") if structured is not None else None}}
+    ready = any(item["status"] == "ready" for item in slots.values())
+    selected = [name for name, provider in providers.items() if provider == "own_server"]
+    reason = next((slots[name]["reason_code"] for name in selected if name in slots and slots[name]["reason_code"]),
+        None) or next((own_server_slot_block_reason(configured, name, record) for name in selected
+            if name not in slots), None)
+    from src.model_fabric.own_server_endpoint import parse_base_url
+    base = parse_base_url(setup.base_url) if setup.base_url is not None else None
+    embedding_index = None
+    if providers.get("embedding") == "own_server":
+        try:
+            from src.memory.near_embedding_reindex import reindex_status
+            embedding_index = await reindex_status()
+        except Exception:
+            embedding_index = {"provider": "own_server", "recall_mode": "lexical",
+                "slot_reason_code": "own_server_embedding_index_unavailable", "destination": None}
+    return {"embedding_index": embedding_index,
+        "status": "ready" if ready else "blocked" if selected else "configured",
+        "reason_code": None if ready else reason,
+        "reason_label": (None if ready or reason is None
+            else own_server_reason_label(reason, base_url=setup.base_url)),
+        "base_url": setup.base_url, "host": base.host if base else None, "scheme": base.scheme if base else None,
+        "label": _own_server_label(setup.base_url),
+        "key_present": key_present, "credential_fingerprint": setup.credential_fingerprint,
+        "slot_providers": providers, "slots": slots,
+        "endpoint": None if matching is None else {"revision": matching.revision, "checked_at": matching.checked_at,
+            "addresses": list(matching.addresses), "models": list(matching.models),
+            "models_dropped": matching.models_dropped, "address_changed": matching.address_changed,
+            "model_metadata": matching.model_metadata or {}},
+        "cost_label": "No charge — this is your own server.",
+        "check_endpoint": "/api/settings/model-fabric/own-server/check"}
+
+
 async def _reindex_principal(request: Request):
     from src.auth.service import authenticate_principal
     if not _is_local_request(request):
-        raise HTTPException(status_code=403, detail="NEAR re-index requires a loopback request or an authenticated operator")
+        raise HTTPException(status_code=403, detail="Memory re-index requires a loopback request or an authenticated operator")
     principal = getattr(getattr(request.state, "operator", None), "principal", None) or get_current_trust_principal()
     if principal is None or not principal.authenticated:
         raise HTTPException(status_code=403, detail="authenticated operator required")
@@ -1372,7 +1955,8 @@ async def _near_tee_setup_status(configured, accounting):
     from src.model_fabric.near_tee_embeddings import NEAR_TEE_EMBEDDING_CHECK_CAPABILITIES
     base = {"schema_version": "seraph.near.tee.setup.v1", "api_base": "https://cloud-api.near.ai/v1",
         "allowlist": allowlists, "implemented_slots": list(NEAR_TEE_IMPLEMENTED_SLOTS),
-        "tee_verified": False, "e2ee": False, "disclosure": disclosure,
+        "tee_verified": False, "tcb_status": TcbVerificationStatus.UNVERIFIED.value,
+        "amber_disclosure": None, "e2ee": False, "disclosure": disclosure,
         "screenshot_disclosure": _NEAR_TEE_SCREENSHOT_DISCLOSURE,
         "vision_max_timeout_seconds": _vision_max_timeout_seconds(),
         "check_capabilities": {**{slot: sorted(items) for slot, items in NEAR_TEE_SLOT_CHECK_CAPABILITIES.items()},
@@ -1491,8 +2075,22 @@ async def _near_tee_setup_status(configured, accounting):
                     continue
                 chat_capabilities[capability] = ("ready" if proof is not None and proof_is_fresh(proof)
                     else f"proof_missing:{capability}")
+        attestation_binding = latest_near_attestation_status_for_slot(
+            name,
+            profile_hash=profile.contract_hash,
+            model=slot.model_id,
+            allow_outdated_tcb=slot.allow_outdated_tcb,
+        )
+        attestation_projection = project_near_attestation_status(
+            attestation_binding.recipient if attestation_binding is not None else None,
+            allow_outdated_tcb=slot.allow_outdated_tcb,
+        )
         slots[name] = {**{key: value for key, value in slot.__dict__.items() if key not in _LEGACY_AMOUNT_KEYS},
             "profile_id": profile.id, "profile_hash": profile.contract_hash,
+            "allow_outdated_tcb": attestation_projection["allow_outdated_tcb"],
+            "tcb_status": attestation_projection["tcb_status"],
+            "tee_verified": attestation_projection["tee_verified"],
+            "amber_disclosure": attestation_projection["amber_disclosure"],
             "chat_capabilities": chat_capabilities,
             # "catalog" (vision only), "capability_proof" or None (#1167).
             "structured_output_basis": structured_basis,
@@ -1525,10 +2123,38 @@ async def _near_tee_setup_status(configured, accounting):
         else "blocked" if "blocked" in statuses else "configuration_required")
     try:
         from src.memory.near_embedding_reindex import reindex_status
-        embedding_index = await reindex_status() if slots.get("embedding") is not None else None
+        from src.model_fabric.configuration import OWN_SERVER_PROVIDER_KIND, slot_provider
+        embedding_index = (await reindex_status() if slots.get("embedding") is not None
+            and slot_provider(configured, "embedding") != OWN_SERVER_PROVIDER_KIND else None)
     except Exception:
         embedding_index = {"recall_mode": "lexical", "slot_reason_code": "near_tee_embedding_index_unavailable"}
+    present_slots = [item for item in slots.values() if item is not None]
+    enabled_slots = [item for item in present_slots if item.get("enabled") is True]
+    any_outdated = any(
+        item.get("tcb_status") == TcbVerificationStatus.OUT_OF_DATE.value
+        for item in enabled_slots
+    )
+    verified_slots = [
+        item
+        for item in enabled_slots
+        if item.get("tcb_status") == TcbVerificationStatus.UP_TO_DATE.value
+        and item.get("tee_verified") is True
+    ]
+    if any_outdated:
+        overall_tcb_status = TcbVerificationStatus.OUT_OF_DATE.value
+        overall_tee_verified = False
+        overall_amber_disclosure: str | None = OUTDATED_TCB_AMBER_DISCLOSURE
+    elif enabled_slots and len(verified_slots) == len(enabled_slots):
+        overall_tcb_status = TcbVerificationStatus.UP_TO_DATE.value
+        overall_tee_verified = True
+        overall_amber_disclosure = None
+    else:
+        overall_tcb_status = TcbVerificationStatus.UNVERIFIED.value
+        overall_tee_verified = False
+        overall_amber_disclosure = None
     return {**base, "configured": True, "status": status, "embedding_index": embedding_index,
+        "tcb_status": overall_tcb_status, "tee_verified": overall_tee_verified,
+        "amber_disclosure": overall_amber_disclosure,
         "reason_code": next((item["reason_code"] for item in slots.values() if item and item["reason_code"]), None),
         "key_present": key_present, "credential_fingerprint": setup.credential_fingerprint, "slots": slots}
 
@@ -1569,6 +2195,7 @@ async def run_model_fabric_canary(body: CapabilityCanaryRequest, request: Reques
     configured = read_model_fabric_configuration()
     setup = configured.openrouter_setup
     near_tee_key = None
+    own_server_key = None
     vision_structured = None
     check_output_tokens = None
     if profile.provider_kind == "near_tee":
@@ -1619,6 +2246,31 @@ async def run_model_fabric_canary(body: CapabilityCanaryRequest, request: Reques
             "embedding": "memory_embedding"}[slot_name]
         policy = (near_tee_policy_for_runtime(configured, slot_runtime_path)
             or WorkloadPolicy(runtime_path="capability_probe"))
+    elif profile.provider_kind == "own_server":
+        # ADR-040 "Test": one fixed request over the pinned own-server client,
+        # through the broker and ledger; never the generic canary client.
+        from src.model_fabric.configuration import (capture_own_server_credential, own_server_policy_for_runtime,
+            own_server_slot_block_reason, own_server_slot_for_profile, own_server_slot_policy)
+        from src.model_fabric.own_server import OWN_SERVER_SLOT_TEST_CAPABILITIES
+        slot_name = own_server_slot_for_profile(profile.id)
+        if slot_name is None:
+            raise HTTPException(status_code=403, detail="canary_exact_slot_required")
+        if body.capability not in OWN_SERVER_SLOT_TEST_CAPABILITIES[slot_name]:
+            raise HTTPException(status_code=422, detail="own_server_capability_check_unsupported")
+        if reason := own_server_slot_block_reason(configured, slot_name):
+            raise HTTPException(status_code=409, detail=reason)
+        try:
+            own_server_key = await capture_own_server_credential(expected_revision=configured.egress_revision,
+                expected_fingerprint=configured.own_server.credential_fingerprint)
+        except PermissionError as exc:
+            raise HTTPException(status_code=409, detail=str(exc) or "own_server_credential_unavailable") from exc
+        if slot_name == "text":
+            policy = (own_server_policy_for_runtime(configured, "chat_agent")
+                or WorkloadPolicy(runtime_path="capability_probe"))
+        else:
+            # The slot's own exact policy: the embedding Test is what clears
+            # the embedding slot's one-time Test gate, so it never waits on it.
+            policy = own_server_slot_policy("capability_probe", slot_name)
     elif setup is not None and setup.schema_version in {OPENROUTER_SETUP_V2_SCHEMA_VERSION, OPENROUTER_SETUP_V3_SCHEMA_VERSION}:
         # This existing proof generator is an explicit target exception, never
         # an ordinary task-class mapping or an unknown-to-text fallback.
@@ -1650,22 +2302,30 @@ async def run_model_fabric_canary(body: CapabilityCanaryRequest, request: Reques
         capability=body.capability,
         policy=policy,
         timeout_seconds=body.timeout_seconds,
-        credential_present=near_tee_key is not None if profile.provider_kind == "near_tee" else None,
+        credential_present=(near_tee_key is not None if profile.provider_kind == "near_tee"
+            else (profile.keyless or own_server_key is not None) if profile.provider_kind == "own_server" else None),
     )
     if static_reasons:
         raise HTTPException(status_code=422, detail={"non_routable_reasons": static_reasons})
-    fixture = _canary_fixture(profile, body.capability, vision_structured=vision_structured,
-        output_tokens=check_output_tokens)
+    if profile.provider_kind == "own_server":
+        from src.model_fabric.own_server import own_server_test_body
+        payload = own_server_test_body(profile, max_tokens=64, capability=body.capability)
+        fixture = {"json": payload, "digest_payload": payload, "output_tokens": payload.get("max_tokens", 1)}
+    else:
+        fixture = _canary_fixture(profile, body.capability, vision_structured=vision_structured,
+            output_tokens=check_output_tokens)
     if not _MANUAL_CANARY_LOCK.acquire(blocking=False):
         raise HTTPException(status_code=409, detail="Another manual model canary is already running")
     try:
         return await _run_model_fabric_canary_locked(body, profile, policy, candidate, principal, fixture,
-            near_tee_key=near_tee_key)
+            near_tee_key=near_tee_key, own_server_key=own_server_key)
     finally:
         _MANUAL_CANARY_LOCK.release()
 
 
-async def _run_model_fabric_canary_locked(body, profile, policy, candidate, principal, fixture, near_tee_key=None):
+async def _run_model_fabric_canary_locked(body, profile, policy, candidate, principal, fixture, near_tee_key=None,
+                                          own_server_key=None):
+    own_server_observed: dict[str, object] = {}
 
     now = time.time()
     data_digest = canonical_digest(fixture["digest_payload"])
@@ -1704,6 +2364,11 @@ async def _run_model_fabric_canary_locked(body, profile, policy, candidate, prin
     )
 
     async def transport(candidate, _trust_request, requirements):
+        if candidate.profile.provider_kind == "own_server":
+            from src.model_fabric.own_server import own_server_capability_check_transport
+            return await own_server_capability_check_transport(profile=candidate.profile,
+                capability=body.capability, body=fixture["json"], key=own_server_key,
+                deadline_at=context.deadline_at, observed=own_server_observed)
         if candidate.profile.provider_kind == "near_tee" and candidate.profile.id == "near_tee.embedding":
             from src.model_fabric.near_tee_embeddings import near_tee_embedding_capability_check_transport
             return await near_tee_embedding_capability_check_transport(profile=candidate.profile,
@@ -1731,6 +2396,8 @@ async def _run_model_fabric_canary_locked(body, profile, policy, candidate, prin
         check_headers = near_request_headers(key=near_tee_key, no_aliasing=True, json_body=True)
         guard = bind_precontact_guard(lambda: precontact_reason(headers=check_headers,
             deadline_at=context.deadline_at, inference_timeout_seconds=body.timeout_seconds))
+    if candidate.profile.provider_kind == "own_server":
+        guard = bind_precontact_guard(lambda: _own_server_test_precontact_reason(candidate.profile))
     with guard:
         result = await run_capability_probe(
             context=context,
@@ -1763,7 +2430,7 @@ async def _run_model_fabric_canary_locked(body, profile, policy, candidate, prin
             or (result.proof_persistence.error_code if result.proof_persistence else None)
             or "canary_persistence_incomplete"
         )
-    return {
+    response = {
         "profile_id": profile.id,
         "capability": body.capability,
         "outcome": operator_outcome,
@@ -1772,6 +2439,55 @@ async def _run_model_fabric_canary_locked(body, profile, policy, candidate, prin
         "receipt_persistence": result.route_persistence.status,
         "proof_persistence": result.proof_persistence.status if result.proof_persistence else "not_persisted",
     }
+    if profile.provider_kind == "own_server":
+        from src.model_fabric.own_server import record_own_server_test_result
+        from src.model_fabric.retirement import own_server_reason_label
+        latency = own_server_observed.get("elapsed_ms")
+        passed = result.outcome == "passed"
+        if passed or own_server_observed.get("schema_mismatch"):
+            # ADR-040: a passing Test, or a structured-output answer that did
+            # not follow the schema, is kept bound to the exact profile. A
+            # failed contact never undoes an earlier pass.
+            try:
+                record_own_server_test_result(profile, body.capability, passed=passed, observed=own_server_observed)
+            except (OSError, ValueError):
+                operator_error = operator_error or "own_server_test_record_unavailable"
+        dimension = own_server_observed.get("dimension") if passed else None
+        message = (f"Your server answered in {latency} ms." if passed and latency is not None
+            else own_server_reason_label(operator_error, default="{Server} did not give a usable answer."))
+        if dimension is not None:
+            message += f" Its vectors have {dimension} numbers."
+        if body.capability == "structured_output" and (passed or own_server_observed.get("schema_mismatch")):
+            message = ("Your server returned schema-checked JSON; screenshots now ask for it." if passed
+                else "Your server did not return schema-checked JSON; screenshots keep using strictly checked "
+                    "prompt JSON.")
+        response["own_server_test"] = {
+            "latency_ms": latency, "response_model": own_server_observed.get("response_model"),
+            "cost_label": "No charge — this is your own server.",
+            "dimension": dimension,
+            # The mode screenshots use now; a failed contact leaves it as it was.
+            "structured_mode": (_own_server_structured_mode(profile)
+                if body.capability == "structured_output" else None),
+            "message": message,
+        }
+    return response
+
+
+def _own_server_test_precontact_reason(profile) -> str | None:
+    """The own-server Test's contact-time check: same policy, same checked endpoint."""
+    from src.model_fabric.accounting import assert_current_inference_policy
+    from src.model_fabric.configuration import (read_model_fabric_configuration, own_server_endpoint_for,
+        own_server_slot_for_profile, own_server_slot_block_reason)
+    try:
+        assert_current_inference_policy()
+    except Exception as exc:
+        return getattr(exc, "code", None) or "provider_policy_revision_changed"
+    configured = read_model_fabric_configuration()
+    record = own_server_endpoint_for(configured)
+    controls = (profile.options or {}).get("_seraph_own_server", {})
+    if record is None or controls.get("endpoint_revision") != record.revision:
+        return "own_server_not_checked"
+    return own_server_slot_block_reason(configured, own_server_slot_for_profile(profile.id) or "text", record)
 
 
 def _canary_fixture(profile: ProviderProfile, capability: str, *, vision_structured: bool | None = None,
@@ -1791,29 +2507,6 @@ def _canary_fixture(profile: ProviderProfile, capability: str, *, vision_structu
         payload = structured_check_body(model=profile.model, structured=structured,
             max_tokens=64 if output_tokens is None else output_tokens)
         return {"json": payload, "digest_payload": payload, "output_tokens": payload["max_tokens"]}
-    if profile.transport_adapter == "vlm_analyze_file":
-        prompt = "Describe whether this fixed canary image is readable."
-        if capability == ModelCapability.STRUCTURED_OUTPUT.value:
-            prompt = (
-                "Return the structured Seraph screenshot-analysis object for this image, "
-                "including schema_version and summary fields."
-            )
-        form = {
-            "model": profile.model,
-            "prompt": prompt,
-        }
-        file_metadata = {
-            "filename": "canary.png",
-            "content_type": "image/png",
-            "sha256": hashlib.sha256(_ONE_PIXEL_PNG).hexdigest(),
-        }
-        return {
-            "form": form,
-            "digest_payload": {
-                "fields": form,
-                "file": file_metadata,
-            },
-        }
     if profile.transport_adapter == "openai_compatible_embeddings":
         payload = finalized_openai_compatible_embeddings_body(model_id=profile.model,
             inputs="Seraph fixed non-sensitive embedding canary.", options=profile.options)
@@ -1855,13 +2548,6 @@ def _static_profile_route_reasons(
         reasons.append("profile_disabled")
     if capability in {item.value for item in ModelCapability} and capability not in profile.capabilities:
         reasons.append(f"capability_not_declared:{capability}")
-    if profile.transport_adapter == "vlm_analyze_file" and capability not in {
-        ModelCapability.VISION.value,
-        ModelCapability.STRUCTURED_OUTPUT.value,
-        "health",
-        "latency_ms",
-    }:
-        reasons.append("adapter_capability_mismatch")
     if profile.transport_adapter == "openai_compatible_chat" and capability == ModelCapability.VISION.value:
         if ModelCapability.VISION.value not in profile.capabilities:
             reasons.append("adapter_capability_mismatch")
@@ -1871,12 +2557,16 @@ def _static_profile_route_reasons(
     if profile.max_output_tokens is None or profile.max_output_tokens < output_tokens:
         reasons.append("profile_limit_unknown_or_insufficient:output_tokens")
     timeout_ms = int(timeout_seconds * 1000)
-    if profile.max_latency_ms is None or profile.max_latency_ms > timeout_ms:
+    own_server = profile.provider_kind == "own_server"
+    if not own_server and (profile.max_latency_ms is None or profile.max_latency_ms > timeout_ms):
+        # The own-server Test is bounded by its own timeout, not the slot's.
         reasons.append("profile_limit_unknown_or_insufficient:latency_ms")
     if not (profile.task_classes or ((profile.task_class,) if profile.task_class else ())):
         reasons.append("profile_task_unknown")
     if candidate.endpoint_class.value == "remote":
         pass  # ADR-037 (#1284): no remote route is unready for a cost reason.
+    elif own_server:
+        pass
     elif profile.local_resource_ms is None or profile.local_resource_ms > timeout_ms:
         reasons.append("profile_local_resource_unknown_or_noncompliant")
     return list(dict.fromkeys(reasons))
@@ -1904,13 +2594,17 @@ async def model_fabric_settings_payload() -> dict[str, object]:
     accounting = await durable_job_repository.inference_accounting_snapshot()
     near_status = await _near_text_setup_status(configured, accounting)
     near_tee_status = await _near_tee_setup_status(configured, accounting)
+    own_server_status = await _own_server_setup_status(configured)
     tee_active = near_tee_status.get("status") == "ready"
+    # ADR-040: a ready own-server slot is an active provider as well.
+    own_active = own_server_status.get("status") == "ready"
+    text_on_own_server = own_server_status["slot_providers"].get("text") == "own_server"
     if openrouter_setup_status is not None and (configured.egress_revoked or not configured.openrouter_setup.cloud_egress_acknowledged or _accounting_block_reason(accounting)):
         openrouter_setup_status["status"] = "blocked"
         openrouter_setup_status["error_code"] = configured.error_code or "provider_policy_revoked" if configured.egress_revoked else "openrouter_egress_acknowledgement_required" if not configured.openrouter_setup.cloud_egress_acknowledged else accounting.get("reason_code")
         status = "blocked"
         _block_setup_slots(openrouter_setup_status, openrouter_setup_status["error_code"])
-    if openrouter_retired() and status not in {"degraded"} and not tee_active:
+    if openrouter_retired() and status not in {"degraded"} and not tee_active and not own_active:
         # No canonical route has an active provider without a ready NEAR TEE slot.
         status = "blocked"
     _apply_openrouter_retirement(openrouter_setup_status)
@@ -1930,12 +2624,15 @@ async def model_fabric_settings_payload() -> dict[str, object]:
         "openrouter_setup": openrouter_setup_status,
         "near_text": near_status,
         "near_tee": near_tee_status,
+        "own_server": own_server_status,
         "inference_lane": _inference_lane_status(configured),
         "provider_retirement": _provider_retirement_status(),
-        "active_inference_provider": "near_tee" if tee_active else None if openrouter_retired() else OPENROUTER_PROVIDER_KIND,
+        "active_inference_provider": ("own_server" if own_active and (text_on_own_server or not tee_active)
+            else "near_tee" if tee_active else None if openrouter_retired() else OPENROUTER_PROVIDER_KIND),
         # One precedence shared with the Work verticals (#1156).
-        "inference_block_reason": inference_block_reason(configured, near_tee_ready=tee_active,
-            near_tee_reason=near_tee_status.get("reason_code")),
+        "inference_block_reason": inference_block_reason(configured, near_tee_ready=tee_active or own_active,
+            near_tee_reason=own_server_status.get("reason_code") if text_on_own_server
+                else near_tee_status.get("reason_code")),
         # "blocked" above is scoped to the canonical inference routes; the
         # separate NEAR text Work capability reports its own readiness here.
         "status_scope": "canonical_inference_routes",
@@ -2146,6 +2843,7 @@ async def model_fabric_runtime_status(active_profile: str | None) -> dict[str, o
     inference_readiness = _active_profile_readiness(
         all_profiles,
         active_profile=active_profile,
+        configured=configured,
     )
     if accounting_reason:
         inference_readiness = {**inference_readiness, "status": "blocked",
@@ -2156,7 +2854,15 @@ async def model_fabric_runtime_status(active_profile: str | None) -> dict[str, o
     except Exception:
         near_tee_status = None
         degraded = True
+    try:
+        # ADR-040: every slot on the operator's own server (text, vision,
+        # embedding) with its plain reason. Local reads only.
+        own_server_status = await _own_server_setup_status(configured, read_key=False)
+    except Exception:
+        own_server_status = None
+        degraded = True
     return {
+        "own_server": own_server_status,
         "status": (
             "degraded"
             if degraded
@@ -2190,15 +2896,84 @@ async def model_fabric_runtime_status(active_profile: str | None) -> dict[str, o
         },
         "runtime_paths": runtime_paths,
         "workloads": workloads,
+        "route_specs": _route_spec_payload(),
     }
+
+
+def _route_spec_payload() -> dict[str, dict[str, object]]:
+    """What each registered route declares about its content and work (#1111).
+
+    ``replaces`` names the route a caller moved off (``strategist_agent`` for
+    the external-content callers), so Settings shows the change. Local only.
+    """
+    from src.model_fabric.caller_context import ROUTE_PREDECESSORS
+    return {path: {"workload": spec.workload.value, "content_origin": spec.origin.value,
+                   "task_class": spec.task_class, "replaces": ROUTE_PREDECESSORS.get(path)}
+            for path, spec in CANONICAL_ROUTE_SPECS.items()}
 
 
 def _active_profile_readiness(
     profiles: list[dict[str, object]],
     *,
     active_profile: str | None,
+    configured: ModelFabricConfiguration | None = None,
 ) -> dict[str, object]:
-    """Return explicit active-route readiness without probing the provider."""
+    """Return explicit active-route readiness without probing the provider.
+
+    #1484: reports the route in use. When the stored configuration has a
+    NEAR TEE or own-server text slot, that slot is the chat route and its
+    local (no-contact) truth is the readiness. Only when no current slot
+    serves chat is the stored legacy OpenRouter profile reported, with its
+    stable retirement reason.
+    """
+    route = _configured_chat_route_readiness(
+        read_model_fabric_configuration() if configured is None else configured)
+    if route is not None:
+        route_profile_id, provider, slot_reasons = route
+        profile = next(
+            (
+                item
+                for item in profiles
+                if isinstance(item, dict) and str(item.get("id") or "") == route_profile_id
+            ),
+            None,
+        )
+        route_reasons = list(slot_reasons)
+        if profile is None:
+            route_reasons.append("active_profile_missing")
+        elif profile.get("model_fabric_eligible") is not True:
+            route_reasons.append(
+                "profile_ineligible:" + str(profile.get("model_fabric_exclusion_reason") or "unknown")
+            )
+        deduped_reasons = list(dict.fromkeys(route_reasons))
+        result: dict[str, object] = {
+            "status": "ready" if not deduped_reasons else "blocked",
+            "profile_id": route_profile_id,
+            "provider": provider,
+            "reasons": deduped_reasons,
+        }
+        if provider == "near_tee":
+            resolved_cfg = read_model_fabric_configuration() if configured is None else configured
+            text_slot = near_tee_slot(resolved_cfg, "text")
+            if text_slot is not None:
+                text_profile = near_tee_profile_for_slot("text", text_slot)
+                binding = latest_near_attestation_status_for_slot(
+                    "text",
+                    profile_hash=text_profile.contract_hash,
+                    model=text_slot.model_id,
+                    allow_outdated_tcb=text_slot.allow_outdated_tcb,
+                )
+                att = project_near_attestation_status(
+                    binding.recipient if binding is not None else None,
+                    allow_outdated_tcb=text_slot.allow_outdated_tcb,
+                )
+                result["tcb_status"] = att["tcb_status"]
+                result["tee_verified"] = att["tee_verified"]
+                result["amber_disclosure"] = att["amber_disclosure"]
+                result["allow_outdated_tcb"] = att["allow_outdated_tcb"]
+        return result
+    # No current slot serves chat: the stored route is the retired OpenRouter
+    # profile or nothing. Report it truthfully with the stable reasons.
     profile_id = str(active_profile or "").strip()
     reasons: list[str] = []
     profile = next(
@@ -2224,8 +2999,8 @@ def _active_profile_readiness(
                 reasons.append("profile_not_routable")
 
     if openrouter_retired():
-        # ADR-035: name the cause first so the operator sees "retired", not
-        # a missing-consent puzzle. NEAR TEE slots are not implemented yet.
+        # ADR-035: no slot serves chat; name the retired stored route and
+        # the absent provider first so the operator sees why chat is blocked.
         reasons.insert(0, OPENROUTER_RETIRED_REASON)
         reasons.insert(1, NO_ACTIVE_PROVIDER_REASON)
     policy = effective_workload_policy("chat_agent")
@@ -2233,8 +3008,6 @@ def _active_profile_readiness(
         reasons.append("chat_cloud_egress_not_allowed")
     if not policy.cloud_egress_acknowledged:
         reasons.append("chat_cloud_consent_missing")
-    if set(policy.allowed_provider_kinds) != {"openrouter"}:
-        reasons.append("chat_provider_policy_missing")
 
     deduped_reasons = list(dict.fromkeys(reasons))
     return {
@@ -2243,6 +3016,33 @@ def _active_profile_readiness(
         "provider": None if openrouter_retired() else "openrouter",
         "reasons": deduped_reasons,
     }
+
+
+def _configured_chat_route_readiness(
+        configured: ModelFabricConfiguration,
+) -> tuple[str, str, list[str]] | None:
+    """The stored chat route's local readiness (#1484), or None.
+
+    Mirrors the effective-route determination: the text slot's provider
+    choice (ADR-040 own server, else NEAR TEE) when a ready configuration
+    carries that slot. Returns ``(profile_id, provider, block reasons)``.
+    Local reads only: no catalog read, DNS lookup or provider contact.
+    """
+    if configured.status != "ready":
+        return None
+    try:
+        slot_name = route_slot_for_task_class(canonical_route_spec("chat_agent").task_class)
+    except ValueError:
+        return None
+    own = configured.own_server
+    if own is not None and (own.slot_providers or {}).get(slot_name) == OWN_SERVER_PROVIDER_KIND:
+        reason = own_server_route_block_reason(configured, slot_name)
+        return own_server_profile_id(slot_name), "own_server", [] if reason is None else [reason]
+    near = configured.near_tee
+    if near is not None and near_tee_slot(configured, slot_name) is not None:
+        reason = near_tee_slot_block_reason(configured, slot_name)
+        return near_tee_profile_id(slot_name), "near_tee", [] if reason is None else [reason]
+    return None
 
 
 async def _execute_canary_transport(
@@ -2261,46 +3061,35 @@ async def _execute_canary_transport(
     started = time.monotonic()
     embedding_dimension = None
     async with httpx.AsyncClient(timeout=timeout_seconds, follow_redirects=False) as client:
-        if profile.transport_adapter == "vlm_analyze_file":
-            response = await client.post(
-                endpoint,
-                data=fixture["form"],
-                files={"file": ("canary.png", _ONE_PIXEL_PNG, "image/png")},
-                headers={key: value for key, value in headers.items() if key != "Content-Type"},
-            )
-            response.raise_for_status()
-            if not _validate_vlm_canary_response(response.json(), capability):
-                return CapabilityProbeObservation(False, error_code="canary_shape_invalid")
-        else:
-            payload = fixture["json"]
-            if capability == ModelCapability.STREAMING.value:
-                assert_current_inference_policy()
-                async with client.stream("POST", endpoint, headers=headers, json=payload) as response:
-                    response.raise_for_status()
-                    observed = False
-                    async with closing_body(response.aiter_lines()) as lines:
-                        async for line in lines:
-                            if line.strip().startswith("data:"):
-                                try:
-                                    capture_inference_usage(json.loads(line.strip()[5:].strip(), parse_float=Decimal))
-                                except (ValueError, TypeError):
-                                    pass
-                            if _streaming_canary_delta(line):
-                                observed = True
-                if not observed:
-                    return CapabilityProbeObservation(False, error_code="stream_empty")
-            else:
-                assert_current_inference_policy()
-                response = await client.post(endpoint, headers=headers, json=payload)
-                capture_response_usage(response)
+        payload = fixture["json"]
+        if capability == ModelCapability.STREAMING.value:
+            assert_current_inference_policy()
+            async with client.stream("POST", endpoint, headers=headers, json=payload) as response:
                 response.raise_for_status()
-                if profile.transport_adapter == "openai_compatible_embeddings":
-                    embedding_dimension = _embedding_canary_dimension(response.json())
-                    valid = embedding_dimension is not None
-                else:
-                    valid = _validate_chat_canary_response(response.json(), capability)
-                if not valid:
-                    return CapabilityProbeObservation(False, error_code="canary_shape_invalid")
+                observed = False
+                async with closing_body(response.aiter_lines()) as lines:
+                    async for line in lines:
+                        if line.strip().startswith("data:"):
+                            try:
+                                capture_inference_usage(json.loads(line.strip()[5:].strip(), parse_float=Decimal))
+                            except (ValueError, TypeError):
+                                pass
+                        if _streaming_canary_delta(line):
+                            observed = True
+            if not observed:
+                return CapabilityProbeObservation(False, error_code="stream_empty")
+        else:
+            assert_current_inference_policy()
+            response = await client.post(endpoint, headers=headers, json=payload)
+            capture_response_usage(response)
+            response.raise_for_status()
+            if profile.transport_adapter == "openai_compatible_embeddings":
+                embedding_dimension = _embedding_canary_dimension(response.json())
+                valid = embedding_dimension is not None
+            else:
+                valid = _validate_chat_canary_response(response.json(), capability)
+            if not valid:
+                return CapabilityProbeObservation(False, error_code="canary_shape_invalid")
     elapsed_ms = max(int((time.monotonic() - started) * 1000), 0)
     value = embedding_dimension if capability == ModelCapability.EMBEDDING.value else _proven_value(capability, elapsed_ms)
     if value is None:
@@ -2386,28 +3175,6 @@ def _streaming_canary_delta(line: str) -> bool:
     return isinstance(delta, dict) and isinstance(delta.get("content"), str) and bool(delta["content"])
 
 
-def _validate_vlm_canary_response(payload: object, capability: str = ModelCapability.VISION.value) -> bool:
-    if not isinstance(payload, dict):
-        return False
-    if capability == ModelCapability.STRUCTURED_OUTPUT.value:
-        analysis = payload.get("analysis")
-        return bool(
-            isinstance(analysis, dict)
-            and isinstance(analysis.get("schema_version"), str)
-            and analysis["schema_version"].strip()
-            and isinstance(analysis.get("summary"), str)
-            and analysis["summary"].strip()
-        )
-    for key in ("analysis", "output", "content", "text"):
-        value = payload.get(key)
-        if isinstance(value, str) and bool(value.strip()):
-            return True
-    result = payload.get("result")
-    if isinstance(result, str):
-        return bool(result.strip())
-    return _validate_vlm_canary_response(result, capability) if isinstance(result, dict) else False
-
-
 def _proven_value(capability: str, elapsed_ms: int) -> int | str | None:
     values = {
         "latency_ms": elapsed_ms,
@@ -2457,6 +3224,9 @@ def _workload_status(latest, latest_success, persistence_observation=None) -> di
         "attempted": _attempt_summary(attempts[-1]) if attempts else None,
         "attempt_count": len(attempts),
         "last_outcome": latest.outcome if latest is not None else None,
+        # #1111: what the last receipt recorded about the work and its content.
+        "last_workload": latest.workload if latest is not None else None,
+        "last_content_origins": list(latest.content_origins) if latest is not None else [],
         "fallback_used": latest.fallback_used if latest is not None else None,
         "fallback_reason_code": latest.fallback_reason_code if latest is not None else None,
         "degradation_codes": list(latest.degradation_codes) if latest is not None else [],

@@ -1,6 +1,7 @@
 """#1210: the managed Node entry, its scrubbed environment, signals, and the profile-scoped Cordis child."""
 from __future__ import annotations
 
+import errno
 import json
 import os
 from pathlib import Path
@@ -45,13 +46,16 @@ def test_the_managed_backend_starts_serves_alone_and_stops_in_order(tmp_path, sp
     assert backend.ready_file.stat().st_mode & 0o777 == 0o600
     assert backend.health() == 200
 
-    # One supervisor (the pid the launcher started), one worker that leads its own group.
+    # One supervisor (the pid the launcher started), one worker that leads its own group, and the plugin tree
+    # (#1211), launched closed in a group of its own.
     table = support.processes()
     assert "dist/src/managed.js" in table[backend.process.pid][2]
     assert table[worker][0] == backend.process.pid and table[worker][1] == worker
-    assert [pid for pid, row in table.items() if row[0] == backend.process.pid] == [worker]
-    # No value of the backend's environment is an argument of either process.
-    for pid in (backend.process.pid, worker):
+    child, tree = support.managed_children(backend.process.pid)
+    assert child == worker
+    support.check_tree_closed(backend.process.pid, tree)
+    # No value of the backend's environment is an argument of any of them.
+    for pid in (backend.process.pid, worker, tree):
         assert support.SECRET not in table[pid][2] and str(base / "workspace") not in table[pid][2]
     if sys.platform == "linux":
         names = {item.split(b"=", 1)[0] for item in
@@ -79,7 +83,7 @@ def test_the_managed_backend_starts_serves_alone_and_stops_in_order(tmp_path, sp
     record = backend.exit_record("seraph_worker_exit")
     assert (record["exit"], record["reason_code"], record["workspace_lock"]) == (
         "stopped", "worker_shutdown_requested", "released")
-    assert not backend.ready_file.exists() and support.group_members(worker) == []
+    assert not backend.ready_file.exists() and support.group_members(worker) == [] and _gone(tree)
     with runtime_workspace_owner(base / "workspace"):
         pass
     assert support.SECRET not in backend.text() + second.text() + third.text()
@@ -103,13 +107,40 @@ def test_a_stop_during_startup_is_neither_lost_nor_cuts_the_activation(tmp_path,
 
 
 @needs_runtime
+@pytest.mark.skipif(sys.platform != "linux", reason="descriptor flags are read from /proc")
+def test_the_plugin_tree_keeps_no_descriptor_the_supervisor_inherited(tmp_path, spawned):  # noqa: F811
+    """`host run` (systemd) leaves its start lock open in the supervisor. The tree closes that and anything else it
+    inherited before a plugin loads (#1211)."""
+    read, write = os.pipe()
+    try:
+        backend = support.start(spawned, tmp_path.resolve(), pass_fds=(write,))
+    finally:
+        os.close(write)
+    try:
+        backend.wait_ready()
+        supervisor = backend.process.pid
+        assert str(write) in os.listdir(f"/proc/{supervisor}/fd")  # the supervisor did inherit it
+        _worker, tree = support.managed_children(supervisor)
+        assert support.tree_inherited_descriptors(tree) == []
+        backend.process.send_signal(signal.SIGTERM)
+        assert backend.wait_exit() == 0, backend.text()[-4000:]
+        assert _gone(tree)
+    finally:
+        os.close(read)
+
+
+@needs_runtime
 def test_a_killed_worker_takes_its_group_along_and_is_not_restarted(tmp_path, spawned):  # noqa: F811
     base = tmp_path.resolve()
     backend = support.start(spawned, base)
     worker = backend.wait_ready()["worker"]
-    assert any("dist/src/bootstrap.js" in command for command in support.group_members(worker))
+    # #1211: the supervisor starts the plugin tree; the worker starts no Cordis child of its own.
+    assert not any("dist/src/bootstrap.js" in command or "dist/src/tree_process.js" in command
+                   for command in support.group_members(worker))
+    tree = support.managed_children(backend.process.pid)[1]
     os.kill(worker, signal.SIGKILL)
     assert backend.wait_exit() == 128 + signal.SIGKILL
+    assert _gone(tree)  # killed and reaped before the supervisor exited
     assert backend.exit_record("seraph_managed_exit")["reason"] == "worker_killed"
     wait_until_blocking(lambda: support.group_members(worker) == [], what="the worker's group to be empty")
     assert not backend.ready_file.exists()
@@ -118,16 +149,42 @@ def test_a_killed_worker_takes_its_group_along_and_is_not_restarted(tmp_path, sp
 
 
 @needs_runtime
-def test_a_killed_supervisor_leaves_no_worker_and_no_lease(tmp_path, spawned):  # noqa: F811
+def test_an_idle_worker_notices_at_once_that_its_tree_died(tmp_path, spawned):  # noqa: F811
+    """#1211: the worker reads its channel at all times. With no call in flight, a killed tree (one that had
+    answered its hello) is noticed straight away: the worker stops in order with plugin_tree_lost (77), and the
+    supervisor then exits 76 with why the tree ended. Nothing waits for a next call to find out."""
     base = tmp_path.resolve()
     backend = support.start(spawned, base)
     worker = backend.wait_ready()["worker"]
+    # The tree served: the boot (which ends before the backend is ready) did not end blocked.
+    assert "Cordis blocked at boot" not in backend.text(), backend.text()[-4000:]
+    tree = support.managed_children(backend.process.pid)[1]
+    os.kill(tree, signal.SIGKILL)
+    assert backend.wait_exit() == 76
+    assert backend.exit_record("seraph_managed_exit")["reason"] == "plugin_tree_crashed"
+    assert backend.exit_record("seraph_worker_exit")["exit"] == "plugin_tree_lost"
+    wait_until_blocking(lambda: support.group_members(worker) == [], what="the worker's group to be empty")
+    with runtime_workspace_owner(base / "workspace"):
+        pass
+
+
+@needs_runtime
+def test_a_killed_supervisor_leaves_no_worker_and_no_lease(tmp_path, spawned):  # noqa: F811
+    """A supervisor killed outright cannot stop anything (#1211): the worker sees parent loss and stops in order,
+    and the plugin tree, which shares only the channel with it, then sees its channel end and exits too."""
+    base = tmp_path.resolve()
+    backend = support.start(spawned, base)
+    worker = backend.wait_ready()["worker"]
+    tree = support.managed_children(backend.process.pid)[1]
     backend.process.kill()
     backend.wait_exit()
-    wait_until_blocking(lambda: support.group_members(worker) == [], what="the orphaned worker to stop by itself",
+    wait_until_blocking(lambda: support.group_members(worker) == [] and _gone(tree),
+                        what="the orphaned worker and tree to stop by themselves",
                         state=lambda: backend.text()[-2000:], bound=120.0)
     record = backend.exit_record("seraph_worker_exit")
-    assert (record["exit"], record["workspace_lock"]) == ("parent_lost", "released")
+    # The worker learns of its parent's loss on its stdin and may first see its session end; both are its
+    # orderly stop, with the lease released last.
+    assert record["exit"] in {"parent_lost", "plugin_tree_lost"} and record["workspace_lock"] == "released"
     # The stale ready file belongs to the dead supervisor; the next start replaces it.
     again = support.start(spawned, base)
     assert again.worker() != worker and again.wait_ready()["supervisor"] == again.process.pid
@@ -205,6 +262,10 @@ def test_the_supervisor_refuses_to_be_pid_1(tmp_path):
      "open(os.path.join(sys.argv[-1], 'stopped'), 'w')", 65, "worker_frame_invalid"),
     ("import os\nos.write(1, b'\\xff\\xff\\xff\\xff')\nimport sys\nsys.stdin.buffer.read()\n"
      "open(os.path.join(sys.argv[-1], 'stopped'), 'w')", 65, "worker_frame_invalid"),
+    # #1211: a frame the plugin tree rejects fences the tree, which exits at once. The worker sees its channel end
+    # and stops with plugin_tree_lost (77); the supervisor ends with treeLost and why the tree ended.
+    ("import os, sys\nos.write(5, b'\\0\\0\\0\\2{}')\nassert os.read(4, 1) == b''\n"
+     "open(os.path.join(sys.argv[-1], 'stopped'), 'w')\nsys.exit(77)", 76, "plugin_tree_lost"),
     # Exit 0 without being asked is a lost worker, so systemd restarts it.
     ("import os, sys\nopen(os.path.join(sys.argv[-1], 'stopped'), 'w')", 71, "worker_stopped_unasked"),
     ("import os, sys\nopen(os.path.join(sys.argv[-1], 'stopped'), 'w')\nsys.exit(78)", 78, "worker_failed"),
@@ -316,6 +377,85 @@ def test_the_launch_record_fits_its_pipe_or_the_start_is_refused():
         managed_entry.launch_pipe(b"x" * 64_000_000)
 
 
+def test_managed_entry_pins_cordis_legacy_in_the_supervisor_launch_record(monkeypatch, tmp_path):
+    """ADR-026 D3 (#1622): launching the Node Cordis supervisor pins its worker to cordis_legacy."""
+    from types import SimpleNamespace
+    from src.runtime_plugins import composition
+
+    captured: dict = {}
+
+    monkeypatch.setattr(
+        composition,
+        "reviewed_composition",
+        lambda **_kwargs: SimpleNamespace(node=Path("/opt/node"), managed_entrypoint=Path("/opt/managed.js")),
+    )
+
+    def fake_become(command, env):
+        captured["command"] = command
+        captured["env"] = env
+        return 0
+
+    opened: list[int] = []
+
+    def fake_launch_pipe(data):
+        captured["record"] = decode_record(data)
+        reader, writer = os.pipe()
+        opened.append(reader)
+        os.close(writer)
+        return reader
+
+    monkeypatch.setattr(managed_entry, "_become", fake_become)
+    monkeypatch.setattr(managed_entry, "launch_pipe", fake_launch_pipe)
+    monkeypatch.setattr(managed_entry.os, "dup2", lambda src, _dst: src)
+    monkeypatch.setattr(managed_entry.os, "set_inheritable", lambda *_args: None)
+    for key in (
+        "SERAPH_RUNTIME_COMPOSITION_MODE",
+        "RUNTIME_COMPOSITION_MODE",
+        "seraph_runtime_composition_mode",
+        "runtime_composition_mode",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    try:
+        assert managed_entry.main(["--host", "127.0.0.1", "--port", "8003", "--ready-file", str(tmp_path / "r")]) == 0
+    finally:
+        for fd in opened:
+            try:
+                os.close(fd)
+            except OSError as exc:
+                if exc.errno != errno.EBADF:
+                    raise
+    assert captured["record"].env["SERAPH_RUNTIME_COMPOSITION_MODE"] == "cordis_legacy"
+    assert captured["command"][:2] == ["/opt/node", "/opt/managed.js"]
+    assert captured["env"] == managed_entry.SUPERVISOR_ENV
+
+
+@pytest.mark.parametrize("env_key", ["SERAPH_RUNTIME_COMPOSITION_MODE", "RUNTIME_COMPOSITION_MODE"])
+def test_managed_entry_refuses_explicit_native_mode_before_touching_ready_file(monkeypatch, tmp_path, capsys, env_key):
+    """Explicit non-cordis_legacy mode fails closed before unlinking ready_file or spawning Node."""
+    from src.runtime_plugins import composition
+
+    ready_file = tmp_path / "backend.ready"
+    ready_file.write_text("existing", encoding="utf-8")
+    for key in (
+        "SERAPH_RUNTIME_COMPOSITION_MODE",
+        "RUNTIME_COMPOSITION_MODE",
+        "seraph_runtime_composition_mode",
+        "runtime_composition_mode",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv(env_key, "  NATIVE ")
+
+    def fail_if_called(*_args, **_kwargs):
+        raise AssertionError("should not be called when explicit mode is native")
+
+    monkeypatch.setattr(composition, "reviewed_composition", fail_if_called)
+    monkeypatch.setattr(managed_entry, "launch_pipe", fail_if_called)
+    monkeypatch.setattr(managed_entry, "_become", fail_if_called)
+    assert managed_entry.main(["--host", "127.0.0.1", "--port", "8003", "--ready-file", str(ready_file)]) == managed_entry.EXIT_USAGE
+    assert "native" in capsys.readouterr().err
+    assert ready_file.read_text(encoding="utf-8") == "existing"
+
+
 @pytest.mark.parametrize("data", [
     b"", b"{", b"[]", b'{"schema":"seraph.managed-launch.v1"}',
     b'{"schema":"other","env":{},"host":"127.0.0.1","port":1}',
@@ -377,18 +517,19 @@ def test_droppable_bundles_agree_with_the_trust_table_and_the_child():
 @needs_runtime
 def test_only_a_profile_that_drops_a_bundle_changes_the_composition():
     reviewed = reviewed_composition(node_path=Path(support.NODE))
-    assert scoped_composition(reviewed, None) is reviewed
+    default = scoped_composition(reviewed, None)
+    assert default.dropped == ("seraph-coach",)
     for name in ("local", "prod"):
-        assert scoped_composition(reviewed, PROFILES[name].bundles) is reviewed
+        assert scoped_composition(reviewed, PROFILES[name].bundles) == default
     headless = scoped_composition(reviewed, PROFILES["headless"].bundles)
-    dropped = {"seraph.settings.v1", "seraph.http.v1", "seraph.websocket.v1", "seraph.observer.v1"}
-    assert headless.dropped == ("seraph-cockpit", "seraph-edge")
+    dropped = {"seraph.settings.v1", "seraph.http.v1", "seraph.websocket.v1", "seraph.observer.v1", "seraph.coach.v1"}
+    assert headless.dropped == ("seraph-cockpit", "seraph-edge", "seraph-coach")
     assert [spec["id"] for spec in headless.profile["plugins"]] == [
         spec["id"] for spec in reviewed.profile["plugins"] if spec["id"] not in dropped]
     assert set(headless.plugin_digests) == set(reviewed.plugin_digests) - dropped
     assert headless.composition_digest != reviewed.composition_digest
     assert headless.package_digest == reviewed.package_digest
-    assert headless.child_argv[-1] == "--drop=seraph-cockpit,seraph-edge" and len(reviewed.child_argv) == 2
+    assert headless.child_argv[-1] == "--drop=seraph-cockpit,seraph-edge,seraph-coach" and len(reviewed.child_argv) == 2
 
 
 @needs_runtime
@@ -440,7 +581,7 @@ async def test_a_failed_shutdown_is_reported_with_the_state_of_the_lease(monkeyp
     from src.runtime_plugins.worker_entry import WorkerExit
 
     @asynccontextmanager
-    async def lifespan(app):
+    async def composition(app):
         app.state.provider_worker = None
         yield
         raise RuntimeError("the last step failed")
@@ -448,7 +589,8 @@ async def test_a_failed_shutdown_is_reported_with_the_state_of_the_lease(monkeyp
     async def nothing(*_args):
         return SimpleNamespace(ack=None)
 
-    monkeypatch.setattr("src.app.create_app", lambda: FastAPI(lifespan=lifespan))
+    monkeypatch.setattr("src.app.create_app", FastAPI)
+    monkeypatch.setattr("src.runtime_plugins.application.compose_application", composition)
     monkeypatch.setattr("src.workspace.production.runtime_workspace_owner_held", lambda: held)
     session = SimpleNamespace(serve=nothing, drain=nothing)
     report: dict = {}
@@ -504,13 +646,16 @@ def test_local_up_and_down_run_the_managed_backend(tmp_path):
         assert ready["supervisor"] == supervisor
         worker, table = ready["worker"], support.processes()
         assert "dist/src/managed.js" in table[supervisor][2] and table[worker][:2] == (supervisor, worker)
+        tree = support.managed_children(supervisor)[1]
         assert local.health() == 200
         assert f"running (PID {supervisor})" in local.run("status").stdout
         assert "already running" in local.run("up").stdout and int(local.pid_file.read_text()) == supervisor
     finally:
         down = local.run("down")
     assert down.returncode == 0 and "SIGKILL" not in down.stdout, (down, local.log())
-    assert _gone(supervisor) and support.group_members(worker) == []
+    assert _gone(supervisor) and support.group_members(worker) == [] and _gone(tree)
+    # `down` signals every process of the stack; the tree ignores the stop signals, so it is not a crashed tree.
+    assert "plugin_tree_crashed" not in local.log(), local.log()
     assert not local.pid_file.exists() and not local.pid_file.with_suffix(".ready").exists()
     with runtime_workspace_owner(local.workspace):
         pass
@@ -520,11 +665,13 @@ def test_local_up_and_down_run_the_managed_backend(tmp_path):
 @pytest.mark.parametrize("function", ["local_backend_argv", "host_backend_argv"])
 def test_both_launchers_start_the_managed_entry_unless_the_runtime_is_missing(tmp_path, function):
     show = f"{function}\nprintf '%s\\n' \"${{HOST_BACKEND_ARGV[@]}}\""
-    managed = _manage(tmp_path, show).stdout.splitlines()
+    native = _manage(tmp_path, show).stdout.splitlines()
+    managed = _manage(tmp_path, f"SERAPH_RUNTIME_COMPOSITION_MODE=cordis_legacy\n{show}").stdout.splitlines()
     direct = _manage(tmp_path, f"MANAGEMENT_ONLY_REASON=node_missing\n{show}").stdout.splitlines()
+    assert native[1:4] == ["-B", "-m", "src.runtime_plugins.managed_serving"]
     assert managed[1:4] == ["-I", "-B", str(BACKEND / "managed_entry.py")]
     assert managed[4:8][:2] == ["--host", "127.0.0.1"]
-    assert direct[1:4] == ["-B", "-m", "uvicorn"] and managed[managed.index("--otherwise") + 1:] == direct
+    assert direct[1:4] == ["-B", "-m", "src.runtime_plugins.management_serving"] and managed[managed.index("--otherwise") + 1:] == direct
 
 
 @pytest.mark.parametrize(("supervisor", "ready"), [("$$", "ready"), ("1", "pid_only"), ("", "pid_only")])

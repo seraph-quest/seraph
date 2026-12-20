@@ -15,22 +15,68 @@ Epic #736 foundation. Some implementations remain transitional while macOS and
 Linux remain peer core-host targets. New capabilities remain **Planned** until
 merged to `develop` with the required validation receipts.
 
-**Cordis runtime migration: Partial.**
+**Cordis runtime migration: Partial (native Python + Rust composition host Shipped as default under [#1622](https://github.com/seraph-quest/seraph/issues/1622)/[#1671](https://github.com/seraph-quest/seraph/issues/1671); legacy `runtime/cordis/` directory retained for `cordis_legacy` opt-in).**
+Per Roadmap Epic [#1622](https://github.com/seraph-quest/seraph/issues/1622), Phase 0 [#1623](https://github.com/seraph-quest/seraph/issues/1623), and ADR-026's 2026-12-20 D3 amendment, Seraph preserves typed services, fenced epochs, explicit dependency declarations, three trust boundaries, and fail-closed pinned trust services while running a **native Python + Rust composition host (`backend/src/runtime_plugins/native_host.py`, `RuntimeCompositionMode.NATIVE` default)** with zero Node.js / `runtime/cordis/dist` requirement on default boot. Setting `SERAPH_RUNTIME_COMPOSITION_MODE=cordis_legacy` — or setting `CORDIS_NODE_PATH` in `manage.sh` without explicitly setting `SERAPH_RUNTIME_COMPOSITION_MODE=native` — selects the legacy Node.js `runtime/cordis` child runtime, while upgraded `#1211` `LEGACY_RETIRED_SCHEMA` workspaces defer automatic rollback safely.
 [ADR-026](./decisions/026-all-plugin-cordis-architecture.md) records the accepted
 all-plugin composition target. Parts of it run on `develop` (each entry below
-states its own proof limits): an optional reviewed Cordis child process
+states its own proof limits): the default native Python + Rust composition host
+and optional legacy reviewed Cordis child process
 (`runtime/cordis`) hosting typed service facades over Python owners (#1007,
-#1018), guardian research (#1008), the chat agent loop (#1019), and presets,
+#1018), guardian research (#1008), the chat agent loop (#1019; its loop is Seraph's
+step executor, not smolagents' `agent.run`, since #1108's first slice; `store_secret` with
+per-argument sensitivity sealing, #1096), and presets,
 guardian, delegation and Board worker turns (#1020). Each runtime domain
 changes owner only through its fenced `RuntimeCompositionState` epoch. The
 Python/FastAPI backend remains the parent process and the owner of canonical
 state, authority, audit, scheduling and interfaces; A3 ownership of state,
 scheduling and interfaces (#1024–#1026) is not complete (#1025 moves the
 scheduler and dispatcher lifecycle decision to the owner rows, Shipped). Without Node or a
-built package only Cordis-dependent work blocks. Existing extension and
+built `runtime/cordis/dist` package, default `native` mode boots cleanly and only explicit `cordis_legacy` mode blocks. Existing extension and
 capability-pack support is separate from this migration.
 
-**Bounded iterative repository work: Partial; original-producer crash recovery: Planned.**
+**Ground-up `@seraph/pixel-ui` cockpit and Tauri 2 cross-platform clients (`#1626`, `#1627`): Partial.**
+Per Epic [#1622](https://github.com/seraph-quest/seraph/issues/1622) Phase 3
+([#1626](https://github.com/seraph-quest/seraph/issues/1626)) and Phase 4
+([#1627](https://github.com/seraph-quest/seraph/issues/1627)), `packages/pixel-ui`
+provides a shared 4-view RPG console (`Sanctum`, `Quest Log`, `Codex`, `Armory`)
+plus `FloatingHudView` with CSS 9-slice stepped pixel borders, integer-scaled
+companion sprites synced to audio RMS, sans-serif body typography, and a true
+single-chat thread (`WS /ws/chat` + `WS /ws/voice`). `frontend/` mounts
+`@seraph/pixel-ui` via `frontend/src/lib/pixelWebBridge.ts`, retiring legacy
+cockpit component trees and `CockpitView.tsx` while keeping `SettingsPanel` and
+operator auth intact. Legacy Expo `mobile/` and Python `daemon/` are removed in
+favor of `seraph-rs/` (`seraph-daemon`, `seraph-mcp-host`, `seraph-core`, and
+Tauri 2 `apps/seraph-app`), which packages `@seraph/pixel-ui` across macOS
+(`SeraphMacBridge` `NSPanel` floating HUD, Carbon `HotkeyMonitor`,
+`AVAudioEngine`, `WhisperKit` ANE / `SFSpeechRecognizer`), Linux (`cpal` +
+global shortcut), and iOS (`SeraphIosBridge.swift` `AVAudioEngine` /
+`SFSpeechRecognizer`, `AppIntents` Action Button voice shortcut, local
+`UNUserNotificationCenter` check-in reminders, Keychain pairing storage,
+Tailscale vs SideStore VPN connectivity banner, and unsigned `.ipa` scripts
+keeping `aps-environment` stripped for free-Apple-ID SideStore). All 47 modules in `backend/src/runtime_plugins/` (including `native_host.py`)
+remain actively referenced by live backend code (default `native` composition
+or explicit `cordis_legacy` mode) and are retained intact pending final
+removal of the legacy `runtime/cordis/` directory. Package, frontend, Rust unit/clippy, Mac `.app` smoke, and Xcode
+`aarch64-apple-ios-sim` / `aarch64-apple-ios` cross-compilation checks cover
+local mechanics; live interactive GUI, Linux desktop GUI execution, physical
+iPhone SideStore sideloading, and live end-to-end model turns remain unverified
+until operator testing.
+
+**Release 3 architecture & capabilities (D1–D4, [#1671](https://github.com/seraph-quest/seraph/issues/1671), [#1672](https://github.com/seraph-quest/seraph/issues/1672)): Partial.**
+The 2026-12-20 architectural amendments (D1–D4) and core capabilities are implemented on `develop` with isolated deterministic tests; each item below states whether it is **Shipped** or **Partial** and names its remaining unwired, external, or hardware boundaries:
+- **D1 concurrent remote inference, local GPU preemption, CPU ONNX embeddings & prompt-cache prefix ([ADR-002](./decisions/002-one-gpu-serial-priority-scheduling.md), `#1673` — Shipped):** `CONCURRENT_REMOTE` bounded concurrency (`max_inflight` 1..8, default `4`, dedicated `interactive_reserve` default `1`, per-slot blocked isolation) for `near_tee` remote slots; `SERIAL_LOCAL_GPU` (`max_inflight=1` + cooperative preemption of background jobs for interactive turns) for `own_server` single-GPU local servers; opt-in `local_onnx` CPU embedding provider (`CPUExecutionProvider`, `0 MiB` VRAM, `dir_fd` `O_NOFOLLOW` + reviewed SHA-256 verification, loud tamper refusal vs clean lexical FTS5 fallback); and cached static-to-volatile chat/WS prompt prefix with `mark_memory_tombstoned` invalidation.
+- **D2 packaging, one-line installer, `seraph-app` README & local model pack bootstrapper ([ADR-040](./decisions/040-operator-own-model-server.md), `#1323`, `#1478` README — Partial):** `scripts/install_local.sh` (one-line macOS/Linux installer with atomic `sqlite3.Connection.backup()` pre-upgrade backups, symlink refusal, `--venv-dir` XDG support, and `.env` preservation), `scripts/package_release.py` (deterministic tarball, AppImage `AppRun`, Homebrew `seraph.rb`, optional `.dmg`, `SHA256SUMS.txt`), `seraph-rs/apps/seraph-app/README.md` (Xcode + SideStore free-Apple-ID steps), and the ADR-040 D2 local model pack & `local_onnx` asset bootstrapper (`backend/src/model_fabric/local_model_pack.py`, `backend/src/api/local_model_pack.py`, standalone `LocalModelPackCard.tsx` exported from `@seraph/pixel-ui` and not yet mounted in Settings/SetupWizard views). Default production catalog manifests carry `ManifestPinStatus.PENDING_REVIEW` (`binary_sha256`/`model_sha256`/`tokenizer_sha256`/`bundle_sha256` set to `None`) and fail closed (`409 manifest_digest_unpinned`) until real upstream digests are reviewed and pinned; live `hdiutil` and physical iPhone SideStore verification remain operator-only.
+- **D3 native Python + Rust composition host, MCP schema-drift detection & monolith decomposition ([ADR-026](./decisions/026-all-plugin-cordis-architecture.md), `#1520`, `#1553`, `#1622` — Partial):** `NativeCompositionHost` (`backend/src/runtime_plugins/native_host.py`, `RuntimeCompositionMode.NATIVE` default) eliminates Node.js / `runtime/cordis/dist` on default boot while retaining `seraph-trust` pins, DAG validation, fenced epochs, Tier 2 Rust descriptor projection, and `cordis_legacy` opt-in; `#1553` is complete with canonical SHA-256 MCP tool description/schema rug-pull drift detection + `POST /api/mcp/servers/{name}/tools/{tool_name}/reallow` (`409` TOCTOU guard, wired into `McpConnectorCard.tsx`); `backend/src/memory/repository.py` (`8,278 → 396` LOC) and `backend/src/work_board/dispatcher.py` (`13,359 → 2,634` LOC) are decomposed into `< 3,000`-LOC owners with `-655` mypy errors (`6,353 → 5,698`). Physical deletion of the legacy `runtime/cordis/` directory remains deferred pending `cordis_legacy` retirement.
+- **D4 NEAR attestation, governed writes, `seraph-mcp-serve`, sandboxed execution, wiki/skills, desktop drivers & standing goals ([ADR-042](./decisions/042-near-deployment-attestation.md), [ADR-044](./decisions/044-session-low-risk-write-grants.md), [ADR-043](./decisions/043-repository-restart-recovery-by-kernel-proof.md) — Partial):**
+  - **NEAR D4 attestation & plaintext SSE (`#1472` — Partial):** backend closed default-deny sensitive route classifier, operator-only `allow_outdated_tcb` on non-sensitive text slots (`tee_verified=false` + backend `amber_disclosure` contract field), `NearPinnedGatewayTransport` pre-write SPKI pinning, and `AttestedStreamController` incremental plaintext SSE streaming (`StreamVerificationState` `unverified_stream` → `receipt_verified`, retract/quarantine on terminal failure). Cockpit UI rendering of the amber banner and stream verification badges is not yet wired, and `#1472` stays open pending live DCAP/NRAS activation.
+  - **Governed Write Bus & `SESSION_LOW_RISK` (`#1683`, `#1675`, partial `#1676` — Partial):** accepted `ADR-044`, `SESSION_LOW_RISK` auto-expiring grants (`LOCAL_UNSENT_DRAFT`, `BOUNDED_LOCAL_NOTE_APPEND`), governed write tools + exact-digest `POST /api/approvals/{id}/approve` + mounted `ActionApprovalCard.tsx`, Slack/M365 registration, and app-level 422 `input` redaction are wired; `QuietHoursPolicy` and `ingest_connector_triage_items` (`backend/src/work_board/triage.py`) are implemented and unit-tested as standalone helpers not yet wired to a live background poller.
+  - **Bidirectional `seraph-mcp-serve` & Fail-Closed Bots (`#1685` — Partial):** Rust `seraph-mcp-serve` (`stdio` + loopback HTTP with distinct tokens and 4-tool allowlist), pure in-memory constant-time scoped bearer auth, and flat local drafts API are wired and tested; fail-closed Slack/Discord bot adapters (`backend/src/integrations/slack_bot.py`, `discord_bot.py`) are standalone unit-tested modules not yet wired into `app.py` runtime startup, with live Slack/Discord APIs unverified.
+  - **Sandboxed `execute_code`, macOS Forwarder & Rust Egress Proxy (`#1684`, `#1129` — Shipped):** `execute_code` UDS JSON-RPC (`0o700` owner-UID dir + `0o600` UDS + per-run stdin CSPRNG token verified with `hmac.compare_digest` and read-only tool allowlist), macOS Seatbelt loopback socket forwarder (`LOCAL_PEERPID` + `backend/src/execution/seatbelt_supervisor.py`), and `seraph-mcp-host` secret-injecting egress proxy.
+  - **Entity Wiki, On-Demand Judgment Rules & `SKILL.md` Loop (`#1313`, `#1314`, `#1318`, `#1321` — Partial):** enabled `memory`/`connector_item` fact sources with savepoint-safe atomic cascades, owner-scoped Markdown Entity Wiki + Graph (mounted `EntityWikiTab.tsx`), drafted Judgment Rules (`BEGIN IMMEDIATE` CAS, mandatory preview digest, secret scan, explicit accept/edit/reject/revert via `POST /api/memory/dreaming/judgment-rules/draft`), and trace-to-`SKILL.md` diff/activate loop (mounted `SkillDiffReviewer.tsx`). Judgment-rule drafting is currently on-demand via API/UI and not yet scheduled automatically in a nightly job.
+  - **Desktop Drivers, P10 Hardening & 2FA Handoff (`#1315`, `#1316`, `#1676` — Partial):** vault create-once HMAC approval secret, real `src/approval/` desktop mint seam + fail-closed destructive preview check, `O_NOFOLLOW`/`fchmod` WAL/SHM tightening, macOS `AXUIElement`/honest fail-closed Linux `AT-SPI2` drivers + P6 mesh `DESKTOP_RPC`, and paired-phone 2FA/CAPTCHA handoff (`auto_solve_attempted=False`, honest `queued_for_phone_poll`). Live daemon network `rpc_caller` transport, phone push delivery, and live macOS/Linux GUI execution remain unverified.
+  - **Standing `/goal` Contracts, ADR-043 Recovery & Live Specialist Teams (`#1063`, `#1108`, `#1322` — Partial):** standing `/goal` contracts with `dir_fd` `O_NOFOLLOW` file gates and `PolicyGatedSubprocessRunner` (Linux `--unshare-net` / macOS Seatbelt), `RepoRestartReconciler` under ADR-043 (`POST /api/work-board/tasks/{task_id}/source-recovery`, clock-free `CLOCK_SEAM_MODULES` compliant, post-CAS `dir_fd` stage cleanup), and live governed `SpecialistTeamRunner` (`DelegationBackedRoleExecutor` via `agent/specialists.py`, `CAPABILITY_EXECUTE` + mutating-role approval gate, mounted `SpecialistTeamPanel.tsx`). Live Linux `bwrap`/`pidfd_open`/subreaper crash-restart verification remains host-dependent.
+
+**Bounded iterative repository work: Partial; original-producer crash recovery: Partial (ADR-043 reconciler Shipped on WorkBoard task recovery, live Linux host crash verification pending).**
 [ADR-030](./decisions/030-bounded-iterative-repository-work.md) (#1009) ships one
 `repository_work` Task per bug or change request, whether the operator supplies the
 plan or accepts a reviewed planner proposal. After selected-source consent, up to
@@ -58,11 +104,16 @@ lane. After its original cutoff, the original closes by its own deadline cause: 
 operator Stop, on the next repository admission, or on the dispatcher tick, with
 no live operator session required. Only an unproven process closure stays held:
 a lost or still-running original producer, or an Unknown result.
-Crash/restart recovery for those cases is the tracked follow-up
-[#1063](https://github.com/seraph-quest/seraph/issues/1063). The public Source
-recovery action stays fail-closed (HTTP 503). New admissions record the
-[ADR-032](./decisions/032-repository-crash-recovery-evidence.md) v4 evidence,
-but that evidence authorizes no recovery yet.
+[ADR-043](./decisions/043-repository-restart-recovery-by-kernel-proof.md) kernel-proof
+restart reconciliation (`RepoRestartReconciler`, [#1063](https://github.com/seraph-quest/seraph/issues/1063),
+[PR #1694](https://github.com/seraph-quest/seraph/pull/1694)) is now wired on
+`POST /api/work-board/tasks/{task_id}/source-recovery` with unit/integration proof
+(zero wall-clock heuristics, `BEGIN IMMEDIATE` CAS, post-CAS `dir_fd` `O_NOFOLLOW`
+stage cleanup, fail-closed `409` on live/unproven producers); the legacy
+same-boot `/api/workflows/repo-repair/{job_id}/source-recovery` route retains
+its existing fail-closed contract, and live Linux host `pidfd_open`/subreaper
+crash verification remains pending. New admissions record the
+[ADR-032](./decisions/032-repository-crash-recovery-evidence.md) v4 evidence.
 
 Repository command isolation ([#1065](https://github.com/seraph-quest/seraph/issues/1065))
 is **Partial**: on hosts where bubblewrap user namespaces work (verified on Ubuntu
@@ -133,9 +184,10 @@ shutdown does it before the workspace owner lease is released, and no
 command inherits a backend descriptor. The `seraph.sandbox.v1` seam check
 stays the last step before the child exists.
 
-Hosts without the sandbox, including macOS and Windows
-(`platform_unsupported`) and any container (`container_unsupported`; the
-remedy is to run Seraph on the host), are **blocked**: these tools return
+Hosts without the sandbox, including Windows
+(`platform_unsupported`) and a container without the shipped profiles
+(`container_apparmor_profile_missing`, `container_sandbox_denied:<host reason>`), are
+**blocked**: these tools return
 `process_isolation_unavailable:<reason>` before any approval, and there is no
 unprotected mode. Every other backend capability runs.
 `process_tools.process_sandbox_report()` reports the posture without
@@ -163,10 +215,51 @@ Proof and limits:
   operator chose to every agent command; Seraph refuses its own, the ingress
   and the frontend dev-server ports but cannot detect another proxy an
   operator runs in front of it, so Settings says not to add one;
-- agent commands inside containers
-  ([#1135](https://github.com/seraph-quest/seraph/issues/1135)) and a macOS
-  Seatbelt adapter ([#1129](https://github.com/seraph-quest/seraph/issues/1129))
-  are follow-up work.
+- macOS (the Seatbelt adapter,
+  [#1129](https://github.com/seraph-quest/seraph/issues/1129)) and the Docker
+  backend ([#1135](https://github.com/seraph-quest/seraph/issues/1135)) have
+  their own entries below.
+
+Agent commands in the Docker backend
+([#1135](https://github.com/seraph-quest/seraph/issues/1135)) are **Shipped**:
+the backend image runs as uid/gid 10001 under the vendored seccomp profile
+(Docker's default plus the bubblewrap namespace, mount and typed `setns`
+calls), `systempaths=unconfined`, `no-new-privileges` and no capabilities;
+the `seraph-backend` AppArmor profile is added by `manage.sh` only when it is
+loaded, and without it commands answer `container_apparmor_profile_missing`
+while the backend runs. A one-shot ownership service hands the writable
+mounts to 10001 before every start. Proof and limits: the CI
+`container-process-sandbox` job builds and starts the container, migrates a
+root-owned tree, and runs the probe, a real command and
+`tests/test_process_isolation.py` inside it (skips other than the image's
+missing npm and the non-Linux-only test fail it), with and without the AppArmor
+profile and under Docker's defaults, on ubuntu-24.04 (AppArmor 4) and
+ubuntu-22.04 (AppArmor 3); both jobs first passed in run
+[48363683082](https://github.com/seraph-quest/seraph/actions/runs/48363683082)
+on PR #1458 (the run itself shows cancelled: a newer push superseded its
+other jobs). On Docker Desktop (no AppArmor) the same
+checks and a root-image-to-new-image production upgrade were run by hand;
+agent commands in the container have no internet (no pasta in the image).
+
+**macOS agent commands: Partial
+([#1129](https://github.com/seraph-quest/seraph/issues/1129)).** `run_command`
+runs under a Seatbelt (`sandbox-exec`) profile behind the same posture
+contract: the same DENIED, READ_ONLY and read-only-level rules with the same
+errors, host files outside the workspace and runtime unreadable (`ENOENT`;
+any host path can still be tested for existence),
+no process listing or reading other processes' arguments, no IP network at
+all (every bind and connect `EPERM`; Unix sockets in the workspace or worker
+folder only), and teardown that finds double-forked `setsid` children by a
+per-launch sandbox token and freezes every member before killing them all.
+`start_process` is refused with
+`process_isolation_unavailable:macos_listeners_not_supported`: Seatbelt
+cannot keep a listener on loopback only. Still missing: a backend-owned
+127.0.0.1 forwarder to Unix sockets in the worker folder, which would let
+macOS run background servers (the second #1129 change). Verified on one Mac
+(macOS 26, Apple silicon); CI runs Linux only, so these tests skip there.
+Known limits: no memory limit, top-level files matched by path rather than
+inode, top-level names of `/` visible, and `sandbox-exec` is deprecated by
+Apple.
 
 Native host production ([#1138](https://github.com/seraph-quest/seraph/issues/1138))
 is **Shipped** for the mechanics below; no real install or
@@ -182,8 +275,8 @@ runtime; sandbox and Cordis reported as `degraded`, never blocking), stop by
 SIGTERM to the server with no deadline, and a printed-only systemd user unit.
 Backup, restore and rollback are the existing `-e prod` commands; they refuse
 while the native backend holds the owner lease. It is the recommended
-production install; Docker stays supported without agent commands until
-#1135. The preflight's inference receipt now names NEAR TEE
+production install; Docker is also supported and runs agent commands in the
+sandbox (#1135). The preflight's inference receipt now names NEAR TEE
 ([#1398](https://github.com/seraph-quest/seraph/issues/1398)).
 
 Proof and limits: the launcher, the preflight checks, Compose/native
@@ -203,8 +296,8 @@ its running agent command ends with it and
 that `restore` can then take the workspace. Not tried: a real `host build` from
 an empty checkout, a real HTTPS ingress, the systemd unit running under systemd
 (`systemd-analyze verify` accepts it), and an agent command started by a live
-model turn on such an install. macOS native production blocks agent commands
-until #1129; a launchd file and a remote ingress are not provided.
+model turn on such an install. On macOS `run_command` runs in the Seatbelt
+sandbox and `start_process` is refused (#1129); a launchd file and a remote ingress are not provided.
 
 **Project issues and pull requests to goal tasks: Partial (#1017).** An explicit
 sync reads only the connected repository's issues and pull requests: at most 50
@@ -284,7 +377,7 @@ Verified with offline backend route tests and frontend component tests.
   cockpit, with no fallback. An operator-owned memory flush whose Root was
   revoked (the operator logged out) is a skipped flush, not a guardian block,
   and sends no notification (#1140).
-- **Delegation (#1020, part 2):** with `use_delegation`, each specialist runs as
+- **Delegation (#1020, part 2):** with the `seraph.delegation.v1#enabled` row on, each specialist runs as
   a durable child turn of the chat turn. It has the same Root, its own reviewed
   preset, depth 1, at most 4 children per turn and the parent's deadline less
   its settlement window. Its receipts are derived into the parent's, and
@@ -348,14 +441,21 @@ macOS and later typed-service/research migration are not proven by it.
 
 The **Cordis typed service bridge core** from
 [#1007](https://github.com/seraph-quest/seraph/issues/1007) is **Partial**: the
-fourteen typed services and 34-method closed inventory exist as forwarding-only
+seventeen typed services and 37-method closed inventory exist as forwarding-only
 providers, with per-domain `RuntimeCompositionState` ownership epochs fencing
-Cordis-bound jobs. Fourteen methods have native Python owners (authority, goal
-read, task admission/inspection/checkpoint/cancel, the four metadata reads and
-the read-artifact-audit journey with explicit `no_learning`); the other twenty,
-including inference, Memory mutations, research, conversation/agent-loop,
-scheduler and bound adapters, return typed `blocked` results. Memory
-composition-snapshot accounting is not shipped. See the
+Cordis-bound jobs. Nineteen methods have native Python owners: authority, goal
+read, task admission/inspection/checkpoint/cancel, the four metadata reads, the
+read-artifact-audit journey with explicit `no_learning`, the three #1018
+governed methods (bound adapters fail closed), and, since
+[#1064](https://github.com/seraph-quest/seraph/issues/1064) S1 and S3,
+`memory.forget` and `memory.applyReviewed`. That forget is an
+operator-admitted, irreversible canonical tombstone sealed with its receipt and
+audit row in one transaction; applyReviewed accepts or rejects an M5 proposal
+through the session-pure M5 core under the same writer. Neither has a
+production caller yet (the cockpit routes stay native). The other eighteen,
+including `memory.propose`, research, conversation/agent-loop
+and scheduler, return typed `blocked` results. Memory composition-snapshot
+accounting is not shipped. See the
 [guide section](./12-current-app-guide.md#cordis-typed-service-bridge-1007).
 
 **Cordis governed capabilities and inference** from
@@ -423,10 +523,9 @@ provider digests, live plugin states, pins, an empty effective patch) is in
 `/api/runtime/status` as `composition`, at `GET /api/runtime/composition/dump`,
 and offline through `./manage.sh -e dev composition dump`. It is built from an
 allow-list of codes and digests and holds no secrets (tested against a
-vault-seeded workspace). Partial because bundles select no code (the named
-profiles and patch layer arrived in #1204, below), the inference, execution guard and
-operator authentication pins are still targets, and the offline dump reports
-no live plugin state. See the
+vault-seeded workspace). Partial because the execution guard and operator
+authentication pins are still targets (the inference pin arrived with #1211), and
+the offline dump reports no live plugin state. See the
 [guide section](./12-current-app-guide.md#pinned-trust-domains-and-composition-dump-1198).
 
 **Pinned credential vault** from
@@ -485,29 +584,24 @@ denied the patch file; a script the agent runs through the process runtime is
 not (the same boundary as `mcp-servers.json`, tracked in #1216).
 
 Partial because:
-- bundles select no code: the Cordis plugin set is still the one fixed reviewed
+- bundles select code only by the profile's bundle list and the opt-in row: the
+  tree composes the booted profile's scope (#1210/#1211), `headless` leaves the
+  `seraph-cockpit` and `seraph-edge` plugins out and the operator patch selects
+  `seraph-coach.v1` (#1471); trust and core bundles are always the one reviewed
   `profile.json`;
-- `headless` drops `seraph-cockpit` routes since
-  [#1208](https://github.com/seraph-quest/seraph/issues/1208) (its interface
-  domains stay inactive), but the Cordis child still composes every plugin;
 - no catalogued row adds a reviewed alternative provider (such rows are refused
-  `patch_provider_unreviewed`);
-- the patch file is not a declared workspace state path, so backup and restore
-  do not carry it;
-- only the scheduler row's env base layer is retired; the other four flags are
-  deprecated (still honoured, logged and audited at boot) and each removal is
-  its own issue ([#1338](https://github.com/seraph-quest/seraph/issues/1338) to
-  [#1341](https://github.com/seraph-quest/seraph/issues/1341)).
+  `patch_provider_unreviewed`).
 
 **Composition env flags** from
 [#1206](https://github.com/seraph-quest/seraph/issues/1206) (A3.3 slice 3) are
-**Partial**. Every composition flag is a catalogued patch row with a typed
-schema and a removal issue: the scheduler row (its env flag is retired, #1337),
-`USE_DELEGATION`, and the disable-only `SCREENSHOT_FOLDER_INGEST_ENABLED`,
-`SCREENSHOT_OBSERVATION_DIGEST_ENABLED` and `END_OF_DAY_REPORT_ENABLED` (a patch
-can turn them off, never on). Each row's readers use the effective
-value, so a patch row changes the actual jobs, delegation and settings payload,
-and an install without a patch file behaves exactly as its environment says.
+**Shipped**. Every composition flag is a catalogued patch row with a typed
+schema and a removal issue, and every one of those env flags is now retired:
+`SCHEDULER_ENABLED` (#1337), `USE_DELEGATION` (#1338), and the disable-only
+`SCREENSHOT_FOLDER_INGEST_ENABLED` (#1339), `SCREENSHOT_OBSERVATION_DIGEST_ENABLED`
+(#1340) and `END_OF_DAY_REPORT_ENABLED` (#1341) (a patch can turn those three
+off, never on). Each row's readers use only the effective row value (the last
+patch layer, else the row default), so a patch row changes the actual jobs,
+delegation and settings payload, and no environment value is read.
 Every other boolean setting, launcher flag (`DAEMON_ENABLED`, `PROXY_ENABLED`),
 direct environment read in `backend/src` and screen-analysis selector is a
 classified security switch that stays an environment setting, a classified
@@ -515,14 +609,14 @@ non-flag read (credential, path, platform, server process), or a diagnostic. A
 guard test fails on an unclassified name; string selectors stay review-only. The env base layer has a removal path (supported, deprecated, retired).
 A retired flag that would change behaviour refuses boot with the row to add,
 instead of being dropped silently. The composition dump shows the row
-catalogue and each row's env source. The scheduler row's env base layer is
-retired ([#1337](https://github.com/seraph-quest/seraph/issues/1337)): a
-default value is ignored and audited `composition_env_flag_ignored`, and a
-non-default value with no patch row refuses boot with `env_flag_retired`. The
-other four flags are deprecated
-([#1338](https://github.com/seraph-quest/seraph/issues/1338) to
-[#1341](https://github.com/seraph-quest/seraph/issues/1341)). Partial because
-those four are not retired yet.
+catalogue and each row's env source. Every row's env base layer is retired
+([#1337](https://github.com/seraph-quest/seraph/issues/1337),
+[#1338](https://github.com/seraph-quest/seraph/issues/1338) to
+[#1341](https://github.com/seraph-quest/seraph/issues/1341)): a default value is
+ignored and audited `composition_env_flag_ignored`, and a non-default value with
+no patch row refuses boot with `env_flag_retired` and recovery text that gives
+the exact row and patch-file document to write. The deprecated stage stays in
+the mechanism for a future flag.
 
 See the
 [guide section](./12-current-app-guide.md#bundles-named-profiles-and-the-patch-layer-1204).
@@ -533,8 +627,11 @@ See the
 **Partial**: `runtime_plugins/inventory.py` accounts for every lifecycle shape
 an AST scan of `backend/src` recognises: start/stop owners, lifespan steps,
 scheduler jobs, routers and WebSocket endpoints, background tasks, threads
-(including executors, timers and `to_thread`), subprocess spawns and process
-hooks. Each finding is in exactly one table. `OWNERS` map a responsibility to an
+(including executors, timers, `to_thread` and the tracked thread helpers),
+subprocess spawns, process hooks and application compositions (#1026: only the
+two serving entries compose; a second `compose_application` in one process is
+refused, and the operator benchmark routes no longer run eval-harness
+scenarios in the serving backend, they report that the proof runs offline). Each finding is in exactly one table. `OWNERS` map a responsibility to an
 existing domain row, its A3.3-1 bundle, its provider and whether it is required.
 `GAPS` list responsibilities with no plugin owner yet, each with its planned
 seam, bundle, reason and owning work. `EXCLUSIONS` hold the composition
@@ -549,7 +646,7 @@ owner contradicts the catalogues. Partial because:
 - the remaining gaps are still unowned (#1208 moved the router, WebSocket and
   request-scoped rows to the interface domains, #1209 the observer and channel
   rows to their optional domains). Every gap cites a tracked
-  issue: a later A3.3 slice (#1211). #1327 moved the browser rows to the
+  issue, and none is left: #1211 made `CordisHost` a session on the supervisor's plugin tree. #1327 moved the browser rows to the
   `seraph.browser.v1` capability seam, #1330 the documents rows to
   `seraph.documents.v1`, #1329 the sandbox, process and tool-package rows to
   `seraph.sandbox.v1`, #1328 the repository rows to `seraph.repository.v1`,
@@ -580,17 +677,18 @@ runs the #1024 `ProviderWorker` as a passive stdio-framed child:
 Component tests cover lock ownership, the second-worker refusal (exit 73),
 mandatory-first abort (exit 78), closed-env refusals (exit 64) and clean
 shutdown on parent loss (exit 71). The `/proc` unreadability test runs only on
-Linux. The managed entry (#1210, below) spawns it in serving mode. Partial because
-the application's lifespan still starts its services (#1211).
+Linux. The managed entry (#1210, below) spawns it in serving mode. Since #1211
+`create_app()` is a pure factory and only the composition the worker enters
+starts services, and the Cordis plugin tree runs in the supervisor, not in a child of the worker.
 
 See the
 [guide section](./12-current-app-guide.md#passive-provider-worker-entry-1207).
 
-**Management-only start without the Cordis runtime** from
+**Management-only start without the Cordis runtime (in `cordis_legacy` mode)** from
 [#1210](https://github.com/seraph-quest/seraph/issues/1210) (A3.3 slice 7 of
-[#1026](https://github.com/seraph-quest/seraph/issues/1026)) is **Shipped**. When the launcher's own check finds no reviewed Node
+[#1026](https://github.com/seraph-quest/seraph/issues/1026)) is **Shipped**. Under `SERAPH_RUNTIME_COMPOSITION_MODE=cordis_legacy` (or when `CORDIS_NODE_PATH` selects legacy mode in `manage.sh`), when the launcher's own check finds no reviewed Node
 or no built `runtime/cordis` package, `./manage.sh -e dev local up` and
-`./manage.sh -e prod host up|run` start the backend management-only. Sign-in,
+`./manage.sh -e prod host up|run` start the backend management-only (default `native` mode starts `NativeCompositionHost` directly without requiring Node or `runtime/cordis/dist`). Sign-in,
 status, composition repair, consent withdrawal, settings and the vault work with
 no provider key. Every other route answers the typed 503
 `management_only_<reason>`, WebSockets close with 1013, and no agent service,
@@ -612,9 +710,87 @@ killed, and a killed supervisor leaves no worker and no lease behind. The Cordis
 child composes only the bundles of the booted profile. Tests start the real backend
 this way and, on Linux, run the real `manage.sh -e prod host` lifecycle in a
 temporary install with no inference configured. Both Compose backends were started,
-stopped and restarted once by hand on Docker Desktop. Partial because no long-running install has used it yet, and the Cordis
-child and the lifespan's services still start from Python (#1211). See the
+stopped and restarted once by hand on Docker Desktop. Since #1211 the supervisor starts the Cordis plugin tree as
+a second child, joined to the worker by two inherited descriptors; losing the tree ends the worker as well, and the
+worker's exit ends the tree. Partial because no
+long-running install has used it yet. See the
 [guide section](./12-current-app-guide.md#managed-entry-1210).
+
+**Legacy owner retirement** from
+[#1211](https://github.com/seraph-quest/seraph/issues/1211) (A3.3 slice 8 of
+[#1026](https://github.com/seraph-quest/seraph/issues/1026)) is **Partial**.
+Every runtime domain is now either in the cutover manifest or pinned:
+`seraph.inference.v1` is pinned to Python, and the other eight domains that had no
+entry move to Cordis at boot on that boot's proof. Once per workspace, a process
+holding the owner lease takes a verified in-process backup, then raises the SQLite
+`user_version` to 901 with one audit event naming the backup, so older releases
+refuse the workspace. It refuses (and Seraph still starts) while any domain is
+rolled back to legacy or when the backup fails. After it, legacy is no longer a
+target and the chat, guardian and draft loops give `legacy_owner_retired` instead
+of a legacy turn. The process tree is the Node supervisor, one Python worker and
+the plugin tree; nothing outside composition starts a runtime owner. Partial
+because the journey's native `local_authored_json` step has run only where the
+pinned tool-package profile is supplied, and no operator install has a receipt.
+See the [guide section](./12-current-app-guide.md#legacy-owner-retirement-1211).
+
+**Sourced entity facts** from
+[#1313](https://github.com/seraph-quest/seraph/issues/1313) slice 1 is **Partial**.
+The canonical store has fact proposals, accepted facts and one source row per
+piece of evidence, owned by the stable operator identity. A fact is written
+only when the operator accepts the exact proposal revision and preview they
+saw. An edit is staged as a new revision first. A single-valued predicate
+changes only through an explicit correction, which supersedes the old fact.
+The read API returns one entity's facts with their sources, paged, and answers
+404 to a reader with no fact or proposal on that entity. Proposing a fact does
+reveal whether a shared entity id exists: an unknown id answers 404. Entity
+ids are random, and the entity page slice decides whether to close this.
+Sources can be operator statements or conversation messages (slice 2a). A
+message must belong to the same operator, and its excerpt must quote the
+message. Deleting the conversation removes the copied evidence in the same
+transaction (see the guide). Memory and connector sources, extraction,
+entity pages and daily/weekly rollups are later slices. Nothing calls the
+message-source path yet: extraction (S4) will. No cockpit view yet. See the [guide section](./12-current-app-guide.md#sourced-entity-facts-1313).
+
+**Optional Coach bundle** from
+[#1471](https://github.com/seraph-quest/seraph/issues/1471) is **Partial**.
+The operator patch can select the Cordis service `seraph.coach.v1` on managed
+restart. Every profile defaults to off.
+The canonical inventory records its owner. The composition dump reports
+selection, and runtime status checks plugin readiness. The
+readiness seam fences access when the bundle is off, the plugin does not
+prove readiness, or the canonical state provider is unavailable. The private journal ([#1473](https://github.com/seraph-quest/seraph/issues/1473),
+Keel SQLite import removed in [#1598](https://github.com/seraph-quest/seraph/issues/1598))
+serves through the selected Coach provider and the authenticated HTTP
+projection. The journal includes private record search, drafts, practice,
+rhythm, activity, calibration and Trash, with ordinary workspace backup and
+restore. The cockpit projection
+([#1475](https://github.com/seraph-quest/seraph/issues/1475)) shows Coach only
+while the current runtime reports its reviewed owner active. It exposes private
+journal search, record revisions, draft actions, Trash, readiness-aware
+conversations and seven-day activity. Conversation availability and sealed
+model verification come from the backend. Coach check-in preferences and answers
+are stored in that same private journal. The managed scheduler stages reminders
+through the held-message path. The cockpit and paired daemon use one canonical
+handoff slot per kind and day. See the [guide](./12-current-app-guide.md#coach-journal-1473),
+the [Coach check-in guide](./12-current-app-guide.md#coach-check-ins-1476) and
+[Coach in the cockpit](./12-current-app-guide.md#coach-in-the-cockpit-1475).
+The cockpit's Coach types come from a client generated from the backend
+contract ([#1519](https://github.com/seraph-quest/seraph/issues/1519)), which
+declares every Coach response model and request body.
+Coach work evidence ([#1477](https://github.com/seraph-quest/seraph/issues/1477))
+uses separate default-off switches per source and attaches source-labeled work
+summaries only when a relevant private turn settles. See the
+[guide](./12-current-app-guide.md#coach-work-evidence-controls-1477).
+The Coach iPhone client ([#1478](https://github.com/seraph-quest/seraph/issues/1478))
+pairs through the node pairing store with a Coach-only scope that allows only
+its closed list of Coach routes, over Tailscale HTTPS. A pairing is independent
+of any browser login: it ends only when it is revoked in the Devices list, the
+operator identity is revoked, the sign-in secret changes, or a restore
+invalidates its vault credential, each on the next request. Signing out or a
+login expiring never ends it, and a phone Coach turn rechecks the pairing at
+every step instead of the login. Coach off refuses every phone request but still allows listing and
+revoking pairings, and pairing changes are audited. Its API tests and unit tests exist; the check on a physical iPhone is
+not done yet. See [Seraph on iPhone](./12-current-app-guide.md#seraph-on-iphone-1478-1627).
 
 **Interface domains** from
 [#1208](https://github.com/seraph-quest/seraph/issues/1208) (A3.3 slice 5 of
@@ -626,8 +802,8 @@ The inventory gains an additive `provider` column (decision D2: `owner_kind`,
 epochs, digests and job bindings are unchanged); every row is `python` today.
 Readiness-only Cordis plugins exist for all four. The three interfaces are in
 the cutover manifest after dispatch (settings, then HTTP, then WebSocket), but
-the boot cutover never moves them: they stay on the legacy Python owner unless
-an operator moves one explicitly. Every `create_app` route passes through its
+since #1211 the boot cutover moves them only on that boot's proof of their
+plugin; without it they stay on the legacy Python owner. Every `create_app` route passes through its
 interface domain: the booted profile must select `seraph-cockpit`, the owner row
 must be ready and, for a Cordis owner, the running child must prove the plugin
 on that request. A blocked HTTP route answers the shared typed 503 (`code`,
@@ -659,15 +835,11 @@ and socket admitted before it, and only then moves the row; the wait ends on
 completion, the operator's request going away or shutdown, never a timer, and
 an abort leaves the row unchanged
 ([#1353](https://github.com/seraph-quest/seraph/issues/1353)). Partial because:
-- the worker still constructs `create_app` and runs its lifespan, and the
-  `python-host` plugin only reports readiness: the managed supervisor (#1210)
-  starts the worker, not the plugin (the pure factory is #1211);
-- automatic interface cutover is not built; its #1210 management-only fallback
-  now covers a runtime that is missing at start, not a child lost later;
-- the lifespan still starts the home projection and loads the profile settings
-  whatever bundles the profile selects;
-- a lost Cordis child (with no gate refresh) closes an idle open WebSocket
-  only at its next client message: there is no child-exit signal into the gate.
+- the `python-host` plugin only reports readiness: the managed supervisor
+  (#1210) starts the worker, not the plugin. Since #1211 `create_app()` is a
+  pure factory and the worker composes it;
+- a lost plugin tree ends the worker, and so every open WebSocket, rather than
+  closing one interface while the rest keeps serving.
 
 See the
 [guide section](./12-current-app-guide.md#interface-domains-1208).
@@ -686,7 +858,7 @@ chain. Downgrading after the
 row exists makes the older binary reject the whole inventory
 (`composition_inventory_invalid`). Its Cordis plugin is a readiness-only facade
 and `required: false` in `profile.json`. The domain is in the cutover
-manifest but operator-only: boot never moves it. The generic
+manifest, and boot moves it only on its own proof (#1211). The generic
 `runtime_plugins.capability_seams` gate has four phases: never attached (open,
 for CLIs and tests), attaching (closed, from the lifespan's start), attached (decided from the owner row,
 the booted bundles and, for a Cordis owner, the child's plugin proof with the
@@ -743,8 +915,8 @@ Two owner rows are added, audited, by the same additive optional-domain rule
 (`OPTIONAL_DOMAIN_INTRODUCTIONS`); they are adapters, not capability seams:
 `seraph.observer.v1` (`seraph-edge`) and `seraph.channels.v1`
 (`seraph-channels`). Their Cordis plugins are readiness-only and
-`required: false`, and both domains are operator-only in the cutover manifest,
-so boot never moves them. The observer domain fronts native daemon ingest
+`required: false`, and boot cuts both domains over only on its own proof
+(#1211). The observer domain fronts native daemon ingest
 (including paired-edge capture ingest under `/api/nodes/edge/`), the
 screenshot-folder ingest and analysis jobs, `/api/observer/*` and the
 selected-text routes; the channel domain fronts `/api/telegram/*`. Status and
@@ -777,7 +949,11 @@ visible `background_job_status` block that the next admitted run clears), and
 the calendar source contacts Google only while the calendar seam admits it.
 The screen retention job (it only deletes existing data) and the lifespan's
 policy-mode loading (skipping it would widen policy to the defaults) are owned
-but deliberately not gated. The Gmail and Calendar watchers (governed mail
+but deliberately not gated; `delete_after_analysis` ([#1599](https://github.com/seraph-quest/seraph/issues/1599),
+default `true`, fail-safe `false` on unreadable settings) unlinks non-symlink
+raw image files inside the screenshot folder only after semantic analysis is
+persisted (and on suppressed folder scan duplicates), keeping observations,
+digests, and end-of-day reports intact. The Gmail and Calendar watchers (governed mail
 watches and `calendar_scan`) are by design not adapters of `seraph.channels.v1`:
 the mail and calendar capability seams admit them. Under `headless` the Cordis
 child does not compose the observer plugin (#1210).
@@ -817,7 +993,7 @@ The `document_prepare`/`document_build` descriptors stay stable, so no general
 task's tool-set digest changes and the build preview keeps serving.
 
 Recovery, reap and cleanup never ask the seam, and at-most-once execution,
-consent and audit are unchanged. The boot cutover never moves the domain; the
+consent and audit are unchanged. The boot cutover moves the domain only on its own proof (#1211); the
 readiness-only Cordis plugin is `required: false`. Partial because:
 - the providers still run in Python under either owner; the Cordis plugin only
   decides readiness;
@@ -839,7 +1015,7 @@ of [#1026](https://github.com/seraph-quest/seraph/issues/1026)) is **Partial**.
 It reuses the #1327 `capability_seams` gate: one optional owner row,
 `seraph.sandbox.v1` in `seraph-capabilities`, added once, audited, by the
 additive optional-domain rule; a readiness-only optional Cordis plugin; an
-operator-only manifest entry. The lifespan closes it at its start and attaches
+proof-gated manifest entry (#1211). The lifespan closes it at its start and attaches
 it after the browser and documents seams. The provider (the process runtime manager, the
 `run_command` capture and the tool-package supervisor) holds nothing until a
 consumer spawns, so the seam has no start or stop hook. When the seam is not
@@ -886,7 +1062,7 @@ One optional owner row, `seraph.repository.v1` in `seraph-capabilities`, is
 added once, audited, by the same additive optional-domain rule as the browser
 seam (`OPTIONAL_DOMAIN_INTRODUCTIONS`, `introduced_by: "1328"`). Its Cordis
 plugin is a readiness-only facade, optional in `profile.json`; the domain is in
-the cutover manifest but operator-only. It reuses the generic
+the cutover manifest and proof-gated (#1211). It reuses the generic
 `runtime_plugins.capability_seams` gate (`repository_seam`), attached after
 browser, documents and sandbox (the #1331 MCP, #1333 mail, #1334 calendar and
 #1335 GitHub seams attach after it); the optional-domain order is browser,
@@ -1038,7 +1214,7 @@ seam is not active:
   admitted work still answers.
 
 Consent, exact approvals, at-most-once execution and audit are unchanged. The
-boot cutover never moves the domain; the readiness-only Cordis plugin is
+boot cutover moves the domain only on its own proof (#1211); the readiness-only Cordis plugin is
 `required: false`. Partial because:
 - the providers still run in Python under either owner; the Cordis plugin only
   decides readiness;
@@ -1088,7 +1264,7 @@ and nothing is checked between them. When the seam is not active:
   or Google contact; an exact replay of admitted work still answers.
 
 Consent, exact approvals, at-most-once execution and audit are unchanged. The
-boot cutover never moves the domain; the readiness-only Cordis plugin is
+boot cutover moves the domain only on its own proof (#1211); the readiness-only Cordis plugin is
 `required: false`. Partial because:
 - the providers still run in Python under either owner; the Cordis plugin only
   decides readiness;
@@ -1151,7 +1327,7 @@ not active:
   names a refused collection as a limitation and uses stored rows.
 
 Consent, exact approvals, at-most-once execution and audit are unchanged. The
-boot cutover never moves the domain; the readiness-only Cordis plugin is
+boot cutover moves the domain only on its own proof (#1211); the readiness-only Cordis plugin is
 `required: false`. Partial because:
 - the providers still run in Python under either owner; the Cordis plugin only
   decides readiness;
@@ -1170,16 +1346,16 @@ See the
 
 **Connector SDK seam** from
 [#1309](https://github.com/seraph-quest/seraph/issues/1309) (ADR-036 §5) is
-**Partial** (slices 1 to 5 of 7). One optional `seraph-capabilities` owner row,
+**Partial** (slices 1 to 6 of 7). Partial because no native connector
+provider is reviewed yet and the migration of the existing connectors (slice
+7) is Planned. One optional `seraph-capabilities` owner row,
 `seraph.connectors.v1` (additive optional-domain rule, last in the optional
 order), a readiness-only `required: false` Cordis plugin whose closed config
 maps reviewed connector ids to manifest digests, the closed
 `seraph-connector-manifest.v1` validator, the composition refusals
 (`connector_manifest_missing`, `connector_manifest_invalid`,
 `connector_manifest_changed`, and the patch-row refusal for a connector with no
-reviewed manifest) and a secret-free `connectors` dump block. Partial because no
-connector provider is reviewed yet: the seam admits no work, gates no route and
-nothing changes for the operator. Slice 2 adds the `ConnectorConnection` table
+reviewed manifest) and a secret-free `connectors` dump block. Slice 2 adds the `ConnectorConnection` table
 (vault references only), the provider-scoped credential handle (manifest
 egress hosts only; re-checks the connection and reads the credential in one
 transaction before each call), PKCE connect with no timer on the login, and
@@ -1204,8 +1380,25 @@ exact payload the card showed, an operator "check again" readback or audited
 "it was / wasn't sent" verdict for an unknown send (never a resend), plain
 "Not sent." lines, stopping a running read before its next call, and
 manifest `target_fields` that bind a send's target to the grant. Proven on
-fakes only; no provider is reviewed, so the card list is empty and nothing
-changes for the operator yet. See the
+fakes only, including a send that ends `not_sent` when the provider refuses
+the token refresh at dispatch. Slice 6 adds the MCP-backed connector card: an
+installed MCP server shows in Settings → Accounts with a generated
+`provider_kind: mcp` manifest (no egress, scopes or readback; every tool is a
+send). **Add an MCP server** on Accounts, and the Extensions add form, add a
+server off with an empty allow list and nothing else: no grant, approval or
+vault row and no change to the agent's tools. Turning it on and choosing tools
+go through the existing MCP manager; every allowed tool asks first, every
+time, a tool taken off the card is refused at its next call, a URL change
+empties the list, and every call stays on the external-adapters seam with its
+approvals and audit. The allow list lives in the MCP server entry rather than
+in grant rows (a deviation from design §5 the lead accepted); #1553 shows each
+card-managed server's allow list and its persisted revision in the Permissions
+view, the revision stored in the server's JSON config entry so it survives
+restarts. The generic SDK
+card list stays empty until a native provider is reviewed (Slack #1310,
+Microsoft 365 #1311). Moving Gmail, Calendar, GitHub and Forgejo
+onto the SDK is **Planned**: the written plan (steps M1 to M5) is the
+[connector SDK migration plan](./connector-sdk-migration-plan.md), carried out in [#1553](https://github.com/seraph-quest/seraph/issues/1553). See the
 [guide section](./12-current-app-guide.md#connector-sdk-seam-1309).
 
 **Scheduler and dispatcher lifecycle** from
@@ -1713,8 +1906,13 @@ the Constitution and ADRs remain the target authority.
 Readiness remains specific to the selected profile. The CPU core, canonical
 workspace and operator controls work without a local model, GPU, VLM service or
 optional companion. [ADR-040](./decisions/040-operator-own-model-server.md)
-accepts the operator's own OpenAI-compatible server as a per-slot choice; it
-is **Planned**: no route uses it yet. OpenRouter is retired by policy (ADR-035, #1147 PR3a): no
+accepts the operator's own OpenAI-compatible server as a per-slot choice. The
+text, vision and embedding slots on the operator's own server are **Partial**
+(PR 2 backend, PR 3 Settings → Model controls, PR 4 vision and embeddings):
+the operator can check the server, pick a listed model, consent under the
+honest label, save each slot and run Test from Settings → Model; text routes,
+the Work verticals and repository repair, screenshot analysis and memory
+embeddings dispatch to it. OpenRouter is retired by policy (ADR-035, #1147 PR3a): no
 route makes new OpenRouter contact. Text routes (report, memory and agent
 reasoning synthesis, streaming chat, chat-agent tool turns and Cordis
 `inference.request`) resolve to the NEAR TEE text slot when the operator
@@ -1822,6 +2020,80 @@ text request, inference and billing readback, also sends
 `x-no-aliasing: true`; the response model echo check is unchanged. The ADR-035
 catalog-receipt gate for `near.text` is not implemented yet.
 
+## Text, vision and embedding slots on the operator's own server (ADR-040, #1452 PR 2 to PR 4)
+
+**Partial** until live operator use. PR 3 adds the Settings → Model
+controls ("Where models run": NEAR AI or Your own server per slot, text only;
+address, write-only key with fingerprint readback, Check server, model picker
+that lists parked models, limits with the 600 s timeout note, explicit
+consent under the backend's honest label, Test, plain blocked messages) and
+own-server states in the Model card, covered by mocked-fetch component tests
+(`frontend/src/components/settings/OwnServerPanel.test.tsx`,
+`ModelCard.test.tsx`, `frontend/src/lib/modelFabric.ownServer.test.ts`). The
+Model card treats the own-server chat route in `/api/runtime/status`
+(`active_provider_policy: "own_server_only"`) as authoritative, as it does
+the NEAR route: chat is on only when that route is ready, and a blocked
+route shows its plain `reason_label`. Without that route, or from last-known
+settings, the card falls back to the slot status and never shows chat as on.
+The cockpit chat status shows the same route and plain reason. For NEAR TEE and own-server text slots, the nested model-fabric readiness in that API response also follows the effective chat route (#1484). Disabled by default; an existing settings file reads back unchanged. The
+`own_server` provider serves the text slot (non-streaming, streaming and
+chat-agent tool turns) when the operator sets the slot's provider to their own
+server. `POST /api/settings/model-fabric/own-server/check` resolves the
+entered base URL, refuses any address outside loopback, RFC 1918, ULA and the
+Tailscale range (and Tailscale's service addresses, link-local and Seraph's own
+loopback ports), reads `GET <base>/models` over the pinned client and stores
+the endpoint record and model list in `own-server-endpoint.json`; the endpoint
+revision changes only when the base URL or the address set changes. The
+model-fabric PUT takes `own_server` as its own witnessed mutation (write-only
+`vault:own_server_api_key`, fingerprint readback, per-slot provider choice,
+explicit acknowledgement); consent is bound to the provider, the endpoint
+revision and the model. Every request re-resolves the host and refuses with
+`own_server_address_changed` before sending anything when the address set
+moved; failures (`own_server_unreachable`, `own_server_timeout`,
+`own_server_http_error`, `own_server_redirect_refused`) fail the request with
+no fallback to NEAR. Calls run inside the shared broker lease and settle at
+zero cost (receipt cost kind `no_charge`, "operator's own server, no
+charge"). The model-fabric canary endpoint runs the own-server Test over the
+pinned client. The Work verticals (planning, Work Board proposals, Mail,
+Calendar, research, guardian opportunities) reach the slot through the shared
+vertical helper (journey tests cover planning, proposals, Mail, research and
+repository repair; Calendar meeting prep and guardian opportunities share the
+helper without an own-server journey test yet); repository repair consents to
+the exact own-server body and target and its code-egress consent names the own
+server and its host. A check
+of an unsaved address never replaces the saved slot's record, and a saved key
+is dropped when the scheme, host or port changes without a new key.
+
+PR 4 adds the vision and embedding slots (still **Partial** until live
+operator use). The embedding slot is blocked with
+`own_server_embedding_test_required` until its Test measures the vector
+dimension, kept in `own-server-tests.json` and bound to the endpoint
+revision, model and profile hash (it never expires by age). The vector
+namespace carries the provider with the endpoint revision
+(`own_server:r<n>`), the model, the dimension and the schema version; other
+namespaces are never queried and recall is lexical until the current one is
+complete. The re-index job follows the slot's provider: operator-started,
+checkpointed, resumable, cancellable, at background priority, with a
+memory-egress consent that names the destination host and endpoint
+revision. Screenshot analysis on the own server uses json_schema only after a
+passing structured-output check of the exact profile, else strictly validated
+prompt JSON. Every call runs in the shared broker at zero cost; a failure
+never falls back to NEAR. Covered by `backend/tests/test_own_server_vision_embedding.py`
+against a fake server.
+
+PR 5 retires the env-driven local model path, so the own server is the only
+path to an operator-run model. A completion or agent call without a governed
+request context is refused before any contact (`no_governed_route`); the
+direct LiteLLM and model-wrapper `generate` transports are deleted, and the
+dispatch inventory test proves none remains. The `local`/`ollama` provider
+kinds, local-gemma profiles, the strict-local gate, the local runtime profile
+verifier, the GPU/VLM wrapper runtime and their settings are gone; the old
+`LOCAL_*`, `SERAPH_VLM_*` and `LOCAL_VLM_*` variables are ignored, named (never
+valued) in a startup notice and in the production preflight's
+`ignored_retired_env`. Covered by `backend/tests/test_retired_local_model_path.py`.
+The startup notice call and the `app.py` runtime-label cleanup land after the
+app-startup move (#1461).
+
 ## NEAR TEE text slot (ADR-035, #1147 PR3b/PR3c)
 
 **Partial** until live operator use. The `near_tee` provider adapter serves the
@@ -1862,7 +2134,8 @@ and Settings says readiness was inferred (this is how
 refreshes it; a missing, failed or rebound receipt blocks the slot (age
 never does). Dispatch also needs current capability-check proofs (operator-triggered
 mechanics only, through the broker and ledger). Structured
-callers (`general_task_planner`, `strategist_agent`, `session_consolidation`)
+callers (`general_task_planner`, `strategist_agent` and the external-content
+routes that left it in #1111, `session_consolidation`)
 need a current `structured_output` proof whatever NEAR's catalog lists; the
 catalog's `structured_outputs` feature is recorded as a fact, not a
 capability, and Settings shows the text slot's structured-output state
@@ -1931,7 +2204,7 @@ Evidence is intercepted-transport tests only: no live NEAR call, provider
 availability, price or model quality is established.
 
 The Model card ([#1280](https://github.com/seraph-quest/seraph/issues/1280)
-slice 1) is **Partial** on this branch: Settings opens on the **Model** tab,
+slice 1) is **Shipped** as part of the Settings redesign below: Settings opens on the **Model** tab,
 whose first element names chat's state in plain words with one button, and
 **Allow and turn on chat** saves the operator's own tick (never pre-ticked) on
 the unchanged stored slot without re-entering the key, runs the free catalog
@@ -1954,17 +2227,60 @@ consent or check semantics changed. Evidence is component and
 intercepted-transport tests only. See the
 [app guide](./12-current-app-guide.md#the-model-card-1280).
 
-The Settings tab migration (#1280 slice 2) is **Partial** while slices 3-6
-of #1280 remain: 17 tabs became six (Model, General, Accounts, Automation, Extensions,
-Diagnostics), Settings always opens on Model, panels moved unchanged, and
-every old section id (including `artifacts` and `model`) still opens the tab
-that now holds the panel and keeps it in view while panels above it load,
-under a sticky tab bar. Background inference moved
-from the Model tab's fold to Automation; the screenshot folder and raw runtime
-output stay in that fold until a later #1280 slice. Evidence is component
-tests covering every old id and a mocked-API browser check of the Native and
-MCP deep links; the only backend changes are user-facing path strings. See the
-[app guide](./12-current-app-guide.md#settings-tabs-1280).
+The Settings redesign ([#1280](https://github.com/seraph-quest/seraph/issues/1280))
+is **Shipped**: all of its slices are on `develop`, the last in
+[#1487](https://github.com/seraph-quest/seraph/pull/1487). Its slices, in order:
+
+- **Tabs (slice 2).** 17 tabs became six: Model, General, Accounts,
+  Automation, Extensions and Diagnostics. Settings always opens on Model.
+  Every old section id (including `artifacts`, `model` and `policies`) still
+  opens the tab that now holds the panel and keeps it in view under a sticky
+  tab bar while panels above it load.
+- **Diagnostics folds (PR 3).** The screenshot folder and reports moved to
+  Automation. The raw runtime host, model routes, NEAR slots, Retired
+  OpenRouter, cost ledger and capability checks moved to closed Diagnostics
+  folds whose content mounts only when you open them.
+- **Accounts cards (PR 4).** Telegram, Calendar, Mail, GitHub, Forgejo,
+  Moltbook and Desktop are each one card: a plain status line, at most one
+  button, and the earlier controls unchanged under a closed Details. No
+  request, payload or consent changed, and no card button gives consent.
+- **Automation and Extensions cards
+  ([#1482](https://github.com/seraph-quest/seraph/pull/1482)).** Workflows,
+  Goal watches, Repo sandbox, Agent network, Screenshot folder, Background
+  jobs, Reports, Skills, Find more and MCP servers follow the same card
+  pattern. Card buttons only open Details on the right control or read
+  again; none saves, switches, installs or gives consent. A failed read keeps
+  the last state seen and says so. Extensions reads start only when you open
+  the tab.
+- **Final wording and chrome ([#1487](https://github.com/seraph-quest/seraph/pull/1487)).** On General, the operator
+  session (who is signed in, when the session ends, Refresh and Sign out)
+  sits under a closed **Session details**. "Policies" is now
+  **Permissions**, with one plain line per option. The footer shows the real
+  release version from `frontend/src/config/release.ts`, the tab bar text is
+  12px, and the Settings window keeps one height on every tab, scrolling
+  inside and fitting short screens; under 640px the tabs are one row that
+  scrolls sideways. Chat timeouts on both the direct and the agent path, REST
+  and WebSocket, and interrupted-stream errors name where the model runs
+  (NEAR or your own server, read from the effective chat route after the
+  failure, or "the model" when it can't be read) and point to Settings →
+  Model; the sign-in error says "Sign in to Seraph before you chat."
+  Background-job text, calendar prep, the research dossier, the Work Board's
+  `openrouter_retired` and NEAR route texts, and the proposal and planning
+  errors no longer name OpenRouter; they point to Settings → Model. Codes and
+  identifiers are unchanged. Since #1284
+  ([ADR-037](./decisions/037-no-local-cost-limits.md)) there is no budget row.
+
+Evidence is component and intercepted-transport tests for every slice. The
+Accounts, Automation and Extensions card slices also had mocked-API browser
+checks at 1440, 1024 and 390 px in dark and light. The last slice (#1487)
+passed the full CI run
+([48468610995](https://github.com/seraph-quest/seraph/actions/runs/48468610995)),
+an independent review and two delta reviews with every finding fixed, and a
+browser check with fixtures at 1440, 1280×600, 1024×768 and 390×667 in dark
+and light: the window keeps one height, the body scrolls under a one-row tab
+bar, the version stays at the bottom, and deep links land below the tab bar.
+Still to come: a run of the frontend and backend suites on the operator's
+jupyter test host. See the [app guide](./12-current-app-guide.md#settings-tabs-1280).
 
 ## NEAR TEE vision slot and screen pipeline (ADR-035, #1147 PR4)
 
@@ -2145,7 +2461,8 @@ usefulness remain externally unverified. See the [setup guide](./12-current-app-
 
 Daily-use readiness ([#1068](https://github.com/seraph-quest/seraph/issues/1068))
 is **Partial** on this branch: Settings (then "Models & OpenRouter", now the
-Diagnostics tab's Retired OpenRouter and Capability checks folds, #1280) proposes chat-ready
+Diagnostics tab's Capability checks fold, #1280; the Retired OpenRouter setup
+fold was removed with the retired provider's UI, #1484) proposes chat-ready
 text capabilities (`streaming`, `tool_use`), an explicit context window
 decoupled from the output cap, dollar-denominated ceiling/request bound, a
 selectable proof lifetime up to 24h, and one Prove route action whose canaries
@@ -2155,7 +2472,7 @@ expiry. Scheduled jobs that may call the text route stay ON by default with
 per-job toggles and call estimates; a disabled job makes no model call and
 reports `disabled_by_operator`. Chat distinguishes a mid-turn agent block
 (earlier calls reached the provider) from a preflight block. The former $0.50
-request bound and its overrun latch were removed by ADR-037 (#1284). Settings → Accounts → Telegram pairs and grants transit
+request bound and its overrun latch were removed by ADR-037 (#1284). Settings → Accounts → Telegram → Details pairs and grants transit
 consent over the existing API. Offline tests intercept all inference; a real
 OpenRouter session remains externally unverified. See the
 [current app guide](./12-current-app-guide.md#daily-use-readiness-1068).
@@ -2406,8 +2723,11 @@ they do not establish real-account or production usefulness. See the
 - [ ] Conversation dock ease of use (#1368): a multi-line composer (Enter sends, Shift+Enter adds a line), Markdown rendering of Seraph's replies with no HTML injection and http/https/mailto links only, plain speaker labels, starter messages in an empty thread, dated names for untitled threads, a single quiet line when Seraph is idle, and a plain-language welcome. Component tests and the offline fixture preview cover it; no live turn was sent. This remains **Partial**; see [Current App Guide](./12-current-app-guide.md#cockpit-shell-layout-1172).
 - [ ] Local task evidence working sets remain **Partial**, available with the installed reviewed program revision: canonical citation references, verified output lineage, exclusion and exact rendered-packet adoption use owner/task/goal/revision checks. Recovered history is read only; private and historic source egress stays blocked for generic strategist use. Focused API, SQLite, artifact and inspector checks establish local mechanics, not live provider usefulness. See [Task Evidence Working Sets](./task-evidence-working-sets.md).
 - [ ] Cockpit shell layout (#1172): an always-visible conversation dock, a "Needs you" rail, one status popover whose non-ready items say why and link to the fix, and a More menu for rarely used controls. Fixes the empty Goals canvas, the stale chat model and version labels (now from `effective_runtime` and a live `build_id`), and shows expected configuration (daemon off, an operator scope the observer has not refreshed yet) as not-a-fault, while `/api/observer/state.data_quality_reason` lets observer source errors raise a warning. Focused component tests cover the fixes; visual checks used an offline fixture preview only. This remains **Partial**; see [Current App Guide](./12-current-app-guide.md#cockpit-shell-layout-1172).
-- [ ] Cockpit type and control floor (#1368): one sans type system from local system fonts (no Google Fonts request, no pixel body font), nothing under 12 px, Settings and modals in the same face as the shell, and no browser-default buttons, inputs or selects. A stylesheet test holds the floor; visual checks used the offline fixture preview only. This remains **Partial**: the component kit and the plain-language pass are not built; see [Current App Guide](./12-current-app-guide.md#cockpit-type-and-control-floor-1368).
-- [x] Voice input removed (#1179, operator decision 2026-11-14): the push-to-talk control and the dock's "Voice input" section, `/api/audio/*`, the audio ingress worker, the `audio_ingress_cleanup` job, the audio documentation settings endpoints and UI and the audio effective grants are gone; [ADR-033](./decisions/033-governed-optional-audio-route.md) is retired. The audio tables and their rows are kept unused, with no destructive migration. Startup removes any recordings left in the fixed default quarantine directory `realpath($TMPDIR)/seraph-audio` once, best effort, refusing symlinks. See [Current App Guide](./12-current-app-guide.md#local-cockpit-interaction-boundaries).
+- [ ] Cockpit type and control floor (#1368): one sans type system from local system fonts (no Google Fonts request, no pixel body font), nothing under 12 px, Settings and modals in the same face as the shell, and no browser-default buttons, inputs or selects. A stylesheet test holds the floor; visual checks used the offline fixture preview only. This remains **Partial**: the component kit covers only Settings, Home and the conversation dock so far; see [Current App Guide](./12-current-app-guide.md#cockpit-type-and-control-floor-1368).
+- [ ] Cockpit component kit (#1368): `frontend/src/components/ui/` (Button, Field with Input/Select/Textarea, Pill and ToneDot, Card, Fold, EmptyState, LoadState) draws the controls of Settings, Home and the conversation dock, using only theme tokens defined in dark and light; the Settings layout helpers keep their names, props and test ids, and the unused `PixelBorder` is deleted. Component tests cover each piece; it was not checked in a live managed cockpit, and the other sections have not moved onto it. This remains **Partial**; see [Current App Guide](./12-current-app-guide.md#cockpit-component-kit-1368).
+- [ ] Work New task menu (#1368): Work opens on the board with one **New task** button whose menu lists the kinds of task from `GET /api/work-board/task-types`, a read-only, authenticated projection of the Work Board capability registry (`REGISTERED_CAPABILITIES`, plus the authored-package namespace and the hand-written board task). Each entry has a plain name and one line, opens the same form its old button opened, and is shown with a plain reason when it can't start (a registry block, or the typed task planner not running). The menu has keyboard support and kit loading, error-with-retry and empty states. Backend tests compare the list with the registry itself and cover auth and no writes; component tests cover the menu. It was not checked in a live managed cockpit. This remains **Partial**; see [Current App Guide](./12-current-app-guide.md#work-one-new-task-menu-1368).
+- [ ] Connections: what's connected (#1368): the Connections section opens on one row per account or connection from the existing status endpoints (Telegram, Calendar, Gmail, GitHub, Forgejo, Moltbook, SDK connectors, and the desktop app from the continuity read Connections already makes), each with a status pill, one plain line in the Accounts cards' own words (`lib/accountStatus.ts`, shared with the cards) and one **Open in Settings** action to that account's card. Each row fills in as its own source answers (no time limit) and keeps its last answer during a refresh, it reads on open and on Refresh only (never disabled; a new read aborts the old ones without reading a body), not shown when you're signed out (a degraded sign-in check still shows it), shows **Couldn't check** per failed source, an error with **Try again** when none answers and, once every row has answered, an empty state that opens Settings → Accounts. A test ties its sources to the Settings → Accounts cards. Permissions, Seraph's presence, the desktop shell with Telegram capture and the inspector are closed folds below it; Windows mode is unchanged. Component tests cover the readers and the list; it was not checked in a live managed cockpit. This remains **Partial**; see [Current App Guide](./12-current-app-guide.md#connections-whats-connected-1368).
+- [x] Voice input removed (#1179, operator decision 2026-11-14): the push-to-talk control and the dock's "Voice input" section, `/api/audio/*`, the audio ingress worker, the `audio_ingress_cleanup` job, the audio documentation settings endpoints and UI and the audio effective grants are gone; [ADR-033](./decisions/033-governed-optional-audio-route.md) is retired. The audio tables and their rows are kept unused, with no destructive migration. Startup removes any recordings left in the fixed default quarantine directory `realpath($TMPDIR)/seraph-audio` once, best effort, refusing symlinks. #1484 removed the dead OpenRouter audio documentation reader, staging and review code; startup still releases settled historical staging, tested against directly written historical rows. See [Current App Guide](./12-current-app-guide.md#local-cockpit-interaction-boundaries).
 - [ ] Permissions (effective grants) stay readable with a NEAR TEE slot configured (#1368): the `provider_policy:near_tee` row reports flat per-slot limits instead of a nested object that made the cockpit discard the whole inventory, the inventory lists a provider row with a non-scalar limit as unavailable instead of returning it, and the panel says in plain words when a request timed out. Backend and component tests cover it; it was not re-checked in a live cockpit. This remains **Partial**; see [Current App Guide](./12-current-app-guide.md#permissions-in-connections).
 - [x] Seraph is usable today as a real guardian workspace with a browser cockpit, memory, screen awareness, proactive behavior, and a real action layer.
 - [x] Public docs target the `v2026.6.30` app era; the published GitHub Pages site updates only after a `main` push touches `docs/**` and the Pages workflow succeeds.
@@ -2618,6 +2938,16 @@ they do not establish real-account or production usefulness. See the
 
 ### Core guardian platform
 
+- [x] **External-content model routes (#1111):** Mail reply drafts, meeting
+  briefs, guardian opportunity assessment, Work Board proposals and opportunity
+  plans, and repository repair each run on their own registered route
+  (`mail_reply_draft`, `meeting_prep`, `guardian_opportunity_assessment`,
+  `work_board_proposal`, `repository_repair`), declared `external_untrusted`.
+  Only the guardian decision stays on `strategist_agent`; its request records
+  the observer snapshot (Calendar, window title, screen text) as a separate
+  `external_untrusted` part. The slot, priority
+  and ledger are unchanged. Route receipts record content origins, Settings
+  shows the route change, and rows that name `strategist_agent` still load.
 - [x] browser-based guardian workspace as the only supported browser shell
 - [x] FastAPI backend with chat, WebSocket, goals, tools, observer, settings, audit, approvals, vault, skills, and MCP APIs
 - [x] native macOS observer daemon for screen/window ingest

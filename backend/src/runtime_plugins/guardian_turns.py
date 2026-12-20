@@ -104,7 +104,11 @@ async def guardian_runtime_status(host=None) -> dict:
             raise
         rows = {}
     if not rows:
-        # An entirely unseeded inventory has never been cut over.
+        # An entirely unseeded inventory (or no inventory table) has never been cut over,
+        # unless the workspace recorded the legacy retirement (#1211): then it is a typed block (#1026).
+        from .cutover import legacy_loop_retired_status, legacy_retired
+        if await legacy_retired():
+            return legacy_loop_retired_status(None)
         return {"loop": LOOP_NAMES["legacy"], "owner_epoch": None, "reason": None, "recovery": None}
     row = rows.get(GUARDIAN_DOMAIN)
     if row is None:
@@ -115,6 +119,10 @@ async def guardian_runtime_status(host=None) -> dict:
         return {"loop": LOOP_NAMES["blocked"], "owner_epoch": row.epoch, "reason": reason,
                 "recovery": guardian_recovery(reason)}
     if row.owner_kind == "legacy":
+        from .cutover import legacy_loop_retired_status, legacy_retired
+        if await legacy_retired():
+            # #1211: no legacy in-process loop after the retirement; a typed block with the fix.
+            return legacy_loop_retired_status(row.epoch)
         return {"loop": LOOP_NAMES["legacy"], "owner_epoch": row.epoch, "reason": None, "recovery": None}
     presets = rows.get(PRESETS_DOMAIN)
     if presets is None or presets.state != "ready":

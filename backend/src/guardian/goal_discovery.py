@@ -96,6 +96,25 @@ async def write_discovery_output(jobs, job_id, owner, fence, kind, value, slot=0
     return artifact
 
 
+async def closed_at_admission(db, run) -> bool:
+    """An occurrence its own admission closed as already expired (#1083).
+
+    A sealed plan reused after the research host flipped between planning and
+    admission keeps its original deadline. If that passed first, the durable job
+    owner inserts the occurrence already failed with ``deadline_expired``. It was
+    never queued, claimed, contacted or charged, so, like an untouched occurrence
+    closed as expired, it holds nothing and does not block later occurrences.
+    """
+    if (run.job_kind != DISCOVERY_KIND or run.status != "failed" or run.failure_reason != "deadline_expired"
+            or int(run.attempt_count or 0) != 0 or int(run.fencing_token or 0) != 0 or run.lease_owner is not None):
+        return False
+    effects = _effect_ledger_or_raise(run.effect_receipts_json)
+    if _job_has_unsafe_effects(effects) or any(item.get("effect_type") != "research_artifact_readback" for item in effects):
+        return False
+    return await db.scalar(select(InferenceCostReservation).where(
+        InferenceCostReservation.job_id == run.run_identity).limit(1)) is None
+
+
 def discovery_external_effect_state(run):
     if run.job_kind != DISCOVERY_KIND:
         raise ValueError("programme effect projection requires its exact native job")
@@ -362,7 +381,8 @@ class GoalDiscoveryService:
             state = discovery_external_effect_state(run)
             costs = (await db.execute(select(InferenceCostReservation).where(InferenceCostReservation.job_id == run.run_identity))).scalars()
             held = any(row.state in IN_FLIGHT_COST_STATES for row in costs)
-            if run.status not in {"succeeded", "degraded", "cancelled"} or state == "unknown" or held:
+            if ((run.status not in {"succeeded", "degraded", "cancelled"} or state == "unknown" or held)
+                    and not await closed_at_admission(db, run)):
                 raise ValueError("programme_outstanding_occurrence_requires_recovery")
 
     async def _write(self, job_id, owner, fence, kind, value, slot=0):
@@ -792,7 +812,8 @@ class GoalDiscoveryService:
                 ledger = discovery_external_effect_state(run)
                 costs = list((await db.execute(select(InferenceCostReservation).where(InferenceCostReservation.job_id == run.run_identity))).scalars())
                 liability = any(row.state in IN_FLIGHT_COST_STATES for row in costs)
-                held = run.status not in {"succeeded", "degraded", "cancelled"} or ledger == "unknown" or liability
+                held = ((run.status not in {"succeeded", "degraded", "cancelled"} or ledger == "unknown" or liability)
+                        and not await closed_at_admission(db, run))
                 runs.append({"job_id": run.run_identity, "programme_id": authority.programme_binding.programme_id,
                     "goal_revision": run.goal_revision, "grant_revision": authority.programme_binding.grant_revision,
                     "occurrence_day": authority.occurrence_day, "status": run.status,

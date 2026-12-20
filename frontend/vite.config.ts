@@ -14,6 +14,10 @@ const devServerHost = process.env.SERAPH_DEV_SERVER_HOST?.trim() || "127.0.0.1";
 
 export default defineConfig({
   plugins: [react()],
+  resolve: {
+    preserveSymlinks: true,
+    dedupe: ["react", "react-dom"],
+  },
   server: {
     host: devServerHost,
     port: 5173,

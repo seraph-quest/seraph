@@ -50,7 +50,7 @@ export function useAttentionGoalFocus(onSelect: (goalId: string | null) => void,
         if (version === generation.current && !active.signal.aborted && scopeRef.current === expectedScope) setStatus(error instanceof Error ? error.message : "Originating goal unavailable.");
       }
     };
-    appEventBus.on<AttentionGoalFocus>("attention:inspect-goal", focus);
+    appEventBus.on("attention:inspect-goal", focus);
     return () => { generation.current += 1; controller.current?.abort(); appEventBus.off("attention:inspect-goal", focus); };
   }, [scope]);
   return status;

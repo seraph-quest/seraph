@@ -38,8 +38,9 @@ from src.model_fabric.near_tee_catalog import (
     write_catalog_receipts,
 )
 from src.vault.repository import vault_repository
-from tests.test_openrouter_setup_api import keyless_openrouter, model_fabric_workspace  # noqa: F401
+from tests.model_fabric_support import keyless_openrouter, model_fabric_workspace  # noqa: F401
 from tests.support.brokers import use_inference_broker
+from tests.support.http_clients import async_client_with_transport
 
 
 TEXT_MODEL = "Qwen/Qwen3.8-27B"
@@ -137,10 +138,12 @@ class NearFixture:
         raise AssertionError(f"unexpected NEAR path {path}")
 
     def install(self, monkeypatch):
-        def clients(**kwargs):
-            if "transport" not in kwargs:
-                kwargs["transport"] = httpx.MockTransport(self.handler)
-            return _REAL_ASYNC_CLIENT(**kwargs)
+        # litellm (and openai) subclass the httpx clients at import: load them against the real classes, so
+        # no later test inherits this fixture's transport through them.
+        import litellm
+
+        # Still a class: a module that subclasses httpx.AsyncClient may be imported under this patch.
+        clients = async_client_with_transport(lambda: httpx.MockTransport(self.handler), base=_REAL_ASYNC_CLIENT)
         monkeypatch.setattr(httpx, "AsyncClient", clients)
 
         def forbidden(*_args, **_kwargs):
@@ -153,7 +156,6 @@ class NearFixture:
         monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", forbidden)
         monkeypatch.setattr(httpx.Client, "post", forbidden)
         monkeypatch.setattr(httpx.Client, "stream", forbidden)
-        import litellm
         monkeypatch.setattr(litellm, "completion", forbidden)
         monkeypatch.setattr(litellm, "acompletion", forbidden)
         return self
@@ -179,6 +181,26 @@ def _slot(**changes):
         request_cost_bound_microusd=20000, enabled=False)
     values.update(changes)
     return NearTeeSlot(**values)
+
+
+async def test_a_module_that_subclasses_httpx_async_client_imports_under_the_fixture(monkeypatch):
+    """#1461 CI: the fixture once replaced httpx.AsyncClient with a function, so importing openai (through
+    litellm) under it failed with "function() argument 'code' must be code". The stand-in stays a real
+    subclass, and a subclass made under it is still intercepted."""
+    fixture = NearFixture().install(monkeypatch)
+    namespace: dict = {}
+    exec("import httpx\nclass ProviderClient(httpx.AsyncClient):\n    pass\n", namespace)
+    provider_client = namespace["ProviderClient"]
+    assert issubclass(provider_client, _REAL_ASYNC_CLIENT)
+    async with provider_client() as client:
+        assert isinstance(client._transport, httpx.MockTransport)
+        response = await client.get("https://cloud-api.near.ai/v1/model/"
+                                    + fixture.catalog["modelId"].replace("/", "%2F"))
+    assert response.status_code == 200 and fixture.requests[-1].url.host == "cloud-api.near.ai"
+    # A transport the caller chose is kept; every real one still fails the test.
+    async with provider_client(transport=httpx.AsyncHTTPTransport()) as client:
+        with pytest.raises(AssertionError, match="outside the NEAR fixture"):
+            await client.get("https://example.com/")
 
 
 def test_setup_is_closed_disabled_by_default_and_allowlisted():
@@ -600,17 +622,22 @@ async def test_rebound_receipt_blocks_before_admission(client, model_fabric_work
     assert (await durable_job_repository.inference_accounting_snapshot())["operations"] == []
 
 
-def test_priority_and_serial_bound_preserved_for_near_tee_contexts():
+def test_priority_and_lane_bounds_preserved_for_near_tee_contexts():
     from src.model_fabric.gpu_admission import GpuPriority, priority_for_inference_context
-    from src.model_fabric.configuration import InferenceLaneConfig, validate_inference_lane
+    from src.model_fabric.configuration import InferenceLaneConfig, LaneConcurrencyMode, validate_inference_lane
     from types import SimpleNamespace
     chat = SimpleNamespace(runtime_path="chat_agent", workload="interactive")
     report = SimpleNamespace(runtime_path="end_of_day_goal_report", workload="report")
     assert priority_for_inference_context(chat) is GpuPriority.INTERACTIVE_CHAT
     assert priority_for_inference_context(report) is GpuPriority.REPORTS_RESEARCH_MEMORY
     assert GpuPriority.INTERACTIVE_CHAT.rank > GpuPriority.REPORTS_RESEARCH_MEMORY.rank  # chat first
+    # S1 (#1673): active lane permits 1..8 concurrent remote slots; rejects >8 and enforces serial=1 in local GPU mode.
     with pytest.raises(ValueError):
-        validate_inference_lane(InferenceLaneConfig(max_inflight=2))
+        validate_inference_lane(InferenceLaneConfig(max_inflight=9))
+    with pytest.raises(ValueError):
+        validate_inference_lane(
+            InferenceLaneConfig(max_inflight=2, concurrency_mode=LaneConcurrencyMode.SERIAL_LOCAL_GPU.value)
+        )
 
 
 async def _ready_slot(client, monkeypatch):

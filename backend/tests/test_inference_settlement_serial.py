@@ -6,12 +6,15 @@ The barrier instruments settlement, never admission or canonical ownership.
 
 import asyncio
 import json
+from decimal import Decimal
 import threading
 import time
 
 import pytest
 
-from tests.test_inference_accounting import accounting_db, request, setup_configuration
+from tests.test_inference_accounting import accounting_db, capture_current_near_billing, request
+from tests.near_tee_support import write_near_tee_text_configuration
+from src.model_fabric.accounting import bind_accounting_profile
 from src.model_fabric.gpu_admission import GpuAdmissionLeaseError, GpuAdmissionUncertainError
 from src.model_fabric.remote_inference_admission import (
     RemoteInferenceAdmissionBroker,
@@ -21,8 +24,6 @@ from src.model_fabric.remote_inference_admission import (
 from src.workflows.job_runtime import DurableJobRepository
 from src.workflows.inference_accounting import InferenceAccountingError
 
-# ADR-035: pins historical OpenRouter broker, ledger and settlement mechanics that still settle retained liabilities
-pytestmark = pytest.mark.openrouter_legacy
 
 
 async def bounded(awaitable):
@@ -69,19 +70,31 @@ def settlement_barrier(broker, monkeypatch, operation_id):
 
 
 async def run_provider(broker, candidate, kind, contacts, payload):
+    # ADR-035 (#1484): the route is the NEAR TEE text slot; a charged call
+    # settles from its own billing readback derived from the payload's cost.
+    bind_accounting_profile(candidate.operation_id, "near_tee.text")
+    cost = (payload or {}).get("usage", {}).get("cost")
+    cost_microusd = int(Decimal(str(cost)) * 1_000_000) if cost is not None else None
+
     if kind == "sync":
         def provider():
             contacts.append(candidate.operation_id)
+            if cost_microusd is not None:
+                capture_current_near_billing(cost_microusd)
             return payload
         return await asyncio.to_thread(broker.execute_sync, candidate, provider)
     if kind == "stream":
         async def provider():
             contacts.append(candidate.operation_id)
+            if cost_microusd is not None:
+                capture_current_near_billing(cost_microusd)
             yield payload
         return [item async for item in broker.stream(candidate, provider)]
 
     async def provider():
         contacts.append(candidate.operation_id)
+        if cost_microusd is not None:
+            capture_current_near_billing(cost_microusd)
         return payload
     return await broker.execute(candidate, provider)
 
@@ -93,7 +106,7 @@ async def test_completed_response_holds_serial_lease_until_large_charge_settles(
 ):
     # #1284: the legacy stored bound (100) is read past; a larger charge
     # settles normally and the queued sibling then proceeds.
-    setup_configuration(ceiling=1000, bound=100)
+    write_near_tee_text_configuration(ceiling_microusd=1000, request_cost_bound_microusd=100)
     repository = DurableJobRepository()
     await repository.ensure_inference_ledger()
     broker = RemoteInferenceAdmissionBroker(durable_accounting=True)
@@ -138,7 +151,7 @@ async def test_completed_response_holds_serial_lease_until_large_charge_settles(
 
 @pytest.mark.asyncio
 async def test_settlement_release_preserves_priority_and_background_progress(accounting_db, monkeypatch):
-    setup_configuration()
+    write_near_tee_text_configuration()
     repository = DurableJobRepository()
     await repository.ensure_inference_ledger()
     broker = RemoteInferenceAdmissionBroker(durable_accounting=True)
@@ -180,7 +193,7 @@ async def test_settlement_release_preserves_priority_and_background_progress(acc
 async def test_contacted_failure_is_durable_before_serial_slot_can_change(
     accounting_db, monkeypatch, kind, failure,
 ):
-    setup_configuration()
+    write_near_tee_text_configuration()
     repository = DurableJobRepository()
     await repository.ensure_inference_ledger()
     broker = RemoteInferenceAdmissionBroker(durable_accounting=True)
@@ -198,6 +211,7 @@ async def test_contacted_failure_is_durable_before_serial_slot_can_change(
             raise RuntimeError("scripted provider failure")
         return {"usage": {"prompt_tokens": 7}}
 
+    bind_accounting_profile("first", "near_tee.text")
     if kind == "sync":
         def sync_provider():
             contacts.append("first")
@@ -260,7 +274,7 @@ async def test_contacted_failure_is_durable_before_serial_slot_can_change(
 async def test_failed_settlement_or_readback_frees_the_lane_and_never_replays_the_contact(
     accounting_db, monkeypatch, failure, kind,
 ):
-    setup_configuration()
+    write_near_tee_text_configuration()
     repository = DurableJobRepository()
     await repository.ensure_inference_ledger()
     broker = RemoteInferenceAdmissionBroker(durable_accounting=True)
@@ -317,7 +331,7 @@ async def test_failed_settlement_or_readback_frees_the_lane_and_never_replays_th
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["sync", "stream"])
 async def test_broker_cancel_during_settlement_keeps_real_callback_and_charge(accounting_db, monkeypatch, kind):
-    setup_configuration()
+    write_near_tee_text_configuration()
     repository = DurableJobRepository()
     await repository.ensure_inference_ledger()
     broker = RemoteInferenceAdmissionBroker(durable_accounting=True)
@@ -355,7 +369,7 @@ async def test_broker_cancel_during_settlement_keeps_real_callback_and_charge(ac
 async def test_repeated_cancellation_waits_for_exact_settlement_before_return(
     accounting_db, monkeypatch,
 ):
-    setup_configuration()
+    write_near_tee_text_configuration()
     repository = DurableJobRepository()
     await repository.ensure_inference_ledger()
     broker = RemoteInferenceAdmissionBroker(durable_accounting=True)
@@ -394,7 +408,7 @@ async def test_repeated_cancellation_waits_for_exact_settlement_before_return(
 
 @pytest.mark.asyncio
 async def test_original_deadline_is_not_renewed_while_settlement_is_held(accounting_db, monkeypatch):
-    setup_configuration()
+    write_near_tee_text_configuration()
     repository = DurableJobRepository()
     await repository.ensure_inference_ledger()
     now = [time.time()]
@@ -433,7 +447,7 @@ async def test_original_deadline_is_not_renewed_while_settlement_is_held(account
 
 @pytest.mark.asyncio
 async def test_lost_response_frees_lane_and_manual_charge_record_never_retries(accounting_db):
-    setup_configuration()
+    write_near_tee_text_configuration()
     repository = DurableJobRepository()
     await repository.ensure_inference_ledger()
     broker = RemoteInferenceAdmissionBroker(durable_accounting=True)
@@ -443,6 +457,7 @@ async def test_lost_response_frees_lane_and_manual_charge_record_never_retries(a
         contacts.append("first")
         raise RuntimeError("scripted lost provider response")
 
+    bind_accounting_profile("first", "near_tee.text")
     with pytest.raises(GpuAdmissionUncertainError):
         await bounded(broker.execute(request("first"), provider))
     snapshot = await repository.inference_accounting_snapshot()

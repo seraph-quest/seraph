@@ -44,7 +44,9 @@ TRUST_SERVICES: tuple[TrustService, ...] = (
     TrustService("authority", "seraph.authority.v1", "seraph.authority.v1", True, "#1024"),
     TrustService("audit", "seraph.audit.v1", "seraph.audit.v1", True, "#1024"),
     TrustService("job_and_effect_ledger", "seraph.tasks.v1", "seraph.tasks.v1", True, "#1198"),
-    TrustService("inference_policy", "seraph.inference.v1", "seraph.inference.v1", False, "target (ADR-036 §5)"),
+    # #1211 decision R1: inference policy is pinned like the other trust services. Its row never left
+    # the legacy Python owner (it was never in the cutover manifest), so pinning changes no epoch or digest.
+    TrustService("inference_policy", "seraph.inference.v1", "seraph.inference.v1", True, "#1211"),
     TrustService("execution_guard", "seraph.authority.v1", None, False, "target (part of authority)"),
     TrustService("operator_authentication", "seraph.authority.v1", None, False, "target (part of authority)"),
     TrustService("credential_vault", "seraph.vault.v1", "seraph.vault.v1", True, "#1199"),
@@ -67,6 +69,9 @@ def is_pinned_domain(runtime_domain: str) -> bool:
 # ADR-036 §5: the bundle each runtime domain ends up in (its 20, plus the
 # vault row #1199 added under §3, the four #1208 interface rows, the
 # capability seam rows and the two #1209 adapter rows).
+COACH_DOMAIN = "seraph.coach.v1"
+COACH_BUNDLE = "seraph-coach"
+
 DOMAIN_BUNDLES = {
     "seraph.state.v1": TRUST_BUNDLE, "seraph.authority.v1": TRUST_BUNDLE, "seraph.audit.v1": TRUST_BUNDLE,
     "seraph.tasks.v1": TRUST_BUNDLE, "seraph.inference.v1": TRUST_BUNDLE, "seraph.vault.v1": TRUST_BUNDLE,
@@ -96,6 +101,7 @@ DOMAIN_BUNDLES = {
     # The sandbox, process and tool-package seam (#1329).
     "seraph.sandbox.v1": "seraph-capabilities",
     "seraph.repository.v1": "seraph-capabilities",  # #1328
+    COACH_DOMAIN: COACH_BUNDLE,
 }
 
 

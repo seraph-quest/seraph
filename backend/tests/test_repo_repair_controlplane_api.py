@@ -222,7 +222,7 @@ async def test_authenticated_source_preview_and_consent_use_actual_source_servic
     from config.settings import settings
     from src.api import work_board as work_board_api
     from src.api import workflows as workflows_api
-    from src.app import create_app
+    from tests.support.application import serving_app
     from src.auth import service as auth_service
     from src.db.models import InferenceCostReservation
     from tests.test_repo_work_task_publication import actual_native_source
@@ -268,7 +268,7 @@ async def test_authenticated_source_preview_and_consent_use_actual_source_servic
     monkeypatch.setattr(settings, "operator_auth_allowed_origins", "http://localhost:3001")
     monkeypatch.setattr(settings, "operator_auth_cookie_secure", False)
 
-    app = create_app()
+    app = serving_app()
     headers = {"Origin": "http://localhost:3001"}
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app),
@@ -392,7 +392,7 @@ async def test_authenticated_source_three_iteration_approval_execution_and_readb
     from sqlalchemy import select
     from config.settings import settings
     from src.api import work_board as board_api
-    from src.app import create_app
+    from tests.support.application import serving_app
     from src.auth import service as auth_service
     from src.db.models import InferenceCostReservation
     from src.workflows.repo_repair_source import prepare_repository_native_source
@@ -432,7 +432,7 @@ async def test_authenticated_source_three_iteration_approval_execution_and_readb
         return json.dumps(output)
 
     factory.repository_near_gateway.script = final_completion
-    app = create_app()
+    app = serving_app()
     prefix = f"/api/workflows/repo-repair/{root_id}"
     initial_child = await jobs.get_job(binding.invocation_id)
     root_initial = await jobs.get_job(root_id)

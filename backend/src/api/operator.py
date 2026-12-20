@@ -64,6 +64,7 @@ from src.cockpit.post_dp_operator_debugging_recovery import (
 )
 from src.db.engine import OPERATOR_REQUIRED_TABLES, check_required_tables
 from src.evals.benchmark_catalog import benchmark_suite_report
+from src.evals.offline_proof import OFFLINE_PROOF_REASON, OFFLINE_PROOF_RECOVERY, composition_live
 from src.evals.final_parity_audit import (
     build_final_parity_readiness_report,
     build_final_production_parity_report,
@@ -218,7 +219,8 @@ async def _operator_database_doctor_payload(
     surface: str = "/api/operator/database-doctor",
 ) -> dict[str, Any]:
     receipt = await check_required_tables(OPERATOR_REQUIRED_TABLES)
-    missing_tables = list(receipt.get("missing_tables") or [])
+    raw_missing = receipt.get("missing_tables")
+    missing_tables = list(raw_missing) if isinstance(raw_missing, (list, tuple)) else []
     return {
         "summary": {
             "operator_status": (
@@ -314,6 +316,241 @@ async def operator_local_codex_status():
 @router.get("/operator/database-doctor")
 async def get_operator_database_doctor():
     return await _operator_database_doctor_payload()
+
+
+from enum import StrEnum
+
+from pydantic import ConfigDict
+
+
+class _CheckupStatusEnum(StrEnum):
+    ok = "ok"
+    warn = "warn"
+    fail = "fail"
+
+
+class _CheckupActionEnum(StrEnum):
+    open_setup = "open_setup"
+    open_model_settings = "open_model_settings"
+    open_armory = "open_armory"
+    open_settings = "open_settings"
+    retry_checkup = "retry_checkup"
+    none = "none"
+
+
+class _CheckupRow(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    label: str
+    status: _CheckupStatusEnum
+    summary: str
+    action: _CheckupActionEnum
+    action_label: str | None = None
+
+
+@router.get("/operator/checkup")
+async def get_operator_checkup(request: Request, response: Response):
+    """Read-only plain-English health checkup with zero writes, zero inference calls, and redacted errors."""
+    from src.auth.coach_phone import CoachPhoneOperator
+    from src.auth.service import auth_enabled, require_authenticated_operator
+    from src.runtime_plugins.external_adapters import external_adapters_seam
+    from src.tools.mcp_manager import mcp_manager
+    from src.tools.plugins_config import scrub_secret_text
+    from src.utils.clock import get_clock
+    from src.voice.client import voice_service_client
+
+    operator = require_authenticated_operator(request)
+    if isinstance(operator, CoachPhoneOperator):
+        raise HTTPException(status_code=403, detail={"code": "operator_console_required"})
+    response.headers["Cache-Control"] = "no-store"
+
+    rows: list[_CheckupRow] = []
+    details: dict[str, object] = {}
+
+    # 1. Host & session
+    app_version = str(getattr(request.app, "version", "unknown"))
+    rows.append(
+        _CheckupRow(
+            id="host",
+            label="Host & Session",
+            status=_CheckupStatusEnum.ok,
+            summary="Connected and signed in." if auth_enabled() else "Connected in local development mode.",
+            action=_CheckupActionEnum.none,
+        )
+    )
+    details["host"] = {"version": app_version, "auth_enabled": auth_enabled()}
+
+    # 2. AI model route (read-only metadata; zero live inference calls)
+    try:
+        from src.api.model_fabric_settings import model_fabric_runtime_status
+        from src.app import _augment_inference_readiness
+        from src.vlm_runtime import deferred_vlm_live_probe, effective_vlm_status
+
+        runtime = _active_chat_runtime_status()
+        vlm_status = effective_vlm_status(live_probe=deferred_vlm_live_probe())
+        fabric_status = await model_fabric_runtime_status(str(runtime.get("active_profile") or ""))
+        effective_runtime = _augment_inference_readiness(
+            _effective_runtime_route_status(runtime, vlm_status),
+            fabric_status,
+        )
+        runtime, effective_runtime = _adr035_chat_identity(runtime, effective_runtime)
+        readiness_raw = effective_runtime.get("inference_readiness")
+        readiness: dict[str, Any] = readiness_raw if isinstance(readiness_raw, dict) else {}
+        ready = readiness.get("status") == "ready"
+        route_label = str(effective_runtime.get("model_label") or effective_runtime.get("configured_model") or "Not configured")
+        rows.append(
+            _CheckupRow(
+                id="ai_route",
+                label="AI Model Route",
+                status=_CheckupStatusEnum.ok if ready else _CheckupStatusEnum.warn,
+                summary=(
+                    f"Ready using {scrub_secret_text(route_label)}."
+                    if ready
+                    else "Choose an AI route (Private Cloud NEAR AI or your own server) to start chatting."
+                ),
+                action=_CheckupActionEnum.none if ready else _CheckupActionEnum.open_model_settings,
+                action_label=None if ready else "Open Model Settings",
+            )
+        )
+        details["ai_route"] = {
+            "readiness_status": readiness.get("status"),
+            "provider_policy": effective_runtime.get("active_provider_policy"),
+            "configured_profile": effective_runtime.get("configured_profile"),
+        }
+    except Exception as exc:
+        rows.append(
+            _CheckupRow(
+                id="ai_route",
+                label="AI Model Route",
+                status=_CheckupStatusEnum.warn,
+                summary="Could not inspect AI route configuration.",
+                action=_CheckupActionEnum.open_model_settings,
+                action_label="Open Model Settings",
+            )
+        )
+        details["ai_route"] = {"error_type": type(exc).__name__}
+
+    # 3. Local storage
+    try:
+        db_doctor = await _operator_database_doctor_payload()
+        db_summary_raw = db_doctor.get("summary")
+        db_summary: dict[str, Any] = db_summary_raw if isinstance(db_summary_raw, dict) else {}
+        missing_tables = db_doctor.get("missing_tables") or []
+        db_ok = db_summary.get("database_status") == "ready" and len(missing_tables) == 0
+        rows.append(
+            _CheckupRow(
+                id="database",
+                label="Local Storage",
+                status=_CheckupStatusEnum.ok if db_ok else _CheckupStatusEnum.fail,
+                summary="Database is healthy." if db_ok else "Database check reported missing tables or errors.",
+                action=_CheckupActionEnum.none if db_ok else _CheckupActionEnum.open_settings,
+                action_label=None if db_ok else "Open Settings",
+            )
+        )
+        details["database"] = {
+            "ok": db_ok,
+            "database_status": db_summary.get("database_status"),
+            "missing_tables": list(missing_tables),
+        }
+    except Exception as exc:
+        rows.append(
+            _CheckupRow(
+                id="database",
+                label="Local Storage",
+                status=_CheckupStatusEnum.fail,
+                summary="Database health check failed.",
+                action=_CheckupActionEnum.retry_checkup,
+                action_label="Retry Checkup",
+            )
+        )
+        details["database"] = {"error_type": type(exc).__name__}
+
+    # 4. Voice sidecar (CPU-only optional)
+    try:
+        voice_status = await voice_service_client.status()
+        voice_ok = bool(voice_status.get("available"))
+        rows.append(
+            _CheckupRow(
+                id="voice",
+                label="Voice Output & Speech",
+                status=_CheckupStatusEnum.ok if voice_ok else _CheckupStatusEnum.warn,
+                summary=(
+                    "Voice sidecar is ready (CPU-only, 0 MiB GPU VRAM)."
+                    if voice_ok
+                    else "Voice sidecar offline — text chat still works."
+                ),
+                action=_CheckupActionEnum.none if voice_ok else _CheckupActionEnum.open_armory,
+                action_label=None if voice_ok else "Open Armory",
+            )
+        )
+        details["voice"] = {
+            "available": voice_ok,
+            "mode": voice_status.get("mode"),
+            "gpu_vram_mib": voice_status.get("gpu_vram_mib", 0),
+            "code": voice_status.get("code"),
+        }
+    except Exception as exc:
+        rows.append(
+            _CheckupRow(
+                id="voice",
+                label="Voice Output & Speech",
+                status=_CheckupStatusEnum.warn,
+                summary="Voice sidecar offline — text chat still works.",
+                action=_CheckupActionEnum.open_armory,
+                action_label="Open Armory",
+            )
+        )
+        details["voice"] = {"error_type": type(exc).__name__}
+
+    # 5. Plugins & MCP Host (strictly read-only; never schedules deferred MCP connects)
+    seam_block = external_adapters_seam.peek_block()
+    host_status = mcp_manager.get_host_sync_status()
+    host_state = str(host_status.get("state") or "disabled")
+    ext_ok = seam_block is None and host_state in {"connected", "disabled"}
+    ext_summary = (
+        "Plugins & MCP host ready."
+        if host_state == "connected" and seam_block is None
+        else (
+            "No external MCP host configured (optional)."
+            if host_state == "disabled" and seam_block is None
+            else (
+                "External plugins are currently paused."
+                if seam_block is not None
+                else f"MCP host status: {host_state}."
+            )
+        )
+    )
+    rows.append(
+        _CheckupRow(
+            id="extensions",
+            label="Plugins & MCP Host",
+            status=_CheckupStatusEnum.ok if ext_ok else _CheckupStatusEnum.warn,
+            summary=ext_summary,
+            action=_CheckupActionEnum.none if ext_ok else _CheckupActionEnum.open_armory,
+            action_label=None if ext_ok else "Open Armory",
+        )
+    )
+    details["extensions"] = {
+        "seam_active": seam_block is None,
+        "host_state": host_state,
+        "synced_server_count": host_status.get("synced_server_count", 0),
+        "error": scrub_secret_text(str(host_status["error"])) if host_status.get("error") else None,
+    }
+
+    if any(r.status is _CheckupStatusEnum.fail for r in rows):
+        overall = _CheckupStatusEnum.fail
+    elif any(r.status is _CheckupStatusEnum.warn for r in rows):
+        overall = _CheckupStatusEnum.warn
+    else:
+        overall = _CheckupStatusEnum.ok
+
+    return {
+        "overall_status": overall.value,
+        "generated_at": get_clock().now(timezone.utc).isoformat(),
+        "rows": [r.model_dump(mode="json") for r in rows],
+        "technical_details": details,
+    }
 
 
 @router.get("/operator/capability-execution")
@@ -1357,8 +1594,8 @@ def _runtime_status_payload() -> dict[str, Any]:
     # Same chat identity as /api/runtime/status (#1189); local metadata only.
     runtime, _ = _adr035_chat_identity(runtime, _effective_runtime_route_status(runtime, {}))
     return {
-        "version": "2026.12.2",
-        "build_id": "SERAPH_PRIME_v2026.12.2",
+        "version": "2026.12.3",
+        "build_id": "SERAPH_PRIME_v2026.12.3",
         **runtime,
         "provider_profiles": provider_profile_statuses(),
         "timezone": settings.user_timezone,
@@ -1401,14 +1638,14 @@ def _control_plane_roles(tool_policy_mode: str, mcp_policy_mode: str, approval_m
             "scope": "bounded_execution",
             "summary": (
                 "Run bounded delegated work under the current workspace approval posture."
-                if delegation_enabled(settings.use_delegation)
+                if delegation_enabled()
                 else "Delegation is disabled for this runtime."
             ),
-            "status": "enabled" if delegation_enabled(settings.use_delegation) else "disabled",
+            "status": "enabled" if delegation_enabled() else "disabled",
             "permissions": [
                 "bounded workflow execution",
                 "specialist planning",
-            ] if delegation_enabled(settings.use_delegation) else [],
+            ] if delegation_enabled() else [],
             "boundaries": ["delegation", tool_policy_mode],
         },
         {
@@ -3455,7 +3692,7 @@ async def get_operator_control_plane(
             "approval_mode": ctx.approval_mode,
             "tool_policy_mode": ctx.tool_policy_mode,
             "mcp_policy_mode": ctx.mcp_policy_mode,
-            "delegation_enabled": delegation_enabled(settings.use_delegation),
+            "delegation_enabled": delegation_enabled(),
             "workspace_dir": settings.workspace_dir,
             "roles": _control_plane_roles(
                 str(ctx.tool_policy_mode),
@@ -3666,7 +3903,68 @@ async def get_operator_production_parity_readiness():
 
 @router.get("/operator/benchmark-proof")
 async def get_operator_benchmark_proof():
+    if composition_live():
+        # #1026: the suites never run inside the serving backend; the pane shows the offline instruction.
+        # Off the event loop, as the full build is: reading the evolution targets touches the filesystem.
+        return await asyncio.to_thread(_operator_benchmark_proof_offline_payload)
     return await asyncio.to_thread(_run_operator_benchmark_proof_sync)
+
+
+def _benchmark_scenario_count(suites: list[dict[str, Any]]) -> int:
+    return len({
+        str(scenario_name)
+        for suite in suites
+        for scenario_name in suite.get("scenario_names", [])
+        if isinstance(scenario_name, str) and scenario_name.strip()
+    })
+
+
+def _evolution_target_types(evolution_targets: list[dict[str, Any]]) -> list[str]:
+    return sorted(
+        {
+            str(target.get("target_type"))
+            for target in evolution_targets
+            if isinstance(target, dict) and target.get("target_type")
+        }
+    )
+
+
+def _required_benchmark_suite_count(gate_policy: dict[str, Any]) -> int:
+    return len({str(name) for name in gate_policy.get("required_benchmark_suites", []) if str(name).strip()})
+
+
+def _operator_benchmark_proof_offline_payload() -> dict[str, Any]:
+    """The benchmark-proof shape the cockpit reads, from the static suite catalogue; no suite runs (#1026).
+
+    Every child report is absent: each one runs harness scenarios, which never run in a serving process.
+    """
+    suites = benchmark_suite_report()
+    evolution_targets = list_evolution_targets()
+    gate_policy = evolution_benchmark_gate_policy()
+    return {
+        "summary": {
+            "suite_count": len(suites),
+            "scenario_count": _benchmark_scenario_count(suites),
+            "benchmark_posture": OFFLINE_PROOF_REASON,
+            "operator_status": OFFLINE_PROOF_REASON,
+            "remaining_gap": "benchmark_suites_run_offline",
+            "governed_improvement_status": OFFLINE_PROOF_REASON,
+            "reason": OFFLINE_PROOF_REASON,
+            "recovery": OFFLINE_PROOF_RECOVERY,
+        },
+        "suites": suites,
+        "governed_improvement": {
+            "target_count": len(evolution_targets),
+            "target_types": _evolution_target_types(evolution_targets),
+            "gate_policy": gate_policy,
+            "required_suite_count": _required_benchmark_suite_count(gate_policy),
+            "summary": None,
+            "failure_report": [],
+            "policy": None,
+            "latest_run": None,
+            "recent_receipts": [],
+        },
+    }
 
 
 async def _benchmark_reports_in_order(*reports):
@@ -3855,11 +4153,7 @@ async def _build_operator_benchmark_proof_payload() -> dict[str, Any]:
         build_post_dx_final_claim_lift_report(),
     )
     evolution_targets = list_evolution_targets()
-    required_suite_names = {
-        str(name)
-        for name in evolution_benchmark_gate_policy().get("required_benchmark_suites", [])
-        if str(name).strip()
-    }
+    gate_policy = evolution_benchmark_gate_policy()
     child_benchmark_postures = [
         str(production_parity_readiness["summary"]["benchmark_posture"]),
         str(memory_benchmark["summary"]["benchmark_posture"]),
@@ -3942,23 +4236,11 @@ async def _build_operator_benchmark_proof_payload() -> dict[str, Any]:
         str(post_dx_final_claim_lift["summary"]["benchmark_posture"]),
     ]
     has_regressions = any("regressions_detected" in posture for posture in child_benchmark_postures)
-    unique_scenarios = {
-        str(scenario_name)
-        for suite in suites
-        for scenario_name in suite.get("scenario_names", [])
-        if isinstance(scenario_name, str) and scenario_name.strip()
-    }
-    target_types = sorted(
-        {
-            str(target.get("target_type"))
-            for target in evolution_targets
-            if isinstance(target, dict) and target.get("target_type")
-        }
-    )
+    target_types = _evolution_target_types(evolution_targets)
     return {
         "summary": {
             "suite_count": len(suites),
-            "scenario_count": len(unique_scenarios),
+            "scenario_count": _benchmark_scenario_count(suites),
             "benchmark_posture": (
                 "deterministic_proof_backed"
                 if not has_regressions
@@ -4306,8 +4588,8 @@ async def _build_operator_benchmark_proof_payload() -> dict[str, Any]:
         "governed_improvement": {
             "target_count": len(evolution_targets),
             "target_types": target_types,
-            "gate_policy": evolution_benchmark_gate_policy(),
-            "required_suite_count": len(required_suite_names),
+            "gate_policy": gate_policy,
+            "required_suite_count": _required_benchmark_suite_count(gate_policy),
             "summary": governed_improvement_benchmark["summary"],
             "failure_report": governed_improvement_benchmark["failure_report"],
             "policy": governed_improvement_benchmark["policy"],

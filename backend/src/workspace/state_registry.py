@@ -40,7 +40,14 @@ class AmbiguousWorkspaceRootsError(WorkspaceStateError):
 
 
 class UnknownWorkspacePathError(WorkspaceStateError):
-    """Raised when an entry is not covered by the explicit registry."""
+    """Raised when an entry is not covered by the explicit registry.
+
+    ``logical_path`` names the workspace-relative entry when the refusal is about one entry.
+    """
+
+    def __init__(self, message: str, *, logical_path: str | None = None):
+        super().__init__(message)
+        self.logical_path = logical_path
 
 
 class UnsupportedWorkspaceEntryError(WorkspaceStateError):
@@ -99,7 +106,7 @@ DEFAULT_MAX_INVENTORY_FILE_BYTES = 128 * 1024 * 1024
 # files, so the production inventory does not list them or count them (#1138).
 REBUILT_DIRECTORIES = ("lance", ".seraph-extension-snapshots", "local-runtime-profile-receipts")
 # Scratch and cached files are not archived either, so what is in there cannot stop a backup.
-_UNARCHIVED_DIRECTORIES = ("cache", "tmp", ".model-fabric")
+_UNARCHIVED_DIRECTORIES = ("cache", "tmp", ".model-fabric", "models")
 VAULT_KEY_PATH = ".vault-key"
 
 
@@ -1179,10 +1186,11 @@ class WorkspaceStateRegistry:
         try:
             mode = stat.S_IMODE((root / logical_path).lstat().st_mode)
         except OSError as exc:
-            raise UnknownWorkspacePathError(f"unknown workspace path: {logical_path}") from exc
+            raise UnknownWorkspacePathError(f"unknown workspace path: {logical_path}",
+                                            logical_path=logical_path) from exc
         writable = bool(mode & 0o222)
         qualifier = "unknown writable" if writable else "unknown"
-        raise UnknownWorkspacePathError(f"{qualifier} workspace path: {logical_path}")
+        raise UnknownWorkspacePathError(f"{qualifier} workspace path: {logical_path}", logical_path=logical_path)
 
     def _declared_state_class(self, logical_path: str) -> WorkspaceStateClass:
         return self._declared_spec(logical_path).state_class
@@ -1211,7 +1219,7 @@ class WorkspaceStateRegistry:
             return descendants[0]
         if _atomic_staging_target(logical_path) in self.config.atomic_staging_targets:
             return WorkspacePathSpec(logical_path, WorkspaceStateClass.CACHE, required=False)
-        raise UnknownWorkspacePathError(f"unknown workspace path: {logical_path}")
+        raise UnknownWorkspacePathError(f"unknown workspace path: {logical_path}", logical_path=logical_path)
 
     def _make_entry(
         self,
@@ -1630,6 +1638,7 @@ _RUNTIME_PATH_SPECS = (
     ("reports", WorkspaceStateClass.CANONICAL),
     ("notes", WorkspaceStateClass.CANONICAL),
     ("mcp-servers.json", WorkspaceStateClass.CANONICAL),
+    ("seraph.plugins.yaml", WorkspaceStateClass.CANONICAL),
     ("stdio-proxies.json", WorkspaceStateClass.CANONICAL),
     ("extensions-state.json", WorkspaceStateClass.CANONICAL),
     ("starter-packs.json", WorkspaceStateClass.CANONICAL),
@@ -1679,8 +1688,30 @@ _RUNTIME_PATH_SPECS = (
     # to (#1178). Canonical beside seraph.db proofs and the model-fabric
     # settings so a restore keeps the pairing; written only by settings saves.
     ("near-tee-credential-binding.json", WorkspaceStateClass.CANONICAL),
+    # The operator's own server (ADR-040): the last "Check server" result
+    # (pinned addresses, model list, endpoint revision). Re-acquirable by
+    # checking again, so cache state: never archived, read-only to agents (a
+    # forged record would pin another address). A restored workspace holds no
+    # record and the slot fails closed (own_server_not_checked) until the
+    # operator checks again; the policy keeps the revision floor.
+    ("own-server-endpoint.json", WorkspaceStateClass.CACHE),
+    # A check of an address not yet saved (ADR-040): kept apart so it never
+    # replaces the saved slot's record; promoted on save. Same class.
+    ("own-server-endpoint-candidate.json", WorkspaceStateClass.CACHE),
+    # The own server's latest Test results (ADR-040 PR 4): the embedding
+    # slot's measured dimension and the vision structured-output check, each
+    # bound to the exact profile. Re-acquirable by testing again, so cache
+    # state; a restored workspace holds none and the embedding slot stays
+    # blocked (own_server_embedding_test_required) until the next Test.
+    ("own-server-tests.json", WorkspaceStateClass.CACHE),
     ("local-runtime-profile-receipts", WorkspaceStateClass.DERIVED),
     ("lance", WorkspaceStateClass.DERIVED),
+    # Local model bundles and pack logs (models/local_onnx from
+    # memory/local_onnx_embedder.py; models/local_packs and
+    # models/local_pack_logs from model_fabric/local_model_pack.py):
+    # re-acquirable from reviewed pinned manifests, never archived, and
+    # read-only to agents so bundles cannot be tampered with.
+    ("models", WorkspaceStateClass.CACHE),
     # Audio documentation source objects (ADR-033). Re-acquirable evidence, so
     # cache state: never archived and absent until first staged. The canonical
     # attestation rows stay in seraph.db and fail closed with
@@ -1715,7 +1746,8 @@ _OPTIONAL_RUNTIME_SECRET_PATHS = frozenset({"google_calendar_token.json"})
 _OPTIONAL_RUNTIME_CANONICAL_PATHS = frozenset({"background-inference-settings.json", "evolution",
                                                "near-tee-credential-binding.json", "agent-network-settings.json",
                                                "composition.patch.json", "skills-config.json",
-                                               "workflows-config.json", "project-watch"})
+                                               "workflows-config.json", "project-watch",
+                                               "seraph.plugins.yaml"})
 # Also written only on first use: a new install starts, runs and stops without
 # them, so requiring them would refuse its first backup (#1138). What every start
 # creates (seraph.db, soul.md, artifacts, extensions, ...) stays required, so an
@@ -1739,10 +1771,17 @@ _OPTIONAL_RUNTIME_TRANSIENT_PATHS = frozenset({
     # Written by the first NEAR TEE catalog check / background catalog read.
     "near-tee-catalog-receipts.json",
     "near-tee-catalog-observations.json",
+    # Written by the first own-server check (ADR-040).
+    "own-server-endpoint.json",
+    "own-server-endpoint-candidate.json",
+    # Written by the first own-server Test of embeddings or structured output.
+    "own-server-tests.json",
     # Written by the first NEAR TEE embedding re-index.
     "near-tee-embedding-index.json",
     ".near-tee-embedding-index.json.lock",
     ".near-tee-embedding-index.json.active",
+    # Written only when a local ONNX embedding bundle or local model pack is installed.
+    "models",
 })
 # Runtime writers that stage through ``.<name>.<pid>.tmp`` (#1186): the NEAR
 # TEE catalog stores (near_tee_catalog.write_catalog_receipts /
@@ -1754,6 +1793,11 @@ _RUNTIME_ATOMIC_STAGING_TARGETS = (
     "near-tee-catalog-observations.json",
     "near-tee-embedding-index.json",
     "near-tee-credential-binding.json",
+    # configuration.write_own_server_endpoint (ADR-040).
+    "own-server-endpoint.json",
+    "own-server-endpoint-candidate.json",
+    # configuration.record_own_server_test (ADR-040 PR 4).
+    "own-server-tests.json",
     # agent_network_allowlist.write (#1130 slice 3).
     "agent-network-settings.json",
     # #1141: background inference toggles, the legacy model-fabric settings
@@ -1771,7 +1815,7 @@ _RUNTIME_ATOMIC_STAGING_TARGETS = (
 # edit reconfigures tool egress outside the Settings consent flow) and private
 # mail artifacts, which are readable only through mail read consent.
 # composition.patch.json is the operator patch layer (ADR-036 §6, #1204): never agent-writable.
-_AGENT_DENIED_RUNTIME_PATHS = frozenset({"mcp-servers.json", "stdio-proxies.json", "composition.patch.json",
+_AGENT_DENIED_RUNTIME_PATHS = frozenset({"mcp-servers.json", "seraph.plugins.yaml", "stdio-proxies.json", "composition.patch.json",
                                          MAIL_PRIVATE_ARTIFACT_ROOT})
 # Canonical runtime state owned by a settings or install API.  Agents may
 # inspect it, but a direct file edit would bypass that owner's validation and

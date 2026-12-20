@@ -96,6 +96,8 @@ This is the main departure from DSH, where persistence and approval policy are s
 
 ### 4. Bundles
 
+[ADR-041](./041-opt-in-bundles-and-coach-service.md) adds reviewed opt-in bundles. Every named profile leaves them off by default. Section 6's operator patch layer may select one through its declared boolean row.
+
 | Bundle | Contents | Notes |
 | --- | --- | --- |
 | `seraph-trust` (pinned) | the §3 services | Python-hosted |

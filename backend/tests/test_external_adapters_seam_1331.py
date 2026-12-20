@@ -1,7 +1,7 @@
 """#1331: the MCP external-adapter seam ``seraph.external-adapters.v1``.
 
 The domain row and its additive optional-domain introduction, its bundle and
-operator-only cutover, the inventory mapping, activation, and every admission
+proof-gated boot cutover (#1211), the inventory mapping, activation, and every admission
 point: a closed seam refuses a new MCP connection or call before any contact,
 never spends an approval or claims a WorkBoard step, withholds MCP tools from
 the agent, answers its routes with the shared typed 503, and degrades nothing
@@ -22,7 +22,7 @@ from sqlmodel import SQLModel
 from src.db.models import RuntimeCompositionState
 from src.runtime_plugins import external_adapters, inventory
 from src.runtime_plugins.capability_seams import seam, seam_for_path
-from src.runtime_plugins.cutover import OPERATOR_ONLY_DOMAINS, PROOF_GATED_DOMAINS, cutover_manifest
+from src.runtime_plugins.cutover import PROOF_GATED_DOMAINS, cutover_manifest
 from src.runtime_plugins.external_adapters import (EXEMPT_ROUTES, PROVIDER_ROLES, ROUTE_PREFIXES, UNAVAILABLE_CODE,
                                                    ExternalAdaptersSeam, MCPCapabilityUnavailable, MCPPreclaimHeld,
                                                    external_adapters_seam)
@@ -31,7 +31,12 @@ from src.runtime_plugins.ownership import (CAPABILITY_SEAM_DOMAINS, DOMAIN_PROVI
                                            PRE_OPTIONAL_DOMAINS, introduce_optional_domains_sync,
                                            legacy_composition_digest)
 from src.runtime_plugins.profiles import BUNDLES, PROFILES
-from src.runtime_plugins.trust import DOMAIN_BUNDLES, is_pinned_domain
+from src.runtime_plugins.trust import COACH_DOMAIN, DOMAIN_BUNDLES, is_pinned_domain
+from tests.support.network import deny_sockets, fixture_dns  # noqa: F401 - fixtures
+
+# MCP connects pass the endpoint site policy, which resolves each host;
+# fixture_dns answers with a public address (#1496).
+pytestmark = pytest.mark.usefixtures("fixture_dns")
 
 BUNDLE = "seraph-capabilities"
 DOMAIN = EXTERNAL_ADAPTERS_DOMAIN
@@ -64,7 +69,8 @@ def test_the_row_is_an_optional_capability_seam_in_the_capabilities_bundle():
     assert DOMAIN in CAPABILITY_SEAM_DOMAINS and DOMAIN in OPTIONAL_DOMAINS
     # Appended after repository; only the later #1333 mail, #1334 calendar, #1335 GitHub and #1309 connectors seams follow (the order is additive).
     from src.runtime_plugins.ownership import CALENDAR_DOMAIN, CONNECTORS_DOMAIN, GITHUB_DOMAIN, MAIL_DOMAIN
-    assert OPTIONAL_DOMAINS[-5:] == (DOMAIN, MAIL_DOMAIN, CALENDAR_DOMAIN, GITHUB_DOMAIN, CONNECTORS_DOMAIN) and DOMAINS == (*PRE_OPTIONAL_DOMAINS, *OPTIONAL_DOMAINS)
+    assert OPTIONAL_DOMAINS[-6:] == (DOMAIN, MAIL_DOMAIN, CALENDAR_DOMAIN, GITHUB_DOMAIN, CONNECTORS_DOMAIN, COACH_DOMAIN)
+    assert DOMAINS == (*PRE_OPTIONAL_DOMAINS, *OPTIONAL_DOMAINS)
     assert DOMAIN_BUNDLES[DOMAIN] == BUNDLE == external_adapters_seam.bundle
     assert seam(DOMAIN) is external_adapters_seam
     assert seam_for_path("/api/mcp/servers") is external_adapters_seam and seam_for_path("/api/mcpx") is None
@@ -74,21 +80,27 @@ def test_the_row_is_an_optional_capability_seam_in_the_capabilities_bundle():
     assert all(BUNDLE in profile.bundles for profile in PROFILES.values())
 
 
-def test_boot_never_cuts_the_seam_over_and_nothing_depends_on_it():
+def test_boot_cuts_the_seam_over_only_on_its_proof_and_nothing_depends_on_it():
     entry = next(item for item in cutover_manifest() if item.domain == DOMAIN)
     assert entry.prerequisites == ()
-    assert DOMAIN in OPERATOR_ONLY_DOMAINS and DOMAIN not in PROOF_GATED_DOMAINS
+    assert DOMAIN in PROOF_GATED_DOMAINS  # #1211: boot cuts it over on its own proof
     assert not any(DOMAIN in item.prerequisites for item in cutover_manifest())
 
 
 def test_every_mcp_inventory_row_has_the_seam_as_its_owner_and_no_gap_is_left():
     owned = {row.key for row in inventory.OWNERS if row.domain == DOMAIN}
-    assert {"src.app:_lifespan_services[step=mcp_manager.load_config]",
-            "src.app:_provider_worker_lifespan[step=mcp_manager.disconnect_all]",
+    assert {"src.runtime_plugins.application:_full_services[step=McpHostClient]",
+            "src.runtime_plugins.application:_full_services[step=mcp_manager.load_config]",
+            "src.runtime_plugins.application:_full_services[step=mcp_manager.configure_mcp_host]",
+            "src.runtime_plugins.application:_full_services[step=mcp_manager.start_mcp_host_watcher]",
+            "src.runtime_plugins.application:_full_services[step=mcp_manager.stop_mcp_host_watcher]",
+            "src.runtime_plugins.application:_provider_worker[step=mcp_manager.disconnect_all]",
             "src.tools.mcp_manager:MCPManager._run_async",
-            "src.app:_lifespan_services[step=external_adapters_seam.begin]",
-            "src.app:_lifespan_services[step=external_adapters_seam.attach]",
-            "src.app:_lifespan_services[step=external_adapters_seam.detach]"} == owned
+            "src.tools.mcp_manager:MCPManager.resync_mcp_host",
+            "src.tools.mcp_manager:MCPManager.start_mcp_host_watcher",
+            "src.runtime_plugins.application:_full_services[step=external_adapters_seam.begin]",
+            "src.runtime_plugins.application:_full_services[step=external_adapters_seam.attach]",
+            "src.runtime_plugins.application:_full_services[step=external_adapters_seam.detach]"} == owned
     assert all(row.bundle == BUNDLE and row.provider == "python" and not row.required
                for row in inventory.OWNERS if row.domain == DOMAIN)
     assert not any(row.target == DOMAIN for row in inventory.GAPS)
@@ -233,7 +245,7 @@ def contacts(monkeypatch):
     from src.tools import mcp_manager as module
     _Client.made = []
     events = []
-    monkeypatch.setattr(module, "MCPClient", _Client)
+    monkeypatch.setattr(module, "ManagedMCPClient", _Client)
     monkeypatch.setattr(module, "log_integration_event_sync",
                         lambda **event: events.append((event["name"], event["outcome"], event["details"])))
     return SimpleNamespace(made=_Client.made, events=events)

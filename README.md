@@ -50,9 +50,9 @@ Inbox, follow progress on the Work board, and help Seraph learn what helps you.
 
 Available workflows depend on permissions, configuration, and host support.
 See [Development Status](docs/implementation/STATUS.md) for exact limits and
-[v2026.12.2 release notes](docs/implementation/29-release-2026-12-09.md) for the
-managed Node start, the native host install, sandboxed agent commands and
-upgrade notes.
+[v2026.12.3 release notes](docs/implementation/30-release-2026-12-20.md) for the
+companion-first cockpit, native Python+Rust composition, Release 2 & 3 capabilities,
+and upgrade notes.
 
 ## Quick Start
 
@@ -111,9 +111,13 @@ management-only: chat, scheduled work, channels and discovery are off, and the
 launcher and the cockpit show the exact fix;
 `./manage.sh -e dev cordis build` repeats the build.
 
-Agent commands (`run_command`, `start_process`) need this host install with
-[bubblewrap](https://github.com/containers/bubblewrap) on Linux. On macOS and
-in Docker they are blocked with a typed reason (`process_isolation_unavailable`;
+Agent commands (`run_command`, `start_process`) run in a
+[bubblewrap](https://github.com/containers/bubblewrap) sandbox on Linux,
+including the Docker backend (on an AppArmor host, first run
+`sudo deploy/apparmor/load.sh`). On macOS `run_command` runs in the Seatbelt
+sandbox and `start_process` is refused
+(`process_isolation_unavailable:macos_listeners_not_supported`, #1129);
+Windows is blocked (`platform_unsupported`;
 [ADR-038](docs/implementation/decisions/038-agent-process-sandbox.md)).
 
 Use `./manage.sh -e dev local run` for a foreground session, particularly in
@@ -142,8 +146,9 @@ For production, the recommended install is the native host
 (`./manage.sh -e prod host build`, then `./manage.sh -e prod host up`): the
 backend runs on loopback behind your own HTTPS ingress on the same host,
 serves the built cockpit, and runs agent commands in the bubblewrap sandbox
-on Linux. Docker (`./manage.sh -e prod up -d`) stays supported without agent
-commands until #1135. See
+on Linux. Docker (`./manage.sh -e prod up -d`) stays supported and runs agent
+commands in the same sandbox once the `seraph-backend` AppArmor profile is
+loaded on AppArmor hosts. See
 [Native host production](docs/implementation/12-current-app-guide.md#native-host-production-1138).
 
 </details>

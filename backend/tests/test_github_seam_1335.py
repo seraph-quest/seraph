@@ -1,7 +1,7 @@
 """#1335: the GitHub execution capability seam ``seraph.github.v1``.
 
 The domain row and its additive optional-domain introduction, its bundle and
-operator-only cutover, the inventory mapping, the boundary against the
+proof-gated boot cutover (#1211), the inventory mapping, the boundary against the
 repository seam, the shared capability-seam activation rules and every
 admission point: a closed seam refuses new GitHub work at (or inside) its
 admitting commit, before any run row, job, approval use, reservation, intent,
@@ -28,7 +28,7 @@ from src.integrations.github_activity import GitHubActivityError, GitHubActivity
 from src.runtime_plugins import github_seam as seam_module
 from src.runtime_plugins import inventory
 from src.runtime_plugins.capability_seams import CapabilitySeam, seam, seam_for_path
-from src.runtime_plugins.cutover import OPERATOR_ONLY_DOMAINS, PROOF_GATED_DOMAINS, cutover_manifest
+from src.runtime_plugins.cutover import PROOF_GATED_DOMAINS, cutover_manifest
 from src.runtime_plugins.github_seam import (EXEMPT_ROUTES, PROVIDER_ROLES, ROUTE_PREFIXES, UNAVAILABLE_CODE,
                                              github_seam)
 from src.runtime_plugins.ownership import (CAPABILITY_SEAM_DOMAINS, DOMAIN_PROVIDERS, DOMAINS, GITHUB_DOMAIN,
@@ -36,7 +36,7 @@ from src.runtime_plugins.ownership import (CAPABILITY_SEAM_DOMAINS, DOMAIN_PROVI
                                            REPOSITORY_DOMAIN, introduce_optional_domains_sync,
                                            legacy_composition_digest)
 from src.runtime_plugins.profiles import BUNDLES, PROFILES
-from src.runtime_plugins.trust import DOMAIN_BUNDLES, is_pinned_domain
+from src.runtime_plugins.trust import COACH_DOMAIN, DOMAIN_BUNDLES, is_pinned_domain
 from tests.test_general_task_planner import accounting_db, forbid_external_inference  # noqa: F401 - fixtures
 from tests.test_github_activity import (DAY, WARSAW, clock, collect, enable, forbid_network, runner,  # noqa: F401
                                         service, sessions, world)
@@ -54,7 +54,8 @@ def _new_seam() -> CapabilitySeam:
 # ------------------------------------------------------------------ tables
 
 def test_the_github_row_is_the_last_optional_capability_seam_in_the_capabilities_bundle():
-    assert OPTIONAL_DOMAIN_INTRODUCTIONS[GITHUB_DOMAIN] == "1335" and OPTIONAL_DOMAINS[-2:] == (GITHUB_DOMAIN, "seraph.connectors.v1")
+    assert OPTIONAL_DOMAIN_INTRODUCTIONS[GITHUB_DOMAIN] == "1335"
+    assert OPTIONAL_DOMAINS[-3:] == (GITHUB_DOMAIN, "seraph.connectors.v1", COACH_DOMAIN)
     assert GITHUB_DOMAIN in CAPABILITY_SEAM_DOMAINS and DOMAINS == (*PRE_OPTIONAL_DOMAINS, *OPTIONAL_DOMAINS)
     assert DOMAIN_BUNDLES[GITHUB_DOMAIN] == BUNDLE == github_seam.bundle
     assert seam(GITHUB_DOMAIN) is github_seam
@@ -79,18 +80,18 @@ def test_the_boundary_leaves_repository_publication_and_the_connection_to_their_
     assert not github_seam.serves("/api/capabilities/github/preparex")
 
 
-def test_boot_never_cuts_the_seam_over_and_it_needs_no_other_domain():
+def test_boot_cuts_the_seam_over_only_on_its_proof_and_it_needs_no_other_domain():
     entry = next(item for item in cutover_manifest() if item.domain == GITHUB_DOMAIN)
     assert entry.prerequisites == ()
-    assert GITHUB_DOMAIN in OPERATOR_ONLY_DOMAINS and GITHUB_DOMAIN not in PROOF_GATED_DOMAINS
+    assert GITHUB_DOMAIN in PROOF_GATED_DOMAINS  # #1211: boot cuts it over on its own proof
     assert not any(GITHUB_DOMAIN in item.prerequisites for item in cutover_manifest())
 
 
 def test_every_github_inventory_row_has_the_seam_as_its_owner_and_no_gap_is_left():
     owned = {row.key for row in inventory.OWNERS if row.domain == GITHUB_DOMAIN}
     assert {"src.integrations.github_cli:GhCliReader._run", "src.integrations.github_cli:GhCliReader.alocate"} <= owned
-    assert {key for key in owned if "_lifespan_services" in key} == {
-        f"src.app:_lifespan_services[step=github_seam.{step}]" for step in ("begin", "attach", "detach")}
+    assert {key for key in owned if "_full_services" in key} == {
+        f"src.runtime_plugins.application:_full_services[step=github_seam.{step}]" for step in ("begin", "attach", "detach")}
     assert all(row.bundle == BUNDLE and row.provider == "python" and not row.required
                for row in inventory.OWNERS if row.domain == GITHUB_DOMAIN)
     assert not any(row.target == GITHUB_DOMAIN for row in inventory.GAPS)

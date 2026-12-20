@@ -43,10 +43,31 @@ function validate(value:unknown):ToolPending{
 function scoped(key:string,pending:ToolPending){const parts=key.split(":");const scope=decodeURIComponent(parts[parts.length-1]??"");const authored=pending.kind==="review"||(pending.kind==="approve"?Boolean(pending.packet.descriptor):pending.kind==="create"?Boolean(pending.capability_id):false);if(scope!==(pending.kind==="control"?pending.task_id:authored?"authored-create":"create"))throw Error("Package request belongs to another scope");}
 export function readToolPending(key:string):ToolPending|null{const raw=sessionStorage.getItem(key);if(raw===null)return null;if(bytes(raw)>65536)throw Error("Retained formatter request exceeds 64 KiB");const value=validate(JSON.parse(raw));scoped(key,value);return value;}
 export function retainToolPending(key:string,pending:ToolPending){validate(pending);scoped(key,pending);const raw=JSON.stringify(pending);if(bytes(raw)>65536)throw Error("Full retained formatter request exceeds 64 KiB");sessionStorage.setItem(key,raw);if(sessionStorage.getItem(key)!==raw)throw Error("Request retention failed; no mutation sent");readToolPending(key);}
-async function request(path:string,body?:unknown,signal?:AbortSignal):Promise<unknown>{const response=await apiFetch(`${API_URL}${path}`,{signal,...(body?{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)}:{})});if(!response.ok)throw Error(`Formatter requires current readback (${response.status}); retain and retry the exact request.`);return response.json();}
+/** The package is no longer the active reviewed one for this Goal revision: retrying the same request cannot succeed. */
+export const REVIEW_REQUIRED_CODES=["authored_package_review_required","authored_package_goal_review_stale"];
+/** Retryable package lifecycle faults (503): keep the exact request and retry it. */
+export const LIFECYCLE_RETRY_CODES=["capability_pack_lifecycle_busy","capability_pack_lifecycle_unavailable"];
+export class ToolRequestError extends Error{
+ constructor(message:string,readonly status:number,readonly code:string|null){super(message);this.name="ToolRequestError";}
+ get reviewRequired(){return this.code!==null&&REVIEW_REQUIRED_CODES.includes(this.code);}
+}
+async function failureCode(response:Response):Promise<string|null>{
+ try{const value:unknown=await response.json();if(record(value)&&record(value.detail)&&typeof value.detail.code==="string"&&/^[a-z0-9_]{1,96}$/.test(value.detail.code))return value.detail.code;}catch{/* no typed code */}
+ return null;
+}
+async function request(path:string,body?:unknown,signal?:AbortSignal):Promise<unknown>{const response=await apiFetch(`${API_URL}${path}`,{signal,...(body?{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)}:{})});
+ if(!response.ok){
+  const code=await failureCode(response);
+  if(code!==null&&REVIEW_REQUIRED_CODES.includes(code))throw new ToolRequestError(`The package is no longer the active reviewed package for this Goal revision (${code}). Review, approve and activate the exact package again, or discard this pending request.`,response.status,code);
+  if(code!==null&&LIFECYCLE_RETRY_CODES.includes(code))throw new ToolRequestError(`Package lifecycle unavailable (${code}); retain and retry the exact request.`,response.status,code);
+  throw new ToolRequestError(`Formatter requires current readback (${response.status}); retain and retry the exact request.`,response.status,code);
+ }
+ return response.json();}
 export async function readToolProfile(signal?:AbortSignal){return profile(await request(PACK+"/profile",undefined,signal));}
 export async function readAuthoredProfile(rootPath:string,signal?:AbortSignal){if(!rootPath||rootPath.length>4096)throw Error("Selected package directory required");return profile(await request("/api/capability-packs/authored/inspect",{root_path:rootPath},signal));}
 function clear(key:string){sessionStorage.removeItem(key);if(sessionStorage.getItem(key)!==null)throw Error("Confirmed request could not be cleared");}
+/** Drop a retained create the server refused because the package needs review again; nothing was created. */
+export function discardToolPending(key:string){const pending=readToolPending(key);if(!pending||pending.kind!=="create")throw Error("Only a pending task request can be discarded");clear(key);}
 async function reviewPackage(packet:ToolProfile,goal_id:string,goal_revision:number,signal?:AbortSignal){
  const result=await request("/api/capability-packs/"+encodeURIComponent(packet.pack_id)+"/review",{goal_id,content_digest:packet.content_digest,authority_digest:packet.authority_digest,goal_revision,...(packet.descriptor?{root_path:packet.root_path,acknowledge_unsigned_local:true}:{})},signal);
  if(!record(result)||!record(result.review)||!id(result.review.review_id))throw Error("Review receipt unavailable");

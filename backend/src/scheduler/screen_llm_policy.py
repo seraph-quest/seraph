@@ -10,6 +10,7 @@ from src.llm_runtime import resolve_runtime_profile
 from src.model_fabric import candidate_from_profile, model_fabric_repository
 from src.model_fabric.configuration import effective_workload_policy
 from src.model_fabric.caller_context import canonical_route_spec
+from src.model_fabric.contracts import OWN_SERVER_PROVIDER_KIND
 from src.model_fabric.proofs import proof_is_fresh
 from src.model_fabric.selector import active_provider_exclusion_reason
 from src.security.trust_contract import EgressClass
@@ -93,7 +94,7 @@ async def screen_derived_llm_decision(runtime_path: str) -> ScreenDerivedLlmDeci
     # permanently disabled in the OpenRouter-only deployment.
     from src.runtime_plugins.profiles import screenshot_observation_digest_enabled
     enabled = (
-        screenshot_observation_digest_enabled(settings.screenshot_observation_digest_enabled)
+        screenshot_observation_digest_enabled()
         if runtime_path == "screenshot_observation_digest"
         else settings.end_of_day_report_llm_enabled
     )
@@ -121,6 +122,26 @@ async def screen_derived_llm_decision(runtime_path: str) -> ScreenDerivedLlmDeci
         )
 
     policy = effective_workload_policy(runtime_path)
+    from src.model_fabric.configuration import (
+        read_model_fabric_configuration,
+        route_slot_for_task_class,
+        slot_provider,
+    )
+
+    configured = read_model_fabric_configuration()
+    try:
+        slot_name = route_slot_for_task_class(canonical_route_spec(runtime_path).task_class)
+    except ValueError:
+        slot_name = None
+    if (
+        tuple(policy.allowed_provider_kinds) == (OWN_SERVER_PROVIDER_KIND,)
+        or (
+            configured.own_server is not None
+            and slot_name is not None
+            and slot_provider(configured, slot_name) == OWN_SERVER_PROVIDER_KIND
+        )
+    ):
+        return await _own_server_decision(runtime_path, policy, slot_name=slot_name, configured=configured)
     if tuple(policy.allowed_provider_kinds) == ("near_tee",):
         return await _near_tee_decision(runtime_path, policy)
     runtime_profile = resolve_runtime_profile(runtime_path=runtime_path)
@@ -204,3 +225,64 @@ async def _near_tee_decision(runtime_path: str, policy) -> ScreenDerivedLlmDecis
         return blocked(readiness_reason)
     return ScreenDerivedLlmDecision(allowed=True, reason=readiness_reason, runtime_path=runtime_path,
         runtime_profile=profile_id)
+
+
+async def _own_server_decision(
+    runtime_path: str,
+    policy,
+    *,
+    slot_name: str | None = None,
+    configured=None,
+) -> ScreenDerivedLlmDecision:
+    """ADR-040: the effective route is an own-server slot; check configuration and consent locally."""
+    from src.llm_runtime import provider_profiles
+    from src.model_fabric.configuration import (
+        own_server_endpoint_for,
+        own_server_profile_id,
+        own_server_route_block_reason,
+        own_server_slot_for_profile,
+        read_model_fabric_configuration,
+    )
+
+    configured = configured if configured is not None else read_model_fabric_configuration()
+    resolved_slot = slot_name or (
+        own_server_slot_for_profile(policy.allowed_profile_ids[0])
+        if len(policy.allowed_profile_ids) == 1
+        else None
+    )
+    profile_id = (
+        policy.allowed_profile_ids[0]
+        if len(policy.allowed_profile_ids) == 1
+        else (own_server_profile_id(resolved_slot) if resolved_slot else "")
+    )
+
+    def blocked(reason: str) -> ScreenDerivedLlmDecision:
+        return ScreenDerivedLlmDecision(
+            allowed=False,
+            reason=reason,
+            runtime_path=runtime_path,
+            runtime_profile=profile_id,
+        )
+
+    if resolved_slot is None:
+        return blocked("own_server_policy_missing")
+    record = own_server_endpoint_for(configured)
+    if reason := own_server_route_block_reason(configured, resolved_slot, record):
+        return blocked(reason)
+    if (
+        policy.egress_class is not EgressClass.CLOUD_ALLOWED_FULL
+        or not policy.cloud_egress_acknowledged
+        or policy.fallback_allowed
+    ):
+        return blocked("own_server_policy_missing")
+    profile = provider_profiles().get(profile_id)
+    if profile is None:
+        return blocked("model_fabric_profile_missing")
+    if reason := active_provider_exclusion_reason(profile):
+        return blocked(f"model_fabric_profile_{reason}")
+    return ScreenDerivedLlmDecision(
+        allowed=True,
+        reason="own_server_text_ready",
+        runtime_path=runtime_path,
+        runtime_profile=profile_id,
+    )

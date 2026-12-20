@@ -35,6 +35,9 @@ TASK_JOB_KIND = "runtime_service_task_v1"
 SUPPORTED_METHODS = frozenset({
     "authority.resolve", "goals.read", "tasks.admit", "tasks.inspect", "tasks.checkpoint", "tasks.cancel",
     "capabilities.list", "capabilities.describe", "connections.inspect", "memory.retrieve",
+    # #1064 S1: the operator-admitted canonical tombstone; S3: reviewed accept
+    # and reject of an M5 proposal (both in memory_mutations.py).
+    "memory.forget", "memory.applyReviewed",
     "artifacts.stage", "artifacts.adopt", "artifacts.read", "audit.append",
     # #1018 governed executors (CapabilityExecutionHost, model fabric + shared broker).
     "capabilities.invoke", "inference.request", "connections.invokeBoundAdapter"})
@@ -42,8 +45,6 @@ SUPPORTED_METHODS = frozenset({
 BLOCKED_METHODS = MappingProxyType({
     "tasks.settle": "native_settlement_python_owner_only",
     "memory.propose": "native_memory_mutation_deferred",
-    "memory.applyReviewed": "native_memory_mutation_deferred",
-    "memory.forget": "native_memory_mutation_deferred",
     # Cordis owns research planning/execution (#1008); Python originates these
     # calls and never serves them as callbacks.
     "research.buildPlan": "native_research_plan_not_bound",
@@ -63,6 +64,9 @@ BLOCKED_METHODS = MappingProxyType({
     "scheduler.dispatchDue": "native_scheduler_not_bound",
     "source-extraction.extract": "native_research_execution_not_bound",
 })
+# Operator-admitted memory mutations, served by memory_mutations.py (#1064).
+MEMORY_MUTATION_METHODS = frozenset({"memory.forget", "memory.applyReviewed"})
+assert MEMORY_MUTATION_METHODS <= SUPPORTED_METHODS
 assert SUPPORTED_METHODS | set(BLOCKED_METHODS) == set(METHOD_DOMAINS)
 assert not SUPPORTED_METHODS & set(BLOCKED_METHODS)
 
@@ -188,11 +192,12 @@ def read_context(run) -> dict:
         raise NativeServiceBlocked("native_private_context_changed") from exc
 
 
-def read_result_key() -> bytes:
-    """Per-install MAC key for read-result digests that outlive a forget.
+def service_mac_key(info: bytes, *, unavailable: str) -> bytes:
+    """Per-install MAC key for one bridge use, named by its HKDF ``info`` label.
 
     Derived from the vault master key, which backups never archive, so a
-    retained digest cannot be used to confirm a guessed forgotten summary.
+    retained MAC cannot be used to confirm a guessed private value. A missing
+    key refuses with the caller's typed ``unavailable`` code.
     """
     from cryptography.hazmat.primitives import hashes
     from cryptography.hazmat.primitives.kdf.hkdf import HKDF
@@ -200,8 +205,13 @@ def read_result_key() -> bytes:
         from src.vault.crypto import vault_key_material
         material = vault_key_material()
     except (OSError, RuntimeError, TypeError, ValueError) as exc:
-        raise NativeServiceBlocked("native_read_result_key_unavailable") from exc
-    return HKDF(algorithm=hashes.SHA256(), length=32, salt=None, info=b"seraph.cordis-read-result.v1").derive(material)
+        raise NativeServiceBlocked(unavailable) from exc
+    return HKDF(algorithm=hashes.SHA256(), length=32, salt=None, info=info).derive(material)
+
+
+def read_result_key() -> bytes:
+    """MAC key for read-result digests that outlive a forget."""
+    return service_mac_key(b"seraph.cordis-read-result.v1", unavailable="native_read_result_key_unavailable")
 
 
 def sealed_read_digest(result: dict, *, key: bytes | None = None) -> str:
@@ -296,9 +306,28 @@ def _append_receipt(raw: str | None, receipt: dict, *, key: str) -> str:
 # ---------------------------------------------------------------- dispatcher
 
 async def current_operator_root(db, run, authority: dict) -> None:
-    """A user-owned job's original operator Root is live, current and holds the same grants."""
+    """A user-owned job's original operator Root is live, current and holds the same grants.
+
+    A Coach phone's job (#1478) carries its pairing proof in the declared
+    authority (covered by the authority digest). Only then are the login's
+    sign-out and expiry replaced by the same pairing recheck the phone's
+    requests get: pairing generation, vault credential, sign-in secret and
+    live owner identity.
+    """
     from src.auth.service import AuthFailure, authenticate_principal
     from src.db.models import OperatorSession
+    if "coach_phone" in authority:
+        from src.auth.coach_phone import current_coach_phone_authority
+        if run.operator_session_id != run.session_id:
+            raise NativeServiceBlocked("native_original_root_inactive")
+        try:
+            current = await current_coach_phone_authority(
+                db, authority, principal_id=run.owner_principal_id, session_id=run.operator_session_id)
+        except AuthFailure as exc:
+            raise NativeServiceBlocked("native_original_root_inactive") from exc
+        if authority.get("grants") != sorted(str(getattr(grant, "value", grant)) for grant in current.principal.grants):
+            raise NativeServiceBlocked("native_original_policy_changed")
+        return
     now = datetime.now(timezone.utc)
     root = await db.scalar(select(OperatorSession).where(
         OperatorSession.id == run.operator_session_id,
@@ -464,10 +493,14 @@ class NativeServiceDispatcher:
                 # Any provider this method depends on that is degraded or failed, or a
                 # Cordis-owned facade without this boot's activation (#1024), blocks typed.
                 return blocked(unavailable)
+            if scope.binding.native_branch == "base" and method in MEMORY_MUTATION_METHODS:
+                # #1064: operator-admitted memory mutations have their own owner.
+                from .memory_mutations import dispatch_memory_mutation
+                return await dispatch_memory_mutation(self, frame, payload, scope)
             if scope.binding.native_branch == "governed":
                 from .governed_services import dispatch_governed
                 return await dispatch_governed(self, frame, payload, scope)
-            if scope.binding.native_branch in {"agent_loop", "guardian", "delegation", "board_workers"}:
+            if scope.binding.native_branch in {"agent_loop", "coach_turn", "guardian", "delegation", "board_workers"}:
                 from .agent_turns import dispatch_turn_step
                 return await dispatch_turn_step(self, frame, payload, scope)
             if scope.binding.native_branch in {"programme_planning", "programme_discovery"}:

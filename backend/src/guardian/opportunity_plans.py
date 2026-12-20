@@ -451,6 +451,21 @@ async def generate_plan(*, operator, opportunity_id, request, server_witness=Non
     return await _resume_plan(operator, owner, opportunity_id, existing_id, server_witness=server_witness)
 
 
+def plan_route_binding_matches(proposal, owner, card, route: str, version: str) -> bool:
+    """A stored plan proposal is bound to the current proposal route (#1111).
+
+    A plan proposal from before the upgrade names ``strategist_agent`` for its
+    route and capability; its authority digest was computed with those values,
+    so its received (and paid) result is still adopted rather than stuck.
+    """
+    from src.model_fabric.caller_context import stored_route_matches
+    from src.work_board import triage
+    return (triage._stored_proposal_identity(proposal) and stored_route_matches(proposal.route_id, route)
+            and proposal.capability_version == version
+            and proposal.authority_digest == triage._authority_digest(owner, card, proposal.route_id, version,
+                                                                      capability_id=proposal.capability_id))
+
+
 async def _resume_plan(operator, owner, opportunity_id, proposal_id, *, server_witness=None):
     from src.work_board import triage
     from src.memory.evidence_execution import _current_operator
@@ -478,8 +493,7 @@ async def _resume_plan(operator, owner, opportunity_id, proposal_id, *, server_w
         goal, _, _, _, _ = await assert_opportunity_current(db, opportunity)
         card = await db.scalar(select(WorkBoardTask).where(WorkBoardTask.task_id == proposal.parent_task_id))
         route, version = triage._route_binding()
-        if (proposal.route_id != route or proposal.capability_version != version
-                or proposal.authority_digest != triage._authority_digest(owner, card, route, version)):
+        if not plan_route_binding_matches(proposal, owner, card, route, version):
             raise OpportunityError("proposal_binding_conflict")
         offer = {"available_blueprint_ids": binding["offered_blueprints"]}
         expires_at = utc(proposal.expires_at)
@@ -513,7 +527,7 @@ async def _generation_response(db, opportunity, proposal):
 
 
 async def _generate_plan_once(*, operator, opportunity_id, request, server_witness=None):
-    """One bounded strategist invocation; never queue or execute native leaves."""
+    """One bounded proposal-route invocation (#1111); never queue or execute native leaves."""
     from src.work_board import triage
     from src.work_board.repository import WorkBoardRepository, stage_safe_task_text, BoardError
     from src.work_board.contracts import WorkBoardTaskCreate
@@ -728,12 +742,12 @@ async def _invoke_plan_completion(owner, proposal_id, messages, context, binding
         finally:
             _contact_source.reset(token)
             _plan_operator.reset(operator_token)
-    profile_id = llm_runtime.resolve_runtime_profile(runtime_path="strategist_agent", profile=None)
+    profile_id = llm_runtime.resolve_runtime_profile(runtime_path=context.runtime_path, profile=None)
     profile = llm_runtime._provider_profile(profile_id)
     if profile is None:
         raise OpportunityError("profile_unavailable")
     api_key = "" if profile.keyless else profile.api_key
-    target = {"profile": profile_id, "model_id": llm_runtime._resolved_primary_model_id(runtime_path="strategist_agent", profile=profile_id),
+    target = {"profile": profile_id, "model_id": llm_runtime._resolved_primary_model_id(runtime_path=context.runtime_path, profile=profile_id),
         "api_base": llm_runtime._profile_api_base(profile_id), "api_key": api_key,
         "source": "primary", "options": llm_runtime._profile_options(profile_id)}
     body = finalized_openai_compatible_body(model_id=target["model_id"], messages=messages, options=target["options"],

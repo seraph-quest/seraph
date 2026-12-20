@@ -15,7 +15,8 @@ import socket
 import pytest
 
 from src.connectors.manifest import (CONNECTOR_PROVIDERS, DATA_CLASSES, LOCAL_CLI_CONNECTORS, SCHEMA,
-                                     ConnectorManifestInvalid, load_manifest, manifest_digest, validate_manifest)
+                                     ConnectorManifestInvalid, ConnectorProviderEntry, load_manifest, manifest_digest,
+                                     validate_manifest)
 from tests.support.network import SocketDenied, deny_sockets  # noqa: F401 - fixture
 
 FIXTURE = Path(__file__).parent / "fixtures" / "connectors" / "test_connector.json"
@@ -55,9 +56,21 @@ def test_the_test_manifest_passes_and_summarises_fixed_names_only():
     assert manifest_digest(data) == __import__("hashlib").sha256(data).hexdigest()
 
 
-def test_slice_one_reviews_no_provider_and_mirrors_the_cordis_list():
+def test_m1_reviews_the_four_migrated_connectors_and_mirrors_the_cordis_list():
     import re
-    assert dict(CONNECTOR_PROVIDERS) == {} and LOCAL_CLI_CONNECTORS == frozenset({"github"})
+    # #1553 M1: Gmail, Calendar, GitHub and Forgejo are reviewed and default on (design question 12).
+    assert dict(CONNECTOR_PROVIDERS) == {
+        "gmail": ConnectorProviderEntry("connectors/gmail.json", True),
+        "google_calendar": ConnectorProviderEntry("connectors/google_calendar.json", True),
+        "github": ConnectorProviderEntry("connectors/github.json", True),
+        "forgejo": ConnectorProviderEntry("connectors/forgejo.json", True),
+    }
+    assert LOCAL_CLI_CONNECTORS == frozenset({"github"})
+    # Every reviewed manifest is present, valid and names its own connector.
+    root = Path(__file__).parents[2] / "runtime/cordis"
+    for connector_id, entry in CONNECTOR_PROVIDERS.items():
+        manifest = load_manifest((root / entry.manifest_path).read_bytes(), connector_id=connector_id)
+        assert manifest.connector_id == connector_id and entry.default_enabled is True
     contract = (Path(__file__).parents[2] / "runtime/cordis/src/contracts/connectors.ts").read_text()
     listed = re.search(r"CONNECTOR_PROVIDERS: readonly string\[\] = Object\.freeze\(\[(.*?)\]\)", contract, re.S)
     assert listed is not None and tuple(re.findall(r"'([a-z0-9_]+)'", listed.group(1))) == tuple(sorted(CONNECTOR_PROVIDERS))
@@ -271,10 +284,26 @@ def test_auth_kinds_are_closed_and_mcp_auth_belongs_to_mcp_connectors():
     assert _refused(manifest) == "auth_kind_unknown"
     method["kind"] = "mcp_server"
     assert _refused(manifest) == "mcp_auth_mismatch"
-    manifest["provider_kind"] = "mcp"
-    assert validate_manifest(manifest).provider_kind == "mcp"
-    method["kind"] = "api_token"
-    assert _refused(manifest) == "mcp_auth_mismatch"
+    # Slice 6: an MCP manifest has its own closed shape (test_connector_mcp_card_1309.py); its one
+    # auth method is ``mcp_server`` and nothing else.
+    mcp = _mcp_manifest()
+    assert validate_manifest(mcp).provider_kind == "mcp"
+    mcp["auth_methods"][0]["kind"] = "api_token"
+    assert _refused(mcp) == "mcp_auth_mismatch"
+
+
+def _mcp_manifest() -> dict:
+    return {"schema": SCHEMA, "connector_id": "mcp_tools", "version": 1, "display_name": "Tools",
+            "provider_kind": "mcp", "egress": [], "data_classes": ["external_tool_data"],
+            "auth_methods": [{"id": "mcp", "kind": "mcp_server", "scopes": [], "revoke": {"supported": False}}],
+            "capabilities": [{"id": "mcp_tools.search", "kind": "read", "auth_method": "mcp", "scopes": [],
+                              "data_classes": ["external_tool_data"], "tool": "search"}]}
+
+
+def test_a_native_manifest_may_not_name_the_mcp_data_class():
+    manifest = _manifest()
+    manifest["data_classes"].append("external_tool_data")
+    assert _refused(manifest) == "mcp_data_class_native"
 
 
 def test_an_unused_auth_method_is_refused():

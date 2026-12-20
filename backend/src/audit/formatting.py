@@ -48,13 +48,17 @@ def redact_for_audit(value: Any, key_hint: str | None = None) -> Any:
 
 def format_tool_call_summary(tool_name: str, arguments: Any, specialist_names: set[str]) -> str:
     """Create a safe summary string for tool calls."""
+    from src.tools.sensitive_arguments import withheld_paths
     safe_args = redact_for_audit(arguments)
+    # #1096: name the arguments whose secret value is withheld, so an approval shows what is hidden.
+    withheld = withheld_paths(arguments)
+    suffix = f" [withheld secret: {', '.join(withheld)}]" if withheld else ""
     if tool_name in specialist_names:
         task = ""
         if isinstance(safe_args, Mapping):
             task = str(safe_args.get("task", ""))
-        return f"Delegating to {tool_name}: {task}"
-    return f"Calling tool: {tool_name}({json.dumps(safe_args)})"
+        return f"Delegating to {tool_name}: {task}{suffix}"
+    return f"Calling tool: {tool_name}({json.dumps(safe_args)}){suffix}"
 
 
 def summarize_tool_result(tool_name: str | None, observations: str) -> tuple[str, dict[str, Any]]:

@@ -432,16 +432,12 @@ def test_onboarding_agent_normalizes_bare_domains_for_webpage_access():
 
 
 @patch("src.agent.onboarding.LiteLLMModel")
-def test_onboarding_agent_uses_openrouter_when_local_profile_is_configured(mock_model_cls):
+def test_onboarding_agent_uses_openrouter_profile(mock_model_cls):
     mock_model_cls.return_value = object()
     with (
         patch.object(settings, "default_model", "openrouter/anthropic/claude-sonnet-4"),
         patch.object(settings, "llm_api_key", "primary-key"),
         patch.object(settings, "llm_api_base", "https://openrouter.ai/api/v1"),
-        patch.object(settings, "local_model", "ollama/llama3.2"),
-        patch.object(settings, "local_llm_api_key", ""),
-        patch.object(settings, "local_llm_api_base", "http://localhost:11434/v1"),
-        patch.object(settings, "local_runtime_paths", "onboarding_agent"),
     ):
         create_onboarding_agent()
 

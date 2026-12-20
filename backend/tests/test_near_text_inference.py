@@ -14,6 +14,7 @@ from src.model_fabric import near_text
 from src.model_fabric.contracts import InferenceRequestContext, InferenceRequirements, InferenceWorkload, ProviderProfile
 from src.model_fabric.near_text_contracts import NearTextInput, NearTextError
 from src.security.trust_contract import AuthorityGrant, ContentOrigin, EgressClass, PrincipalType, TrustPrincipal, TrustProvenance, canonical_digest
+from tests.support.http_clients import async_client_with_transport, no_caller_transport
 
 
 def context(**changes):
@@ -104,8 +105,8 @@ def transport_setup(monkeypatch):
         async def observe(request):
             state["calls"].append(request)
             return await handler(request)
-        monkeypatch.setattr(near_text.httpx,"AsyncClient",lambda **kwargs:
-            actual_client(transport=httpx.MockTransport(observe),**kwargs))
+        monkeypatch.setattr(near_text.httpx,"AsyncClient",async_client_with_transport(
+            lambda:httpx.MockTransport(observe),base=actual_client,replace=True,check=no_caller_transport))
     async def current(): state["checks"]+=1
     state.update(configure=configure,validate=current)
     return state

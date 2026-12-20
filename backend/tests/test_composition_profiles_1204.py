@@ -60,7 +60,8 @@ def _write_patch(workspace: Path, rows, *, mode=0o600) -> Path:
 def test_the_bundle_catalogue_is_the_adr_table_and_every_domain_has_one_bundle():
     assert [bundle.name for bundle in BUNDLES] == [
         "seraph-trust", "seraph-agent", "seraph-models", "seraph-capabilities", "seraph-domains",
-        "seraph-lifecycle", "seraph-cockpit", "seraph-channels", "seraph-edge", "seraph-headless"]
+        "seraph-lifecycle", "seraph-cockpit", "seraph-channels", "seraph-edge", "seraph-headless",
+        "seraph-coach"]
     assert [bundle.kind for bundle in BUNDLES][:6] == ["trust", *["core"] * 5]
     assert {domain for bundle in BUNDLES for domain in bundle.domains} == set(DOMAINS) == set(DOMAIN_BUNDLES)
     # Of the app bundles only seraph-cockpit carries domain rows: its interface domains (#1208).
@@ -250,7 +251,7 @@ async def test_a_patch_row_changes_the_actual_scheduler_activation(tmp_path, mon
 @pytest.mark.asyncio
 async def test_the_lifespan_refuses_an_invalid_composition_before_any_provider_starts(tmp_path, monkeypatch):
     from config.settings import settings
-    from src.app import lifespan
+    from src.runtime_plugins.application import compose_application as lifespan
     monkeypatch.setattr(settings, "workspace_dir", str(tmp_path))
     monkeypatch.setattr(settings, "deployment_environment", "development")
     monkeypatch.setattr(settings, "composition_profile", "")
@@ -301,7 +302,9 @@ async def test_the_dump_shows_the_booted_profile_and_effective_patch(accounting_
     # Before any boot, the live dump says so rather than guessing.
     release_profile()
     assert (await live_composition_dump(CordisHost()))["profile"] is None
-    assert set(_bundle_status(await live_composition_dump(CordisHost())).values()) == {"declared"}
+    bundle_status = _bundle_status(await live_composition_dump(CordisHost()))
+    assert bundle_status.pop("seraph-coach") == "not_selected"
+    assert set(bundle_status.values()) == {"declared"}
 
 
 @pytest.mark.asyncio
@@ -407,7 +410,7 @@ async def test_the_lifecycle_and_programme_digest_gates_see_the_booted_patch(db,
     assert SCHEDULER_ROW in status["recovery"]
     # The lifespan hands runtime_lifecycle.start this same effective value.
     import inspect
-    from src import app as app_module
+    from src.runtime_plugins import application as app_module
     assert "scheduler_enabled=profile_scheduler_enabled())" in inspect.getsource(app_module)
 
 

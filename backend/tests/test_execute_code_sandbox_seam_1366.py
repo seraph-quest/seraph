@@ -54,19 +54,20 @@ def sandbox_http(monkeypatch):
     """A fake snekbox: records every request; constructing the client is the call."""
     requests: list[dict] = []
 
-    def client_factory(*args, **kwargs):
-        response = MagicMock()
-        response.json.return_value = {"stdout": "ran\n", "returncode": 0}
-        response.raise_for_status = MagicMock()
+    class ClientFactory:  # a class, so a module subclassing httpx.Client still imports
+        def __new__(cls, *args, **kwargs):
+            response = MagicMock()
+            response.json.return_value = {"stdout": "ran\n", "returncode": 0}
+            response.raise_for_status = MagicMock()
 
-        def post(url, json):
-            requests.append({"url": url, "json": json})
-            return response
-        client = MagicMock()
-        client.__enter__ = MagicMock(return_value=SimpleNamespace(post=post))
-        client.__exit__ = MagicMock(return_value=False)
-        return client
-    monkeypatch.setattr(shell_tool.httpx, "Client", client_factory)
+            def post(url, json):
+                requests.append({"url": url, "json": json})
+                return response
+            client = MagicMock()
+            client.__enter__ = MagicMock(return_value=SimpleNamespace(post=post))
+            client.__exit__ = MagicMock(return_value=False)
+            return client
+    monkeypatch.setattr(shell_tool.httpx, "Client", ClientFactory)
     return requests
 
 

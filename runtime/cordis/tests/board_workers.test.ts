@@ -27,11 +27,11 @@ function owner(projection: unknown) {
   return { client, calls };
 }
 
-test('both worker presets are tool-less single-step JSON drafts on the existing route', () => {
-  for (const id of ['worker.mail_reply_draft', 'worker.meeting_prep']) {
+test('both worker presets are tool-less single-step JSON drafts on their own routes (#1111)', () => {
+  for (const [id, route] of [['worker.mail_reply_draft', 'mail_reply_draft'], ['worker.meeting_prep', 'meeting_prep']] as const) {
     const value = PRESETS[id]!;
     assert.deepEqual([value.kind, value.tools, value.max_steps, value.runtime_path, value.temperature, value.max_tokens, value.output_contract],
-      ['worker', 'none', 1, 'strategist_agent', '0.2', '2048', 'json_object']);
+      ['worker', 'none', 1, route, '0.2', '2048', 'json_object']);
   }
 });
 

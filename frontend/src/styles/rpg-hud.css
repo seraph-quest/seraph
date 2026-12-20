@@ -1,0 +1,691 @@
+/* RPG Pixel-Art Game HUD Skin (#1618).
+ *
+ * Scoped strictly to .cockpit-shell[data-hud="rpg"] and
+ * .cockpit-modal-shell[data-hud="rpg"] so the classic cockpit shell stays
+ * intact when RPG HUD is inactive.
+ *
+ * Typography discipline:
+ * - Sans-serif (--font-ui, 13.5px-14px, 1.55 line-height) for all chat logs,
+ *   Coach transcripts, reports, forms, inputs, and settings notes.
+ * - Monospace (--font-mono, >= 12px, uppercase, 0.08em-0.12em tracking) for
+ *   RPG HUD titles, stats, badges, and nav labels.
+ * - Zero external font URLs.
+ */
+
+.rpg-pixel-sprite,
+.rpg-hud-portrait-img,
+.cockpit-nav-pixel-icon {
+  image-rendering: crisp-edges;
+  image-rendering: pixelated;
+}
+
+.cockpit-shell[data-hud="rpg"],
+.cockpit-modal-shell[data-hud="rpg"] {
+  --hud-gold: #e2b714;
+  --hud-gold-text: #e2b714;
+  --hud-emerald: #2dd4a0;
+  --hud-amber: #f59e0b;
+  --hud-crimson: #ef4444;
+  --hud-surface: #0b1322;
+  --hud-surface-raised: #111c30;
+  --hud-surface-deep: #070d18;
+  --hud-bevel-light: #35496e;
+  --hud-bevel-dark: #04070e;
+  --hud-frame-border: #283a58;
+  --hud-ink: #edf2fa;
+  --hud-ink-muted: #9eb0c9;
+  --hud-pixel-bevel:
+    inset 2px 2px 0 var(--hud-bevel-light),
+    inset -2px -2px 0 var(--hud-bevel-dark),
+    0 2px 0 var(--hud-bevel-dark);
+
+  --cockpit-bg: #080e1a;
+  --cockpit-text: var(--hud-ink);
+  --cockpit-muted: var(--hud-ink-muted);
+  --cockpit-accent: var(--hud-gold);
+  --cockpit-accent-strong: var(--hud-emerald);
+  --cockpit-warning: var(--hud-amber);
+  --cockpit-danger: var(--hud-crimson);
+  --cockpit-border: var(--hud-frame-border);
+  --cockpit-border-strong: var(--hud-gold);
+  --cockpit-state-selected-border: var(--hud-gold);
+  --cockpit-state-selected-fill: rgba(226, 183, 20, 0.14);
+  --cockpit-state-selected-shadow: rgba(226, 183, 20, 0.16);
+  --cockpit-state-success-border: rgba(45, 212, 160, 0.55);
+  --cockpit-state-success-fill: rgba(45, 212, 160, 0.12);
+  --cockpit-state-warning-border: rgba(245, 158, 11, 0.6);
+  --cockpit-state-warning-fill: rgba(245, 158, 11, 0.12);
+  --cockpit-state-danger-border: rgba(239, 68, 68, 0.6);
+  --cockpit-state-danger-fill: rgba(239, 68, 68, 0.12);
+  --cockpit-shell-bg: linear-gradient(180deg, #060b14 0%, #0a1221 48%, #0d1628 100%);
+  --cockpit-topbar-bg: linear-gradient(180deg, #101b30 0%, #0a1221 100%);
+  --cockpit-panel-bg: linear-gradient(180deg, #0d1627 0%, #09101d 100%);
+  --cockpit-panel-embedded-bg: linear-gradient(180deg, #0b1322 0%, #080e1a 100%);
+  --cockpit-modal-card-bg: linear-gradient(180deg, #111c30 0%, #09101d 100%);
+  --cockpit-action-bg: var(--hud-surface-raised);
+  --cockpit-action-active-bg: linear-gradient(180deg, #25344f 0%, #152137 100%);
+  --cockpit-soft-button-bg: var(--hud-surface-raised);
+  --cockpit-soft-button-hover-bg: #192842;
+  --cockpit-soft-button-text: var(--hud-ink);
+  --cockpit-soft-button-muted: var(--hud-ink-muted);
+  --cockpit-input-bg: var(--hud-surface-deep);
+  --cockpit-chip-bg: #131f35;
+  --cockpit-chip-text: #c2d0e4;
+  --cockpit-send-text: #090e17;
+  --cockpit-composer-bg: linear-gradient(180deg, rgba(8, 14, 26, 0), rgba(8, 14, 26, 0.94) 22%, #080e1a 100%);
+}
+
+:root[data-theme="light"] .cockpit-shell[data-hud="rpg"],
+:root[data-theme="light"] .cockpit-modal-shell[data-hud="rpg"] {
+  --hud-gold: #9a6b06;
+  --hud-gold-text: #7a5204;
+  --hud-emerald: #0f766e;
+  --hud-amber: #b45309;
+  --hud-crimson: #b91c1c;
+  --hud-surface: #f5edd9;
+  --hud-surface-raised: #fbf6e8;
+  --hud-surface-deep: #eadfc5;
+  --hud-bevel-light: #fffdf6;
+  --hud-bevel-dark: #b9a47c;
+  --hud-frame-border: #a89066;
+  --hud-ink: #241b0f;
+  --hud-ink-muted: #594932;
+  --hud-pixel-bevel:
+    inset 2px 2px 0 var(--hud-bevel-light),
+    inset -2px -2px 0 var(--hud-bevel-dark),
+    0 2px 0 var(--hud-bevel-dark);
+
+  --cockpit-bg: #f3ead4;
+  --cockpit-text: var(--hud-ink);
+  --cockpit-muted: var(--hud-ink-muted);
+  --cockpit-accent: var(--hud-gold);
+  --cockpit-accent-strong: var(--hud-emerald);
+  --cockpit-warning: var(--hud-amber);
+  --cockpit-danger: var(--hud-crimson);
+  --cockpit-border: var(--hud-frame-border);
+  --cockpit-border-strong: var(--hud-gold);
+  --cockpit-state-selected-border: var(--hud-gold);
+  --cockpit-state-selected-fill: rgba(154, 107, 6, 0.12);
+  --cockpit-state-selected-shadow: rgba(154, 107, 6, 0.14);
+  --cockpit-state-success-border: rgba(15, 118, 110, 0.45);
+  --cockpit-state-success-fill: rgba(15, 118, 110, 0.1);
+  --cockpit-state-warning-border: rgba(180, 83, 9, 0.45);
+  --cockpit-state-warning-fill: rgba(180, 83, 9, 0.1);
+  --cockpit-state-danger-border: rgba(185, 28, 28, 0.45);
+  --cockpit-state-danger-fill: rgba(185, 28, 28, 0.1);
+  --cockpit-shell-bg: linear-gradient(180deg, #f8f2e3 0%, #f1e6ce 55%, #eae0c4 100%);
+  --cockpit-topbar-bg: linear-gradient(180deg, #fbf6e8 0%, #f0e4c8 100%);
+  --cockpit-panel-bg: linear-gradient(180deg, #faf4e4 0%, #f2e8d1 100%);
+  --cockpit-panel-embedded-bg: linear-gradient(180deg, #f7efdc 0%, #efe3c7 100%);
+  --cockpit-modal-card-bg: linear-gradient(180deg, #fcf8ec 0%, #f3ead4 100%);
+  --cockpit-action-bg: var(--hud-surface-raised);
+  --cockpit-action-active-bg: linear-gradient(180deg, #efe0be 0%, #e4d0a4 100%);
+  --cockpit-soft-button-bg: #efe3c7;
+  --cockpit-soft-button-hover-bg: #e6d5b1;
+  --cockpit-soft-button-text: var(--hud-ink);
+  --cockpit-soft-button-muted: var(--hud-ink-muted);
+  --cockpit-input-bg: #fffdf6;
+  --cockpit-chip-bg: #eadcc0;
+  --cockpit-chip-text: #443622;
+  --cockpit-send-text: #fffdf6;
+  --cockpit-composer-bg: linear-gradient(180deg, rgba(243, 234, 212, 0), rgba(243, 234, 212, 0.94) 22%, #f3ead4 100%);
+}
+
+/* ── Readable sans-serif body typography inside RPG shell ────────── */
+.cockpit-shell[data-hud="rpg"] .cockpit-section-content,
+.cockpit-shell[data-hud="rpg"] .cockpit-dock-feed,
+.cockpit-shell[data-hud="rpg"] .cockpit-dock-message-body,
+.cockpit-shell[data-hud="rpg"] .coach-pane,
+.cockpit-shell[data-hud="rpg"] :is(input, textarea, select),
+.cockpit-modal-shell[data-hud="rpg"] .cockpit-modal-body,
+.cockpit-modal-shell[data-hud="rpg"] :is(input, textarea, select) {
+  font-family: var(--font-ui);
+  font-size: 13.5px;
+  line-height: 1.55;
+}
+
+/* ── Stepped 16-bit pixel borders on primary surfaces & controls ─── */
+.cockpit-shell[data-hud="rpg"] .rpg-hud-bar,
+.cockpit-shell[data-hud="rpg"] .cockpit-topbar.cockpit-shell-header,
+.cockpit-shell[data-hud="rpg"] .cockpit-section-nav-button,
+.cockpit-shell[data-hud="rpg"] .cockpit-dock,
+.cockpit-shell[data-hud="rpg"] .cockpit-card,
+.cockpit-shell[data-hud="rpg"] .ui-card,
+.cockpit-shell[data-hud="rpg"] .ui-button--primary,
+.cockpit-shell[data-hud="rpg"] .cockpit-shell-button,
+.cockpit-shell[data-hud="rpg"] .cockpit-dock .cockpit-dock-send,
+.cockpit-modal-shell[data-hud="rpg"] .cockpit-modal-card,
+.cockpit-modal-shell[data-hud="rpg"] .cockpit-card,
+.cockpit-modal-shell[data-hud="rpg"] .ui-card,
+.cockpit-modal-shell[data-hud="rpg"] .ui-button--primary {
+  border-radius: 0;
+  border: 2px solid var(--hud-frame-border);
+  box-shadow: var(--hud-pixel-bevel);
+}
+
+.cockpit-shell[data-hud="rpg"] .cockpit-topbar.cockpit-shell-header {
+  border-top: 0;
+  border-left: 0;
+  border-right: 0;
+}
+
+.cockpit-shell[data-hud="rpg"] .cockpit-dock {
+  border-top: 0;
+  border-right: 0;
+  border-bottom: 0;
+}
+
+.cockpit-shell[data-hud="rpg"] .ui-button--primary,
+.cockpit-shell[data-hud="rpg"] .cockpit-dock .cockpit-dock-send,
+.cockpit-modal-shell[data-hud="rpg"] .ui-button--primary {
+  border-color: var(--hud-gold);
+  background: var(--hud-gold);
+  color: var(--cockpit-send-text);
+  box-shadow:
+    inset 2px 2px 0 rgba(255, 255, 255, 0.28),
+    inset -2px -2px 0 rgba(0, 0, 0, 0.35),
+    0 2px 0 var(--hud-bevel-dark);
+}
+
+.cockpit-shell[data-hud="rpg"] .ui-button--primary:hover:not(:disabled),
+.cockpit-shell[data-hud="rpg"] .cockpit-dock .cockpit-dock-send:hover:not(:disabled),
+.cockpit-modal-shell[data-hud="rpg"] .ui-button--primary:hover:not(:disabled) {
+  border-color: var(--hud-emerald);
+  background: var(--hud-emerald);
+}
+
+/* ── RPG HUD Bar ────────────────────────────────────────────────── */
+.cockpit-shell[data-hud="rpg"] .rpg-hud-bar,
+.rpg-hud-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  padding: 8px 14px;
+  background: var(--hud-surface, #0b1322);
+  color: var(--hud-ink, #edf2fa);
+  border-bottom: 2px solid var(--hud-frame-border, #283a58);
+  box-shadow: var(--hud-pixel-bevel, inset 2px 2px 0 #35496e, inset -2px -2px 0 #04070e);
+}
+
+.rpg-hud-status-btn {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  padding: 4px 10px 4px 4px;
+  border: 2px solid var(--hud-frame-border, #283a58);
+  border-radius: 0;
+  background: var(--hud-surface-raised, #111c30);
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+  box-shadow: var(--hud-pixel-bevel, inset 2px 2px 0 #35496e, inset -2px -2px 0 #04070e);
+}
+
+.rpg-hud-status-btn:hover,
+.rpg-hud-status-btn:focus-visible {
+  border-color: var(--hud-gold, #e2b714);
+}
+
+.rpg-hud-portrait-frame {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 52px;
+  height: 52px;
+  padding: 2px;
+  border: 2px solid var(--hud-gold, #e2b714);
+  background: var(--hud-surface-deep, #070d18);
+  box-shadow: inset 2px 2px 0 var(--hud-bevel-dark, #04070e);
+}
+
+.rpg-hud-portrait-img {
+  display: block;
+  width: 48px;
+  height: 48px;
+  object-fit: contain;
+}
+
+.rpg-hud-guardian-meta {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.rpg-hud-guardian-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.rpg-hud-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 6px;
+  border: 1px solid currentColor;
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  font-weight: 700;
+  line-height: 1.1;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  background: var(--hud-surface-deep, #070d18);
+}
+
+.rpg-hud-badge--casting {
+  color: var(--hud-emerald, #2dd4a0);
+}
+
+.rpg-hud-badge--alert {
+  color: var(--hud-amber, #f59e0b);
+}
+
+.rpg-hud-badge--offline {
+  color: var(--hud-crimson, #ef4444);
+}
+
+.rpg-hud-badge--ready {
+  color: var(--hud-gold-text, var(--hud-gold, #e2b714));
+}
+
+:root[data-theme="light"] .cockpit-shell[data-hud="rpg"] .rpg-hud-badge {
+  background: var(--hud-surface-raised);
+}
+
+.rpg-hud-activity {
+  font-family: var(--font-ui);
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--hud-ink, #edf2fa);
+}
+
+.rpg-hud-route {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--hud-ink-muted, #9eb0c9);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 340px;
+}
+
+.rpg-hud-quest-cluster {
+  display: flex;
+  flex: 1 1 280px;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+}
+
+.rpg-hud-xp-btn {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 14px;
+  padding: 6px 12px;
+  border: 2px solid var(--hud-frame-border, #283a58);
+  border-radius: 0;
+  background: var(--hud-surface-raised, #111c30);
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+  box-shadow: var(--hud-pixel-bevel, inset 2px 2px 0 #35496e, inset -2px -2px 0 #04070e);
+}
+
+.rpg-hud-xp-btn:hover,
+.rpg-hud-xp-btn:focus-visible {
+  border-color: var(--hud-gold, #e2b714);
+}
+
+.rpg-hud-xp-summary {
+  display: grid;
+  gap: 4px;
+  min-width: 190px;
+}
+
+.rpg-hud-xp-header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.rpg-hud-level {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--hud-gold-text, var(--hud-gold, #e2b714));
+}
+
+.rpg-hud-counts {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--hud-ink-muted, #9eb0c9);
+}
+
+.rpg-xp-track {
+  position: relative;
+  display: block;
+  width: 100%;
+  height: 10px;
+  border: 2px solid var(--hud-frame-border, #283a58);
+  background: var(--hud-surface-deep, #070d18);
+  overflow: hidden;
+}
+
+.rpg-xp-fill {
+  position: absolute;
+  inset: 0 auto 0 0;
+  background: linear-gradient(90deg, var(--hud-emerald, #2dd4a0) 0%, var(--hud-gold, #e2b714) 100%);
+  transition: width 160ms steps(6, end);
+}
+
+.rpg-xp-segments {
+  position: relative;
+  z-index: 1;
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  width: 100%;
+  height: 100%;
+}
+
+.rpg-xp-segment + .rpg-xp-segment {
+  border-left: 2px solid var(--hud-surface-deep, #070d18);
+}
+
+.rpg-domain-pips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+
+.rpg-domain-pip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 6px;
+  border: 1px solid var(--hud-frame-border, #283a58);
+  background: var(--hud-surface-deep, #070d18);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--hud-ink, #edf2fa);
+}
+
+.rpg-domain-pip-code {
+  color: var(--hud-gold-text, var(--hud-gold, #e2b714));
+  font-weight: 700;
+}
+
+.rpg-domain-pip-count {
+  color: var(--hud-emerald, #2dd4a0);
+}
+
+:root[data-theme="light"] .cockpit-shell[data-hud="rpg"] .rpg-domain-pip {
+  background: var(--hud-surface);
+}
+
+.rpg-hud-approvals-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 36px;
+  padding: 6px 12px;
+  border: 2px solid var(--hud-crimson, #ef4444);
+  border-radius: 0;
+  background: var(--cockpit-state-danger-fill, rgba(239, 68, 68, 0.14));
+  color: var(--hud-crimson, #ef4444);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  font-weight: 700;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  cursor: pointer;
+  box-shadow: var(--hud-pixel-bevel, inset 2px 2px 0 #35496e, inset -2px -2px 0 #04070e);
+}
+
+.rpg-hud-approvals-btn:hover,
+.rpg-hud-approvals-btn:focus-visible {
+  background: #991b1b;
+  border-color: var(--hud-crimson, #ef4444);
+  color: #fffdf6;
+}
+
+/* ── Nav Buttons & Pixel Icons ─────────────────────────────────── */
+.cockpit-shell[data-hud="rpg"] .cockpit-section-nav-primary,
+.cockpit-section-nav-primary {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  width: 100%;
+}
+
+.cockpit-shell[data-hud="rpg"] .cockpit-section-nav-button {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  font-weight: 700;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  color: var(--hud-ink);
+  background: var(--hud-surface-raised);
+}
+
+.cockpit-shell[data-hud="rpg"] .cockpit-section-nav-button:hover,
+.cockpit-shell[data-hud="rpg"] .cockpit-section-nav-button:focus-visible {
+  border-color: var(--hud-gold);
+  background: var(--cockpit-soft-button-hover-bg);
+}
+
+.cockpit-shell[data-hud="rpg"] .cockpit-section-nav-button.active {
+  border-color: var(--hud-gold);
+  border-left: 4px solid var(--hud-gold);
+  background: var(--cockpit-state-selected-fill);
+  color: var(--hud-gold-text);
+  box-shadow:
+    inset 2px 2px 0 var(--hud-gold),
+    inset -2px -2px 0 var(--hud-bevel-dark),
+    0 2px 0 var(--hud-bevel-dark);
+}
+
+.cockpit-shell[data-hud="rpg"] .cockpit-nav-pixel-icon,
+.cockpit-nav-pixel-icon {
+  flex: 0 0 auto;
+  width: 24px;
+  height: 24px;
+  object-fit: contain;
+}
+
+/* ── RPG HUD titles & badges ───────────────────────────────────── */
+.cockpit-shell[data-hud="rpg"] .cockpit-shell-header .cockpit-brandmark,
+.cockpit-shell[data-hud="rpg"] .cockpit-card-title {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--hud-gold-text);
+}
+
+.cockpit-shell[data-hud="rpg"] .cockpit-shell-header .cockpit-brandmark {
+  font-size: 18px;
+}
+
+.cockpit-shell[data-hud="rpg"] .cockpit-shell-button {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+/* ── Operator Console Toggle & Drawer (Sub-slice 3B) ───────────── */
+.cockpit-shell[data-hud="rpg"] .cockpit-operator-console-toggle,
+.cockpit-operator-console-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  min-height: 36px;
+  padding: 6px 10px;
+  border: 2px solid var(--hud-frame-border, #283a58);
+  border-radius: 0;
+  background: var(--hud-surface-raised, #111c30);
+  color: var(--hud-ink-muted, #9eb0c9);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  font-weight: 700;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  cursor: pointer;
+  box-shadow: var(--hud-pixel-bevel, inset 2px 2px 0 #35496e, inset -2px -2px 0 #04070e);
+}
+
+.cockpit-shell[data-hud="rpg"] .cockpit-operator-console-toggle:hover,
+.cockpit-shell[data-hud="rpg"] .cockpit-operator-console-toggle[aria-expanded="true"] {
+  border-color: var(--hud-gold, #e2b714);
+  color: var(--hud-gold-text, var(--hud-gold, #e2b714));
+}
+
+.cockpit-shell[data-hud="rpg"] .cockpit-operator-console-drawer,
+.cockpit-operator-console-drawer {
+  display: grid;
+  gap: 6px;
+  padding: 8px;
+  border: 2px solid var(--hud-frame-border, #283a58);
+  border-radius: 0;
+  background: var(--hud-surface-deep, #070d18);
+}
+
+:root[data-theme="light"] .cockpit-shell[data-hud="rpg"] .cockpit-operator-console-drawer {
+  background: var(--hud-surface);
+}
+
+/* ── Journal Subnav Tabs (Coach Journal | Memory Library, 3B) ───── */
+.cockpit-shell[data-hud="rpg"] .cockpit-journal-subnav,
+.cockpit-journal-subnav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 12px 18px 0;
+  padding-bottom: 10px;
+  border-bottom: 2px solid var(--hud-frame-border, #283a58);
+}
+
+.cockpit-shell[data-hud="rpg"] .cockpit-journal-subnav button,
+.cockpit-journal-subnav button {
+  min-height: 36px;
+  padding: 6px 14px;
+  border: 2px solid var(--hud-frame-border, #283a58);
+  border-radius: 0;
+  background: var(--hud-surface-raised, #111c30);
+  color: var(--hud-ink-muted, #9eb0c9);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  font-weight: 700;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  cursor: pointer;
+  box-shadow: var(--hud-pixel-bevel, inset 2px 2px 0 #35496e, inset -2px -2px 0 #04070e);
+}
+
+.cockpit-shell[data-hud="rpg"] .cockpit-journal-subnav button:hover,
+.cockpit-shell[data-hud="rpg"] .cockpit-journal-subnav button:focus-visible {
+  border-color: var(--hud-gold, #e2b714);
+  color: var(--hud-ink, #edf2fa);
+}
+
+.cockpit-shell[data-hud="rpg"] .cockpit-journal-subnav button[aria-current="page"],
+.cockpit-shell[data-hud="rpg"] .cockpit-journal-subnav button.active,
+.cockpit-journal-subnav button[aria-current="page"],
+.cockpit-journal-subnav button.active {
+  border-color: var(--hud-gold, #e2b714);
+  background: var(--cockpit-state-selected-fill, rgba(226, 183, 20, 0.14));
+  color: var(--hud-gold-text, var(--hud-gold, #e2b714));
+}
+
+/* ── Mobile & Reduced Motion ────────────────────────────────────── */
+@media (max-width: 768px) {
+  .cockpit-shell[data-hud="rpg"] .rpg-hud-bar,
+  .rpg-hud-bar {
+    padding: 8px 10px;
+    gap: 8px;
+  }
+
+  .rpg-hud-status-btn,
+  .rpg-hud-xp-btn {
+    width: 100%;
+  }
+
+  .rpg-hud-quest-cluster {
+    flex-basis: 100%;
+    justify-content: stretch;
+  }
+
+  .rpg-hud-route {
+    max-width: 100%;
+  }
+
+  .cockpit-shell[data-hud="rpg"] .cockpit-section-nav,
+  .cockpit-section-nav {
+    gap: 6px;
+  }
+
+  .cockpit-shell[data-hud="rpg"] .cockpit-section-nav-primary,
+  .cockpit-section-nav-primary {
+    display: flex;
+    flex-direction: row;
+    justify-content: space-between;
+    gap: 4px;
+    width: 100%;
+  }
+
+  .cockpit-shell[data-hud="rpg"] .cockpit-section-nav-primary .cockpit-section-nav-button {
+    flex: 1 1 0;
+    min-width: 0;
+    flex-direction: column;
+    justify-content: center;
+    gap: 4px;
+    padding: 6px 4px;
+    min-height: 44px;
+    text-align: center;
+  }
+
+  .cockpit-shell[data-hud="rpg"] .cockpit-operator-console-drawer,
+  .cockpit-operator-console-drawer {
+    position: absolute;
+    left: 6px;
+    right: 6px;
+    bottom: calc(100% + 4px);
+    max-height: 55vh;
+    overflow-y: auto;
+    z-index: 1250;
+  }
+
+  .cockpit-shell[data-hud="rpg"] .cockpit-journal-subnav,
+  .cockpit-journal-subnav {
+    margin: 8px 8px 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rpg-xp-fill {
+    transition: none;
+  }
+}

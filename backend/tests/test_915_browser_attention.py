@@ -21,7 +21,7 @@ from tests.test_attention_recovery_journey import (
     _prepare_actual_github_task,
 )
 from config.settings import settings
-from src.app import create_app
+from tests.support.application import serving_app
 from src.db.models import ApprovalRequest, OperatorSession, WorkBoardAttempt, WorkBoardTask
 from src.extensions.github_followthrough import GitHubFollowthroughService
 from src.work_board.dispatcher import WorkBoardDispatcher
@@ -39,7 +39,7 @@ async def test_rendered_attention_actual_persisted_task(client, async_db, setup_
     RECEIPTS.mkdir(exist_ok=True)
     monkeypatch.setattr(settings, "operator_auth_allow_unauthenticated_tests", False)
     monkeypatch.setattr(settings, "operator_auth_allowed_origins", FRONTEND + ",http://localhost:3001")
-    app = create_app()
+    app = serving_app()
     remote, external, api, websocket = {}, [], [], []
     fail_readback = [True]
     async def github_transport(request):
@@ -149,7 +149,7 @@ async def test_rendered_attention_actual_persisted_task(client, async_db, setup_
                 assert unknown["latest_attempt"]["attempt_id"] == attempt_id
                 await async_db.engine.dispose()
                 # Recreate app plus engine reconnect over the same database.
-                app = create_app()
+                app = serving_app()
                 await refresh_task()
                 reconcile = page.get_by_role("button", name="Reconcile recorded GitHub effect", exact=True)
                 await expect(reconcile).to_be_enabled(timeout=15000)

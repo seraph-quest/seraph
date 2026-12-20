@@ -9,6 +9,10 @@ from src.db.models import WorkBoardAttempt, WorkBoardStatus, WorkBoardTask, Work
 from src.work_board.research_contracts import CHILD_KIND, PARENT_CAPABILITY, PARENT_KIND, ResearchDossierInput
 
 
+class DiscoverySlotDecided(ValueError):
+    """A snapshot adoption lost to the slot's recorded rejection (#1083)."""
+
+
 def checkpoint(projection, checkpoint_id):
     records = projection.get("checkpoints", [])
     matching = [item.get("payload") for item in records if item.get("checkpoint_id") == checkpoint_id]
@@ -207,6 +211,15 @@ async def adopt_discovery_artifact(jobs, *, job_id, owner, fence, artifact):
             if len(existing) != 1 or any(existing[0].get(key) != value for key, value in payload.items() if key != "producer_fence"):
                 raise DurableJobLeaseError("original discovery artifact cannot be rebound")
             return existing[0]
+        if artifact.kind == "snapshot":
+            # One decision per source slot (#1083): a recorded per-slot
+            # rejection and the adoption are decided by this same writer
+            # transaction on the same row, so a rejection that committed first
+            # denies the adoption instead of leaving the slot adopted and denied.
+            from src.runtime_plugins.dispatch import read_context
+            from src.runtime_plugins.research_dispatch import rejected_slots
+            if artifact.slot in rejected_slots(read_context(run)):
+                raise DiscoverySlotDecided("discovery source slot already rejected")
         history.append({"checkpoint_id": identifier, "payload": payload, "recorded_at": now.isoformat()})
         artifacts = json.loads(run.artifact_receipts_json)
         artifacts.append({"artifact_id": expected_id, "artifact_type": "goal_discovery_" + artifact.kind,

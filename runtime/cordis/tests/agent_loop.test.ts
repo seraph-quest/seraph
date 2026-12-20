@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { Composition, validateProfile } from '../src/composition.js';
+import { Composition, scopeProfile, validateProfile } from '../src/composition.js';
 import { decodeJson } from '../src/protocol.js';
 import { decide, MAX_TOOL_CALLS } from '../src/plugins/agent_loop/index.js';
 import { PRESETS, presetDigest } from '../src/plugins/agent_presets/index.js';
@@ -83,4 +83,47 @@ test('a step must name a reviewed interactive preset with the exact digest and b
       assert.deepEqual(fixture.calls.map(([method]) => method), ['artifacts.read']);
     }
   } finally { await composition.dispose(); }
+});
+
+test('Coach steps require the composed role and a sealed Coach admission', async () => {
+  const role = 'coach.conversation';
+  const full = profile();
+  const off = new Composition(scopeProfile(full, ['seraph-coach']));
+  const on = new Composition(full);
+  try {
+    await off.start();
+    await on.start();
+
+    assert.equal(off.context.get('seraphCoach'), undefined);
+    assert.equal(off.context.seraphAgentPresets.resolve(role), undefined);
+    assert.ok(off.context.seraphAgentPresets.resolve('chat.agent'));
+
+    const resolved = on.context.seraphAgentPresets.resolve(role);
+    assert.ok(resolved);
+    assert.deepEqual(resolved, on.context.seraphCoach.resolvePreset(role));
+    assert.equal(on.context.seraphCoach.resolvePreset('chat.agent'), undefined);
+    assert.equal(resolved.preset.kind, 'coach');
+    assert.equal(resolved.preset.runtime_path, 'chat_agent');
+    assert.equal(resolved.preset.max_steps, 4);
+    assert.equal((resolved.preset.tools as string[]).length, 14);
+    assert.equal(resolved.digest, presetDigest(resolved.preset));
+
+    // Callers can alter their copy but cannot change the reviewed role or its digest.
+    (resolved.preset.tools as string[]).push('delegate_task');
+    assert.equal((on.context.seraphAgentPresets.resolve(role)?.preset.tools as string[]).length, 14);
+    assert.equal(on.context.seraphAgentPresets.resolve(role)?.digest, resolved.digest);
+
+    for (const [composition, reason] of [[off, 'agent_preset_unavailable'], [on, 'agent_preset_kind_invalid']] as const) {
+      const fixture = owner(step('final_answer', 0, 1, 4, role, resolved.digest));
+      assert.deepEqual(await composition.invoke('agent-loop.startTurn', { turn_ref: 'cordis-svc:step' }, fixture.client),
+        { status: 'blocked', reason_code: reason, memory_status: 'no_learning' });
+      assert.deepEqual(fixture.calls.map(([method]) => method), ['artifacts.read']);
+    }
+    const admitted = owner({ ...step('final_answer', 0, 1, 4, role, resolved.digest), admitted_role: 'coach' });
+    assert.deepEqual(await on.invoke('agent-loop.startTurn', { turn_ref: 'cordis-svc:step' }, admitted.client),
+      ok({ job_ref: 'cordis-svc:step', revision: 5, state: 'running' }));
+    assert.deepEqual(admitted.calls.map(([method]) => method), ['artifacts.read', 'tasks.checkpoint', 'tasks.inspect']);
+  } finally {
+    await Promise.all([on.dispose(), off.dispose()]);
+  }
 });

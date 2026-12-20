@@ -45,6 +45,18 @@ NEAR_TEE_API_BASE = "https://cloud-api.near.ai/v1"
 # The retired route's canonical base (ADR-035): checked only so it is never
 # loosened, never required to be configured.
 OPENROUTER_API_BASE = "https://openrouter.ai/api/v1"
+# ADR-040: the retired env-driven local model path. These names are ignored
+# (they create no route), so the preflight lists a set one by name and never
+# fails on it. Kept equal to ``config.settings.RETIRED_LOCAL_MODEL_ENV_NAMES``
+# (a test checks); this module does not import settings.
+RETIRED_LOCAL_MODEL_ENV_NAMES = (
+    "LOCAL_MODEL", "LOCAL_LLM_API_KEY", "LOCAL_LLM_API_BASE", "LOCAL_RUNTIME_PATHS",
+    "LOCAL_RUNTIME_CONTEXT_WINDOW_TOKENS", "LOCAL_RUNTIME_PROMPT_SAFETY_RATIO",
+    "LOCAL_RUNTIME_TOOL_RESERVE_TOKENS", "LOCAL_RUNTIME_MIN_SECTION_TOKENS",
+    "SERAPH_VLM_MODE", "SERAPH_VLM_BASE_URL", "SERAPH_VLM_BACKEND_URL", "SERAPH_VLM_API_KEY",
+    "SERAPH_VLM_FEEDER_WINDOW", "LOCAL_VLM_BASE_URL", "LOCAL_VLM_MODEL", "LOCAL_VLM_API_KEY",
+    "LOCAL_VLM_TIMEOUT_SECONDS",
+)
 NATIVE_HOST_MODE = "native"
 LOOPBACK_ADDRESSES = frozenset({"127.0.0.1", "::1"})
 DEFAULT_WORKSPACE = "/app/data"
@@ -180,6 +192,13 @@ def _production_mount_check(env: Mapping[str, str]) -> Check:
     )
 
 
+def _retired_names_set(env: Mapping[str, str]) -> list[str]:
+    """Retired local-model names that carry a value, matched case-insensitively
+    like settings loading and the runtime notice. Names only, never values."""
+    present = {str(name).upper() for name in env if _value(env, str(name))}
+    return [name for name in RETIRED_LOCAL_MODEL_ENV_NAMES if name in present]
+
+
 def _inference_receipt(env: Mapping[str, str]) -> dict[str, object]:
     """NEAR TEE inference receipt (ADR-035, #1398).
 
@@ -187,17 +206,15 @@ def _inference_receipt(env: Mapping[str, str]) -> dict[str, object]:
     operator Settings, not deployment env, so this offline check reports them
     as Settings-owned and never as live. It still fails the static
     configuration on every env value that could add a route besides NEAR TEE:
-    a fallback route, a local model or VLM endpoint, or any of the retired
-    OpenRouter route's pins being loosened (provider-only, fallbacks,
-    required parameters, data collection, API base). It no longer requires
-    OpenRouter to be configured (#1398).
+    a fallback route, or any of the retired OpenRouter route's pins being
+    loosened (provider-only, fallbacks, required parameters, data collection,
+    API base). It no longer requires OpenRouter to be configured (#1398).
+    Retired local-model variables (ADR-040) create no route: a set one is
+    listed by name under ``ignored_retired_env`` and never fails the check.
     """
     reasons: list[str] = []
     if _value(env, "FALLBACK_MODEL") or _value(env, "FALLBACK_MODELS") or _value(env, "FALLBACK_LLM_API_BASE"):
         reasons.append("fallback_route_configured")
-    if any(_value(env, name) for name in ("LOCAL_MODEL", "LOCAL_LLM_API_BASE", "SERAPH_VLM_MODE",
-                                          "SERAPH_VLM_BASE_URL", "SERAPH_VLM_BACKEND_URL")):
-        reasons.append("local_inference_configured")
     # Retired route pins (ADR-035): OpenRouter is not contacted, and these
     # must never be loosened while its settings still exist.
     if not _bool(_value(env, "OPENROUTER_PROVIDER_ONLY"), default=True):
@@ -233,6 +250,7 @@ def _inference_receipt(env: Mapping[str, str]) -> dict[str, object]:
         "status": "configuration_required",
         "configuration_status": "configuration_required" if deduped_reasons else "settings_owned",
         "reasons": deduped_reasons,
+        "ignored_retired_env": _retired_names_set(env),
         "live_proof": "unknown",
         "probe_performed": False,
         "local_fallback": "disabled",
@@ -472,6 +490,88 @@ def _native_sandbox_check(probes: NativeProbes) -> Check:
                  f"{code}: agent command tools are blocked, everything else runs" + (f"; fix: {remedy}" if remedy else ""))
 
 
+# Set by backend/Dockerfile: this preflight runs inside the backend image (#1135).
+CONTAINER_IMAGE_ENV = "SERAPH_CONTAINER_IMAGE"
+CONTAINER_OWNERSHIP_REMEDY = (
+    "start with ./manage.sh -e prod up -d (or docker compose up), which runs the one-shot backend-prod-ownership "
+    "service first, or run it alone: docker compose -f docker-compose.prod.yaml run --rm backend-prod-ownership")
+
+
+def _container_ownership_check(values: Mapping[str, str], *, uid: int | None = None) -> Check:
+    """Every writable mount belongs to the image's runtime user (#1135).
+
+    The image runs as uid 10001; a root-owned entry left by the earlier root
+    image would fail the backend's first write there, so the start is refused
+    instead. Compose's ownership service changes them before every start.
+    """
+    from container_ownership import migrate
+
+    uid = os.getuid() if uid is None else uid
+    if uid == 0:
+        return Check("container_ownership", "ready", "the backend runs as root; nothing to migrate")
+    roots = [_value(values, "WORKSPACE_DIR") or DEFAULT_WORKSPACE, _value(values, "SERAPH_WORKSPACE_LIFECYCLE_PATH"),
+             _value(values, "LLM_LOG_DIR")]
+    problems = []
+    for root in dict.fromkeys(root for root in roots if root):
+        path = Path(root)
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            continue  # only a truly missing mount is skipped
+        except OSError:
+            pass  # unreadable (e.g. an unsearchable parent): migrate refuses it with the reason
+        except ValueError:  # an env-file value with a NUL byte
+            problems.append(f"{root!r}: not a valid path")
+            continue
+        receipt = migrate(path, uid=uid, gid=os.getgid(), dry_run=True)
+        if "detail" in receipt:
+            # Refused before the walk (unreadable, symlinked or not a directory).
+            problems.append(f"{root}: {receipt['detail']}")
+        elif receipt["status"] != "ready" or receipt["changed"]:
+            problems.append(f"{root}: {receipt['changed']} entries not owned by {uid}:{os.getgid()}"
+                            + (f" ({receipt['failed_count']} failed: {', '.join(receipt['failed'][:3])})"
+                               if receipt["status"] != "ready" else ""))
+    if problems:
+        return Check("container_ownership", "invalid",
+                     "container_ownership_mismatch: " + "; ".join(problems) + f"; fix: {CONTAINER_OWNERSHIP_REMEDY}")
+    return Check("container_ownership", "ready", f"every writable mount belongs to uid {uid}")
+
+
+_SANDBOX_REPORT = ("import json, sys; sys.path.insert(0, sys.argv[1]); "
+                   "from src.tools.process_tools import process_sandbox_report; "
+                   "print(json.dumps(process_sandbox_report()))")
+
+
+def _container_sandbox_report() -> Mapping[str, object]:
+    """The runtime's own sandbox report, from the image's backend environment.
+
+    The container runs this preflight with the image's plain Python, without
+    the backend's packages, so the probe runs in ``.venv``'s interpreter: the
+    one the backend launches agent commands with. It has no deadline, like
+    the probe the backend runs before a first command.
+    """
+    import subprocess
+
+    backend = Path(__file__).resolve().parent
+    completed = subprocess.run([str(backend / ".venv" / "bin" / "python"), "-I", "-B", "-c", _SANDBOX_REPORT,
+                                str(backend)], cwd=backend, capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    if completed.returncode != 0:
+        raise RuntimeError(f"sandbox report exited {completed.returncode}")
+    return json.loads(completed.stdout.strip().splitlines()[-1])
+
+
+def _container_sandbox_check() -> Check:
+    """The agent command sandbox, probed in this container (#1135); a block never stops the backend."""
+    return _native_sandbox_check(_SandboxOnly(_container_sandbox_report))
+
+
+@dataclass(frozen=True)
+class _SandboxOnly:
+    """The one probe ``_native_sandbox_check`` reads."""
+
+    process_sandbox: Callable[[], Mapping[str, object]]
+
+
 def _agent_internet_detail(network: object) -> str:
     """The agent network's internet state for the preflight line (#1130 slice 2); reports, never blocks."""
     if isinstance(network, Mapping) and network.get("egress") == "pasta":
@@ -525,6 +625,8 @@ def build_preflight_report(env: Mapping[str, str] | None = None, *,
     production = _value(values, "DEPLOYMENT_ENVIRONMENT").lower() in {"prod", "production"}
     native = _value(values, "SERAPH_HOST_MODE").lower() == NATIVE_HOST_MODE
     checks = [_auth_check(values, production=production), _workspace_check(values)]
+    if _value(values, CONTAINER_IMAGE_ENV) == "backend":
+        checks.extend([_container_ownership_check(values), _container_sandbox_check()])
     if production:
         checks.append(_channel_signing_check(values))
         if native:
@@ -597,6 +699,9 @@ def _format_text(report: Mapping[str, object]) -> str:
         f"Inference reasons: {reasons}",
         "GPU/CUDA/model weights/local model server/VLM wrapper: not required",
     ))
+    if ignored := list(inference.get("ignored_retired_env") or ()):
+        lines.append("Ignored retired local-model settings (ADR-040, they create no route): "
+                     + ", ".join(str(item) for item in ignored))
     return "\n".join(lines)
 
 

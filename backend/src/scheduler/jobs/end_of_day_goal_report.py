@@ -858,6 +858,48 @@ def _goal_evidence_without_model(status: str, goals: list[dict[str, Any]]) -> di
             "rejected": {"unknown_evidence": 0, "unknown_goals": 0, "urls_removed": 0}}
 
 
+def _goal_alignment_entries(
+    all_goals: list[dict[str, Any]],
+    goal_evidence: dict[str, Any] | None,
+) -> list[dict[str, Any]]:
+    """Build structured per-goal alignment entries from goal refs and validated evidence."""
+    by_goal_id = {
+        str(entry.get("goal_id") or ""): entry
+        for entry in (goal_evidence or {}).get("goals") or []
+        if isinstance(entry, dict)
+    }
+    alignment: list[dict[str, Any]] = []
+    evidence_status = str((goal_evidence or {}).get("status") or "")
+    for goal in all_goals:
+        goal_id = str(goal.get("goal_id") or "")
+        ev = by_goal_id.get(goal_id, {})
+        github_refs = list(ev.get("github") or [])
+        screen_ev = bool(ev.get("screen"))
+        completed = bool(goal.get("completed"))
+        if completed:
+            status = "completed"
+        elif github_refs or screen_ev:
+            status = "aligned"
+        elif evidence_status == "unparsed":
+            status = "unparsed"
+        else:
+            status = "no_evidence"
+        alignment.append(
+            {
+                "goal_id": goal_id,
+                "ref": goal.get("ref"),
+                "title": goal.get("title"),
+                "level": goal.get("level"),
+                "domain": goal.get("domain"),
+                "completed": completed,
+                "status": status,
+                "github_refs": github_refs,
+                "screen_evidence": screen_ev,
+            }
+        )
+    return alignment
+
+
 def _public_github_activity(github: dict[str, Any], *, model_context: str) -> dict[str, Any]:
     """The report's ``github_activity`` key: stored facts only; URLs come from stored rows."""
     return {
@@ -1073,6 +1115,10 @@ def _unique_values(values: list[str]) -> list[str]:
 
 
 def _report_llm_label(runtime_profile: str) -> str:
+    if runtime_profile.startswith("own_server."):
+        effective = provider_profiles().get(runtime_profile)
+        model = effective.model if effective is not None else "unavailable"
+        return f"{runtime_profile}:{model}"
     if runtime_profile.startswith("near_tee."):
         # ADR-035: label from the effective route and its catalog receipt time.
         from src.model_fabric.configuration import near_tee_slot_for_profile
@@ -1118,8 +1164,8 @@ async def build_end_of_day_goal_report(report_day: date | None = None, *,
             "(background inference). No model call was made."
             if decision.reason == "disabled_by_operator"
             else "End-of-day report LLM generation was blocked by Seraph's screen-data privacy policy. "
-            f"Reason: {decision.reason}. Configure the NEAR TEE text slot (model, purpose consent, "
-            "catalog check and capability check) and the shared inference lane budget."
+            f"Reason: {decision.reason}. Configure your own server or NEAR TEE text slot in Settings → Model "
+            "(and check background inference settings)."
         )
         return {
             "date": target_day.isoformat(),
@@ -1201,7 +1247,7 @@ async def build_end_of_day_goal_report(report_day: date | None = None, *,
         "body": body,
         "summary": summary,
         "screenshot_digests": screenshot_digests,
-        "goal_alignment": [],
+        "goal_alignment": _goal_alignment_entries(goal_refs, goal_evidence) if github_variant else [],
         "completed_goal_count": len(completed_goals),
         "active_goal_count": len(active_goals),
         "analysis_provider": f"llm:{_report_llm_label(decision.runtime_profile)}",
@@ -1217,17 +1263,13 @@ async def _report_completion(transport_messages, *, root: Any = None):
     return await guardian_completion_fn("guardian.end_of_day_goal_report", completion_with_fallback, root=root)(
         messages=transport_messages,
         temperature=0.4,
-        max_tokens=900,
+        max_tokens=2048,
         timeout=settings.agent_briefing_timeout,
         runtime_path="end_of_day_goal_report",
-        # The active phase has one governed OpenRouter inference route.  The
-        # workload policy, rather than a legacy local-only flag, controls
-        # whether this cloud request may dispatch.
-        local_runtime_only=False,
         request_context=build_canonical_inference_context(
             "end_of_day_goal_report",
             payload=transport_messages,
-            output_tokens=900,
+            output_tokens=2048,
             timeout_seconds=settings.agent_briefing_timeout,
         ),
     )
@@ -1491,7 +1533,7 @@ async def send_end_of_day_report_test_email() -> dict[str, Any]:
 
 async def run_end_of_day_goal_report() -> None:
     from src.runtime_plugins.profiles import end_of_day_report_enabled
-    if not end_of_day_report_enabled(settings.end_of_day_report_enabled):
+    if not end_of_day_report_enabled():
         await log_scheduler_job_event(
             job_name="end_of_day_goal_report",
             outcome="skipped",

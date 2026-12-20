@@ -287,7 +287,8 @@ async def test_authenticated_private_source_upload_seal_read_delete(accounting_d
     auth._reset_login_throttle_for_tests()
     app = FastAPI(); app.add_middleware(OperatorAuthMiddleware)
     app.include_router(api_router)
-    async with app.router.lifespan_context(app):
+    from src.api.documents import document_service_lifecycle
+    async with document_service_lifecycle(app):  # the read provider's own lifecycle (#1211)
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test",
             headers={"origin": "http://localhost:3001"}) as client:
             assert (await client.post("/api/documents/read", json=read_request(fmt).model_dump())).status_code == 401

@@ -35,6 +35,23 @@ Next step:
 No role may claim an issue, project field, PR, test, runtime probe, or docs
 update happened unless tool output confirmed it.
 
+## Implement / Review Loop
+
+Every ticket-sized slice runs as an implement/review loop between two different
+agents, repeated until the slice is completed and merged:
+
+1. The lead takes one ticket and delegates an implement pass to an implementer
+   agent on an owned feature branch.
+2. A DIFFERENT agent runs the review pass (Critic/Contrarian): it verifies the
+   material claims against the diff, tests and receipts, and records each finding
+   as accepted, rejected with rationale, or deferred into tracked work.
+3. Findings go back to the implementer; the loop repeats until review passes.
+4. The lead integrates, owns the merge and the issue/Project state, and records
+   the team, verification and findings.
+
+Self-approval is not a substitute: the reviewer is never the implementer. A
+checkpoint, a green local check or an open PR is not review or completion.
+
 ## Durable Work And Recovery
 
 Create agent worktrees inside the repository's ignored `.agent-worktrees/`

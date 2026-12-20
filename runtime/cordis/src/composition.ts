@@ -25,6 +25,7 @@ export const BUILD_FILES = [
   'src/bootstrap.ts',
   'src/managed.ts',
   'src/worker_host.ts',
+  'src/tree_process.ts',
   'src/composition.ts',
   'src/protocol.ts',
   'src/resources.ts',
@@ -92,6 +93,8 @@ export const BUILD_FILES = [
   'src/plugins/observer/index.ts',
   'src/contracts/channels.ts',
   'src/plugins/channels/index.ts',
+  'src/contracts/coach.ts',
+  'src/plugins/coach/index.ts',
   'src/contracts/documents.ts',
   'src/plugins/documents/index.ts',
   'src/contracts/sandbox.ts',
@@ -108,9 +111,15 @@ export const BUILD_FILES = [
   'src/plugins/github/index.ts',
   'src/contracts/connectors.ts',
   'src/plugins/connectors/index.ts',
+  // #1553 M1: each reviewed connector manifest (connectors/<id>.json); JSON has no compiled twin.
+  'connectors/gmail.json',
+  'connectors/google_calendar.json',
+  'connectors/github.json',
+  'connectors/forgejo.json',
   'dist/src/bootstrap.js',
   'dist/src/managed.js',
   'dist/src/worker_host.js',
+  'dist/src/tree_process.js',
   'dist/src/composition.js',
   'dist/src/protocol.js',
   'dist/src/resources.js',
@@ -178,6 +187,8 @@ export const BUILD_FILES = [
   'dist/src/plugins/observer/index.js',
   'dist/src/contracts/channels.js',
   'dist/src/plugins/channels/index.js',
+  'dist/src/contracts/coach.js',
+  'dist/src/plugins/coach/index.js',
   'dist/src/contracts/documents.js',
   'dist/src/plugins/documents/index.js',
   'dist/src/contracts/sandbox.js',
@@ -223,6 +234,7 @@ export const MANDATORY_PLUGINS = Object.freeze([HOST_PLUGIN, 'seraph.state.v1', 
 /** Declared, fixed provider dependencies (mirror of the Python validator). */
 export const PLUGIN_DEPENDENCIES: Readonly<Record<string, readonly string[]>> = Object.freeze({
   'seraph.authority.v1': ['seraph.state.v1'],
+  'seraph.coach.v1': ['seraph.state.v1', 'seraph.authority.v1', 'seraph.audit.v1', 'seraph.goals.v1'],
   'seraph.audit.v1': ['seraph.state.v1'],
   'seraph.tasks.v1': ['seraph.state.v1', 'seraph.authority.v1'],
   'seraph.goals.v1': ['seraph.state.v1', 'seraph.authority.v1'],
@@ -267,7 +279,7 @@ export function validateProfile(value: Json): Profile {
     const spec = closed(value, ['id', 'required', 'dependencies', 'config']);
     // Entries follow the literal registry order: no duplicates, no unknown IDs.
     const position = typeof spec.id === 'string' ? identifiers.indexOf(spec.id, cursor) : -1;
-    if (position < 0 || typeof spec.required !== 'boolean' || !fixedDependencies(spec.id as string, spec.dependencies)) throw new ProtocolError('unknown or invalid plugin');
+    if (position < 0 || typeof spec.required !== 'boolean' || (spec.id === 'seraph.coach.v1' && spec.required) || !fixedDependencies(spec.id as string, spec.dependencies)) throw new ProtocolError('unknown or invalid plugin');
     cursor = position + 1;
     try { CONFIG_SCHEMAS[spec.id as string]!.parse(spec.config); } catch { throw new ProtocolError('invalid plugin configuration'); }
   }
@@ -285,6 +297,7 @@ export const DROPPABLE_BUNDLES: Readonly<Record<string, readonly string[]>> = Ob
   'seraph-cockpit': ['seraph.settings.v1', 'seraph.http.v1', 'seraph.websocket.v1'],
   'seraph-channels': ['seraph.channels.v1'],
   'seraph-edge': ['seraph.observer.v1'],
+  'seraph-coach': ['seraph.coach.v1'],
 });
 /** The child's one optional argument: `--drop=<bundle>[,<bundle>]`, in table order and without repeats. */
 export function parseDropped(args: readonly string[]): string[] {
@@ -304,8 +317,8 @@ const EXTRA_PLUGIN_FILES: Readonly<Record<string, readonly string[]>> = Object.f
   'seraph.source-extraction.v1': ['src/plugins/source_extraction/html.ts', 'src/plugins/source_extraction/html-entities.ts', 'src/plugins/source_extraction/rss-atom.ts'],
   'seraph.goal-plan.v1': ['src/providers/goal-plan.ts', 'src/contracts/research.ts'],
   'seraph.guardian-research.v1': ['src/plugins/research/guardian.ts', 'src/contracts/research.ts'],
-  // #1309: each reviewed connector's manifest (connectors/<id>.json); JSON has no compiled twin.
-  'seraph.connectors.v1': [],
+  // #1309/#1553 M1: each reviewed connector's manifest (connectors/<id>.json); JSON has no compiled twin.
+  'seraph.connectors.v1': ['connectors/gmail.json', 'connectors/google_calendar.json', 'connectors/github.json', 'connectors/forgejo.json'],
 });
 export function pluginFiles(id: string): string[] {
   if (id === HOST_PLUGIN) return ['src/composition.ts', 'dist/src/composition.js'];
@@ -367,14 +380,22 @@ export class Composition {
     removeLogger = this.context.logger.exporter({ export: message => { if (message.type === 'error') this.cordisErrors++; } });
   }
   async start(): Promise<void> {
-    for (const spec of this.profile.plugins) {
-      let fiber: Fiber | undefined;
-      this.resources.track(spec.id, async () => { await fiber?.dispose(); });
-      fiber = await this.context.plugin(registry[spec.id]!, spec.config);
-      this.fibers.push({ spec, fiber });
+    try {
+      for (const spec of this.profile.plugins) {
+        let fiber: Fiber | undefined;
+        this.resources.track(spec.id, async () => { await fiber?.dispose(); });
+        fiber = await this.context.plugin(registry[spec.id]!, spec.config);
+        this.fibers.push({ spec, fiber });
+      }
+      this.assertReady();
+    } catch (error) {
+      // The errors of a start that failed are that failure, already answered as a blocked boot (#1211): the
+      // disposal that follows is judged on its own errors only.
+      this.startErrors = this.cordisErrors;
+      throw error;
     }
-    this.assertReady();
   }
+  private startErrors = 0;
   assertReady(): void {
     if (this.disposed || this.cordisErrors || this.fibers.some(({ spec, fiber }) => spec.required && (fiber.state !== FiberState.ACTIVE || (SERVICE_KEY_BY_PLUGIN[spec.id] !== undefined && !this.context.get(SERVICE_KEY_BY_PLUGIN[spec.id]!)))) || this.context.get('hostLifecycle')?.ready !== true) throw new ProtocolError('required plugin unavailable');
   }
@@ -422,6 +443,6 @@ export class Composition {
     // Fiber disposers are tracked separately and run before removing the logger.
     await this.resources.dispose();
     const absent = this.context.get('hostLifecycle') === undefined && this.context.registry.size === 0;
-    return { resources_remaining: this.resources.remaining, cordis_disposal: this.resources.clean && absent && this.cordisErrors === 0 ? 'confirmed' : 'unconfirmed' };
+    return { resources_remaining: this.resources.remaining, cordis_disposal: this.resources.clean && absent && this.cordisErrors === this.startErrors ? 'confirmed' : 'unconfirmed' };
   }
 }

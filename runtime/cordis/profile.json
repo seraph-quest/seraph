@@ -255,8 +255,19 @@
       "required": false,
       "dependencies": [],
       "config": {
-        "providers": {}
+        "providers": {
+          "gmail": "8625435e2e0df504d1e2d7708ebdb22824a638a5bc3438f2216e49a6fcd18103",
+          "google_calendar": "4e1c128b1c7f1fbdb95ac9e28fe3bee8794f37a6f9b05d8661d1feecb003c8ce",
+          "github": "b150c4536175f88700fd9d727701903b1dc6b6792bdb7bb7b1ff8eb5fe3c71d1",
+          "forgejo": "61b1f8eb413f4789a3a2089b17627ea31f7f94676301389c91dfbe12dc7deb9b"
+        }
       }
+    },
+    {
+      "id": "seraph.coach.v1",
+      "required": false,
+      "dependencies": ["seraph.state.v1", "seraph.authority.v1", "seraph.audit.v1", "seraph.goals.v1"],
+      "config": {}
     }
   ]
 }

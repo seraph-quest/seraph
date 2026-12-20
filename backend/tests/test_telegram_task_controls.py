@@ -9,7 +9,7 @@ import pytest
 from sqlmodel import select
 
 from config.settings import settings
-from src.app import create_app
+from tests.support.application import serving_app
 from src.approval.repository import approval_repository
 from src.db.models import (ApprovalRequest, TelegramTaskCallback, TelegramTransportOutbox,
     TelegramTransportState, WorkBoardAttempt, WorkBoardEvent, WorkBoardTask, WorkflowRunState)
@@ -142,7 +142,7 @@ async def test_actual_http_pairing_task_deny_replay_restart(client, async_db, se
     assert (await approval_repository.get(approval.id)).status == "denied"
     assert boundary.acks >= 2
     monkeypatch.setattr("src.api.telegram.default_telegram_transport", TelegramTransportAdapter(transport=boundary))
-    client._transport = httpx.ASGITransport(app=create_app())
+    client._transport = httpx.ASGITransport(app=serving_app())
     replay = await client.post("/api/telegram/updates", json=deny)
     assert replay.status_code == 200, replay.text
     assert replay.json()["status"] == "denied"
@@ -271,7 +271,7 @@ async def test_callback_outcome_delivery_guard_and_unknown_restart(client, async
     if change == "response_loss":
         boundary.lose_send = False
         monkeypatch.setattr("src.api.telegram.default_telegram_transport", TelegramTransportAdapter(transport=boundary))
-        client._transport = httpx.ASGITransport(app=create_app())
+        client._transport = httpx.ASGITransport(app=serving_app())
         replay = await client.post("/api/telegram/updates", json=deny)
         assert replay.status_code == 200 and replay.json()["delivery_status"] == "unknown"
         assert replay.json()["outbox_id"] == response.json()["outbox_id"]
@@ -298,7 +298,7 @@ async def test_review_reply_delivery_unknown_blocks_action_without_resend(client
     assert refused.status_code != 200 and (await approval_repository.get(approval.id)).status == "pending"
     boundary.lose_send = False
     monkeypatch.setattr("src.api.telegram.default_telegram_transport", TelegramTransportAdapter(transport=boundary))
-    client._transport = httpx.ASGITransport(app=create_app())
+    client._transport = httpx.ASGITransport(app=serving_app())
     replay = await client.post("/api/telegram/updates", json=review_callback)
     assert replay.status_code == 200 and replay.json()["delivery_status"] == "unknown"
     assert len(boundary.messages) == 2
@@ -467,7 +467,7 @@ async def test_native_original_cancel_intent_and_restart_readback(client, async_
             assert callback_row.status == ("cancel_intent" if mode == "unknown" else "consumed")
         calls_before_restart = list(cleanup_calls)
         monkeypatch.setattr("src.api.telegram.default_telegram_transport", TelegramTransportAdapter(transport=boundary))
-        client._transport = httpx.ASGITransport(app=create_app())
+        client._transport = httpx.ASGITransport(app=serving_app())
         replay = await client.post("/api/telegram/updates", json=cancel_callback)
         assert replay.status_code == 200, replay.text
         assert replay.json()["status"] == response.json()["status"]

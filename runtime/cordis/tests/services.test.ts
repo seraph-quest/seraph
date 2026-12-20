@@ -530,9 +530,9 @@ test('the connector SDK seam is an optional readiness-only provider with a close
   assert.ok(![...SERVICE_METHODS].some(method => String(method).startsWith('connectors.')), 'connectors expose no service method');
   const reviewed = profile();
   const spec = reviewed.plugins.find(item => item.id === 'seraph.connectors.v1');
-  // Optional, and slice 1 composes no connector provider yet.
+  // Optional; #1553 M1 pins four reviewed connector providers, sorted per the mirror convention.
   assert.ok(spec !== undefined && spec.required === false && spec.dependencies.length === 0);
-  assert.deepEqual(JSON.parse(JSON.stringify(spec.config)), {providers: {}});
+  assert.deepEqual(JSON.parse(JSON.stringify(spec.config)), {providers: {forgejo: '61b1f8eb413f4789a3a2089b17627ea31f7f94676301389c91dfbe12dc7deb9b', github: 'b150c4536175f88700fd9d727701903b1dc6b6792bdb7bb7b1ff8eb5fe3c71d1', gmail: '8625435e2e0df504d1e2d7708ebdb22824a638a5bc3438f2216e49a6fcd18103', google_calendar: '4e1c128b1c7f1fbdb95ac9e28fe3bee8794f37a6f9b05d8661d1feecb003c8ce'}});
   assert.ok(!MANDATORY_PLUGINS.includes('seraph.connectors.v1'));
   const composition = new Composition(reviewed); await composition.start();
   try {
@@ -540,7 +540,7 @@ test('the connector SDK seam is an optional readiness-only provider with a close
     assert.equal(SERVICE_KEYS[order.indexOf('seraph.connectors.v1')], 'seraphConnectors');
     const facade = composition.context.seraphConnectors.describe();
     // No timers, storage or execution: the facade only describes the seam.
-    assert.deepEqual(facade, {domain: 'seraph.connectors.v1', methods: ['manifest', 'read', 'draft', 'send'], providers: {},
+    assert.deepEqual(facade, {domain: 'seraph.connectors.v1', methods: ['manifest', 'read', 'draft', 'send'], providers: {forgejo: '61b1f8eb413f4789a3a2089b17627ea31f7f94676301389c91dfbe12dc7deb9b', github: 'b150c4536175f88700fd9d727701903b1dc6b6792bdb7bb7b1ff8eb5fe3c71d1', gmail: '8625435e2e0df504d1e2d7708ebdb22824a638a5bc3438f2216e49a6fcd18103', google_calendar: '4e1c128b1c7f1fbdb95ac9e28fe3bee8794f37a6f9b05d8661d1feecb003c8ce'},
       timers: false, storage: false, executes: false});
     assert.ok(Object.isFrozen(facade) && Object.isFrozen(facade.methods) && Object.isFrozen(facade.providers));
     assert.ok(composition.states().some(state => state.id === 'seraph.connectors.v1' && state.state === 'ready'));

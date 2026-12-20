@@ -17,6 +17,16 @@ failed the job.
     The step before an issue is titled "Flaky": run one node ``--runs`` times
     (50 by default) alone and once in its original file order, and print the
     counts to record in the issue.
+``stress-frontend``
+    The frontend counterpart of ``stress`` (#1555): the frontend test files a
+    pull request adds or changes run ``--runs`` times under the same CPU
+    contention, each run a fresh vitest process with no retries. It stops at
+    the first failing run and says which run it was.
+
+``classify`` and ``stress`` can also write the verdicts they print as
+``CLASSIFIED <node>: <verdict>`` to a small JSON file (``--report-json``), so
+the daily workflow's report job can list them in its issue
+(``scripts/determinism_report.py``).
 """
 
 from __future__ import annotations
@@ -28,6 +38,7 @@ import multiprocessing
 import os
 import random
 import re
+import signal
 import statistics
 import subprocess
 import sys
@@ -38,6 +49,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 BACKEND = Path(__file__).resolve().parents[1]
+FRONTEND = BACKEND.parent / "frontend"
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
@@ -58,6 +70,7 @@ except ModuleNotFoundError:  # pragma: no cover - CI script entrypoint fallback
     )
 
 TEST_FILE = re.compile(r"^backend/(tests/(?:.+/)?test_[^/]+\.py)$")
+FRONTEND_TEST_FILE = re.compile(r"^frontend/(src/(?:.+/)?[^/]+\.test\.tsx?)$")
 DEFAULT_RUN_TIMEOUT_SECONDS = 900
 # Placeholder cases the shard runner writes when pytest left no report.
 SYNTHETIC_CASES = frozenset({"shard-runner-timeout", "invocation-crashed"})
@@ -75,6 +88,15 @@ WATCHDOG_FAULTHANDLER_SECONDS = 240
 # Measured per-invocation interpreter + collection start-up under contention,
 # on top of the (uncontended) measured file duration x slowdown.
 CONTENDED_STARTUP_SECONDS = 8.0
+# Frontend files have no measured durations, so their cost is estimated from
+# their size. On develop run 49030267362 (2026-12-12) the frontend-tests job ran
+# 193 test files holding 3.38 MB in 310 s with --maxWorkers=1, about 10.9 kB a
+# second; rounded down so the estimate errs long. Small files cost at least 1 s.
+FRONTEND_BYTES_PER_SECOND = 10_000
+FRONTEND_MIN_FILE_SECONDS = 1.0
+# vitest's own defaults, used when vite.config.ts sets neither.
+VITEST_DEFAULT_TEST_TIMEOUT_MS = 5_000
+VITEST_DEFAULT_HOOK_TIMEOUT_MS = 10_000
 
 
 def log(message: str) -> None:
@@ -139,18 +161,30 @@ def run_pytest(command: list[str], *, timeout: float) -> int:
 
 
 # -- changed files ------------------------------------------------------------------
-def changed_test_files(base: str, repo_root: Path = BACKEND.parent) -> list[str]:
-    """Backend test modules added, modified or renamed since the merge base with ``base``."""
+def _changed_files(base: str, pattern: re.Pattern[str], area: str, repo_root: Path) -> list[str]:
+    """Files under ``area`` matching ``pattern``, added, modified or renamed since
+    the merge base with ``base``, relative to ``area``."""
     output = subprocess.run(
         ["git", "diff", "--name-only", "--diff-filter=AMR", f"{base}...HEAD"],
         cwd=repo_root, check=True, capture_output=True, text=True,
     ).stdout
     files = []
     for line in output.splitlines():
-        match = TEST_FILE.match(line.strip())
-        if match and (repo_root / "backend" / match.group(1)).is_file():
+        match = pattern.match(line.strip())
+        if match and (repo_root / area / match.group(1)).is_file():
             files.append(match.group(1))
     return sorted(files)
+
+
+def changed_test_files(base: str, repo_root: Path = BACKEND.parent) -> list[str]:
+    """Backend test modules added, modified or renamed since the merge base with ``base``."""
+    return _changed_files(base, TEST_FILE, "backend", repo_root)
+
+
+def changed_frontend_test_files(base: str, repo_root: Path = BACKEND.parent) -> list[str]:
+    """Frontend ``src/**/*.test.ts(x)`` files added, modified or renamed since the
+    merge base with ``base``, relative to the frontend directory."""
+    return _changed_files(base, FRONTEND_TEST_FILE, "frontend", repo_root)
 
 
 def invocations_for(files: list[str], *, quiet: bool = False) -> list[tuple[str, list[str]]]:
@@ -270,18 +304,42 @@ def classify_nodes(nodes: list[str], *, runs: int, timeout: float, under_load: b
     return results
 
 
+def write_lane_report(path: str | None, *, job: str, classified: list[Classification],
+                      not_classified: list[str], note: str | None = None) -> None:
+    """Write the verdicts this lane printed as ``CLASSIFIED`` lines to ``path`` as JSON.
+
+    The daily workflow uploads the file from each failing job, and its report
+    job lists the verdicts in the red-run issue (#1555)."""
+    if not path:
+        return
+    report = {
+        "job": job,
+        "classified": [{"node": item.node, "verdict": item.verdict} for item in classified],
+        "not_classified": list(not_classified),
+        "note": note,
+    }
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+
+
 def lane_classify(args: argparse.Namespace) -> int:
     reports = sorted(Path(args.junit_dir).rglob("*.xml")) if Path(args.junit_dir).is_dir() else []
     nodes = failed_nodes(reports)
     if not nodes:
         log("no failed test case in the JUnit reports; nothing to classify")
+        write_lane_report(args.report_json, job=args.report_job, classified=[], not_classified=[],
+                          note="no failed test case in the JUnit reports (the lane failed outside a test, "
+                               "or it was cut before writing one)")
         return 1 if args.expect_failure else 0
     if len(nodes) > args.max_nodes:
         log(f"{len(nodes)} failed nodes; classifying the first {args.max_nodes}: the rest are listed only")
         for node in nodes[args.max_nodes:]:
             log(f"NOT CLASSIFIED {node}")
-    classify_nodes(nodes[: args.max_nodes], runs=args.runs, timeout=args.run_timeout_seconds,
-                   deadline=time.monotonic() + args.deadline_minutes * 60)
+    results = classify_nodes(nodes[: args.max_nodes], runs=args.runs, timeout=args.run_timeout_seconds,
+                             deadline=time.monotonic() + args.deadline_minutes * 60)
+    write_lane_report(args.report_json, job=args.report_job, classified=results,
+                      not_classified=nodes[args.max_nodes:])
     log("classification never turns a job green: the original failure stands")
     return 1
 
@@ -385,10 +443,149 @@ def lane_stress(args: argparse.Namespace) -> int:
         for run, label, seed in failing_runs:
             log(f"FAILED run {run} {label} (replay: --shuffle-seed={seed})")
         nodes = failed_nodes(sorted(junit_dir.glob("*.xml")))
-        classify_nodes(nodes[: args.max_nodes], runs=args.classify_runs, timeout=run_timeout,
-                       under_load=args.contention > 0, deadline=deadline, watchdog_scale=scale)
+        for node in nodes[args.max_nodes:]:
+            log(f"NOT CLASSIFIED {node}")
+        results = classify_nodes(nodes[: args.max_nodes], runs=args.classify_runs, timeout=run_timeout,
+                                 under_load=args.contention > 0, deadline=deadline, watchdog_scale=scale)
+        write_lane_report(args.report_json, job=args.report_job, classified=results,
+                          not_classified=nodes[args.max_nodes:],
+                          note=None if nodes else "the failing runs left no failed test case in their JUnit reports")
     log(f"stress failed: {len(failing_runs)} failing run(s)")
     return 1
+
+
+# -- frontend stress (#1555) -------------------------------------------------------
+def frontend_file_seconds(path: str, frontend: Path = FRONTEND) -> float:
+    """Estimated uncontended run time of one frontend test file, from its size."""
+    size = (frontend / path).stat().st_size
+    return max(FRONTEND_MIN_FILE_SECONDS, size / FRONTEND_BYTES_PER_SECOND)
+
+
+def plan_frontend_stress(files: list[str], *, runs: int, contention: int, budget_seconds: float,
+                         seconds: dict[str, float]) -> tuple[list[str], list[tuple[str, float]], float]:
+    """Choose frontend files cheapest first within the budget.
+
+    Every run is one vitest process for all chosen files, so start-up is
+    charged once per run; each file costs runs x (estimate x (contention + 1)).
+    A file whose own cost does not fit is never admitted, even first.
+    Returns (selected, [(skipped, cost)], estimated seconds).
+    """
+    slowdown = contention + 1
+    startup = CONTENDED_STARTUP_SECONDS * runs
+
+    def cost(path: str) -> float:
+        return seconds[path] * slowdown * runs
+
+    selected: list[str] = []
+    skipped: list[tuple[str, float]] = []
+    estimate = startup
+    for path in sorted(files, key=lambda item: (cost(item), item)):
+        if estimate + cost(path) > budget_seconds:
+            skipped.append((path, cost(path)))
+            continue
+        selected.append(path)
+        estimate += cost(path)
+    return selected, skipped, (estimate if selected else 0.0)
+
+
+def vitest_timeouts(config_text: str) -> tuple[int, int]:
+    """``test.testTimeout`` and ``test.hookTimeout`` from vite.config.ts, or vitest's defaults."""
+    def read(name: str, default: int) -> int:
+        match = re.search(rf"\b{name}\s*:\s*([0-9][0-9_]*)", config_text)
+        return int(match.group(1).replace("_", "")) if match else default
+    return (read("testTimeout", VITEST_DEFAULT_TEST_TIMEOUT_MS),
+            read("hookTimeout", VITEST_DEFAULT_HOOK_TIMEOUT_MS))
+
+
+def vitest_command(files: list[str], *, frontend: Path, test_timeout_ms: int, hook_timeout_ms: int,
+                   scale: int) -> list[str]:
+    """One run: one vitest process, one worker as in CI, no retries, and the
+    per-test timeouts scaled with contention so they stay liveness bounds.
+    Timeouts the tests set for themselves (``waitFor`` and the like) are not
+    touched: those are what this lane is meant to catch."""
+    return [str(frontend / "node_modules" / ".bin" / "vitest"), "run", "--maxWorkers=1", "--retry=0",
+            f"--testTimeout={test_timeout_ms * scale}", f"--hookTimeout={hook_timeout_ms * scale}", *files]
+
+
+def run_vitest(command: list[str], *, cwd: Path, timeout: float) -> int:
+    """Run one vitest process in its own process group, as ``npm test`` would
+    (same NODE_OPTIONS). On a timeout, or once it exits, anything left in the
+    group (its forked workers) is killed and reaped. Returns 124 on a timeout."""
+    environment = dict(os.environ)
+    environment["NODE_OPTIONS"] = " ".join(
+        part for part in (environment.get("NODE_OPTIONS", ""), "--experimental-require-module") if part)
+    process = subprocess.Popen(command, cwd=cwd, env=environment, start_new_session=True)
+    try:
+        code = process.wait(timeout=max(1.0, timeout))
+    except subprocess.TimeoutExpired:
+        log(f"vitest killed after {timeout:.0f}s: {' '.join(command)}")
+        code = 124
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(process.pid, signal.SIGKILL)
+    process.wait()
+    return code
+
+
+def lane_stress_frontend(args: argparse.Namespace) -> int:
+    started_at = time.monotonic()
+    deadline = started_at + args.deadline_minutes * 60
+    frontend = Path(args.frontend_dir)
+    files = list(args.files) or changed_frontend_test_files(args.base)
+    if not files:
+        log(f"no frontend test file changed since {args.base}; nothing to stress")
+        return 0
+    selected, skipped, estimate = plan_frontend_stress(
+        files, runs=args.runs, contention=args.contention, budget_seconds=args.budget_minutes * 60,
+        seconds={path: frontend_file_seconds(path, frontend) for path in files},
+    )
+    for path, cost in skipped:
+        summary(f"NOT STRESSED frontend/{path}: estimated {cost / 60:.0f} min for {args.runs} runs, over the "
+                f"{args.budget_minutes}-minute frontend stress budget; it still runs once in frontend-tests. "
+                f"Stress it locally: determinism_lanes.py stress-frontend --files {path}")
+    if not selected:
+        log("no changed frontend test file fits the stress budget; nothing stressed")
+        return 0
+    config = frontend / "vite.config.ts"
+    test_ms, hook_ms = vitest_timeouts(config.read_text(encoding="utf-8") if config.is_file() else "")
+    scale = args.contention + 1
+    command = vitest_command(selected, frontend=frontend, test_timeout_ms=test_ms, hook_timeout_ms=hook_ms,
+                             scale=scale)
+    log(f"stressing {len(selected)} frontend file(s), {args.runs} runs, each a fresh vitest process with no "
+        f"retries; per-test timeout {test_ms * scale} ms ({test_ms} x {scale}); estimated {estimate / 60:.0f} min: "
+        f"{', '.join(selected)}")
+    stopped = False
+    completed_runs = 0
+    with cpu_contention(args.contention):
+        for run in range(1, args.runs + 1):
+            remaining = deadline - time.monotonic()
+            if remaining < 60:
+                stopped = True
+                break
+            cut_by_deadline = remaining < args.run_timeout_seconds
+            began = time.perf_counter()
+            code = run_vitest(command, cwd=frontend, timeout=min(args.run_timeout_seconds, remaining))
+            log(f"run {run}/{args.runs} -> {code} ({time.perf_counter() - began:.1f}s)")
+            if code == 124 and cut_by_deadline:
+                # Killed by the lane's own deadline, not the run's bound: this
+                # run did not happen; it is not a failure.
+                log(f"run {run} cut by the lane deadline; not counted")
+                stopped = True
+                break
+            if code != 0:
+                how = (f"killed after {args.run_timeout_seconds} s without finishing" if code == 124
+                       else f"vitest exit {code}")
+                summary(f"FRONTEND STRESS FAILED on run {run} of {args.runs} ({how}), after {completed_runs} "
+                        f"passing run(s); the vitest output above that run's line shows the failing test. "
+                        f"Files: {', '.join(selected)}")
+                return 1
+            completed_runs = run
+    if stopped:
+        summary(f"FRONTEND STRESS STOPPED at the {args.deadline_minutes}-minute limit after {completed_runs} "
+                f"passing run(s) of {args.runs}; runs {completed_runs + 1}-{args.runs} did not run. The estimate "
+                "was too low; this is not a full stress pass.")
+        return 0
+    log(f"frontend stress ok: {len(selected)} file(s) passed {args.runs} of {args.runs} runs")
+    return 0
 
 
 def junit_outcomes(junit_paths: list[Path]) -> list[tuple[str, str]]:
@@ -451,6 +648,13 @@ def current_commit() -> str:
                           text=True, check=False).stdout.strip() or "unknown"
 
 
+def add_report_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--report-json", default=None,
+                        help="also write the CLASSIFIED verdicts to this JSON file (for the daily report job)")
+    parser.add_argument("--report-job", default="",
+                        help="the CI job name to record in --report-json")
+
+
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="lane", required=True)
@@ -471,6 +675,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     stress.add_argument("--max-nodes", type=int, default=5)
     stress.add_argument("--junit-dir", default="test-results/stress")
     stress.add_argument("--run-timeout-seconds", type=int, default=DEFAULT_RUN_TIMEOUT_SECONDS)
+    add_report_arguments(stress)
     stress.set_defaults(handler=lane_stress)
 
     classify = sub.add_parser("classify", help="classify failed nodes from JUnit reports")
@@ -482,7 +687,23 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     classify.add_argument("--run-timeout-seconds", type=int, default=DEFAULT_RUN_TIMEOUT_SECONDS)
     classify.add_argument("--deadline-minutes", type=int, default=25,
                           help="stop rerunning after this long, inside the step timeout; the verdict says so")
+    add_report_arguments(classify)
     classify.set_defaults(handler=lane_classify)
+
+    frontend = sub.add_parser("stress-frontend", help="stress the frontend test files a change touches")
+    frontend.add_argument("--base", default="origin/develop", help="diff base for changed files")
+    frontend.add_argument("--files", nargs="*", default=[],
+                          help="explicit test files (relative to the frontend directory)")
+    frontend.add_argument("--frontend-dir", default=str(FRONTEND))
+    frontend.add_argument("--runs", type=int, default=20)
+    frontend.add_argument("--contention", type=int, default=2, help="busy processes per core")
+    frontend.add_argument("--budget-minutes", type=int, default=30,
+                          help="estimated stress time the chosen files may use")
+    frontend.add_argument("--deadline-minutes", type=int, default=45,
+                          help="hard wall-clock limit for the whole lane, below the CI job timeout")
+    frontend.add_argument("--run-timeout-seconds", type=int, default=600,
+                          help="a run still going after this long is killed and counts as a failure")
+    frontend.set_defaults(handler=lane_stress_frontend)
 
     summarize = sub.add_parser("summarize", help="write per-node outcomes from JUnit reports to the job summary")
     summarize.add_argument("--junit-dir", required=True)

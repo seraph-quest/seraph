@@ -220,9 +220,72 @@ the value Python builds from the durable job row, including the checkpoint
 receipt's recorded revision); any difference blocks the job with
 `native_child_result_mismatch`, and only Python-owned values are returned. An
 exact retry reuses the same job and never re-executes; an interrupted stage
-stays visibly unresolved as an `intent` effect. All other methods (`tasks.settle`,
-`memory.propose`,
-`memory.applyReviewed`, `memory.forget`, `research.*`, `conversation.*`,
+stays visibly unresolved as an `intent` effect.
+
+`memory.forget` has a Python owner since #1064 (slice S1):
+`runtime_plugins.memory_mutations.execute_memory_mutation`, with no production
+caller yet; the cockpit forget, archive and delete routes stay native (ADR-003).
+A forget through Cordis is always the irreversible canonical tombstone
+(delete/export semantics, never the reversible archive) and requires
+`acknowledge_irreversible: true`. Admission runs the memory routes' operator
+gate (an authenticated, unrevoked `operator` principal bound to its Root
+session, holding `capability_execute`, source role `operator`) and rechecks
+inside its own writer that the memory exists and belongs to the Root's session
+(`native_memory_unknown`, `memory_owner_session_unbound`,
+`memory_owner_session_forbidden`). It then admits one `runtime_service_memory_v1`
+job on the `base` branch, whose closure is the method alone. The one crossing
+carries only the job reference. The callback re-resolves authority, the lease,
+fence and composition vector, then tombstones through the existing session-pure
+owner in the dispatcher's own writer (a SAVEPOINT), and in the same
+transaction writes the sealed ids-only result, the `cordis-memory:result`
+checkpoint receipt (`effect_committed: true`, `inference: none`) and a
+`memory_forgotten` audit row (`operator_label: delete_permanently`). As with the
+native delete, the tombstone clears every `MemorySnapshot` row. After commit the
+snapshot cache is invalidated and the derived-vector purge runs, reported as
+`derived_vector_purge` `covered` or `pending`. A second callback
+(`native_memory_replay_denied`), a wrong reference
+(`native_memory_reference_not_bound`) and a memory callback under any other job
+kind (`native_memory_candidate_not_bound`) are refused. A child answer that
+differs from the seal blocks the job with `native_child_result_mismatch`, and
+the refusal reports `effect_committed: true`. Completion reads the tombstone
+back (`native_memory_readback_mismatch` otherwise) and does not re-require the
+Root after the effect committed.
+
+`memory.applyReviewed` has the same Python owner since #1064 (slice S3), for
+the `accept` and `reject` review actions only, again with no production caller;
+the cockpit review route keeps every action, and `edit_accept`, `rollback` and
+`recover` stay cockpit-only (`native_memory_review_action_unsupported`). The
+request names the proposal, the action, the proposal, task and goal revisions
+and the preview digest the operator reviewed (missing:
+`native_memory_preview_digest_required`), plus an optional decision effect,
+correction target and preferred capability. The candidate keeps the preview
+digest only as a MAC over the proposal, its revision, the digest and the Root
+session, under a per-install key derived from the vault master key
+(`seraph.cordis-memory-mutation.v1`; unavailable:
+`native_memory_mutation_key_unavailable`, nothing admitted or applied).
+Admission rechecks the proposal inside its own writer with the owner's codes
+(`native_memory_proposal_owner_mismatch`, `native_memory_proposal_not_accepting`,
+the stale revision, task, goal and preview codes, the specialised-review codes)
+and refuses a correction target the proposal carries but the request did not
+name (`native_memory_correction_target_unseen`). The callback rechecks the MAC
+against the current row (`native_memory_proposal_changed`) and then runs the
+session-pure M5 core `apply_memory_proposal_action_in_session` in the
+dispatcher's writer, which writes its own audit row
+(`memory_learning_accepted`, `memory_corrected` or `memory_learning_rejected`).
+Owner refusals map to `native_memory_<code>` from a fixed list, anything else
+to `native_memory_mutation_rejected`. A journal-key outage or an expired
+proposal commits the owner's recorded recovery state and seals the job
+`blocked` (`native_memory_accepted_binding_unavailable`,
+`native_memory_proposal_expired`) with `effect_committed: true`. The result is
+`{record_ref: accepted memory or proposal, receipt_ref: audit event}`
+(`reviewed_update`). Completion reads back an accept (accepted, the same
+acceptance binding by MAC, the memory in the Root's session) or a reject
+(rejected at the sealed revision). Every routed core runs on the callback's
+one session after `BEGIN IMMEDIATE`, so the cores' contract that their caller
+holds SQLite's writer lock holds; a test probes the lock while the core runs.
+
+All other methods (`tasks.settle`,
+`memory.propose`, `research.*`, `conversation.*`,
 `agent-loop.*`, `scheduler.*`, `connections.invokeBoundAdapter`,
 `source-extraction.extract`) return a typed `blocked` reason as Python callbacks
 (`research.*` and `source-extraction.extract` are Cordis-owned since #1008 and
@@ -576,6 +639,22 @@ remain usable. Actual Linux sandbox receipts do not establish macOS isolated
 execution. Package installation alone never grants execution authority; profile
 availability follows the reviewed installed revision described above.
 
+Creating an input or task for an authored package checks the exact active
+reviewed package first. Its refusals are typed (#1211):
+
+- `authored_package_review_required` (409): the package is revoked, inactive or
+  changed since review. `authored_package_goal_review_stale` (409): it was
+  reviewed for another Goal revision. Retrying the same request cannot succeed;
+  the cockpit says to review, approve and activate the exact package again and
+  offers to discard the pending task request.
+- `capability_pack_lifecycle_busy` (503): another short lifecycle commit holds the
+  lock. `capability_pack_lifecycle_unavailable` (503): the lifecycle state or its
+  lock could not be read (a registry or disk fault, never a review verdict). The
+  cockpit keeps the exact request for a plain retry. The capability pack API
+  reports the busy case with the same 503.
+
+Each refusal carries a `recovery` text.
+
 Private invoice PDF/CSV comparison implements the bounded profile in
 [ADR-017](./decisions/017-private-bounded-document-comparison.md) and
 [#923](https://github.com/seraph-quest/seraph/issues/923). Its one bounded literal
@@ -761,9 +840,10 @@ workspace maintenance fence, and chat stays blocked until then. After the fenced
 (`ready -> draining -> blocked` at a higher epoch with owner `cordis` -> `ready`
 on the running child's boot proof) every chat ingress runs through the Cordis
 agent loop; a Cordis owner that is not ready, a host that is not admitting, or
-`use_delegation=true` without a ready Cordis delegation owner
+the `seraph.delegation.v1#enabled` row on without a ready Cordis delegation owner
 (`delegation_owner_not_ready`, #1020 part 2) blocks chat visibly with the exact
-fix and never falls back to legacy. Rollback is another higher epoch.
+fix and never falls back to legacy. Rollback is another higher epoch, until the
+[legacy owner retirement](#legacy-owner-retirement-1211) removes legacy as a target.
 `/api/runtime/status` reports `chat_runtime {loop, route, owner_epoch, reason,
 recovery}` and the Settings Cordis panel shows it. The WS status line names the
 effective chat route, not the loop: "Chat is using DeepSeek V4.1 Flash via
@@ -842,7 +922,16 @@ memory markers. Turn state persists only digests, step kinds, decisions and
 tool receipts (tool name and outcome); observations, arguments and model text
 stay in the in-memory agent, redacted for WS frames exactly as legacy. The
 turn runs the same agent legacy builds (prompts, `get_model` owner, wrapped
-`get_tools` surface, onboarding surface, approvals and frames). At each step
+`get_tools` surface, onboarding surface, approvals and frames), but not its
+loop (#1108): `CordisTurn.bind(agent)` returns the turn's step executor
+(`runtime_plugins/step_executor.py`), whose `run` replaces `agent.run` on the
+Cordis route for chat, onboarding and delegated specialist turns. smolagents'
+`run`, step, tool-call, managed-agent and max-steps methods are never called
+there; the agent supplies prompts, memory serialization, the model owner and
+wrapped tools, and the executor reproduces smolagents 1.26's observable loop
+(model inputs, stream items, memory, tool order and errors; pinned against
+smolagents' loop by `tests/test_cordis_step_executor_1108.py`). The legacy owner
+still runs smolagents' loop. At each step
 boundary a short `agent-loop.startTurn` invocation on its own step job asks the
 reviewed sequencer for the transition: the child reads only a sealed projection
 (step kind, call count, step index, budget; never text, a tool name or an
@@ -850,7 +939,7 @@ argument) and stages finite decisions (`tool_intent:<n>`, `continue`,
 `settlement`, `final_call`), which Python accepts only when they equal its own
 parse (`native_child_result_mismatch` otherwise). A turn settles only on
 `final_answer`; a reply without a tool call, an unknown tool, invalid arguments
-and a raising tool stay smolagents observations; max-steps exhaustion makes the
+and a raising tool stay observations, as in smolagents; max-steps exhaustion makes the
 same single tool-less final call. Before every step and tool call Python
 rechecks the turn lease, fence and bound epoch, the operator Root, the deadline,
 cancellation and the memory revocation marker, which is read at admission
@@ -884,9 +973,24 @@ per-turn HMAC of the sealed output, never a guessable digest of model text (the
 key is per turn owner and ephemeral, so refs cannot be re-derived after a
 restart; nothing needs them then, because restart never resumes a turn).
 Any failure between REST admission and settlement (agent build, guardian state,
-ingress logging, a client disconnect) closes the turn as blocked. `store_secret` returns a
-visible denial pointing to Settings -> Vault and its value never enters turn
-state (operator decision; per-argument sensitivity redaction is follow-up work).
+ingress logging, a client disconnect) closes the turn as blocked. `store_secret` runs on
+this route (#1096) under per-argument sensitivity: a tool declares its secret-bearing
+arguments (`sensitive_arguments` in the native tool registry, `seraph_sensitive_arguments`
+on a tool object, or an MCP schema property marked `writeOnly` or `format: password`).
+Before smolagents logs, frames, remembers or runs the model's calls, the turn replaces each
+such value with a placeholder `[sensitive:<mac>]` keyed by the Vault key, the operator,
+the tool and the argument, and keeps the value in memory only. The secret-ref layer
+directly around the real tool restores it for that one call, into that same tool and
+argument only. Approval, audit, error text, WS frames, the model's later requests, the
+turn's ingress row, its reply and an approval's resume text carry the placeholder. A call
+fails closed (refused before any effect, as an observation) when a native or workflow
+tool has an undeclared secret-looking argument, a sensitive value would reach a tool
+without that layer, a placeholder was not sealed for that tool and argument, or the Vault
+key is unavailable. The smolagents console is off on Cordis turns. Limits: the model
+provider sees the operator's message on the step that makes the call; a live (not stored)
+delegation step frame shows the task text; the ingress `content_digest` is an unkeyed hash
+of the message; scrubbing matches exact text of 4 or more characters; a long session's
+pre-compaction memory flush and history read the message before the turn starts.
 Unchanged by construction: a failed max-steps final call returns smolagents'
 "Error in generating final LLM output" text; tools have no separate deadline
 class (the turn budget only); direct chat keeps its runtime path, its 60 s cap
@@ -985,7 +1089,8 @@ beside the transport-level dispatch inventory and does not replace it.
 
 ### Cordis orchestrator and delegated specialists (#1020, part 2)
 
-With `use_delegation` on, the chat agent is the orchestrator. On the Cordis
+With delegation on (the `seraph.delegation.v1#enabled` patch row; `USE_DELEGATION`
+is retired, #1338), the chat agent is the orchestrator. On the Cordis
 loop it runs under the reviewed `chat.orchestrator` preset, and its only tools
 are the specialists.
 
@@ -1053,14 +1158,58 @@ loops:
 
 Both are fixed.
 
+### External-content model routes (#1111)
+
+Every model call that sends content Seraph did not write runs on its own
+registered route, and that route states where the content came from. Before
+#1111 these callers borrowed the guardian's `strategist_agent` route, so their
+receipts and spend rows said the strategist made the call.
+
+| Caller | What it sends | Route | Workload |
+|---|---|---|---|
+| Work Board Mail reply draft | a Gmail message, plus the operator's reply intent | `mail_reply_draft` | interactive |
+| Work Board meeting brief | a Calendar event | `meeting_prep` | interactive |
+| Guardian opportunity assessment | a public web snapshot, plus the Goal | `guardian_opportunity_assessment` | background |
+| Work Board proposals (Specify, Decompose) and Guardian opportunity plans | the card and its evidence excerpts, or public evidence plus the Goal | `work_board_proposal` | interactive |
+| Repository repair (proposal and iterations) | repository source and test diagnostics | `repository_repair` | interactive |
+
+Each of these routes declares the content origin `external_untrusted`, so the
+request treats the content as data and never as instructions. Only the
+guardian's own decision stays on `strategist_agent`. It reads Seraph's state
+(`canonical_memory`) and, when there is one, the observer snapshot: Calendar
+event text, the active window title and up to 500 characters of screen text.
+Seraph did not write that snapshot, so the request records it as a separate
+`external_untrusted` part, and the decision's receipt then shows both origins.
+
+Nothing else about these calls changed. They use the same text slot (NEAR TEE
+or the operator's own server), need the same capability checks, keep the same
+broker priority, and spend from the same ledger with the same owner. Each
+route receipt records the content origins of its request
+(`content_origins`). Settings → Model → **External content** lists each of
+these routes with its workload and the route it replaced, and the origins
+on its last receipt.
+
+Rows recorded before #1111 still say `strategist_agent`, and they still load,
+display and settle: spend reservations, job intents, repository repair
+consents, proposals and checkpoints, Work Board proposals, and Mail and
+Calendar route projections. A new request uses only the new route. When you
+upgrade, two things in flight are refused before any contact and need one
+retry:
+- a repository code-egress consent that was granted but not used yet. Its
+  route digest names the old route, so review the source and consent again.
+- a Work Board proposal still being generated. Generate it again. A proposal
+  that was already generated can still be accepted.
+
 ### Cordis Board worker drafts (#1020, part 3)
 
 The Mail reply draft (`work.mail-reply-draft.v1`) and the meeting brief
 (`calendar.meeting-prep.v1`) are the dispatcher's only inline model calls.
 When the `seraph.board-workers.v1` owner is Cordis, each runs as one worker
 turn under its reviewed preset (`worker.mail_reply_draft`,
-`worker.meeting_prep`: `strategist_agent`, temperature 0.2, 2048 tokens,
-`json_object`, one step, no tools).
+`worker.meeting_prep`: temperature 0.2, 2048 tokens, `json_object`, one step,
+no tools). Since #1111 each runs on its own route, `mail_reply_draft` and
+`meeting_prep`, no longer on `strategist_agent`; see
+[External-content model routes](#external-content-model-routes-1111).
 
 How a worker turn runs:
 1. **Before the first provider contact** (the Gmail or Calendar source read),
@@ -1150,8 +1299,9 @@ example `composition_inventory_invalid` or a closed state gate) or are not
 acknowledged, that boot is `blocked` (`provider_reports_unavailable`,
 `provider_report_invalid` or `provider_report_not_acknowledged`) and its child
 is stopped.
-Importing the worker or `src.app` starts no consumer, connection, task, thread
-(other than the rate limiter's library timer), scheduler job or DB file.
+Importing the worker or `src.app` starts no consumer, connection, task, thread,
+scheduler job or DB file; lancedb (and its event-loop thread) loads at the first
+memory use.
 
 `db.engine.get_session` has a three-state gate. With no worker attached
 (tests, host CLIs, migrations) and while the worker is activating or active it
@@ -1356,6 +1506,283 @@ dev-only and refused for `-e prod` before any env file is read; production
 reads the status route. A Cordis host snapshot that fails is reported as
 kernel `state: "unavailable"` in the live dump instead of failing the route.
 
+### Optional Coach bundle (#1471)
+
+The reviewed `seraph-coach` bundle is off by default in every profile. To select
+it, add the following row to the existing `rows` list in the workspace's
+`composition.patch.json`, then restart through the normal managed lifecycle.
+
+```json
+{"id": "seraph.coach.v1#enabled", "value": true}
+```
+
+A missing row or `false` leaves Coach off on the next start. Keep the patch's
+existing schema and other rows. No environment flag or profile patch can select
+Coach. Selection starts its reviewed service and grants no data access,
+consent or inference. Journal and conversation features are tracked under
+[the Coach epic](https://github.com/seraph-quest/seraph/issues/1470).
+
+The authenticated composition dump shows the selected state, its source and the
+reviewed plugin identity. `/api/runtime/status` checks the running plugin and
+reports the Coach readiness seam. The dev offline dump shows what
+the next start will select. The first enabled start moves only the Coach owner
+after the Cordis tree proves it. Turning Coach off leaves its stored state and
+owner epoch in place. The readiness seam refuses access while off, during
+management-only startup, or if the reviewed plugin or canonical state provider
+is unavailable. See [ADR-041](./decisions/041-opt-in-bundles-and-coach-service.md).
+
+### Coach journal (#1473, #1598) {#coach-journal-1473}
+
+The selected Cordis Coach service attaches a retained Python journal provider.
+The HTTP routes project that service. The provider rechecks the exact owner
+epoch and current operator credential inside the canonical transaction at every
+read or effect. When Coach is off, the journal has no serving path. The
+canonical database and its ordinary backup and restore retain the journal.
+The standalone Keel SQLite import route (`POST /api/coach/journal/import-keel`)
+was removed (#1598); Coach stores and serves its journal natively in Seraph.
+
+A private full-text search takes its query in a POST body and returns only
+active records owned by the current operator. The journal keeps manual records,
+practice and principle outcomes with the same owner scope. Its activity shows
+completed exercises and its rhythm settings hold the operator's daily, weekly
+and rest-day choices. Drafts remain drafts until
+kept. Calibration counts kept and reviewed decisions with a recorded
+confidence and outcome, and shows the score after ten such reviews.
+
+Trashing or discarding a record keeps it available for undo. Restore and
+permanent deletion apply only to the exact Trash revision. Restoring a linked
+Goal uses the Goals service and refuses an independently changed Goal.
+For an earlier login root, explicitly select the historical Goal in the
+ownership recovery flow and create fresh work. Supply that recovery receipt
+when restoring the journal link. The new current Goal receives the link, and
+the historical Goal and authority remain unchanged. Purging the private link
+leaves the ordinary Goal in place. Permanent delete and Empty Trash require
+explicit confirmation. Empty Trash also requires the exact set shown to the
+operator. With the managed scheduler
+enabled, the selected Coach provider checks Trash hourly. The default retention
+is 30 days, and the operator can change it or select never. Turning Coach off
+stops access and its retention job.
+
+### Coach in the cockpit (#1475)
+
+After the optional bundle is selected and its current Cordis owner is active,
+**Coach** appears in the workspace navigation. It has its own Home, Journal,
+Conversations and **Where you are** pages. The default-off cockpit has no Coach
+navigation or Coach requests. A previously saved runtime status does not
+activate the pane.
+
+Home lists cooled pains, decisions ready for review, the weekly review and
+unkept drafts using journal records and activity. **Hide until tomorrow** keeps
+the chosen item off this browser's list until the next calendar day. The browser
+stores the dismissal day and item reference, without the journal text. The
+**Pain** button adds a 1–10 intensity choice to the message box and saves a pain
+directly to the journal. Ordinary messages require the available Coach
+conversation route. The privacy line displays the status reported by that route.
+When the text route allows only NEAR and the sealed machine is not verified, the
+route reports `coach_near_attestation_required`, nothing is sent, and the message
+box says the sealed model needs verification before Coach can send messages. A
+turn refused with that code says the same.
+
+The Journal shows kept records by kind and a separate Drafts filter. Search
+submits privately to the selected Coach provider. Cockpit search also includes
+matching Coach records while the bundle is active. Open a record to edit its
+current revision or record whether a kept principle helped. Record and
+conversation removal moves the entry to Trash and offers **Undo**. **Delete
+forever** and **Empty Trash** ask for confirmation. Restoring a linked Goal
+to a later login root uses the existing confirmed fresh-work journal ID.
+
+The conversation view reads the saved Coach transcript and uses its current
+revision to continue. Only an adopted reply appears in the transcript.
+Suggested records require their displayed confirmation before saving. A saved
+draft can then be kept, edited or discarded. **Where you are** shows seven
+calendar days of journal activity against the recorded rhythm. **I did it**
+logs supported exercises completed away from the cockpit.
+
+Use Enter to send, Shift+Enter for a line break, ⌘Enter to keep a draft,
+⌘Z to undo a removal, / to focus journal search, and Esc to step back one
+level: it leaves the pain scale, then closes a confirmation, an open record, an
+open conversation, or clears the journal search. ⌘K stays the cockpit's own
+search, lists matching Coach records while the bundle is active, and closes with
+Esc.
+
+The cockpit's Coach request and response types come from one generated client
+([#1519](https://github.com/seraph-quest/seraph/issues/1519)). Every
+`/api/coach/*` route declares its response model, any request body and the
+thread revision header in the backend OpenAPI export. A body route still reads
+and checks its own JSON body, with the same limits and error codes.
+`npm run generate:coach-contracts` in `frontend/` rewrites
+`coach.schema.json` and `coachApi.generated.ts`, so a contract change shows as
+a committed diff.
+
+### Coach conversation tools (#1543)
+
+A Coach conversation turn offers the model the six reviewed record tools
+(`save_pain`, `save_issue`, `save_principle`, `save_decision`,
+`save_self_image` and `save_win`), each a guarded proposal that the operator
+confirms before it is saved. The preset's remaining eight Keel tools are
+deliberately not offered in a conversation. Each is recorded with its reason in
+`backend/src/coach/record_tools.py` (`NOT_OFFERED_TOOLS`), and a test pins the
+decision:
+
+- `record_principle_outcome`, `review_decision` and `log_practice` act on one
+  existing record and need its id, which a conversation turn never carries. The
+  journal already accepts each on an open record, and the cockpit uses those
+  routes.
+- `save_goal` writes ordinary Seraph Goals through the Goals service (#1473).
+  Goal creation already exists in the cockpit's Goals surface; conversation
+  proposals confirm into the journal only.
+- `log_exercise` and `set_rhythm` are not journal records. The cockpit already
+  logs a completed exercise with the operator's explicit **I did it** action,
+  and the journal already accepts rhythm through `PUT /api/coach/journal/rhythm`.
+- `search_records` is a read tool: one coach turn makes exactly one governed
+  model call, with no tool-result loop. Journal search is already offered to
+  the operator through the cockpit's journal search and ⌘K palette.
+- `complete_weekly_review` has no Seraph surface to wire to. Offering it would
+  invent a new weekly-completion surface instead of wiring an existing one.
+
+The reply is trimmed after arrival, not while streaming. A coach turn is one
+bounded, non-streaming model call: the whole reply arrives first, the reply
+limiter validates it and keeps at most the first unquoted question with its two
+preceding sentences, and an oversized or invalid reply becomes the fixed
+question. Only that trimmed reply is stored in the transcript and displayed.
+
+A saved Coach section deliberately does not persist across a reload: the
+cockpit layout store normalizes the Coach section to Home when it persists and
+when it migrates, so a reload always starts from Home. Within a session, a
+saved Coach section is kept while the runtime status is still pending or
+degrades to a retained receipt, instead of being evicted to Home, and it falls
+back to Home only once the live runtime status has arrived and confirmed Coach
+is off. A previously saved runtime status still does not activate the pane.
+
+### Coach check-ins (#1476)
+
+With the Coach bundle enabled, the authenticated journal accepts morning and
+evening preferences at `/api/coach/journal/checkins/preferences`. Each
+preference is a local hour and minute in `USER_TIMEZONE`. A null preference
+disables that reminder. Both start off. The managed scheduler stages a due
+reminder in the held insight store, where it stays until a local surface can
+receive it, the day is answered, or the next due day replaces it.
+
+Turning the bundle off removes every Coach route, job and timer, but keeps the
+held reminder rows in the canonical store like all Coach data
+([ADR-041](./decisions/041-opt-in-bundles-and-coach-service.md) §3).
+Re-enabling is a restart. After the bundle is proven, the staging tick
+re-derives each owner's pending day from the canonical preferences and the
+current local time, rechecking the current Coach owner epoch inside the same
+transaction. Staged rows carry no readiness, ownership or consent across the
+toggle: a stale held day is resolved on the first tick after re-enable —
+replaced by the next due day of the same kind, or dropped when that day was
+already answered or delivered.
+
+The cockpit uses its authenticated WebSocket connection. A paired desktop
+daemon using the local operator root can receive the same reminder through
+its existing native notification outbox. Both wait for the shared held-presence gate. Away, meeting, deep work,
+winding down, focus mode and unknown activity keep the reminder held. The
+handoff is reserved once per kind and day in the canonical database. If the
+process stops after the handoff is reserved, Seraph treats delivery as uncertain
+and avoids a second interruption. A cockpit socket that closes before sending
+restores the held day. An expired native claim that never reached the OS may
+be retried while the same held day is current. The notification contains only the kind of
+check-in. Journal content stays in private Coach.
+
+Read a private morning rehearsal focus at
+`GET /api/coach/journal/checkins/morning/focus`. It chooses an active,
+confirmed principle that was rehearsed least recently, favoring principles
+used more often when equally recent. If none is eligible, it offers the
+latest kept self-image. To mark a check-in answered, send an authenticated
+`POST /api/coach/journal/checkins/{kind}/answer`. An evening answer before
+04:00 belongs to the previous day.
+The same day can be marked answered more than once without duplicating
+activity. Coach reminders use their own preferences and stay separate from
+the existing daily briefing, evening review and weekly review.
+
+### Coach work evidence controls (#1477)
+
+When the Coach service is active, **Settings → General → Coach work
+evidence** shows separate switches for Goals and programme follow-through,
+Work board, daily briefing, end-of-day report, and calendar busy time.
+Each switch starts off and is stored in the operator's private Coach settings
+row with an audit event. Changing a switch takes effect at the next read,
+without restarting Seraph; evidence already shown stays in its conversation.
+Turning the Coach bundle off retains the switches and prevents every read
+([ADR-041](./decisions/041-opt-in-bundles-and-coach-service.md) §5).
+
+The authenticated Coach evidence endpoints (`GET /api/coach/evidence`,
+`GET /api/coach/evidence/settings` and `PUT /api/coach/evidence/settings/{source}`)
+return only typed summaries: closed fact labels and counts, never source
+text. Goals and Work board use the current operator and session; programme
+follow-through uses the current operator identity. The existing briefing and
+end-of-day report receipts and the observer calendar feed have no operator
+attribution, so those summaries are available only in a workspace with one
+operator identity. Calendar reads only recorded busy intervals from that
+operator's observer snapshot; no screen content, message body, report
+narrative or event name is read, and screen-derived data stays off under its
+existing consent and profile-proof rules. Each read rechecks the Coach
+activation, the owner identity, the settings revision and the owning domain's
+readiness inside the canonical writer transaction, and every read is a typed,
+read-only grant on its owning service.
+
+A settling private turn whose approach has an evidence purpose — principle or
+rehearsal, decision review, or reflection — attaches the selected source
+summaries to its private turn receipt, and the authenticated thread read
+returns them with the settled reply. The facts are absent from later model
+and journal proposal inputs, and no record or outcome is ever saved from
+evidence alone: the operator chooses whether to record an outcome or a
+reflection.
+
+### Seraph on iPhone (#1478, #1627)
+
+The iPhone app is consolidated into Tauri 2 (`seraph-rs/apps/seraph-app` sharing
+`@seraph/pixel-ui` and `seraph-rs/crates/seraph-core`, replacing the retired
+Expo `mobile/` tree). It connects only to Seraph's Tailscale HTTPS address or
+paired `.ts.net` credential, and surfaces a visible Tailscale/SideStore VPN banner
+whenever another tunnel (such as SideStore's 7-day refresh VPN) displaces
+Tailscale. When the Coach bundle is active and the cockpit is
+open at its `ts.net` address, **Settings → Accounts → Coach on iPhone** creates
+a pairing through the node pairing store (`/api/nodes/pairings/coach-phone`,
+scope `coach.use`) and shows its one-time code. **Revoke** ends it. Pairing and
+revocation each write an audit event that names only the pairing.
+
+A phone request carries `X-Seraph-Coach-Pairing` and its bearer credential.
+It is accepted only for the closed list of phone routes the app uses
+(`PHONE_ALLOWED_ROUTES = COACH_PHONE_ROUTES + MOBILE_SERAPH_ROUTES` in
+`backend/src/auth/coach_phone.py`): journal records and drafts, keep and
+discard, search, threads, activity, rhythm, morning focus, check-in answers,
+conversation status, turns, proposal confirmation, `/api/voice/{status,stt,tts}`,
+and session listing/search/messages. Every other route refuses it with
+`403 coach_phone_scope_forbidden` before authentication. A request with a cookie or an `Origin`, from a non-Tailscale
+peer, or over plain HTTP is refused with `403 coach_phone_transport_denied`.
+The credential is not a session: without its pairing header it is an unknown
+token, and a desktop daemon's credential cannot pass as a phone. With Coach off
+or not ready, every phone request answers the typed `503` before the pairing is
+read; listing and revoking pairings still work, so a lost phone can always be
+cut off.
+
+A phone pairing is independent of any browser login. Signing out of the
+cockpit, or a cockpit login idling out or reaching its absolute age, never ends
+it, and a later login of the same operator still lists and revokes it. It ends
+only when:
+
+1. the operator revokes it in **Settings → Accounts → Coach on iPhone**
+   (`401 coach_phone_pairing_revoked`);
+2. the operator identity is revoked or gone (`401 coach_phone_owner_revoked`);
+3. the configured sign-in secret changes (`401 coach_phone_sign_in_changed`).
+   The pairing stores a keyed digest of the secret, never the secret itself;
+4. a workspace restore invalidates its vault credential
+   (`401 coach_phone_pairing_invalid` or `coach_phone_pairing_revoked`).
+
+A request admitted just before any of these is refused again inside the Coach
+journal writer. A Coach turn started from the phone carries the pairing's proof
+in its declared authority, and its admission and every native step recheck
+that proof in place of the login's state, so a phone turn keeps running after
+the cockpit login has ended while a browser turn on that ended login is refused.
+
+Reminders are local notifications on the phone (`UNUserNotificationCenter`);
+there is no push server and `aps-environment` is stripped for free-Apple-ID
+SideStore signing. The `AppIntents` Action Button shortcut (`"Talk to Seraph"`)
+launches voice capture directly. Packaging scripts live under
+`seraph-rs/apps/seraph-app/scripts/`. The physical iPhone check is still open.
+
 ### Bundles, named profiles and the patch layer (#1204)
 
 This is A3.3 slice 1 (#1026) of ADR-036 §4/§6. It is part of the composition
@@ -1364,14 +1791,14 @@ catalogues:
 - **Bundles** (`BUNDLES`): `seraph-trust` (pinned), then the core bundles
   `seraph-agent`, `seraph-models`, `seraph-capabilities`, `seraph-domains` and
   `seraph-lifecycle`, which carry today's domain rows (`trust.DOMAIN_BUNDLES`).
-  Last come the app bundles `seraph-cockpit`, `seraph-channels`, `seraph-edge` and
-  `seraph-headless`, which have no domain rows yet.
+  Then come the app bundles `seraph-cockpit`, `seraph-channels`, `seraph-edge` and
+  `seraph-headless`, and the opt-in bundle `seraph-coach`.
 - **Profiles** (`PROFILES`):
 
   | Profile | Bundles | `DEPLOYMENT_ENVIRONMENT` | Env file |
   | --- | --- | --- | --- |
-  | `local` | all but `seraph-headless` | any non-production value (as auth and the worker accept) | `.env.dev` |
-  | `prod` | all but `seraph-headless` | `production` | `.env.prod` |
+  | `local` | trust, core, cockpit, channels and edge | any non-production value (as auth and the worker accept) | `.env.dev` |
+  | `prod` | trust, core, cockpit, channels and edge | `production` | `.env.prod` |
   | `headless` | trust, core, `seraph-channels`, `seraph-headless` | either | either |
 
   `COMPOSITION_PROFILE` selects one. Empty derives it: `production` gives
@@ -1384,15 +1811,14 @@ catalogues:
   | Row | Env base layer | Values | Default | Env stage | Removal |
   | --- | --- | --- | --- | --- | --- |
   | `seraph.scheduler.v1#enabled` | none (retired, #1337) | `false`, `true` | `true` | retired | #1337 |
-  | `seraph.delegation.v1#enabled` | `USE_DELEGATION` | `false`, `true` | `false` | deprecated | #1338 |
-  | `seraph.scheduler.v1#screenshot_folder_ingest` | `SCREENSHOT_FOLDER_INGEST_ENABLED` | `false` only | `true` | deprecated | #1339 |
-  | `seraph.scheduler.v1#screenshot_observation_digest` | `SCREENSHOT_OBSERVATION_DIGEST_ENABLED` | `false` only | `true` | deprecated | #1340 |
-  | `seraph.scheduler.v1#end_of_day_report` | `END_OF_DAY_REPORT_ENABLED` | `false` only | `true` | deprecated | #1341 |
+  | `seraph.delegation.v1#enabled` | none (`USE_DELEGATION` retired, #1338) | `false`, `true` | `false` | retired | #1338 |
+  | `seraph.scheduler.v1#screenshot_folder_ingest` | none (`SCREENSHOT_FOLDER_INGEST_ENABLED` retired, #1339) | `false` only | `true` | retired | #1339 |
+  | `seraph.scheduler.v1#screenshot_observation_digest` | none (`SCREENSHOT_OBSERVATION_DIGEST_ENABLED` retired, #1340) | `false` only | `true` | retired | #1340 |
+  | `seraph.scheduler.v1#end_of_day_report` | none (`END_OF_DAY_REPORT_ENABLED` retired, #1341) | `false` only | `true` | retired | #1341 |
 
   The two screenshot rows and the end-of-day report row are disable-only: they
   start observation, a screen-derived prompt or a screen-derived report, so a
-  patch may turn them off but never on, and never restores an operator's
-  `false` (ADR-036 §6). The screenshot-folder row gates both the ingest and the
+  patch may turn them off but never on (ADR-036 §6). The screenshot-folder row gates both the ingest and the
   analysis job.
 
 **Boot order.** The lifespan calls `boot_profile()` before the provider worker
@@ -1412,8 +1838,8 @@ tools and process-tool path arguments are denied it
 (`_AGENT_DENIED_RUNTIME_PATHS`). A script the agent writes and runs through the
 process runtime (`python`/`node` with a workspace script) can still write it,
 as it can `mcp-servers.json`; the worst result is a refused boot or a flipped
-scheduler row, tracked in #1216. It is not yet a declared workspace state path,
-so backup and restore do not carry it. It must be 16 KiB or smaller, and it is
+scheduler row, tracked in #1216. It is a declared canonical workspace state
+path, so backup and restore carry it. It must be 16 KiB or smaller, and it is
 parsed as closed JSON that refuses duplicate keys.
 
 **Refusal.** Any refusal raises `CompositionProfileInvalid`, so nothing boots: no
@@ -1452,11 +1878,10 @@ id from the file is `redacted`.
 **Effective values.** Each row's reader (`scheduler_enabled()`,
 `delegation_enabled()`, `screenshot_folder_ingest_enabled()`,
 `screenshot_observation_digest_enabled()`, `end_of_day_report_enabled()`)
-returns the last patch layer's value, or the live environment setting when no
-layer set it, except for a retired row, whose catalogue default applies (the
-scheduler row, #1337). With no patch file an install behaves as its
-environment says for every row that is not retired; boot refuses a retired
-flag whose value would change. The readers are:
+returns the last patch layer's value, or the row's catalogue default when no
+layer set it. Every row is retired (#1337, #1338 to #1341), so no reader reads
+an environment value; boot refuses a retired flag whose value would change. The
+readers are:
 - scheduler: the engine (`init_scheduler`), the runtime lifecycle's scheduler
   domain, the background-inference status and the programme digest gate;
 - delegation: the agent factory, the `delegate_task` tool, the native tool
@@ -1468,8 +1893,9 @@ flag whose value would change. The readers are:
 - end-of-day report: the report job and `/api/settings/screen-analysis`
   `reports.enabled`.
 
-The settings payload also names each row in `control_row`, beside the existing
-`control_env`.
+The settings payload names each row in `control_row`; `control_env` no longer
+names the retired `SCREENSHOT_FOLDER_INGEST_ENABLED` or
+`END_OF_DAY_REPORT_ENABLED`, only the settings that are still env settings.
 
 **Removal path for the env base layer (#1206).** Each row's `env_stage` is
 one of:
@@ -1478,18 +1904,24 @@ one of:
   sets the flag logs a warning naming the row and writes one
   `composition_env_flag_deprecated` audit event (also when a patch row overrides
   it: "deprecated; overridden by patch row …"). The row's stage, not where its
-  value came from, chooses the event. `USE_DELEGATION`,
-  `SCREENSHOT_FOLDER_INGEST_ENABLED`, `SCREENSHOT_OBSERVATION_DIGEST_ENABLED`
-  and `END_OF_DAY_REPORT_ENABLED` are deprecated (#1338 to #1341); each can be
-  retired no earlier than the release after the first release that ships it
-  deprecated;
+  value came from, chooses the event. A flag can be retired no earlier than
+  the release after the first release that ships it deprecated. No row is
+  deprecated now; `USE_DELEGATION`, `SCREENSHOT_FOLDER_INGEST_ENABLED`,
+  `SCREENSHOT_OBSERVATION_DIGEST_ENABLED` and `END_OF_DAY_REPORT_ENABLED` were
+  deprecated in v2026.12.2 (#1434) and are retired now;
 - `retired`: the flag is no longer read. A value still set to the default is
   ignored, as is any value a patch row covers (audited
   `composition_env_flag_ignored`). A non-default value with no patch row refuses
-  boot with `env_flag_retired`, and the logged fix names the row to add. The
-  scheduler row is retired (#1337): only the `seraph.scheduler.v1#enabled` row
-  in `<workspace>/composition.patch.json` turns the scheduler off. The
-  inventory lists the old flag as `removed` so a stale value is still handled.
+  boot with `env_flag_retired`. The logged fix gives the exact row to add (the
+  row's non-default value), the whole patch-file document for a new file, and
+  what deleting the flag alone would turn back on or off. Every row is retired:
+  the scheduler (#1337), delegation (#1338), screenshot-folder ingest (#1339),
+  the screenshot digest (#1340) and the end-of-day report (#1341). Only a row in
+  `<workspace>/composition.patch.json` changes them: for example
+  `{"id": "seraph.delegation.v1#enabled", "value": true}` turns delegation on and
+  `{"id": "seraph.scheduler.v1#end_of_day_report", "value": false}` turns the
+  report off. The inventory lists each old flag as `removed` so a stale value is
+  still handled.
 
 "Set" means the environment or the env file supplies the flag (pydantic's
 `model_fields_set`); a default never counts. The audit step runs in the
@@ -1508,7 +1940,8 @@ three scans:
 Non-flag environment reads (credentials, paths, platform and server-process
 variables, a test canary) are listed in `inventory.ENV_READS`. Reads whose name
 is computed at runtime are listed in `DYNAMIC_ENV_READS`. The string selectors
-`SCREEN_ANALYSIS_PROVIDER` and `SERAPH_VLM_MODE` are hand-kept and review-only.
+(`SCREEN_ANALYSIS_PROVIDER`, `SERAPH_HOST_MODE`, `SERAPH_MANAGEMENT_ONLY`) are
+hand-kept and review-only; the retired `SERAPH_VLM_MODE` is no longer one (ADR-040).
 Each flag is a `row`, a `security_switch`, `removed` or `not_composition`, and
 `tests/test_composition_env_flags_1206.py` fails on an unclassified or stale
 name. The security switches stay startup-validated environment settings:
@@ -1516,7 +1949,7 @@ name. The security switches stay startup-validated environment settings:
   `OPERATOR_AUTH_ALLOW_UNAUTHENTICATED_TESTS`, `OPERATOR_AUTH_COOKIE_SECURE`;
 - pinned inference (ADR-036 §3): the `OPENROUTER_*` routing booleans,
   `NEAR_TEE_CATALOG_REFRESH_ENABLED`, `LLM_LOG_ENABLED`,
-  `SCREEN_ANALYSIS_PROVIDER`, `SERAPH_VLM_MODE`;
+  `SCREEN_ANALYSIS_PROVIDER`;
 - consent and privacy: `SCREEN_DERIVED_LLM_ALLOW_REMOTE`,
   `SCREEN_DERIVED_LLM_REQUIRE_PROFILE_PROOF`, `END_OF_DAY_REPORT_LLM_ENABLED`,
   `LLM_LOG_CONTENT`, the observer's direct reads `SERAPH_SCREEN_ANALYSIS_PROVIDER`
@@ -1548,10 +1981,12 @@ composition dump` passes only `COMPOSITION_PROFILE` and `DEPLOYMENT_ENVIRONMENT`
 into its keyless run.
 
 **Not yet built:**
-- Only `seraph-cockpit` and `seraph-edge` select code: the Cordis child leaves
-  their plugins out when the profile drops them (#1210). Every other bundle is
-  always the one reviewed `runtime/cordis/profile.json`.
-- No env base layer is retired yet; each flag's removal is #1337 to #1341.
+- Bundles select code only through the profile's bundle list and the opt-in row:
+  `headless` leaves the `seraph-cockpit` and `seraph-edge` plugins out
+  (#1210/#1211) and the operator patch row selects `seraph-coach.v1` (#1471);
+  trust and core bundles are always the one reviewed `runtime/cordis/profile.json`.
+- Only the scheduler row's env base layer is retired (#1337); the other four
+  flags' removal is #1338 to #1341.
 - The offline dump cannot show a retired-flag refusal, because it never reads
   the environment.
 
@@ -1574,7 +2009,8 @@ recognises, not every line of runtime code.
   `asyncio.TaskGroup` forms, and `track_task` (a repository's `create_task`
   method is not one);
 - `thread`: `threading.Thread`/`Timer`, `concurrent.futures.ThreadPoolExecutor`,
-  `asyncio.to_thread` and any `.run_in_executor(...)`;
+  `asyncio.to_thread`, the tracked `run_in_tracked_thread`/`start_tracked_thread`
+  and any `.run_in_executor(...)`;
 - `subprocess`: exactly `subprocess.Popen`/`run`/`call`/`check_call`/
   `check_output`/`getoutput`/`getstatusoutput`,
   `asyncio.create_subprocess_exec`/`create_subprocess_shell`, `os.system`/
@@ -1586,7 +2022,22 @@ recognises, not every line of runtime code.
   `.add_signal_handler(...)`;
 - `lifespan_step`: a step call in the `src.app` lifespan functions, keyed
   `<function>[step=<callee>]`, plus `@app.on_event` handlers and
-  `add_event_handler` calls.
+  `add_event_handler` calls;
+- `composition` (#1026): a `compose_application(...)` or `TestClient(...)` call,
+  or an assignment to `.lifespan_context`. Only the two serving entries and the
+  eval harness's test helper have one.
+
+**One composition per process (#1026).** `compose_application` refuses with
+`composition_already_running` while a provider worker is attached, before it
+touches anything. The eval harness's entry points (`run_benchmark_suites`,
+`run_runtime_evals`) refuse with `benchmark_proof_offline_only` while a
+composition is live, so no operator benchmark route runs harness scenarios in
+the serving backend: `/api/operator/benchmark-proof` returns the cockpit's shape
+from the static suite catalogue with that posture and the offline command, and
+the other benchmark routes answer a typed 409. The scan also refuses an import
+of a `test_helper` row's symbol from other `backend/src` code, and an import of
+the harness except through `run_benchmark_suites`, whose first statement must
+be the refusal.
 
 Names resolve through each module's imports, so `import subprocess as sp`,
 `from subprocess import run` and `from concurrent import futures` reach the same
@@ -1610,20 +2061,27 @@ them against the catalogues:
 - a gap's seam must not already be a domain;
 - a gap's owner must be a tracked issue listed in `GAP_OWNERS`.
 
-The gaps, by planned owner:
+There are no gaps left (`GAPS` is empty since #1211): every finding is an owner
+or an exclusion. How the former gaps were closed:
 - since #1208 every router and WebSocket endpoint, the request-scoped threads
   and tasks of the API handlers, the REST and WebSocket chat turn workers, the
   composition owner-transition API, the native folder dialog and the
   operator-report routes that spawn the strategy-claim scan are `OWNERS` rows
   of `seraph.settings.v1`, `seraph.http.v1` and `seraph.websocket.v1`;
-  `create_app` itself, the home projection and the lifespan's profile load stay
-  gaps owned by #1211, because the lifespan still starts them;
+  since #1211 `create_app` (a pure factory) and the home projection are rows
+  of `seraph.http.v1`, and the composition's loading of the saved observer,
+  tool and approval modes, which happens in every profile, is a row of
+  `seraph.state.v1`;
 - since #1209 the observer, capture-upload, screenshot and selected-context
   adapters, the screen retention job, the lifespan's observer mode loading and
   the daemon-pairing consent read are `OWNERS` rows of `seraph.observer.v1`
   (`seraph-edge`), and Telegram of `seraph.channels.v1` (`seraph-channels`),
   both `required: false`;
-- the Python-spawns-Node `CordisHost` and its lifespan steps (#1211);
+- since #1211 the managed supervisor starts the Cordis plugin tree; `CordisHost`
+  starts no tree and only opens sessions on the supervisor's channel, so it and
+  its composition steps are `bootstrap` exclusions. `tree_channel.SpawnedTree`, which
+  runs `bootstrap.js` as its own program for `cordis probe` and the tests, is a
+  `test_helper` exclusion;
 - no `seraph-capabilities` seam remains a gap. Since
   #1327 the browser rows are `OWNERS` of the `seraph.browser.v1` capability
   seam, since #1330 the documents rows of `seraph.documents.v1` (below), since
@@ -1649,9 +2107,11 @@ them, and the test checks that.
 A new capability (for example a #1308 child) adds its rows here. Its domain row
 must exist before it can be an owner; until then it is a gap.
 
-**Not yet built:** the inventory records ownership only. Removing the
-self-starting lifespan paths is #1211. The worker entry (#1207, below) has its
-rows under `seraph.state.v1`.
+**Not yet built:** the inventory records ownership only. Since #1211
+`create_app()` starts nothing (see
+[Pure application factory](#pure-application-factory-1211)), and the Cordis
+plugin tree runs in the supervisor ([Managed entry](#managed-entry-1210)). The worker entry
+(#1207, below) has its rows under `seraph.state.v1`.
 
 ### Passive provider-worker entry (#1207)
 
@@ -1769,16 +2229,34 @@ the new rows, so the step is forward-only.
 | Domain | Bundle | Owner rule | Routes |
 | --- | --- | --- | --- |
 | `seraph.python-host.v1` | `seraph-trust` | pinned (`trust.TRUST_SERVICES`), never in the manifest | none: the provider-worker host |
-| `seraph.settings.v1` | `seraph-cockpit` | operator-only cutover; never closed by its owner row | `/api/settings/*`, `/api/user/*`, `/api/vault/*` |
-| `seraph.http.v1` | `seraph-cockpit` | operator-only cutover, after settings | every other `create_app` route |
-| `seraph.websocket.v1` | `seraph-cockpit` | operator-only cutover, after HTTP | `/ws/chat`, `/ws/work-board/events` |
+| `seraph.settings.v1` | `seraph-cockpit` | proof-gated boot cutover; never closed by its owner row | `/api/settings/*`, `/api/user/*`, `/api/vault/*` |
+| `seraph.http.v1` | `seraph-cockpit` | proof-gated boot cutover, after settings | every other `create_app` route |
+| `seraph.websocket.v1` | `seraph-cockpit` | proof-gated boot cutover, after HTTP | `/ws/chat`, `/ws/work-board/events` |
 
-**Operator-only cutover.** The interfaces are in the #1019 manifest so the
-composition API can move them, but `run_boot_cutover` skips them
-(`cutover.OPERATOR_ONLY_DOMAINS`): a boot never cuts them over, completes or
-refreshes them. An automatic cutover would let a later boot with a crashed or
-stale Cordis child close the cockpit. The #1210 management-only start
-covers a runtime that is missing at start, not a child lost later, so the rule stays.
+**Proof-gated cutover (#1211).** Boot cuts an interface over only when this boot's
+running plugin tree proves its plugin (`cutover.PROOF_GATED_DOMAINS`, like the
+#1025 scheduler and dispatch domains); without that proof, or with a profile that
+does not compose the plugin (`headless`), the domain stays on the legacy owner. The
+interfaces used to be operator-only, because a crashed Cordis child could close the
+cockpit while the worker kept running (review B1 on #1351). The tree now runs in the
+supervisor, and a worker whose Cordis session is lost or fenced, or whose channel to
+the tree had to close, stops with exit 77, so the whole tree restarts.
+A boot that ends blocked is different: its session ended in order (a required plugin
+did not start, or a provider report or activation failed), or it never opened one (the
+Node or package check failed), so the worker keeps serving rather than restarting in a
+loop. A required plugin that does not start answers the hello with `blocked`; Cordis
+reports `required_plugin_start_failed`. A tree that ends before it ever answered a hello
+(a plugin that fails to load, or a tree the supervisor could not start) did not start
+either: Cordis reports `plugin_tree_not_started`. Management,
+settings and the repair routes stay up. An interface already cut over to Cordis
+answers `cordis_boot_proof_missing` until a start proves the tree again, or until the
+operator rolls it back with `POST /api/runtime/composition/domains/{domain}/owner`
+(`target: legacy`; WebSocket, then HTTP, then settings).
+A caller that goes away during a Cordis call (a closed WebSocket, a cancelled turn)
+does not end the session either: the call's native callbacks are still served, so its
+effects are recorded with their real outcome, and its reply is read and dropped. Only a
+session lost before that reply leaves the outcome unknown.
+The capability seams and the observer and channel adapters follow the same rule.
 
 **Provider column (D2).** `runtime_composition_states.provider` (`python` or
 `node`) records where a domain's implementation runs. `init_db` adds it to an
@@ -1888,16 +2366,50 @@ new connection again and shows the banner again. Any other close keeps its
 bounded backoff reconnect. Even a *successful* WebSocket-domain owner
 transition disconnects the open sockets (they were admitted under the old
 owner): the cockpit shows the block and the operator reconnects with Reconnect
-or Dismiss. Settings, Diagnostics, Cordis runtime host offers "Roll
+or Dismiss. Until the [legacy owner retirement](#legacy-owner-retirement-1211),
+Settings → Diagnostics → Runtime host offers "Roll
 interfaces back to legacy" for Cordis-owned interfaces, in WebSocket, HTTP,
-settings order; in Settings, Diagnostics it reads the owner rows from
+settings order; in Settings → Diagnostics → Runtime host it reads the owner rows from
 `/api/runtime/status` once on mount, so the button needs no manual refresh.
 
-**Not yet built:** automatic interface cutover; the worker still runs
-`create_app` and its lifespan, which starts the home projection and
-loads profile settings whatever the profile (#1211); and a lost Cordis child closes
-an idle open WebSocket only at its next client message (no timer, no child-exit
-signal yet).
+Since #1211 the Home read model starts only when the booted profile selects
+`seraph-cockpit`, so `headless` never starts it. The saved observer, tool and
+approval modes load in every profile, because they limit what any profile may do;
+skipping them would switch to stricter modes the operator never chose.
+
+A lost plugin tree, or a lost or fenced Cordis session, stops the worker (exit 77 or
+76), so every open WebSocket closes with the process and the restart reopens them.
+
+### Pure application factory (#1211)
+
+`src.app:create_app()` only builds the application: routes, middleware and the
+gates in front of them. Importing or calling it starts nothing: no workspace
+lease, database, scheduler, service, Cordis child or background task.
+
+The services start only in `src.runtime_plugins.application.compose_application`,
+which two entry points enter:
+
+- the managed worker (`managed_serving.serve_application`, under the #1210
+  supervisor), for a full or management-only boot;
+- the management-only server, `python -B -m src.runtime_plugins.management_serving
+  --launcher local|host --host 127.0.0.1 --port PORT`, which `manage.sh` and
+  `managed_entry.py --otherwise` start when the Cordis runtime is missing. It
+  refuses to start (exit 64) unless the launcher set `SERAPH_MANAGEMENT_ONLY`,
+  binds its listener before the application loads (exit 72 when the port is
+  busy), and on SIGTERM or SIGINT stops serving and then shuts the composition
+  down, releasing the lease last. A second SIGINT stops without waiting for
+  open connections.
+
+An application that was never composed, for example one a hand-run
+`uvicorn src.app:create_app --factory` serves, answers every HTTP request with
+`503` and `{"code": "application_not_composed", "automatic_retry": false,
+"recovery_action": "start_with_manage_sh"}`, closes every WebSocket with 1013
+and reason `application_not_composed`, and logs at startup how to start Seraph
+(`./manage.sh -e dev local up`, `./manage.sh -e prod host up` or Compose).
+
+The document service, which a router lifespan used to start, now starts inside
+the composition (`api.documents.document_service_lifecycle`). The legacy
+`backend/main.py` entry is removed.
 
 ### Managed entry (#1210)
 
@@ -1908,8 +2420,36 @@ files start the backend the same way (#1026 §7 phase 2):
 launcher step (backend/managed_entry.py)  checks Node and the package, then becomes
   Node supervisor (runtime/cordis/dist/src/managed.js)   the PID in the PID file
     Python worker (src.runtime_plugins.worker)   the application, the owner lease, the port
-      Cordis child, agent-command sandboxes
+      agent-command sandboxes
+    Cordis plugin tree (runtime/cordis/dist/src/tree_process.js)   in a process group of its own
 ```
+
+**Plugin tree (#1211).** The supervisor starts the Cordis plugin tree as its only other
+child and hands it the other ends of two descriptors it gave the worker (socket pairs),
+one per direction: descriptors 4 and 5 of the worker, 3 and 4 of the tree. The tree's stdin
+is `/dev/null` and its stdout is the supervisor's stderr, so nothing a plugin prints (by
+`console`, `process.stdout` or a raw write to descriptor 1) reaches the channel. A fenced
+tree exits at once, so the worker sees its channel end without waiting for any cleanup. The
+supervisor keeps no copy, so either side's exit is the other's end of input. The tree is
+launched closed: the supervisor's own Node, one fixed program, no shell, the environment
+`LANG` and `TZ`, `/` as its directory, and only stdio and the channel. It runs under Node's
+permission model (`--permission`; `--experimental-permission` before Node 22.13): it may
+read only its own package (and, on Linux, `/proc/self/fdinfo`) and may start no process or thread, load no addon and write no file. So no
+plugin can hand the channel on, although Node cannot mark descriptors 3 and 4
+close-on-exec. On Linux the tree closes any other descriptor it inherited (such as the start
+lock of `host run`) before a plugin loads; Node cannot read descriptor flags on macOS, so
+there a descriptor the supervisor inherited stays open in the tree too. The tree ignores
+SIGTERM, SIGINT and SIGHUP: a stop that signals every process (`local down`) still stops the worker in order, and the tree ends with its channel
+or the supervisor's SIGKILL. It inherits the supervisor's confinement (seccomp, AppArmor,
+Seatbelt), as every child does. The frames, digests, nonces and fencing are the ones the old Cordis
+child used; only the transport changed. The worker starts no tree; its only Node process
+is the `node --version` check that the reviewed composition records. A boot is
+one session on that channel: it starts with `bootstrap.hello` and ends with
+`runtime.shutdown`, so the #1344 maintenance restart is a new hello on the same
+channel. The hello names its composition by digest, and the tree composes the
+booted profile's scope that has that digest; it reads no setting. The tree's
+process holds the in-memory call data while a call runs, as the old child did (same
+user, same platform protections).
 
 **Environment.** The supervisor's environment is `LANG` and `TZ`, and it refuses to
 start with any other name. The launcher step writes the backend's environment and
@@ -1937,22 +2477,45 @@ whole process tree and that group.
 
 | What happens | Result |
 | --- | --- |
-| The worker exits or is killed | the rest of its process group is killed; the supervisor exits with the worker's code, or 128 + signal. It never starts a second worker; systemd or you start again |
+| The worker exits or is killed | the rest of its process group and the plugin tree's group are killed; the supervisor exits with the worker's code, or 128 + signal. It never starts a second worker; systemd or you start again |
 | The worker exits 0 without being asked | exit 71, so `Restart=on-failure` applies |
-| The supervisor is killed | the worker notices, shuts down in order and releases the lease last. A start before that is refused (73) |
+| The supervisor is killed outright | the worker notices, shuts down in order and releases the lease last; the plugin tree then sees its channel end and exits (a plugin blocking it is left to Compose or systemd, which kill the whole container or cgroup). A start before that is refused (73) |
+| The plugin tree does not start (it ends before it ever answered a hello) | nothing restarts: the worker keeps serving with Cordis blocked (`plugin_tree_not_started`), as for a required plugin that does not start |
+| The plugin tree fences its channel (a protocol error or a failed cleanup) | the tree exits at once. The worker sees its channel end, shuts down in order and exits 77; the supervisor exits 76 (`plugin_tree_lost`) |
+| The plugin tree crashes after it served (a plugin throws outside any call, or the tree is killed) | the worker sees its channel end, shuts down in order and exits 77; the supervisor exits 76 (`plugin_tree_crashed`). A tree that exits cleanly ends only its channel: 76 (`plugin_tree_lost`) |
+| The worker loses or fences its Cordis session (the channel ends, a frame is wrong, a call runs past its deadline), or has to close the channel because a session's shutdown could not be confirmed, admitted or not | the worker shuts down in order and exits 77 (`plugin_tree_lost`), and the supervisor exits 76; `Restart=on-failure` starts the whole tree again. A worker never keeps serving with its session lost; a boot that ends blocked is not a lost session (see Proof-gated cutover) |
 | A second start on the same workspace | exit 73, the first one keeps running |
 | The port is busy | exit 72 |
 | The launch record is unusable | exit 67 |
 | The supervisor is PID 1 | exit 64: containers need an init, which both Compose files set (`init: true`) |
 
-**Composition.** The Cordis child composes only the bundles of the booted profile.
-`headless` drops `seraph-cockpit` and `seraph-edge`, so the child has no settings,
+**Composition.** The plugin tree composes only the bundles of the booted profile.
+`headless` drops `seraph-cockpit` and `seraph-edge`, so the tree has no settings,
 HTTP, WebSocket or observer plugin. `local` and `prod` drop nothing. Moving a domain
 to Cordis is refused with `composition_bundle_not_selected` while the profile drops
-it; moving it back to legacy still works.
+it; moving it back to legacy still works until the
+[legacy owner retirement](#legacy-owner-retirement-1211).
 
-**Limits.** The Cordis child is still started by the worker, and the application's
-lifespan still starts its services; #1211 changes both. Evidence is for Linux native
+The plugin tree runs in its own process (`tree_process.ts`), in a process group of its
+own. A plugin that blocks (a busy loop, or a native call that never returns) holds up only
+the tree: its calls pass their deadlines, the worker's session fences and the worker stops
+(exit 77). Whenever the worker exits, for any reason, the supervisor kills the tree's
+group, reaps it and exits with the worker's code. On SIGTERM or SIGINT the supervisor
+stops the worker in order first, so the same holds. The supervisor never stops the
+worker because the tree ended: the worker reads its channel at all times, between sessions
+too, so it notices at once and judges for itself. A tree that had served
+and crashes or is killed is `plugin_tree_crashed` (exit 76), one that fenced its channel or
+ended it cleanly is `plugin_tree_lost` (76); either way the worker sees its session end and
+stops in order (77). A tree that ended without ever answering a hello did not start: the
+worker keeps serving with Cordis blocked (`plugin_tree_not_started`), and the tree's own
+error is on the supervisor's stderr. A tree that is alive but did not answer its first hello
+in time is a lost session (77). Any boot that ends blocked logs
+`Cordis blocked at boot: <reason>`. Only a
+supervisor killed outright (SIGKILL) cannot clean up; the worker then sees parent loss,
+and the tree sees the end of its channel and exits, unless a plugin is blocking it.
+Compose and systemd kill the whole container or cgroup in that case.
+
+**Limits.** Evidence is for Linux native
 hosts, plus one manual start, stop and restart of both Compose backends on Docker
 Desktop. There the production workspace was a Docker volume with an identity derived
 inside Docker's VM: a Mac folder cannot pass the production mount check. Compose gives a
@@ -2001,6 +2564,83 @@ This mode runs without the managed entry: the launcher starts the server directl
 because there is no Node to supervise it. It holds the workspace owner lease like a full start. A Cordis child lost
 after a full start keeps its per-domain blocks; it does not become management-only.
 
+### Legacy owner retirement (#1211)
+
+The last #1211 slice (#1026 §7 phase 3) ends the legacy owner as a target.
+
+**Every domain is transferable or pinned (decision R1).** The nine domains that had
+no manifest entry are settled. `seraph.inference.v1` is pinned to its Python owner
+like the other trust services (`trust.TRUST_SERVICES`); its row never left the
+legacy owner, so pinning changes no epoch. goals, memory, artifacts, capabilities,
+research, source-extraction, conversation and connections join the cutover manifest
+(`cutover.R1_DOMAINS`), proof-gated like the interfaces: boot moves each only when the
+running plugin tree proves its plugin, and otherwise it keeps its legacy owner, the
+same Python mechanism, ready. When boot moves goals, memory or artifacts, it asks the
+facades again (`ProviderWorker.activate_facades`) so their providers serve under the
+new owner in that boot.
+
+**The retirement (decisions R2, R3).** It runs once per workspace, in two steps around
+the boot cutover. Before the cutover, `cutover.prepare_legacy_retirement`:
+
+1. Runs only in a process that holds the workspace owner lease (the managed entry,
+   production). Elsewhere it reports `deferred` (`composition_owner_lease_missing`).
+2. Refuses if an operator rolled any manifest domain back to legacy
+   (`refused`, `legacy_retirement_domains_rolled_back`); Seraph still starts.
+   That install keeps its legacy path; Settings names the domains to cut over again,
+   and the next start tries again.
+3. Waits, with no backup, if a manifest domain the booted profile composes is still
+   legacy and no plugin tree is running to prove it (`waiting`,
+   `legacy_retirement_domains_not_cut_over`).
+4. Otherwise takes a workspace backup through the state provider's in-process
+   maintenance backup (the same `backup_workspace` archive the host CLI restores,
+   published only once a restore accepts it), before this start moves any owner. A
+   workspace with no stored secret gets its vault key first, as a production start
+   creates it, because the backup refuses a root without one. If
+   the backup fails or leaves no archive it reports `backup_failed` and changes
+   nothing. When the backup refuses an entry the workspace does not declare (an
+   agent's file tools may write one), the reason is
+   `state_maintenance_backup_unknown_workspace_path` and the status's
+   `unknown_path` names the workspace-relative entry; Settings says to move it out
+   of the workspace or remove it. The refusal stays; the next start tries again. If the archive was written but the state provider did not reopen after
+   it, the reason is `state_maintenance_resume_failed`: every session fails until a
+   restart, as for any failed maintenance resume.
+
+After the cutover, `cutover.run_legacy_retirement` retires only if the cutover step
+ran without raising and, checked again in one composition writer, no manifest domain
+is rolled back and every one the booted profile composes is Cordis-owned (a blocked
+Cordis row counts). Then it raises the SQLite `user_version` from 900 to 901
+(`LEGACY_RETIRED_SCHEMA`) and records one `runtime_composition_legacy_retired` audit
+event with the backup path, its manifest digest and every owner row. If it does not
+retire, it removes the unused archive of this start, so a waiting install does not
+collect one per start, and reports `waiting` or `refused`. The backup's own
+`runtime_state_maintenance` audit event still records that archive's digest; the
+backend log names its removal.
+
+v2026.12.2 and older refuse a workspace above 900 at start: their `manage.sh` guard
+stops first ("Operator schema startup blocked: workspace requires the
+principal-compatible runtime; ..."), and their backend itself refuses it ("workspace
+requires a newer compatible runtime; restore backup for downgrade"). Going back to
+them needs the pre-retirement backup. Restoring it gives a workspace at 900, which
+the new release retires again at its next start.
+
+**After it.** `POST /api/runtime/composition/domains/{domain}/owner` refuses
+`target: "legacy"` with 409 `composition_legacy_retired` (recovery
+`restore_pre_retirement_backup`), before any lifecycle drain starts;
+`transition_domain` refuses it too, also inside its writer. Settings hides "Roll
+chat back to legacy" and "Roll interfaces back to legacy" and shows the backup path.
+Recovery texts that offer a rollback to legacy say it exists only until the
+retirement. Rollback is a re-cut over to Cordis at a higher epoch, or the previous
+release with the pre-retirement backup. A chat, guardian or WorkBoard draft owner row
+that is still legacy after the retirement runs no in-process loop: it is a typed
+block, `legacy_owner_retired`, whose fix is a restart (so boot moves it) or that
+backup. Pinned rows keep `owner_kind = legacy` and their digest (D2).
+
+`/api/runtime/status` and `GET /api/runtime/composition/domains` report
+`legacy_retirement {state, reason, domains, backup_path}`; `state` is `pending`,
+`deferred`, `refused`, `waiting`, `backup_failed` or `retired`. A retired workspace
+reports `retired` from the database in any boot, management-only or lease-less
+included. The `manage.sh` schema guard and `scripts/reset-node-pairing.py` accept 901.
+
 ### Browser capability seam (#1327)
 
 ADR-036 §5 makes each `seraph-capabilities` seam a slice of its own. The browser
@@ -2029,7 +2669,7 @@ The Cordis plugin `runtime/cordis/src/plugins/browser` is a readiness-only facad
 `profile.json`, so the rest of the reviewed composition starts without it.
 
 **Cutover.** The domain is in the #1019 manifest with no prerequisite and in
-`cutover.OPERATOR_ONLY_DOMAINS`: boot never moves it. An operator transition
+`cutover.PROOF_GATED_DOMAINS`, #1211: boot moves it only on its own proof. An operator transition
 through `/api/runtime/composition/domains/seraph.browser.v1/owner` refreshes the
 seam at once (`capability_seams.refresh_seam`).
 
@@ -2136,8 +2776,8 @@ other steps it is forward-only.
 listed with `required: false` in `profile.json`: a child without them still
 composes and is ready, and no core plugin depends on them. Both domains are in
 the cutover manifest after the interfaces, with no prerequisites, and are
-operator-only (`cutover.OPERATOR_ONLY_DOMAINS`): the boot cutover never moves
-them, so a later boot with a lost Cordis child can never take a core surface
+proof-gated (`cutover.PROOF_GATED_DOMAINS`, #1211): the boot cutover moves
+them only on its own proof, and a lost plugin tree ends the worker too, so it can never take a core surface
 down with them (the #1351 review lesson).
 
 **Domain activation.** `runtime_plugins.adapters.AdapterGate`, attached by the
@@ -2180,7 +2820,7 @@ written:
 | Adapter | Consent source | Inactive reasons |
 | --- | --- | --- |
 | `daemon_ingest` | the paired-edge pairing of the native daemon (extension state) | `adapter_consent_missing`, `_revoked`, `_expired` |
-| `screenshot_folder` | the effective `seraph.scheduler.v1#screenshot_folder_ingest` row (`SCREENSHOT_FOLDER_INGEST_ENABLED`, disable-only); **on by default**, so its "consent" is a default-on toggle the operator can turn off | `adapter_consent_disabled` |
+| `screenshot_folder` | the effective `seraph.scheduler.v1#screenshot_folder_ingest` row (disable-only; `SCREENSHOT_FOLDER_INGEST_ENABLED` is retired, #1339); **on by default**, so its "consent" is a default-on toggle the operator can turn off | `adapter_consent_disabled` |
 | `telegram` | the Telegram pairing and its `telegram_transit` consent, as the transport reports them | `adapter_consent_missing`, `_revoked`, `_expired` |
 
 Every source is durable, so a revocation keeps the adapter inactive across a
@@ -2194,7 +2834,7 @@ and delivery; for those two the gate decides the domain and reports consent.
 **Status.** `/api/runtime/status` reports `adapter_runtime`: `managed`,
 `degraded`, each domain (`required: false`, state, owner, epoch, provider,
 reason, fix) and each adapter. Boot writes one `runtime_adapters_activated`
-audit event. Settings, Diagnostics, Cordis runtime host lists the adapters that
+audit event. Settings → Diagnostics → Runtime host lists the adapters that
 are not running with their fix; an optional adapter never raises the
 cockpit-wide interface banner.
 
@@ -2370,8 +3010,8 @@ lifespan's start, attached right after the browser seam under the booted
 profile's bundles, refreshed on an operator transition of the domain, and
 detached (`runtime_stopped`) at shutdown. A refresh publishes its block before
 it awaits anything, so a refresh that raises (cancellation included) leaves the
-seam closed (`capability_not_activated`). The boot cutover never moves it
-(`cutover.OPERATOR_ONLY_DOMAINS`).
+seam closed (`capability_not_activated`). The boot cutover moves it only on
+its own proof (`cutover.PROOF_GATED_DOMAINS`, #1211).
 
 **Optional.** Nothing else depends on the domain or its plugin. The Cordis
 plugin (`runtime/cordis/src/plugins/documents`) is readiness-only (no method,
@@ -2389,7 +3029,7 @@ The third `seraph-capabilities` seam, built on the generic part above
 (the optional order is browser, observer, channels, documents, sandbox); the
 readiness-only Cordis plugin
 `runtime/cordis/src/plugins/sandbox`, `"required": false` in `profile.json`; an
-operator-only manifest entry with no prerequisite. It owns no route.
+proof-gated manifest entry with no prerequisite (#1211). It owns no route.
 
 **Provider.** `ProcessRuntimeManager` (`run_command` through `run_owned_argv`,
 `start_process`, both launched by `process_limit_bootstrap` into the OS
@@ -2578,8 +3218,9 @@ workspace owner lease is released.
 On a host without the sandbox these tools return
 `process_isolation_unavailable:<reason>` before any approval is created, and
 there is no unprotected mode. The reasons include `platform_unsupported`
-(macOS and Windows; decided without probing), `container_unsupported` (any
-container, see the Docker note below), `bwrap_missing`, `bwrap_unsupported`
+(Windows; decided without probing), `container_apparmor_profile_missing`
+and `container_sandbox_denied:<host reason>` (a container without the shipped profiles, see
+the Docker note below), `bwrap_missing`, `bwrap_unsupported`
 (bubblewrap older than the flags it needs), `userns_denied` (for example
 Ubuntu's AppArmor user-namespace restriction; the remedy names the
 `bwrap-userns-restrict` profile), `openat2_unavailable`, `probe_failed`,
@@ -2587,7 +3228,7 @@ Ubuntu's AppArmor user-namespace restriction; the remedy names the
 Python build lacks functions the sandbox needs, as some uv-managed Linux
 builds do; rebuild `backend/.venv` with a system or python.org Python 3.12).
 The backend logs the macOS,
-Windows and container cases once at startup. A launch is also blocked with
+Windows and `container_apparmor_profile_missing` cases once at startup. A launch is also blocked with
 `workspace_view_unsafe:<reason>` when:
 - a top-level symlink points outside the workspace;
 - a DENIED file has another hard link;
@@ -2599,18 +3240,154 @@ new approval (`process_isolation_posture_changed`).
 (`status` is `ready` or the typed code, with its remedy) and never refuses;
 the [native production](#native-host-production-1138) preflight and `host status` read it.
 
-**Agent commands and Docker.** Agent command tools need the native host
-install (`./manage.sh -e dev local up`, or `./manage.sh -e prod host up` in
-production). In the Docker Compose deployments
-the backend and every other capability run normally, and these two tools
-return `process_isolation_unavailable:container_unsupported` with that
-remedy. Running the sandbox inside the container needs custom seccomp and
-AppArmor profiles, an unmasked `/proc` and a non-root image; that work is
-tracked in [#1135](https://github.com/seraph-quest/seraph/issues/1135).
-A macOS adapter is tracked in
-[#1129](https://github.com/seraph-quest/seraph/issues/1129); inside a
-container, internet for agent commands will also need `/dev/net/tun`
-([#1135](https://github.com/seraph-quest/seraph/issues/1135)).
+**Agent commands and Docker (#1135).** The Docker Compose backend runs agent
+commands in the same bubblewrap sandbox as the native host (ADR-038,
+Deployment posture). Its service runs as uid/gid 10001 with no capabilities,
+`no-new-privileges`, `systempaths=unconfined` and the seccomp profile
+`deploy/seccomp/seraph-backend.json` (Docker's default plus the namespace,
+mount and agent-network `setns` calls bubblewrap needs). On a Docker host with
+AppArmor, install the profile once (into `/etc/apparmor.d`, so it is loaded again at boot):
+
+```bash
+sudo deploy/apparmor/load.sh
+```
+
+It checks that the profile compiles before installing it, and drops the
+`userns` rule on AppArmor 3. Run it again after updating Seraph or upgrading
+the distribution's AppArmor. `manage.sh` then adds `docker-compose.<env>.apparmor.yaml`; while the profile
+is not loaded it prints a warning, the backend still starts, and the two
+tools return `process_isolation_unavailable:container_apparmor_profile_missing`.
+Started without the shipped options (plain `docker run`), they return
+`process_isolation_unavailable:container_sandbox_denied:<host reason>` (for
+example `userns_denied`). Hosts without
+AppArmor (Docker Desktop's VM) need no profile. Agent commands in the
+container have no internet: the image has no pasta
+(`agent_egress_unavailable:pasta_missing`). The Docker backend on a Mac
+runs Linux in Docker Desktop's VM, so it uses this bubblewrap sandbox; the
+native macOS install uses the Seatbelt sandbox instead (`run_command` only,
+[#1129](https://github.com/seraph-quest/seraph/issues/1129)).
+
+**Upgrading a Docker install to the non-root image.** Before every backend
+start, Compose runs the one-shot `backend-<env>-ownership` service (root with
+only `CAP_CHOWN` and `CAP_DAC_READ_SEARCH`, no network). It gives every entry
+of the data and log mounts, and in production `/app/workspace-lifecycle`, to
+10001:10001, so files written by the earlier root image stay writable. It
+never follows a symlink or enters another filesystem, and it changes no mode,
+content or inode, so the production bind identity is unchanged. If it fails,
+the backend does not start; the production preflight also refuses with
+`container_ownership_mismatch` when an entry is still foreign-owned. On the
+host those directories now belong to uid 10001, as they belonged to root
+before, so host-side maintenance commands still need the same privileges.
+Docker Desktop's file sharing (macOS) records an owner only for entries
+changed through it. A file the backend creates in a bind mount shows as
+uid 10001 to the backend's later containers but as root to the root-run
+ownership step, which therefore re-owns it at every start (harmless).
+Named volumes and Linux bind mounts keep the owner. On Linux, a backend
+started without Compose's ownership step (`docker restart` right after the
+upgrade from the root image) meets the preflight's
+`container_ownership_mismatch`; `./manage.sh -e <env> up` fixes it.
+
+**macOS: the Seatbelt sandbox (#1129).** On macOS `run_command` runs under
+`sandbox-exec` with a profile built for each launch
+(`backend/src/execution/process_seatbelt.py`). The launch is
+`process_limit_bootstrap` → a small supervisor
+(`seatbelt_supervisor.py`) → `sandbox-exec` → guard → command. The posture
+contract is the same as on Linux: the host is probed at the first command
+inside a real Seatbelt launch, any failure returns
+`process_isolation_unavailable:<reason>` before any approval (there is no
+unsandboxed fallback), and the approval binds the posture digest. The
+macOS reasons are `sandbox_exec_missing` and `seatbelt_api_unavailable`,
+plus the shared `probe_failed`, `probe_mismatch` and `runtime_root_unsafe`.
+
+`start_process` is refused on macOS with
+`process_isolation_unavailable:macos_listeners_not_supported`, before any
+approval. Seatbelt cannot keep a listening port on this computer only (a
+rule for `localhost:<port>` also admits a bind on `0.0.0.0:<port>`, which
+the local network can reach), so macOS commands cannot run servers yet. A
+backend-owned forwarder from 127.0.0.1 to a Unix socket in the worker
+folder is the planned follow-up.
+
+- **Workspace view.** The same DENIED, READ_ONLY and read-only-level rules
+  as on Linux, with the same errors: DENIED paths fail with `EACCES`,
+  READ_ONLY paths and the levels with `EROFS`. Seatbelt checks the real file,
+  so case variants (`.VAULT-KEY`), symlinks, `/.vol/<dev>/<ino>` paths and
+  new hard links reach the same rule (a DENIED file read through any of them
+  fails with `EACCES`). A DENIED file with another hard link blocks the
+  launch, as on Linux.
+- **Host files cannot be read.** Outside the workspace a command sees
+  read-only system folders (`/usr` without `/usr/local`, `/System`, `/bin`,
+  `/sbin`, `/etc`), the command runtime and its own worker folder. A runtime installed under your home folder is
+  never granted as a whole folder: only the tool's own files, its libraries
+  and the paths the runtime rules name. Everything else fails as if it did
+  not exist (`ENOENT`) when read, listed, opened or `stat`ed. It can still
+  test whether any host path it guesses exists, at any depth (`access`
+  with `F_OK` and `statvfs` answer for hidden paths, and the folders above
+  allowed paths answer `stat`), but it cannot read or list it. Naming a
+  file by its inode or asking the system for a file's full path
+  (`fsgetpath`, `openbyid_np`, `getattrlist`) is refused, and so is the
+  hardware UUID (`gethostuuid`). There is no `/tmp`:
+  `$TMPDIR` is the worker folder.
+- **Workspace and runtime names created during a run.** Seatbelt checks
+  paths live, so every protected name has its rule from the launch, present
+  or not: a DENIED or READ_ONLY name the runtime creates while a command
+  runs is denied or read-only at once. A level's entries also keep their
+  file flags (`chflags` is refused).
+- **Processes and hardware.** Listing processes, reading another
+  process's information, arguments or environment, and `ps` are refused.
+  A command can still learn whether a process ID exists and read its
+  session and group IDs and priority (`getsid`, `getpgid`, `getpriority`),
+  but nothing else about it. Only an allow-list of `sysctl` names (OS
+  version, CPU and memory facts) can be read, and the IORegistry (serial
+  number, hardware UUID) cannot; device class names are visible. It can signal only processes
+  of its own sandbox and cannot start a nested sandbox.
+- **Network: none.** Every IP bind, listen and connect fails with `EPERM`,
+  loopback included, so commands cannot reach Seraph's API, other services
+  on this computer or the internet, and cannot listen. The only sockets are
+  Unix sockets inside the workspace or the command's worker folder.
+- **Teardown.** Every launch has a token file that only its sandbox can see.
+  Seraph finds the launch's processes by asking the system which processes
+  may see the token, so a command that double-forks and calls `setsid` is
+  still found. When the command exits, times out or is cancelled, the
+  supervisor (and then Seraph) freezes the launch: it sends `SIGSTOP` to
+  every running member and scans again until a full scan finds none still
+  running, and none that was running at the listing has exited since (it
+  may have forked first). A stopped process cannot fork, so a chain that
+  keeps forking new processes is caught; the scan ends when nothing new
+  appears, never after a count or a time. Then every member gets `SIGKILL`
+  and none is continued; this repeats if a fork that was already in the
+  kernel leaves a new member. (The one `SIGCONT` is for a process ID that
+  stopped being a member between the check and the `SIGSTOP`, that is a
+  reused ID of an unrelated process.)
+  If a member cannot be stopped or one is left, the cleanup status is
+  `unknown`. The supervisor also kills the launch if the backend dies, and
+  token files a crashed backend left are removed (their processes killed
+  first) at the next probe or full cleanup.
+- **Limits.** These are known and stated in the approval where they matter:
+  - no IP network and no `start_process` (above);
+  - no memory limit (macOS refuses address-space limits); CPU time and file
+    size limits apply;
+  - `ls /` lists the top-level names, the mount points can be listed, and
+    any host path can be tested for existence, though not read or listed;
+  - `/System/Volumes` lists its volumes' top-level names; paths through it
+    resolve to the same rules (a host file is still absent, a DENIED file
+    still `EACCES`);
+  - process IDs, their session and group IDs, and whether they are
+    sandboxed can be tested;
+  - `/dev/disk0` answers `EPERM` rather than `ENOENT`, so its existence
+    shows (it cannot be opened);
+  - top-level files are matched by path, not bound by inode: if Seraph
+    replaces one by rename while a command runs, the command sees the new
+    file under the same rule;
+  - a command that daemonizes is ended with its launch: nothing a command
+    starts outlives `run_command`, so a server it starts for later commands
+    will not survive (and could not listen anyway);
+  - `/usr/bin/sed` (BSD sed) has no `--sandbox`; its `w` and `r` files are
+    confined by the view like any other open;
+  - the Xcode shims in `/usr/bin` (`python3`, `clang`, `make`) cannot reach
+    the developer tools from inside the sandbox; Seraph runs `git` and
+    `python3` from the resolved runtime, and `uv venv` needs `--python`;
+  - `sandbox-exec` is deprecated by Apple, though it works on current macOS
+    (verified on macOS 26).
 
 ### Repository-work capability seam (#1328)
 
@@ -2622,7 +3399,7 @@ The fourth `seraph-capabilities` seam (after browser, documents and sandbox), bu
 optional-domain rule (`introduced_by: "1328"`). The Cordis plugin
 `runtime/cordis/src/plugins/repository` is a readiness-only facade listed with
 `"required": false`. The domain is in the #1019 manifest with no prerequisite
-and in `cutover.OPERATOR_ONLY_DOMAINS`; an operator transition refreshes the
+and proof-gated (`cutover.PROOF_GATED_DOMAINS`, #1211); an operator transition refreshes the
 seam at once.
 
 **Provider.** The retained Python repository runtime: `src/execution/repo_*`
@@ -2765,8 +3542,8 @@ triggers is deferred by `connect`) and `DELETE /api/mcp/servers/{name}`
 (`EXEMPT_ROUTES`), none of which contacts a server. `/api/runtime/status` lists the seam under `capability_runtime.seams`
 with `roles` and the configured, connected and deferred server counts.
 
-**Optional.** The boot cutover never moves the domain
-(`cutover.OPERATOR_ONLY_DOMAINS`); nothing else depends on it. The Cordis plugin
+**Optional.** The boot cutover moves the domain only on its own proof
+(`cutover.PROOF_GATED_DOMAINS`, #1211); nothing else depends on it. The Cordis plugin
 (`runtime/cordis/src/plugins/external_adapters`) is readiness-only and
 `required: false` in `profile.json`.
 
@@ -2846,7 +3623,7 @@ an operator transition, and detached after the MCP seam (before the calendar
 seam) in the services' outer shutdown step. The optional-domain order is
 browser, observer, channels, documents, sandbox, repository,
 external-adapters, mail, calendar, github. The boot
-cutover never moves it (`cutover.OPERATOR_ONLY_DOMAINS`). The Cordis plugin
+cutover moves it only on its own proof (`cutover.PROOF_GATED_DOMAINS`, #1211). The Cordis plugin
 (`runtime/cordis/src/plugins/mail`) is readiness-only and `required: false`.
 Authority stays with `seraph-trust`: consent, exact approvals, the send-once
 intent, fencing and the audit trail are unchanged.
@@ -2937,8 +3714,8 @@ attached after the #1333 mail seam (only the #1335 GitHub seam follows) under
 the booted profile's bundles, refreshed on an operator transition, and
 detached last, after the mail seam, in the services' outer shutdown step. The
 optional-domain order is browser, observer, channels, documents, sandbox,
-repository, external-adapters, mail, calendar, github. The boot cutover never moves it
-(`cutover.OPERATOR_ONLY_DOMAINS`). The Cordis plugin
+repository, external-adapters, mail, calendar, github. The boot cutover moves it
+only on its own proof (`cutover.PROOF_GATED_DOMAINS`, #1211). The Cordis plugin
 (`runtime/cordis/src/plugins/calendar`) is readiness-only and
 `required: false`. Authority stays with `seraph-trust`: consent, exact
 approvals, the write-once intent, fencing and the audit trail are unchanged.
@@ -3019,8 +3796,8 @@ transition, and detached in the services' outer shutdown step after the MCP,
 mail and calendar seams (nested so each one still detaches if an earlier one
 fails; the #1309 connectors seam detaches after it). The optional-domain order
 is browser, observer, channels, documents, sandbox, repository,
-external-adapters, mail, calendar, github, connectors. The boot cutover never moves it
-(`cutover.OPERATOR_ONLY_DOMAINS`). The Cordis plugin
+external-adapters, mail, calendar, github, connectors. The boot cutover moves it
+only on its own proof (`cutover.PROOF_GATED_DOMAINS`, #1211). The Cordis plugin
 (`runtime/cordis/src/plugins/github`, service `seraphGitHub`) is readiness-only
 and `required: false`. Authority stays with `seraph-trust`: consent, grants,
 exact approvals, the durable job ledger and the audit trail are unchanged.
@@ -3037,8 +3814,8 @@ provider, gates no route and changes nothing for the operator.
   (`introduced_by: "1309"`, last in the optional order, after github). One
   `CapabilitySeam` in `runtime_plugins/connectors_seam.py` with no route
   prefixes; `available()` is what a later admission check will use. It is
-  begun, attached and detached last of the capability seams and never moved by
-  the boot cutover (`cutover.OPERATOR_ONLY_DOMAINS`).
+  begun, attached and detached last of the capability seams and moved by the
+  boot cutover only on its own proof (`cutover.PROOF_GATED_DOMAINS`, #1211).
 - **Cordis plugin:** `runtime/cordis/src/plugins/connectors` (service
   `seraphConnectors`), readiness-only and `required: false`. Its closed config
   is `{"providers": {<connector id>: <sha256 of its manifest>}}`; the reviewed
@@ -3420,6 +4197,84 @@ the operator until one is (Slack is #1310).
   profile row that turned it off, **Stop the read in progress** and
   **Disconnect**.
 
+Slice 6 adds the MCP-backed connector card (design §5). The card is a view of
+an installed MCP server, not a new path: its tools still run only through the
+external-adapters seam (`seraph.external-adapters.v1`) with its endpoint
+policy, approvals, secret-ref wrapper and audit.
+
+- **Generated manifest:** `src/connectors/mcp_cards.py` generates a
+  `provider_kind: mcp` manifest from the server's config entry and the tools
+  it listed, and the closed validator checks it. An MCP manifest has its own
+  shape: no egress (the endpoint policy owns the server's host, so a local
+  server needs no egress rule), one `mcp_server` auth method with no scopes
+  and no provider revoke, the data class `external_tool_data` only (a native
+  manifest may not name it), and one capability per tool. It claims no
+  readback, target field or grant selector. Nothing says what an MCP tool
+  does, and the server's own word is not enough, so every generated
+  capability is a `send` with `effect: external_write` and `approval:
+  ask_every_time` (design question 13); the validator also accepts a `read`
+  capability, which nothing writes today. Tool names map to distinct
+  capability ids (`mcp_<server>.<tool>`, a numeric suffix on a clash). A
+  name longer than 128 characters or with a control, format (bidi) or
+  separator character, a name the server lists more than once (two tools
+  that sanitise to the same name, such as `a-b` and `a_b`), or a name whose
+  letters can pass for letters of another script (a confusable name, such as
+  a Cyrillic а drawn like the Latin a, #1553 carry-over), is left off the
+  card; the card says how many tools it left off and why. Server and tool
+  descriptions and input schemas never reach the card or the manifest. The
+  manifest is never a reviewed provider: a composed connector whose manifest
+  is not `native` is refused with `connector_manifest_invalid`.
+- **Adding a server:** **Add an MCP server** on Settings → Accounts (a name
+  and a URL) is the cockpit's way to add one, and the add form on the MCP
+  servers card in Extensions uses the same install route (a token typed there
+  goes to the vault through `POST /api/mcp/servers/{name}/token`).
+  `POST /api/connectors/mcp` checks the MCP endpoint policy and adds the server
+  turned off with an empty allow list: no grant, approval or vault row, no
+  connection and no change to the agent's tools. `POST /api/mcp/servers` stays
+  as it was, for compatibility with scripts and older clients; no cockpit form
+  calls it. Connector packages add their servers as before.
+- **Routes:** `GET /api/connectors/mcp` lists one card per installed server.
+  `POST /api/connectors/mcp/{name}/turn-on` connects through
+  `MCPManager.connect` (its own seam admission) and allows nothing;
+  `.../tools` replaces the allow list with tools the card shows;
+  `.../check-again` reconnects. Each change is recorded as an
+  `mcp_connector_card` integration event. A server its package manages
+  answers `mcp_server_packaged` and is changed through its package.
+- **Allow list:** a server with `allowed_tools` in its entry (every server
+  added, turned on or given tools through the card) exposes only those tools,
+  and none whose name it lists twice or whose letters can pass for letters of
+  another script, to the agent, specialists, workflows and
+  WorkBoard (`MCPManager.get_server_tools` and `get_tools`). Every one of them
+  asks first, every time, whatever the approval mode, and a tool taken off the
+  list is refused at its very next call, even in a turn that already holds it
+  (`ApprovalTool` and `AuthorityTool` read the current entry on each call;
+  `MCPToolNotAllowed`). Every edit that changes the stored list bumps a
+  persisted revision (`allowed_tools_revision` in the entry, so it survives
+  restarts; a URL change that empties the list is such an edit, saving the same
+  list again is not), and the Permissions view shows the allow list with it
+  (#1553). Changing the server's URL (`PUT
+  /api/mcp/servers/{name}`) empties its allow list, recorded as an
+  `allow_list_reset` event, because another URL is another server. A server
+  without the key keeps every tool and its approval behaviour, as before.
+- **Card** (`McpConnectorCard.tsx`): "Installed. It can't do anything until you
+  allow it." / **Turn on**; "Connected. No tools allowed yet." / **Choose
+  tools**; "2 tools allowed. Sends always ask you first." / **Change**; "The
+  server isn't answering. Nothing was sent." / **Check again**; "Off in this
+  setup." when the external-adapters seam holds the server back. Choosing
+  lists every tool the card shows with "asks you first, every time". For a
+  server added before this card (it still offers every tool), the count
+  includes tools the card can't show, the line says "Sends ask you first when
+  approvals are on.", and before **Turn on** or **Change** takes it over the
+  card says that from then on only the tools picked there are available and
+  each asks first. A packaged server's card has no button. Details (closed)
+  says the tools run only through the MCP settings, approvals and audit log,
+  names the managing package, counts the tools listed and allowed, and says
+  how many were left off and why.
+
+The migration of Gmail, Calendar, GitHub and Forgejo onto the SDK is
+**Planned**; the written plan is the
+[connector SDK migration plan](./connector-sdk-migration-plan.md).
+
 ### Scheduler and dispatcher lifecycle (#1025)
 
 Two runtime domains own a lifecycle, not a store: `seraph.scheduler.v1` (the
@@ -3532,7 +4387,7 @@ latter is set before the closing reactivation runs.
 Visibility: `/api/runtime/status` gains `scheduler_runtime` and
 `dispatch_runtime` (`state`, `reason`, `recovery`, the row's `owner`,
 `owner_epoch` and `owner_state`, in-flight and live-worker counts, and the
-scheduler's `blocked_jobs`). Settings → Cordis runtime host lists both domains
+scheduler's `blocked_jobs`). Settings → Diagnostics → Runtime host lists both domains
 (state, owner and epoch, the fix, the last transition and the blocked jobs),
 and the cockpit's runtime-owner banner shows a domain that is not active (a
 disabled scheduler is not shown). Entering `blocked` raises one notification
@@ -3559,7 +4414,7 @@ blocks, missed fires (`EVENT_JOB_MISSED`) and the `disabled` scheduler all use
 it. The #1020 JSON status file (`background-inference-status.json`) is folded
 into the table once per workspace on first use and removed; an unreadable or
 invalid file is left in place and not imported. Settings →
-Automation → Background inference reads it; a lifecycle block is cleared only
+Automation → Background jobs reads it; a lifecycle block is cleared only
 by that job's next tick under an active domain.
 
 Proof limits: verified with temporary SQLite state and, for the Cordis owner,
@@ -3655,7 +4510,19 @@ the opening tag's (`i`/`I`/`İ` together; `ı` and `ſ` only themselves); `rss-a
 bounds it but has no reference feed parser). Both normalizers strip comments,
 script/style blocks and tags with linear scans, so unclosed constructs cannot
 stall the shared child. Feed, size and line-ending rejections are recorded per
-source slot and appear as unavailable coverage. Block reasons shown to the
+source slot and appear as unavailable coverage. A rejection the consumer claims
+is recorded with a Python-checked reason: for `plain-text`/`html-text` slots
+Python's reference normalizer decides (a slot it would have extracted is
+recorded as `source_output_mismatch`), and a feed slot may claim only what the
+`rss-atom` provider can report; the slot stays rejected either way. Each slot is
+decided once: the snapshot adoption and the rejection checkpoint each check the
+other inside their own job writer transaction and revision compare-and-set, so a
+rejection that lands first denies the adoption (`native_research_replay_denied`)
+and a checkpoint whose inputs predate an adoption is refused (#1083). If the
+host flips between planning and discovery admission and the sealed plan's
+deadline passes first, the occurrence is recorded once as failed
+(`deadline_expired`); it was never claimed, contacted or charged, so it does not
+hold the next day's occurrence. Block reasons shown to the
 operator come from a fixed Python allowlist; any other child reason is recorded
 as `research_provider_blocked`. The canonical `DiscoveryBriefV1`, Inbox digest and Work
 Board projection are unchanged, the first run still returns findings, and every
@@ -3774,7 +4641,7 @@ and independent full-journey review determine availability. The generation
 subsection of [ADR-031](./decisions/031-bounded-general-documents.md#explicit-operator-authored-generation)
 owns this contract separately from literal source extraction.
 
-In Work → Describe a task, select **Build a local editable document and PDF**.
+In Work → **New task** → **Describe a task**, select **Build a local editable document and PDF**.
 The editor authors report, brief or workbook fields and
 validates their finite specification. Optional citations choose exact adopted
 source leaves; private discovery and selection reuse the original evidence.
@@ -3901,9 +4768,11 @@ adapter/profile must report its actual proof and availability. Ordinary
 text, vision, and embedding inference is admitted through the governed
 OpenRouter profile. A missing key, empty upstream allow-list, missing cloud
 consent, or unverified capability blocks the request and is
-reported as configuration-required or degraded. Local model servers and the
-VLM wrapper are retained only for historical diagnostics; they are not active
-runtime prerequisites.
+reported as configuration-required or degraded. The env-driven local model
+path and the VLM wrapper are retired (ADR-040): their `LOCAL_*`,
+`SERAPH_VLM_*` and `LOCAL_VLM_*` variables are ignored, and startup logs a
+notice naming any that is still set. "Your own server" in Settings → Model is
+the only path to an operator-run model.
 
 The keyless implementation and health paths do not call OpenRouter or any local
 GPU/VLM service. Deterministic tests, intercepted transport tests, static
@@ -3960,28 +4829,145 @@ is shown as `route_revoke: degraded` under Settings and never stops startup.
 
 ### Settings tabs (#1280)
 
-Settings has six tabs and always opens on **Model**. The panels moved from the
-earlier 17 tabs unchanged; a merged tab only adds a heading naming the old tab
-above each panel it absorbed, except where the panel already shows that name
-(General, Workflows, Repo Sandbox, background inference, Skills, Discover, MCP).
+Settings has six tabs and always opens on **Model**. #1280 is complete: every
+tab now follows the card rule (a plain status, at most one button, the rest
+under a closed **Details**), or, on Diagnostics, closed folds. A merged tab adds
+a heading naming the old tab only where the panel doesn't already show that
+name; the old **Policies** group is now called **Permissions**.
 
 | Tab | Holds (old tab) |
 | --- | --- |
-| **Model** | Model card, then one-line **Screenshot analysis** and **Memory search** rows (Model) |
-| **General** | Theme, workspace hints, operator session, interruption mode (General); tool policy, MCP access and approval mode (Policies) |
-| **Accounts** | Telegram, Calendar, Mail, GitHub, Forgejo, Moltbook, Native |
-| **Automation** | Workflows, Guardian, Repo Sandbox, screenshot folder, background inference jobs, end-of-day reports and email delivery |
-| **Extensions** | Skills, Discover, MCP |
-| **Diagnostics** | Closed folds: Runtime host, Model routes, NEAR slots, Retired OpenRouter, NEAR text (legacy), Cost ledger, Capability checks, Audit log |
+| **Model** | Model card, **Where models run** (NEAR AI or your own server for text, screenshots and memory search), then one-line **Screenshot analysis** and **Memory search** rows (Model) |
+| **General** | Theme, workspace hints, interruption mode, and the operator session under a closed **Session details** (General); **Permissions**: tool policy, MCP access and approval mode (old Policies) |
+| **Accounts** | One card each for Telegram, Calendar, Mail, GitHub, Forgejo, Moltbook and Desktop (old Native) |
+| **Automation** | One card each for Workflows, Goal watches (old Guardian), Repo sandbox, Agent network, Screenshot folder, Background jobs and Reports (end-of-day reports and email delivery) |
+| **Extensions** | One card each for Skills, Find more (old Discover) and MCP servers |
+| **Diagnostics** | Closed folds: Runtime host, Model routes, NEAR slots, NEAR text (legacy), Cost ledger, Capability checks, Audit log |
+
+On **General**, theme, workspace hints and interruption mode stay on top. The
+operator session (who is signed in, when the session ends, **Refresh** and
+**Sign out**) sits under a closed **Session details** that only you open; a
+deep link to General doesn't unfold it. In a local no-login session it shows
+the no-login badge and no buttons. **Permissions** holds three switches, each
+option with one plain line:
+
+| Switch | Options |
+| --- | --- |
+| Tool Policy | Safe: read-focused tools only · Balanced: allow edits, block high-risk tools · Full: all tools, including shell commands and the vault |
+| MCP Access | Disabled: hide external MCP tools completely · Ask First: allow MCP tools, but approve every call · Full: allow MCP tools; High-Risk Approval decides when to ask |
+| High-Risk Approval | High Risk: approve shell, secret and MCP actions · Off: run risky tools without confirmation |
+
+The Settings window keeps one height on every tab (at most 820px, or the
+screen height less the margin on a short screen), so switching tabs doesn't
+resize it; the content scrolls inside under the sticky tab bar, whose labels
+are 12px. Under 640px wide the tabs stay one row that scrolls sideways, and
+the active tab is scrolled into view in that row. The footer shows the release version from
+`frontend/src/config/release.ts` (for example "Seraph v2026.12.2"), not a fixed
+number.
+
+Each Accounts card (#1280 PR 4, `AccountCard` in
+`frontend/src/components/settings/settingsLayout.tsx`) shows the service name,
+one plain status line and at most one button; everything else sits under a
+closed **Details**, which holds the panel's earlier controls unchanged. The
+status comes from the same read the controls use, and the first state that
+applies wins:
+
+| Card | States, in order (button in bold) |
+| --- | --- |
+| Telegram | Checking · can't read (**Try again**) · Not paired (**Pair Telegram**) · Paired, notices need your OK (**Allow notices**, which opens Details on **Grant transit consent**) · Paired and allowed, but delivery not live yet · Paired, notices on (only when live delivery exists). While paired, a problem Telegram reported turns the card amber |
+| Calendar | Setup not confirmed (**Review setup**) · can't read (**Try again**) · Checking · Connected: label · needs attention, with the stuck state in words (**Review**) · Sign in to connect (no button) · Not connected (**Connect calendar**). When a later read fails, a connected card turns amber and says it shows the last state seen |
+| Mail | The same states for Gmail, with **Connect Gmail**, including the sign-in and last-state-seen lines |
+| GitHub | Checking · can't read (**Try again**) · Needs your OK, no repository chosen (**Choose repository**) · Needs a credential (**Choose credential**) · Allowed for owner/repository · Needs your OK for owner/repository, or again after a new login (**Give your OK**) |
+| Forgejo | Sign in first · can't read (**Try again**, which redoes the whole first read; it comes first even when a request isn't confirmed, since the retry under Details needs that read) · request not confirmed (**Review**) · Checking · Off, optional (**Set up**) · disconnected, set it up again (**Set up**) · Set up, but Forgejo isn't available to verify the account (**Review**) · Set up, account not verified (**Verify account**, which opens on the reading OK, or on the Goal the session job needs once reading is allowed) · signed in, reading needs your OK (**Give your OK**) · signed in, but the site is unavailable (**Review**) · Connected as login |
+| Moltbook | Sign in first · can't read (**Try again**, which redoes the whole first read; it comes first even when a request isn't confirmed, and stays until that whole read succeeds) · request not confirmed (**Review**) · Checking · Off, optional (**Set up**) · Off after being turned off (**Set up**) · Set up, account not checked yet (amber; every new import starts here) · Set up as account, not claimed yet (amber) · Set up as account |
+| Desktop | Checking · can't read · live (**Send test notification**; the copy under Details shows only while the link is down) · turned off · needs a permission · running, waiting for a window · not running. The second line counts waiting desktop notifications, and says when a later read failed and the line is the last state seen (that wins over a test result). When the app is off on purpose it points to how to turn it on |
+
+A button whose only job is to open Details (Pair Telegram, Connect calendar,
+Connect Gmail, Choose repository, Give your OK, Set up, Verify account, Review)
+opens it on the first field to fill in, or on the control to check, and then
+steps aside. No card button saves anything or gives consent: consent is given
+only under Details, next to its explanation. **Try again** re-reads, and
+**Send test notification** is the panel's existing test. A save still in flight
+is not shown as unconfirmed. When a later read or action fails, GitHub, Forgejo and Moltbook keep
+their last line but turn amber and say it may be out of date. Calendar reschedule profiles sit under the Calendar card's
+Details, GitHub activity under GitHub's, and selected-text pairing under
+Desktop's. If the field to focus is disabled, focus stays on the card's
+Details control. Button words several cards share carry the card's name for
+screen readers ("Set up Forgejo", "Try again for Telegram", "Review Calendar").
+A card says Checking until its first read answers; Moltbook's Details refresh
+and retry wait for that read. After a desktop test notification the card shows
+the result beside the current waiting count. A Settings deep link to an
+Accounts card (for example the "Needs you" rail's **Open Settings → Accounts →
+Desktop**) opens that card's Details.
+
+The Automation tab uses the same card (#1280, design section 3). Each card's
+line comes from a pure function over the panel's own reads (`workflowsCard`,
+`goalWatchesCard`, `repoSandboxCard`, `agentNetworkCard`,
+`screenshotFolderCard`, `backgroundJobsCard`, `reportsCard`), and the first
+state that applies wins:
+
+| Card | On top | States, in order (button in bold) | Under Details |
+| --- | --- | --- | --- |
+| Workflows | Each workflow's name, one-line description and on/off switch | Checking · can't read (**Try again**) · No workflows yet · N workflows can't run right now (**Review**, which lands on the first one's entry) · all off · N of M on, or all on | Step count, risk, approval, tools and skills, what is missing, the draft button, Reload |
+| Goal watches | Each watch's goal, what it watches (only the host for a web address), and its next run (worked out from its schedule in its own time zone), or paused, runs only when you start it, or blocked | Checking · can't read your goals or the watches (**Try again**, which reads both) · No goals to watch yet · No goal watches yet (**New watch**) · the watch is blocked, or N of M are blocked (**Review**, which selects the blocked watch's goal and lands on that watch) · N goal watches (**New watch**) | The goal picker and new-watch form, legacy 15-minute schedules, each watch's record and its run, approve, cancel, recover and correction buttons, Refresh watches, Refresh goal labels |
+| Repo sandbox | Status only | Checking · can't read (**Try again**) · Off · Ready (Docker), or Ready with each job asking for your OK (local runner) · Blocked: not verified yet (**Check sandbox**, which reads the status again) | Backend and profile selectors, the boundary and posture text, save selectors, refresh status |
+| Agent network | Status only | Checking · can't read (**Try again**) · the saved list can't be read, so nothing is allowed (**Review**, on the add field) · Nothing allowed (the default) · N allowed but not in effect, or some not in effect (**Review**, on the reason) · N local services allowed | The list with Remove, the add form, the approvals note, always-refused ports |
+| Screenshot folder | Status, and the folder path as the second line | Checking · can't read (**Try again**) · can't read the folder details (**Try again**) · No folder chosen, or Seraph can't read this folder (**Choose folder**, which lands on the folder picker; none while the path is locked by the environment) · Automatic scanning is off · On, with image and waiting counts | Folder field, Choose and Save, analysis switch, provider, the counter rows, inspect address, Scan folder, Clear stale |
+| Background jobs | One on/off switch per job | Checking · can't read (**Try again**) · saved choices can't be read, so every job is paused (**Review**, on the confirm tick) · the scheduler is off · No background jobs · N jobs are blocked (**Review**, on the block reason) · all off · N of M on, or all on | Call estimates, last run and skip, block reasons and fixes, the replace-unreadable confirmation, what the switches don't cover |
+| Reports | Status, and where reports go (kept in Seraph, also emailed, or email not fully set up) | Checking · can't read (**Try again**) · Off · On, but the report folder can't be written · On, every day at HH:00 (no button) | Report folder, provider, hour, receipts, Preview, Send and Test, email delivery rows |
+
+A switch on top saves exactly as it did before; a card button never saves,
+runs, toggles or gives consent. Choosing a folder, adding a watch and
+replacing unreadable job choices all stay under Details. When a read fails
+after an earlier one succeeded, an Automation card keeps its last line, turns
+amber, says it shows the last state seen and offers **Try again**; Screenshot
+folder and Reports do the same when a later read reaches only the
+screen-analysis fallback; while Seraph can't read the folder settings, the
+screenshot folder's Choose and Save wait and say why. When a switch, save or report action fails, a card
+turns amber and says it may be out of date; an Agent network entry the server
+refuses is not such a failure, since nothing changed, so it neither sets nor
+clears that mark: only a save that goes through, or a fresh read of the list
+(**Refresh list** under Details after a save with no clear answer, or
+**Try again**), clears it. Workflow on/off
+switches and the draft button are named like the Extensions ones below. A Settings deep link to an Automation card (for example
+`openSettingsSection("guardian")`) opens its Details.
+
+The Extensions tab uses the same card (#1280, design section 3), from
+`frontend/src/components/settings/ExtensionsCards.tsx`. Each card's line comes
+from a pure function over the tab's own reads (`skillsCard`, `findMoreCard`,
+`mcpCard`), and the first state that applies wins:
+
+| Card | On top | States, in order (button in bold) | Under Details |
+| --- | --- | --- | --- |
+| Skills | Each skill's name, one-line description and on/off switch | Checking · can't read (**Try again**) · No skills yet · N skills, all off · N skills, M on (no button) | Each skill's "needs:" tool list, Reload skills |
+| Find more | Each catalog entry's name, description and its own **install** (or **update**) button | Checking · can't read (**Try again**) · Nothing to add right now · one or more can't be installed (**Review**, which lands on the first one's entry) · N extensions, M installed, and how many have an update (no button) | Each entry's kind, "needs:" tool list, what a pack adds, why one can't be installed, the last install failure |
+| MCP servers | Each server's name, status dot, description and tool count, and on/off switch | Checking · can't read (**Try again**) · No MCP servers yet (**Add server**) · N servers need a token (**Set up**, which lands on the first one's token button) · N servers can't connect (**Review**, on that server's reason) · all off (**Add server**) · N servers, M connected (**Add server**) | Each server's address and error, its token, test and remove buttons, the token form, the new-server form and its **Save server** button |
+
+**Add server** on the card only opens Details on the new-server form's name
+field; **Save server** in the form is what adds the server. Install stays a
+per-row button, and the on/off switches save exactly as before. When a read
+fails after an earlier one succeeded, an Extensions card keeps its last line,
+turns amber and offers **Try again**; when a switch, reload, install, add or
+remove fails, it turns amber and says it may be out of date, with the reason
+under Details until the next such action. A failed MCP test does not mark the
+card: its answer shows under Details for a few seconds, and the server's row
+and the card's "can't connect" line already say when a server fails. Each
+on/off switch is a screen-reader switch named for its item, with its on or off
+state read apart ("research, switch, on"), so its name never flips. Every
+install, update, test, token, remove and draft button's name starts with the
+word it shows, then its item ("install for notes", "test for files", "setup
+for files", "key for files", "remove for files", "draft for brief"). The tab mounts only while it is shown, so the skills,
+catalog and MCP reads (and the five-second MCP poll) start only then. A deep
+link to `skills`, `discover` or `mcp` opens that card's Details.
 
 The service tab is **Accounts**, not "Connections", because the cockpit already
 has a Connections page. Every old section id still works as a deep link
 (`openSettingsSection` in `frontend/src/lib/settingsNavigation.ts`, and the
 WebSocket `settings_section` field): it opens the tab that now holds the panel
-and scrolls that panel into view, for example `native` opens Accounts at
-Native, `policies` opens General at Policies, `audit` opens Diagnostics, and
+and scrolls that panel into view, for example `native` opens Accounts at the Desktop card (old Native) with
+its Details open, `policies` opens General at Permissions, `audit` opens Diagnostics, and
 `artifacts` and `model` open Model; `background-jobs` opens Automation at
-background inference. The panel stays in view while panels above it load their
+Background jobs. The panel stays in view while panels above it load their
 data (a ResizeObserver re-places it, no timer), until the operator scrolls,
 types, touches or clicks inside Settings, or focus moves into it by any route
 (`focusin`), switches tab or closes Settings. The
@@ -3993,12 +4979,11 @@ was removed and every control saves through the same endpoint as before:
 
 | Control (old place: Model → Advanced and diagnostics) | Now | Deep link |
 | --- | --- | --- |
-| Screenshot folder path, Choose, Save; analysis switch, provider, counters, inspect address, Scan folder, Clear stale (under the folder's closed **Details**) | Automation → Screenshot Folder | `screenshot-folder` |
+| Screenshot folder path, Choose, Save; analysis switch, provider, counters, inspect address, Scan folder, Clear stale (under the folder card's closed **Details**) | Automation → Screenshot folder | `screenshot-folder` |
 | End-of-day reports (Preview, Send, Test) and Email delivery | Automation → Reports | `reports` |
 | Cordis runtime host (host dump, composition and package hashes, `seraph.*.v1` domain owners) | Diagnostics → Runtime host | `runtime-host` |
-| Inference gateway, model-fabric topology, profiles, routes, fallback, proofs, local runtime | Diagnostics → Model routes | `model-routes` |
+| Inference gateway, model-fabric topology, profiles, routes, fallback, proofs | Diagnostics → Model routes | `model-routes` |
 | NEAR TEE text, vision and embedding slot editors, catalog receipts, re-index | Diagnostics → NEAR slots | `near-slots` |
-| OpenRouter setup (retired) | Diagnostics → Retired OpenRouter | `openrouter` |
 | NEAR text (legacy) | Diagnostics → NEAR text (legacy) | `near-text` |
 | Spend history / inference accounting | Diagnostics → Cost ledger | `cost-ledger` |
 | Manual canaries, Prove route, proof lifetime | Diagnostics → Capability checks | `capability-checks` |
@@ -4081,6 +5066,160 @@ capability, a conversation too large for the model, unreadable configuration or
 NEAR not answering. The WebSocket error frame carries `code`,
 `recovery_action` and `settings_section: "model"`; the chat shows an **Open
 Settings** button that opens the Model tab with the card in view.
+
+### Run the text slot on your own server (ADR-040, #1452 PR 2 to PR 4)
+
+Status: **Partial** until live operator use; nothing is enabled by default.
+In **Settings → Model → Where models run** (below the Model card):
+
+1. Each slot (text, screenshots, memory search) shows **NEAR AI** or **Your
+   own server**. NEAR AI is selected for every slot. Choosing Your own server
+   saves nothing by itself. Screenshots and memory search are described in
+   the next section.
+2. Enter the server address (for example `http://gpu-host:18081/v1`) and, if
+   the server wants one, an API key. The key is write-only: afterwards the
+   panel shows only "API key saved (fingerprint …)", with **Replace key** and
+   **Remove key**. A note says the server must be on this computer, the local
+   network or Tailscale, and recommends `https` or a Tailscale name for a
+   computer that moves between networks.
+3. **Check server** reads the model list (no inference, none of your data)
+   and says how long the server took and how many models it lists. Models
+   that are not loaded yet are listed too. A refused address or a server that
+   did not answer is explained in plain words (public address, wrong path,
+   Seraph's own port, not answering, and so on). Editing the address after the
+   check needs a new check.
+4. Pick the text model from that list and set the input and output limits,
+   the timeout (up to 600 s; the note says a slow model load holds the one
+   shared inference slot and delays every other request, NEAR chat included)
+   and an optional temperature.
+5. Tick the box under the honest label from the backend ("Your own server —
+   text is sent unencrypted to `<host>`" for `http`, "… sent over HTTPS to
+   `<host>`" for `https`). The box is never pre-ticked, and it is asked again
+   whenever consent would not carry over: any change to a slot setting
+   (model, input or output limit, timeout or temperature), another address,
+   endpoint revision or key, or a revoke. A tick is cleared as soon as any of
+   those inputs changes. Without a label in exactly that form, naming the
+   address's host, the panel asks for no consent and cannot save. When Save
+   is off, a line says why. **Save and use for text** stores the slot.
+6. Once the slot is ready, **Test** sends one real request with fixed text
+   and shows whether the server answered, how long it took and the model it
+   reported. It runs only on your click and waits at most 180 s; the first
+   call to a model that is not loaded yet can be slow.
+7. **Use NEAR AI for text** moves text back; the NEAR chat setup is kept but
+   needs its OK again in the Model card.
+
+The Model card at the top reports the own server when text runs there: "Chat
+is on." with the model, the host, the honest label and "No charge — this is
+your own server.", or "Chat is blocked." / "Chat is paused. It needs your OK
+for your own server." with the plain reason (address changed, model not
+listed, not checked, server did not answer, egress revoked, …) and a button
+to the server settings. When only last-known settings could be read, it says
+"Can't check chat on your own server right now." and never shows chat as on. It shows no NEAR key, model or check controls while text is on the
+own server, and **Diagnostics → NEAR slots** hides the NEAR controls of a
+slot that runs on the own server. The card follows the own-server chat route
+in `/api/runtime/status` (`active_provider_policy: "own_server_only"`, route
+"Your own server (`<host>`)"): chat is on only when that route is ready, and
+a blocked route shows its plain reason. If the route is missing, the card
+uses the slot status from `GET /api/settings/model-fabric` to say why chat is
+blocked, but never shows it as on. The cockpit chat status names the same
+route and, when blocked, the same plain reason. For either supported text
+slot, `/api/runtime/status.model_fabric.inference_readiness` reports the
+same chat readiness and slot ID as the effective route (#1484); the
+`model_fabric.status` field can still report degraded metadata. The "Where models run" line itself is a settings
+statement ("Text is set to your own server at `<host>`"): green only when the
+chat route is ready, with the route's reason when it is blocked, and "Last
+known: …" when only last-known settings could be read.
+
+The same steps through the API (authenticated operator):
+
+1. `POST /api/settings/model-fabric/own-server/check` with
+   `expected_policy_revision` and `base_url` (for example
+   `http://gpu-host:18081/v1`; `/v1` is added when the path is empty). Seraph
+   resolves the name, refuses public, link-local and Tailscale service
+   addresses and its own loopback ports, then reads `GET <base>/models`. The
+   model list (parked models included) and the endpoint revision are stored;
+   a failed check stores nothing and keeps the earlier list. Checking an
+   address other than the saved one keeps the saved slot working; the new
+   address's result is used when you save it. An optional `api_key` is used
+   for this check only; the saved key goes only to the saved address.
+2. `PUT /api/settings/model-fabric` with `own_server`: `base_url`, optional
+   write-only `api_key` (or `clear_api_key`), `slot_providers.text =
+   "own_server"` and `slots.text` (`model_id` from the list, limits, timeout up
+   to 600 s, optional temperature, `data_egress_acknowledged: true`). The
+   same shape moves `vision` and `embedding` (see the next section).
+3. `GET /api/settings/model-fabric` returns `own_server` with the honest label
+   ("Your own server — text is sent unencrypted to `<host>`" for `http`, "…
+   over HTTPS to `<host>`" for `https`), the slot status and a plain reason
+   that points to Settings → Model. The key is never returned.
+4. Optional: `POST /api/settings/model-fabric/canary` with
+   `profile_id: "own_server.text"`, `capability: "text"` sends one fixed test
+   request and reports whether the server answered and how long it took.
+
+Switching the slot's provider, a re-check that finds new addresses, another
+model or a new or removed key withdraws the consent. Saving another scheme,
+host or port without a new key removes the saved key. If the server's address
+changes after the check, requests are refused with
+`own_server_address_changed` until you check again.
+
+While the text slot is on your own server, chat, reports and the Work
+verticals (planning, Work Board proposals, Mail and Calendar drafts,
+research, guardian opportunities) use it, and repository repair asks you to
+allow sending the source to your own server at `<host>`. A chat that cannot
+reach the server says so with the host and opens Settings → Model. A Mail
+or Calendar draft whose request to your server fails is blocked with that
+reason, and nothing is adopted. Every call is recorded at no charge.
+
+### Screenshots and memory search on your own server (ADR-040, #1452 PR 4)
+
+Status: **Partial** until live operator use; nothing is enabled by default.
+After **Check server** (above), the Screenshots and Memory search slots can
+be set to **Your own server** in the same panel: pick the model from the
+server's list, set the limits and timeout, and tick the box under the honest
+label ("Your own server — screenshots are sent …" / "… memory text is sent
+…", unencrypted for `http`, over HTTPS for `https`). Each slot has its own
+consent.
+
+- **Screenshots.** To analyse screenshots there, choose **Vision slot
+  (Settings → Model)** under Screenshot analysis (`PUT
+  /api/settings/screen-analysis` with `provider: "near_tee"` or
+  `"own_server"`; both mean the vision slot, which follows the slot to your
+  server). **Test** sends one tiny fixed image. **Check structured output**
+  sends one fixed request asking for an answer in a JSON schema: if your
+  server follows it, screenshot analysis asks for that schema; if not, or
+  until you check, it asks for JSON in the prompt and checks every answer
+  strictly. An answer that is not valid fails that screenshot's analysis.
+- **Memory search.** The slot has no temperature and a batch size (1 to 64
+  memories per request, default 16). It stays blocked ("Run Test for memory
+  search first") until **Test** embeds one fixed sentence and records the
+  size of the vectors your server returns. That result is kept until the
+  model, the server's endpoint revision or the slot settings change; it never
+  expires by age, and a later Test that fails (for example while the server
+  is down) does not undo it. Memory search then uses a new index that belongs to that
+  server, model and vector size; it never searches vectors from NEAR or from
+  another server or model. Until the index is complete, recall matches words,
+  not meaning. Under **Memory re-index**, tick the box that names your server
+  (the host and endpoint revision memory text goes to) and **Start
+  re-index**. It runs in the background after chat, shows its progress,
+  **Cancel re-index** stops it, and starting again resumes where it stopped.
+
+Through the API: `PUT /api/settings/model-fabric` with
+`own_server.slot_providers.vision` / `.embedding = "own_server"` and the
+slot (`max_batch_size` is for `embedding` only; `temperature` must be empty
+there). `POST /api/settings/model-fabric/canary` with `profile_id`
+`own_server.vision` (`capability` `vision` or `structured_output`) or
+`own_server.embedding` (`capability` `embedding`; the reply's
+`own_server_test.dimension` is the measured size). The re-index uses the
+existing `GET`/`POST /api/settings/model-fabric/near-tee/embedding-reindex`
+and `/cancel`: with memory search on your own server the status has
+`provider: "own_server"` and a `destination`, and a start must send
+`memory_egress_destination` equal to `destination.id` (otherwise
+`own_server_memory_egress_destination_required` or
+`own_server_memory_egress_destination_changed`). `GET /api/runtime/status`
+reports every own-server slot under `model_fabric.own_server`.
+
+If the server is down or its address changed, screenshot analysis and memory
+search fail with the plain reason; nothing goes to NEAR. Every call is
+recorded at no charge.
 
 ### Configure the NEAR TEE text slot (ADR-035, #1147 PR3b/PR3c)
 
@@ -4188,7 +5327,7 @@ Status: **Partial** until live operator use; disabled by default. In
    **Run prompt-JSON check**. The reasoning hint shows what a 4096-token
    maximum output costs at the receipt's catalog prices.
 
-Then choose **NEAR TEE vision slot** as the screen-analysis provider (choosing
+Then choose **Vision slot (Settings → Model)** as the screen-analysis provider (choosing
 "off" keeps background analysis off while the slot stays configured). The vision
 timeout is capped at the background job budget minus the billing window and a
 10 s margin (94 s by default). When NEAR starts listing structured outputs, a
@@ -4254,18 +5393,20 @@ ends in `cost_liability` and the shared lane is not held (#1284, ADR-037).
 
 ### Configure the OpenRouter route (Epic #736/#775)
 
-OpenRouter is retired (ADR-035): the settings panel shows "Retired (ADR-035) —
-no new requests; existing costs can still be settled", every control that could
-activate it is disabled, and the settings API refuses OpenRouter saves and
-capability checks with `openrouter_retired`. The text below records the
-historical setup contract for retained configuration; its request-cost bound,
-deployment ceiling, reserve review and overrun latch no longer exist
+OpenRouter is retired (ADR-035): the settings API refuses OpenRouter saves and
+capability checks with `openrouter_retired`, and #1484 removed the retired
+setup panel and its deep link from Settings → Diagnostics, so the cockpit no
+longer shows any OpenRouter control. Retained OpenRouter configuration still
+loads and stays readable through the settings payload, and existing costs can
+still be settled under Inference accounting. The text below records the
+historical setup contract for that retained configuration; its request-cost
+bound, deployment ceiling, reserve review and overrun latch no longer exist
 ([ADR-037](./decisions/037-no-local-cost-limits.md)).
 
-Open **Settings → Diagnostics → Retired OpenRouter** (formerly the Model tab's
-Advanced and diagnostics fold, the Models & OpenRouter tab, and before that
-Screenshot/VLM) and
-use its **OpenRouter setup** section to save the fixed
+Historically, the operator opened **Settings → Diagnostics → Retired OpenRouter**
+(formerly the Model tab's Advanced and diagnostics fold, the Models & OpenRouter
+tab, and before that Screenshot/VLM) and used its **OpenRouter setup** section
+to save the fixed
 `https://openrouter.ai/api/v1` route without editing an environment file. Enter
 one qualified `provider/model` ID and explicit upstream allow-list for each
 enabled purpose: text, vision, and embedding. Each purpose has its own
@@ -4355,8 +5496,8 @@ costs, and embedding usefulness remain externally unverified.
   `remote_outcome: contacted_before_block`) whose message says earlier calls
   may be billed and their tool actions stand. Only explicit exception causes
   are unwrapped, never an earlier handled route error.
-- **Background inference.** `GET/PUT /api/settings/background-inference` and
-  the **Background inference** panel list the scheduled jobs that may call the
+- **Background jobs.** `GET/PUT /api/settings/background-inference` and
+  the **Background jobs** card list the scheduled jobs that may call the
   text route (strategist tick, memory consolidation, daily briefing, evening
   review, activity digest, weekly review, end-of-day report analysis,
   screenshot observation digest) with approximate calls/day. All default ON.
@@ -4432,10 +5573,12 @@ is **Partial**:
   `audio_transcription_v1` run can be admitted or contacted. Telegram voice notes
   keep their existing metadata-only, always-degraded handoff record.
 - Audio documentation source objects under `.model-fabric/` (historical; the
-  acquisition endpoints were removed by #1179) are declared cache workspace
-  state: backups and restores succeed with or without them, and they are never
-  archived. Their canonical attestation rows stay in `seraph.db`, and startup
-  still reconciles settled private staging.
+  acquisition endpoints were removed by #1179, and #1484 removed the retired
+  OpenRouter metadata reader, staging and review code behind them) are declared
+  cache workspace state: backups and restores succeed with or without them, and
+  they are never archived. Their canonical attestation rows stay in `seraph.db`,
+  and startup still reconciles settled private staging; that cleanup is the only
+  audio documentation code left.
 - **Channel signing.** Capture origins and cockpit output links are HMAC-signed
   with a key derived (HKDF, `seraph.channel-capture.v1`) from the workspace vault
   key, so a stock production deployment with only `OPERATOR_AUTH_SECRET_HASH`
@@ -4531,8 +5674,8 @@ archive; if another program has the database in use so that this cannot finish,
 the backup is refused. Archives enforce both
 per-member and cumulative uncompressed payload bounds. Public lifecycle
 helpers require the production maintenance-fence context. No archive holds the
-memory vector index, the copies kept for rolling back an extension update, or
-the local runtime profile receipts; a restore leaves those directories empty.
+memory vector index or the copies kept for rolling back an extension update;
+a restore leaves those directories empty.
 Memories themselves are in the database: recall is lexical until you start a
 re-index (Diagnostics, NEAR slots). Any other stored derived file blocks promotion. A
 rollback brings the previous generation back with its index. Staged operator sessions and durable workflow
@@ -4618,7 +5761,9 @@ Open `http://127.0.0.1:3001` for the cockpit and
 
 In a managed development shell, use `./manage.sh -e dev local run` and keep the
 foreground session open while verifying live behavior. Direct `uvicorn`, Vite,
-or detached child-process launches are not the supported lifecycle path.
+or detached child-process launches are not the supported lifecycle path. A
+hand-run `uvicorn src.app:create_app --factory` starts nothing and answers every
+request with `503 application_not_composed` (#1211).
 
 The backend settings object also reads the repository `.env.dev` directly
 unless `SERAPH_SETTINGS_ENV_FILE` names another file (empty means none).
@@ -4640,8 +5785,9 @@ curl -sS http://127.0.0.1:8004/api/settings/artifact-storage
 
 Production has two supported installs. The **native host** install below is
 the recommended one: agent commands run in the bubblewrap sandbox (ADR-038).
-The Docker install stays supported without agent commands
-(`process_isolation_unavailable:container_unsupported`) until #1135. For a
+The Docker install also runs agent commands in the sandbox when the
+seraph-backend AppArmor profile is loaded on an AppArmor host (see Agent
+commands and Docker). For a
 production compose configuration, inspect the same receipt before starting the
 backend:
 
@@ -4656,8 +5802,9 @@ runtime receipt and may report inference `configuration_required` while the
 local core remains healthy. The preflight's inference receipt names NEAR TEE
 (ADR-035, #1398): the NEAR key and slot models are Settings, so it reports them
 as `settings_owned` and fails the static configuration only on an extra route
-(a fallback, a local model or VLM endpoint, or a loosened retired-OpenRouter
-pin). A live provider or host receipt requires a separate
+(a fallback or a loosened retired-OpenRouter pin). A leftover retired
+local-model variable (ADR-040) creates no route: it is listed by name under
+`ignored_retired_env` and never fails the check. A live provider or host receipt requires a separate
 operator-approved probe and is outside this offline launch check.
 
 The managed health command is a read-only, keyless release-gate collector. It
@@ -4673,7 +5820,7 @@ those omissions never become a superiority claim.
 The bounded #920 profile adds **Send neutral Telegram notice** in the current
 task's inspector, available with the installed reviewed program revision.
 Pair the operator/chat and grant Telegram transit consent in
-**Settings → Accounts → Telegram** first (numeric user and chat IDs, write-only bot token,
+**Settings → Accounts → Telegram → Details** first (numeric user and chat IDs, write-only bot token,
 grant/revoke transit consent, unpair over the existing `/api/telegram` API). Explicit status review sends enum metadata; exact denial and cancellation
 use current canonical authority. Sensitive approval and recovery remain in the
 cockpit. Unknown delivery requires visible outbox recovery or an explicit fresh
@@ -4810,9 +5957,8 @@ native or Compose, serves no API schema or docs pages (`/docs`, `/redoc`,
 - **Sandbox.** On Linux agent commands run in the bubblewrap view; if the probe
   fails (no bwrap, too old, user namespaces denied), command tools answer
   `process_isolation_unavailable:<reason>` before any approval and everything
-  else runs. On macOS the install is allowed with command tools blocked
-  (`platform_unsupported`) until #1129. Seraph never changes kernel or
-  AppArmor settings.
+  else runs. On macOS agent commands run in the Seatbelt sandbox (#1129).
+  Seraph never changes kernel or AppArmor settings.
 - **Refusals.** `-e dev host` points to `-e dev local`; `-e prod local` names
   both production paths. `host up` refuses inside a container, while the
   Compose `backend-prod` container runs, or when another process holds the
@@ -4861,15 +6007,16 @@ refuses the mode with a named error unless all of these hold:
 `BACKEND_BIND_HOST` names a loopback address (the managed
 `./manage.sh -e dev local` launcher exports `127.0.0.1` beside its
 `--host 127.0.0.1`); and the Host and Origin allow-lists each contain a
-loopback entry. The managed worker binds its socket first, so there the check reads the
-real address and `FORWARDED_ALLOW_IPS`. Otherwise uvicorn binds only after application startup, so
-the bind check fails closed on the process command line: it accepts only a
+loopback entry. The managed worker and the management-only server bind their socket
+first, so there the check reads the real address and `FORWARDED_ALLOW_IPS`. Any other
+server serves nothing since #1211 (every request answers `503 application_not_composed`),
+and the check still fails closed on its command line: it accepts only a
 `uvicorn` (or `python -m uvicorn`) invocation with an explicit loopback
 `--host`, at most one worker (`--workers`, `UVICORN_WORKERS`,
 `WEB_CONCURRENCY`), no inherited `--fd`/`--uds` listener, no non-loopback
 `UVICORN_HOST`, and loopback-only proxy trust (`--forwarded-allow-ips` /
 `FORWARDED_ALLOW_IPS`, so `*` is refused). `uvicorn.run(...)` entry points
-such as `backend/main.py` and gunicorn are refused because their bind is
+and gunicorn are refused because their bind is
 invisible to the process. The per-request checks below remain the enforcing
 boundary. Docker development is not supported because container peers are not
 loopback.
@@ -4984,7 +6131,7 @@ provider usefulness remains externally unverified.
 
 `/api/runtime/status` and `/api/settings/artifact-storage` are the active
 operator receipts. They expose the effective OpenRouter route, consent,
-allow-list, budget, admission state, and disabled local-runtime reason. A
+allow-list, budget and admission state. A
 configured key or model is not evidence that a live provider route is healthy.
 
 Cockpit reads do not queue behind another SQLite writer (#702). Every
@@ -5093,7 +6240,9 @@ authority, route or consent returns the current blocked reason rather
 than silently selecting a fallback.
 
 `GET /api/work-board/general-tasks/tools` reports descriptors, their digest and
-excluded tools with reasons. `GET /api/work-board/tasks/{id}/plan` reads the
+excluded tools with reasons. `GET /api/work-board/task-types` lists the kinds of
+task Work's **New task** menu offers; see
+[Work: one New task menu](#work-one-new-task-menu-1368). `GET /api/work-board/tasks/{id}/plan` reads the
 owner's plan and acceptance state. `POST /api/work-board/tasks/{id}/plan` edits
 the same unattempted Triage card using exact task and plan revisions; it stages
 a new immutable artifact and revokes the previous binding. The existing promote
@@ -5223,7 +6372,7 @@ readback. [API recovery tests](../../backend/tests/test_general_task_native_disp
 cover paused full-Plan edits, original-child restart, held-callback cancellation,
 original returned-readback cleanup after a workspace settings change,
 full reserved history and corrupt-evidence recovery;
-[UI tests](../../frontend/src/components/cockpit/GeneralTaskPanel.test.tsx)
+UI tests (`GeneralTaskPanel.test.tsx`, retired in #1627)
 cover exact control bindings and truthful cancellation states. These isolated
 Linux receipts make no external provider call or quality claim. The contract is
 OS-agnostic; native macOS execution remains unverified.
@@ -5574,7 +6723,7 @@ The [native composition journey](../../backend/tests/test_communication_native.p
 uses actual isolated authenticated tasks, source callbacks, encrypted physical
 readback, separate native Mail/Calendar effects and literal provider readbacks,
 with scripted inference only at its owned transport. The
-[communication UI tests](../../frontend/src/components/cockpit/CommunicationPlanPanel.test.tsx)
+communication UI tests (`CommunicationPlanPanel.test.tsx`, retired in #1627)
 cover independent selection, stale authority, response loss and cleanup states.
 Current Linux validation still retains unresolved native process crashes
 (ordinary exit 139 and guarded exit 245); one debugger run passing 24 tests does
@@ -6008,7 +7157,7 @@ acceptance tests is intercepted at the governed boundary; no live provider or
 paid-inference proof is claimed.
 
 The M4 capability adds a bounded repository-repair path to the existing Work Board
-execution boundary. In **Work → Repository repair**, an authenticated operator
+execution boundary. In **Work → New task → Fix code in a repository**, an authenticated operator
 selects an owned active Goal and current revision, then supplies the strict
 repository-relative source and focused-test input. The form rejects protected
 paths, unsafe references, out-of-scope tests, and unbounded values before the
@@ -6024,8 +7173,8 @@ mutation is allowed. Artifact reads expose only safe identity, digest, expiry,
 and lifecycle metadata. The server then inspects a private snapshot, pauses
 for explicit code-egress consent (its source preview shows the model and what
 the provider can read, and the consent must name that model; a model changed
-since the preview is refused, #1195), and asks the governed `strategist_agent`
-route for one strict patch proposal. The operator reviews the exact proposal
+since the preview is refused, #1195), and asks the governed `repository_repair`
+route (#1111; `strategist_agent` before) for one strict patch proposal. The operator reviews the exact proposal
 and approval target before the selected executor's staged test/readback path
 can run.
 
@@ -6717,7 +7866,7 @@ physical erasure is not claimed.
 ### Exact Gmail reply send
 
 **Partial:** The [ADR-016](./decisions/016-exact-gmail-reply-send.md) operator
-path imports two separate grants in Settings → Accounts → Mail: readonly + identity and
+path imports two separate grants in Settings → Accounts → Mail → Details: readonly + identity and
 send + identity. Importing credentials grants no provider contact. Choose a
 current finite Goal and explicitly verify both grants against the same mailbox.
 Every refresh requires the exact observed scopes and the same stable identity;
@@ -6840,17 +7989,10 @@ operator controls. Their local deterministic and intercepted-transport checks
 do not require a provider key or network call; a live canary remains an
 operator-authorised optional check.
 
-The transport detail below documents the pre-#775 GPU topology for historical
-evidence and rollback diagnosis. It is not an active setup path:
-
-- `LOCAL_LLM_API_BASE=http://192.168.1.26:8000/v1` is the chosen direct GPU text
-  endpoint for Seraph text workloads;
-- `SERAPH_VLM_BASE_URL=http://192.168.1.26:8001` also exposes an optional
-  OpenAI-compatible text chat proxy under `/v1`;
-- that same wrapper performs screenshot vision through `/v1/analyze-file`.
-
-They share the model-fabric selection, trust, proof, and receipt vocabulary but
-remain separate transport adapters. `/api/settings/model-fabric` reports
+The pre-#775 GPU topology (a direct GPU text endpoint and a VLM wrapper,
+configured through `LOCAL_LLM_API_BASE` and `SERAPH_VLM_*`) is retired by
+ADR-040: those variables are ignored and create no route. The operator's own
+server, chosen per slot in Settings → Model, replaces it. `/api/settings/model-fabric` reports
 configured profiles and policies. The `model_fabric` field in
 `/api/runtime/status` reports
 selected and attempted routes, the last actual successful route, fallback,
@@ -6885,7 +8027,9 @@ no cloud model call; its OpenRouter OCR provider is removed and Apple Vision
 OCR stays on-device as the daemon's only OCR provider (the cloud-backed
 `codex-local` provider was removed by operator decision on 2026-11-13; a
 `codex-local` setting falls back to Apple Vision and the CLI refuses it). When screen analysis is enabled and this
-Mac is paired, the daemon uploads each allowed capture to the loopback backend
+Mac is paired, the daemon uploads each allowed capture to the validated loopback
+or Tailscale Serve HTTPS (`https://<node>.<tailnet>.ts.net`,
+[#1600](https://github.com/seraph-quest/seraph/issues/1600)) backend
 at `POST /api/observer/captures`, authenticated with the scoped paired-edge
 credential and its stored pairing policy (not a browser cookie; the daemon
 sends no Origin). The backend rejects built-in blocklisted apps, non-PNG/JPEG
@@ -6920,10 +8064,8 @@ size when the limits received from the backend change, and at UTC day
 rollover. It deletes only under limits received from the backend in that
 process, nothing before the first successful settings fetch, and keeps the
 last received limits through a backend outage; its last result is in
-`daemon-status.json` as `capture_budget.archive_prune`. The daemon reads
-the limits from `GET /api/settings/screen-analysis` without an operator
-session, so unless local no-login mode is on that read returns 401 and the
-daemon never receives limits: its archive is then never pruned. A 200 that
+`daemon-status.json` as `capture_budget.archive_prune`. The daemon reads the limits from `GET /api/settings/screen-analysis` with its paired-edge headers when paired (in both local loopback and authenticated Tailscale HTTPS modes, [#1600](https://github.com/seraph-quest/seraph/issues/1600)); without a pairing in authenticated mode that read returns 401 and the
+daemon keeps its fallback/last received limits without pruning its local archive. A 200 that
 lacks either limit, or a backend whose `screen-analysis-settings.json` is
 unreadable (the GET then omits both limits), also leaves the last received
 limits in force; the backend skips its own pruning with `settings_unreadable`
@@ -6951,11 +8093,17 @@ returns `analysis_available: false`), `/image` and `/provider-output` return
 `source_missing` and leaves digests and reports. `GET
 /api/settings/artifact-storage` reports `screenshot_folder.capture_store`
 (bytes, file count, cap, retention), shown read-only in the cockpit as
-"Stored captures". Existing archive files are removed only by these rules.
+"Stored captures". Existing archive files are removed only by these rules, and
+by `delete_after_analysis` (default on, configurable in **Settings → Automation →
+Screenshot folder** as **Remove screenshots after analysis**, #1599), which
+unlinks non-symlink image files inside the screenshot folder after semantic
+analysis succeeds (and deletes suppressed duplicate copies during folder scans)
+while retaining failed/blocked images and leaving stored `ScreenObservation`
+analysis, digests, and end-of-day reports intact.
 
-**Daemon context post ([#1248](https://github.com/seraph-quest/seraph/issues/1248), Partial):**
+**Daemon context post ([#1248](https://github.com/seraph-quest/seraph/issues/1248), [#1600](https://github.com/seraph-quest/seraph/issues/1600), Partial):**
 the daemon's window-context post `POST /api/observer/context` uses the same
-native ingress as the capture upload. A request with neither an Origin nor a
+native ingress as the capture upload (loopback or authenticated Tailscale Serve HTTPS `https://*.ts.net` from a tailnet peer IP; plain HTTP or non-tailnet peers are refused with `daemon_edge_transport_denied`). A request with neither an Origin nor a
 cookie skips the Origin requirement (the host allow-list still applies, and
 in local no-login mode so does the loopback-peer rule), gets no operator
 session, and must present the paired-edge
@@ -6972,21 +8120,17 @@ capturing locally (if screen capture is enabled); a paired daemon logs a refused
 change, and `last_context_post_at` in daemon status records only accepted
 posts.
 
-**Daemon notification receipts ([#1258](https://github.com/seraph-quest/seraph/issues/1258), Partial):**
-the daemon's receipts `POST /api/observer/notifications/{id}/ack`, `/fail`
+**Daemon notification receipts ([#1258](https://github.com/seraph-quest/seraph/issues/1258), [#1600](https://github.com/seraph-quest/seraph/issues/1600), Partial):**
+the daemon's poll `GET /api/observer/notifications/next` and receipts `POST /api/observer/notifications/{id}/ack`, `/fail`
 and `/display-attempted` were refused with `mutation_origin_required`, because
-the daemon sends no Origin. A request to exactly one of those three paths
-(one id segment, no trailing slash) with neither an Origin nor a cookie now
-skips the Origin requirement (host allow-list and, in local no-login mode, the
-loopback-peer rule still apply). Unlike the context post it still resolves
-the operator session, because a receipt is fenced to the claim made under that
-session, and the handler additionally requires the paired-edge credential,
-owned by that operator, before reading the body (bounded to 4 KiB). A
+the daemon sends no Origin. A request to exactly one of those routes
+with neither an Origin nor a cookie, over loopback or Tailscale Serve HTTPS (`https://*.ts.net` from a tailnet peer IP in password-auth mode), skips the Origin/cookie requirement (host allow-list still applies, and local no-login mode remains strictly loopback-only). The middleware authenticates the paired-edge credential and resolves
+its live owner operator (`authenticate_principal`), so the claim and receipt stay fenced to the owning principal, and notification handlers additionally check the paired-edge credential before reading the body (bounded to 4 KiB). A
 missing, invalid or revoked credential is refused, and the
 `X-Seraph-Daemon-Id` header must still match the receipt's `worker_id`. No
 other notification route (dismiss, dismiss-all, test, reconcile) gains a
-no-Origin pass. A paired daemon sends its paired-edge headers on these receipts
-only to its validated loopback backend; an unpaired daemon's receipts are
+no-Origin pass. A paired daemon sends its paired-edge headers on these routes
+only to its validated loopback or Tailscale HTTPS backend; an unpaired daemon's receipts are
 still refused.
 
 The optional [selected-text companion](https://github.com/seraph-quest/seraph/issues/926)
@@ -7021,7 +8165,7 @@ starts `gh`), `backend/src/integrations/github_activity.py` and
   (full gh scope; Seraph only issues read GETs)." See the
   [ADR-011 addendum](./decisions/011-finite-github-connection-consent.md#addendum-local-gh-login-as-an-activity-read-source-1264).
 - **Turning it on.** Run `gh auth login` yourself, in your own terminal. Then
-  open Settings → Accounts → GitHub → **GitHub activity for reports** and press **Check
+  open Settings → Accounts → GitHub → Details → **GitHub activity for reports** and press **Check
   gh login**. Seraph runs `gh --version` and `GET /user` and shows the version,
   path and login; it stores nothing. Choose the repositories, tick the
   acknowledgement (optionally the model-analysis box) and press **Enable**. The
@@ -7228,7 +8372,8 @@ starts `gh`), `backend/src/integrations/github_activity.py` and
 
 ### Permissions in Connections
 
-**Partial.** The Connections section's **Permissions** panel lists the current login's grants from
+**Partial.** The Connections section's **Permissions** panel (folded under
+[What's connected](#connections-whats-connected-1368) since #1368) lists the current login's grants from
 `GET /api/extensions/effective-grants`, each with its revoke control. Every
 grant's `limits` is a flat map: a value is null, text, a boolean or a finite
 number. The cockpit checks the whole inventory against that rule and shows
@@ -7249,6 +8394,20 @@ number. The cockpit checks the whole inventory against that rule and shows
   NEAR TEE egress revoke, and every other grant are still returned. If the
   provider owner itself fails, its exception type is logged and no provider
   row is returned.
+- **MCP server rows (#1553).** Each MCP server whose Accounts card manages an
+  allow list shows as a `mcp_server` row: the joined tool names
+  (`limits.allowed_tools`, bounded to the panel's 2048-character text bound,
+  with a count of the tools left off), the exact `allowed_tool_count`, whether
+  the server is enabled and connected, and the allow list's persisted revision
+  — `0` when never edited, bumped by every edit that changes the stored list,
+  stored in the server's JSON config entry so it survives restarts. The row has
+  no revoke control: its allow list is edited on the Accounts card. Like the
+  provider rows, each MCP row is checked on its own: a row that breaks the
+  panel's bounds (a malformed stored revision, a server name too long to show)
+  is left out with a logged warning naming the row and the failed check, and
+  `mcp_server` is listed under `unavailable`, while the other rows are still
+  returned. If the MCP owner itself fails, its exception type is logged and no
+  MCP row is returned.
 - **Waiting (#1368 follow-up).** The panel sets no time limit on a request:
   a read on a busy host may be slow and still right. While a request is open
   it shows "Loading grants…" (for the first read) and a **Stop waiting**
@@ -7335,6 +8494,81 @@ unverified.
 
 ## Memory
 
+### Sourced entity facts (#1313)
+
+**Partial (slices 1 and 2a).** A fact is a typed claim about one entity
+(`memory_entities`): a predicate from a closed list (`role`, `located_in`,
+`works_on`, `member_of`, `prefers`, `committed_to`, `note`) and a value,
+optionally naming a second entity. `role` and `located_in` hold one active
+value per entity; the others may hold several.
+
+- **Never written silently.** `POST /api/memory/fact-proposals` creates or
+  replays a proposal and writes no fact. `POST
+  /api/memory/fact-proposals/{id}/review` with `accept` or `reject` must
+  quote the revision and `preview_digest` the operator saw. A changed proposal
+  is refused with `fact_proposal_changed`. `POST .../revise` stages an edited
+  value as the next revision, which the operator then accepts. Accepting
+  writes the fact and its source row; rejecting records no learning. Each step
+  writes one audit event carrying ids only, never fact text.
+- **One review per claim.** A repeat of the same request, or the same claim
+  (compared after Unicode, spacing and case normalisation) while it is
+  pending, returns the existing proposal, unless the two differ in the fact
+  they correct (`fact_claim_pending`), so a correction is never folded away.
+  A claim that is already an active fact is refused with
+  `fact_claim_already_active`.
+- **Corrections.** A new value for a single-valued predicate is refused with
+  `fact_conflicts_with_active` unless the proposal names the fact it corrects.
+  Accepting a correction marks the old fact `superseded` and links it to the
+  new one; nothing is rewritten in place.
+- **Sources.** Every fact has source rows (`source_kind`, `source_ref`,
+  optional excerpt). Two kinds are enabled. An operator-stated fact's source
+  is the operator's own request id, and nothing is copied. A
+  `conversation_message` source (slice 2a) must be a message whose
+  operator-session lineage belongs to the same operator identity and that is
+  the operator's own user-role message. Its excerpt must be at least 8
+  characters after normalisation and must quote whole words of the message
+  (spacing and case aside): a shorter excerpt, or one found only inside a
+  word, is refused with `fact_source_excerpt_invalid`; an excerpt the message
+  does not contain at all is refused with `fact_source_excerpt_mismatch`. The
+  stored excerpt is the message's own words. Another owner's message, a
+  missing one and one without lineage all answer `fact_source_unavailable`.
+  Accepting checks the source again. The HTTP route takes operator statements
+  only; message sources come from the extractor (a later slice). Memory and
+  connector sources wait for their own deletion cascades.
+- **Deleting a conversation** removes its evidence in the same transaction:
+  - the source rows citing its messages go;
+  - an active fact left with no source is `retracted`, unless the operator
+    edited its value, in which case the operator's review becomes its source;
+    facts that are not active are left alone;
+  - every proposal citing the messages loses its excerpt;
+  - pending proposals are `withdrawn`, and withdrawn and rejected proposals
+    also lose their value: their claim, request-idempotency and preview keys
+    become random `removed:` tokens, so no hash of the deleted text survives;
+    an accepted-after-edit proposal keeps its claim key, but its pre-edit
+    claim key and preview digest are tokenized;
+  - a pending correction of a fact retracted here is `withdrawn` too, since
+    its target is gone and it could never be accepted;
+  - a decided proposal keeps its status and revision, so its review replays.
+
+  Accepted values stay, because the operator reviewed them. One audit event
+  records the counts, including withdrawn corrections.
+- **Reading.** `GET /api/memory/entities/{id}/facts` returns the active facts
+  (`include_history=true` adds superseded ones), each with every source, at
+  most 50 per page with a `next_cursor`. `GET /api/memory/fact-proposals` is
+  paged the same way. The entity table is shared, so the response carries
+  only the entity type, and it returns 404 `fact_entity_unavailable` unless
+  the reader has a fact or proposal on that entity. Proposing a fact does
+  reveal whether a shared entity id exists (an unknown id answers 404); entity
+  ids are random, and the entity page slice decides whether to close this.
+- **Ownership and lifetime.** Rows belong to the stable operator identity and
+  survive re-login. A session without proven ownership continuity is refused
+  with 403 `ownership_proof_required`; a revoked or expired session gets 401
+  `authentication_required`, as on the rest of the memory router. Nothing expires and nothing decays; the
+  consolidator, embeddings and memory decay do not touch facts.
+- The in-session cores mirror the Cordis `memory.propose` and
+  `memory.applyReviewed` shapes, so the #1064 memory mutation service can
+  route fact reviews through Cordis with the other memory mutations.
+
 ### Cockpit shell layout (#1172)
 
 The cockpit shell has one fixed hierarchy. Talking to Seraph, what needs the
@@ -7387,7 +8621,7 @@ preview with redacted fixtures, not in a live managed cockpit.
 - **Needs you.** At the top of the navigation rail: pending approvals, from
   `/api/approvals/pending`, open the approvals pane. The shell reads one page of
   8, so a full page shows as **8+**. Queued native desktop
-  notifications open Settings → Accounts → Native. A link leads to Home for next steps,
+  notifications open Settings → Accounts → Desktop with its Details open, and the card says how many wait. A link leads to Home for next steps,
   Inbox decisions and blocked work. If approvals have not loaded, the rail says
   so ("Approvals not confirmed · check again") instead of showing zero.
 - **Narrow windows (#1368).** At 768 px and below the dock sits above the
@@ -7543,8 +8777,8 @@ Root causes of the defects reported in #1172 on `develop` @ 0850178d:
 
 The cockpit reads in one type system. This is **Partial**: it is a stylesheet
 change checked by a stylesheet test and in the offline fixture preview, not in a
-live managed cockpit, and the component kit that replaces the floor is not
-built.
+live managed cockpit. The component kit below replaces the floor in Settings,
+Home and the conversation dock; other sections still rely on the floor.
 
 - **Fonts.** `frontend/src/styles/tokens.css` names two stacks: the operating
   system's UI sans (`--font-ui`, Inter when the machine has it) and its
@@ -7573,6 +8807,208 @@ built.
 `frontend/styles.readability.test.ts` fails if a stylesheet sets a size under
 the floor, names a font outside the tokens, loads a remote font or stylesheet,
 or restores global pixel rendering.
+
+### Cockpit component kit (#1368)
+
+Settings, Home and the conversation dock draw their controls from one small
+kit in `frontend/src/components/ui/`, so each kind of control looks the same
+in all three. This is **Partial**: component tests cover every piece and its
+states, and a stylesheet test checks its colours; it was not checked in a live
+managed cockpit. Goals' priority list has moved onto it. In Goals, the
+priority editor (`GoalForm`), the goal loop panel, the programme panel
+(`GoalProgrammePanel`) and the section header's **New goal** button have not
+moved yet, nor have Inbox, Work, Library and Reports. Connections' **What's
+connected** list is drawn by the kit; the panels folded under it have not moved.
+
+| Piece | What it draws |
+| --- | --- |
+| `Button` | One button in four variants: **primary** (the one main action, such as **Send** or **Get your first result** on an empty Home), **secondary** (every other action), **quiet** (a lesser action beside a stronger one, and icon-only buttons such as collapse and dismiss) and **danger**. A default and a compact size; disabled buttons are dimmed and do not act. It never submits a form unless it is the form's submit button. `buttonClassName` gives the same look to a button another component draws. |
+| `Field` with `Input`, `Select`, `Textarea` | A real `<label>` tied to its control, optional help text and error text. The control reads the help and error as its description and is marked invalid when there is an error. The label can be kept for screen readers only. |
+| `Pill`, `ToneDot` | A status word in a tinted pill, and the small coloured dot: good, info (working), warn (needs you), bad (blocked) or off. The word always carries the state; the dot is decorative. |
+| `Card` | A framed block with an optional heading and actions. |
+| `Checkbox` | A native checkbox in the cockpit accent with a visible focus ring, dimmed when disabled. It has no label of its own; the owner names it. |
+| `Fold` | A closed disclosure on `<details>`/`<summary>`, open or closed by its owner or by itself; content can mount on first open. |
+| `EmptyState` | A heading, what will appear, one action and an optional quiet line. |
+| `LoadState` | Loading, empty, error (with **Try again** when the owner can read again) and ready. It draws the state it is given and never waits on a timer. |
+
+- **Look.** Sans text from the type tokens, nothing under 12 px, square
+  hairline frames, and a visible 2 px focus ring. Colours come only from the
+  cockpit's own tokens, which the dark and light themes both define;
+  `frontend/src/components/ui/ui.css` names no colour of its own. The
+  Settings and Goals size overrides no longer reach kit controls.
+- **Settings.** The shared pieces in
+  `frontend/src/components/settings/settingsLayout.tsx` (`SettingsRow`,
+  `AccountCard`, `SettingsDetails`, `SettingsFold`, `SettingsGroup`,
+  `cardButton`, `settingsActionClass`, `settingsLinkClass`) are drawn by the
+  kit with the same names, props, labels and test ids. Each card's one button
+  is a compact secondary button; lesser actions are compact quiet buttons;
+  the status dot uses the theme's colours instead of fixed green, yellow and
+  red.
+- **Home.** Refresh, the paging and onward buttons, and the shortcuts shown
+  when Home could not load are kit buttons; each section is a kit card; the
+  calm first-run state is a kit empty state whose one action is **Get your
+  first result**; a failed or partial read is a kit error line; row details
+  and **About this snapshot** are kit folds. Continuation rows stay list rows.
+- **Conversation dock.** **New thread**, collapse, the **Chat** tab, starter
+  messages, **Review approval** and **Open Settings** in messages, the
+  onboarding **Skip onboarding** and dismiss buttons and **Send** are kit
+  buttons; the thread picker and the composer are kit fields (the composer
+  keeps its "Enter to send · Shift+Enter for a new line" help as its
+  description); the activity dots are kit tone dots.
+- **Goals (slice 9).** Each priority's status is a real checkbox named
+  "Done:" and the priority's title, checked when the priority is completed.
+  Ticking or clearing it sends the same status change as the old "[ ]" / "[x]"
+  toggle (active to completed and back, with the stored revision), and it is
+  disabled for recovered read-only priorities, as before. Paused and abandoned
+  priorities show that word beside an unticked box, and the word is the
+  checkbox's description for screen readers; ticking one completes it, as
+  before. The row actions are compact kit buttons with words: **Inspect**,
+  **Edit** and **Delete**, each named with the priority's title for screen
+  readers; **Delete** still asks for confirmation first. On phones (below the
+  `sm` width) they are always shown on their own line under the title, since a
+  touch screen cannot hover. From `sm` up they appear on hover or keyboard
+  focus, and a narrow row (deep in the tree) still drops them under the title
+  instead of squeezing it. In the priorities modal the list's **+** is now
+  **New goal**; the inline Goals section shows only its header's **New goal**.
+  Search, level and domain filters are kit fields with screen-reader labels.
+  Priority domains list only the domains that hold at least one priority; when
+  none does, one line says "No domain has a priority yet." instead of five
+  bars at 0%, and the completed count is hidden while there are no
+  priorities. The numbers are the dashboard's, unchanged. Goals and Settings
+  scope styles, including the Goals section's own field rule in
+  `CockpitShell.css`, no longer reach kit controls.
+- **Removed.** The unused `PixelBorder` component and its `.pixel-border`
+  style.
+
+### Work: one New task menu (#1368)
+
+Work opens on the task board. Its header has one **New task** button and
+**Refresh board**, instead of the eleven task buttons it had before. **New
+task** opens a menu of the kinds of task you can start; each shows a plain
+name and one line about what it does. Choosing one opens the same form its
+old button opened, with the same steps. This is **Partial**: backend and
+component tests cover it; it was not checked in a live managed cockpit.
+
+| Menu entry | Opens | Was the button |
+| --- | --- | --- |
+| Describe a task | the typed task form | Describe a task |
+| Prepare replies and meeting notes | the communications preparation form | Prepare communications |
+| Add a task by hand | the goal-linked task form | Create task |
+| Check public web pages | the public browser task form | Public browser task |
+| Research a question | the research form | Research dossier |
+| Tidy up JSON | the fixed JSON formatter | Isolated JSON formatter |
+| Run a tool you added | the reviewed authored package form | Reviewed authored package |
+| Compare two invoices | the private invoice comparison | Private invoice comparison |
+| Ask a private model | the NEAR text question | NEAR text question |
+| Prepare for a meeting | the calendar meeting preparation form | Calendar meeting prep |
+| Fix code in a repository | the repository repair form | Repository repair |
+
+- **Where the list comes from.** The menu reads
+  `GET /api/work-board/task-types` (operator session required, like the rest
+  of `/api/work-board`). The backend projects it read-only from the Work
+  Board's capability registry, `REGISTERED_CAPABILITIES` in
+  `backend/src/work_board/dispatcher.py`, in
+  `backend/src/work_board/task_types.py`: an entry is listed only while the
+  capability it creates is registered there as task input. **Run a tool you
+  added** uses the authored-package namespace, and **Add a task by hand**
+  needs no capability. The endpoint writes nothing, contacts no provider and
+  starts no work.
+- **Response.** `{"task_types": [{"id", "label", "description",
+  "capability_id", "available", "unavailable_reason"}]}`. `id` is a stable
+  code the cockpit keys its forms on (`describe`, `communications`,
+  `board-task`, `browser`, `research`, `json-format`, `authored-package`,
+  `document-compare`, `near-text`, `calendar-prep`, `repo-repair`);
+  `capability_id` is the registry's kind code, or `null` for the hand-written
+  task and the authored namespace.
+- **Can't start now.** An entry whose registration carries a block reason, or
+  that needs the typed task planner while it isn't running (**Describe a
+  task**, **Prepare replies and meeting notes**), is listed but cannot be
+  chosen, and its line says why in plain words. An id this cockpit has no form
+  for is shown the same way. Everything else each form checks (goals,
+  consent, connections, a configured model) is still checked by the form, as
+  before.
+- **Keyboard.** The button says it opens a menu and whether it is open.
+  Arrow Down or Up opens it on the first or last entry; the arrow keys, Home
+  and End move; Enter or Space chooses (Space on release, so the release
+  never lands on **New task**); Escape or a press outside closes it, and
+  Escape puts focus back on **New task**; Tab closes the menu and moves on
+  from **New task**. The menu is drawn over the page next to the button, so
+  the short Work panel never cuts it off: it opens toward the side of the
+  window with more room, upward when there is little room below, scrolls
+  inside itself when long, and follows the button when you scroll or resize. Choosing an entry also leaves
+  focus on **New task** while its form opens, and the hand-written task form
+  returns focus there when it closes.
+- **States.** The list is read when Work opens and again each time the menu
+  opens, so availability is current; a list already shown stays on screen
+  while it is read again, and stays if that read fails. Before the first list
+  arrives the menu says it is loading; if there is no list yet and the read
+  fails it says so with **Try again**; if the server offers none it says
+  that. These use the kit's `LoadState` and `EmptyState`.
+
+### Connections: what's connected (#1368)
+
+The cockpit's **Connections** section opens on **What's connected**: one row
+per account or connection that Seraph's existing status endpoints report. Each
+row has the account's name (a calendar or Gmail label, a login, a repository)
+and its service, a status pill (**Connected**, **Needs attention**, **Not
+connected** or **Couldn't check**), one plain line, and one action, **Open in
+Settings**, which opens that account's card in Settings → Accounts. Nothing on
+this page changes an account. This is **Partial**: component tests cover the
+list and its readers; it was not checked in a live managed cockpit.
+
+| Source | Endpoint | Rows |
+| --- | --- | --- |
+| Telegram | `GET /api/telegram/status` | One; "Not paired." when there is no pairing |
+| Calendar | `GET /api/calendar/connections` | One per saved calendar that isn't disconnected, else one "Not connected." |
+| Gmail | `GET /api/capabilities/mail/connections` | One per saved Gmail account that isn't disconnected, else one "Not connected." |
+| GitHub | `GET /api/capabilities/github/connection` | One, named by its repository; "Not set up." when nothing is chosen or allowed |
+| Forgejo | `GET /api/capabilities/forgejo/connection` | One, named by its login; "Not set up." when off, and the card's "disconnected" line when revoked |
+| Moltbook | `GET /api/capabilities/moltbook/connection` | One, named by its account; "Not set up." when off |
+| Connectors | `GET /api/connectors` | One per SDK connector listed; none when none is listed |
+| Desktop app | the `daemon` block of `GET /api/observer/continuity`, which Connections already reads | One; after a failed refresh it says **Couldn't check** with the last state seen, never that state as current |
+
+- **Same words as Settings.** The status lines come from
+  `frontend/src/lib/accountStatus.ts`, which the Accounts cards use too, and
+  from the connector card's own `cardView`. The list reads the same sources
+  as Settings → Accounts; a test checks that every Accounts card has a source
+  here and every row opens an Accounts card that exists. The readers are in
+  `frontend/src/lib/connectionsOverview.ts`; each checks its payload as the
+  card does (Calendar and Gmail with the cards' own validators), and a payload
+  it can't read counts as a failed check. When Telegram reports a problem, the
+  line says so beside the raised pill.
+- **Order.** What needs attention first, then anything that couldn't be
+  checked, then what is connected, then rows still checking, then what isn't
+  connected; Accounts order within each.
+- **States.** Each source's row says **Checking** until that source answers,
+  then fills in at once; a slow source holds only its own row. A source that
+  fails shows a **Couldn't check** row and the others still show; when none
+  answers, one line says so with **Try again** (the desktop row still shows).
+  Once every row has answered and nothing is connected, an empty state whose
+  one action is **Open Settings → Accounts**; it never appears while a row is
+  still checking.
+- **Reading.** Each source is read once when Connections opens and again on
+  **Refresh** (which also re-reads the desktop app's continuity); there is no
+  polling, timer or time limit. **Refresh** is never disabled: it aborts the
+  reads in flight, leaves their response bodies unread and ignores their late
+  answers. While a refresh reads, each row keeps its last answer, marked busy,
+  until its new answer lands, so rows don't jump and a focused button stays;
+  when **Try again**'s alert goes, focus moves to **Refresh**. Leaving the
+  section aborts the reads the same way. The list is not shown when you're
+  signed out, so a signed-out cockpit makes none of these reads; while the
+  sign-in check is still running, its place is held and nothing is read. A
+  sign-in check that fails for another reason (a server error, the network or
+  its time limit) still shows the list.
+- **Accessibility.** The rows are a list named **Connections**; the pill's
+  word is text; each action's name keeps "Open in Settings" and adds the
+  service and account, such as "Open in Settings: Gmail, x@example.com".
+- **Below the list.** **Permissions: what Seraph is allowed to do** (the
+  grants panel), **Seraph's presence** (the presence animation),
+  **Desktop app and Telegram capture** (the desktop shell, its continuity
+  details and the Telegram capture form) and **Last item you selected
+  elsewhere** (the **Selected item** inspector; nothing in Connections selects
+  an item) are closed folds that mount their content when first opened.
+  Their contents and loaders are unchanged. The floating Windows workspace
+  (More → Workspace windows) shows these panes as windows, as before.
 
 ### Cockpit navigation and canonical inspector
 
@@ -7629,7 +9065,7 @@ The earlier attention/recovery journey is mechanically verified through real ASG
 This remains **Partial**; live provider and external-account usefulness remain
 explicitly **external-unverified**.
 
-Connections labels Seraph presence as unknown until a complete continuity
+Connections labels Seraph presence (in its **Seraph's presence** fold) as unknown until a complete continuity
 payload has been confirmed. A failed refresh retains previously confirmed
 values with explicit stale and last-confirmed labels. Missing metadata does
 not establish a clear queue, ready reach, or active proactive guidance; the
@@ -7715,7 +9151,7 @@ Constitution's [standing no-evals direction](./00-project-constitution.md#no-eva
 **Status:** Partial; availability requires the installed reviewed program
 revision and the declared host/profile proof. [ADR-013](./decisions/013-fixed-reviewed-local-tool-package.md)
 defines one optional fixed package, `seraph.tool.json-format` v1.0.0, exposed as
-`work.json-format.v1`. Work → **Isolated JSON formatter** shows its exact manifest,
+`work.json-format.v1`. Work → **New task** → **Tidy up JSON** shows its exact manifest,
 content digest, permissions and limits. Select a current Goal, review and
 approve that exact package, then create a JSON task. The existing dispatcher
 owns Ready/admission, priority and execution; there is no installer or registry.
@@ -7742,7 +9178,7 @@ repository-local private directory with `selinux=disabled`, `man=disabled`,
 `tests=false`, `bash_completion=disabled`, `zsh_completion=disabled`; leave
 `assume_kernel` unset and verify its effective empty default. The approved
 bubblewrap binary SHA-256 is
-`95a4c13e9652537a941aea7c714516f199f477312eadd4f172845e0e0b4f87f5`.
+`c0dc10821e9dcc031535bac21100880c11cc50aceb32a877e6482fbeade80036`.
 A differing binary remains Blocked pending review; Seraph does not install or
 download a replacement during use.
 
@@ -7763,9 +9199,19 @@ sha256sum build/916-embedding-r5/isolated-python
 ```
 
 The approved launcher digest is
-`409611f20b3c59146155e6dad7e274e062bc9b756085c81d479bd6365da8fb54`.
-The launcher obtains a bounded native hash seed before isolated initialization;
-no `/dev` device bind or package-controlled import path is permitted.
+`7712249fa2c8210edf803b94fe882cd2b7dbd2237af6172d8e5de3da94617b4c`.
+Both approved digests come from a build on Ubuntu 26.04.1 x86_64 with
+GCC 15.2.0, libcap 2.75, Ninja 1.13.2, Meson's default build type and a
+CPython 3.12.8 built from the python.org release tarball; another compiler
+or distribution can produce different bytes.
+Before the interpreter starts, the launcher itself checks the platform, closes
+inherited descriptors, sets the CPU, address-space, file-size, descriptor and
+core limits, requires exactly descriptors 0-2, sets no_new_privs and installs
+the reviewed seccomp filter. It then reads the fixed bootstrap and obtains a
+bounded native hash seed before isolated initialization. The bootstrap uses no
+extension module; it only verifies that enforcement from `/proc/self` before
+running the package. No `/dev` device bind or package-controlled import path is
+permitted.
 
 Manually prepare `<canonical workspace>/artifacts/tool-package-runtime/json-python-bwrap-v1`
 under private, owner-controlled ancestry. All directories must be mode 0700;
@@ -8048,7 +9494,7 @@ macOS host readiness, and no measured-quality or learning claim is made.
 
 ### Optional Moltbook adapter profile
 
-The bounded `work.moltbook.v1` adapter uses **Settings → Accounts → Moltbook** and
+The bounded `work.moltbook.v1` adapter uses **Settings → Accounts → Moltbook → Details** and
 existing owner Vault, Goal, approval and durable-job records. Linux and macOS
 core operation does not depend on Moltbook. Selecting a Vault credential is
 local configuration with no Goal or remote-use permission implied. Account
@@ -8159,7 +9605,7 @@ usefulness claim.
 [ADR-029](./decisions/029-profiled-browser-interactions.md) adds two reviewed
 form profiles on the same fixed Forgejo connection: `forgejo.issue-create.v1`
 (new issue in an owned repository) and `forgejo.issue-comment.v1` (comment on an
-existing ordinary issue). In Settings → Accounts → Forgejo, after the backend session job,
+existing ordinary issue). In Settings → Accounts → Forgejo → Details, after the backend session job,
 explicitly activate the profiles you want (activation contacts no provider and
 grants no POST). Prepare a form with its literal title/body: Seraph reads the
 exact form with scripts disabled and shows a protected literal preview. A
@@ -8177,4 +9623,33 @@ disposable local Forgejo 15.0.9. Production Codeberg remains blocked.
 
 [ADR-021](./decisions/021-exact-forgejo-issue-title.md) accepts one ordinary-issue title edit through the real Forgejo v15.0.9 editor, using backend-only session secrets and an exact separately approved title. The bounded profile has actual signed local Forgejo, Chromium, canonical job and cockpit evidence; availability requires the installed reviewed program revision. Live Codeberg is mechanically blocked pending a separate reviewed account/site/version activation path. Providing a key cannot enable live execution. Provider title history and notifications remain; the provider offers no atomic revision CAS or idempotency key. A lost response stays Unknown, read-only observation never resubmits, and reversal requires a new exact approval. Configuration grants neither Goal budget nor mutation permission.
 
-In Settings → Accounts → Forgejo, select an owned Vault credential and active Goal, explicitly grant read consent (it lasts until you revoke it, change the connection or log in again), and run the bounded backend session job. The title preview shows exact old/new titles and numeric repository/issue identity before a separate unchecked approval and one Save. Jobs retain their original deadlines and exact request identities across reload and restart. An exact historical retry returns the original receipt without another provider contact. A separate acknowledged GET-only recovery reports the observed title while retaining the original Unknown and reservation; equality cannot establish attribution. The live original Root may explicitly withdraw an accepted job with a protected never-started journal, zero attempts/fence and no lease, execution request, contacts, effects or output, even after provider READ revocation, credential rotation or an owned Goal correction. This SQL-only withdrawal grants no execution and cannot release a started Unknown job. Revocation invalidates usable session authority and current private reads, and clears the fetched output display. Every outcome records `no_learning`; local mechanism evidence makes no live-account or quality claim.
+In Settings → Accounts → Forgejo → Details, select an owned Vault credential and active Goal, explicitly grant read consent (it lasts until you revoke it, change the connection or log in again), and run the bounded backend session job. The title preview shows exact old/new titles and numeric repository/issue identity before a separate unchecked approval and one Save. Jobs retain their original deadlines and exact request identities across reload and restart. An exact historical retry returns the original receipt without another provider contact. A separate acknowledged GET-only recovery reports the observed title while retaining the original Unknown and reservation; equality cannot establish attribution. The live original Root may explicitly withdraw an accepted job with a protected never-started journal, zero attempts/fence and no lease, execution request, contacts, effects or output, even after provider READ revocation, credential rotation or an owned Goal correction. This SQL-only withdrawal grants no execution and cannot release a started Unknown job. Revocation invalidates usable session authority and current private reads, and clears the fetched output display. Every outcome records `no_learning`; local mechanism evidence makes no live-account or quality claim.
+
+### Ground-up `@seraph/pixel-ui` console and Tauri 2 desktop (`#1626`) {#pixel-ui-and-tauri-desktop}
+
+Under Epic [#1622](https://github.com/seraph-quest/seraph/issues/1622) Phase 3
+([#1626](https://github.com/seraph-quest/seraph/issues/1626)), the shared
+`packages/pixel-ui` (`@seraph/pixel-ui`) package renders both the web cockpit
+(`frontend/src/App.tsx` via `frontend/src/lib/pixelWebBridge.ts`, retiring
+`CockpitView.tsx`) and the Tauri 2 desktop application (`seraph-rs/apps/seraph-app`
+via `src/tauriBridge.ts`):
+
+- **Four views and compact HUD:** `Sanctum` (true single-chat stream, pending
+  approvals, tool-stream cards, push-to-talk + barge-in composer), `Quest Log`
+  (goals tree, guardian opportunities, and Coach check-in launcher targeting
+  Sanctum), `Codex` (canonical memory, fact proposals, and end-of-day reports),
+  `Armory` (MCP servers, `seraph.plugins.yaml`, progressive skills, native voice/
+  `vocabulary.json`, theme switch, and `SettingsPanel`), plus `FloatingHudView`
+  (`?mode=hud`).
+- **Native audio and macOS `NSPanel` bridge:** `seraph-rs/crates/seraph-core`
+  manages `DesktopConfig`, `VocabularyConfig`, PCM16 WAV framing/RMS calculation,
+  the `/ws/voice` Rust client, and embedded `seraph-daemon` / edge `mcp-bridge`
+  lifecycle. On macOS, `src-tauri/swift/SeraphMacBridge/` configures a pre-warmed
+  `[.nonactivatingPanel, .borderless]` `.statusBar` `.canJoinAllSpaces` `NSPanel`
+  with Carbon `HotkeyMonitor` (`Option+Space` default) and native `AVAudioEngine`
+  capture/playback (`WhisperKit` ANE CLI or on-device `SFSpeechRecognizer` with
+  `vocabulary.json`, falling back to `jupyter` CPU-only `/ws/voice`). On Linux,
+  `platform_linux.rs` uses `cpal` and `tauri-plugin-global-shortcut`. Status:
+  **Partial** (verified via TypeScript, Vitest, Rust workspace/clippy, and
+  offline preview checks; live `NSPanel` GUI latency and Linux desktop execution
+  remain operator-verified).

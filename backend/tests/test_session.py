@@ -8,7 +8,6 @@ from sqlalchemy.exc import IntegrityError
 
 pytestmark = pytest.mark.usefixtures("mocked_canonical_inference_context")
 
-from config.settings import settings
 from src.agent.session import (
     MessageIngressConflictError,
     SessionManager,
@@ -579,7 +578,7 @@ class TestGenerateTitle:
         mock_response.choices = [MagicMock()]
         mock_response.choices[0].message.content = "AI Discussion"
 
-        with patch.object(settings, "local_runtime_paths", ""), patch(
+        with patch(
             "src.llm_runtime.completion_with_fallback",
             AsyncMock(return_value=mock_response),
         ) as mock_completion:
@@ -587,28 +586,8 @@ class TestGenerateTitle:
 
         assert title == "AI Discussion"
         assert mock_completion.await_args.kwargs["runtime_path"] == "session_title_generation"
-        assert mock_completion.await_args.kwargs["local_runtime_only"] is False
         call = mock_completion.await_args.kwargs
         assert call["request_context"].data_digest == canonical_digest(call["messages"])
-
-    async def test_generates_title_uses_openrouter_when_local_runtime_is_configured(self, async_db, sm):
-        await sm.get_or_create("s1")
-        await sm.add_message("s1", "user", "Tell me about AI")
-        await sm.add_message("s1", "assistant", "AI is fascinating")
-
-        mock_response = MagicMock()
-        mock_response.choices = [MagicMock()]
-        mock_response.choices[0].message.content = "AI Discussion"
-
-        with patch.object(settings, "local_runtime_paths", "session_title_generation"), patch(
-            "src.llm_runtime.completion_with_fallback",
-            AsyncMock(return_value=mock_response),
-        ) as mock_completion:
-            title = await sm.generate_title("s1")
-
-        assert title == "AI Discussion"
-        assert mock_completion.await_args.kwargs["runtime_path"] == "session_title_generation"
-        assert mock_completion.await_args.kwargs["local_runtime_only"] is False
 
     async def test_skips_non_default_title(self, async_db, sm):
         s = await sm.get_or_create("s1")

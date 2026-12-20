@@ -51,6 +51,7 @@ from src.work_board.repository import (
     WorkBoardRepository,
 )
 from src.security.trust_contract import AuthorityGrant, PrincipalType, TrustPrincipal
+from tests.support.accounting import accounting_db  # noqa: F401 - fixture
 
 
 OWNER = WorkBoardOwner(principal_id="operator:m4", session_id="session:m4")
@@ -936,33 +937,42 @@ async def test_missing_openrouter_route_blocks_without_provider_call(async_db, m
     admit_call.assert_not_awaited()
 
 
-@pytest.mark.openrouter_legacy  # ADR-035: OpenRouter credential/timeout proposal outcomes on the intercepted historical route
-@pytest.mark.asyncio
-async def test_missing_openrouter_credential_blocks_before_admission(async_db, monkeypatch):
-    async with async_db() as db:
-        await _goal(db, goal_id="goal-m4-missing-key")
-        task = await _task(
-            db,
-            task_id="triage-missing-openrouter-key",
-            goal_id="goal-m4-missing-key",
-            status=WorkBoardStatus.triage,
-            requires_review=False,
-        )
-
+def _m4_operator() -> AuthenticatedOperator:
     principal = TrustPrincipal(
         principal_id=OWNER.principal_id,
         principal_type=PrincipalType.OPERATOR,
         grants=(AuthorityGrant.MODEL_INFERENCE,),
         session_id=OWNER.session_id,
     )
-    operator = AuthenticatedOperator(
+    return AuthenticatedOperator(
         session_id=OWNER.session_id,
         principal=principal,
         idle_expires_at=_now() + timedelta(minutes=5),
         absolute_expires_at=_now() + timedelta(hours=1),
     )
-    monkeypatch.setattr(settings, "openrouter_api_key", "")
-    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+
+
+@pytest.mark.asyncio
+async def test_missing_near_credential_blocks_before_admission(accounting_db, monkeypatch):
+    # #1484: the proposal route is the NEAR TEE text slot (OpenRouter is
+    # retired); its write-only key is missing from the vault, so the sealed
+    # precontact gate blocks before any job admission or provider contact.
+    from src.vault.repository import vault_repository
+    from tests.near_tee_support import near_inference_requests, prepare_near_tee_vertical
+    sessions = accounting_db[2].accounting_sessions
+    async with sessions() as db:
+        await _goal(db, goal_id="goal-m4-missing-key")
+        task = await _task(
+            db,
+            task_id="triage-missing-near-key",
+            goal_id="goal-m4-missing-key",
+            status=WorkBoardStatus.triage,
+            requires_review=False,
+        )
+
+    operator = _m4_operator()
+    near = await prepare_near_tee_vertical(monkeypatch)
+    assert await vault_repository.delete("near_api_key") is True
     provider_call = AsyncMock()
     admit_call = AsyncMock()
     monkeypatch.setattr(triage_service, "_invoke_governed_proposal", provider_call)
@@ -974,21 +984,22 @@ async def test_missing_openrouter_credential_blocks_before_admission(async_db, m
         kind="specify",
         request=WorkBoardProposalRequest(
             expected_revision=task.task_revision,
-            idempotency_key="missing-openrouter-key",
+            idempotency_key="missing-near-key",
         ),
         operator=operator,
     )
 
     assert result["status"] == "blocked"
-    assert result["blocked_reason"] == "openrouter_route_unavailable"
+    assert result["blocked_reason"] == "near_tee_credential_unavailable"
     assert result["provider_contact_state"] == "not_started"
     provider_call.assert_not_awaited()
     admit_call.assert_not_awaited()
-    async with async_db() as db:
+    assert near_inference_requests(near) == []
+    async with sessions() as db:
         stored = await db.scalar(
             select(WorkBoardProposal).where(
                 WorkBoardProposal.parent_task_id == task.task_id,
-                WorkBoardProposal.idempotency_key == "missing-openrouter-key",
+                WorkBoardProposal.idempotency_key == "missing-near-key",
             )
         )
         assert stored is not None
@@ -996,10 +1007,14 @@ async def test_missing_openrouter_credential_blocks_before_admission(async_db, m
         assert stored.provider_contact_state == "not_started"
 
 
-@pytest.mark.openrouter_legacy  # ADR-035: OpenRouter credential/timeout proposal outcomes on the intercepted historical route
 @pytest.mark.asyncio
-async def test_post_marker_provider_timeout_remains_unknown(async_db, monkeypatch):
-    async with async_db() as db:
+async def test_post_marker_provider_timeout_remains_unknown(accounting_db, monkeypatch):
+    # #1484: on the live NEAR TEE text slot route (OpenRouter is retired) the
+    # real slot precontact gate passes; the provider call times out after the
+    # contact marker, so the proposal stays Unknown.
+    from tests.near_tee_support import near_inference_requests, prepare_near_tee_vertical
+    sessions = accounting_db[2].accounting_sessions
+    async with sessions() as db:
         await _goal(db, goal_id="goal-m4-post-marker-timeout")
         task = await _task(
             db,
@@ -1009,23 +1024,11 @@ async def test_post_marker_provider_timeout_remains_unknown(async_db, monkeypatc
             requires_review=False,
         )
 
-    principal = TrustPrincipal(
-        principal_id=OWNER.principal_id,
-        principal_type=PrincipalType.OPERATOR,
-        grants=(AuthorityGrant.MODEL_INFERENCE,),
-        session_id=OWNER.session_id,
-    )
-    operator = AuthenticatedOperator(
-        session_id=OWNER.session_id,
-        principal=principal,
-        idle_expires_at=_now() + timedelta(minutes=5),
-        absolute_expires_at=_now() + timedelta(hours=1),
-    )
-    monkeypatch.setattr(
-        triage_service,
-        "preflight_governed_completion_target_async",
-        AsyncMock(return_value=None),
-    )
+    operator = _m4_operator()
+    near = await prepare_near_tee_vertical(monkeypatch)
+    # The retired OpenRouter preflight is never consulted on the slot route.
+    openrouter_preflight = AsyncMock(return_value=None)
+    monkeypatch.setattr(triage_service, "preflight_governed_completion_target_async", openrouter_preflight)
     monkeypatch.setattr(
         triage_service,
         "_admit_proposal_job",
@@ -1053,7 +1056,9 @@ async def test_post_marker_provider_timeout_remains_unknown(async_db, monkeypatc
     assert result["recovery_action"] == "reconcile_external_effect"
     provider_call.assert_awaited_once()
     transition_call.assert_awaited_once()
-    async with async_db() as db:
+    openrouter_preflight.assert_not_awaited()
+    assert near_inference_requests(near) == []
+    async with sessions() as db:
         stored = await db.scalar(
             select(WorkBoardProposal).where(
                 WorkBoardProposal.parent_task_id == task.task_id,
@@ -1117,7 +1122,7 @@ async def test_started_duplicate_proposal_reconciles_without_second_job_or_provi
             status=WorkBoardStatus.triage,
             requires_review=False,
         )
-        route_id = "strategist_agent"
+        route_id = "work_board_proposal"
         capability_version = "1"
         proposal = WorkBoardProposal(
             proposal_id="proposal-unknown-provider",
@@ -1155,7 +1160,7 @@ async def test_started_duplicate_proposal_reconciles_without_second_job_or_provi
         db.add(proposal)
         await db.flush()
 
-    monkeypatch.setattr(triage_service, "_route_binding", lambda: ("strategist_agent", "1"))
+    monkeypatch.setattr(triage_service, "_route_binding", lambda: ("work_board_proposal", "1"))
     get_job = AsyncMock(return_value={"status": "failed"})
     admit_call = AsyncMock()
     provider_call = AsyncMock()

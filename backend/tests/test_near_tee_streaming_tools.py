@@ -516,6 +516,10 @@ async def test_chat_rest_and_stream_effective_route_and_runtime_status(client, m
     assert "attestation not verified by Seraph" in status["tee_hosting_label"]
     assert status["tee_verified"] is False and status["e2ee"] is False
     assert status["inference_readiness"]["capabilities"] == {"streaming": "ready", "tool_use": "ready"}
+    # #1484: the nested model-fabric readiness reports the route in use —
+    # the NEAR TEE text slot — not the retired OpenRouter profile.
+    assert payload["model_fabric"]["status"] == "ready"
+    assert payload["model_fabric"]["inference_readiness"] == status["inference_readiness"]
 
     # REST lightweight turn: non-streaming governed completion on the slot.
     before = len(near.requests)

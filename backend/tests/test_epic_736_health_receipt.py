@@ -35,9 +35,9 @@ def _configured(monkeypatch: pytest.MonkeyPatch, workspace: Path) -> None:
     for key, value in values.items():
         monkeypatch.setenv(key, value)
     for key in (
-        "LOCAL_MODEL", "LOCAL_LLM_API_BASE", "LOCAL_INFERENCE_URL", "OLLAMA_BASE_URL",
-        "LM_STUDIO_BASE_URL", "SERAPH_VLM_MODE", "SERAPH_VLM_BASE_URL", "SERAPH_VLM_BACKEND_URL",
+        "LOCAL_INFERENCE_URL", "OLLAMA_BASE_URL", "LM_STUDIO_BASE_URL",
         "WHISPER_MODEL", "WHISPER_BASE_URL", "PIPER_MODEL", "PIPER_BASE_URL",
+        *health.RETIRED_LOCAL_MODEL_ENV_NAMES,
     ):
         monkeypatch.delenv(key, raising=False)
 
@@ -115,11 +115,25 @@ def test_provider_model_uses_canonical_openrouter_syntax(tmp_path: Path, monkeyp
 
 def test_local_inference_configuration_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _configured(monkeypatch, tmp_path)
-    monkeypatch.setenv("LOCAL_LLM_API_BASE", "http://127.0.0.1:8000/v1")
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434/v1")
     receipt, exit_code, _ = health.build_receipt()
     check = next(item for item in receipt["checks"] if item["id"] == "runtime.no_local_inference_dependency")
     assert check["status"] == "failed"
     assert exit_code == 4
+
+
+def test_retired_local_model_env_is_ignored_by_name(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """ADR-040: leftover retired names never fail the check and are named, never valued."""
+    from config.settings import RETIRED_LOCAL_MODEL_ENV_NAMES
+
+    assert health.RETIRED_LOCAL_MODEL_ENV_NAMES == RETIRED_LOCAL_MODEL_ENV_NAMES
+    _configured(monkeypatch, tmp_path)
+    monkeypatch.setenv("LOCAL_LLM_API_BASE", "http://127.0.0.1:8000/v1")
+    monkeypatch.setenv("SERAPH_VLM_MODE", "secret-value-never-shown")
+    check = health._no_local_inference_check()
+    assert check["status"] == "pass"
+    assert "LOCAL_LLM_API_BASE, SERAPH_VLM_MODE" in check["summary"]
+    assert "secret-value-never-shown" not in json.dumps(check)
 
 
 def test_unprobed_optional_capabilities_are_skipped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

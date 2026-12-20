@@ -9,13 +9,12 @@ import {
   screenshotFolderDisplayPath,
   screenshotFolderStateTone,
   sourceLabel,
-  vlmReachabilityLabel,
-  vlmReachabilityTone,
   type ArtifactStorageSettings,
   type ArtifactStorageState,
   type ScreenshotFolderPickResult,
   type ScreenshotFolderScanResult,
 } from "./settingsData";
+import { AccountCard, cardButton, markLastSeen, markMaybeStale, useCardDetails, type CardState } from "./settingsLayout";
 
 type FolderSource = NonNullable<ArtifactStorageSettings["screenshot_folder"]>;
 
@@ -30,14 +29,64 @@ export function screenshotFolderStatus(folder: FolderSource | null, loaded: bool
   return waiting > 0 ? `${lead} ${images}, ${waiting} waiting for analysis.` : `${lead} ${images}.`;
 }
 
+/** DOM id of the folder picker button under Details, where Choose folder lands. */
+export const SCREENSHOT_FOLDER_CHOOSE_ID = "screenshot-folder-choose";
+
+type ScreenshotFolderCard = CardState<"checking" | "unreadable" | "partial" | "no-folder" | "folder-unreadable" | "scan-off" | "on">;
+
+export interface ScreenshotFolderRead {
+  folder: FolderSource | null;
+  /** Full folder metadata arrived (not the screen-analysis fallback). */
+  loaded: boolean;
+  /** Where the settings came from: "fallback" means nothing was ever read. */
+  source: ArtifactStorageState["source"];
+  readFailed: boolean;
+  saveFailed: boolean;
+  lockedByEnv: boolean;
+}
+
+/**
+ * The Screenshot folder card (#1280 design §3): the plain line, the folder
+ * path as the second line, and Choose folder only when there is no usable
+ * folder. Choosing (a save) stays under Details.
+ */
+export function screenshotFolderCard({ folder, loaded, source, readFailed, saveFailed, lockedByEnv }: ScreenshotFolderRead): ScreenshotFolderCard {
+  if (source === "fallback") {
+    return readFailed
+      ? { kind: "unreadable", status: "Seraph can't read the screenshot folder settings.", tone: "bad", action: "Try again", retry: true }
+      : { kind: "checking", status: "Checking the screenshot folder…", tone: "off" };
+  }
+  if (!loaded || !folder) {
+    return { kind: "partial", status: "Seraph can't read the folder details right now.", tone: "warn", detail: "Analysis settings are under Details.", action: "Try again", retry: true };
+  }
+  const card = folderCard(folder, lockedByEnv);
+  if (readFailed) return markLastSeen(card);
+  return saveFailed ? markMaybeStale(card) : card;
+}
+
+function folderCard(folder: FolderSource, lockedByEnv: boolean): ScreenshotFolderCard {
+  const status = screenshotFolderStatus(folder, true);
+  const choose = lockedByEnv ? {} : { action: "Choose folder", reveal: SCREENSHOT_FOLDER_CHOOSE_ID };
+  if (!folder.path || !folder.path.trim()) return { kind: "no-folder", status, tone: "off", ...choose };
+  const path = screenshotFolderDisplayPath(folder.path);
+  if (!folder.exists || !folder.readable) return { kind: "folder-unreadable", status, tone: "warn", detail: path, ...choose };
+  if (!folder.auto_ingest_enabled) return { kind: "scan-off", status, tone: "off", detail: path };
+  return { kind: "on", status, tone: "good", detail: path };
+}
+
+/** Shown while the folder settings can't be read, so Choose and Save wait. */
+export const SCREENSHOT_FOLDER_STALE_HINT = "Seraph can't read the folder settings right now. Try again before you change the folder.";
+
 /**
  * The screenshot folder (#1280 PR 3): moved from the old first tab to
- * Automation. The path and folder picker stay on top; the analysis switch,
- * provider, counters, inspect address and scan buttons sit under Details.
- * Saves go to /api/settings/screen-analysis exactly as before.
+ * Automation. The card shows one plain line and the folder path; the folder
+ * field and picker, the analysis switch, provider, counters, inspect address
+ * and scan buttons sit under Details. Saves go to
+ * /api/settings/screen-analysis exactly as before.
  */
 export function ScreenshotFolderPanel({ storage }: { storage: ArtifactStorageState }) {
-  const { settings, failed, metadataWarning, saving, mountedRef, fetchSettings, updateScreenAnalysis } = storage;
+  const { settings, source, readFailed, saveFailed, metadataWarning, saving, mountedRef, fetchSettings, updateScreenAnalysis } = storage;
+  const details = useCardDetails();
   const [screenshotFolderScanning, setScreenshotFolderScanning] = useState(false);
   const [screenshotFolderScanResult, setScreenshotFolderScanResult] = useState<ScreenshotFolderScanResult | null>(null);
   const [screenshotFolderScanError, setScreenshotFolderScanError] = useState<string | null>(null);
@@ -84,14 +133,14 @@ export function ScreenshotFolderPanel({ storage }: { storage: ArtifactStorageSta
   }, [screenshotFolderPath, screenshotFolderSource]);
 
   const saveScreenshotFolder = async () => {
-    if (screenshotFolderSource === null || screenshotFolderLockedByEnv) return;
+    if (screenshotFolderSource === null || screenshotFolderLockedByEnv || readFailed) return;
     setScreenshotFolderScanResult(null);
     setScreenshotFolderScanError(null);
     await updateScreenAnalysis({ screenshot_folder: screenshotFolderDraft.trim() });
   };
 
   const pickScreenshotFolder = async () => {
-    if (screenshotFolderSource === null || screenshotFolderLockedByEnv || screenshotFolderPicking) return;
+    if (screenshotFolderSource === null || screenshotFolderLockedByEnv || screenshotFolderPicking || readFailed) return;
     setScreenshotFolderPicking(true);
     setScreenshotFolderScanResult(null);
     setScreenshotFolderScanError(null);
@@ -133,35 +182,33 @@ export function ScreenshotFolderPanel({ storage }: { storage: ArtifactStorageSta
     }
   };
 
+  const card = screenshotFolderCard({
+    folder: screenshotFolderSource,
+    loaded: screenshotFolderMetadataLoaded,
+    source,
+    readFailed,
+    saveFailed,
+    lockedByEnv: screenshotFolderLockedByEnv,
+  });
+
+  if (settings === null) return null;
   return (
-    <div className="px-1">
-      <div className="text-[10px] uppercase tracking-wider text-retro-border font-bold mb-2">
-        Screenshot Folder
-      </div>
-      <div className="border border-retro-text/10 rounded px-2 py-2 flex flex-col gap-2">
-        {failed ? (
-          <div className="flex flex-col gap-2">
-            <div className="text-[9px] text-red-400">Screenshot folder settings unavailable.</div>
-            <button
-              type="button"
-              onClick={() => void fetchSettings()}
-              className="w-fit border border-retro-text/20 px-2 py-1 text-[9px] uppercase tracking-wider text-retro-text/60 hover:text-retro-text"
-            >
-              Retry
-            </button>
-          </div>
-        ) : settings === null ? (
-          <div className="text-[9px] text-retro-text/40">Loading screenshot folder settings...</div>
-        ) : (
-          <>
+    <AccountCard
+      label="Screenshot folder"
+      status={card.status}
+      tone={card.tone}
+      detail={card.detail}
+      action={cardButton(card, details, () => void fetchSettings())}
+      details={details}
+      statusTestId="screenshot-folder-status"
+      detailsTestId="screenshot-folder-details"
+    >
+      <div className="flex flex-col gap-2">
             {metadataWarning && (
               <div className="border border-yellow-400/40 px-2 py-1 text-[9px] text-yellow-400">
                 {metadataWarning}
               </div>
             )}
-            <div role="status" className="text-[11px] text-retro-text" data-testid="screenshot-folder-status">
-              {screenshotFolderStatus(screenshotFolderSource, screenshotFolderMetadataLoaded)}
-            </div>
 
             {screenshotFolderSource && (
               <div className="border border-retro-text/10 px-2 py-2 flex flex-col gap-1">
@@ -190,7 +237,8 @@ export function ScreenshotFolderPanel({ storage }: { storage: ArtifactStorageSta
                     />
                     <button
                       type="button"
-                      disabled={saving || screenshotFolderLockedByEnv || screenshotFolderPicking}
+                      id={SCREENSHOT_FOLDER_CHOOSE_ID}
+                      disabled={saving || readFailed || screenshotFolderLockedByEnv || screenshotFolderPicking}
                       onClick={() => void pickScreenshotFolder()}
                       className="border border-retro-text/20 px-2 py-1 uppercase tracking-wider text-retro-text/70 hover:text-retro-text disabled:opacity-40"
                     >
@@ -200,6 +248,7 @@ export function ScreenshotFolderPanel({ storage }: { storage: ArtifactStorageSta
                       type="button"
                       disabled={
                         saving ||
+                        readFailed ||
                         screenshotFolderLockedByEnv ||
                         !screenshotFolderMetadataLoaded ||
                         screenshotFolderDraft.trim() === (screenshotFolderPath ?? "")
@@ -214,10 +263,11 @@ export function ScreenshotFolderPanel({ storage }: { storage: ArtifactStorageSta
                 <div className="text-[9px] text-retro-text/40">
                   {screenshotFolderLockedByEnv
                     ? "locked by SERAPH_SCREENSHOT_FOLDER"
-                    : "Choose opens the local folder picker; typing the path is the fallback."}
+                    : readFailed
+                      // Only the last folder seen is shown, so changing it now could undo a newer choice.
+                      ? SCREENSHOT_FOLDER_STALE_HINT
+                      : "Choose opens the local folder picker; typing the path is the fallback."}
                 </div>
-                <details className="text-[9px]" data-testid="screenshot-folder-details">
-                  <summary className="cursor-pointer text-retro-text/60">Details</summary>
                   <div className="mt-2 flex flex-col gap-1">
                 <div className="flex items-center justify-between gap-2">
                   <div className="min-w-0">
@@ -239,17 +289,39 @@ export function ScreenshotFolderPanel({ storage }: { storage: ArtifactStorageSta
                     {boolLabel(settings.screen.analysis_enabled)}
                   </button>
                 </div>
+                <div className="flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="text-[10px] text-retro-text">Remove screenshots after analysis</div>
+                    <div className="text-[9px] text-retro-text/40 truncate">
+                      deletes raw images after analysis is saved; failed or blocked files stay
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    aria-label="Remove screenshots after analysis"
+                    disabled={saving}
+                    onClick={() => void updateScreenAnalysis({
+                      delete_after_analysis: !(settings.screen.delete_after_analysis ?? screenshotFolderSource.delete_after_analysis ?? true),
+                    })}
+                    className={`border px-2 py-1 text-[9px] uppercase tracking-wider ${
+                      (settings.screen.delete_after_analysis ?? screenshotFolderSource.delete_after_analysis ?? true)
+                        ? "border-green-400 text-green-400"
+                        : "border-retro-text/20 text-retro-text/40"
+                    }`}
+                  >
+                    {boolLabel(settings.screen.delete_after_analysis ?? screenshotFolderSource.delete_after_analysis ?? true)}
+                  </button>
+                </div>
                 <div className="grid grid-cols-[92px_minmax(0,1fr)] gap-2 text-[9px]">
                   <div className="text-retro-text/30 uppercase tracking-wider">Provider</div>
                   <select
-                    value={settings.screen.provider}
+                    value={settings.screen.provider === "own_server" ? "near_tee" : settings.screen.provider}
                     disabled={saving || !screenshotFolderMetadataLoaded}
                     onChange={(event) => void updateScreenAnalysis({ provider: event.target.value })}
                     className="min-w-0 border border-retro-text/20 bg-retro-bg px-1 py-0.5 text-retro-text"
                   >
                     <option value="">off · no screenshot analysis</option>
-                    <option value="near_tee">NEAR TEE vision slot</option>
-                    <option value="openrouter">openrouter</option>
+                    <option value="near_tee">Vision slot (Settings → Model)</option>
                   </select>
                 </div>
                 <ArtifactRow label="Folder" value={screenshotFolderDisplayPath(screenshotFolderPath)} tone={screenshotFolderPath ? "normal" : "warn"} />
@@ -287,25 +359,6 @@ export function ScreenshotFolderPanel({ storage }: { storage: ArtifactStorageSta
                       }
                       tone={screenshotFolderSource.analysis.provider === "not_configured" ? "warn" : "good"}
                     />
-                    {screenshotFolderSource.analysis.runtime && (
-                      <>
-                        <ArtifactRow
-                          label="Runtime"
-                          value={
-                            screenshotFolderSource.analysis.runtime.configured
-                              ? `${screenshotFolderSource.analysis.runtime.mode} · ${screenshotFolderSource.analysis.runtime.base_url}` +
-                                (screenshotFolderSource.analysis.runtime.backend_url ? ` -> ${screenshotFolderSource.analysis.runtime.backend_url}` : "")
-                              : "not configured"
-                          }
-                          tone={screenshotFolderSource.analysis.runtime.configured ? "good" : "warn"}
-                        />
-                        <ArtifactRow
-                          label="Reach"
-                          value={vlmReachabilityLabel(screenshotFolderSource.analysis.runtime)}
-                          tone={vlmReachabilityTone(screenshotFolderSource.analysis.runtime)}
-                        />
-                      </>
-                    )}
                     <ArtifactRow
                       label="Ingested"
                       value={
@@ -413,13 +466,9 @@ export function ScreenshotFolderPanel({ storage }: { storage: ArtifactStorageSta
                   </div>
                 )}
                   </div>
-                </details>
               </div>
             )}
-
-          </>
-        )}
       </div>
-    </div>
+    </AccountCard>
   );
 }

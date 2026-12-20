@@ -15,9 +15,7 @@ import pytest
 from tests.test_inference_accounting import accounting_db
 from tests.support.brokers import use_inference_broker
 
-
 BACKEND_SRC = Path(__file__).resolve().parents[1] / "src"
-
 
 CANONICAL_COMPLETION_CALLERS = {
     "agent/context_window.py": {"context_window_summary"},
@@ -59,12 +57,16 @@ EXPECTED_CANONICAL_ROUTES = {
     "audio_transcription",
     "cordis_interactive_inference",
     "cordis_background_inference",
+    # #1111: the callers of external content, each on its own route.
+    "mail_reply_draft",
+    "meeting_prep",
+    "guardian_opportunity_assessment",
+    "work_board_proposal",
+    "repository_repair",
 }
-
 
 def _source(relative_path: str) -> str:
     return (BACKEND_SRC / relative_path).read_text(encoding="utf-8")
-
 
 def _literal_runtime_paths(relative_path: str) -> set[str]:
     tree = ast.parse(_source(relative_path), filename=relative_path)
@@ -80,7 +82,6 @@ def _literal_runtime_paths(relative_path: str) -> set[str]:
             ):
                 paths.add(keyword.value.value)
     return paths
-
 
 def _completion_calls(relative_path: str) -> list[ast.Call]:
     tree = ast.parse(_source(relative_path), filename=relative_path)
@@ -102,7 +103,6 @@ def _completion_calls(relative_path: str) -> list[ast.Call]:
             calls.append(node)
     return calls
 
-
 def test_canonical_model_route_inventory_keeps_named_runtime_paths():
     from src.agent.specialists import SPECIALIST_CONFIGS
     from src.model_fabric.caller_context import (
@@ -121,7 +121,6 @@ def test_canonical_model_route_inventory_keeps_named_runtime_paths():
             f"expected {sorted(expected_paths)}, observed {sorted(observed)}"
         )
 
-
 def test_canonical_completion_callers_bind_immutable_request_context():
     missing: list[str] = []
     for relative_path in CANONICAL_COMPLETION_CALLERS:
@@ -133,7 +132,6 @@ def test_canonical_completion_callers_bind_immutable_request_context():
         "canonical inference calls must pass request_context; missing at "
         + ", ".join(missing)
     )
-
 
 def test_direct_chat_streaming_does_not_call_litellm_transport_directly():
     tree = ast.parse(_source("agent/direct_chat.py"), filename="agent/direct_chat.py")
@@ -152,7 +150,6 @@ def test_direct_chat_streaming_does_not_call_litellm_transport_directly():
         "direct chat streaming must enter the shared selector/receipt path; "
         f"direct litellm calls remain at lines {direct_calls}"
     )
-
 
 @pytest.mark.parametrize(
     "runtime_path",
@@ -191,88 +188,28 @@ def test_registered_orchestrator_and_specialists_are_zero_transport_without_iden
     transport.assert_not_called()
 
 
-@pytest.mark.openrouter_legacy  # ADR-035: canonical context and selector adoption over the historical OpenRouter route
-async def test_registered_agent_binds_tools_response_format_and_options_to_exact_transport_digest(accounting_db, monkeypatch):
-    from types import SimpleNamespace
-    from unittest.mock import MagicMock, patch
-
-    from src.llm_runtime import FallbackLiteLLMModel
-    from tests.test_inference_accounting import setup_configuration
-    from src.workflows.job_runtime import DurableJobRepository
-    from src.model_fabric.remote_inference_admission import RemoteInferenceAdmissionBroker
-
-    setup_configuration(ceiling=1000, bound=100)
-    await DurableJobRepository().ensure_inference_ledger()
-    use_inference_broker(monkeypatch, RemoteInferenceAdmissionBroker(durable_accounting=True))
-    from src.security.trust_contract import (
-        canonical_digest,
+def _near_tee_route_policy(runtime_path: str):
+    """A usable NEAR TEE text-slot policy.  The retired OpenRouter vehicle is
+    gone, so these identity guards pin a near_tee_route policy directly: the
+    retirement gate passes and the identity gate below it is what runs.  The
+    values mirror near_tee_policy_for_runtime (ADR-035)."""
+    from src.model_fabric.configuration import WorkloadPolicy
+    from src.security.trust_contract import EgressClass
+    return WorkloadPolicy(
+        runtime_path,
+        egress_class=EgressClass.CLOUD_ALLOWED_FULL,
+        cloud_egress_acknowledged=True,
+        allowed_provider_kinds=("near_tee",),
     )
-    from config.settings import settings
-    from src.auth.service import create_session
-    monkeypatch.setattr(settings, "operator_auth_secret", "registered-agent-fixture-secret")
-    monkeypatch.setattr(settings, "operator_auth_secret_hash", "")
-    _token, operator = await create_session()
-    principal = operator.principal
-    captured = {}
-    decision = MagicMock(allowed=True, selected=MagicMock())
-
-    def preflight(_target, context):
-        captured["context"] = context
-        return decision, ()
-
-    def transport(*, body, **_kwargs):
-        captured["body"] = body
-        return (
-            SimpleNamespace(
-                choices=[SimpleNamespace(message=SimpleNamespace(content="ok"))]
-            ),
-            {"choices": [{"message": {"content": "ok"}}], "usage": {"cost": "0.000002"}},
-        )
-
-    model = FallbackLiteLLMModel(
-        model_id="openai/test-model",
-        api_base="https://openrouter.ai/api/v1",
-        api_key="test-key",
-        runtime_profile="openrouter",
-        runtime_path="orchestrator_agent",
-        temperature=0.25,
-        max_tokens=96,
-    )
-    tools = [{
-        "type": "function",
-        "function": {
-            "name": "delegate_task",
-            "description": "Delegate one bounded task",
-            "parameters": {"type": "object", "properties": {"task": {"type": "string"}}},
-        },
-    }]
-    response_format = {"type": "json_object"}
-    with (
-        patch("src.llm_runtime.get_current_trust_principal", return_value=principal),
-        patch("src.llm_runtime._governed_preflight_target", side_effect=preflight),
-        patch("src.llm_runtime._new_route_receipt_session", return_value=None),
-        patch("src.llm_runtime._governed_openai_chat_completion", side_effect=transport),
-        patch("src.llm_runtime._can_log_request", return_value=False),
-    ):
-        await asyncio.to_thread(
-            model.generate,
-            [{"role": "user", "content": "delegate this exact task"}],
-            stop_sequences=["STOP"],
-            tools_to_call_from=tools,
-            response_format=response_format,
-        )
-
-    assert captured["body"]["tools"] == tools
-    assert captured["body"]["response_format"] == response_format
-    assert captured["body"]["temperature"] == 0.25
-    assert captured["body"]["stop"] == ["STOP"]
-    assert captured["context"].data_digest == canonical_digest(captured["body"])
 
 
-@pytest.mark.openrouter_legacy  # ADR-035: canonical context and selector adoption over the historical OpenRouter route
-def test_canonical_context_fails_closed_without_fabricating_principal_or_job_identity():
+def test_canonical_context_fails_closed_without_fabricating_principal_or_job_identity(monkeypatch):
     from src.model_fabric.caller_context import build_canonical_inference_context
 
+    monkeypatch.setattr(
+        "src.model_fabric.caller_context.effective_workload_policy",
+        _near_tee_route_policy,
+    )
     with pytest.raises(PermissionError, match="authenticated runtime principal"):
         build_canonical_inference_context(
             "daily_briefing",
@@ -281,9 +218,7 @@ def test_canonical_context_fails_closed_without_fabricating_principal_or_job_ide
             timeout_seconds=10,
         )
 
-
-@pytest.mark.openrouter_legacy  # ADR-035: canonical context and selector adoption over the historical OpenRouter route
-def test_canonical_context_requires_exact_caller_supplied_identity_and_defaults_local_only():
+def test_canonical_context_requires_exact_caller_supplied_identity_and_propagates_policy_egress(monkeypatch):
     from src.model_fabric.caller_context import build_canonical_inference_context
     from src.security.trust_contract import (
         AuthorityGrant,
@@ -292,6 +227,10 @@ def test_canonical_context_requires_exact_caller_supplied_identity_and_defaults_
         TrustPrincipal,
     )
 
+    monkeypatch.setattr(
+        "src.model_fabric.caller_context.effective_workload_policy",
+        _near_tee_route_policy,
+    )
     principal = TrustPrincipal(
         principal_id="service:test-scheduler",
         principal_type=PrincipalType.SERVICE,
@@ -310,8 +249,8 @@ def test_canonical_context_requires_exact_caller_supplied_identity_and_defaults_
     assert context.principal is principal
     assert context.job_id == principal.job_id
     assert context.session_id == ""
-    assert context.egress_class is EgressClass.LOCAL_ONLY
-    assert context.provenance[0].egress_class is EgressClass.LOCAL_ONLY
+    assert context.egress_class is EgressClass.CLOUD_ALLOWED_FULL
+    assert context.provenance[0].egress_class is EgressClass.CLOUD_ALLOWED_FULL
 
     with pytest.raises(ValueError, match="exactly match"):
         build_canonical_inference_context(
@@ -323,13 +262,15 @@ def test_canonical_context_requires_exact_caller_supplied_identity_and_defaults_
             job_id="scheduler:test:fabricated",
         )
 
-
-@pytest.mark.openrouter_legacy  # ADR-035: canonical context and selector adoption over the historical OpenRouter route
-def test_canonical_context_preserves_bound_operator_and_scheduled_service_identity():
+def test_canonical_context_preserves_bound_operator_and_scheduled_service_identity(monkeypatch):
     from src.approval.runtime import reset_runtime_context, set_runtime_context
     from src.model_fabric.caller_context import build_canonical_inference_context
     from src.security.trust_contract import AuthorityGrant, EgressClass, PrincipalType, TrustPrincipal
 
+    monkeypatch.setattr(
+        "src.model_fabric.caller_context.effective_workload_policy",
+        _near_tee_route_policy,
+    )
     principals = (
         TrustPrincipal(
             principal_id="operator:test",
@@ -363,7 +304,6 @@ def test_canonical_context_preserves_bound_operator_and_scheduled_service_identi
         assert context.session_id == principal.session_id
         assert context.job_id == principal.job_id
 
-
 def test_session_scoped_callers_do_not_clear_bound_principal():
     for relative_path in (
         "agent/context_window.py",
@@ -373,7 +313,6 @@ def test_session_scoped_callers_do_not_clear_bound_principal():
         source = _source(relative_path)
         assert "trust_principal=get_current_trust_principal()" in source
 
-
 def test_screenshot_vlm_adapter_declares_model_fabric_preflight_and_receipt_hooks():
     source = _source("observer/screenshot_semantic_analysis.py")
     assert "build_canonical_inference_context" in source
@@ -381,7 +320,6 @@ def test_screenshot_vlm_adapter_declares_model_fabric_preflight_and_receipt_hook
     assert "run_preflighted_adapter" in source
     assert "PersistedRouteReceiptHooks" in source
     assert "persistence_result" in source
-
 
 @pytest.mark.asyncio
 async def test_screenshot_vlm_adapter_preflights_and_requires_persisted_receipt(monkeypatch):
@@ -447,9 +385,8 @@ async def test_screenshot_vlm_adapter_preflights_and_requires_persisted_receipt(
     assert execute.await_args.kwargs["context"] is context
     assert execute.await_args.kwargs["decision"] is decision
 
-
 @pytest.mark.asyncio
-async def test_screenshot_vlm_rejects_legacy_file_adapter_before_proof_or_transport(monkeypatch):
+async def test_screenshot_vlm_rejects_non_chat_adapter_before_proof_or_transport(monkeypatch):
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
 
@@ -466,7 +403,7 @@ async def test_screenshot_vlm_rejects_legacy_file_adapter_before_proof_or_transp
         api_base="https://openrouter.ai/api/v1",
         capabilities=("vision", "structured_output"),
         task_classes=("vision_analysis",),
-        transport_adapter="vlm_analyze_file",
+        transport_adapter="openai_compatible_embeddings",
         secret_env="OPENROUTER_API_KEY",
         context_window_tokens=8192,
         max_output_tokens=1024,
@@ -495,7 +432,6 @@ async def test_screenshot_vlm_rejects_legacy_file_adapter_before_proof_or_transp
 
     latest_proof.assert_not_awaited()
     transport.assert_not_awaited()
-
 
 @pytest.mark.asyncio
 async def test_screenshot_vlm_no_compliant_route_persists_zero_attempt_denial(monkeypatch):
@@ -607,129 +543,3 @@ async def test_screenshot_vlm_no_compliant_route_persists_zero_attempt_denial(mo
     assert observation is not None
     assert observation.status == "degraded"
     assert observation.error_code == "receipt_persistence_failed"
-
-
-@pytest.mark.openrouter_legacy  # ADR-035: canonical context and selector adoption over the historical OpenRouter route
-def test_canonical_screenshot_vlm_profile_passes_real_selector_with_exact_proofs():
-    import time
-    from unittest.mock import patch
-
-    from config.settings import settings
-    from src.model_fabric import ProviderProfile, candidate_from_profile, select_route
-    from src.model_fabric.caller_context import build_canonical_inference_context
-    from src.model_fabric.configuration import WorkloadPolicy
-    from src.model_fabric.proofs import build_model_route_proof
-    from src.security.trust_contract import AuthorityGrant, EgressClass, PrincipalType, TrustPrincipal
-
-    principal = TrustPrincipal(
-        principal_id="service:test-vlm",
-        principal_type=PrincipalType.SERVICE,
-        grants=(AuthorityGrant.MODEL_INFERENCE,),
-        job_id="screenshot-analysis:test-1",
-    )
-    with (
-        patch.object(settings, "openrouter_provider_only", True),
-        patch.object(settings, "openrouter_api_key", "test-openrouter-key"),
-        patch.object(settings, "openrouter_allowed_upstreams", "anthropic"),
-        patch.object(settings, "openrouter_allow_fallbacks", False),
-        patch.object(settings, "openrouter_require_parameters", True),
-        patch.object(settings, "openrouter_data_collection", "deny"),
-        patch("src.model_fabric.caller_context.effective_workload_policy", return_value=WorkloadPolicy(
-            "screenshot_image_analysis",
-            egress_class=EgressClass.CLOUD_ALLOWED_FULL,
-            cloud_egress_acknowledged=True,
-            allowed_provider_kinds=("openrouter",),
-            max_cost_microusd=1000,
-        )),
-    ):
-        profile = ProviderProfile(
-            id="openrouter-screenshot",
-            provider_kind="openrouter",
-            model="anthropic/claude-sonnet-4",
-            api_base="https://openrouter.ai/api/v1",
-            secret_env="OPENROUTER_API_KEY",
-            options={"provider": {"only": ["anthropic"], "allow_fallbacks": False, "require_parameters": True, "data_collection": "deny", "zdr": True}},
-            capabilities=("vision", "structured_output"),
-            task_classes=("vision_analysis",),
-            context_window_tokens=8192,
-            max_output_tokens=1400,
-            max_latency_ms=5_000,
-            cost_microusd=100,
-            cost_source="test",
-            cost_source_updated_at=time.time(),
-        )
-        candidate = candidate_from_profile(profile)
-        context = build_canonical_inference_context(
-            "screenshot_image_analysis",
-            payload={
-                "fields": {"prompt": "bounded prompt", "model": profile.model},
-                "file": {"filename": "screen.png", "content_type": "image/png", "sha256": "a" * 64},
-            },
-            output_tokens=1400,
-            timeout_seconds=5,
-            principal=principal,
-            job_id=principal.job_id,
-        )
-        now = time.time()
-        proven_values = {
-            "vision": "verified",
-            "structured_output": "verified",
-            "latency_ms": 100,
-            "health": "healthy",
-        }
-        proofs = tuple(
-            build_model_route_proof(
-                profile=profile,
-                endpoint_class=candidate.endpoint_class,
-                adapter=candidate.adapter,
-                capability=capability,
-                canary_version="canary-v1",
-                outcome="passed",
-                checked_at=now - 1,
-                expires_at=now + 60,
-                probe_receipt_id=f"probe-{capability}",
-                probe_receipt_hash="b" * 64,
-                proven_value=value,
-            )
-            for capability, value in proven_values.items()
-        )
-
-        decision = select_route(context, (candidate,), proofs, now=now)
-        assert decision.allowed is True
-        assert decision.selected == candidate
-        assert set(decision.proof_hashes) == {proof.proof_hash for proof in proofs}
-
-        missing_health = select_route(
-            context,
-            (candidate,),
-            tuple(proof for proof in proofs if proof.capability != "health"),
-            now=now,
-        )
-        assert missing_health.allowed is False
-        assert missing_health.rejections[0].reason_code == "proof_missing:health"
-
-
-@pytest.mark.asyncio
-async def test_screenshot_vlm_missing_principal_is_zero_transport(tmp_path):
-    from src.observer.screenshot_semantic_analysis import (
-        ScreenshotSemanticAnalysisError,
-        _analyze_with_local_vlm,
-    )
-
-    image_path = tmp_path / "screen.png"
-    image_path.write_bytes(b"bounded-test-image")
-    with pytest.raises(ScreenshotSemanticAnalysisError, match="local_vlm_disabled"):
-        await _analyze_with_local_vlm(image_path, {})
-
-
-@pytest.mark.asyncio
-async def test_screenshot_vlm_binds_exact_multipart_fields_and_file_digest(tmp_path):
-    from src.observer.screenshot_semantic_analysis import (
-        ScreenshotSemanticAnalysisError,
-        _analyze_with_local_vlm,
-    )
-
-    image_path = tmp_path / "screen.png"
-    image_path.write_bytes(b"exact-image-body")
-    with pytest.raises(ScreenshotSemanticAnalysisError, match="local_vlm_disabled"):
-        await _analyze_with_local_vlm(image_path, {})

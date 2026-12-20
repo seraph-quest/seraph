@@ -348,7 +348,11 @@ export function OutcomeCockpitPanel({
     && !RECOVERY_LOCKED_STATES.includes(work.state)
   ) || !work || !recoveryAuthorized || recoveryApprovalLocked;
   const workLoading = workLoadState === "loading";
-  const workNeedsLoad = !work && ["partial_metadata", "stale", "degraded"].includes(workLoadState);
+  // A workspace-wide fallback does not satisfy a missing or failed load for
+  // this conversation.
+  const workNeedsLoad = workLoadState === "partial_metadata"
+    || workLoadState === "stale"
+    || (!work && workLoadState === "degraded");
   const githubState = githubFollowthrough?.state ?? "empty";
   const githubConnectionIsReady = githubFollowthrough?.connectionReady ?? githubConnectionReady;
   const githubLocked = actionLocked(githubState, !githubConnectionLoaded || githubConnectionIsReady);

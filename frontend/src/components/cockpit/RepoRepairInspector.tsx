@@ -66,6 +66,13 @@ function makeRequestKey(): string {
 
 const REPAIR_REQUEST_TIMEOUT_MS = 15_000;
 const SOURCE_PREVIEW_MAX_FILES = 8;
+// #1111: repository repair runs on its own route; a consent recorded before
+// #1111 names strategist_agent and still loads and displays.
+const REPOSITORY_REPAIR_ROUTES: readonly string[] = ["repository_repair", "strategist_agent"];
+function isRepositoryRepairRoute(value: unknown): boolean {
+  return typeof value === "string" && REPOSITORY_REPAIR_ROUTES.includes(value);
+}
+
 const SOURCE_PREVIEW_MAX_PACKET_BYTES = 64 * 1024;
 const SOURCE_PREVIEW_MAX_OUTPUT_TOKENS = 4096;
 
@@ -920,7 +927,7 @@ export function RepoRepairInspector({
 
     const egress = next.egress as Record<string, unknown>;
     if (
-      egress.runtime_path !== "strategist_agent"
+      !isRepositoryRepairRoute(egress.runtime_path)
       || !isNullableBoundedString(egress.effective_profile_id, SOURCE_PREVIEW_MAX_PACKET_BYTES)
       || !isNullableBoundedString(egress.effective_upstream, SOURCE_PREVIEW_MAX_PACKET_BYTES)
       || !isNullableBoundedString(egress.effective_model_id, 256)
@@ -1017,7 +1024,7 @@ export function RepoRepairInspector({
           || new TextEncoder().encode(file.text).length !== file.size_bytes) return reject();
       }
       for (const key of ["request_body_digest", "request_route_digest", "egress_envelope_digest", "diagnostics_digest"]) if (!isSha256Digest(egress[key])) return reject();
-      if (egress.runtime_path !== "strategist_agent" || !isBoundedString(egress.effective_profile_id, 128) || !isBoundedString(egress.effective_upstream, 128) || !hasRequiredDisclosure(egress)
+      if (!isRepositoryRepairRoute(egress.runtime_path) || !isBoundedString(egress.effective_profile_id, 128) || !isBoundedString(egress.effective_upstream, 128) || !hasRequiredDisclosure(egress)
         || !isSafeNonNegativeInteger(egress.maximum_input_bytes, SOURCE_PREVIEW_MAX_PACKET_BYTES) || Number(egress.maximum_input_bytes) < 1
         || !isSafeNonNegativeInteger(egress.maximum_output_tokens, SOURCE_PREVIEW_MAX_OUTPUT_TOKENS) || Number(egress.maximum_output_tokens) < 1
         || !isSafeNonNegativeInteger(egress.combined_input_bytes, Number(egress.maximum_input_bytes))

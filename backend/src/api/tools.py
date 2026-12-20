@@ -1,6 +1,5 @@
 from fastapi import APIRouter
 
-from config.settings import settings
 from src.agent.factory import get_tools
 from src.agent.specialists import list_specialist_descriptors
 from src.native_tools.registry import get_tool_metadata
@@ -72,7 +71,7 @@ async def list_tools():
     # When delegation is active, also include specialist names so the frontend
     # toolRegistry recognizes them for animation triggers.
     from src.runtime_plugins.profiles import delegation_enabled
-    if delegation_enabled(settings.use_delegation):
+    if delegation_enabled():
         for specialist in list_specialist_descriptors(
             tools,
             tool_mode=mode,

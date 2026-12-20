@@ -22,9 +22,8 @@ from src.model_fabric.audio_contracts import (
     witness_digest, input_audio_payload,
 )
 from src.security.trust_contract import EgressClass
+from tests.support.http_clients import async_client_with_transport
 
-# ADR-035: pins the historical OpenRouter v3 audio route, admission and settings mechanics; audio is not selectable under ADR-035
-pytestmark = pytest.mark.openrouter_legacy
 
 
 def legacy():
@@ -152,19 +151,23 @@ async def test_shared_transfer_retains_research_envelope_and_rejects_retired_aud
     monkeypatch.setattr("src.model_fabric.accounting.capture_response_usage", lambda _: None)
     calls = []
     original = httpx.AsyncClient
-    def client(**kwargs):
+    def check(kwargs):
         assert kwargs["follow_redirects"] is False and kwargs["trust_env"] is False
-        def respond(request):
-            calls.append(request)
-            raw = json.dumps({"choices": [{"message": {"role": "assistant", "content": "x"*17000}}]}).encode()
-            class Stream(httpx.AsyncByteStream):
-                async def __aiter__(self):
-                    yield raw
-            return httpx.Response(200, stream=Stream())
-        return original(**kwargs, transport=httpx.MockTransport(respond))
-    monkeypatch.setattr(httpx, "AsyncClient", client)
-    decision = SimpleNamespace(allowed=True, selected=SimpleNamespace(adapter="openai_compatible_chat", endpoint="https://openrouter.ai/api/v1/chat/completions",
-        profile=SimpleNamespace(provider_kind="openrouter")))
+        assert "transport" not in kwargs
+    def respond(request):
+        calls.append(request)
+        raw = json.dumps({"choices": [{"message": {"role": "assistant", "content": "x"*17000}}]}).encode()
+        class Stream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield raw
+        return httpx.Response(200, stream=Stream())
+    monkeypatch.setattr(httpx, "AsyncClient", async_client_with_transport(
+        lambda: httpx.MockTransport(respond), base=original, check=check))
+    # The live NEAR TEE text target (OpenRouter is retired, #1484); the
+    # transfer helper is provider-generic past the retirement check.
+    from src.model_fabric.configuration import NEAR_TEE_API_BASE
+    decision = SimpleNamespace(allowed=True, selected=SimpleNamespace(adapter="openai_compatible_chat", endpoint=f"{NEAR_TEE_API_BASE}/chat/completions",
+        profile=SimpleNamespace(provider_kind="near_tee")))
     context = SimpleNamespace(deadline_at=time.time()+10, fallback_allowed=False)
     with pytest.raises(RuntimeError, match="invalid_research"):
         await llm_runtime._governed_research_chat_completion(decision=decision, context=context, body={}, api_key=None)
@@ -218,12 +221,11 @@ async def test_settings_audio_absence_and_fixture_cannot_mint_ready(monkeypatch)
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("async_db", ["file"], indirect=True)
-async def test_v3_settings_refuse_retired_audio_but_keep_v3_save_and_legacy_conflict(client, tmp_path, monkeypatch):
-    """#1179: a v3 setup still saves and still blocks a silent v2 downgrade,
-    but the retired audio slot can never be enabled or acknowledged."""
+async def test_v3_settings_refuse_retired_audio_and_retired_setup(client, tmp_path, monkeypatch):
+    """#1179: the retired audio slot can never be enabled or acknowledged;
+    #1484: without it the retired OpenRouter setup is refused as a whole."""
     from config.settings import settings
     from src.workspace.production import ProductionWorkspace, prepare_lifecycle_directory
-    from src.model_fabric.configuration import read_model_fabric_configuration
     monkeypatch.setattr(settings, "workspace_dir", str(tmp_path))
     monkeypatch.setenv("SERAPH_WORKSPACE_LIFECYCLE_PATH", str(tmp_path.parent / (tmp_path.name+"-lifecycle")))
     prepare_lifecycle_directory(ProductionWorkspace(host_root=tmp_path))
@@ -242,20 +244,13 @@ async def test_v3_settings_refuse_retired_audio_but_keep_v3_save_and_legacy_conf
     denied = await client.put("/api/settings/model-fabric", json={"expected_policy_revision": 1, "openrouter_setup": acknowledged_only})
     assert denied.status_code == 422 and "audio_route_retired" in denied.text
     assert not (tmp_path/"model-fabric-settings.json").exists()
+    # #1484: with the audio slot removed, the OpenRouter setup itself is
+    # retired: the save is refused with the stable code and nothing is written.
     payload["routes"] = {**payload["routes"], "audio": None}
-    saved = await client.put("/api/settings/model-fabric", json={"expected_policy_revision": 1, "openrouter_setup": payload})
-    assert saved.status_code == 200, saved.text
-    configured = read_model_fabric_configuration()
-    assert configured.openrouter_setup.schema_version == OPENROUTER_SETUP_V3_SCHEMA_VERSION
-    assert (configured.openrouter_setup.routes or {}).get("audio") is None
-    assert "audio" not in (configured.openrouter_setup.purpose_consents or {})
-    before = (tmp_path/"model-fabric-settings.json").read_bytes()
-    old = dict(payload)
-    old["schema_version"] = OPENROUTER_SETUP_V2_SCHEMA_VERSION
-    old["routes"] = {k: v for k, v in payload["routes"].items() if k != "audio"}
-    conflict = await client.put("/api/settings/model-fabric", json={"expected_policy_revision": configured.egress_revision, "openrouter_setup": old})
-    assert conflict.status_code == 409, conflict.text
-    assert (tmp_path/"model-fabric-settings.json").read_bytes() == before
+    refused = await client.put("/api/settings/model-fabric", json={"expected_policy_revision": 1, "openrouter_setup": payload})
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["detail"]["code"] == "openrouter_retired"
+    assert not (tmp_path/"model-fabric-settings.json").exists()
 
 
 @pytest.mark.asyncio

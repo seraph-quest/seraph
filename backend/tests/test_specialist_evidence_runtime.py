@@ -1,4 +1,5 @@
 """Actual local evidence producer -> copied specialist tool input, no provider."""
+from tests.support.composition import set_delegation_default
 from tests.general_task_method_lifecycle import native_admission_lifecycle
 from dataclasses import replace
 import json
@@ -8,13 +9,10 @@ from sqlalchemy import select
 from tests.test_general_task_persistence import task_runtime
 from tests.test_work_board_m6_provider_free_journey import isolated_runtime, OWNER, SESSION, _goal
 
-# ADR-035: pins specialist delegation Work mechanics whose planner/model steps run over the intercepted historical OpenRouter route
-pytestmark = pytest.mark.openrouter_legacy
 
 
 async def copied_evidence_fixture(task_runtime, monkeypatch, *, delegate_input_mutator=None,
                                   producer_content="explicit copied bytes"):
-    from config.settings import settings
     from src.native_tools.registry import ToolRegistry
     from src.work_board.general_task import GeneralTaskService, digest
     from src.work_board.dispatcher import WorkBoardDispatcher
@@ -22,10 +20,10 @@ async def copied_evidence_fixture(task_runtime, monkeypatch, *, delegate_input_m
     from src.work_board.review import complete_review
     from src.db.models import WorkBoardAttempt, WorkBoardTask, WorkflowRunState
     from tests.test_general_task_native_guard import running_task
-    from tests.general_task_test_transport import prepare_literal_planner
+    from tests.support.live_planning import prepare_own_server_literal_planner
     from src.auth.service import authenticate_session
     sessions, workspace = task_runtime
-    monkeypatch.setattr(settings, "use_delegation", True)
+    set_delegation_default(monkeypatch, True)
     owner = WorkBoardOwner(principal_id=OWNER, session_id=SESSION)
     registry = ToolRegistry()
     registry.start()
@@ -76,7 +74,7 @@ async def copied_evidence_fixture(task_runtime, monkeypatch, *, delegate_input_m
     plan = PlanSpec(revision=1,steps=[{"step_id":"write","tool_id":"write_file",
         "input":{"file_path":"copied-result.txt","content":{"from_evidence":reference,
             "pointer":"/output/content"}},"output_contract":by_id["write_file"].output_schema}])
-    planner, transport = await prepare_literal_planner(sessions,workspace,monkeypatch,owner,plan)
+    planner, transport = await prepare_own_server_literal_planner(sessions,workspace,monkeypatch,owner,plan)
     service.planner = planner
     return sessions, workspace, owner, dispatcher, service, envelope, original, reference, plan, planner, transport
 

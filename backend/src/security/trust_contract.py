@@ -14,7 +14,6 @@ import json
 import re
 import time
 from typing import Iterable
-from uuid import uuid4
 
 
 TRUST_SCHEMA_VERSION = "seraph.trust.v1"
@@ -709,62 +708,3 @@ def evaluate_trust(
             return _decision(request, DecisionEffect.DENY, "transformation_binding_missing")
 
     return _decision(request, DecisionEffect.ALLOW, "policy_allowed")
-
-
-def strict_local_inference_request(
-    *,
-    principal_id: str,
-    capability_id: str,
-    data_digest: str,
-    destination: TrustDestination,
-    source_id: str,
-) -> TrustRequest:
-    """Build the narrow request used by existing strict-local inference paths."""
-    attempt_token = uuid4().hex
-    return TrustRequest(
-        principal=TrustPrincipal(
-            principal_id=principal_id,
-            principal_type=PrincipalType.SERAPH_RUNTIME,
-            grants=(AuthorityGrant.MODEL_INFERENCE,),
-            job_id=f"job:{source_id}",
-        ),
-        provenance=(
-            TrustProvenance(
-                origin=ContentOrigin.OPERATOR_INPUT,
-                source_id=source_id,
-                data_digest=data_digest,
-                egress_class=EgressClass.LOCAL_ONLY,
-            ),
-        ),
-        destination=destination,
-        operation=TrustOperation.MODEL_INFERENCE,
-        required_grant=AuthorityGrant.MODEL_INFERENCE,
-        capability_id=capability_id,
-        capability_version="legacy-local-runtime-v1",
-        data_digest=data_digest,
-        secret_scope_digest=NO_SECRET_SCOPE,
-        resource_limits_digest=NO_RESOURCE_LIMITS,
-        transformation_digest=NO_TRANSFORMATION,
-        authority_scope_digest=authority_scope_digest(
-            required_grant=AuthorityGrant.MODEL_INFERENCE,
-            capability_id=capability_id,
-            destination=destination,
-            resource=TrustResource(
-                resource_type="model_endpoint",
-                resource_id=destination.destination_id,
-                object_digest=NO_OBJECT,
-            ),
-        ),
-        resource=TrustResource(
-            resource_type="model_endpoint",
-            resource_id=destination.destination_id,
-            object_digest=NO_OBJECT,
-        ),
-        session_id="",
-        job_id=f"job:{source_id}",
-        request_id=f"request:{attempt_token}",
-        attempt_id=f"attempt:{attempt_token}",
-        replay_id=f"replay:{attempt_token}",
-        decision_expires_at=time.time() + 60.0,
-        egress_class=EgressClass.LOCAL_ONLY,
-    )

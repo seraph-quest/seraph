@@ -35,7 +35,7 @@ it("renders a blocked live chat connection from its WebSocket close (#1208)", as
   render(<InterfaceDomainBlockBanner />);
   act(() => { announceWebSocketClose(1013, "interface_blocked"); });
   expect(screen.getByRole("alert", { name: "Interface unavailable" })).toHaveTextContent(
-    "Live chat connection unavailable: blocked · interface_blocked · fix: Open Settings, Diagnostics, Cordis runtime host");
+    "Live chat connection unavailable: blocked · interface_blocked · fix: Open Settings → Diagnostics → Runtime host");
 });
 
 it("shows one management-only strip that cannot be dismissed, with the server's fix (#1210)", async () => {

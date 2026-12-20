@@ -19,8 +19,9 @@ from tests.test_inference_accounting import accounting_db
 from tests.test_research_native_vertical import real_auth
 from tests.test_near_text_work_journey import create_actual_near_task
 from tests.test_near_text_setup_api import near_payload
-from tests.test_openrouter_setup_api import _v2_setup_payload
+from tests.model_fabric_support import _v2_setup_payload
 from tests.support.sync import wait_until
+from tests.support.http_clients import async_client_with_transport, client_with_transport
 
 
 class Bytes(httpx.AsyncByteStream):
@@ -88,11 +89,8 @@ async def actual_billing_journey(accounting_db, real_auth, monkeypatch):
         finally:
             controls["active"] -= 1
     original = httpx.AsyncClient
-    def clients(**kwargs):
-        if "transport" not in kwargs:
-            kwargs["transport"] = httpx.MockTransport(provider)
-        return original(**kwargs)
-    monkeypatch.setattr(httpx, "AsyncClient", clients)
+    monkeypatch.setattr(httpx, "AsyncClient", async_client_with_transport(lambda: httpx.MockTransport(provider),
+                                                                          base=original))
     # Each fresh SQLite deployment uses the same actual canonical broker at every imported alias.
     app = FastAPI()
     app.add_middleware(OperatorAuthMiddleware)
@@ -314,69 +312,6 @@ async def test_foreign_sealed_evidence_cannot_rewrite_actual_near_settlement(act
     assert len(controls["calls"]) == 2
 
 
-@pytest.mark.openrouter_legacy  # ADR-035: OpenRouter canary/contender legs of the shared NEAR/OpenRouter serial ledger
-@pytest.mark.asyncio
-async def test_actual_or_canaries_and_near_native_share_serial_priority_and_ledger(actual_billing_journey):
-    client, factory, jobs, dispatcher, controls, _engine = actual_billing_journey
-    login = await client.post("/api/auth/login", json={"password": "research-vertical-private-secret"})
-    assert login.status_code == 200
-    saved = await client.put("/api/settings/model-fabric", json={"expected_policy_revision": 1,
-        "openrouter_setup": _v2_setup_payload(api_key="private-intercepted-or-key")})
-    assert saved.status_code == 200, saved.text
-    task_id, _owner = await create_actual_near_task(client, factory, expected_policy_revision=3)
-    controls["hold_or"] = True
-    canary = {"profile_id": "openrouter.text", "capability": "text", "timeout_seconds": 45}
-    first = asyncio.create_task(client.post("/api/settings/model-fabric/canary", json=canary))
-    workers = [first]
-    try:
-        await asyncio.wait_for(controls["or_started"].wait(), 10)
-        second = asyncio.create_task(client.post("/api/settings/model-fabric/canary", json=canary))
-        native = asyncio.create_task(drive(dispatcher))
-        workers.extend((second, native))
-        def native_queued():
-            from src.model_fabric.remote_inference_admission import get_remote_inference_admission_broker
-            broker = get_remote_inference_admission_broker()
-            with broker._condition:
-                return any(broker._operations[item].request.runtime_path == "near_text_native" for item in broker._queue)
-        # The native reservation precedes its enqueue behind the held canary.
-        await wait_until(native_queued, what="native request queued behind the held canary", task=native)
-        async with factory.accounting_sessions() as db:
-            queued_rows = list((await db.scalars(select(InferenceCostReservation))).all())
-        async with factory.accounting_sessions() as db:
-            observed_task = await db.scalar(select(WorkBoardTask).where(WorkBoardTask.task_id == task_id))
-        assert len(queued_rows) == 2, {
-            "rows": [(row.runtime_path, row.state, row.priority) for row in queued_rows],
-            "native_done": native.done(), "task_status": observed_task.status,
-            "block_reason": observed_task.block_reason,
-        }
-        assert controls["order"] == ["or-1"] and controls["peak"] == 1
-        near_row = next(row for row in queued_rows if row.runtime_path == "near_text_native")
-        or_rows = [row for row in queued_rows if row.runtime_path == "capability_probe"]
-        assert len(or_rows) == 1 and all(near_row.priority > row.priority for row in or_rows)
-        controls["or_release"].set()
-        await asyncio.wait_for(asyncio.gather(*workers), 30)
-        assert second.result().status_code == 409
-        assert second.result().json()["detail"] == "Another manual model canary is already running"
-        later_canary = await client.post("/api/settings/model-fabric/canary", json=canary)
-        for response in (first.result(), later_canary):
-            assert response.status_code == 200 and response.json()["outcome"] == "passed", response.text
-            assert response.json()["proof"] is not None
-            assert response.json()["proof_persistence"] == "persisted"
-            assert response.json()["receipt_persistence"] == "persisted"
-        task, run, row = await state(factory, task_id)
-        assert task.status is WorkBoardStatus.review and run.status == "succeeded" and row.actual_cost_microusd == 2
-        assert controls["order"] == ["or-1", "near", "or-2"] and controls["peak"] == 1
-        snapshot = await jobs.inference_accounting_snapshot()
-        assert snapshot["operation_count"] == 3 and snapshot["spent_microusd"] == 8
-        assert snapshot["unpriced_requests"] == 0 and snapshot["accounting_continuity_verified"] is True
-    finally:
-        controls["or_release"].set()
-        for worker in workers:
-            if not worker.done():
-                worker.cancel()
-        await asyncio.gather(*workers, return_exceptions=True)
-
-
 @pytest.mark.asyncio
 async def test_manual_charge_record_never_releases_physically_running_callback(actual_billing_journey):
     from src.model_fabric.remote_inference_admission import get_remote_inference_admission_broker
@@ -415,103 +350,3 @@ async def test_manual_charge_record_never_releases_physically_running_callback(a
         if not worker.done():
             worker.cancel()
         await asyncio.gather(worker, return_exceptions=True)
-
-
-@pytest.mark.openrouter_legacy  # ADR-035: OpenRouter canary/contender legs of the shared NEAR/OpenRouter serial ledger
-@pytest.mark.asyncio
-async def test_two_ready_ordinary_or_contenders_and_near_choose_highest_priority(actual_billing_journey, monkeypatch):
-    from config.settings import settings
-    from src.auth.service import authenticate_token
-    from src.llm_runtime import completion_with_fallback, preflight_governed_completion_target_async
-    from src.model_fabric.caller_context import build_canonical_inference_context
-    from src.model_fabric.remote_inference_admission import get_remote_inference_admission_broker
-    client, factory, jobs, dispatcher, controls, _engine = actual_billing_journey
-    assert (await client.post('/api/auth/login', json={'password': 'research-vertical-private-secret'})).status_code == 200
-    saved = await client.put('/api/settings/model-fabric', json={'expected_policy_revision': 1,
-        'openrouter_setup': _v2_setup_payload(api_key='private-intercepted-or-key', max_outstanding_per_owner=16)})
-    assert saved.status_code == 200, saved.text
-    task_id, _owner = await create_actual_near_task(client, factory, expected_policy_revision=3)
-    canary = {'profile_id': 'openrouter.text', 'capability': 'text', 'timeout_seconds': 45}
-    for capability in ('text', 'health', 'latency_ms'):
-        proof = await client.post('/api/settings/model-fabric/canary', json={**canary, 'capability': capability})
-        assert proof.status_code == 200 and proof.json()['outcome'] == 'passed', proof.text
-        assert proof.json()['proof_persistence'] == 'persisted'
-    operator = await authenticate_token(client.cookies.get(settings.operator_auth_cookie_name), touch=False)
-    original_sync = httpx.Client
-    def ordinary_provider(request):
-        assert request.method == 'POST' and str(request.url) == 'https://openrouter.ai/api/v1/chat/completions'
-        assert request.headers['authorization'] == 'Bearer private-intercepted-or-key'
-        body = json.loads(request.content)
-        assert body['model'] == 'fixture/text'
-        label = body['messages'][0]['content']
-        assert label in ('ordinary-low', 'ordinary-high')
-        controls['active'] += 1
-        controls['peak'] = max(controls['peak'], controls['active'])
-        controls['order'].append(label)
-        try:
-            return httpx.Response(200, request=request, json={'id': label, 'model': 'fixture/text', 'provider': 'fixture',
-                'choices': [{'message': {'role': 'assistant', 'content': label}}],
-                'usage': {'cost': '0.000003', 'prompt_tokens': 1, 'completion_tokens': 1}})
-        finally:
-            controls['active'] -= 1
-    monkeypatch.setattr(httpx, 'Client', lambda **kwargs: original_sync(**{**kwargs, 'transport': httpx.MockTransport(ordinary_provider)}))
-    async def ordinary(route, label):
-        messages = [{'role': 'user', 'content': label}]
-        context = build_canonical_inference_context(route, payload=messages, output_tokens=32, timeout_seconds=45,
-            principal=operator.principal, session_id=operator.session_id)
-        no_contact_reason = await preflight_governed_completion_target_async(
-            runtime_path=route, profile=None, request_context=context)
-        assert no_contact_reason is None, (route, no_contact_reason)
-        return await completion_with_fallback(messages=messages, temperature=0, max_tokens=32, timeout=45,
-            runtime_path=route, request_context=context)
-    controls['hold_or'] = True
-    controls['hold_or_index'] = 4
-    held = asyncio.create_task(client.post('/api/settings/model-fabric/canary', json=canary))
-    workers = [held]
-    try:
-        await asyncio.wait_for(controls['or_started'].wait(), 10)
-        def queued_routes():
-            broker = get_remote_inference_admission_broker()
-            with broker._condition:
-                return [broker._operations[item].request.runtime_path for item in broker._queue]
-        async def wait_ready(route, worker):
-            await wait_until(lambda: route in queued_routes(), what=f'{route} queued in the shared lane',
-                             task=worker, state=queued_routes)
-        low = asyncio.create_task(ordinary('session_title_generation', 'ordinary-low'))
-        workers.append(low)
-        await wait_ready('session_title_generation', low)
-        high = asyncio.create_task(ordinary('chat_agent', 'ordinary-high'))
-        workers.append(high)
-        await wait_ready('chat_agent', high)
-        native = asyncio.create_task(drive(dispatcher))
-        workers.append(native)
-        await wait_ready('near_text_native', native)
-        # Each durable reservation precedes its enqueue, and all three are
-        # observed queued behind the held contact, so their rows exist now.
-        async with factory.accounting_sessions() as db:
-            rows = list((await db.scalars(select(InferenceCostReservation))).all())
-        pending = [row for row in rows if row.state == 'reserved']
-        assert len(pending) == 3, [(row.runtime_path, row.state, row.priority) for row in rows]
-        priorities = {row.runtime_path: row.priority for row in pending}
-        assert priorities == {'session_title_generation': 2, 'chat_agent': 5, 'near_text_native': 5}
-        assert get_remote_inference_admission_broker().max_outstanding_per_owner == 16
-        assert controls['order'] == ['or-1', 'or-2', 'or-3', 'or-4'] and controls['peak'] == 1
-        controls['or_release'].set()
-        await asyncio.wait_for(asyncio.gather(*workers), 35)
-        assert held.result().status_code == 200 and held.result().json()['outcome'] == 'passed'
-        assert low.result().choices[0].message.content == 'ordinary-low'
-        assert high.result().choices[0].message.content == 'ordinary-high'
-        after_hold = controls['order'][4:]
-        assert set(after_hold[:2]) == {'ordinary-high', 'near'} and after_hold[2] == 'ordinary-low'
-        assert controls['peak'] == 1
-        task, run, row = await state(factory, task_id)
-        assert task.status is WorkBoardStatus.review and run.status == 'succeeded' and row.actual_cost_microusd == 2
-        snapshot = await jobs.inference_accounting_snapshot()
-        assert snapshot['operation_count'] == 7 and snapshot['spent_microusd'] == 20
-        assert snapshot['unpriced_requests'] == 0
-    finally:
-        controls['or_release'].set()
-        for worker in workers:
-            if not worker.done():
-                worker.cancel()
-        await asyncio.gather(*workers, return_exceptions=True)

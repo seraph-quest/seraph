@@ -21,39 +21,6 @@ import {
  * same endpoints, fallbacks and save paths the old panel used.
  */
 
-export interface VlmRuntimeStatus {
-  mode: string;
-  active?: boolean;
-  disabled_reason?: string;
-  configured: boolean;
-  base_url: string;
-  backend_url: string;
-  chat_api_base: string;
-  chat_completion_endpoint: string;
-  chat_health_endpoint: string;
-  queue_status_endpoint: string;
-  health_endpoint: string;
-  backend_health_endpoint: string;
-  api_key_configured: boolean;
-  feeder_window: number;
-  live_probe?: {
-    checked: boolean;
-    reachable: boolean;
-    reason?: string;
-    health?: VlmProbeEndpoint;
-    backend_health?: VlmProbeEndpoint;
-    queue_status?: VlmProbeEndpoint;
-    chat_proxy?: VlmProbeEndpoint;
-  };
-}
-
-export interface VlmProbeEndpoint {
-  checked: boolean;
-  ok: boolean;
-  status_code: number | null;
-  error: string;
-}
-
 export interface CaptureStoreUsage {
   bytes: number | null;
   file_count: number | null;
@@ -81,11 +48,13 @@ export interface ArtifactStorageSettings {
   };
   screen: {
     analysis_enabled: boolean;
+    delete_after_analysis?: boolean;
     provider: string;
     model: string;
   };
   screenshot_folder?: {
     enabled: boolean;
+    delete_after_analysis?: boolean;
     provider: string;
     path: string | null;
     path_source: string;
@@ -100,7 +69,6 @@ export interface ArtifactStorageSettings {
       provider: string;
       model: string;
       base_url_configured: boolean;
-      runtime?: VlmRuntimeStatus;
       observation_count: number;
       analysis_status: Record<string, number>;
       analysis_backlog: number;
@@ -136,33 +104,8 @@ export interface ArtifactStorageSettings {
     inspection_endpoint: string;
     inspection_visibility: string;
     control_env: Record<string, string>;
-  };
-  local_runtime?: {
-    active?: boolean;
-    disabled_reason?: string;
-    gateway_configured: boolean;
-    llm_base_url_configured: boolean;
-    vlm_base_url_configured: boolean;
-    vlm_runtime?: VlmRuntimeStatus;
-    model: string;
-    profiles: Array<{
-      id: string;
-      runtime_path: string;
-      priority: string;
-      reasoning: string;
-      max_tokens: number;
-      timeout_seconds: number;
-    }>;
-    profile_proof: {
-      status: string;
-      per_request_reasoning_control: string;
-      safe_for_single_backend_profile_routing: boolean;
-      receipt_count: number;
-      last_receipt_at: string | null;
-      last_receipt_sha256: string | null;
-      notes: string[];
-    };
-    proof_command?: string;
+    /** Composition patch rows that control a value; the env flags they replaced are retired. */
+    control_row?: Record<string, string>;
   };
   reports: {
     enabled: boolean;
@@ -177,6 +120,7 @@ export interface ArtifactStorageSettings {
     receipt_count: number;
     last_receipt_at: string | null;
     control_env: Record<string, string>;
+    control_row?: Record<string, string>;
   };
   email: {
     enabled: boolean;
@@ -191,6 +135,7 @@ export interface ArtifactStorageSettings {
 
 export interface ScreenAnalysisSettings {
   enabled: boolean;
+  delete_after_analysis?: boolean;
   provider: string;
   model: string;
   screenshot_folder?: string;
@@ -281,14 +226,6 @@ export function screenshotAnalysisTone(
   if (analysis.analysis_failures > 0 || (analysis.analysis_blocked ?? 0) > 0) return "warn";
   if (analysis.analysis_backlog > 0) return "normal";
   return analysis.observation_count > 0 ? "good" : "normal";
-}
-
-export function localRuntimeProofTone(
-  proof: NonNullable<ArtifactStorageSettings["local_runtime"]>["profile_proof"],
-): "normal" | "good" | "warn" {
-  if (proof.safe_for_single_backend_profile_routing) return "good";
-  if (proof.status === "missing") return "normal";
-  return "warn";
 }
 
 export function isArtifactStorageSettings(value: unknown): value is ArtifactStorageSettings {
@@ -386,11 +323,13 @@ export function settingsFromScreenAnalysis(screen: ScreenAnalysisSettings): Arti
   return {
     screen: {
       analysis_enabled: screen.enabled,
+      delete_after_analysis: screen.delete_after_analysis ?? true,
       provider: screen.provider,
       model: screen.model,
     },
     screenshot_folder: {
       enabled: true,
+      delete_after_analysis: screen.delete_after_analysis ?? true,
       provider: "screenshot_folder",
       path: screen.screenshot_folder ?? null,
       path_source: screen.screenshot_folder_source ?? (screen.screenshot_folder ? "screen-analysis-settings" : "not_loaded"),
@@ -436,27 +375,11 @@ export function settingsFromScreenAnalysis(screen: ScreenAnalysisSettings): Arti
       inspection_visibility: "localhost_only",
       control_env: {
         path: "SERAPH_SCREENSHOT_FOLDER",
-        auto_ingest_enabled: "SCREENSHOT_FOLDER_INGEST_ENABLED",
         auto_ingest_interval: "SCREENSHOT_FOLDER_INGEST_INTERVAL_MIN",
         auto_ingest_limit: "SCREENSHOT_FOLDER_INGEST_LIMIT",
       },
-    },
-    local_runtime: {
-      gateway_configured: false,
-      llm_base_url_configured: false,
-      vlm_base_url_configured: false,
-      model: "",
-      profiles: [],
-      profile_proof: {
-        status: "missing",
-        per_request_reasoning_control: "unverified",
-        safe_for_single_backend_profile_routing: false,
-        receipt_count: 0,
-        last_receipt_at: null,
-        last_receipt_sha256: null,
-        notes: [],
-      },
-      proof_command: "PYTHONPATH=. uv run python ../scripts/verify_local_gemma_profiles.py",
+      // The retired SCREENSHOT_FOLDER_INGEST_ENABLED (#1339): the patch row in composition.patch.json decides.
+      control_row: { auto_ingest_enabled: "seraph.scheduler.v1#screenshot_folder_ingest" },
     },
     reports: {
       enabled: false,
@@ -472,9 +395,10 @@ export function settingsFromScreenAnalysis(screen: ScreenAnalysisSettings): Arti
       last_receipt_at: null,
       control_env: {
         archive_dir: "REPORT_ARCHIVE_DIR",
-        enabled: "END_OF_DAY_REPORT_ENABLED",
         llm: "END_OF_DAY_REPORT_LLM_ENABLED",
       },
+      // The retired END_OF_DAY_REPORT_ENABLED (#1341): the patch row in composition.patch.json decides.
+      control_row: { enabled: "seraph.scheduler.v1#end_of_day_report" },
     },
     email: {
       enabled: false,
@@ -548,52 +472,6 @@ export function screenshotFolderDisplayPath(path: string | null): string {
   return path && path.trim() ? path : "not set";
 }
 
-export function vlmReachabilityLabel(runtime?: VlmRuntimeStatus): string {
-  if (runtime?.active === false) {
-    return "inactive · OpenRouter-only";
-  }
-  const probe = runtime?.live_probe;
-  if (!runtime?.configured) {
-    return "not configured";
-  }
-  if (!probe?.checked) {
-    return "not checked";
-  }
-  const requiredEndpoints = [
-    ["health", probe.health],
-    ["backend", probe.backend_health],
-    ["queue", probe.queue_status],
-    ["chat", probe.chat_proxy],
-  ] as const;
-  if (probe.reachable && requiredEndpoints.every(([, endpoint]) => endpoint?.ok)) {
-    return "direct route ok";
-  }
-  const failing = requiredEndpoints.filter(([, endpoint]) => !endpoint?.ok);
-  const reason = failing
-    .map(([label, endpoint]) => {
-      const probeEndpoint = endpoint as VlmProbeEndpoint | undefined;
-      return `${label}:${probeEndpoint?.error || probeEndpoint?.status_code || "missing"}`;
-    })
-    .join(" ");
-  return reason ? `direct route failing · ${reason}` : "direct route failing";
-}
-
-export function vlmReachabilityTone(runtime?: VlmRuntimeStatus): "normal" | "good" | "warn" {
-  if (runtime?.active === false) {
-    return "normal";
-  }
-  const probe = runtime?.live_probe;
-  if (!runtime?.configured || !probe?.checked) {
-    return "normal";
-  }
-  return probe.reachable &&
-    probe.health?.ok &&
-    probe.backend_health?.ok &&
-    probe.queue_status?.ok &&
-    probe.chat_proxy?.ok
-    ? "good"
-    : "warn";
-}
 export function modelFabricWorkloadLabel(runtime: ModelFabricRuntimeStatus | null, workload: string): string {
   const route = runtime?.runtime_paths[workload]
     ?? runtime?.workloads[workload === "chat_agent" ? "interactive" : workload === "screenshot_image_analysis" ? "vision" : workload];
@@ -621,6 +499,19 @@ export function modelFabricWorkloadTone(runtime: ModelFabricRuntimeStatus | null
   return isSuccessfulModelFabricOutcome(route.last_outcome) && route.persistence === "persisted" ? "good" : "warn";
 }
 
+/** #1111: routes that carry external content, what they declare and which route they replaced. */
+export function modelFabricExternalContentLabel(runtime: ModelFabricRuntimeStatus | null): string {
+  const specs = Object.entries(runtime?.route_specs ?? {})
+    .filter(([, spec]) => spec.content_origin === "external_untrusted")
+    .sort(([left], [right]) => left.localeCompare(right));
+  if (!specs.length) return "no route metadata";
+  return specs.map(([path, spec]) => {
+    const origins = runtime?.runtime_paths[path]?.last_content_origins ?? [];
+    const last = origins.length ? `, last receipt ${origins.join("+")}` : "";
+    return `${path}: ${spec.workload}, untrusted data${spec.replaces ? `, was ${spec.replaces}` : ""}${last}`;
+  }).join(" · ");
+}
+
 export function modelFabricProofLabel(runtime: ModelFabricRuntimeStatus | null): string {
   if (!runtime?.proofs.length) return "no capability proof metadata";
   const counts = runtime.proofs.reduce<Record<string, number>>((summary, proof) => {
@@ -639,6 +530,8 @@ export function chatRouteReadiness(value: unknown): ChatRouteReadiness | null {
   return {
     inference_ready: route.inference_ready === true,
     reasons: Array.isArray(readiness?.reasons) ? readiness.reasons.filter((item): item is string => typeof item === "string") : [],
+    policy: typeof route.active_provider_policy === "string" ? route.active_provider_policy : null,
+    reason_label: typeof readiness?.reason_label === "string" ? readiness.reason_label.slice(0, 512) : null,
   };
 }
 
@@ -649,6 +542,8 @@ export type ArtifactSettingsSource = "fallback" | "screen" | "full";
 export function useArtifactStorageSettings() {
   const mountedRef = useRef(true);
   const fetchGenerationRef = useRef(0);
+  // A full read has answered at least once, so later partial answers must not replace it.
+  const hadFullReadRef = useRef(false);
   const [settings, setSettings] = useState<ArtifactStorageSettings | null>(
     () => settingsFromScreenAnalysis(FALLBACK_SCREEN_ANALYSIS_SETTINGS),
   );
@@ -658,6 +553,9 @@ export function useArtifactStorageSettings() {
     "Settings metadata is loading; folder controls will unlock when real metadata arrives.",
   );
   const [saving, setSaving] = useState(false);
+  // The latest read failed outright (#1280 cards), and the latest save did not go through.
+  const [readFailed, setReadFailed] = useState(false);
+  const [saveFailed, setSaveFailed] = useState(false);
 
   const fetchSettings = useCallback(async function fetchSettings(isCancelled: () => boolean = () => !mountedRef.current): Promise<void> {
     const generation = fetchGenerationRef.current + 1;
@@ -668,10 +566,12 @@ export function useArtifactStorageSettings() {
         const artifactData = await fetchJsonWithTimeout("/api/settings/artifact-storage", ARTIFACT_METADATA_TIMEOUT_MS);
         if (isArtifactStorageSettings(artifactData)) {
           if (canPublish()) {
+            hadFullReadRef.current = true;
             setSettings(artifactData);
             setSource("full");
             setMetadataWarning(null);
             setFailed(false);
+            setReadFailed(false);
           }
           return;
         } else {
@@ -688,16 +588,34 @@ export function useArtifactStorageSettings() {
       } else {
         throw new Error("Screen analysis settings response is invalid.");
       }
-      if (canPublish()) {
+      if (!canPublish()) return;
+      if (isArtifactStorageSettings(screenData)) {
+        hadFullReadRef.current = true;
         setSettings(screenSettings);
-        setSource(isArtifactStorageSettings(screenData) ? "full" : "screen");
+        setSource("full");
         setFailed(false);
+        setReadFailed(false);
+        setMetadataWarning("Folder metadata is unavailable; analysis controls are live.");
+      } else if (hadFullReadRef.current) {
+        // Only the fallback answered after an earlier full read: keep the last
+        // full settings (the cards show them as the last state seen), with the
+        // live screen-analysis part from this answer.
+        setSettings((current) => (current ? { ...current, screen: screenSettings.screen } : screenSettings));
+        setFailed(false);
+        setReadFailed(true);
+        setMetadataWarning("Folder metadata is unavailable; showing the last folder and report settings seen.");
+      } else {
+        setSettings(screenSettings);
+        setSource("screen");
+        setFailed(false);
+        setReadFailed(false);
         setMetadataWarning("Folder metadata is unavailable; analysis controls are live.");
       }
     } catch {
       if (canPublish()) {
         setSettings((current) => current ?? settingsFromScreenAnalysis(FALLBACK_SCREEN_ANALYSIS_SETTINGS));
         setFailed(false);
+        setReadFailed(true);
         setMetadataWarning("Settings metadata is unavailable; folder controls are disabled.");
       }
     }
@@ -716,6 +634,7 @@ export function useArtifactStorageSettings() {
   const updateScreenAnalysis = async (patch: Record<string, unknown>): Promise<boolean> => {
     if (settings === null || saving) return false;
     setSaving(true);
+    setSaveFailed(false);
     try {
       await fetchJsonWithTimeout("/api/settings/screen-analysis", 20_000, {
         method: "PUT",
@@ -726,14 +645,17 @@ export function useArtifactStorageSettings() {
       await fetchSettings(() => !mountedRef.current);
       return true;
     } catch {
-      if (mountedRef.current) setMetadataWarning("Save failed; screenshot analysis settings were not updated.");
+      if (mountedRef.current) {
+        setMetadataWarning("Save failed; screenshot analysis settings were not updated.");
+        setSaveFailed(true);
+      }
       return false;
     } finally {
       if (mountedRef.current) setSaving(false);
     }
   };
 
-  return { settings, source, failed, metadataWarning, saving, mountedRef, fetchSettings, updateScreenAnalysis };
+  return { settings, source, failed, readFailed, saveFailed, metadataWarning, saving, mountedRef, fetchSettings, updateScreenAnalysis };
 }
 
 export type ArtifactStorageState = ReturnType<typeof useArtifactStorageSettings>;

@@ -12,7 +12,7 @@ export interface SourceWatchFormGoal {
   admission_budget?: GoalAdmissionBudget | null;
 }
 
-interface SourceWatchRecord {
+export interface SourceWatchRecord {
   id: string;
   goal_id: string;
   owner_session_id?: string | null;
@@ -48,10 +48,44 @@ interface SourceWatchRecord {
   } | null;
 }
 
+/** The form's own watch read, for a card that summarises it (#1280). */
+export interface SourceWatchListState {
+  watches: SourceWatchRecord[];
+  /** A read has succeeded at least once. */
+  loaded: boolean;
+  /** The latest read failed. */
+  failed: boolean;
+}
+
 export interface SourceWatchFormProps {
   goal: SourceWatchFormGoal | null;
   goalOptions?: SourceWatchFormGoal[];
   autoLoad?: boolean;
+  /** Called after each watch read with the whole list, so a card can summarise it. */
+  onWatchesChange?: (state: SourceWatchListState) => void;
+  /** Bump to read the watches again. */
+  reloadSignal?: number;
+  /**
+   * Select this goal, so its watches are the ones listed. A new `signal`
+   * selects it again even if the operator picked another goal since. It only
+   * changes the view; it saves nothing.
+   */
+  selectGoal?: { goalId: string; signal: number } | null;
+  /**
+   * Called once the form has seen a `selectGoal`, so the caller can clear it
+   * and a later remount of the form doesn't select that goal again unasked.
+   */
+  onGoalSelected?: () => void;
+}
+
+/** DOM id of a watch's record, so a card button can land on it. */
+export const sourceWatchRecordId = (id: string) => `source-watch-record-${id}`;
+/** DOM id of the source field, where adding a watch starts. */
+export const SOURCE_WATCH_SOURCE_ID = "source-watch-source";
+
+/** A watch the operator has to look at: the same rule the record's state line uses. */
+export function sourceWatchBlocked(watch: SourceWatchRecord): boolean {
+  return Boolean(watch.last_error_code || watch.latest_packet?.failure_code || watch.state === "blocked");
 }
 
 const CADENCES = [
@@ -73,7 +107,6 @@ function localParts(value: Date, timezone: string): Record<string, number> {
     return Object.fromEntries(
       new Intl.DateTimeFormat("en-US", {
         timeZone: timezone,
-        hour12: false,
         year: "numeric",
         month: "2-digit",
         day: "2-digit",
@@ -116,6 +149,43 @@ function nextRunLabel(cadence: string, dailyHour: number, timezone: string): str
   return "next run unavailable";
 }
 
+/**
+ * The next time a simple cron ("M H * * *", where M is a minute and H is "*",
+ * "*\/N" or an hour; or "*\/N * * * *") fires after `now` in `timezone`.
+ * Null for anything else.
+ */
+export function nextCronRun(cron: string, timezone: string, now: Date): Date | null {
+  const fields = cron.trim().split(/\s+/);
+  if (fields.length !== 5 || fields.slice(2).some((field) => field !== "*")) return null;
+  const [minuteField, hourField] = fields;
+  const step = (field: string) => (/^\*\/(\d+)$/.exec(field)?.[1]);
+  const fixed = (field: string, max: number) => /^\d+$/.test(field) && Number(field) <= max ? Number(field) : null;
+  const minuteStep = step(minuteField);
+  const minute = fixed(minuteField, 59);
+  const hourStep = step(hourField);
+  const hour = fixed(hourField, 23);
+  // A step of 0 ("*/0") never fires.
+  if ((minuteStep !== undefined && Number(minuteStep) === 0) || (hourStep !== undefined && Number(hourStep) === 0)) return null;
+  if ((minuteStep === undefined && minute === null) || (hourField !== "*" && hourStep === undefined && hour === null)) return null;
+  if (minuteStep !== undefined && hourField !== "*") return null;
+  let formatter: Intl.DateTimeFormat;
+  try {
+    formatter = new Intl.DateTimeFormat("en-US", { timeZone: timezone, hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+  } catch {
+    return null;
+  }
+  const candidate = new Date(now);
+  candidate.setSeconds(0, 0);
+  for (let count = 0; count < 60 * 24 * 8; count += 1) {
+    candidate.setMinutes(candidate.getMinutes() + 1);
+    const parts = Object.fromEntries(formatter.formatToParts(candidate).map((part) => [part.type, Number(part.value)]));
+    const minuteMatch = minuteStep !== undefined ? parts.minute % Number(minuteStep) === 0 : parts.minute === minute;
+    const hourMatch = hourField === "*" || (hourStep !== undefined ? parts.hour % Number(hourStep) === 0 : parts.hour === hour);
+    if (minuteMatch && hourMatch) return new Date(candidate);
+  }
+  return null;
+}
+
 function scheduleLabel(schedule: SourceWatchRecord["schedule"]): string {
   const cron = schedule?.cron ?? "";
   const timezone = schedule?.timezone ?? "UTC";
@@ -135,8 +205,10 @@ function detailFromPayload(payload: unknown): string {
   return "request failed";
 }
 
-export function SourceWatchForm({ goal, goalOptions, autoLoad = true }: SourceWatchFormProps) {
+export function SourceWatchForm({ goal, goalOptions, autoLoad = true, onWatchesChange, reloadSignal = 0, selectGoal = null, onGoalSelected }: SourceWatchFormProps) {
   const [watches, setWatches] = useState<SourceWatchRecord[]>([]);
+  const [watchesLoaded, setWatchesLoaded] = useState(false);
+  const [watchesFailed, setWatchesFailed] = useState(false);
   const [selectedGoalId, setSelectedGoalId] = useState(goal?.id ?? goalOptions?.[0]?.id ?? "");
   const [source, setSource] = useState("");
   const [includeTerms, setIncludeTerms] = useState("");
@@ -150,6 +222,18 @@ export function SourceWatchForm({ goal, goalOptions, autoLoad = true }: SourceWa
   const [status, setStatus] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [actionBusy, setActionBusy] = useState<string | null>(null);
+  // Applied while rendering, not in an effect, so the chosen goal's watches are
+  // in the same commit and a caller's focus can land on one of them.
+  const [selectGoalSeen, setSelectGoalSeen] = useState<number | null>(null);
+  if (selectGoal && selectGoal.signal !== selectGoalSeen) {
+    setSelectGoalSeen(selectGoal.signal);
+    if (goalOptions?.some((option) => option.id === selectGoal.goalId) || goal?.id === selectGoal.goalId) {
+      setSelectedGoalId(selectGoal.goalId);
+    }
+  }
+  useEffect(() => {
+    if (selectGoalSeen !== null) onGoalSelected?.();
+  }, [selectGoalSeen, onGoalSelected]);
 
   const loadWatches = useCallback(async () => {
     try {
@@ -157,17 +241,25 @@ export function SourceWatchForm({ goal, goalOptions, autoLoad = true }: SourceWa
       const payload = await response.json().catch(() => null);
       if (!response.ok) {
         setStatus(`Watch status unavailable: ${detailFromPayload(payload)}`);
+        setWatchesFailed(true);
         return;
       }
       setWatches(Array.isArray(payload) ? payload as SourceWatchRecord[] : []);
+      setWatchesLoaded(true);
+      setWatchesFailed(false);
     } catch {
       setStatus("Watch status unavailable");
+      setWatchesFailed(true);
     }
   }, []);
 
   useEffect(() => {
     if (autoLoad) void loadWatches();
-  }, [autoLoad, loadWatches]);
+  }, [autoLoad, loadWatches, reloadSignal]);
+
+  useEffect(() => {
+    onWatchesChange?.({ watches, loaded: watchesLoaded, failed: watchesFailed });
+  }, [onWatchesChange, watches, watchesLoaded, watchesFailed]);
 
   useEffect(() => {
     setSelectedGoalId((current) => {
@@ -434,6 +526,7 @@ export function SourceWatchForm({ goal, goalOptions, autoLoad = true }: SourceWa
           </select>
         ) : null}
         <input
+          id={SOURCE_WATCH_SOURCE_ID}
           aria-label="Guardian source"
           value={source}
           onChange={(event) => setSource(event.target.value)}
@@ -508,7 +601,7 @@ export function SourceWatchForm({ goal, goalOptions, autoLoad = true }: SourceWa
       {watches.filter((watch) => !selectedGoal || watch.goal_id === selectedGoal.id).map((watch) => {
         const packet = packetFor(watch);
         const jobId = jobIdFor(watch);
-        const state = watch.last_error_code || packet?.failure_code || watch.state === "blocked"
+        const state = sourceWatchBlocked(watch)
           ? "blocked"
           : packet?.status === "awaiting_approval"
             ? "awaiting_approval"
@@ -525,7 +618,7 @@ export function SourceWatchForm({ goal, goalOptions, autoLoad = true }: SourceWa
         );
         const actionKeyPrefix = `${watch.id}`;
         return (
-          <div className="source-watch-record" key={watch.id} data-testid={`source-watch-${watch.id}`} data-operator-state={state}>
+          <div className="source-watch-record" key={watch.id} id={sourceWatchRecordId(watch.id)} tabIndex={-1} data-testid={`source-watch-${watch.id}`} data-operator-state={state}>
             <div className="cockpit-outcome-primary">
               {state} · goal {watch.goal_revision}/{watch.plan_revision}
             </div>

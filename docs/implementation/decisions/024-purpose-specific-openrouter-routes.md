@@ -197,6 +197,23 @@ metadata failure. Rollback first disables v2-only slots and quiesces old work;
 retain liability/witness rows and v2 metadata. An old binary unable to read v2
 must be blocked until explicit sanitized v1 restoration, never ignore it.
 
+## Consequences
+
+The setup replaces a single global route configuration with three independently
+bindable named slots (`text`, `vision`, `embedding`); a slot may be absent or
+disabled without touching the others, and each slot's proof binds to its own
+complete profile hash. The existing stack, repositories, broker and accounting
+are unchanged — no new service or dependency, and no DB table is introduced for
+configuration. Rollout keeps all new slots disabled unless exact v1 migration
+preserves prior authority, and rollback disables v2-only slots and quiesces old
+work before any explicit sanitized v1 restoration.
+
+This decision is superseded for new inference by [ADR-035](./035-near-tee-hosted-inference-only.md)
+and is retained for historical and liability readers; its slot mapping, witnessed
+publication, proof-key and embedding-namespace mechanics are reused there.
+Provider-free validation never establishes model usefulness, availability or
+live provider state.
+
 ## Verification
 
 Prove one authenticated save, restart, independent configuration readback, text

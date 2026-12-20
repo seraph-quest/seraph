@@ -7,9 +7,10 @@ from httpx import ASGITransport, AsyncClient
 from fastapi import WebSocketDisconnect
 
 from config.settings import settings
-from src.app import create_app
+from tests.support.application import serving_app
 from src.approval.runtime import reset_runtime_context, set_runtime_context
 from src.llm_runtime import FallbackLiteLLMModel, completion_with_fallback_sync
+from src.model_fabric.contracts import NoCompliantModelRouteError
 from src.operators.local_codex import (
     EXTERNAL_AGENT_RUNTIME_REMOVED,
     ExternalAgentRuntimeRemovedError,
@@ -55,7 +56,19 @@ async def test_removed_adapter_never_invokes_subprocess():
     popen.assert_not_called()
 
 
-@pytest.mark.openrouter_legacy  # ADR-035: pins removed-codex rejection ordering on the historical OpenRouter primary/fallback chain
+def _ungoverned_slotless_context(request_id):
+    """A caller-supplied context naming no governed slot (#1484).
+
+    With OpenRouter retired a context built from the runtime principal is a
+    NEAR TEE/own-server slot context and never resolves configured models, so
+    the configured-model guards are reached the only way they still can be:
+    a context that names no slot, as an older or foreign caller would pass.
+    """
+    return SimpleNamespace(request_id=request_id, job_id="", runtime_path="session_title_generation",
+        principal=SimpleNamespace(principal_id="operator:" + request_id), allowed_provider_kinds=(),
+        deadline_at=__import__("time").time() + 30)
+
+
 def test_completion_rejects_legacy_primary_without_transport_or_fallback():
     tokens = set_runtime_context(
         "external-agent-migration-test",
@@ -82,6 +95,7 @@ def test_completion_rejects_legacy_primary_without_transport_or_fallback():
                     temperature=0.2,
                     max_tokens=64,
                     runtime_path="session_title_generation",
+                    request_context=_ungoverned_slotless_context("external-agent-migration-test"),
                 )
     finally:
         reset_runtime_context(tokens)
@@ -90,7 +104,6 @@ def test_completion_rejects_legacy_primary_without_transport_or_fallback():
     completion.assert_not_called()
 
 
-@pytest.mark.openrouter_legacy  # ADR-035: pins removed-codex rejection ordering on the historical OpenRouter primary/fallback chain
 def test_completion_rejects_legacy_fallback_before_any_transport():
     tokens = set_runtime_context(
         "external-agent-fallback-test",
@@ -119,6 +132,7 @@ def test_completion_rejects_legacy_fallback_before_any_transport():
                     temperature=0.2,
                     max_tokens=64,
                     runtime_path="session_title_generation",
+                    request_context=_ungoverned_slotless_context("external-agent-fallback-test"),
                 )
     finally:
         reset_runtime_context(tokens)
@@ -143,10 +157,11 @@ def test_agent_model_blocks_unregistered_route_before_any_transport():
         patch("litellm.completion") as completion,
     ):
         model = FallbackLiteLLMModel(model_id="openrouter/openai/gpt-4.1-mini")
-        with pytest.raises(PermissionError, match="registered canonical runtime path"):
+        with pytest.raises(NoCompliantModelRouteError) as refused:
             model.generate([{"role": "user", "content": "hello"}])
 
     completion.assert_not_called()
+    assert refused.value.reason_codes == ("no_governed_route",)
 
 
 def test_completion_blocks_unregistered_legacy_override_before_any_transport():
@@ -159,7 +174,7 @@ def test_completion_blocks_unregistered_legacy_override_before_any_transport():
         patch.object(settings, "fallback_models", ""),
         patch("litellm.completion") as completion,
     ):
-        with pytest.raises(PermissionError, match="registered canonical runtime path"):
+        with pytest.raises(NoCompliantModelRouteError) as refused:
             completion_with_fallback_sync(
                 messages=[{"role": "user", "content": "hello"}],
                 temperature=0.2,
@@ -168,6 +183,7 @@ def test_completion_blocks_unregistered_legacy_override_before_any_transport():
             )
 
     completion.assert_not_called()
+    assert refused.value.reason_codes == ("no_governed_route",)
 
 
 @pytest.mark.asyncio
@@ -219,7 +235,7 @@ async def test_runtime_status_has_no_external_operator_inventory(client):
 @pytest.mark.asyncio
 async def test_runtime_status_ignores_legacy_runtime_override_on_canonical_route():
     with patch.object(settings, "runtime_model_overrides", "chat_agent=CoDeX-LoCaL"):
-        async with AsyncClient(transport=ASGITransport(app=create_app()), base_url="http://test") as client:
+        async with AsyncClient(transport=ASGITransport(app=serving_app()), base_url="http://test") as client:
             response = await client.get("/api/runtime/status")
 
     assert response.status_code == 200
@@ -238,7 +254,7 @@ async def test_runtime_status_ignores_legacy_custom_profile_on_canonical_route()
         patch.object(settings, "runtime_profile_preferences", "chat_agent=removed-agent"),
         patch.object(settings, "runtime_model_overrides", ""),
     ):
-        async with AsyncClient(transport=ASGITransport(app=create_app()), base_url="http://test") as client:
+        async with AsyncClient(transport=ASGITransport(app=serving_app()), base_url="http://test") as client:
             response = await client.get("/api/runtime/status")
 
     assert response.status_code == 200
@@ -281,7 +297,7 @@ async def test_rest_chat_ignores_legacy_route_selection_and_uses_governed_path(
         patch("src.api.chat.log_agent_run_event", new=AsyncMock()),
         patch("litellm.completion") as completion,
     ):
-        async with AsyncClient(transport=ASGITransport(app=create_app()), base_url="http://test") as client:
+        async with AsyncClient(transport=ASGITransport(app=serving_app()), base_url="http://test") as client:
             response = await client.post("/api/chat", json={"message": "hello"})
 
     assert response.status_code == 200

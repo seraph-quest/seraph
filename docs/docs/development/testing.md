@@ -56,15 +56,10 @@ uv run python -m src.evals.harness --scenario observer_delivery_salience_confide
 uv run python -m src.evals.harness --scenario guardian_feedback_loop
 uv run python -m src.evals.harness --scenario provider_fallback_chain
 uv run python -m src.evals.harness --scenario provider_health_reroute
-uv run python -m src.evals.harness --scenario local_runtime_profile
-uv run python -m src.evals.harness --scenario helper_local_runtime_paths
 uv run python -m src.evals.harness --scenario context_window_summary_audit
-uv run python -m src.evals.harness --scenario agent_local_runtime_profile
-uv run python -m src.evals.harness --scenario delegation_local_runtime_profile
 uv run python -m src.evals.harness --scenario delegated_tool_workflow_behavior
 uv run python -m src.evals.harness --scenario delegated_tool_workflow_degraded_behavior
 uv run python -m src.evals.harness --scenario workflow_composition_behavior
-uv run python -m src.evals.harness --scenario mcp_specialist_local_runtime_profile
 uv run python -m src.evals.harness --scenario embedding_runtime_audit
 uv run python -m src.evals.harness --scenario vector_store_runtime_audit
 uv run python -m src.evals.harness --scenario soul_runtime_audit
@@ -80,7 +75,6 @@ uv run python -m src.evals.harness --scenario provider_policy_safeguards
 uv run python -m src.evals.harness --scenario provider_routing_decision_audit
 uv run python -m src.evals.harness --scenario session_bound_llm_trace
 uv run python -m src.evals.harness --scenario session_consolidation_behavior
-uv run python -m src.evals.harness --scenario scheduled_local_runtime_profile
 uv run python -m src.evals.harness --scenario daily_briefing_fallback
 uv run python -m src.evals.harness --scenario daily_briefing_delivery_behavior
 uv run python -m src.evals.harness --scenario shell_tool_runtime_audit
@@ -259,10 +253,11 @@ Jobs:
 - **test-determinism**: the per-file hazard ratchet (`scripts/check_test_determinism.py`) and the quarantine list.
 - **backend-tests**: 16 shards, one pytest process per file, quarantined tests skipped, a JUnit report uploaded per shard; failed nodes are rerun alone only to classify them (the job stays red). The toolchain comes from `.github/actions/backend-test-env`.
 - **stress-changed-tests** (pull requests): the backend test files the change adds or modifies, 20 runs under CPU contention in printed random orders.
+- **stress-changed-frontend-tests** (pull requests): the `frontend/src` test files the change adds or modifies, 20 runs under CPU contention, each a fresh vitest process with no retries, stopping at the first failing run.
 - **quarantine-lane**: quarantined tests only, non-blocking.
 - **daemon-tests**: every test in `daemon/tests`, on Linux with the macOS boundaries patched.
 - **frontend-tests** and **docs-contract**.
 
-`.github/workflows/test-determinism-scheduled.yml` runs daily on `develop`: random order, one process per shard, a UTC+14 pass and the realtime files under contention. The lane, triage and quarantine rules are in `AGENTS.md`.
+`.github/workflows/test-determinism-scheduled.yml` runs daily on `develop`: random order, one process per shard, a UTC+14 pass and the realtime files under contention. A red scheduled run opens (or comments on) the issue titled "Daily determinism run is red"; a later green run comments once, and a person closes it. The lane, triage and quarantine rules are in `AGENTS.md`.
 
 Redundant runs are cancelled automatically via concurrency groups.

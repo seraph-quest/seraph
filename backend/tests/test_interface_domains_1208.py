@@ -12,7 +12,7 @@ from sqlmodel import SQLModel
 
 from src.db.models import AuditEvent, RuntimeCompositionState
 from src.runtime_plugins import interfaces
-from src.runtime_plugins.cutover import (OPERATOR_ONLY_DOMAINS, PROOF_GATED_DOMAINS, cutover_manifest,
+from src.runtime_plugins.cutover import (PROOF_GATED_DOMAINS, cutover_manifest,
                                          register_cutover_domain, run_boot_cutover, transition_domain)
 from src.runtime_plugins.interfaces import InterfaceGate, interface_gate, route_domain
 from src.runtime_plugins.ownership import (DOMAIN_PROVIDERS, DOMAINS, HTTP_DOMAIN, INTERFACE_DOMAINS,
@@ -38,19 +38,16 @@ def test_the_interface_rows_are_the_next_chained_step_and_python_host_is_pinned(
     assert set(DOMAIN_PROVIDERS) == set(DOMAINS) and set(DOMAIN_PROVIDERS.values()) == {"python"}
 
 
-def test_the_manifest_lists_interfaces_last_for_operators_only_and_never_the_host():
+def test_the_manifest_lists_interfaces_last_proof_gated_and_never_the_host():
     order = [entry.domain for entry in cutover_manifest()]
     # Looked up by id, never by position: later slices append their domains after the interfaces.
     assert order.index("seraph.dispatch.v1") < order.index(SETTINGS_DOMAIN) < order.index(HTTP_DOMAIN) < order.index(
         WEBSOCKET_DOMAIN)
     prerequisites = {entry.domain: entry.prerequisites for entry in cutover_manifest()}
     assert prerequisites[HTTP_DOMAIN] == (SETTINGS_DOMAIN,) and prerequisites[WEBSOCKET_DOMAIN] == (HTTP_DOMAIN,)
-    # Review B1 on #1351: boot never cuts an interface over; only an explicit operator transition does.
-    # Exactly the interfaces plus the optional capability seams (#1327) and adapter interfaces (#1209);
-    # nothing else is operator-only.
     from src.runtime_plugins.ownership import ADAPTER_DOMAINS, CAPABILITY_SEAM_DOMAINS
-    assert OPERATOR_ONLY_DOMAINS == {*INTERFACE_DOMAINS, *CAPABILITY_SEAM_DOMAINS, *ADAPTER_DOMAINS}
-    assert not OPERATOR_ONLY_DOMAINS & PROOF_GATED_DOMAINS
+    # #1211 PR B: no operator-only domain is left; boot cuts these over on its own proof.
+    assert {*INTERFACE_DOMAINS, *CAPABILITY_SEAM_DOMAINS, *ADAPTER_DOMAINS} <= PROOF_GATED_DOMAINS
     assert PYTHON_HOST_DOMAIN not in order
     with pytest.raises(CompositionBindingError) as refused:
         register_cutover_domain(PYTHON_HOST_DOMAIN)
@@ -318,12 +315,12 @@ async def test_an_unreadable_inventory_blocks_the_interfaces_and_never_opens_the
 def test_a_blocked_websocket_is_accepted_then_closed_1013_with_a_generic_reason(db, monkeypatch):
     from starlette.testclient import TestClient
     from starlette.websockets import WebSocketDisconnect
-    from src.app import create_app
+    from tests.support.application import serving_app
     gate = InterfaceGate()
     gate.attached = True
     gate.blocks = {WEBSOCKET_DOMAIN: interfaces.InterfaceBlock(WEBSOCKET_DOMAIN, "blocked", "cordis_boot_proof_missing")}
     monkeypatch.setattr(interfaces, "interface_gate", gate)
-    client = TestClient(create_app())  # no lifespan: only the gate in front of the routes runs
+    client = TestClient(serving_app())  # not composed: only the gate in front of the routes runs
     for path in ("/ws/chat", "/ws/work-board/events"):
         # Accepted (a close before accept reaches a browser as a bare HTTP 403), then closed at once.
         with client.websocket_connect(path) as socket:
@@ -367,25 +364,21 @@ async def test_an_unauthenticated_request_gets_the_503_without_composition_detai
 
 @pytest.mark.asyncio
 async def test_a_lost_cordis_child_never_takes_down_the_cockpit_repair_surface(client, db):
-    """Review B1 on #1351: a stale or crashed child after an interface cutover."""
+    """Review B1 on #1351: a later boot without the tree's proof after an interface cutover."""
     from src.runtime_plugins.bridge import CordisHost
     from tests.test_cordis_services_core import _boot_host
     await _seed(db)
     digests = {domain: f"{index}" * 64 for index, domain in enumerate(INTERFACE_DOMAINS, start=1)}
     proving = _boot_host(digests)
-    # Boot, even with a child proving every interface plugin, never cuts an interface over.
-    receipts = await run_boot_cutover(proving)
-    assert not {item["runtime_domain"] for item in receipts} & set(INTERFACE_DOMAINS)
+    # #1211: boot cuts the interfaces over on its own proof (settings, then HTTP, then WebSocket).
+    receipts = {item["runtime_domain"]: item for item in await run_boot_cutover(proving)}
+    assert all((receipts[domain]["action"], receipts[domain]["state"]) == ("cut_over", "ready")
+               for domain in INTERFACE_DOMAINS), receipts
     await interface_gate.attach(proving, bundles=None, audit=False)
     assert {item["domain"]: (item["state"], item["owner_kind"]) for item in interface_gate.status()} == {
-        domain: ("active", "legacy") for domain in INTERFACE_DOMAINS}
-    # An operator moves all three to Cordis explicitly (settings, then HTTP, then WebSocket).
-    for domain in INTERFACE_DOMAINS:
-        moved = await transition_domain(domain, "cordis", host=proving, actor="operator:test")
-        assert (moved["owner_kind"], moved["state"]) == ("cordis", "ready")
-    await interface_gate.refresh()
+        domain: ("active", "cordis") for domain in INTERFACE_DOMAINS}
     assert (await client.get("/api/tools")).status_code == 200
-    # A later boot: the child is down (or Node/dist is stale). Boot moves nothing back or forth.
+    # A later boot without the tree's proof (Node or dist stale) moves nothing back or forth.
     stopped = CordisHost()
     assert not {item["runtime_domain"] for item in await run_boot_cutover(stopped)} & set(INTERFACE_DOMAINS)
     await interface_gate.attach(stopped, bundles=None, audit=False)
@@ -457,7 +450,7 @@ async def test_an_authenticated_operator_rolls_a_lost_interface_back_through_the
     import httpx
     from config.settings import settings
     from src.api.auth import _reset_login_throttle_for_tests
-    from src.app import create_app
+    from tests.support.application import serving_app
     from src.runtime_plugins import bridge
     from src.runtime_plugins.bridge import CordisHost
     from tests.test_cordis_services_core import _boot_host
@@ -478,7 +471,7 @@ async def test_an_authenticated_operator_rolls_a_lost_interface_back_through_the
     monkeypatch.setattr(bridge, "cordis_host", stopped)
     await interface_gate.attach(stopped, bundles=None, audit=False)
     try:
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app()), base_url="http://test",
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=serving_app()), base_url="http://test",
                                      headers={"origin": "http://localhost:3001"}) as client:
             assert (await client.post("/api/auth/login", json={"password": "interface-rollback-private-secret"})
                     ).status_code == 200

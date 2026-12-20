@@ -1,0 +1,62 @@
+[
+ {
+  "revision": 1,
+  "record": {
+   "id": "principle1",
+   "title": "Ask for evidence first",
+   "confirmed": 1,
+   "type": "principle",
+   "status": "active",
+   "data": "{\"if_trigger\": \"a claim sounds certain\", \"then_action\": \"ask for evidence\"}",
+   "thread_id": null,
+   "due_at": null,
+   "created_at": 1796896800000,
+   "updated_at": 1797066000000
+  }
+ },
+ {
+  "revision": 1,
+  "record": {
+   "id": "decision1",
+   "title": "Switch the backup schedule",
+   "confirmed": 1,
+   "type": "decision",
+   "status": "open",
+   "data": "{\"prediction\": \"the weekly backup finishes by Sunday\", \"review_by\": \"2026-12-14\"}",
+   "thread_id": null,
+   "due_at": 1797238800000,
+   "created_at": 1796983200000,
+   "updated_at": 1796983200000
+  }
+ },
+ {
+  "revision": 1,
+  "record": {
+   "id": "pain1",
+   "title": "A missed signal",
+   "confirmed": 1,
+   "type": "pain",
+   "status": "unreflected",
+   "data": "{\"intensity\": 7}",
+   "thread_id": null,
+   "due_at": 1797152400000,
+   "created_at": 1797069600000,
+   "updated_at": 1797069600000
+  }
+ },
+ {
+  "revision": 1,
+  "record": {
+   "id": "self_image1",
+   "title": "The person I am becoming",
+   "confirmed": 1,
+   "type": "self_image",
+   "status": "active",
+   "data": "{\"description\": \"Someone who asks for evidence before acting.\"}",
+   "thread_id": null,
+   "due_at": null,
+   "created_at": 1796896800000,
+   "updated_at": 1796896800000
+  }
+ }
+]

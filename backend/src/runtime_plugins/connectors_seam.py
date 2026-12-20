@@ -10,10 +10,16 @@ refuses a ``seraph.connectors.v1#provider_<id>`` patch row that names a
 connector with no reviewed manifest. It has no service method, timer, queue
 or store.
 
-Providers: none yet. ``CONNECTOR_PROVIDERS`` is the closed reviewed registry
-and no connector is reviewed, so in practice this seam admits no work, gates
-no route and changes nothing for the operator. Slice 2's one admission point
-is ``connectors.connections.finish_connect``: the check is the last step of
+Providers: since #1553 M1 the closed reviewed registry ``CONNECTOR_PROVIDERS``
+names four connectors (gmail, google_calendar, github, forgejo); each is
+digest-pinned by the composition config, and ``composition.validate_profile``
+refuses a missing, invalid or changed manifest before boot. The admission points
+below gate SDK connector work (proven on fakes: tests replace
+``CONNECTOR_RUNTIMES`` with fakes); the generic runtime table itself is still
+empty, so no native SDK provider can connect, read or send through it yet, and
+the migrated Gmail/Calendar/GitHub/Forgejo journeys run through their existing
+owners and their own seams instead. Slice 2's one admission point is
+``connectors.connections.finish_connect``: the check is the last step of
 the writer transaction that consumes a PKCE login (before the token
 request); a refusal consumes nothing and is recorded under
 ``connector:<connector_id>`` (source ``capability_seam``). Slice 3 adds the
@@ -34,8 +40,8 @@ send runs to its end whatever the seam says; its readback is new admitted read
 work and asks the seam again.
 
 Consumers: the composition dump's ``connectors`` block and capability runtime
-status. Authority still comes only from ``seraph-trust``. The boot cutover never
-moves this domain (``cutover.OPERATOR_ONLY_DOMAINS``).
+status. Authority still comes only from ``seraph-trust``. The boot cutover
+moves this domain only on that boot's proof (``cutover.PROOF_GATED_DOMAINS``, #1211).
 
 Importing this module creates nothing: no task, timer, session or file.
 """

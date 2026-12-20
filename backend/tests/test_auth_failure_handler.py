@@ -12,7 +12,7 @@ from fastapi import APIRouter
 from httpx import ASGITransport, AsyncClient
 
 from config.settings import settings
-from src.app import create_app
+from tests.support.application import serving_app
 from src.auth.middleware import auth_failure_status
 from src.auth.service import AuthFailure
 
@@ -41,7 +41,7 @@ def test_auth_failure_status_is_typed(code, status):
 def raising_app(monkeypatch):
     monkeypatch.setattr(settings, "operator_auth_allowed_hosts", "test,localhost,127.0.0.1")
     monkeypatch.setattr(settings, "operator_auth_allowed_origins", "http://localhost:3001")
-    app = create_app()
+    app = serving_app()
     router = APIRouter()
 
     @router.get("/api/__test__/auth-failure/{code}")

@@ -2,22 +2,27 @@
 
 Inference is advisory and produces a reviewable ``WorkBoardProposal`` row.
 Only the explicit acceptance path creates tasks and dependency links.  The
-module uses the governed strategist route (the NEAR TEE text slot, ADR-035)
-and never falls back to a local model or another provider, nor executes a
+module uses the governed proposal route (``work_board_proposal``, #1111; the
+NEAR TEE text slot, ADR-035) and never falls back to a local model or another provider, nor executes a
 proposed capability while staging.
 """
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
 from dataclasses import replace
+from enum import Enum
 import hashlib
 import json
 import re
 from typing import Any, Mapping
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
+from src.utils.clock import get_clock
 
 from src.approval.runtime import get_current_approval_mode, reset_runtime_context, set_runtime_context
 from src.auth.service import AuthenticatedOperator, bind_operator_principal
@@ -65,9 +70,14 @@ PROPOSAL_TTL = timedelta(minutes=15)
 _SAFE_ID = re.compile(r"^[A-Za-z0-9_.:-]{1,256}$")
 _SAFE_DIGEST = re.compile(r"^[0-9a-f]{64}$")
 _PROPOSAL_KINDS = frozenset({"specify", "decompose"})
-_PROPOSAL_ROUTE = "strategist_agent"
+# #1111: proposals read the task card and its evidence excerpts (and, for a
+# guardian opportunity plan, public web evidence): external content, treated
+# as data. They run on their own route and capability, no longer under the
+# strategist's identity. Rows recorded before #1111 name strategist_agent.
+_PROPOSAL_ROUTE = "work_board_proposal"
 _PROPOSAL_JOB_KIND = "work_board_proposal"
-_PROPOSAL_CAPABILITY = "strategist_agent"
+_PROPOSAL_CAPABILITY = "work_board_proposal"
+_LEGACY_PROPOSAL_CAPABILITY = "strategist_agent"
 _PROPOSAL_RUNNER = "work-board-proposal"
 _PROPOSAL_ATTEMPT_BUDGET_REASON = "proposal_admission_attempt_budget_exhausted"
 _CAPABILITY_AUTHORITY_REQUIREMENTS: dict[str, str] = {
@@ -222,6 +232,17 @@ def _decode_json(value: str | None) -> dict[str, Any]:
     return payload
 
 
+def _stored_proposal_identity(proposal: Any) -> bool:
+    """A stored proposal names the proposal route and capability (#1111).
+
+    A proposal generated before #1111 names ``strategist_agent`` for both and
+    stays acceptable; its authority digest was computed with those values.
+    """
+    from src.model_fabric.caller_context import ROUTE_PREDECESSORS
+    return (proposal.route_id, proposal.capability_id) in {(_PROPOSAL_ROUTE, _PROPOSAL_CAPABILITY),
+        (ROUTE_PREDECESSORS[_PROPOSAL_ROUTE], _LEGACY_PROPOSAL_CAPABILITY)}
+
+
 def _proposal_digest(payload: Mapping[str, Any]) -> str:
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
@@ -234,7 +255,7 @@ def _route_binding() -> tuple[str, str]:
     except Exception as exc:
         raise BoardError(
             "openrouter_policy_unavailable",
-            "The governed OpenRouter workload policy is unavailable",
+            "Seraph can't read the model settings for proposals, so nothing was sent. Check Settings → Model.",
             status_code=409,
         ) from exc
     from src.model_fabric.retirement import (NO_ACTIVE_PROVIDER_REASON, inactive_route_label,
@@ -259,14 +280,14 @@ def _route_binding() -> tuple[str, str]:
     if bool(getattr(policy, "fallback_allowed", False)):
         raise BoardError(
             "openrouter_fallback_forbidden",
-            "The proposal route has a configured fallback and is blocked",
+            "Proposals have a backup model set, which Seraph doesn't allow, so nothing was sent. Check Settings → Model.",
             status_code=409,
         )
     allowed_provider_kinds = tuple(getattr(policy, "allowed_provider_kinds", ()) or ())
     if allowed_provider_kinds and set(allowed_provider_kinds) != {"openrouter"}:
         raise BoardError(
             "openrouter_policy_unavailable",
-            "The proposal route is not governed by the OpenRouter provider policy",
+            "Proposals aren't set to a model Seraph can use here, so nothing was sent. Check Settings → Model.",
             status_code=409,
         )
     profile_id = resolve_runtime_profile(runtime_path=_PROPOSAL_ROUTE, profile="openrouter")
@@ -274,13 +295,13 @@ def _route_binding() -> tuple[str, str]:
     if profile is None or profile.provider_kind != "openrouter":
         raise BoardError(
             "openrouter_route_unavailable",
-            "The governed OpenRouter proposal route is unavailable",
+            "The model for proposals isn't available, so nothing was sent. Check Settings → Model.",
             status_code=409,
         )
     if str(profile.api_base or "") != "https://openrouter.ai/api/v1":
         raise BoardError(
             "openrouter_route_unavailable",
-            "The proposal route is not bound to the governed OpenRouter endpoint",
+            "Proposals point at an unexpected model address, so nothing was sent. Check Settings → Model.",
             status_code=409,
         )
     # The proposal route has no provider fallback.  Reject configuration that
@@ -288,10 +309,10 @@ def _route_binding() -> tuple[str, str]:
     if profile.fallback_models or fallback_model_ids(runtime_path=_PROPOSAL_ROUTE):
         raise BoardError(
             "openrouter_fallback_forbidden",
-            "The proposal route has a configured fallback and is blocked",
+            "Proposals have a backup model set, which Seraph doesn't allow, so nothing was sent. Check Settings → Model.",
             status_code=409,
         )
-    # ``strategist_agent`` is the canonical Seraph route identity used by the
+    # ``work_board_proposal`` is the canonical Seraph route identity used by the
     # model-fabric context.  ``profile_id`` is only the selected provider
     # profile and must not replace that route identity in durable bindings.
     return _PROPOSAL_ROUTE, profile.contract_hash
@@ -488,7 +509,8 @@ def _proposal_effect_id(job_id: str) -> str:
     return f"remote_inference:remote:{job_id}"
 
 
-def _authority_digest(owner: WorkBoardOwner, task: WorkBoardTask, route_id: str, capability_version: str) -> str:
+def _authority_digest(owner: WorkBoardOwner, task: WorkBoardTask, route_id: str, capability_version: str,
+                      *, capability_id: str = _PROPOSAL_CAPABILITY) -> str:
     try:
         policy = effective_workload_policy(route_id)
     except Exception:
@@ -512,7 +534,7 @@ def _authority_digest(owner: WorkBoardOwner, task: WorkBoardTask, route_id: str,
             "goal_id": task.goal_id,
             "goal_revision": int(task.goal_revision),
             "route_id": route_id,
-            "capability_id": _PROPOSAL_CAPABILITY,
+            "capability_id": capability_id,
             "capability_version": capability_version,
             "grant_revision": int(task.goal_revision),
             # Bind the current governed route policy to the durable proposal
@@ -1639,10 +1661,13 @@ async def _find_unresolved_binding_proposal(
         .order_by(WorkBoardProposal.created_at.asc(), WorkBoardProposal.proposal_id.asc())
         .limit(20)
     )
+    from src.model_fabric.caller_context import stored_route_matches
     for proposal in result.scalars().all():
-        if proposal.capability_id != _PROPOSAL_CAPABILITY:
+        # #1111: a proposal from before the upgrade names strategist_agent for
+        # its route and capability; its unresolved contact still blocks a new key.
+        if not _stored_proposal_identity(proposal):
             continue
-        if route_id is not None and proposal.route_id != route_id:
+        if route_id is not None and not stored_route_matches(proposal.route_id, route_id):
             continue
         if capability_version is not None and proposal.capability_version != capability_version:
             continue
@@ -1651,7 +1676,8 @@ async def _find_unresolved_binding_proposal(
         if proposal.input_digest != _proposal_input_digest(task=task, kind=kind):
             continue
         if route_id is not None and capability_version is not None:
-            if proposal.authority_digest != _authority_digest(owner, task, route_id, capability_version):
+            if proposal.authority_digest != _authority_digest(owner, task, proposal.route_id, capability_version,
+                                                              capability_id=proposal.capability_id):
                 continue
         # With an unavailable route there is no current authority digest to
         # compare.  The owner/session, parent revision, goal revision, and
@@ -2270,7 +2296,7 @@ async def create_proposal(
                 await prepare_near_tee_vertical_call(prepared_prompt[2], messages=prepared_prompt[0],
                     temperature=0.1, max_tokens=1_024)
             except NearTeeDenied as denied:
-                raise BoardError(denied.code, "The NEAR TEE proposal route was denied before provider contact",
+                raise BoardError(denied.code, "The proposal model route was denied before provider contact",
                     status_code=409) from denied
             preflight_reason = None
         else:
@@ -2286,7 +2312,7 @@ async def create_proposal(
             # while the board records a safe no-contact prerequisite block.
             raise BoardError(
                 "openrouter_route_unavailable",
-                "The governed OpenRouter proposal route is unavailable before provider contact",
+                "The model for proposals isn't available right now, so nothing was sent. Check Settings → Model.",
                 status_code=409,
             )
         job_binding = await _admit_proposal_job(owner=owner, task=task_snapshot, proposal=proposal)
@@ -2658,8 +2684,7 @@ async def accept_proposal(
         if proposal.input_digest != _proposal_input_digest(task=parent, kind=proposal.kind):
             raise BoardError("proposal_binding_conflict", "The proposal input binding is stale", status_code=409)
         if (
-            proposal.route_id != _PROPOSAL_ROUTE
-            or proposal.capability_id != _PROPOSAL_CAPABILITY
+            not _stored_proposal_identity(proposal)
             or not proposal.capability_version
             or proposal.grant_revision != parent.goal_revision
             or proposal.authority_digest != _authority_digest(
@@ -2667,6 +2692,7 @@ async def accept_proposal(
                 parent,
                 proposal.route_id,
                 proposal.capability_version,
+                capability_id=proposal.capability_id,
             )
         ):
             raise BoardError("proposal_binding_conflict", "The proposal authority binding is stale", status_code=409)
@@ -2963,10 +2989,352 @@ async def reject_proposal(
         }
 
 
+# ------------------------------------------------------------------ Unified quiet-hours connector triage (#1683)
+
+_MAX_TRIAGE_ITEMS = 200
+_DEFAULT_TRIAGE_ITEMS = 50
+_MAX_TRIAGE_SUMMARY_CHARS = 400
+
+
+class TriageSourceConnector(str, Enum):
+    """Connector evidence sources supported by unified quiet-hours triage (#1683)."""
+
+    SLACK = "slack"
+    M365 = "m365"
+    GMAIL = "gmail"
+
+
+class TriageUrgency(str, Enum):
+    """Normalized urgency classification for a connector triage candidate."""
+
+    URGENT = "urgent"
+    NORMAL = "normal"
+    LOW = "low"
+
+
+class TriageDisposition(str, Enum):
+    """Delivery disposition after applying ``QuietHoursPolicy``."""
+
+    IMMEDIATE = "immediate"
+    DEFERRED_QUIET_HOURS = "deferred_quiet_hours"
+
+
+class QuietHoursPolicy(BaseModel):
+    """Operator quiet-hours policy (default 22:00-08:00 local time) with explicit trusted urgent bypass."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    enabled: bool = True
+    start_hour: int = Field(default=22, ge=0, le=23)
+    start_minute: int = Field(default=0, ge=0, le=59)
+    end_hour: int = Field(default=8, ge=0, le=23)
+    end_minute: int = Field(default=0, ge=0, le=59)
+    timezone_name: str = Field(default="UTC", min_length=1, max_length=64)
+    allow_urgent_bypass: bool = True
+    urgent_sender_allowlist: tuple[str, ...] = ()
+
+    @field_validator("timezone_name")
+    @classmethod
+    def _validate_timezone(cls, value: str) -> str:
+        clean = value.strip()
+        try:
+            ZoneInfo(clean)
+        except (ZoneInfoNotFoundError, ValueError) as exc:
+            raise ValueError("Unknown IANA timezone") from exc
+        return clean
+
+    @field_validator("urgent_sender_allowlist")
+    @classmethod
+    def _normalize_allowlist(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        normalized = tuple(
+            sorted({item.strip().lower() for item in value if isinstance(item, str) and item.strip()})
+        )
+        return normalized
+
+    def is_quiet_hours(self, now_utc: datetime | None = None) -> bool:
+        """Return ``True`` when ``now_utc`` falls inside the configured operator local quiet window."""
+        if not self.enabled:
+            return False
+        current = _aware(now_utc) if now_utc is not None else get_clock().now(timezone.utc)
+        local_now = current.astimezone(ZoneInfo(self.timezone_name))
+        start_minutes = self.start_hour * 60 + self.start_minute
+        end_minutes = self.end_hour * 60 + self.end_minute
+        if start_minutes == end_minutes:
+            return False
+        now_minutes = local_now.hour * 60 + local_now.minute
+        if start_minutes > end_minutes:
+            return now_minutes >= start_minutes or now_minutes < end_minutes
+        return start_minutes <= now_minutes < end_minutes
+
+    def next_delivery_at(self, now_utc: datetime | None = None) -> datetime:
+        """Return the UTC timestamp when deferred quiet-hours items become eligible for delivery."""
+        current = _aware(now_utc) if now_utc is not None else get_clock().now(timezone.utc)
+        if not self.is_quiet_hours(current):
+            return current.astimezone(timezone.utc)
+        tz = ZoneInfo(self.timezone_name)
+        local_now = current.astimezone(tz)
+        start_minutes = self.start_hour * 60 + self.start_minute
+        end_minutes = self.end_hour * 60 + self.end_minute
+        now_minutes = local_now.hour * 60 + local_now.minute
+        release_date = local_now.date()
+        if start_minutes > end_minutes and now_minutes >= start_minutes:
+            release_date = release_date + timedelta(days=1)
+        release_local = datetime(
+            release_date.year,
+            release_date.month,
+            release_date.day,
+            self.end_hour,
+            self.end_minute,
+            0,
+            tzinfo=tz,
+        )
+        return release_local.astimezone(timezone.utc)
+
+
+class TriageCandidate(BaseModel):
+    """Bounded, normalized triage item ingested from Slack, M365, or Gmail evidence."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    candidate_id: str
+    evidence_id: str
+    connector_id: TriageSourceConnector
+    connection_id: str
+    capability_id: str
+    data_class: str
+    source_label: str
+    summary: str
+    urgency: TriageUrgency
+    disposition: TriageDisposition
+    deferred_until: datetime | None = None
+    provenance: dict[str, str]
+    dedupe_digest: str
+    ingested_at: datetime
+
+
+class TriageIngestionBatch(BaseModel):
+    """Result of normalizing connector evidence rows under ``QuietHoursPolicy``."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    evaluated_at: datetime
+    quiet_hours_active: bool
+    immediate: tuple[TriageCandidate, ...]
+    deferred: tuple[TriageCandidate, ...]
+    skipped_count: int = 0
+
+
+def _triage_field(row: Any, key: str, default: Any = None) -> Any:
+    if isinstance(row, Mapping):
+        return row.get(key, default)
+    return getattr(row, key, default)
+
+
+def _normalize_provenance(row: Any) -> dict[str, str]:
+    raw_prov = _triage_field(row, "provenance")
+    if raw_prov is None:
+        raw_json = _triage_field(row, "provenance_json")
+        if isinstance(raw_json, str) and raw_json.strip():
+            try:
+                raw_prov = json.loads(raw_json)
+            except (TypeError, ValueError):
+                raw_prov = {}
+    if not isinstance(raw_prov, Mapping):
+        return {}
+    result: dict[str, str] = {}
+    for key, value in raw_prov.items():
+        clean_k = str(key).strip()[:64]
+        clean_v = str(value).strip()[:256]
+        if clean_k and clean_v:
+            result[clean_k] = clean_v
+    return result
+
+
+def _triage_source_label(connector: TriageSourceConnector, provenance: Mapping[str, str]) -> str:
+    if connector is TriageSourceConnector.SLACK:
+        ws = provenance.get("workspace", "slack")
+        ch = provenance.get("channel", "unknown")
+        return f"slack:{ws}/{ch}"
+    if connector is TriageSourceConnector.M365:
+        tenant = provenance.get("tenant_id", "m365")
+        item = provenance.get("item_id", "unknown")
+        return f"m365:{tenant}/{item}"
+    label = provenance.get("label") or provenance.get("thread_key") or provenance.get("message_key") or "inbox"
+    return f"gmail:{label}"
+
+
+def _triage_summary(row: Any, connector: TriageSourceConnector, provenance: Mapping[str, str]) -> str:
+    raw_text = _triage_field(row, "summary")
+    if not isinstance(raw_text, str) or not raw_text.strip():
+        raw_text = _triage_field(row, "text")
+    if isinstance(raw_text, str) and raw_text.strip():
+        cleaned = "".join(ch for ch in raw_text if ch == " " or (ord(ch) >= 32 and ord(ch) != 127)).strip()
+        if cleaned:
+            return cleaned[:_MAX_TRIAGE_SUMMARY_CHARS]
+    source_label = _triage_source_label(connector, provenance)
+    data_class = str(_triage_field(row, "data_class") or "evidence").strip()
+    return f"{source_label} ({data_class})"[:_MAX_TRIAGE_SUMMARY_CHARS]
+
+
+def _classify_triage_urgency(
+    row: Any,
+    *,
+    provenance: Mapping[str, str],
+    urgent_sender_allowlist: frozenset[str],
+) -> TriageUrgency:
+    """Classify urgency strictly from operator-trusted metadata or allowlisted senders.
+
+    Untrusted external body text or provider headers can never bypass quiet hours.
+    """
+    explicit = _triage_field(row, "urgency")
+    if isinstance(explicit, TriageUrgency):
+        return explicit
+    if isinstance(explicit, str) and explicit.strip():
+        try:
+            return TriageUrgency(explicit.strip().lower())
+        except ValueError:
+            pass
+    if _triage_field(row, "urgent") is True:
+        return TriageUrgency.URGENT
+    if urgent_sender_allowlist:
+        for key in ("sender", "from", "author", "channel"):
+            candidate = str(provenance.get(key) or "").strip().lower()
+            if candidate and candidate in urgent_sender_allowlist:
+                return TriageUrgency.URGENT
+    return TriageUrgency.NORMAL
+
+
+def ingest_connector_triage_items(
+    evidence_rows: Sequence[Mapping[str, Any] | Any],
+    *,
+    policy: QuietHoursPolicy | None = None,
+    max_items: int = _DEFAULT_TRIAGE_ITEMS,
+    owner_principal_id: str | None = None,
+) -> TriageIngestionBatch:
+    """Normalize Slack, M365, and Gmail ``ConnectorEvidence`` rows under ``QuietHoursPolicy``.
+
+    Performs zero live network calls and reads time strictly via
+    ``src.utils.clock.get_clock()``. Fails closed on ownerless rows and scopes
+    deduplication strictly per ``owner_principal_id``. Non-urgent items during
+    quiet hours are deferred until ``policy.next_delivery_at(now)``; only
+    trusted urgent items (explicit trusted urgency metadata or operator
+    ``urgent_sender_allowlist``) bypass quiet hours when
+    ``policy.allow_urgent_bypass`` is enabled.
+    """
+    active_policy = policy if policy is not None else QuietHoursPolicy()
+    now_utc = get_clock().now(timezone.utc)
+    quiet_active = active_policy.is_quiet_hours(now_utc)
+    deferred_release = active_policy.next_delivery_at(now_utc) if quiet_active else None
+    bound_limit = max(1, min(int(max_items), _MAX_TRIAGE_ITEMS))
+    expected_owner = owner_principal_id.strip() if isinstance(owner_principal_id, str) else None
+    allowlisted_senders = frozenset(active_policy.urgent_sender_allowlist)
+
+    immediate: list[TriageCandidate] = []
+    deferred: list[TriageCandidate] = []
+    seen_dedupe: set[tuple[str, str, str]] = set()
+    skipped = 0
+
+    for row in evidence_rows:
+        if len(immediate) + len(deferred) >= bound_limit:
+            skipped += 1
+            continue
+        if _triage_field(row, "purged_at") is not None:
+            skipped += 1
+            continue
+        raw_row_owner = _triage_field(row, "owner_principal_id")
+        row_owner = raw_row_owner.strip() if isinstance(raw_row_owner, str) else ""
+        if not row_owner:
+            skipped += 1
+            continue
+        if expected_owner is not None:
+            if not expected_owner or row_owner != expected_owner:
+                skipped += 1
+                continue
+        raw_connector = str(_triage_field(row, "connector_id") or "").strip().lower()
+        try:
+            connector = TriageSourceConnector(raw_connector)
+        except ValueError:
+            skipped += 1
+            continue
+
+        evidence_id = str(_triage_field(row, "evidence_id") or "").strip()
+        connection_id = str(_triage_field(row, "connection_id") or "").strip()
+        capability_id = str(_triage_field(row, "capability_id") or "").strip()
+        data_class = str(_triage_field(row, "data_class") or "").strip()
+        dedupe_digest = str(_triage_field(row, "dedupe_digest") or "").strip()
+        if not evidence_id or not connection_id or not capability_id or not data_class:
+            skipped += 1
+            continue
+        if not dedupe_digest:
+            dedupe_digest = hashlib.sha256(
+                f"{row_owner}|{connector.value}|{connection_id}|{evidence_id}".encode("utf-8")
+            ).hexdigest()
+        dedupe_key = (row_owner, connector.value, dedupe_digest)
+        if dedupe_key in seen_dedupe:
+            skipped += 1
+            continue
+        seen_dedupe.add(dedupe_key)
+
+        provenance = _normalize_provenance(row)
+        source_label = _triage_source_label(connector, provenance)
+        summary = _triage_summary(row, connector, provenance)
+        urgency = _classify_triage_urgency(
+            row,
+            provenance=provenance,
+            urgent_sender_allowlist=allowlisted_senders,
+        )
+        bypass_quiet = urgency is TriageUrgency.URGENT and active_policy.allow_urgent_bypass
+        if quiet_active and not bypass_quiet:
+            disposition = TriageDisposition.DEFERRED_QUIET_HOURS
+            deferred_until = deferred_release
+        else:
+            disposition = TriageDisposition.IMMEDIATE
+            deferred_until = None
+
+        candidate_id = "triage:" + hashlib.sha256(
+            f"{row_owner}:{connector.value}:{evidence_id}:{dedupe_digest}".encode("utf-8")
+        ).hexdigest()[:24]
+        candidate = TriageCandidate(
+            candidate_id=candidate_id,
+            evidence_id=evidence_id,
+            connector_id=connector,
+            connection_id=connection_id,
+            capability_id=capability_id,
+            data_class=data_class,
+            source_label=source_label,
+            summary=summary,
+            urgency=urgency,
+            disposition=disposition,
+            deferred_until=deferred_until,
+            provenance=provenance,
+            dedupe_digest=dedupe_digest,
+            ingested_at=now_utc,
+        )
+        if disposition is TriageDisposition.DEFERRED_QUIET_HOURS:
+            deferred.append(candidate)
+        else:
+            immediate.append(candidate)
+
+    return TriageIngestionBatch(
+        evaluated_at=now_utc,
+        quiet_hours_active=quiet_active,
+        immediate=tuple(immediate),
+        deferred=tuple(deferred),
+        skipped_count=skipped,
+    )
+
+
 __all__ = [
+    "QuietHoursPolicy",
+    "TriageCandidate",
+    "TriageDisposition",
+    "TriageIngestionBatch",
+    "TriageSourceConnector",
+    "TriageUrgency",
     "accept_proposal",
     "create_proposal",
     "get_proposal",
+    "ingest_connector_triage_items",
     "list_proposals",
     "reject_proposal",
 ]

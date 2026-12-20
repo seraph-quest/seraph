@@ -99,7 +99,9 @@ _MODELS = {
 
 
 def _now():
-    return datetime.now(timezone.utc)
+    from src.utils.clock import get_clock
+
+    return get_clock().now(timezone.utc)
 
 
 def _digest(value):
@@ -113,6 +115,15 @@ async def _write(db):
 
 
 async def _current_root(db, operator):
+    from src.auth.coach_phone import CoachPhoneOperator, require_current_coach_phone_owner
+    if isinstance(operator, CoachPhoneOperator):
+        # A Coach phone is independent of any browser login (#1478): its pairing,
+        # vault credential, sign-in secret and owner identity are rechecked instead.
+        current = await require_current_coach_phone_owner(db, operator)
+        root = await db.get(OperatorSession, current.session_id)
+        if root is None:
+            raise AuthFailure("coach_phone_owner_revoked")
+        return root
     root = await db.get(OperatorSession, operator.session_id, populate_existing=True)
     if (
         root is None or root.principal_id != operator.principal.principal_id or root.is_bearer_tombstone or root.revoked_at is not None
@@ -127,10 +138,34 @@ async def _current_root(db, operator):
     return root
 
 
+async def reauthenticate_operator(db, operator):
+    """The operator's current authority: its live Root, or for a Coach phone its pairing (#1478)."""
+    from src.auth.coach_phone import CoachPhoneOperator, require_current_coach_phone_owner
+    from src.auth.service import authenticate_principal
+    if isinstance(operator, CoachPhoneOperator):
+        return await require_current_coach_phone_owner(db, operator)
+    return await authenticate_principal(operator.principal.principal_id, db=db)
+
+
 async def _identity(db, operator):
     root = await _current_root(db, operator)
     identity = await db.get(OperatorIdentity, root.operator_identity_id) if root.operator_identity_id else None
     if identity is None or identity.revoked_at is not None:
+        raise AuthFailure("ownership_proof_required")
+    return identity
+
+
+async def require_current_operator_identity(db, operator):
+    """Prove the exact admitted bearer or local root and its live data owner."""
+    root = await _current_root(db, operator)
+    continuity, _ = await _ownership_metadata(db, root)
+    identity = await db.get(OperatorIdentity, root.operator_identity_id) if root.operator_identity_id else None
+    if (
+        continuity != "stable"
+        or identity is None
+        or identity.revoked_at is not None
+        or operator.operator_identity_id != identity.id
+    ):
         raise AuthFailure("ownership_proof_required")
     return identity
 
@@ -569,6 +604,34 @@ async def fresh_work(operator, journal_id):
             created["tasks"].append({"task_id": mutation.task.task_id, "source_task_id": task.task_id})
         journal.fresh_work_json = json.dumps(created)
         return journal_payload(journal)
+
+
+async def fresh_work_goal_for_restore(db, operator, journal_id: str, historical_goal_id: str) -> str | None:
+    """Resolve the current Goal from an explicitly confirmed fresh-work journal."""
+    journal = await _journal(db, operator, journal_id)
+    if journal.state != "confirmed" or not journal.fresh_work_json:
+        return None
+    selections = json.loads(journal.selections_json)
+    selected = [
+        item for item in selections
+        if item["kind"] == "goal" and item["record_id"] == historical_goal_id
+    ]
+    if len(selected) != 1:
+        return None
+    fresh = json.loads(journal.fresh_work_json)
+    if fresh.get("current_session_id") != operator.session_id:
+        return None
+    historical = await _resolve(db, journal.identity_id, RecoverySelection(kind="goal", record_id=historical_goal_id))
+    if (
+        selected[0].get("source_session_id") != historical.owner_session_id
+        or selected[0].get("source_principal_id") != historical.owner_principal_id
+    ):
+        return None
+    matches = [
+        row["id"] for row in fresh.get("goals", [])
+        if row.get("source_goal_id") == historical_goal_id
+    ]
+    return matches[0] if len(matches) == 1 else None
 
 
 async def fresh_work_source_scope(operator, current_task_id, kind, record_id, *, db=None):

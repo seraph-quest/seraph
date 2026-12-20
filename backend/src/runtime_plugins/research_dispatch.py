@@ -28,6 +28,10 @@ REJECTION = re.compile(r"source-rejected:([0-3]):([a-z_]{1,64})\Z")
 SOURCE_REJECTIONS = frozenset({"source_feed_malformed", "source_feed_dtd_forbidden", "source_feed_entity_forbidden",
                                "source_output_oversize", "source_normalized_empty", "source_envelope_invalid",
                                "source_output_invalid", "source_output_mismatch"})
+# What the rss-atom provider (and the consumer's own frame bound) can report.
+# Python has no reference feed parser, so a feed slot's claim is bounded to these.
+FEED_PROVIDER_REJECTIONS = frozenset({"source_feed_malformed", "source_feed_dtd_forbidden", "source_feed_entity_forbidden",
+                                      "source_output_oversize", "source_normalized_empty", "source_envelope_invalid"})
 MAX_SNAPSHOT_BYTES = 65536
 # The only reason codes a research block may record or show. A child's
 # reason_code is untrusted text: anything else becomes research_provider_blocked.
@@ -216,6 +220,48 @@ def _python_recheck(witness, payload):
         return None  # The writer's own validation reports malformed proposals.
 
 
+def _verified_rejection(witness, payload):
+    """(slot, raw digest, reason to record) for a child-claimed slot rejection, else None (#1083).
+
+    The child's claim is checked against Python-owned staged bytes and pins.
+    For plain/html slots Python's reference normalizer decides: its own
+    rejection reason is recorded, and a slot it would have extracted is recorded
+    as ``source_output_mismatch``. Feed slots (no Python parser) may claim only
+    what the feed provider can report. Either way the slot stays rejected and is
+    never adopted; only the recorded reason is Python's, not the child's.
+    """
+    from src.guardian.source_watch import SourceWatchError, normalize_source_text
+    try:
+        match = REJECTION.fullmatch(payload["checkpoint_ref"])
+        slot, claimed = int(match[1]), match[2]
+        request, raw, _ = extraction_inputs(witness)
+        envelope = _strict_json(raw[slot]["content"])
+        pins = request["pins"]
+        provider = (pins.get("formats") or {}).get(envelope["media_type"])
+        digest = raw[slot]["reference"].digest
+        body = envelope["body"]
+    except (TypeError, KeyError, ValueError, NativeServiceBlocked):
+        return None  # The writer's own validation reports malformed checkpoints.
+    if provider == "rss-atom":
+        return slot, digest, claimed if claimed in FEED_PROVIDER_REJECTIONS else "source_output_mismatch"
+    if provider not in {"plain-text", "html-text"} or type(body) is not str:
+        return slot, digest, "source_output_mismatch"
+    try:
+        text = normalize_source_text(body, html_content=provider == "html-text")
+    except (SourceWatchError, ValueError):
+        return slot, digest, "source_output_oversize"
+    # The consumer stages this exact canonical envelope; it must fit one frame field.
+    staged = json.dumps({"config_digest": pins.get("source_config_digest"), "input_digest": digest,
+                         "provider_digest": pins.get("source_provider_digest"), "schema_version": 1,
+                         "source_slot": slot, "text": text}, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    verdict = ("source_normalized_empty" if not text
+               else "source_output_oversize" if (len(text.encode("utf-8")) > MAX_SNAPSHOT_BYTES
+                                                 or len(text.split("\n")) > 4096
+                                                 or len(staged.encode("utf-8")) > MAX_SNAPSHOT_BYTES)
+               else None)
+    return slot, digest, verdict or "source_output_mismatch"
+
+
 def rejected_slots(context) -> dict[int, str]:
     return {op["slot"]: op["reason"] for op in context["operations"] if op.get("op") == "source_rejected"}
 
@@ -231,6 +277,7 @@ async def _discovery(dispatcher, method, payload, scope):
     witness = await physical_discovery_inputs(jobs, job_id)
     # The reference normalizer runs before the writer lock is taken.
     recheck = _python_recheck(witness, payload) if method == "artifacts.stage" else None
+    verdict = _verified_rejection(witness, payload) if method == "tasks.checkpoint" else None
     async with discovery_writer_scope(witness=witness):
         async with jobs._session() as db:
             await _writer(db)
@@ -263,7 +310,9 @@ async def _discovery(dispatcher, method, payload, scope):
                 slot = int(match[1])
                 if slot not in raw or slot in snapshots or slot in rejected:
                     raise NativeServiceBlocked("native_receipt_replay_denied")
-                context["operations"].append({"op": "source_rejected", "slot": slot, "reason": match[2], "no_learning": True})
+                if verdict is None or verdict[:2] != (slot, raw[slot]["reference"].digest):
+                    raise NativeServiceBlocked("native_checkpoint_reference_not_bound")
+                context["operations"].append({"op": "source_rejected", "slot": slot, "reason": verdict[2], "no_learning": True})
                 revision = await cas_run(db, run, checkpoint_context_json=_canonical(context))
                 await db.commit()
                 return succeeded(method, {"receipt_ref": "cordis-research:" + payload["checkpoint_ref"], "revision": revision})
@@ -306,9 +355,22 @@ async def _discovery(dispatcher, method, payload, scope):
                 manifest = next(item for item in witness.artifacts.values() if item["kind"] == "manifest")["parsed"]
                 result_id = selection.selected_result_ids[slot]
                 url = next(item.exact_url for item in manifest.results if item.result_id == result_id)
+                # The snapshot is dated by its physical fetch (#1083): the
+                # acquisition readback for this slot records when these exact
+                # bytes were fetched, so its verified_at is the fetch time and
+                # not the adoption time of this writer.
+                readback = next((item for item in json.loads(run.effect_receipts_json or "[]")
+                                 if isinstance(item, dict) and item.get("effect_id") == f"discovery-source:{job_id}:{slot}"
+                                 and item.get("receipt_kind") == "readback" and item.get("status") == "succeeded"), None)
+                if readback is None:
+                    raise NativeServiceBlocked("research_snapshot_readback_changed")
+                try:
+                    fetched_at = datetime.fromisoformat(readback["verified_at"])
+                except (KeyError, TypeError, ValueError) as exc:
+                    raise NativeServiceBlocked("research_snapshot_readback_changed") from exc
                 try:
                     snapshot = PublicSnapshotV1(result_id=result_id, url=url, digest=hashlib.sha256(text.encode()).hexdigest(),
-                                                lines=text.split("\n"), fetched_at=datetime.now(timezone.utc),
+                                                lines=text.split("\n"), fetched_at=fetched_at,
                                                 mime=envelope["media_type"])
                 except ValueError as exc:
                     raise NativeServiceBlocked("native_research_snapshot_invalid") from exc
@@ -322,8 +384,14 @@ async def _discovery(dispatcher, method, payload, scope):
                 await db.commit()
                 return blocked(rejection)
             await db.rollback()
-    # The existing artifact owner rechecks lease, fence, programme authority and caps.
-    artifact = await write_discovery_output(jobs, job_id, scope.witness["lease_owner"], scope.witness["fence"],
-                                            "snapshot", snapshot.model_dump(mode="json"), slot=slot)
+    # The existing artifact owner rechecks lease, fence, programme authority and
+    # caps, and denies the adoption if a rejection of this slot committed after
+    # the check above (#1083): its CAS transaction decides the slot.
+    from src.workflows.research_native import DiscoverySlotDecided
+    try:
+        artifact = await write_discovery_output(jobs, job_id, scope.witness["lease_owner"], scope.witness["fence"],
+                                                "snapshot", snapshot.model_dump(mode="json"), slot=slot)
+    except DiscoverySlotDecided as exc:
+        raise NativeServiceBlocked("native_research_replay_denied") from exc
     return succeeded("artifacts.stage", {"artifact_ref": artifact.reference.artifact_id,
                                          "digest": artifact.reference.digest, "size_bytes": len(artifact.content)})

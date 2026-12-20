@@ -759,8 +759,14 @@ def _embed_texts(
     from src.model_fabric.retirement import OPENROUTER_RETIRED_REASON, openrouter_retired
     if openrouter_retired():
         # ADR-035: the OpenRouter embedding route is retired. Only a
-        # configured NEAR TEE embedding slot may serve; otherwise fail closed
-        # with no contact.
+        # configured local ONNX, own-server, or NEAR TEE embedding slot may
+        # serve; otherwise fail closed with no contact.
+        if local_onnx_embedding_selected():
+            from src.memory.local_onnx_embedder import embed_batch_local_onnx
+            return embed_batch_local_onnx(texts)[0]
+        if own_server_embedding_selected():
+            # ADR-040: the slot is on the operator's own server; no NEAR fallback.
+            return embed_batch_own_server(texts, principal=principal)[0]
         if not near_tee_embedding_configured():
             _raise_configuration(OPENROUTER_RETIRED_REASON, batch_size=len(texts))
         return embed_batch_near_tee(texts, principal=principal)[0]
@@ -962,6 +968,132 @@ def embed_batch(
     return _embed_texts(texts, principal=principal)
 
 
+OWN_SERVER_EMBEDDING_PROVIDER = "own_server"
+LOCAL_ONNX_EMBEDDING_PROVIDER = "local_onnx"
+
+
+def local_onnx_embedding_selected() -> bool:
+    """True when the embedding slot is routed to the local CPU ONNX provider."""
+    from src.model_fabric.configuration import LOCAL_ONNX_PROVIDER_KIND, slot_provider
+    configured = read_model_fabric_configuration()
+    return configured.status == "ready" and slot_provider(configured, "embedding") == LOCAL_ONNX_PROVIDER_KIND
+
+
+def own_server_embedding_selected() -> bool:
+    """True when the operator moved the embedding slot to their own server (ADR-040)."""
+    from src.model_fabric.configuration import OWN_SERVER_PROVIDER_KIND, slot_provider
+    configured = read_model_fabric_configuration()
+    return configured.status == "ready" and slot_provider(configured, "embedding") == OWN_SERVER_PROVIDER_KIND
+
+
+def governed_embedding_configured() -> bool:
+    """A slot provider (local ONNX, own server, or NEAR TEE) owns the embedding route."""
+    return local_onnx_embedding_selected() or own_server_embedding_selected() or near_tee_embedding_configured()
+
+
+def own_server_embedding_metadata() -> EmbeddingMetadata | None:
+    """The own-server vector-space identity, projected locally (no contact).
+
+    ADR-040: the provider part carries the endpoint revision (which only
+    ever increases for the workspace), so another server, a re-check that
+    finds new addresses or another model is another namespace; the
+    dimension is the one the slot's passing Test measured. None while the
+    slot is blocked or has no Test for its current binding.
+    """
+    from src.model_fabric.configuration import (own_server_embedding_test, own_server_endpoint_for,
+        own_server_route_block_reason, own_server_slot)
+    configured = read_model_fabric_configuration()
+    record = own_server_endpoint_for(configured)
+    slot = own_server_slot(configured, "embedding")
+    if slot is None or record is None or own_server_route_block_reason(configured, "embedding", record) is not None:
+        return None
+    test = own_server_embedding_test(configured, record)
+    if test is None:
+        return None
+    return EmbeddingMetadata(EMBEDDING_SCHEMA_VERSION, own_server_namespace_provider(record.revision),
+        slot.model_id, int(test["dimension"]))
+
+
+def own_server_namespace_provider(endpoint_revision: int) -> str:
+    return f"{OWN_SERVER_EMBEDDING_PROVIDER}:r{int(endpoint_revision)}"
+
+
+def is_governed_embedding_provider(provider: str | None) -> bool:
+    normalized = str(provider or "")
+    return (
+        provider == "near_tee"
+        or normalized.startswith(OWN_SERVER_EMBEDDING_PROVIDER + ":r")
+        or normalized.startswith(LOCAL_ONNX_EMBEDDING_PROVIDER + ":")
+    )
+
+
+def embed_batch_own_server(
+    texts: list[str],
+    *,
+    principal: TrustPrincipal | None = None,
+) -> tuple[list[list[float]], int | None, EmbeddingMetadata]:
+    """One bounded batch on the own-server embedding slot: (vectors, cost 0, space).
+
+    Precontact denials raise ``EmbeddingConfigurationError`` with the stable
+    slot reason; a failed request (server down, wrong vector size) raises
+    ``EmbeddingResponseError`` and adopts nothing. No fallback to NEAR.
+    """
+    from src.model_fabric.gpu_admission import GpuAdmissionError, GpuAdmissionUncertainError
+    from src.model_fabric.own_server import OwnServerDenied
+    from src.model_fabric.own_server_embeddings import embed_texts_own_server_sync
+    from src.model_fabric.own_server_endpoint import OwnServerError
+
+    _validate_inputs(texts)
+    if not texts:
+        raise EmbeddingUnavailableError("input_required", stage="validation")
+    effective_principal = principal or get_current_trust_principal()
+    if effective_principal is None:
+        _raise_configuration("authenticated_principal_required", batch_size=len(texts))
+    metadata = own_server_embedding_metadata()
+    request_id = f"embedding:{uuid4().hex}"
+    try:
+        vectors, dimension = embed_texts_own_server_sync(texts, principal=effective_principal, request_id=request_id)
+    except OwnServerDenied as exc:
+        _log_embedding_event("failed", details=_safe_details(stage="route", reason_code=exc.code,
+            batch_size=len(texts), request_id=request_id))
+        raise EmbeddingConfigurationError(exc.code, stage="route", request_id=request_id) from None
+    except GpuAdmissionUncertainError:
+        code = "remote_inference_uncertain"
+        _log_embedding_event("failed", details=_safe_details(stage="admission", reason_code=code,
+            batch_size=len(texts), request_id=request_id))
+        raise EmbeddingUnavailableError(code, stage="admission", request_id=request_id) from None
+    except OwnServerError as exc:
+        _log_embedding_event("failed", details=_safe_details(stage="response", reason_code=exc.code,
+            batch_size=len(texts), request_id=request_id))
+        error = EmbeddingResponseError(exc.code, stage="response", request_id=request_id)
+        error.cost_microusd = 0
+        raise error from None
+    except (GpuAdmissionError, RemoteInferenceAdmissionError, NoCompliantModelRouteError) as exc:
+        code = str(getattr(exc, "code", None) or "remote_inference_admission_failed")
+        _log_embedding_event("failed", details=_safe_details(stage="admission", reason_code=code,
+            batch_size=len(texts), request_id=request_id))
+        raise EmbeddingUnavailableError(code, stage="admission", request_id=request_id) from None
+    except PermissionError:
+        _raise_configuration("model_inference_authority_required", batch_size=len(texts))
+    current = own_server_embedding_metadata()
+    if metadata is None or current != metadata or dimension != metadata.dimension \
+            or any(len(vector) != metadata.dimension for vector in vectors):
+        # The binding changed during the request: nothing is adopted.
+        raise EmbeddingResponseError("embedding_binding_changed", stage="response", request_id=request_id)
+    return vectors, 0, metadata
+
+
+def embed_batch_governed(texts: list[str], *, principal: TrustPrincipal | None = None):
+    """One batch on the embedding slot's own provider (local ONNX, own server, or NEAR TEE)."""
+    if local_onnx_embedding_selected():
+        from src.memory.local_onnx_embedder import embed_batch_local_onnx
+        vectors, metadata = embed_batch_local_onnx(texts)
+        return vectors, 0, metadata
+    if own_server_embedding_selected():
+        return embed_batch_own_server(texts, principal=principal)
+    return embed_batch_near_tee(texts, principal=principal)
+
+
 def near_tee_embedding_configured() -> bool:
     """True when a NEAR TEE embedding slot exists in the stored configuration."""
     from src.model_fabric.configuration import near_tee_slot
@@ -1061,10 +1193,19 @@ def embedding_metadata() -> EmbeddingMetadata | None:
     global _metadata, _metadata_profile_hash
     from src.model_fabric.retirement import openrouter_retired
     if openrouter_retired():
-        # ADR-035: only the NEAR TEE namespace is active; never the retired
-        # OpenRouter space cached by this process.
+        # ADR-035: only the active governed namespace (local ONNX, own server,
+        # or NEAR TEE) is active; never the retired OpenRouter space cached by
+        # this process.
+        from src.memory.local_onnx_embedder import LocalOnnxIntegrityError, local_onnx_embedding_metadata
         try:
+            if local_onnx_embedding_selected():
+                return local_onnx_embedding_metadata()
+            if own_server_embedding_selected():
+                # ADR-040: the own-server namespace only; never NEAR's vectors.
+                return own_server_embedding_metadata()
             return near_tee_embedding_metadata() if near_tee_embedding_configured() else None
+        except LocalOnnxIntegrityError:
+            raise
         except Exception:
             return None
     with _metadata_lock:

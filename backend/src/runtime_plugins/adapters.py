@@ -30,9 +30,10 @@ interface gate:
   reviewed digest, checked on every request and job. A lost child blocks only
   this domain; there is no cached proof and no timer.
 
-The boot cutover never moves these domains (``cutover.OPERATOR_ONLY_DOMAINS``,
-the #1351 review lesson): only an explicit operator transition does, so a lost
-Cordis child can never take a core surface down with them.
+The boot cutover moves these domains only on that boot's proof (``cutover.PROOF_GATED_DOMAINS``, #1211): without
+the running tree's proof they stay on the legacy owner. A lost tree cannot take
+a core surface down with them: the tree runs in the managed supervisor, whose
+loss ends the worker too (the #1351 review lesson).
 
 **An adapter is active** while its domain is active *and* its own durable
 consent is current. Consent is only ever read here, never granted or
@@ -43,7 +44,7 @@ rule, so nothing new decides it:
   (``extensions.paired_edge``); a revoked or expired pairing leaves it
   inactive. Each request is still authenticated against that pairing.
 * ``screenshot_folder``: the effective ``seraph.scheduler.v1#screenshot_folder_ingest``
-  row (``SCREENSHOT_FOLDER_INGEST_ENABLED``, disable-only, ADR-036 §6). It is
+  row (disable-only, ADR-036 §6; ``SCREENSHOT_FOLDER_INGEST_ENABLED`` is retired, #1339). It is
   **on by default**, so this adapter's "consent" is a default-on toggle: it is
   inactive only once the operator turns it off.
 * ``telegram``: the Telegram pairing is ``active`` and its ``telegram_transit``
@@ -71,7 +72,7 @@ withdrawing consent never depends on the plugin that the consent governs.
 ``seraph.observer.v1`` are not consented adapters, so only the domain decides
 them (``refuse_observer_owner``, through this module's own ``adapter_gate``):
 
-* ``ContextManager.refresh`` (every caller: the lifespan's initial refresh, the
+* ``ContextManager.refresh`` (every caller: the composition's initial refresh, the
   guardian state, the observer route and the briefing, review, goal-check and
   calendar-scan jobs) gathers no source while the domain is not active. It
   fails closed: every stored snapshot (so every later ``get_context`` read,
@@ -86,19 +87,19 @@ them (``refuse_observer_owner``, through this module's own ``adapter_gate``):
   ``observer:calendar_context``; it also contacts Google only while the
   ``seraph.calendar.v1`` seam admits Calendar contact (its own refusal is
   recorded under the same key with source ``capability_seam``);
-* the lifespan's initial refresh runs after this gate and every capability
+* the composition's initial refresh runs after this gate and every capability
   seam has attached, so it is decided, never refused by a boot window.
 
 A fault records ``blocked`` (one Activity entry per transition), a profile
 without ``seraph-edge`` records ``disabled``, and the next admitted run clears
 it. Deliberately not gated: the screen retention job ``screen_cleanup`` only
 deletes data that already exists (observations past retention, capture files
-past age or size), and deletion never depends on a plugin; and the lifespan's
+past age or size), and deletion never depends on a plugin; and the composition's
 ``context_manager.update_*_mode`` steps restore the operator's persisted tool,
 MCP and approval policy (and interruption and capture modes), so skipping them
 would silently widen policy to the defaults.
 
-The gate is process-local. The lifespan marks it ``pending`` first
+The gate is process-local. The composition marks it ``pending`` first
 (``begin``): until it is attached, ``admit`` refuses, so a scheduler tick in
 the boot window can never run an adapter the gate has not yet decided. It is
 attached right after the boot cutover, before the scheduler and the lifecycle
@@ -150,10 +151,9 @@ ADAPTERS: tuple[Adapter, ...] = (
             "Pair the native screen daemon from Settings (paired devices); a revoked or expired pairing stays "
             "inactive until you pair it again."),
     Adapter("screenshot_folder", OBSERVER_DOMAIN, "Screenshot-folder ingest and analysis",
-            "Screenshot-folder ingest is turned off (SCREENSHOT_FOLDER_INGEST_ENABLED or the "
-            "seraph.scheduler.v1#screenshot_folder_ingest patch row). Remove that row from "
-            "<workspace>/composition.patch.json, or SCREENSHOT_FOLDER_INGEST_ENABLED=false from the environment "
-            "file, whichever turned it off, and restart; a patch can only turn it off."),
+            "Screenshot-folder ingest is turned off by the seraph.scheduler.v1#screenshot_folder_ingest patch "
+            "row. Remove that row from <workspace>/composition.patch.json and restart; a patch can only turn it "
+            "off (SCREENSHOT_FOLDER_INGEST_ENABLED is retired, #1339)."),
     Adapter("telegram", CHANNELS_DOMAIN, "Telegram channel",
             "Pair Telegram and grant the telegram_transit consent from Settings (channels); a revoked pairing or "
             "consent stays inactive until you grant it again."),
@@ -280,9 +280,8 @@ async def _daemon_ingest_consent() -> Consent:
 
 
 async def _screenshot_folder_consent() -> Consent:
-    from config.settings import settings
     from .profiles import screenshot_folder_ingest_enabled
-    if screenshot_folder_ingest_enabled(settings.screenshot_folder_ingest_enabled):
+    if screenshot_folder_ingest_enabled():
         return Consent(True)
     return Consent(False, "adapter_consent_disabled")
 
@@ -346,7 +345,7 @@ class AdapterGate:
 
     def __init__(self) -> None:
         self.attached = False
-        # Begun by the lifespan and not yet attached: ``admit`` refuses (the boot window).
+        # Begun by the composition and not yet attached: ``admit`` refuses (the boot window).
         self.pending = False
         # #1210: why this management-only boot never attaches the gate, so status does not read "pending".
         self.declined: str | None = None

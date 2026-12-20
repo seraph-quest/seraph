@@ -100,6 +100,26 @@ class CurrentContext:
         return reason.startswith("observer_inactive:") or bool(
             {"source_degraded:calendar", "source_error:calendar"} & set(reason.split(",")))
 
+    def external_snapshot(self) -> dict:
+        """The parts of this snapshot Seraph did not write (#1111).
+
+        Calendar event text, the active window title and the screen text come
+        from outside Seraph; a model request that carries them records them as
+        external, untrusted content. Empty when none is present.
+        """
+        snapshot: dict = {}
+        if self.current_event:
+            snapshot["current_event"] = self.current_event
+        if self.upcoming_events:
+            snapshot["upcoming_events"] = [
+                {"summary": e.get("summary", "?"), "start": str(e.get("start", "?"))} for e in self.upcoming_events[:3]
+            ]
+        if self.active_window:
+            snapshot["active_window"] = self.active_window
+        if self.screen_context:
+            snapshot["screen_context"] = self.screen_context[:500]
+        return snapshot
+
     def to_prompt_block(self) -> str:
         """Format as a text block for agent context injection."""
         lines = [

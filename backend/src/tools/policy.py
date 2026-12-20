@@ -7,8 +7,10 @@ from src.native_tools.registry import get_tool_metadata
 
 TOOL_POLICY_MODES = ("safe", "balanced", "full")
 DEFAULT_TOOL_POLICY_MODE = "full"
+FAIL_CLOSED_TOOL_POLICY_MODE = "safe"
 MCP_POLICY_MODES = ("disabled", "approval", "full")
 DEFAULT_MCP_POLICY_MODE = "full"
+FAIL_CLOSED_MCP_POLICY_MODE = "disabled"
 _SECRET_REF_FIELD_CANDIDATES = (
     "headers",
     "authorization",
@@ -43,17 +45,17 @@ def _get_explicit_instance_attr(obj: object | None, attr_name: str) -> object | 
 
 
 def normalize_tool_policy_mode(mode: str | None) -> str:
-    """Coerce missing or invalid modes to the default."""
+    """Coerce missing or invalid modes to the strictest safe mode (fail closed)."""
     if mode in TOOL_POLICY_MODES:
         return mode
-    return DEFAULT_TOOL_POLICY_MODE
+    return FAIL_CLOSED_TOOL_POLICY_MODE
 
 
 def normalize_mcp_policy_mode(mode: str | None) -> str:
-    """Coerce missing or invalid MCP modes to the default."""
+    """Coerce missing or invalid MCP modes to disabled (fail closed)."""
     if mode in MCP_POLICY_MODES:
         return mode
-    return DEFAULT_MCP_POLICY_MODE
+    return FAIL_CLOSED_MCP_POLICY_MODE
 
 
 def is_tool_allowed(
@@ -265,7 +267,7 @@ def get_current_tool_policy_mode() -> str:
     try:
         return normalize_tool_policy_mode(context_manager.get_context().tool_policy_mode)
     except Exception:
-        return DEFAULT_TOOL_POLICY_MODE
+        return FAIL_CLOSED_TOOL_POLICY_MODE
 
 
 def get_current_mcp_policy_mode() -> str:
@@ -273,7 +275,7 @@ def get_current_mcp_policy_mode() -> str:
     try:
         return normalize_mcp_policy_mode(context_manager.get_context().mcp_policy_mode)
     except Exception:
-        return DEFAULT_MCP_POLICY_MODE
+        return FAIL_CLOSED_MCP_POLICY_MODE
 
 
 def get_task_policy_snapshot() -> dict[str, object]:

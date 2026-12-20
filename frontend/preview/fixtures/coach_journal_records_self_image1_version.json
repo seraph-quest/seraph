@@ -1,0 +1,15 @@
+{
+ "revision": 1,
+ "record": {
+  "id": "self_image1",
+  "title": "The person I am becoming",
+  "confirmed": 1,
+  "type": "self_image",
+  "status": "active",
+  "data": "{\"description\": \"Someone who asks for evidence before acting.\"}",
+  "thread_id": null,
+  "due_at": null,
+  "created_at": 1796896800000,
+  "updated_at": 1796896800000
+ }
+}

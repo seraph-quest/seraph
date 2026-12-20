@@ -20,6 +20,13 @@ VALID_SCREEN_ANALYSIS_PROVIDERS = {"", "openrouter"}
 NEAR_TEE_SCREEN_ANALYSIS_PROVIDER = "near_tee"
 NEAR_TEE_VISION_UNAVAILABLE_REASON = "near_tee_vision_slot_unavailable"
 NEAR_TEE_VISION_PROFILE_ID = "near_tee.vision"
+# ADR-040 (PR 4): the vision slot on the operator's own server. A stored
+# ``near_tee`` or ``own_server`` choice both mean "analyse screenshots on the
+# vision slot"; the route follows the slot's provider, and the projected
+# ``provider`` names it. The model and availability come from the slot.
+OWN_SERVER_SCREEN_ANALYSIS_PROVIDER = "own_server"
+OWN_SERVER_VISION_PROFILE_ID = "own_server.vision"
+SLOT_SCREEN_ANALYSIS_PROVIDERS = frozenset({NEAR_TEE_SCREEN_ANALYSIS_PROVIDER, OWN_SERVER_SCREEN_ANALYSIS_PROVIDER})
 # ADR-035 retires OpenRouter by policy. A stored ``openrouter`` value is
 # projected as no cloud provider (with a stable reason) and cannot be newly
 # selected; NEAR TEE vision arrives in a later slice.
@@ -29,9 +36,40 @@ RETIRED_SCREEN_ANALYSIS_PROVIDERS = {"openrouter"}
 def selectable_screen_analysis_providers() -> set[str]:
     from src.model_fabric.retirement import openrouter_retired
     selectable = {""} if openrouter_retired() else set(VALID_SCREEN_ANALYSIS_PROVIDERS)
-    if near_tee_vision_route() is not None:
-        selectable.add(NEAR_TEE_SCREEN_ANALYSIS_PROVIDER)
+    if vision_slot_route() is not None:
+        # Either stored value means "the vision slot"; the route follows the
+        # slot's provider (NEAR TEE or, ADR-040, the operator's own server).
+        selectable |= SLOT_SCREEN_ANALYSIS_PROVIDERS
     return selectable
+
+
+def own_server_vision_route() -> tuple[str, str] | None:
+    """(profile id, model) when the canonical screenshot route resolves to the
+    vision slot on the operator's own server (ADR-040), else None. Local only;
+    never contacts the server."""
+    try:
+        from src.model_fabric.configuration import (
+            effective_workload_policy, own_server_slot, read_model_fabric_configuration,
+        )
+        policy = effective_workload_policy("screenshot_image_analysis")
+        if (tuple(policy.allowed_provider_kinds) != (OWN_SERVER_SCREEN_ANALYSIS_PROVIDER,)
+                or tuple(policy.allowed_profile_ids) != (OWN_SERVER_VISION_PROFILE_ID,)):
+            return None
+        slot = own_server_slot(read_model_fabric_configuration(), "vision")
+    except Exception:
+        return None
+    if slot is None or not slot.enabled:
+        return None
+    return OWN_SERVER_VISION_PROFILE_ID, slot.model_id
+
+
+def vision_slot_route() -> tuple[str, str, str] | None:
+    """(provider, profile id, model) of the usable vision slot, or None."""
+    if (own := own_server_vision_route()) is not None:
+        return (OWN_SERVER_SCREEN_ANALYSIS_PROVIDER, *own)
+    if (near := near_tee_vision_route()) is not None:
+        return (NEAR_TEE_SCREEN_ANALYSIS_PROVIDER, *near)
+    return None
 
 
 def near_tee_vision_route() -> tuple[str, str] | None:
@@ -144,6 +182,7 @@ def read_screen_analysis_settings() -> dict[str, object]:
                 "max_daily_captures",
                 "archive_retention_days",
                 "archive_max_mb",
+                "delete_after_analysis",
                 "screenshot_folder",
                 "screenshot_folder_source",
             ):
@@ -161,11 +200,17 @@ def read_screen_analysis_settings() -> dict[str, object]:
         payload["screenshot_folder_source"] = SCREENSHOT_FOLDER_ENV
 
     provider = str(payload.get("provider") or "")
-    if provider not in VALID_SCREEN_ANALYSIS_PROVIDERS | {NEAR_TEE_SCREEN_ANALYSIS_PROVIDER}:
+    if provider not in VALID_SCREEN_ANALYSIS_PROVIDERS | SLOT_SCREEN_ANALYSIS_PROVIDERS:
         provider = ""
-    selected_near = provider == NEAR_TEE_SCREEN_ANALYSIS_PROVIDER
+    selected_near = provider in SLOT_SCREEN_ANALYSIS_PROVIDERS
     payload["provider"] = provider
     payload["enabled"] = bool(payload.get("enabled"))
+    raw_delete_after_analysis = payload.get("delete_after_analysis", True)
+    payload["delete_after_analysis"] = (
+        False
+        if payload["settings_unreadable"]
+        else (raw_delete_after_analysis if isinstance(raw_delete_after_analysis, bool) else False)
+    )
     payload["preserve_captures"] = bool(payload.get("preserve_captures"))
     payload["model"] = normalize_openrouter_model_identifier(payload.get("model"))
     v2, route = _saved_vision_route()
@@ -183,11 +228,15 @@ def read_screen_analysis_settings() -> dict[str, object]:
         payload["provider_blocked_reason"] = OPENROUTER_RETIRED_REASON
     near_route = near_tee_vision_route()
     payload["near_tee_vision_available"] = near_route is not None
+    slot_route = vision_slot_route()
+    payload["own_server_vision_available"] = slot_route is not None and slot_route[0] == OWN_SERVER_SCREEN_ANALYSIS_PROVIDER
+    stored_choice = provider
     if selected_near:
-        if near_route is not None:
-            # The operator chose the NEAR TEE vision slot and it is usable.
-            payload["provider"] = NEAR_TEE_SCREEN_ANALYSIS_PROVIDER
-            payload["model"] = near_route[1]
+        if slot_route is not None:
+            # The operator chose the vision slot and it is usable; the route
+            # follows the slot's provider (NEAR TEE or, ADR-040, their server).
+            payload["provider"] = slot_route[0]
+            payload["model"] = slot_route[2]
             payload["provider_blocked_reason"] = None
         else:
             payload["provider"] = ""
@@ -195,7 +244,7 @@ def read_screen_analysis_settings() -> dict[str, object]:
             payload["provider_blocked_reason"] = NEAR_TEE_VISION_UNAVAILABLE_REASON
     # The stored choice survives a temporarily unavailable slot; a retired
     # OpenRouter value is still rewritten to empty on the next save.
-    payload["provider_selected"] = NEAR_TEE_SCREEN_ANALYSIS_PROVIDER if selected_near else payload["provider"]
+    payload["provider_selected"] = stored_choice if selected_near else payload["provider"]
     # The daemon makes no cloud call: it uploads captures to this backend,
     # which analyses them on the governed route named by ``provider``.
     payload["daemon_cloud_provider"] = None
@@ -306,10 +355,22 @@ def effective_screen_analysis_enabled() -> bool:
     return bool(read_screen_analysis_settings().get("enabled"))
 
 
+def effective_delete_after_analysis() -> bool:
+    """Return whether raw screenshot files are removed after analysis succeeds.
+
+    If ``screen-analysis-settings.json`` is unreadable, fail safe to ``False``
+    so destructive file deletion never acts on an unreadable settings file.
+    """
+    current = read_screen_analysis_settings()
+    if current.get("settings_unreadable"):
+        return False
+    return bool(current.get("delete_after_analysis", True))
+
+
 def effective_screen_analysis_model() -> str:
     """Return the model label Seraph should send/report for screenshot semantic analysis."""
     current = read_screen_analysis_settings()
-    if current.get("provider") == NEAR_TEE_SCREEN_ANALYSIS_PROVIDER:
+    if current.get("provider") in SLOT_SCREEN_ANALYSIS_PROVIDERS:
         return str(current.get("model") or "")
     from src.model_fabric.retirement import openrouter_retired
     if openrouter_retired():
@@ -333,6 +394,7 @@ def _default_screen_analysis_settings() -> dict[str, object]:
     env_screenshot_folder = os.environ.get(SCREENSHOT_FOLDER_ENV, "").strip()
     payload: dict[str, object] = {
         "enabled": _env_enabled("SERAPH_SCREEN_ANALYSIS_ENABLED", True),
+        "delete_after_analysis": True,
         "provider": provider,
         "model": model,
         "preserve_captures": _env_enabled("SERAPH_PRESERVE_SCREEN_CAPTURES", True),

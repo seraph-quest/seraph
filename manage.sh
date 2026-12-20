@@ -52,7 +52,7 @@ REAL_SCRIPT_DIR="$(cd "$SCRIPT_DIR" && pwd -P)"
 DAEMON_DIR="$REAL_SCRIPT_DIR/daemon"
 DAEMON_PID_FILE="$DAEMON_DIR/.seraph-daemon.pid"
 DAEMON_LOG_FILE="$DAEMON_DIR/seraph-daemon.log"
-PROXY_DIR="$REAL_SCRIPT_DIR/mcp-servers/stdio-proxy"
+PROXY_DIR="$REAL_SCRIPT_DIR/seraph-rs"
 PROXY_PID_FILE="$PROXY_DIR/.seraph-proxy.pid"
 PROXY_LOG_FILE="$PROXY_DIR/seraph-proxy.log"
 PID_DIR="$SCRIPT_DIR/pids"
@@ -591,10 +591,15 @@ function start_proxy() {
     fi
 
     local proxy_args="${PROXY_ARGS:-}"
-    echo "Starting stdio-to-HTTP MCP proxy... (args: ${proxy_args:-none})"
+    local mcp_host_bin="$PROXY_DIR/target/release/seraph-mcp-host"
+    if [ ! -x "$mcp_host_bin" ]; then
+        echo "Building seraph-mcp-host..."
+        cargo build --manifest-path "$PROXY_DIR/Cargo.toml" --release -p seraph-mcp-host || return 1
+    fi
+    echo "Starting Rust seraph-mcp-host... (args: ${proxy_args:-none})"
 
     # shellcheck disable=SC2086
-    nohup "$PROXY_DIR/run.sh" $proxy_args >> "$PROXY_LOG_FILE" 2>&1 &
+    nohup "$mcp_host_bin" $proxy_args >> "$PROXY_LOG_FILE" 2>&1 &
     local pid=$!
     echo "$pid" > "$PROXY_PID_FILE"
     echo "Proxy started (PID $pid), logging to $PROXY_LOG_FILE"
@@ -708,7 +713,7 @@ function refresh_production_bind_identity() {
 # --- Native host production (#1138) ---
 # `./manage.sh -e prod host ...` runs the production backend on this host
 # instead of in Docker, so agent commands get the bubblewrap process sandbox
-# (ADR-038). One managed process: uvicorn on 127.0.0.1 behind the operator's
+# (ADR-038). One managed backend on 127.0.0.1 behind the operator's
 # own HTTPS ingress on the same host. It serves the built cockpit itself.
 # Only `host build` installs anything. No step waits on a clock: `up` waits
 # for /health or for the process to exit, `down` waits for the process to exit.
@@ -831,23 +836,53 @@ function host_env_file_keys() {
         | sed -E 's/^[[:space:]]*(export[[:space:]]+)?//; s/=$//' | awk '!seen[$0]++'
 }
 
+# ADR-026 D3 (#1622): default native Python + Rust composition host does not
+# require Node.js or runtime/cordis/dist. Set SERAPH_RUNTIME_COMPOSITION_MODE=cordis_legacy
+# (or pin CORDIS_NODE_PATH without SERAPH_RUNTIME_COMPOSITION_MODE=native) for
+# the deprecated Node.js Cordis child supervisor.
+function runtime_composition_mode() {
+    local raw="${SERAPH_RUNTIME_COMPOSITION_MODE:-${RUNTIME_COMPOSITION_MODE:-}}"
+    raw="$(printf '%s' "$raw" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | tr '[:upper:]' '[:lower:]')"
+    case "$raw" in
+        native) echo "native" ;;
+        cordis_legacy) echo "cordis_legacy" ;;
+        "")
+            if [ -n "${CORDIS_NODE_PATH:-}" ]; then
+                echo "cordis_legacy"
+            else
+                echo "native"
+            fi
+            ;;
+        *)
+            echo "Error: invalid SERAPH_RUNTIME_COMPOSITION_MODE='$raw' (expected 'native' or 'cordis_legacy')." >&2
+            return 1
+            ;;
+    esac
+}
+
 # Builds HOST_BACKEND_ENV, the complete environment of the backend (and of its
 # preflight): a small base, the keys .env.prod defines, then fixed overrides
 # that mirror docker-compose.prod.yaml's `environment:` block. Nothing else
 # from the operator's shell reaches the backend (host_exec). Never printed.
 function host_backend_env() {
-    local data_path logs_path port name
+    local data_path logs_path port name comp_mode
+    comp_mode="$(runtime_composition_mode)" || return 1
     data_path="$(host_absolute_path "${BACKEND_DATA_PATH_PROD:-./docker-data/prod/backend/data}")"
     logs_path="$(host_absolute_path "${BACKEND_LOGS_PATH_PROD:-./docker-data/prod/backend/logs}")"
     port="$(host_backend_port)"
     HOST_BACKEND_ENV=("PATH=$PATH" "HOME=${HOME:-}" "USER=${USER:-$(id -un)}" "LANG=${LANG:-C.UTF-8}")
     [ -n "${TZ:-}" ] && HOST_BACKEND_ENV+=("TZ=$TZ")
-    # The Node this launcher checked, also when only the shell names it.
-    [ -n "${CORDIS_NODE_PATH:-}" ] && HOST_BACKEND_ENV+=("CORDIS_NODE_PATH=$CORDIS_NODE_PATH")
+    # Only pass CORDIS_NODE_PATH when cordis_legacy mode is active (avoid split-brain in native mode).
+    if [ "$comp_mode" = "cordis_legacy" ] && [ -n "${CORDIS_NODE_PATH:-}" ]; then
+        HOST_BACKEND_ENV+=("CORDIS_NODE_PATH=$CORDIS_NODE_PATH")
+    fi
     while IFS= read -r name; do
         case "$name" in
             # Loader and interpreter injection, and the base set above, never come from the env file.
             PATH|HOME|USER|LANG|TZ|ENV|BASH_ENV|IFS|LD_*|DYLD_*|PYTHON*|NODE_OPTIONS|GCONV_PATH) continue ;;
+            CORDIS_NODE_PATH)
+                [ "$comp_mode" = "native" ] && continue
+                ;;
         esac
         HOST_BACKEND_ENV+=("$name=${!name-}")
     done < <(host_env_file_keys)
@@ -866,11 +901,6 @@ function host_backend_env() {
         "LLM_API_BASE=https://openrouter.ai/api/v1"
         "OPENROUTER_PROVIDER_ONLY=true"
         "OPENROUTER_ALLOW_FALLBACKS=false"
-        # No local inference or VLM endpoint, as in Compose.
-        "LOCAL_LLM_API_BASE="
-        "SERAPH_VLM_BASE_URL="
-        "SERAPH_VLM_BACKEND_URL="
-        "SERAPH_VLM_MODE="
         # Native host: loopback listener, loopback-only proxy trust, no dotenv.
         "BACKEND_BIND_HOST=127.0.0.1"
         "OPERATOR_AUTH_TRUSTED_PROXY_IPS=$HOST_LOOPBACK_TRUST"
@@ -880,26 +910,36 @@ function host_backend_env() {
         "SERAPH_FRONTEND_DIST=$HOST_FRONTEND_DIST"
         "PROD_HOST_BACKEND_PORT=$port"
         "SERAPH_HOST_SERVICE=backend"
+        "SERAPH_RUNTIME_COMPOSITION_MODE=$comp_mode"
         # Empty for a full start; only this launcher's own runtime check sets it (#1210).
         "SERAPH_MANAGEMENT_ONLY=$MANAGEMENT_ONLY_REASON"
     )
 }
 
-# The one place the server command line is decided: the managed entry (#1210),
-# which becomes the Node supervisor of the Python worker and keeps the PID. The
-# direct server runs only management-only: when the runtime check above said so,
-# or when the managed entry finds the runtime unavailable after all
-# (--otherwise). Either way: fixed loopback bind, one worker, forwarded headers
-# trusted from loopback only (FORWARDED_ALLOW_IPS for the managed worker).
+# The one place the server command line is decided: in ADR-026 D3 native mode
+# (#1622), the pure Python + Rust managed server runs directly without Node.js.
+# In cordis_legacy mode, the managed entry (#1210) becomes the Node supervisor
+# of the Python worker and keeps the PID. The management-only server (#1211)
+# runs only management-only: when the runtime check above said so, or when the
+# managed entry finds the runtime unavailable after all (--otherwise). Either
+# way: fixed loopback bind, one process, forwarded headers trusted from loopback
+# only (FORWARDED_ALLOW_IPS).
 function host_backend_argv() {
+    local comp_mode
+    comp_mode="$(runtime_composition_mode)" || return 1
     local direct=(
-        "$HOST_VENV_PYTHON" -B -m uvicorn src.app:create_app --factory
+        "$HOST_VENV_PYTHON" -B -m src.runtime_plugins.management_serving --launcher host
         --host 127.0.0.1 --port "$(host_backend_port)"
-        --workers 1 --no-server-header
-        --proxy-headers --forwarded-allow-ips "$HOST_LOOPBACK_TRUST"
     )
     if [ -n "$MANAGEMENT_ONLY_REASON" ]; then
         HOST_BACKEND_ARGV=("${direct[@]}")
+        return 0
+    fi
+    if [ "$comp_mode" != "cordis_legacy" ]; then
+        HOST_BACKEND_ARGV=(
+            "$HOST_VENV_PYTHON" -B -m src.runtime_plugins.managed_serving --launcher host
+            --host 127.0.0.1 --port "$(host_backend_port)" --ready-file "$HOST_BACKEND_READY_FILE"
+        )
         return 0
     fi
     HOST_BACKEND_ARGV=(
@@ -933,9 +973,10 @@ os.execvpe(command[0], command, {name: os.environ[name] for name in names})
 # has others, so a reused PID is never taken for it.
 function host_backend_running() {
     local directory marker
-    # Two lines, either of which may match (grep -F): the managed entry, or the direct server.
+    # Three lines, any of which may match (grep -F): the native server, the managed entry, or the management-only server.
     marker="/pids/seraph-host-backend.ready
---workers 1 --no-server-header --proxy-headers --forwarded-allow-ips $HOST_LOOPBACK_TRUST"
+src.runtime_plugins.managed_serving --launcher host --host
+src.runtime_plugins.management_serving --launcher host "
     pid_is_running "$HOST_BACKEND_PID_FILE" "$marker" || return 1
     # Nor is the backend of another checkout (where lsof can tell).
     directory="$(process_cwd "$(cat "$HOST_BACKEND_PID_FILE")")"
@@ -1103,9 +1144,15 @@ function host_up() {
     fi
     host_start_checks || return 1
     require_free_port "$(host_backend_port)" "Native production backend"
-    host_check_cordis
-    host_backend_env
-    host_backend_argv
+    local comp_mode
+    comp_mode="$(runtime_composition_mode)" || return 1
+    if [ "$comp_mode" = "cordis_legacy" ]; then
+        host_check_cordis
+    else
+        MANAGEMENT_ONLY_REASON=""
+    fi
+    host_backend_env || return 1
+    host_backend_argv || return 1
     echo "Starting the native production backend on http://127.0.0.1:$(host_backend_port) ..."
     # HUP is ignored like under nohup; the start lock stays with this shell.
     (trap '' HUP; cd "$SCRIPT_DIR/backend" && host_exec "${HOST_BACKEND_ARGV[@]}") \
@@ -1202,9 +1249,15 @@ function host_run() {
     fi
     host_take_start_lock || return 1
     host_start_checks || return 1
-    host_check_cordis
-    host_backend_env
-    host_backend_argv
+    local comp_mode
+    comp_mode="$(runtime_composition_mode)" || return 1
+    if [ "$comp_mode" = "cordis_legacy" ]; then
+        host_check_cordis
+    else
+        MANAGEMENT_ONLY_REASON=""
+    fi
+    host_backend_env || return 1
+    host_backend_argv || return 1
     cd "$SCRIPT_DIR/backend" || return 1
     # The server keeps descriptor 9, so no build or second start runs beside it.
     host_exec "${HOST_BACKEND_ARGV[@]}"
@@ -1351,6 +1404,14 @@ function host_build() {
     fi
     echo "Building the cockpit (npm ci && npm run build, VITE_API_URL=/api) ..."
     (cd "$SCRIPT_DIR/frontend" && env -i "${base_env[@]}" npm ci && env -i "${base_env[@]}" VITE_API_URL=/api npm run build) || return 1
+    local comp_mode
+    comp_mode="$(runtime_composition_mode)" || return 1
+    if [ "$comp_mode" != "cordis_legacy" ]; then
+        echo "Skipping legacy Node.js Cordis runtime build (ADR-026 D3 native Python + Rust mode active)."
+        "$HOST_VENV_PYTHON" -B "$SCRIPT_DIR/backend/native_host.py" stamp-write || return 1
+        exec 9>&-
+        return 0
+    fi
     echo "Building the reviewed Cordis runtime ..."
     local node_args=()
     [ -n "${CORDIS_NODE_PATH:-}" ] && node_args=(--node "$CORDIS_NODE_PATH")
@@ -1429,7 +1490,7 @@ function local_frontend_is_running() {
 function reject_prod_local_stack() {
     if [ "$ENV" = "prod" ]; then
         echo "Error: '$PROG_NAME -e prod local' is unsupported: production authentication requires HTTPS, while the managed local stack is plain HTTP." >&2
-        echo "Use '$PROG_NAME -e prod host up' (native host, recommended; agent commands run sandboxed) or '$PROG_NAME -e prod up -d' (Docker, no agent commands until #1135), each behind a configured HTTPS ingress after the production preflight passes." >&2
+        echo "Use '$PROG_NAME -e prod host up' (native host, recommended; agent commands run sandboxed) or '$PROG_NAME -e prod up -d' (Docker; agent commands need the seraph-backend AppArmor profile on AppArmor hosts), each behind a configured HTTPS ingress after the production preflight passes." >&2
         return 1
     fi
     return 0
@@ -1505,16 +1566,23 @@ function check_local_accounting_binding() {
 # same way (host_exec): a small base, the keys the env file defines and this launcher's
 # own values. Other variables of the operator's shell do not reach the backend (#1210).
 function local_backend_env() {
-    local name venv="$SCRIPT_DIR/backend/.venv"
+    local name comp_mode venv="$SCRIPT_DIR/backend/.venv"
+    comp_mode="$(runtime_composition_mode)" || return 1
     HOST_BACKEND_ENV=("PATH=$venv/bin:$PATH" "VIRTUAL_ENV=$venv" "HOME=${HOME:-}" "USER=${USER:-$(id -un)}" "LANG=${LANG:-C.UTF-8}")
-    # The last three were already read by this launcher's own checks and by `composition dump`.
-    for name in TZ TMPDIR SSL_CERT_FILE SSL_CERT_DIR CORDIS_NODE_PATH COMPOSITION_PROFILE DEPLOYMENT_ENVIRONMENT; do
+    # Only pass CORDIS_NODE_PATH when cordis_legacy mode is active (avoid split-brain in native mode).
+    for name in TZ TMPDIR SSL_CERT_FILE SSL_CERT_DIR COMPOSITION_PROFILE DEPLOYMENT_ENVIRONMENT; do
         [ -n "${!name:-}" ] && HOST_BACKEND_ENV+=("$name=${!name}")
     done
+    if [ "$comp_mode" = "cordis_legacy" ] && [ -n "${CORDIS_NODE_PATH:-}" ]; then
+        HOST_BACKEND_ENV+=("CORDIS_NODE_PATH=$CORDIS_NODE_PATH")
+    fi
     while IFS= read -r name; do
         case "$name" in
             # Loader and interpreter injection, and the base set above, never come from the env file.
             PATH|VIRTUAL_ENV|HOME|USER|LANG|TZ|TMPDIR|ENV|BASH_ENV|IFS|LD_*|DYLD_*|PYTHON*|NODE_OPTIONS|GCONV_PATH) continue ;;
+            CORDIS_NODE_PATH)
+                [ "$comp_mode" = "native" ] && continue
+                ;;
         esac
         HOST_BACKEND_ENV+=("$name=${!name-}")
     done < <(host_env_file_keys)
@@ -1538,17 +1606,29 @@ function local_backend_env() {
         # it): the agent-network allow-list always refuses them (#1130 slice 3).
         "LOCAL_BACKEND_PORT=$LOCAL_BACKEND_PORT"
         "LOCAL_FRONTEND_PORT=$LOCAL_FRONTEND_PORT"
+        "SERAPH_RUNTIME_COMPOSITION_MODE=$comp_mode"
         # Empty for a full start; only prepare_local_cordis decides it (#1210).
         "SERAPH_MANAGEMENT_ONLY=$MANAGEMENT_ONLY_REASON"
     )
 }
 
-# The managed entry, or the direct server for a management-only start (see host_backend_argv).
+# The native server, managed entry, or management-only server (see host_backend_argv).
 function local_backend_argv() {
+    local comp_mode
+    comp_mode="$(runtime_composition_mode)" || return 1
     local python="$SCRIPT_DIR/backend/.venv/bin/python"
-    local direct=("$python" -B -m uvicorn src.app:create_app --factory --host 127.0.0.1 --port "$LOCAL_BACKEND_PORT")
+    local direct=("$python" -B -m src.runtime_plugins.management_serving
+                  --launcher local --host 127.0.0.1 --port "$LOCAL_BACKEND_PORT")
     if [ -n "$MANAGEMENT_ONLY_REASON" ]; then
         HOST_BACKEND_ARGV=("${direct[@]}")
+        return 0
+    fi
+    if [ "$comp_mode" != "cordis_legacy" ]; then
+        HOST_BACKEND_ARGV=(
+            "$python" -B -m src.runtime_plugins.managed_serving --launcher local
+            --host 127.0.0.1 --port "$LOCAL_BACKEND_PORT"
+            --ready-file "${LOCAL_BACKEND_PID_FILE%.pid}.ready"
+        )
         return 0
     fi
     HOST_BACKEND_ARGV=(
@@ -1592,8 +1672,8 @@ function start_local_backend() {
         tail -n 20 "$LOCAL_BACKEND_LOG_FILE" >&2
         return 1
     fi
-    local_backend_env
-    local_backend_argv
+    local_backend_env || return 1
+    local_backend_argv || return 1
     # HUP is ignored like under nohup.
     (trap '' HUP; cd "$SCRIPT_DIR/backend" && host_exec "${HOST_BACKEND_ARGV[@]}") \
         </dev/null >>"$LOCAL_BACKEND_LOG_FILE" 2>&1 &
@@ -1778,7 +1858,13 @@ function local_up() {
         return 1
     fi
     ensure_runtime_dirs
-    prepare_local_cordis
+    local comp_mode
+    comp_mode="$(runtime_composition_mode)" || return 1
+    if [ "$comp_mode" = "cordis_legacy" ]; then
+        prepare_local_cordis
+    else
+        MANAGEMENT_ONLY_REASON=""
+    fi
     if ! start_local_backend; then
         echo "Local stack failed: backend did not start cleanly." >&2
         return 1
@@ -1951,6 +2037,7 @@ fi
 
 ENV_FILE="$SCRIPT_DIR/.env.$ENV"
 if [ "$COMMAND" = "cordis" ]; then
+    echo "Deprecation notice: '$PROG_NAME cordis' targets the retired Node.js Cordis runtime (ADR-026 D3 / #1622) and is kept for legacy diagnostics only." >&2
     # This finite keyless path never reads operator env, credentials or workspace.
     # Build uses already installed pins; probe launches/reaps the production host.
     # A node shim on PATH is resolved here, in the operator's shell, unless --node is given.
@@ -1994,10 +2081,15 @@ set +a
 if [ "$TRACE_WAS_ENABLED" = true ]; then
     set -x
 fi
-# Before any Cordis check or backend start: a version-manager shim becomes the real Node.
-# Only the commands that use the host's Node (Docker images bring their own).
+# Before any legacy Cordis check or backend start: a version-manager shim becomes the real Node.
+# Only when legacy Node Cordis mode is active (default native Python + Rust mode needs no Node).
 case "$COMMAND" in
-    local|host|composition) resolve_node_shim ;;
+    local|host|composition)
+        RESOLVED_COMPOSITION_MODE="$(runtime_composition_mode)" || exit 1
+        if [ "$RESOLVED_COMPOSITION_MODE" = "cordis_legacy" ]; then
+            resolve_node_shim
+        fi
+        ;;
 esac
 
 host_constants
@@ -2039,7 +2131,9 @@ if [ "$COMMAND" = "composition" ]; then
         error_exit "Unknown composition subcommand '${1:-}'. Use: dump"
     fi
     shift
+    RESOLVED_COMPOSITION_MODE="$(runtime_composition_mode)" || exit 1
     exec env -i PATH="$PATH" PYTHONPATH="$SCRIPT_DIR/backend" LANG=C.UTF-8 TZ=UTC \
+        SERAPH_RUNTIME_COMPOSITION_MODE="$RESOLVED_COMPOSITION_MODE" \
         "$(cordis_cli_python)" -B -m src.runtime_plugins.composition_dump dump \
         --workspace "$LOCAL_WORKSPACE_DIR" --profile "${COMPOSITION_PROFILE:-}" \
         --deployment-environment "${DEPLOYMENT_ENVIRONMENT-development}" "$@"
@@ -2140,6 +2234,21 @@ if [ "$COMMAND" = "daemon" ]; then
             ;;
     esac
     exit 0
+fi
+
+# Agent command sandbox AppArmor profile (#1135): referenced only when this
+# host has it loaded, because a missing profile stops the container starting.
+# Without it agent commands get a typed block and the rest of the backend runs.
+# Only Docker Compose commands reach this point (local and host exit above).
+APPARMOR_OVERRIDE="$SCRIPT_DIR/docker-compose.$ENV.apparmor.yaml"
+if [ -f "$APPARMOR_OVERRIDE" ] && [ "$(cat /sys/module/apparmor/parameters/enabled 2>/dev/null)" = "Y" ]; then
+    if compgen -G "/sys/kernel/security/apparmor/policy/profiles/seraph-backend.*" >/dev/null; then
+        COMPOSE_FILES+=(-f "$APPARMOR_OVERRIDE")
+    elif [ "$COMMAND" = "up" ] || [ "$COMMAND" = "start" ] || [ "$COMMAND" = "restart" ] || [ "$COMMAND" = "run" ]; then
+        echo "Warning: the seraph-backend AppArmor profile is not loaded, so agent commands in the backend container" >&2
+        echo "         are blocked (container_apparmor_profile_missing). Install it (kept across reboots) with:" >&2
+        echo "         sudo $SCRIPT_DIR/deploy/apparmor/load.sh" >&2
+    fi
 fi
 
 echo "=========================================================="

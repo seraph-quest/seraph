@@ -17,7 +17,7 @@ from src.security.trust_contract import canonical_digest
 from src.workflows.repo_repair import RepoRepairError, RepoRepairService
 from src.workflows.repo_repair_source import repository_transport_route_digest
 from tests.near_tee_support import NEAR_TEE_TEXT_MODEL, write_near_tee_text_configuration
-from tests.test_openrouter_setup_api import model_fabric_workspace  # noqa: F401
+from tests.model_fabric_support import model_fabric_workspace  # noqa: F401
 
 SCHEMA = {"type": "json_schema", "json_schema": {"name": "patch", "schema": {"type": "object"}}}
 
@@ -26,7 +26,7 @@ SCHEMA = {"type": "json_schema", "json_schema": {"name": "patch", "schema": {"ty
 def configured_model(model_fabric_workspace):
     write_near_tee_text_configuration()
     return FallbackLiteLLMModel(model_id="openrouter/fixture/model", api_key="",
-        api_base="https://openrouter.ai/api/v1", runtime_path="strategist_agent", max_tokens=4096,
+        api_base="https://openrouter.ai/api/v1", runtime_path="repository_repair", max_tokens=4096,
         temperature=0.2, provider={"only": ["fixture-upstream"], "allow_fallbacks": False})
 
 
@@ -49,14 +49,16 @@ def test_preparation_is_the_exact_near_tee_body_and_target(configured_model):
     assert target["api_base"] == NEAR_TEE_API_BASE == "https://cloud-api.near.ai/v1"
     assert target["options"] == {"provider_kind": "near_tee", "profile_contract_hash": _profile.contract_hash,
         "x-no-aliasing": True}
-    assert prepared["route_digest"] == repository_transport_route_digest(target, "strategist_agent")
+    assert prepared["route_digest"] == repository_transport_route_digest(target, "repository_repair")
 
 
-@pytest.mark.parametrize("world", ["chat_agent", "no_near_slot", "egress_revoked", "disabled_slot"])
+@pytest.mark.parametrize("world", ["chat_agent", "strategist_agent", "no_near_slot", "egress_revoked", "disabled_slot"])
 def test_no_fixed_near_tee_route_cannot_prepare_iteration_body(configured_model, world):
     from src.model_fabric.configuration import ModelFabricConfiguration, write_model_fabric_configuration
-    if world == "chat_agent":
-        configured_model._runtime_path = "chat_agent"
+    if world in {"chat_agent", "strategist_agent"}:
+        # #1111: repository source goes out only on repository_repair, never on
+        # the guardian's own strategist_agent route.
+        configured_model._runtime_path = world
     elif world == "no_near_slot":
         write_model_fabric_configuration(ModelFabricConfiguration(status="ready", egress_revision=3))
     elif world == "egress_revoked":
@@ -75,11 +77,11 @@ def test_no_fixed_near_tee_route_cannot_prepare_iteration_body(configured_model,
 def test_each_route_field_is_part_of_exact_primary_identity():
     target = repository_repair_near_target(profile_id="near_tee.text", profile_contract_hash="a" * 64,
         model_id=NEAR_TEE_TEXT_MODEL)
-    original = repository_transport_route_digest(target, "strategist_agent")
+    original = repository_transport_route_digest(target, "repository_repair")
     for key, value in [("source", "fallback"), ("api_base", "https://openrouter.ai/api/v1"),
                        ("profile", "different"), ("model_id", "other/model"),
                        ("options", {**target["options"], "profile_contract_hash": "b" * 64})]:
-        assert repository_transport_route_digest({**target, key: value}, "strategist_agent") != original
+        assert repository_transport_route_digest({**target, key: value}, "repository_repair") != original
 
 
 def test_final_body_cap_includes_model_options_and_schema(configured_model):
@@ -115,9 +117,9 @@ def consented(configured_model):
     profile, target = _near_target()
     call = SimpleNamespace(body=json.loads(json.dumps(prepared["body"])), slot_name="text", stream=False,
         tool_names=(), headers={"Authorization": "Bearer never-sent", "x-no-aliasing": "true"},
-        context=SimpleNamespace(runtime_path="strategist_agent"),
+        context=SimpleNamespace(runtime_path="repository_repair"),
         decision=SimpleNamespace(selected=SimpleNamespace(profile=profile)))
-    with bind_near_tee_egress(runtime_path="strategist_agent", body_digest=canonical_digest(prepared["body"]),
+    with bind_near_tee_egress(runtime_path="repository_repair", body_digest=canonical_digest(prepared["body"]),
             route_digest=prepared["route_digest"], refusal_code=CODE):
         yield call, target
 
@@ -131,14 +133,14 @@ def test_consented_near_call_passes_the_binding(consented):
 def test_no_binding_constrains_nothing_and_bindings_never_nest(configured_model):
     from src.model_fabric.near_tee_egress import bind_near_tee_egress, near_tee_egress_reason
     assert near_tee_egress_reason(SimpleNamespace(body={})) is None
-    with bind_near_tee_egress(runtime_path="strategist_agent", body_digest="a" * 64, route_digest="b" * 64,
+    with bind_near_tee_egress(runtime_path="repository_repair", body_digest="a" * 64, route_digest="b" * 64,
             refusal_code=CODE):
         with pytest.raises(PermissionError, match=CODE):
-            with bind_near_tee_egress(runtime_path="strategist_agent", body_digest="c" * 64,
+            with bind_near_tee_egress(runtime_path="repository_repair", body_digest="c" * 64,
                     route_digest="d" * 64, refusal_code=CODE):
                 pytest.fail("a nested binding widened the consented request")
     with pytest.raises(PermissionError):
-        with bind_near_tee_egress(runtime_path="strategist_agent", body_digest="not-a-digest",
+        with bind_near_tee_egress(runtime_path="repository_repair", body_digest="not-a-digest",
                 route_digest="b" * 64, refusal_code=CODE):
             pytest.fail("a malformed binding was accepted")
 
@@ -214,7 +216,7 @@ def test_completion_with_fallback_sync_refuses_bound_egress(consented, monkeypat
     _forbid_transport(monkeypatch)
     with pytest.raises(PermissionError, match=CODE):
         completion_with_fallback_sync(messages=[{"role": "user", "content": "safe"}], temperature=0.2,
-            max_tokens=64, request_id="bound-sync", runtime_path="strategist_agent",
+            max_tokens=64, request_id="bound-sync", runtime_path="repository_repair",
             request_context=_legacy_context())
     assert "bound-sync" not in _runtime_requests
 
@@ -227,7 +229,7 @@ async def test_completion_with_fallback_refuses_bound_egress(consented, monkeypa
     # the caller's context, binding included.
     with pytest.raises(PermissionError, match=CODE):
         await completion_with_fallback(messages=[{"role": "user", "content": "safe"}], temperature=0.2,
-            max_tokens=64, runtime_path="strategist_agent", request_context=_legacy_context())
+            max_tokens=64, runtime_path="repository_repair", request_context=_legacy_context())
 
 
 @pytest.mark.asyncio
@@ -238,6 +240,6 @@ async def test_stream_completion_with_fallback_refuses_bound_egress(consented, m
     monkeypatch.setattr("src.llm_runtime.runtime_profile_candidates",
         lambda **_kwargs: pytest.fail("streaming resolved provider candidates under a binding"))
     async with aclosing(stream_completion_with_fallback([{"role": "user", "content": "safe"}], 0.2, 64,
-            "strategist_agent", _legacy_context())) as stream:
+            "repository_repair", _legacy_context())) as stream:
         with pytest.raises(PermissionError, match=CODE):
             await anext(stream)

@@ -6,11 +6,14 @@ import json
 import random
 import shutil
 import sqlite3
+from decimal import Decimal
 from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from tests.test_inference_accounting import accounting_db, request, setup_configuration  # noqa: F401
+from tests.test_inference_accounting import accounting_db, request  # noqa: F401
+from tests.near_tee_support import capture_fixture_near_billing, write_near_tee_text_configuration
+from src.model_fabric.accounting import bind_accounting_profile
 from src.model_fabric.gpu_admission import GpuAdmissionUncertainError
 from src.model_fabric.remote_inference_admission import RemoteInferenceAdmissionBroker, RemoteInferenceBindingError
 from src.workflows import inference_ledger
@@ -21,30 +24,41 @@ from src.workspace.production import (
     ProductionWorkspace, lifecycle_receipt_path, read_accounting_checkpoint, read_lifecycle_receipt, write_lifecycle_receipt,
 )
 
-# ADR-035: pins historical OpenRouter broker, ledger and settlement mechanics that still settle retained liabilities
-pytestmark = pytest.mark.openrouter_legacy
+
+def _microusd(usd: str) -> int:
+    return int(Decimal(usd) * 1_000_000)
 
 
-async def _charge(cost):
+async def _executed(broker, operation_id: str, owner: str, cost_microusd: int):
+    """One admitted call on the NEAR TEE text slot, settled from fixture billing.
+
+    ADR-035 (#1484): the broker's ledger mechanics are provider-neutral; the
+    historical OpenRouter usage vehicle is gone. A NEAR TEE slot operation
+    settles from its own billing readback, captured inside the callback.
+    """
+    bind_accounting_profile(operation_id, "near_tee.text")
+
     async def provider():
-        return {"usage": {"cost": cost}} if cost is not None else {"usage": {"prompt_tokens": 1}}
-    return provider
+        capture_fixture_near_billing(operation_id, cost_microusd)
+        return {"usage": {"cost": str(Decimal(cost_microusd) / 1_000_000)}}
+
+    return await broker.execute(request(operation_id, owner=owner), provider)
 
 
 async def _ledger(root, *, operations=(("op-a", "0.000020"), ("op-c", "0.000030"), ("op-b", "0.000150")), fillers=0):
-    """Settled calls; op-b (last) charges more than the legacy stored 100 µUSD bound.
+    """Settled calls on the NEAR TEE text slot; op-b (last) is the large charge.
 
     ``fillers`` 1 µUSD calls come first, so with 128 of them the named rows
     fall outside the 128 operations a status snapshot lists (and re-checks).
     """
-    setup_configuration()
+    write_near_tee_text_configuration()
     repository = DurableJobRepository()
     await repository.ensure_inference_ledger()
     broker = RemoteInferenceAdmissionBroker(durable_accounting=True)
     for index in range(fillers):
-        await broker.execute(request(f"fill-{index:03d}", owner=f"service:fill-{index:03d}"), await _charge("0.000001"))
+        await _executed(broker, f"fill-{index:03d}", f"service:fill-{index:03d}", 1)
     for operation_id, cost in operations:
-        await broker.execute(request(operation_id, owner=f"service:{operation_id}"), await _charge(cost))
+        await _executed(broker, operation_id, f"service:{operation_id}", _microusd(cost))
     return repository, broker
 
 
@@ -58,7 +72,7 @@ def _sql(root, statement, *params):
 
 async def _admission(broker, operation_id="op-next"):
     try:
-        await broker.execute(request(operation_id, owner=f"service:{operation_id}"), await _charge("0.000001"))
+        await _executed(broker, operation_id, f"service:{operation_id}", 1)
     except Exception as exc:  # the broker wraps accounting denials
         return str(exc)
     return "admitted"
@@ -224,7 +238,7 @@ async def test_witness_rollback_reseals_but_database_swap_behind_the_witness_blo
     shutil.copy2(root / "seraph.db", root.parent / "older.db")
     workspace = ProductionWorkspace(host_root=root)
     older_receipt = read_lifecycle_receipt(workspace)
-    await broker.execute(request("op-b", owner="service:op-b"), await _charge("0.000020"))
+    await _executed(broker, "op-b", "service:op-b", 20)
     await engine.dispose()
     # The receipt writer refuses regression; write the old bytes directly.
     path = lifecycle_receipt_path(workspace)
@@ -300,6 +314,7 @@ async def test_a_resealing_writer_writes_the_witness_exactly_once(accounting_db,
         return original(workspace, receipt, **kwargs)
 
     monkeypatch.setattr(inference_accounting, "write_lifecycle_receipt", counted)
+    bind_accounting_profile("op-x", "near_tee.text")
     await broker._prepare_accounting(request("op-x", owner="service:op-x"))
     assert writes
     # A hot writer that reseals on open and then changes a row: one write.
@@ -402,6 +417,7 @@ async def test_listed_row_edits_are_caught_by_the_status_read(accounting_db, mon
     root, _engine, _factory = accounting_db
     repository, broker = await _ledger(root, operations=())
     monkeypatch.setattr(inference_ledger, "SHADOW_FULL_LEDGER", False)
+    bind_accounting_profile("op-open", "near_tee.text")
     await broker._prepare_accounting(request("op-open", owner="service:op-open"))
     _sql(root, "UPDATE inference_cost_reservations SET state = 'released' WHERE operation_id = 'op-open'")
     snapshot = await repository.inference_accounting_snapshot()
@@ -416,6 +432,7 @@ async def test_touched_row_is_verified_before_it_is_resealed(accounting_db, monk
     the whole ledger from content and records the gap before writing."""
     root, _engine, _factory = accounting_db
     repository, broker = await _ledger(root, operations=())
+    bind_accounting_profile("op-open", "near_tee.text")
     handle = await broker._prepare_accounting(request("op-open", owner="service:op-open"))
     _sql(root, "UPDATE inference_cost_reservations SET bound_microusd = 1 WHERE operation_id = 'op-open'")
     await broker._contact_accounting(handle)
@@ -706,7 +723,7 @@ async def test_a_failed_settlement_write_releases_the_lane_but_never_replays_the
 
     monkeypatch.setattr(DurableJobRepository, "settle_inference_cost", failing_once)
     with pytest.raises(GpuAdmissionUncertainError):
-        await broker.execute(request("op-held", owner="service:op-held"), await _charge("0.000001"))
+        await _executed(broker, "op-held", "service:op-held", 1)
     assert failures == ["op-held"]
     held = broker.receipt_for("op-held")
     assert held.status == "blocked" and held.reason_code == "accounting_settlement_unavailable"

@@ -39,7 +39,7 @@ from tests.test_near_tee_text_slot import (  # noqa: F401  (fixtures)
     isolated_broker,
     slot_payload,
 )
-from tests.test_openrouter_setup_api import keyless_openrouter, model_fabric_workspace  # noqa: F401
+from tests.model_fabric_support import keyless_openrouter, model_fabric_workspace  # noqa: F401
 
 
 VISION_MODEL = "Qwen/Qwen3-VL-30B-A3B-Instruct"
@@ -169,16 +169,21 @@ def test_image_tokens_are_counted_conservatively():
         estimate_image_tokens(0, 10)
 
 
-def test_vision_priority_stays_below_chat_and_serial_bound_is_one():
+def test_vision_priority_stays_below_chat_and_lane_bounds_enforced():
     from types import SimpleNamespace
     from src.model_fabric.gpu_admission import GpuPriority, priority_for_inference_context
     vision = SimpleNamespace(runtime_path="screenshot_image_analysis", workload="vision")
     chat = SimpleNamespace(runtime_path="chat_agent", workload="interactive")
     assert priority_for_inference_context(vision) is GpuPriority.SCREENSHOT_BACKGROUND
     assert GpuPriority.INTERACTIVE_CHAT.rank > GpuPriority.SCREENSHOT_BACKGROUND.rank
-    from src.model_fabric.configuration import InferenceLaneConfig, validate_inference_lane
+    from src.model_fabric.configuration import InferenceLaneConfig, LaneConcurrencyMode, validate_inference_lane
+    # S1 (#1673): active lane permits 1..8 concurrent remote slots; rejects >8 and enforces serial=1 in local GPU mode.
     with pytest.raises(ValueError):
-        validate_inference_lane(InferenceLaneConfig(max_inflight=2))
+        validate_inference_lane(InferenceLaneConfig(max_inflight=9))
+    with pytest.raises(ValueError):
+        validate_inference_lane(
+            InferenceLaneConfig(max_inflight=2, concurrency_mode=LaneConcurrencyMode.SERIAL_LOCAL_GPU.value)
+        )
 
 
 # ── Settings, catalog/capability checks and the screen pipeline ─────────
@@ -510,6 +515,8 @@ async def test_large_capture_is_downscaled_for_near_and_stored_unchanged(client,
 
     near = VisionFixture().install(monkeypatch)
     operator = await _ready_vision(client, monkeypatch, near)
+    keep = await client.put("/api/settings/screen-analysis", json={"delete_after_analysis": False})
+    assert keep.status_code == 200 and keep.json()["delete_after_analysis"] is False
     observation_id = await _upload(tmp_path / "shots", monkeypatch, size=(5120, 2880), capture_id="cap-vision-0020",
         color=(120, 30, 60))
     # 5120x2880 would need 183*103+64 image tokens, over the 16,384 limit.

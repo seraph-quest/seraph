@@ -19,7 +19,7 @@ from tests.test_near_tee_text_slot import (  # noqa: F401  (fixtures)
     _login,
     isolated_broker,
 )
-from tests.test_openrouter_setup_api import keyless_openrouter, model_fabric_workspace  # noqa: F401
+from tests.model_fabric_support import keyless_openrouter, model_fabric_workspace  # noqa: F401
 
 
 def cockpit_accepts_limits(limits) -> bool:
@@ -210,3 +210,78 @@ async def test_a_blocked_configuration_offers_no_revoke_it_cannot_honour(client,
         "grant_id": "provider_policy:near_tee", "expected_revision": blocked["revision"], "idempotency_key": "hardening-1"})
     assert revoke.status_code == 404, revoke.text
     assert real().egress_revoked is False
+
+
+# --- #1553 carry-over: one bad MCP row skips only itself ---------------------
+
+
+def _install_mcp_config(monkeypatch, servers):
+    """The process MCP manager with a fixed config; the inventory reads it through the owner."""
+    from src.tools import mcp_manager as module
+    manager = module.mcp_manager
+    for attribute in ("_config", "_tools", "_clients", "_status", "_connection_revisions",
+                      "_task_output_guards", "_task_output_block_reasons", "_seam_deferred"):
+        monkeypatch.setattr(manager, attribute, {})
+    monkeypatch.setattr(manager, "_config_path", None)
+    manager._config.update(servers)
+    return manager
+
+
+@pytest.mark.asyncio
+async def test_one_malformed_mcp_row_skips_only_itself_and_keeps_the_inventory_readable(client, monkeypatch, caplog):
+    await _login(client, monkeypatch)
+    _install_mcp_config(monkeypatch, {
+        "tracker": {"url": "https://mcp.example.com/mcp", "enabled": False, "allowed_tools": ["search_issues"],
+                    "allowed_tools_revision": "garbage"},
+        "forgejo": {"url": "https://forgejo.example.com/mcp", "enabled": False, "allowed_tools": ["create_issue"]},
+    })
+    with caplog.at_level(logging.WARNING, logger=effective_grants_module.__name__):
+        view = (await client.get("/api/extensions/effective-grants")).json()
+    ids = [grant["grant_id"] for grant in view["grants"]]
+    # Fail closed for the bad row only; the healthy MCP row stays visible.
+    assert "mcp_server:tracker" not in ids
+    kept = next(grant for grant in view["grants"] if grant["grant_id"] == "mcp_server:forgejo")
+    assert kept["revision"] == 0 and kept["limits"]["allowed_tools"] == "create_issue"
+    assert "mcp_server" in view["unavailable"]
+    warnings = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
+    assert any("tracker" in message and "revision" in message for message in warnings), warnings
+    for grant in view["grants"]:
+        assert cockpit_accepts_limits(grant["limits"]), grant["grant_id"]
+
+
+@pytest.mark.asyncio
+async def test_a_failing_mcp_owner_is_logged_not_swallowed(client, monkeypatch, caplog):
+    await _login(client, monkeypatch)
+    manager = _install_mcp_config(monkeypatch, {
+        "tracker": {"url": "https://mcp.example.com/mcp", "enabled": False, "allowed_tools": ["search_issues"]},
+    })
+
+    def broken():
+        raise RuntimeError("owner down")
+
+    monkeypatch.setattr(manager, "get_server_names", broken)
+    with caplog.at_level(logging.WARNING, logger=effective_grants_module.__name__):
+        view = (await client.get("/api/extensions/effective-grants")).json()
+    assert all(grant["kind"] != "mcp_server" for grant in view["grants"])
+    assert "mcp_server" in view["unavailable"]
+    assert any("MCP allow-list owner failed (RuntimeError)" in record.getMessage() for record in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_an_oversized_allow_list_or_server_name_stays_within_the_panel_bounds(client, monkeypatch):
+    await _login(client, monkeypatch)
+    tools = [f"tool_{index:04d}_" + "x" * 60 for index in range(60)]  # joined well past the text bound
+    _install_mcp_config(monkeypatch, {
+        "tracker": {"url": "https://mcp.example.com/mcp", "enabled": False, "allowed_tools": tools},
+        "x" * 2049: {"url": "https://mcp.example.com/mcp", "enabled": False, "allowed_tools": ["search_issues"]},
+    })
+    view = (await client.get("/api/extensions/effective-grants")).json()
+    ids = [grant["grant_id"] for grant in view["grants"]]
+    # A server name too long to show breaks the text bound: the row is left off.
+    assert "mcp_server:" + "x" * 2049 not in ids
+    row = next(grant for grant in view["grants"] if grant["grant_id"] == "mcp_server:tracker")
+    assert len(row["limits"]["allowed_tools"]) <= 2048
+    assert row["limits"]["allowed_tool_count"] == 60
+    assert "more not shown" in row["limits"]["allowed_tools"]
+    for grant in view["grants"]:
+        assert cockpit_accepts_limits(grant["limits"]), grant["grant_id"]

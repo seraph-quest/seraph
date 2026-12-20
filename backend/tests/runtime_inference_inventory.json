@@ -7,8 +7,7 @@
   "context_helper": "Context-assembly helpers of the enclosing turn, under its principal (decision D2).",
   "eval_facade": "Eval-only fixtures and compatibility facades; never a production turn.",
   "guardian_turn": "Unattended guardian calls: run inside one cordis_guardian_turn_v1 (presets guardian.*).",
-  "model_owner": "The single model owner (llm_runtime) behind the one remote-inference broker.",
-  "shared_route": "A route shared by callers of several categories; its provenance follow-up is #1111."
+  "model_owner": "The single model owner (llm_runtime) behind the one remote-inference broker."
  },
  "routes": {
   "activity_digest": "guardian_turn",
@@ -23,19 +22,24 @@
   "file_worker": "delegated_turn",
   "general_task_planner": "capability_owned",
   "goal_planner": "delegated_turn",
+  "guardian_opportunity_assessment": "capability_owned",
+  "mail_reply_draft": "board_worker_turn",
+  "meeting_prep": "board_worker_turn",
   "memory_embedding": "capability_owned",
   "memory_keeper": "delegated_turn",
   "onboarding_agent": "agent_turn",
   "orchestrator_agent": "delegated_turn",
   "readonly_research_child": "capability_owned",
+  "repository_repair": "capability_owned",
   "screenshot_image_analysis": "capability_owned",
   "screenshot_observation_digest": "guardian_turn",
   "session_consolidation": "guardian_turn",
   "session_title_generation": "context_helper",
-  "strategist_agent": "shared_route",
+  "strategist_agent": "guardian_turn",
   "vault_keeper": "delegated_turn",
   "web_researcher": "delegated_turn",
   "weekly_activity_review": "guardian_turn",
+  "work_board_proposal": "capability_owned",
   "workflow_runner": "delegated_turn"
  },
  "schema_version": 1,
@@ -132,6 +136,10 @@
    "category": "capability_owned",
    "count": 1
   },
+  "coach/native_tools.py::complete_own_server_step::build_canonical_inference_context": {
+   "category": "agent_turn",
+   "count": 1
+  },
   "evals/harness.py::_eval_provider_fallback_chain::completion_with_fallback_sync": {
    "category": "eval_facade",
    "count": 1
@@ -156,7 +164,7 @@
    "category": "capability_owned",
    "count": 1
   },
-  "guardian/opportunity_runtime.py::assessment_context::build_canonical_inference_context:strategist_agent": {
+  "guardian/opportunity_runtime.py::assessment_context::build_canonical_inference_context:guardian_opportunity_assessment": {
    "category": "capability_owned",
    "count": 1
   },
@@ -188,7 +196,23 @@
    "category": "model_owner",
    "count": 1
   },
+  "llm_runtime.py::consume_attested_stream::stream_completion_with_fallback": {
+   "category": "model_owner",
+   "count": 1
+  },
   "memory/consolidator.py::consolidate_session::completion_with_fallback": {
+   "category": "guardian_turn",
+   "count": 1
+  },
+  "memory/dreaming.py::extract_dreaming_memories::build_canonical_inference_context": {
+   "category": "guardian_turn",
+   "count": 1
+  },
+  "memory/dreaming.py::extract_dreaming_memories::completion_with_fallback": {
+   "category": "guardian_turn",
+   "count": 1
+  },
+  "memory/dreaming.py::run_dreaming_synthesis::completion_with_fallback": {
    "category": "guardian_turn",
    "count": 1
   },
@@ -205,6 +229,14 @@
    "count": 1
   },
   "model_fabric/near_tee_vision.py::prepare_near_tee_vision_call::build_canonical_inference_context": {
+   "category": "capability_owned",
+   "count": 1
+  },
+  "model_fabric/own_server_embeddings.py::embed_texts_own_server_sync::build_canonical_inference_context": {
+   "category": "capability_owned",
+   "count": 1
+  },
+  "model_fabric/own_server_vision.py::prepare_own_server_vision_call::build_canonical_inference_context": {
    "category": "capability_owned",
    "count": 1
   },
@@ -276,13 +308,21 @@
    "category": "board_worker_turn",
    "count": 2
   },
-  "work_board/dispatcher.py::WorkBoardDispatcher._execute_direct_adapter.model_call::build_canonical_inference_context:strategist_agent": {
+  "work_board/dispatcher.py::WorkBoardDispatcher._execute_direct_adapter.model_call::build_canonical_inference_context:mail_reply_draft": {
    "category": "board_worker_turn",
-   "count": 2
+   "count": 1
   },
-  "work_board/dispatcher.py::WorkBoardDispatcher._execute_direct_adapter.model_call::build_model_kwargs:strategist_agent": {
+  "work_board/dispatcher.py::WorkBoardDispatcher._execute_direct_adapter.model_call::build_canonical_inference_context:meeting_prep": {
    "category": "board_worker_turn",
-   "count": 2
+   "count": 1
+  },
+  "work_board/dispatcher.py::WorkBoardDispatcher._execute_direct_adapter.model_call::build_model_kwargs:mail_reply_draft": {
+   "category": "board_worker_turn",
+   "count": 1
+  },
+  "work_board/dispatcher.py::WorkBoardDispatcher._execute_direct_adapter.model_call::build_model_kwargs:meeting_prep": {
+   "category": "board_worker_turn",
+   "count": 1
   },
   "work_board/general_task_planner.py::GeneralTaskPlanner.propose.invoke::_governed_research_chat_completion": {
    "category": "capability_owned",
@@ -324,19 +364,19 @@
    "category": "capability_owned",
    "count": 1
   },
-  "workflows/repo_repair_source.py::_prepare_repository_iteration::build_model_kwargs:strategist_agent": {
+  "workflows/repo_repair_source.py::_prepare_repository_iteration::build_model_kwargs:repository_repair": {
    "category": "capability_owned",
    "count": 1
   },
-  "workflows/repo_repair_source.py::grant_repository_iteration_consent::build_model_kwargs:strategist_agent": {
+  "workflows/repo_repair_source.py::grant_repository_iteration_consent::build_model_kwargs:repository_repair": {
    "category": "capability_owned",
    "count": 1
   },
-  "workflows/repo_repair_source.py::run_repository_iteration::build_canonical_inference_context:strategist_agent": {
+  "workflows/repo_repair_source.py::run_repository_iteration::build_canonical_inference_context:repository_repair": {
    "category": "capability_owned",
    "count": 1
   },
-  "workflows/repo_repair_source.py::run_repository_iteration::build_model_kwargs:strategist_agent": {
+  "workflows/repo_repair_source.py::run_repository_iteration::build_model_kwargs:repository_repair": {
    "category": "capability_owned",
    "count": 1
   },

@@ -1,13 +1,22 @@
-"""Real producer/SQLite/private files; process races only schedule existing code."""
+"""Startup cleanup of historical audio documentation staging.
+
+The OpenRouter producer that wrote these rows is gone (#1179 removed its API,
+#1484 its code). Each test writes the historical rows and private objects
+directly, in the exact shapes and order the producer's ``stage`` wrote them on
+develop (charged revision-0 header, then each Source row before its private
+0600 object, then the revision-1 inventory CAS), so the real cleanup runs
+against real historical data. Process races only schedule existing code.
+"""
 import asyncio
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 import multiprocessing
 import os
 from pathlib import Path
+from uuid import uuid4
 
-import httpx
 import pytest
 from sqlalchemy import update, text, event
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -15,72 +24,111 @@ from src.db.engine import create_database_engine
 from sqlmodel import select
 
 from config.settings import settings
+from src.auth.service import create_session
 from src.db.models import OperatorSession
+from src.db.models import ModelAudioDocumentationAttestationRecord as Bundle, ModelAudioDocumentationSourceRecord as Source
+from src.model_fabric import audio_documentation as doc
 from src.model_fabric.repository import ModelFabricRepository
+from src.workspace.production import ProductionWorkspace, prepare_lifecycle_directory
 from tests.support.sqlite_floor import shadow_functions_newer_than_floor
-from tests.test_audio_documentation import documentary, Bundle, Source, doc
 
-# ADR-035: pins documentary audio cleanup over the historical OpenRouter documentation route; retired metadata reads are covered in test_openrouter_retirement.py
-pytestmark = pytest.mark.openrouter_legacy
+# The two fixed official metadata reads the producer acquired, with the exact
+# bytes its scripted test transport answered on develop.
+HISTORICAL_SOURCES = (
+    ('key-type','https://openrouter.ai/api/v1/key',json.dumps({'data':{'is_management_key':True}}).encode()),
+    ('model-endpoints','https://openrouter.ai/api/v1/models/vendor/audio/endpoints',
+        json.dumps({'data':{'id':'vendor/audio','endpoints':[{'tag':'deepinfra/turbo'}]}}).encode()),
+)
 
 
-async def settled(documentary, async_db):
-    repository,operator,request,calls=documentary
-    result=await doc.stage(repository,operator,request)
+@pytest.fixture
+async def historical(async_db,tmp_path,monkeypatch):
+    root=tmp_path/'workspace';root.mkdir()
+    monkeypatch.setattr(settings,'workspace_dir',str(root))
+    monkeypatch.setenv('SERAPH_WORKSPACE_LIFECYCLE_PATH',str(tmp_path/'lifecycle'))
+    prepare_lifecycle_directory(ProductionWorkspace(host_root=root))
+    monkeypatch.setattr(settings,'operator_auth_secret','offline-documentary-root')
+    _token,operator=await create_session()
+    return ModelFabricRepository(),operator
+
+
+def write_historical_object(object_id, raw):
+    """The producer's private publication: one new 0600 file, fsynced, in the 0700 object directory."""
+    parent=doc.object_directory()
+    try:
+        fd=os.open(object_id,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600,dir_fd=parent)
+        try:
+            view=memoryview(raw)
+            while view: view=view[os.write(fd,view):]
+            os.fsync(fd)
+        finally: os.close(fd)
+        os.fsync(parent)
+    finally: os.close(parent)
+
+
+async def write_historical_staging(historical, async_db, *, settled=True):
+    """Write one owner's staging exactly as the retired producer left it.
+
+    ``settled`` is a successful acquisition (revision 1, two sources, the
+    authenticated inventory). Otherwise the acquisition was cancelled after its
+    first source: the header keeps revision 0 with the producer's
+    ``audio_documentation_acquisition_incomplete`` marker and an empty inventory.
+    """
+    _,operator=historical
+    binding={'inventory_schema':'audio-documentary-inventory.v1','selection_digest':doc.digest({'selection':'historical'}),
+        'model':'vendor/audio','endpoint_tag':'deepinfra/turbo','configuration_revision':2,
+        'catalog_id':doc.CATALOG,'sources':[]}
+    row_id=uuid4().hex
     async with async_db() as db:
-        row=await db.get(Bundle,result['staged_ref'])
-        sources=(await db.execute(select(Source).order_by(Source.ordinal))).scalars().all()
+        db.add(Bundle(id=row_id,owner_principal_id=operator.principal.principal_id,original_root_id=operator.session_id,
+            profile_hash=doc.digest({'profile':'openrouter.audio'}),binding_json=doc.canonical(binding),
+            bundle_digest=doc.digest(binding),expires_at=datetime.now(timezone.utc)+timedelta(minutes=10)))
+    for ordinal,(source_id,url,raw) in enumerate(HISTORICAL_SOURCES[:2 if settled else 1]):
+        facts={'id':uuid4().hex,'attestation_id':row_id,'ordinal':ordinal,'source_id':source_id,'source_url':url,
+            'object_id':uuid4().hex+'.source','sha256':hashlib.sha256(raw).hexdigest(),'size_bytes':len(raw)}
+        async with async_db() as db: db.add(Source(**facts))
+        write_historical_object(facts['object_id'],raw)
+        binding['sources'].append({'ordinal':ordinal,'source_row_id':facts['id'],'source_id':source_id,
+            'source_url':url,'object_id':facts['object_id'],'sha256':facts['sha256'],'size_bytes':len(raw)})
+    async with async_db() as db:
+        if settled:
+            changed=await db.execute(update(Bundle).where(Bundle.id==row_id,Bundle.revision==0,Bundle.state=='staged',
+                Bundle.error_code.is_(None)).values(binding_json=doc.canonical(binding),bundle_digest=doc.digest(binding),
+                error_code='audio_documentation_source_incomplete',revision=1))
+        else:
+            changed=await db.execute(update(Bundle).where(Bundle.id==row_id,Bundle.revision==0,Bundle.state=='staged',
+                Bundle.error_code.is_(None)).values(error_code='audio_documentation_acquisition_incomplete'))
+        assert changed.rowcount==1
+    async with async_db() as db:
+        row=await db.get(Bundle,row_id)
+        sources=(await db.execute(select(Source).where(Source.attestation_id==row_id).order_by(Source.ordinal))).scalars().all()
+    return row,sources
+
+
+async def settled(historical, async_db):
+    repository,operator=historical
+    row,sources=await write_historical_staging(historical,async_db)
     return repository,operator,row,sources
 
 
 @pytest.mark.parametrize('async_db',['file'],indirect=True)
-async def test_post_actual_commit_cancellation_preserves_success(documentary,async_db):
-    _,operator,request,_=documentary
-    raised=False
-    @asynccontextmanager
-    async def provider():
-        nonlocal raised
-        success=False
-        async with async_db() as db:
-            yield db
-            success=(await db.execute(select(Bundle.id).where(Bundle.revision==1))).first() is not None
-        if success and not raised:
-            raised=True
-            raise asyncio.CancelledError('after actual SQLite success commit')
-    with pytest.raises(asyncio.CancelledError):
-        await doc.stage(ModelFabricRepository(provider),operator,request)
-    async with async_db() as db: row=(await db.execute(select(Bundle))).scalars().one()
-    assert raised and row.revision==1 and row.error_code=='audio_documentation_source_incomplete'
-    assert row.reserved_bytes==doc.RESERVED_BYTES
-    assert len(json.loads(row.binding_json)['sources'])==2
-
-
-@pytest.mark.parametrize('async_db',['file'],indirect=True)
-async def test_cancelled_unsettled_acquisition_remains_charged(documentary,async_db,monkeypatch):
-    repository,operator,request,_=documentary
-    client=httpx.AsyncClient();constructor=type(client);await client.aclose()
-    def respond(request):
-        if request.url.path.endswith('/endpoints'): raise asyncio.CancelledError('scripted final HTTP cancellation')
-        return httpx.Response(200,headers={'content-type':'application/json'},
-            stream=httpx.ByteStream(b'{"data":{"is_management_key":true}}'))
-    monkeypatch.setattr(httpx,'AsyncClient',lambda **kwargs:constructor(**kwargs,transport=httpx.MockTransport(respond)))
-    with pytest.raises(asyncio.CancelledError): await doc.stage(repository,operator,request)
-    async with async_db() as db:
-        row=(await db.execute(select(Bundle))).scalars().one()
-        source=(await db.execute(select(Source))).scalars().one()
+async def test_cancelled_unsettled_acquisition_remains_charged(historical,async_db):
+    repository,_=historical
+    row,sources=await write_historical_staging(historical,async_db,settled=False)
     assert row.revision==0 and row.error_code=='audio_documentation_acquisition_incomplete'
     assert (await repository.cleanup_settled_audio_documentation())=={'inspected':1,'deleted':0,'unknown':1}
-    action=doc.RejectStagedDocumentationV1(action='reject_staged_documentation',staged_ref=row.id,
-        expected_staged_revision=0,expected_bundle_digest=row.bundle_digest)
-    with pytest.raises(doc.DocumentationError,match='cleanup_unknown'):
-        await doc.review(repository,operator,action)
-    assert len(doc.private_read(source))==source.size_bytes
+    # The operator's manual reject ran the same non-automatic deletion; it refuses too.
+    assert await doc.delete_successful(repository,row,automatic=False) is False
+    async with async_db() as db: assert (await db.get(Bundle,row.id)).reserved_bytes==doc.RESERVED_BYTES
+    [source]=sources
+    raw=(Path(settings.workspace_dir)/'.model-fabric/audio-documentation/objects'/source.object_id).read_bytes()
+    assert len(raw)==source.size_bytes and hashlib.sha256(raw).hexdigest()==source.sha256
 
 
 @pytest.mark.parametrize('async_db',['file'],indirect=True)
 @pytest.mark.parametrize('reason',['expiry','revoked','active'])
-async def test_autonomous_settled_cleanup(documentary,async_db,reason):
-    repository,operator,row,sources=await settled(documentary,async_db)
+async def test_autonomous_settled_cleanup(historical,async_db,reason):
+    repository,operator,row,sources=await settled(historical,async_db)
     async with async_db() as db:
         if reason=='expiry': await db.execute(update(Bundle).where(Bundle.id==row.id).values(expires_at=datetime.now(timezone.utc)-timedelta(seconds=1)))
         if reason=='revoked': await db.execute(update(OperatorSession).where(OperatorSession.id==operator.session_id).values(revoked_at=datetime.now(timezone.utc)))
@@ -93,8 +141,8 @@ async def test_autonomous_settled_cleanup(documentary,async_db,reason):
 
 @pytest.mark.parametrize('async_db',['file'],indirect=True)
 @pytest.mark.parametrize('fault',['missing','extra','substituted','legacy','digest','reordered','mode','symlink','hash','failed-deleting','accepted','inflight'])
-async def test_invalid_inventory_or_physical_state_stays_charged(documentary,async_db,fault):
-    repository,_,row,sources=await settled(documentary,async_db)
+async def test_invalid_inventory_or_physical_state_stays_charged(historical,async_db,fault):
+    repository,_,row,sources=await settled(historical,async_db)
     objects=Path(settings.workspace_dir)/'.model-fabric/audio-documentation/objects'
     async with async_db() as db:
         current=await db.get(Bundle,row.id);current.expires_at=datetime.now(timezone.utc)-timedelta(seconds=1)
@@ -122,8 +170,8 @@ async def test_invalid_inventory_or_physical_state_stays_charged(documentary,asy
 
 
 @pytest.mark.parametrize('async_db',['file'],indirect=True)
-async def test_deleting_positive_absence_resumes(documentary,async_db):
-    repository,_,row,sources=await settled(documentary,async_db)
+async def test_deleting_positive_absence_resumes(historical,async_db):
+    repository,_,row,sources=await settled(historical,async_db)
     async with async_db() as db: await db.execute(update(Bundle).where(Bundle.id==row.id).values(state='deleting'))
     (Path(settings.workspace_dir)/'.model-fabric/audio-documentation/objects'/sources[0].object_id).unlink()
     assert (await repository.cleanup_settled_audio_documentation())['deleted']==1
@@ -132,8 +180,8 @@ async def test_deleting_positive_absence_resumes(documentary,async_db):
 @pytest.mark.parametrize('async_db',['file'],indirect=True)
 @pytest.mark.parametrize('column',['id','attestation_id','ordinal','source_id','source_url','object_id','sha256','size_bytes','acquired_at'])
 @pytest.mark.parametrize('fault',['oversize','blob'])
-async def test_source_corruption_denied_before_orm_materialization(documentary,async_db,monkeypatch,column,fault):
-    repository,_,row,sources=await settled(documentary,async_db)
+async def test_source_corruption_denied_before_orm_materialization(historical,async_db,monkeypatch,column,fault):
+    repository,_,row,sources=await settled(historical,async_db)
     objects=Path(settings.workspace_dir)/'.model-fabric/audio-documentation/objects'
     before={s.object_id:(objects/s.object_id).read_bytes() for s in sources}
     async with async_db() as db:
@@ -171,8 +219,8 @@ async def test_source_corruption_denied_before_orm_materialization(documentary,a
 
 
 @pytest.mark.parametrize('async_db',['file'],indirect=True)
-async def test_extra_source_denied_before_orm_materialization(documentary,async_db,monkeypatch):
-    repository,_,row,sources=await settled(documentary,async_db)
+async def test_extra_source_denied_before_orm_materialization(historical,async_db,monkeypatch):
+    repository,_,row,sources=await settled(historical,async_db)
     objects=Path(settings.workspace_dir)/'.model-fabric/audio-documentation/objects'
     before={s.object_id:(objects/s.object_id).read_bytes() for s in sources}
     async with async_db() as db:
@@ -197,8 +245,8 @@ async def test_extra_source_denied_before_orm_materialization(documentary,async_
 @pytest.mark.parametrize('async_db',['file'],indirect=True)
 @pytest.mark.parametrize('column',['id','state','error_code','revision','reserved_bytes'])
 @pytest.mark.parametrize('fault',['oversize','blob'])
-async def test_corrupt_outer_header_is_bounded_before_any_body_or_file(documentary,async_db,monkeypatch,column,fault):
-    repository,_,row,sources=await settled(documentary,async_db)
+async def test_corrupt_outer_header_is_bounded_before_any_body_or_file(historical,async_db,monkeypatch,column,fault):
+    repository,_,row,sources=await settled(historical,async_db)
     objects=Path(settings.workspace_dir)/'.model-fabric/audio-documentation/objects'
     before={s.object_id:(objects/s.object_id).read_bytes() for s in sources}
     async with async_db() as db:
@@ -276,12 +324,13 @@ def process_cleaner(database_url,workspace,values,mode,barrier,results):
 
 @pytest.mark.parametrize('async_db',['file'],indirect=True)
 @pytest.mark.parametrize('mode',['claim','continuation','final'])
-async def test_real_two_process_cleanup_interleavings(documentary,async_db,tmp_path,mode):
-    _,_,row,sources=await settled(documentary,async_db)
+async def test_real_two_process_cleanup_interleavings(historical,async_db,tmp_path,mode):
+    _,_,row,sources=await settled(historical,async_db)
+    objects=Path(settings.workspace_dir)/'.model-fabric/audio-documentation/objects'
     before={'row_id':row.id,'revision':row.revision,'state':row.state,'reserved_bytes':row.reserved_bytes,
         'bundle_digest':row.bundle_digest,'inventory':json.loads(row.binding_json)['sources'],
-        'physical':[{'object_id':source.object_id,'actual_size':len(doc.private_read(source)),
-            'actual_sha256':doc.hashlib.sha256(doc.private_read(source)).hexdigest()} for source in sources]}
+        'physical':[{'object_id':source.object_id,'actual_size':len((objects/source.object_id).read_bytes()),
+            'actual_sha256':hashlib.sha256((objects/source.object_id).read_bytes()).hexdigest()} for source in sources]}
     if mode!='claim':
         async with async_db() as db: await db.execute(update(Bundle).where(Bundle.id==row.id).values(state='deleting'))
         row.state='deleting'

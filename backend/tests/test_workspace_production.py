@@ -1378,14 +1378,18 @@ def test_a_backup_names_missing_state(tmp_path):
 
 def test_scratch_and_cached_files_never_stop_a_backup(tmp_path):
     root = _workspace(tmp_path)
-    for name in ("tmp", "cache", ".model-fabric"):
+    for name in ("tmp", "cache", ".model-fabric", "models"):
         (root / name / "env" / "a:b").mkdir(parents=True)
         (root / name / "env" / "python").symlink_to(sys.executable)
     created = _lifecycle_cli(root, "backup", "--archive", "a.zip")
     assert created.returncode == 0, created.stdout
     restored = _lifecycle_cli(root, "restore", "--archive", "a.zip", "--confirm")
     assert restored.returncode == 0, restored.stdout
-    assert not list((root / "tmp").iterdir()) and not list((root / "cache").iterdir())
+    assert (
+        not list((root / "tmp").iterdir())
+        and not list((root / "cache").iterdir())
+        and not list((root / "models").iterdir())
+    )
 
 
 @pytest.mark.parametrize("settings", ["{", "[]", '{"near_tee": {"api_key": "x"}}', '{"egress_revision": "1"}'])
@@ -2054,8 +2058,6 @@ def test_runtime_workspace_writers_never_block_backup_or_restore(tmp_path, monke
 
 @pytest.mark.parametrize("with_object", [False, True], ids=["empty", "with-object"])
 def test_audio_documentation_objects_never_block_backup_restore_or_inventory(tmp_path, monkeypatch, with_object):
-    import hashlib
-    from types import SimpleNamespace
     from config.settings import settings
     from src.model_fabric import audio_documentation as documentation
     from src.workspace.state_registry import production_workspace_inventory
@@ -2064,10 +2066,17 @@ def test_audio_documentation_objects_never_block_backup_restore_or_inventory(tmp
     environment = {**os.environ, **_env(root), "PYTHONPATH": str(ROOT / "backend")}
     os.close(documentation.object_directory())  # <workspace>/.model-fabric/audio-documentation/objects
     raw = b"bounded official documentation bytes"
-    source = SimpleNamespace(object_id="a" * 32 + ".source", size_bytes=len(raw), sha256=hashlib.sha256(raw).hexdigest())
+    object_id = "a" * 32 + ".source"
+    object_path = root / ".model-fabric" / "audio-documentation" / "objects" / object_id
     if with_object:
-        documentation.private_write(source.object_id, raw)
-        assert documentation.private_read(source) == raw
+        # A historical object as the retired producer wrote it (#1484): one
+        # private 0600 regular file in the 0700 object directory.
+        descriptor = os.open(object_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        try:
+            os.write(descriptor, raw)
+        finally:
+            os.close(descriptor)
+        assert object_path.read_bytes() == raw
 
     inventory = production_workspace_inventory(root)
     assert inventory["status"] != "blocked", inventory
@@ -2081,10 +2090,3 @@ def test_audio_documentation_objects_never_block_backup_restore_or_inventory(tmp
     _cli(tmp_path, environment, "restore", "--archive", archive["archive_path"], "--confirm")
     assert production_workspace_inventory(root)["status"] != "blocked"
     _cli(tmp_path, environment, "backup", "--archive", "after-restore.zip")
-    # The canonical attestation row survives in seraph.db while its object is
-    # rebuildable: a missing object fails closed with a typed reason.
-    object_path = root / ".model-fabric" / "audio-documentation" / "objects" / source.object_id
-    object_path.unlink(missing_ok=True)
-    with pytest.raises(documentation.DocumentationError) as missing:
-        documentation.private_read(source)
-    assert missing.value.code == "audio_documentation_source_missing"

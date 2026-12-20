@@ -3,9 +3,8 @@ import logging
 import threading
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
-import lancedb
 import pyarrow as pa
 import pyarrow.compute as pc
 
@@ -14,6 +13,9 @@ from src.audit.runtime import log_integration_event_sync, read_path_audit_wait_m
 from src.memory.embedder import EmbeddingMetadata, EmbeddingUnavailableError, embed, embedding_metadata
 from src.model_fabric.configuration import OPENROUTER_SETUP_V2_SCHEMA_VERSION, read_model_fabric_configuration
 from src.workspace import WorkspaceStateClass, canonical_workspace_registry, canonical_workspace_root
+
+if TYPE_CHECKING:
+    import lancedb
 
 logger = logging.getLogger(__name__)
 
@@ -76,7 +78,7 @@ def _active_embedding_metadata() -> EmbeddingMetadata | None:
         )
     return metadata
 
-_db: Optional[lancedb.DBConnection] = None
+_db: Optional["lancedb.DBConnection"] = None
 _db_lock = threading.Lock()
 # Serialises every lance mutation in this process (#1119): adds, upserts,
 # deletes, table creation and the purge's version cleanup.  The cleanup runs
@@ -112,12 +114,16 @@ def _safe_query_length(query: object) -> int | None:
         return None
 
 
-def _get_db() -> lancedb.DBConnection:
+def _get_db() -> "lancedb.DBConnection":
     """Lazy-open the LanceDB connection (thread-safe)."""
     global _db
     if _db is None:
         with _db_lock:
             if _db is None:
+                # Imported on first use: importing lancedb starts its process-lifetime event-loop thread,
+                # and importing the application starts nothing (#1211).
+                import lancedb
+
                 lance_dir = _lance_dir()
                 os.makedirs(lance_dir, exist_ok=True)
                 _db = lancedb.connect(lance_dir)
@@ -142,12 +148,22 @@ def _get_or_create_table(*, metadata: EmbeddingMetadata | None = None):
         return db.create_table(table_name, schema=_schema_for_embedding(metadata))
 
 
-def _near_tee_mode() -> bool:
-    """ADR-035: with OpenRouter retired, a configured NEAR TEE embedding slot
-    owns the only active vector namespace."""
-    from src.memory.embedder import near_tee_embedding_configured
+def _local_onnx_mode() -> bool:
+    """True when the local CPU ONNX embedding provider owns the embedding slot."""
+    from src.memory.embedder import local_onnx_embedding_selected
     from src.model_fabric.retirement import openrouter_retired
-    return openrouter_retired() and near_tee_embedding_configured()
+    return openrouter_retired() and local_onnx_embedding_selected()
+
+
+def _near_tee_mode() -> bool:
+    """ADR-035: with OpenRouter retired, a configured NEAR TEE or own-server
+    embedding slot owns the remote-egress vector namespace."""
+    from src.memory.embedder import governed_embedding_configured, local_onnx_embedding_selected
+    from src.model_fabric.retirement import openrouter_retired
+    # ADR-040: the operator's own server is a slot provider like NEAR TEE.
+    # Local ONNX runs entirely on local CPU with zero remote egress and uses
+    # its own direct verified-bundle path below.
+    return openrouter_retired() and governed_embedding_configured() and not local_onnx_embedding_selected()
 
 
 def _near_tee_index_metadata() -> EmbeddingMetadata:
@@ -156,9 +172,10 @@ def _near_tee_index_metadata() -> EmbeddingMetadata:
     Raises a typed, content-safe reason otherwise; callers degrade to lexical
     recall and nothing is embedded or re-embedded automatically.
     """
+    from src.memory.embedder import is_governed_embedding_provider
     from src.memory.near_embedding_reindex import namespace_complete
     metadata = embedding_metadata()
-    if metadata is None or metadata.provider != "near_tee":
+    if metadata is None or not is_governed_embedding_provider(metadata.provider):
         raise EmbeddingUnavailableError("embedding_proof_required", stage="metadata")
     if not namespace_complete(metadata.namespace):
         raise EmbeddingUnavailableError("embedding_target_index_required", stage="metadata")
@@ -268,13 +285,18 @@ def add_memory(
     """Embed text and store as a memory. Returns the memory ID or empty string on failure."""
     near_metadata = None
     try:
-        if _near_tee_mode():
-            # Only a proven, fully re-indexed NEAR namespace accepts new
-            # vectors; otherwise the canonical memory is picked up by the
-            # next operator-started re-index (no contact here).
-            near_metadata = _near_tee_index_metadata()
-        vector = embed(text)
-        metadata = _active_embedding_metadata()
+        if _local_onnx_mode():
+            from src.memory.local_onnx_embedder import embed_batch_local_onnx
+            vectors, metadata = embed_batch_local_onnx([text])
+            vector = vectors[0]
+        else:
+            if _near_tee_mode():
+                # Only a proven, fully re-indexed NEAR namespace accepts new
+                # vectors; otherwise the canonical memory is picked up by the
+                # next operator-started re-index (no contact here).
+                near_metadata = _near_tee_index_metadata()
+            vector = embed(text)
+            metadata = _active_embedding_metadata()
         # Dedup lookup and insert are one critical section with the purge.
         with _write_lock:
             table = _get_or_create_table(metadata=metadata)
@@ -402,7 +424,26 @@ def _search_with_status(
 
         setup = read_model_fabric_configuration().openrouter_setup
         v2 = setup is not None and setup.schema_version == OPENROUTER_SETUP_V2_SCHEMA_VERSION
-        if _near_tee_mode():
+        if _local_onnx_mode():
+            # Local CPU ONNX: embed locally when bundle is verified; propagate
+            # tamper/integrity errors loudly and degrade cleanly to lexical
+            # recall only when genuinely uninstalled.
+            from src.memory.local_onnx_embedder import embed_batch_local_onnx
+            metadata = embedding_metadata()
+            if metadata is None:
+                raise EmbeddingUnavailableError("local_onnx_bundle_missing", stage="metadata")
+            db = _get_db()
+            table_name = _table_name(metadata)
+            if table_name not in db.table_names():
+                raise EmbeddingUnavailableError("embedding_target_index_required", stage="metadata")
+            table = db.open_table(table_name)
+            if table.schema.field("vector").type.list_size != metadata.dimension:
+                raise EmbeddingUnavailableError("embedding_target_index_unusable", stage="metadata")
+            query_vectors, post_metadata = embed_batch_local_onnx([query])
+            query_vector = query_vectors[0]
+            if post_metadata != metadata or len(query_vector) != metadata.dimension:
+                raise EmbeddingUnavailableError("embedding_binding_changed", stage="metadata")
+        elif _near_tee_mode():
             # ADR-035: never query a non-NEAR namespace with a NEAR model.
             metadata = _near_tee_index_metadata()
             db = _get_db()
@@ -494,6 +535,23 @@ def _search_with_status(
             for r in rows
         ], False
     except Exception as exc:
+        from src.memory.local_onnx_embedder import LocalOnnxIntegrityError
+        if isinstance(exc, LocalOnnxIntegrityError):
+            logger.error("Local ONNX bundle integrity check failed during search: %s", exc.reason_code)
+            _log_vector_store_event(
+                "failed",
+                details={
+                    "operation": "search",
+                    "query_length": _safe_query_length(query),
+                    "category_filter": category_filter,
+                    "top_k": top_k,
+                    "reason_code": exc.reason_code,
+                    "error": exc.reason_code,
+                    "integrity_error": True,
+                },
+                lock_wait_ms=read_path_audit_wait_ms(),
+            )
+            raise
         logger.exception("Failed to search memories")
         _log_vector_store_event(
             "failed",

@@ -107,14 +107,14 @@ async def actual_source_response(factory, jobs, service, root_id, monkeypatch):
     import httpx
     from config.settings import settings
     from src.api import workflows as workflows_api, work_board as board_api
-    from src.app import create_app
+    from tests.support.application import serving_app
     monkeypatch.setattr(workflows_api, "durable_job_repository", jobs)
     monkeypatch.setattr(board_api.dispatcher, "general_tasks", service)
     monkeypatch.setattr(board_api.dispatcher, "jobs", jobs)
     monkeypatch.setattr(settings, "operator_auth_allowed_hosts", "localhost,test,127.0.0.1")
     monkeypatch.setattr(settings, "operator_auth_allowed_origins", "http://localhost:3001")
     monkeypatch.setattr(settings, "operator_auth_cookie_secure", False)
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app()),
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=serving_app()),
             base_url="http://localhost", headers={"Origin": "http://localhost:3001"}) as client:
         client.cookies.set(settings.operator_auth_cookie_name, factory.uncertainty_credentials["token"])
         response = await client.get("/api/workflows/repo-repair/" + root_id)

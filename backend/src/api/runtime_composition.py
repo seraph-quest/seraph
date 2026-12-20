@@ -60,22 +60,24 @@ async def _client_gone(request: Request) -> None:
 
 @router.get("/runtime/composition/domains")
 async def list_domains(request: Request):
+    from src.runtime_plugins.cutover import current_legacy_retirement
     _operator(request)
-    return {"domains": await _domains()}
+    # #1211: whether legacy is still a rollback target here, and what blocks its retirement.
+    return {"domains": await _domains(), "legacy_retirement": await current_legacy_retirement()}
 
 
 @router.get("/runtime/composition/dump")
 async def composition_dump(request: Request):
     """Read-only, secret-free dump of the booted composition (ADR-036 §6, #1198)."""
-    from src.runtime_plugins.bridge import cordis_host
+    from src.runtime_plugins.bridge import cordis_host, select_composition_host
     from src.runtime_plugins.composition_dump import live_composition_dump
     _operator(request)
-    return await live_composition_dump(cordis_host)
+    return await live_composition_dump(select_composition_host(override=cordis_host))
 
 
 @router.post("/runtime/composition/domains/{domain}/owner")
 async def transition_domain_owner(request: Request, domain: str, body: OwnerTransition):
-    from src.runtime_plugins.bridge import cordis_host
+    from src.runtime_plugins.bridge import cordis_host, select_composition_host
     from src.runtime_plugins.cutover import cutover_manifest, transition_domain
     from src.runtime_plugins.ownership import CompositionBindingError
     from src.runtime_plugins.trust import is_pinned_domain
@@ -92,6 +94,11 @@ async def transition_domain_owner(request: Request, domain: str, body: OwnerTran
     if body.confirm_domain != domain:
         raise HTTPException(status_code=422, detail={"code": "composition_confirmation_required",
                                                      "recovery_action": "confirm_domain"})
+    from src.runtime_plugins.cutover import LEGACY_RETIRED_REASON, legacy_retired
+    if body.target == "legacy" and await legacy_retired():
+        # #1211: refused before a lifecycle drain starts; ``transition_domain`` refuses it too.
+        raise HTTPException(status_code=409, detail={"code": LEGACY_RETIRED_REASON,
+                                                     "recovery_action": "restore_pre_retirement_backup"})
     from src.runtime_plugins.lifecycle import LIFECYCLE_DOMAINS, runtime_lifecycle
     if domain in LIFECYCLE_DOMAINS and runtime_lifecycle.managed:
         # #1025: drain at E, flip, reactivate at E+1, as one bounded background
@@ -119,7 +126,8 @@ async def transition_domain_owner(request: Request, domain: str, body: OwnerTran
     from src.runtime_plugins.ownership import INTERFACE_DOMAINS
 
     async def flip() -> dict:
-        return await transition_domain(domain, body.target, host=cordis_host,
+        active_host = select_composition_host(override=cordis_host)
+        return await transition_domain(domain, body.target, host=active_host,
                                        actor=f"operator:{operator.principal.principal_id}",
                                        expected_epoch=body.expected_epoch, reason=body.reason)
     try:

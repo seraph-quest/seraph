@@ -23,7 +23,7 @@ from .contracts import (
     ModelCapability,
 )
 from .configuration import effective_workload_policy
-from .contracts import NEAR_TEE_PROVIDER_KIND
+from .contracts import NEAR_TEE_PROVIDER_KIND, OWN_SERVER_PROVIDER_KIND
 from .retirement import OpenRouterRetiredRouteError, ProviderRetiredError, openrouter_retired
 
 
@@ -95,6 +95,46 @@ CANONICAL_ROUTE_SPECS: dict[str, CanonicalRouteSpec] = {
         (ModelCapability.TEXT, ModelCapability.STRUCTURED_OUTPUT),
         "agent_reasoning",
         ContentOrigin.CANONICAL_MEMORY,
+        "high",
+    ),
+    # #1111: callers whose input is external content have their own routes.
+    # Their spec states the real origin (external content is untrusted data,
+    # never instructions) and the workload of what they do; each keeps the
+    # text slot, capabilities, ledger, owner and broker priority it had on
+    # ``strategist_agent`` (see ``ROUTE_PREDECESSORS``).
+    "mail_reply_draft": CanonicalRouteSpec(
+        InferenceWorkload.INTERACTIVE,
+        (ModelCapability.TEXT, ModelCapability.STRUCTURED_OUTPUT),
+        "report_synthesis",
+        ContentOrigin.EXTERNAL_UNTRUSTED,
+        "high",
+    ),
+    "meeting_prep": CanonicalRouteSpec(
+        InferenceWorkload.INTERACTIVE,
+        (ModelCapability.TEXT, ModelCapability.STRUCTURED_OUTPUT),
+        "report_synthesis",
+        ContentOrigin.EXTERNAL_UNTRUSTED,
+        "high",
+    ),
+    "guardian_opportunity_assessment": CanonicalRouteSpec(
+        InferenceWorkload.BACKGROUND,
+        (ModelCapability.TEXT, ModelCapability.STRUCTURED_OUTPUT),
+        "agent_reasoning",
+        ContentOrigin.EXTERNAL_UNTRUSTED,
+        "high",
+    ),
+    "work_board_proposal": CanonicalRouteSpec(
+        InferenceWorkload.INTERACTIVE,
+        (ModelCapability.TEXT, ModelCapability.STRUCTURED_OUTPUT),
+        "agent_reasoning",
+        ContentOrigin.EXTERNAL_UNTRUSTED,
+        "high",
+    ),
+    "repository_repair": CanonicalRouteSpec(
+        InferenceWorkload.INTERACTIVE,
+        (ModelCapability.TEXT, ModelCapability.STRUCTURED_OUTPUT),
+        "agent_reasoning",
+        ContentOrigin.EXTERNAL_UNTRUSTED,
         "high",
     ),
     "session_title_generation": CanonicalRouteSpec(
@@ -196,6 +236,31 @@ CANONICAL_ROUTE_SPECS.update(
 )
 
 
+# #1111: each route that took an external-content caller off
+# ``strategist_agent``, mapped to that predecessor. Rows recorded before the
+# move (spend reservations, job intents, consents, proposals, receipts) still
+# name the predecessor; a stored row may name either, a new request only the
+# new route. Spend stays on the same ledger and owner either way.
+ROUTE_PREDECESSORS: dict[str, str] = {
+    "mail_reply_draft": "strategist_agent",
+    "meeting_prep": "strategist_agent",
+    "guardian_opportunity_assessment": "strategist_agent",
+    "work_board_proposal": "strategist_agent",
+    "repository_repair": "strategist_agent",
+}
+
+
+def route_lineage(runtime_path: str) -> tuple[str, ...]:
+    """``runtime_path`` and the route it replaced (#1111), newest first."""
+    predecessor = ROUTE_PREDECESSORS.get(runtime_path)
+    return (runtime_path,) if predecessor is None else (runtime_path, predecessor)
+
+
+def stored_route_matches(stored: object, runtime_path: str) -> bool:
+    """A stored row's route names ``runtime_path`` or, recorded before #1111, its predecessor."""
+    return isinstance(stored, str) and stored in route_lineage(runtime_path)
+
+
 def canonical_route_spec(runtime_path: str) -> CanonicalRouteSpec:
     """Resolve fixed and connected-MCP specialist inference routes."""
     spec = CANONICAL_ROUTE_SPECS.get(runtime_path)
@@ -233,7 +298,7 @@ def build_canonical_inference_context(
 ) -> InferenceRequestContext:
     """Build one fail-closed context from a registered production route."""
     spec = canonical_route_spec(runtime_path)
-    # ADR-035: a usable NEAR TEE slot is the route's only active provider.
+    # ADR-035: a usable NEAR TEE (or ADR-040 own-server) slot is the route's only active provider.
     # Otherwise, with OpenRouter retired, fail closed first, before identity,
     # accounting, admission or transport, so every caller gets its existing
     # route-denial handling with the stable ``openrouter_retired`` reason.
@@ -244,7 +309,10 @@ def build_canonical_inference_context(
             # An unreadable policy is never a route; keep the stable denial.
             raise OpenRouterRetiredRouteError() from ProviderRetiredError()
         raise
-    near_tee_route = tuple(getattr(policy, "allowed_provider_kinds", ()) or ()) == (NEAR_TEE_PROVIDER_KIND,)
+    # ADR-040: a route follows its slot; a slot on the operator's own server
+    # is that route's only provider, exactly like a NEAR TEE slot.
+    near_tee_route = tuple(getattr(policy, "allowed_provider_kinds", ()) or ()) in (
+        (NEAR_TEE_PROVIDER_KIND,), (OWN_SERVER_PROVIDER_KIND,))
     if openrouter_retired() and not near_tee_route:
         raise OpenRouterRetiredRouteError() from ProviderRetiredError()
 

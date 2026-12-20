@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
-import hashlib
 import asyncio
+import errno
+import hashlib
 import json
 import logging
 import os
+import stat
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from sqlalchemy import or_, update
+from sqlalchemy import and_, case, not_, or_, update
 from sqlalchemy.exc import OperationalError
 from sqlmodel import col, select
 
@@ -22,6 +24,7 @@ from src.db.models import ScreenObservation
 from src.model_fabric import NoCompliantModelRouteError
 from src.model_fabric.remote_inference_admission import RemoteInferenceAdmissionError
 from src.observer.image_metadata import image_metadata_label, local_image_metadata
+from src.observer.screen_analysis_settings import effective_delete_after_analysis
 from src.observer.screen_repository import screen_observation_repo
 from src.observer.screenshot_semantic_analysis import (
     ScreenshotSemanticAnalysisError,
@@ -186,11 +189,26 @@ async def scan_screenshot_folder(root: Path, *, limit: int = 100) -> ScreenshotF
             scanned += 1
             await asyncio.sleep(0)
             try:
-                observation = await _image_to_observation(image_path, screenshot_root)
-                if observation is None:
+                decision = await build_image_observation(image_path, screenshot_root)
+                if decision.observation is None:
                     skipped += 1
+                    if (
+                        decision.reason in {"exact_hash_duplicate", "near_visual_duplicate"}
+                        and effective_delete_after_analysis()
+                    ):
+                        deleted, delete_error = await asyncio.to_thread(
+                            _delete_screenshot_file_safely,
+                            image_path,
+                            root=screenshot_root,
+                        )
+                        if not deleted and delete_error:
+                            logger.warning(
+                                "screenshot_folder_scan: failed to delete duplicate %s (%s)",
+                                image_path.name,
+                                delete_error,
+                            )
                     continue
-                await screen_observation_repo.create(**observation)
+                await screen_observation_repo.create(**decision.observation)
                 ingested += 1
             except Exception as exc:
                 rejected.append({"image_path": str(image_path.resolve()), "reason": str(exc)})
@@ -253,7 +271,13 @@ async def analyze_pending_screenshot_folder_observations(
         if not artifacts:
             return False, False, True
 
-        image_path = Path(str(artifacts.get("image_path") or "")).expanduser().resolve()
+        raw_image_path = Path(str(artifacts.get("image_path") or "")).expanduser()
+        image_path = raw_image_path.resolve()
+        artifact_root = (
+            Path(str(artifacts.get("screenshot_folder") or "")).expanduser().resolve()
+            if str(artifacts.get("screenshot_folder") or "").strip()
+            else resolve_screenshot_folder()
+        )
         analysis = None
         failed_reason: str | None = None
         status_override: str | None = None
@@ -299,6 +323,26 @@ async def analyze_pending_screenshot_folder_observations(
             )
             return False, True, False
         if analysis is not None:
+            if effective_delete_after_analysis():
+                async with screenshot_ingest_lock():
+                    deleted, delete_error = await asyncio.to_thread(
+                        _delete_screenshot_file_safely,
+                        raw_image_path,
+                        root=artifact_root,
+                    )
+                details = _record_image_deletion_details(
+                    details,
+                    deleted=deleted,
+                    delete_error=delete_error,
+                )
+                try:
+                    await _persist_analysis_details_with_retry(observation.id, details)
+                except ScreenshotFolderPersistenceError as exc:
+                    logger.warning(
+                        "screenshot_folder_analysis: failed to persist image deletion state for %s: %s",
+                        image_path.name,
+                        exc,
+                    )
             return True, False, False
         if failed_reason is not None:
             return False, True, False
@@ -328,13 +372,17 @@ async def _select_analysis_candidates_with_retry(*, limit: int | None) -> list[S
     for attempt in range(_DB_LOCK_RETRY_ATTEMPTS):
         try:
             async with get_session() as db:
+                status_priority = case(
+                    (_pending_or_reanalysis_status_filter(), 0),
+                    else_=1,
+                )
                 statement = (
                     select(ScreenObservation)
                     .where(screenshot_pipeline_filter())
                     .where(col(ScreenObservation.details_json).contains("capture_artifacts:"))
                     .where(col(ScreenObservation.details_json).contains(SCREENSHOT_FOLDER_PROVIDER))
                     .where(_analysis_candidate_status_filter())
-                    .order_by(col(ScreenObservation.timestamp).asc())
+                    .order_by(status_priority.asc(), col(ScreenObservation.timestamp).asc())
                 )
                 if limit is not None:
                     statement = statement.limit(limit)
@@ -869,20 +917,56 @@ def _analysis_candidate_ready(details: list[str], *, now: datetime | None = None
     return (now or datetime.now(timezone.utc)) - recorded_at >= _FAILED_ANALYSIS_RETRY_AFTER
 
 
+def _pending_or_reanalysis_status_filter():
+    details = col(ScreenObservation.details_json)
+    return or_(
+        details.contains('"status":"pending"'),
+        details.contains('"status": "pending"'),
+        details.contains('\\"status\\":\\"pending\\"'),
+        details.contains('\\"status\\": \\"pending\\"'),
+        details.contains('"status":"needs_reanalysis"'),
+        details.contains('"status": "needs_reanalysis"'),
+        details.contains('\\"status\\":\\"needs_reanalysis\\"'),
+        details.contains('\\"status\\": \\"needs_reanalysis\\"'),
+    )
+
+
+def _retryable_failed_status_filter():
+    details = col(ScreenObservation.details_json)
+    failed_status = or_(
+        details.contains('"status":"failed"'),
+        details.contains('"status": "failed"'),
+        details.contains('\\"status\\":\\"failed\\"'),
+        details.contains('\\"status\\": \\"failed\\"'),
+    )
+    attempts_clauses = [
+        not_(
+            or_(
+                details.contains('"attempts":'),
+                details.contains('\\"attempts\\":'),
+            )
+        )
+    ]
+    for attempt in range(_MAX_ANALYSIS_ATTEMPTS):
+        attempts_clauses.extend(
+            [
+                details.contains(f'"attempts":{attempt},'),
+                details.contains(f'"attempts":{attempt}}}'),
+                details.contains(f'"attempts": {attempt},'),
+                details.contains(f'"attempts": {attempt}}}'),
+                details.contains(f'\\"attempts\\":{attempt},'),
+                details.contains(f'\\"attempts\\":{attempt}}}'),
+                details.contains(f'\\"attempts\\": {attempt},'),
+                details.contains(f'\\"attempts\\": {attempt}}}'),
+            ]
+        )
+    return and_(failed_status, or_(*attempts_clauses))
+
+
 def _analysis_candidate_status_filter():
     return or_(
-        col(ScreenObservation.details_json).contains('"status":"pending"'),
-        col(ScreenObservation.details_json).contains('"status": "pending"'),
-        col(ScreenObservation.details_json).contains('\\"status\\":\\"pending\\"'),
-        col(ScreenObservation.details_json).contains('\\"status\\": \\"pending\\"'),
-        col(ScreenObservation.details_json).contains('"status":"needs_reanalysis"'),
-        col(ScreenObservation.details_json).contains('"status": "needs_reanalysis"'),
-        col(ScreenObservation.details_json).contains('\\"status\\":\\"needs_reanalysis\\"'),
-        col(ScreenObservation.details_json).contains('\\"status\\": \\"needs_reanalysis\\"'),
-        col(ScreenObservation.details_json).contains('"status":"failed"'),
-        col(ScreenObservation.details_json).contains('"status": "failed"'),
-        col(ScreenObservation.details_json).contains('\\"status\\":\\"failed\\"'),
-        col(ScreenObservation.details_json).contains('\\"status\\": \\"failed\\"'),
+        _pending_or_reanalysis_status_filter(),
+        _retryable_failed_status_filter(),
     )
 
 
@@ -947,6 +1031,96 @@ async def _mark_pending_observations_blocked(*, reason: str) -> int:
         await _persist_analysis_details_with_retry(observation.id, next_details)
         blocked += 1
     return blocked
+
+
+def _delete_screenshot_file_safely(image_path: Path, *, root: Path) -> tuple[bool, str | None]:
+    """Unlink one regular image file inside ``root``, refusing symlinks and escapes."""
+    resolved_root = root.expanduser().resolve()
+    try:
+        validate_screenshot_folder_root(resolved_root)
+    except ScreenshotFolderImageError:
+        return False, "invalid_root"
+    candidate_raw = image_path.expanduser()
+    rel: Path | None = None
+    for base in (root.expanduser(), resolved_root):
+        try:
+            rel = candidate_raw.relative_to(base)
+            break
+        except ValueError:
+            continue
+    if rel is None:
+        if candidate_raw.is_symlink() or candidate_raw.parent.is_symlink():
+            return False, "symlink_refused"
+        resolved_parent = candidate_raw.parent.resolve()
+        if not resolved_parent.is_relative_to(resolved_root):
+            return False, "outside_screenshot_folder"
+        rel = (resolved_parent / candidate_raw.name).relative_to(resolved_root)
+    if not rel.parts or any(part in {"", ".", ".."} for part in rel.parts):
+        return False, "outside_screenshot_folder"
+
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    opened_fds: list[int] = []
+    try:
+        cur_fd = os.open(resolved_root, dir_flags)
+        opened_fds.append(cur_fd)
+        for segment in rel.parts[:-1]:
+            cur_fd = os.open(segment, dir_flags, dir_fd=cur_fd)
+            opened_fds.append(cur_fd)
+        filename = rel.parts[-1]
+        info = os.stat(filename, dir_fd=cur_fd, follow_symlinks=False)
+        if stat.S_ISLNK(info.st_mode):
+            return False, "symlink_refused"
+        if not stat.S_ISREG(info.st_mode):
+            return False, "not_regular_file"
+        os.unlink(filename, dir_fd=cur_fd)
+        if len(opened_fds) >= 3 and rel.parts[0] == LOCAL_CAPTURE_UPLOAD_DIRNAME:
+            try:
+                os.rmdir(rel.parts[-2], dir_fd=opened_fds[-2])
+            except OSError:
+                pass
+        return True, None
+    except FileNotFoundError:
+        return True, None
+    except OSError as exc:
+        if getattr(exc, "errno", None) in {errno.ELOOP, errno.ENOTDIR}:
+            return False, "symlink_refused"
+        return False, "unlink_failed"
+    finally:
+        for fd in reversed(opened_fds):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _record_image_deletion_details(
+    details: list[str],
+    *,
+    deleted: bool,
+    delete_error: str | None,
+) -> list[str]:
+    next_details: list[str] = []
+    updated = False
+    for item in details:
+        if not updated and item.startswith("capture_artifacts:"):
+            try:
+                payload = json.loads(item.removeprefix("capture_artifacts:"))
+            except json.JSONDecodeError:
+                payload = None
+            if isinstance(payload, dict) and payload.get("provider") == SCREENSHOT_FOLDER_PROVIDER:
+                payload["image_deleted"] = deleted
+                if deleted:
+                    payload["image_deleted_at"] = datetime.now(timezone.utc).isoformat()
+                    payload.pop("image_delete_error", None)
+                elif delete_error:
+                    payload["image_delete_error"] = delete_error
+                next_details.append(
+                    "capture_artifacts:" + json.dumps(payload, sort_keys=True, separators=(",", ":"))
+                )
+                updated = True
+                continue
+        next_details.append(item)
+    return next_details
 
 
 def _sha256_file(path: Path) -> str:

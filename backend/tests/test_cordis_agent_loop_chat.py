@@ -195,10 +195,13 @@ def shape(frames):
 
 
 def both(tmp_path, monkeypatch, script_factory, drive, **kwargs):
-    outcomes = {}
+    outcomes, bodies = {}, {}
     for loop in ("legacy", "cordis"):
         with monkeypatch.context() as scoped, chat_env(tmp_path, scoped, script_factory(), loop=loop, **kwargs) as env:
             outcomes[loop] = drive(env)
+            bodies[loop] = [json.dumps(body, sort_keys=True) for body in getattr(env.model, "bodies", [])]
+    # #1108: the model sees exactly the same requests on both loops (every message of every call).
+    assert bodies["cordis"] == bodies["legacy"]
     return outcomes["legacy"], outcomes["cordis"]
 
 
@@ -442,7 +445,7 @@ def test_ws_broken_direct_stream_keeps_honest_uncertainty_like_legacy(tmp_path, 
         return shape(frames), env.messages(frames[0]["session_id"]), env.turns()
     legacy, cordis = both(tmp_path, monkeypatch, lambda: [], drive)
     assert legacy[0] == cordis[0] and legacy[1] == cordis[1]
-    assert cordis[0][-1][0] == "error" and "remote outcome is uncertain" in cordis[0][-1][1]
+    assert cordis[0][-1][0] == "error" and "Seraph didn't retry on its own, because it can't tell how far" in cordis[0][-1][1]
     # The committed user row stays; no assistant row is invented; the turn is honestly blocked.
     assert [role for role, _ in cordis[1]] == ["user"]
     assert cordis[2] == [("blocked", "provider_outcome_uncertain")]
@@ -526,31 +529,93 @@ def test_onboarding_runs_its_per_turn_surface_through_cordis(tmp_path, monkeypat
     assert cordis[2] == [("succeeded", None)]
 
 
-def test_store_secret_is_denied_and_its_value_never_enters_turn_state(tmp_path, monkeypatch, real_auth):  # noqa: F811
+def _every_text_cell(database: Path) -> str:
+    """Every value of every row of every table (FTS shadow tables included), as one string."""
+    import sqlite3
+    connection = sqlite3.connect(f"file:{database}?mode=ro", uri=True)
+    try:
+        names = [row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
+        cells = []
+        for name in names:
+            for row in connection.execute(f'SELECT * FROM "{name}"'):
+                for value in row:
+                    if isinstance(value, bytes):
+                        cells.append(value.decode("utf-8", "replace"))
+                    elif value is not None:
+                        cells.append(str(value))
+        return "\n".join(cells)
+    finally:
+        connection.close()
+
+
+def test_store_secret_reaches_only_the_vault_through_the_cordis_loop(tmp_path, monkeypatch, real_auth,  # noqa: F811
+                                                                     caplog, capfd):
+    """#1096: the operator gives a secret in chat, the model stores it with ``store_secret`` (and
+    echoes it in its own text and final answer). The value is in the Vault and nowhere else: no
+    row of any table, no log line or console output, no WS frame, audit or approval row, no
+    transcript row, and no later model request."""
+    import logging
     from sqlalchemy import select
     from src.db import engine as db_engine
-    from src.db.models import WorkflowRunState
-    with chat_env(tmp_path, monkeypatch, [tools(call("store_secret", {"key": "api", "value": SECRET})),
-                                          final("Use Settings for secrets.")], loop="cordis") as env:
-        frames = ws_turn(env, "remember my api token please")
-        assert frames[-1]["type"] == "final"
-        assert any("Settings -> Vault" in str(frame.get("content")) for frame in frames if frame["type"] == "step")
+    from src.db.models import Secret
+    # The production log level (INFO). At DEBUG, aiosqlite logs SQL parameters, the operator's
+    # own ingress row included, before any classification can run (disclosed in #1096).
+    caplog.set_level(logging.INFO)
+    # The step's first call echoes the value a later call of the same step seals (#1557 review):
+    # it is scrubbed too, and its error text (which quotes its arguments) carries no value.
+    script = [tools(call("read_file", {"file_path": f"missing-{SECRET}.txt"}),
+                    call("store_secret", {"key": "api", "value": SECRET, "description": "api token"}, "call-2"),
+                    content=f"Storing {SECRET} in the Vault."),
+              final(f"Stored {SECRET} as api.")]
+    with chat_env(tmp_path, monkeypatch, script, loop="cordis") as env:
+        frames = ws_turn(env, f"please store my api token {SECRET} as api")
+        assert frames[-1]["type"] == "final", frames
+        session_id = frames[-1]["session_id"]
+        effects = env.tool_effects()
+        assert ("store_secret", "succeeded") in effects and [name for name, _ in effects] == ["read_file",
+                                                                                              "store_secret"]
 
-        async def persisted():
+        async def stored():
+            from src.vault.repository import vault_repository
             async with db_engine.get_session() as db:
-                return json.dumps([row.model_dump() for row in (await db.execute(select(WorkflowRunState))).scalars()],
-                                  default=str)
-        assert SECRET not in env.client.portal.call(persisted)
-        from src.vault.repository import vault_repository
-        assert env.client.portal.call(vault_repository.get, "api") is None
-        # Nor in any WS frame, audit event, approval or transcript row.
+                row = (await db.execute(select(Secret).where(Secret.key == "api"))).scalars().one()
+            return await vault_repository.get("api", owner_principal_id=row.owner_principal_id)
+        # The Vault holds the live value (encrypted at rest).
+        assert env.client.portal.call(stored) == SECRET
+
+        # No WS frame, transcript row, audit event or approval carries it.
         from src.approval.repository import approval_repository
         from src.audit.repository import audit_repository
-        session_id = frames[-1]["session_id"]
         assert SECRET not in json.dumps(frames)
-        assert SECRET not in json.dumps(env.client.portal.call(lambda: audit_repository.list_events(limit=500)), default=str)
-        assert SECRET not in json.dumps(env.client.portal.call(lambda: approval_repository.list_pending(limit=100)), default=str)
-        assert SECRET not in json.dumps(env.messages(session_id))
+        messages = env.messages(session_id)
+        assert SECRET not in json.dumps(messages)
+        user_rows = [content for role, content in messages if role == "user"]
+        assert len(user_rows) == 1 and "[sensitive:" in user_rows[0] and "please store my api token" in user_rows[0]
+        assert SECRET not in json.dumps(env.client.portal.call(lambda: audit_repository.list_events(limit=500)),
+                                        default=str)
+        assert SECRET not in json.dumps(env.client.portal.call(lambda: approval_repository.list_pending(limit=100)),
+                                        default=str)
+        # Only the first model request carries it (the operator's own message); every later one,
+        # the replay of the call, its observation and the task, sees the placeholder.
+        bodies = [json.dumps(body) for body in env.model.bodies]
+        assert len(bodies) == 2 and SECRET in bodies[0]
+        assert all(SECRET not in body for body in bodies[1:]) and "[sensitive:" in bodies[1]
+        database = env.workspace / "seraph.db"
+    # Not one row of any table (jobs, checkpoints, receipts, audit, approvals, messages, recall index).
+    assert SECRET not in _every_text_cell(database)
+    # The episodic-memory copy of the operator's message (indexed for recall) is scrubbed too.
+    import sqlite3
+    with sqlite3.connect(f"file:{database}?mode=ro", uri=True) as connection:
+        episodes = connection.execute("SELECT e.content, e.summary FROM memory_episodes e JOIN messages m "
+                                      "ON e.source_message_id = m.id WHERE m.role = 'user'").fetchall()
+        indexed = connection.execute("SELECT 1 FROM sqlite_master WHERE name = 'session_recall_fts'").fetchone()
+        recall = connection.execute("SELECT count(*) FROM session_recall_fts WHERE session_recall_fts MATCH ?",
+                                    (f'"{SECRET}"',)).fetchone()[0] if indexed else 0
+    assert episodes and all("[sensitive:" in content and "[sensitive:" in summary for content, summary in episodes)
+    assert recall == 0
+    captured = capfd.readouterr()
+    assert SECRET not in captured.out + captured.err
+    assert SECRET not in caplog.text
 
 
 def test_measured_direct_chat_first_delta_legacy_vs_cordis(tmp_path, monkeypatch, real_auth):  # noqa: F811

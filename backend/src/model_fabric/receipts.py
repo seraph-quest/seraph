@@ -12,7 +12,13 @@ from urllib.parse import urlsplit, urlunsplit
 
 _SAFE_CODE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
 _ROUTE_OUTCOMES = frozenset({"succeeded", "failed", "denied", "timed_out"})
-_COST_KINDS = frozenset({"estimated", "unknown", "local_resource"})
+_COST_KINDS = frozenset({"estimated", "unknown", "local_resource", "no_charge"})
+# ADR-040: the operator's own server never charges. Its receipts and ledger
+# rows record zero with this one pricing basis; never "free local compute"
+# or an estimate. The single definition every own-server writer uses.
+OWN_SERVER_COST_SOURCE = "own_server_no_charge"
+OWN_SERVER_PRICING_BASIS = "operator's own server, no charge"
+_NO_CHARGE_PRICING_BASES = {OWN_SERVER_COST_SOURCE: OWN_SERVER_PRICING_BASIS}
 
 
 def utc_now() -> datetime:
@@ -66,7 +72,15 @@ class CostEstimate:
     def __post_init__(self) -> None:
         if self.kind not in _COST_KINDS:
             raise ValueError("unsupported cost estimate kind")
-        if self.kind == "estimated":
+        if self.kind == "no_charge":
+            # ADR-040: a call the operator's own server served. Not an
+            # estimate and never "free local compute": exactly zero, with the
+            # one pricing basis its source names.
+            if (self.amount != 0 or self.currency != "USD" or self.source not in _NO_CHARGE_PRICING_BASES
+                    or self.source_updated_at is None):
+                raise ValueError("no_charge cost requires zero USD and a no-charge source")
+            _aware(self.source_updated_at, field_name="cost source timestamp")
+        elif self.kind == "estimated":
             if self.amount is None or self.amount < 0:
                 raise ValueError("estimated cost requires a non-negative amount")
             if not self.currency or not self.source or self.source_updated_at is None:
@@ -77,14 +91,28 @@ class CostEstimate:
         elif any(value is not None for value in (self.amount, self.currency, self.source, self.source_updated_at)):
             raise ValueError("unknown and local_resource costs cannot claim a monetary amount")
 
+    @property
+    def pricing_basis(self) -> str | None:
+        """The plain pricing basis of a ``no_charge`` cost, else None."""
+        return _NO_CHARGE_PRICING_BASES.get(self.source or "") if self.kind == "no_charge" else None
+
     def as_safe_dict(self) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "kind": self.kind,
             "amount": self.amount,
             "currency": self.currency,
             "source": self.source,
             "source_updated_at": self.source_updated_at.isoformat() if self.source_updated_at else None,
         }
+        if self.kind == "no_charge":
+            payload["pricing_basis"] = self.pricing_basis
+        return payload
+
+
+def own_server_zero_cost() -> CostEstimate:
+    """The ``no_charge`` cost of a call the operator's own server served (ADR-040)."""
+    return CostEstimate(kind="no_charge", amount=0.0, currency="USD", source=OWN_SERVER_COST_SOURCE,
+        source_updated_at=datetime.fromtimestamp(0, tz=timezone.utc))
 
 
 @dataclass(frozen=True)
@@ -202,6 +230,10 @@ class RouteReceipt:
     degradation_codes: tuple[str, ...] = ()
     cost: CostEstimate = field(default_factory=CostEstimate)
     usage: TokenUsage = field(default_factory=TokenUsage)
+    # #1111: the origins of the content the request carried (its context
+    # provenance), in order. Empty on receipts recorded before #1111, which
+    # keep their original hash.
+    content_origins: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         for field_name in (
@@ -228,6 +260,11 @@ class RouteReceipt:
                 safe_code(value, field_name=field_name)
         for code in self.degradation_codes:
             safe_code(code, field_name="degradation_code")
+        object.__setattr__(self, "content_origins", tuple(self.content_origins))
+        if len(self.content_origins) > 8 or len(set(self.content_origins)) != len(self.content_origins):
+            raise ValueError("content origins must be unique and bounded")
+        for origin in self.content_origins:
+            safe_code(origin, field_name="content_origin")
         if self.outcome == "succeeded" and not self.actual_profile_id:
             raise ValueError("successful route receipt requires an actual profile")
         if self.actual_model is not None and len(self.actual_model) > 256:
@@ -237,7 +274,7 @@ class RouteReceipt:
             raise ValueError("route attempt indexes must be unique")
 
     def as_safe_dict(self) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "receipt_id": self.receipt_id,
             "request_id": self.request_id,
             "route_decision_id": self.route_decision_id,
@@ -260,6 +297,10 @@ class RouteReceipt:
             "latency_ms": self.latency_ms,
             "attempts": [attempt.as_safe_dict() for attempt in self.attempts],
         }
+        if self.content_origins:
+            # Only when recorded, so a pre-#1111 receipt's hash is unchanged.
+            payload["content_origins"] = list(self.content_origins)
+        return payload
 
     @property
     def receipt_hash(self) -> str:

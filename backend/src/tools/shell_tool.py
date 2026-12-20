@@ -1,12 +1,24 @@
 """Legacy shell execution alias backed by the sandboxed code runner."""
 
+from collections.abc import Mapping
 import logging
+import math
 from typing import Callable
 
 import httpx
 
 from config.settings import settings
 from src.audit.runtime import log_integration_event_sync, log_integration_timeout_event_sync
+from src.tools.execute_code_rpc import (
+    DEFAULT_TIMEOUT_SECONDS,
+    MAX_TIMEOUT_SECONDS,
+    MIN_TIMEOUT_SECONDS,
+    ExecuteCodeRpcBroker,
+    ExecuteCodeRpcConfig,
+    ExecuteCodeStatus,
+    RpcToolSpec,
+    format_rpc_execution_output,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -46,20 +58,35 @@ def _require_sandbox_unless_admitted() -> None:
     require_sandbox()
 
 
-def run_sandboxed_code(code: str, language: str = "python") -> str:
+def run_sandboxed_code(
+    code: str,
+    language: str = "python",
+    *,
+    enable_tool_rpc: bool = False,
+    timeout_seconds: int | float | None = None,
+    extra_tools: Mapping[str, RpcToolSpec] | None = None,
+    require_operator_grants: bool = True,
+) -> str:
     """Execute code in a secure sandboxed environment and return the output.
 
     Use this tool to run Python code, perform calculations, process data,
-    or test code snippets. The code runs in an isolated container with
-    no network access and limited resources.
+    or test code snippets. When ``enable_tool_rpc=True`` is explicitly set,
+    execution runs via ``ExecuteCodeRpcBroker`` inside OS isolation over a
+    private Unix-domain socket with Seraph's policy and approval gates.
 
     Args:
         code: The code to execute. For Python, write it directly.
               For bash commands, wrap them in subprocess.run().
         language: The programming language. Currently only 'python' is supported.
+        enable_tool_rpc: Run with the Unix-socket ``seraph_tools`` RPC bridge.
+        timeout_seconds: Wall-clock timeout in seconds (max 120s) for RPC runs.
+        extra_tools: Optional caller-injected RPC tool descriptors.
+        require_operator_grants: Require active operator capability authority
+            for RPC tool calls (defaults to True).
 
     Returns:
-        The stdout output of the code, or error messages if execution failed.
+        The stdout output of the code, structured approval summary, or error
+        messages if execution failed.
     """
     if language != "python":
         return f"Error: Only 'python' is currently supported, got '{language}'."
@@ -75,6 +102,57 @@ def run_sandboxed_code(code: str, language: str = "python") -> str:
         _require_sandbox_unless_admitted()
     except SandboxCapabilityUnavailable as exc:
         return f"Error: {exc}"
+
+    if not isinstance(enable_tool_rpc, bool):
+        return f"Error: enable_tool_rpc must be a boolean, got {enable_tool_rpc!r}."
+
+    if enable_tool_rpc or extra_tools is not None:
+        if isinstance(timeout_seconds, bool):
+            return f"Error: timeout_seconds must be a finite number > 0 and <= {int(MAX_TIMEOUT_SECONDS)}, got {timeout_seconds!r}."
+        try:
+            effective_timeout = (
+                float(DEFAULT_TIMEOUT_SECONDS)
+                if timeout_seconds is None
+                else float(timeout_seconds)
+            )
+        except (TypeError, ValueError):
+            return f"Error: timeout_seconds must be a finite number > 0 and <= {int(MAX_TIMEOUT_SECONDS)}, got {timeout_seconds!r}."
+        if not math.isfinite(effective_timeout) or effective_timeout < MIN_TIMEOUT_SECONDS or effective_timeout > MAX_TIMEOUT_SECONDS:
+            return (
+                f"Error: timeout_seconds must be >= {MIN_TIMEOUT_SECONDS} and <= {int(MAX_TIMEOUT_SECONDS)}, "
+                f"got {timeout_seconds}."
+            )
+        config = ExecuteCodeRpcConfig(
+            timeout_seconds=effective_timeout,
+            require_operator_grants=require_operator_grants,
+        )
+        broker = ExecuteCodeRpcBroker(config=config, extra_tools=extra_tools)
+        rpc_result = broker.execute(code)
+        if rpc_result.status is ExecuteCodeStatus.TIMED_OUT:
+            log_integration_timeout_event_sync(
+                integration_type="sandbox",
+                name="execute_code_rpc",
+                details={
+                    "timeout_seconds": effective_timeout,
+                    "rpc_calls_total": rpc_result.rpc_calls_total,
+                },
+            )
+        else:
+            log_integration_event_sync(
+                integration_type="sandbox",
+                name="execute_code_rpc",
+                outcome=rpc_result.status.value,
+                details={
+                    "returncode": rpc_result.exit_code,
+                    "stdout_length": len(rpc_result.stdout),
+                    "stdout_truncated": rpc_result.stdout_truncated,
+                    "rpc_calls_total": rpc_result.rpc_calls_total,
+                    "rpc_calls_allowed": rpc_result.rpc_calls_allowed,
+                    "rpc_calls_denied": rpc_result.rpc_calls_denied,
+                    "pending_approval_count": len(rpc_result.pending_approvals),
+                },
+            )
+        return format_rpc_execution_output(rpc_result)
 
     sandbox_url = settings.sandbox_url
     try:

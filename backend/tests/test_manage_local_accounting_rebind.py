@@ -23,8 +23,6 @@ from tests.test_inference_accounting_rebind import prepare_source
 from src.workspace.production import ProductionWorkspace, prepare_lifecycle_directory, read_lifecycle_receipt
 
 # ADR-035: the ledger fixture pins historical OpenRouter mechanics that still
-# settle retained liabilities; transport stays intercepted.
-pytestmark = pytest.mark.openrouter_legacy
 
 ROOT = Path(__file__).resolve().parents[2]
 REBIND_HINT = "local accounting-rebind --from-root /absolute/prior/root --confirm"

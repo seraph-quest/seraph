@@ -89,6 +89,97 @@ def _provider_row_problem(row):
     return None
 
 
+def _allow_list_text(names):
+    """The allow list as text inside the panel's bound (#1368): the joined names, or
+    whole names from the front plus how many are left off when the list does not fit."""
+    ordered=sorted(names)
+    joined=', '.join(ordered)
+    if len(joined)<=TEXT_MAX:
+        return joined
+    head=ordered[0]
+    if len(head)>TEXT_MAX-40:
+        return head[:TEXT_MAX-3]+'...'
+    shown=[head]
+    used=len(head)
+    for name in ordered[1:]:
+        if used+2+len(name)>TEXT_MAX-40:
+            break
+        shown.append(name)
+        used+=2+len(name)
+    return ', '.join(shown)+f'... {len(ordered)-len(shown)} more not shown'
+
+
+def _mcp_row_problem(row):
+    """Name the first panel check an MCP row fails, or None if it passes (#1368).
+
+    The row is built here, but its text comes from the operator-editable config
+    entry, so it is checked against the panel's bounds before it is returned.
+    """
+    if not isinstance(row,dict):
+        return 'row_not_object'
+    if row.get('kind')!='mcp_server':
+        return 'identity:kind'
+    if not isinstance(row.get('grant_id'),str) or not row['grant_id'].startswith('mcp_server:'):
+        return 'identity:grant_id'
+    for key in REQUIRED_TEXT:
+        if not _text(row.get(key)):
+            return f'text:{key}'
+    revision=row.get('revision')
+    if isinstance(revision,bool) or not isinstance(revision,int) or revision<0 or revision>2**53-1:
+        return 'revision'
+    controls=row.get('controls')
+    if not isinstance(controls,list) or len(controls)>CONTROLS_MAX or not all(isinstance(c,str) and c in KNOWN_CONTROLS for c in controls):
+        return 'controls'
+    limits=row.get('limits')
+    if not isinstance(limits,dict):
+        return 'limits:not_object'
+    if len(limits)>LIMIT_KEYS_MAX:
+        return 'limits:too_many_keys'
+    for name,value in limits.items():
+        if not _text(name):
+            return 'limits:name'
+        if not _scalar_limit(value):
+            return 'limits:value'
+    jobs=row.get('affected_jobs')
+    if not isinstance(jobs,list):
+        return 'affected_jobs:not_list'
+    if not all(isinstance(job,dict) and all(_text(job.get(k)) for k in ('job_id','state','kind')) for job in jobs[:LIMIT]):
+        return 'affected_jobs:item'
+    return None
+
+
+def _mcp_allow_list_rows(manager):
+    """One row per card-managed MCP server: its allow list and its persisted revision (#1553).
+
+    A server the card does not manage has no allow list to show. The row carries no
+    revoke control: its allow list is edited on the Accounts card, not here. A
+    malformed stored revision reaches the row as ``None`` and the row check leaves
+    it off (#1368).
+    """
+    rows=[]
+    for name in manager.get_server_names():
+        allowed=manager.allowed_tool_names(name)
+        if allowed is None:
+            continue
+        config=manager.server_config(name) or {}
+        names=sorted(allowed)
+        drifts=list(manager.detect_tool_schema_drift(name)) if hasattr(manager,'detect_tool_schema_drift') else []
+        drifted_names=sorted(drift.tool_name for drift in drifts)
+        row=_entry('mcp_server',name,boundary='external_mutation',purpose='connector_card_allow_list',
+            source='mcp_server',destination='external_service',
+            state='blocked_schema_drift' if drifts else 'active',
+            revision=manager.allow_list_revision(name),controls=[],
+            limits={'allowed_tools':_allow_list_text(names),'allowed_tool_count':len(names),
+                    'drifted_tools':_allow_list_text(drifted_names),'drifted_tool_count':len(drifted_names),
+                    'requires_reallow':bool(drifts),
+                    'server_enabled':bool(config.get('enabled',True)),'server_connected':bool(manager.is_connected(name))})
+        row['drifted_tools']=[drift.to_dict() for drift in drifts]
+        if drifts:
+            row['blocked_reason']='mcp_tool_schema_drifted'
+        rows.append(row)
+    return rows
+
+
 def _iso(value):
     if value is None:
         return None
@@ -288,6 +379,38 @@ async def inventory(request):
                 state=str(entry.get('lifecycle') or entry.get('pairing_state') or 'unverified') if own else 're_pair_required',
                 revision=int(payload.get('revision') or 0),controls=['revoke'] if own else ['host_local_reset'],
                 limits={'extension_id':adapter.extension_id,'reference':adapter.reference}))
+    # #1553 (carry-over from the #1549 review): the MCP-backed connector card keeps
+    # its allow list in the MCP server entry, not in grant rows (design §5 deviation
+    # the lead accepted). Each card-managed server is shown with its allow list and
+    # its persisted revision. Like the provider rows, each MCP row is checked on its
+    # own (#1368): a row that breaks the panel's bounds is left out, named in a
+    # warning, and `mcp_server` is listed as unavailable, while the other rows are
+    # still returned.
+    try:
+        from src.tools.mcp_manager import mcp_manager
+        mcp_rows=_mcp_allow_list_rows(mcp_manager)
+    except Exception as exc:
+        logger.warning('effective grants: MCP allow-list owner failed (%s); MCP rows omitted', type(exc).__name__)
+        mcp_rows=None
+    if not isinstance(mcp_rows,list):
+        if mcp_rows is not None:
+            logger.warning('effective grants: MCP allow-list projection is %s, not a list; MCP rows omitted', type(mcp_rows).__name__)
+        unavailable.append('mcp_server')
+    else:
+        skipped=False
+        for row in mcp_rows[:LIMIT]:
+            problem=_mcp_row_problem(row)
+            if problem is not None:
+                name=row.get('record_id') if isinstance(row,dict) else None
+                logger.warning('effective grants: MCP row %s omitted: failed check %s',
+                    name[:128] if isinstance(name,str) else '<unnamed>', problem)
+                skipped=True
+                continue
+            rows.append(row)
+        if len(mcp_rows)>LIMIT:
+            truncated.append('mcp_server')
+        if skipped:
+            unavailable.append('mcp_server')
     # #909 supplies its projection via the canonical provider owner. No import
     # fallback can authorize inference; unavailable owner is visibly degraded.
     # Each provider row is checked on its own (#1368): a row that breaks the

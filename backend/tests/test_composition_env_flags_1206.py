@@ -1,9 +1,10 @@
 """#1206 (A3.3-3, ADR-036 §6): every composition environment flag is a catalogued
 patch row or a classified security switch, env-only installs keep their
 behaviour, and the env base layer has an audited removal path:
-``SCHEDULER_ENABLED`` is retired (#1337) and the other four are deprecated
-(#1338-#1341). Real files, the real settings model and the real readers;
-no network."""
+``SCHEDULER_ENABLED`` was retired first (#1337) and the other four followed
+(#1338-#1341), so every row is retired. The deprecated stage stays in the
+mechanism and is tested on a row moved back to it. Real files, the real
+settings model and the real readers; no network."""
 from __future__ import annotations
 
 import dataclasses
@@ -19,19 +20,33 @@ from src.runtime_plugins import inventory, profiles
 from src.runtime_plugins.bridge import CordisHost
 from src.runtime_plugins.composition_dump import live_composition_dump, offline_composition_dump
 from src.runtime_plugins.profiles import (DELEGATION_ROW, END_OF_DAY_REPORT_ROW, ENV_DEPRECATED_EVENT,
-                                          ENV_IGNORED_EVENT, OPERATOR_PATCH_FILE, PATCH_ROWS, SCHEDULER_ROW,
+                                          ENV_IGNORED_EVENT, OPERATOR_PATCH_FILE, PATCH_ROWS, PATCH_SCHEMA,
+                                          SCHEDULER_ROW,
                                           SCREENSHOT_FOLDER_INGEST_ROW, SCREENSHOT_OBSERVATION_DIGEST_ROW,
                                           SECURITY_SETTINGS, CompositionProfileInvalid, compose_profile,
                                           env_base_layer, env_base_notices, explicit_env_values)
 
 REMOVAL_ISSUES = {SCHEDULER_ROW: "#1337", DELEGATION_ROW: "#1338", SCREENSHOT_FOLDER_INGEST_ROW: "#1339",
                   SCREENSHOT_OBSERVATION_DIGEST_ROW: "#1340", END_OF_DAY_REPORT_ROW: "#1341"}
-DEPRECATED_ROWS = [row_id for row_id in REMOVAL_ISSUES if row_id != SCHEDULER_ROW]
+# Retired by #1338-#1341, after SCHEDULER_ENABLED (#1337).
+RETIRED_ROWS = [row_id for row_id in REMOVAL_ISSUES if row_id != SCHEDULER_ROW]
+READERS = {SCHEDULER_ROW: profiles.scheduler_enabled, DELEGATION_ROW: profiles.delegation_enabled,
+           SCREENSHOT_FOLDER_INGEST_ROW: profiles.screenshot_folder_ingest_enabled,
+           SCREENSHOT_OBSERVATION_DIGEST_ROW: profiles.screenshot_observation_digest_enabled,
+           END_OF_DAY_REPORT_ROW: profiles.end_of_day_report_enabled}
 
 
 @pytest.fixture(autouse=True)
-def _reviewed_catalogue(catalogue_scheduler_default):
-    """These tests check the reviewed rows, not the test process's scheduler default (#1337)."""
+def _reviewed_catalogue(catalogue_scheduler_default, assigns_retired_env_settings):
+    """These tests check the reviewed rows, not the test process's scheduler default (#1337).
+
+    Some assign a retired setting on purpose, to prove it is never read.
+    """
+
+
+def _deprecated(monkeypatch, row_id):
+    """Move one row back to the deprecated stage: no catalogue row is deprecated any more."""
+    monkeypatch.setitem(PATCH_ROWS, row_id, dataclasses.replace(PATCH_ROWS[row_id], env_stage="deprecated"))
 
 
 def _compose(*, patch_rows=None, env_values=None, environment="development"):
@@ -72,14 +87,16 @@ def test_every_flag_the_scan_finds_is_classified_and_no_entry_is_stale():
 
 def test_every_composition_flag_is_a_row_or_a_security_switch():
     kinds = {flag.env_name: flag.kind for flag in inventory.ENV_FLAGS}
-    assert {name for name, kind in kinds.items() if kind == "row"} == {
-        "USE_DELEGATION", "SCREENSHOT_FOLDER_INGEST_ENABLED",
-        "SCREENSHOT_OBSERVATION_DIGEST_ENABLED", "END_OF_DAY_REPORT_ENABLED"}
+    # #1338-#1341: every row's env flag is retired; no flag is still a live base layer.
+    assert {name for name, kind in kinds.items() if kind == "row"} == set()
     # Only diagnostics are outside the row, removed and security classes.
     assert {name for name, kind in kinds.items() if kind == "not_composition"} == {
         "DEBUG", "DATABASE_ECHO", "TRACE_WAS_ENABLED"}
-    # #1337: SCHEDULER_ENABLED is retired but still listed, so a stale value is handled.
-    assert {name for name, kind in kinds.items() if kind == "removed"} == {"SCHEDULER_ENABLED"}
+    # Retired but still listed, so a stale value is handled (#1337, #1338-#1341).
+    assert {name for name, kind in kinds.items() if kind == "removed"} == {
+        "SCHEDULER_ENABLED", "USE_DELEGATION", "SCREENSHOT_FOLDER_INGEST_ENABLED",
+        "SCREENSHOT_OBSERVATION_DIGEST_ENABLED", "END_OF_DAY_REPORT_ENABLED"}
+    assert {flag.row_id for flag in inventory.ENV_FLAGS if flag.kind == "removed"} == set(PATCH_ROWS)
     # The operator's launcher flags stay environment settings.
     assert kinds["DAEMON_ENABLED"] == kinds["PROXY_ENABLED"] == "security_switch"
     assert {name.lower() for name, kind in kinds.items() if kind == "security_switch"} <= SECURITY_SETTINGS
@@ -169,7 +186,7 @@ def test_a_planted_unclassified_flag_fails_the_guard(tmp_path):
      "USE_DELEGATION: row_env_mismatch"),
     ((inventory.EnvFlag("SCHEDULER_ENABLED", "scheduler_enabled", "row", SCHEDULER_ROW, (), "x"),),
      "SCHEDULER_ENABLED: removed_stage_mismatch"),
-    ((inventory.EnvFlag("USE_DELEGATION", "use_delegation", "removed", DELEGATION_ROW, (), "x"),),
+    ((inventory.EnvFlag("USE_DELEGATION", "use_delegation", "row", DELEGATION_ROW, (), "x"),),
      "USE_DELEGATION: removed_stage_mismatch"),
     ((inventory.EnvFlag("DEBUG", "debug", "not_composition", None, ("src.nowhere:gate",), "x"),),
      "DEBUG: gate src.nowhere:gate is not an inventory row"),
@@ -177,6 +194,13 @@ def test_a_planted_unclassified_flag_fails_the_guard(tmp_path):
 ])
 def test_env_flag_problems_catch_contradictions(flags, problem):
     assert problem in inventory.env_flag_problems(flags)
+
+
+def test_a_removed_flag_whose_row_is_not_retired_is_a_contradiction(monkeypatch):
+    removed = tuple(flag for flag in inventory.ENV_FLAGS if flag.kind == "removed")
+    assert not inventory.env_flag_problems(removed)
+    _deprecated(monkeypatch, DELEGATION_ROW)
+    assert "USE_DELEGATION: removed_stage_mismatch" in inventory.env_flag_problems(removed)
 
 
 # --- Rows: typed schemas ---------------------------------------------------------------------
@@ -195,9 +219,9 @@ def test_each_row_has_a_typed_schema_a_true_default_and_a_removal_issue():
     # The end-of-day report is disable-only too: a patch never undoes END_OF_DAY_REPORT_ENABLED=false.
     assert PATCH_ROWS[END_OF_DAY_REPORT_ROW].values == (False,)
     assert PATCH_ROWS[DELEGATION_ROW].values == (False, True)
-    # SCHEDULER_ENABLED is retired (#1337); the other four are deprecated (#1338-#1341).
+    # SCHEDULER_ENABLED was retired first (#1337); the other four followed (#1338-#1341).
     assert {row_id: row.env_stage for row_id, row in PATCH_ROWS.items()} == {
-        SCHEDULER_ROW: "retired", **{row_id: "deprecated" for row_id in DEPRECATED_ROWS}}
+        row_id: "retired" for row_id in REMOVAL_ISSUES}
 
 
 def test_a_patch_can_disable_but_never_enable_a_consent_gated_row():
@@ -228,10 +252,17 @@ def test_explicit_env_values_reads_only_what_the_environment_sets(monkeypatch):
     monkeypatch.setenv("SCREENSHOT_FOLDER_INGEST_ENABLED", "false")
     loaded = Settings()
     assert explicit_env_values(loaded) == {"use_delegation": True, "screenshot_folder_ingest_enabled": False}
-    composed = _compose(env_values=explicit_env_values(loaded))
+    # Both are retired and set away from their defaults: boot refuses rather than drop them silently.
+    refused = _refused("env_flag_retired", env_values=explicit_env_values(loaded))
+    assert refused.row_id == DELEGATION_ROW
+    # The same intent as patch rows: the patches apply, and the stale env values are ignored.
+    composed = _compose(env_values=explicit_env_values(loaded), patch_rows=[
+        {"id": DELEGATION_ROW, "value": True}, {"id": SCREENSHOT_FOLDER_INGEST_ROW, "value": False}])
     assert {item.row_id: item.source for item in composed.env_base} == {
-        SCHEDULER_ROW: "default", DELEGATION_ROW: "env", SCREENSHOT_FOLDER_INGEST_ROW: "env",
+        SCHEDULER_ROW: "default", DELEGATION_ROW: "patch", SCREENSHOT_FOLDER_INGEST_ROW: "patch",
         SCREENSHOT_OBSERVATION_DIGEST_ROW: "default", END_OF_DAY_REPORT_ROW: "default"}
+    assert composed.value(DELEGATION_ROW) == (True, True)
+    assert composed.value(SCREENSHOT_FOLDER_INGEST_ROW) == (True, False)
 
 
 def test_the_env_file_sets_a_row_explicitly(tmp_path, monkeypatch):
@@ -245,30 +276,32 @@ def test_the_env_file_sets_a_row_explicitly(tmp_path, monkeypatch):
     assert explicit_env_values(loaded) == {"scheduler_enabled": False, "end_of_day_report_enabled": True}
 
 
-@pytest.mark.parametrize("row_id", DEPRECATED_ROWS)
-def test_without_a_patch_every_reader_returns_the_environment_value(row_id, monkeypatch):
-    helper = {DELEGATION_ROW: profiles.delegation_enabled,
-              SCREENSHOT_FOLDER_INGEST_ROW: profiles.screenshot_folder_ingest_enabled,
-              SCREENSHOT_OBSERVATION_DIGEST_ROW: profiles.screenshot_observation_digest_enabled,
-              END_OF_DAY_REPORT_ROW: profiles.end_of_day_report_enabled}[row_id]
+@pytest.mark.parametrize("row_id", RETIRED_ROWS)
+def test_no_reader_reads_the_retired_environment_value(row_id, monkeypatch):
+    helper = READERS[row_id]
     spec = PATCH_ROWS[row_id]
-    for value in (False, True):
-        monkeypatch.setattr(profiles, "_booted", _compose(env_values={spec.env_setting: value}))
-        assert helper(value) is value
-        # The live settings attribute is the base when the caller passes none.
-        from config.settings import settings
-        monkeypatch.setattr(settings, spec.env_setting, value)
-        assert helper() is value
-    # The last patch layer wins over the environment base layer.
-    monkeypatch.setattr(profiles, "_booted", _compose(patch_rows=[{"id": row_id, "value": False}]))
-    assert helper(True) is False
+    stale = not spec.default
+    from config.settings import settings
+    # Booted with the flag set to its default (ignored): the caller's value and the live setting are unread.
+    monkeypatch.setattr(profiles, "_booted", _compose(env_values={spec.env_setting: spec.default}))
+    assert helper(stale) is spec.default
+    monkeypatch.setattr(settings, spec.env_setting, stale)
+    assert helper() is spec.default
+    # Not booted (tests, offline tools): still the row default, never the env value.
+    monkeypatch.setattr(profiles, "_booted", None)
+    assert helper() is spec.default and helper(stale) is spec.default
+    # The same intent as a patch row: the last patch layer decides.
+    monkeypatch.setattr(profiles, "_booted", _compose(patch_rows=[{"id": row_id, "value": stale}]))
+    assert helper() is stale and helper(spec.default) is stale
 
 
 # --- The removal path ------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("row_id", DEPRECATED_ROWS)
-def test_a_deprecated_flag_is_still_honoured_and_noticed(row_id, monkeypatch):
+@pytest.mark.parametrize("row_id", RETIRED_ROWS)
+def test_the_deprecated_stage_is_still_honoured_and_noticed(row_id, monkeypatch):
+    # No catalogue row is deprecated any more; the stage stays in the mechanism for the next flag.
+    _deprecated(monkeypatch, row_id)
     spec = PATCH_ROWS[row_id]
     stale = not spec.default
     composed = _compose(env_values={spec.env_setting: stale})
@@ -293,39 +326,110 @@ def test_a_deprecated_flag_is_still_honoured_and_noticed(row_id, monkeypatch):
         (ENV_DEPRECATED_EVENT, "patch", "deprecated")]
 
 
-def test_the_retired_scheduler_flag_never_changes_behaviour_silently(monkeypatch):
-    assert PATCH_ROWS[SCHEDULER_ROW].env_stage == "retired"
+@pytest.mark.parametrize("row_id", list(REMOVAL_ISSUES))
+def test_a_retired_flag_never_changes_behaviour_silently(row_id, monkeypatch):
+    """#1337 for SCHEDULER_ENABLED; #1338-#1341 for the other four, each with its own non-default value.
+
+    USE_DELEGATION's non-default value is ``true``; the other four are disable-only rows whose
+    non-default value is ``false``.
+    """
+    spec = PATCH_ROWS[row_id]
+    assert spec.env_stage == "retired"
+    stale = not spec.default
+    assert stale is (row_id == DELEGATION_ROW)
+    helper = READERS[row_id]
     # Unset or set to the default: ignored.
-    assert {item.row_id: item.source for item in env_base_layer([], {})}[SCHEDULER_ROW] == "default"
-    assert {item.row_id: item.source for item in env_base_layer([], {"scheduler_enabled": True})}[
-        SCHEDULER_ROW] == "ignored"
-    ignored = _compose(env_values={"scheduler_enabled": True})
-    assert env_base_notices(ignored) == [{"event_type": ENV_IGNORED_EVENT, "id": SCHEDULER_ROW,
-                                          "env": "SCHEDULER_ENABLED", "env_stage": "retired", "env_set": True,
-                                          "source": "ignored", "removal_issue": "#1337"}]
+    assert {item.row_id: item.source for item in env_base_layer([], {})}[row_id] == "default"
+    assert {item.row_id: item.source for item in env_base_layer([], {spec.env_setting: spec.default})}[
+        row_id] == "ignored"
+    ignored = _compose(env_values={spec.env_setting: spec.default})
+    assert env_base_notices(ignored) == [{"event_type": ENV_IGNORED_EVENT, "id": row_id, "env": spec.env_name,
+                                          "env_stage": "retired", "env_set": True, "source": "ignored",
+                                          "removal_issue": REMOVAL_ISSUES[row_id]}]
     # A non-default value with no patch row refuses boot with recovery text naming the row.
     with pytest.raises(CompositionProfileInvalid) as refused:
-        env_base_layer([], {"scheduler_enabled": False})
-    assert (refused.value.reason, refused.value.row_id) == ("env_flag_retired", SCHEDULER_ROW)
+        env_base_layer([], {spec.env_setting: stale})
+    assert (refused.value.reason, refused.value.row_id) == ("env_flag_retired", row_id)
     text = profiles.recovery_text(refused.value)
-    assert "SCHEDULER_ENABLED" in text and SCHEDULER_ROW in text and "#1337" in text
+    assert spec.env_name in text and row_id in text and REMOVAL_ISSUES[row_id] in text
     assert OPERATOR_PATCH_FILE in text
-    _refused("env_flag_retired", env_values={"scheduler_enabled": False})
+    assert _refused("env_flag_retired", env_values={spec.env_setting: stale}).row_id == row_id
     # The same value in a patch row: the patch applies and the env value is ignored.
-    covered = _compose(env_values={"scheduler_enabled": False}, patch_rows=[{"id": SCHEDULER_ROW, "value": False}])
-    assert {item.row_id: item.source for item in covered.env_base}[SCHEDULER_ROW] == "patch"
-    assert covered.value(SCHEDULER_ROW) == (True, False)
+    covered = _compose(env_values={spec.env_setting: stale}, patch_rows=[{"id": row_id, "value": stale}])
+    assert {item.row_id: item.source for item in covered.env_base}[row_id] == "patch"
+    assert covered.value(row_id) == (True, stale)
     assert [notice["event_type"] for notice in env_base_notices(covered)] == [ENV_IGNORED_EVENT]
     # Readers never consult the retired env flag again, with or without a booted profile.
     monkeypatch.setattr(profiles, "_booted", ignored)
-    assert profiles.scheduler_enabled(False) is True
+    assert helper(stale) is spec.default
     from config.settings import settings
-    monkeypatch.setattr(settings, "scheduler_enabled", False)
-    assert profiles.scheduler_enabled() is True
+    monkeypatch.setattr(settings, spec.env_setting, stale)
+    assert helper() is spec.default
     monkeypatch.setattr(profiles, "_booted", None)
-    assert profiles.scheduler_enabled() is True and profiles.scheduler_enabled(False) is True
+    assert helper() is spec.default and helper(stale) is spec.default
     monkeypatch.setattr(profiles, "_booted", covered)
-    assert profiles.scheduler_enabled(True) is False
+    assert helper(spec.default) is stale and helper() is stale
+
+
+@pytest.mark.parametrize(("row_id", "turns"), [
+    (SCHEDULER_ROW, "Deleting SCHEDULER_ENABLED without adding the row turns the scheduler back on."),
+    (DELEGATION_ROW, "Deleting USE_DELEGATION without adding the row turns delegation (the orchestrator and "
+                     "specialists) off."),
+    (SCREENSHOT_FOLDER_INGEST_ROW, "Deleting SCREENSHOT_FOLDER_INGEST_ENABLED without adding the row turns "
+                                   "screenshot-folder ingest and analysis back on."),
+    (SCREENSHOT_OBSERVATION_DIGEST_ROW, "Deleting SCREENSHOT_OBSERVATION_DIGEST_ENABLED without adding the row "
+                                        "turns the screenshot observation digest back on."),
+    (END_OF_DAY_REPORT_ROW, "Deleting END_OF_DAY_REPORT_ENABLED without adding the row turns the end-of-day "
+                            "report back on."),
+])
+def test_the_recovery_text_gives_the_exact_row_and_file_shape(row_id, turns):
+    spec = PATCH_ROWS[row_id]
+    keep = json.dumps(not spec.default)
+    text = profiles.recovery_text(CompositionProfileInvalid("env_flag_retired", row_id=row_id))
+    row = f'{{"id": "{row_id}", "value": {keep}}}'
+    # The exact row to write, and the whole document for a new patch file.
+    assert f"add the row {row} to the \"rows\" list of <workspace>/{OPERATOR_PATCH_FILE}" in text
+    assert f'{{"schema": "{PATCH_SCHEMA}", "rows": [{row}]}}' in text
+    document = text[text.index('{"schema"'):text.index("}]}") + 3]
+    assert json.loads(document) == {"schema": PATCH_SCHEMA, "rows": [{"id": row_id, "value": not spec.default}]}
+    assert f"is set to {keep}" in text and REMOVAL_ISSUES[row_id] in text
+    # Deleting the flag is not an equal choice: the text says what deleting it alone changes.
+    assert text.endswith(turns), text
+    assert "or delete" not in text
+
+
+@pytest.mark.parametrize("row_id", RETIRED_ROWS)
+def test_boot_refuses_a_retired_flag_and_accepts_the_patch_row(row_id, tmp_path, monkeypatch):
+    """The real boot path: the settings object, the workspace patch file and the row reader."""
+    from config.settings import settings
+    spec = PATCH_ROWS[row_id]
+    stale = not spec.default
+    helper = READERS[row_id]
+    monkeypatch.setattr(profiles, "_booted", None)
+    # Never read the process environment's launcher env file name.
+    monkeypatch.delenv(profiles.LAUNCHER_ENV_FILE_ENV, raising=False)
+    monkeypatch.setattr(settings, "workspace_dir", str(tmp_path))
+    monkeypatch.setattr(settings, "deployment_environment", "development")
+    monkeypatch.setattr(settings, "composition_profile", "")
+    # An env-only install that still sets the flag away from its default: boot refuses, never a silent change.
+    monkeypatch.setattr(settings, spec.env_setting, stale)
+    with pytest.raises(CompositionProfileInvalid) as refused:
+        profiles.boot_profile()
+    assert (refused.value.reason, refused.value.row_id) == ("env_flag_retired", row_id)
+    assert row_id in profiles.recovery_text(refused.value)
+    # The recovery: the same intent as a row in <workspace>/composition.patch.json.
+    patch_file = tmp_path / OPERATOR_PATCH_FILE
+    patch_file.write_text(json.dumps({"schema": PATCH_SCHEMA, "rows": [{"id": row_id, "value": stale}]}))
+    patch_file.chmod(0o600)
+    composed = profiles.boot_profile()
+    assert composed.value(row_id) == (True, stale)
+    assert {item.row_id: item.source for item in composed.env_base}[row_id] == "patch"
+    assert helper() is stale
+    # Set back to its default, the flag is ignored and the patch row stays in charge.
+    monkeypatch.setattr(settings, spec.env_setting, spec.default)
+    assert profiles.boot_profile().value(row_id) == (True, stale) and helper() is stale
+    profiles.release_profile()
+    assert helper() is spec.default
 
 
 def test_an_unknown_env_stage_is_refused():
@@ -339,10 +443,13 @@ def test_an_unknown_env_stage_is_refused():
 async def test_boot_audits_a_deprecated_flag_the_environment_still_sets(db, monkeypatch):
     from src.db.engine import get_session
     from src.db.models import AuditEvent
+    _deprecated(monkeypatch, DELEGATION_ROW)
     monkeypatch.setattr(profiles, "_booted", _compose(env_values={"scheduler_enabled": True,
-                                                                    "use_delegation": True}))
+                                                                    "use_delegation": True,
+                                                                    "end_of_day_report_enabled": True}))
     notices = await profiles.record_env_base_layer()
-    assert [notice["env"] for notice in notices] == ["SCHEDULER_ENABLED", "USE_DELEGATION"]
+    assert [notice["env"] for notice in notices] == ["SCHEDULER_ENABLED", "USE_DELEGATION",
+                                                     "END_OF_DAY_REPORT_ENABLED"]
     async with get_session() as session:
         events = list((await session.execute(
             select(AuditEvent).where(AuditEvent.event_type == ENV_DEPRECATED_EVENT))).scalars())
@@ -353,15 +460,21 @@ async def test_boot_audits_a_deprecated_flag_the_environment_still_sets(db, monk
                                                   "env_stage": "deprecated", "source": "env",
                                                   "removal_issue": "#1338"}
     assert "composition.patch.json" in events[0].summary and "#1338" in events[0].summary
-    # The retired SCHEDULER_ENABLED, set to its default, is ignored and audited (#1337).
-    assert len(ignored) == 1
-    assert json.loads(ignored[0].details_json) == {"id": SCHEDULER_ROW, "env": "SCHEDULER_ENABLED",
-                                                   "env_stage": "retired", "source": "ignored",
-                                                   "removal_issue": "#1337"}
-    assert "retired and was ignored" in ignored[0].summary
+    # The retired SCHEDULER_ENABLED (#1337) and END_OF_DAY_REPORT_ENABLED (#1341), set to their
+    # defaults, are ignored and audited.
+    assert sorted((json.loads(event.details_json)["id"], event.summary) for event in ignored) == sorted([
+        (SCHEDULER_ROW, "SCHEDULER_ENABLED is retired and was ignored; the patch row "
+                        f"{SCHEDULER_ROW} or its default applies (#1337)"),
+        (END_OF_DAY_REPORT_ROW, "END_OF_DAY_REPORT_ENABLED is retired and was ignored; the patch row "
+                                f"{END_OF_DAY_REPORT_ROW} or its default applies (#1341)")])
+    assert {json.dumps(json.loads(event.details_json), sort_keys=True) for event in ignored} == {
+        json.dumps({"id": SCHEDULER_ROW, "env": "SCHEDULER_ENABLED", "env_stage": "retired", "source": "ignored",
+                    "removal_issue": "#1337"}, sort_keys=True),
+        json.dumps({"id": END_OF_DAY_REPORT_ROW, "env": "END_OF_DAY_REPORT_ENABLED", "env_stage": "retired",
+                    "source": "ignored", "removal_issue": "#1341"}, sort_keys=True)}
     # The lifespan runs this step once the provider worker opened the state gate.
-    from src import app as app_module
-    source = inspect.getsource(app_module._lifespan_services)
+    from src.runtime_plugins import application as app_module
+    source = inspect.getsource(app_module._full_services)
     assert source.index("await record_env_base_layer()") < source.index("TaskContinuityService(")
 
 
@@ -369,6 +482,7 @@ async def test_boot_audits_a_deprecated_flag_the_environment_still_sets(db, monk
 async def test_a_deprecated_flag_a_patch_overrides_is_audited_as_deprecated(db, monkeypatch, caplog):
     from src.db.engine import get_session
     from src.db.models import AuditEvent
+    _deprecated(monkeypatch, DELEGATION_ROW)
     monkeypatch.setattr(profiles, "_booted", _compose(env_values={"use_delegation": True},
                                                       patch_rows=[{"id": DELEGATION_ROW, "value": False}]))
     with caplog.at_level("WARNING", logger=profiles.__name__):
@@ -403,7 +517,12 @@ async def test_an_unwritable_audit_never_blocks_boot(monkeypatch):
 def test_the_delegation_row_changes_the_delegate_tool(monkeypatch):
     from config.settings import settings
     from src.tools.delegate_task_tool import delegate_task
+    # The retired USE_DELEGATION=true alone no longer turns delegation on (#1338).
     monkeypatch.setattr(settings, "use_delegation", True)
+    monkeypatch.setattr(profiles, "_booted", None)
+    assert delegate_task(task="summarise") == "Error: Delegation runtime is disabled."
+    monkeypatch.setattr(profiles, "_booted", _compose(env_values={"use_delegation": False}))
+    assert delegate_task(task="summarise") == "Error: Delegation runtime is disabled."
     monkeypatch.setattr(profiles, "_booted", _compose(patch_rows=[{"id": DELEGATION_ROW, "value": False}]))
     assert delegate_task(task="summarise") == "Error: Delegation runtime is disabled."
 
@@ -412,7 +531,8 @@ def test_the_delegation_row_changes_the_delegate_tool(monkeypatch):
 async def test_the_delegation_row_changes_the_tools_catalogue(client, monkeypatch):
     from config.settings import settings
     from src.observer.context import CurrentContext
-    monkeypatch.setattr(settings, "use_delegation", False)
+    # The retired USE_DELEGATION=true is not read (#1338); the patch row turns delegation on.
+    monkeypatch.setattr(settings, "use_delegation", True)
     ctx = CurrentContext(tool_policy_mode="full")
     with patch("src.tools.policy.context_manager.get_context", return_value=ctx):
         assert "delegate_task" not in {tool["name"] for tool in (await client.get("/api/tools")).json()}
@@ -431,6 +551,7 @@ async def test_the_screenshot_rows_change_the_actual_jobs(db, monkeypatch):
         recorded.append((kwargs["job_name"], kwargs["outcome"], kwargs["details"].get("reason")))
 
     monkeypatch.setattr(screenshot_folder_ingest, "log_scheduler_job_event", record)
+    # The retired env flags are not read (#1339, #1340): setting them on changes nothing.
     monkeypatch.setattr(settings, "screenshot_folder_ingest_enabled", True)
     monkeypatch.setattr(settings, "screenshot_observation_digest_enabled", True)
     monkeypatch.setattr(profiles, "_booted", _compose(patch_rows=[
@@ -445,8 +566,12 @@ async def test_the_screenshot_rows_change_the_actual_jobs(db, monkeypatch):
 @pytest.mark.asyncio
 async def test_the_settings_api_reports_the_effective_rows(client, monkeypatch):
     from config.settings import settings
-    monkeypatch.setattr(settings, "screenshot_folder_ingest_enabled", True)
-    monkeypatch.setattr(settings, "end_of_day_report_enabled", True)
+    # The retired env values are never read (#1339, #1341): the rows decide.
+    monkeypatch.setattr(settings, "screenshot_folder_ingest_enabled", False)
+    monkeypatch.setattr(settings, "end_of_day_report_enabled", False)
+    monkeypatch.setattr(profiles, "_booted", None)
+    data = (await client.get("/api/settings/artifact-storage")).json()
+    assert data["screenshot_folder"]["auto_ingest_enabled"] is True and data["reports"]["enabled"] is True
     monkeypatch.setattr(profiles, "_booted", _compose(patch_rows=[
         {"id": SCREENSHOT_FOLDER_INGEST_ROW, "value": False}, {"id": END_OF_DAY_REPORT_ROW, "value": False}]))
     response = await client.get("/api/settings/artifact-storage")
@@ -456,6 +581,11 @@ async def test_the_settings_api_reports_the_effective_rows(client, monkeypatch):
     assert data["screenshot_folder"]["control_row"] == {"auto_ingest_enabled": SCREENSHOT_FOLDER_INGEST_ROW}
     assert data["reports"]["enabled"] is False
     assert data["reports"]["control_row"] == {"enabled": END_OF_DAY_REPORT_ROW}
+    # The settings API no longer names the retired env flags as controls.
+    assert "auto_ingest_enabled" not in data["screenshot_folder"]["control_env"]
+    assert "enabled" not in data["reports"]["control_env"]
+    assert "SCREENSHOT_FOLDER_INGEST_ENABLED" not in json.dumps(data)
+    assert "END_OF_DAY_REPORT_ENABLED" not in json.dumps(data)
 
 
 # --- The dump --------------------------------------------------------------------------------
@@ -474,8 +604,9 @@ async def test_the_dump_shows_each_rows_env_stage_and_source(db, tmp_path, monke
     assert live["env_base_layer"]["read"] is True
     assert (rows[SCHEDULER_ROW]["source"], rows[SCHEDULER_ROW]["env_set"]) == ("ignored", True)
     assert rows[SCHEDULER_ROW]["env_stage"] == "retired"
-    assert rows[DELEGATION_ROW]["source"] == "patch" and rows[END_OF_DAY_REPORT_ROW]["source"] == "env"
-    assert rows[END_OF_DAY_REPORT_ROW]["env_stage"] == "deprecated"
+    assert rows[DELEGATION_ROW]["source"] == "patch" and rows[END_OF_DAY_REPORT_ROW]["source"] == "ignored"
+    assert rows[END_OF_DAY_REPORT_ROW]["env_set"] is True
+    assert all(row["env_stage"] == "retired" for row in rows.values())
     assert rows[SCREENSHOT_FOLDER_INGEST_ROW]["source"] == "default"
     # Booleans and fixed names only: no settings value is copied into the dump.
     assert all(set(row) == {"id", "env", "env_stage", "env_set", "source", "removal_issue"} for row in rows.values())

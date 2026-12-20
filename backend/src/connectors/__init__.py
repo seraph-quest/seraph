@@ -1,7 +1,9 @@
 """The connector SDK (#1309): one contract every app connector fills in.
 
 * ``connectors.manifest``: the closed ``seraph-connector-manifest.v1`` schema,
-  its validator and the reviewed provider registry (empty: no provider yet).
+  its validator and the reviewed provider registry (four reviewed providers since
+  #1553 M1: gmail, google_calendar, github and forgejo, each digest-pinned by the
+  composition config).
 * ``connectors.sdk``: bindings, OAuth endpoints and the transport boundary.
 * ``connectors.connections``: ``ConnectorConnection`` rows (vault references
   only), PKCE connect, audited Disconnect, result adoption and the directory.

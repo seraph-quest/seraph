@@ -65,6 +65,9 @@ class FakeAPI:
         # "before": the connection drops before the provider applies the post; "after": once it applied it.
         self.post_fault: str | None = None
         self.post_status = 200
+        # The provider's own token lifetime (``expires_in``), and its answer to a refresh.
+        self.expires_in: int | None = None
+        self.refresh_status = 200
 
     def count(self, method: str, path: str = "/v1/messages") -> int:
         return sum(1 for item in self.calls if item.method == method and urlsplit(item.url).path == path)
@@ -73,10 +76,15 @@ class FakeAPI:
         self.calls.append(request)
         path = urlsplit(request.url).path
         if path == "/oauth/token":
+            if (request.form or {}).get("grant_type") == "refresh_token" and self.refresh_status != 200:
+                return ConnectorResponse(self.refresh_status, {"error": "invalid_grant"})
             self.issued += 1
-            return ConnectorResponse(200, {"access_token": f"access-{self.issued}-secretvalue",
-                                           "refresh_token": f"refresh-{self.issued}-secret", "token_type": "Bearer",
-                                           "scope": "channels:read channels:history chat:write"})
+            body = {"access_token": f"access-{self.issued}-secretvalue",
+                    "refresh_token": f"refresh-{self.issued}-secret", "token_type": "Bearer",
+                    "scope": "channels:read channels:history chat:write"}
+            if self.expires_in is not None:
+                body["expires_in"] = self.expires_in
+            return ConnectorResponse(200, body)
         if path == "/oauth/revoke":
             return ConnectorResponse(200)
         if path == "/v1/messages" and request.method == "POST":
@@ -693,6 +701,42 @@ async def test_disconnect_after_admission_stops_the_contact(db, api, sender, pac
     run = await _run(draft.job_id)
     assert (run.status, run.failure_reason, _effect(run)["status"], run.lease_owner) == (
         "failed", "connector_credential_revoked", "not_sent", None)
+
+
+async def test_a_refresh_the_provider_refuses_at_dispatch_ends_the_send_not_sent(db, api, sender, package,
+                                                                                   fake_clock):
+    """The token goes due between the send's admission and its one contact; the provider refuses the refresh.
+
+    The credential handle refreshes once, before contact, because the provider's own ``expires_in`` says so;
+    the refusal marks the connection ``needs_reconnect`` and the send ends ``failed`` with the intent
+    ``not_sent``. Nothing is posted, and the send is never tried again.
+    """
+    api.expires_in = 3600
+    connection, grant, draft = await _approved_draft(api, sender)
+    task, gate = await _gated_send(api, sender, draft)
+    # Admitted and claimed: the approval is spent, the intent written, the token not yet due.
+    assert (await _approval(draft.approval_id)).status == "consumed"
+    fake_clock.advance(3600)
+    api.refresh_status = 401
+    gate.set()
+    with pytest.raises(ConnectorRefused) as caught:
+        await task
+    assert caught.value.code == "connector_needs_reconnect"
+    refreshes = [item for item in api.calls
+                 if urlsplit(item.url).path == "/oauth/token" and (item.form or {}).get("grant_type") == "refresh_token"]
+    assert len(refreshes) == 1 and api.count("POST") == 0 and api.posted == []
+    run = await _run(draft.job_id)
+    assert (run.status, run.failure_reason, _effect(run)["status"], run.lease_owner) == (
+        "failed", "connector_needs_reconnect", "not_sent", None)
+    assert _effect(run)["details"]["never_contacted"] is True
+    async with get_session() as session:
+        row = await session.get(ConnectorConnection, connection["connection_id"])
+        assert (row.state, row.revision) == ("needs_reconnect", connection["revision"] + 1)
+    # Settled: the same send is never tried again, and the provider is not asked again.
+    calls = len(api.calls)
+    replay = await _send(api, sender, draft.job_id)
+    assert (replay.status, replay.effect, replay.replayed) == ("failed", "not_sent", True)
+    assert len(api.calls) == calls and sender.sends == 1
 
 
 async def test_a_grant_revoked_after_admission_stops_the_contact(db, api, sender, package):

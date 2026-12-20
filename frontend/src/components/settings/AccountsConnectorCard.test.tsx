@@ -222,6 +222,10 @@ describe("AccountsConnectorCard", () => {
     const details = container.querySelector("details") as HTMLElement;
     fireEvent.click(within(details).getByRole("button", { name: "Disconnect the older connection" }));
     await waitFor(() => expect(api.disconnect).toHaveBeenCalledWith("older-connection-id", 5));
+    // The card holds every button while one change runs, so a click before the first
+    // disconnect has answered is dropped. Wait for its answer, not just its call.
+    await screen.findByText("Disconnected. Seraph deleted its key.");
+    expect(within(details).getByRole("button", { name: "Disconnect" })).toBeEnabled();
     fireEvent.click(within(details).getByRole("button", { name: "Disconnect" }));
     await waitFor(() => expect(api.disconnect).toHaveBeenCalledWith("newer-connection-id", 2));
   });
@@ -265,6 +269,8 @@ describe("AccountsConnectorCard", () => {
     expect(screen.getByText("Seraph can't tell if this was sent. It won't try again on its own.")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "It was not sent" }));
     await waitFor(() => expect(api.verdict).toHaveBeenCalledWith(unknown.job_id, "not_sent", 9));
+    // Buttons stay disabled until that answer has settled; a click before then is dropped.
+    await waitFor(() => expect(screen.getByRole("button", { name: "Check again" })).toBeEnabled());
     fireEvent.click(screen.getByRole("button", { name: "Check again" }));
     await waitFor(() => expect(api.checkAgain).toHaveBeenCalledTimes(1));
     expect(screen.getByRole("button", { name: "It was sent" })).toBeTruthy();

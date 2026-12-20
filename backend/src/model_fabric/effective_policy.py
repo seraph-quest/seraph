@@ -85,10 +85,31 @@ def current_near_text_policy() -> tuple[object, str]:
 def _policy_digest(configured) -> str:
     payload = _configuration_payload(configured)
     # Credentials stay backend-only and do not grant egress authority.
-    for key in ("near_text", "openrouter_setup", "near_tee"):
+    for key in ("near_text", "openrouter_setup", "near_tee", "own_server"):
         if payload.get(key) is not None:
             payload[key].pop("credential_fingerprint", None)
     return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def current_own_server_policy(slot: str = "text") -> tuple[object, str]:
+    """Exact own-server slot authority projection (ADR-040); fails closed."""
+    return own_server_policy_from_configuration(read_model_fabric_configuration(), slot)
+
+
+def own_server_policy_from_configuration(configured, slot: str = "text", endpoint=None) -> tuple[object, str]:
+    """Raises ``PermissionError`` with the slot's local block reason.
+
+    The digest binds the policy and the checked endpoint (revision and the
+    pinned address set), so a re-check or an address change during a request
+    is a policy change for its accounting fence.
+    """
+    from .configuration import own_server_endpoint_for, own_server_slot_block_reason
+    record = own_server_endpoint_for(configured, endpoint)
+    if reason := own_server_slot_block_reason(configured, slot, record):
+        raise PermissionError(reason)
+    material = {"policy": _policy_digest(configured), "endpoint_revision": record.revision,
+        "base_url": record.base_url, "addresses": list(record.addresses)}
+    return configured, hashlib.sha256(json.dumps(material, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
 def current_near_tee_policy(slot: str = "text") -> tuple[object, str]:
@@ -130,7 +151,7 @@ async def effective_policy_grants(operator) -> list[dict[str, object]]:
     # a row offers the revoke control only when it can succeed (#1368).
     controls = ["revoke"] if configured.status == "ready" else []
     setup = configured.openrouter_setup
-    if setup is None and configured.near_text is None and configured.near_tee is None:
+    if setup is None and configured.near_text is None and configured.near_tee is None and configured.own_server is None:
         return []
     from src.workflows.job_runtime import durable_job_repository
 
@@ -185,6 +206,22 @@ async def effective_policy_grants(operator) -> list[dict[str, object]]:
                 **{f"slot_{slot}": reason or "active" for slot, reason in reasons.items()},
                 "accounting_status": accounting["status"]}, "affected_jobs": jobs,
             "controls": list(controls), "authority_cache": False})
+    own = configured.own_server
+    if own is not None:
+        from .configuration import OWN_SERVER_IMPLEMENTED_SLOTS, own_server_slot_block_reason, slot_provider
+        own_reasons = {slot: own_server_slot_block_reason(configured, slot) for slot in OWN_SERVER_IMPLEMENTED_SLOTS
+            if slot_provider(configured, slot) == "own_server"}
+        grants.append({"kind": "provider_policy", "grant_id": "provider_policy:own_server", "record_id": "own_server",
+            "boundary": "inference_egress",
+            "purpose": "slot inference on the operator's own server; it receives the data as sent",
+            "source": "explicitly consented current-root capability inputs", "destination": own.base_url or "",
+            "state": "blocked_configuration" if configured.status != "ready" else "revoked" if configured.egress_revoked
+                else "active" if any(reason is None for reason in own_reasons.values()) else "disabled",
+            "revision": configured.egress_revision, "expires_at": None, "origin": "deployment_policy",
+            "limits": {"scope": "deployment", "revoke_scope": "every provider",
+                **{f"slot_{slot}": reason or "active" for slot, reason in own_reasons.items()},
+                "accounting_status": accounting["status"]}, "affected_jobs": jobs,
+            "controls": list(controls), "authority_cache": False})
     return grants
 
 
@@ -199,13 +236,15 @@ async def revoke_effective_policy(request, body):
     grant_id = getattr(body, "grant_id", None)
     revision = getattr(body, "expected_revision", None)
     key = str(getattr(body, "idempotency_key", "") or "")
-    if grant_id not in {"provider_policy:openrouter", "provider_policy:near_text", "provider_policy:near_tee"} or type(revision) is not int or not 1 <= len(key) <= 256:
+    if grant_id not in {"provider_policy:openrouter", "provider_policy:near_text", "provider_policy:near_tee",
+            "provider_policy:own_server"} or type(revision) is not int or not 1 <= len(key) <= 256:
         raise HTTPException(status_code=422, detail="exact policy identity, revision and idempotency key required")
     async with configuration_mutation_lock:
         configured = read_model_fabric_configuration()
         available = {"provider_policy:openrouter": configured.openrouter_setup,
             "provider_policy:near_text": configured.near_text,
-            "provider_policy:near_tee": configured.near_tee}[grant_id] is not None
+            "provider_policy:near_tee": configured.near_tee,
+            "provider_policy:own_server": configured.own_server}[grant_id] is not None
         if not available or configured.status != "ready":
             raise HTTPException(status_code=409, detail="provider policy unavailable")
         if configured.egress_revoked and configured.egress_revocation_key == key and configured.egress_revision == revision + 1:

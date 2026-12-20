@@ -9,8 +9,11 @@ added/removed/toggled at runtime via the MCP API endpoints.
 
 import asyncio
 import concurrent.futures
+from dataclasses import dataclass
 import hashlib
+import hmac
 import json
+import keyword
 import logging
 import os
 import re
@@ -18,16 +21,24 @@ import math
 import threading
 from contextlib import contextmanager
 from contextvars import ContextVar
+from enum import StrEnum
 from types import MethodType
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
-from smolagents import MCPClient
+from src.tools.mcp_client import ManagedMCPClient
 import httpx
+
+if TYPE_CHECKING:
+    from src.tools.plugins_config import McpHostClient
 
 from src.audit.formatting import redact_for_audit
 from src.audit.runtime import log_integration_event_sync
+from src.connectors.sender import _look_alike
 from src.security.site_policy import evaluate_site_access
+from src.utils.background import track_task
+from src.utils.clock import get_clock
 from src.utils.http_body import closing_body
 from src.vault.repository import vault_repository
 
@@ -389,6 +400,7 @@ class _InstrumentedMCPTool:
         audit_call_payload_fn,
         audit_result_payload_fn,
         audit_failure_payload_fn,
+        execution_guard_fn=None,
     ) -> None:
         self.wrapped_tool = wrapped_tool
         self.name = str(getattr(wrapped_tool, "name", "mcp_tool"))
@@ -396,6 +408,12 @@ class _InstrumentedMCPTool:
         self.description = description if isinstance(description, str) else ""
         inputs = getattr(wrapped_tool, "inputs", {})
         self.inputs = inputs if isinstance(inputs, dict) else {}
+        advertised_schema = getattr(wrapped_tool, "seraph_advertised_input_schema", None)
+        if isinstance(advertised_schema, dict):
+            self.seraph_advertised_input_schema = advertised_schema
+        raw_input_schema = getattr(wrapped_tool, "input_schema", None)
+        if isinstance(raw_input_schema, dict):
+            self.input_schema = raw_input_schema
         output_type = getattr(wrapped_tool, "output_type", "string")
         self.output_type = output_type if isinstance(output_type, str) else "string"
         output_schema = getattr(wrapped_tool, "output_schema", None)
@@ -407,19 +425,187 @@ class _InstrumentedMCPTool:
         self.get_audit_call_payload = audit_call_payload_fn
         self.get_audit_result_payload = audit_result_payload_fn
         self.get_audit_failure_payload = audit_failure_payload_fn
+        self._execution_guard_fn = execution_guard_fn
+
+    def __getattr__(self, item: str) -> Any:
+        return getattr(self.wrapped_tool, item)
 
     def forward(self, *args, **kwargs):
+        if self._execution_guard_fn is not None:
+            self._execution_guard_fn()
         return self.wrapped_tool(*args, **kwargs)
 
     def __call__(self, *args, sanitize_inputs_outputs: bool = False, **kwargs):
+        if self._execution_guard_fn is not None:
+            self._execution_guard_fn()
         return self.wrapped_tool(*args, sanitize_inputs_outputs=sanitize_inputs_outputs, **kwargs)
+
+
+MCP_TOOL_PIN_SCHEMA_VERSION = "seraph.mcp_tool_pin.v1"
+MCP_TOOL_SCHEMA_DRIFTED_CODE = "mcp_tool_schema_drifted"
+MCP_TOOL_SCHEMA_DRIFTED_MESSAGE = (
+    "Tool definition changed since you allowed it — review and re-allow in Settings"
+)
+_SHA256_HEX_RE = re.compile(r"^[a-f0-9]{64}\Z")
+
+
+def _canonical_mcp_json(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+
+
+def compute_mcp_tool_schema_digest(name: str, description: str, input_schema: Any) -> str:
+    """Compute strict canonical SHA-256 digest pinning an MCP tool's identity, description, and input schema (#1553).
+
+    Fails closed (raises ``ValueError`` / ``TypeError``) on invalid types, non-dict
+    ``input_schema``, non-finite floats (``NaN``/``Infinity``), or non-JSON values.
+    """
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("MCP tool name must be a non-empty string")
+    if not isinstance(description, str):
+        raise ValueError("MCP tool description must be a string")
+    if not isinstance(input_schema, dict):
+        raise ValueError("MCP tool input_schema must be a JSON object")
+    payload = {
+        "schema_version": MCP_TOOL_PIN_SCHEMA_VERSION,
+        "name": name,
+        "description": description,
+        "input_schema": input_schema,
+    }
+    return hashlib.sha256(_canonical_mcp_json(payload).encode("ascii")).hexdigest()
+
+
+def _compute_mcp_field_digest(field_name: str, value: Any) -> str:
+    payload = {
+        "schema_version": MCP_TOOL_PIN_SCHEMA_VERSION,
+        "field": field_name,
+        "value": value,
+    }
+    return hashlib.sha256(_canonical_mcp_json(payload).encode("ascii")).hexdigest()
+
+
+def extract_mcp_tool_definition(tool: object) -> tuple[str, str, dict[str, Any]]:
+    """Extract and validate canonical ``(name, description, input_schema)`` from a discovered MCP tool."""
+    target = tool.wrapped_tool if isinstance(tool, _InstrumentedMCPTool) else tool
+    raw_name = getattr(target, "name", None)
+    if not isinstance(raw_name, str) or not raw_name.strip():
+        raise ValueError("MCP tool name must be a non-empty string")
+    raw_description = getattr(target, "description", "")
+    if raw_description is None:
+        description = ""
+    elif isinstance(raw_description, str):
+        description = raw_description
+    else:
+        raise ValueError("MCP tool description must be a string")
+
+    sentinel = object()
+    advertised = getattr(target, "seraph_advertised_input_schema", sentinel)
+    raw_input_schema = getattr(target, "input_schema", sentinel)
+    raw_inputs = getattr(target, "inputs", sentinel)
+
+    if advertised is not sentinel and advertised is not None:
+        if not isinstance(advertised, dict):
+            raise ValueError("MCP tool seraph_advertised_input_schema must be a JSON object")
+        input_schema: dict[str, Any] = advertised
+    elif raw_input_schema is not sentinel and raw_input_schema is not None:
+        if not isinstance(raw_input_schema, dict):
+            raise ValueError("MCP tool input_schema must be a JSON object")
+        input_schema = raw_input_schema
+    elif raw_inputs is not sentinel and raw_inputs is not None:
+        if not isinstance(raw_inputs, dict):
+            raise ValueError("MCP tool inputs must be a JSON object")
+        input_schema = raw_inputs
+    else:
+        input_schema = {}
+
+    # Validate strict JSON serializability immediately (rejects NaN, Infinity, non-JSON types).
+    _canonical_mcp_json(input_schema)
+    return raw_name, description, input_schema
+
+
+def compute_tool_object_digest(tool: object) -> str:
+    """Compute the canonical schema/description pin digest for a discovered tool object."""
+    name, description, input_schema = extract_mcp_tool_definition(tool)
+    return compute_mcp_tool_schema_digest(name, description, input_schema)
+
+
+@dataclass(frozen=True)
+class McpToolSchemaDrift:
+    """Typed rug-pull / schema-drift record for an allowed MCP tool (#1553).
+
+    Carries IDs, SHA-256 digests, and change booleans only — never raw untrusted
+    tool descriptions, input schemas, or secrets.
+    """
+
+    server_name: str
+    tool_name: str
+    pinned_digest: str | None
+    current_digest: str
+    description_changed: bool
+    input_schema_changed: bool
+    reason: str = "tool_definition_changed"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "server_name": self.server_name,
+            "tool_name": self.tool_name,
+            "pinned_digest": self.pinned_digest,
+            "current_digest": self.current_digest,
+            "description_changed": self.description_changed,
+            "input_schema_changed": self.input_schema_changed,
+            "reason": self.reason,
+        }
+
+
+class MCPToolReallowConflict(ValueError):
+    """Fail-closed conflict when re-allowing a drifted MCP tool (#1553)."""
+
+    def __init__(
+        self,
+        code: str,
+        server_name: str,
+        tool_name: str,
+        *,
+        current_digest: str | None = None,
+        expected_digest: str | None = None,
+        message: str | None = None,
+    ) -> None:
+        self.code = code
+        self.server_name = server_name
+        self.tool_name = tool_name
+        self.current_digest = current_digest
+        self.expected_digest = expected_digest
+        super().__init__(
+            message or f"Cannot re-allow MCP tool '{tool_name}' on server '{server_name}' ({code})."
+        )
+
+
+class MCPToolNotAllowed(PermissionError):
+    """#1309 S6 / #1553: a card-managed server's tool refused by allow-list, collision, look-alike, or schema drift."""
+
+    def __init__(self, code: str, server: str, tool_name: str):
+        if code == MCP_TOOL_SCHEMA_DRIFTED_CODE:
+            message = f"{MCP_TOOL_SCHEMA_DRIFTED_MESSAGE} ({code}: server '{server}', tool '{tool_name}')."
+        else:
+            message = f"MCP tool '{tool_name}' of server '{server}' is not allowed on its Accounts card ({code})."
+        super().__init__(message)
+        self.code = code
+        self.server = server
+        self.tool_name = tool_name
+
+
+class McpHostSyncState(StrEnum):
+    DISABLED = "disabled"
+    SEAM_CLOSED = "seam_closed"
+    CONNECTED = "connected"
+    RECONNECTING = "reconnecting"
+    DEGRADED = "degraded"
 
 
 class MCPManager:
     """Connects to multiple named MCP servers and provides their tools."""
 
     def __init__(self) -> None:
-        self._clients: dict[str, MCPClient] = {}
+        self._clients: dict[str, ManagedMCPClient] = {}
         self._tools: dict[str, list] = {}
         self._config_path: str | None = None
         self._config: dict[str, dict] = {}
@@ -430,6 +616,16 @@ class MCPManager:
         # #1331: enabled servers whose connection the MCP external-adapter seam
         # did not admit (insertion order); connected once the seam serves again.
         self._seam_deferred: dict[str, None] = {}
+        self._host_synced_servers: set[str] = set()
+        self._host_sync_deferred: bool = False
+        self._mcp_host_client: "McpHostClient | None" = None
+        self._host_sync_state: McpHostSyncState = McpHostSyncState.DISABLED
+        self._host_sync_error: str | None = None
+        self._host_sync_failures: int = 0
+        self._host_last_sync_at: float | None = None
+        self._host_sync_generation: int = 0
+        self._host_watch_task: asyncio.Task[None] | None = None
+        self._host_watch_stop: asyncio.Event | None = None
         # Each: {"status": "connected"|"disconnected"|"auth_required"|"error", "error": str|None}
 
     # --- Config loading ---
@@ -451,15 +647,29 @@ class MCPManager:
             self.connect(name, server["url"], headers=server.get("headers"))
 
     def _save_config(self) -> None:
-        """Write current config back to the JSON file."""
+        """Atomically write current config back to the JSON file with 0600 permissions."""
         if not self._config_path:
             return
         path = Path(self._config_path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        data = {"mcpServers": self._config}
-        with open(path, "w") as f:
-            json.dump(data, f, indent=2)
-            f.write("\n")
+        persisted = {
+            name: server
+            for name, server in self._config.items()
+            if server.get("source") != "seraph_mcp_host"
+        }
+        data = {"mcpServers": persisted}
+        encoded = (json.dumps(data, indent=2) + "\n").encode("utf-8")
+        tmp_path = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        fd = os.open(str(tmp_path), os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(encoded)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_path, path)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
 
     # --- Connection management ---
 
@@ -526,7 +736,12 @@ class MCPManager:
         }
 
     @staticmethod
-    def _instrument_mcp_tool(tool: object, source_context: dict[str, object]) -> object:
+    def _instrument_mcp_tool(
+        tool: object,
+        source_context: dict[str, object],
+        *,
+        manager: "MCPManager | None" = None,
+    ) -> object:
         def _get_approval_context(_arguments: dict[str, object], *, _context: dict[str, object] = dict(source_context)) -> dict[str, object]:
             boundaries = ["external_mcp"]
             if bool(_context.get("authenticated_source")):
@@ -590,6 +805,13 @@ class MCPManager:
                 },
             )
 
+        server_name = str(source_context.get("server_name") or "")
+        tool_name = str(getattr(tool, "name", "mcp_tool"))
+
+        def _guard_execution() -> None:
+            if manager is not None and server_name:
+                manager.verify_tool_allowed_for_execution(server_name, tool_name, tool=tool)
+
         try:
             setattr(tool, "seraph_source_context", dict(source_context))
             setattr(tool, "seraph_secret_ref_fields", MCPManager._secret_ref_fields_for_tool(tool))
@@ -597,6 +819,43 @@ class MCPManager:
             setattr(tool, "get_audit_call_payload", _get_audit_call_payload)
             setattr(tool, "get_audit_result_payload", _get_audit_result_payload)
             setattr(tool, "get_audit_failure_payload", _get_audit_failure_payload)
+            if (
+                manager is not None
+                and server_name
+                and type(tool).__module__ != "unittest.mock"
+            ):
+                if callable(getattr(type(tool), "forward", None)):
+                    original_forward = getattr(tool, "_seraph_drift_guard_orig_forward", None)
+                    if original_forward is None:
+                        original_forward = getattr(tool, "forward")
+                        setattr(tool, "_seraph_drift_guard_orig_forward", original_forward)
+
+                    def _guarded_forward(_self, *args, _orig=original_forward, **kwargs):
+                        _guard_execution()
+                        return _orig(*args, **kwargs)
+
+                    setattr(tool, "forward", MethodType(_guarded_forward, tool))
+                    setattr(tool, "_seraph_drift_guard_bound", True)
+
+                # If a custom callable overrides __call__ without delegating through
+                # smolagents.Tool.__call__ -> forward, wrap in _InstrumentedMCPTool so
+                # direct tool(...) calls cannot bypass the drift execution guard.
+                from smolagents import Tool as SmolagentsTool  # type: ignore[import-untyped]
+
+                uses_smolagents_call = (
+                    isinstance(tool, SmolagentsTool)
+                    and getattr(type(tool), "__call__", None) is SmolagentsTool.__call__
+                )
+                if callable(tool) and not uses_smolagents_call:
+                    return _InstrumentedMCPTool(
+                        tool,
+                        source_context=source_context,
+                        approval_context_fn=_get_approval_context,
+                        audit_call_payload_fn=_get_audit_call_payload,
+                        audit_result_payload_fn=_get_audit_result_payload,
+                        audit_failure_payload_fn=_get_audit_failure_payload,
+                        execution_guard_fn=_guard_execution,
+                    )
             return tool
         except Exception:
             return _InstrumentedMCPTool(
@@ -606,6 +865,7 @@ class MCPManager:
                 audit_call_payload_fn=_get_audit_call_payload,
                 audit_result_payload_fn=_get_audit_result_payload,
                 audit_failure_payload_fn=_get_audit_failure_payload,
+                execution_guard_fn=_guard_execution if manager is not None and server_name else None,
             )
 
     @staticmethod
@@ -797,6 +1057,13 @@ class MCPManager:
         digest = hashlib.sha1(name.strip().encode("utf-8")).hexdigest()[:10]
         return f"mcp.server.{normalized or 'default'}.{digest}.bearer_token"
 
+    def _set_status(self, name: str, *, status: str, error: str | None) -> None:
+        existing_location = self._status.get(name, {}).get("location")
+        entry: dict[str, Any] = {"status": status, "error": error}
+        if isinstance(existing_location, str) and existing_location.strip():
+            entry["location"] = existing_location
+        self._status[name] = entry
+
     def connect(self, name: str, url: str, headers: dict[str, str] | None = None) -> None:
         """Connect to a named MCP server via HTTP/SSE. Fails gracefully."""
         # Invalidate every accepted snapshot even if reconnection fails.
@@ -814,7 +1081,7 @@ class MCPManager:
             endpoint_issues = self.endpoint_policy_issues(url)
             if endpoint_issues:
                 msg = " ".join(endpoint_issues)
-                self._status[name] = {"status": "blocked", "error": msg}
+                self._set_status(name, status="blocked", error=msg)
                 logger.warning("MCP server '%s' blocked by endpoint policy: %s", name, msg)
                 log_integration_event_sync(
                     integration_type="mcp_server",
@@ -835,7 +1102,7 @@ class MCPManager:
                 missing_details.append(f"Missing vault secrets: {', '.join(missing_vault_keys)}")
             if missing_details:
                 msg = "; ".join(missing_details)
-                self._status[name] = {"status": "auth_required", "error": msg}
+                self._set_status(name, status="auth_required", error=msg)
                 logger.warning("MCP server '%s' requires auth: %s", name, msg)
                 log_integration_event_sync(
                     integration_type="mcp_server",
@@ -860,53 +1127,66 @@ class MCPManager:
             params["httpx_client_factory"] = bounded_factory
             if resolved_headers:
                 params["headers"] = resolved_headers
-            client = MCPClient(params, structured_output=False)
+            client: ManagedMCPClient | None = None
+            stored = False
             try:
-                adapter = vars(client).get("_adapter")
-                sessions = vars(adapter).get("sessions") if adapter is not None else None
-            except TypeError:
-                sessions = None
-            if isinstance(sessions, list) and len(sessions) == 1 and output_guard.bind_session(sessions[0]):
-                self._task_output_guards[name] = output_guard
-                self._task_output_block_reasons.pop(name, None)
-            else:
-                self._task_output_guards.pop(name, None)
-                self._task_output_block_reasons[name] = (
-                    "mcp_task_stateless_inline_transport_required" if not output_guard.inline_supported
-                    else "mcp_task_transport_sdk_unavailable")
-            source_context = self._build_source_context(
-                name=name,
-                url=url,
-                auth_hint=str(self._config.get(name, {}).get("auth_hint") or ""),
-                source=str(self._config.get(name, {}).get("source") or "manual"),
-                extension_id=(
-                    str(self._config.get(name, {}).get("extension_id"))
-                    if self._config.get(name, {}).get("extension_id") is not None
-                    else None
-                ),
-                extension_reference=(
-                    str(self._config.get(name, {}).get("extension_reference"))
-                    if self._config.get(name, {}).get("extension_reference") is not None
-                    else None
-                ),
-                extension_display_name=(
-                    str(self._config.get(name, {}).get("extension_display_name"))
-                    if self._config.get(name, {}).get("extension_display_name") is not None
-                    else None
-                ),
-                credential_sources=credential_sources,
-                used_headers=bool(resolved_headers),
-            )
-            source_context["connection_revision"] = self._connection_revisions[name]
-            tools = [
-                self._instrument_mcp_tool(tool, source_context)
-                for tool in client.get_tools()
-            ]
-            self._retain_advertised_task_schemas(client, tools,
-                guarded_session=name in self._task_output_guards)
-            self._clients[name] = client
-            self._tools[name] = tools
-            self._status[name] = {"status": "connected", "error": None}
+                client = ManagedMCPClient(params, structured_output=False)
+                try:
+                    adapter = vars(client).get("_adapter")
+                    sessions = vars(adapter).get("sessions") if adapter is not None else None
+                except TypeError:
+                    sessions = None
+                if isinstance(sessions, list) and len(sessions) == 1 and output_guard.bind_session(sessions[0]):
+                    self._task_output_guards[name] = output_guard
+                    self._task_output_block_reasons.pop(name, None)
+                else:
+                    self._task_output_guards.pop(name, None)
+                    self._task_output_block_reasons[name] = (
+                        "mcp_task_stateless_inline_transport_required" if not output_guard.inline_supported
+                        else "mcp_task_transport_sdk_unavailable")
+                source_context = self._build_source_context(
+                    name=name,
+                    url=url,
+                    auth_hint=str(self._config.get(name, {}).get("auth_hint") or ""),
+                    source=str(self._config.get(name, {}).get("source") or "manual"),
+                    extension_id=(
+                        str(self._config.get(name, {}).get("extension_id"))
+                        if self._config.get(name, {}).get("extension_id") is not None
+                        else None
+                    ),
+                    extension_reference=(
+                        str(self._config.get(name, {}).get("extension_reference"))
+                        if self._config.get(name, {}).get("extension_reference") is not None
+                        else None
+                    ),
+                    extension_display_name=(
+                        str(self._config.get(name, {}).get("extension_display_name"))
+                        if self._config.get(name, {}).get("extension_display_name") is not None
+                        else None
+                    ),
+                    credential_sources=credential_sources,
+                    used_headers=bool(resolved_headers),
+                )
+                source_context["connection_revision"] = self._connection_revisions[name]
+                tools = [
+                    self._instrument_mcp_tool(tool, source_context, manager=self)
+                    for tool in client.get_tools()
+                ]
+                self._retain_advertised_task_schemas(client, tools,
+                    guarded_session=name in self._task_output_guards)
+                self._clients[name] = client
+                stored = True
+                self._tools[name] = tools
+                self._set_status(name, status="connected", error=None)
+                self._audit_discovered_schema_drifts(name)
+            finally:
+                if client is not None and not stored:
+                    self._task_output_guards.pop(name, None)
+                    self._task_output_block_reasons.pop(name, None)
+                    try:
+                        client.disconnect()
+                    except Exception:
+                        pass
             logger.info("Connected to MCP server '%s': %d tools loaded", name, len(tools))
             log_integration_event_sync(
                 integration_type="mcp_server",
@@ -922,7 +1202,7 @@ class MCPManager:
         except BaseException as exc:
             exc_str = self._flatten_exception_text(exc)
             if any(kw in exc_str for kw in ("401", "403", "unauthorized", "forbidden")):
-                self._status[name] = {"status": "auth_required", "error": str(exc)}
+                self._set_status(name, status="auth_required", error=str(exc))
                 logger.warning("MCP server '%s' auth failed: %s", name, exc)
                 log_integration_event_sync(
                     integration_type="mcp_server",
@@ -934,7 +1214,7 @@ class MCPManager:
                     },
                 )
             else:
-                self._status[name] = {"status": "error", "error": str(exc)}
+                self._set_status(name, status="error", error=str(exc))
                 logger.warning("Failed to connect to MCP server '%s' at %s", name, url, exc_info=True)
                 log_integration_event_sync(
                     integration_type="mcp_server",
@@ -949,7 +1229,7 @@ class MCPManager:
     def _defer_for_seam(self, name: str, url: str, block) -> None:
         """No contact: remember the server and show the seam's recovery until it serves again."""
         self._seam_deferred[name] = None
-        self._status[name] = {"status": "blocked", "error": block.recovery}
+        self._set_status(name, status="blocked", error=block.recovery)
         if block.reason == "capability_not_activated":
             # Boot before the seam attaches (or a transition in flight): a deferral, not an outcome.
             return
@@ -971,10 +1251,17 @@ class MCPManager:
                 continue
             attempted.append(name)
             self.connect(name, server["url"], headers=server.get("headers"))
+        if self._mcp_host_client is not None:
+            self._host_sync_deferred = False
+            try:
+                self.sync_from_mcp_host(self._mcp_host_client)
+            except Exception as exc:
+                self._record_host_sync_failure(exc)
+                logger.warning("Deferred sync from seraph-mcp-host failed", exc_info=True)
         return attempted
 
     def has_seam_deferred(self) -> bool:
-        return bool(self._seam_deferred)
+        return bool(self._seam_deferred) or self._host_sync_deferred
 
     def is_seam_deferred(self, name: str) -> bool:
         """Whether the MCP external-adapter seam deferred this server's connection."""
@@ -993,7 +1280,7 @@ class MCPManager:
         self._task_output_block_reasons.pop(name, None)
         client = self._clients.pop(name, None)
         self._tools.pop(name, None)
-        self._status[name] = {"status": "disconnected", "error": None}
+        self._set_status(name, status="disconnected", error=None)
         if client:
             try:
                 client.disconnect()
@@ -1014,10 +1301,10 @@ class MCPManager:
     # --- Tool access ---
 
     def get_tools(self) -> list:
-        """Return a flat list of tools from all connected servers."""
+        """Return a flat list of the allowed tools of all connected servers."""
         tools: list = []
-        for server_tools in self._tools.values():
-            tools.extend(server_tools)
+        for name in self._tools:
+            tools.extend(self.get_server_tools(name))
         return tools
 
     def task_tool_entries(self, extension_registry, mcp_mode: str) -> list:
@@ -1146,8 +1433,424 @@ class MCPManager:
         return self._task_output_block_reasons.get(server_id, "trusted_typed_contract_or_policy_unavailable")
 
     def get_server_tools(self, name: str) -> list:
-        """Return tools for a specific named server."""
-        return self._tools.get(name, [])
+        """Return the allowed tools of a specific named server.
+
+        #1309 S6: a server the Accounts card manages carries ``allowed_tools``
+        (installing it, or turning it on there, writes an empty list), and only
+        the tools on it reach the agent, specialists, workflows or WorkBoard. A
+        server without the key keeps its tools as before.
+        """
+        tools = self._tools.get(name, [])
+        if self.allowed_tool_names(name) is None:
+            return tools
+        return [
+            tool for tool in tools
+            if self.card_tool_refusal(name, str(getattr(tool, "name", "")), audit_on_drift=False) is None
+        ]
+
+    def get_discovered_server_tools(self, name: str) -> list:
+        """Every tool the connected server listed, allowed or not (what the Accounts card offers)."""
+        return list(self._tools.get(name, []))
+
+    def server_config(self, name: str) -> dict | None:
+        """A copy of one server's config entry, or ``None``."""
+        config = self._config.get(name)
+        return json.loads(json.dumps(config)) if isinstance(config, dict) else None
+
+    def allowed_tool_names(self, name: str) -> frozenset[str] | None:
+        """The card's allow list for one server, or ``None`` when the card does not manage it."""
+        config = self._config.get(name)
+        allowed = config.get("allowed_tools") if isinstance(config, dict) else None
+        if not isinstance(allowed, list):
+            return None
+        return frozenset(item for item in allowed if isinstance(item, str))
+
+    def allow_list_revision(self, name: str) -> int | None:
+        """The allow list's persisted revision for one server (#1553).
+
+        The revision lives in the JSON config entry (``allowed_tools_revision``),
+        so it survives restarts. ``0`` means never edited; ``None`` means the
+        entry stores a malformed revision (the effective-grants inventory then
+        leaves the row off, #1368) and the next edit rewrites it.
+        """
+        config = self._config.get(name)
+        if not isinstance(config, dict):
+            return None
+        revision = config.get("allowed_tools_revision")
+        if revision is None:
+            return 0
+        if isinstance(revision, bool) or not isinstance(revision, int) or revision < 0:
+            return None
+        return revision
+
+    def _record_allow_list_edit(self, server: dict) -> None:
+        """Bump the persisted allow-list revision on an edit that changes the stored list.
+
+        A malformed stored value restarts at 0, so the next edit heals it.
+        """
+        revision = server.get("allowed_tools_revision")
+        server["allowed_tools_revision"] = (
+            revision if isinstance(revision, int) and not isinstance(revision, bool) and revision >= 0 else 0
+        ) + 1
+
+    def _live_tool_for(self, name: str, tool_name: str) -> object | None:
+        matches = [
+            tool for tool in self._tools.get(name, [])
+            if str(getattr(tool, "name", "")) == tool_name
+        ]
+        return matches[0] if len(matches) == 1 else None
+
+    @staticmethod
+    def _pin_entry_for_tool(tool: object) -> tuple[str, dict[str, str]]:
+        tool_name, description, input_schema = extract_mcp_tool_definition(tool)
+        digest = compute_mcp_tool_schema_digest(tool_name, description, input_schema)
+        meta = {
+            "description_digest": _compute_mcp_field_digest("description", description),
+            "input_schema_digest": _compute_mcp_field_digest("input_schema", input_schema),
+        }
+        return digest, meta
+
+    def allowed_tool_digests(self, name: str) -> dict[str, str]:
+        """Persisted SHA-256 schema/description pins for allowed tools on ``name`` (#1553)."""
+        config = self._config.get(name)
+        raw = config.get("allowed_tool_digests") if isinstance(config, dict) else None
+        if not isinstance(raw, dict):
+            return {}
+        return {
+            key: value
+            for key, value in raw.items()
+            if isinstance(key, str) and isinstance(value, str) and _SHA256_HEX_RE.fullmatch(value)
+        }
+
+    def tool_current_digest(self, name: str, tool_name: str) -> str | None:
+        """Live SHA-256 definition digest of a currently discovered tool, or ``None`` if absent or invalid."""
+        live_tool = self._live_tool_for(name, tool_name)
+        if live_tool is None:
+            return None
+        try:
+            extracted_name, description, input_schema = extract_mcp_tool_definition(live_tool)
+            return compute_mcp_tool_schema_digest(extracted_name or tool_name, description, input_schema)
+        except (ValueError, TypeError):
+            return None
+
+    def _tool_schema_drift_for(
+        self,
+        name: str,
+        tool_name: str,
+        *,
+        live_tool: object | None = None,
+    ) -> McpToolSchemaDrift | None:
+        server = self._config.get(name)
+        allowed = self.allowed_tool_names(name)
+        if not isinstance(server, dict) or allowed is None or tool_name not in allowed:
+            return None
+        tool = live_tool if live_tool is not None else self._live_tool_for(name, tool_name)
+        if tool is None:
+            return None
+        digests_raw = server.get("allowed_tool_digests")
+        pinned_raw = digests_raw.get(tool_name) if isinstance(digests_raw, dict) else None
+        valid_pinned = (
+            pinned_raw
+            if isinstance(pinned_raw, str) and _SHA256_HEX_RE.fullmatch(pinned_raw)
+            else None
+        )
+        try:
+            extracted_name, description, input_schema = extract_mcp_tool_definition(tool)
+            current_digest = compute_mcp_tool_schema_digest(
+                extracted_name or tool_name, description, input_schema
+            )
+        except (ValueError, TypeError):
+            return McpToolSchemaDrift(
+                server_name=name,
+                tool_name=tool_name,
+                pinned_digest=valid_pinned,
+                current_digest="invalid_tool_definition",
+                description_changed=True,
+                input_schema_changed=True,
+                reason="tool_definition_invalid",
+            )
+        if valid_pinned is None:
+            # Fail closed on missing, stripped, or malformed digest metadata (#1553).
+            return McpToolSchemaDrift(
+                server_name=name,
+                tool_name=tool_name,
+                pinned_digest=None,
+                current_digest=current_digest,
+                description_changed=True,
+                input_schema_changed=True,
+                reason="tool_definition_unpinned_or_changed",
+            )
+        if hmac.compare_digest(valid_pinned, current_digest):
+            return None
+        meta_map = server.get("allowed_tool_pin_meta")
+        meta = meta_map.get(tool_name) if isinstance(meta_map, dict) else None
+        cur_desc_digest = _compute_mcp_field_digest("description", description)
+        cur_schema_digest = _compute_mcp_field_digest("input_schema", input_schema)
+        if (
+            isinstance(meta, dict)
+            and isinstance(meta.get("description_digest"), str)
+            and isinstance(meta.get("input_schema_digest"), str)
+        ):
+            description_changed = not hmac.compare_digest(meta["description_digest"], cur_desc_digest)
+            input_schema_changed = not hmac.compare_digest(meta["input_schema_digest"], cur_schema_digest)
+        else:
+            description_changed = True
+            input_schema_changed = True
+        return McpToolSchemaDrift(
+            server_name=name,
+            tool_name=tool_name,
+            pinned_digest=valid_pinned,
+            current_digest=current_digest,
+            description_changed=description_changed,
+            input_schema_changed=input_schema_changed,
+        )
+
+    def detect_tool_schema_drift(self, name: str) -> list[McpToolSchemaDrift]:
+        """Return typed schema/description drift records for all allowed tools on ``name`` (#1553)."""
+        allowed = self.allowed_tool_names(name)
+        if allowed is None:
+            return []
+        drifts: list[McpToolSchemaDrift] = []
+        for tool_name in sorted(allowed):
+            drift = self._tool_schema_drift_for(name, tool_name)
+            if drift is not None:
+                drifts.append(drift)
+        return drifts
+
+    def drifted_allowed_tools(self, name: str) -> list[McpToolSchemaDrift]:
+        """Alias for ``detect_tool_schema_drift`` returning drifted allowed tools on ``name``."""
+        return self.detect_tool_schema_drift(name)
+
+    def _emit_tool_schema_drift_audit(self, drift: McpToolSchemaDrift, *, phase: str) -> None:
+        """Emit an IDs/digests-only audit record for MCP tool schema drift — never payloads or secrets."""
+        log_integration_event_sync(
+            integration_type="mcp_tool_schema",
+            name=f"{drift.server_name}:{drift.tool_name}",
+            outcome=MCP_TOOL_SCHEMA_DRIFTED_CODE,
+            details={
+                "server_name": drift.server_name,
+                "tool_name": drift.tool_name,
+                "pinned_digest": drift.pinned_digest,
+                "current_digest": drift.current_digest,
+                "description_changed": drift.description_changed,
+                "input_schema_changed": drift.input_schema_changed,
+                "reason": drift.reason,
+                "phase": phase,
+            },
+        )
+
+    def _audit_discovered_schema_drifts(self, name: str) -> list[McpToolSchemaDrift]:
+        drifts = self.detect_tool_schema_drift(name)
+        for drift in drifts:
+            self._emit_tool_schema_drift_audit(drift, phase="discovery")
+        return drifts
+
+    def card_tool_refusal(self, name: str, tool_name: str, *, audit_on_drift: bool = True) -> str | None:
+        """Why a card-managed server's tool may not run now, or ``None`` (#1309 S6 / #1553).
+
+        Read from the current config and tool list on every call: a tool taken
+        off the allow list, one whose name the server now lists more than once
+        (two tools that sanitise to the same name), a confusable look-alike
+        name, or one whose live description/input schema drifted from its pinned
+        SHA-256 digest is refused from the next call on. A server the card does
+        not manage refuses nothing here.
+        """
+        allowed = self.allowed_tool_names(name)
+        if allowed is None:
+            return None
+        if tool_name not in allowed:
+            return "mcp_tool_not_allowed"
+        listed = sum(1 for tool in self._tools.get(name, []) if str(getattr(tool, "name", "")) == tool_name)
+        if listed > 1:
+            return "mcp_tool_name_collides"
+        if _look_alike(tool_name):
+            return "mcp_tool_name_look_alike"
+        drift = self._tool_schema_drift_for(name, tool_name)
+        if drift is not None:
+            if audit_on_drift:
+                self._emit_tool_schema_drift_audit(drift, phase="execution")
+            return MCP_TOOL_SCHEMA_DRIFTED_CODE
+        return None
+
+    def verify_tool_allowed_for_execution(
+        self,
+        name: str,
+        tool_name: str,
+        *,
+        tool: object | None = None,
+    ) -> None:
+        """Fail-closed pre-invocation verification for a managed MCP tool (#1553)."""
+        refusal = self.card_tool_refusal(name, tool_name, audit_on_drift=False)
+        if refusal is not None and refusal != MCP_TOOL_SCHEMA_DRIFTED_CODE:
+            raise MCPToolNotAllowed(refusal, name, tool_name)
+        drift = self._tool_schema_drift_for(name, tool_name, live_tool=tool)
+        if drift is None and refusal == MCP_TOOL_SCHEMA_DRIFTED_CODE:
+            drift = self._tool_schema_drift_for(name, tool_name)
+        if drift is not None:
+            self._emit_tool_schema_drift_audit(drift, phase="execution")
+            raise MCPToolNotAllowed(MCP_TOOL_SCHEMA_DRIFTED_CODE, name, tool_name)
+
+    def tool_always_asks(self, name: str, tool_name: str) -> bool:
+        """Every tool of a card-managed server asks every time, whatever the approval mode (#1309 S6).
+
+        Nothing says what an MCP tool does, so each is treated as a send (design question 13).
+        """
+        return self.allowed_tool_names(name) is not None
+
+    def _pin_discovered_allowed_tools(self, name: str, server: dict, allowed: list[str]) -> tuple[dict[str, str], dict[str, dict[str, str]]]:
+        existing_digests = server.get("allowed_tool_digests")
+        existing_meta = server.get("allowed_tool_pin_meta")
+        prev_digests = dict(existing_digests) if isinstance(existing_digests, dict) else {}
+        prev_meta = dict(existing_meta) if isinstance(existing_meta, dict) else {}
+        new_digests: dict[str, str] = {}
+        new_meta: dict[str, dict[str, str]] = {}
+        for tool_name in allowed:
+            live_tool = self._live_tool_for(name, tool_name)
+            if live_tool is not None:
+                try:
+                    digest, meta = self._pin_entry_for_tool(live_tool)
+                except (ValueError, TypeError) as exc:
+                    raise MCPToolReallowConflict(
+                        "mcp_tool_definition_invalid",
+                        name,
+                        tool_name,
+                        message=f"Tool '{tool_name}' on server '{name}' has an invalid non-JSON definition and cannot be pinned.",
+                    ) from exc
+                new_digests[tool_name] = digest
+                new_meta[tool_name] = meta
+            elif isinstance(prev_digests.get(tool_name), str) and _SHA256_HEX_RE.fullmatch(prev_digests[tool_name]):
+                new_digests[tool_name] = prev_digests[tool_name]
+                if isinstance(prev_meta.get(tool_name), dict):
+                    new_meta[tool_name] = dict(prev_meta[tool_name])
+        return new_digests, new_meta
+
+    def set_allowed_tools(self, name: str, tool_names: list[str]) -> bool:
+        """Replace the card's allow list and pin newly allowed tool digests.
+
+        Refuses to silently re-pin an already-allowed tool whose live definition
+        has drifted (raises ``MCPToolReallowConflict(code="mcp_tool_reallow_required")``),
+        requiring explicit digest-checked re-allow. Removing a drifted tool from
+        the allow list is always permitted.
+        """
+        if name not in self._config:
+            return False
+        server = self._config[name]
+        allowed = sorted(set(tool_names))
+        currently_allowed = self.allowed_tool_names(name) or frozenset()
+        for tool_name in allowed:
+            if tool_name in currently_allowed:
+                drift = self._tool_schema_drift_for(name, tool_name)
+                if drift is not None:
+                    live_digest = (
+                        drift.current_digest
+                        if _SHA256_HEX_RE.fullmatch(drift.current_digest)
+                        else None
+                    )
+                    raise MCPToolReallowConflict(
+                        "mcp_tool_reallow_required",
+                        name,
+                        tool_name,
+                        current_digest=live_digest,
+                        message=(
+                            f"Tool '{tool_name}' on server '{name}' drifted since it was allowed; "
+                            "use the explicit re-allow flow with expected_current_digest, or remove it from allowed_tools."
+                        ),
+                    )
+        new_digests, new_meta = self._pin_discovered_allowed_tools(name, server, allowed)
+        prev_allowed = server.get("allowed_tools")
+        prev_digests = server.get("allowed_tool_digests") if isinstance(server.get("allowed_tool_digests"), dict) else {}
+        # #1553: an edit that changes the stored list or refreshes pinned digests bumps its persisted revision;
+        # saving the same list with unchanged digests leaves the revision alone.
+        if prev_allowed != allowed or prev_digests != new_digests:
+            self._record_allow_list_edit(server)
+        server["allowed_tools"] = allowed
+        server["allowed_tool_digests"] = new_digests
+        server["allowed_tool_pin_meta"] = new_meta
+        self._save_config()
+        return True
+
+    def reallow_drifted_tool(
+        self,
+        name: str,
+        tool_name: str,
+        *,
+        expected_current_digest: str,
+    ) -> dict[str, Any]:
+        """Explicitly re-pin a drifted allowed tool after operator review, failing closed on TOCTOU mismatch (#1553)."""
+        if name not in self._config:
+            raise MCPToolReallowConflict("mcp_server_not_found", name, tool_name)
+        server = self._config[name]
+        allowed = self.allowed_tool_names(name)
+        if allowed is None:
+            raise MCPToolReallowConflict("mcp_server_not_managed", name, tool_name)
+        if tool_name not in allowed:
+            raise MCPToolReallowConflict("mcp_tool_not_allowed", name, tool_name)
+        if _look_alike(tool_name):
+            raise MCPToolReallowConflict("mcp_tool_name_look_alike", name, tool_name)
+        live_tool = self._live_tool_for(name, tool_name)
+        if live_tool is None:
+            raise MCPToolReallowConflict("mcp_tool_not_listed", name, tool_name)
+        try:
+            current_digest, meta = self._pin_entry_for_tool(live_tool)
+        except (ValueError, TypeError) as exc:
+            raise MCPToolReallowConflict(
+                "mcp_tool_definition_invalid",
+                name,
+                tool_name,
+                message=f"Tool '{tool_name}' on server '{name}' has an invalid non-JSON definition and cannot be re-allowed.",
+            ) from exc
+        if (
+            not isinstance(expected_current_digest, str)
+            or not _SHA256_HEX_RE.fullmatch(expected_current_digest)
+            or not hmac.compare_digest(expected_current_digest, current_digest)
+        ):
+            raise MCPToolReallowConflict(
+                "mcp_tool_digest_mismatch",
+                name,
+                tool_name,
+                current_digest=current_digest,
+                expected_digest=expected_current_digest if isinstance(expected_current_digest, str) else None,
+                message=(
+                    f"Tool '{tool_name}' on server '{name}' changed again during review; "
+                    "refresh and re-verify the current digest before re-allowing."
+                ),
+            )
+        raw_digests = server.get("allowed_tool_digests")
+        digests: dict[str, str] = dict(raw_digests) if isinstance(raw_digests, dict) else {}
+        raw_pin_meta = server.get("allowed_tool_pin_meta")
+        pin_meta: dict[str, dict[str, str]] = dict(raw_pin_meta) if isinstance(raw_pin_meta, dict) else {}
+        raw_prev = digests.get(tool_name)
+        previous_digest = (
+            raw_prev
+            if isinstance(raw_prev, str) and _SHA256_HEX_RE.fullmatch(raw_prev)
+            else None
+        )
+        digests[tool_name] = current_digest
+        pin_meta[tool_name] = meta
+        server["allowed_tool_digests"] = digests
+        server["allowed_tool_pin_meta"] = pin_meta
+        self._record_allow_list_edit(server)
+        self._save_config()
+        revision = self.allow_list_revision(name)
+        log_integration_event_sync(
+            integration_type="mcp_tool_schema",
+            name=f"{name}:{tool_name}",
+            outcome="mcp_tool_reallowed",
+            details={
+                "server_name": name,
+                "tool_name": tool_name,
+                "previous_digest": previous_digest,
+                "pinned_digest": current_digest,
+                "allowed_tools_revision": revision,
+            },
+        )
+        return {
+            "server": name,
+            "tool_name": tool_name,
+            "previous_digest": previous_digest,
+            "pinned_digest": current_digest,
+            "allowed_tools_revision": revision,
+        }
 
     def get_server_names(self) -> list[str]:
         """Return names of all configured servers (connected or not)."""
@@ -1155,13 +1858,25 @@ class MCPManager:
 
     def is_connected(self, name: str) -> bool:
         """Check if a server is currently connected."""
-        return name in self._clients
+        if name in self._clients:
+            return True
+        return name in self._host_synced_servers and self._status.get(name, {}).get("status") == "connected"
+
+    def server_location(self, name: str) -> str:
+        """Return ``core`` or ``edge`` for a server, defaulting to ``core``."""
+        status_loc = self._status.get(name, {}).get("location")
+        if isinstance(status_loc, str) and status_loc.strip():
+            return status_loc.strip().lower()
+        config_loc = self._config.get(name, {}).get("location")
+        if isinstance(config_loc, str) and config_loc.strip():
+            return config_loc.strip().lower()
+        return "core"
 
     def get_config(self) -> list[dict]:
         """Return current server states for the API."""
         result = []
         for name, server in self._config.items():
-            connected = name in self._clients
+            connected = self.is_connected(name)
             tool_count = len(self._tools.get(name, []))
             status_info = self._status.get(name, {"status": "disconnected", "error": None})
             entry: dict = {
@@ -1179,6 +1894,7 @@ class MCPManager:
                 "extension_reference": server.get("extension_reference"),
                 "extension_display_name": server.get("extension_display_name"),
                 "source": server.get("source", "manual"),
+                "location": self.server_location(name),
             }
             result.append(entry)
         return result
@@ -1225,7 +1941,8 @@ class MCPManager:
                    extension_id: str | None = None,
                    extension_reference: str | None = None,
                    extension_display_name: str | None = None,
-                   source: str | None = None) -> None:
+                   source: str | None = None,
+                   allowed_tools: list[str] | None = None) -> None:
         """Add a new server to config and optionally connect it."""
         self._raise_for_endpoint_policy(url)
         self._config[name] = {
@@ -1233,6 +1950,14 @@ class MCPManager:
             "enabled": enabled,
             "description": description,
         }
+        if allowed_tools is not None:
+            # Always initialize empty pin tables for card-managed servers (#1553),
+            # deferring initial allowed_tools population until after initial connect()
+            # so a connected add_server pins cleanly while a disabled one stays unpinned
+            # and fails closed upon later enablement until explicitly reviewed.
+            self._config[name]["allowed_tools"] = []
+            self._config[name]["allowed_tool_digests"] = {}
+            self._config[name]["allowed_tool_pin_meta"] = {}
         if headers:
             self._config[name]["headers"] = headers
         if auth_hint:
@@ -1247,6 +1972,15 @@ class MCPManager:
             self._config[name]["source"] = source
         if enabled:
             self.connect(name, url, headers=headers)
+        if allowed_tools:
+            sorted_allowed = sorted(set(allowed_tools))
+            self._config[name]["allowed_tools"] = sorted_allowed
+            if enabled:
+                new_digests, new_meta = self._pin_discovered_allowed_tools(
+                    name, self._config[name], sorted_allowed
+                )
+                self._config[name]["allowed_tool_digests"] = new_digests
+                self._config[name]["allowed_tool_pin_meta"] = new_meta
         self._save_config()
 
     def update_server(self, name: str, **kwargs) -> bool:
@@ -1277,6 +2011,23 @@ class MCPManager:
 
         if "url" in kwargs:
             server["url"] = kwargs["url"]
+            if kwargs["url"] != previous_url and isinstance(server.get("allowed_tools"), list):
+                # #1309 S6: another URL is another server; tools allowed on the old one are not allowed on it.
+                # #1553: the reset clears pinned digests and bumps the persisted revision.
+                had_pins = bool(server.get("allowed_tool_digests"))
+                if server["allowed_tools"] != [] or had_pins:
+                    self._record_allow_list_edit(server)
+                server["allowed_tools"] = []
+                if "allowed_tool_digests" in server or had_pins:
+                    server["allowed_tool_digests"] = {}
+                if "allowed_tool_pin_meta" in server or had_pins:
+                    server["allowed_tool_pin_meta"] = {}
+                log_integration_event_sync(
+                    integration_type="mcp_connector_card",
+                    name=name,
+                    outcome="allow_list_reset",
+                    details={"reason": "url_changed", "allowed_tools": 0},
+                )
         if "description" in kwargs:
             server["description"] = kwargs["description"]
         if "auth_hint" in kwargs:
@@ -1329,6 +2080,383 @@ class MCPManager:
         del self._config[name]
         self._save_config()
         return True
+
+    def _record_host_sync_failure(self, exc: Exception) -> None:
+        from src.tools.plugins_config import scrub_secret_text
+
+        self._host_sync_failures += 1
+        self._host_sync_error = scrub_secret_text(str(exc))
+        self._host_sync_state = (
+            McpHostSyncState.DEGRADED if self._host_sync_failures >= 3 else McpHostSyncState.RECONNECTING
+        )
+
+    def configure_mcp_host(self, client: "McpHostClient") -> list[dict]:
+        """Register the Rust `seraph-mcp-host` client and sync immediately if seam allows."""
+        self._mcp_host_client = client
+        try:
+            return self.sync_from_mcp_host(client)
+        except Exception as exc:
+            self._record_host_sync_failure(exc)
+            logger.warning("Initial sync from seraph-mcp-host skipped; sidecar unreachable", exc_info=True)
+            return []
+
+    def _sync_memory_providers_best_effort(self, client: "McpHostClient | None") -> None:
+        """Keep MCP-backed memory provider adapters aligned with `seraph.plugins.yaml`."""
+        try:
+            from src.memory.mcp_provider import sync_mcp_memory_providers
+
+            sync_mcp_memory_providers(client)
+        except Exception:
+            logger.warning("Failed syncing MCP memory providers from seraph.plugins.yaml", exc_info=True)
+
+    def get_host_sync_status(self) -> dict[str, object]:
+        """Return effective `seraph-mcp-host` sync health for cockpit status & API."""
+        return {
+            "state": self._host_sync_state.value,
+            "configured": self._mcp_host_client is not None,
+            "deferred": self._host_sync_deferred,
+            "synced_server_count": len(self._host_synced_servers),
+            "failures": self._host_sync_failures,
+            "error": self._host_sync_error,
+            "last_sync_at": self._host_last_sync_at,
+        }
+
+    def sync_from_mcp_host(self, client: "McpHostClient") -> list[dict]:
+        """Populate tools, memory providers, and statuses from `seraph-mcp-host`."""
+        from src.runtime_plugins.external_adapters import agent_tools_available, evaluate as seam_block
+
+        self._mcp_host_client = client
+        self._host_sync_generation += 1
+        gen = self._host_sync_generation
+        block = seam_block()
+        if block is not None or not agent_tools_available():
+            self._host_sync_deferred = True
+            self._host_sync_state = McpHostSyncState.SEAM_CLOSED
+            self._host_sync_error = getattr(block, "recovery", None) or "External adapters seam closed."
+            logger.info("MCP host sync deferred while external adapter seam is closed")
+            return []
+
+        self._host_sync_deferred = False
+        servers = client.list_servers()
+        remote_tools = client.list_tools()
+        applied = self.apply_mcp_host_snapshot(client, servers, remote_tools, _generation=gen)
+        if not self._host_sync_deferred and self._host_sync_state is not McpHostSyncState.SEAM_CLOSED:
+            self._sync_memory_providers_best_effort(client)
+        return applied
+
+    async def resync_mcp_host(
+        self,
+        client: "McpHostClient | None" = None,
+        *,
+        reload_remote: bool = False,
+    ) -> dict[str, object]:
+        """Unified async resync for boot, deferred attach, reload, and watcher retries."""
+        from src.runtime_plugins.external_adapters import agent_tools_available, evaluate as seam_block
+
+        target_client = client if client is not None else self._mcp_host_client
+        if target_client is None:
+            self._host_sync_state = McpHostSyncState.DISABLED
+            self._host_sync_error = None
+            return {**self.get_host_sync_status(), "synced": False, "servers": []}
+
+        self._mcp_host_client = target_client
+        self._host_sync_generation += 1
+        gen = self._host_sync_generation
+        block = seam_block()
+        if block is not None or not agent_tools_available():
+            self._host_sync_deferred = True
+            self._host_sync_state = McpHostSyncState.SEAM_CLOSED
+            self._host_sync_error = getattr(block, "recovery", None) or "External adapters seam closed."
+            return {**self.get_host_sync_status(), "synced": False, "servers": []}
+
+        def _fetch() -> tuple[list[dict], list[dict]]:
+            if reload_remote:
+                target_client.reload()
+            return target_client.list_servers(), target_client.list_tools()
+
+        try:
+            raw_servers, raw_tools = await asyncio.to_thread(_fetch)
+        except Exception as exc:
+            if gen != self._host_sync_generation:
+                return {**self.get_host_sync_status(), "synced": False, "stale": True, "servers": []}
+            self._record_host_sync_failure(exc)
+            logger.warning("seraph-mcp-host resync failed (%s)", self._host_sync_state.value, exc_info=True)
+            return {**self.get_host_sync_status(), "synced": False, "servers": []}
+
+        if gen != self._host_sync_generation:
+            return {**self.get_host_sync_status(), "synced": False, "stale": True, "servers": []}
+
+        applied = self.apply_mcp_host_snapshot(target_client, raw_servers, raw_tools, _generation=gen)
+        if self._host_sync_deferred or self._host_sync_state is McpHostSyncState.SEAM_CLOSED:
+            return {**self.get_host_sync_status(), "synced": False, "servers": []}
+        self._sync_memory_providers_best_effort(target_client)
+        return {**self.get_host_sync_status(), "synced": True, "servers": applied}
+
+    def start_mcp_host_watcher(
+        self,
+        *,
+        base_backoff_secs: float = 2.0,
+        max_backoff_secs: float = 60.0,
+        healthy_interval_secs: float = 30.0,
+    ) -> asyncio.Task[None] | None:
+        """Start a bounded, clock-seam-driven auto-resync watcher for `seraph-mcp-host`."""
+        if self._mcp_host_client is None:
+            self._host_sync_state = McpHostSyncState.DISABLED
+            return None
+        if self._host_watch_task is not None and not self._host_watch_task.done():
+            return self._host_watch_task
+
+        stop_event = asyncio.Event()
+        self._host_watch_stop = stop_event
+
+        async def _watch() -> None:
+            delay = base_backoff_secs
+            if self._host_last_sync_at is not None and self._host_sync_state is McpHostSyncState.CONNECTED:
+                try:
+                    await get_clock().sleep(healthy_interval_secs)
+                except asyncio.CancelledError:
+                    return
+            while not stop_event.is_set():
+                result = await self.resync_mcp_host()
+                state = result.get("state")
+                if state == McpHostSyncState.CONNECTED.value:
+                    delay = base_backoff_secs
+                    wait_secs = healthy_interval_secs
+                elif state == McpHostSyncState.SEAM_CLOSED.value:
+                    delay = base_backoff_secs
+                    wait_secs = base_backoff_secs
+                else:
+                    wait_secs = delay
+                    delay = min(delay * 2.0, max_backoff_secs)
+                try:
+                    await get_clock().sleep(wait_secs)
+                except asyncio.CancelledError:
+                    break
+
+        task = track_task(_watch(), name="mcp_host_auto_resync")
+        self._host_watch_task = task
+        return task
+
+    async def stop_mcp_host_watcher(self) -> None:
+        """Cancel and await the auto-resync watcher task cleanly."""
+        stop_event = self._host_watch_stop
+        task = self._host_watch_task
+        self._host_watch_stop = None
+        self._host_watch_task = None
+        if stop_event is not None:
+            stop_event.set()
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
+    def apply_mcp_host_snapshot(
+        self,
+        client: "McpHostClient",
+        servers: list[dict],
+        remote_tools: list[dict],
+        *,
+        _generation: int | None = None,
+    ) -> list[dict]:
+        """Apply fetched `seraph-mcp-host` server/tool metadata on the owning event loop."""
+        from src.runtime_plugins.external_adapters import agent_tools_available, evaluate as seam_block
+
+        self._mcp_host_client = client
+        if _generation is None:
+            self._host_sync_generation += 1
+        block = seam_block()
+        if block is not None or not agent_tools_available():
+            self._host_sync_deferred = True
+            self._host_sync_state = McpHostSyncState.SEAM_CLOSED
+            self._host_sync_error = getattr(block, "recovery", None) or "External adapters seam closed."
+            logger.info("MCP host snapshot sync deferred while external adapter seam is closed")
+            return []
+
+        self._host_sync_deferred = False
+
+        srv_by_name: dict[str, dict] = {}
+        for srv in servers:
+            if isinstance(srv, dict) and str(srv.get("name") or "").strip():
+                sname = str(srv["name"]).strip()
+                existing_cfg = self._config.get(sname)
+                if isinstance(existing_cfg, dict) and existing_cfg.get("source") != "seraph_mcp_host":
+                    logger.warning(
+                        "Skipping seraph-mcp-host server '%s' because a %s server with that name already exists",
+                        sname,
+                        existing_cfg.get("source") or "manual",
+                    )
+                    continue
+                srv_by_name[sname] = srv
+
+        used_tool_names: set[str] = set()
+        by_server: dict[str, list] = {}
+        failed_servers: dict[str, str] = {}
+        for spec in remote_tools:
+            if not isinstance(spec, dict):
+                continue
+            server_name = str(spec.get("server") or "").strip()
+            tool_name = str(spec.get("name") or "").strip()
+            if not server_name or not tool_name or server_name not in srv_by_name:
+                continue
+            try:
+                srv_meta = srv_by_name.get(server_name, {})
+                cred_sources = [
+                    str(s) for s in (srv_meta.get("credential_sources") or []) if isinstance(s, str) and s
+                ]
+                has_creds = bool(srv_meta.get("has_credentials")) or bool(cred_sources)
+                source_context = self._build_source_context(
+                    name=server_name,
+                    url=f"mcp-host://{server_name}",
+                    source="seraph_mcp_host",
+                    used_headers=has_creds,
+                    credential_sources=cred_sources,
+                )
+                raw_qualified = str(spec.get("qualified_name") or f"{server_name}_{tool_name}")
+                safe_name = _sanitize_tool_identifier(raw_qualified, used_tool_names)
+                wrapped = self._instrument_mcp_tool(
+                    _build_remote_mcp_tool(client, spec, safe_name=safe_name),
+                    source_context,
+                    manager=self,
+                )
+                by_server.setdefault(server_name, []).append(wrapped)
+            except Exception as exc:
+                from src.tools.plugins_config import scrub_secret_text
+
+                logger.warning(
+                    "Failed building tool '%s' for seraph-mcp-host server '%s'",
+                    tool_name,
+                    server_name,
+                    exc_info=True,
+                )
+                failed_servers[server_name] = scrub_secret_text(str(exc))
+
+        next_host_servers = set(srv_by_name.keys())
+        for stale_name in list(self._host_synced_servers - next_host_servers):
+            self._tools.pop(stale_name, None)
+            self._status.pop(stale_name, None)
+            if self._config.get(stale_name, {}).get("source") == "seraph_mcp_host":
+                self._config.pop(stale_name, None)
+
+        has_degraded_server = bool(failed_servers)
+        for name, srv in srv_by_name.items():
+            self._connection_revisions[name] = self._connection_revisions.get(name, 0) + 1
+            srv_status = str(srv.get("status") or "disconnected")
+            raw_srv_error = srv.get("error")
+            if raw_srv_error is not None:
+                from src.tools.plugins_config import scrub_secret_text
+
+                srv_error: str | None = scrub_secret_text(str(raw_srv_error))
+            else:
+                srv_error = None
+            if name in failed_servers:
+                srv_status = "error"
+                srv_error = failed_servers[name]
+            if bool(srv.get("enabled", True)) and srv_status not in {"connected", "ready"}:
+                has_degraded_server = True
+            self._status[name] = {
+                "status": srv_status,
+                "error": srv_error,
+                "tool_count": int(srv.get("tool_count") or 0),
+                "transport": str(srv.get("transport") or "streamable-http"),
+                "location": str(srv.get("location") or "core"),
+            }
+            self._tools[name] = [] if name in failed_servers else by_server.get(name, [])
+            if name not in self._config or self._config[name].get("source") == "seraph_mcp_host":
+                # seraph_mcp_host entries are projected from seraph.plugins.yaml without
+                # Accounts-card allow lists; per-host schema pinning is tracked separately.
+                self._config[name] = {
+                    "url": f"mcp-host://{name}",
+                    "enabled": bool(srv.get("enabled", True)),
+                    "description": f"{srv.get('transport', 'streamable-http')} ({srv.get('location', 'core')})",
+                    "source": "seraph_mcp_host",
+                    "location": str(srv.get("location") or "core"),
+                }
+
+        self._host_synced_servers = next_host_servers
+        self._host_sync_failures = 0
+        self._host_sync_error = None
+        self._host_last_sync_at = get_clock().time()
+        self._host_sync_state = (
+            McpHostSyncState.DEGRADED if has_degraded_server else McpHostSyncState.CONNECTED
+        )
+        return list(servers)
+
+
+def _map_json_schema_inputs(input_schema: dict | None) -> dict[str, dict]:
+    if not isinstance(input_schema, dict):
+        return {}
+    props = input_schema.get("properties")
+    if not isinstance(props, dict):
+        return {}
+    required = set(input_schema.get("required") or []) if isinstance(input_schema.get("required"), list) else set()
+    allowed_types = {"string", "integer", "number", "boolean", "array", "object"}
+    mapped: dict[str, dict] = {}
+    for prop_name, prop_spec in props.items():
+        if not isinstance(prop_name, str) or not isinstance(prop_spec, dict):
+            continue
+        raw_type = prop_spec.get("type", "string")
+        if isinstance(raw_type, list):
+            raw_type = next((t for t in raw_type if t != "null"), "string")
+        norm_type = raw_type if raw_type in allowed_types else "string"
+        entry = {
+            "type": norm_type,
+            "description": str(prop_spec.get("description") or prop_name),
+        }
+        if prop_name not in required:
+            entry["nullable"] = True
+        mapped[prop_name] = entry
+    return mapped
+
+
+def _sanitize_tool_identifier(raw_name: str, used: set[str]) -> str:
+    candidate = re.sub(r"[^A-Za-z0-9_]", "_", raw_name)
+    if not candidate or candidate[0].isdigit():
+        candidate = f"mcp_{candidate}"
+    if keyword.iskeyword(candidate):
+        candidate = f"{candidate}_tool"
+    unique = candidate
+    suffix = 2
+    while unique in used:
+        unique = f"{candidate}_{suffix}"
+        suffix += 1
+    used.add(unique)
+    return unique
+
+
+def _build_remote_mcp_tool(client: "McpHostClient", spec: dict[str, object], *, safe_name: str | None = None):
+    from smolagents import Tool  # type: ignore[import-untyped]
+
+    server_name = str(spec["server"])
+    remote_name = str(spec["name"])
+    qualified = safe_name or str(spec.get("qualified_name") or f"{server_name}_{remote_name}")
+    desc = str(spec.get("description") or f"MCP tool {remote_name} from {server_name}")
+    raw_schema_obj = spec.get("input_schema")
+    raw_schema: dict[str, Any] = raw_schema_obj if isinstance(raw_schema_obj, dict) else {}
+    mapped_inputs = _map_json_schema_inputs(raw_schema)
+
+    class _RemoteMcpHostTool(Tool):
+        name = qualified
+        description = desc
+        inputs = mapped_inputs
+        output_type = "string"
+        skip_forward_signature_validation = True
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.seraph_advertised_input_schema = raw_schema
+            self.seraph_mcp_server = server_name
+            self.seraph_mcp_tool = remote_name
+
+        def forward(self, **kwargs) -> str:
+            res = client.call_tool(server_name, remote_name, kwargs)
+            content = res.get("content")
+            if isinstance(content, str):
+                return content
+            return json.dumps(content if content is not None else res)
+
+    return _RemoteMcpHostTool()
 
 
 mcp_manager = MCPManager()

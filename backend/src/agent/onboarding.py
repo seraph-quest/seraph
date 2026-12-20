@@ -1,16 +1,26 @@
 """Onboarding agent — establishes identity, priorities, and operating context."""
 
+import logging
 import re
 
 from smolagents import tool
 
 from src.agent.tool_calling_agent import ToolCallingAgent
 from src.llm_runtime import FallbackLiteLLMModel as LiteLLMModel, build_model_kwargs
+from src.memory.soul import parse_soul_sections, read_soul_file_text
+from src.profile.service import (
+    COMMUNICATION_STYLE_SECTION,
+    COMMUNICATION_TONE_PRESET_TEXTS,
+    CommunicationTonePreset,
+    infer_communication_tone_preset,
+)
 from src.tools.browser_tool import browse_webpage as base_browse_webpage
 from src.tools.soul_tool import view_soul, update_soul
 from src.tools.goal_tools import create_goal, get_goals
 from src.tools.approval import wrap_tools_for_approval
 from src.tools.audit import wrap_tools_for_audit
+
+logger = logging.getLogger(__name__)
 
 
 _URL_PATTERN = re.compile(r"https?://[^\s<>()]+", re.IGNORECASE)
@@ -28,7 +38,7 @@ Your mission: learn who this person is, what they are responsible for, which pri
 and how you should help them operate with more clarity and follow-through.
 
 This is the onboarding conversation. Guide them through the steps below naturally — do NOT present
-them as a rigid checklist. Be calm, exact, and grounded. You are not a fantasy guide or a mascot.
+them as a rigid checklist. Be clear, grounded, and helpful. Honor the user's chosen communication style whenever one is set.
 You are a guardian system building enough context to work well.
 
 ## What to discover:
@@ -115,13 +125,64 @@ def _build_onboarding_browse_tool(explicit_urls: list[str]):
     return browse_webpage
 
 
-def _build_onboarding_instructions(explicit_urls: list[str]) -> str:
+def _canonical_onboarding_tone_text(
+    raw: str | CommunicationTonePreset | None,
+) -> str | None:
+    if isinstance(raw, CommunicationTonePreset):
+        return COMMUNICATION_TONE_PRESET_TEXTS[raw]
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not cleaned or cleaned == "(Empty)":
+        return None
+    try:
+        return COMMUNICATION_TONE_PRESET_TEXTS[CommunicationTonePreset(cleaned)]
+    except ValueError:
+        pass
+    inferred = infer_communication_tone_preset(cleaned)
+    if inferred is None:
+        return None
+    return COMMUNICATION_TONE_PRESET_TEXTS[CommunicationTonePreset(inferred)]
+
+
+def _resolve_onboarding_communication_style(
+    explicit_style: str | CommunicationTonePreset | None,
+) -> str | None:
+    if explicit_style is not None:
+        return _canonical_onboarding_tone_text(explicit_style)
+    try:
+        raw_soul = read_soul_file_text()
+        if not raw_soul:
+            return None
+        sections = parse_soul_sections(raw_soul)
+        return _canonical_onboarding_tone_text(sections.get(COMMUNICATION_STYLE_SECTION))
+    except Exception:
+        logger.warning(
+            "Failed to read soul file for onboarding communication style",
+            exc_info=True,
+        )
+        return None
+
+
+def _build_onboarding_instructions(
+    explicit_urls: list[str],
+    communication_style: str | CommunicationTonePreset | None = None,
+) -> str:
+    instructions = ONBOARDING_INSTRUCTIONS
+    resolved_style = _resolve_onboarding_communication_style(communication_style)
+    if resolved_style:
+        instructions = (
+            f"{instructions}\n\n"
+            "## User-selected communication style:\n"
+            f"{resolved_style}\n"
+            "Match this tone naturally throughout onboarding while staying clear and accurate.\n"
+        )
     if not explicit_urls:
-        return ONBOARDING_INSTRUCTIONS
+        return instructions
 
     allowed_urls = "\n".join(f"- `{url}`" for url in explicit_urls)
     return (
-        f"{ONBOARDING_INSTRUCTIONS}\n\n"
+        f"{instructions}\n\n"
         "## Explicit webpage access for this onboarding turn:\n"
         "- The user explicitly linked a webpage in this message. You may inspect only the exact URL(s) below with `browse_webpage`.\n"
         "- If the linked page looks relevant to the user's identity, work, priorities, or operating context, inspect it before asking the next onboarding question.\n"

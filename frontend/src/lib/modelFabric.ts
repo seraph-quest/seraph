@@ -46,6 +46,17 @@ export interface ModelFabricWorkloadStatus {
   persistence: string;
   persistence_error_code: string | null;
   receipt_persistence_degraded: boolean | null;
+  /** #1111: what the last route receipt recorded about the work and its content. */
+  last_workload?: string | null;
+  last_content_origins?: string[];
+}
+
+/** #1111: what one registered route declares; ``replaces`` names the route a caller moved off. */
+export interface ModelFabricRouteSpec {
+  workload: string;
+  content_origin: string;
+  task_class: string;
+  replaces: string | null;
 }
 
 export interface ModelFabricProofStatus {
@@ -68,84 +79,9 @@ export interface ModelFabricRuntimeStatus {
   topology: { text: string[]; vlm: string[] };
   runtime_paths: Record<string, ModelFabricWorkloadStatus>;
   workloads: Record<string, ModelFabricWorkloadStatus>;
-  openrouter_setup?: OpenRouterSetupStatus | null;
+  route_specs?: Record<string, ModelFabricRouteSpec>;
 }
 
-export type OpenRouterPurpose = "text" | "vision" | "embedding";
-export type OpenRouterOptionalPurpose = OpenRouterPurpose | "audio";
-
-// Values accepted by PUT exclude the response's readiness and proof metadata.
-export interface OpenRouterRouteValue {
-  model_id: string;
-  enabled: boolean;
-  capabilities: string[];
-  allowed_upstreams: string[];
-  temperature: number;
-  max_output_tokens: number;
-  timeout_seconds: number;
-  zero_data_retention: boolean;
-  /** Prompt window, independent of max_output_tokens; null uses the backend default. */
-  context_window_tokens?: number | null;
-}
-
-export interface OpenRouterSlotStatus {
-  status: "configuration_required" | "blocked" | "ready" | "retired";
-  error_code: string | null;
-  proof_expires_at: string | null;
-  /** First capability to (re-)prove, e.g. proof_expired:health. */
-  proof_reason?: string | null;
-}
-
-export interface OpenRouterRouteStatus extends OpenRouterRouteValue, OpenRouterSlotStatus {}
-
-export interface OpenRouterSetupValue {
-  schema_version: "seraph.openrouter.setup.v2" | "seraph.openrouter.setup.v3";
-  routes: Record<OpenRouterPurpose, OpenRouterRouteValue | null> & { audio?: OpenRouterRouteValue | null };
-  api_key?: string;
-  egress_class: string;
-  cloud_egress_acknowledged: true;
-  vision_egress_acknowledged?: true;
-  embedding_egress_acknowledged?: true;
-  max_queued: number;
-  max_inflight: 1;
-  max_outstanding_per_owner: number;
-  max_retries: number;
-  data_collection: "deny";
-  data_retention_policy: "deny";
-  allow_fallbacks: false;
-  require_parameters: true;
-}
-
-export interface OpenRouterSetupStatus {
-  schema_version: "seraph.openrouter.setup.v2" | "seraph.openrouter.setup.v3";
-  profile_id: string;
-  api_base: string;
-  provider_kind: string;
-  routes: Record<OpenRouterPurpose, OpenRouterRouteStatus | null> & { audio?: OpenRouterRouteStatus | null };
-  slot_statuses: Record<OpenRouterPurpose, OpenRouterSlotStatus> & { audio?: OpenRouterSlotStatus };
-  allow_fallbacks: boolean;
-  require_parameters: boolean;
-  data_collection: string;
-  data_retention_policy: string;
-  egress_class: string;
-  cloud_egress_acknowledged: boolean;
-  max_queued: number;
-  max_inflight: number;
-  max_outstanding_per_owner: number;
-  max_retries: number;
-  credential_ref: string;
-  credential_fingerprint: string | null;
-  credential_configured: boolean;
-  status: string;
-  error_code: string | null;
-  provider_calls: string;
-  /** ADR-035: retired by policy; retained state is readable, never activatable. */
-  retired: boolean;
-  retirement_label: string | null;
-  settlement_available: boolean;
-}
-
-export const OPENROUTER_RETIRED_LABEL = "Retired (ADR-035) — no new requests; existing costs can still be settled";
 
 /** Provider-neutral shared-lane queue bounds (ADR-035). Spending limits live in the NEAR account (#1284). */
 export interface InferenceLaneStatus {
@@ -359,7 +295,7 @@ export interface ModelFabricSettingsStatus {
   schema_version: string;
   status: string;
   error_code: string | null;
-  /** Whether the stored configuration itself could be read ("ready"); absent on older payloads. */
+  /** Whether the stored configuration itself could be read ("ready") or has not been created yet ("missing"); absent on older payloads. */
   configuration_status?: string | null;
   updated_at: string | null;
   profiles: ModelFabricProfileStatus[];
@@ -377,12 +313,15 @@ export interface ModelFabricSettingsStatus {
   canary_endpoint: string;
   /** Selectable canary proof lifetime; the backend rejects values above max_seconds. */
   canary_proof_ttl: { default_seconds: number; max_seconds: number };
-  openrouter_setup?: OpenRouterSetupStatus | null;
   near_text?: NearTextSetupStatus | null;
   /** Local metadata failure marker; unrelated settings remain usable. */
   near_text_metadata_unavailable?: boolean;
   near_tee?: NearTeeSetupStatus | null;
   near_tee_metadata_unavailable?: boolean;
+  /** ADR-040: the operator's own server; absent on a backend without it. */
+  own_server?: OwnServerSetupStatus | null;
+  /** The backend sent an own-server block this client could not read. */
+  own_server_metadata_unavailable?: boolean;
   active_inference_provider?: string | null;
   inference_accounting?: InferenceAccountingStatus | null;
   egress_revision?: number;
@@ -391,8 +330,6 @@ export interface ModelFabricSettingsStatus {
   inference_lane?: InferenceLaneStatus | null;
   /** NEAR text readiness, independent of the blocked canonical routes. */
   near_text_ready?: boolean;
-  /** ADR-035: true unless the backend reports OpenRouter as active. */
-  openrouter_retired?: boolean;
   /** Why inference routes are blocked, e.g. openrouter_retired / no_active_provider. */
   inference_block_reason?: string | null;
 }
@@ -668,80 +605,6 @@ export function normalizeNearTeeSetup(value: unknown): NearTeeSetupStatus | null
   };
 }
 
-function normalizeOpenRouterSetup(value: unknown): OpenRouterSetupStatus | null {
-  const record = recordOf(value);
-  // Legacy migration and purpose consent belong to the backend. Never infer a
-  // new purpose from cached v1 metadata or a partially returned route.
-  const rawRoutes = recordOf(record?.routes);
-  if (!record || !["seraph.openrouter.setup.v2", "seraph.openrouter.setup.v3"].includes(String(record.schema_version)) || !rawRoutes) return null;
-  const rawStatuses = recordOf(record.slot_statuses);
-  const routes = {} as OpenRouterSetupStatus["routes"];
-  const slot_statuses = {} as OpenRouterSetupStatus["slot_statuses"];
-  const slots: OpenRouterOptionalPurpose[] = record.schema_version === "seraph.openrouter.setup.v3" ? ["text", "vision", "embedding", "audio"] : ["text", "vision", "embedding"];
-  for (const slot of slots) {
-    const route = recordOf(rawRoutes[slot]);
-    if (rawRoutes[slot] != null && (!route || typeof route.model_id !== "string"
-      || typeof route.enabled !== "boolean" || !Array.isArray(route.capabilities)
-      || !Array.isArray(route.allowed_upstreams)
-      || !["temperature", "max_output_tokens", "timeout_seconds"].every(
-        (field) => typeof route[field] === "number" && Number.isFinite(route[field]),
-      ) || typeof route.zero_data_retention !== "boolean")) return null;
-    const rawState = recordOf(rawStatuses?.[slot]) ?? route;
-    const state: OpenRouterSlotStatus = {
-      status: rawState?.status === "ready" || rawState?.status === "configuration_required" || rawState?.status === "retired" ? rawState.status : "blocked",
-      error_code: typeof rawState?.error_code === "string" ? rawState.error_code : rawState ? null : "slot_metadata_unavailable",
-      proof_expires_at: typeof rawState?.proof_expires_at === "string" ? rawState.proof_expires_at : null,
-      proof_reason: typeof rawState?.proof_reason === "string" ? rawState.proof_reason : null,
-    };
-    slot_statuses[slot] = state;
-    routes[slot] = route ? {
-      model_id: route.model_id as string,
-      enabled: route.enabled as boolean,
-      capabilities: stringArray(route.capabilities),
-      allowed_upstreams: stringArray(route.allowed_upstreams),
-      temperature: route.temperature as number,
-      max_output_tokens: route.max_output_tokens as number,
-      timeout_seconds: route.timeout_seconds as number,
-      zero_data_retention: route.zero_data_retention as boolean,
-      context_window_tokens: typeof route.context_window_tokens === "number" && Number.isSafeInteger(route.context_window_tokens)
-        ? route.context_window_tokens
-        : null,
-      ...state,
-    } : null;
-  }
-  return {
-    schema_version: record.schema_version as OpenRouterSetupStatus["schema_version"],
-    profile_id: typeof record.profile_id === "string" ? record.profile_id : "openrouter",
-    api_base: typeof record.api_base === "string" ? record.api_base : "",
-    provider_kind: typeof record.provider_kind === "string" ? record.provider_kind : "openrouter",
-    routes,
-    slot_statuses,
-    allow_fallbacks: record.allow_fallbacks === true,
-    require_parameters: record.require_parameters !== false,
-    data_collection: typeof record.data_collection === "string" ? record.data_collection : "unknown",
-    data_retention_policy: typeof record.data_retention_policy === "string" ? record.data_retention_policy : "unknown",
-    egress_class: typeof record.egress_class === "string" ? record.egress_class : "unknown",
-    cloud_egress_acknowledged: record.cloud_egress_acknowledged === true,
-    max_queued: typeof record.max_queued === "number" ? record.max_queued : 64,
-    max_inflight: typeof record.max_inflight === "number" ? record.max_inflight : 1,
-    max_outstanding_per_owner: typeof record.max_outstanding_per_owner === "number"
-      ? record.max_outstanding_per_owner
-      : 16,
-    max_retries: typeof record.max_retries === "number" ? record.max_retries : 2,
-    credential_ref: typeof record.credential_ref === "string" ? record.credential_ref : "vault:openrouter_api_key",
-    credential_fingerprint: typeof record.credential_fingerprint === "string"
-      ? record.credential_fingerprint
-      : null,
-    credential_configured: record.credential_configured === true,
-    status: typeof record.status === "string" ? record.status : "configuration_required",
-    error_code: typeof record.error_code === "string" ? record.error_code : null,
-    provider_calls: typeof record.provider_calls === "string" ? record.provider_calls : "manual_canary_only",
-    retired: record.retired === true || record.status === "retired",
-    retirement_label: typeof record.retirement_label === "string" ? record.retirement_label : null,
-    settlement_available: record.settlement_available !== false,
-  };
-}
-
 function normalizeProfile(value: unknown): ModelFabricProfileStatus | null {
   const record = recordOf(value);
   if (!record || typeof record.id !== "string" || typeof record.model !== "string") return null;
@@ -811,7 +674,25 @@ function normalizeWorkload(value: unknown): ModelFabricWorkloadStatus | null {
     receipt_persistence_degraded: typeof record.receipt_persistence_degraded === "boolean"
       ? record.receipt_persistence_degraded
       : null,
+    last_workload: typeof record.last_workload === "string" ? record.last_workload : null,
+    last_content_origins: stringArray(record.last_content_origins),
   };
+}
+
+function normalizeRouteSpecs(value: unknown): Record<string, ModelFabricRouteSpec> {
+  const specs: Record<string, ModelFabricRouteSpec> = {};
+  Object.entries(recordOf(value) ?? {}).forEach(([path, item]) => {
+    const spec = recordOf(item);
+    if (!spec || typeof spec.workload !== "string" || typeof spec.content_origin !== "string"
+      || typeof spec.task_class !== "string") return;
+    specs[path] = {
+      workload: spec.workload,
+      content_origin: spec.content_origin,
+      task_class: spec.task_class,
+      replaces: typeof spec.replaces === "string" ? spec.replaces : null,
+    };
+  });
+  return specs;
 }
 
 export function normalizeModelFabricRuntime(value: unknown): ModelFabricRuntimeStatus | null {
@@ -859,8 +740,13 @@ export function normalizeModelFabricRuntime(value: unknown): ModelFabricRuntimeS
     },
     runtime_paths,
     workloads,
-    openrouter_setup: normalizeOpenRouterSetup(record.openrouter_setup),
+    route_specs: normalizeRouteSpecs(record.route_specs),
   };
+}
+
+/** True when model-fabric configuration cannot be read (e.g. "degraded"); "missing" is a clean fresh workspace. */
+export function isConfigurationUnreadable(status: string | null | undefined): boolean {
+  return status != null && status !== "ready" && status !== "missing";
 }
 
 export function normalizeModelFabricSettings(value: unknown): ModelFabricSettingsStatus | null {
@@ -870,6 +756,7 @@ export function normalizeModelFabricSettings(value: unknown): ModelFabricSetting
   const policies = Array.isArray(record.workload_policies) ? record.workload_policies : [];
   const nearText = normalizeNearTextSetup(record.near_text);
   const nearTee = normalizeNearTeeSetup(record.near_tee);
+  const ownServer = normalizeOwnServerSetup(record.own_server);
   return {
     schema_version: record.schema_version,
     status: record.status,
@@ -903,46 +790,20 @@ export function normalizeModelFabricSettings(value: unknown): ModelFabricSetting
       ? record.canary_endpoint
       : "/api/settings/model-fabric/canary",
     canary_proof_ttl: normalizeProofTtl(record.canary_proof_ttl),
-    openrouter_setup: normalizeOpenRouterSetup(record.openrouter_setup),
     near_text: nearText,
     near_text_metadata_unavailable: record.near_text_metadata_unavailable === true || (record.near_text != null && !nearText),
     near_tee: nearTee,
     near_tee_metadata_unavailable: record.near_tee != null && !nearTee,
+    own_server: ownServer,
+    own_server_metadata_unavailable: record.own_server != null && !ownServer,
     active_inference_provider: typeof record.active_inference_provider === "string" ? record.active_inference_provider : null,
     inference_accounting: normalizeInferenceAccounting(record.inference_accounting),
     egress_revision: typeof record.egress_revision === "number" ? record.egress_revision : undefined,
     egress_revoked: record.egress_revoked === true,
     inference_lane: normalizeInferenceLane(record.inference_lane),
     near_text_ready: record.near_text_ready === true,
-    // Fail closed: only an explicit "active" report un-retires the UI.
-    openrouter_retired: recordOf(recordOf(record.provider_retirement)?.openrouter)?.state !== "active",
     inference_block_reason: typeof record.inference_block_reason === "string" ? record.inference_block_reason : null,
   };
-}
-
-/**
- * Compact chat-route proof posture for the composer meta line, e.g.
- * "PROOFS 5H LEFT", "PROOF EXPIRED: HEALTH" or "PROOF FAILED: TOOL USE". Null when no text-route proof
- * metadata exists (legacy or unconfigured deployments).
- */
-export function textRouteProofLabel(runtime: ModelFabricRuntimeStatus | null | undefined, now = Date.now()): string | null {
-  const proofs = runtime?.proofs.filter((proof) => proof.profile_id === "openrouter.text") ?? [];
-  if (!proofs.length) return null;
-  const capability = (value: string) => value.replace(/_/g, " ").toUpperCase();
-  // A failed canary needs a different fix than a missing one (check the
-  // model, upstream or timeout before proving again), so name it.
-  const failed = proofs.find((proof) => proof.status === "failed");
-  if (failed) return "PROOF FAILED: " + capability(failed.capability);
-  const expired = proofs.find((proof) => proof.status === "stale");
-  if (expired) return "PROOF EXPIRED: " + capability(expired.capability);
-  const missing = proofs.find((proof) => proof.status !== "fresh");
-  if (missing) return "PROOF MISSING: " + capability(missing.capability);
-  const expiries = proofs.map((proof) => (proof.expires_at ? Date.parse(proof.expires_at) : Number.NaN)).filter(Number.isFinite);
-  if (!expiries.length) return null;
-  const remainingMs = Math.min(...expiries) - now;
-  if (remainingMs <= 0) return "PROOF EXPIRED";
-  const minutes = Math.floor(remainingMs / 60_000);
-  return "PROOFS " + (minutes >= 60 ? Math.floor(minutes / 60) + "H" : Math.max(minutes, 1) + "M") + " LEFT";
 }
 
 export const DEFAULT_PROOF_TTL_SECONDS = 3600;
@@ -1031,4 +892,624 @@ export function catalogBasisText(slot: NearTeeSlotStatus | null | undefined): st
     ? ` · latest background read failed (${readable(slot.catalog_background_read.last_attempt_error ?? "unknown")}); the last confirmation stays in force`
     : "";
   return setup + confirmed + read + ". Stays valid until the model or slot settings change.";
+}
+
+// ---- ADR-040: the operator's own model server
+//
+// Mirrors backend/src/api/model_fabric_settings.py (`_own_server_setup_status`,
+// `run_own_server_check`, the own-server canary reply, `OwnServerSetupInput`)
+// and backend/src/model_fabric/retirement.py (`OWN_SERVER_SLOT_LABELS`). No
+// field is invented here: anything else the backend sends is dropped, so a
+// secret it might return by mistake never enters the retained cache.
+
+export type OwnServerSlotName = "text" | "vision" | "embedding";
+export type OwnServerProviderChoice = "near_tee" | "own_server";
+export type OwnServerReasoningEffort = "none" | "low" | "medium" | "high";
+export const OWN_SERVER_REASONING_EFFORTS: readonly OwnServerReasoningEffort[] = ["none", "low", "medium", "high"];
+export const OWN_SERVER_SLOTS: readonly OwnServerSlotName[] = ["text", "vision", "embedding"];
+/** Slots the backend can move to the operator's server today (`OWN_SERVER_IMPLEMENTED_SLOTS`). */
+export const OWN_SERVER_IMPLEMENTED_SLOTS: readonly OwnServerSlotName[] = ["text", "vision", "embedding"];
+/** What a slot's own-server Test can ask for (the canary `capability`). */
+export type OwnServerTestCapability = "text" | "vision" | "structured_output" | "embedding";
+
+/** `OwnServerSlotInput` bounds. */
+export const OWN_SERVER_LIMITS = {
+  maxInputTokens: 2_097_152, maxOutputTokens: 131_072, minTimeoutSeconds: 1, maxTimeoutSeconds: 600,
+  defaultTimeoutSeconds: 120, maxTemperature: 2, maxBaseUrlLength: 512, maxKeyLength: 512,
+  /** Embedding slot: inputs per request (`max_batch_size`). */
+  maxBatchSize: 64, defaultBatchSize: 16,
+} as const;
+/** The canary endpoint's own timeout cap (`_MAX_CANARY_TIMEOUT_SECONDS`): Test waits at most this long. */
+export const OWN_SERVER_TEST_MAX_SECONDS = 180;
+
+export interface OwnServerSlotStatus {
+  model_id: string;
+  enabled: boolean;
+  max_input_tokens: number;
+  max_output_tokens: number;
+  timeout_seconds: number;
+  temperature: number | null;
+  provider: OwnServerProviderChoice;
+  profile_id: string;
+  status: "not_selected" | "ready" | "blocked";
+  reason_code: string | null;
+  reason_label: string | null;
+  consent_current: boolean;
+  /** The honest label for this slot, or null when it did not read as one. */
+  label: string | null;
+  /** Embedding slot: inputs per request; null for the other slots. */
+  max_batch_size: number | null;
+  /** Embedding slot: the current passing Test (bound to endpoint revision, model and profile; never expires by age). */
+  test: OwnServerSlotTest | null;
+  /** True for the embedding slot until a passing Test exists for its current binding. */
+  test_required: boolean;
+  /** Vision slot: how structured answers are asked for; null for the other slots. */
+  structured_output: OwnServerStructuredOutput | null;
+  /** Optional OpenAI reasoning_effort hint for text/vision slots; null if unset. */
+  reasoning_effort?: OwnServerReasoningEffort | null;
+}
+
+export interface OwnServerSlotTest {
+  dimension: number | null;
+  checked_at: string;
+  response_model: string | null;
+}
+
+export interface OwnServerStructuredOutput {
+  /** json_schema only after a passing structured-output check for the exact profile; otherwise strictly validated prompt JSON. */
+  mode: "json_schema" | "prompt_json";
+  checked_at: string | null;
+}
+
+/** Where a re-index sends memory text (`destination` of the own-server re-index status). */
+export interface OwnServerEmbeddingDestination {
+  provider: "own_server";
+  host: string;
+  endpoint_revision: number;
+  /** Sent back as `memory_egress_destination` when the operator starts a re-index. */
+  id: string;
+  /** The honest embedding label, e.g. "Your own server — memory text is sent unencrypted to gpu-host". */
+  label: string;
+}
+
+/** The re-index status when the embedding slot runs on the operator's server. */
+export interface OwnServerEmbeddingIndexStatus extends NearTeeEmbeddingIndexStatus {
+  provider: "own_server";
+  /** Null when the destination could not be read as an honest one; no re-index can then start. */
+  destination: OwnServerEmbeddingDestination | null;
+}
+
+export interface OwnServerModelMetadata {
+  context_length?: number;
+  max_completion_tokens?: number;
+  capabilities?: string[];
+  status?: "up" | "parked";
+  default_parameters?: Record<string, number>;
+  mode_parameters?: {
+    non_thinking?: Record<string, number>;
+  };
+}
+
+export interface OwnServerEndpointStatus {
+  revision: number;
+  checked_at: string;
+  addresses: string[];
+  models: string[];
+  models_dropped: number;
+  address_changed: boolean;
+  model_metadata?: Record<string, OwnServerModelMetadata>;
+}
+
+export interface OwnServerSetupStatus {
+  status: "not_configured" | "configured" | "ready" | "blocked";
+  reason_code: string | null;
+  reason_label: string | null;
+  base_url: string | null;
+  host: string | null;
+  scheme: "http" | "https" | null;
+  label: string | null;
+  key_present: boolean;
+  credential_fingerprint: string | null;
+  slot_providers: Record<OwnServerSlotName, OwnServerProviderChoice>;
+  slots: Partial<Record<OwnServerSlotName, OwnServerSlotStatus>>;
+  /** The checked record of the saved address, or null when it has none. */
+  endpoint: OwnServerEndpointStatus | null;
+  cost_label: string | null;
+  /** Present when the embedding slot is set to the own server. */
+  embedding_index: OwnServerEmbeddingIndexStatus | null;
+}
+
+/** `own_server_check` in the "Check server" reply. */
+export interface OwnServerCheckResult {
+  outcome: "passed";
+  base_url: string;
+  endpoint_revision: number;
+  revision_changed: boolean;
+  models: string[];
+  /** False when the checked address is not the saved one yet: a save adopts it. */
+  saved: boolean;
+  models_dropped: number;
+  latency_ms: number;
+  label: string | null;
+  model_metadata?: Record<string, OwnServerModelMetadata>;
+}
+
+/** `own_server_test` in the canary reply. */
+export interface OwnServerTestResult {
+  outcome: string;
+  error_code: string | null;
+  latency_ms: number | null;
+  response_model: string | null;
+  cost_label: string | null;
+  message: string | null;
+  /** Embedding Test: the vector size the server returned. Absent for other Tests. */
+  dimension?: number | null;
+  /** Vision structured-output check: the mode the slot now uses. Absent for other Tests. */
+  structured_mode?: "json_schema" | "prompt_json" | null;
+}
+
+const OWN_SERVER_LABEL = /^Your own server — (?:(text|memory text) is|(screenshots) (?:is|are)) sent (unencrypted|over HTTPS) to (\S+)$/;
+const OWN_SERVER_SLOT_WORD: Record<OwnServerSlotName, string> = { text: "text", vision: "screenshots", embedding: "memory text" };
+
+function schemeOf(baseUrl: string | null | undefined): "http" | "https" | null {
+  const match = /^(https?):\/\//i.exec(baseUrl ?? "");
+  return match ? (match[1].toLowerCase() as "http" | "https") : null;
+}
+
+/**
+ * The backend's honest label, kept only when it says exactly what ADR-040
+ * says: the slot's data, sent unencrypted (http) or over HTTPS (https) to the
+ * host. Anything else (a label that does not match the scheme, or any other
+ * wording) is dropped, and the UI then offers no consent.
+ */
+export function honestOwnServerLabel(value: unknown, baseUrl: string | null | undefined, slot: OwnServerSlotName = "text"): string | null {
+  if (typeof value !== "string") return null;
+  const match = OWN_SERVER_LABEL.exec(value);
+  const word = match?.[1] ?? match?.[2];
+  if (!match || word !== OWN_SERVER_SLOT_WORD[slot]) return null;
+  const scheme = schemeOf(baseUrl);
+  if (scheme === null || (match[3] === "over HTTPS") !== (scheme === "https")) return null;
+  // The label must name the host the base URL points at (IPv6 without brackets).
+  const host = ownServerUrlHost(baseUrl);
+  if (host === null || match[4].replace(/^\[|\]$/g, "").toLowerCase() !== host) return null;
+  return value;
+}
+
+/**
+ * The honest label for `slot`, read from the text label of the same address
+ * (the check reply and the top-level label name text). Only the slot's word
+ * changes; scheme and host are re-checked against the base URL.
+ */
+export function ownServerSlotLabelFrom(textLabel: string | null | undefined, baseUrl: string | null | undefined, slot: OwnServerSlotName): string | null {
+  const honest = honestOwnServerLabel(textLabel, baseUrl, "text");
+  if (honest === null) return null;
+  const verb = slot === "vision" ? "are" : "is";
+  return honestOwnServerLabel(honest.replace(/^Your own server — text is/, `Your own server — ${OWN_SERVER_SLOT_WORD[slot]} ${verb}`), baseUrl, slot);
+}
+
+/** The host of a base URL, lower-case and without IPv6 brackets; null when it does not parse. */
+export function ownServerUrlHost(baseUrl: string | null | undefined): string | null {
+  try { return new URL(baseUrl ?? "").hostname.replace(/^\[|\]$/g, "").toLowerCase() || null; } catch { return null; }
+}
+
+/** A listed model id within the ADR-040 bound: 1-256 printable ASCII characters, no whitespace. */
+export function boundedOwnServerModelId(value: unknown): value is string {
+  return typeof value === "string" && value.length >= 1 && value.length <= 256 && /^[\x21-\x7e]+$/.test(value);
+}
+
+function ownServerModels(value: unknown): string[] {
+  return Array.isArray(value) ? Array.from(new Set(value.filter(boundedOwnServerModelId))).slice(0, 256) : [];
+}
+
+function safeInt(value: unknown, min: number, max: number): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= min && value <= max;
+}
+
+function nullableText(value: unknown): string | null {
+  return typeof value === "string" ? value : null;
+}
+
+function normalizeOwnServerSlot(value: unknown, name: OwnServerSlotName, baseUrl: string | null): OwnServerSlotStatus | null {
+  const row = recordOf(value);
+  if (!row || typeof row.model_id !== "string" || typeof row.enabled !== "boolean"
+    || !safeInt(row.max_input_tokens, 1, OWN_SERVER_LIMITS.maxInputTokens)
+    || !safeInt(row.max_output_tokens, 1, OWN_SERVER_LIMITS.maxOutputTokens)
+    || typeof row.timeout_seconds !== "number" || !Number.isFinite(row.timeout_seconds)
+    || row.timeout_seconds < OWN_SERVER_LIMITS.minTimeoutSeconds || row.timeout_seconds > OWN_SERVER_LIMITS.maxTimeoutSeconds
+    || !(row.temperature === null || row.temperature === undefined
+      || (typeof row.temperature === "number" && row.temperature >= 0 && row.temperature <= OWN_SERVER_LIMITS.maxTemperature))
+    || (row.provider !== "near_tee" && row.provider !== "own_server")
+    || !["not_selected", "ready", "blocked"].includes(String(row.status))
+    || typeof row.consent_current !== "boolean") return null;
+  return {
+    model_id: row.model_id, enabled: row.enabled,
+    max_input_tokens: row.max_input_tokens, max_output_tokens: row.max_output_tokens,
+    timeout_seconds: row.timeout_seconds, temperature: typeof row.temperature === "number" ? row.temperature : null,
+    provider: row.provider, profile_id: `own_server.${name}`,
+    status: row.status as OwnServerSlotStatus["status"],
+    reason_code: nullableText(row.reason_code), reason_label: nullableText(row.reason_label),
+    consent_current: row.consent_current, label: honestOwnServerLabel(row.label, baseUrl, name),
+    max_batch_size: name === "embedding" && safeInt(row.max_batch_size, 1, OWN_SERVER_LIMITS.maxBatchSize) ? row.max_batch_size : null,
+    test: name === "embedding" ? normalizeOwnServerSlotTest(row.test) : null,
+    // Fail closed: an embedding slot without a readable answer needs a Test.
+    test_required: name === "embedding" ? row.test_required !== false : row.test_required === true,
+    structured_output: name === "vision" ? normalizeStructuredOutput(row.structured_output) : null,
+    reasoning_effort: typeof row.reasoning_effort === "string"
+      && OWN_SERVER_REASONING_EFFORTS.includes(row.reasoning_effort as OwnServerReasoningEffort)
+      ? (row.reasoning_effort as OwnServerReasoningEffort)
+      : null,
+  };
+}
+
+function normalizeOwnServerSlotTest(value: unknown): OwnServerSlotTest | null {
+  const row = recordOf(value);
+  if (!row || typeof row.checked_at !== "string") return null;
+  return {
+    dimension: safeInt(row.dimension, 1, Number.MAX_SAFE_INTEGER) ? row.dimension : null,
+    checked_at: row.checked_at,
+    response_model: boundedOwnServerModelId(row.response_model) ? row.response_model : null,
+  };
+}
+
+/** Never claims json_schema unless the backend says so; anything else is strictly validated prompt JSON. */
+function normalizeStructuredOutput(value: unknown): OwnServerStructuredOutput {
+  const row = recordOf(value);
+  return { mode: row?.mode === "json_schema" ? "json_schema" : "prompt_json", checked_at: nullableText(row?.checked_at) };
+}
+
+const DESTINATION_ID = /^[\x21-\x7e]{1,256}$/;
+
+/**
+ * The own-server re-index status. The destination is kept only when its label
+ * is the honest embedding label for the saved address and names the same host;
+ * otherwise it is null and the UI offers no consent and no Start.
+ */
+function normalizeOwnServerEmbeddingIndex(value: unknown, baseUrl: string | null): OwnServerEmbeddingIndexStatus | null {
+  const row = recordOf(value);
+  if (!row || row.provider !== "own_server") return null;
+  const base = normalizeEmbeddingIndex(row);
+  if (!base) return null;
+  const raw = recordOf(row.destination);
+  let destination: OwnServerEmbeddingDestination | null = null;
+  if (raw && raw.provider === "own_server" && typeof raw.host === "string"
+    && safeInt(raw.endpoint_revision, 1, Number.MAX_SAFE_INTEGER) && typeof raw.id === "string" && DESTINATION_ID.test(raw.id)) {
+    const label = honestOwnServerLabel(raw.label, baseUrl, "embedding");
+    const host = ownServerUrlHost(baseUrl);
+    if (label !== null && host !== null && raw.host.replace(/^\[|\]$/g, "").toLowerCase() === host) {
+      destination = { provider: "own_server", host: raw.host, endpoint_revision: raw.endpoint_revision, id: raw.id, label };
+    }
+  }
+  return { ...base, provider: "own_server", destination };
+}
+
+const KNOWN_CAPABILITY_NAMES = new Set(["tools", "vision", "reasoning", "embedding"]);
+
+function normalizeSamplingDict(value: unknown): Record<string, number> | undefined {
+  const row = recordOf(value);
+  if (!row) return undefined;
+  const out: Record<string, number> = {};
+  const check = (key: string, low: number, high: number, minInc = true, intOnly = false) => {
+    const v = row[key];
+    if (typeof v !== "number" || !Number.isFinite(v)) return;
+    if (intOnly && !Number.isInteger(v)) return;
+    if ((minInc ? v < low : v <= low) || v > high) return;
+    out[key] = v;
+  };
+  check("temperature", 0, 2);
+  check("top_p", 0, 1, false);
+  check("top_k", 1, 1000, true, true);
+  check("min_p", 0, 1);
+  check("presence_penalty", -2, 2);
+  check("repetition_penalty", 0, 5, false);
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function normalizeModelMetadataMap(value: unknown): Record<string, OwnServerModelMetadata> | undefined {
+  const raw = recordOf(value);
+  if (!raw) return undefined;
+  const out: Record<string, OwnServerModelMetadata> = {};
+  let count = 0;
+  for (const [modelId, item] of Object.entries(raw)) {
+    if (count >= 256) break;
+    if (!boundedOwnServerModelId(modelId)) continue;
+    const row = recordOf(item);
+    if (!row) continue;
+    const entry: OwnServerModelMetadata = {};
+    if (safeInt(row.context_length, 1, OWN_SERVER_LIMITS.maxInputTokens)) entry.context_length = row.context_length;
+    if (safeInt(row.max_completion_tokens, 1, OWN_SERVER_LIMITS.maxOutputTokens)) {
+      entry.max_completion_tokens = row.max_completion_tokens;
+    }
+    if (Array.isArray(row.capabilities)) {
+      const caps = Array.from(
+        new Set(row.capabilities.filter((c): c is string => typeof c === "string" && KNOWN_CAPABILITY_NAMES.has(c))),
+      );
+      if (caps.length > 0) entry.capabilities = caps;
+    }
+    if (row.status === "up" || row.status === "parked") entry.status = row.status;
+    const defaults = normalizeSamplingDict(row.default_parameters);
+    if (defaults) entry.default_parameters = defaults;
+    const modeRow = recordOf(row.mode_parameters);
+    const nonThinking = modeRow ? normalizeSamplingDict(modeRow.non_thinking) : undefined;
+    if (nonThinking) entry.mode_parameters = { non_thinking: nonThinking };
+    if (Object.keys(entry).length > 0) {
+      out[modelId] = entry;
+      count += 1;
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function normalizeOwnServerEndpoint(value: unknown): OwnServerEndpointStatus | null {
+  const row = recordOf(value);
+  if (!row || !safeInt(row.revision, 1, Number.MAX_SAFE_INTEGER) || typeof row.checked_at !== "string"
+    || !Array.isArray(row.models) || typeof row.address_changed !== "boolean") return null;
+  const model_metadata = normalizeModelMetadataMap(row.model_metadata);
+  return {
+    revision: row.revision, checked_at: row.checked_at, addresses: stringArray(row.addresses),
+    models: ownServerModels(row.models),
+    models_dropped: safeInt(row.models_dropped, 0, Number.MAX_SAFE_INTEGER) ? row.models_dropped : 0,
+    address_changed: row.address_changed,
+    ...(model_metadata ? { model_metadata } : {}),
+  };
+}
+
+export function normalizeOwnServerSetup(value: unknown): OwnServerSetupStatus | null {
+  const row = recordOf(value);
+  if (!row || !["not_configured", "configured", "ready", "blocked"].includes(String(row.status))
+    || typeof row.key_present !== "boolean"
+    || !(row.base_url === null || typeof row.base_url === "string")
+    || !(row.credential_fingerprint === null || typeof row.credential_fingerprint === "string")) return null;
+  const rawProviders = recordOf(row.slot_providers);
+  if (!rawProviders) return null;
+  const slot_providers = {} as Record<OwnServerSlotName, OwnServerProviderChoice>;
+  for (const name of OWN_SERVER_SLOTS) {
+    const choice = rawProviders[name] ?? "near_tee";
+    if (choice !== "near_tee" && choice !== "own_server") return null;
+    slot_providers[name] = choice;
+  }
+  const baseUrl = row.base_url as string | null;
+  const rawSlots = recordOf(row.slots) ?? {};
+  const slots: Partial<Record<OwnServerSlotName, OwnServerSlotStatus>> = {};
+  for (const name of OWN_SERVER_SLOTS) {
+    if (rawSlots[name] == null) continue;
+    const slot = normalizeOwnServerSlot(rawSlots[name], name, baseUrl);
+    // A slot the client cannot read is never shown as anything but unreadable.
+    if (!slot) return null;
+    slots[name] = slot;
+  }
+  const scheme = row.scheme === "http" || row.scheme === "https" ? row.scheme : schemeOf(baseUrl);
+  return {
+    status: row.status as OwnServerSetupStatus["status"],
+    reason_code: nullableText(row.reason_code), reason_label: nullableText(row.reason_label),
+    base_url: baseUrl, host: nullableText(row.host), scheme,
+    label: honestOwnServerLabel(row.label, baseUrl),
+    key_present: row.key_present, credential_fingerprint: row.credential_fingerprint as string | null,
+    slot_providers, slots, endpoint: normalizeOwnServerEndpoint(row.endpoint),
+    cost_label: nullableText(row.cost_label),
+    embedding_index: normalizeOwnServerEmbeddingIndex(row.embedding_index, baseUrl),
+  };
+}
+
+export function normalizeOwnServerCheck(value: unknown): OwnServerCheckResult | null {
+  const row = recordOf(value);
+  if (!row || row.outcome !== "passed" || typeof row.base_url !== "string"
+    || !safeInt(row.endpoint_revision, 1, Number.MAX_SAFE_INTEGER) || !Array.isArray(row.models)
+    || typeof row.saved !== "boolean") return null;
+  const model_metadata = normalizeModelMetadataMap(row.model_metadata);
+  return {
+    outcome: "passed", base_url: row.base_url, endpoint_revision: row.endpoint_revision,
+    revision_changed: row.revision_changed === true, models: ownServerModels(row.models), saved: row.saved,
+    models_dropped: safeInt(row.models_dropped, 0, Number.MAX_SAFE_INTEGER) ? row.models_dropped : 0,
+    latency_ms: safeInt(row.latency_ms, 0, Number.MAX_SAFE_INTEGER) ? row.latency_ms : 0,
+    label: honestOwnServerLabel(row.label, row.base_url),
+    ...(model_metadata ? { model_metadata } : {}),
+  };
+}
+
+export function normalizeOwnServerTest(value: unknown): OwnServerTestResult | null {
+  const row = recordOf(value);
+  if (!row || typeof row.outcome !== "string") return null;
+  const test = recordOf(row.own_server_test);
+  return {
+    outcome: row.outcome, error_code: nullableText(row.error_code),
+    latency_ms: safeInt(test?.latency_ms, 0, Number.MAX_SAFE_INTEGER) ? test?.latency_ms as number : null,
+    response_model: boundedOwnServerModelId(test?.response_model) ? test?.response_model as string : null,
+    cost_label: nullableText(test?.cost_label), message: nullableText(test?.message),
+    // Only present when the backend sent them, so a text Test reads exactly as before.
+    ...(test && "dimension" in test ? { dimension: safeInt(test.dimension, 1, Number.MAX_SAFE_INTEGER) ? test.dimension : null } : {}),
+    ...(test && "structured_mode" in test ? {
+      structured_mode: test.structured_mode === "json_schema" || test.structured_mode === "prompt_json" ? test.structured_mode : null,
+    } : {}),
+  };
+}
+
+/**
+ * Plain text for every own-server code the backend can return. The
+ * `{server}` wording mirrors `OWN_SERVER_SLOT_LABELS` in
+ * backend/src/model_fabric/retirement.py; the address and URL codes (which the
+ * backend reports without their own label) are worded here. Every text
+ * points at Settings → Model.
+ */
+const OWN_SERVER_CODE_TEXT: Record<string, string> = {
+  // Slot block reasons (retirement.py).
+  own_server_slot_unconfigured: "This slot is set to {server} but has no model yet. Pick one in Settings → Model.",
+  own_server_slot_disabled: "This slot is set to {server} but is turned off in Settings → Model.",
+  own_server_slot_not_implemented: "{Server} cannot serve this slot yet. Choose NEAR AI for it in Settings → Model.",
+  own_server_base_url_required: "Enter your server's address in Settings → Model.",
+  own_server_not_checked: "Check {server} in Settings → Model before using it.",
+  own_server_address_changed: "The address of {server} changed since you checked it. Check the server again in Settings → Model.",
+  own_server_model_not_listed: "{Server} no longer lists the model chosen for this slot. Pick another model or check the server again in Settings → Model.",
+  own_server_purpose_consent_required: "Confirm in Settings → Model that this slot may send data to {server}.",
+  own_server_embedding_test_required: "Run Test for memory search on {server} in Settings → Model, so Seraph knows the size of its vectors.",
+  own_server_embedding_dimension_mismatch: "{Server} returned vectors of another size than the last Test. Run Test again in Settings → Model, then re-index memory.",
+  // Request failures (retirement.py).
+  own_server_unreachable: "{Server} did not answer. Check that it is running, or choose NEAR AI for this slot in Settings → Model.",
+  own_server_timeout: "{Server} did not answer in time. A model that is still loading can be slow; try again, or raise the timeout in Settings → Model.",
+  own_server_deadline_insufficient: "There was not enough time left to ask {server}. Try again, or raise the timeout in Settings → Model.",
+  own_server_http_error: "{Server} refused the request. Check the server and its model in Settings → Model.",
+  own_server_redirect_refused: "{Server} answered with a redirect, which Seraph never follows. Check the address in Settings → Model.",
+  own_server_input_too_large: "The request is larger than this slot's input limit in Settings → Model.",
+  own_server_credential_unavailable: "The API key for {server} could not be read. Enter it again in Settings → Model.",
+  // Save refusals (model_fabric_settings.py).
+  own_server_acknowledgement_required: "Tick the box in Settings → Model to allow sending this slot's data to {server}.",
+  own_server_api_key_invalid: "That API key can't be used: it is too long or has control characters. Enter it again in Settings → Model.",
+  own_server_api_key_conflict: "Replace the key or remove it, not both at once, in Settings → Model.",
+  own_server_endpoint_record_unavailable: "Seraph checked {server} but could not store the result. Check the server again in Settings → Model.",
+  own_server_credential_revision_changed: "Settings changed while the API key was read. Check the server again in Settings → Model.",
+  own_server_capability_check_unsupported: "That test is not available for {server}. Use Test in Settings → Model.",
+  own_server_models_invalid: "{Server} answered, but its model list could not be read. Check that it speaks the OpenAI API at this address in Settings → Model.",
+  own_server_response_invalid: "{Server} gave an answer Seraph could not read. Check the server and its model in Settings → Model.",
+  own_server_response_too_large: "{Server} sent more than Seraph reads. Check the server and its model in Settings → Model.",
+  own_server_empty_output: "{Server} answered with no text. Check the model in Settings → Model.",
+  own_server_transport_failed: "{Server} did not answer. Check that it is running, or choose NEAR AI for this slot in Settings → Model.",
+  // Re-index refusals (the embedding re-index routes).
+  own_server_memory_egress_destination_required: "Tick the box naming {server} before re-indexing memory in Settings → Model.",
+  own_server_memory_egress_destination_changed: "Where memory text would go changed since this page loaded. Look at the destination again and tick the box in Settings → Model.",
+  own_server_memory_egress_acknowledgement_required: "Tick the box naming {server} before re-indexing memory in Settings → Model.",
+  own_server_reindex_already_running: "A re-index into {server} is already running.",
+  own_server_reindex_interrupted: "The last re-index into {server} was interrupted. Start it again to resume.",
+  own_server_reindex_interrupted_job_unclosed: "Seraph could not close the interrupted re-index into {server}. Try again.",
+  own_server_reindex_job_not_found: "Seraph has no such re-index into {server}.",
+  own_server_reindex_over_cap: "There are more memories than one re-index into {server} covers; recall matches words until all are indexed.",
+  own_server_reindex_items_remaining: "Some memories are not indexed on {server} yet. Start the re-index again.",
+  own_server_reindex_failed: "The re-index into {server} failed. Start it again to resume.",
+  own_server_index_stale: "Memories changed since the re-index into {server}. Start it again.",
+  own_server_index_changed_during_run: "Memories changed during the re-index into {server}. Start it again.",
+  own_server_embedding_metadata_unavailable: "Seraph can't read the memory search setup for {server}. Reload Settings → Model.",
+  // Address checks (own_server_endpoint.py).
+  own_server_url_invalid: "That address is not a valid server address. Use something like http://gpu-host:18081/v1 in Settings → Model.",
+  own_server_url_scheme_invalid: "The address must start with http:// or https://. Fix it in Settings → Model.",
+  own_server_url_path_invalid: "The address must end in /v1 (or have no path). Fix it in Settings → Model.",
+  own_server_url_dot_segment: "The address may not contain . or .. path parts. Fix it in Settings → Model.",
+  own_server_url_empty_segment: "The address may not contain //. Fix it in Settings → Model.",
+  own_server_url_encoded_separator: "The address may not contain encoded /, \\ or . characters. Fix it in Settings → Model.",
+  own_server_url_credentials_forbidden: "Put the API key in its own field, not in the address. Fix it in Settings → Model.",
+  own_server_url_query_forbidden: "The address may not have a ?query or #fragment. Fix it in Settings → Model.",
+  own_server_url_zone_id_forbidden: "The address may not carry an IPv6 zone id (%…). Fix it in Settings → Model.",
+  own_server_address_unresolved: "Seraph could not find {server}. Check the name in Settings → Model.",
+  own_server_address_public: "{Server} is on a public address. Seraph only uses a server on this computer, your local network or Tailscale. Use another address in Settings → Model.",
+  own_server_address_link_local: "{Server} is on a link-local address, which Seraph never uses. Use another address in Settings → Model.",
+  own_server_address_multicast: "{Server} is on a multicast address, which Seraph never uses. Use another address in Settings → Model.",
+  own_server_address_unspecified: "{Server} is on an unspecified address. Use another address in Settings → Model.",
+  own_server_address_tailscale_service: "That is a Tailscale service address, not a model server. Use your server's own address in Settings → Model.",
+  own_server_address_seraph_port: "That port belongs to Seraph itself. Use your model server's port in Settings → Model.",
+  own_server_address_translated: "{Server} is on a translated IPv6 address, which Seraph never uses. Use another address in Settings → Model.",
+  own_server_address_set_too_large: "{Server} resolves to too many addresses. Use a name with fewer addresses in Settings → Model.",
+  own_server_address_invalid: "{Server} resolved to an address Seraph could not read. Check the name in Settings → Model.",
+  own_server_address_zone_id_forbidden: "{Server} resolved to an address with a zone id, which Seraph never uses. Use another address in Settings → Model.",
+  own_server_route_inactive: "Your own server is not the active chat route yet. Check the text slot in Settings → Model.",
+  // The check reply itself.
+  own_server_check_unreadable: "Seraph couldn't read the reply to the check. This is not a server outage; try Check server again, or reload Settings → Model.",
+  // Shared refusals.
+  provider_policy_revoked: "Sending data to model providers is switched off (revoked). Allow it again for this slot in Settings → Model.",
+  configuration_unreadable: "Seraph can't read its model settings, so nothing is sent. Reload Settings → Model and try again.",
+  provider_policy_revision_changed: "Model settings changed somewhere else. Nothing was saved; look at the settings again and retry.",
+  provider_policy_publication_unavailable: "Seraph could not save model settings right now. Nothing was changed; try again.",
+};
+const OWN_SERVER_FALLBACK_TEXT = "{Server} could not answer this request. Check the server in Settings → Model.";
+
+/**
+ * Plain text for an own-server code, naming the server's host. Unknown
+ * own-server codes read as the backend's fallback; other unknown codes get a
+ * neutral line with the code itself.
+ */
+export function ownServerCodeText(code: string | null | undefined, host?: string | null): string {
+  const template = OWN_SERVER_CODE_TEXT[code ?? ""]
+    ?? (String(code ?? "").startsWith("own_server_") ? OWN_SERVER_FALLBACK_TEXT : null);
+  const server = host ? `your own server at ${host}` : "your own server";
+  if (template === null) return `That did not work (${code || "unknown"}). See Settings → Model.`;
+  return template.replace(/\{server\}/g, server).replace(/\{Server\}/g, server.charAt(0).toUpperCase() + server.slice(1));
+}
+
+/** Every code `ownServerCodeText` words itself (for tests and docs checks). */
+export const OWN_SERVER_WORDED_CODES: readonly string[] = Object.keys(OWN_SERVER_CODE_TEXT);
+
+/** The first own-server or policy code in an error message, if any. */
+export function ownServerErrorCode(message: string | null | undefined): string | null {
+  const match = /\b(own_server_[a-z0-9_]+|provider_policy_[a-z_]+)\b/.exec(message ?? "");
+  return match ? match[1] : null;
+}
+
+/** One own-server slot as a save sends it (`OwnServerSlotInput`). */
+export interface OwnServerSlotFields {
+  model_id: string;
+  enabled: boolean;
+  max_input_tokens: number;
+  max_output_tokens: number;
+  timeout_seconds: number;
+  temperature?: number | null;
+  /** Optional reasoning effort hint for text/vision slots. */
+  reasoning_effort?: OwnServerReasoningEffort | null;
+  /** Embedding slot only. */
+  max_batch_size?: number;
+}
+
+/** Parse exact integer or shorthand token count (`512K` -> 524288, `1M` -> 1048576). */
+export function parseTokenLimit(raw: string, max: number): number | null {
+  const match = /^\s*(\d+(?:\.\d+)?)\s*([km]?)\s*$/i.exec(raw);
+  if (!match) return null;
+  const base = Number(match[1]);
+  if (!Number.isFinite(base) || base <= 0) return null;
+  const suffix = match[2].toLowerCase();
+  if (suffix === "" && !Number.isInteger(base)) return null;
+  const multiplier = suffix === "m" ? 1_048_576 : suffix === "k" ? 1024 : 1;
+  const value = Math.round(base * multiplier);
+  return Number.isSafeInteger(value) && value >= 1 && value <= max ? value : null;
+}
+
+/** Format binary-round token counts cleanly (`524288` -> `512K`, `65536` -> `64K`). */
+export function formatTokenLimit(tokens: number): string {
+  if (!Number.isFinite(tokens) || tokens < 1) return "0";
+  if (tokens >= 1_048_576 && tokens % 1_048_576 === 0) return `${tokens / 1_048_576}M`;
+  if (tokens >= 1024 && tokens % 1024 === 0) return `${tokens / 1024}K`;
+  return String(tokens);
+}
+
+export interface OwnServerSaveOptions {
+  revision: number;
+  /** Sent only when it changes the saved address. */
+  base_url?: string;
+  /** Per-slot "Where models run" choices to change; omitted slots keep theirs. */
+  providers?: Partial<Record<OwnServerSlotName, OwnServerProviderChoice>>;
+  /** The text slot to store; omitted keeps the stored slot. Same as `slots.text`. */
+  text?: OwnServerSlotFields;
+  /** Slots to store (one per save in the UI); omitted slots keep theirs. */
+  slots?: Partial<Record<OwnServerSlotName, OwnServerSlotFields>>;
+  /** Only ever true from the operator's own tick in the same render. */
+  acknowledged?: boolean;
+  /** A new key (write-only); blank keeps the stored one. */
+  api_key?: string;
+  clear_api_key?: boolean;
+}
+
+/** The PUT /api/settings/model-fabric body for the own server (its own mutation). */
+export function ownServerSavePayload({ revision, base_url, providers, text, slots, acknowledged, api_key, clear_api_key }: OwnServerSaveOptions): Record<string, unknown> {
+  const own: Record<string, unknown> = { schema_version: "seraph.own_server.setup.v1" };
+  if (base_url !== undefined) own.base_url = base_url;
+  if (providers && Object.keys(providers).length) own.slot_providers = { ...providers };
+  const chosen: Partial<Record<OwnServerSlotName, OwnServerSlotFields>> = { ...(text ? { text } : {}), ...slots };
+  const sent: Record<string, unknown> = {};
+  for (const name of OWN_SERVER_SLOTS) {
+    const fields = chosen[name];
+    if (!fields) continue;
+    sent[name] = name === "embedding" ? {
+      // Embeddings take no temperature and produce no text: one output token, as the backend requires.
+      model_id: fields.model_id, enabled: fields.enabled,
+      max_input_tokens: fields.max_input_tokens, max_output_tokens: 1,
+      timeout_seconds: fields.timeout_seconds, temperature: null,
+      max_batch_size: fields.max_batch_size ?? OWN_SERVER_LIMITS.defaultBatchSize,
+      data_egress_acknowledged: Boolean(fields.enabled && acknowledged === true),
+    } : {
+      model_id: fields.model_id, enabled: fields.enabled,
+      max_input_tokens: fields.max_input_tokens, max_output_tokens: fields.max_output_tokens,
+      timeout_seconds: fields.timeout_seconds,
+      ...(fields.temperature != null ? { temperature: fields.temperature } : {}),
+      ...(fields.reasoning_effort ? { reasoning_effort: fields.reasoning_effort } : {}),
+      data_egress_acknowledged: Boolean(fields.enabled && acknowledged === true),
+    };
+  }
+  if (Object.keys(sent).length) own.slots = sent;
+  if (api_key?.trim()) own.api_key = api_key;
+  if (clear_api_key) own.clear_api_key = true;
+  return { expected_policy_revision: revision, own_server: own };
 }

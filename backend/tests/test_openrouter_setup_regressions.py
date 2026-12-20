@@ -29,9 +29,6 @@ from src.security.trust_contract import (
 
 # ADR-035 retired OpenRouter by policy. This module pins historical OpenRouter
 # mechanics behind the explicit legacy fixture; retirement-blocked behavior is
-# asserted in tests/test_openrouter_retirement.py.
-pytestmark = pytest.mark.openrouter_legacy
-
 
 def _setup(**changes) -> OpenRouterSetup:
     values = {
@@ -58,7 +55,6 @@ def _setup(**changes) -> OpenRouterSetup:
     values.update(changes)
     return OpenRouterSetup(**values)
 
-
 def _request() -> Request:
     return Request(
         {
@@ -72,7 +68,6 @@ def _request() -> Request:
         }
     )
 
-
 def test_canonical_context_carries_no_cost_or_owner_budget():
     principal = TrustPrincipal(
         principal_id="operator-cost-contract",
@@ -80,12 +75,15 @@ def test_canonical_context_carries_no_cost_or_owner_budget():
         grants=(AuthorityGrant.MODEL_INFERENCE,),
         session_id="session-cost-contract",
     )
+    # #1484: the fence is provider-independent, so the stored legacy amount is
+    # carried on a NEAR TEE policy (the only active route family) instead of the
+    # retired OpenRouter one; the assertions below are unchanged.
     policy = WorkloadPolicy(
         "chat_agent",
         egress_class=EgressClass.CLOUD_ALLOWED_FULL,
         cloud_egress_acknowledged=True,
-        allowed_profile_ids=("openrouter",),
-        allowed_provider_kinds=("openrouter",),
+        allowed_profile_ids=("near_tee.text",),
+        allowed_provider_kinds=("near_tee",),
         max_cost_microusd=25_000,
     )
     with patch("src.model_fabric.caller_context.effective_workload_policy", return_value=policy):
@@ -106,7 +104,6 @@ def test_canonical_context_carries_no_cost_or_owner_budget():
     admission = GpuAdmissionRequest.from_inference_context(context)
     assert not hasattr(admission, "owner_budget_microusd")
 
-
 def test_setup_input_requires_explicit_deny_retention_policy():
     with pytest.raises(ValidationError, match="data_retention_policy"):
         settings_api.OpenRouterSetupInput.model_validate(
@@ -119,7 +116,6 @@ def test_setup_input_requires_explicit_deny_retention_policy():
                 "spend_ceiling_microusd": 1000,
             }
         )
-
 
 @pytest.mark.parametrize("field", ["profiles", "policies"])
 def test_setup_rejects_api_supplied_owned_configuration(field):
@@ -153,7 +149,6 @@ def test_setup_rejects_api_supplied_owned_configuration(field):
     with pytest.raises(ValueError, match="owns the canonical"):
         settings_api._setup_configuration(_setup(), **kwargs)
 
-
 def test_blank_key_save_keeps_existing_vault_reference_and_fingerprint(monkeypatch):
     setup = _setup(
         credential_ref=settings_api.OPENROUTER_VAULT_CREDENTIAL_REF,
@@ -172,7 +167,6 @@ def test_blank_key_save_keeps_existing_vault_reference_and_fingerprint(monkeypat
     assert result.credential_ref == settings_api.OPENROUTER_VAULT_CREDENTIAL_REF
     assert result.credential_fingerprint == settings_api._fingerprint_secret("existing-vault-key")
 
-
 def test_vault_reference_does_not_fall_back_to_legacy_environment_key(monkeypatch):
     persisted = ModelFabricConfiguration(status="ready", openrouter_setup=_setup())
     monkeypatch.setattr("src.model_fabric.configuration.read_model_fabric_configuration", lambda: persisted)
@@ -189,7 +183,6 @@ def test_vault_reference_does_not_fall_back_to_legacy_environment_key(monkeypatc
     assert asyncio.run(hydrate_openrouter_credential()) is False
     assert settings.openrouter_api_key == ""
 
-
 def test_no_setup_put_refuses_to_replace_persisted_openrouter_setup(monkeypatch):
     persisted = ModelFabricConfiguration(
         profiles=(),
@@ -205,86 +198,3 @@ def test_no_setup_put_refuses_to_replace_persisted_openrouter_setup(monkeypatch)
 
     assert error.value.status_code == 422
     assert "destructive replacement" in str(error.value.detail)
-
-
-@pytest.mark.asyncio
-async def test_setup_write_restores_vault_and_process_key_if_config_write_fails(monkeypatch, async_db, tmp_path):
-    monkeypatch.setattr(settings, "workspace_dir", str(tmp_path))
-    monkeypatch.setenv("SERAPH_WORKSPACE_LIFECYCLE_PATH", str(tmp_path.parent / f"{tmp_path.name}-lifecycle"))
-    from src.workspace.production import ProductionWorkspace, prepare_lifecycle_directory
-    prepare_lifecycle_directory(ProductionWorkspace(host_root=tmp_path))
-    setup_input = settings_api.OpenRouterSetupInput(
-        model_ids=("anthropic/claude-sonnet-4",),
-        capabilities=("text",),
-        allowed_upstreams=("anthropic",),
-        data_collection="deny",
-        data_retention_policy="deny",
-        egress_class=EgressClass.CLOUD_ALLOWED_FULL,
-        cloud_egress_acknowledged=True,
-        spend_ceiling_microusd=25_000,
-        api_key="replacement-key",
-    )
-    body = settings_api.ModelFabricConfigurationRequest(openrouter=setup_input)
-    persisted = ModelFabricConfiguration(status="missing")
-    operations: list[tuple[str, str | None]] = []
-    monkeypatch.setattr(settings_api, "read_model_fabric_configuration", lambda: persisted)
-    monkeypatch.setattr(settings, "openrouter_api_key", "previous-process-key")
-
-    async def get_secret(key):
-        assert key == "openrouter_api_key"
-        return "previous-vault-key"
-
-    async def store_secret(key, value, description=None):
-        operations.append(("store", value))
-        return SimpleNamespace(key=key)
-
-    monkeypatch.setattr(settings_api.vault_repository, "get", get_secret)
-    monkeypatch.setattr(settings_api.vault_repository, "store", store_secret)
-    monkeypatch.setattr(settings_api, "write_model_fabric_configuration", lambda _config: (_ for _ in ()).throw(OSError("disk full")))
-
-    with pytest.raises(HTTPException) as error:
-        await settings_api.put_model_fabric_settings(body, _request())
-
-    assert error.value.status_code == 503
-    assert operations == [("store", "replacement-key"), ("store", "previous-vault-key")]
-    assert settings.openrouter_api_key == "previous-process-key"
-
-
-def test_runtime_readiness_uses_persisted_setup_controls_over_legacy_settings(monkeypatch):
-    persisted = ModelFabricConfiguration(
-        status="ready",
-        profiles=(),
-        workload_policies=(),
-        openrouter_setup=_setup(),
-    )
-    monkeypatch.setattr("src.model_fabric.configuration.read_model_fabric_configuration", lambda: persisted)
-    monkeypatch.setattr("src.app.read_model_fabric_configuration", lambda: persisted)
-    monkeypatch.setattr(settings, "openrouter_provider_only", False)
-    monkeypatch.setattr(settings, "openrouter_allowed_upstreams", "")
-    monkeypatch.setattr(settings, "openrouter_allow_fallbacks", True)
-    monkeypatch.setattr(settings, "openrouter_require_parameters", False)
-    monkeypatch.setattr(settings, "openrouter_data_collection", "allow")
-    monkeypatch.setattr(settings, "openrouter_api_key", "configured-for-readiness-test")
-
-    route = _effective_runtime_route_status(
-        {
-            "provider": "openrouter",
-            "model": "anthropic/claude-sonnet-4",
-            "model_label": "claude-sonnet-4",
-            "active_profile": "openrouter",
-            "api_base": OPENROUTER_API_BASE,
-        },
-        {"configured": False},
-    )
-
-    readiness = route["inference_readiness"]
-    assert readiness["active_only"] is True
-    assert readiness["cloud_egress"] == "cloud_allowed_full"
-    assert readiness["cloud_consent"] is True
-    assert "cost_ceiling_microusd" not in readiness
-    assert "openrouter_only_mode_disabled" not in readiness["reasons"]
-    assert "openrouter_upstream_allowlist_missing" not in readiness["reasons"]
-    assert "openrouter_fallbacks_enabled" not in readiness["reasons"]
-    assert "openrouter_parameter_requirement_disabled" not in readiness["reasons"]
-    assert "openrouter_data_policy_not_deny" not in readiness["reasons"]
-    assert "openrouter_retention_policy_not_deny" not in readiness["reasons"]

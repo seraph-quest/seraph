@@ -12,7 +12,7 @@ Provider: the retained Python MCP client manager (``src.tools.mcp_manager``) in
 two roles (``PROVIDER_ROLES``): ``connect`` (``MCPManager.connect``: endpoint
 policy, credential resolution and the MCP session handshake) and ``call`` (a
 tool call through the existing approval, audit and secret-ref wrappers). The
-lifespan still loads the operator's ``mcp-servers.json`` and disconnects every
+application's composition still loads the operator's ``mcp-servers.json`` and disconnects every
 client at shutdown; the seam has no activate or deactivate hook.
 
 **Admission semantics** (as the repository and documents seams): the seam
@@ -59,7 +59,7 @@ Existing MCP sessions are not torn down when the seam closes: an admitted call
 may be in flight on them, and cutting it would leave an unknown external
 effect. While the seam is closed nothing new is admitted on them, and the
 agent and specialist tool lists withhold every MCP tool (``agent_tools_available``).
-Shutdown still disconnects every client (the provider-worker lifespan step).
+Shutdown still disconnects every client (the composition's provider-worker step).
 The WorkBoard task descriptors stay as they are (withholding them after a claim
 would turn an admitted step into an unknown effect); the claim holds instead.
 
@@ -76,7 +76,7 @@ Never gated: listing, status, updating, disabling and removing servers, and shut
 
 Authority still comes only from ``seraph-trust``: consent, grants, approvals,
 the at-most-once job ledger and the audit trail are unchanged. The boot cutover
-never moves this domain (``cutover.OPERATOR_ONLY_DOMAINS``).
+moves this domain only on that boot's proof (``cutover.PROOF_GATED_DOMAINS``, #1211).
 
 Importing this module creates nothing: no task, timer, session or file.
 """
@@ -109,6 +109,8 @@ ROUTE_PREFIXES = ("/api/mcp/",)
 EXEMPT_ROUTES = (
     ("GET", r"/api/mcp/.+"),
     ("POST", r"/api/mcp/servers/validate"),
+    ("POST", r"/api/mcp/plugins-config/validate"),
+    ("PUT", r"/api/mcp/plugins-config"),
     ("PUT", r"/api/mcp/servers/[^/]+"),
     ("DELETE", r"/api/mcp/servers/[^/]+"),
 )
@@ -152,7 +154,7 @@ class ExternalAdaptersSeam(CapabilitySeam):
     or worker thread; like any loop callback it may run while another
     coroutine's transaction is open.
 
-    The handshakes are synchronous and run on the event loop, as the lifespan's
+    The handshakes are synchronous and run on the event loop, as the composition's
     ``load_config`` and the ``/api/mcp`` add, update and token routes already
     do: ``MCPManager`` state is loop-owned and has no lock, so moving them to a
     thread would race those routes.
@@ -183,6 +185,10 @@ class ExternalAdaptersSeam(CapabilitySeam):
         await super().detach()
         self._loop = None
         self._drain_scheduled = False
+
+    def peek_block(self) -> SeamBlock | None:
+        """Read-only seam check without scheduling deferred MCP connects."""
+        return super().evaluate()
 
     def evaluate(self) -> SeamBlock | None:
         block = super().evaluate()

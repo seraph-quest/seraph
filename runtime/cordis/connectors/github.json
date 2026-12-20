@@ -1,0 +1,78 @@
+{
+  "schema": "seraph-connector-manifest.v1",
+  "connector_id": "github",
+  "version": 1,
+  "display_name": "GitHub",
+  "provider_kind": "native",
+  "auth_methods": [
+    {
+      "id": "cli",
+      "kind": "local_cli",
+      "scopes": [],
+      "revoke": {"supported": false}
+    },
+    {
+      "id": "token",
+      "kind": "api_token",
+      "scopes": [
+        {"scope": "repo", "why": "Read issues and post the exact issue or comment you approve."}
+      ],
+      "revoke": {"supported": true}
+    }
+  ],
+  "egress": ["api.github.com", "github.com"],
+  "data_classes": ["repository_activity", "issue_text"],
+  "capabilities": [
+    {
+      "id": "github.activity.read",
+      "kind": "read",
+      "auth_method": "cli",
+      "scopes": [],
+      "data_classes": ["repository_activity"],
+      "grant_selectors": ["repository"]
+    },
+    {
+      "id": "github.issues.read",
+      "kind": "read",
+      "auth_method": "token",
+      "scopes": ["repo"],
+      "data_classes": ["issue_text"],
+      "grant_selectors": ["repository"]
+    },
+    {
+      "id": "github.issue.create",
+      "kind": "send",
+      "auth_method": "token",
+      "scopes": ["repo"],
+      "data_classes": ["issue_text"],
+      "effect": "external_write",
+      "approval": "exact",
+      "at_most_once": true,
+      "readback": "github.issue.observe",
+      "payload_fields": ["repository", "title", "body"],
+      "target_fields": ["repository"]
+    },
+    {
+      "id": "github.comment.create",
+      "kind": "send",
+      "auth_method": "token",
+      "scopes": ["repo"],
+      "data_classes": ["issue_text"],
+      "effect": "external_write",
+      "approval": "exact",
+      "at_most_once": true,
+      "readback": "github.issue.observe",
+      "payload_fields": ["repository", "body"],
+      "target_fields": ["repository"]
+    },
+    {
+      "id": "github.issue.observe",
+      "kind": "read",
+      "auth_method": "token",
+      "scopes": ["repo"],
+      "data_classes": ["issue_text"],
+      "grant_selectors": ["repository"],
+      "effect_readback": true
+    }
+  ]
+}

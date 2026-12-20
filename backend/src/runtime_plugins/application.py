@@ -159,6 +159,17 @@ async def _stop_agent_processes() -> None:
         logging.getLogger(__name__).exception("Agent command shutdown cleanup failed")
 
 
+async def _stop_local_model_packs() -> None:
+    """Stop and reap every managed opt-in local llama.cpp child process on shutdown."""
+    module = sys.modules.get("src.model_fabric.local_model_pack")
+    if module is None:
+        return
+    try:
+        await module.local_model_pack_manager.shutdown()
+    except Exception:
+        logging.getLogger(__name__).exception("Local model pack shutdown cleanup failed")
+
+
 async def _create_workspace_defaults() -> None:
     """Create what every workspace has, also in a management-only start (#1138).
 
@@ -260,6 +271,7 @@ async def _provider_worker(app: FastAPI):
             # #1103: sandboxed agent commands stop first, long before the
             # workspace owner lease is released below.
             await _stop_agent_processes()
+            await _stop_local_model_packs()
             mcp_manager.disconnect_all()
         finally:
             try:

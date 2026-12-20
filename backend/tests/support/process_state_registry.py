@@ -279,6 +279,10 @@ PROCESS_STATE: dict[str, Entry] = {
     "src.memory.task_methods:current_method": Entry("singleton", RESTORE),
     "src.model_fabric.caller_context:_SPECIALIST_ROUTE_SPEC": Entry("singleton", RESTORE),
     "src.model_fabric.gpu_admission:gpu_admission_broker": Entry("singleton", RESTORE),
+    "src.model_fabric.local_model_pack:local_model_pack_manager": Entry(
+        "singleton",
+        Reset("src.model_fabric.local_model_pack:reset_local_model_pack_manager"),
+    ),
     "src.model_fabric.near_tee_catalog:near_tee_catalog_refresher": Entry("singleton", RESTORE),
     "src.model_fabric.repository:model_fabric_repository": Entry("singleton", RESTORE),
     "src.observer.local_capture_upload:upload_rate_limiter": Entry("singleton", RESTORE),

@@ -97,5 +97,14 @@ export {
   type DockPanelLayout,
   type DockablePanelProps,
 } from "./components/DockablePanel";
+export {
+  LocalModelPackCard,
+  LocalPackStatus,
+  ManifestPinStatus,
+  type LocalModelPackCardProps,
+  type LocalModelPackItem,
+  type LocalOnnxBundleItem,
+  type LocalPacksInventoryPayload,
+} from "./components/LocalModelPackCard";
 export * from "./lib/voiceCatalog";
 export * from "./lib/humanErrors";

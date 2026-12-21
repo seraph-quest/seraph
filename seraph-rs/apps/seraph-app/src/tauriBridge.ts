@@ -147,7 +147,7 @@ function makeClientMsgId(): string {
 }
 
 export interface CreateTauriHostBridgeOptions {
-  onOpenSettings?: (section?: string) => void;
+  onOpenSettings?: (section?: string, focusTarget?: string) => void;
 }
 
 export function createTauriHostBridge(options?: CreateTauriHostBridgeOptions): {
@@ -1303,8 +1303,12 @@ export function createTauriHostBridge(options?: CreateTauriHostBridgeOptions): {
     },
     ...(options?.onOpenSettings
       ? {
-          openSettings: (section?: string) => {
-            options.onOpenSettings?.(section);
+          openSettings: (section?: string, focusTarget?: string) => {
+            if (focusTarget !== undefined) {
+              options.onOpenSettings?.(section, focusTarget);
+            } else {
+              options.onOpenSettings?.(section);
+            }
           },
         }
       : {}),

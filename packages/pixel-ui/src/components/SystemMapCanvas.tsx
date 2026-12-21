@@ -30,7 +30,7 @@ export interface SystemMapCanvasProps {
   companionState?: CompanionState;
   rms?: number;
   onOpenControls?: () => void;
-  onOpenSettings?: (section?: SettingsSection) => void;
+  onOpenSettings?: (section?: SettingsSection, focusTarget?: string) => void;
   className?: string;
 }
 
@@ -627,7 +627,7 @@ export function SystemMapCanvas({
             variant={ButtonVariant.Primary}
             compact
             data-testid="sysmap-inspector-settings"
-            onClick={() => onOpenSettings(selectedNode.targetSection)}
+            onClick={() => onOpenSettings(selectedNode.targetSection, selectedNode.id)}
           >
             Open Settings
           </PixelButton>

@@ -370,6 +370,44 @@ describe("buildRuntimeTelemetryProjection", () => {
     );
   });
 
+  it("never reports green Ready for unconnected connectors, hides disabled ones, and shows connected account labels", () => {
+    const projection = buildRuntimeTelemetryProjection({
+      connectors: [
+        {
+          connector_id: "gmail",
+          display_name: "Gmail",
+          enabled: true,
+          available: true,
+          connections: [],
+        },
+        {
+          connector_id: "slack",
+          display_name: "Slack",
+          enabled: false,
+          available: true,
+          connections: [],
+        },
+        {
+          connector_id: "github",
+          display_name: "GitHub",
+          enabled: true,
+          available: true,
+          connections: [{ state: "active", account_label: "octocat" }],
+        },
+      ],
+    });
+
+    const gmail = projection.nodes.find((n) => n.id === "connector:gmail");
+    expect(gmail?.status).toBe(SystemNodeStatus.Disabled);
+    expect(gmail?.summary).toBe("Not connected");
+
+    expect(projection.nodes.find((n) => n.id === "connector:slack")).toBeUndefined();
+
+    const github = projection.nodes.find((n) => n.id === "connector:github");
+    expect(github?.status).toBe(SystemNodeStatus.Active);
+    expect(github?.summary).toBe("octocat");
+  });
+
   it("ignores chat prose and only uses structured ToolStreamCard running status", () => {
     const projection = buildRuntimeTelemetryProjection({
       snapshot: makeSnapshot({

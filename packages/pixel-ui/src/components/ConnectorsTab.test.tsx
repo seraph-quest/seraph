@@ -404,4 +404,187 @@ describe("ConnectorsTab", () => {
     );
     await waitFor(() => expect(apiFetch).not.toHaveBeenCalled());
   });
+
+  it("focuses targeted card, hides Connect on non-runtime connectors, enforces oauth2_pkce + safe authorize URL, and wires Forgejo Vault setup", async () => {
+    const calls: Array<{ path: string; method: string; body?: string }> = [];
+    const openSpy = vi.spyOn(window, "open").mockImplementation(() => ({}) as Window);
+    try {
+      const apiFetch = vi.fn(async (path: string, init?: RequestInit) => {
+        const method = (init?.method ?? "GET").toUpperCase();
+        calls.push({ path, method, body: typeof init?.body === "string" ? init.body : undefined });
+        if (path === "/api/connectors" && method === "GET") {
+          return jsonResp({
+            connectors: [
+              {
+                connector_id: "gmail",
+                display_name: "Gmail",
+                enabled: true,
+                runtime: false,
+                available: true,
+                auth_methods: [{ id: "google", kind: "oauth2_imported", revoke_supported: true }],
+                connections: [],
+              },
+              {
+                connector_id: "slack",
+                display_name: "Slack",
+                enabled: true,
+                runtime: true,
+                available: true,
+                auth_methods: [{ id: "slack_pkce", kind: "oauth2_pkce", revoke_supported: true }],
+                connections: [],
+              },
+            ],
+          });
+        }
+        if (path === "/api/connectors/slack/connect" && method === "POST") {
+          return jsonResp({
+            connection_id: "c-new",
+            revision: 1,
+            authorize_url: "https://slack.com/oauth/v2/authorize?state=abc",
+          });
+        }
+        if (path === "/api/capabilities/forgejo/connection" && method === "PUT") {
+          return jsonResp({ configured: true, revision: 1, state: "configured" });
+        }
+        if (path === "/api/capabilities/forgejo/connection" && method === "GET") {
+          return jsonResp({ configured: false, revision: 0, state: "configured" });
+        }
+        if (path === "/api/connectors/mcp") return jsonResp({ cards: [] });
+        if (path === "/api/capabilities/mail/connections") return jsonResp({ connections: [] });
+        if (path === "/api/capabilities/mail/read-consents") return jsonResp({ consents: [] });
+        if (path === "/api/calendar/connections") return jsonResp({ connections: [] });
+        if (path === "/api/capabilities/github/activity") return jsonResp({ source: { state: "stopped", revision: 0 } });
+        if (path === "/api/telegram/status") return jsonResp({ configured: false, pairing_state: "unpaired" });
+        if (path === "/api/telegram/outbox") return jsonResp({ outbox: [] });
+        return jsonResp({}, 200);
+      });
+
+      render(<ConnectorsTab bridge={makeBridge({ apiFetch })} focusTarget="connector:gmail" />);
+      const gmailCard = await screen.findByTestId("connector-card-gmail");
+      expect(gmailCard.getAttribute("data-focused")).toBe("true");
+      // Non-runtime oauth2_imported gmail must NOT render a broken Connect Gmail button.
+      expect(within(gmailCard).queryByRole("button", { name: "Connect Gmail" })).toBeNull();
+
+      const reviewedList = await screen.findByTestId("reviewed-connectors-list");
+      expect(within(reviewedList).getAllByText("Not connected").length).toBeGreaterThanOrEqual(1);
+
+      const connectBtn = await within(reviewedList).findByRole("button", { name: "Connect" });
+      fireEvent.click(connectBtn);
+      await waitFor(() =>
+        expect(
+          calls.some(
+            (c) =>
+              c.path === "/api/connectors/slack/connect"
+              && c.method === "POST"
+              && c.body === JSON.stringify({ auth_method: "slack_pkce" }),
+          ),
+        ).toBe(true),
+      );
+      expect(openSpy).toHaveBeenCalledWith(
+        "https://slack.com/oauth/v2/authorize?state=abc",
+        "_blank",
+        "noopener,noreferrer",
+      );
+
+      fireEvent.change(screen.getByLabelText("Forgejo Vault Key"), {
+        target: { value: "forgejo.credentials" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Connect Forgejo" }));
+      await waitFor(() =>
+        expect(
+          calls.some(
+            (c) =>
+              c.path === "/api/capabilities/forgejo/connection"
+              && c.method === "PUT"
+              && c.body === JSON.stringify({ vault_key: "forgejo.credentials", expected_revision: 0 }),
+          ),
+        ).toBe(true),
+      );
+    } finally {
+      openSpy.mockRestore();
+    }
+  });
+
+  it("fails closed on unsafe authorize_url and distinguishes Reconnect needed and Revoked badges", async () => {
+    const openSpy = vi.spyOn(window, "open").mockImplementation(() => null);
+    try {
+      const apiFetch = vi.fn(async (path: string, init?: RequestInit) => {
+        const method = (init?.method ?? "GET").toUpperCase();
+        if (path === "/api/connectors" && method === "GET") {
+          return jsonResp({
+            connectors: [
+              {
+                connector_id: "slack",
+                display_name: "Slack",
+                enabled: true,
+                runtime: true,
+                available: true,
+                auth_methods: [{ id: "slack_pkce", kind: "oauth2_pkce", revoke_supported: true }],
+                connections: [],
+              },
+              {
+                connector_id: "m365",
+                display_name: "Microsoft 365",
+                enabled: true,
+                runtime: true,
+                available: true,
+                connections: [
+                  {
+                    connection_id: "c-recon",
+                    connector_id: "m365",
+                    state: "needs_reconnect",
+                    revision: 1,
+                  },
+                ],
+              },
+              {
+                connector_id: "old",
+                display_name: "Old Conn",
+                enabled: true,
+                runtime: false,
+                available: true,
+                connections: [
+                  {
+                    connection_id: "c-old",
+                    connector_id: "old",
+                    state: "revoked",
+                    revision: 2,
+                  },
+                ],
+              },
+            ],
+          });
+        }
+        if (path === "/api/connectors/slack/connect" && method === "POST") {
+          return jsonResp({
+            connection_id: "c-bad",
+            revision: 1,
+            authorize_url: "https://user:pass@slack.com/oauth/authorize",
+          });
+        }
+        if (path === "/api/connectors/mcp") return jsonResp({ cards: [] });
+        if (path === "/api/capabilities/mail/connections") return jsonResp({ connections: [] });
+        if (path === "/api/capabilities/mail/read-consents") return jsonResp({ consents: [] });
+        if (path === "/api/calendar/connections") return jsonResp({ connections: [] });
+        if (path === "/api/capabilities/github/activity") return jsonResp({ source: { state: "stopped", revision: 0 } });
+        if (path === "/api/capabilities/forgejo/connection") return jsonResp({ configured: false, revision: 0, state: "configured" });
+        if (path === "/api/telegram/status") return jsonResp({ configured: false, pairing_state: "unpaired" });
+        if (path === "/api/telegram/outbox") return jsonResp({ outbox: [] });
+        return jsonResp({}, 200);
+      });
+
+      render(<ConnectorsTab bridge={makeBridge({ apiFetch })} />);
+      const reviewedList = await screen.findByTestId("reviewed-connectors-list");
+      expect(within(reviewedList).getByText("Reconnect needed")).toBeTruthy();
+      expect(within(reviewedList).getByText("Revoked")).toBeTruthy();
+
+      fireEvent.click(within(reviewedList).getByRole("button", { name: "Connect" }));
+      await waitFor(() =>
+        expect(screen.getByText(/Invalid or unsupported sign-in URL/i)).toBeTruthy(),
+      );
+      expect(openSpy).not.toHaveBeenCalled();
+    } finally {
+      openSpy.mockRestore();
+    }
+  });
 });

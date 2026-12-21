@@ -102,7 +102,7 @@ export interface SeraphHostBridge {
   ) => Promise<OfflineVoiceDraft>;
   replayOfflineDraft?: (clientMsgId: string) => Promise<boolean>;
   discardOfflineDraft?: (clientMsgId: string) => Promise<boolean>;
-  openSettings?: (section?: SettingsSection | string) => void;
+  openSettings?: (section?: SettingsSection | string, focusTarget?: string) => void;
   openSystemSettings?: (pane: SystemSettingsPane | string) => Promise<boolean>;
   previewMobilePairingInput?: (input: string) => Promise<MobilePairingSummary>;
   scanIosPairingQr?: () => Promise<string | null>;

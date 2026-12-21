@@ -457,6 +457,8 @@ describe("createTauriHostBridge", () => {
     try {
       withDrawer.bridge.openSettings?.("forgejo");
       expect(onOpenSettings).toHaveBeenCalledWith("forgejo");
+      withDrawer.bridge.openSettings?.("connectors", "slack");
+      expect(onOpenSettings).toHaveBeenLastCalledWith("connectors", "slack");
     } finally {
       withDrawer.dispose();
     }

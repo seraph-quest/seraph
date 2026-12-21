@@ -17,9 +17,11 @@ function DesktopRoot() {
 
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>(SettingsSection.General);
+  const [settingsFocusTarget, setSettingsFocusTarget] = useState<string | null>(null);
 
-  const handleOpenSettings = useCallback((section?: string) => {
+  const handleOpenSettings = useCallback((section?: string, focusTarget?: string) => {
     setSettingsSection(normalizeSettingsDrawerTab(section));
+    setSettingsFocusTarget(focusTarget ?? null);
     setSettingsOpen(true);
   }, []);
 
@@ -52,8 +54,15 @@ function DesktopRoot() {
             bridge={bridge}
             open={settingsOpen}
             section={settingsSection}
-            onSectionChange={setSettingsSection}
-            onClose={() => setSettingsOpen(false)}
+            focusTarget={settingsFocusTarget}
+            onSectionChange={(next) => {
+              setSettingsFocusTarget(null);
+              setSettingsSection(next);
+            }}
+            onClose={() => {
+              setSettingsFocusTarget(null);
+              setSettingsOpen(false);
+            }}
           />
         </div>
       ) : null}

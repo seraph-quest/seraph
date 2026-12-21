@@ -439,7 +439,7 @@ describe("SystemMapCanvas", () => {
     dispatchPointer(settingsBtn, "pointerdown", { clientX: 60, clientY: 160 });
     dispatchPointer(settingsBtn, "pointerup", { clientX: 60, clientY: 160 });
     fireEvent.click(settingsBtn);
-    expect(onOpenSettings).toHaveBeenCalledWith(SettingsSection.Model);
+    expect(onOpenSettings).toHaveBeenCalledWith(SettingsSection.Model, "model-route");
 
     const controlsBtn = screen.getByTestId("sysmap-inspector-controls");
     dispatchPointer(controlsBtn, "pointerdown", { clientX: 160, clientY: 160 });

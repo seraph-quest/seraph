@@ -23,6 +23,23 @@ export interface SkillInfo {
   requires_tools: string[];
   user_invocable: boolean;
   enabled: boolean;
+  pinned_digest?: string | null;
+}
+
+export interface SkillDraftInfo {
+  draft_id: string;
+  skill_name: string;
+  file_name: string;
+  description: string;
+  source_kind?: "trace" | "import";
+  requires_tools: string[];
+  declared_permissions: string[];
+  elevated_permissions: string[];
+  unified_diff: string;
+  is_update: boolean;
+  status: "pending_review" | "activated" | "rejected";
+  revision: number;
+  draft_digest: string;
 }
 
 export interface CatalogItem {
@@ -194,7 +211,7 @@ interface Read<T> {
 }
 
 /** One list read: keeps the last list on a failed read, and says that it failed. */
-function useListRead<T>(path: string, key: "skills" | "items" | "servers") {
+function useListRead<T>(path: string, key: "skills" | "drafts" | "items" | "servers") {
   const [read, setRead] = useState<Read<T[]>>({ value: [], loaded: false, failed: false });
   const refresh = useCallback(async () => {
     try {
@@ -215,22 +232,33 @@ function useListRead<T>(path: string, key: "skills" | "items" | "servers") {
 
 const refreshToolRegistry = () => { void useChatStore.getState().fetchToolRegistry(); };
 
-/** A message the backend sent, when it is plain text. */
+/** A message the backend sent, when it is plain text or structured detail. */
 const detailText = (payload: unknown): string | null => {
   const detail = (payload as { detail?: unknown } | null)?.detail;
-  return typeof detail === "string" && detail ? detail : null;
+  if (typeof detail === "string" && detail.trim()) return detail.trim();
+  if (detail && typeof detail === "object") {
+    const record = detail as { message?: unknown; code?: unknown; type?: unknown };
+    if (typeof record.message === "string" && record.message.trim()) return record.message.trim();
+    if (typeof record.code === "string" && record.code.trim()) return record.code.trim();
+    if (typeof record.type === "string" && record.type.trim()) return record.type.trim();
+  }
+  return null;
 };
+
+const MAX_SKILL_IMPORT_BYTES = 64 * 1024;
 
 export function ExtensionsTab() {
   const [skills, fetchSkills] = useListRead<SkillInfo>("/api/skills", "skills");
+  const [drafts, fetchDrafts] = useListRead<SkillDraftInfo>("/api/skills/drafts?status=pending_review", "drafts");
   const [catalog, fetchCatalog] = useListRead<CatalogItem>("/api/catalog", "items");
   const [servers, fetchServers] = useListRead<McpServer>("/api/mcp/servers", "servers");
 
   useEffect(() => {
     void fetchSkills();
+    void fetchDrafts();
     void fetchCatalog();
     void fetchServers();
-  }, [fetchSkills, fetchCatalog, fetchServers]);
+  }, [fetchSkills, fetchDrafts, fetchCatalog, fetchServers]);
 
   // Poll MCP servers only while the Extensions tab (which holds MCP) is shown.
   useEffect(() => {
@@ -241,7 +269,12 @@ export function ExtensionsTab() {
   return (
     <>
       <SettingsGroup anchor="skills">
-        <SkillsCardView read={skills} refresh={fetchSkills} />
+        <SkillsCardView
+          read={skills}
+          refresh={fetchSkills}
+          drafts={drafts}
+          refreshDrafts={fetchDrafts}
+        />
       </SettingsGroup>
       <SettingsGroup anchor="discover">
         <FindMoreCardView read={catalog} refresh={fetchCatalog} afterInstall={() => { void fetchSkills(); void fetchServers(); }} />
@@ -255,10 +288,26 @@ export function ExtensionsTab() {
 
 // ----------------------------------------------------------------- Skills
 
-function SkillsCardView({ read, refresh }: { read: Read<SkillInfo[]>; refresh: () => Promise<void> }) {
+function SkillsCardView({
+  read,
+  refresh,
+  drafts,
+  refreshDrafts,
+}: {
+  read: Read<SkillInfo[]>;
+  refresh: () => Promise<void>;
+  drafts: Read<SkillDraftInfo[]>;
+  refreshDrafts: () => Promise<void>;
+}) {
   const details = useCardDetails();
   const [message, setMessage] = useState<string | null>(null);
   const [actionFailed, setActionFailed] = useState(false);
+  const [importContent, setImportContent] = useState("");
+  const [importFileName, setImportFileName] = useState("");
+  const [importing, setImporting] = useState(false);
+  const [importStatus, setImportStatus] = useState<{ text: string; isError: boolean } | null>(null);
+  const [busyDraftId, setBusyDraftId] = useState<string | null>(null);
+  const [draftStatus, setDraftStatus] = useState<{ text: string; isError: boolean } | null>(null);
 
   const handleToggle = async (name: string, enabled: boolean) => {
     setActionFailed(false);
@@ -290,14 +339,127 @@ function SkillsCardView({ read, refresh }: { read: Read<SkillInfo[]>; refresh: (
         setMessage("Couldn't reload the skills.");
       }
       void refresh();
+      void refreshDrafts();
     } catch {
       setActionFailed(true);
       setMessage("Couldn't reload the skills.");
     }
   };
 
+  const handleFileChange = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    if (!file) return;
+    if (file.size > MAX_SKILL_IMPORT_BYTES) {
+      setImportStatus({ text: "Skill file exceeds 64 KiB limit.", isError: true });
+      return;
+    }
+    try {
+      const text = await file.text();
+      setImportContent(text);
+      setImportFileName(file.name);
+      setImportStatus(null);
+    } catch {
+      setImportStatus({ text: "Couldn't read the selected file.", isError: true });
+    }
+  };
+
+  const handleImport = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!importContent.trim()) {
+      setImportStatus({ text: "Paste SKILL.md content or choose a .md file.", isError: true });
+      return;
+    }
+    setImporting(true);
+    setImportStatus(null);
+    setDraftStatus(null);
+    try {
+      const payload: { content: string; file_name?: string } = { content: importContent };
+      if (importFileName.trim()) {
+        payload.file_name = importFileName.trim();
+      }
+      const response = await apiFetch(`${API_URL}/api/skills/import`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await response.json().catch(() => null);
+      if (!response.ok) {
+        setImportStatus({
+          text: detailText(data) ?? `Import failed (${response.status}).`,
+          isError: true,
+        });
+      } else {
+        setImportContent("");
+        setImportFileName("");
+        setImportStatus({ text: "Staged for review (not active yet).", isError: false });
+        void refreshDrafts();
+      }
+    } catch {
+      setImportStatus({ text: "Couldn't import the skill draft.", isError: true });
+    } finally {
+      setImporting(false);
+    }
+  };
+
+  const handleApproveDraft = async (draft: SkillDraftInfo) => {
+    setBusyDraftId(draft.draft_id);
+    setDraftStatus(null);
+    try {
+      const response = await apiFetch(`${API_URL}/api/skills/drafts/${encodeURIComponent(draft.draft_id)}/activate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          expected_revision: draft.revision,
+          expected_digest: draft.draft_digest,
+        }),
+      });
+      const data = await response.json().catch(() => null);
+      if (!response.ok) {
+        const fallback = response.status === 409
+          ? `Approval or conflict prevented activating ${draft.skill_name} (409).`
+          : `Couldn't activate ${draft.skill_name}.`;
+        setDraftStatus({ text: detailText(data) ?? fallback, isError: true });
+      } else {
+        setDraftStatus({ text: `Activated ${draft.skill_name}.`, isError: false });
+        void refresh();
+        void refreshDrafts();
+      }
+    } catch {
+      setDraftStatus({ text: `Couldn't activate ${draft.skill_name}.`, isError: true });
+    } finally {
+      setBusyDraftId(null);
+    }
+  };
+
+  const handleRejectDraft = async (draft: SkillDraftInfo) => {
+    setBusyDraftId(draft.draft_id);
+    setDraftStatus(null);
+    try {
+      const response = await apiFetch(`${API_URL}/api/skills/drafts/${encodeURIComponent(draft.draft_id)}/reject`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ expected_revision: draft.revision }),
+      });
+      const data = await response.json().catch(() => null);
+      if (!response.ok) {
+        const fallback = response.status === 409
+          ? `Draft conflict while rejecting ${draft.skill_name} (409).`
+          : `Couldn't reject ${draft.skill_name}.`;
+        setDraftStatus({ text: detailText(data) ?? fallback, isError: true });
+      } else {
+        setDraftStatus({ text: `Rejected ${draft.skill_name}.`, isError: false });
+        void refreshDrafts();
+      }
+    } catch {
+      setDraftStatus({ text: `Couldn't reject ${draft.skill_name}.`, isError: true });
+    } finally {
+      setBusyDraftId(null);
+    }
+  };
+
   const card = skillsCard(read.value, read.loaded, read.failed, actionFailed);
   const list = read.value;
+  const pendingDrafts = drafts.value;
   const body = read.loaded && list.length > 0 ? (
     <div className="border border-retro-text/10 rounded">
       {list.map((skill) => (
@@ -330,18 +492,122 @@ function SkillsCardView({ read, refresh }: { read: Read<SkillInfo[]>; refresh: (
       status={card.status}
       tone={card.tone}
       detail={card.detail}
-      action={cardButton(card, details, () => void refresh())}
+      action={cardButton(card, details, () => { void refresh(); void refreshDrafts(); })}
       details={details}
       body={body}
     >
-      <div className="px-1 flex flex-col gap-1">
-        {list.map((skill) => (
-          <div key={skill.name} id={skillDetailsId(skill.name)} tabIndex={-1} className="text-[9px] text-retro-text/60">
-            <span className="font-bold text-retro-text/80">{skill.name}</span>
-            {" · needs: "}
-            {skill.requires_tools.length > 0 ? skill.requires_tools.join(", ") : "no tools"}
+      <div className="px-1 flex flex-col gap-2">
+        <div className="flex flex-col gap-1">
+          {list.map((skill) => (
+            <div key={skill.name} id={skillDetailsId(skill.name)} tabIndex={-1} className="text-[9px] text-retro-text/60">
+              <span className="font-bold text-retro-text/80">{skill.name}</span>
+              {" · needs: "}
+              {skill.requires_tools.length > 0 ? skill.requires_tools.join(", ") : "no tools"}
+            </div>
+          ))}
+        </div>
+
+        <form onSubmit={(event) => void handleImport(event)} className="border border-retro-text/15 rounded p-1.5 flex flex-col gap-1">
+          <div className="text-[9px] font-bold uppercase tracking-wider text-retro-text/70">Import SKILL.md</div>
+          <input
+            type="text"
+            aria-label="Skill file name"
+            placeholder="optional-file-name.md"
+            value={importFileName}
+            onChange={(event) => setImportFileName(event.target.value)}
+            className="text-[9px] bg-black/20 border border-retro-text/20 rounded px-1 py-0.5 text-retro-text"
+          />
+          <input
+            type="file"
+            accept=".md"
+            aria-label="Upload SKILL.md file"
+            onChange={(event) => void handleFileChange(event)}
+            className="text-[9px] text-retro-text/60"
+          />
+          <textarea
+            aria-label="SKILL.md content"
+            placeholder="---\nname: My Skill\ndescription: What it does\n---\n\nInstructions..."
+            value={importContent}
+            onChange={(event) => setImportContent(event.target.value)}
+            rows={4}
+            className="text-[9px] font-mono bg-black/20 border border-retro-text/20 rounded px-1 py-0.5 text-retro-text"
+          />
+          <div className="flex items-center gap-2">
+            <button
+              type="submit"
+              disabled={importing}
+              className={settingsActionClass}
+            >
+              {importing ? "Importing..." : "Import draft"}
+            </button>
+            {importStatus && (
+              <span role={importStatus.isError ? "alert" : "status"} className={`text-[9px] ${importStatus.isError ? "text-red-300" : "text-green-400"}`}>
+                {importStatus.text}
+              </span>
+            )}
           </div>
-        ))}
+        </form>
+
+        {(pendingDrafts.length > 0 || draftStatus) && (
+          <div className="border border-retro-text/15 rounded p-1.5 flex flex-col gap-1.5">
+            <div className="text-[9px] font-bold uppercase tracking-wider text-retro-text/70">
+              Pending review drafts ({pendingDrafts.length})
+            </div>
+            {draftStatus && (
+              <div role={draftStatus.isError ? "alert" : "status"} className={`text-[9px] ${draftStatus.isError ? "text-red-300" : "text-green-400"}`}>
+                {draftStatus.text}
+              </div>
+            )}
+            {pendingDrafts.map((draft) => {
+              const isBusy = busyDraftId === draft.draft_id;
+              return (
+                <div key={draft.draft_id} className="border border-retro-text/10 rounded p-1 flex flex-col gap-1">
+                  <div className="flex items-center justify-between gap-1 text-[9px]">
+                    <span className="font-bold text-retro-text">{draft.skill_name}</span>
+                    <span className="text-retro-text/40">{draft.source_kind ?? "trace"}</span>
+                  </div>
+                  <div className="text-[8px] font-mono text-retro-text/60 break-all">
+                    SHA-256: {draft.draft_digest}
+                  </div>
+                  <div className="text-[9px] text-retro-text/60">
+                    Tools: {draft.requires_tools.length > 0 ? draft.requires_tools.join(", ") : "none"}
+                    {" · Permissions: "}
+                    {draft.declared_permissions.length > 0 ? draft.declared_permissions.join(", ") : "none"}
+                  </div>
+                  {draft.elevated_permissions.length > 0 && (
+                    <div className="text-[9px] text-amber-300">
+                      Elevated: {draft.elevated_permissions.join(", ")}
+                    </div>
+                  )}
+                  {draft.unified_diff && (
+                    <pre className="text-[8px] font-mono bg-black/30 border border-retro-text/10 rounded p-1 overflow-x-auto whitespace-pre-wrap text-retro-text/70">
+                      {draft.unified_diff}
+                    </pre>
+                  )}
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      onClick={() => void handleApproveDraft(draft)}
+                      className="text-[9px] text-green-400 hover:text-green-300 disabled:text-retro-text/30 uppercase tracking-wider"
+                    >
+                      Approve &amp; Activate
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      onClick={() => void handleRejectDraft(draft)}
+                      className="text-[9px] text-red-400 hover:text-red-300 disabled:text-retro-text/30 uppercase tracking-wider"
+                    >
+                      Reject
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
         {message && <div className="text-[9px] text-retro-highlight">{message}</div>}
         <div>
           <button

@@ -160,6 +160,135 @@ describe("Skills card", () => {
     expect(await within(card("Skills")).findByText("No skills yet.")).toBeInTheDocument();
     expect(writes()).toEqual([]);
   });
+
+  it("imports a SKILL.md draft inertly, approves with expected revision and digest, and surfaces 409 conflicts", async () => {
+    const digest = "a".repeat(64);
+    const pendingDraft = {
+      draft_id: "draft-1",
+      skill_name: "Safe Notes",
+      file_name: "safe-notes.md",
+      description: "Summarize notes",
+      source_kind: "import" as const,
+      requires_tools: ["read_file"],
+      declared_permissions: ["workspace_read"],
+      elevated_permissions: [] as string[],
+      unified_diff: "--- /dev/null\n+++ b/skills/safe-notes.md\n+@@\n+name: Safe Notes\n",
+      is_update: false,
+      status: "pending_review" as const,
+      revision: 2,
+      draft_digest: digest,
+    };
+    let draftsList: typeof pendingDraft[] = [];
+    let activateConflict = true;
+    const sentBodies: Array<{ url: string; body: unknown }> = [];
+
+    vi.stubGlobal("fetch", routes(
+      {
+        ...empty,
+        "/api/skills/drafts?status=pending_review": () => ok({ drafts: draftsList }),
+      },
+      (url, init) => {
+        const body = init.body ? JSON.parse(String(init.body)) : undefined;
+        sentBodies.push({ url, body });
+        if (url.endsWith("/api/skills/import")) {
+          draftsList = [pendingDraft];
+          return new Response(JSON.stringify({ draft: pendingDraft }), { status: 201 });
+        }
+        if (url.endsWith("/api/skills/drafts/draft-1/activate")) {
+          if (activateConflict) {
+            activateConflict = false;
+            return new Response(
+              JSON.stringify({ detail: { type: "approval_required", message: "Approve elevated capability first." } }),
+              { status: 409 },
+            );
+          }
+          draftsList = [];
+          return ok({ status: "activated" });
+        }
+        if (url.endsWith("/api/skills/drafts/draft-1/reject")) {
+          draftsList = [];
+          return ok({ status: "rejected" });
+        }
+        return undefined;
+      },
+    ));
+
+    render(<ExtensionsTab />);
+    expect(await within(card("Skills")).findByText("No skills yet.")).toBeInTheDocument();
+    const details = detailsOf("Skills");
+    details.open = true;
+
+    fireEvent.change(within(details).getByLabelText("SKILL.md content"), {
+      target: { value: "---\nname: Safe Notes\ndescription: Summarize notes\n---\n\nRead notes.\n" },
+    });
+    fireEvent.click(within(details).getByRole("button", { name: "Import draft" }));
+
+    expect(await within(details).findByText("Staged for review (not active yet).")).toBeInTheDocument();
+    expect(await within(details).findByText("Safe Notes")).toBeInTheDocument();
+    expect(within(details).getByText(`SHA-256: ${digest}`)).toBeInTheDocument();
+    expect(within(details).getByText(/Tools: read_file/)).toBeInTheDocument();
+    expect(within(details).getByText(/workspace_read/)).toBeInTheDocument();
+    expect(within(details).getByText(/\+\+\+ b\/skills\/safe-notes\.md/)).toBeInTheDocument();
+
+    // First activate hits 409 -> visible alert text, draft remains visible.
+    fireEvent.click(within(details).getByRole("button", { name: "Approve & Activate" }));
+    expect(await within(details).findByRole("alert")).toHaveTextContent("Approve elevated capability first.");
+    expect(sentBodies.find((entry) => entry.url.endsWith("/activate"))?.body).toEqual({
+      expected_revision: 2,
+      expected_digest: digest,
+    });
+
+    // Retry succeeds and clears the pending draft list.
+    fireEvent.click(within(details).getByRole("button", { name: "Approve & Activate" }));
+    expect(await within(details).findByText("Activated Safe Notes.")).toBeInTheDocument();
+  });
+
+  it("rejects a pending review draft with expected revision", async () => {
+    const digest = "b".repeat(64);
+    let draftsList = [
+      {
+        draft_id: "draft-2",
+        skill_name: "Drop Me",
+        file_name: "drop-me.md",
+        description: "Unused",
+        source_kind: "import" as const,
+        requires_tools: [] as string[],
+        declared_permissions: [] as string[],
+        elevated_permissions: [] as string[],
+        unified_diff: "",
+        is_update: false,
+        status: "pending_review" as const,
+        revision: 1,
+        draft_digest: digest,
+      },
+    ];
+    let rejectBody: unknown = null;
+
+    vi.stubGlobal("fetch", routes(
+      {
+        ...empty,
+        "/api/skills/drafts?status=pending_review": () => ok({ drafts: draftsList }),
+      },
+      (url, init) => {
+        if (url.endsWith("/api/skills/drafts/draft-2/reject")) {
+          rejectBody = init.body ? JSON.parse(String(init.body)) : null;
+          draftsList = [];
+          return ok({ status: "rejected" });
+        }
+        return undefined;
+      },
+    ));
+
+    render(<ExtensionsTab />);
+    expect(await within(card("Skills")).findByText("No skills yet.")).toBeInTheDocument();
+    const details = detailsOf("Skills");
+    details.open = true;
+
+    expect(await within(details).findByText("Drop Me")).toBeInTheDocument();
+    fireEvent.click(within(details).getByRole("button", { name: "Reject" }));
+    expect(await within(details).findByText("Rejected Drop Me.")).toBeInTheDocument();
+    expect(rejectBody).toEqual({ expected_revision: 1 });
+  });
 });
 
 // ---------------------------------------------------------------- Find more

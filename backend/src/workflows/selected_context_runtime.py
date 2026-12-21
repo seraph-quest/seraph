@@ -12,7 +12,6 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 import json
-import time
 import threading
 import uuid
 
@@ -26,6 +25,7 @@ from src.extensions.paired_edge import current_pairing, resolve_pairing_secret
 from src.vault.repository import vault_repository, secret_identity, secret_binding_digest
 from src.approval.repository import approval_repository, approval_decision_digest, fingerprint_tool_call
 from src.goals.repository import deserialize_admission_budget
+from src.utils.clock import get_clock
 from src.workflows.job_runtime import durable_job_repository, DurableJobIdentity, DurableJobSpec, _serialize, _assert_canonical_goal_fence
 from src.workflows import selected_context_files as files
 from src.workflows.selected_context_contract import *
@@ -69,7 +69,7 @@ async def writer():
 
 
 def now():
-    return datetime.now(timezone.utc)
+    return get_clock().now(timezone.utc)
 
 
 def utc(value):
@@ -190,7 +190,7 @@ async def assert_target(db, proof, target=None):
     await assert_root(db, proof)
     await assert_secret(db, proof)
     target = target or proof.target
-    if target is None or target != proof.target or target.expires_at <= int(time.time()):
+    if target is None or target != proof.target or target.expires_at <= int(get_clock().time()):
         deny("selected_context_target_expired")
     task = await db.scalar(select(WorkBoardTask).where(WorkBoardTask.task_id == target.task_id).execution_options(populate_existing=True))
     if task is None or (task.owner_principal_id, task.owner_session_id) != (target.owner_principal_id, target.original_root_session_id) or task.task_revision != target.task_revision or (task.goal_id, task.goal_revision) != (target.goal_id, target.goal_revision) or task.status in {"archived", "cancelled", "done", "running"}:
@@ -218,7 +218,7 @@ async def bind_target(operator, task_id, body):
             grant = deserialize_admission_budget(goal)
             if grant is None or grant.reviewed_grant is not True or not utc(grant.period_started_at) <= now() < utc(grant.period_expires_at):
                 deny("selected_context_finite_goal_required")
-            expiry = int(min(time.time() + 120, operator.idle_expires_at.timestamp(), operator.absolute_expires_at.timestamp(), utc(grant.period_expires_at).timestamp()))
+            expiry = int(min(get_clock().time() + 120, operator.idle_expires_at.timestamp(), operator.absolute_expires_at.timestamp(), utc(grant.period_expires_at).timestamp()))
             if proof.entry.get("expires_at"):
                 pair_expiry = datetime.fromisoformat(proof.entry["expires_at"].replace("Z", "+00:00"))
                 expiry = min(expiry, int(utc(pair_expiry).timestamp()))
@@ -292,7 +292,7 @@ async def run_for_owner(db, operator, ident, task_id=None):
 async def current_capture(db, proof, run, checkpoint, metadata):
     if checkpoint.get("tombstone") is not None:
         deny("selected_context_capture_discarded", 410)
-    if metadata.expires_at <= int(time.time()) or utc(run.deadline_at) <= now():
+    if metadata.expires_at <= int(get_clock().time()) or utc(run.deadline_at) <= now():
         deny("selected_context_ticket_expired", 410)
     if checkpoint.get("pair_file_digest") != proof.state_file_digest:
         deny("selected_context_pair_state_changed")
@@ -456,7 +456,7 @@ async def upload(proof, body):
         fence = claimed["lease"]["fencing_token"]
         ref = None
         try:
-            async with asyncio.timeout(15):
+            async with get_clock().timeout(15):
                 ref, ciphertext = await asyncio.to_thread(files.prepare, ident, body.text)
                 async with writer() as db:
                     run, checkpoint, original = await run_for_owner(db, proof.operator, ident)
@@ -501,13 +501,13 @@ async def upload(proof, body):
                     run = await durable_job_repository._fetch(db, ident)
                     checkpoint = state(run)
                     if run.status == "running" and not checkpoint.get("tombstone"):
-                        checkpoint["tombstone"] = {"reason": "upload_failed", "at": int(time.time())}
+                        checkpoint["tombstone"] = {"reason": "upload_failed", "at": int(get_clock().time())}
                         checkpoint["cleanup_state"] = "blocked_cleanup"
                         await cas(db, run, {"status": "cancelled", "checkpoint_context_json": canonical(checkpoint), "lease_owner": None, "lease_expires_at": None})
                 cleanup = ref is None
                 if ref is not None and publication_settled(ident, checkpoint):
                     try:
-                        async with asyncio.timeout(5):
+                        async with get_clock().timeout(5):
                             cleanup = await asyncio.to_thread(files.discard, ref)
                     except (OSError, SelectedContextError, TimeoutError):
                         cleanup = False
@@ -537,7 +537,7 @@ async def discard(proof, ident, body, *, task_id):
         if existing is None or existing.get("request_uuid") is None:
             if run.revision != body.expected_revision:
                 deny("selected_context_revision_changed")
-            checkpoint["tombstone"] = {**(existing or {"reason": "operator_discard", "at": int(time.time())}),
+            checkpoint["tombstone"] = {**(existing or {"reason": "operator_discard", "at": int(get_clock().time())}),
                 "request_uuid": body.request_uuid, "request_digest": digest(body.model_dump()),
                 "original_expected_revision": body.expected_revision}
             checkpoint["cleanup_state"] = "blocked_cleanup"
@@ -549,7 +549,7 @@ async def discard(proof, ident, body, *, task_id):
     cleanup = False
     try:
         with files.capture_lock(ident):
-            async with asyncio.timeout(5):
+            async with get_clock().timeout(5):
                 cleanup = publication_settled(ident, checkpoint) and (ref is None or await asyncio.to_thread(files.discard, ref))
     except (OSError, SelectedContextError, TimeoutError):
         pass

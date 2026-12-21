@@ -193,7 +193,7 @@ const paths = [
   'dist/src/plugins/connectors/index.js',
 ];
 // Discovery can only reject extras; the trusted hash inventory above is literal.
-for (const root of ['src', 'dist/src']) {
+for (const root of ['src', 'dist/src', 'connectors']) {
   const discovered = [];
   const visit = (directory, depth = 0) => {
     if (depth > 4 || discovered.length > 128) throw new Error('runtime file inventory exceeds reviewed bounds');

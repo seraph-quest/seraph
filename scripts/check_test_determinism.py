@@ -211,6 +211,7 @@ CLOCK_SEAM_MODULES = (
     "work_board/pipelines.py",
     "workflows/repo_repair_source.py",
     "workflows/repo_restart_recovery.py",
+    "workflows/selected_context_runtime.py",
 )
 CLOCK_SEAM_READS = frozenset(
     {f"time.{name}" for name in CLOCK_FUNCTIONS}

@@ -41,10 +41,10 @@ From `seraph-rs/apps/seraph-app/`:
 What `scripts/build_ios_sidestore_ipa.sh` does:
 
 1. Initializes `src-tauri/gen/apple` with `./node_modules/.bin/tauri ios init` if it does not yet exist.
-2. Merges `src-tauri/Info.ios.plist` (`NSCameraUsageDescription`, `NSMicrophoneUsageDescription`, `NSSpeechRecognitionUsageDescription`, `NSLocalNetworkUsageDescription`, `UIBackgroundModes: [audio]`, and the `seraph://` URL scheme) into the generated `Seraph_iOS/Info.plist` using `scripts/strip_push_entitlement.py --merge-plist`.
-3. Strips `aps-environment` from every `src-tauri/gen/apple/Seraph_iOS/*.entitlements` file using `scripts/strip_push_entitlement.py`.
-4. Builds the frontend (`npm run build`) and archives an unsigned Release build (`CODE_SIGNING_ALLOWED=NO`) with `xcodebuild -scheme Seraph_iOS -sdk iphoneos -destination 'generic/platform=iOS'`.
-5. Re-strips `aps-environment` from any generated `src-tauri/gen/apple/Seraph_iOS/*.entitlements` files and runs `scripts/strip_push_entitlement.py --verify-ios-app build/Seraph.xcarchive/Products/Applications/Seraph.app` (read-only verification of the archived `.app` bundle) to verify:
+2. Detects the generated `src-tauri/gen/apple/seraph-app_iOS` target directory (falling back to the first `*_iOS` directory) and merges `src-tauri/Info.ios.plist` (`NSCameraUsageDescription`, `NSMicrophoneUsageDescription`, `NSSpeechRecognitionUsageDescription`, `NSLocalNetworkUsageDescription`, `UIBackgroundModes: [audio]`, and the `seraph://` URL scheme) into its `Info.plist` using `scripts/strip_push_entitlement.py --merge-plist`.
+3. Strips `aps-environment` from every `*.entitlements` file in that generated target directory using `scripts/strip_push_entitlement.py`.
+4. Archives an unsigned Release `aarch64` build with `./node_modules/.bin/tauri ios build --no-sign --archive-only --ci --target aarch64` (which invokes `beforeBuildCommand` / `npm run build` and writes the `.xcarchive` under `src-tauri/gen/apple/build/`).
+5. Re-strips `aps-environment` from any generated `*.entitlements` files and runs `scripts/strip_push_entitlement.py --verify-ios-app src-tauri/gen/apple/build/seraph-app_iOS.xcarchive/Products/Applications/Seraph.app` (read-only verification of the archived `.app` bundle) to verify:
    - Required identity and permission keys (`CFBundleIdentifier`, `CFBundleExecutable`, `NSCameraUsageDescription`, `NSMicrophoneUsageDescription`, `NSSpeechRecognitionUsageDescription`) are present in `Info.plist`.
    - Zero `aps-environment` keys appear in any embedded `*.entitlements` or `*.xcent` file.
 6. Packages `build/Seraph.ipa`.

@@ -524,6 +524,8 @@ async def create_session(
                 )
             record = OperatorSession(
                 token_hash=token_hash,
+                created_at=now,
+                last_seen_at=now,
                 idle_expires_at=min(
                     now + timedelta(seconds=settings.operator_auth_idle_seconds),
                     absolute_expires_at,
@@ -569,6 +571,8 @@ async def create_session(
             await db.flush()
             tombstone = OperatorSession(
                 token_hash=expected_token_hash,
+                created_at=now,
+                last_seen_at=now,
                 idle_expires_at=_aware(current.idle_expires_at),
                 absolute_expires_at=absolute_expires_at,
                 revoked_at=now,
@@ -1158,6 +1162,8 @@ async def _create_local_root() -> tuple[AuthenticatedOperator, bool]:
                 identity_id = identity.id
             record = OperatorSession(
                 token_hash=LOCAL_ROOT_TOKEN_MARKER,
+                created_at=now,
+                last_seen_at=now,
                 idle_expires_at=LOCAL_ROOT_EXPIRY,
                 absolute_expires_at=LOCAL_ROOT_EXPIRY,
                 is_bearer_tombstone=False,

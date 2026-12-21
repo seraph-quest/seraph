@@ -8,7 +8,7 @@
     "src/agent/strategist.py": 1,
     "src/agent/tool_calling_agent.py": 2,
     "src/api/activity.py": 36,
-    "src/api/approvals.py": 24,
+    "src/api/approvals.py": 11,
     "src/api/browser.py": 20,
     "src/api/calendar.py": 183,
     "src/api/calendar_reschedule.py": 6,

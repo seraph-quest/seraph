@@ -111,6 +111,7 @@ export {
 export {
   ActionApprovalCard,
   formatTruncatedDigest,
+  isLowRiskGrantEligible,
   type ActionApprovalCardProps,
 } from "./components/ActionApprovalCard";
 export {

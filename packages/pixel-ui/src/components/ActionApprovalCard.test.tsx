@@ -5,13 +5,14 @@ import {
   CompanionState,
   GrantScope,
   HostPlatform,
+  LowRiskActionKind,
   MessageKind,
   ThemeMode,
   WriteRiskTier,
   type ActionApprovalCardPayload,
 } from "../types";
 import type { ChatSnapshot, SeraphHostBridge } from "../runtime/hostBridge";
-import { ActionApprovalCard, formatTruncatedDigest } from "./ActionApprovalCard";
+import { ActionApprovalCard, formatTruncatedDigest, isLowRiskGrantEligible } from "./ActionApprovalCard";
 import { SanctumView } from "../views/SanctumView";
 
 const SAMPLE_DIGEST = "a1b2c3d4e5f60718293a4b5c6d7e8f90112233445566778899aabbccddeeff00";
@@ -324,6 +325,160 @@ describe("ActionApprovalCard", () => {
       const alerts = screen.getAllByRole("alert");
       expect(alerts).toHaveLength(1);
       expect(alerts[0]).toHaveTextContent("Approval approve failed (409).");
+    });
+  });
+
+  it("hides session-grant opt-in for non-low-risk or non-allowlisted actions", () => {
+    const externalCard = makeCard();
+    const destructiveCard = makeCard({ risk_tier: WriteRiskTier.Destructive });
+    const nonAllowlistedLowCard = makeCard({
+      risk_tier: WriteRiskTier.LowRiskReversible,
+      action_kind: "remote_provider_draft",
+    });
+
+    expect(isLowRiskGrantEligible(externalCard)).toBe(false);
+    expect(isLowRiskGrantEligible(destructiveCard)).toBe(false);
+    expect(isLowRiskGrantEligible(nonAllowlistedLowCard)).toBe(false);
+
+    const { rerender } = render(
+      <ActionApprovalCard card={externalCard} onApprove={vi.fn()} onDiscard={vi.fn()} />,
+    );
+    expect(screen.queryByTestId("action-approval-session-grant-checkbox")).not.toBeInTheDocument();
+
+    rerender(
+      <ActionApprovalCard card={nonAllowlistedLowCard} onApprove={vi.fn()} onDiscard={vi.fn()} />,
+    );
+    expect(screen.queryByTestId("action-approval-session-grant-checkbox")).not.toBeInTheDocument();
+  });
+
+  it("renders session-grant opt-in and conditional note_vault_root input for low-risk cards", () => {
+    const onApprove = vi.fn();
+    const noteCard = makeCard({
+      connector_id: "local",
+      action_kind: LowRiskActionKind.BoundedLocalNoteAppend,
+      risk_tier: WriteRiskTier.LowRiskReversible,
+      grant_scope: GrantScope.ExactPayloadOnce,
+      reversible: true,
+      readback_supported: false,
+    });
+    expect(isLowRiskGrantEligible(noteCard)).toBe(true);
+
+    render(<ActionApprovalCard card={noteCard} onApprove={onApprove} onDiscard={vi.fn()} />);
+    const checkbox = screen.getByTestId("action-approval-session-grant-checkbox");
+    expect(checkbox).not.toBeChecked();
+    expect(screen.getByText("Remember low-risk reversible actions for this session")).toBeInTheDocument();
+    expect(screen.queryByTestId("action-approval-note-vault-root-input")).not.toBeInTheDocument();
+
+    fireEvent.click(checkbox);
+    expect(checkbox).toBeChecked();
+    const rootInput = screen.getByTestId("action-approval-note-vault-root-input");
+    const approveBtn = screen.getByRole("button", { name: /^Approve$/i });
+    expect(approveBtn).toBeDisabled();
+
+    fireEvent.change(rootInput, { target: { value: "/Users/operator/notes" } });
+    expect(approveBtn).not.toBeDisabled();
+
+    fireEvent.click(approveBtn);
+    expect(onApprove).toHaveBeenCalledWith(noteCard, {
+      activateSessionGrant: true,
+      allowedActions: [LowRiskActionKind.BoundedLocalNoteAppend],
+      noteVaultRoot: "/Users/operator/notes",
+    });
+  });
+
+  it("forwards activate_session_grant in SanctumView, shows active badge, and revokes via DELETE", async () => {
+    const card = makeCard({
+      approval_id: "approval-low-1",
+      connector_id: "local",
+      action_kind: LowRiskActionKind.LocalUnsentDraft,
+      risk_tier: WriteRiskTier.LowRiskReversible,
+      grant_scope: GrantScope.ExactPayloadOnce,
+      reversible: true,
+      readback_supported: false,
+    });
+    const fetchCalls: Array<{ url: string; method?: string; body?: string }> = [];
+    let grantActive = false;
+    const grantMeta = {
+      grant_id: "slrg:abc123",
+      grant_scope: GrantScope.SessionLowRisk,
+      risk_tier: WriteRiskTier.LowRiskReversible,
+      owner_principal_id: "operator:1",
+      operator_session_id: "sess-1",
+      allowed_actions: [LowRiskActionKind.LocalUnsentDraft],
+      note_vault_root: null,
+      max_append_bytes: 8192,
+      granted_at: "2026-12-21T06:00:00+00:00",
+    };
+
+    const apiFetch: SeraphHostBridge["apiFetch"] = vi.fn(async (input, init) => {
+      const url = String(input);
+      fetchCalls.push({
+        url,
+        method: init?.method,
+        body: typeof init?.body === "string" ? init.body : undefined,
+      });
+      if (url.startsWith("/api/approvals/pending")) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      if (url === "/api/approvals/session-grants" && (!init?.method || init.method === "GET")) {
+        return new Response(
+          JSON.stringify({ active: grantActive, grant: grantActive ? grantMeta : null }),
+          { status: 200 },
+        );
+      }
+      if (url === "/api/approvals/session-grants" && init?.method === "DELETE") {
+        grantActive = false;
+        return new Response(JSON.stringify({ revoked: true, active: false, grant: null }), {
+          status: 200,
+        });
+      }
+      if (url === `/api/approvals/${card.approval_id}/approve`) {
+        grantActive = true;
+        return new Response(
+          JSON.stringify({ status: "approved", session_grant: grantMeta }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    });
+
+    const snapshot = makeSnapshot({
+      messages: [
+        {
+          id: "msg-low-1",
+          kind: MessageKind.Approval,
+          content: "Stage local draft?",
+          timestamp: Date.now(),
+          approvalId: card.approval_id,
+          toolName: "local_unsent_draft_tool",
+          actionApprovalCard: card,
+        },
+      ],
+    });
+
+    render(<SanctumView bridge={makeBridge(apiFetch)} snapshot={snapshot} />);
+    expect(screen.queryByTestId("active-session-grant-badge")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("action-approval-session-grant-checkbox"));
+    fireEvent.click(screen.getByRole("button", { name: /^Approve$/i }));
+
+    await waitFor(() => {
+      const approveCall = fetchCalls.find((c) => c.url === `/api/approvals/${card.approval_id}/approve`);
+      expect(approveCall).toBeDefined();
+      expect(JSON.parse(approveCall?.body ?? "{}")).toEqual({
+        payload_digest: SAMPLE_DIGEST,
+        activate_session_grant: true,
+        allowed_actions: [LowRiskActionKind.LocalUnsentDraft],
+      });
+      expect(screen.getByTestId("active-session-grant-badge")).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /^Revoke$/i }));
+    await waitFor(() => {
+      expect(
+        fetchCalls.some((c) => c.url === "/api/approvals/session-grants" && c.method === "DELETE"),
+      ).toBe(true);
+      expect(screen.queryByTestId("active-session-grant-badge")).not.toBeInTheDocument();
     });
   });
 });

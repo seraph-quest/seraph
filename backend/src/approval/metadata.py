@@ -13,7 +13,7 @@ import re
 from collections.abc import Mapping
 from typing import Any
 
-from src.approval.grant_scopes import GrantScope, WriteRiskTier
+from src.approval.grant_scopes import GrantScope, WriteRiskTier, coerce_low_risk_action
 
 
 _EXECUTOR_KINDS = frozenset({"local", "docker_rootless", "docker_rootful"})
@@ -125,6 +125,10 @@ def approval_wire_metadata(details: Mapping[str, Any] | None) -> dict[str, Any]:
     risk_tier = _nested_value(details, "risk_tier")
     if isinstance(risk_tier, str) and risk_tier in _RISK_TIER_VALUES:
         output["risk_tier"] = risk_tier
+    action_kind = _nested_value(details, "action_kind")
+    coerced_action = coerce_low_risk_action(action_kind) if isinstance(action_kind, str) else None
+    if coerced_action is not None:
+        output["action_kind"] = coerced_action.value
     safe_card = _safe_action_approval_card(details)
     if safe_card is not None:
         output["action_approval_card"] = safe_card

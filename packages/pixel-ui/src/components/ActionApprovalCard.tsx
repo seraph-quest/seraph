@@ -1,15 +1,29 @@
+import { useEffect, useState } from "react";
 import {
   BadgeTone,
   ButtonVariant,
   FrameVariant,
   GrantScope,
+  LowRiskActionKind,
   PixelIconName,
   WriteRiskTier,
   type ActionApprovalCardPayload,
+  type ActionApprovalDecisionOptions,
 } from "../types";
-import { PixelBadge, PixelButton, PixelFrame, PixelIcon } from "./primitives";
+import { PixelBadge, PixelButton, PixelFrame, PixelIcon, PixelInput } from "./primitives";
 
 const HEX_SHA256_RE = /^[0-9a-f]{64}$/;
+
+const LOW_RISK_ACTION_KINDS: ReadonlySet<string> = new Set<string>(
+  Object.values(LowRiskActionKind),
+);
+
+export function isLowRiskGrantEligible(card: ActionApprovalCardPayload): boolean {
+  return (
+    card.risk_tier === WriteRiskTier.LowRiskReversible
+    && LOW_RISK_ACTION_KINDS.has(card.action_kind)
+  );
+}
 
 const CONNECTOR_LABELS: Readonly<Record<string, string>> = {
   slack: "Slack",
@@ -63,7 +77,7 @@ export interface ActionApprovalCardProps {
   mobileLocked?: boolean;
   resolved?: boolean;
   errorMessage?: string | null;
-  onApprove: (card: ActionApprovalCardPayload) => void;
+  onApprove: (card: ActionApprovalCardPayload, options?: ActionApprovalDecisionOptions) => void;
   onDiscard: (card: ActionApprovalCardPayload) => void;
 }
 
@@ -76,10 +90,40 @@ export function ActionApprovalCard({
   onApprove,
   onDiscard,
 }: ActionApprovalCardProps) {
+  const [rememberForSession, setRememberForSession] = useState(false);
+  const [noteVaultRoot, setNoteVaultRoot] = useState("");
+
+  useEffect(() => {
+    setRememberForSession(false);
+    setNoteVaultRoot("");
+  }, [card.approval_id]);
+
   const digestValid = HEX_SHA256_RE.test(card.payload_digest.trim());
   const connectorLabel = CONNECTOR_LABELS[card.connector_id] ?? card.connector_id;
-  const approveDisabled = busy || mobileLocked || resolved || !digestValid;
+  const eligibleForSessionGrant = isLowRiskGrantEligible(card);
+  const requiresNoteVaultRoot =
+    eligibleForSessionGrant
+    && rememberForSession
+    && card.action_kind === LowRiskActionKind.BoundedLocalNoteAppend;
+  const trimmedVaultRoot = noteVaultRoot.trim();
+  const missingRequiredVaultRoot = requiresNoteVaultRoot && trimmedVaultRoot.length === 0;
+  const approveDisabled =
+    busy || mobileLocked || resolved || !digestValid || missingRequiredVaultRoot;
   const discardDisabled = busy || mobileLocked || resolved;
+  const approveLabel = card.risk_tier === WriteRiskTier.LowRiskReversible ? "Approve" : "Approve & Send";
+
+  const handleApproveClick = () => {
+    if (eligibleForSessionGrant && rememberForSession) {
+      const options: ActionApprovalDecisionOptions = {
+        activateSessionGrant: true,
+        allowedActions: [card.action_kind as LowRiskActionKind],
+        ...(requiresNoteVaultRoot && trimmedVaultRoot ? { noteVaultRoot: trimmedVaultRoot } : {}),
+      };
+      onApprove(card, options);
+      return;
+    }
+    onApprove(card);
+  };
 
   return (
     <PixelFrame
@@ -170,14 +214,51 @@ export function ActionApprovalCard({
         </div>
       ) : null}
 
+      {eligibleForSessionGrant && !mobileLocked && !resolved ? (
+        <div className="px-action-approval-session-grant" data-testid="action-approval-session-grant-section">
+          <label className="px-row-gap" style={{ cursor: "pointer", fontSize: "0.85rem" }}>
+            <input
+              type="checkbox"
+              checked={rememberForSession}
+              disabled={busy}
+              data-testid="action-approval-session-grant-checkbox"
+              onChange={(e) => setRememberForSession(e.target.checked)}
+            />
+            <span>Remember low-risk reversible actions for this session</span>
+          </label>
+          {requiresNoteVaultRoot ? (
+            <div style={{ marginTop: "0.4rem" }}>
+              <label className="px-label" htmlFor={`note-vault-root-${card.approval_id}`}>
+                Note vault root directory
+              </label>
+              <PixelInput
+                id={`note-vault-root-${card.approval_id}`}
+                type="text"
+                aria-label="Note vault root directory"
+                data-testid="action-approval-note-vault-root-input"
+                placeholder="/absolute/path/to/notes"
+                value={noteVaultRoot}
+                disabled={busy}
+                onChange={(e) => setNoteVaultRoot(e.target.value)}
+              />
+              {missingRequiredVaultRoot ? (
+                <div className="px-muted" data-testid="action-approval-note-vault-root-hint">
+                  Enter an absolute note vault root directory to remember note appends.
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+
       <div className="px-row-gap">
         <PixelButton
           variant={ButtonVariant.Primary}
           disabled={approveDisabled}
-          onClick={() => onApprove(card)}
+          onClick={handleApproveClick}
         >
           <PixelIcon name={PixelIconName.Check} />
-          <span>{busy ? "Approving..." : "Approve & Send"}</span>
+          <span>{busy ? "Approving..." : approveLabel}</span>
         </PixelButton>
         <PixelButton
           variant={ButtonVariant.Danger}

@@ -12,12 +12,24 @@ from uuid import uuid4
 from smolagents import Tool
 
 from src.approval.exceptions import ApprovalRequired
+from src.approval.grant_scopes import (
+    GrantScope,
+    LowRiskActionKind,
+    SessionLowRiskGrantDecision,
+    WriteRiskTier,
+    coerce_low_risk_action,
+    session_low_risk_grant_store,
+)
 from src.approval.metadata import approval_wire_metadata
 from src.approval.identity import (
     approval_owner_operator_session_id,
     build_approval_owner_details,
 )
-from src.approval.repository import approval_repository, fingerprint_tool_call
+from src.approval.repository import (
+    EXACT_PAYLOAD_APPROVAL_TOOLS,
+    approval_repository,
+    fingerprint_tool_call,
+)
 from src.approval.runtime import (
     get_current_approval_mode,
     get_current_session_id,
@@ -25,6 +37,7 @@ from src.approval.runtime import (
 )
 from src.auth.cancellation import assert_runtime_not_revoked
 from src.audit.formatting import format_tool_call_summary, redact_for_audit
+from src.audit.repository import audit_repository
 from src.extensions.capability_execution import (
     _ADOPTED_CAPABILITIES,
     build_capability_request,
@@ -51,6 +64,7 @@ from src.security.trust_contract import (
     evaluate_trust,
 )
 from src.tools.policy import (
+    get_current_tool_policy_mode,
     get_tool_approval_behavior,
     get_tool_execution_boundaries,
     get_tool_risk_level,
@@ -427,6 +441,66 @@ def _card_always_asks(tool: object, tool_name: str, *, is_mcp: bool) -> bool:
     return mcp_manager.tool_always_asks(server, tool_name)
 
 
+def _evaluate_session_low_risk_grant(
+    *,
+    tool: Tool,
+    tool_name: str,
+    is_mcp: bool,
+    arguments: dict[str, Any],
+    approval_context: dict[str, Any] | None,
+    session_id: str | None,
+    principal: TrustPrincipal | None,
+) -> tuple[LowRiskActionKind | None, SessionLowRiskGrantDecision | None, str | None]:
+    """Evaluate ADR-044 ``SESSION_LOW_RISK`` eligibility; fail closed to ``EXACT_PAYLOAD_ONCE``."""
+    if (
+        is_mcp
+        or _card_always_asks(tool, tool_name, is_mcp=is_mcp)
+        or tool_name in EXACT_PAYLOAD_APPROVAL_TOOLS
+        or tool_name in _ADOPTED_CAPABILITIES
+        or not isinstance(approval_context, dict)
+    ):
+        return None, None, None
+    raw_tier = approval_context.get("risk_tier")
+    if raw_tier != WriteRiskTier.LOW_RISK_REVERSIBLE.value:
+        return None, None, None
+    raw_action = approval_context.get("action_kind")
+    low_risk_action = coerce_low_risk_action(raw_action) if isinstance(raw_action, str) else None
+    if low_risk_action is None:
+        return None, None, None
+
+    owner_principal_id = (
+        str(principal.principal_id).strip()
+        if principal is not None and principal.principal_id
+        else ""
+    )
+    operator_session_id = (
+        approval_owner_operator_session_id(session_id=session_id, principal=principal) or ""
+    ).strip()
+    if not owner_principal_id or not operator_session_id:
+        return low_risk_action, None, None
+
+    target_path: Any = None
+    append_bytes: Any = None
+    if low_risk_action is LowRiskActionKind.BOUNDED_LOCAL_NOTE_APPEND:
+        if "target_path" in approval_context:
+            target_path = approval_context.get("target_path")
+        else:
+            target_path = arguments.get("target_path") or arguments.get("path")
+        if "append_bytes" in approval_context:
+            append_bytes = approval_context.get("append_bytes")
+        elif isinstance(arguments.get("content"), str):
+            append_bytes = len(arguments["content"].encode("utf-8"))
+
+    decision = session_low_risk_grant_store.evaluate(
+        owner_principal_id=owner_principal_id,
+        operator_session_id=operator_session_id,
+        action_kind=low_risk_action,
+        target_path=target_path,
+        append_bytes=append_bytes,
+    )
+    return low_risk_action, decision, operator_session_id
+
+
 def _refuse_card_tool_not_allowed(tool: object, tool_name: str, *, is_mcp: bool) -> None:
     """#1309 S6: a card-managed server's tool runs only while it is on the allow list.
 
@@ -587,11 +661,68 @@ class ApprovalTool(Tool):
                     approval_binding=approval_binding,
                 )
 
+            low_risk_action, session_grant_decision, grant_operator_session_id = (
+                _evaluate_session_low_risk_grant(
+                    tool=self.wrapped_tool,
+                    tool_name=self.name,
+                    is_mcp=self.is_mcp,
+                    arguments=arguments,
+                    approval_context=approval_context,
+                    session_id=session_id,
+                    principal=principal,
+                )
+            )
+            if (
+                low_risk_action is not None
+                and session_grant_decision is not None
+                and session_grant_decision.allowed
+                and session_grant_decision.grant_scope is GrantScope.SESSION_LOW_RISK
+            ):
+                assert_runtime_not_revoked()
+                if mcp_admission is not None:
+                    _run_admission(mcp_admission)
+                _run_async(
+                    audit_repository.log_event(
+                        session_id=session_id,
+                        actor="agent",
+                        event_type="session_low_risk_grant_used",
+                        tool_name=self.name,
+                        risk_level=WriteRiskTier.LOW_RISK_REVERSIBLE.value,
+                        policy_mode=get_current_tool_policy_mode(),
+                        summary=(
+                            f"Executed low-risk action {low_risk_action.value} "
+                            f"under session grant {session_grant_decision.grant_id}"
+                        ),
+                        details={
+                            "grant_scope": GrantScope.SESSION_LOW_RISK.value,
+                            "grant_id": session_grant_decision.grant_id,
+                            "risk_tier": WriteRiskTier.LOW_RISK_REVERSIBLE.value,
+                            "action_kind": low_risk_action.value,
+                            "operator_session_id": grant_operator_session_id,
+                        },
+                    )
+                )
+                return _invoke_adopted_tool(
+                    wrapped_tool=self.wrapped_tool,
+                    tool_name=self.name,
+                    arguments=arguments,
+                    args=args,
+                    kwargs=kwargs,
+                    sanitize_inputs_outputs=sanitize_inputs_outputs,
+                    principal=principal,
+                    session_id=session_id,
+                )
+
             summary = format_tool_call_summary(self.name, arguments, set())
             notes = (approval_context or {}).get("approval_notes")
             if isinstance(notes, list) and notes and all(isinstance(note, str) for note in notes):
                 summary = f"{summary} | " + " ".join(notes)
             risk_level = self.risk_level_override or get_tool_risk_level(self.name, is_mcp=self.is_mcp)
+            fallback_context = dict(approval_context or {})
+            if low_risk_action is not None:
+                fallback_context["grant_scope"] = GrantScope.EXACT_PAYLOAD_ONCE.value
+                fallback_context["risk_tier"] = WriteRiskTier.LOW_RISK_REVERSIBLE.value
+                fallback_context["action_kind"] = low_risk_action.value
             # Pending approvals are durable capabilities, so they need a bounded
             # decision window even when the wrapped tool did not provide one.
             approval_expires_at = time.time() + 5 * 60.0
@@ -617,12 +748,12 @@ class ApprovalTool(Tool):
                     details={
                         "arguments": redact_for_audit(arguments),
                         **approval_owner_details,
-                        **({"approval_context": approval_context} if approval_context else {}),
+                        **({"approval_context": fallback_context} if fallback_context else {}),
                         "approval_expires_at": approval_expires_at,
                         "expires_at": approval_expires_at,
                         **approval_wire_metadata(
                             {
-                                **(approval_context or {}),
+                                **fallback_context,
                                 "expires_at": approval_expires_at,
                             }
                         ),
@@ -631,7 +762,7 @@ class ApprovalTool(Tool):
             )
             wire_metadata = approval_wire_metadata(
                 {
-                    **(approval_context or {}),
+                    **fallback_context,
                     "expires_at": approval_expires_at,
                 }
             )

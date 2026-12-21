@@ -9,9 +9,12 @@ import {
   MessageKind,
   PixelIconName,
   SettingsSection,
+  type ActionApprovalDecisionOptions,
   type CapturePreview,
   type OfflineVoiceDraft,
   type PendingApprovalItem,
+  type SessionLowRiskGrantMetadata,
+  type SessionLowRiskGrantStatus,
   type VoiceMetadataItem,
 } from "../types";
 import {
@@ -157,6 +160,9 @@ export function SanctumView({
   );
   const [approvalBusyId, setApprovalBusyId] = useState<string | null>(null);
   const [approvalErrors, setApprovalErrors] = useState<Record<string, string>>({});
+  const [activeSessionGrant, setActiveSessionGrant] = useState<SessionLowRiskGrantMetadata | null>(null);
+  const [sessionGrantBusy, setSessionGrantBusy] = useState(false);
+  const [sessionGrantError, setSessionGrantError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [inlinePassword, setInlinePassword] = useState("");
   const [inlineAuthBusy, setInlineAuthBusy] = useState(false);
@@ -350,15 +356,32 @@ export function SanctumView({
       setMobilePaired(paired);
       if (paired) {
         setApprovals([]);
+        setActiveSessionGrant(null);
         return;
       }
-      const resp = await bridge.apiFetch("/api/approvals/pending?limit=10", {
-        cache: "no-store",
-      });
-      if (!resp.ok) return;
-      const data: unknown = await resp.json();
-      if (Array.isArray(data)) {
-        setApprovals(data as PendingApprovalItem[]);
+      const [pendingResult, grantResult] = await Promise.allSettled([
+        bridge.apiFetch("/api/approvals/pending?limit=10", {
+          cache: "no-store",
+        }),
+        bridge.apiFetch("/api/approvals/session-grants", {
+          cache: "no-store",
+        }),
+      ]);
+      if (pendingResult.status === "fulfilled" && pendingResult.value.ok) {
+        const data: unknown = await pendingResult.value.json();
+        if (Array.isArray(data)) {
+          setApprovals(data as PendingApprovalItem[]);
+        }
+      }
+      if (grantResult.status === "fulfilled" && grantResult.value.ok) {
+        const grantPayload = (await grantResult.value.json().catch(() => null)) as
+          | Partial<SessionLowRiskGrantStatus>
+          | null;
+        if (grantPayload?.active === true && grantPayload.grant) {
+          setActiveSessionGrant(grantPayload.grant);
+        } else {
+          setActiveSessionGrant(null);
+        }
       }
     } catch {
       // Non-fatal background refresh failure.
@@ -489,10 +512,30 @@ export function SanctumView({
     }
   }, [isVoiceActive, snapshot.busy]);
 
+  const handleRevokeSessionGrant = async () => {
+    setSessionGrantBusy(true);
+    setSessionGrantError(null);
+    try {
+      const resp = await bridge.apiFetch("/api/approvals/session-grants", {
+        method: "DELETE",
+      });
+      if (!resp.ok) {
+        setSessionGrantError(`Could not revoke session grant (${resp.status}).`);
+        return;
+      }
+      setActiveSessionGrant(null);
+    } catch {
+      setSessionGrantError("Could not revoke session grant due to a network error.");
+    } finally {
+      setSessionGrantBusy(false);
+    }
+  };
+
   const handleApprovalDecision = async (
     approvalId: string,
     decision: "approve" | "deny",
     expectedPayloadDigest?: string,
+    options?: ActionApprovalDecisionOptions,
   ) => {
     setApprovalBusyId(approvalId);
     setApprovalErrors((prev) => {
@@ -502,10 +545,21 @@ export function SanctumView({
       return next;
     });
     try {
-      const requestBody =
-        decision === "approve" && expectedPayloadDigest
-          ? { payload_digest: expectedPayloadDigest }
-          : {};
+      const requestBody: Record<string, unknown> = {};
+      if (decision === "approve") {
+        if (expectedPayloadDigest) {
+          requestBody.payload_digest = expectedPayloadDigest;
+        }
+        if (options?.activateSessionGrant) {
+          requestBody.activate_session_grant = true;
+          if (options.allowedActions && options.allowedActions.length > 0) {
+            requestBody.allowed_actions = options.allowedActions;
+          }
+          if (options.noteVaultRoot?.trim()) {
+            requestBody.note_vault_root = options.noteVaultRoot.trim();
+          }
+        }
+      }
       const resp = await bridge.apiFetch(
         `/api/approvals/${encodeURIComponent(approvalId)}/${decision}`,
         {
@@ -521,7 +575,14 @@ export function SanctumView({
         }));
         return;
       }
-      const payload = (await resp.json().catch(() => null)) as { resume_message?: unknown } | null;
+      const payload = (await resp.json().catch(() => null)) as {
+        resume_message?: unknown;
+        session_grant?: SessionLowRiskGrantMetadata | null;
+      } | null;
+      if (decision === "approve" && payload?.session_grant && typeof payload.session_grant === "object") {
+        setActiveSessionGrant(payload.session_grant);
+        setSessionGrantError(null);
+      }
       setResolvedApprovalIds((prev) => {
         const next = new Set(prev);
         next.add(approvalId);
@@ -871,6 +932,34 @@ export function SanctumView({
           </div>
         );
       })() : null}
+      {activeSessionGrant && !mobilePaired ? (
+        <div
+          className="px-list-item px-row-between"
+          data-testid="active-session-grant-badge"
+        >
+          <div className="px-row-gap">
+            <PixelBadge tone={BadgeTone.Working}>Session Low-Risk Active</PixelBadge>
+            <span className="px-muted">
+              {activeSessionGrant.allowed_actions.join(", ")}
+              {activeSessionGrant.note_vault_root
+                ? ` · ${activeSessionGrant.note_vault_root}`
+                : ""}
+            </span>
+          </div>
+          <PixelButton
+            variant={ButtonVariant.Ghost}
+            disabled={sessionGrantBusy}
+            onClick={() => void handleRevokeSessionGrant()}
+          >
+            <span>{sessionGrantBusy ? "Revoking..." : "Revoke"}</span>
+          </PixelButton>
+        </div>
+      ) : null}
+      {sessionGrantError ? (
+        <div className="px-muted" role="alert" style={{ color: "var(--px-bad)" }}>
+          {sessionGrantError}
+        </div>
+      ) : null}
       {approvals.length > 0 ? (
         <PixelFrame variant={FrameVariant.Alert} className="px-card" data-testid="pending-approvals-bar">
           <div className="px-row-between">
@@ -889,8 +978,8 @@ export function SanctumView({
                     busy={approvalBusyId === item.id}
                     mobileLocked={mobilePaired}
                     errorMessage={approvalErrors[item.id] ?? null}
-                    onApprove={(card) =>
-                      void handleApprovalDecision(card.approval_id, "approve", card.payload_digest)
+                    onApprove={(card, options) =>
+                      void handleApprovalDecision(card.approval_id, "approve", card.payload_digest, options)
                     }
                     onDiscard={(card) => void handleApprovalDecision(card.approval_id, "deny")}
                   />
@@ -1069,8 +1158,8 @@ export function SanctumView({
                         busy={approvalBusyId === msg.actionApprovalCard.approval_id}
                         mobileLocked={mobilePaired}
                         errorMessage={approvalErrors[msg.actionApprovalCard.approval_id] ?? null}
-                        onApprove={(card) =>
-                          void handleApprovalDecision(card.approval_id, "approve", card.payload_digest)
+                        onApprove={(card, options) =>
+                          void handleApprovalDecision(card.approval_id, "approve", card.payload_digest, options)
                         }
                         onDiscard={(card) => void handleApprovalDecision(card.approval_id, "deny")}
                       />
@@ -1540,7 +1629,8 @@ export function SanctumView({
       || !snapshot.connected
       || !snapshot.runtimeStatus.ready
       || Boolean(snapshot.voiceError)
-      || approvals.length > 0;
+      || approvals.length > 0
+      || Boolean(activeSessionGrant && !mobilePaired);
     const isErrorTeaser = !isVoiceActive && latestReply?.kind === MessageKind.Error;
     return (
       <div className="px-sanctum-zen" data-testid="sanctum-view" data-overlay-mode={overlayMode}>

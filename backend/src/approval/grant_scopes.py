@@ -244,6 +244,51 @@ def _is_path_within_vault_root(note_vault_root: str, target_path: str | Path) ->
     return resolved_target.is_relative_to(root)
 
 
+def validate_session_grant_params(
+    *,
+    allowed_actions: Sequence[LowRiskActionKind | str],
+    note_vault_root: str | Path | None = None,
+    max_append_bytes: int = DEFAULT_LOW_RISK_APPEND_BYTES,
+    explicit_operator_opt_in: bool = False,
+) -> tuple[tuple[LowRiskActionKind, ...], str | None, int]:
+    """Validate ADR-044 session grant parameters without mutating store state."""
+    if explicit_operator_opt_in is not True:
+        raise GrantScopeError(
+            "session_grant_opt_in_required",
+            "SESSION_LOW_RISK grants require explicit operator opt-in.",
+        )
+    if not allowed_actions:
+        raise GrantScopeError(
+            "session_grant_actions_empty",
+            "At least one closed LowRiskActionKind must be selected.",
+        )
+    if type(max_append_bytes) is not int or not 1 <= max_append_bytes <= MAX_LOW_RISK_APPEND_BYTES:
+        raise GrantScopeError(
+            "session_grant_append_limit_invalid",
+            f"max_append_bytes must be an int between 1 and {MAX_LOW_RISK_APPEND_BYTES}.",
+        )
+
+    normalized_actions: list[LowRiskActionKind] = []
+    for raw_action in allowed_actions:
+        coerced = coerce_low_risk_action(raw_action)
+        if coerced is None:
+            raise GrantScopeError(
+                "session_grant_not_allowed",
+                f"Action {raw_action!r} is outside the closed ADR-044 SESSION_LOW_RISK allowlist "
+                "and requires EXACT_PAYLOAD_ONCE approval.",
+            )
+        if coerced not in normalized_actions:
+            normalized_actions.append(coerced)
+
+    canonical_root: str | None = None
+    if LowRiskActionKind.BOUNDED_LOCAL_NOTE_APPEND in normalized_actions:
+        canonical_root = _canonical_note_vault_root(note_vault_root)
+    elif note_vault_root is not None:
+        canonical_root = _canonical_note_vault_root(note_vault_root)
+
+    return tuple(normalized_actions), canonical_root, int(max_append_bytes)
+
+
 class SessionLowRiskGrantStore:
     """In-memory, process-local store for ADR-044 ``SESSION_LOW_RISK`` grants.
 
@@ -267,11 +312,12 @@ class SessionLowRiskGrantStore:
         max_append_bytes: int = DEFAULT_LOW_RISK_APPEND_BYTES,
     ) -> SessionLowRiskGrant:
         """Activate a session-scoped low-risk grant after explicit operator opt-in."""
-        if explicit_operator_opt_in is not True:
-            raise GrantScopeError(
-                "session_grant_opt_in_required",
-                "SESSION_LOW_RISK grants require explicit operator opt-in.",
-            )
+        normalized_actions, canonical_root, validated_max_bytes = validate_session_grant_params(
+            allowed_actions=allowed_actions,
+            note_vault_root=note_vault_root,
+            max_append_bytes=max_append_bytes,
+            explicit_operator_opt_in=explicit_operator_opt_in,
+        )
         principal = str(owner_principal_id or "").strip()
         session_id = str(operator_session_id or "").strip()
         if not principal or not session_id:
@@ -279,42 +325,14 @@ class SessionLowRiskGrantStore:
                 "session_grant_invalid_session",
                 "Both owner_principal_id and operator_session_id are required.",
             )
-        if not allowed_actions:
-            raise GrantScopeError(
-                "session_grant_actions_empty",
-                "At least one closed LowRiskActionKind must be selected.",
-            )
-        if type(max_append_bytes) is not int or not 1 <= max_append_bytes <= MAX_LOW_RISK_APPEND_BYTES:
-            raise GrantScopeError(
-                "session_grant_append_limit_invalid",
-                f"max_append_bytes must be an int between 1 and {MAX_LOW_RISK_APPEND_BYTES}.",
-            )
-
-        normalized_actions: list[LowRiskActionKind] = []
-        for raw_action in allowed_actions:
-            coerced = coerce_low_risk_action(raw_action)
-            if coerced is None:
-                raise GrantScopeError(
-                    "session_grant_not_allowed",
-                    f"Action {raw_action!r} is outside the closed ADR-044 SESSION_LOW_RISK allowlist "
-                    "and requires EXACT_PAYLOAD_ONCE approval.",
-                )
-            if coerced not in normalized_actions:
-                normalized_actions.append(coerced)
-
-        canonical_root: str | None = None
-        if LowRiskActionKind.BOUNDED_LOCAL_NOTE_APPEND in normalized_actions:
-            canonical_root = _canonical_note_vault_root(note_vault_root)
-        elif note_vault_root is not None:
-            canonical_root = _canonical_note_vault_root(note_vault_root)
 
         grant = SessionLowRiskGrant(
             grant_id=f"slrg:{uuid.uuid4().hex}",
             owner_principal_id=principal,
             operator_session_id=session_id,
-            allowed_actions=tuple(normalized_actions),
+            allowed_actions=normalized_actions,
             note_vault_root=canonical_root,
-            max_append_bytes=int(max_append_bytes),
+            max_append_bytes=validated_max_bytes,
             granted_at=get_clock().now(timezone.utc),
             revoked_at=None,
         )
@@ -558,4 +576,5 @@ __all__ = [
     "required_grant_scope",
     "reset_session_low_risk_grant_store",
     "session_low_risk_grant_store",
+    "validate_session_grant_params",
 ]

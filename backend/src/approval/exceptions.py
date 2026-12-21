@@ -20,6 +20,9 @@ class ApprovalRequired(AgentControlFlowInterrupt):
         preparation_ready: bool | None = None,
         execution_ready: bool | None = None,
         operator_visible: bool | None = None,
+        grant_scope: str | None = None,
+        risk_tier: str | None = None,
+        action_kind: str | None = None,
         expires_at: float | None = None,
     ) -> None:
         super().__init__(summary)
@@ -39,4 +42,7 @@ class ApprovalRequired(AgentControlFlowInterrupt):
         self.preparation_ready = preparation_ready
         self.execution_ready = execution_ready
         self.operator_visible = operator_visible
+        self.grant_scope = grant_scope
+        self.risk_tier = risk_tier
+        self.action_kind = action_kind
         self.expires_at = expires_at

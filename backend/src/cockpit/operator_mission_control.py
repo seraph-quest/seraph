@@ -330,9 +330,9 @@ def build_operator_mission_control_contract() -> dict[str, Any]:
 
 
 async def _run_operator_mission_control_suites():
-    from src.evals.harness import run_benchmark_suites
+    from src.operator.retired_benchmark_harness import run_retired_benchmark_suites
 
-    return await run_benchmark_suites([
+    return await run_retired_benchmark_suites([
         OPERATOR_CONTROL_POPULATION_STUDY_SUITE_NAME,
         NAMED_BASELINE_COCKPIT_COMPARISON_SUITE_NAME,
         LONG_WORK_DEBUGGING_SLO_SUITE_NAME,

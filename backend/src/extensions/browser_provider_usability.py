@@ -364,9 +364,9 @@ def _failure_report(summary: Any, *, suite_name: str) -> list[dict[str, str]]:
 
 
 async def _run_browser_provider_usability_suites():
-    from src.evals.harness import run_benchmark_suites
+    from src.operator.retired_benchmark_harness import run_retired_benchmark_suites
 
-    return await run_benchmark_suites([
+    return await run_retired_benchmark_suites([
         MANAGED_BROWSER_PROVIDER_ATTESTATION_SUITE_NAME,
         LIVE_MULTI_OPERATOR_USABILITY_STUDY_SUITE_NAME,
         BROWSER_COMPUTER_USE_RECOVERY_DRILL_SUITE_NAME,

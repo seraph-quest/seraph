@@ -62,10 +62,8 @@ def one_reach_channel_canary_protocol() -> dict[str, Any]:
         "time_anchor": "2026-05-11T11:00:00Z",
         "seed": "seraph-438-one-excellent-reach-channel-canary",
         "selected_channel": "native_notification",
-        "replay_command": (
-            "uv run python -m src.evals.harness --benchmark-suite "
-            f"{ONE_REACH_CHANNEL_CANARY_SUITE_NAME} --indent 0"
-        ),
+        "replay_command": None,
+        "replay_status": "eval_harness_retired_1521",
         "operator_receipt_endpoint": "/api/operator/one-reach-channel-canary",
     }
 
@@ -226,9 +224,9 @@ def _failure_report(summary: Any) -> list[dict[str, str]]:
 
 
 async def _run_one_reach_channel_canary_suite():
-    from src.evals.harness import run_benchmark_suites
+    from src.operator.retired_benchmark_harness import run_retired_benchmark_suites
 
-    return await run_benchmark_suites([ONE_REACH_CHANNEL_CANARY_SUITE_NAME])
+    return await run_retired_benchmark_suites([ONE_REACH_CHANNEL_CANARY_SUITE_NAME])
 
 
 async def build_one_reach_channel_canary_report() -> dict[str, Any]:

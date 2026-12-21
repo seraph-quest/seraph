@@ -62,7 +62,6 @@
     "src/conversation/task_context.py": 12,
     "src/db/connection.py": 2,
     "src/db/engine.py": 4,
-    "src/evals/harness.py": 79,
     "src/evolution/engine.py": 3,
     "src/evolution/runtime.py": 11,
     "src/execution/agent_network_allowlist.py": 2,

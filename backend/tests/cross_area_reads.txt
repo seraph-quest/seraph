@@ -19,8 +19,6 @@ tests/test_cross_area_reads.py
 tests/test_docs_contract.py
 tests/test_effective_grants.py
 tests/test_epic_736_health_receipt.py
-tests/test_eval_harness.py
-tests/test_final_parity_audit.py
 tests/test_forgejo_forms_ui_actual.py
 tests/test_frontend_stress_lane.py
 tests/test_manage_local_accounting_rebind.py

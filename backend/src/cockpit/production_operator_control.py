@@ -348,9 +348,9 @@ def _failure_report(summary: Any, *, suite_name: str) -> list[dict[str, str]]:
 
 
 async def _run_production_operator_control_suites():
-    from src.evals.harness import run_benchmark_suites
+    from src.operator.retired_benchmark_harness import run_retired_benchmark_suites
 
-    return await run_benchmark_suites([
+    return await run_retired_benchmark_suites([
         PRODUCTION_OPERATOR_CONTROL_PARITY_SUITE_NAME,
         PRODUCTION_PARITY_TRAIN_SUITE_NAME,
     ])

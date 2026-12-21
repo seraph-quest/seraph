@@ -110,9 +110,9 @@ def _computer_use_failure_report(summary: Any) -> list[dict[str, str]]:
 
 
 async def _run_computer_use_benchmark_suite():
-    from src.evals.harness import run_benchmark_suites
+    from src.operator.retired_benchmark_harness import run_retired_benchmark_suites
 
-    return await run_benchmark_suites([COMPUTER_USE_BENCHMARK_SUITE_NAME])
+    return await run_retired_benchmark_suites([COMPUTER_USE_BENCHMARK_SUITE_NAME])
 
 
 async def build_computer_use_benchmark_report() -> dict[str, Any]:

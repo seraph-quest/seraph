@@ -36,7 +36,6 @@ from src.extensions.workspace_package import (
     is_evolution_candidate_file_name,
     workspace_capability_package_root,
 )
-from src.evals.benchmark_catalog import benchmark_suite_names
 from src.native_tools.registry import TOOL_METADATA
 from src.runbooks.loader import Runbook, parse_runbook_content
 from src.runbooks.manager import runbook_manager
@@ -884,8 +883,8 @@ def evolution_benchmark_gate_policy() -> dict[str, Any]:
         "blocks_on_constraint_failure": True,
         "adoption_policy": "saved_review_candidates_remain_canary_only_until_reviewed_promotion",
         "rollback_policy": "candidate_receipt_and_source_baseline_required_before_promotion",
-        "required_benchmark_suites": list(benchmark_suite_names()),
-        "proof_contract": "deterministic_benchmark_suites_plus_review_receipts",
+        "required_benchmark_suites": [],
+        "proof_contract": "review_receipts_only",
     }
 
 

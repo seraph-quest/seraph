@@ -619,9 +619,9 @@ def _failure_report(summary: Any, *, suite_name: str) -> list[dict[str, str]]:
 
 
 async def _run_dense_operator_recovery_suites():
-    from src.evals.harness import run_benchmark_suites
+    from src.operator.retired_benchmark_harness import run_retired_benchmark_suites
 
-    return await run_benchmark_suites([
+    return await run_retired_benchmark_suites([
         LONG_WORK_DEBUGGING_RECOVERY_SUITE_NAME,
         OPERATOR_CONTROL_DENSITY_SUITE_NAME,
         INDEPENDENT_OPERATOR_USABILITY_ACCESSIBILITY_SUITE_NAME,

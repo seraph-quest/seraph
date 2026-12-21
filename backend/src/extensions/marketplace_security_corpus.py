@@ -341,9 +341,9 @@ def build_marketplace_security_corpus_contract() -> dict[str, Any]:
 
 
 async def _run_marketplace_security_corpus_suites():
-    from src.evals.harness import run_benchmark_suites
+    from src.operator.retired_benchmark_harness import run_retired_benchmark_suites
 
-    return await run_benchmark_suites([
+    return await run_retired_benchmark_suites([
         MARKETPLACE_SECURITY_CORPUS_SUITE_NAME,
         CONTINUOUS_VULNERABILITY_MONITORING_SUITE_NAME,
         PUBLISHER_TRUST_OPERATIONS_SUITE_NAME,

@@ -460,9 +460,9 @@ def _failure_report(summary: Any, *, suite_name: str) -> list[dict[str, str]]:
 
 
 async def _run_live_guardian_memory_field_program_suites():
-    from src.evals.harness import run_benchmark_suites
+    from src.operator.retired_benchmark_harness import run_retired_benchmark_suites
 
-    return await run_benchmark_suites([
+    return await run_retired_benchmark_suites([
         LIVE_LONG_HORIZON_GUARDIAN_LEARNING_FIELD_STUDY_V1_SUITE_NAME,
         MEMORY_BEHAVIOR_CHANGE_ABLATION_V1_SUITE_NAME,
         LIVE_MEMORY_PROVIDER_PARITY_OPERATIONS_V1_SUITE_NAME,

@@ -71,10 +71,8 @@ def live_workflow_endurance_canary_protocol() -> dict[str, Any]:
         "time_anchor": "2026-05-11T09:00:00Z",
         "seed": "seraph-440-live-workflow-endurance-canary",
         "workflow_name": "live-workflow-endurance-canary",
-        "replay_command": (
-            "uv run python -m src.evals.harness --benchmark-suite "
-            f"{LIVE_WORKFLOW_ENDURANCE_CANARY_SUITE_NAME} --indent 0"
-        ),
+        "replay_command": None,
+        "replay_status": "eval_harness_retired_1521",
         "operator_receipt_endpoint": "/api/operator/live-workflow-endurance-canary",
         "fixture_source": "deterministic_canary_receipt",
         "develop_replay_expectation": (
@@ -517,9 +515,9 @@ def _failure_report(summary: Any) -> list[dict[str, str]]:
 
 
 async def _run_live_workflow_endurance_canary_suite():
-    from src.evals.harness import run_benchmark_suites
+    from src.operator.retired_benchmark_harness import run_retired_benchmark_suites
 
-    return await run_benchmark_suites([LIVE_WORKFLOW_ENDURANCE_CANARY_SUITE_NAME])
+    return await run_retired_benchmark_suites([LIVE_WORKFLOW_ENDURANCE_CANARY_SUITE_NAME])
 
 
 async def build_live_workflow_endurance_canary_report() -> dict[str, Any]:

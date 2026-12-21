@@ -464,9 +464,9 @@ def _failure_report(summary: Any, *, suite_name: str) -> list[dict[str, str]]:
 
 
 async def _run_always_available_reach_media_suites():
-    from src.evals.harness import run_benchmark_suites
+    from src.operator.retired_benchmark_harness import run_retired_benchmark_suites
 
-    return await run_benchmark_suites([
+    return await run_retired_benchmark_suites([
         ALWAYS_AVAILABLE_REACH_OPERATIONS_V1_SUITE_NAME,
         VOICE_MEDIA_PARITY_RUNTIME_V1_SUITE_NAME,
         MOBILE_CROSS_SURFACE_CONTINUITY_V1_SUITE_NAME,

@@ -63,12 +63,6 @@ def test_stale_only_when_run_in_full_without_a_read_or_a_named_path(tmp_path):
         "tests/test_stale.py"]
 
 
-def test_retired_eval_files_are_never_judged():
-    assert "tests/test_eval_harness.py" in check.FULLY_RETIRED_FILES
-    merged = {"tests/test_eval_harness.py": {"ran": True, "read": None, "stopped": False}}
-    assert check.stale_entries(["tests/test_eval_harness.py"], merged) == []
-
-
 def run(*args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run([sys.executable, "scripts/check_cross_area_manifest.py", *args],
                           cwd=BACKEND_ROOT, check=False, capture_output=True, text=True)

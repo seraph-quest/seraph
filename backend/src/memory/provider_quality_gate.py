@@ -86,9 +86,9 @@ def _memory_provider_quality_gate_failure_report(summary: Any) -> list[dict[str,
 
 
 async def _run_memory_provider_quality_gate_suite():
-    from src.evals.harness import run_benchmark_suites
+    from src.operator.retired_benchmark_harness import run_retired_benchmark_suites
 
-    return await run_benchmark_suites([MEMORY_PROVIDER_QUALITY_GATE_SUITE_NAME])
+    return await run_retired_benchmark_suites([MEMORY_PROVIDER_QUALITY_GATE_SUITE_NAME])
 
 
 async def build_memory_provider_quality_gate_report() -> dict[str, Any]:

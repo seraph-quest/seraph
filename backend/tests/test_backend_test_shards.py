@@ -43,7 +43,6 @@ def test_discover_test_files_only_returns_pytest_files(tmp_path: Path):
 
 
 def test_hinted_test_weight_can_raise_runtime_heavy_files_above_size_weight():
-    assert hinted_test_weight("tests/test_eval_harness.py", 90_000) == 240_000
     assert hinted_test_weight("tests/test_approvals_api.py", 90_000) == 170_000
     assert hinted_test_weight("tests/test_context_window.py", 90_000) == 160_000
     assert hinted_test_weight("tests/test_small.py", 1_200) == 1_200
@@ -51,7 +50,7 @@ def test_hinted_test_weight_can_raise_runtime_heavy_files_above_size_weight():
 
 def test_assign_test_shards_separates_runtime_heavy_files_when_possible():
     files = [
-        TestFile(path="tests/test_eval_harness.py", weight=hinted_test_weight("tests/test_eval_harness.py", 90_000)),
+        TestFile(path="tests/test_extensions_api.py", weight=hinted_test_weight("tests/test_extensions_api.py", 90_000)),
         TestFile(path="tests/test_llm_runtime.py", weight=hinted_test_weight("tests/test_llm_runtime.py", 96_000)),
         TestFile(path="tests/test_workflows.py", weight=hinted_test_weight("tests/test_workflows.py", 194_000)),
         TestFile(path="tests/test_alpha.py", weight=5_000),
@@ -66,8 +65,8 @@ def test_assign_test_shards_separates_runtime_heavy_files_when_possible():
         for path in shard
     }
 
-    assert shard_by_file["tests/test_eval_harness.py"] != shard_by_file["tests/test_llm_runtime.py"]
-    assert shard_by_file["tests/test_workflows.py"] != shard_by_file["tests/test_eval_harness.py"]
+    assert shard_by_file["tests/test_extensions_api.py"] != shard_by_file["tests/test_llm_runtime.py"]
+    assert shard_by_file["tests/test_workflows.py"] != shard_by_file["tests/test_extensions_api.py"]
 
 
 def test_shard_for_index_rejects_out_of_range(tmp_path: Path):
@@ -88,7 +87,7 @@ def test_measured_durations_override_size_weight_in_milliseconds():
     measured = {"tests/test_slow.py": 240.5}
     assert hinted_test_weight("tests/test_slow.py", 1_200, measured) == 240_500
     # Unmeasured files keep the size/hint estimate.
-    assert hinted_test_weight("tests/test_eval_harness.py", 90_000, measured) == 240_000
+    assert hinted_test_weight("tests/test_extensions_api.py", 90_000, measured) == 230_000
     assert hinted_test_weight("tests/test_small.py", 1_200, measured) == 1_200
 
 
@@ -99,7 +98,6 @@ def test_durations_from_shard_logs_sums_split_invocations_and_drops_red_files():
         "2026-11-14T18:00:02Z [backend-shard] tests/test_split.py::part_two -> 0 (5.25s) timeout=900s",
         "2026-11-14T18:00:03Z [backend-shard] tests/test_red.py -> 1 (3.00s) timeout=900s",
         "2026-11-14T18:00:04Z [backend-shard] tests/test_hung.py -> 124 (900.00s) timed out after 900s",
-        "2026-11-14T18:00:05Z [backend-shard] RETIRED/NOT RUN tests/test_eval_harness.py: cancelled module",
     ])
     assert durations_from_shard_logs([log]) == {"tests/test_alpha.py": 12.5, "tests/test_split.py": 15.25}
 

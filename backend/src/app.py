@@ -687,14 +687,6 @@ def create_app() -> FastAPI:
         return JSONResponse(status_code=error.status, content={"detail": {
             "code": error.code, "automatic_retry": False, "recovery_action": "explicit_review_or_discard"}})
     app.add_exception_handler(SelectedContextError, selected_context_failure)
-    # #1026: a benchmark route answers this typed 409 instead of running harness scenarios in the serving process.
-    from src.evals.offline_proof import BenchmarkProofOfflineOnly
-
-    async def benchmark_proof_offline_only(_request, error):
-        return JSONResponse(status_code=409, content={"detail": {
-            "code": error.reason_code, "message": error.recovery,
-            "recovery_action": "run_benchmark_suites_offline", "automatic_retry": False}})
-    app.add_exception_handler(BenchmarkProofOfflineOnly, benchmark_proof_offline_only)
     # A route or service that lets an AuthFailure escape answers its typed
     # 4xx/503 with the reason code, never a bare 500 (#1175).
     app.add_exception_handler(AuthFailure, auth_failure_handler)

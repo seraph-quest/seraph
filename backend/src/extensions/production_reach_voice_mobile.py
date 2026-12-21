@@ -483,9 +483,9 @@ def _failure_report(summary: Any, *, suite_name: str) -> list[dict[str, str]]:
 
 
 async def _run_production_reach_voice_mobile_suites():
-    from src.evals.harness import run_benchmark_suites
+    from src.operator.retired_benchmark_harness import run_retired_benchmark_suites
 
-    return await run_benchmark_suites([
+    return await run_retired_benchmark_suites([
         BROAD_CHANNEL_SLA_OPERATIONS_SUITE_NAME,
         PRODUCTION_VOICE_MEDIA_QUALITY_GATES_SUITE_NAME,
         MOBILE_EXECUTION_CONTINUITY_SUITE_NAME,

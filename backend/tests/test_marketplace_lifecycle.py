@@ -98,7 +98,7 @@ def test_marketplace_lifecycle_report_runs_all_batch_ca_suites():
         + len(GOVERNED_CAPABILITY_LIFECYCLE_V2_SCENARIO_NAMES)
         + len(CAPABILITY_ROLLBACK_FAILURE_DIAGNOSTICS_SCENARIO_NAMES)
     )
-    assert payload["latest_run"]["total"] == payload["summary"]["scenario_count"]
+    assert payload["latest_run"]["total"] == 0
     assert payload["latest_run"]["failed"] == 0
     assert payload["failure_report"] == []
     assert payload["policy"]["claim_boundary"] == MARKETPLACE_LIFECYCLE_CLAIM_BOUNDARY

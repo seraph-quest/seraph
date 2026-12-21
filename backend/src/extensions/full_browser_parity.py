@@ -737,9 +737,9 @@ def _failure_report(summary: Any, *, suite_name: str) -> list[dict[str, str]]:
 
 
 async def _run_browser_parity_evidence_suites():
-    from src.evals.harness import run_benchmark_suites
+    from src.operator.retired_benchmark_harness import run_retired_benchmark_suites
 
-    return await run_benchmark_suites([
+    return await run_retired_benchmark_suites([
         SAFE_AUTONOMOUS_BROWSER_RUNTIME_V1_SUITE_NAME,
         FULL_BROWSER_PARITY_MATRIX_V1_SUITE_NAME,
         REAL_SITE_DRIFT_RECOVERY_V2_SUITE_NAME,

@@ -107,9 +107,9 @@ def _workflow_endurance_failure_report(summary: Any) -> list[dict[str, str]]:
 
 
 async def _run_workflow_endurance_benchmark_suite():
-    from src.evals.harness import run_benchmark_suites
+    from src.operator.retired_benchmark_harness import run_retired_benchmark_suites
 
-    return await run_benchmark_suites([WORKFLOW_ENDURANCE_BENCHMARK_SUITE_NAME])
+    return await run_retired_benchmark_suites([WORKFLOW_ENDURANCE_BENCHMARK_SUITE_NAME])
 
 
 def _workflow_endurance_summary_states(healthy: bool) -> dict[str, str]:
@@ -161,9 +161,9 @@ async def build_workflow_endurance_benchmark_report() -> dict[str, Any]:
 
 
 async def _run_m5_operating_layer_benchmark_suite():
-    from src.evals.harness import run_benchmark_suites
+    from src.operator.retired_benchmark_harness import run_retired_benchmark_suites
 
-    return await run_benchmark_suites([M5_OPERATING_LAYER_BENCHMARK_SUITE_NAME])
+    return await run_retired_benchmark_suites([M5_OPERATING_LAYER_BENCHMARK_SUITE_NAME])
 
 
 def _m5_failure_report(summary: Any) -> list[dict[str, str]]:

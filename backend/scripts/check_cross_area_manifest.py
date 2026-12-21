@@ -31,10 +31,7 @@ BACKEND_ROOT = Path(__file__).resolve().parents[1]
 if str(BACKEND_ROOT) not in sys.path:
     sys.path.insert(0, str(BACKEND_ROOT))
 
-from scripts.run_backend_test_shard import CANCELLED_EVAL_CONSUMER_NODES  # noqa: E402
 from tests.support.cross_area_reads import DEFAULT_MANIFEST, load_manifest, static_reader_reason  # noqa: E402
-
-FULLY_RETIRED_FILES = frozenset({"tests/test_eval_harness.py"})
 
 
 def merge_reports(report_dir: Path) -> dict[str, dict]:
@@ -55,7 +52,7 @@ def merge_reports(report_dir: Path) -> dict[str, dict]:
 def stale_entries(manifest: list[str], merged: dict[str, dict], backend_root: Path = BACKEND_ROOT,
                   retired: frozenset[str] | None = None) -> list[str]:
     if retired is None:
-        retired = frozenset(CANCELLED_EVAL_CONSUMER_NODES) | FULLY_RETIRED_FILES
+        retired = frozenset()
     stale = []
     for name in manifest:
         state = merged.get(name)

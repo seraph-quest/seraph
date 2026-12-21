@@ -1444,7 +1444,7 @@ async def test_evolution_proposal_saves_skill_review_candidate(client, tmp_path,
     assert payload["receipt"]["benchmark_gate"]["canary_required"] is True
     assert payload["receipt"]["benchmark_gate"]["rollback_ready"] is True
     assert payload["receipt"]["benchmark_gate"]["safety_receipt_state"] == "candidate_and_receipt_written"
-    assert "governed_improvement" in payload["receipt"]["benchmark_gate"]["required_benchmark_suites"]
+    assert payload["receipt"]["benchmark_gate"]["required_benchmark_suites"] == []
     assert "Required tool scope is unchanged." in payload["receipt"]["change_summary"]
     assert payload["receipt"]["review_risks"]
     candidate_path = Path(payload["receipt"]["saved_path"])

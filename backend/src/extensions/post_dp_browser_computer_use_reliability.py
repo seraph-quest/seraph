@@ -614,9 +614,9 @@ def build_post_dp_browser_computer_use_reliability_contract() -> dict[str, Any]:
 
 
 async def _run_post_dp_browser_computer_use_reliability_suites():
-    from src.evals.harness import run_benchmark_suites
+    from src.operator.retired_benchmark_harness import run_retired_benchmark_suites
 
-    return await run_benchmark_suites([
+    return await run_retired_benchmark_suites([
         POST_DP_BROWSER_COMPUTER_USE_RELIABILITY_SUITE_NAME,
         BROWSER_LIVE_PROVIDER_RELIABILITY_V2_SUITE_NAME,
         BROWSER_SESSION_BOUNDARY_ENFORCEMENT_V3_SUITE_NAME,

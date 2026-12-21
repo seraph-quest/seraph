@@ -434,9 +434,9 @@ def _failure_report(summary: Any) -> list[dict[str, str]]:
 
 
 async def _run_post_dp_secure_host_suites():
-    from src.evals.harness import run_benchmark_suites
+    from src.operator.retired_benchmark_harness import run_retired_benchmark_suites
 
-    return await run_benchmark_suites([
+    return await run_retired_benchmark_suites([
         POST_DP_SECURE_CAPABILITY_HOST_GAP_CLOSURE_SUITE_NAME,
         RUNTIME_PROFILE_SELECTION_V2_SUITE_NAME,
         DENY_DEFAULT_CREDENTIAL_EGRESS_V2_SUITE_NAME,

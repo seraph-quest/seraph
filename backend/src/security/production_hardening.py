@@ -395,9 +395,9 @@ def _production_secure_host_failure_report(summary: Any) -> list[dict[str, str]]
 
 
 async def _run_production_secure_host_hardening_suites():
-    from src.evals.harness import run_benchmark_suites
+    from src.operator.retired_benchmark_harness import run_retired_benchmark_suites
 
-    return await run_benchmark_suites(
+    return await run_retired_benchmark_suites(
         [
             PRODUCTION_SECURE_HOST_HARDENING_SUITE_NAME,
             SECURE_CAPABILITY_HOST_LIVE_ISOLATION_V2_SUITE_NAME,

@@ -288,9 +288,9 @@ def _guardian_learning_arbitration_failure_report(summary: Any) -> list[dict[str
 
 
 async def _run_guardian_learning_arbitration_suite():
-    from src.evals.harness import run_benchmark_suites
+    from src.operator.retired_benchmark_harness import run_retired_benchmark_suites
 
-    return await run_benchmark_suites([GUARDIAN_LEARNING_ARBITRATION_SUITE_NAME])
+    return await run_retired_benchmark_suites([GUARDIAN_LEARNING_ARBITRATION_SUITE_NAME])
 
 
 async def build_guardian_learning_arbitration_report() -> dict[str, Any]:

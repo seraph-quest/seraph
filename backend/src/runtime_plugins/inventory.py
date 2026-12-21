@@ -438,7 +438,7 @@ OWNERS = (*OWNERS,
         f"{_LS}voice_service_client.aclose]": "lifespan_step",
         "src.voice.client:_schedule_client_close": "background_task",
         **{f"src.api.operator:{name}": "thread" for name in (
-            "get_operator_background_sessions", "get_operator_benchmark_proof", "get_operator_control_plane",
+            "get_operator_background_sessions", "get_operator_control_plane",
             "get_operator_m5_operating_layer", "get_operator_m7_cockpit")},
         # Operator report routes that spawn the strategy-claim scan, inside an admitted request.
         "src.cockpit.post_dp_operator_debugging_recovery:_strategy_claim_scan_command_evidence": "subprocess",
@@ -854,15 +854,6 @@ EXCLUSIONS: tuple[Exclusion, ...] = (
     *_excluded("test_helper", {
         "src.utils.clock:FakeClock.wait": ("background_task", "explicit-advance test clock (#1225)"),
         "src.utils.clock:FakeClock.wait_for": ("background_task", "explicit-advance test clock (#1225)"),
-        "src.evals.harness:_SessionFactoryScope": ("lifecycle_method", "deterministic contract harness, not a runtime path"),
-        "src.evals.harness:_eval_websocket_chat_timeout_contract._timeout_wait_for": (
-            "background_task", "deterministic contract harness, not a runtime path"),
-        "src.evals.harness:_browse_webpage_async": ("thread", "deterministic contract harness, not a runtime path"),
-        "src.evals.harness:_run_governed_completion_fixture": (
-            "thread", "deterministic contract harness, not a runtime path"),
-        # #1026: its second composition can run only where none is live (compose_application refuses otherwise).
-        "src.evals.harness:_make_sync_client_with_db": (
-            "composition", "deterministic contract harness's own app; never inside a serving backend"),
         # #1211 PR B: bootstrap.js as its own program, for the cli probe diagnostic and the tests; never the application.
         "src.runtime_plugins.tree_channel:SpawnedTree.open_session": (
             "subprocess", "one separately run plugin-tree session for cordis probe and tests, never in the application"),
@@ -1537,14 +1528,12 @@ def stale(found: set[tuple[str, str]]) -> list[tuple[str, str]]:
 #   module under ``backend/src``, except an importer listed in ``HELPER_IMPORTERS``;
 # * a module that is a test helper as a whole (``TEST_HELPER_MODULES``) may be
 #   imported only through its listed entry points, and each entry point's first
-#   statement is ``refuse_in_serving_process()`` (``src.evals.offline_proof``),
-#   so it never runs while a runtime composition is live.
+#   statement is ``refuse_in_serving_process()``, so it never runs while a
+#   runtime composition is live.
 #
 # Imports are read wherever they are written, function-local ones included.
 
-TEST_HELPER_MODULES: Mapping[str, frozenset[str]] = MappingProxyType({
-    "src.evals.harness": frozenset({"run_benchmark_suites"}),
-})
+TEST_HELPER_MODULES: Mapping[str, frozenset[str]] = MappingProxyType({})
 SERVING_REFUSAL = "refuse_in_serving_process"
 HELPER_IMPORTERS: Mapping[str, tuple[frozenset[str], str]] = MappingProxyType({
     "src.runtime_plugins.tree_channel:SpawnedTree": (

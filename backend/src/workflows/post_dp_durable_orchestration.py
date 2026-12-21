@@ -565,9 +565,9 @@ def _failure_report(summary: Any) -> list[dict[str, str]]:
 
 
 async def _run_post_dp_durable_orchestration_suites():
-    from src.evals.harness import run_benchmark_suites
+    from src.operator.retired_benchmark_harness import run_retired_benchmark_suites
 
-    return await run_benchmark_suites([
+    return await run_retired_benchmark_suites([
         POST_DP_DURABLE_ORCHESTRATION_SUITE_NAME,
         MULTI_AGENT_HANDOFF_RECOVERY_SUITE_NAME,
         SCHEDULER_CRASH_RESTART_RECOVERY_SUITE_NAME,

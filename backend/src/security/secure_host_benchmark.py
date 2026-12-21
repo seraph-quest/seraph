@@ -286,9 +286,9 @@ def _secure_capability_host_failure_report(summary: Any) -> list[dict[str, str]]
 
 
 async def _run_secure_capability_host_benchmark_suite():
-    from src.evals.harness import run_benchmark_suites
+    from src.operator.retired_benchmark_harness import run_retired_benchmark_suites
 
-    return await run_benchmark_suites([SECURE_CAPABILITY_HOST_BENCHMARK_SUITE_NAME])
+    return await run_retired_benchmark_suites([SECURE_CAPABILITY_HOST_BENCHMARK_SUITE_NAME])
 
 
 async def build_secure_capability_host_benchmark_report() -> dict[str, Any]:

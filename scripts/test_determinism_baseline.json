@@ -78,9 +78,6 @@
     "backend/tests/test_document_pairs.py": {
       "sleep": 1
     },
-    "backend/tests/test_eval_harness.py": {
-      "sleep": 1
-    },
     "backend/tests/test_extension_governance.py": {
       "settings-assign": 2
     },
@@ -100,9 +97,6 @@
     "backend/tests/test_observer_manager.py": {
       "clock-compare": 1,
       "settings-assign": 2
-    },
-    "backend/tests/test_operator_api.py": {
-      "sleep": 1
     },
     "backend/tests/test_operator_auth.py": {
       "sleep": 3

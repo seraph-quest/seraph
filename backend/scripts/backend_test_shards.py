@@ -27,7 +27,6 @@ RUNTIME_HINT_WEIGHTS: dict[str, int] = {
     "tests/test_extensions_api.py": 230_000,
     "tests/test_llm_runtime.py": 220_000,
     "tests/test_guardian_state.py": 210_000,
-    "tests/test_eval_harness.py": 240_000,
     "tests/test_delivery.py": 180_000,
     "tests/test_activity_api.py": 150_000,
     "tests/test_observer_api.py": 145_000,

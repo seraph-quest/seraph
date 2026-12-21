@@ -299,9 +299,9 @@ def _guardian_safe_multimodal_voice_failure_report(summary: Any) -> list[dict[st
 
 
 async def _run_guardian_safe_multimodal_voice_suite():
-    from src.evals.harness import run_benchmark_suites
+    from src.operator.retired_benchmark_harness import run_retired_benchmark_suites
 
-    return await run_benchmark_suites([GUARDIAN_SAFE_MULTIMODAL_VOICE_SUITE_NAME])
+    return await run_retired_benchmark_suites([GUARDIAN_SAFE_MULTIMODAL_VOICE_SUITE_NAME])
 
 
 async def build_guardian_safe_multimodal_voice_report() -> dict[str, Any]:

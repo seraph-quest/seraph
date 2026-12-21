@@ -305,9 +305,9 @@ def _failure_report(summary: Any, *, suite_name: str) -> list[dict[str, str]]:
 
 
 async def _run_production_sla_orchestration_suites():
-    from src.evals.harness import run_benchmark_suites
+    from src.operator.retired_benchmark_harness import run_retired_benchmark_suites
 
-    return await run_benchmark_suites([
+    return await run_retired_benchmark_suites([
         PRODUCTION_SLA_ORCHESTRATION_SUITE_NAME,
         EXACTLY_ONCE_RECOVERY_EVIDENCE_SUITE_NAME,
         DUPLICATE_SIDE_EFFECT_AUDIT_SUITE_NAME,

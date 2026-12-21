@@ -474,9 +474,9 @@ def _failure_report(summary: Any, *, suite_name: str) -> list[dict[str, str]]:
 
 
 async def _run_generalized_guardian_outcomes_suites():
-    from src.evals.harness import run_benchmark_suites
+    from src.operator.retired_benchmark_harness import run_retired_benchmark_suites
 
-    return await run_benchmark_suites([
+    return await run_retired_benchmark_suites([
         GENERALIZED_GUARDIAN_OUTCOME_STUDY_V1_SUITE_NAME,
         FULL_MEMORY_PROVIDER_PARITY_MATRIX_V1_SUITE_NAME,
         CAUSAL_LEARNING_OUTCOME_THRESHOLDS_V1_SUITE_NAME,

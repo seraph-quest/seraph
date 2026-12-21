@@ -169,7 +169,11 @@ class SecretRefResolvingTool(Tool):
             raise
         result = guard_result(self.name, live_values, result)
         if resolved_secret_values:
-            _redacted, leaked = redact_secret_values_from_payload(result, resolved_secret_values)
+            _redacted, leaked = redact_secret_values_from_payload(
+                result,
+                resolved_secret_values,
+                min_length=4,
+            )
             if leaked:
                 raise ValueError(
                     f"Tool '{self.name}' returned resolved secret material; "

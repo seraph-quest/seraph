@@ -422,7 +422,8 @@ def _search_with_status(
             )
             return [], False
 
-        setup = read_model_fabric_configuration().openrouter_setup
+        configured = read_model_fabric_configuration()
+        setup = configured.openrouter_setup
         v2 = setup is not None and setup.schema_version == OPENROUTER_SETUP_V2_SCHEMA_VERSION
         if _local_onnx_mode():
             # Local CPU ONNX: embed locally when bundle is verified; propagate
@@ -469,6 +470,15 @@ def _search_with_status(
             if _active_embedding_metadata() != metadata or len(query_vector) != metadata.dimension:
                 raise EmbeddingUnavailableError("embedding_binding_changed", stage="metadata")
         else:
+            if (
+                getattr(configured, "status", None) in {"missing", "ready"}
+                and not getattr(configured, "egress_revoked", False)
+                and setup is None
+                and embedding_metadata() is None
+            ):
+                # No active local ONNX, NEAR TEE, own-server, or legacy setup:
+                # degrade cleanly to lexical FTS5 recall with zero provider errors.
+                return [], False
             query_vector = embed(query)
             metadata = _active_embedding_metadata()
             table = _get_or_create_table(metadata=metadata)

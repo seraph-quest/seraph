@@ -225,7 +225,7 @@
     "src/skills/loader.py": 1,
     "src/tools/approval.py": 1,
     "src/tools/audit.py": 1,
-    "src/tools/browser_session_tool.py": 7,
+    "src/tools/browser_session_tool.py": 2,
     "src/tools/browser_tool.py": 6,
     "src/tools/clarify_tool.py": 1,
     "src/tools/delegate_task_tool.py": 3,

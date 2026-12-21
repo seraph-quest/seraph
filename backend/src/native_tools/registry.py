@@ -280,9 +280,16 @@ TOOL_METADATA: dict[str, dict] = {
         "execution": _EXECUTION_PROFILES["browser"],
     },
     "browser_session": {
-        "description": "Manage structured browser sessions, page refs, and snapshots for the current session",
+        "description": "Manage structured browser sessions, page refs, live navigation, and interactive snapshots for the current session",
         "policy_modes": ["safe", "balanced", "full"],
         "execution_boundaries": ["external_read"],
+        "execution": _EXECUTION_PROFILES["browser"],
+    },
+    "browser_interact": {
+        "description": "Execute an approval-gated interactive action (click, fill, type, select) on a live browser session",
+        "policy_modes": ["balanced", "full"],
+        "approval_behavior": "always",
+        "execution_boundaries": ["external_interaction", "browser_mutation"],
         "execution": _EXECUTION_PROFILES["browser"],
     },
     "http_request": {

@@ -53,20 +53,3 @@ def test_live_external_orchestration_operator_controls_leave_receipts():
     assert all(item["receipt_after_action"] for item in controls.values())
     assert controls["resume"]["requires_approval_or_review"] is True
     assert controls["cancel"]["mode"] == "direct"
-
-
-def test_live_external_orchestration_report_runs_batch_cc_suites():
-    payload = asyncio.run(build_live_external_orchestration_report())
-
-    assert payload["summary"]["benchmark_posture"] == "live_external_orchestration_ci_gated_operator_visible"
-    assert payload["summary"]["scenario_count"] == (
-        len(LIVE_EXTERNAL_ORCHESTRATION_SCENARIO_NAMES)
-        + len(ORCHESTRATION_CRASH_RECOVERY_STUDY_SCENARIO_NAMES)
-    )
-    assert payload["scenario_names"][LIVE_EXTERNAL_ORCHESTRATION_SUITE_NAME] == list(
-        LIVE_EXTERNAL_ORCHESTRATION_SCENARIO_NAMES
-    )
-    assert payload["scenario_names"][ORCHESTRATION_CRASH_RECOVERY_STUDY_SUITE_NAME] == list(
-        ORCHESTRATION_CRASH_RECOVERY_STUDY_SCENARIO_NAMES
-    )
-    assert payload["latest_run"]["failed"] == 0

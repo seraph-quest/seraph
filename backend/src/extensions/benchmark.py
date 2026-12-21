@@ -201,9 +201,9 @@ def _m9_governed_ecosystem_failure_report(summary: Any) -> list[dict[str, str]]:
 
 
 async def _run_m9_governed_ecosystem_benchmark_suite():
-    from src.evals.harness import run_benchmark_suites
+    from src.operator.retired_benchmark_harness import run_retired_benchmark_suites
 
-    return await run_benchmark_suites([M9_GOVERNED_ECOSYSTEM_BENCHMARK_SUITE_NAME])
+    return await run_retired_benchmark_suites([M9_GOVERNED_ECOSYSTEM_BENCHMARK_SUITE_NAME])
 
 
 async def build_m9_governed_ecosystem_benchmark_report() -> dict[str, Any]:
@@ -466,9 +466,9 @@ def _governed_capability_pack_hardening_failure_report(summary: Any) -> list[dic
 
 
 async def _run_governed_capability_pack_hardening_suite():
-    from src.evals.harness import run_benchmark_suites
+    from src.operator.retired_benchmark_harness import run_retired_benchmark_suites
 
-    return await run_benchmark_suites([GOVERNED_CAPABILITY_PACK_HARDENING_SUITE_NAME])
+    return await run_retired_benchmark_suites([GOVERNED_CAPABILITY_PACK_HARDENING_SUITE_NAME])
 
 
 async def build_governed_capability_pack_hardening_report() -> dict[str, Any]:

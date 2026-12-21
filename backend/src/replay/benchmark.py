@@ -190,9 +190,9 @@ def _live_replay_failure_report(summary: Any) -> list[dict[str, str]]:
 
 
 async def _run_live_replay_benchmark_suite():
-    from src.evals.harness import run_benchmark_suites
+    from src.operator.retired_benchmark_harness import run_retired_benchmark_suites
 
-    return await run_benchmark_suites([LIVE_REPLAY_BENCHMARK_SUITE_NAME])
+    return await run_retired_benchmark_suites([LIVE_REPLAY_BENCHMARK_SUITE_NAME])
 
 
 async def build_live_replay_benchmark_report() -> dict[str, Any]:

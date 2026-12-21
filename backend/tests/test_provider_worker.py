@@ -80,7 +80,7 @@ def test_constructing_a_worker_has_no_side_effects(tmp_path):
     assert list(tmp_path.iterdir()) == []
 
 
-_SESSION_BYPASS_ALLOWED = {"db/engine.py", "evals/harness.py"}
+_SESSION_BYPASS_ALLOWED = {"db/engine.py"}
 # Constructors of an engine, a session factory or a raw session.
 _BANNED_SESSION_NAMES = {"engine", "async_session_factory", "create_async_engine", "create_engine",
                          "async_sessionmaker", "sessionmaker"}

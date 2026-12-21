@@ -381,9 +381,9 @@ def build_production_secure_marketplace_contract() -> dict[str, Any]:
 
 
 async def _run_production_secure_marketplace_suites():
-    from src.evals.harness import run_benchmark_suites
+    from src.operator.retired_benchmark_harness import run_retired_benchmark_suites
 
-    return await run_benchmark_suites([
+    return await run_retired_benchmark_suites([
         PRODUCTION_SECURE_MARKETPLACE_V1_SUITE_NAME,
         THIRD_PARTY_PACKAGE_SECURITY_CERTIFICATION_V1_SUITE_NAME,
         MARKETPLACE_LIVE_CORPUS_OPERATIONS_V2_SUITE_NAME,

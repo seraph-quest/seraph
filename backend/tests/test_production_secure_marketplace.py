@@ -150,18 +150,3 @@ def test_production_secure_marketplace_receipts_are_redacted():
             assert receipt["sanitized_payload_digest"] == receipt["evidence_body_digest"]
             assert len(receipt["tamper_evident_digest"]) == 64
             assert receipt["tamper_evident_digest"] != receipt["evidence_body_digest"]
-
-
-def test_production_secure_marketplace_report_runs_all_batch_df_suites():
-    payload = asyncio.run(build_production_secure_marketplace_report())
-
-    assert payload["summary"]["benchmark_posture"] == "production_secure_marketplace_ci_gated_operator_visible"
-    assert payload["summary"]["scenario_count"] == (
-        len(PRODUCTION_SECURE_MARKETPLACE_V1_SCENARIO_NAMES)
-        + len(THIRD_PARTY_PACKAGE_SECURITY_CERTIFICATION_V1_SCENARIO_NAMES)
-        + len(MARKETPLACE_LIVE_CORPUS_OPERATIONS_V2_SCENARIO_NAMES)
-        + len(HOSTILE_PACKAGE_LIFECYCLE_GAUNTLET_V1_SCENARIO_NAMES)
-    )
-    assert payload["summary"]["active_failure_count"] == 0
-    assert payload["failure_report"] == []
-    assert payload["policy"]["claim_boundary"] == PRODUCTION_SECURE_MARKETPLACE_CLAIM_BOUNDARY

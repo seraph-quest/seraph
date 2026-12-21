@@ -19,8 +19,6 @@ tests/test_cross_area_reads.py
 tests/test_docs_contract.py
 tests/test_effective_grants.py
 tests/test_epic_736_health_receipt.py
-tests/test_eval_harness.py
-tests/test_final_parity_audit.py
 tests/test_forgejo_forms_ui_actual.py
 tests/test_frontend_stress_lane.py
 tests/test_manage_local_accounting_rebind.py
@@ -33,7 +31,6 @@ tests/test_near_tee_no_time_expiry.py
 tests/test_near_tee_vertical_journeys.py
 tests/test_no_cost_limits.py
 tests/test_node_version_manager_shim.py
-tests/test_operator_api.py
 tests/test_operator_device_credential_revocation.py
 tests/test_operator_identity_restore.py
 tests/test_operator_principal_migration.py

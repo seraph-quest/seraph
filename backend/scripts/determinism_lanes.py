@@ -56,18 +56,10 @@ if str(SCRIPT_DIR) not in sys.path:
 
 try:
     from scripts.backend_test_shards import load_measured_durations
-    from scripts.run_backend_test_shard import (
-        CANCELLED_EVAL_CONSUMER_NODES,
-        FULLY_RETIRED_EVAL_INVOCATIONS,
-        pytest_invocations_for_target,
-    )
+    from scripts.run_backend_test_shard import pytest_invocations_for_target
 except ModuleNotFoundError:  # pragma: no cover - CI script entrypoint fallback
     from backend_test_shards import load_measured_durations
-    from run_backend_test_shard import (
-        CANCELLED_EVAL_CONSUMER_NODES,
-        FULLY_RETIRED_EVAL_INVOCATIONS,
-        pytest_invocations_for_target,
-    )
+    from run_backend_test_shard import pytest_invocations_for_target
 
 TEST_FILE = re.compile(r"^backend/(tests/(?:.+/)?test_[^/]+\.py)$")
 FRONTEND_TEST_FILE = re.compile(r"^frontend/(src/(?:.+/)?[^/]+\.test\.tsx?)$")
@@ -188,18 +180,12 @@ def changed_frontend_test_files(base: str, repo_root: Path = BACKEND.parent) -> 
 
 
 def invocations_for(files: list[str], *, quiet: bool = False) -> list[tuple[str, list[str]]]:
-    """The same split and retirement the shard runner applies in CI."""
+    """The same split the shard runner applies in CI."""
+    del quiet
     result = []
     for path in files:
-        if path == "tests/test_eval_harness.py":
-            if not quiet:
-                log("not stressed: tests/test_eval_harness.py is a cancelled module the shard runner never runs")
-            continue
-        deselect = [f"--deselect={node}" for node in CANCELLED_EVAL_CONSUMER_NODES.get(path, [])]
         for label, args in pytest_invocations_for_target(path):
-            if (path, label) in FULLY_RETIRED_EVAL_INVOCATIONS:
-                continue
-            result.append((label, [*args, *deselect]))
+            result.append((label, list(args)))
     return result
 
 

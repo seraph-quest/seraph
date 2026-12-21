@@ -337,9 +337,9 @@ def build_operator_control_production_certification_contract() -> dict[str, Any]
 
 
 async def _run_operator_control_production_certification_suites():
-    from src.evals.harness import run_benchmark_suites
+    from src.operator.retired_benchmark_harness import run_retired_benchmark_suites
 
-    return await run_benchmark_suites([
+    return await run_retired_benchmark_suites([
         OPERATOR_CONTROL_CERTIFICATION_V2_SUITE_NAME,
         OPERATOR_CONTROL_LIVE_POPULATION_V1_SUITE_NAME,
         TAMPER_EVIDENT_AUDIT_CANDIDATE_V1_SUITE_NAME,

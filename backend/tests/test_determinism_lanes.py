@@ -190,12 +190,12 @@ def test_stress_with_no_changed_test_file_passes(monkeypatch, capsys) -> None:
     assert "nothing to stress" in capsys.readouterr().out
 
 
-def test_stress_applies_the_shard_runner_retirement(monkeypatch) -> None:
-    invocations = lanes.invocations_for(["tests/test_eval_harness.py", "tests/test_operator_api.py"])
+def test_stress_uses_the_shard_runner_split() -> None:
+    invocations = lanes.invocations_for(["tests/test_operator_api.py"])
     labels = [label for label, _ in invocations]
-    assert not any(label.startswith("tests/test_eval_harness.py") for label in labels)
+    assert labels
     assert all(label.startswith("tests/test_operator_api.py") for label in labels)
-    assert any(arg.startswith("--deselect=tests/test_operator_api.py::") for _, args in invocations for arg in args)
+    assert not any(arg.startswith("--deselect=") for _, args in invocations for arg in args)
 
 
 def test_changed_test_files_lists_added_and_modified_backend_tests_only(tmp_path: Path) -> None:
@@ -239,22 +239,6 @@ def test_stress_budget_accounts_for_contention_and_reports_skipped_files(tmp_pat
     assert code == 0
     assert "::warning::NOT STRESSED tests/test_b.py" in output
     assert "NOT STRESSED tests/test_b.py" in summary_file.read_text()
-
-
-def test_every_node_of_a_fully_retired_invocation_is_individually_retired() -> None:
-    """The single-process lane relies on this to apply the same retirement (#1220)."""
-    from scripts.run_backend_test_shard import (
-        CANCELLED_EVAL_CONSUMER_NODES, FULLY_RETIRED_EVAL_INVOCATIONS, SPECIALIZED_TEST_INVOCATIONS,
-    )
-    for path, label in FULLY_RETIRED_EVAL_INVOCATIONS:
-        args = next(args for name, args in SPECIALIZED_TEST_INVOCATIONS[path] if name == label)
-        collected = subprocess.run(
-            [sys.executable, "-m", "pytest", "--collect-only", "-q", "--no-cov", "-p", "no:cacheprovider", *args],
-            cwd=BACKEND, capture_output=True, text=True, check=False,
-        ).stdout
-        nodes = {line.split("[", 1)[0] for line in collected.splitlines() if "::" in line}
-        assert nodes, label
-        assert nodes <= set(CANCELLED_EVAL_CONSUMER_NODES[path]), label
 
 
 def test_stress_budget_stresses_the_cheapest_files_first(tmp_path: Path, monkeypatch, capsys) -> None:

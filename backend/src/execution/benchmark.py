@@ -123,9 +123,9 @@ def _m2_execution_failure_report(summary: Any) -> list[dict[str, str]]:
 
 
 async def _run_m2_execution_benchmark_suite():
-    from src.evals.harness import run_benchmark_suites
+    from src.operator.retired_benchmark_harness import run_retired_benchmark_suites
 
-    return await run_benchmark_suites([M2_EXECUTION_BENCHMARK_SUITE_NAME])
+    return await run_retired_benchmark_suites([M2_EXECUTION_BENCHMARK_SUITE_NAME])
 
 
 async def build_m2_execution_benchmark_report() -> dict[str, Any]:

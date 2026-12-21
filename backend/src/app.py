@@ -656,7 +656,7 @@ def create_app() -> FastAPI:
     app = FastAPI(
         **schema_routes,
         title="Seraph AI Assistant",
-        version="2026.12.3",
+        version="2026.12.4",
         debug=settings.debug,
     )
     # A pure factory (#1211): building the application starts nothing. Only the worker entry
@@ -687,14 +687,16 @@ def create_app() -> FastAPI:
         return JSONResponse(status_code=error.status, content={"detail": {
             "code": error.code, "automatic_retry": False, "recovery_action": "explicit_review_or_discard"}})
     app.add_exception_handler(SelectedContextError, selected_context_failure)
-    # #1026: a benchmark route answers this typed 409 instead of running harness scenarios in the serving process.
-    from src.evals.offline_proof import BenchmarkProofOfflineOnly
+    # #1521: retired benchmark callers fail closed with HTTP 410 instead of fake passing summaries.
+    from src.operator.retired_benchmark_harness import EvalHarnessRetiredError
 
-    async def benchmark_proof_offline_only(_request, error):
-        return JSONResponse(status_code=409, content={"detail": {
-            "code": error.reason_code, "message": error.recovery,
-            "recovery_action": "run_benchmark_suites_offline", "automatic_retry": False}})
-    app.add_exception_handler(BenchmarkProofOfflineOnly, benchmark_proof_offline_only)
+    async def eval_harness_retired(_request, error):
+        return JSONResponse(
+            status_code=error.status_code,
+            content={"code": error.code.value, "detail": error.message, "retired": True},
+            headers={"Cache-Control": "no-store"},
+        )
+    app.add_exception_handler(EvalHarnessRetiredError, eval_harness_retired)
     # A route or service that lets an AuthFailure escape answers its typed
     # 4xx/503 with the reason code, never a bare 500 (#1175).
     app.add_exception_handler(AuthFailure, auth_failure_handler)

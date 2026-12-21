@@ -134,13 +134,3 @@ def test_live_guardian_memory_policy_keeps_completion_claims_blocked():
     assert "full_production_parity" in policy["blocked_claims"]
     assert "/api/operator/live-guardian-memory-field-program" in policy["receipt_surfaces"]
     assert "/api/operator/benchmark-proof" in policy["receipt_surfaces"]
-
-
-def test_live_guardian_memory_report_exposes_ci_gated_posture():
-    report = asyncio.run(build_live_guardian_memory_field_program_report())
-
-    assert report["summary"]["operator_status"] == "live_guardian_memory_field_program_receipts_visible"
-    assert report["summary"]["benchmark_posture"] == "live_guardian_memory_field_program_ci_gated_operator_visible"
-    assert report["summary"]["active_failure_count"] == 0
-    assert report["summary"]["scenario_count"] == 20
-    assert report["latest_run"]["failed"] == 0

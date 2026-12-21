@@ -526,9 +526,9 @@ def post_dx_formal_secure_runtime_gate_checks(contract: dict[str, Any]) -> dict[
 
 
 async def _run_post_dx_formal_secure_runtime_suites() -> dict[str, Any]:
-    from src.evals.harness import run_benchmark_suites
+    from src.operator.retired_benchmark_harness import run_retired_benchmark_suites
 
-    return await run_benchmark_suites([
+    return await run_retired_benchmark_suites([
         POST_DX_FORMAL_SECURE_RUNTIME_ISOLATION_SUITE_NAME,
         RUNTIME_ISOLATION_ATTESTATION_EVIDENCE_V2_SUITE_NAME,
         CREDENTIAL_BROKER_EGRESS_ENFORCEMENT_V3_SUITE_NAME,

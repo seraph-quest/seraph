@@ -464,9 +464,9 @@ def _failure_report(summary: Any, *, suite_name: str) -> list[dict[str, str]]:
 
 
 async def _run_production_grade_secure_host_suites():
-    from src.evals.harness import run_benchmark_suites
+    from src.operator.retired_benchmark_harness import run_retired_benchmark_suites
 
-    return await run_benchmark_suites([
+    return await run_retired_benchmark_suites([
         PRODUCTION_GRADE_SECURE_CAPABILITY_HOST_EVIDENCE_SUITE_NAME,
         SECURE_HOST_CROSS_SURFACE_ATTACK_CHAIN_SUITE_NAME,
         CREDENTIAL_BROKER_EGRESS_SOAK_SUITE_NAME,

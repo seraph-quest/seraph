@@ -51,17 +51,3 @@ def test_live_marketplace_publisher_reviews_explain_trust_and_stale_review():
     assert publishers["pub.unverified.unknown"]["review_state"] == "stale_or_missing"
     assert publishers["pub.unverified.unknown"]["operator_action"] == "deny_and_quarantine"
     assert all(item["trust_explanation"] for item in publishers.values())
-
-
-def test_live_marketplace_attestation_report_runs_all_batch_cg_suites():
-    payload = asyncio.run(build_live_marketplace_attestation_report())
-
-    assert payload["summary"]["benchmark_posture"] == "live_marketplace_attestation_ci_gated_operator_visible"
-    assert payload["summary"]["scenario_count"] == (
-        len(THIRD_PARTY_MARKETPLACE_ATTESTATION_SCENARIO_NAMES)
-        + len(MARKETPLACE_OPERATIONS_INCIDENT_DRILL_SCENARIO_NAMES)
-        + len(PUBLISHER_REVIEW_AND_PACKAGE_TRUST_SCENARIO_NAMES)
-    )
-    assert payload["summary"]["active_failure_count"] == 0
-    assert payload["failure_report"] == []
-    assert payload["policy"]["claim_boundary"] == LIVE_MARKETPLACE_ATTESTATION_CLAIM_BOUNDARY

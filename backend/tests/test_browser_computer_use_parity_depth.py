@@ -84,19 +84,3 @@ def test_browser_computer_use_parity_depth_partitions_and_drift_fail_closed():
     } == {item["failure_mode"] for item in recovery}
     assert all(item["external_action_allowed"] is False for item in recovery)
     assert all(item["operator_status"] == "blocked_or_recovered_visible" for item in recovery)
-
-
-def test_browser_computer_use_parity_depth_report_runs_all_cy_suites():
-    payload = asyncio.run(build_browser_computer_use_parity_depth_report())
-
-    assert payload["summary"]["benchmark_posture"] == (
-        "browser_computer_use_parity_depth_ci_gated_operator_visible"
-    )
-    assert payload["summary"]["scenario_count"] == (
-        len(BROWSER_TASK_BREADTH_MATRIX_SCENARIO_NAMES)
-        + len(BROWSER_AUTH_PARTITION_OPERATIONS_SCENARIO_NAMES)
-        + len(SITE_DRIFT_RECOVERY_SLO_SCENARIO_NAMES)
-    )
-    assert payload["summary"]["active_failure_count"] == 0
-    assert payload["failure_report"] == []
-    assert payload["policy"]["claim_boundary"] == BROWSER_COMPUTER_USE_PARITY_DEPTH_CLAIM_BOUNDARY

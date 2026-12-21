@@ -419,9 +419,9 @@ def _failure_report(summary: Any, *, suite_name: str) -> list[dict[str, str]]:
 
 
 async def _run_continuous_orchestration_slo_suites():
-    from src.evals.harness import run_benchmark_suites
+    from src.operator.retired_benchmark_harness import run_retired_benchmark_suites
 
-    return await run_benchmark_suites([
+    return await run_retired_benchmark_suites([
         CONTINUOUS_ORCHESTRATION_SLO_SUITE_NAME,
         CRASH_FAILOVER_SOAK_SUITE_NAME,
         SIDE_EFFECT_RECONCILIATION_V2_SUITE_NAME,

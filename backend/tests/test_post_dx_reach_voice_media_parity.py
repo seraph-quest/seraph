@@ -37,8 +37,7 @@ def test_post_dx_reach_voice_media_contract_preserves_boundaries():
     )
     assert all(
         "backend/src/api/operator.py" in item["scan_scope"]
-        and "backend/src/evals/benchmark_catalog.py" in item["scan_scope"]
-        and "backend/src/evals/harness.py" in item["scan_scope"]
+        and "backend/src/extensions/post_dx_reach_voice_media_parity.py" in item["scan_scope"]
         for item in contract["false_claim_scan_receipts"]
     )
 
@@ -88,7 +87,7 @@ async def test_post_dx_reach_voice_media_report_runs_all_suites(monkeypatch):
         ]
         return Summary()
 
-    monkeypatch.setattr("src.evals.harness.run_benchmark_suites", fake_run)
+    monkeypatch.setattr("src.operator.retired_benchmark_harness.run_retired_benchmark_suites", fake_run)
 
     payload = await build_post_dx_reach_voice_media_report()
 

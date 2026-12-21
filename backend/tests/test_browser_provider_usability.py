@@ -58,17 +58,3 @@ def test_browser_provider_usability_recovery_drills_fail_closed():
     assert contract["summary"]["fail_closed_recovery_count"] == 4
     assert contract["summary"]["external_action_block_count"] == 4
     assert all(item["operator_visible"] for item in contract["recovery_drill_receipts"])
-
-
-def test_browser_provider_usability_report_runs_all_batch_ch_suites():
-    payload = asyncio.run(build_browser_provider_usability_report())
-
-    assert payload["summary"]["benchmark_posture"] == "browser_provider_usability_ci_gated_operator_visible"
-    assert payload["summary"]["scenario_count"] == (
-        len(MANAGED_BROWSER_PROVIDER_ATTESTATION_SCENARIO_NAMES)
-        + len(LIVE_MULTI_OPERATOR_USABILITY_STUDY_SCENARIO_NAMES)
-        + len(BROWSER_COMPUTER_USE_RECOVERY_DRILL_SCENARIO_NAMES)
-    )
-    assert payload["summary"]["active_failure_count"] == 0
-    assert payload["failure_report"] == []
-    assert payload["policy"]["claim_boundary"] == BROWSER_PROVIDER_USABILITY_CLAIM_BOUNDARY

@@ -689,9 +689,9 @@ def _failure_report(summary: Any, *, suite_name: str) -> list[dict[str, str]]:
 
 
 async def _run_broad_reach_field_ops_suites():
-    from src.evals.harness import run_benchmark_suites
+    from src.operator.retired_benchmark_harness import run_retired_benchmark_suites
 
-    return await run_benchmark_suites([
+    return await run_retired_benchmark_suites([
         BROAD_REACH_FIELD_OPERATIONS_SUITE_NAME,
         VOICE_MEDIA_QUALITY_OPERATIONS_SUITE_NAME,
         ALWAYS_AVAILABLE_REACH_SLO_SUITE_NAME,

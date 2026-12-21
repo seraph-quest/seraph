@@ -533,9 +533,9 @@ def _failure_report(summary: Any, *, suite_name: str) -> list[dict[str, str]]:
 
 
 async def _run_post_dp_guardian_memory_suites():
-    from src.evals.harness import run_benchmark_suites
+    from src.operator.retired_benchmark_harness import run_retired_benchmark_suites
 
-    return await run_benchmark_suites([
+    return await run_retired_benchmark_suites([
         POST_DP_GUARDIAN_MEMORY_GAP_CLOSURE_SUITE_NAME,
         LONG_HORIZON_LEARNING_QUALITY_V2_SUITE_NAME,
         MEMORY_BEHAVIOR_ABLATION_V2_SUITE_NAME,

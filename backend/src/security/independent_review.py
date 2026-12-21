@@ -369,9 +369,9 @@ def _failure_report(summary: Any) -> list[dict[str, str]]:
 
 
 async def _run_independent_secure_host_review_suites():
-    from src.evals.harness import run_benchmark_suites
+    from src.operator.retired_benchmark_harness import run_retired_benchmark_suites
 
-    return await run_benchmark_suites([
+    return await run_retired_benchmark_suites([
         INDEPENDENT_SECURE_HOST_REVIEW_SUITE_NAME,
         LIVE_HOSTILE_ISOLATION_DRILLS_SUITE_NAME,
         SECURE_HOST_RECOVERY_AUTHORITY_SUITE_NAME,

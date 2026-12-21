@@ -461,9 +461,9 @@ def _failure_report(summary: Any, *, suite_name: str) -> list[dict[str, str]]:
 
 
 async def _run_live_reach_media_suites():
-    from src.evals.harness import run_benchmark_suites
+    from src.operator.retired_benchmark_harness import run_retired_benchmark_suites
 
-    return await run_benchmark_suites([
+    return await run_retired_benchmark_suites([
         LIVE_BROAD_REACH_CHANNEL_ATTESTATION_SUITE_NAME,
         PRODUCTION_VOICE_MEDIA_PROVIDER_RUNTIME_SUITE_NAME,
         CROSS_SURFACE_CONTINUITY_RECOVERY_SUITE_NAME,

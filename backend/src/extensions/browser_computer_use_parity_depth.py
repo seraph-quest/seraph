@@ -348,9 +348,9 @@ def _failure_report(summary: Any, *, suite_name: str) -> list[dict[str, str]]:
 
 
 async def _run_browser_computer_use_parity_depth_suites():
-    from src.evals.harness import run_benchmark_suites
+    from src.operator.retired_benchmark_harness import run_retired_benchmark_suites
 
-    return await run_benchmark_suites([
+    return await run_retired_benchmark_suites([
         BROWSER_TASK_BREADTH_MATRIX_SUITE_NAME,
         BROWSER_AUTH_PARTITION_OPERATIONS_SUITE_NAME,
         SITE_DRIFT_RECOVERY_SLO_SUITE_NAME,

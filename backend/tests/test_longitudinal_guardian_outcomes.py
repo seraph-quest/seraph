@@ -176,16 +176,3 @@ def test_provider_receipts_redact_config_secret_identifier_and_provider_echo():
     assert all("/Users/" not in item and "file://" not in item for item in exposed_strings)
     assert all("raw_receipt_location" not in item for item in exposed_strings)
     assert all("provider_payload:" not in item for item in exposed_strings)
-
-
-def test_longitudinal_guardian_outcomes_report_exposes_ci_gated_posture():
-    report = asyncio.run(build_longitudinal_guardian_outcomes_report())
-
-    assert report["summary"]["benchmark_posture"] == "longitudinal_guardian_outcomes_ci_gated_operator_visible"
-    assert report["summary"]["scenario_count"] == (
-        len(LONGITUDINAL_GUARDIAN_OUTCOME_STUDY_SCENARIO_NAMES)
-        + len(NAMED_BASELINE_MEMORY_COMPARISON_SCENARIO_NAMES)
-        + len(LEARNING_SAFETY_MONITOR_V2_SCENARIO_NAMES)
-    )
-    assert report["latest_run"]["failed"] == 0
-    assert report["policy"]["claim_boundary"] == LONGITUDINAL_GUARDIAN_OUTCOMES_CLAIM_BOUNDARY

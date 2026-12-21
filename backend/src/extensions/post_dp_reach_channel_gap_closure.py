@@ -556,9 +556,9 @@ def _failure_report(summary: Any) -> list[dict[str, str]]:
 
 
 async def _run_post_dp_reach_channel_suites():
-    from src.evals.harness import run_benchmark_suites
+    from src.operator.retired_benchmark_harness import run_retired_benchmark_suites
 
-    return await run_benchmark_suites([
+    return await run_retired_benchmark_suites([
         POST_DP_REACH_CHANNEL_GAP_CLOSURE_SUITE_NAME,
         SELECTED_REACH_SURFACE_READINESS_V2_SUITE_NAME,
         CHANNEL_DEGRADED_RECOVERY_V2_SUITE_NAME,

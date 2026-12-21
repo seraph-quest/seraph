@@ -81,13 +81,3 @@ def test_independent_learning_memory_parity_contract_preserves_claim_boundaries(
     assert "full_memory_provider_parity" in policy["not_claimed"]
     assert "/api/operator/independent-learning-memory-parity" in policy["receipt_surfaces"]
     assert "/api/operator/benchmark-proof" in policy["receipt_surfaces"]
-
-
-def test_independent_learning_memory_parity_report_exposes_ci_gated_posture():
-    report = asyncio.run(build_independent_learning_memory_parity_report())
-
-    assert report["summary"]["benchmark_posture"] == "independent_learning_memory_parity_ci_gated_operator_visible"
-    assert report["summary"]["scenario_count"] == 14
-    assert report["summary"]["active_failure_count"] == 0
-    assert report["latest_run"]["failed"] == 0
-    assert report["policy"]["claim_boundary"] == INDEPENDENT_LEARNING_MEMORY_PARITY_CLAIM_BOUNDARY

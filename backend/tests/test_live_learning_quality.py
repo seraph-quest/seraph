@@ -79,13 +79,3 @@ def test_live_guardian_learning_quality_provider_regressions_gate_behavior_chang
         and item["behavior_change"]["changed_action"] is False
         for item in providers
     )
-
-
-def test_live_guardian_learning_quality_report_exposes_ci_gated_posture():
-    report = asyncio.run(build_live_guardian_learning_quality_report())
-
-    assert report["summary"]["benchmark_posture"] == "live_guardian_learning_quality_ci_gated_operator_visible"
-    assert report["summary"]["scenario_count"] == 28
-    assert report["summary"]["active_failure_count"] == 0
-    assert report["latest_run"]["failed"] == 0
-    assert report["policy"]["claim_boundary"] == LIVE_GUARDIAN_LEARNING_QUALITY_CLAIM_BOUNDARY

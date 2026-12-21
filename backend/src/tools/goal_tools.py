@@ -37,7 +37,8 @@ def _run_coro(coro: Coroutine[Any, Any, _T]) -> _T:
     When no event loop is running in the current thread, runs ``asyncio.run``
     directly without spawning any thread or ThreadPoolExecutor. When called from
     a thread with an active loop, runs on a single joined worker thread that
-    propagates the caller's ``contextvars`` context so no thread ever leaks.
+    propagates the caller's ``contextvars`` context and cancels the coroutine on
+    timeout before joining so no worker thread leaks.
     """
     try:
         asyncio.get_running_loop()
@@ -46,12 +47,51 @@ def _run_coro(coro: Coroutine[Any, Any, _T]) -> _T:
 
     ctx = contextvars.copy_context()
     outcome: dict[str, Any] = {}
+    state_lock = threading.Lock()
+    state: dict[str, Any] = {"loop": None, "task": None, "cancelled": False}
+    timeout = _CORO_BRIDGE_JOIN_TIMEOUT_SECONDS
 
     def _runner() -> None:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        task: asyncio.Task[Any] | None = None
         try:
-            outcome["value"] = ctx.run(asyncio.run, coro)
+            task = loop.create_task(asyncio.wait_for(coro, timeout=timeout), context=ctx)
+            with state_lock:
+                state["loop"] = loop
+                state["task"] = task
+                if state["cancelled"]:
+                    task.cancel()
+            outcome["value"] = loop.run_until_complete(task)
+        except TimeoutError:
+            outcome["error"] = TimeoutError(
+                f"goal_tools_coro_bridge_timeout after {timeout:.0f}s"
+            )
         except BaseException as exc:  # noqa: BLE001 - re-raised on caller thread
             outcome["error"] = exc
+        finally:
+            with state_lock:
+                state["loop"] = None
+                state["task"] = None
+            try:
+                if task is not None and not task.done():
+                    task.cancel()
+                    try:
+                        loop.run_until_complete(task)
+                    except BaseException:  # noqa: BLE001 - draining cancelled task
+                        pass
+                pending = [t for t in asyncio.all_tasks(loop) if not t.done()]
+                for pending_task in pending:
+                    pending_task.cancel()
+                if pending:
+                    loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+                loop.run_until_complete(loop.shutdown_asyncgens())
+                loop.run_until_complete(loop.shutdown_default_executor())
+            except BaseException:  # noqa: BLE001 - closing worker loop
+                pass
+            finally:
+                asyncio.set_event_loop(None)
+                loop.close()
 
     worker = threading.Thread(target=_runner, name="goal-tools-coro-bridge", daemon=True)
     try:
@@ -59,10 +99,20 @@ def _run_coro(coro: Coroutine[Any, Any, _T]) -> _T:
     except BaseException:
         coro.close()
         raise
-    worker.join(timeout=_CORO_BRIDGE_JOIN_TIMEOUT_SECONDS)
+    worker.join(timeout=timeout + 5.0)
     if worker.is_alive():
+        with state_lock:
+            state["cancelled"] = True
+            loop = state["loop"]
+            task = state["task"]
+        if loop is not None and task is not None:
+            try:
+                loop.call_soon_threadsafe(task.cancel)
+            except RuntimeError:
+                pass
+        worker.join(timeout=5.0)
         raise TimeoutError(
-            f"goal_tools_coro_bridge_timeout after {_CORO_BRIDGE_JOIN_TIMEOUT_SECONDS:.0f}s"
+            f"goal_tools_coro_bridge_timeout after {timeout:.0f}s"
         )
     if "error" in outcome:
         raise outcome["error"]

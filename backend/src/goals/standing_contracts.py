@@ -714,8 +714,36 @@ class PolicyGatedSubprocessRunner:
                     pass
 
         try:
-            prepared = preparer(
+            # Resolve and validate the executable BEFORE calling preparer(...) so
+            # prepared.launch.argv binds to the exact validated binary path instead
+            # of a bare PATH lookup name (eliminates TOCTOU / discarded resolved_bin).
+            if self._sandbox_preparer is None:
+                try:
+                    _runtime, executables = process_tools._sandbox_runtime()
+                    initial_path = process_sandbox.sandbox_path(executables)
+                except (process_sandbox.ProcessIsolationBlocked, ValueError, OSError) as exc:
+                    return CommandGateResult(
+                        exit_code=-1,
+                        denied_reason="process_isolation_unavailable",
+                        summary=str(exc)[:300],
+                    )
+            else:
+                initial_path = _build_sanitized_gate_env(worker_root=worker_root)["PATH"]
+
+            resolved_bin, bin_err = _resolve_allowlisted_executable(
                 validated_argv[0],
+                sanitized_path=initial_path,
+                workspace_root=resolved_root,
+            )
+            if bin_err is not None or resolved_bin is None:
+                return CommandGateResult(
+                    exit_code=127 if bin_err == "command_not_found" else -1,
+                    denied_reason=bin_err or "command_argv_rejected",
+                    summary=f"executable '{validated_argv[0]}' rejected ({bin_err or 'command_argv_rejected'})",
+                )
+
+            prepared = preparer(
+                str(resolved_bin),
                 list(validated_argv[1:]),
                 resolved_root,
                 worker_root,
@@ -730,18 +758,24 @@ class PolicyGatedSubprocessRunner:
                 else None
             )
             minimal_env = _build_sanitized_gate_env(worker_root=worker_root, sandbox_path=sandbox_path)
-
-            resolved_bin, bin_err = _resolve_allowlisted_executable(
-                validated_argv[0],
-                sanitized_path=minimal_env["PATH"],
-                workspace_root=resolved_root,
-            )
-            if bin_err is not None or resolved_bin is None:
-                return CommandGateResult(
-                    exit_code=127 if bin_err == "command_not_found" else -1,
-                    denied_reason=bin_err or "command_argv_rejected",
-                    summary=f"executable '{validated_argv[0]}' rejected ({bin_err or 'command_argv_rejected'})",
+            if minimal_env["PATH"] != initial_path:
+                re_resolved, re_err = _resolve_allowlisted_executable(
+                    validated_argv[0],
+                    sanitized_path=minimal_env["PATH"],
+                    workspace_root=resolved_root,
                 )
+                if re_err is not None or re_resolved is None:
+                    return CommandGateResult(
+                        exit_code=127 if re_err == "command_not_found" else -1,
+                        denied_reason=re_err or "command_argv_rejected",
+                        summary=f"executable '{validated_argv[0]}' rejected ({re_err or 'command_argv_rejected'})",
+                    )
+                if re_resolved != resolved_bin:
+                    return CommandGateResult(
+                        exit_code=-1,
+                        denied_reason="command_argv_rejected",
+                        summary=f"executable '{validated_argv[0]}' diverged under sandbox PATH",
+                    )
 
             # Re-verify sandbox seam immediately before child spawn.
             if not sandbox_seam.attached or sandbox_seam.evaluate() is not None:

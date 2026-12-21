@@ -698,3 +698,78 @@ async def test_review_fixes_secret_scrub_args_yaml_alias_extra_keys_seam_close_a
     assert reloaded["reloaded"] is True
     events = await audit_repository.list_events(limit=10)
     assert any(ev["event_type"] == "integration_succeeded" and ev["tool_name"] == "mcp_host:reload" for ev in events)
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "https://127.0.0.1:7222",
+        "http://example.com:7222",
+        "http://169.254.169.254:7222",
+        "http://user:pass@127.0.0.1:7222",
+        "http://@127.0.0.1:7222",
+        "http://127.0.0.1:7222?foo=bar",
+        "http://127.0.0.1:7222?",
+        "http://127.0.0.1:7222#frag",
+        "http://127.0.0.1:7222#",
+        "http://127.0.0.1:notaport",
+        "http://127.0.0.1:0",
+        "http://127.0.0.1:7222\\@evil.example",
+        "http://127.0.0.1:7222/\nX-Evil: 1",
+        "http://127.0.0.1:7222/ bad",
+        "ftp://127.0.0.1:7222",
+        "",
+    ],
+)
+def test_mcp_host_client_rejects_non_loopback_and_malformed_urls(bad_url: str):
+    from src.tools.plugins_config import McpHostClient
+
+    with pytest.raises(ValueError):
+        McpHostClient(bad_url, "tok")
+
+
+def test_mcp_host_client_accepts_loopback_and_disables_redirects():
+    import httpx
+    from src.tools.plugins_config import McpHostClient
+
+    for good_url in (
+        "http://127.0.0.1:7222",
+        "http://localhost:7222/",
+        "http://[::1]:7222",
+    ):
+        client = McpHostClient(good_url, "tok")
+        with client._client() as http_client:
+            assert isinstance(http_client, httpx.Client)
+            assert http_client.follow_redirects is False
+            assert http_client.trust_env is False
+
+    # Spy on httpx.Client directly to verify kwargs passed by _client() across all 5 methods.
+    observed_kwargs: list[dict] = []
+    real_client = httpx.Client
+
+    def _spy_httpx_client(*args, **kwargs):
+        observed_kwargs.append(dict(kwargs))
+        return real_client(
+            *args,
+            transport=httpx.MockTransport(
+                lambda _req: httpx.Response(302, headers={"Location": "http://169.254.169.254/latest/meta-data"})
+            ),
+            **kwargs,
+        )
+
+    client = McpHostClient("http://127.0.0.1:7222", "tok")
+    with patch("src.tools.plugins_config.httpx.Client", side_effect=_spy_httpx_client):
+        for fn in (
+            client.health,
+            client.list_servers,
+            client.list_tools,
+            lambda: client.call_tool("srv", "tool"),
+            client.reload,
+        ):
+            with pytest.raises(httpx.HTTPStatusError) as exc_info:
+                fn()
+            assert exc_info.value.response.status_code == 302
+    assert len(observed_kwargs) == 5
+    for kw in observed_kwargs:
+        assert kw.get("follow_redirects") is False
+        assert kw.get("trust_env") is False

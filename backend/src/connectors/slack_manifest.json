@@ -16,7 +16,8 @@
         {"scope": "groups:read", "why": "List private channels so you can choose which ones Seraph may read."},
         {"scope": "groups:history", "why": "Read messages only in the private channels you select."},
         {"scope": "im:read", "why": "List direct messages so you can choose which ones Seraph may read."},
-        {"scope": "im:history", "why": "Read messages only in the direct messages you select."}
+        {"scope": "im:history", "why": "Read messages only in the direct messages you select."},
+        {"scope": "chat:write", "why": "Post the exact Slack message or thread reply you approve."}
       ],
       "revoke": {"supported": true}
     }
@@ -43,6 +44,36 @@
         "provenance": ["workspace", "channel", "ts"],
         "dedupe_key": ["workspace", "channel", "ts"]
       }
+    },
+    {
+      "id": "slack.message.observe",
+      "kind": "read",
+      "auth_method": "slack_oauth",
+      "scopes": ["channels:history", "groups:history", "im:history"],
+      "data_classes": ["channel_message", "direct_message"],
+      "grant_selectors": ["channel"],
+      "effect_readback": true
+    },
+    {
+      "id": "slack.message.draft",
+      "kind": "draft",
+      "auth_method": "slack_oauth",
+      "scopes": [],
+      "data_classes": ["channel_message", "direct_message"],
+      "drafts_for": "slack.message.post"
+    },
+    {
+      "id": "slack.message.post",
+      "kind": "send",
+      "auth_method": "slack_oauth",
+      "scopes": ["chat:write"],
+      "data_classes": ["channel_message", "direct_message"],
+      "effect": "external_write",
+      "approval": "exact",
+      "at_most_once": true,
+      "readback": "slack.message.observe",
+      "payload_fields": ["channel", "thread_ts", "text"],
+      "target_fields": ["channel"]
     }
   ]
 }

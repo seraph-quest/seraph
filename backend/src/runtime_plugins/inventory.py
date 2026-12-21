@@ -844,6 +844,7 @@ EXCLUSIONS: tuple[Exclusion, ...] = (
         "src.nodes.mesh:_invoke_tool_with_timeout": ("thread", "runs sync MCP tool calls off the event loop under a bounded timeout"),
         "src.tools._personal_ops_auth:run_async": ("thread", _BRIDGE),
         "src.tools.goal_tools:_run_coro": ("thread", _BRIDGE),
+        "src.tools.goal_tools:_run_coro._runner": ("background_task", _BRIDGE),
         **{f"src.tools.{module}:_run": ("thread", _BRIDGE) for module in (
             "artifact_tools", "coach_tools", "github_tools", "guardian_routine_tools", "mesh_tools", "routine_tools",
             "scheduled_job_tools", "session_search_tool", "todo_tool", "vault_tools", "work_board_tools")},

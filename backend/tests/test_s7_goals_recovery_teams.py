@@ -399,9 +399,12 @@ async def test_policy_gated_subprocess_runner_safe_mode_seam_isolation_and_env_s
         def close(self) -> None:
             closed_launches.append(True)
 
+    prepared_exes: list[str] = []
+
     def _fake_preparer(exe, args, cwd, wroot, *, network, network_mode="joined", session_scoped, posture):
         assert network is None
         assert network_mode == "none"
+        prepared_exes.append(exe)
         return SimpleNamespace(launch=_FakeLaunch(), env={"PATH": "/usr/bin:/bin"})
 
     def _fake_argv_runner(argv, *, cwd, env, timeout_seconds, cancel_event, stdout_limit, stderr_limit, stdin, cleanup, sandbox):
@@ -418,6 +421,8 @@ async def test_policy_gated_subprocess_runner_safe_mode_seam_isolation_and_env_s
     )
     ok_res = await runner_isolated.run(("true",), workspace_root=workspace, timeout_seconds=5)
     assert ok_res.denied_reason is None and ok_res.exit_code == 0
+    assert len(prepared_exes) == 1 and Path(prepared_exes[0]).is_absolute()
+    assert Path(prepared_exes[0]).resolve(strict=True) == Path(prepared_exes[0])
     assert closed_launches == [True]
     assert len(captured_envs) == 1
     assert captured_envs[0]["PATH"] == "/usr/bin:/bin"
@@ -479,15 +484,17 @@ async def test_policy_gated_subprocess_runner_safe_mode_seam_isolation_and_env_s
     await asyncio.to_thread(cleanup_finished.wait, 5.0)
     assert events_order == ["runner_enter", "runner_exit", "launch_close", "worker_clean"]
 
-    # 6. Symlink in PATH resolving to a forbidden interpreter is rejected.
+    # 6. Unknown binary fails closed BEFORE preparer runs; symlink hijack via preparer PATH is rejected.
     evil_bin = tmp_path / "evil_bin"
     evil_bin.mkdir()
     fake_python = tmp_path / "python3"
     fake_python.write_text("#!/bin/sh\n", encoding="utf-8")
     fake_python.chmod(0o755)
     os.symlink(fake_python, evil_bin / "pytest")
+    evil_preparer_calls: list[str] = []
 
     def _evil_preparer(exe, args, cwd, wroot, *, network, network_mode="joined", session_scoped, posture):
+        evil_preparer_calls.append(exe)
         return SimpleNamespace(launch=_FakeLaunch(), env={"PATH": str(evil_bin)})
 
     runner_evil_symlink = PolicyGatedSubprocessRunner(
@@ -497,10 +504,15 @@ async def test_policy_gated_subprocess_runner_safe_mode_seam_isolation_and_env_s
         worker_root_factory=lambda _name: worker_dir,
         worker_root_cleaner=lambda _p: None,
     )
-    # Use a binary name not in venv bin so shutil.which picks evil_bin first.
     os.symlink(fake_python, evil_bin / "vitest")
-    sym_res = await runner_evil_symlink.run(("vitest",), workspace_root=workspace, timeout_seconds=5)
+    missing_res = await runner_evil_symlink.run(("vitest",), workspace_root=workspace, timeout_seconds=5)
+    assert missing_res.denied_reason == "command_not_found"
+    assert evil_preparer_calls == []
+
+    os.symlink(fake_python, evil_bin / "true")
+    sym_res = await runner_evil_symlink.run(("true",), workspace_root=workspace, timeout_seconds=5)
     assert sym_res.denied_reason == "command_argv_rejected"
+    assert len(evil_preparer_calls) == 1 and Path(evil_preparer_calls[0]).is_absolute()
 
     # 7. Linux offline path (seatbelt=False, network=None, network_mode="none") through real
     # process_tools._prepare_sandbox + _spawn_sandboxed selects --unshare-net and NEVER calls _fork_into_network!

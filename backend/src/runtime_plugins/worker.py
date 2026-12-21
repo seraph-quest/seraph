@@ -685,6 +685,11 @@ class ProviderWorker:
         await self._handshake_window(host, window, record=True)
         return reports
 
+    async def status_reports(self) -> list[dict]:
+        """Non-mutating, non-deferring readiness reports for status/readiness checks."""
+        await self.readiness(probe_writes=False)
+        return await self.provider_reports()
+
     async def _handshake_window(self, host, expected: int | None = None, *, record: bool = False) -> int:
         """The current window count, or a deferral if a window is open or opened since ``expected``."""
         async with self._status_lock:

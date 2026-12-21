@@ -235,6 +235,14 @@ NATIVE_CONNECTOR_PROVIDERS: Mapping[str, ConnectorProviderEntry] = MappingProxyT
     "m365": ConnectorProviderEntry("m365_manifest.json", False),
 })
 
+# Reviewed SHA-256 digests of the immutable Python-native connector manifests
+# under ``backend/src/connectors/``. Both composition boot and runtime binding
+# verify against these pinned values (never trusting disk bytes alone).
+NATIVE_CONNECTOR_MANIFEST_DIGESTS: Mapping[str, str] = MappingProxyType({
+    "slack": "35c9d0e209c5636200f7acc90708baeb71b0f87f6bf0d55055a96c092960d301",
+    "m365": "a37b47757b668eaf0344170bdc3d459cd9381a6323572d69c3a486660fa36e61",
+})
+
 
 def registered_connector_providers() -> Mapping[str, ConnectorProviderEntry]:
     """Return all reviewed connector providers across Cordis M1 and Python-native tables.
@@ -582,7 +590,7 @@ def load_manifest(data: bytes, *, connector_id: str | None = None) -> ConnectorM
     return manifest
 
 
-__all__ = ["AUTH_KINDS", "BODY_DATA_CLASSES", "CAPABILITY_KINDS", "ITEM_GRANT_SELECTORS", "CONNECTOR_PROVIDERS", "NATIVE_CONNECTOR_PROVIDERS", "DATA_CLASSES", "GRANT_SELECTORS",
+__all__ = ["AUTH_KINDS", "BODY_DATA_CLASSES", "CAPABILITY_KINDS", "ITEM_GRANT_SELECTORS", "CONNECTOR_PROVIDERS", "NATIVE_CONNECTOR_MANIFEST_DIGESTS", "NATIVE_CONNECTOR_PROVIDERS", "DATA_CLASSES", "GRANT_SELECTORS",
            "LOCAL_CLI_CONNECTORS", "MAX_MANIFEST_BYTES", "MCP_DATA_CLASS", "MCP_SEND_APPROVAL", "PROVIDER_KINDS", "SCHEMA", "ConnectorAuthMethod",
            "ConnectorCapability",
            "ConnectorManifest", "ConnectorManifestInvalid", "ConnectorProviderEntry", "load_manifest",

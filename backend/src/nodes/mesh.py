@@ -645,9 +645,36 @@ async def dispatch_to_mesh_node(
             reason_code=reason,
         )
 
-    # Targeted MCP tool call: fail closed on every policy/approval/seam/location gate.
+    # Targeted action dispatch: require explicit confirmation for both DESKTOP_RPC and MCP_TOOL.
     if confirmed is not True:
         raise MeshError("node_dispatch_confirmation_required", status_code=403)
+
+    if action is MeshDispatchAction.DESKTOP_RPC:
+        from src.nodes.desktop_rpc_relay import desktop_rpc_relay
+
+        method = tool_name.strip() if isinstance(tool_name, str) else ""
+        params = {} if arguments is None else arguments
+        raw_result = await dispatch_desktop_rpc_to_node(
+            owner,
+            node_id,
+            method=method,
+            params=params,
+            now=current_now,
+            rpc_caller=desktop_rpc_relay.call,
+        )
+        return MeshDispatchResult(
+            node_id=target.node_id,
+            action=action,
+            status=MeshDispatchStatus.COMPLETED,
+            checked_at=_iso_utc(current_now) or "",
+            node_status=target.status,
+            tool_name=method,
+            output=_bound_output(raw_result),
+            capabilities=target.capabilities,
+            mcp_servers=target.mcp_servers,
+        )
+
+    # Targeted MCP tool call: fail closed on every policy/approval/seam/location gate.
     if not isinstance(tool_name, str) or not _TOOL_NAME_RE.fullmatch(tool_name.strip()):
         raise MeshError("node_dispatch_tool_required", status_code=400)
     clean_tool = tool_name.strip()
@@ -806,11 +833,14 @@ async def dispatch_desktop_rpc_to_node(
         "action_kind": str(params.get("action_kind") or "")[:32],
         "idempotency_key": str(params.get("idempotency_key") or "")[:128],
     }
+    from src.nodes.desktop_rpc_relay import bind_desktop_rpc_owner
+
     try:
-        raw = await asyncio.wait_for(
-            rpc_caller(target, method, params),
-            timeout=DISPATCH_TIMEOUT_SECONDS,
-        )
+        with bind_desktop_rpc_owner(owner.principal.principal_id):
+            raw = await asyncio.wait_for(
+                rpc_caller(target, method, params),
+                timeout=DISPATCH_TIMEOUT_SECONDS,
+            )
     except TimeoutError as exc:
         await log_integration_event(
             integration_type="node_mesh",
@@ -822,7 +852,17 @@ async def dispatch_desktop_rpc_to_node(
             policy_mode=get_current_mcp_policy_mode(),
         )
         raise MeshError("node_dispatch_timeout", status_code=504) from exc
-    except MeshError:
+    except MeshError as exc:
+        if exc.code == "node_dispatch_timeout":
+            await log_integration_event(
+                integration_type="node_mesh",
+                name=f"{target.node_id}/desktop_rpc",
+                outcome=MeshDispatchStatus.UNAVAILABLE.value,
+                details={**audit_details, "status": "timeout"},
+                session_id=owner.session_id,
+                actor=owner.principal.principal_id,
+                policy_mode=get_current_mcp_policy_mode(),
+            )
         raise
     except Exception as exc:
         await log_integration_event(

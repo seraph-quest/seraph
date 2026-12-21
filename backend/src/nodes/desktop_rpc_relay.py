@@ -1,0 +1,436 @@
+"""In-process authenticated relay for outbound paired-edge desktop RPC polling."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from collections import OrderedDict, deque
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
+from datetime import timedelta, timezone
+from enum import StrEnum
+from typing import Any
+from uuid import uuid4
+
+from src.utils.clock import get_clock
+
+DEFAULT_RPC_TIMEOUT_SECONDS = 30.0
+MAX_PENDING_PER_NODE = 16
+MAX_POLL_WAIT_SECONDS = 25.0
+MAX_COMPLETED_TRACKED = 512
+MAX_RESULT_PAYLOAD_BYTES = 256 * 1024
+
+_ACTIVE_RPC_OWNER: ContextVar[str | None] = ContextVar(
+    "desktop_rpc_relay_active_owner",
+    default=None,
+)
+
+
+@contextmanager
+def bind_desktop_rpc_owner(owner_principal_id: str | None) -> Iterator[None]:
+    """Bind the authenticated operator principal for one desktop RPC dispatch."""
+    token = _ACTIVE_RPC_OWNER.set(owner_principal_id)
+    try:
+        yield
+    finally:
+        _ACTIVE_RPC_OWNER.reset(token)
+
+
+class DesktopRpcSubmitStatus(StrEnum):
+    ACCEPTED = "accepted"
+    NOT_FOUND = "not_found"
+    ALREADY_COMPLETED = "already_completed"
+    EXPIRED = "expired"
+    PAYLOAD_TOO_LARGE = "payload_too_large"
+
+
+@dataclass
+class _PendingDesktopRpc:
+    request_id: str
+    owner_principal_id: str
+    node_id: str
+    method: str
+    params: dict[str, Any]
+    approval_token: str | None
+    created_monotonic: float
+    expires_monotonic: float
+    expires_at: str
+    future: asyncio.Future[dict[str, Any]]
+    loop: asyncio.AbstractEventLoop
+    delivered: bool = False
+
+    @property
+    def node_key(self) -> tuple[str, str]:
+        return (self.owner_principal_id, self.node_id)
+
+    def to_poll_payload(self) -> dict[str, Any]:
+        return {
+            "request_id": self.request_id,
+            "method": self.method,
+            "params": dict(self.params),
+            "approval_token": self.approval_token,
+            "expires_at": self.expires_at,
+        }
+
+
+def _resolve_future_result(
+    loop: asyncio.AbstractEventLoop,
+    future: asyncio.Future[dict[str, Any]],
+    payload: dict[str, Any],
+) -> None:
+    def _complete() -> None:
+        if not future.done():
+            future.set_result(payload)
+
+    try:
+        running = asyncio.get_running_loop()
+    except RuntimeError:
+        running = None
+    if running is loop:
+        _complete()
+    else:
+        loop.call_soon_threadsafe(_complete)
+
+
+class DesktopRpcRelay:
+    """Bounded per-(owner_principal_id, node_id) command relay backed by asyncio.Future."""
+
+    def __init__(
+        self,
+        *,
+        default_timeout_seconds: float = DEFAULT_RPC_TIMEOUT_SECONDS,
+        max_pending_per_node: int = MAX_PENDING_PER_NODE,
+        max_poll_wait_seconds: float = MAX_POLL_WAIT_SECONDS,
+        max_completed_tracked: int = MAX_COMPLETED_TRACKED,
+        max_result_payload_bytes: int = MAX_RESULT_PAYLOAD_BYTES,
+    ) -> None:
+        self._default_timeout_seconds = max(0.01, float(default_timeout_seconds))
+        self._max_pending_per_node = max(1, int(max_pending_per_node))
+        self._max_poll_wait_seconds = max(0.0, float(max_poll_wait_seconds))
+        self._max_completed_tracked = max(1, int(max_completed_tracked))
+        self._max_result_payload_bytes = max(256, int(max_result_payload_bytes))
+        self._queues: dict[tuple[str, str], deque[str]] = {}
+        self._in_flight: dict[str, _PendingDesktopRpc] = {}
+        self._node_counts: dict[tuple[str, str], int] = {}
+        self._waiters: dict[tuple[str, str], list[asyncio.Future[None]]] = {}
+        self._completed: OrderedDict[str, tuple[str, str, float]] = OrderedDict()
+
+    def _decrement_node_count(self, key: tuple[str, str]) -> None:
+        remaining = self._node_counts.get(key, 0) - 1
+        if remaining <= 0:
+            self._node_counts.pop(key, None)
+        else:
+            self._node_counts[key] = remaining
+
+    def _remove_from_queue(self, key: tuple[str, str], request_id: str) -> None:
+        queue = self._queues.get(key)
+        if queue is None:
+            return
+        try:
+            queue.remove(request_id)
+        except ValueError:
+            pass
+        if not queue:
+            self._queues.pop(key, None)
+
+    def _record_completed(
+        self,
+        request_id: str,
+        owner_principal_id: str,
+        node_id: str,
+        expires_monotonic: float,
+    ) -> None:
+        self._completed[request_id] = (owner_principal_id, node_id, expires_monotonic)
+        self._completed.move_to_end(request_id)
+        while len(self._completed) > self._max_completed_tracked:
+            self._completed.popitem(last=False)
+
+    def _prune_expired(self, now_mono: float) -> None:
+        expired_ids = [
+            rid
+            for rid, entry in self._in_flight.items()
+            if entry.expires_monotonic <= now_mono or entry.future.done()
+        ]
+        for rid in expired_ids:
+            entry = self._in_flight.pop(rid, None)
+            if entry is None:
+                continue
+            self._remove_from_queue(entry.node_key, rid)
+            self._decrement_node_count(entry.node_key)
+            if not entry.future.done():
+                entry.future.cancel()
+
+        expired_completed = [
+            rid for rid, (_owner, _node, exp) in self._completed.items() if exp <= now_mono
+        ]
+        for rid in expired_completed:
+            self._completed.pop(rid, None)
+
+    def _notify_waiters(self, key: tuple[str, str]) -> None:
+        waiters = self._waiters.get(key)
+        if not waiters:
+            return
+        for waiter in list(waiters):
+            if not waiter.done():
+                waiter.set_result(None)
+
+    def _pop_next_undelivered(self, key: tuple[str, str], now_mono: float) -> _PendingDesktopRpc | None:
+        queue = self._queues.get(key)
+        if queue is None:
+            return None
+        while queue:
+            rid = queue.popleft()
+            entry = self._in_flight.get(rid)
+            if entry is None or entry.delivered or entry.future.done():
+                continue
+            if entry.expires_monotonic <= now_mono:
+                self._in_flight.pop(rid, None)
+                self._decrement_node_count(key)
+                if not entry.future.done():
+                    entry.future.cancel()
+                continue
+            entry.delivered = True
+            if not queue:
+                self._queues.pop(key, None)
+            return entry
+        self._queues.pop(key, None)
+        return None
+
+    async def call(
+        self,
+        node: Any,
+        method: str,
+        params: dict[str, Any],
+        *,
+        owner_principal_id: str | None = None,
+        timeout_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        """Enqueue one desktop RPC request for a paired node and await its response."""
+        from src.nodes.mesh import MeshError
+
+        owner = (owner_principal_id or _ACTIVE_RPC_OWNER.get() or "").strip()
+        if not owner:
+            raise MeshError("node_desktop_rpc_owner_required", status_code=403)
+        node_id = str(getattr(node, "node_id", "") or "").strip()
+        if not node_id:
+            raise MeshError("node_desktop_rpc_node_required", status_code=400)
+
+        clock = get_clock()
+        now_mono = clock.monotonic()
+        now_wall = clock.now(timezone.utc)
+        self._prune_expired(now_mono)
+
+        key = (owner, node_id)
+        if self._node_counts.get(key, 0) >= self._max_pending_per_node:
+            raise MeshError("node_desktop_rpc_queue_full", status_code=429)
+
+        timeout = (
+            self._default_timeout_seconds
+            if timeout_seconds is None
+            else max(0.01, float(timeout_seconds))
+        )
+        request_id = f"drpc-{uuid4().hex}"
+        expires_mono = now_mono + timeout
+        expires_at = (now_wall + timedelta(seconds=timeout)).isoformat().replace("+00:00", "Z")
+        raw_token = params.get("approval_token") if isinstance(params, dict) else None
+        approval_token = raw_token if isinstance(raw_token, str) and raw_token else None
+
+        loop = asyncio.get_running_loop()
+        future: asyncio.Future[dict[str, Any]] = loop.create_future()
+        entry = _PendingDesktopRpc(
+            request_id=request_id,
+            owner_principal_id=owner,
+            node_id=node_id,
+            method=method,
+            params=dict(params),
+            approval_token=approval_token,
+            created_monotonic=now_mono,
+            expires_monotonic=expires_mono,
+            expires_at=expires_at,
+            future=future,
+            loop=loop,
+        )
+        self._in_flight[request_id] = entry
+        self._queues.setdefault(key, deque()).append(request_id)
+        self._node_counts[key] = self._node_counts.get(key, 0) + 1
+        self._notify_waiters(key)
+
+        try:
+            return await clock.wait_for(future, timeout=timeout)
+        except TimeoutError as exc:
+            raise MeshError("node_dispatch_timeout", status_code=504) from exc
+        finally:
+            removed = self._in_flight.pop(request_id, None)
+            if removed is not None:
+                self._remove_from_queue(key, request_id)
+                self._decrement_node_count(key)
+            if not future.done():
+                future.cancel()
+
+    async def poll(
+        self,
+        *,
+        owner_principal_id: str,
+        node_id: str,
+        wait_seconds: float = 0.0,
+    ) -> dict[str, Any] | None:
+        """Return the next undelivered RPC frame for ``(owner_principal_id, node_id)`` or ``None``."""
+        owner = owner_principal_id.strip()
+        clean_node_id = node_id.strip()
+        if not owner or not clean_node_id:
+            return None
+
+        clock = get_clock()
+        now_mono = clock.monotonic()
+        self._prune_expired(now_mono)
+
+        key = (owner, clean_node_id)
+        entry = self._pop_next_undelivered(key, now_mono)
+        if entry is not None:
+            return entry.to_poll_payload()
+
+        clamped_wait = min(max(float(wait_seconds), 0.0), self._max_poll_wait_seconds)
+        if clamped_wait <= 0.0:
+            return None
+
+        deadline = now_mono + clamped_wait
+        loop = asyncio.get_running_loop()
+        while True:
+            waiter: asyncio.Future[None] = loop.create_future()
+            waiters = self._waiters.setdefault(key, [])
+            waiters.append(waiter)
+            try:
+                now_mono = clock.monotonic()
+                self._prune_expired(now_mono)
+                entry = self._pop_next_undelivered(key, now_mono)
+                if entry is not None:
+                    return entry.to_poll_payload()
+                remaining = deadline - now_mono
+                if remaining <= 0.0:
+                    return None
+                try:
+                    await clock.wait_for(waiter, timeout=remaining)
+                except TimeoutError:
+                    return None
+            finally:
+                current = self._waiters.get(key)
+                if current is not None:
+                    try:
+                        current.remove(waiter)
+                    except ValueError:
+                        pass
+                    if not current:
+                        self._waiters.pop(key, None)
+
+            now_mono = clock.monotonic()
+            self._prune_expired(now_mono)
+            entry = self._pop_next_undelivered(key, now_mono)
+            if entry is not None:
+                return entry.to_poll_payload()
+            if now_mono >= deadline:
+                return None
+
+    def submit_result(
+        self,
+        *,
+        owner_principal_id: str,
+        node_id: str,
+        request_id: str,
+        response: dict[str, Any],
+    ) -> DesktopRpcSubmitStatus:
+        """Complete a pending RPC request once, enforcing owner and node identity."""
+        owner = owner_principal_id.strip()
+        clean_node_id = node_id.strip()
+        clean_request_id = request_id.strip()
+        if not owner or not clean_node_id or not clean_request_id:
+            return DesktopRpcSubmitStatus.NOT_FOUND
+
+        try:
+            encoded = json.dumps(response, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        except (TypeError, ValueError):
+            return DesktopRpcSubmitStatus.PAYLOAD_TOO_LARGE
+        if len(encoded) > self._max_result_payload_bytes:
+            return DesktopRpcSubmitStatus.PAYLOAD_TOO_LARGE
+
+        now_mono = get_clock().monotonic()
+        self._prune_expired(now_mono)
+
+        completed = self._completed.get(clean_request_id)
+        if completed is not None:
+            comp_owner, comp_node, _exp = completed
+            if comp_owner == owner and comp_node == clean_node_id:
+                return DesktopRpcSubmitStatus.ALREADY_COMPLETED
+            return DesktopRpcSubmitStatus.NOT_FOUND
+
+        entry = self._in_flight.get(clean_request_id)
+        if entry is None:
+            return DesktopRpcSubmitStatus.NOT_FOUND
+        if entry.owner_principal_id != owner or entry.node_id != clean_node_id:
+            # Do not reveal whether another owner or node owns this request_id.
+            return DesktopRpcSubmitStatus.NOT_FOUND
+        if entry.expires_monotonic <= now_mono:
+            self._in_flight.pop(clean_request_id, None)
+            self._remove_from_queue(entry.node_key, clean_request_id)
+            self._decrement_node_count(entry.node_key)
+            if not entry.future.done():
+                entry.future.cancel()
+            return DesktopRpcSubmitStatus.EXPIRED
+        if entry.future.done():
+            self._record_completed(
+                clean_request_id,
+                entry.owner_principal_id,
+                entry.node_id,
+                entry.expires_monotonic,
+            )
+            return DesktopRpcSubmitStatus.ALREADY_COMPLETED
+
+        self._in_flight.pop(clean_request_id, None)
+        self._remove_from_queue(entry.node_key, clean_request_id)
+        self._decrement_node_count(entry.node_key)
+        self._record_completed(
+            clean_request_id,
+            entry.owner_principal_id,
+            entry.node_id,
+            entry.expires_monotonic,
+        )
+        _resolve_future_result(entry.loop, entry.future, dict(response))
+        return DesktopRpcSubmitStatus.ACCEPTED
+
+    def reset(self) -> None:
+        """Cancel all pending waiters/futures and clear all in-memory queues (tests only)."""
+        for entry in self._in_flight.values():
+            if not entry.future.done():
+                entry.future.cancel()
+        for waiters in self._waiters.values():
+            for waiter in waiters:
+                if not waiter.done():
+                    waiter.cancel()
+        self._queues.clear()
+        self._in_flight.clear()
+        self._node_counts.clear()
+        self._waiters.clear()
+        self._completed.clear()
+
+
+desktop_rpc_relay = DesktopRpcRelay()
+
+
+def reset_desktop_rpc_relay() -> None:
+    """Reset the process desktop RPC relay singleton between tests."""
+    desktop_rpc_relay.reset()
+
+
+__all__ = [
+    "DEFAULT_RPC_TIMEOUT_SECONDS",
+    "DesktopRpcRelay",
+    "DesktopRpcSubmitStatus",
+    "MAX_COMPLETED_TRACKED",
+    "MAX_PENDING_PER_NODE",
+    "MAX_POLL_WAIT_SECONDS",
+    "MAX_RESULT_PAYLOAD_BYTES",
+    "bind_desktop_rpc_owner",
+    "desktop_rpc_relay",
+    "reset_desktop_rpc_relay",
+]

@@ -9,10 +9,11 @@ use chrono::Utc;
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use serde::{Deserialize, Serialize};
 use seraph_protocol::edge::{
-    CaptureUploadPayload, EMPTY_CONTENT_SHA256, EdgeHeartbeatPayload, EdgeHeartbeatTelemetry,
-    MAX_CAPTURE_UPLOAD_BYTES, NotificationPollResponse, NotificationReceiptPayload,
-    ObserverContextPayload, PairedEdgeCredentials, ScreenAnalysisSettings, default_blocklist,
-    default_platform, is_sensitive_app_blocked, validate_backend_origin,
+    CaptureUploadPayload, DesktopRpcRequest, DesktopRpcResponse, EMPTY_CONTENT_SHA256,
+    EdgeHeartbeatPayload, EdgeHeartbeatTelemetry, MAX_CAPTURE_UPLOAD_BYTES,
+    NotificationPollResponse, NotificationReceiptPayload, ObserverContextPayload,
+    PairedEdgeCredentials, ScreenAnalysisSettings, default_blocklist, default_platform,
+    is_sensitive_app_blocked, validate_backend_origin,
 };
 use thiserror::Error;
 use uuid::Uuid;
@@ -79,6 +80,40 @@ pub enum UploadOutcome {
     Failed(String),
 }
 
+/// Authenticated outbound poll envelope returned by `GET /api/nodes/edge/desktop-rpc/poll`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DesktopRpcPollEnvelope {
+    pub request_id: String,
+    pub method: String,
+    #[serde(default)]
+    pub params: serde_json::Value,
+    #[serde(default)]
+    pub approval_token: Option<String>,
+    pub expires_at: String,
+}
+
+impl DesktopRpcPollEnvelope {
+    /// Convert this poll envelope into a typed `DesktopRpcRequest` for dispatch.
+    pub fn into_rpc_request(self) -> Result<DesktopRpcRequest, String> {
+        if self.method == "desktop.frontmost_app" {
+            return Ok(DesktopRpcRequest::FrontmostApp);
+        }
+        let raw = serde_json::json!({
+            "method": self.method,
+            "params": self.params,
+        });
+        serde_json::from_value(raw).map_err(|e| format!("invalid desktop rpc request: {e}"))
+    }
+}
+
+pub fn is_valid_rpc_request_id(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 128
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-'))
+}
+
 pub struct EdgeBackendClient {
     origin: String,
     is_tailscale_https: bool,
@@ -121,6 +156,20 @@ impl EdgeBackendClient {
 
     pub fn is_paired(&self) -> bool {
         self.creds.is_some()
+    }
+
+    /// Create a lightweight handle sharing the underlying HTTP client pool for concurrent RPC polling.
+    pub fn clone_for_rpc_poll(&self) -> Self {
+        Self {
+            origin: self.origin.clone(),
+            is_tailscale_https: self.is_tailscale_https,
+            worker_id: self.worker_id.clone(),
+            creds: self.creds.clone(),
+            http: self.http.clone(),
+            consecutive_failures: 0,
+            cooldown_until: None,
+            heartbeat_seq: 0,
+        }
     }
 
     fn build_headers(&self, include_daemon_id: bool) -> HeaderMap {
@@ -370,6 +419,75 @@ impl EdgeBackendClient {
         }
     }
 
+    /// Long-poll for the next pending desktop RPC command for this paired node.
+    ///
+    /// Returns `Ok(None)` when the backend responds with `204 No Content`.
+    pub async fn poll_desktop_rpc(
+        &self,
+        wait_seconds: u64,
+    ) -> Result<Option<DesktopRpcPollEnvelope>, DaemonClientError> {
+        let clamped_wait = wait_seconds.min(25);
+        let mut poll_url =
+            url::Url::parse(&format!("{}/api/nodes/edge/desktop-rpc/poll", self.origin))
+                .map_err(|e| DaemonClientError::Origin(e.to_string()))?;
+        poll_url
+            .query_pairs_mut()
+            .append_pair("wait_seconds", &clamped_wait.to_string());
+        let resp = self
+            .http
+            .get(poll_url)
+            .headers(self.build_headers(true))
+            .timeout(Duration::from_secs(clamped_wait.saturating_add(5).max(10)))
+            .send()
+            .await?;
+        let status = resp.status();
+        if status == reqwest::StatusCode::NO_CONTENT {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(DaemonClientError::Rejected {
+                status: status.as_u16(),
+                body,
+            });
+        }
+        let envelope = resp.json::<DesktopRpcPollEnvelope>().await?;
+        Ok(Some(envelope))
+    }
+
+    /// Post a single-use `DesktopRpcResponse` result for a previously polled request.
+    pub async fn post_desktop_rpc_result(
+        &self,
+        request_id: &str,
+        response: &DesktopRpcResponse,
+    ) -> Result<(), DaemonClientError> {
+        if !is_valid_rpc_request_id(request_id) {
+            return Err(DaemonClientError::Rejected {
+                status: 400,
+                body: "invalid desktop rpc request_id".to_string(),
+            });
+        }
+        let resp = self
+            .http
+            .post(format!(
+                "{}/api/nodes/edge/desktop-rpc/{request_id}/result",
+                self.origin
+            ))
+            .headers(self.build_headers(true))
+            .json(response)
+            .send()
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(DaemonClientError::Rejected {
+                status: status.as_u16(),
+                body,
+            });
+        }
+        Ok(())
+    }
+
     pub fn heartbeat_telemetry(&self, edge_mcp_servers: Vec<String>) -> EdgeHeartbeatTelemetry {
         let mut clean = Vec::new();
         for name in edge_mcp_servers {
@@ -479,5 +597,155 @@ mod tests {
         ]);
         assert_eq!(telemetry.edge_mcp_servers, vec!["apple-edge", "local_notes"]);
         assert!(telemetry.platform.is_some());
+    }
+
+    #[test]
+    fn desktop_rpc_poll_envelope_converts_all_methods() {
+        let frontmost = DesktopRpcPollEnvelope {
+            request_id: "drpc-1".into(),
+            method: "desktop.frontmost_app".into(),
+            params: serde_json::json!({}),
+            approval_token: None,
+            expires_at: "2026-12-21T07:00:00Z".into(),
+        };
+        assert_eq!(
+            frontmost.into_rpc_request().unwrap(),
+            DesktopRpcRequest::FrontmostApp
+        );
+
+        let read_tree = DesktopRpcPollEnvelope {
+            request_id: "drpc-2".into(),
+            method: "desktop.read_tree".into(),
+            params: serde_json::json!({"app_id": "com.example.notes"}),
+            approval_token: None,
+            expires_at: "2026-12-21T07:00:00Z".into(),
+        };
+        assert_eq!(
+            read_tree.into_rpc_request().unwrap(),
+            DesktopRpcRequest::ReadTree {
+                app_id: "com.example.notes".into(),
+            }
+        );
+
+        let perform = DesktopRpcPollEnvelope {
+            request_id: "drpc-3".into(),
+            method: "desktop.perform_action".into(),
+            params: serde_json::json!({
+                "app_id": "com.example.notes",
+                "action_kind": "click",
+                "element_id": "save-1",
+                "text": "",
+                "idempotency_key": "k-1"
+            }),
+            approval_token: Some("abc".into()),
+            expires_at: "2026-12-21T07:00:00Z".into(),
+        };
+        assert!(matches!(
+            perform.into_rpc_request().unwrap(),
+            DesktopRpcRequest::PerformAction(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn desktop_rpc_poll_and_post_result_roundtrip_over_loopback() {
+        use axum::extract::Path;
+        use axum::http::StatusCode;
+        use axum::routing::{get, post};
+        use axum::{Json, Router};
+        use std::sync::{Arc, Mutex};
+
+        let captured_result: Arc<Mutex<Option<(String, serde_json::Value)>>> =
+            Arc::new(Mutex::new(None));
+        let poll_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let poll_count_clone = Arc::clone(&poll_count);
+        let captured_clone = Arc::clone(&captured_result);
+
+        let app = Router::new()
+            .route(
+                "/api/nodes/edge/desktop-rpc/poll",
+                get(move |headers: axum::http::HeaderMap| {
+                    let count = poll_count_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    async move {
+                        assert_eq!(
+                            headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()),
+                            Some("Bearer test-cred")
+                        );
+                        assert_eq!(
+                            headers.get("x-seraph-node-device").and_then(|v| v.to_str().ok()),
+                            Some("mac-1")
+                        );
+                        assert_eq!(
+                            headers.get("x-seraph-node-pairing").and_then(|v| v.to_str().ok()),
+                            Some("pair-1")
+                        );
+                        if count == 0 {
+                            (StatusCode::NO_CONTENT, Json(serde_json::json!(null)))
+                        } else {
+                            (
+                                StatusCode::OK,
+                                Json(serde_json::json!({
+                                    "request_id": "drpc-abc123",
+                                    "method": "desktop.frontmost_app",
+                                    "params": {},
+                                    "approval_token": null,
+                                    "expires_at": "2026-12-21T07:00:00Z"
+                                })),
+                            )
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/api/nodes/edge/desktop-rpc/{request_id}/result",
+                post(
+                    move |Path(request_id): Path<String>, Json(body): Json<serde_json::Value>| {
+                        let store = Arc::clone(&captured_clone);
+                        async move {
+                            *store.lock().unwrap() = Some((request_id.clone(), body));
+                            (
+                                StatusCode::OK,
+                                Json(serde_json::json!({"accepted": true, "request_id": request_id})),
+                            )
+                        }
+                    },
+                ),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let creds = PairedEdgeCredentials::from_parts("mac-1", "pair-1", "test-cred");
+        let client =
+            EdgeBackendClient::new(&format!("http://{addr}"), "w1".into(), Some(creds)).unwrap();
+
+        assert!(client.poll_desktop_rpc(0).await.unwrap().is_none());
+        let env = client.poll_desktop_rpc(0).await.unwrap().expect("expected envelope");
+        assert_eq!(env.request_id, "drpc-abc123");
+
+        let resp = DesktopRpcResponse::Ok {
+            result: serde_json::json!({"app_id": "com.example.notes"}),
+        };
+        client
+            .post_desktop_rpc_result(&env.request_id, &resp)
+            .await
+            .unwrap();
+
+        let (recorded_id, recorded_body) = captured_result.lock().unwrap().clone().unwrap();
+        assert_eq!(recorded_id, "drpc-abc123");
+        assert_eq!(recorded_body["status"], "ok");
+        assert_eq!(recorded_body["result"]["app_id"], "com.example.notes");
+
+        // Reject path traversal request IDs before making any HTTP request.
+        assert!(
+            client
+                .post_desktop_rpc_result("../evil", &resp)
+                .await
+                .is_err()
+        );
+
+        server.abort();
     }
 }

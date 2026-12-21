@@ -69,15 +69,23 @@ _NATIVE_EDGE_AUTH_PATHS = {"/api/observer/captures", "/api/observer/context"}
 _NATIVE_NOTIFICATION_RECEIPT_PATH = re.compile(
     r"/api/observer/notifications/[0-9A-Za-z_-]{1,128}/(?:ack|fail|display-attempted)"
 )
+_DESKTOP_RPC_RESULT_PATH = re.compile(
+    r"/api/nodes/edge/desktop-rpc/[0-9A-Za-z_.:-]{1,128}/result"
+)
 
 
 def _is_native_notification_receipt_path(path: str) -> bool:
     return _NATIVE_NOTIFICATION_RECEIPT_PATH.fullmatch(path) is not None
 
 
+def _is_daemon_desktop_rpc_result_path(path: str) -> bool:
+    return _DESKTOP_RPC_RESULT_PATH.fullmatch(path) is not None
+
+
 _DAEMON_EDGE_GET_PATHS = frozenset({
     "/api/settings/screen-analysis",
     "/api/observer/notifications/next",
+    "/api/nodes/edge/desktop-rpc/poll",
 })
 
 
@@ -373,6 +381,7 @@ def _is_mcp_serve_bearer_request(request: Request) -> bool:
         or path in _PAIRED_EDGE_INGRESS_PATHS
         or path in _NATIVE_NO_ORIGIN_PATHS
         or _is_native_notification_receipt_path(path)
+        or _is_daemon_desktop_rpc_result_path(path)
     ):
         return False
     from src.workflows.selected_context_contract import PAIRED_PATHS
@@ -805,6 +814,7 @@ class OperatorAuthMiddleware(BaseHTTPMiddleware):
             and (
                 request.url.path in _NATIVE_NO_ORIGIN_PATHS
                 or _is_native_notification_receipt_path(request.url.path)
+                or _is_daemon_desktop_rpc_result_path(request.url.path)
             )
             and daemon_no_origin
         )
@@ -829,13 +839,16 @@ class OperatorAuthMiddleware(BaseHTTPMiddleware):
                 return JSONResponse({"detail": {"code": "daemon_edge_transport_denied"}}, status_code=403)
             if is_daemon_get or (
                 native_no_origin
-                and _is_native_notification_receipt_path(request.url.path)
+                and (
+                    _is_native_notification_receipt_path(request.url.path)
+                    or _is_daemon_desktop_rpc_result_path(request.url.path)
+                )
                 and "x-seraph-node-pairing" in request.headers
             ):
                 from src.api.observer import authenticate_paired_daemon_operator
 
                 try:
-                    _uploader, operator = await authenticate_paired_daemon_operator(request)
+                    uploader, operator = await authenticate_paired_daemon_operator(request)
                 except HTTPException as exc:
                     content = (
                         {"detail": exc.detail}
@@ -853,13 +866,17 @@ class OperatorAuthMiddleware(BaseHTTPMiddleware):
                     return _auth_failure_response(request.url.path, "auth_storage_busy", status_code=503)
                 request.state.native_edge_ingress = True
                 request.state.operator = operator
+                request.state.paired_daemon_uploader = uploader
                 return await call_next(request)
         if native_no_origin and request.url.path in _NATIVE_EDGE_AUTH_PATHS:
             # No operator session is established here; the handler must
             # verify the paired-edge credential before acting (#1248).
             request.state.native_edge_ingress = True
             return await call_next(request)
-        if native_no_origin and _is_native_notification_receipt_path(request.url.path):
+        if native_no_origin and (
+            _is_native_notification_receipt_path(request.url.path)
+            or _is_daemon_desktop_rpc_result_path(request.url.path)
+        ):
             # Falls through to the operator session below; the handler must
             # also verify the paired-edge credential before acting (#1258).
             request.state.native_edge_ingress = True

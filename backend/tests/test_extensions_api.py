@@ -5193,7 +5193,7 @@ async def test_channel_routing_defaults_surface_active_adapters(client, extensio
     transport_statuses = {item["transport"]: item for item in payload["transport_statuses"]}
     route_statuses = {item["route"]: item for item in payload["route_statuses"]}
 
-    assert payload["supported_transports"] == ["websocket", "native_notification"]
+    assert payload["supported_transports"] == ["websocket", "native_notification", "telegram"]
     assert payload["active_transports"] == ["native_notification", "websocket"]
     assert {item["transport"] for item in payload["active_adapters"]} == {
         "websocket",

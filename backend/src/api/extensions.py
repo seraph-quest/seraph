@@ -100,13 +100,13 @@ _BUILTIN_CHANNEL_ADAPTERS = (
         "transport": "native_notification",
         "reference": "builtin:native_notification",
     },
-    {
-        "extension_id": "seraph.builtin-channel-adapters",
-        "name": "telegram",
-        "transport": "telegram",
-        "reference": "builtin:telegram",
-    },
 )
+_TELEGRAM_BUILTIN_CHANNEL_ADAPTER = {
+    "extension_id": "seraph.builtin-channel-adapters",
+    "name": "telegram",
+    "transport": "telegram",
+    "reference": "builtin:telegram",
+}
 _REDACTED_CONFIG_SENTINEL = "__SERAPH_STORED_SECRET__"
 _NEW_SECRET_CONFIG_SENTINEL = "__SERAPH_NEW_SECRET_VALUE__"
 _LIFECYCLE_APPROVAL_TTL_SECONDS = 5 * 60.0
@@ -578,6 +578,13 @@ def _active_channel_adapter_payloads(state_payload: dict[str, Any]) -> list[dict
         if builtin["transport"] in active_transports:
             continue
         payloads.append(dict(builtin))
+    from src.extensions.telegram_transport import default_telegram_transport
+
+    if (
+        "telegram" not in active_transports
+        and default_telegram_transport.is_ready_for_unattended_delivery()
+    ):
+        payloads.append(dict(_TELEGRAM_BUILTIN_CHANNEL_ADAPTER))
     return payloads
 
 

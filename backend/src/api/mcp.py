@@ -23,6 +23,7 @@ from src.api.capabilities import _require_authenticated_capability_operator
 from src.approval.runtime import reset_runtime_context, set_runtime_context
 from src.audit.formatting import redact_for_audit
 from src.auth.middleware import (
+    MCP_SERVE_TOKEN_ID_RE,
     MCP_SERVE_VAULT_PREFIX,
     McpServeScope,
     is_mcp_serve_token_revoked,
@@ -110,8 +111,8 @@ class PluginsConfigUpdateRequest(BaseModel):
     config: dict[str, object] | None = None
 
 
-_MCP_SERVE_TOKEN_ID_RE = re.compile(r"^mcp_tok_[0-9a-f]{32}$")
 _NO_STORE_HEADERS = {"Cache-Control": "no-store"}
+logger = logging.getLogger(__name__)
 
 
 class CreateMcpServeTokenRequest(BaseModel):
@@ -289,7 +290,13 @@ async def create_mcp_serve_token(
             token_id=token_id,
         )
     except Exception:
-        await vault_repository.delete(vault_key, owner_principal_id=owner_principal_id)
+        try:
+            await vault_repository.delete(vault_key, owner_principal_id=owner_principal_id)
+        except Exception:
+            logger.warning(
+                "Failed to roll back vault entry after mcp_serve token registration error (binding_id=%s)",
+                token_id,
+            )
         raise
 
     tokens = set_runtime_context(
@@ -302,6 +309,8 @@ async def create_mcp_serve_token(
             integration_type="mcp_serve_token",
             name="mint",
             outcome="succeeded",
+            session_id=operator_session_id,
+            principal_id=owner_principal_id,
             details=redact_for_audit(
                 {
                     "binding_id": token_id,
@@ -347,7 +356,7 @@ async def list_mcp_serve_tokens(
         if row_owner != owner_principal_id:
             continue
         expected_id = key.removeprefix(MCP_SERVE_VAULT_PREFIX)
-        if not _MCP_SERVE_TOKEN_ID_RE.fullmatch(expected_id):
+        if not MCP_SERVE_TOKEN_ID_RE.fullmatch(expected_id):
             continue
         if is_mcp_serve_token_revoked(expected_id):
             continue
@@ -379,7 +388,7 @@ async def list_mcp_serve_tokens(
             except ValueError:
                 scope_ok = False
                 break
-        if not scope_ok:
+        if not scope_ok or not valid_scopes:
             continue
         raw_label = item.get("label")
         label = raw_label if isinstance(raw_label, str) and raw_label.strip() else None
@@ -412,7 +421,7 @@ async def delete_mcp_serve_token(
         raise HTTPException(status_code=exc.status_code, detail=exc.detail, headers=merged_headers) from exc
 
     clean_id = token_id.strip()
-    if not _MCP_SERVE_TOKEN_ID_RE.fullmatch(clean_id):
+    if not MCP_SERVE_TOKEN_ID_RE.fullmatch(clean_id):
         raise HTTPException(
             status_code=404,
             detail={"code": "mcp_serve_token_not_found"},
@@ -422,6 +431,17 @@ async def delete_mcp_serve_token(
     owner_principal_id = operator.principal.principal_id
     operator_session_id = operator.session_id
     vault_key = mcp_serve_vault_key(clean_id)
+    token_sha256: str | None = None
+    existing_raw = await vault_repository.get(vault_key, owner_principal_id=owner_principal_id)
+    if existing_raw is not None:
+        try:
+            existing_item = json.loads(existing_raw)
+        except ValueError:
+            existing_item = None
+        if isinstance(existing_item, dict):
+            raw_digest = existing_item.get("token_sha256")
+            if isinstance(raw_digest, str) and re.fullmatch(r"[0-9a-f]{64}", raw_digest.strip().lower()):
+                token_sha256 = raw_digest.strip().lower()
     deleted = await vault_repository.delete(vault_key, owner_principal_id=owner_principal_id)
     if not deleted:
         raise HTTPException(
@@ -430,7 +450,7 @@ async def delete_mcp_serve_token(
             headers=_NO_STORE_HEADERS,
         )
 
-    revoke_mcp_serve_token(clean_id)
+    revoke_mcp_serve_token(clean_id, token_sha256=token_sha256)
     tokens = set_runtime_context(
         operator_session_id,
         context_manager.get_context().approval_mode,
@@ -441,6 +461,8 @@ async def delete_mcp_serve_token(
             integration_type="mcp_serve_token",
             name="revoke",
             outcome="succeeded",
+            session_id=operator_session_id,
+            principal_id=owner_principal_id,
             details=redact_for_audit({"binding_id": clean_id}),
         )
     finally:

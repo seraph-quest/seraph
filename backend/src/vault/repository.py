@@ -320,6 +320,9 @@ class VaultRepository:
                 results: list[tuple[str, str, str | None]] = []
                 undecryptable_count = 0
                 for secret in secrets:
+                    # SQLite LIKE is ASCII case-insensitive; verify exact prefix before decrypting.
+                    if not secret.key.startswith(prefix):
+                        continue
                     try:
                         results.append(
                             (secret.key, decrypt(secret.encrypted_value), secret.owner_principal_id)

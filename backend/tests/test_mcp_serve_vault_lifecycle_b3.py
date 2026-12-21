@@ -13,13 +13,15 @@ from sqlalchemy import select
 
 from config.settings import settings
 from src.auth.middleware import (
+    MCP_SERVE_VAULT_PREFIX,
     McpServeScope,
     clear_mcp_serve_tokens,
     mcp_serve_vault_key,
+    register_mcp_serve_token,
     reload_mcp_serve_tokens_from_vault,
 )
 from src.db.engine import get_session
-from src.db.models import AuditEvent, Memory, MemoryKind, MemoryStatus, OperatorSession, Secret
+from src.db.models import AuditEvent, Memory, MemoryKind, MemoryStatus, Secret
 from src.vault.repository import vault_repository
 
 ORIGIN = "http://localhost:3001"
@@ -149,6 +151,11 @@ async def test_mcp_serve_token_full_vault_reload_journey_no_manual_register(
         for event in events:
             assert plaintext not in (event.details_json or "")
             assert stored["token_sha256"] not in (event.details_json or "")
+            parsed_event = json.loads(event.details_json or "{}")
+            assert parsed_event.get("lineage") == {
+                "principal_id": owner_principal,
+                "session_id": owner_session_id,
+            }
 
         # GET /api/mcp/serve-tokens lists active metadata with ZERO secrets
         list_resp = await cookie_client.get("/api/mcp/serve-tokens")
@@ -242,6 +249,11 @@ async def test_mcp_serve_token_full_vault_reload_journey_no_manual_register(
         for event in revoke_events:
             assert plaintext not in (event.details_json or "")
             assert stored["token_sha256"] not in (event.details_json or "")
+            parsed_event = json.loads(event.details_json or "{}")
+            assert parsed_event.get("lineage") == {
+                "principal_id": owner_principal,
+                "session_id": owner_session_id,
+            }
 
         assert await vault_repository.get(vault_key, owner_principal_id=owner_principal) is None
         assert (await cookie_client.get("/api/mcp/serve-tokens")).json()["tokens"] == []
@@ -295,8 +307,169 @@ async def test_startup_vault_reload_rejects_tampered_owner_and_key_mismatch(
         # Confirm both rows exist in SQLite yet reload rejects both
         async with get_session() as db:
             rows = (await db.execute(select(Secret))).scalars().all()
-            assert len(rows) >= 2
+            assert len(rows) == 2
         assert await reload_mcp_serve_tokens_from_vault() == 0
+    finally:
+        await cookie_client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_vault_prefix_case_sensitivity_escaping_and_entry_validation(
+    app, client, async_db
+) -> None:
+    """Verify exact prefix matching, canonical key suffix, hash validation, and non-empty scopes."""
+    cookie_client, session_info = await _login_operator(app)
+    try:
+        owner_principal = str(session_info["principal_id"])
+        owner_session_id = str(session_info["session_id"])
+
+        # 1. Exact case-sensitivity and LIKE wildcard escaping on list_by_prefix
+        canonical_id = "mcp_tok_" + "d" * 32
+        await vault_repository.store(
+            mcp_serve_vault_key(canonical_id),
+            json.dumps(
+                {
+                    "token_id": canonical_id,
+                    "token_sha256": "3" * 64,
+                    "scopes": [McpServeScope.TASKS_READ.value],
+                    "owner_principal_id": owner_principal,
+                    "operator_session_id": owner_session_id,
+                    "created_at": "2026-12-21T00:00:00Z",
+                    "active": True,
+                }
+            ),
+            owner_principal_id=owner_principal,
+        )
+        await vault_repository.store(
+            f"SERAPH/mcp-serve/mcp_tok_{'e' * 32}",
+            "not-matching-case",
+            owner_principal_id=owner_principal,
+        )
+        await vault_repository.store(
+            "prefix_alpha",
+            "match",
+            owner_principal_id=owner_principal,
+        )
+        await vault_repository.store(
+            "prefixXbeta",
+            "must-not-match-underscore-wildcard",
+            owner_principal_id=owner_principal,
+        )
+        prefix_rows = await vault_repository.list_by_prefix(
+            MCP_SERVE_VAULT_PREFIX, owner_principal_id=owner_principal
+        )
+        assert [row[0] for row in prefix_rows] == [mcp_serve_vault_key(canonical_id)]
+        escaped_rows = await vault_repository.list_by_prefix(
+            "prefix_", owner_principal_id=owner_principal
+        )
+        assert [row[0] for row in escaped_rows] == ["prefix_alpha"]
+
+        # 2. Non-canonical key suffix rejected
+        for bad_suffix in ("mcp_tok_BAD", "..", "nested/id"):
+            await vault_repository.store(
+                f"{MCP_SERVE_VAULT_PREFIX}{bad_suffix}",
+                json.dumps(
+                    {
+                        "token_id": bad_suffix,
+                        "token_sha256": "4" * 64,
+                        "scopes": [McpServeScope.TASKS_READ.value],
+                        "owner_principal_id": owner_principal,
+                        "operator_session_id": owner_session_id,
+                        "active": True,
+                    }
+                ),
+                owner_principal_id=owner_principal,
+            )
+
+        # 3. Malformed token_sha256 with plaintext token MUST fail closed (no fallback)
+        malformed_id = "mcp_tok_" + "f" * 32
+        await vault_repository.store(
+            mcp_serve_vault_key(malformed_id),
+            json.dumps(
+                {
+                    "token_id": malformed_id,
+                    "token_sha256": "not-a-sha256",
+                    "token": "plaintext_should_never_be_used_as_fallback",
+                    "scopes": [McpServeScope.TASKS_READ.value],
+                    "owner_principal_id": owner_principal,
+                    "operator_session_id": owner_session_id,
+                    "active": True,
+                }
+            ),
+            owner_principal_id=owner_principal,
+        )
+
+        # 4. Plaintext token WITHOUT token_sha256 rejected for per-token rows
+        plaintext_only_id = "mcp_tok_" + "9" * 32
+        await vault_repository.store(
+            mcp_serve_vault_key(plaintext_only_id),
+            json.dumps(
+                {
+                    "token_id": plaintext_only_id,
+                    "token": "plaintext_only_per_token_row_secret",
+                    "scopes": [McpServeScope.TASKS_READ.value],
+                    "owner_principal_id": owner_principal,
+                    "operator_session_id": owner_session_id,
+                    "active": True,
+                }
+            ),
+            owner_principal_id=owner_principal,
+        )
+
+        # 5. Empty scopes rejected by both reload and GET /api/mcp/serve-tokens
+        empty_scope_id = "mcp_tok_" + "8" * 32
+        await vault_repository.store(
+            mcp_serve_vault_key(empty_scope_id),
+            json.dumps(
+                {
+                    "token_id": empty_scope_id,
+                    "token_sha256": "5" * 64,
+                    "scopes": [],
+                    "owner_principal_id": owner_principal,
+                    "operator_session_id": owner_session_id,
+                    "created_at": "2026-12-21T00:00:00Z",
+                    "active": True,
+                }
+            ),
+            owner_principal_id=owner_principal,
+        )
+
+        # Only canonical_id survives reload and GET listing
+        assert await reload_mcp_serve_tokens_from_vault() == 1
+        listed = (await cookie_client.get("/api/mcp/serve-tokens")).json()["tokens"]
+        assert [item["token_id"] for item in listed] == [canonical_id]
+    finally:
+        await cookie_client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_delete_records_digest_revocation_when_cache_empty(app, client, async_db) -> None:
+    """DELETE after restart (empty in-memory cache) still records digest revocation."""
+    cookie_client, session_info = await _login_operator(app)
+    try:
+        mint_resp = await cookie_client.post(
+            "/api/mcp/serve-tokens",
+            json={"scopes": ["tasks:read"]},
+            headers={"origin": ORIGIN},
+        )
+        assert mint_resp.status_code == 201
+        minted = mint_resp.json()
+        clear_mcp_serve_tokens()
+
+        del_resp = await cookie_client.delete(
+            f"/api/mcp/serve-tokens/{minted['token_id']}",
+            headers={"origin": ORIGIN},
+        )
+        assert del_resp.status_code == 200
+
+        with pytest.raises(ValueError, match="revoked"):
+            register_mcp_serve_token(
+                token=minted["token"],
+                scopes=[McpServeScope.TASKS_READ],
+                owner_principal_id=str(session_info["principal_id"]),
+                operator_session_id=str(session_info["session_id"]),
+                token_id="mcp_tok_" + "7" * 32,
+            )
     finally:
         await cookie_client.aclose()
 
@@ -349,6 +522,7 @@ def test_manage_sh_mcp_serve_refuses_cli_argv_tokens_and_non_loopback() -> None:
         ["-e", "dev", "mcp-serve", "http", "--host", "0.0.0.0"],
         ["-e", "dev", "mcp-serve", "stdio", "--token-stdin"],
         ["-e", "dev", "mcp-serve", "http", "--port", "99999"],
+        ["-e", "dev", "mcp-serve", "http", "--bogus=secret"],
     ):
         result = subprocess.run(
             ["bash", str(manage), *args],

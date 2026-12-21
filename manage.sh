@@ -646,6 +646,15 @@ function proxy_status() {
 }
 
 function run_mcp_serve() {
+    # Disable xtrace around token handling, env scrubbing, and exec (mirrors env sourcing).
+    local trace_was_enabled=false
+    case "$-" in
+        *x*)
+            trace_was_enabled=true
+            set +x
+            ;;
+    esac
+
     local transport="stdio"
     local host="127.0.0.1"
     local port="${SERAPH_MCP_SERVE_PORT:-7224}"
@@ -748,7 +757,7 @@ function run_mcp_serve() {
                 error_exit "Refusing to accept mcp-serve tokens on CLI argv. Pass tokens via SERAPH_MCP_SERVE_TOKEN / SERAPH_MCP_SERVE_BACKEND_TOKEN env vars, --token-file / --backend-token-file, or --token-stdin / --backend-token-stdin (http mode only)."
                 ;;
             *)
-                error_exit "Unknown mcp-serve option '$1'. Use: stdio|http [--port N] [--backend-url URL] [--scopes CSV] [--token-file PATH] [--backend-token-file PATH] [--token-stdin] [--backend-token-stdin] [--allow-tailscale-url]"
+                error_exit "Unknown mcp-serve option '${1%%=*}'. Use: stdio|http [--port N] [--backend-url URL] [--scopes CSV] [--token-file PATH] [--backend-token-file PATH] [--token-stdin] [--backend-token-stdin] [--allow-tailscale-url]"
                 ;;
         esac
     done
@@ -763,9 +772,10 @@ function run_mcp_serve() {
             127.0.0.1|::1) ;;
             *) error_exit "Refusing non-loopback mcp-serve bind host '$host'. Use 127.0.0.1 or ::1." ;;
         esac
-        if ! [[ "$port" =~ ^[0-9]+$ ]] || [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then
+        if ! [[ "$port" =~ ^[0-9]+$ ]] || [ "$((10#$port))" -lt 1 ] || [ "$((10#$port))" -gt 65535 ]; then
             error_exit "Invalid mcp-serve port '$port'. Expected an integer between 1 and 65535."
         fi
+        port="$((10#$port))"
     else
         if [ "$token_stdin" = true ] || [ "$backend_token_stdin" = true ]; then
             error_exit "--token-stdin and --backend-token-stdin cannot be used with stdio transport (stdin carries JSON-RPC 2.0). Use env vars or --token-file."
@@ -793,21 +803,18 @@ function run_mcp_serve() {
 
     if [ ! -x "$mcp_serve_bin" ]; then
         echo "Building seraph-mcp-serve..." >&2
-        cargo build --manifest-path "$PROXY_DIR/Cargo.toml" --release -p seraph-mcp-host --bin seraph-mcp-serve || return 1
+        if ! env -u SERAPH_MCP_SERVE_TOKEN -u SERAPH_MCP_SERVE_BACKEND_TOKEN \
+            cargo build --manifest-path "$PROXY_DIR/Cargo.toml" --release -p seraph-mcp-host --bin seraph-mcp-serve; then
+            [ "$trace_was_enabled" = true ] && set -x
+            return 1
+        fi
     fi
 
-    local mcp_env=(
-        "PATH=$PATH"
-        "HOME=${HOME:-}"
-        "USER=${USER:-$(id -un)}"
-        "LANG=${LANG:-C.UTF-8}"
-    )
-    [ -n "${RUST_LOG:-}" ] && mcp_env+=("RUST_LOG=$RUST_LOG")
-    [ -n "$inbound_token" ] && mcp_env+=("SERAPH_MCP_SERVE_TOKEN=$inbound_token")
-    [ -n "$backend_token" ] && mcp_env+=("SERAPH_MCP_SERVE_BACKEND_TOKEN=$backend_token")
-    [ -n "$token_file" ] && mcp_env+=("SERAPH_MCP_SERVE_TOKEN_FILE=$token_file")
-    [ -n "$backend_token_file" ] && mcp_env+=("SERAPH_MCP_SERVE_BACKEND_TOKEN_FILE=$backend_token_file")
-    [ -n "$scopes" ] && mcp_env+=("SERAPH_MCP_SERVE_SCOPES=$scopes")
+    local saved_path="$PATH"
+    local saved_home="${HOME:-}"
+    local saved_user="${USER:-$(id -un)}"
+    local saved_lang="${LANG:-C.UTF-8}"
+    local saved_rust_log="${RUST_LOG:-}"
 
     local mcp_args=(
         "--transport" "$transport"
@@ -820,7 +827,28 @@ function run_mcp_serve() {
         mcp_args+=("--allow-tailscale-url")
     fi
 
-    exec env -i "${mcp_env[@]}" "$mcp_serve_bin" "${mcp_args[@]}"
+    # Scrub exported ambient environment in-process and export only allowlisted vars
+    # directly before exec so plaintext tokens never appear on any command argv (/proc/<pid>/cmdline).
+    local var_name
+    while IFS= read -r var_name; do
+        case "$var_name" in
+            PATH|HOME|USER|LANG|RUST_LOG) ;;
+            *) unset "$var_name" 2>/dev/null || true ;;
+        esac
+    done < <(compgen -e)
+
+    export PATH="$saved_path"
+    export HOME="$saved_home"
+    export USER="$saved_user"
+    export LANG="$saved_lang"
+    [ -n "$saved_rust_log" ] && export RUST_LOG="$saved_rust_log"
+    [ -n "$inbound_token" ] && export SERAPH_MCP_SERVE_TOKEN="$inbound_token"
+    [ -n "$backend_token" ] && export SERAPH_MCP_SERVE_BACKEND_TOKEN="$backend_token"
+    [ -n "$token_file" ] && export SERAPH_MCP_SERVE_TOKEN_FILE="$token_file"
+    [ -n "$backend_token_file" ] && export SERAPH_MCP_SERVE_BACKEND_TOKEN_FILE="$backend_token_file"
+    [ -n "$scopes" ] && export SERAPH_MCP_SERVE_SCOPES="$scopes"
+
+    exec "$mcp_serve_bin" "${mcp_args[@]}"
 }
 
 function proxy_logs() {

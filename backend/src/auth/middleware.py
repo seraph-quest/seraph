@@ -110,6 +110,7 @@ _MCP_SERVE_REVOKED_DIGESTS: set[str] = set()
 _MCP_SERVE_TOKENS_LOCK = threading.Lock()
 _MCP_SERVE_VAULT_KEY = "mcp_serve.tokens"
 MCP_SERVE_VAULT_PREFIX = "seraph/mcp-serve/"
+MCP_SERVE_TOKEN_ID_RE = re.compile(r"^mcp_tok_[0-9a-f]{32}$")
 _MCP_SERVE_MIN_TOKEN_BYTES = 16
 _MCP_SERVE_SEGMENT = r"[A-Za-z0-9._:-]{1,128}"
 _MCP_SERVE_ENTITY_FACTS_RE = re.compile(rf"/api/memory/entities/({_MCP_SERVE_SEGMENT})/facts")
@@ -179,13 +180,20 @@ def register_mcp_serve_token(
     return binding
 
 
-def revoke_mcp_serve_token(token_id: str) -> bool:
+def revoke_mcp_serve_token(token_id: str, *, token_sha256: str | None = None) -> bool:
     """Monotonically revoke an in-memory or vault-loaded `seraph-mcp-serve` token."""
     normalized_id = str(token_id or "").strip()
     if not normalized_id:
         return False
+    normalized_digest = (
+        token_sha256.strip().lower()
+        if isinstance(token_sha256, str) and re.fullmatch(r"[0-9a-f]{64}", token_sha256.strip().lower())
+        else None
+    )
     with _MCP_SERVE_TOKENS_LOCK:
         _MCP_SERVE_REVOKED_IDS.add(normalized_id)
+        if normalized_digest is not None:
+            _MCP_SERVE_REVOKED_DIGESTS.add(normalized_digest)
         found = False
         existing = _MCP_SERVE_TOKENS.get(normalized_id)
         if existing is not None:
@@ -291,17 +299,30 @@ def _parse_mcp_serve_vault_entry(
     if expected_owner is not None and clean_owner != expected_owner:
         return None
     digest: str | None = None
-    if isinstance(token_sha256, str) and re.fullmatch(r"[0-9a-f]{64}", token_sha256.strip().lower()):
-        digest = token_sha256.strip().lower()
-    elif isinstance(raw_token, str) and len(raw_token.strip().encode("utf-8")) >= _MCP_SERVE_MIN_TOKEN_BYTES:
+    if "token_sha256" in item:
+        if isinstance(token_sha256, str) and re.fullmatch(r"[0-9a-f]{64}", token_sha256.strip().lower()):
+            digest = token_sha256.strip().lower()
+        else:
+            # Fail closed when token_sha256 is present but malformed (no fallback to plaintext).
+            return None
+    elif (
+        expected_token_id is None
+        and isinstance(raw_token, str)
+        and len(raw_token.strip().encode("utf-8")) >= _MCP_SERVE_MIN_TOKEN_BYTES
+    ):
+        # Plaintext token fallback is allowed only for legacy mcp_serve.tokens entries.
         digest = hashlib.sha256(raw_token.strip().encode("utf-8")).hexdigest()
     if digest is None:
         return None
     if clean_id in revoked_ids or digest in revoked_digests:
         return None
+    if not raw_scopes:
+        return None
     try:
         scopes = _parse_mcp_serve_scopes(raw_scopes)
     except ValueError:
+        return None
+    if not scopes:
         return None
     return McpServeTokenBinding(
         token_id=clean_id,
@@ -350,7 +371,7 @@ async def reload_mcp_serve_tokens_from_vault(
         if row_owner.strip() != expected_owner:
             continue
         expected_token_id = key.removeprefix(MCP_SERVE_VAULT_PREFIX)
-        if not expected_token_id or "/" in expected_token_id:
+        if not MCP_SERVE_TOKEN_ID_RE.fullmatch(expected_token_id):
             continue
         try:
             parsed_item = json.loads(raw_val)

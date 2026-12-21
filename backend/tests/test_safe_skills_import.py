@@ -633,6 +633,98 @@ async def test_save_requires_lifecycle_approval_and_refuses_shadowing_pinned_ski
 
 
 @pytest.mark.asyncio
+async def test_save_fails_closed_on_unreadable_config_and_rolls_back_on_pin_or_reload_failure(
+    import_owners, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(settings, "workspace_dir", str(tmp_path))
+    skills_dir = tmp_path / "skills"
+    skills_dir.mkdir(parents=True, exist_ok=True)
+    config_path = tmp_path / "skills-config.json"
+    pkg_root = tmp_path / "extensions" / "workspace-capabilities"
+    skill_file = pkg_root / "skills" / "atomic-save.md"
+    manifest_file = pkg_root / "manifest.yaml"
+
+    md = _valid_skill_md(name="Atomic Save")
+
+    # 1. Corrupted skills-config.json fails closed with 503 before touching disk.
+    config_path.write_text("{corrupt", encoding="utf-8")
+    skill_manager.init(str(skills_dir), manifest_roots=[])
+    app = serving_app()
+    async with AsyncClient(
+        transport=ASGITransport(app=app),
+        base_url="http://test",
+        headers={"origin": ORIGIN},
+        cookies={settings.operator_auth_cookie_name: TEST_TOKENS[0]},
+    ) as client:
+        unreadable = await client.post("/api/skills/save", json={"content": md})
+        assert unreadable.status_code == 503
+        assert unreadable.json()["detail"]["code"] == "skills_config_unreadable"
+        assert not skill_file.exists()
+        assert not manifest_file.exists()
+
+    # 2. Valid config, but pin_skill_digest raises -> rolls back skill file and manifest.yaml.
+    config_path.write_text(json.dumps({"disabled": []}), encoding="utf-8")
+    skill_manager.init(str(skills_dir), manifest_roots=[])
+    async with AsyncClient(
+        transport=ASGITransport(app=app, raise_app_exceptions=False),
+        base_url="http://test",
+        headers={"origin": ORIGIN},
+        cookies={settings.operator_auth_cookie_name: TEST_TOKENS[0]},
+    ) as client:
+        with patch.object(skill_manager, "pin_skill_digest", side_effect=OSError("disk full")):
+            pin_fail = await client.post("/api/skills/save", json={"content": md})
+            assert pin_fail.status_code == 500
+        assert not skill_file.exists()
+        assert not manifest_file.exists()
+        assert skill_manager.get_pinned_digest("Atomic Save") is None
+
+        # 3. pin_skill_digest succeeds, but reload() raises -> unpins and rolls back skill file & manifest.yaml.
+        with patch.object(skill_manager, "reload", side_effect=RuntimeError("reload boom")):
+            reload_fail = await client.post("/api/skills/save", json={"content": md})
+            assert reload_fail.status_code == 500
+        assert not skill_file.exists()
+        assert not manifest_file.exists()
+        assert skill_manager.get_pinned_digest("Atomic Save") is None
+
+    # 4. Manifest-managed pinned skill error message points to the extension package, not draft import.
+    async with AsyncClient(
+        transport=ASGITransport(app=app),
+        base_url="http://test",
+        headers={"origin": ORIGIN},
+        cookies={settings.operator_auth_cookie_name: TEST_TOKENS[0]},
+    ) as client:
+        ext_dir = tmp_path / "extensions" / "demo-pack"
+        (ext_dir / "skills").mkdir(parents=True, exist_ok=True)
+        (ext_dir / "manifest.yaml").write_text(
+            "id: demo.pack\n"
+            "version: 1.0.0\n"
+            "display_name: Demo Pack\n"
+            "kind: capability-pack\n"
+            "compatibility:\n"
+            "  seraph: '>=2026.4.11'\n"
+            "publisher:\n"
+            "  name: Seraph\n"
+            "trust: local\n"
+            "contributes:\n"
+            "  skills:\n"
+            "    - skills/managed.md\n",
+            encoding="utf-8",
+        )
+        managed_md = _valid_skill_md(name="Managed Pinned")
+        (ext_dir / "skills" / "managed.md").write_text(managed_md, encoding="utf-8")
+        managed_digest = hashlib.sha256(managed_md.encode("utf-8")).hexdigest()
+        config_path.write_text(
+            json.dumps({"disabled": [], "pinned_digests": {"Managed Pinned": managed_digest}}),
+            encoding="utf-8",
+        )
+        skill_manager.init(str(skills_dir), manifest_roots=[str(tmp_path / "extensions")])
+        resp = await client.post("/api/skills/save", json={"content": managed_md})
+        assert resp.status_code == 409
+        assert resp.json()["detail"]["code"] == "skill_pinned_read_only"
+        assert "extension package" in resp.json()["detail"]["message"]
+
+
+@pytest.mark.asyncio
 async def test_revoked_session_returns_401_across_skill_mutators(import_owners, tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "workspace_dir", str(tmp_path))
     skills_dir = tmp_path / "skills"

@@ -3,8 +3,11 @@
 import errno
 import hashlib
 import hmac
+import logging
 import os
+from pathlib import Path
 import re
+import stat
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
@@ -30,16 +33,20 @@ from src.evolution.engine import (
     reject_skill_draft,
     validate_skill_draft_for_activation,
 )
+from src.extensions.layout import expected_layout_prefixes
 from src.extensions.permissions import LIFECYCLE_APPROVAL_BOUNDARIES, evaluate_tool_permissions
 from src.extensions.registry import default_manifest_roots_for_workspace
 from src.extensions.workspace_package import (
     EVOLUTION_CANDIDATE_FILE_NAME_ERROR,
+    _atomic_write_text_0600,
     save_workspace_contribution,
+    workspace_capability_package_root,
 )
 from src.observer.manager import context_manager
 from src.skills.loader import MAX_SKILL_FILE_BYTES, parse_skill_content, read_skill_file_safely
 from src.skills.manager import skill_manager
 
+logger = logging.getLogger(__name__)
 router = APIRouter()
 
 _SKILL_FILENAME_RE = re.compile(r"[^a-zA-Z0-9_-]+")
@@ -672,6 +679,79 @@ async def validate_skill_draft(req: SkillDraftRequest):
     return _validate_skill_content(req.content, path=req.file_name or "<draft>")
 
 
+def _assert_skill_save_allowed(skill_name: str) -> None:
+    if skill_manager._config_load_error is not None:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "skills_config_unreadable",
+                "message": "Skills configuration is unreadable or tampered; resolve skills-config.json before saving.",
+            },
+        )
+    if skill_name in skill_manager._quarantined_skills:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "skill_name_collision",
+                "message": f"Skill '{skill_name}' is currently quarantined and cannot be overwritten.",
+            },
+        )
+    if skill_manager.get_pinned_digest(skill_name) is not None:
+        existing = skill_manager.get_skill(skill_name)
+        if existing is not None and getattr(existing, "source", "legacy") == "manifest":
+            message = (
+                f"Skill '{skill_name}' is manifest-managed and digest-pinned; "
+                "update it in its extension package."
+            )
+        else:
+            message = (
+                f"Skill '{skill_name}' is digest-pinned; "
+                "update it via the draft import and review flow."
+            )
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "skill_pinned_read_only",
+                "message": message,
+            },
+        )
+
+
+def _snapshot_regular_utf8_text(path: Path) -> str | None:
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, os.O_RDONLY | nofollow)
+    except FileNotFoundError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            return handle.read().decode("utf-8")
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _restore_workspace_skill_snapshot(
+    *,
+    manifest_path: Path,
+    prior_manifest_text: str | None,
+    target_path: Path,
+    prior_target_text: str | None,
+) -> None:
+    if prior_manifest_text is None:
+        manifest_path.unlink(missing_ok=True)
+    else:
+        _atomic_write_text_0600(manifest_path, prior_manifest_text)
+    if prior_target_text is None:
+        target_path.unlink(missing_ok=True)
+    else:
+        _atomic_write_text_0600(target_path, prior_target_text)
+
+
 @router.post("/skills/save")
 async def save_skill_draft(req: SkillDraftRequest, request: Request, response: Response):
     operator = _require_authenticated_capability_operator(request)
@@ -723,22 +803,7 @@ async def save_skill_draft(req: SkillDraftRequest, request: Request, response: R
         skill_name = str(validated["skill_name"])
         content_digest = hashlib.sha256(req.content.encode("utf-8")).hexdigest()
         _ensure_skill_manager_workspace_extensions_loaded()
-        if skill_name in skill_manager._quarantined_skills:
-            raise HTTPException(
-                status_code=409,
-                detail={
-                    "code": "skill_name_collision",
-                    "message": f"Skill '{skill_name}' is currently quarantined and cannot be overwritten.",
-                },
-            )
-        if skill_manager.get_pinned_digest(skill_name) is not None:
-            raise HTTPException(
-                status_code=409,
-                detail={
-                    "code": "skill_pinned_read_only",
-                    "message": f"Skill '{skill_name}' is digest-pinned; update it via the draft import and review flow.",
-                },
-            )
+        _assert_skill_save_allowed(skill_name)
         await _require_skill_activation_lifecycle_approval(
             draft_id=f"save:{file_name}",
             draft_digest=content_digest,
@@ -752,14 +817,49 @@ async def save_skill_draft(req: SkillDraftRequest, request: Request, response: R
             session_id=active_session_id,
         )
         assert_runtime_not_revoked()
+        _assert_skill_save_allowed(skill_name)
+        package_root = workspace_capability_package_root()
+        manifest_path = package_root / "manifest.yaml"
+        expected_target_path = package_root / expected_layout_prefixes("skills")[0] / file_name
+        prior_manifest_text = _snapshot_regular_utf8_text(manifest_path)
+        prior_target_text = _snapshot_regular_utf8_text(expected_target_path)
         try:
             target_path = str(save_workspace_contribution("skills", file_name=file_name, content=req.content))
         except ValueError as exc:
             if str(exc) == EVOLUTION_CANDIDATE_FILE_NAME_ERROR:
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
             raise
-        skill_manager.pin_skill_digest(skill_name, content_digest)
-        skills = skill_manager.reload()
+        pinned_here = False
+        try:
+            skill_manager.pin_skill_digest(skill_name, content_digest)
+            pinned_here = True
+            skills = skill_manager.reload()
+        except Exception as exc:
+            if pinned_here:
+                try:
+                    skill_manager.unpin_skill_digest(skill_name)
+                except (OSError, ValueError) as pin_exc:
+                    logger.error(
+                        "Failed to unpin skill %s during /save rollback: %s",
+                        skill_name,
+                        pin_exc,
+                    )
+                    exc.add_note(f"pin_rollback_failed:{skill_name}:{pin_exc}")
+            try:
+                _restore_workspace_skill_snapshot(
+                    manifest_path=manifest_path,
+                    prior_manifest_text=prior_manifest_text,
+                    target_path=Path(target_path),
+                    prior_target_text=prior_target_text,
+                )
+            except (OSError, ValueError) as restore_exc:
+                logger.error(
+                    "Failed to roll back workspace files for skill %s during /save rollback: %s",
+                    skill_name,
+                    restore_exc,
+                )
+                exc.add_note(f"file_rollback_failed:{skill_name}:{restore_exc}")
+            raise
         response.headers["Cache-Control"] = "no-store"
         await log_integration_event(
             integration_type="skill",

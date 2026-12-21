@@ -1125,3 +1125,38 @@ async def test_reindex_preserves_checkpoints_when_preempted_by_interactive_chat(
 
 async def _noop_async() -> None:
     return None
+
+
+@pytest.mark.asyncio
+async def test_run_preemptible_closes_coroutine_when_preempted_before_start():
+    """Pre-set preemption event closes the unstarted coroutine cleanly (zero RuntimeWarning)."""
+    import warnings
+    from src.model_fabric.gpu_admission import GpuAdmissionLease
+    from src.model_fabric.own_server import _run_preemptible
+
+    preempted_event = asyncio.Event()
+    preempted_event.set()
+    lease = GpuAdmissionLease(
+        operation_id="op-preset",
+        job_id="job-preset",
+        owner_id="owner-preset",
+        fencing_token=1,
+        priority=GpuPriority.REPORTS_RESEARCH_MEMORY,
+        preemption_event=preempted_event,
+    )
+    entered = False
+
+    async def _never_started() -> str:
+        nonlocal entered
+        entered = True
+        return "should-not-run"
+
+    coro = _never_started()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", RuntimeWarning)
+        with pytest.raises(GpuPreemptedError) as exc:
+            await _run_preemptible(coro, preemption_lease=lease)
+    assert exc.value.reason == GPU_PREEMPTED_BY_INTERACTIVE_REASON
+    assert entered is False
+    assert coro.cr_frame is None
+    assert not [w for w in caught if issubclass(w.category, RuntimeWarning)]

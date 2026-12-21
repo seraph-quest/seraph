@@ -242,6 +242,9 @@ class LocalModelPackSpec:
         default_factory=lambda: MappingProxyType({})
     )
 
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "platform_binaries", MappingProxyType(dict(self.platform_binaries)))
+
     def resolve_binary(
         self,
         host_platform: LocalPackPlatform | None = None,
@@ -1685,14 +1688,12 @@ class LocalLlamaServerManager:
     ) -> LocalModelPackStatusView:
         try:
             resolved_platform, binary = self._resolve_pack_binary(spec)
+            binary_sha256: str | None = binary.sha256
+            binary_max_bytes = binary.max_bytes
         except LocalModelPackError:
             resolved_platform = self._host_platform or current_local_pack_platform()
-            binary = LocalPackBinaryArtifact(
-                url=spec.binary_url,
-                sha256=spec.binary_sha256,
-                max_bytes=spec.binary_max_bytes,
-                filename=spec.binary_filename,
-            )
+            binary_sha256 = None
+            binary_max_bytes = 0
         return LocalModelPackStatusView(
             pack_id=spec.pack_id,
             display_name=spec.display_name,
@@ -1705,9 +1706,9 @@ class LocalLlamaServerManager:
             else None,
             context_length=spec.context_length,
             model_filename=spec.model_filename,
-            binary_sha256=binary.sha256,
+            binary_sha256=binary_sha256,
             model_sha256=spec.model_sha256,
-            binary_max_bytes=binary.max_bytes,
+            binary_max_bytes=binary_max_bytes,
             model_max_bytes=spec.model_max_bytes,
             pid=active_handle.process.pid if active_handle is not None else None,
             error_code=error_code,
@@ -1999,6 +2000,14 @@ class LocalLlamaServerManager:
                         )
 
             disk_status, pack_dir, err_code, err_msg = await asyncio.to_thread(self._inspect_pack_disk, spec)
+            if disk_status is LocalPackStatus.ERROR:
+                raise LocalModelPackError(
+                    LocalModelPackErrorCode.UNSUPPORTED_PLATFORM
+                    if err_code == LocalModelPackErrorCode.UNSUPPORTED_PLATFORM.value
+                    else LocalModelPackErrorCode.LAUNCH_FAILED,
+                    err_msg or f"Local model pack unavailable ({err_code})",
+                    status_code=409,
+                )
             if disk_status is LocalPackStatus.UNINSTALLED or pack_dir is None:
                 raise LocalModelPackError(
                     LocalModelPackErrorCode.NOT_INSTALLED,

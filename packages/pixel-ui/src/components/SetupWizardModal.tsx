@@ -167,7 +167,11 @@ export function SetupWizardModal({
   }, [bridge]);
 
   useEffect(() => {
-    if (!open || step !== 1) return;
+    if (!open || step !== 1) {
+      setMobileLocked(bridge.getMobilePairingStatus ? null : false);
+      return;
+    }
+    setMobileLocked(bridge.getMobilePairingStatus ? null : false);
     let cancelled = false;
     void (async () => {
       const paired = await isMobilePairingActive(bridge);

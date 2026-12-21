@@ -746,6 +746,44 @@ async def test_screenshot_folder_reanalysis_replaces_failed_status_without_dupli
 
 
 @pytest.mark.asyncio
+async def test_reanalyze_screen_artifact_returns_503_and_preserves_details_on_gpu_preemption(
+    async_db, client, tmp_path, monkeypatch
+):
+    from src.model_fabric.gpu_admission import GPU_PREEMPTED_BY_INTERACTIVE_REASON
+    from src.observer.screenshot_semantic_analysis import ScreenshotSemanticAnalysisPreemptedError
+
+    root = tmp_path / "screenshots"
+    _write_screenshot(root, name="capture-preempted.png")
+    scan = await client.post(
+        "/api/observer/screenshot-folder/scan",
+        json={"screenshot_folder": str(root), "limit": 10},
+    )
+    assert scan.status_code == 200
+    async with async_db() as db:
+        observation = (await db.execute(select(ScreenObservation))).scalar_one()
+        original_details_json = observation.details_json
+
+    async def preempted_analyze(_image_path, _artifacts):
+        raise ScreenshotSemanticAnalysisPreemptedError(GPU_PREEMPTED_BY_INTERACTIVE_REASON)
+
+    monkeypatch.setattr("src.observer.screenshot_semantic_analysis.analyze_screenshot_image", preempted_analyze)
+
+    response = await client.post(
+        f"/api/observer/screen-artifacts/{observation.id}/reanalyze",
+        json={"reanalysis_reason": "manual_operator_request"},
+    )
+    assert response.status_code == 503
+    assert response.json()["detail"] == {
+        "code": GPU_PREEMPTED_BY_INTERACTIVE_REASON,
+        "error_reason": GPU_PREEMPTED_BY_INTERACTIVE_REASON,
+        "retryable": True,
+    }
+    async with async_db() as db:
+        reloaded = (await db.execute(select(ScreenObservation).where(ScreenObservation.id == observation.id))).scalar_one()
+    assert reloaded.details_json == original_details_json
+
+
+@pytest.mark.asyncio
 async def test_screenshot_folder_analysis_marks_old_prompt_version_for_reanalysis(
     async_db, client, tmp_path
 ):

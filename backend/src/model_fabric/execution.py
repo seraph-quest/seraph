@@ -410,13 +410,22 @@ async def run_preflighted_adapter(
         await hooks.attempt_started(context=context, decision=decision)
         try:
             result = await adapter(decision.selected, False)
-        except BaseException:
-            await hooks.attempt_finished(
-                context=context,
-                decision=decision,
-                outcome="failed",
-                error_code="transport_failed",
-            )
+        except BaseException as error:
+            from .gpu_admission import GpuPreemptedError
+            if isinstance(error, GpuPreemptedError):
+                await hooks.attempt_finished(
+                    context=context,
+                    decision=decision,
+                    outcome="failed",
+                    error_code=error.reason,
+                )
+            else:
+                await hooks.attempt_finished(
+                    context=context,
+                    decision=decision,
+                    outcome="failed",
+                    error_code="transport_failed",
+                )
             raise
         await hooks.attempt_finished(
             context=context,

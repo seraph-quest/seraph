@@ -1351,6 +1351,20 @@ async def test_local_model_pack_platform_binaries_resolution(tmp_path: Path, mon
     linux_url = "https://github.com/ggml-org/llama.cpp/releases/download/b4560/llama-server-linux-x86_64"
     model_url = "https://huggingface.co/Qwen/Test-GGUF/resolve/main/test-q4.gguf"
 
+    platform_map = {
+        LocalPackPlatform.DARWIN_ARM64: LocalPackBinaryArtifact(
+            url=arm64_url,
+            sha256=_sha256(arm64_bin),
+            max_bytes=4096,
+            filename="llama-server-arm64",
+        ),
+        LocalPackPlatform.LINUX_X86_64: LocalPackBinaryArtifact(
+            url=linux_url,
+            sha256=_sha256(linux_bin),
+            max_bytes=4096,
+            filename="llama-server-x86_64",
+        ),
+    }
     multi_spec = LocalModelPackSpec(
         pack_id="multi-arch-pack",
         display_name="Multi-Arch Test Pack",
@@ -1365,21 +1379,11 @@ async def test_local_model_pack_platform_binaries_resolution(tmp_path: Path, mon
         context_length=4096,
         pin_status=ManifestPinStatus.PINNED,
         notes="Cross-platform pin test.",
-        platform_binaries={
-            LocalPackPlatform.DARWIN_ARM64: LocalPackBinaryArtifact(
-                url=arm64_url,
-                sha256=_sha256(arm64_bin),
-                max_bytes=4096,
-                filename="llama-server-arm64",
-            ),
-            LocalPackPlatform.LINUX_X86_64: LocalPackBinaryArtifact(
-                url=linux_url,
-                sha256=_sha256(linux_bin),
-                max_bytes=4096,
-                filename="llama-server-x86_64",
-            ),
-        },
+        platform_binaries=platform_map,
     )
+    # Spec freezes platform_binaries defensively against caller mutation.
+    platform_map.pop(LocalPackPlatform.LINUX_X86_64)
+    assert LocalPackPlatform.LINUX_X86_64 in multi_spec.platform_binaries
 
     transport = _make_mock_transport(
         {arm64_url: arm64_bin, linux_url: linux_bin, model_url: model_bytes}
@@ -1395,7 +1399,8 @@ async def test_local_model_pack_platform_binaries_resolution(tmp_path: Path, mon
     assert installed_darwin.binary_sha256 == _sha256(arm64_bin)
     assert (tmp_path / "models" / "local_packs" / multi_spec.pack_id / "llama-server-arm64").is_file()
 
-    # Unsupported platform fails closed with UNSUPPORTED_PLATFORM without crashing inventory.
+    # Unsupported platform fails closed with UNSUPPORTED_PLATFORM without crashing inventory
+    # or leaking default binary metadata.
     mgr_unsupported = LocalLlamaServerManager(
         pack_specs={multi_spec.pack_id: multi_spec},
         http_transport=transport,
@@ -1404,10 +1409,16 @@ async def test_local_model_pack_platform_binaries_resolution(tmp_path: Path, mon
     inv = mgr_unsupported.list_inventory()
     assert inv.packs[0].status is LocalPackStatus.ERROR
     assert inv.packs[0].error_code == LocalModelPackErrorCode.UNSUPPORTED_PLATFORM.value
+    assert inv.packs[0].binary_sha256 is None
+    assert inv.packs[0].binary_max_bytes == 0
     with pytest.raises(LocalModelPackError) as exc:
         await mgr_unsupported.install_pack(multi_spec.pack_id, consent_acknowledged=True)
     assert exc.value.code is LocalModelPackErrorCode.UNSUPPORTED_PLATFORM
     assert exc.value.status_code == 409
+    with pytest.raises(LocalModelPackError) as start_exc:
+        await mgr_unsupported.start_pack(multi_spec.pack_id)
+    assert start_exc.value.code is LocalModelPackErrorCode.UNSUPPORTED_PLATFORM
+    assert start_exc.value.status_code == 409
 
     # Pending review pack must not accept placeholder SHA-256 in platform_binaries.
     bad_pending = LocalModelPackSpec(

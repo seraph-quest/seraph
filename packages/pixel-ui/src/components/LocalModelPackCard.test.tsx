@@ -428,4 +428,50 @@ describe("LocalModelPackCard", () => {
     expect(await screen.findByTestId("local-model-pack-mobile-locked")).toBeTruthy();
     expect(lockedApiFetch.mock.calls.some(([p]) => String(p).includes("/api/model-fabric/local-packs"))).toBe(false);
   });
+
+  it("SetupWizardModal resets mobileLocked on close and re-checks when reopened after pairing", async () => {
+    let paired = false;
+    const apiFetch = vi.fn(async (path: string) => {
+      if (path === "/api/runtime/status") {
+        return jsonResp({ effective_runtime: { inference_ready: false } });
+      }
+      if (path === "/api/model-fabric/local-packs") {
+        return jsonResp(sampleInventory());
+      }
+      return jsonResp({});
+    });
+    const bridge: SeraphHostBridge = {
+      ...makeBridge(apiFetch),
+      getMobilePairingStatus: vi.fn(async () => ({
+        configured: paired,
+        origin: paired ? "https://host.tail.ts.net" : null,
+        pairing_id_prefix: paired ? "pair-" : null,
+        paired_at: paired ? "2026-12-20T00:00:00Z" : null,
+      })),
+    };
+
+    const { rerender } = render(
+      <SetupWizardModal bridge={bridge} snapshot={SNAPSHOT} edgeStatus={null} open onClose={() => {}} />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Next" }));
+    expect(await screen.findByTestId("local-model-pack-card")).toBeTruthy();
+    const callsBeforeClose = apiFetch.mock.calls.filter(([p]) =>
+      String(p).includes("/api/model-fabric/local-packs"),
+    ).length;
+    expect(callsBeforeClose).toBe(1);
+
+    // Close wizard, activate mobile pairing, then reopen -> must fail closed and NOT refetch local-packs.
+    rerender(
+      <SetupWizardModal bridge={bridge} snapshot={SNAPSHOT} edgeStatus={null} open={false} onClose={() => {}} />,
+    );
+    paired = true;
+    rerender(
+      <SetupWizardModal bridge={bridge} snapshot={SNAPSHOT} edgeStatus={null} open onClose={() => {}} />,
+    );
+    expect(await screen.findByTestId("local-model-pack-mobile-locked")).toBeTruthy();
+    const callsAfterReopen = apiFetch.mock.calls.filter(([p]) =>
+      String(p).includes("/api/model-fabric/local-packs"),
+    ).length;
+    expect(callsAfterReopen).toBe(callsBeforeClose);
+  });
 });

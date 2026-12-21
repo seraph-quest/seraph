@@ -323,16 +323,19 @@ async def _run_preemptible(
     Always cancels and drains ``coro`` before returning or raising so HTTP
     streams and sockets close deterministically.
     """
-    check_gpu_preemption(preemption_lease)
-    preemption_event = (
-        preemption_lease.preemption_event
-        if preemption_lease is not None
-        else None
-    )
-    if preemption_event is None and cancel_event is None:
-        return await coro
-
-    work_task = asyncio.create_task(coro)
+    try:
+        check_gpu_preemption(preemption_lease)
+        preemption_event = (
+            preemption_lease.preemption_event
+            if preemption_lease is not None
+            else None
+        )
+        if preemption_event is None and cancel_event is None:
+            return await coro
+        work_task = asyncio.create_task(coro)
+    except BaseException:
+        coro.close()
+        raise
     waiters: list[asyncio.Task[str]] = []
 
     async def _watch(event: asyncio.Event | threading.Event, kind: str) -> str:

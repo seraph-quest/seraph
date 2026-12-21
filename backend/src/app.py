@@ -123,11 +123,17 @@ async def _runtime_domains_or_unavailable() -> list[dict]:
         return [{"domain": domain, "owner_kind": None, "epoch": None, "state": "unavailable",
                  "reason": "runtime_domains_status_unavailable",
                  "recovery": _RUNTIME_INVENTORY_RECOVERY} for domain in DOMAINS]
+from src.runtime_plugins import bridge as _runtime_bridge
 from src.runtime_plugins.bridge import cordis_host, select_composition_host
+
+_DEFAULT_CORDIS_HOST = cordis_host
 
 
 def _active_runtime_host():
-    return select_composition_host(override=cordis_host)
+    # If a test first imported src.app while bridge.cordis_host was patched,
+    # fall back to the live bridge singleton instead of a stale binding.
+    override = cordis_host if cordis_host is not _DEFAULT_CORDIS_HOST else _runtime_bridge.cordis_host
+    return select_composition_host(override=override)
 
 
 async def _composition_dump_owner_status() -> dict:

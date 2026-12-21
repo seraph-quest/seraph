@@ -445,3 +445,21 @@ def pytest_collection_finish(session):
     result.assert_outcomes(passed=2)
     assert result.ret == 1
     result.stdout.fnmatch_lines(["*read outside any test*open docs/a.md*"])
+
+
+def test_write_report_uses_unique_filenames_within_same_process(monkeypatch, tmp_path):
+    report_dir = tmp_path / "cross-area"
+    monkeypatch.setenv(plugin.REPORT_DIR_ENV, str(report_dir))
+    config = SimpleNamespace(
+        rootpath=BACKEND_ROOT,
+        args=[],
+        option=SimpleNamespace(collectonly=False),
+    )
+    monkeypatch.setattr(plugin, "_repo_root", lambda: (BACKEND_ROOT.parent, False))
+    monkeypatch.setattr(plugin, "load_manifest", lambda *_: [])
+    instance = plugin.CrossAreaReads(config)
+    instance.write_report()
+    instance.write_report()
+    reports = sorted(report_dir.glob("cross-area-*.json"))
+    assert len(reports) == 2
+    assert reports[0].name != reports[1].name

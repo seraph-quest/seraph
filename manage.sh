@@ -705,8 +705,8 @@ function run_mcp_serve() {
                         ;;
                 esac
             done
-            env -u SERAPH_MCP_SERVE_TOKEN -u SERAPH_MCP_SERVE_BACKEND_TOKEN \
-                "$helper_python" -B "$helper_script" write-token-file "$@"
+            env -i PATH="${PATH:-}" HOME="${HOME:-}" LANG="${LANG:-C.UTF-8}" \
+                "$helper_python" -I -B "$helper_script" write-token-file "$@"
             local write_status=$?
             [ "$trace_was_enabled" = true ] && set -x
             return "$write_status"
@@ -732,8 +732,8 @@ function run_mcp_serve() {
             local config_args=()
             [ "$has_env_arg" = false ] && config_args+=("--env" "$ENV")
             [ "$has_repo_root_arg" = false ] && config_args+=("--repo-root" "$REAL_SCRIPT_DIR")
-            env -u SERAPH_MCP_SERVE_TOKEN -u SERAPH_MCP_SERVE_BACKEND_TOKEN \
-                "$helper_python" -B "$helper_script" render-config "${config_args[@]}" "$@"
+            env -i PATH="${PATH:-}" HOME="${HOME:-}" LANG="${LANG:-C.UTF-8}" \
+                "$helper_python" -I -B "$helper_script" render-config "${config_args[@]}" "$@"
             local config_status=$?
             [ "$trace_was_enabled" = true ] && set -x
             return "$config_status"

@@ -9687,9 +9687,10 @@ Raw vault secrets, shell execution, and auto-send endpoints remain denied.
    ```bash
    ./manage.sh -e dev mcp-serve build
    ```
-3. **Write a mode-`0600` token file from stdin** (plaintext tokens are never
-   accepted on CLI argv; `write-token-file` writes atomically with
-   `O_CREAT | O_NOFOLLOW`, `0o600`, `fsync`, and `os.replace`):
+3. **Write a mode-`0600` token file from piped stdin** (plaintext tokens are
+   never accepted on CLI argv and interactive tty reads are refused;
+   `write-token-file` writes atomically with `O_CREAT | O_EXCL | O_NOFOLLOW`,
+   `0o600`, `fsync`, and `os.replace`):
    ```bash
    ./manage.sh -e dev mcp-serve write-token-file \
      --path ~/.config/seraph/mcp-serve-token.json \
@@ -9698,7 +9699,9 @@ Raw vault secrets, shell execution, and auto-send endpoints remain denied.
 4. **Render a secret-free client configuration** for `claude-code` (JSON),
    `antigravity` (JSON), or `codex` (TOML). The helper verifies that every
    referenced token file is a regular non-symlink file owned by the current user
-   with mode `0600` and embeds zero plaintext secrets:
+   with mode `0600`, adds `--allow-tailscale-url` automatically when
+   `--backend-url` targets an `https://<node>.<tailnet>.ts.net` endpoint, and
+   embeds zero plaintext secrets:
    ```bash
    ./manage.sh -e dev mcp-serve config \
      --client claude-code \
@@ -9718,11 +9721,14 @@ Raw vault secrets, shell execution, and auto-send endpoints remain denied.
   `${SERAPH_MCP_SERVE_TOKEN}` / `bearer_token_env_var = "SERAPH_MCP_SERVE_TOKEN"`
   instead of embedding a secret.
 
-**Session-replacement invalidation caveat:** each minted `seraph-mcp-serve`
-token is bound to its minting `operator_session_id` and `owner_principal_id`.
-Calling `POST /api/auth/refresh` replaces that operator session
-(`replaced_by_id` is set on the prior `OperatorSession`). Any subsequent bearer
-request carrying a token bound to a revoked, expired, or replaced session is
-rejected with HTTP 401 `mcp_serve_owner_unavailable`. After refreshing,
-rotating, or logging out of the operator session, mint a fresh token via
-`POST /api/mcp/serve-tokens` and rewrite the `0600` token file.
+**Session lifecycle and invalidation:** each minted `seraph-mcp-serve` token
+is bound to its minting `operator_session_id` and `owner_principal_id`.
+`POST /api/auth/refresh` updates that `OperatorSession` row in place
+(`id == replace_session_id`, `replaced_by_id=None`) and inserts a separate
+revoked tombstone row for the retired bearer hash, so in-place refresh keeps
+bound MCP tokens active. Tokens are invalidated (returning HTTP 401
+`mcp_serve_owner_unavailable`) on logout, idle/absolute session expiry, operator
+identity revocation, explicit `DELETE /api/mcp/serve-tokens/{token_id}`, or any
+replacement flow that sets `replaced_by_id` on the active `OperatorSession` row.
+In those cases, mint a fresh token via `POST /api/mcp/serve-tokens` and rewrite
+the `0600` token file.

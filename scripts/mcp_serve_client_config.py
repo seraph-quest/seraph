@@ -20,16 +20,19 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import re
 import secrets
+import shlex
 import stat
 import sys
-from typing import Sequence
+from typing import Any, Sequence
 from urllib.parse import urlsplit
 
 MAX_TOKEN_FILE_BYTES = 8 * 1024
 MIN_BEARER_TOKEN_BYTES = 16
 DEFAULT_HTTP_BIND = "127.0.0.1:7224"
 _REFUSED_TOKEN_FLAGS = ("--token", "--backend-token")
+_HOST_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 
 
 class McpClientTarget(str, Enum):
@@ -66,6 +69,25 @@ class McpScope(str, Enum):
 
 def _repo_root_default() -> Path:
     return Path(__file__).resolve().parents[1]
+
+
+def _has_control_chars(value: str) -> bool:
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+
+
+def _reject_control_chars(value: str, *, label: str) -> str:
+    if _has_control_chars(value):
+        raise ValueError(f"{label} must not contain control characters.")
+    return value
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"Duplicate JSON key '{key}' is not allowed.")
+        obj[key] = value
+    return obj
 
 
 def _reject_argv_tokens(argv: Sequence[str]) -> None:
@@ -108,7 +130,7 @@ def validate_token_value(raw: str) -> str:
     token = raw.strip()
     if not token:
         raise ValueError("Token from stdin is empty.")
-    if any(ch in token for ch in ("\n", "\r", "\x00")):
+    if _has_control_chars(token):
         raise ValueError("Token must be a single line with no control characters.")
     if len(token.encode("utf-8")) < MIN_BEARER_TOKEN_BYTES:
         raise ValueError(
@@ -161,6 +183,7 @@ def write_token_file(path: Path, scopes: Sequence[McpScope], token: str) -> Path
         )
 
     target = Path(os.path.abspath(str(path)))
+    _reject_control_chars(str(target), label="Token file path")
     _check_not_existing_symlink_or_non_regular(target)
 
     parent = target.parent
@@ -230,6 +253,7 @@ def validate_token_file(path: Path) -> tuple[Path, str]:
     Never returns or prints plaintext token material.
     """
     abs_path = Path(os.path.abspath(str(path)))
+    _reject_control_chars(str(abs_path), label="Token file path")
     try:
         st = os.lstat(abs_path)
     except FileNotFoundError as exc:
@@ -267,6 +291,10 @@ def validate_token_file(path: Path) -> tuple[Path, str]:
                 raise ValueError(
                     f"Token file {abs_path} must have mode 0600 (found {opened_mode:04o})."
                 )
+            if opened_stat.st_uid != os.getuid():
+                raise ValueError(
+                    f"Token file {abs_path} must be owned by the current user."
+                )
         chunks: list[bytes] = []
         total = 0
         while total <= MAX_TOKEN_FILE_BYTES:
@@ -289,9 +317,9 @@ def validate_token_file(path: Path) -> tuple[Path, str]:
 
     if raw_text.startswith("{"):
         try:
-            parsed = json.loads(raw_text)
+            parsed = json.loads(raw_text, object_pairs_hook=_reject_duplicate_json_keys)
         except ValueError as exc:
-            raise ValueError(f"Token file contains invalid JSON: {abs_path}") from exc
+            raise ValueError(f"Token file contains invalid JSON ({exc}): {abs_path}") from exc
         if not isinstance(parsed, dict):
             raise ValueError(f"Token file JSON must be an object: {abs_path}")
         unknown_keys = set(parsed.keys()) - {"token", "scopes"}
@@ -305,8 +333,14 @@ def validate_token_file(path: Path) -> tuple[Path, str]:
         token = validate_token_value(raw_token)
         raw_scopes = parsed.get("scopes")
         if raw_scopes is not None:
-            if not isinstance(raw_scopes, list) or not all(isinstance(s, str) for s in raw_scopes):
-                raise ValueError(f"Token file 'scopes' must be a list of strings: {abs_path}")
+            if (
+                not isinstance(raw_scopes, list)
+                or not raw_scopes
+                or not all(isinstance(s, str) for s in raw_scopes)
+            ):
+                raise ValueError(
+                    f"Token file 'scopes' must be a non-empty list of strings: {abs_path}"
+                )
             for item in raw_scopes:
                 try:
                     McpScope(item.strip())
@@ -322,7 +356,8 @@ def validate_token_file(path: Path) -> tuple[Path, str]:
 
 
 def parse_http_bind(raw: str) -> tuple[str, int]:
-    """Parse and enforce a loopback ``host:port`` (or ``[::1]:port``) bind address."""
+    """Parse and enforce a loopback ``host:port`` (strictly ``127.0.0.1`` or ``::1``)."""
+    _reject_control_chars(raw, label="HTTP bind address")
     value = raw.strip()
     if not value:
         raise ValueError("HTTP bind address must not be empty.")
@@ -345,50 +380,79 @@ def parse_http_bind(raw: str) -> tuple[str, int]:
         raise ValueError(
             f"Refusing non-loopback HTTP bind host '{host_str}'. Use 127.0.0.1 or ::1."
         ) from exc
-    if not ip.is_loopback:
+    canonical_host = str(ip)
+    if canonical_host not in {"127.0.0.1", "::1"}:
         raise ValueError(
-            f"Refusing non-loopback HTTP bind host '{host_str}'. Use 127.0.0.1 or ::1."
+            f"Refusing HTTP bind host '{host_str}'. Only 127.0.0.1 or ::1 is permitted."
         )
 
-    if not port_str.isdigit():
+    if not (port_str.isascii() and port_str.isdigit()):
         raise ValueError(f"Invalid HTTP port '{port_str}'. Expected 1..65535.")
     port = int(port_str)
     if port < 1 or port > 65535:
         raise ValueError(f"Invalid HTTP port '{port}'. Expected 1..65535.")
-    return str(ip), port
+    return canonical_host, port
 
 
-def _is_valid_tailscale_domain(domain: str) -> bool:
-    labels = [label for label in domain.lower().strip(".").split(".") if label]
-    return len(labels) >= 4 and labels[-2:] == ["ts", "net"]
+def is_tailscale_hostname(host: str | None) -> bool:
+    """Mirror ``backend/src/auth/tailscale_transport.py::is_tailscale_hostname``."""
+    normalized = str(host or "").strip().lower()
+    if normalized.endswith("."):
+        normalized = normalized[:-1]
+    if not normalized or len(normalized) > 253:
+        return False
+    labels = normalized.split(".")
+    if len(labels) < 4 or labels[-2:] != ["ts", "net"]:
+        return False
+    return all(_HOST_LABEL.fullmatch(label) for label in labels[:-2])
 
 
-def validate_backend_url(raw: str) -> str:
-    """Validate backend base URL against loopback or HTTPS Tailscale rules."""
+def validate_backend_url(raw: str) -> tuple[str, bool]:
+    """Validate backend URL against strict loopback or HTTPS Tailscale rules.
+
+    Returns ``(normalized_url, is_tailscale)``.
+    """
+    _reject_control_chars(raw, label="Backend URL")
     cleaned = raw.strip().rstrip("/")
+    if not cleaned:
+        raise ValueError("Backend URL must not be empty.")
+    if "?" in cleaned or "#" in cleaned:
+        raise ValueError("Backend URL must not include query parameters or fragments.")
+
     parsed = urlsplit(cleaned)
     if parsed.scheme not in {"http", "https"} or not parsed.hostname:
         raise ValueError(f"Invalid backend URL '{raw}'. Expected http(s)://HOST[:PORT].")
     if parsed.username is not None or parsed.password is not None:
         raise ValueError("Refusing backend URL containing embedded credentials.")
-    if parsed.query or parsed.fragment:
-        raise ValueError("Backend URL must not include query parameters or fragments.")
+    try:
+        parsed_port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"Invalid port in backend URL '{raw}'.") from exc
+    if parsed_port is not None and not (1 <= parsed_port <= 65535):
+        raise ValueError(f"Invalid port '{parsed_port}' in backend URL '{raw}'.")
 
     host = parsed.hostname.lower()
-    is_loopback = host == "localhost"
-    if not is_loopback:
+    canonical_host = host
+    if host == "localhost" or host == "localhost.":
+        canonical_host = "localhost"
+        is_loopback = True
+    else:
         try:
-            is_loopback = ipaddress.ip_address(host).is_loopback
+            ip = ipaddress.ip_address(host)
         except ValueError:
             is_loopback = False
+        else:
+            canonical_host = str(ip)
+            is_loopback = canonical_host in {"127.0.0.1", "::1"}
 
-    if not is_loopback:
-        if parsed.scheme != "https" or not _is_valid_tailscale_domain(host):
-            raise ValueError(
-                "Backend URL must target loopback (127.0.0.1, localhost, ::1) "
-                "or https://<node>.<tailnet>.ts.net."
-            )
-    return cleaned
+    if is_loopback:
+        return cleaned, False
+    if parsed.scheme != "https" or not is_tailscale_hostname(canonical_host):
+        raise ValueError(
+            "Backend URL must target loopback (127.0.0.1, localhost, ::1) "
+            "or https://<node>.<tailnet>.ts.net."
+        )
+    return cleaned, True
 
 
 def _format_http_url(host: str, port: int) -> str:
@@ -397,7 +461,11 @@ def _format_http_url(host: str, port: int) -> str:
 
 
 def _toml_quote(value: str) -> str:
-    """Encode a string as a valid TOML 1.0 basic double-quoted string."""
+    """Encode a valid UTF-8 string as a TOML 1.0 basic double-quoted string."""
+    try:
+        value.encode("utf-8", errors="strict")
+    except UnicodeEncodeError as exc:
+        raise ValueError("TOML string value must be valid UTF-8.") from exc
     escaped: list[str] = ['"']
     for ch in value:
         code = ord(ch)
@@ -442,15 +510,21 @@ def render_client_config(
         abs_backend_token_file, backend_digest = validate_token_file(backend_token_file)
 
     resolved_backend_url: str | None = None
-    if backend_url is not None and backend_url.strip():
-        resolved_backend_url = validate_backend_url(backend_url)
+    is_tailscale = False
+    if backend_url is not None:
+        resolved_backend_url, is_tailscale = validate_backend_url(backend_url)
 
     resolved_root = Path(os.path.abspath(str(repo_root or _repo_root_default())))
+    _reject_control_chars(str(resolved_root), label="Repository root path")
     manage_sh = str(resolved_root / "manage.sh")
 
     if transport == McpTransport.HTTP:
         host, port = parse_http_bind(http_bind)
-        if abs_backend_token_file is not None and backend_digest == inbound_digest:
+        if abs_backend_token_file is None:
+            raise ValueError(
+                "HTTP mode requires --backend-token-file (distinct from --token-file)."
+            )
+        if backend_digest == inbound_digest:
             raise ValueError(
                 "HTTP mode requires distinct inbound --token-file and --backend-token-file values."
             )
@@ -493,13 +567,17 @@ def render_client_config(
                 str(port),
                 "--token-file",
                 str(abs_token_file),
+                "--backend-token-file",
+                str(abs_backend_token_file),
             ]
-            if abs_backend_token_file is not None:
-                server_cmd.extend(["--backend-token-file", str(abs_backend_token_file)])
             if resolved_backend_url is not None:
                 server_cmd.extend(["--backend-url", resolved_backend_url])
+            if is_tailscale:
+                server_cmd.append("--allow-tailscale-url")
+            quoted_cmd = " ".join(shlex.quote(part) for part in server_cmd)
             lines = [
-                f"# Start server first: {' '.join(server_cmd)}",
+                f"# Start server first: {quoted_cmd}",
+                "# Export SERAPH_MCP_SERVE_TOKEN in your environment before launching Codex.",
                 "[mcp_servers.seraph]",
                 f"url = {_toml_quote(endpoint_url)}",
                 f"bearer_token_env_var = {_toml_quote('SERAPH_MCP_SERVE_TOKEN')}",
@@ -519,6 +597,8 @@ def render_client_config(
         args.extend(["--backend-token-file", str(abs_backend_token_file)])
     if resolved_backend_url is not None:
         args.extend(["--backend-url", resolved_backend_url])
+    if is_tailscale:
+        args.append("--allow-tailscale-url")
 
     if client == McpClientTarget.CLAUDE_CODE:
         payload = {
@@ -622,7 +702,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--backend-token-file",
         default=None,
         type=Path,
-        help="Optional mode-0600 backend token file (distinct from --token-file in HTTP mode).",
+        help="Mode-0600 backend token file (required and distinct from --token-file in HTTP mode).",
     )
     render_cmd.add_argument(
         "--repo-root",

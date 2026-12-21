@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 import importlib.util
 import json
 import os
@@ -17,6 +19,7 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[2]
 HELPER_PATH = REPO_ROOT / "scripts" / "mcp_serve_client_config.py"
 MANAGE_SH = REPO_ROOT / "manage.sh"
+GUIDE_DOC = REPO_ROOT / "docs" / "implementation" / "12-current-app-guide.md"
 SAMPLE_TOKEN = "seraph_mcp_test_token_0123456789abcdef"
 SAMPLE_BACKEND_TOKEN = "seraph_mcp_backend_token_fedcba9876543210"
 EXPECTED_TOOLS = {
@@ -27,13 +30,22 @@ EXPECTED_TOOLS = {
 }
 
 
-def _load_helper() -> ModuleType:
-    spec = importlib.util.spec_from_file_location("mcp_serve_client_config", HELPER_PATH)
+@contextmanager
+def _load_helper() -> Iterator[ModuleType]:
+    module_name = "mcp_serve_client_config"
+    previous = sys.modules.get(module_name)
+    spec = importlib.util.spec_from_file_location(module_name, HELPER_PATH)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
+    sys.modules[module_name] = module
+    try:
+        spec.loader.exec_module(module)
+        yield module
+    finally:
+        if previous is None:
+            sys.modules.pop(module_name, None)
+        else:
+            sys.modules[module_name] = previous
 
 
 def _find_mcp_serve_binary() -> Path | None:
@@ -126,8 +138,14 @@ def test_write_token_file_refuses_invalid_inputs_and_symlinks(tmp_path: Path) ->
     assert SAMPLE_TOKEN not in bad_scope_res.stderr
     assert not bad_scope_path.exists()
 
-    # Empty and short token refusal
-    for bad_token in ("   \n", "short"):
+    # Empty, short, and control-char token refusal
+    for bad_token in (
+        "   \n",
+        "short",
+        "seraph_mcp_ctrl_char\x1b_0123456789",
+        "seraph_mcp_two_lines\nsecond_line_1234",
+        "seraph_mcp_tab\tinside_0123456789",
+    ):
         res = subprocess.run(
             [
                 sys.executable,
@@ -144,7 +162,7 @@ def test_write_token_file_refuses_invalid_inputs_and_symlinks(tmp_path: Path) ->
             check=False,
             cwd=str(REPO_ROOT),
         )
-        assert res.returncode != 0
+        assert res.returncode != 0, repr(bad_token)
         if bad_token.strip():
             assert bad_token.strip() not in res.stderr
 
@@ -176,174 +194,301 @@ def test_write_token_file_refuses_invalid_inputs_and_symlinks(tmp_path: Path) ->
 def test_render_config_all_clients_valid_and_secret_free(
     tmp_path: Path, transport: str
 ) -> None:
-    helper = _load_helper()
-    inbound_file = helper.write_token_file(
-        tmp_path / "inbound.json",
-        [helper.McpScope.MEMORY_READ, helper.McpScope.FACTS_READ],
-        SAMPLE_TOKEN,
-    )
-    backend_file = helper.write_token_file(
-        tmp_path / "backend.json",
-        [helper.McpScope.MEMORY_READ, helper.McpScope.FACTS_READ],
-        SAMPLE_BACKEND_TOKEN,
-    )
-
-    for target in helper.McpClientTarget:
-        cmd = [
-            sys.executable,
-            str(HELPER_PATH),
-            "render-config",
-            "--client",
-            target.value,
-            "--env",
-            helper.McpEnv.DEV.value,
-            "--transport",
-            transport,
-            "--token-file",
-            str(inbound_file),
-            "--repo-root",
-            str(REPO_ROOT),
-        ]
-        if transport == "http":
-            cmd.extend(
-                [
-                    "--http-bind",
-                    "127.0.0.1:7224",
-                    "--backend-token-file",
-                    str(backend_file),
-                    "--backend-url",
-                    "http://127.0.0.1:8004",
-                ]
-            )
-        res = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            check=False,
-            cwd=str(REPO_ROOT),
+    with _load_helper() as helper:
+        inbound_file = helper.write_token_file(
+            tmp_path / "inbound.json",
+            [helper.McpScope.MEMORY_READ, helper.McpScope.FACTS_READ],
+            SAMPLE_TOKEN,
         )
-        assert res.returncode == 0, (target, transport, res.stderr)
-        assert SAMPLE_TOKEN not in res.stdout
-        assert SAMPLE_BACKEND_TOKEN not in res.stdout
-        assert SAMPLE_TOKEN not in res.stderr
-        assert SAMPLE_BACKEND_TOKEN not in res.stderr
+        backend_file = helper.write_token_file(
+            tmp_path / "backend.json",
+            [helper.McpScope.MEMORY_READ, helper.McpScope.FACTS_READ],
+            SAMPLE_BACKEND_TOKEN,
+        )
 
-        if target == helper.McpClientTarget.CODEX:
-            parsed_toml = tomllib.loads(res.stdout)
-            server = parsed_toml["mcp_servers"]["seraph"]
-            if transport == "stdio":
-                assert server["command"] == str(REPO_ROOT / "manage.sh")
-                assert server["args"][:4] == ["-e", "dev", "mcp-serve", "stdio"]
-                assert "--token-file" in server["args"]
-                assert str(inbound_file) in server["args"]
-            else:
-                assert server["url"] == "http://127.0.0.1:7224/mcp"
-                assert server["bearer_token_env_var"] == "SERAPH_MCP_SERVE_TOKEN"
-        else:
-            parsed_json = json.loads(res.stdout)
-            server = parsed_json["mcpServers"]["seraph"]
-            if transport == "stdio":
-                assert server["command"] == str(REPO_ROOT / "manage.sh")
-                assert server["args"][:4] == ["-e", "dev", "mcp-serve", "stdio"]
-                assert "--token-file" in server["args"]
-                assert str(inbound_file) in server["args"]
-                if target == helper.McpClientTarget.CLAUDE_CODE:
-                    assert server["type"] == "stdio"
-            else:
-                url_key = (
-                    "url"
-                    if target == helper.McpClientTarget.CLAUDE_CODE
-                    else "serverUrl"
+        for target in helper.McpClientTarget:
+            cmd = [
+                sys.executable,
+                str(HELPER_PATH),
+                "render-config",
+                "--client",
+                target.value,
+                "--env",
+                helper.McpEnv.DEV.value,
+                "--transport",
+                transport,
+                "--token-file",
+                str(inbound_file),
+                "--repo-root",
+                str(REPO_ROOT),
+            ]
+            if transport == "http":
+                cmd.extend(
+                    [
+                        "--http-bind",
+                        "127.0.0.1:7224",
+                        "--backend-token-file",
+                        str(backend_file),
+                        "--backend-url",
+                        "http://127.0.0.1:8004",
+                    ]
                 )
-                assert server[url_key] == "http://127.0.0.1:7224/mcp"
-                assert server["headers"]["Authorization"] == "Bearer ${SERAPH_MCP_SERVE_TOKEN}"
+            res = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                check=False,
+                cwd=str(REPO_ROOT),
+            )
+            assert res.returncode == 0, (target, transport, res.stderr)
+            assert SAMPLE_TOKEN not in res.stdout
+            assert SAMPLE_BACKEND_TOKEN not in res.stdout
+            assert SAMPLE_TOKEN not in res.stderr
+            assert SAMPLE_BACKEND_TOKEN not in res.stderr
+
+            if target == helper.McpClientTarget.CODEX:
+                parsed_toml = tomllib.loads(res.stdout)
+                server = parsed_toml["mcp_servers"]["seraph"]
+                if transport == "stdio":
+                    assert server["command"] == str(REPO_ROOT / "manage.sh")
+                    assert server["args"][:4] == ["-e", "dev", "mcp-serve", "stdio"]
+                    assert "--token-file" in server["args"]
+                    assert str(inbound_file) in server["args"]
+                else:
+                    assert "SERAPH_MCP_SERVE_TOKEN" in res.stdout
+                    assert "--backend-token-file" in res.stdout
+                    assert server["url"] == "http://127.0.0.1:7224/mcp"
+                    assert server["bearer_token_env_var"] == "SERAPH_MCP_SERVE_TOKEN"
+            else:
+                parsed_json = json.loads(res.stdout)
+                server = parsed_json["mcpServers"]["seraph"]
+                if transport == "stdio":
+                    assert server["command"] == str(REPO_ROOT / "manage.sh")
+                    assert server["args"][:4] == ["-e", "dev", "mcp-serve", "stdio"]
+                    assert "--token-file" in server["args"]
+                    assert str(inbound_file) in server["args"]
+                    if target == helper.McpClientTarget.CLAUDE_CODE:
+                        assert server["type"] == "stdio"
+                else:
+                    url_key = (
+                        "url"
+                        if target == helper.McpClientTarget.CLAUDE_CODE
+                        else "serverUrl"
+                    )
+                    assert server[url_key] == "http://127.0.0.1:7224/mcp"
+                    assert server["headers"]["Authorization"] == "Bearer ${SERAPH_MCP_SERVE_TOKEN}"
 
 
-def test_render_config_refuses_loose_mode_symlink_and_duplicate_http_token(
+def test_render_config_tailscale_flag_and_shlex_quote(tmp_path: Path) -> None:
+    with _load_helper() as helper:
+        special_dir = tmp_path / "dir with space;id"
+        special_dir.mkdir()
+        inbound = helper.write_token_file(
+            special_dir / "in token.json",
+            [helper.McpScope.MEMORY_READ],
+            SAMPLE_TOKEN,
+        )
+        backend = helper.write_token_file(
+            special_dir / "back token.json",
+            [helper.McpScope.MEMORY_READ],
+            SAMPLE_BACKEND_TOKEN,
+        )
+
+        # Tailscale backend URL adds --allow-tailscale-url in stdio mode
+        stdio_out = helper.render_client_config(
+            client=helper.McpClientTarget.CLAUDE_CODE,
+            env=helper.McpEnv.PROD,
+            transport=helper.McpTransport.STDIO,
+            token_file=inbound,
+            backend_url="https://seraph-core.tailnet-abc.ts.net",
+            repo_root=special_dir,
+        )
+        stdio_args = json.loads(stdio_out)["mcpServers"]["seraph"]["args"]
+        assert "--allow-tailscale-url" in stdio_args
+        assert "https://seraph-core.tailnet-abc.ts.net" in stdio_args
+
+        # Tailscale + shlex.quote in Codex HTTP launch comment
+        codex_http = helper.render_client_config(
+            client=helper.McpClientTarget.CODEX,
+            env=helper.McpEnv.PROD,
+            transport=helper.McpTransport.HTTP,
+            token_file=inbound,
+            backend_token_file=backend,
+            backend_url="https://seraph-core.tailnet-abc.ts.net/",
+            repo_root=special_dir,
+        )
+        parsed = tomllib.loads(codex_http)
+        assert parsed["mcp_servers"]["seraph"]["url"] == "http://127.0.0.1:7224/mcp"
+        first_line = codex_http.splitlines()[0]
+        assert first_line.startswith("# Start server first: ")
+        assert "'--allow-tailscale-url'" in first_line or "--allow-tailscale-url" in first_line
+        assert "'"+str(special_dir / "manage.sh")+"'" in first_line
+        assert "'" + str(inbound) + "'" in first_line
+        assert SAMPLE_TOKEN not in codex_http
+        assert SAMPLE_BACKEND_TOKEN not in codex_http
+
+
+def test_validation_rejects_injection_invalid_urls_binds_and_token_edge_cases(
     tmp_path: Path,
 ) -> None:
-    helper = _load_helper()
-    token_file = helper.write_token_file(
-        tmp_path / "token.json",
-        [helper.McpScope.MEMORY_READ],
-        SAMPLE_TOKEN,
-    )
-    symlink = tmp_path / "token-link.json"
-    symlink.symlink_to(token_file)
+    with _load_helper() as helper:
+        token_file = helper.write_token_file(
+            tmp_path / "tok.json",
+            [helper.McpScope.MEMORY_READ],
+            SAMPLE_TOKEN,
+        )
+        backend_file = helper.write_token_file(
+            tmp_path / "backend.json",
+            [helper.McpScope.MEMORY_READ],
+            SAMPLE_BACKEND_TOKEN,
+        )
 
-    symlink_res = subprocess.run(
-        [
-            sys.executable,
-            str(HELPER_PATH),
-            "render-config",
-            "--client",
-            "claude-code",
-            "--env",
-            "dev",
-            "--transport",
-            "stdio",
-            "--token-file",
-            str(symlink),
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-        cwd=str(REPO_ROOT),
-    )
-    assert symlink_res.returncode != 0
-    assert "symlink" in symlink_res.stderr.lower()
+        # Control chars / newline injection in backend_url
+        for bad_url in (
+            "https://node.tailnet.ts.net\n[evil]",
+            "http://127.0.0.1:8004\r\nfoo=bar",
+            "   ",
+            "http://127.0.0.1:8004?",
+            "http://127.0.0.1:8004#",
+            "http://user:pass@127.0.0.1:8004",
+            "http://127.0.0.1:99999",
+            "http://127.0.0.1:abc",
+            "http://127.0.0.2:8004",
+            "http://node.tailnet.ts.net",
+            "https://-bad.tailnet.ts.net",
+            "https://bad-.tailnet.ts.net",
+            "https://node..tailnet.ts.net",
+            "https://only.ts.net",
+            "http://localhost..:8004",
+        ):
+            with pytest.raises(ValueError, match="."):
+                helper.validate_backend_url(bad_url)
 
-    if os.name == "posix":
-        os.chmod(token_file, 0o644)
-        loose_res = subprocess.run(
+        # Strict HTTP bind checks (reject 127.0.0.2, non-ASCII digits, control chars)
+        for bad_bind in ("127.0.0.2:7224", "0.0.0.0:7224", "127.0.0.1:١٢٣", "127.0.0.1:7224\n"):
+            with pytest.raises(ValueError, match="."):
+                helper.parse_http_bind(bad_bind)
+
+        # Unpaired surrogate rejected in TOML quoting
+        with pytest.raises(ValueError, match="UTF-8"):
+            helper._toml_quote("bad-\ud800-value")
+
+        # Missing --backend-token-file rejected in HTTP mode
+        with pytest.raises(ValueError, match="backend-token-file"):
+            helper.render_client_config(
+                client=helper.McpClientTarget.CODEX,
+                env=helper.McpEnv.DEV,
+                transport=helper.McpTransport.HTTP,
+                token_file=token_file,
+                backend_token_file=None,
+            )
+
+        # Distinct files with identical token bytes rejected in HTTP mode
+        dup_copy = helper.write_token_file(
+            tmp_path / "tok-copy.json",
+            [helper.McpScope.MEMORY_READ],
+            SAMPLE_TOKEN,
+        )
+        with pytest.raises(ValueError, match="distinct"):
+            helper.render_client_config(
+                client=helper.McpClientTarget.CLAUDE_CODE,
+                env=helper.McpEnv.DEV,
+                transport=helper.McpTransport.HTTP,
+                token_file=token_file,
+                backend_token_file=dup_copy,
+            )
+
+        # Duplicate JSON keys rejected
+        dup_keys = tmp_path / "dup-keys.json"
+        dup_keys.write_text(
+            '{"token":"' + SAMPLE_TOKEN + '","token":"' + SAMPLE_BACKEND_TOKEN + '"}',
+            encoding="utf-8",
+        )
+        os.chmod(dup_keys, 0o600)
+        with pytest.raises(ValueError, match="Duplicate"):
+            helper.validate_token_file(dup_keys)
+
+        # Empty scopes array rejected
+        empty_scopes = tmp_path / "empty-scopes.json"
+        empty_scopes.write_text(
+            json.dumps({"token": SAMPLE_TOKEN, "scopes": []}),
+            encoding="utf-8",
+        )
+        os.chmod(empty_scopes, 0o600)
+        with pytest.raises(ValueError, match="non-empty"):
+            helper.validate_token_file(empty_scopes)
+
+        # Control char in repo_root rejected
+        with pytest.raises(ValueError, match="control"):
+            helper.render_client_config(
+                client=helper.McpClientTarget.CODEX,
+                env=helper.McpEnv.DEV,
+                transport=helper.McpTransport.HTTP,
+                token_file=token_file,
+                backend_token_file=backend_file,
+                repo_root=Path("/tmp/bad\nrepo"),
+            )
+
+
+def test_render_config_refuses_loose_mode_and_symlink(tmp_path: Path) -> None:
+    with _load_helper() as helper:
+        token_file = helper.write_token_file(
+            tmp_path / "token.json",
+            [helper.McpScope.MEMORY_READ],
+            SAMPLE_TOKEN,
+        )
+        symlink = tmp_path / "token-link.json"
+        symlink.symlink_to(token_file)
+
+        symlink_res = subprocess.run(
             [
                 sys.executable,
                 str(HELPER_PATH),
                 "render-config",
                 "--client",
-                "antigravity",
+                "claude-code",
                 "--env",
                 "dev",
                 "--transport",
                 "stdio",
                 "--token-file",
-                str(token_file),
+                str(symlink),
             ],
             capture_output=True,
             text=True,
             check=False,
             cwd=str(REPO_ROOT),
         )
-        assert loose_res.returncode != 0
-        assert "0600" in loose_res.stderr
-        os.chmod(token_file, 0o600)
+        assert symlink_res.returncode != 0
+        assert "symlink" in symlink_res.stderr.lower()
 
-    dup_res = subprocess.run(
-        [
-            sys.executable,
-            str(HELPER_PATH),
-            "render-config",
-            "--client",
-            "codex",
-            "--env",
-            "prod",
-            "--transport",
-            "http",
-            "--token-file",
-            str(token_file),
-            "--backend-token-file",
-            str(token_file),
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-        cwd=str(REPO_ROOT),
-    )
-    assert dup_res.returncode != 0
-    assert "distinct" in dup_res.stderr.lower()
+        if os.name == "posix":
+            os.chmod(token_file, 0o644)
+            loose_res = subprocess.run(
+                [
+                    sys.executable,
+                    str(HELPER_PATH),
+                    "render-config",
+                    "--client",
+                    "antigravity",
+                    "--env",
+                    "dev",
+                    "--transport",
+                    "stdio",
+                    "--token-file",
+                    str(token_file),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                cwd=str(REPO_ROOT),
+            )
+            assert loose_res.returncode != 0
+            assert "0600" in loose_res.stderr
+            os.chmod(token_file, 0o600)
 
 
-def test_manage_sh_mcp_serve_build_help_write_and_config(tmp_path: Path) -> None:
+def test_manage_sh_mcp_serve_scrubs_env_and_runs_isolated_python(tmp_path: Path) -> None:
     help_res = subprocess.run(
         ["bash", str(MANAGE_SH), "-e", "dev", "mcp-serve", "build", "--help"],
         capture_output=True,
@@ -353,6 +498,22 @@ def test_manage_sh_mcp_serve_build_help_write_and_config(tmp_path: Path) -> None
     )
     assert help_res.returncode == 0, help_res.stderr
     assert "mcp-serve build" in help_res.stdout
+
+    # Plant PYTHONPATH / PYTHONSTARTUP markers that would leave a file if not scrubbed/isolated.
+    marker = tmp_path / "injected.txt"
+    startup = tmp_path / "startup.py"
+    startup.write_text(f"open({str(marker)!r}, 'w').write('startup')\n", encoding="utf-8")
+    poison_dir = tmp_path / "poison"
+    poison_dir.mkdir()
+    (poison_dir / "sitecustomize.py").write_text(
+        f"open({str(marker)!r}, 'w').write('sitecustomize')\n", encoding="utf-8"
+    )
+    hostile_env = {
+        **os.environ,
+        "PYTHONPATH": str(poison_dir),
+        "PYTHONSTARTUP": str(startup),
+        "SERAPH_MCP_SERVE_TOKEN": "ambient_secret_should_be_scrubbed",
+    }
 
     token_file = tmp_path / "managed-token.json"
     write_res = subprocess.run(
@@ -372,11 +533,13 @@ def test_manage_sh_mcp_serve_build_help_write_and_config(tmp_path: Path) -> None
         capture_output=True,
         text=True,
         check=False,
+        env=hostile_env,
         cwd=str(REPO_ROOT),
     )
     assert write_res.returncode == 0, write_res.stderr
     assert SAMPLE_TOKEN not in write_res.stdout
     assert SAMPLE_TOKEN not in write_res.stderr
+    assert not marker.exists()
 
     config_res = subprocess.run(
         [
@@ -396,10 +559,12 @@ def test_manage_sh_mcp_serve_build_help_write_and_config(tmp_path: Path) -> None
         capture_output=True,
         text=True,
         check=False,
+        env=hostile_env,
         cwd=str(REPO_ROOT),
     )
     assert config_res.returncode == 0, config_res.stderr
     assert SAMPLE_TOKEN not in config_res.stdout
+    assert not marker.exists()
     parsed = tomllib.loads(config_res.stdout)
     assert parsed["mcp_servers"]["seraph"]["args"][:4] == [
         "-e",
@@ -429,17 +594,27 @@ def test_manage_sh_mcp_serve_build_help_write_and_config(tmp_path: Path) -> None
     assert SAMPLE_TOKEN not in refused_res.stderr
 
 
+def test_docs_refresh_wording_matches_in_place_session_update() -> None:
+    text = GUIDE_DOC.read_text(encoding="utf-8")
+    section = text.split("{#external-mcp-clients-seraph-mcp-serve}", 1)[1]
+    assert "updates that `OperatorSession` row in place" in section
+    assert "in-place refresh keeps" in section
+    assert "mcp_serve_owner_unavailable" in section
+    assert "O_CREAT | O_EXCL | O_NOFOLLOW" in section
+    assert "--allow-tailscale-url" in section
+
+
 def test_stdio_wire_initialize_and_tools_list_when_binary_built(tmp_path: Path) -> None:
     binary = _find_mcp_serve_binary()
     if binary is None:
         pytest.skip("seraph-mcp-serve binary is not built in seraph-rs/target/{release,debug}")
 
-    helper = _load_helper()
-    token_file = helper.write_token_file(
-        tmp_path / "stdio-token.json",
-        list(helper.McpScope),
-        SAMPLE_TOKEN,
-    )
+    with _load_helper() as helper:
+        token_file = helper.write_token_file(
+            tmp_path / "stdio-token.json",
+            list(helper.McpScope),
+            SAMPLE_TOKEN,
+        )
     wire_requests = "\n".join(
         [
             json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),

@@ -18,10 +18,6 @@ export {
   type SeraphPixelAppProps,
 } from "./views/SeraphPixelApp";
 export {
-  CompanionStage,
-  type CompanionStageProps,
-} from "./components/CompanionStage";
-export {
   SystemMapCanvas,
   SystemMapVariant,
   type SystemMapCanvasProps,

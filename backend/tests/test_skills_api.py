@@ -2,7 +2,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from fastapi import HTTPException
+from fastapi import HTTPException, Response
 import pytest
 from starlette.requests import Request
 
@@ -59,6 +59,7 @@ async def test_save_skill_draft_persists_and_reloads(client, tmp_path):
         "description: Research helper\n"
         "requires:\n"
         "  tools: [web_search]\n"
+        "required_permissions: [network]\n"
         "user_invocable: true\n"
         "---\n\n"
         "Use the web tools.\n"
@@ -73,6 +74,7 @@ async def test_save_skill_draft_persists_and_reloads(client, tmp_path):
             return_value=([type("Tool", (), {"name": "web_search"})()], [], "disabled"),
         ),
         patch("src.api.skills.skill_manager.init") as init_manager,
+        patch("src.api.skills.skill_manager.pin_skill_digest") as pin_digest,
         patch(
             "src.api.skills.skill_manager.reload",
             return_value=[{"name": "Web Briefing", "enabled": True}],
@@ -82,11 +84,13 @@ async def test_save_skill_draft_persists_and_reloads(client, tmp_path):
         resp = await client.post("/api/skills/save", json={"content": content})
 
     assert resp.status_code == 200
+    assert resp.headers.get("cache-control") == "no-store"
     payload = resp.json()
     assert payload["status"] == "saved"
     assert payload["valid"] is True
     assert payload["file_path"].endswith("extensions/workspace-capabilities/skills/web-briefing.md")
     init_manager.assert_called_once_with(str(skills_dir), manifest_roots=default_manifest_roots_for_workspace(str(tmp_path)))
+    pin_digest.assert_called_once()
     reload_skills.assert_called_once()
     log_event.assert_awaited_once()
 
@@ -114,6 +118,18 @@ async def test_save_skill_draft_rejects_reserved_evolution_candidate_name():
     with (
         patch("src.api.skills.context_manager.get_context", return_value=SimpleNamespace(approval_mode="safe")),
         patch("src.api.skills._validate_skill_content", return_value=validation),
+        patch(
+            "src.api.skills.validate_skill_draft_for_activation",
+            return_value={
+                "skill_name": "Review Candidate",
+                "description": "",
+                "file_name": "reviewreview-candidate.md",
+                "requires_tools": [],
+                "declared_permissions": [],
+                "elevated_permissions": [],
+                "provenance_trace_id": "",
+            },
+        ),
         patch("src.api.skills._ensure_skill_manager_workspace_extensions_loaded"),
         patch(
             "src.api.skills.save_workspace_contribution",
@@ -124,6 +140,7 @@ async def test_save_skill_draft_rejects_reserved_evolution_candidate_name():
             await save_skill_draft(
                 SkillDraftRequest(content="draft", file_name="ReviewReview-Candidate.MD"),
                 _skill_mutator_request(operator),
+                Response(),
             )
 
     assert raised.value.status_code == 409
@@ -215,6 +232,7 @@ async def test_skill_mutators_deny_invalid_middleware_authority_before_side_effe
                 await save_skill_draft(
                     SkillDraftRequest(content="draft"),
                     _skill_mutator_request(invalid_operator),
+                    Response(),
                 )
             assert save_error.value.status_code == 401
             assert save_error.value.detail == {"code": "authentication_required"}
@@ -271,6 +289,18 @@ async def test_save_skill_draft_binds_operator_for_full_route_and_resets_context
         patch("src.api.skills.context_manager.get_context", return_value=SimpleNamespace(approval_mode="balanced")),
         patch("src.api.skills._validate_skill_content", side_effect=lambda *_args, **_kwargs: (observe("validation") or validation)),
         patch(
+            "src.api.skills.validate_skill_draft_for_activation",
+            return_value={
+                "skill_name": "Bound Skill",
+                "description": "",
+                "file_name": "bound-skill.md",
+                "requires_tools": [],
+                "declared_permissions": [],
+                "elevated_permissions": [],
+                "provenance_trace_id": "",
+            },
+        ),
+        patch(
             "src.api.skills._ensure_skill_manager_workspace_extensions_loaded",
             side_effect=lambda: observe("workspace_extensions"),
         ),
@@ -280,6 +310,7 @@ async def test_save_skill_draft_binds_operator_for_full_route_and_resets_context
                 observe("workspace_write") or "/tmp/workspace-capabilities/skills/bound-skill.md"
             ),
         ),
+        patch("src.api.skills.skill_manager.pin_skill_digest"),
         patch(
             "src.api.skills.skill_manager.reload",
             side_effect=lambda: (observe("reload") or [{"name": "Bound Skill", "enabled": True}]),
@@ -293,6 +324,7 @@ async def test_save_skill_draft_binds_operator_for_full_route_and_resets_context
         payload = await save_skill_draft(
             SkillDraftRequest(content="draft"),
             _skill_mutator_request(operator),
+            Response(),
         )
 
     assert payload["status"] == "saved"
@@ -383,6 +415,7 @@ async def test_save_skill_draft_resets_operator_context_when_validation_raises()
             await save_skill_draft(
                 SkillDraftRequest(content="draft"),
                 _skill_mutator_request(operator),
+                Response(),
             )
 
     assert len(observed) == 1

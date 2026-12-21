@@ -4,9 +4,12 @@ from __future__ import annotations
 
 from datetime import date
 from importlib.metadata import PackageNotFoundError, version as package_version
+import os
 from pathlib import Path, PureWindowsPath
+import stat
 import tomllib
 from typing import Any
+import uuid
 
 import yaml
 
@@ -129,9 +132,59 @@ def _load_or_create_manifest_payload(package_root: Path) -> dict[str, Any]:
     return payload
 
 
+def _atomic_write_text_0600(target_path: Path, content: str) -> None:
+    """Atomically write UTF-8 text using O_DIRECTORY|O_NOFOLLOW, 0o600, fsync, and os.replace."""
+    parent = target_path.parent
+    file_name = target_path.name
+    if parent.is_symlink():
+        raise ValueError("managed workspace package cannot contain symlink entries")
+    parent.mkdir(parents=True, exist_ok=True)
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    odir = getattr(os, "O_DIRECTORY", 0)
+    dir_fd = os.open(parent, os.O_RDONLY | odir | nofollow)
+    try:
+        if not stat.S_ISDIR(os.fstat(dir_fd).st_mode):
+            raise ValueError("managed workspace package cannot contain symlink entries")
+        encoded = content.encode("utf-8")
+        tmp_name = f".{file_name}.{uuid.uuid4().hex}.tmp"
+        descriptor = os.open(
+            tmp_name,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow,
+            0o600,
+            dir_fd=dir_fd,
+        )
+        tmp_created = True
+        try:
+            os.fchmod(descriptor, 0o600)
+            with os.fdopen(descriptor, "wb") as handle:
+                handle.write(encoded)
+                handle.flush()
+                os.fsync(handle.fileno())
+            descriptor = -1
+            try:
+                pre_replace = os.lstat(file_name, dir_fd=dir_fd)
+                if stat.S_ISLNK(pre_replace.st_mode):
+                    raise ValueError("managed workspace package cannot contain symlink entries")
+            except FileNotFoundError:
+                pass
+            os.replace(tmp_name, file_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            tmp_created = False
+        except Exception:
+            if descriptor >= 0:
+                os.close(descriptor)
+            if tmp_created:
+                try:
+                    os.unlink(tmp_name, dir_fd=dir_fd)
+                except OSError:
+                    pass
+            raise
+    finally:
+        os.close(dir_fd)
+
+
 def _write_manifest_payload(package_root: Path, payload: dict[str, Any]) -> None:
     manifest_path = package_root / "manifest.yaml"
-    manifest_path.write_text(yaml.safe_dump(payload, sort_keys=False), encoding="utf-8")
+    _atomic_write_text_0600(manifest_path, yaml.safe_dump(payload, sort_keys=False))
     parse_extension_manifest(manifest_path.read_text(encoding="utf-8"), source=str(manifest_path))
 
 
@@ -239,8 +292,7 @@ def save_workspace_contribution(
     original_target = target_path.read_text(encoding="utf-8") if target_existed else None
 
     try:
-        target_path.parent.mkdir(parents=True, exist_ok=True)
-        target_path.write_text(content, encoding="utf-8")
+        _atomic_write_text_0600(target_path, content)
 
         _write_manifest_payload(package_root, payload)
         payload = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
@@ -253,9 +305,9 @@ def save_workspace_contribution(
         if original_manifest is None:
             manifest_path.unlink(missing_ok=True)
         else:
-            manifest_path.write_text(original_manifest, encoding="utf-8")
+            _atomic_write_text_0600(manifest_path, original_manifest)
         if target_existed:
-            target_path.write_text(original_target or "", encoding="utf-8")
+            _atomic_write_text_0600(target_path, original_target or "")
         else:
             target_path.unlink(missing_ok=True)
         raise

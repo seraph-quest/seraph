@@ -961,6 +961,11 @@ class CordisHost:
 cordis_host = CordisHost(native_services=True)
 
 
+def canonical_cordis_host(_host: CordisHost = cordis_host) -> CordisHost:
+    """Return the canonical module-init CordisHost singleton."""
+    return _host
+
+
 def select_composition_host(*, override: Any = None) -> Any:
     """Select the active runtime composition host (ADR-026 D3 / #1622).
 

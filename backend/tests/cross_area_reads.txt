@@ -24,6 +24,7 @@ tests/test_frontend_stress_lane.py
 tests/test_manage_local_accounting_rebind.py
 tests/test_managed_entry_1210.py
 tests/test_management_only_1210.py
+tests/test_mcp_serve_client_config.py
 tests/test_mcp_serve_vault_lifecycle_b3.py
 tests/test_native_host_1138.py
 tests/test_native_host_lifecycle_1138.py

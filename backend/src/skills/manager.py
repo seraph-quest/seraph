@@ -1,5 +1,7 @@
 """Skill manager — singleton that wraps the loader with runtime state."""
 
+import hashlib
+import hmac
 import json
 import logging
 import os
@@ -17,6 +19,8 @@ logger = logging.getLogger(__name__)
 _CONTROL_CHAR_RE = re.compile(
     r"[\x00-\x1f\x7f-\x9f\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069]"
 )
+_PIN_DIGEST_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_MAX_CONFIG_FILE_BYTES = 256 * 1024
 
 
 class SkillManager:
@@ -27,6 +31,9 @@ class SkillManager:
         self._manifest_roots: list[str] = []
         self._config_path: str = ""
         self._disabled: set[str] = set()
+        self._pinned_digests: dict[str, str] = {}
+        self._quarantined_skills: dict[str, dict[str, str]] = {}
+        self._config_load_error: str | None = None
         self._registry: ExtensionRegistry | None = None
 
     def init(self, skills_dir: str, *, manifest_roots: list[str] | None = None) -> None:
@@ -50,6 +57,19 @@ class SkillManager:
         )
 
     def _reload_from_registry(self) -> None:
+        if self._config_load_error is not None:
+            self._skills = []
+            self._quarantined_skills = {}
+            self._load_errors = [
+                {
+                    "file_path": self._config_path,
+                    "message": self._config_load_error,
+                    "phase": "skills-config-error",
+                }
+            ]
+            logger.warning("Fail-closed reload: %s", self._config_load_error)
+            return
+
         snapshot = self._snapshot()
         contribution_paths: list[str] = []
         contribution_index: dict[str, tuple[str, str | None, int]] = {}
@@ -64,7 +84,13 @@ class SkillManager:
                 int(contribution.metadata.get("manifest_root_index", len(self._manifest_roots))),
             )
 
-        skills, parse_errors = scan_skill_paths(contribution_paths)
+        allowed_roots = tuple(
+            root for root in (self._skills_dir, *self._manifest_roots) if root
+        )
+        skills, parse_errors = scan_skill_paths(
+            contribution_paths,
+            allowed_roots=allowed_roots or None,
+        )
         manifest_priority_by_path: dict[str, int] = {}
         for skill in skills:
             source, extension_id, manifest_root_index = contribution_index.get(
@@ -124,8 +150,39 @@ class SkillManager:
             by_name[skill.name] = skill
             deduped_skills.append(skill)
 
-        self._skills = deduped_skills
+        verified_skills: list[Skill] = []
+        quarantined_skills: dict[str, dict[str, str]] = {}
+        for skill in deduped_skills:
+            pinned = self._pinned_digests.get(skill.name)
+            if pinned is not None:
+                actual = str(skill.content_sha256 or "").lower()
+                expected = pinned.lower()
+                if not actual or not hmac.compare_digest(actual, expected):
+                    diag = {
+                        "file_path": skill.file_path,
+                        "message": (
+                            f"Pinned skill '{skill.name}' failed SHA-256 verification and was quarantined"
+                        ),
+                        "phase": "skill-digest-mismatch",
+                        "skill_name": skill.name,
+                        "expected_digest": expected,
+                        "actual_digest": actual,
+                    }
+                    load_errors.append(diag)
+                    quarantined_skills[skill.name] = diag
+                    logger.warning(
+                        "Quarantined skill %s (%s): pinned digest mismatch (expected=%s actual=%s)",
+                        skill.name,
+                        skill.file_path,
+                        expected,
+                        actual or "<missing>",
+                    )
+                    continue
+            verified_skills.append(skill)
+
+        self._skills = verified_skills
         self._load_errors = load_errors
+        self._quarantined_skills = quarantined_skills
 
     def _snapshot(self) -> ExtensionRegistrySnapshot:
         if self._registry is None:
@@ -148,26 +205,179 @@ class SkillManager:
         return os.path.isdir(os.path.join(package_root, "skills"))
 
     def _load_config(self) -> None:
-        """Load disabled skill names from config file."""
-        if os.path.isfile(self._config_path):
-            try:
-                with open(self._config_path, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                self._disabled = set(data.get("disabled", []))
-            except (OSError, json.JSONDecodeError) as e:
-                logger.warning("Failed to load skills config: %s", e)
-                self._disabled = set()
-        else:
+        """Load disabled skill names and pinned digests from config file (fail-closed on error)."""
+        if not self._config_path:
             self._disabled = set()
+            self._pinned_digests = {}
+            self._config_load_error = None
+            return
+        nofollow = getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(self._config_path, os.O_RDONLY | nofollow)
+        except FileNotFoundError:
+            self._disabled = set()
+            self._pinned_digests = {}
+            self._config_load_error = None
+            return
+        except OSError as e:
+            self._config_load_error = f"Failed to load skills config: {e}"
+            logger.warning("%s", self._config_load_error)
+            return
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                self._config_load_error = f"Skills config is not a regular file: {self._config_path}"
+                logger.warning("%s", self._config_load_error)
+                return
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                chunk = os.read(fd, 8192)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > _MAX_CONFIG_FILE_BYTES:
+                    self._config_load_error = f"Skills config exceeds max size: {self._config_path}"
+                    logger.warning("%s", self._config_load_error)
+                    return
+                chunks.append(chunk)
+            data = json.loads(b"".join(chunks).decode("utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as e:
+            self._config_load_error = f"Failed to load skills config: {e}"
+            logger.warning("%s", self._config_load_error)
+            return
+        finally:
+            os.close(fd)
+
+        if not isinstance(data, dict):
+            self._config_load_error = "Skills config root must be a JSON object"
+            logger.warning("%s", self._config_load_error)
+            return
+        raw_disabled = data.get("disabled", [])
+        if not isinstance(raw_disabled, list) or not all(isinstance(item, str) for item in raw_disabled):
+            self._config_load_error = "Skills config 'disabled' must be a list of strings"
+            logger.warning("%s", self._config_load_error)
+            return
+        raw_pins = data.get("pinned_digests", {})
+        if not isinstance(raw_pins, dict):
+            self._config_load_error = "Skills config 'pinned_digests' must be a mapping"
+            logger.warning("%s", self._config_load_error)
+            return
+        parsed_pins: dict[str, str] = {}
+        for skill_name, digest in raw_pins.items():
+            if (
+                not isinstance(skill_name, str)
+                or not skill_name.strip()
+                or not isinstance(digest, str)
+                or not _PIN_DIGEST_RE.fullmatch(digest.strip())
+            ):
+                self._config_load_error = (
+                    f"Skills config has malformed pinned_digests entry for {skill_name!r}"
+                )
+                logger.warning("%s", self._config_load_error)
+                return
+            parsed_pins[skill_name] = digest.strip().lower()
+        self._disabled = set(raw_disabled)
+        self._pinned_digests = parsed_pins
+        self._config_load_error = None
+
+    def _save_config_strict(self) -> None:
+        """Atomically persist disabled skills and pinned digests (0o600, O_NOFOLLOW, fsync)."""
+        if self._config_load_error is not None:
+            raise ValueError("skills_config_unreadable")
+        config_path = Path(self._config_path)
+        parent = config_path.parent
+        config_name = config_path.name
+        if parent.is_symlink():
+            raise ValueError("skill_symlink_forbidden")
+        parent.mkdir(parents=True, exist_ok=True)
+        nofollow = getattr(os, "O_NOFOLLOW", 0)
+        odir = getattr(os, "O_DIRECTORY", 0)
+        dir_fd = os.open(parent, os.O_RDONLY | odir | nofollow)
+        try:
+            if not stat.S_ISDIR(os.fstat(dir_fd).st_mode):
+                raise ValueError("skill_symlink_forbidden")
+            payload: dict[str, object] = {"disabled": sorted(self._disabled)}
+            if self._pinned_digests:
+                payload["pinned_digests"] = dict(sorted(self._pinned_digests.items()))
+            encoded = (json.dumps(payload, indent=2) + "\n").encode("utf-8")
+            tmp_name = f".{config_name}.{uuid.uuid4().hex}.tmp"
+            descriptor = os.open(
+                tmp_name,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow,
+                0o600,
+                dir_fd=dir_fd,
+            )
+            tmp_created = True
+            try:
+                os.fchmod(descriptor, 0o600)
+                with os.fdopen(descriptor, "wb") as handle:
+                    handle.write(encoded)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                descriptor = -1
+                try:
+                    pre_replace = os.lstat(config_name, dir_fd=dir_fd)
+                    if stat.S_ISLNK(pre_replace.st_mode):
+                        raise ValueError("skill_symlink_forbidden")
+                except FileNotFoundError:
+                    pass
+                os.replace(tmp_name, config_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                tmp_created = False
+            except Exception:
+                if descriptor >= 0:
+                    os.close(descriptor)
+                if tmp_created:
+                    try:
+                        os.unlink(tmp_name, dir_fd=dir_fd)
+                    except OSError:
+                        pass
+                raise
+        finally:
+            os.close(dir_fd)
 
     def _save_config(self) -> None:
-        """Persist disabled skill names to config file."""
+        """Persist disabled skill names and pinned digests to config file."""
         try:
-            os.makedirs(os.path.dirname(self._config_path), exist_ok=True)
-            with open(self._config_path, "w", encoding="utf-8") as f:
-                json.dump({"disabled": sorted(self._disabled)}, f, indent=2)
-        except OSError as e:
+            self._save_config_strict()
+        except (OSError, ValueError) as e:
             logger.warning("Failed to save skills config: %s", e)
+
+    def get_pinned_digest(self, name: str) -> str | None:
+        """Return the pinned SHA-256 hex digest for a skill, if any."""
+        return self._pinned_digests.get(name)
+
+    def pin_skill_digest(self, name: str, digest: str) -> None:
+        """Persist a SHA-256 content pin for an activated skill (fail-closed)."""
+        clean_name = str(name or "").strip()
+        clean_digest = str(digest or "").strip().lower()
+        if not clean_name:
+            raise ValueError("skill_pin_name_invalid")
+        if not _PIN_DIGEST_RE.fullmatch(clean_digest):
+            raise ValueError("skill_pin_digest_invalid")
+        had_prior = clean_name in self._pinned_digests
+        prior_value = self._pinned_digests.get(clean_name)
+        self._pinned_digests[clean_name] = clean_digest
+        try:
+            self._save_config_strict()
+        except Exception:
+            if had_prior and prior_value is not None:
+                self._pinned_digests[clean_name] = prior_value
+            else:
+                self._pinned_digests.pop(clean_name, None)
+            raise
+
+    def unpin_skill_digest(self, name: str) -> None:
+        """Remove a persisted SHA-256 content pin for a skill."""
+        clean_name = str(name or "").strip()
+        if clean_name not in self._pinned_digests:
+            return
+        prior_value = self._pinned_digests.pop(clean_name)
+        try:
+            self._save_config_strict()
+        except Exception:
+            self._pinned_digests[clean_name] = prior_value
+            raise
 
     def _apply_disabled(self) -> None:
         """Apply disabled state from config to loaded skills."""
@@ -177,6 +387,8 @@ class SkillManager:
 
     def get_active_skills(self, available_tools: list[str]) -> list[Skill]:
         """Return enabled skills whose tool requirements are met."""
+        if self._config_load_error is not None:
+            return []
         tool_set = {canonical_tool_name(name) for name in available_tools}
         snapshot = self._snapshot()
         extensions_by_id = {extension.id: extension for extension in snapshot.extensions}
@@ -184,6 +396,11 @@ class SkillManager:
         for skill in self._skills:
             if not skill.enabled:
                 continue
+            pinned = self._pinned_digests.get(skill.name)
+            if pinned is not None:
+                actual = str(skill.content_sha256 or "").lower()
+                if not actual or not hmac.compare_digest(actual, pinned.lower()):
+                    continue
             permission_profile = evaluate_tool_permissions(
                 extensions_by_id.get(skill.extension_id) if skill.extension_id else None,
                 tool_names=skill.requires_tools,
@@ -234,6 +451,7 @@ class SkillManager:
                     "approval_behavior": permission_profile["approval_behavior"],
                     "requires_approval": bool(permission_profile["requires_approval"]),
                     "accepts_secret_refs": bool(permission_profile["accepts_secret_refs"]),
+                    "pinned_digest": self._pinned_digests.get(skill.name),
                 }
             )
         return items
@@ -265,7 +483,14 @@ class SkillManager:
             self._apply_disabled()
         return self.list_skills()
 
-    def install_skill_atomically(self, *, file_name: str, content: str) -> Path:
+    def install_skill_atomically(
+        self,
+        *,
+        file_name: str,
+        content: str,
+        pin_skill_name: str | None = None,
+        pin_digest: str | None = None,
+    ) -> Path:
         """Atomically write a validated SKILL.md under the canonical skills dir (0o600, O_NOFOLLOW) and reload."""
         raw_name = str(file_name or "").strip()
         windows_path = PureWindowsPath(raw_name)
@@ -286,8 +511,25 @@ class SkillManager:
             raise ValueError("skill_file_name_invalid")
 
         parse_errors: list[dict[str, str]] = []
-        if parse_skill_content(content, path=raw_name, errors=parse_errors) is None:
+        parsed_skill = parse_skill_content(content, path=raw_name, errors=parse_errors)
+        if parsed_skill is None:
             raise ValueError(parse_errors[0]["message"] if parse_errors else "skill_schema_invalid")
+
+        encoded = content.encode("utf-8")
+        clean_pin_name: str | None = None
+        clean_pin_digest: str | None = None
+        if pin_skill_name is not None or pin_digest is not None:
+            clean_pin_name = str(pin_skill_name or "").strip()
+            clean_pin_digest = str(pin_digest or "").strip().lower()
+            if not clean_pin_name:
+                raise ValueError("skill_pin_name_invalid")
+            if parsed_skill.name != clean_pin_name:
+                raise ValueError("skill_pin_name_mismatch")
+            if not _PIN_DIGEST_RE.fullmatch(clean_pin_digest):
+                raise ValueError("skill_pin_digest_invalid")
+            actual_digest = hashlib.sha256(encoded).hexdigest()
+            if not hmac.compare_digest(actual_digest, clean_pin_digest):
+                raise ValueError("skill_pin_digest_mismatch")
 
         if not self._skills_dir:
             from config.settings import settings
@@ -345,7 +587,6 @@ class SkillManager:
                     raise
 
             tmp_name = f".{raw_name}.{uuid.uuid4().hex}.tmp"
-            encoded = content.encode("utf-8")
             descriptor = os.open(
                 tmp_name,
                 os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow,
@@ -394,10 +635,47 @@ class SkillManager:
                     prior_mode=prior_mode,
                 )
                 raise
+            prior_pin_exists = False
+            prior_pin_value: str | None = None
+            if clean_pin_name is not None and clean_pin_digest is not None:
+                prior_pin_exists = clean_pin_name in self._pinned_digests
+                prior_pin_value = self._pinned_digests.get(clean_pin_name)
+                try:
+                    self.pin_skill_digest(clean_pin_name, clean_pin_digest)
+                except Exception:
+                    self._rollback_skill_in_dir_fd(
+                        dir_fd=dir_fd,
+                        raw_name=raw_name,
+                        prior_bytes=prior_bytes,
+                        prior_mode=prior_mode,
+                    )
+                    raise
+            try:
+                self.reload()
+            except Exception as exc:
+                self._rollback_skill_in_dir_fd(
+                    dir_fd=dir_fd,
+                    raw_name=raw_name,
+                    prior_bytes=prior_bytes,
+                    prior_mode=prior_mode,
+                )
+                if clean_pin_name is not None:
+                    try:
+                        if prior_pin_exists and prior_pin_value is not None:
+                            self.pin_skill_digest(clean_pin_name, prior_pin_value)
+                        else:
+                            self.unpin_skill_digest(clean_pin_name)
+                    except (OSError, ValueError) as pin_exc:
+                        logger.error(
+                            "Failed to roll back pinned digest for skill %s after reload error: %s",
+                            clean_pin_name,
+                            pin_exc,
+                        )
+                        exc.add_note(f"pin_rollback_failed:{clean_pin_name}:{pin_exc}")
+                raise
         finally:
             os.close(dir_fd)
 
-        self.reload()
         return target_path
 
     @staticmethod
@@ -445,6 +723,8 @@ class SkillManager:
             "load_errors": list(self._load_errors),
             "loaded_count": len(self._skills),
             "error_count": len(self._load_errors),
+            "quarantined_skills": sorted(self._quarantined_skills),
+            "config_load_error": self._config_load_error,
         }
 
 

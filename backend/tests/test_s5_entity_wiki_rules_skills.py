@@ -857,7 +857,11 @@ async def test_trace_to_skill_draft_review_diff_fail_closed_and_atomic_activatio
         # (a) Control character rejected
         ctrl_resp = await client.post(
             f"/api/skills/drafts/{draft['draft_id']}/activate",
-            json={"expected_revision": 1, "edited_content": draft["draft_content"] + "\x07"},
+            json={
+                "expected_revision": 1,
+                "expected_digest": draft["draft_digest"],
+                "edited_content": draft["draft_content"] + "\x07",
+            },
         )
         assert ctrl_resp.status_code == 422
         assert ctrl_resp.json()["detail"]["code"] == "skill_control_characters_forbidden"
@@ -867,6 +871,7 @@ async def test_trace_to_skill_draft_review_diff_fail_closed_and_atomic_activatio
             f"/api/skills/drafts/{draft['draft_id']}/activate",
             json={
                 "expected_revision": 1,
+                "expected_digest": draft["draft_digest"],
                 "edited_content": draft["draft_content"] + "\nUse key sk-1234567890abcdef1234.\n",
             },
         )
@@ -878,6 +883,7 @@ async def test_trace_to_skill_draft_review_diff_fail_closed_and_atomic_activatio
             f"/api/skills/drafts/{draft['draft_id']}/activate",
             json={
                 "expected_revision": 1,
+                "expected_digest": draft["draft_digest"],
                 "edited_content": draft["draft_content"] + "\nCall execute_code to run shell scripts.\n",
             },
         )
@@ -887,7 +893,7 @@ async def test_trace_to_skill_draft_review_diff_fail_closed_and_atomic_activatio
         # 1-click Activate succeeds, writes atomically with 0o600, and reloads SkillManager!
         activated = await client.post(
             f"/api/skills/drafts/{draft['draft_id']}/activate",
-            json={"expected_revision": 1},
+            json={"expected_revision": 1, "expected_digest": draft["draft_digest"]},
         )
         assert activated.status_code == 200, activated.text
         act_body = activated.json()

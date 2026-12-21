@@ -9653,3 +9653,82 @@ via `src/tauriBridge.ts`):
   **Partial** (verified via TypeScript, Vitest, Rust workspace/clippy, and
   offline preview checks; live `NSPanel` GUI latency and Linux desktop execution
   remain operator-verified).
+
+### Optional external MCP client connection (`seraph-mcp-serve`) {#external-mcp-clients-seraph-mcp-serve}
+
+Optional external coding clients (Claude Code, Codex, and Antigravity) can call
+Seraph's governed memory, facts, work-board, and local-draft layer over MCP via
+`seraph-rs/crates/seraph-mcp-host`'s `seraph-mcp-serve` binary. Those tools act
+strictly as **external callers**; Seraph does not depend on any of them for its
+own runtime.
+
+**Allowlisted tools and scopes:**
+
+| Tool | Required scope(s) | Backend route |
+| --- | --- | --- |
+| `seraph_memory_search` | `memory:read` | `GET /api/memory/records` |
+| `seraph_facts_read` | `facts:read` | `GET /api/memory/entities/{entity_id}/facts` or `GET /api/memory/records?kind=fact` |
+| `seraph_workboard_tasks` | `tasks:read` / `tasks:write` | `GET/POST /api/work-board/tasks`, `GET /api/work-board/tasks/{task_id}` |
+| `seraph_create_local_draft` | `drafts:create` | `POST /api/drafts/local` (`unsent_local_draft`, never auto-sends) |
+
+Raw vault secrets, shell execution, and auto-send endpoints remain denied.
+
+**Setup workflow:**
+
+1. **Mint a scoped bearer token** via the authenticated operator API
+   `POST /api/mcp/serve-tokens` (body `{"scopes": ["memory:read", "facts:read", "tasks:read"], "label": "dev-client"}`).
+   The response returns the plaintext `token` once (`Cache-Control: no-store`);
+   Seraph stores only its SHA-256 digest and metadata under
+   `seraph/mcp-serve/<token_id>` and reloads active rows at startup. List
+   active metadata with `GET /api/mcp/serve-tokens` and revoke with
+   `DELETE /api/mcp/serve-tokens/{token_id}`.
+2. **Prebuild the release binary** so the first `stdio` client launch produces
+   no `cargo` build noise on stderr:
+   ```bash
+   ./manage.sh -e dev mcp-serve build
+   ```
+3. **Write a mode-`0600` token file from piped stdin** (plaintext tokens are
+   never accepted on CLI argv and interactive tty reads are refused;
+   `write-token-file` writes atomically with `O_CREAT | O_EXCL | O_NOFOLLOW`,
+   `0o600`, `fsync`, and `os.replace`):
+   ```bash
+   ./manage.sh -e dev mcp-serve write-token-file \
+     --path ~/.config/seraph/mcp-serve-token.json \
+     --scopes memory:read,facts:read,tasks:read
+   ```
+4. **Render a secret-free client configuration** for `claude-code` (JSON),
+   `antigravity` (JSON), or `codex` (TOML). The helper verifies that every
+   referenced token file is a regular non-symlink file owned by the current user
+   with mode `0600`, adds `--allow-tailscale-url` automatically when
+   `--backend-url` targets an `https://<node>.<tailnet>.ts.net` endpoint, and
+   embeds zero plaintext secrets:
+   ```bash
+   ./manage.sh -e dev mcp-serve config \
+     --client claude-code \
+     --transport stdio \
+     --token-file ~/.config/seraph/mcp-serve-token.json
+   ```
+
+**Transports:**
+
+- **`stdio` (default):** the external client spawns
+  `./manage.sh -e <env> mcp-serve stdio --token-file <path>`. `manage.sh` scrubs
+  ambient environment variables before `exec`ing `seraph-mcp-serve` and refuses
+  `--token`/`--backend-token` on argv and `--*-stdin` in `stdio` mode.
+- **Loopback `http`:** binds strictly to `127.0.0.1` or `::1` (default
+  `127.0.0.1:7224`, endpoint `/mcp`). Requires distinct inbound (`--token-file`)
+  and backend (`--backend-token-file`) tokens. Rendered HTTP configs reference
+  `${SERAPH_MCP_SERVE_TOKEN}` / `bearer_token_env_var = "SERAPH_MCP_SERVE_TOKEN"`
+  instead of embedding a secret.
+
+**Session lifecycle and invalidation:** each minted `seraph-mcp-serve` token
+is bound to its minting `operator_session_id` and `owner_principal_id`.
+`POST /api/auth/refresh` updates that `OperatorSession` row in place
+(`id == replace_session_id`, `replaced_by_id=None`) and inserts a separate
+revoked tombstone row for the retired bearer hash, so in-place refresh keeps
+bound MCP tokens active. Tokens are invalidated (returning HTTP 401
+`mcp_serve_owner_unavailable`) on logout, idle/absolute session expiry, operator
+identity revocation, explicit `DELETE /api/mcp/serve-tokens/{token_id}`, or any
+replacement flow that sets `replaced_by_id` on the active `OperatorSession` row.
+In those cases, mint a fresh token via `POST /api/mcp/serve-tokens` and rewrite
+the `0600` token file.

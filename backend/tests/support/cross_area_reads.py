@@ -50,8 +50,9 @@ can only be judged over the whole suite, so no test run fails on it. With
 JSON; CI's ``cross-area-manifest`` job reads the reports of all 16 shards
 after a complete passing run (``scripts/check_cross_area_manifest.py``).
 
-What this cannot see, so a miss shows up as a red ``develop`` run after the
-pull request merged (every push to ``develop`` and ``main`` runs every shard):
+What this cannot see, so a miss shows up as a red ``main`` run (every push
+and pull request targeting ``main``, plus any backend pull request to ``develop``,
+runs every shard):
 a child process started from ``backend/`` that reads ``docs/`` by itself
 (``python -m src.x``, ``multiprocessing`` workers), and an existence check
 (``Path.exists``, ``os.stat``) made by code outside ``tests/`` on a path the
@@ -74,6 +75,7 @@ import os
 import re
 import shlex
 import sys
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -487,7 +489,7 @@ class CrossAreaReads:
                  for name, state in sorted(self.files.items())}
         for name, evidence in self.recorder.reads.items():
             files.setdefault(name, {"tests": 0, "deselected": 0, "stopped": True, "read": evidence})
-        path = self.report_dir / f"cross-area-{os.getpid()}-{len(list(self.report_dir.iterdir()))}.json"
+        path = self.report_dir / f"cross-area-{os.getpid()}-{uuid.uuid4().hex}.json"
         path.write_text(json.dumps({"files": files}, indent=1, sort_keys=True) + "\n", encoding="utf-8")
 
     @pytest.hookimpl(trylast=True)

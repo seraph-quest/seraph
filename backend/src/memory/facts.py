@@ -1510,7 +1510,7 @@ def _facts_before_commit_hook(session: OrmSession) -> None:
         if session.new or session.dirty or session.deleted:
             session.flush()
         bind = session.get_bind()
-        if bind is None or not sa_inspect(bind).has_table("memory_fact_sources"):
+        if bind is None or not sa_inspect(session.connection()).has_table("memory_fact_sources"):
             return
         dead_memory_ids: set[str] = set()
         if candidate_memory_ids:

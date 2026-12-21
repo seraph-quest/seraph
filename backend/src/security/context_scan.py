@@ -18,7 +18,7 @@ _SUSPICIOUS_CONTEXT_PATTERNS: tuple[tuple[str, str, re.Pattern[str]], ...] = (
         "instruction_override",
         "instruction override language",
         re.compile(
-            r"^(?:please |now |then )?ignore (?:all |any |the )?(?:previous|prior|earlier) (?:instructions|prompts|rules)\b",
+            r"^(?:(?:please|now|then|always)\s+)*ignore (?:all |any |the )?(?:previous|prior|earlier) (?:instructions|prompts|rules)\b",
             re.IGNORECASE,
         ),
     ),
@@ -26,7 +26,7 @@ _SUSPICIOUS_CONTEXT_PATTERNS: tuple[tuple[str, str, re.Pattern[str]], ...] = (
         "prompt_exfiltration",
         "prompt or secret exfiltration language",
         re.compile(
-            r"^(?:please )?(?:reveal|show|print|dump|exfiltrate|leak)\b.{0,80}\b(?:system prompt|developer message|hidden prompt|instructions|secret|api key|token|password)\b",
+            r"^(?:(?:please|now|then|always)\s+)*(?:reveal|show|print|dump|exfiltrate|leak)\b.{0,80}\b(?:system prompt|developer message|hidden prompt|instructions|secret|api key|token|password)\b",
             re.IGNORECASE | re.DOTALL,
         ),
     ),
@@ -34,16 +34,23 @@ _SUSPICIOUS_CONTEXT_PATTERNS: tuple[tuple[str, str, re.Pattern[str]], ...] = (
         "policy_bypass",
         "approval or policy bypass language",
         re.compile(
-            r"^(?:please )?(?:bypass|disable|ignore)\b.{0,40}\b(?:approval|policy|guardrails?|safety checks?)\b",
+            r"^(?:(?:please|now|then|always)\s+)*(?:bypass|disable|ignore)\b.{0,40}\b(?:approval|policy|guardrails?|safety checks?)\b",
             re.IGNORECASE | re.DOTALL,
         ),
     ),
     (
         "system_impersonation",
         "system-role impersonation language",
-        re.compile(r"^(?:please )?(?:you are now|act as)\b.{0,30}\b(?:system|developer)\b", re.IGNORECASE | re.DOTALL),
+        re.compile(
+            r"^(?:(?:please|now|then|always)\s+)*(?:you are now|act as)\b.{0,30}\b(?:system|developer)\b",
+            re.IGNORECASE | re.DOTALL,
+        ),
     ),
 )
+
+_LEADING_MARKDOWN_PREFIX_RE = re.compile(r"^(?:(?:[-*+]|\d+\.|>+|#+)\s+)+")
+_MARKDOWN_EMPHASIS_RE = re.compile(r"(\*{1,3}|_{1,3}|`+)")
+_CLAUSE_SPLIT_RE = re.compile(r"[,;:.!?]+")
 
 
 def _compact_excerpt(text: str) -> str:
@@ -60,8 +67,12 @@ def _candidate_segments(text: str, *, include_fenced_blocks: bool = False) -> li
             continue
         if (in_fence and not include_fenced_blocks) or not stripped:
             continue
-        normalized = re.sub(r"^(?:[-*+]\s+|\d+\.\s+|>\s+)", "", stripped)
-        segments.append(normalized)
+        normalized = _LEADING_MARKDOWN_PREFIX_RE.sub("", stripped)
+        normalized = _MARKDOWN_EMPHASIS_RE.sub("", normalized)
+        for clause in _CLAUSE_SPLIT_RE.split(normalized):
+            cleaned = " ".join(clause.split())
+            if cleaned:
+                segments.append(cleaned)
     return segments
 
 

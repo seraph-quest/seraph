@@ -159,12 +159,20 @@ async def _teardown_scheduler_lifecycle():
     runtime_lifecycle.closing = False
 
 
+def _init_paused_scheduler():
+    """Start the real scheduler to inspect/invoke registered jobs without stray timer fires."""
+    scheduler = init_scheduler()
+    assert scheduler is not None
+    scheduler.pause()
+    return scheduler
+
+
 async def test_init_scheduler_registers_both_jobs_with_expected_triggers(
     service_db,  # noqa: F811
     monkeypatch,
 ):
     set_scheduler_default(monkeypatch, True)
-    scheduler = init_scheduler()
+    scheduler = _init_paused_scheduler()
     try:
         assert scheduler is not None
         nightly = scheduler.get_job(nightly_rules_job.NIGHTLY_JUDGMENT_RULES_JOB_ID)
@@ -267,7 +275,7 @@ async def test_nightly_judgment_rules_sweeps_active_sessions_without_inference(
                     )
 
         await _activate_scheduler_lifecycle(monkeypatch)
-        scheduler = init_scheduler()
+        scheduler = _init_paused_scheduler()
         try:
             job = scheduler.get_job(nightly_rules_job.NIGHTLY_JUDGMENT_RULES_JOB_ID)
             assert job is not None
@@ -350,7 +358,7 @@ async def test_nightly_judgment_rules_respects_tick_fencing(
         monkeypatch.setattr(nightly_rules_job, "draft_nightly_judgment_rules", _bump_epoch_then_draft)
 
         await _activate_scheduler_lifecycle(monkeypatch)
-        scheduler = init_scheduler()
+        scheduler = _init_paused_scheduler()
         try:
             job = scheduler.get_job(nightly_rules_job.NIGHTLY_JUDGMENT_RULES_JOB_ID)
             assert job is not None
@@ -431,7 +439,7 @@ async def test_nightly_judgment_rules_post_commit_audit_survives_epoch_bump(
         monkeypatch.setattr(dreaming_promotion.audit_repository, "log_event", _bump_then_log)
 
         await _activate_scheduler_lifecycle(monkeypatch)
-        scheduler = init_scheduler()
+        scheduler = _init_paused_scheduler()
         try:
             job = scheduler.get_job(nightly_rules_job.NIGHTLY_JUDGMENT_RULES_JOB_ID)
             assert job is not None
@@ -617,7 +625,7 @@ async def test_connector_triage_ingests_idempotently_and_honors_quiet_hours(
             )
 
         await _activate_scheduler_lifecycle(monkeypatch)
-        scheduler = init_scheduler()
+        scheduler = _init_paused_scheduler()
         try:
             job = scheduler.get_job(connector_triage_job.CONNECTOR_TRIAGE_JOB_ID)
             assert job is not None
@@ -731,7 +739,7 @@ async def test_connector_triage_drains_more_than_50_unpurged_rows(
                 )
 
         await _activate_scheduler_lifecycle(monkeypatch)
-        scheduler = init_scheduler()
+        scheduler = _init_paused_scheduler()
         try:
             job = scheduler.get_job(connector_triage_job.CONNECTOR_TRIAGE_JOB_ID)
             assert job is not None
@@ -812,7 +820,7 @@ async def test_connector_triage_scopes_dedupe_by_connection_and_capability(
             )
 
         await _activate_scheduler_lifecycle(monkeypatch)
-        scheduler = init_scheduler()
+        scheduler = _init_paused_scheduler()
         try:
             job = scheduler.get_job(connector_triage_job.CONNECTOR_TRIAGE_JOB_ID)
             assert job is not None
@@ -882,7 +890,7 @@ async def test_connector_triage_respects_tick_fencing(
         monkeypatch.setattr(connector_triage_job, "_persist_triage_batch", _bump_then_persist)
 
         await _activate_scheduler_lifecycle(monkeypatch)
-        scheduler = init_scheduler()
+        scheduler = _init_paused_scheduler()
         try:
             job = scheduler.get_job(connector_triage_job.CONNECTOR_TRIAGE_JOB_ID)
             assert job is not None

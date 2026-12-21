@@ -213,24 +213,27 @@ def embed_texts_own_server_sync(texts: list[str], *, principal, request_id: str)
                 operation_id=str(call.decision.attempt_id or f"{call.context.request_id}:own_server_embedding"),
                 operation=operation)
     except BaseException as error:
-        if started:
+        if started and receipt_session is not None:
             if isinstance(error, GpuPreemptedError):
-                code = error.reason
+                preempt_code = str(error.reason)
                 receipt_session.attempt_finished(
                     outcome="failed",
-                    error_code=code,
+                    error_code=preempt_code,
                     decision=call.decision,
-                    degradation_code=code,
+                    degradation_code=preempt_code,
                 )
                 _finalize_route_receipt_sync(
                     receipt_session,
                     outcome="failed",
                     request_id=None,
-                    degradation_codes=(code,),
+                    degradation_codes=(preempt_code,),
                 )
             else:
-                code = getattr(error, "code", None) if isinstance(error, OwnServerError) else "transport_failed"
-                receipt_session.attempt_finished(outcome="failed", error_code=code or "transport_failed",
+                transport_code = str(
+                    (getattr(error, "code", None) if isinstance(error, OwnServerError) else None)
+                    or "transport_failed"
+                )
+                receipt_session.attempt_finished(outcome="failed", error_code=transport_code,
                     decision=call.decision, degradation_code="transport_failed")
                 _finalize_route_receipt_sync(receipt_session, outcome="failed", request_id=None,
                     degradation_codes=("own_server_transport_failed",))

@@ -147,6 +147,7 @@ class TestSchedulerEngine:
                     "inference_ledger_verification",
                     "nightly_judgment_rule_drafting",
                     "connector_triage_ingest",
+                    "standing_goal_driver",
                     "work_board_dispatch",
                     "guardian_opportunity_assessment",
                     "goal_public_discovery",
@@ -160,6 +161,11 @@ class TestSchedulerEngine:
                 assert connector_triage.trigger.interval.total_seconds() == 10 * 60
                 assert connector_triage.coalesce is True and connector_triage.max_instances == 1
                 assert connector_triage.misfire_grace_time == 120
+                standing_goal_driver = scheduler.get_job("standing_goal_driver")
+                assert standing_goal_driver is not None
+                assert standing_goal_driver.trigger.interval.total_seconds() == 5 * 60
+                assert standing_goal_driver.coalesce is True and standing_goal_driver.max_instances == 1
+                assert standing_goal_driver.misfire_grace_time == 120
                 digest = scheduler.get_job("programme_daily_digest")
                 assert digest.trigger.interval.total_seconds() == 60
                 assert digest.coalesce is True and digest.max_instances == 1

@@ -419,22 +419,46 @@ export function WorkBoardTaskInspector({
 
   const handleSourceRecovery = (action: RepoSourceRecoveryAction) =>
     runAction("repo-recovery", async (gen) => {
-      const jobId = resolveRepairJobId();
       const jobRev = repoRepair?.revision;
-      if (!jobId || typeof jobRev !== "number") {
-        throw new Error("Missing repository repair revision for source recovery.");
+      const taskRev = detail?.task_revision;
+      let resp: Response;
+      if (taskId && typeof taskRev === "number") {
+        const body: {
+          expected_task_revision: number;
+          expected_job_revision?: number;
+          action: RepoSourceRecoveryAction;
+        } = {
+          expected_task_revision: taskRev,
+          action,
+        };
+        if (typeof jobRev === "number") {
+          body.expected_job_revision = jobRev;
+        }
+        resp = await bridge.apiFetch(
+          `/api/work-board/tasks/${encodeURIComponent(taskId)}/source-recovery`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(body),
+          },
+        );
+      } else {
+        const jobId = resolveRepairJobId();
+        if (!jobId || typeof jobRev !== "number") {
+          throw new Error("Missing repository repair revision for source recovery.");
+        }
+        resp = await bridge.apiFetch(
+          `/api/workflows/repo-repair/${encodeURIComponent(jobId)}/source-recovery`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              expected_job_revision: jobRev,
+              action,
+            }),
+          },
+        );
       }
-      const resp = await bridge.apiFetch(
-        `/api/workflows/repo-repair/${encodeURIComponent(jobId)}/source-recovery`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            expected_job_revision: jobRev,
-            action,
-          }),
-        },
-      );
       if (gen !== generationRef.current) return;
       if (!resp.ok) throw new Error(`Source recovery failed (HTTP ${resp.status}).`);
       setNotice(`Source recovery (${action}) submitted.`);

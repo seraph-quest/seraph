@@ -11,6 +11,8 @@ import {
   GuardianInboxActionKind,
   PixelIconName,
   ProactiveInboxFilter,
+  StandingGoalExitGateKind,
+  StandingGoalStatus,
   WorkBoardAction,
   WorkBoardStatus,
   type AttentionItem,
@@ -21,6 +23,7 @@ import {
   type GoalDashboardStats,
   type GoalNode,
   type GuardianOpportunity,
+  type StandingGoalContract,
   type WorkBoardTaskSummary,
 } from "../types";
 import { TodayStrip } from "../components/TodayStrip";
@@ -117,6 +120,22 @@ function actionsForTaskStatus(status: string): Array<{ action: WorkBoardAction; 
       return [{ action: WorkBoardAction.Archive, label: "Archive", variant: ButtonVariant.Ghost }];
     default:
       return [];
+  }
+}
+
+function standingGoalStatusTone(status: string): BadgeTone {
+  switch (status) {
+    case StandingGoalStatus.Completed:
+      return BadgeTone.Ready;
+    case StandingGoalStatus.Active:
+      return BadgeTone.Working;
+    case StandingGoalStatus.Paused:
+      return BadgeTone.NeedsYou;
+    case StandingGoalStatus.Failed:
+    case StandingGoalStatus.BudgetExhausted:
+      return BadgeTone.Blocked;
+    default:
+      return BadgeTone.Off;
   }
 }
 
@@ -226,6 +245,16 @@ export function QuestLogView({
     bridge.getMobilePairingStatus ? null : false,
   );
   const [error, setError] = useState<string | null>(null);
+  const [standingGoals, setStandingGoals] = useState<StandingGoalContract[]>([]);
+  const [standingGoalNotice, setStandingGoalNotice] = useState<string | null>(null);
+  const [standingGoalBusyId, setStandingGoalBusyId] = useState<string | null>(null);
+  const [sgFormOpen, setSgFormOpen] = useState(false);
+  const [sgGoalId, setSgGoalId] = useState("");
+  const [sgTitle, setSgTitle] = useState("");
+  const [sgGateKind, setSgGateKind] = useState<StandingGoalExitGateKind>(StandingGoalExitGateKind.FileExists);
+  const [sgGatePath, setSgGatePath] = useState("");
+  const [sgGatePattern, setSgGatePattern] = useState("");
+  const [sgMaxIterations, setSgMaxIterations] = useState("10");
 
   const loadQuestLog = useCallback(async (options?: { preserveError?: boolean }) => {
     setLoading(true);
@@ -273,8 +302,9 @@ export function QuestLogView({
         bridge.apiFetch("/api/coach/journal/rhythm", { cache: "no-store" }),
         bridge.apiFetch("/api/coach/journal/checkins/morning/focus", { cache: "no-store" }),
         bridge.apiFetch("/api/guardian/inbox/attention?limit=20", { cache: "no-store" }),
+        bridge.apiFetch("/api/work-board/standing-goals", { cache: "no-store" }),
       ]);
-      const [treeRes, dashRes, oppRes, rhythmRes, focusRes, attentionRes] = results;
+      const [treeRes, dashRes, oppRes, rhythmRes, focusRes, attentionRes, standingRes] = results;
       if (results.every((r) => r.status === "rejected" || !r.value.ok)) {
         const authFailed = results.some(
           (r) => r.status === "fulfilled" && (r.value.status === 401 || r.value.status === 403),
@@ -318,6 +348,10 @@ export function QuestLogView({
         const items = Array.isArray(attn.items) ? attn.items : [];
         setAttentionItems(items);
         onUnreadCountChange?.(typeof attn.unread_count === "number" ? attn.unread_count : items.length);
+      }
+      if (standingRes.status === "fulfilled" && standingRes.value.ok) {
+        const sgData = (await standingRes.value.json()) as { contracts?: unknown };
+        setStandingGoals(Array.isArray(sgData.contracts) ? (sgData.contracts as StandingGoalContract[]) : []);
       }
     } catch {
       setError("Failed to refresh Quest Log state.");
@@ -513,6 +547,88 @@ export function QuestLogView({
       setError("Could not settle check-in due to network error.");
     } finally {
       setInboxBusyId(null);
+    }
+  };
+
+  const activeGoalsList = flattenGoals(goals).filter((g) => g.status === "active");
+
+  const handleCreateStandingGoal = async (event: FormEvent) => {
+    event.preventDefault();
+    const targetGoalId = sgGoalId || activeGoalsList[0]?.id || "";
+    const title = sgTitle.trim();
+    const relativePath = sgGatePath.trim();
+    const pattern = sgGatePattern.trim();
+    const maxIter = Number.parseInt(sgMaxIterations, 10);
+    if (!targetGoalId || !title || !relativePath) {
+      setStandingGoalNotice("Select an active goal, title, and workspace-relative path.");
+      return;
+    }
+    if (sgGateKind === StandingGoalExitGateKind.FileContains && !pattern) {
+      setStandingGoalNotice("Pattern is required for file_contains exit gates.");
+      return;
+    }
+    if (!Number.isFinite(maxIter) || maxIter < 1 || maxIter > 50) {
+      setStandingGoalNotice("Max iterations must be between 1 and 50.");
+      return;
+    }
+    setStandingGoalBusyId("create");
+    setStandingGoalNotice(null);
+    try {
+      const gate = sgGateKind === StandingGoalExitGateKind.FileContains
+        ? { gate_id: "gate-1", kind: StandingGoalExitGateKind.FileContains, relative_path: relativePath, pattern }
+        : { gate_id: "gate-1", kind: StandingGoalExitGateKind.FileExists, relative_path: relativePath };
+      const resp = await bridge.apiFetch("/api/work-board/standing-goals", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          goal_id: targetGoalId,
+          title,
+          exit_gates: [gate],
+          max_iterations: maxIter,
+        }),
+      });
+      if (!resp.ok) {
+        setStandingGoalNotice(`Could not create standing goal (${resp.status}).`);
+        return;
+      }
+      setSgTitle("");
+      setSgGatePath("");
+      setSgGatePattern("");
+      setSgFormOpen(false);
+      setStandingGoalNotice("Standing goal created.");
+      await loadQuestLog({ preserveError: true });
+    } catch {
+      setStandingGoalNotice("Network error while creating standing goal.");
+    } finally {
+      setStandingGoalBusyId(null);
+    }
+  };
+
+  const handleStandingGoalAction = async (
+    contractId: string,
+    action: "evaluate" | "pause" | "resume" | "cancel",
+  ) => {
+    setStandingGoalBusyId(`${contractId}:${action}`);
+    setStandingGoalNotice(null);
+    try {
+      const resp = await bridge.apiFetch(
+        `/api/work-board/standing-goals/${encodeURIComponent(contractId)}/${action}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(action === "evaluate" ? { note: "operator_ui" } : { reason: "operator_ui" }),
+        },
+      );
+      if (!resp.ok) {
+        setStandingGoalNotice(`Standing goal ${action} failed (${resp.status}).`);
+        return;
+      }
+      setStandingGoalNotice(`Standing goal ${action} completed.`);
+      await loadQuestLog({ preserveError: true });
+    } catch {
+      setStandingGoalNotice(`Network error during standing goal ${action}.`);
+    } finally {
+      setStandingGoalBusyId(null);
     }
   };
 
@@ -1071,6 +1187,178 @@ export function QuestLogView({
                           </PixelButton>
                         ) : null}
                       </div>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </PixelFrame>
+        ) : null}
+
+        {mobileLocked === false ? (
+          <PixelFrame className="px-card" data-testid="standing-goals-card">
+            <div className="px-row-between">
+              <h3 className="px-title">Standing Goals</h3>
+              <div className="px-row-gap">
+                <PixelBadge
+                  tone={
+                    standingGoals.some((c) => c.status === StandingGoalStatus.Active)
+                      ? BadgeTone.Working
+                      : BadgeTone.Off
+                  }
+                >
+                  {standingGoals.filter((c) => c.status === StandingGoalStatus.Active).length} active
+                </PixelBadge>
+                <PixelButton
+                  variant={ButtonVariant.Ghost}
+                  onClick={() => setSgFormOpen((open) => !open)}
+                >
+                  <PixelIcon name={PixelIconName.Plus} />
+                  <span>{sgFormOpen ? "Close" : "New Contract"}</span>
+                </PixelButton>
+              </div>
+            </div>
+            {standingGoalNotice ? (
+              <div className="px-muted" data-testid="standing-goal-notice">{standingGoalNotice}</div>
+            ) : null}
+            {sgFormOpen ? (
+              <form
+                onSubmit={(e) => void handleCreateStandingGoal(e)}
+                style={{ display: "flex", flexDirection: "column", gap: "6px" }}
+              >
+                <select
+                  className="px-select"
+                  aria-label="Standing Goal Parent"
+                  value={sgGoalId || activeGoalsList[0]?.id || ""}
+                  onChange={(e) => setSgGoalId(e.target.value)}
+                >
+                  {activeGoalsList.length === 0 ? (
+                    <option value="">No active goals</option>
+                  ) : (
+                    activeGoalsList.map((goal) => (
+                      <option key={goal.id} value={goal.id}>
+                        {goal.title}
+                      </option>
+                    ))
+                  )}
+                </select>
+                <input
+                  type="text"
+                  className="px-input"
+                  aria-label="Standing Goal Title"
+                  placeholder="Standing goal contract title..."
+                  value={sgTitle}
+                  onChange={(e) => setSgTitle(e.target.value)}
+                />
+                <div className="px-row-gap">
+                  <select
+                    className="px-select"
+                    aria-label="Exit Gate Kind"
+                    value={sgGateKind}
+                    onChange={(e) => setSgGateKind(e.target.value as StandingGoalExitGateKind)}
+                  >
+                    <option value={StandingGoalExitGateKind.FileExists}>File exists</option>
+                    <option value={StandingGoalExitGateKind.FileContains}>File contains</option>
+                  </select>
+                  <input
+                    type="number"
+                    className="px-input"
+                    aria-label="Max Iterations"
+                    min={1}
+                    max={50}
+                    style={{ maxWidth: "76px" }}
+                    value={sgMaxIterations}
+                    onChange={(e) => setSgMaxIterations(e.target.value)}
+                  />
+                </div>
+                <input
+                  type="text"
+                  className="px-input"
+                  aria-label="Exit Gate Path"
+                  placeholder="Workspace-relative path (e.g. docs/done.md)"
+                  value={sgGatePath}
+                  onChange={(e) => setSgGatePath(e.target.value)}
+                />
+                {sgGateKind === StandingGoalExitGateKind.FileContains ? (
+                  <input
+                    type="text"
+                    className="px-input"
+                    aria-label="Exit Gate Pattern"
+                    placeholder="Required substring..."
+                    value={sgGatePattern}
+                    onChange={(e) => setSgGatePattern(e.target.value)}
+                  />
+                ) : null}
+                <PixelButton
+                  type="submit"
+                  variant={ButtonVariant.Secondary}
+                  disabled={standingGoalBusyId === "create" || activeGoalsList.length === 0}
+                >
+                  <PixelIcon name={PixelIconName.Plus} />
+                  <span>Add Standing Goal</span>
+                </PixelButton>
+              </form>
+            ) : null}
+            {standingGoals.length === 0 ? (
+              <div className="px-muted">No standing goal contracts yet.</div>
+            ) : (
+              <ul className="px-list">
+                {standingGoals.map((contract) => {
+                  const lastCheckpoint = contract.checkpoints && contract.checkpoints.length > 0
+                    ? contract.checkpoints[contract.checkpoints.length - 1]
+                    : null;
+                  const isActive = contract.status === StandingGoalStatus.Active;
+                  const isPaused = contract.status === StandingGoalStatus.Paused;
+                  return (
+                    <li key={contract.contract_id} className="px-list-item">
+                      <div className="px-row-between">
+                        <strong>{contract.title}</strong>
+                        <PixelBadge tone={standingGoalStatusTone(contract.status)}>
+                          {contract.status}
+                        </PixelBadge>
+                      </div>
+                      <div className="px-muted">
+                        Iterations: {contract.iteration_count}/{contract.max_iterations} · Gates: {contract.exit_gates.length}
+                        {lastCheckpoint ? ` · Last: ${lastCheckpoint.all_gates_passed ? "passed" : "pending"}` : ""}
+                      </div>
+                      {isActive || isPaused ? (
+                        <div className="px-row-gap">
+                          {isActive ? (
+                            <>
+                              <PixelButton
+                                variant={ButtonVariant.Primary}
+                                disabled={standingGoalBusyId !== null}
+                                onClick={() => void handleStandingGoalAction(contract.contract_id, "evaluate")}
+                              >
+                                <span>Evaluate</span>
+                              </PixelButton>
+                              <PixelButton
+                                variant={ButtonVariant.Secondary}
+                                disabled={standingGoalBusyId !== null}
+                                onClick={() => void handleStandingGoalAction(contract.contract_id, "pause")}
+                              >
+                                <span>Pause</span>
+                              </PixelButton>
+                            </>
+                          ) : null}
+                          {isPaused ? (
+                            <PixelButton
+                              variant={ButtonVariant.Primary}
+                              disabled={standingGoalBusyId !== null}
+                              onClick={() => void handleStandingGoalAction(contract.contract_id, "resume")}
+                            >
+                              <span>Resume</span>
+                            </PixelButton>
+                          ) : null}
+                          <PixelButton
+                            variant={ButtonVariant.Ghost}
+                            disabled={standingGoalBusyId !== null}
+                            onClick={() => void handleStandingGoalAction(contract.contract_id, "cancel")}
+                          >
+                            <span>Cancel</span>
+                          </PixelButton>
+                        </div>
+                      ) : null}
                     </li>
                   );
                 })}

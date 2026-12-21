@@ -437,4 +437,52 @@ describe("WorkBoardTaskInspector (real backend contracts)", () => {
       expect(methodFetches).toBe(2);
     });
   });
+
+  it("calls canonical work-board source-recovery endpoint when task_revision is present", async () => {
+    const calls: Array<{ url: string; method?: string; body?: Record<string, unknown> }> = [];
+    const apiFetch: SeraphHostBridge["apiFetch"] = vi.fn(async (input, init) => {
+      const url = String(input);
+      const body = typeof init?.body === "string" ? (JSON.parse(init.body) as Record<string, unknown>) : undefined;
+      calls.push({ url, method: init?.method, body });
+      if (url === "/api/work-board/tasks/t-rec") {
+        return jsonResp({
+          task: {
+            task_id: "t-rec",
+            title: "Wedged repair",
+            goal_id: "g-1",
+            status: "blocked",
+            task_revision: 7,
+            capability_id: "engineering.repo-repair.v1",
+            repository_review: { repository_job_id: "rj-rec" },
+          },
+        });
+      }
+      if (url === "/api/workflows/repo-repair/rj-rec") {
+        return jsonResp({
+          job_id: "rj-rec",
+          status: "unknown_external_effect",
+          revision: 5,
+          source_recovery: { state: "held_unknown" },
+        });
+      }
+      if (url === "/api/work-board/tasks/t-rec/source-recovery" && init?.method === "POST") {
+        return jsonResp({ outcome: "closed_no_result" });
+      }
+      return jsonResp({}, false, 404);
+    });
+
+    render(<WorkBoardTaskInspector bridge={makeBridge(apiFetch)} taskId="t-rec" onUpdated={vi.fn()} onClose={vi.fn()} />);
+    await screen.findByTestId("inspector-repo-repair-panel");
+    fireEvent.click(screen.getByRole("button", { name: "Reconcile Cleanup" }));
+
+    await waitFor(() => {
+      const recCall = calls.find((c) => c.url === "/api/work-board/tasks/t-rec/source-recovery" && c.method === "POST");
+      expect(recCall?.body).toEqual({
+        expected_task_revision: 7,
+        expected_job_revision: 5,
+        action: "reconcile_original_cleanup",
+      });
+      expect(calls.some((c) => c.url === "/api/workflows/repo-repair/rj-rec/source-recovery")).toBe(false);
+    });
+  });
 });

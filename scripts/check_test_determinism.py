@@ -201,6 +201,7 @@ CLOCK_SEAM_MODULES = (
     "scheduler/jobs/daily_briefing.py",
     "scheduler/jobs/evening_review.py",
     "scheduler/jobs/nightly_judgment_rules.py",
+    "scheduler/jobs/standing_goal_driver.py",
     "scheduler/jobs/strategist_tick.py",
     "scheduler/jobs/weekly_activity_review.py",
     "security/http_transport.py",

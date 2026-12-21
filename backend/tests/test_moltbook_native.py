@@ -294,21 +294,23 @@ async def test_actual_owner_import_consent_native_read_reopen(accounting_db, mon
 @pytest.mark.parametrize("naive", [False, True])
 async def test_original_utc_deadline_does_not_use_host_timezone(monkeypatch, naive):
     import time
-    previous = os.environ.get("TZ")
-    os.environ["TZ"] = "Pacific/Honolulu"
-    time.tzset()
     calls = []
     try:
-        absolute = datetime.now(timezone.utc) - timedelta(seconds=1)
-        if naive: absolute = absolute.replace(tzinfo=None)
-        adapter = MoltbookAdapter(transport=httpx.MockTransport(lambda request: calls.append(request)),
-            resolver=lambda host, port: ["93.184.216.34"])
-        with pytest.raises(MoltbookError, match="original_deadline_expired"):
-            await adapter.call("status", {}, key="private_test_key", deadline=absolute)
-        assert calls == []
+        with monkeypatch.context() as mp:
+            mp.setenv("TZ", "Pacific/Honolulu")
+            time.tzset()
+            absolute = datetime.now(timezone.utc) - timedelta(seconds=1)
+            if naive:
+                absolute = absolute.replace(tzinfo=None)
+            adapter = MoltbookAdapter(
+                transport=httpx.MockTransport(lambda req: calls.append(req)),
+                resolver=lambda host, port: ["93.184.216.34"],
+            )
+            with pytest.raises(MoltbookError, match="original_deadline_expired"):
+                await adapter.call("status", {}, key="private_test_key", deadline=absolute)
+            assert calls == []
     finally:
-        if previous is None: os.environ.pop("TZ", None)
-        else: os.environ["TZ"] = previous
+        # Runs after monkeypatch.context() restores/unsets TZ so C tz state is reset.
         time.tzset()
 
 

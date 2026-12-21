@@ -71,7 +71,7 @@ async def test_lost_native_ack_fences_boot_without_retry_or_adopting_result():
     class Native:
         async def dispatch(self, request, *, called_scope):
             calls.append(request["invocation_ref"])
-            await asyncio.sleep(1)
+            await asyncio.Event().wait()
     host = CordisHost(service_dispatch=Native())
     host.boot_nonce = "a" * 64
     host._unresolved = 1

@@ -489,7 +489,7 @@ async def test_pinned_transport_rejects_private_resolution():
 @pytest.mark.asyncio
 async def test_pinned_transport_bounds_dns_resolution():
     async def slow_resolver(_host: str, _port: int):
-        await asyncio.sleep(0.05)
+        await asyncio.Event().wait()
         return ["93.184.216.34"]
 
     with pytest.raises(TimeoutError):

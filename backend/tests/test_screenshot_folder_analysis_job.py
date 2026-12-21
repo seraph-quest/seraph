@@ -467,7 +467,7 @@ async def test_screenshot_folder_analysis_job_times_out_stuck_analysis(monkeypat
         return 1
 
     async def fake_analyze_pending(*, limit, concurrency):
-        await asyncio.sleep(1)
+        await asyncio.Event().wait()
         raise AssertionError("stuck analysis should be cancelled by the job timeout")
 
     async def fake_log_scheduler_job_event(*, job_name, outcome, details):

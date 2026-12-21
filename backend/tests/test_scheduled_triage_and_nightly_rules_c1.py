@@ -2,8 +2,8 @@
 quiet-hours connector triage ingest (#1683).
 
 Exercises the real ``init_scheduler()`` registration, ``runtime_lifecycle``
-activation/fencing, ``fake_clock``, and per-test SQLite ``service_db`` with zero
-model inference and zero outbound writes.
+activation/fencing, ``use_fake_clock``, and per-test SQLite ``service_db`` with
+zero model inference and zero outbound writes.
 """
 
 from __future__ import annotations
@@ -19,7 +19,9 @@ from sqlalchemy import update
 from sqlmodel import select
 
 from src.approval.runtime import get_current_trust_principal
+from src.auth import service as auth_service
 from src.db import engine as db_engine
+from src.db.engine import commit_guard
 from src.db.models import (
     ApprovalRequest,
     AuditEvent,
@@ -31,6 +33,7 @@ from src.db.models import (
     OperatorSession,
     RuntimeCompositionState,
 )
+from src.guardian.inbox import InboxError, apply_action
 from src.memory.dreaming_promotion import (
     _JUDGMENT_RULE_TOOL_NAME,
     JudgmentRuleStatus,
@@ -64,20 +67,25 @@ def _make_session(
     session_id: str,
     principal_id: str,
     now: datetime,
+    token_hash: str | None = None,
     idle_delta: timedelta = timedelta(hours=2),
     absolute_delta: timedelta = timedelta(days=1),
+    idle_expires_at: datetime | None = None,
+    absolute_expires_at: datetime | None = None,
     revoked_at: datetime | None = None,
     replaced_by_id: str | None = None,
     is_bearer_tombstone: bool = False,
 ) -> OperatorSession:
     return OperatorSession(
         id=session_id,
-        token_hash=_hash(f"token:{session_id}"),
+        token_hash=token_hash if token_hash is not None else _hash(f"token:{session_id}"),
         principal_id=principal_id,
         created_at=now - timedelta(minutes=10),
         last_seen_at=now - timedelta(minutes=1),
-        idle_expires_at=now + idle_delta,
-        absolute_expires_at=now + absolute_delta,
+        idle_expires_at=idle_expires_at if idle_expires_at is not None else now + idle_delta,
+        absolute_expires_at=(
+            absolute_expires_at if absolute_expires_at is not None else now + absolute_delta
+        ),
         revoked_at=revoked_at,
         replaced_by_id=replaced_by_id,
         is_bearer_tombstone=is_bearer_tombstone,
@@ -94,6 +102,7 @@ def _make_evidence(
     provenance: dict[str, str],
     dedupe_key: str,
     now: datetime,
+    dedupe_digest: str | None = None,
     purged_at: datetime | None = None,
 ) -> ConnectorEvidence:
     return ConnectorEvidence(
@@ -109,12 +118,23 @@ def _make_evidence(
         job_id=f"job:{evidence_id}",
         data_class="message",
         provenance_json=json.dumps(provenance, sort_keys=True),
-        dedupe_digest=_hash(dedupe_key),
+        dedupe_digest=dedupe_digest if dedupe_digest is not None else _hash(dedupe_key),
         content_digest=_hash(f"content:{evidence_id}"),
         body_cipher=None if purged_at is not None else "ciphertext-placeholder",
         purged_at=purged_at,
         created_at=now,
     )
+
+
+async def _bump_epoch_unguarded(epoch: int) -> None:
+    """Commit an out-of-band owner epoch bump outside the active tick's guard."""
+    with commit_guard(None):
+        async with db_engine.get_session() as bump_db:
+            await bump_db.execute(
+                update(RuntimeCompositionState)
+                .where(RuntimeCompositionState.runtime_domain == SCHEDULER_DOMAIN)
+                .values(epoch=epoch)
+            )
 
 
 async def _activate_scheduler_lifecycle(monkeypatch):
@@ -166,6 +186,7 @@ async def test_nightly_judgment_rules_sweeps_active_sessions_without_inference(
     service_db,  # noqa: F811
     monkeypatch,
 ):
+    monkeypatch.setattr(auth_service, "local_no_login_active", lambda: False)
     start_dt = datetime(2026, 12, 20, 2, 30, tzinfo=timezone.utc)
     with use_fake_clock(start=start_dt.timestamp()) as clock:
         now = clock.now(timezone.utc)
@@ -181,13 +202,7 @@ async def test_nightly_judgment_rules_sweeps_active_sessions_without_inference(
         monkeypatch.setattr(nightly_rules_job, "draft_nightly_judgment_rules", _spy_draft)
 
         async with db_engine.get_session() as db:
-            db.add(
-                _make_session(
-                    session_id="sess-active",
-                    principal_id="op-active",
-                    now=now,
-                )
-            )
+            db.add(_make_session(session_id="sess-active", principal_id="op-active", now=now))
             db.add(
                 _make_session(
                     session_id="sess-revoked",
@@ -220,12 +235,24 @@ async def test_nightly_judgment_rules_sweeps_active_sessions_without_inference(
                     replaced_by_id="sess-active",
                 )
             )
+            # Stale local-no-login root session must be excluded when local_no_login_active() is False.
+            db.add(
+                _make_session(
+                    session_id="sess-stale-local-root",
+                    principal_id="op-local-root",
+                    now=now,
+                    token_hash=auth_service.LOCAL_ROOT_TOKEN_MARKER,
+                    idle_expires_at=datetime(2999, 1, 1, tzinfo=timezone.utc),
+                    absolute_expires_at=datetime(2999, 1, 1, tzinfo=timezone.utc),
+                )
+            )
             for sess_id, principal in (
                 ("sess-active", "op-active"),
                 ("sess-revoked", "op-revoked"),
                 ("sess-expired", "op-expired"),
                 ("sess-tombstone", "op-tombstone"),
                 ("sess-replaced", "op-replaced"),
+                ("sess-stale-local-root", "op-local-root"),
             ):
                 for idx in range(2):
                     db.add(
@@ -248,7 +275,6 @@ async def test_nightly_judgment_rules_sweeps_active_sessions_without_inference(
         finally:
             await _teardown_scheduler_lifecycle()
 
-        # Only the active session was swept, and with zero model-inference grants.
         assert len(observed_grants) == 1
         assert AuthorityGrant.MODEL_INFERENCE not in observed_grants[0]
 
@@ -267,7 +293,6 @@ async def test_nightly_judgment_rules_sweeps_active_sessions_without_inference(
             assert payload["auto_activated"] is False
             assert payload["active_memory_id"] is None
 
-            # Never auto-adopted into procedural Memory.
             procedural = (
                 await db.execute(select(Memory).where(Memory.kind == MemoryKind.procedural))
             ).scalars().all()
@@ -275,10 +300,12 @@ async def test_nightly_judgment_rules_sweeps_active_sessions_without_inference(
 
             audit_rows = (
                 await db.execute(
-                    select(AuditEvent).where(
+                    select(AuditEvent)
+                    .where(
                         AuditEvent.tool_name == nightly_rules_job.NIGHTLY_JUDGMENT_RULES_JOB_ID,
                         AuditEvent.event_type == "scheduler_job_succeeded",
                     )
+                    .order_by(AuditEvent.created_at.asc(), AuditEvent.id.asc())
                 )
             ).scalars().all()
             assert len(audit_rows) == 1
@@ -311,15 +338,14 @@ async def test_nightly_judgment_rules_respects_tick_fencing(
                 )
 
         real_draft = nightly_rules_job.draft_nightly_judgment_rules
+        events: list[str] = []
 
         async def _bump_epoch_then_draft(**kwargs):
-            async with db_engine.get_session() as bump_db:
-                await bump_db.execute(
-                    update(RuntimeCompositionState)
-                    .where(RuntimeCompositionState.runtime_domain == SCHEDULER_DOMAIN)
-                    .values(epoch=99)
-                )
-            return await real_draft(**kwargs)
+            await _bump_epoch_unguarded(99)
+            events.append("bumped")
+            result = await real_draft(**kwargs)
+            events.append("draft_returned")
+            return result
 
         monkeypatch.setattr(nightly_rules_job, "draft_nightly_judgment_rules", _bump_epoch_then_draft)
 
@@ -332,7 +358,19 @@ async def test_nightly_judgment_rules_respects_tick_fencing(
         finally:
             await _teardown_scheduler_lifecycle()
 
+        # Bump ran and real_draft raised LifecycleFenced before returning.
+        assert events == ["bumped"]
+
         async with db_engine.get_session() as db:
+            state = (
+                await db.execute(
+                    select(RuntimeCompositionState).where(
+                        RuntimeCompositionState.runtime_domain == SCHEDULER_DOMAIN
+                    )
+                )
+            ).scalar_one()
+            assert state.epoch == 99
+
             episodes = (
                 await db.execute(
                     select(MemoryEpisode).where(
@@ -344,14 +382,90 @@ async def test_nightly_judgment_rules_respects_tick_fencing(
 
             blocked = (
                 await db.execute(
+                    select(AuditEvent)
+                    .where(
+                        AuditEvent.tool_name == nightly_rules_job.NIGHTLY_JUDGMENT_RULES_JOB_ID,
+                        AuditEvent.event_type == "scheduler_job_blocked",
+                    )
+                    .order_by(AuditEvent.created_at.asc(), AuditEvent.id.asc())
+                )
+            ).scalars().all()
+            assert len(blocked) == 1
+            assert json.loads(blocked[0].details_json)["reason"] == "composition_dependency_changed"
+
+
+async def test_nightly_judgment_rules_post_commit_audit_survives_epoch_bump(
+    service_db,  # noqa: F811
+    monkeypatch,
+):
+    """Epoch bump AFTER draft commit must not raise LifecycleFenced on the audit write."""
+    from src.memory import dreaming_promotion
+
+    start_dt = datetime(2026, 12, 20, 2, 30, tzinfo=timezone.utc)
+    with use_fake_clock(start=start_dt.timestamp()) as clock:
+        now = clock.now(timezone.utc)
+
+        async with db_engine.get_session() as db:
+            db.add(_make_session(session_id="sess-post", principal_id="op-post", now=now))
+            for idx in range(2):
+                db.add(
+                    ApprovalRequest(
+                        owner_principal_id="op-post",
+                        operator_session_id="sess-post",
+                        tool_name="shell_exec",
+                        status="denied",
+                        fingerprint=f"fp-post-{idx}",
+                        summary="Denied command",
+                    )
+                )
+
+        real_log_event = dreaming_promotion.audit_repository.log_event
+        audit_called = False
+
+        async def _bump_then_log(**kwargs):
+            nonlocal audit_called
+            audit_called = True
+            await _bump_epoch_unguarded(123)
+            return await real_log_event(**kwargs)
+
+        monkeypatch.setattr(dreaming_promotion.audit_repository, "log_event", _bump_then_log)
+
+        await _activate_scheduler_lifecycle(monkeypatch)
+        scheduler = init_scheduler()
+        try:
+            job = scheduler.get_job(nightly_rules_job.NIGHTLY_JUDGMENT_RULES_JOB_ID)
+            assert job is not None
+            await job.func()
+        finally:
+            await _teardown_scheduler_lifecycle()
+
+        assert audit_called is True
+        async with db_engine.get_session() as db:
+            episodes = (
+                await db.execute(
+                    select(MemoryEpisode).where(
+                        MemoryEpisode.source_tool_name == _JUDGMENT_RULE_TOOL_NAME
+                    )
+                )
+            ).scalars().all()
+            assert len(episodes) == 1
+
+            created_audit = (
+                await db.execute(
+                    select(AuditEvent).where(AuditEvent.event_type == "judgment_rule_drafts_created")
+                )
+            ).scalars().all()
+            assert len(created_audit) == 1
+
+            blocked = (
+                await db.execute(
                     select(AuditEvent).where(
                         AuditEvent.tool_name == nightly_rules_job.NIGHTLY_JUDGMENT_RULES_JOB_ID,
                         AuditEvent.event_type == "scheduler_job_blocked",
                     )
                 )
             ).scalars().all()
-            assert len(blocked) == 1
-            assert json.loads(blocked[0].details_json)["reason"] == "composition_dependency_changed"
+            assert blocked == []
 
 
 async def test_connector_triage_ingests_idempotently_and_honors_quiet_hours(
@@ -361,7 +475,7 @@ async def test_connector_triage_ingests_idempotently_and_honors_quiet_hours(
     from config.settings import settings
 
     monkeypatch.setattr(settings, "user_timezone", "UTC")
-    # 04:30 UTC is inside default quiet hours (22:00-08:00 UTC).
+    monkeypatch.setattr(auth_service, "local_no_login_active", lambda: False)
     start_dt = datetime(2026, 12, 20, 4, 30, tzinfo=timezone.utc)
     expected_release = datetime(2026, 12, 20, 8, 0, tzinfo=timezone.utc)
     with use_fake_clock(start=start_dt.timestamp()) as clock:
@@ -378,10 +492,28 @@ async def test_connector_triage_ingests_idempotently_and_honors_quiet_hours(
             )
             db.add(
                 _make_session(
+                    session_id="sess-op-2",
+                    principal_id="op-2",
+                    now=now,
+                    idle_delta=timedelta(hours=12),
+                )
+            )
+            db.add(
+                _make_session(
                     session_id="sess-op-revoked",
                     principal_id="op-revoked",
                     now=now,
                     revoked_at=now - timedelta(minutes=2),
+                )
+            )
+            db.add(
+                _make_session(
+                    session_id="sess-stale-local-root",
+                    principal_id="op-local-root",
+                    now=now,
+                    token_hash=auth_service.LOCAL_ROOT_TOKEN_MARKER,
+                    idle_expires_at=datetime(2999, 1, 1, tzinfo=timezone.utc),
+                    absolute_expires_at=datetime(2999, 1, 1, tzinfo=timezone.utc),
                 )
             )
             db.add(
@@ -420,7 +552,20 @@ async def test_connector_triage_ingests_idempotently_and_honors_quiet_hours(
                     now=now,
                 )
             )
-            # Purged, unsupported connector, and revoked owner rows must all be excluded.
+            # Second active owner with its own evidence verifies cross-owner isolation.
+            db.add(
+                _make_evidence(
+                    evidence_id="ev-op2-slack",
+                    owner_principal_id="op-2",
+                    connector_id="slack",
+                    connection_id="conn-slack-2",
+                    capability_id="slack.messages.read",
+                    provenance={"workspace": "T_OTHER", "channel": "C99"},
+                    dedupe_key="slack:op2:1",
+                    now=now,
+                )
+            )
+            # Purged, unsupported connector, revoked owner, and stale local-root rows excluded.
             db.add(
                 _make_evidence(
                     evidence_id="ev-slack-purged",
@@ -458,6 +603,18 @@ async def test_connector_triage_ingests_idempotently_and_honors_quiet_hours(
                     now=now,
                 )
             )
+            db.add(
+                _make_evidence(
+                    evidence_id="ev-local-root",
+                    owner_principal_id="op-local-root",
+                    connector_id="slack",
+                    connection_id="conn-slack-lr",
+                    capability_id="slack.messages.read",
+                    provenance={"workspace": "T_LR", "channel": "C1"},
+                    dedupe_key="slack:local-root",
+                    now=now,
+                )
+            )
 
         await _activate_scheduler_lifecycle(monkeypatch)
         scheduler = init_scheduler()
@@ -465,10 +622,8 @@ async def test_connector_triage_ingests_idempotently_and_honors_quiet_hours(
             job = scheduler.get_job(connector_triage_job.CONNECTOR_TRIAGE_JOB_ID)
             assert job is not None
             await job.func()
-            # Second run must be completely idempotent (zero duplicate rows).
             await job.func()
 
-            # Advance 7.5h outside quiet hours (12:00 UTC); a new item arrives as immediate/pending.
             clock.advance(7.5 * 3600)
             daytime_now = clock.now(timezone.utc)
             async with db_engine.get_session() as db:
@@ -497,11 +652,17 @@ async def test_connector_triage_ingests_idempotently_and_honors_quiet_hours(
                     )
                 )
             ).scalars().all()
-            assert len(rows) == 4
-            assert all(row.owner_principal_id == "op-1" for row in rows)
-            assert all(row.owner_session_id == "sess-op-1" for row in rows)
+            assert len(rows) == 5
 
-            by_digest = {row.source_digest: row for row in rows}
+            op1_rows = [row for row in rows if row.owner_principal_id == "op-1"]
+            op2_rows = [row for row in rows if row.owner_principal_id == "op-2"]
+            assert len(op1_rows) == 4
+            assert all(row.owner_session_id == "sess-op-1" for row in op1_rows)
+            assert len(op2_rows) == 1
+            assert op2_rows[0].owner_session_id == "sess-op-2"
+            assert op2_rows[0].source_digest == _hash("slack:op2:1")
+
+            by_digest = {row.source_digest: row for row in op1_rows}
             for key in ("slack:C123:1", "m365:tenant-1:msg-1", "gmail:gm-1"):
                 row = by_digest[_hash(key)]
                 assert row.state == "snoozed"
@@ -513,15 +674,173 @@ async def test_connector_triage_ingests_idempotently_and_honors_quiet_hours(
 
             audit_rows = (
                 await db.execute(
-                    select(AuditEvent).where(
+                    select(AuditEvent)
+                    .where(
                         AuditEvent.tool_name == connector_triage_job.CONNECTOR_TRIAGE_JOB_ID,
                         AuditEvent.event_type == "scheduler_job_succeeded",
                     )
+                    .order_by(AuditEvent.created_at.asc(), AuditEvent.id.asc())
                 )
             ).scalars().all()
             assert len(audit_rows) == 3
-            counts = [json.loads(item.details_json)["inserted_count"] for item in audit_rows]
-            assert counts == [3, 0, 1]
+            parsed = [json.loads(item.details_json) for item in audit_rows]
+            assert [item["inserted_count"] for item in parsed] == [4, 0, 1]
+            assert [item["deferred_count"] for item in parsed] == [4, 0, 0]
+            assert [item["immediate_count"] for item in parsed] == [0, 0, 1]
+
+            sample_id = op1_rows[0].id
+
+        # apply_action must fail closed for connector_triage items.
+        with pytest.raises(InboxError) as exc_info:
+            await apply_action(
+                owner_principal_id="op-1",
+                owner_session_id="sess-op-1",
+                item_id=sample_id,
+                action="dismiss",
+                expected_revision=1,
+                idempotency_key="dismiss-triage-fail-closed-1",
+            )
+        assert exc_info.value.code == "unsupported_source_kind"
+        assert exc_info.value.status_code == 409
+
+
+async def test_connector_triage_drains_more_than_50_unpurged_rows(
+    service_db,  # noqa: F811
+    monkeypatch,
+):
+    from config.settings import settings
+
+    monkeypatch.setattr(settings, "user_timezone", "UTC")
+    start_dt = datetime(2026, 12, 20, 12, 0, tzinfo=timezone.utc)
+    with use_fake_clock(start=start_dt.timestamp()) as clock:
+        now = clock.now(timezone.utc)
+        async with db_engine.get_session() as db:
+            db.add(_make_session(session_id="sess-bulk", principal_id="op-bulk", now=now))
+            for idx in range(55):
+                db.add(
+                    _make_evidence(
+                        evidence_id=f"ev-bulk-{idx:03d}",
+                        owner_principal_id="op-bulk",
+                        connector_id="slack",
+                        connection_id="conn-slack",
+                        capability_id="slack.messages.read",
+                        provenance={"workspace": "T_BULK", "channel": "C1"},
+                        dedupe_key=f"bulk:{idx:03d}",
+                        now=now + timedelta(seconds=idx),
+                    )
+                )
+
+        await _activate_scheduler_lifecycle(monkeypatch)
+        scheduler = init_scheduler()
+        try:
+            job = scheduler.get_job(connector_triage_job.CONNECTOR_TRIAGE_JOB_ID)
+            assert job is not None
+            await job.func()
+            await job.func()
+        finally:
+            await _teardown_scheduler_lifecycle()
+
+        async with db_engine.get_session() as db:
+            rows = (
+                await db.execute(
+                    select(GuardianInboxDisposition).where(
+                        GuardianInboxDisposition.owner_principal_id == "op-bulk",
+                        GuardianInboxDisposition.source_kind
+                        == connector_triage_job.CONNECTOR_TRIAGE_SOURCE_KIND,
+                    )
+                )
+            ).scalars().all()
+            assert len(rows) == 55
+            digests = {row.source_digest for row in rows}
+            for idx in range(50, 55):
+                assert _hash(f"bulk:{idx:03d}") in digests
+
+            audit_rows = (
+                await db.execute(
+                    select(AuditEvent)
+                    .where(
+                        AuditEvent.tool_name == connector_triage_job.CONNECTOR_TRIAGE_JOB_ID,
+                        AuditEvent.event_type == "scheduler_job_succeeded",
+                    )
+                    .order_by(AuditEvent.created_at.asc(), AuditEvent.id.asc())
+                )
+            ).scalars().all()
+            parsed = [json.loads(item.details_json) for item in audit_rows]
+            assert [item["inserted_count"] for item in parsed] == [55, 0]
+            assert [item["immediate_count"] for item in parsed] == [55, 0]
+            assert [item["deferred_count"] for item in parsed] == [0, 0]
+
+
+async def test_connector_triage_scopes_dedupe_by_connection_and_capability(
+    service_db,  # noqa: F811
+    monkeypatch,
+):
+    from config.settings import settings
+
+    monkeypatch.setattr(settings, "user_timezone", "UTC")
+    start_dt = datetime(2026, 12, 20, 12, 0, tzinfo=timezone.utc)
+    shared_digest = _hash("shared-digest-value")
+    with use_fake_clock(start=start_dt.timestamp()) as clock:
+        now = clock.now(timezone.utc)
+        async with db_engine.get_session() as db:
+            db.add(_make_session(session_id="sess-scope", principal_id="op-scope", now=now))
+            db.add(
+                _make_evidence(
+                    evidence_id="ev-conn-a",
+                    owner_principal_id="op-scope",
+                    connector_id="slack",
+                    connection_id="conn-a",
+                    capability_id="slack.messages.read",
+                    provenance={"workspace": "T_A", "channel": "C1"},
+                    dedupe_key="ignored",
+                    dedupe_digest=shared_digest,
+                    now=now,
+                )
+            )
+            db.add(
+                _make_evidence(
+                    evidence_id="ev-conn-b",
+                    owner_principal_id="op-scope",
+                    connector_id="m365",
+                    connection_id="conn-b",
+                    capability_id="m365.mail.read",
+                    provenance={"tenant_id": "T_B", "item_id": "msg-1"},
+                    dedupe_key="ignored",
+                    dedupe_digest=shared_digest,
+                    now=now,
+                )
+            )
+
+        await _activate_scheduler_lifecycle(monkeypatch)
+        scheduler = init_scheduler()
+        try:
+            job = scheduler.get_job(connector_triage_job.CONNECTOR_TRIAGE_JOB_ID)
+            assert job is not None
+            await job.func()
+            await job.func()
+        finally:
+            await _teardown_scheduler_lifecycle()
+
+        async with db_engine.get_session() as db:
+            rows = (
+                await db.execute(
+                    select(GuardianInboxDisposition).where(
+                        GuardianInboxDisposition.owner_principal_id == "op-scope",
+                        GuardianInboxDisposition.source_kind
+                        == connector_triage_job.CONNECTOR_TRIAGE_SOURCE_KIND,
+                    )
+                )
+            ).scalars().all()
+            assert len(rows) == 2
+            expected_ids = {
+                connector_triage_job.connector_triage_source_id(
+                    "slack", "conn-a", "slack.messages.read", shared_digest
+                ),
+                connector_triage_job.connector_triage_source_id(
+                    "m365", "conn-b", "m365.mail.read", shared_digest
+                ),
+            }
+            assert {row.source_id for row in rows} == expected_ids
 
 
 async def test_connector_triage_respects_tick_fencing(
@@ -551,14 +870,14 @@ async def test_connector_triage_respects_tick_fencing(
             )
 
         real_persist = connector_triage_job._persist_triage_batch
+        events: list[str] = []
 
         async def _bump_then_persist(db, **kwargs):
-            await db.execute(
-                update(RuntimeCompositionState)
-                .where(RuntimeCompositionState.runtime_domain == SCHEDULER_DOMAIN)
-                .values(epoch=77)
-            )
-            return await real_persist(db, **kwargs)
+            await _bump_epoch_unguarded(77)
+            events.append("bumped")
+            result = await real_persist(db, **kwargs)
+            events.append("persist_returned")
+            return result
 
         monkeypatch.setattr(connector_triage_job, "_persist_triage_batch", _bump_then_persist)
 
@@ -571,7 +890,19 @@ async def test_connector_triage_respects_tick_fencing(
         finally:
             await _teardown_scheduler_lifecycle()
 
+        # real_persist added the row and returned; the fenced commit guard rejected the commit.
+        assert events == ["bumped", "persist_returned"]
+
         async with db_engine.get_session() as db:
+            state = (
+                await db.execute(
+                    select(RuntimeCompositionState).where(
+                        RuntimeCompositionState.runtime_domain == SCHEDULER_DOMAIN
+                    )
+                )
+            ).scalar_one()
+            assert state.epoch == 77
+
             rows = (
                 await db.execute(
                     select(GuardianInboxDisposition).where(
@@ -584,10 +915,12 @@ async def test_connector_triage_respects_tick_fencing(
 
             blocked = (
                 await db.execute(
-                    select(AuditEvent).where(
+                    select(AuditEvent)
+                    .where(
                         AuditEvent.tool_name == connector_triage_job.CONNECTOR_TRIAGE_JOB_ID,
                         AuditEvent.event_type == "scheduler_job_blocked",
                     )
+                    .order_by(AuditEvent.created_at.asc(), AuditEvent.id.asc())
                 )
             ).scalars().all()
             assert len(blocked) == 1

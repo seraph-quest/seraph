@@ -10,15 +10,13 @@ this job never performs model inference and never auto-adopts any rule.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import timezone
 import logging
 from typing import Any
 
-from sqlmodel import col, select
-
 from src.audit.runtime import log_scheduler_job_event
+from src.auth.service import list_active_operator_sessions
 from src.db.engine import get_session
-from src.db.models import OperatorSession
 from src.memory.dreaming_promotion import (
     JudgmentRuleStatus,
     draft_nightly_judgment_rules,
@@ -36,48 +34,6 @@ logger = logging.getLogger(__name__)
 NIGHTLY_JUDGMENT_RULES_JOB_ID = "nightly_judgment_rule_drafting"
 
 
-def _aware(value: datetime) -> datetime:
-    return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
-
-
-def _is_active_session(record: OperatorSession, now: datetime) -> bool:
-    """Match ``src.auth.service._find_token_record`` active-session predicate."""
-    if (
-        record.is_bearer_tombstone is not False
-        or record.revoked_at is not None
-        or record.replaced_by_id is not None
-    ):
-        return False
-    idle_expires_at = _aware(record.idle_expires_at)
-    absolute_expires_at = _aware(record.absolute_expires_at)
-    return now < idle_expires_at and now < absolute_expires_at
-
-
-async def _active_operator_sessions(now: datetime) -> list[tuple[str, str, str | None]]:
-    """Return active ``(session_id, principal_id, operator_identity_id)`` tuples."""
-    async with get_session() as db:
-        records = (
-            await db.execute(
-                select(OperatorSession)
-                .where(
-                    col(OperatorSession.is_bearer_tombstone).is_(False),
-                    col(OperatorSession.revoked_at).is_(None),
-                    col(OperatorSession.replaced_by_id).is_(None),
-                )
-                .order_by(
-                    col(OperatorSession.last_seen_at).desc(),
-                    col(OperatorSession.created_at).desc(),
-                    col(OperatorSession.id).asc(),
-                )
-            )
-        ).scalars().all()
-    return [
-        (record.id, record.principal_id, record.operator_identity_id)
-        for record in records
-        if _is_active_session(record, now)
-    ]
-
-
 async def run_nightly_judgment_rules() -> dict[str, int]:
     """Draft pending judgment rules across all active operator sessions.
 
@@ -93,7 +49,7 @@ async def run_nightly_judgment_rules() -> dict[str, int]:
     failed_sessions = 0
 
     try:
-        active_sessions = await _active_operator_sessions(now)
+        active_sessions = await list_active_operator_sessions(now)
         if not active_sessions:
             await log_scheduler_job_event(
                 job_name=NIGHTLY_JUDGMENT_RULES_JOB_ID,

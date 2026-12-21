@@ -74,6 +74,7 @@ import os
 import re
 import shlex
 import sys
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -487,7 +488,7 @@ class CrossAreaReads:
                  for name, state in sorted(self.files.items())}
         for name, evidence in self.recorder.reads.items():
             files.setdefault(name, {"tests": 0, "deselected": 0, "stopped": True, "read": evidence})
-        path = self.report_dir / f"cross-area-{os.getpid()}-{len(list(self.report_dir.iterdir()))}.json"
+        path = self.report_dir / f"cross-area-{os.getpid()}-{uuid.uuid4().hex}.json"
         path.write_text(json.dumps({"files": files}, indent=1, sort_keys=True) + "\n", encoding="utf-8")
 
     @pytest.hookimpl(trylast=True)

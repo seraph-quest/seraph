@@ -1,16 +1,36 @@
-"""Structured browser-session runtime tool."""
+"""Structured browser-session runtime tool and approval-gated interactive actions."""
 
 from __future__ import annotations
+
+import hashlib
+import uuid
 
 from smolagents import tool
 
 from config.settings import settings
 from src.approval.runtime import get_current_session_id
+from src.audit.runtime import log_integration_event_sync, log_integration_timeout_event_sync
+from src.browser.live_runtime import (
+    LiveBrowserAction,
+    LiveBrowserError,
+    LiveBrowserErrorCode,
+    live_browser_runtime,
+)
 from src.browser.sessions import browser_session_runtime
 from src.extensions.browser_providers import list_browser_provider_inventory, select_active_browser_provider
 from src.extensions.registry import ExtensionRegistry, default_manifest_roots_for_workspace
 from src.extensions.state import connector_enabled_overrides, load_extension_state_payload
-from src.tools.browser_tool import browse_webpage, redact_browser_error
+from src.tools.browser_tool import (
+    _audit_seam_block,
+    _browser_details,
+    _seam_admitted,
+    browse_webpage,
+    browser_call_admission,
+    redact_browser_error,
+)
+
+_SUPPORTED_CAPTURES = frozenset({"extract", "html", "screenshot", "interactive"})
+_SEAM_ADMITTED_SESSION_ACTIONS = frozenset({"open", "navigate", "snapshot", "wait", "scroll"})
 
 
 def _resolve_browser_provider(requested_name: str = "") -> tuple[dict[str, str], str | None]:
@@ -55,11 +75,81 @@ def _browser_capture_error(content: object) -> str:
     return redact_browser_error(content)
 
 
+def _ensure_not_quarantined(session_payload: dict[str, object], session_id: str) -> str | None:
+    if session_payload.get("status") == "quarantined":
+        return f"Error: Browser session '{session_id}' is quarantined."
+    return None
+
+
+def _session_mutation_error(payload: dict[str, object] | None, session_id: str) -> str | None:
+    if payload is None:
+        return f"Error: Browser session '{session_id}' was not found."
+    err = payload.get("error")
+    if err:
+        return f"Error: Browser session '{session_id}' rejected update ({err})."
+    return None
+
+
 def _require_owner_session_id() -> str | None:
     session_id = get_current_session_id()
     if not session_id:
         return None
     return session_id
+
+
+def _check_unwrapped_seam(url: str, action: str) -> str | None:
+    if _seam_admitted():
+        return None
+    from src.runtime_plugins.browser_seam import browser_seam
+
+    block = browser_seam.evaluate()
+    if block is not None:
+        _audit_seam_block(block.reason, _browser_details(url, action))
+        return f"Error: browser capability is unavailable ({block.reason})."
+    return None
+
+
+def _log_live_outcome(
+    *,
+    action: str,
+    url: str,
+    outcome: str,
+    error_code: str = "",
+    extra: dict[str, object] | None = None,
+) -> None:
+    details = _browser_details(url, action)
+    if error_code:
+        details["error"] = error_code
+    if extra:
+        details.update(extra)
+    if error_code == LiveBrowserErrorCode.TIMEOUT.value:
+        log_integration_timeout_event_sync(
+            integration_type="browser",
+            name="playwright",
+            details={**details, "timeout_seconds": settings.browser_timeout},
+        )
+        return
+    log_integration_event_sync(
+        integration_type="browser",
+        name="playwright",
+        outcome=outcome,
+        details=details,
+    )
+
+
+def _handle_live_error(exc: LiveBrowserError, *, action: str, url: str) -> str:
+    outcome = "blocked" if exc.code in {
+        LiveBrowserErrorCode.SITE_POLICY_BLOCKED,
+        LiveBrowserErrorCode.FILE_UPLOAD_BLOCKED,
+        LiveBrowserErrorCode.STALE_SNAPSHOT,
+    } else "failed"
+    _log_live_outcome(action=action, url=url, outcome=outcome, error_code=exc.code.value)
+    return redact_browser_error(exc.message)
+
+
+def _value_digest_fields(value: str) -> tuple[str, int]:
+    raw = value.encode("utf-8")
+    return hashlib.sha256(raw).hexdigest(), len(raw)
 
 
 def _browser_provider_inventory() -> list[dict[str, object]]:
@@ -105,7 +195,7 @@ def _render_provider_inventory() -> str:
     lines: list[str] = []
     for item in inventory:
         state_bits = [
-            item["runtime_state"],
+            str(item["runtime_state"]),
             str(item["execution_mode"]),
         ]
         if item["selected"]:
@@ -129,9 +219,11 @@ def _render_session_list(owner_session_id: str) -> str:
         return "No browser sessions are open."
     lines = []
     for item in sessions:
+        sid = str(item["session_id"])
+        live_tag = " · live" if live_browser_runtime.has_session(owner_session_id=owner_session_id, session_id=sid) else ""
         lines.append(
-            f"- {item['session_id']} · {item['provider_name']} ({item['provider_kind']}) · "
-            f"{item['url']} · {item['snapshot_count']} snapshots · mode={item['execution_mode']}"
+            f"- {sid} · {item['provider_name']} ({item['provider_kind']}) · "
+            f"{item['url']} · {item['snapshot_count']} snapshots · mode={item['execution_mode']}{live_tag}"
         )
     return "\n".join(lines)
 
@@ -144,21 +236,29 @@ def browser_session(
     ref: str = "",
     provider: str = "",
     capture: str = "extract",
+    live: bool = False,
+    timeout_ms: int = 1000,
+    direction: str = "down",
+    amount: int = 600,
 ) -> str:
-    """Manage structured browser sessions and page references.
+    """Manage structured browser sessions, live navigation, and interactive page snapshots.
 
     Args:
-        action: One of providers, open, list, read, snapshot, or close.
-        url: URL for open.
-        session_id: Session id for read, snapshot, or close.
-        ref: Snapshot reference for read.
+        action: One of providers, open, navigate, list, read, snapshot, wait, scroll, or close.
+        url: URL for open or navigate.
+        session_id: Session id for navigate, read, snapshot, wait, scroll, or close.
+        ref: Snapshot reference for read, or interactive element ref for wait/scroll.
         provider: Optional browser provider name.
-        capture: extract, html, or screenshot.
+        capture: extract, html, screenshot, or interactive.
+        live: When True on open, keep a persistent Playwright page handle across calls.
+        timeout_ms: Wait duration/timeout in ms (1..10000) for wait.
+        direction: Scroll direction (down, up, top, bottom) for scroll.
+        amount: Scroll pixel delta (1..4000) for scroll.
     """
     normalized_action = action.strip().lower()
     normalized_capture = capture.strip().lower()
-    if normalized_capture not in {"extract", "html", "screenshot"}:
-        return "Error: capture must be 'extract', 'html', or 'screenshot'."
+    if normalized_capture not in _SUPPORTED_CAPTURES:
+        return "Error: capture must be 'extract', 'html', 'screenshot', or 'interactive'."
 
     owner_session_id = _require_owner_session_id()
     if owner_session_id is None:
@@ -175,14 +275,60 @@ def browser_session(
         return provider_error
 
     if normalized_action == "open":
-        if not url.strip():
+        target_url = url.strip()
+        if not target_url:
             return "Error: browser_session open requires a URL."
-        content = browse_webpage(url.strip(), action=normalized_capture)
+        use_live = live or normalized_capture == "interactive"
+        if use_live:
+            seam_err = _check_unwrapped_seam(target_url, "open")
+            if seam_err:
+                return seam_err
+            new_session_id = f"bs-{uuid.uuid4().hex[:10]}"
+            try:
+                snap = live_browser_runtime.open_session(
+                    owner_session_id=owner_session_id,
+                    session_id=new_session_id,
+                    url=target_url,
+                    capture=normalized_capture,
+                )
+            except LiveBrowserError as exc:
+                return _handle_live_error(exc, action="open", url=target_url)
+            try:
+                payload = browser_session_runtime.open_session(
+                    owner_session_id=owner_session_id,
+                    session_id=new_session_id,
+                    url=snap.url,
+                    provider_name=provider_info["provider_name"],
+                    provider_kind=provider_info["provider_kind"],
+                    execution_mode=provider_info["execution_mode"],
+                    capture=normalized_capture,
+                    content=snap.content,
+                )
+            except BaseException:
+                try:
+                    live_browser_runtime.close_session(owner_session_id=owner_session_id, session_id=new_session_id)
+                except Exception:
+                    pass
+                raise
+            _log_live_outcome(action="open", url=snap.url, outcome="succeeded")
+            fallback_note = (
+                f" Remote provider '{provider_info['provider_name']}' is staged; this session used the local browser runtime as the current execution mode."
+                if provider_info["execution_mode"] == "local_fallback"
+                else ""
+            )
+            rev_note = f" Revision: {snap.revision}." if snap.revision else ""
+            return (
+                f"Opened browser session {payload['session_id']} using {provider_info['provider_name']} "
+                f"({provider_info['provider_kind']}). Latest ref: {payload['latest_ref']}.{rev_note}{fallback_note}\n\n"
+                f"{payload['content']}"
+            )
+
+        content = browse_webpage(target_url, action=normalized_capture)
         if _browser_capture_failed(content):
             return _browser_capture_error(content)
         payload = browser_session_runtime.open_session(
             owner_session_id=owner_session_id,
-            url=url.strip(),
+            url=target_url,
             provider_name=provider_info["provider_name"],
             provider_kind=provider_info["provider_kind"],
             execution_mode=provider_info["execution_mode"],
@@ -200,54 +346,196 @@ def browser_session(
             f"{payload['content']}"
         )
 
-    if normalized_action == "snapshot":
-        if not session_id.strip():
-            return "Error: browser_session snapshot requires a session_id."
-        session_payload = browser_session_runtime.get_session(
-            session_id.strip(),
-            owner_session_id=owner_session_id,
-        )
+    if normalized_action == "navigate":
+        sid = session_id.strip()
+        target_url = url.strip()
+        if not sid or not target_url:
+            return "Error: browser_session navigate requires session_id and url."
+        seam_err = _check_unwrapped_seam(target_url, "navigate")
+        if seam_err:
+            return seam_err
+        session_payload = browser_session_runtime.get_session(sid, owner_session_id=owner_session_id)
         if session_payload is None:
-            return f"Error: Browser session '{session_id}' was not found."
+            return f"Error: Browser session '{sid}' was not found."
+        quarantined_err = _ensure_not_quarantined(session_payload, sid)
+        if quarantined_err:
+            return quarantined_err
+        nav_capture = normalized_capture
+        if not live_browser_runtime.has_session(owner_session_id=owner_session_id, session_id=sid):
+            return f"Error: Browser session '{sid}' is not a live interactive session. Open with capture='interactive' or live=True."
+        try:
+            snap = live_browser_runtime.navigate(
+                owner_session_id=owner_session_id,
+                session_id=sid,
+                url=target_url,
+                capture=nav_capture,
+            )
+        except LiveBrowserError as exc:
+            return _handle_live_error(exc, action="navigate", url=target_url)
+        payload: dict[str, object] | None = browser_session_runtime.navigate_session(
+            owner_session_id=owner_session_id,
+            session_id=sid,
+            url=snap.url,
+            capture=nav_capture,
+            content=snap.content,
+        )
+        mutation_err = _session_mutation_error(payload, sid)
+        if mutation_err:
+            return mutation_err
+        assert payload is not None
+        _log_live_outcome(action="navigate", url=snap.url, outcome="succeeded")
+        rev_note = f" Revision: {snap.revision}." if snap.revision else ""
+        return f"Navigated session {sid}. Latest ref: {payload['latest_ref']}.{rev_note}\n\n{payload['content']}"
+
+    if normalized_action == "snapshot":
+        sid = session_id.strip()
+        if not sid:
+            return "Error: browser_session snapshot requires a session_id."
+        session_payload = browser_session_runtime.get_session(sid, owner_session_id=owner_session_id)
+        if session_payload is None:
+            return f"Error: Browser session '{sid}' was not found."
         if session_payload.get("replayable") is False:
             return (
                 "Error: Browser session replay is unavailable after reload because "
                 "the private execution target was not persisted."
             )
-        capture_url = browser_session_runtime.get_session_capture_url(
-            session_id.strip(),
-            owner_session_id=owner_session_id,
-        )
+        if live_browser_runtime.has_session(owner_session_id=owner_session_id, session_id=sid):
+            quarantined_err = _ensure_not_quarantined(session_payload, sid)
+            if quarantined_err:
+                return quarantined_err
+            seam_err = _check_unwrapped_seam(str(session_payload.get("url") or ""), "snapshot")
+            if seam_err:
+                return seam_err
+            try:
+                snap = live_browser_runtime.snapshot(
+                    owner_session_id=owner_session_id,
+                    session_id=sid,
+                    capture=normalized_capture,
+                )
+            except LiveBrowserError as exc:
+                return _handle_live_error(exc, action="snapshot", url=str(session_payload.get("url") or ""))
+            snap_payload: dict[str, object] | None = browser_session_runtime.snapshot_session(
+                owner_session_id=owner_session_id,
+                session_id=sid,
+                capture=normalized_capture,
+                content=snap.content,
+            )
+            mutation_err = _session_mutation_error(snap_payload, sid)
+            if mutation_err:
+                return mutation_err
+            assert snap_payload is not None
+            _log_live_outcome(action="snapshot", url=snap.url, outcome="succeeded")
+            rev_note = f" Revision: {snap.revision}." if snap.revision else ""
+            return f"Captured snapshot {snap_payload['latest_ref']} for session {sid}.{rev_note}\n\n{snap_payload['content']}"
+
+        if normalized_capture == "interactive":
+            return f"Error: Browser session '{sid}' is not a live interactive session. Open with capture='interactive' or live=True."
+        capture_url = browser_session_runtime.get_session_capture_url(sid, owner_session_id=owner_session_id)
         if capture_url is None:
-            return f"Error: Browser session '{session_id}' was not found."
+            return f"Error: Browser session '{sid}' was not found."
         content = browse_webpage(capture_url, action=normalized_capture)
         if _browser_capture_failed(content):
             return _browser_capture_error(content)
-        payload = browser_session_runtime.snapshot_session(
+        snap_payload = browser_session_runtime.snapshot_session(
             owner_session_id=owner_session_id,
-            session_id=session_id.strip(),
+            session_id=sid,
             capture=normalized_capture,
             content=content,
         )
-        assert payload is not None
-        return f"Captured snapshot {payload['latest_ref']} for session {session_id}.\n\n{payload['content']}"
+        assert snap_payload is not None
+        return f"Captured snapshot {snap_payload['latest_ref']} for session {sid}.\n\n{snap_payload['content']}"
+
+    if normalized_action == "wait":
+        sid = session_id.strip()
+        if not sid:
+            return "Error: browser_session wait requires a session_id."
+        session_payload = browser_session_runtime.get_session(sid, owner_session_id=owner_session_id)
+        if session_payload is None:
+            return f"Error: Browser session '{sid}' was not found."
+        quarantined_err = _ensure_not_quarantined(session_payload, sid)
+        if quarantined_err:
+            return quarantined_err
+        seam_err = _check_unwrapped_seam(str(session_payload.get("url") or ""), "wait")
+        if seam_err:
+            return seam_err
+        try:
+            snap = live_browser_runtime.wait(
+                owner_session_id=owner_session_id,
+                session_id=sid,
+                ref=ref.strip(),
+                timeout_ms=timeout_ms,
+            )
+        except LiveBrowserError as exc:
+            return _handle_live_error(exc, action="wait", url=str(session_payload.get("url") or ""))
+        wait_payload = browser_session_runtime.record_live_action(
+            owner_session_id=owner_session_id,
+            session_id=sid,
+            action="wait",
+            url=snap.url,
+            content=snap.content,
+            ref_target=ref.strip(),
+        )
+        mutation_err = _session_mutation_error(wait_payload, sid)
+        if mutation_err:
+            return mutation_err
+        assert wait_payload is not None
+        _log_live_outcome(action="wait", url=snap.url, outcome="succeeded")
+        return f"Waited in session {sid}. Latest ref: {wait_payload['latest_ref']}. Revision: {snap.revision}.\n\n{wait_payload['content']}"
+
+    if normalized_action == "scroll":
+        sid = session_id.strip()
+        if not sid:
+            return "Error: browser_session scroll requires a session_id."
+        session_payload = browser_session_runtime.get_session(sid, owner_session_id=owner_session_id)
+        if session_payload is None:
+            return f"Error: Browser session '{sid}' was not found."
+        quarantined_err = _ensure_not_quarantined(session_payload, sid)
+        if quarantined_err:
+            return quarantined_err
+        seam_err = _check_unwrapped_seam(str(session_payload.get("url") or ""), "scroll")
+        if seam_err:
+            return seam_err
+        try:
+            snap = live_browser_runtime.scroll(
+                owner_session_id=owner_session_id,
+                session_id=sid,
+                direction=direction,
+                amount=amount,
+                ref=ref.strip(),
+            )
+        except LiveBrowserError as exc:
+            return _handle_live_error(exc, action="scroll", url=str(session_payload.get("url") or ""))
+        scroll_payload = browser_session_runtime.record_live_action(
+            owner_session_id=owner_session_id,
+            session_id=sid,
+            action="scroll",
+            url=snap.url,
+            content=snap.content,
+            ref_target=ref.strip(),
+        )
+        mutation_err = _session_mutation_error(scroll_payload, sid)
+        if mutation_err:
+            return mutation_err
+        assert scroll_payload is not None
+        _log_live_outcome(action="scroll", url=snap.url, outcome="succeeded")
+        return f"Scrolled session {sid}. Latest ref: {scroll_payload['latest_ref']}. Revision: {snap.revision}.\n\n{scroll_payload['content']}"
 
     if normalized_action == "read":
         if ref.strip():
-            payload = browser_session_runtime.read_ref(ref.strip(), owner_session_id=owner_session_id)
-            if payload is None:
+            ref_item = browser_session_runtime.read_ref(ref.strip(), owner_session_id=owner_session_id)
+            if ref_item is None:
                 return f"Error: Browser ref '{ref}' was not found."
             return (
-                f"{payload['ref']} · {payload['provider_name']} ({payload['provider_kind']}) · "
-                f"mode={payload['execution_mode']} · "
-                f"{payload['url']}\n\n{payload['content']}"
+                f"{ref_item['ref']} · {ref_item['provider_name']} ({ref_item['provider_kind']}) · "
+                f"mode={ref_item['execution_mode']} · "
+                f"{ref_item['url']}\n\n{ref_item['content']}"
             )
         if session_id.strip():
-            payload = browser_session_runtime.get_session(session_id.strip(), owner_session_id=owner_session_id)
-            if payload is None:
+            read_session = browser_session_runtime.get_session(session_id.strip(), owner_session_id=owner_session_id)
+            if read_session is None:
                 return f"Error: Browser session '{session_id}' was not found."
-            snapshots = payload.get("snapshots") or []
-            latest_ref = snapshots[-1]["ref"] if snapshots else ""
+            snapshots = read_session.get("snapshots")
+            latest_ref = snapshots[-1]["ref"] if isinstance(snapshots, list) and snapshots and isinstance(snapshots[-1], dict) else ""
             if latest_ref:
                 ref_payload = browser_session_runtime.read_ref(str(latest_ref), owner_session_id=owner_session_id)
                 if ref_payload is not None:
@@ -260,24 +548,133 @@ def browser_session(
         return "Error: browser_session read requires a session_id or ref."
 
     if normalized_action == "close":
-        if not session_id.strip():
+        sid = session_id.strip()
+        if not sid:
             return "Error: browser_session close requires a session_id."
-        payload = browser_session_runtime.close_session(session_id.strip(), owner_session_id=owner_session_id)
-        if payload is None:
-            return f"Error: Browser session '{session_id}' was not found."
-        return f"Closed browser session {session_id}."
+        try:
+            live_browser_runtime.close_session(owner_session_id=owner_session_id, session_id=sid)
+        except LiveBrowserError:
+            pass
+        closed_payload = browser_session_runtime.close_session(sid, owner_session_id=owner_session_id)
+        if closed_payload is None:
+            return f"Error: Browser session '{sid}' was not found."
+        return f"Closed browser session {sid}."
 
-    return "Error: Unsupported browser_session action. Use providers, open, list, read, snapshot, or close."
+    return "Error: Unsupported browser_session action. Use providers, open, navigate, list, read, snapshot, wait, scroll, or close."
+
+
+@tool
+def browser_interact(
+    action: str,
+    session_id: str,
+    ref: str,
+    expected_revision: str,
+    value: str = "",
+    submit: bool = False,
+) -> str:
+    """Execute an approval-gated interactive action on a live browser session.
+
+    Args:
+        action: One of click, fill, type, or select.
+        session_id: Active live browser session id.
+        ref: Interactive element ref (e.g. e1) from the latest interactive snapshot.
+        expected_revision: Exact Revision digest from the latest interactive snapshot.
+        value: Text value for fill/type or option value for select (never pass secret:// refs).
+        submit: When True on type, press Enter after typing.
+    """
+    owner_session_id = _require_owner_session_id()
+    if owner_session_id is None:
+        return "Error: browser_interact requires an active session."
+
+    try:
+        parsed_action = LiveBrowserAction(action.strip().lower())
+    except ValueError:
+        return "Error: browser_interact action must be click, fill, type, or select."
+
+    sid = session_id.strip()
+    if not sid:
+        return "Error: browser_interact requires a session_id."
+    session_payload = browser_session_runtime.get_session(sid, owner_session_id=owner_session_id)
+    if session_payload is None:
+        return f"Error: Browser session '{sid}' was not found."
+    quarantined_err = _ensure_not_quarantined(session_payload, sid)
+    if quarantined_err:
+        return quarantined_err
+
+    current_url = str(session_payload.get("url") or "")
+    seam_err = _check_unwrapped_seam(current_url, parsed_action.value)
+    if seam_err:
+        return seam_err
+
+    value_sha256 = ""
+    value_bytes = 0
+    digest_fields: dict[str, object] = {}
+    if parsed_action != LiveBrowserAction.CLICK:
+        value_sha256, value_bytes = _value_digest_fields(value)
+        digest_fields = {"value_sha256": value_sha256, "value_bytes": value_bytes}
+    try:
+        result = live_browser_runtime.interact(
+            owner_session_id=owner_session_id,
+            session_id=sid,
+            action=parsed_action,
+            ref=ref.strip(),
+            expected_revision=expected_revision.strip(),
+            value=value,
+            submit=submit,
+        )
+    except LiveBrowserError as exc:
+        return _handle_live_error(exc, action=parsed_action.value, url=current_url)
+
+    payload = browser_session_runtime.record_live_action(
+        owner_session_id=owner_session_id,
+        session_id=sid,
+        action=parsed_action.value,
+        url=result.target_url,
+        content=result.snapshot.content,
+        ref_target=result.ref,
+        value_sha256=value_sha256,
+        value_bytes=value_bytes,
+        is_submit=result.is_submit,
+    )
+    mutation_err = _session_mutation_error(payload, sid)
+    if mutation_err:
+        return mutation_err
+    assert payload is not None
+    _log_live_outcome(
+        action=parsed_action.value,
+        url=result.target_url,
+        outcome="succeeded",
+        extra={"element_ref": result.ref, "is_submit": result.is_submit, **digest_fields},
+    )
+    return (
+        f"Executed {parsed_action.value} on [{result.ref}] in session {sid}. "
+        f"Latest ref: {payload['latest_ref']}. Revision: {result.snapshot.revision}.\n\n"
+        f"{payload['content']}"
+    )
+
+
+def _redact_interact_audit_arguments(arguments: dict[str, object]) -> dict[str, object]:
+    """Never store raw form/typed input values in AuditEvent payloads."""
+    sanitized: dict[str, object] = {}
+    for key, val in arguments.items():
+        if key == "value":
+            digest_hex, byte_len = _value_digest_fields(str("" if val is None else val))
+            sanitized["value_sha256"] = digest_hex
+            sanitized["value_bytes"] = byte_len
+            continue
+        sanitized[key] = val
+    return sanitized
 
 
 def _browser_session_admission(arguments: dict):
-    """#1327: the browser seam admits only the actions that start a browser (open, snapshot)."""
-    if str(arguments.get("action") or "list").strip().lower() not in {"open", "snapshot"}:
+    """#1327: the browser seam admits only actions that touch a browser."""
+    if str(arguments.get("action") or "list").strip().lower() not in _SEAM_ADMITTED_SESSION_ACTIONS:
         return None
-    from src.tools.browser_tool import browser_call_admission
     return browser_call_admission(arguments)
 
 
-# #1327: browser_session consumes the browser seam through browse_webpage; the
-# approval and authority wrappers admit its browsing actions through this hook.
+# #1327: browser_session and browser_interact consume the browser seam; wrappers
+# admit live browser actions through these hooks.
 setattr(browser_session, "get_capability_admission", _browser_session_admission)
+setattr(browser_interact, "get_capability_admission", browser_call_admission)
+setattr(browser_interact, "get_audit_arguments", _redact_interact_audit_arguments)

@@ -537,6 +537,8 @@ OWNERS = (*OWNERS,
     *_owned("seraph.browser.v1", _CAP, {
         "src.browser.sessions:ProfiledInteractionSessions": "lifecycle_method",
         "src.browser.sessions:ProfiledInteractionSessions.open": "background_task",
+        "src.browser.live_runtime:LiveBrowserRuntime._ensure_loop_locked": "thread",
+        "src.browser.live_runtime:LiveBrowserRuntime._track_bg_task": "background_task",
         "src.browser.task_runner:ProfiledInteractionPage": "lifecycle_method",
         "src.browser.task_runner:ProfiledInteractionPage.start": "background_task",
         "src.browser.task_runner:BrowserTaskRunner._execute": "background_task",

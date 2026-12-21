@@ -243,6 +243,10 @@ PROCESS_STATE: dict[str, Entry] = {
     "src.auth.coach_phone:_POLICY": Entry("singleton", Shared(
         "#1478 the coach phone ingress policy: a frozen dataclass of tuple allow-lists, assigned once "
         "at import and never mutated, carrying no per-test state")),
+    "src.browser.live_runtime:live_browser_runtime": Entry(
+        "singleton",
+        Reset("src.browser.live_runtime:reset_live_browser_runtime"),
+    ),
     "src.browser.sessions:browser_session_runtime": Entry("singleton", RESTORE),
     "src.browser.sessions:profiled_interaction_sessions": Entry("singleton", RESTORE),
     "src.connectors.gmail_provider:gmail_mail_provider": Entry("singleton", RESTORE),

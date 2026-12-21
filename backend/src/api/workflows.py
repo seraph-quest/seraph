@@ -17,7 +17,7 @@ import uuid
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field, StrictInt, model_validator
 from sqlalchemy import or_
 from sqlmodel import col, select
@@ -8485,19 +8485,49 @@ async def _safe_repo_repair_projection(
     }
 
 
+_DELEGATABLE_SOURCE_RECOVERY_CODES = frozenset({
+    "repository_source_recovery_unavailable",
+    "original_producer_registration_missing",
+})
+
+
 def _has_live_repo_producer(source: Any, job_id: str) -> bool:
-    callbacks = getattr(source, "_iterative_process_callbacks", None) or {}
+    lanes = getattr(source, "_iterative_lanes", None) or {}
+    if lanes.get(job_id) is not None:
+        return True
     process_jobs = getattr(source, "_iterative_process_jobs", None) or {}
-    for iteration_id, tracked_job in process_jobs.items():
-        if getattr(tracked_job, "job_id", None) == job_id:
-            callback = callbacks.get(iteration_id)
-            if callback is not None and not callback.done():
+    matched_iterations = {
+        str(iteration_id)
+        for iteration_id, tracked_job in process_jobs.items()
+        if getattr(tracked_job, "job_id", None) == job_id
+    }
+    for attr in ("_iterative_process_callbacks", "_iterative_model_callbacks"):
+        callbacks = getattr(source, attr, None) or {}
+        for key, callback in callbacks.items():
+            if callback is None:
+                continue
+            done_fn = getattr(callback, "done", None)
+            if callable(done_fn) and done_fn():
+                continue
+            key_str = str(key)
+            raw_key = key_str.removeprefix("quarantine:")
+            if (
+                key_str == job_id
+                or raw_key == job_id
+                or raw_key in matched_iterations
+                or getattr(callback, "job_id", None) == job_id
+            ):
                 return True
     return False
 
 
 @router.post("/workflows/repo-repair/{job_id}/source-recovery")
-async def recover_repo_repair_source(job_id: str, req: RepoSourceRecoveryRequest, request: Request):
+async def recover_repo_repair_source(
+    job_id: str,
+    req: RepoSourceRecoveryRequest,
+    request: Request,
+    response: Response,
+):
     operator = _require_authenticated_capability_operator(request)
     safe_job_id, _job = await _owned_repo_repair_job(job_id, operator)
     from src.workflows.repo_repair_source_recovery import (
@@ -8515,7 +8545,7 @@ async def recover_repo_repair_source(job_id: str, req: RepoSourceRecoveryRequest
     except RepositorySourceRecoveryError as exc:
         restart_orphans = getattr(source, "_restart_orphans", None) if source is not None else None
         if (
-            exc.code == "repository_source_recovery_unavailable"
+            exc.code in _DELEGATABLE_SOURCE_RECOVERY_CODES
             and restart_orphans is not None
             and safe_job_id in restart_orphans
             and not _has_live_repo_producer(source, safe_job_id)
@@ -8549,6 +8579,7 @@ async def recover_repo_repair_source(job_id: str, req: RepoSourceRecoveryRequest
                     attempt_id=open_attempt.attempt_id if open_attempt is not None else None,
                     action=req.action,
                 )
+                response.headers["Cache-Control"] = "no-store"
                 return receipt.model_dump(mode="json")
             except reconciler_mod.RepoRestartRecoveryError as rec_exc:
                 raise HTTPException(status_code=rec_exc.status_code, detail={

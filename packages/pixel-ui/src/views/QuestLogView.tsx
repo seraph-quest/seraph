@@ -38,6 +38,13 @@ enum QuestLogTab {
   Routines = "routines",
 }
 
+enum StandingGoalAction {
+  Evaluate = "evaluate",
+  Pause = "pause",
+  Resume = "resume",
+  Cancel = "cancel",
+}
+
 const QUEST_LOG_TABS = [
   { id: QuestLogTab.Quests, label: "Quests & Inbox", icon: <PixelIcon name={PixelIconName.QuestLog} /> },
   { id: QuestLogTab.WorkBoard, label: "WorkBoard", icon: <PixelIcon name={PixelIconName.Check} /> },
@@ -269,6 +276,7 @@ export function QuestLogView({
           "Full goal tree and guardian queue are available on desktop/web; Coach rhythm and check-ins are active on paired mobile.",
         );
         setAttentionItems([]);
+        setStandingGoals([]);
         onUnreadCountChange?.(0);
         const [rhythmRes, focusRes] = await Promise.allSettled([
           bridge.apiFetch("/api/coach/journal/rhythm", { cache: "no-store" }),
@@ -352,6 +360,13 @@ export function QuestLogView({
       if (standingRes.status === "fulfilled" && standingRes.value.ok) {
         const sgData = (await standingRes.value.json()) as { contracts?: unknown };
         setStandingGoals(Array.isArray(sgData.contracts) ? (sgData.contracts as StandingGoalContract[]) : []);
+      } else {
+        const status = standingRes.status === "fulfilled" ? standingRes.value.status : null;
+        setStandingGoalNotice(
+          status !== null
+            ? `Could not load standing goals (HTTP ${status}).`
+            : "Network error while loading standing goals.",
+        );
       }
     } catch {
       setError("Failed to refresh Quest Log state.");
@@ -606,7 +621,7 @@ export function QuestLogView({
 
   const handleStandingGoalAction = async (
     contractId: string,
-    action: "evaluate" | "pause" | "resume" | "cancel",
+    action: StandingGoalAction,
   ) => {
     setStandingGoalBusyId(`${contractId}:${action}`);
     setStandingGoalNotice(null);
@@ -616,7 +631,7 @@ export function QuestLogView({
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(action === "evaluate" ? { note: "operator_ui" } : { reason: "operator_ui" }),
+          body: JSON.stringify(action === StandingGoalAction.Evaluate ? { note: "operator_ui" } : { reason: "operator_ui" }),
         },
       );
       if (!resp.ok) {
@@ -1292,7 +1307,7 @@ export function QuestLogView({
                 <PixelButton
                   type="submit"
                   variant={ButtonVariant.Secondary}
-                  disabled={standingGoalBusyId === "create" || activeGoalsList.length === 0}
+                  disabled={standingGoalBusyId !== null || activeGoalsList.length === 0}
                 >
                   <PixelIcon name={PixelIconName.Plus} />
                   <span>Add Standing Goal</span>
@@ -1328,14 +1343,14 @@ export function QuestLogView({
                               <PixelButton
                                 variant={ButtonVariant.Primary}
                                 disabled={standingGoalBusyId !== null}
-                                onClick={() => void handleStandingGoalAction(contract.contract_id, "evaluate")}
+                                onClick={() => void handleStandingGoalAction(contract.contract_id, StandingGoalAction.Evaluate)}
                               >
                                 <span>Evaluate</span>
                               </PixelButton>
                               <PixelButton
                                 variant={ButtonVariant.Secondary}
                                 disabled={standingGoalBusyId !== null}
-                                onClick={() => void handleStandingGoalAction(contract.contract_id, "pause")}
+                                onClick={() => void handleStandingGoalAction(contract.contract_id, StandingGoalAction.Pause)}
                               >
                                 <span>Pause</span>
                               </PixelButton>
@@ -1345,7 +1360,7 @@ export function QuestLogView({
                             <PixelButton
                               variant={ButtonVariant.Primary}
                               disabled={standingGoalBusyId !== null}
-                              onClick={() => void handleStandingGoalAction(contract.contract_id, "resume")}
+                              onClick={() => void handleStandingGoalAction(contract.contract_id, StandingGoalAction.Resume)}
                             >
                               <span>Resume</span>
                             </PixelButton>
@@ -1353,7 +1368,7 @@ export function QuestLogView({
                           <PixelButton
                             variant={ButtonVariant.Ghost}
                             disabled={standingGoalBusyId !== null}
-                            onClick={() => void handleStandingGoalAction(contract.contract_id, "cancel")}
+                            onClick={() => void handleStandingGoalAction(contract.contract_id, StandingGoalAction.Cancel)}
                           >
                             <span>Cancel</span>
                           </PixelButton>

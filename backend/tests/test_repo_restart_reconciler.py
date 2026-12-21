@@ -389,9 +389,11 @@ async def test_workflows_source_recovery_delegates_for_boot_orphan_and_preserves
                 self.job_id = job_id
 
         class _FakeSource:
-            def __init__(self, orphans, callbacks=None, jobs=None) -> None:
+            def __init__(self, orphans, callbacks=None, model_callbacks=None, lanes=None, jobs=None) -> None:
                 self._restart_orphans = orphans
                 self._iterative_process_callbacks = callbacks or {}
+                self._iterative_model_callbacks = model_callbacks or {}
+                self._iterative_lanes = lanes or {}
                 self._iterative_process_jobs = jobs or {}
 
         app = FastAPI()
@@ -446,6 +448,59 @@ async def test_workflows_source_recovery_delegates_for_boot_orphan_and_preserves
                 "no_learning": True,
             }
 
+            # Case 1b: Live quarantine process callback -> MUST return HTTP 503.
+            quarantine_proc_source = _FakeSource(
+                orphans=frozenset({"job-orphan-api"}),
+                callbacks={"quarantine:iter-boot-1": _DummyCallback(done=False)},
+                jobs={"iter-boot-1": _DummyJob("job-orphan-api")},
+            )
+            monkeypatch.setattr(
+                workflows_api,
+                "_repo_repair_source_owner",
+                lambda: (object(), quarantine_proc_source, object()),
+            )
+            resp_q_proc = await client.post(
+                "/api/workflows/repo-repair/job-orphan-api/source-recovery",
+                json={"expected_job_revision": 5, "action": "reconcile_original_cleanup"},
+            )
+            assert resp_q_proc.status_code == 503
+            assert resp_q_proc.json()["detail"]["code"] == "repository_source_recovery_unavailable"
+
+            # Case 1c: Live quarantine model callback -> MUST return HTTP 503.
+            quarantine_model_source = _FakeSource(
+                orphans=frozenset({"job-orphan-api"}),
+                model_callbacks={"quarantine:iter-boot-1": _DummyCallback(done=False)},
+                jobs={"iter-boot-1": _DummyJob("job-orphan-api")},
+            )
+            monkeypatch.setattr(
+                workflows_api,
+                "_repo_repair_source_owner",
+                lambda: (object(), quarantine_model_source, object()),
+            )
+            resp_q_model = await client.post(
+                "/api/workflows/repo-repair/job-orphan-api/source-recovery",
+                json={"expected_job_revision": 5, "action": "reconcile_original_cleanup"},
+            )
+            assert resp_q_model.status_code == 503
+            assert resp_q_model.json()["detail"]["code"] == "repository_source_recovery_unavailable"
+
+            # Case 1d: Held iterative lane for job_id -> MUST return HTTP 503.
+            lane_source = _FakeSource(
+                orphans=frozenset({"job-orphan-api"}),
+                lanes={"job-orphan-api": _FakeLane()},
+            )
+            monkeypatch.setattr(
+                workflows_api,
+                "_repo_repair_source_owner",
+                lambda: (object(), lane_source, object()),
+            )
+            resp_lane = await client.post(
+                "/api/workflows/repo-repair/job-orphan-api/source-recovery",
+                json={"expected_job_revision": 5, "action": "reconcile_original_cleanup"},
+            )
+            assert resp_lane.status_code == 503
+            assert resp_lane.json()["detail"]["code"] == "repository_source_recovery_unavailable"
+
             # Case 2: Non-orphan run -> MUST return HTTP 503 repository_source_recovery_unavailable.
             non_orphan_source = _FakeSource(orphans=frozenset())
             monkeypatch.setattr(
@@ -460,7 +515,7 @@ async def test_workflows_source_recovery_delegates_for_boot_orphan_and_preserves
             assert resp_non_orphan.status_code == 503
             assert resp_non_orphan.json()["detail"]["code"] == "repository_source_recovery_unavailable"
 
-            # Case 3: Recorded boot orphan without live producer -> delegates to repo_restart_reconciler.
+            # Case 3: Recorded boot orphan without live producer -> delegates to repo_restart_reconciler with no-store.
             orphan_source = _FakeSource(orphans=frozenset({"job-orphan-api"}))
             monkeypatch.setattr(
                 workflows_api,
@@ -483,7 +538,87 @@ async def test_workflows_source_recovery_delegates_for_boot_orphan_and_preserves
                 json={"expected_job_revision": 5, "action": "settle_original_host_boot_cleanup"},
             )
             assert resp_reconciled.status_code == 200, resp_reconciled.text
+            assert resp_reconciled.headers.get("cache-control") == "no-store"
             body = resp_reconciled.json()
             assert body["outcome"] == RecoveryOutcome.CLOSED_NO_RESULT.value
             assert body["task_id"] == "task-orphan-api"
             assert body["attempt_id"] == "att-orphan-api"
+
+            # Case 4: Real projection check raising original_producer_registration_missing delegates cleanly.
+            await _seed_orphan_run(
+                job_id="job-reg-missing",
+                task_id="task-reg-missing",
+                attempt_id="att-reg-missing",
+            )
+            monkeypatch.setattr(
+                workflows_api,
+                "_owned_repo_repair_job",
+                AsyncMock(return_value=("job-reg-missing", None)),
+            )
+            missing_source = _FakeSource(orphans=frozenset({"job-reg-missing"}))
+            monkeypatch.setattr(
+                workflows_api,
+                "_repo_repair_source_owner",
+                lambda: (object(), missing_source, object()),
+            )
+
+            class _FakeWorkLimits:
+                max_iterations = 1
+
+            class _FakeWork:
+                limits = _FakeWorkLimits()
+
+            class _FakeRepoRepairSourceMod:
+                @staticmethod
+                def read_repository_original(_run):
+                    return ({"repository_attempt_id": "att-reg-missing", "original_input": {}}, _FakeWork())
+
+                @staticmethod
+                def read_repository_inventory(_run):
+                    return {"schema": "repository.checkpoint_inventory.v4"}
+
+                @staticmethod
+                def _source_digest(_val):
+                    return "d" * 64
+
+                @staticmethod
+                def iteration_identity(_job_id, _att_id, _digest, _idx):
+                    return "iter-boot-1"
+
+                @staticmethod
+                def _repository_record(run, cid):
+                    for item in json.loads(run.checkpoint_receipts_json or "[]"):
+                        if item.get("checkpoint_id") == cid:
+                            return item.get("payload")
+                    return None
+
+            monkeypatch.setattr(source_recovery_mod, "_source", lambda: _FakeRepoRepairSourceMod)
+
+            async def _real_projection_recovery(service, jobs, *, job_id, owner, expected_job_revision, action):
+                async with db_engine.get_session() as db:
+                    run = (
+                        await db.execute(
+                            select(WorkflowRunState).where(col(WorkflowRunState.run_identity) == job_id)
+                        )
+                    ).scalar_one()
+                source_recovery_mod.repository_source_recovery_projection(service, jobs, run)
+                raise source_recovery_mod.RepositorySourceRecoveryError(
+                    "repository_source_recovery_unavailable",
+                    status_code=503,
+                )
+
+            monkeypatch.setattr(
+                source_recovery_mod,
+                "recover_original_repository_cleanup",
+                _real_projection_recovery,
+            )
+            resp_missing_reg = await client.post(
+                "/api/workflows/repo-repair/job-reg-missing/source-recovery",
+                json={"expected_job_revision": 5, "action": "settle_original_host_boot_cleanup"},
+            )
+            assert resp_missing_reg.status_code == 200, resp_missing_reg.text
+            assert resp_missing_reg.headers.get("cache-control") == "no-store"
+            missing_body = resp_missing_reg.json()
+            assert missing_body["outcome"] == RecoveryOutcome.CLOSED_NO_RESULT.value
+            assert missing_body["task_id"] == "task-reg-missing"
+            assert missing_body["attempt_id"] == "att-reg-missing"

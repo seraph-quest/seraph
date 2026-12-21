@@ -383,7 +383,8 @@ async def test_standing_goal_driver_fences_stale_scheduler_epoch(
 
             async def _bump_then_eval(**kwargs):
                 await _bump_epoch_unguarded(99)
-                return await original_eval(workspace_root=tmp_path, **kwargs)
+                kwargs["workspace_root"] = tmp_path
+                return await original_eval(**kwargs)
 
             monkeypatch.setattr(standing_goal_service, "evaluate_iteration", _bump_then_eval)
             await job.func()
@@ -404,8 +405,161 @@ async def test_standing_goal_driver_fences_stale_scheduler_epoch(
                         )
                     )
                 ).scalars().all()
-            if events:
-                details = json.loads(events[-1].details_json)
-                assert details["allow_model_inference"] is False
+            assert events, "expected scheduler_job_blocked audit event on stale epoch"
+            details = json.loads(events[-1].details_json)
+            assert details["reason"] == "composition_dependency_changed"
+            assert details["allow_model_inference"] is False
         finally:
             await _teardown_scheduler_lifecycle()
+
+
+async def test_standing_goal_driver_isolates_corrupt_session_and_reports_partial_counts(
+    service_db,  # noqa: F811
+    monkeypatch,
+    tmp_path,
+):
+    monkeypatch.setattr(auth_service, "local_no_login_active", lambda: False)
+    start_dt = datetime(2026, 12, 21, 12, 0, tzinfo=timezone.utc)
+    with use_fake_clock(start=start_dt.timestamp()) as clock:
+        now = clock.now(timezone.utc)
+        async with db_engine.get_session() as db:
+            db.add_all(
+                [
+                    _make_session(session_id="sess-bad", principal_id="op-bad", now=now),
+                    _make_session(session_id="sess-good", principal_id="op-good", now=now),
+                    Goal(
+                        id="goal-corrupt",
+                        title="Corrupt envelope goal",
+                        level="weekly",
+                        domain="productivity",
+                        status="active",
+                        owner_principal_id="op-bad",
+                        owner_session_id="sess-bad",
+                        goal_programmes_json="{not-valid-json",
+                    ),
+                    Goal(
+                        id="goal-good",
+                        title="Healthy goal",
+                        level="weekly",
+                        domain="productivity",
+                        status="active",
+                        owner_principal_id="op-good",
+                        owner_session_id="sess-good",
+                    ),
+                ]
+            )
+        good_op = _make_operator("sess-good", "op-good", now)
+        good_contract = await standing_goal_service.create_contract(
+            operator=good_op,
+            request=StandingGoalCreateRequest(
+                goal_id="goal-good",
+                title="Healthy file check",
+                exit_gates=(
+                    DeterministicExitGate(
+                        gate_id="g-ok",
+                        kind=ExitGateKind.FILE_EXISTS,
+                        relative_path="healthy.txt",
+                    ),
+                ),
+                max_iterations=3,
+                max_wall_clock_seconds=600,
+            ),
+        )
+        (tmp_path / "healthy.txt").write_text("ok", encoding="utf-8")
+
+        shared_counts = {
+            "sessions_checked": 0,
+            "contracts_checked": 0,
+            "completed_count": 0,
+            "exhausted_count": 0,
+            "failed_contracts": 0,
+        }
+        await standing_goal_service.evaluate_due_contracts(
+            now=now,
+            workspace_root=tmp_path,
+            counts=shared_counts,
+        )
+        assert shared_counts == {
+            "sessions_checked": 2,
+            "contracts_checked": 1,
+            "completed_count": 1,
+            "exhausted_count": 0,
+            "failed_contracts": 1,
+        }
+        refreshed = await standing_goal_service.get_contract(
+            operator=good_op,
+            contract_id=good_contract.contract_id,
+        )
+        assert refreshed.status is StandingGoalStatus.COMPLETED
+
+        # Verify mid-tick LifecycleBlocked preserves partial counts in the shared dict.
+        second_contract = await standing_goal_service.create_contract(
+            operator=good_op,
+            request=StandingGoalCreateRequest(
+                goal_id="goal-good",
+                title="Blocked mid-tick",
+                exit_gates=(
+                    DeterministicExitGate(
+                        gate_id="g-b1",
+                        kind=ExitGateKind.FILE_EXISTS,
+                        relative_path="healthy.txt",
+                    ),
+                ),
+                max_iterations=3,
+                max_wall_clock_seconds=600,
+            ),
+        )
+        third_contract = await standing_goal_service.create_contract(
+            operator=good_op,
+            request=StandingGoalCreateRequest(
+                goal_id="goal-good",
+                title="Blocked on second",
+                exit_gates=(
+                    DeterministicExitGate(
+                        gate_id="g-b2",
+                        kind=ExitGateKind.FILE_EXISTS,
+                        relative_path="healthy.txt",
+                    ),
+                ),
+                max_iterations=3,
+                max_wall_clock_seconds=600,
+            ),
+        )
+        from src.runtime_plugins.lifecycle import LifecycleBlocked
+
+        original_eval = standing_goal_service.evaluate_iteration
+
+        async def _eval_then_block(**kwargs):
+            if kwargs["contract_id"] == third_contract.contract_id:
+                raise LifecycleBlocked("composition_dependency_changed")
+            kwargs["workspace_root"] = tmp_path
+            return await original_eval(**kwargs)
+
+        monkeypatch.setattr(standing_goal_service, "evaluate_iteration", _eval_then_block)
+        monkeypatch.setattr(
+            standing_goal_service,
+            "evaluate_due_contracts",
+            lambda **kwargs: standing_goal_service.__class__.evaluate_due_contracts(
+                standing_goal_service,
+                now=kwargs["now"],
+                workspace_root=tmp_path,
+                counts=kwargs["counts"],
+            ),
+        )
+        with pytest.raises(LifecycleBlocked):
+            await standing_goal_driver_job.run_standing_goal_driver()
+        async with db_engine.get_session() as db:
+            blocked_events = (
+                await db.execute(
+                    select(AuditEvent).where(
+                        col(AuditEvent.tool_name) == standing_goal_driver_job.STANDING_GOAL_DRIVER_JOB_ID,
+                        col(AuditEvent.event_type) == "scheduler_job_blocked",
+                    )
+                )
+            ).scalars().all()
+        assert blocked_events
+        blocked_details = json.loads(blocked_events[-1].details_json)
+        assert blocked_details["contracts_checked"] == 1
+        assert blocked_details["completed_count"] == 1
+        assert blocked_details["allow_model_inference"] is False
+        assert second_contract.contract_id != third_contract.contract_id

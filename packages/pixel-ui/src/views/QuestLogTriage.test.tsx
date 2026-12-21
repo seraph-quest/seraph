@@ -369,4 +369,29 @@ describe("QuestLogView P3 Routines tab and Proactive Triage Desk", () => {
     expect(screen.queryByTestId("standing-goals-card")).toBeNull();
     expect(calls.some((c) => c.path.includes("standing-goals"))).toBe(false);
   });
+
+  it("shows standing goal error notice when GET /api/work-board/standing-goals fails", async () => {
+    const apiFetch = vi.fn(async (path: string) => {
+      if (path === "/api/goals/tree") return jsonResp([]);
+      if (path === "/api/goals/dashboard") return jsonResp({ active_count: 0, completed_count: 0 });
+      if (path === "/api/guardian/opportunities?limit=10") return jsonResp({ opportunities: [] });
+      if (path === "/api/coach/journal/rhythm") return jsonResp({ paused: false });
+      if (path === "/api/coach/journal/checkins/morning/focus") return jsonResp({});
+      if (path === "/api/guardian/inbox/attention?limit=20") return jsonResp({ unread_count: 0, items: [] });
+      if (path === "/api/work-board/standing-goals") return jsonResp({ detail: "boom" }, 500);
+      return jsonResp({}, 404);
+    });
+
+    render(
+      <QuestLogView
+        bridge={makeBridge({ apiFetch })}
+        onStartCheckInInSanctum={vi.fn(async () => true)}
+      />,
+    );
+
+    const card = await screen.findByTestId("standing-goals-card");
+    await waitFor(() =>
+      expect(within(card).getByTestId("standing-goal-notice").textContent).toContain("HTTP 500"),
+    );
+  });
 });

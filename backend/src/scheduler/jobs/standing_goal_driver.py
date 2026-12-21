@@ -40,7 +40,7 @@ async def run_standing_goal_driver() -> dict[str, int]:
     }
 
     try:
-        counts = await standing_goal_service.evaluate_due_contracts(now=now)
+        await standing_goal_service.evaluate_due_contracts(now=now, counts=counts)
         duration_ms = int((get_clock().perf_counter() - started_at) * 1000)
         if counts["sessions_checked"] == 0:
             await log_scheduler_job_event(

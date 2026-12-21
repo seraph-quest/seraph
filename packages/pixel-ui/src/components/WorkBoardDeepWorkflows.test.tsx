@@ -485,4 +485,41 @@ describe("WorkBoardTaskInspector (real backend contracts)", () => {
       expect(calls.some((c) => c.url === "/api/workflows/repo-repair/rj-rec/source-recovery")).toBe(false);
     });
   });
+
+  it("surfaces detail.code when canonical source-recovery fails", async () => {
+    const apiFetch: SeraphHostBridge["apiFetch"] = vi.fn(async (input, init) => {
+      const url = String(input);
+      if (url === "/api/work-board/tasks/t-rec-err") {
+        return jsonResp({
+          task: {
+            task_id: "t-rec-err",
+            title: "Wedged repair",
+            goal_id: "g-1",
+            status: "blocked",
+            task_revision: 3,
+            capability_id: "engineering.repo-repair.v1",
+            repository_review: { repository_job_id: "rj-err" },
+          },
+        });
+      }
+      if (url === "/api/workflows/repo-repair/rj-err") {
+        return jsonResp({
+          job_id: "rj-err",
+          status: "unknown_external_effect",
+          revision: 2,
+          source_recovery: { state: "held_unknown" },
+        });
+      }
+      if (url === "/api/work-board/tasks/t-rec-err/source-recovery" && init?.method === "POST") {
+        return jsonResp({ detail: { code: "PRODUCER_STILL_ALIVE" } }, false, 409);
+      }
+      return jsonResp({}, false, 404);
+    });
+
+    render(<WorkBoardTaskInspector bridge={makeBridge(apiFetch)} taskId="t-rec-err" onUpdated={vi.fn()} onClose={vi.fn()} />);
+    await screen.findByTestId("inspector-repo-repair-panel");
+    fireEvent.click(screen.getByRole("button", { name: "Reconcile Cleanup" }));
+
+    expect(await screen.findByText(/HTTP 409: PRODUCER_STILL_ALIVE/)).toBeInTheDocument();
+  });
 });

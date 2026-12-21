@@ -1627,6 +1627,7 @@ class StandingGoalContractService:
         workspace_root: Path | None = None,
         command_runner: SandboxedCommandRunner | None = None,
         max_contracts_per_session: int = MAX_STANDING_CONTRACTS_PER_GOAL,
+        counts: dict[str, int] | None = None,
     ) -> dict[str, int]:
         """Evaluate active standing goal contracts for all active operator sessions.
 
@@ -1639,13 +1640,14 @@ class StandingGoalContractService:
         effective_now = _aware_utc(now) if now is not None else self._now()
         bound = max(1, int(max_contracts_per_session))
         active_sessions = await list_active_operator_sessions(effective_now)
-        counts = {
-            "sessions_checked": 0,
-            "contracts_checked": 0,
-            "completed_count": 0,
-            "exhausted_count": 0,
-            "failed_contracts": 0,
-        }
+        if counts is None:
+            counts = {
+                "sessions_checked": 0,
+                "contracts_checked": 0,
+                "completed_count": 0,
+                "exhausted_count": 0,
+                "failed_contracts": 0,
+            }
         if not active_sessions:
             return counts
 
@@ -1663,37 +1665,46 @@ class StandingGoalContractService:
                 operator_identity_id=identity_id,
             )
             counts["sessions_checked"] += 1
-            contracts = await self.list_contracts(operator=operator)
-            active_contracts = [
-                contract for contract in contracts if contract.status is StandingGoalStatus.ACTIVE
-            ][:bound]
-            for contract in active_contracts:
-                try:
-                    if current_tick() is not None:
-                        async with database.get_session() as fence_db:
-                            await assert_tick_fence(fence_db)
-                    with fenced_step():
-                        updated, _record = await self.evaluate_iteration(
-                            operator=operator,
-                            contract_id=contract.contract_id,
-                            note="",
-                            workspace_root=workspace_root,
-                            command_runner=command_runner,
+            try:
+                contracts = await self.list_contracts(operator=operator)
+                active_contracts = [
+                    contract for contract in contracts if contract.status is StandingGoalStatus.ACTIVE
+                ][:bound]
+                for contract in active_contracts:
+                    try:
+                        if current_tick() is not None:
+                            async with database.get_session() as fence_db:
+                                await assert_tick_fence(fence_db)
+                        with fenced_step():
+                            updated, _record = await self.evaluate_iteration(
+                                operator=operator,
+                                contract_id=contract.contract_id,
+                                note="",
+                                workspace_root=workspace_root,
+                                command_runner=command_runner,
+                            )
+                        counts["contracts_checked"] += 1
+                        if updated.status is StandingGoalStatus.COMPLETED:
+                            counts["completed_count"] += 1
+                        elif updated.status is StandingGoalStatus.BUDGET_EXHAUSTED:
+                            counts["exhausted_count"] += 1
+                    except LifecycleBlocked:
+                        raise
+                    except Exception:
+                        counts["failed_contracts"] += 1
+                        log.exception(
+                            "standing_goal_driver evaluation failed for contract_id=%s session_id=%s",
+                            contract.contract_id,
+                            session_id,
                         )
-                    counts["contracts_checked"] += 1
-                    if updated.status is StandingGoalStatus.COMPLETED:
-                        counts["completed_count"] += 1
-                    elif updated.status is StandingGoalStatus.BUDGET_EXHAUSTED:
-                        counts["exhausted_count"] += 1
-                except LifecycleBlocked:
-                    raise
-                except Exception:
-                    counts["failed_contracts"] += 1
-                    log.exception(
-                        "standing_goal_driver evaluation failed for contract_id=%s session_id=%s",
-                        contract.contract_id,
-                        session_id,
-                    )
+            except LifecycleBlocked:
+                raise
+            except Exception:
+                counts["failed_contracts"] += 1
+                log.exception(
+                    "standing_goal_driver failed loading contracts for session_id=%s",
+                    session_id,
+                )
         return counts
 
 

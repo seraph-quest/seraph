@@ -23,6 +23,7 @@ import { ConnectorsTab } from "./ConnectorsTab";
 import { DedicatedBrowserProfileCard } from "./DedicatedBrowserProfileCard";
 import { DesktopControlLaneCard } from "./DesktopControlLaneCard";
 import { DeviceMeshGrid } from "./DeviceMeshGrid";
+import { LocalModelPackCard } from "./LocalModelPackCard";
 
 export interface SettingsDrawerProps {
   bridge: SeraphHostBridge;
@@ -638,6 +639,7 @@ export function SettingsDrawer({
               <div className="px-muted">
                 Read-only summary (no model calls made). Model route credentials and endpoints are managed on your paired Seraph host.
               </div>
+              <LocalModelPackCard bridge={bridge} mobileLocked={mobileLocked} />
             </div>
           ) : activeTab === SettingsSection.General ? (
             <div className="px-editor-grid">

@@ -3419,12 +3419,23 @@ def _own_server_completion_sync(
                 operation=operation,
             )
     except BaseException as error:
-        if started:
-            code = getattr(error, "code", None) if isinstance(error, OwnServerError) else "transport_failed"
-            receipt_session.attempt_finished(outcome="failed", error_code=code or "transport_failed",
-                decision=call.decision, degradation_code="transport_failed")
-            _finalize_route_receipt_sync(receipt_session, outcome="failed", request_id=request_id,
-                degradation_codes=("own_server_transport_failed",))
+        if started and receipt_session is not None:
+            from src.model_fabric.gpu_admission import GpuPreemptedError
+            if isinstance(error, GpuPreemptedError):
+                preempt_code = str(error.reason)
+                receipt_session.attempt_finished(outcome="failed", error_code=preempt_code,
+                    decision=call.decision, degradation_code=preempt_code)
+                _finalize_route_receipt_sync(receipt_session, outcome="failed", request_id=request_id,
+                    degradation_codes=(preempt_code,))
+            else:
+                transport_code = str(
+                    (getattr(error, "code", None) if isinstance(error, OwnServerError) else None)
+                    or "transport_failed"
+                )
+                receipt_session.attempt_finished(outcome="failed", error_code=transport_code,
+                    decision=call.decision, degradation_code="transport_failed")
+                _finalize_route_receipt_sync(receipt_session, outcome="failed", request_id=request_id,
+                    degradation_codes=("own_server_transport_failed",))
         raise
     if outcome.failure_code is not None or (outcome.text is None and outcome.message is None):
         code = outcome.failure_code or "own_server_empty_output"
@@ -3543,10 +3554,20 @@ async def _own_server_stream(
             raise asyncio.CancelledError() from error
         error_receipt = getattr(error, "receipt", None)
         if started:
-            code = getattr(error, "code", None) if isinstance(error, OwnServerError) else "transport_failed"
-            session.attempt_finished(outcome="failed", error_code=code or "transport_failed",
-                decision=call.decision, degradation_code="transport_failed")
-            await session.finalize(outcome="failed", degradation_codes=("own_server_transport_failed",))
+            from src.model_fabric.gpu_admission import GpuPreemptedError
+            if isinstance(error, GpuPreemptedError):
+                preempt_code = str(error.reason)
+                session.attempt_finished(outcome="failed", error_code=preempt_code,
+                    decision=call.decision, degradation_code=preempt_code)
+                await session.finalize(outcome="failed", degradation_codes=(preempt_code,))
+            else:
+                transport_code = str(
+                    (getattr(error, "code", None) if isinstance(error, OwnServerError) else None)
+                    or "transport_failed"
+                )
+                session.attempt_finished(outcome="failed", error_code=transport_code,
+                    decision=call.decision, degradation_code="transport_failed")
+                await session.finalize(outcome="failed", degradation_codes=("own_server_transport_failed",))
         elif isinstance(error, Exception):
             await session.finalize_denied(decision=call.decision,
                 reason_codes=("gpu_admission_rejected", f"gpu_admission_{getattr(error, 'code', 'failed')}"),

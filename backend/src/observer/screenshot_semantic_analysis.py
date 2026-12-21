@@ -46,6 +46,11 @@ from src.model_fabric.remote_inference_admission import (
     RemoteInferenceAdmissionError,
     get_remote_inference_admission_broker,
 )
+from src.model_fabric.gpu_admission import (
+    GPU_PREEMPTED_BY_INTERACTIVE_REASON,
+    GpuPreemptedError,
+    check_gpu_preemption,
+)
 from src.model_fabric.near_tee import NearTeeError
 from src.model_fabric.own_server_endpoint import OwnServerError
 from src.security.trust_contract import EgressClass
@@ -89,6 +94,14 @@ REMOTE_SCREENSHOT_TIMEOUT_SECONDS = 120
 
 class ScreenshotSemanticAnalysisError(RuntimeError):
     """Raised when the configured semantic screenshot analyzer fails."""
+
+
+class ScreenshotSemanticAnalysisPreemptedError(ScreenshotSemanticAnalysisError):
+    """Raised when local GPU background screenshot analysis yields to interactive chat."""
+
+    def __init__(self, reason: str = GPU_PREEMPTED_BY_INTERACTIVE_REASON) -> None:
+        self.reason = reason
+        super().__init__(reason)
 
 
 def effective_vision_route() -> str | None:
@@ -359,6 +372,8 @@ async def analyze_screenshot_image(image_path: Path, artifacts: dict[str, Any]) 
     except NearTeeError as exc:
         # A content-safe NEAR failure code; provider bodies are never copied.
         raise ScreenshotSemanticAnalysisError(_bounded_reason(exc.code)) from exc
+    except GpuPreemptedError as exc:
+        raise ScreenshotSemanticAnalysisPreemptedError(exc.reason) from exc
     except OwnServerError as exc:
         # A content-safe own-server failure code (ADR-040); no fallback.
         raise ScreenshotSemanticAnalysisError(_bounded_reason(exc.code)) from exc
@@ -870,6 +885,7 @@ async def _analyze_with_own_server(image_path: Path, artifacts: dict[str, Any]) 
     from src.model_fabric.own_server import OwnServerDenied, own_server_precontact_reason, own_server_transport
     from src.model_fabric.own_server_vision import prepare_own_server_vision_call
 
+    check_gpu_preemption()
     original = image_path.read_bytes()
     if len(original) > MAX_IMAGE_BYTES:
         raise ScreenshotSemanticAnalysisError("remote_inference_blocked:own_server_request_too_large")

@@ -305,7 +305,7 @@ def _review(
 _CANONICAL_ADAPTERS = (
     _review(
         "model_fabric/own_server_endpoint.py",
-        367,
+        370,
         "read_pinned_response",
         "client.stream",
         "canonical_adapter",
@@ -314,7 +314,7 @@ _CANONICAL_ADAPTERS = (
     ),
     _review(
         "model_fabric/own_server_endpoint.py",
-        405,
+        415,
         "stream_pinned_events",
         "client.send",
         "canonical_adapter",
@@ -368,7 +368,7 @@ _CANONICAL_ADAPTERS = (
     ),
     _review(
         "llm_runtime.py",
-        5411,
+        5432,
         "stream_completion_with_fallback.default_transport",
         "client.stream",
         "canonical_adapter",
@@ -404,7 +404,7 @@ _CANONICAL_ADAPTERS = (
     ),
     _review(
         "observer/screenshot_semantic_analysis.py",
-        616,
+        631,
         "_analyze_with_openrouter._transport",
         "client.post",
         "canonical_adapter",
@@ -471,7 +471,7 @@ _REVIEWED_EXCEPTIONS = (
     ),
     _review(
         "model_fabric/local_model_pack.py",
-        1339,
+        1425,
         "LocalLlamaServerManager._download_to_temp_at",
         "client.stream",
         "non_model_transport",

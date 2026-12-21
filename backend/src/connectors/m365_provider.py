@@ -48,151 +48,17 @@ def load_m365_manifest() -> ConnectorManifest:
 
 
 def m365_write_manifest_bytes() -> bytes:
-    """Return canonical bytes for the M365 manifest extended with governed mail/calendar writes + readback."""
-    raw = json.loads(M365_MANIFEST_PATH.read_text(encoding="utf-8"))
-    scopes = list(raw["auth_methods"][0]["scopes"])
-    existing_scopes = {entry.get("scope") for entry in scopes}
-    if "Mail.Send" not in existing_scopes:
-        scopes.append(
-            {
-                "scope": "Mail.Send",
-                "why": "Send the exact Outlook email you approve.",
-            }
-        )
-    if "Calendars.ReadWrite" not in existing_scopes:
-        scopes.append(
-            {
-                "scope": "Calendars.ReadWrite",
-                "why": "Create or update the exact Outlook calendar event you approve.",
-            }
-        )
-    raw["auth_methods"][0]["scopes"] = scopes
-    capabilities = list(raw["capabilities"])
-    existing_ids = {cap["id"] for cap in capabilities}
-    if "m365.mail.observe" not in existing_ids:
-        capabilities.append(
-            {
-                "id": "m365.mail.observe",
-                "kind": "read",
-                "auth_method": "m365_oauth",
-                "scopes": ["Mail.Read", "User.Read", "offline_access"],
-                "data_classes": ["message_metadata"],
-                "grant_selectors": ["label", "conversation"],
-                "effect_readback": True,
-            }
-        )
-    if "m365.mail.draft" not in existing_ids:
-        capabilities.append(
-            {
-                "id": "m365.mail.draft",
-                "kind": "draft",
-                "auth_method": "m365_oauth",
-                "scopes": [],
-                "data_classes": ["message_body"],
-                "drafts_for": "m365.mail.send",
-            }
-        )
-    if "m365.mail.send" not in existing_ids:
-        capabilities.append(
-            {
-                "id": "m365.mail.send",
-                "kind": "send",
-                "auth_method": "m365_oauth",
-                "scopes": ["Mail.Send", "User.Read", "offline_access"],
-                "data_classes": ["message_body"],
-                "effect": "external_write",
-                "approval": "exact",
-                "at_most_once": True,
-                "readback": "m365.mail.observe",
-                "payload_fields": ["label", "conversation", "subject", "body"],
-                "target_fields": ["label", "conversation"],
-            }
-        )
-    if "m365.calendar.observe" not in existing_ids:
-        capabilities.append(
-            {
-                "id": "m365.calendar.observe",
-                "kind": "read",
-                "auth_method": "m365_oauth",
-                "scopes": ["Calendars.Read", "User.Read", "offline_access"],
-                "data_classes": ["calendar_event"],
-                "grant_selectors": ["calendar"],
-                "effect_readback": True,
-            }
-        )
-    if "m365.calendar.draft" not in existing_ids:
-        capabilities.append(
-            {
-                "id": "m365.calendar.draft",
-                "kind": "draft",
-                "auth_method": "m365_oauth",
-                "scopes": [],
-                "data_classes": ["calendar_event"],
-                "drafts_for": "m365.calendar.write",
-            }
-        )
-    if "m365.calendar.write" not in existing_ids:
-        capabilities.append(
-            {
-                "id": "m365.calendar.write",
-                "kind": "write",
-                "auth_method": "m365_oauth",
-                "scopes": ["Calendars.ReadWrite", "User.Read", "offline_access"],
-                "data_classes": ["calendar_event"],
-                "effect": "external_write",
-                "approval": "exact",
-                "at_most_once": True,
-                "readback": "m365.calendar.observe",
-                "payload_fields": ["calendar", "subject", "start_time", "end_time"],
-                "target_fields": ["calendar"],
-            }
-        )
-    if "m365.calendar.observe_event" not in existing_ids:
-        capabilities.append(
-            {
-                "id": "m365.calendar.observe_event",
-                "kind": "read",
-                "auth_method": "m365_oauth",
-                "scopes": ["Calendars.Read", "User.Read", "offline_access"],
-                "data_classes": ["calendar_event"],
-                "grant_selectors": ["calendar", "conversation"],
-                "effect_readback": True,
-            }
-        )
-    if "m365.calendar.update_draft" not in existing_ids:
-        capabilities.append(
-            {
-                "id": "m365.calendar.update_draft",
-                "kind": "draft",
-                "auth_method": "m365_oauth",
-                "scopes": [],
-                "data_classes": ["calendar_event"],
-                "drafts_for": "m365.calendar.update",
-            }
-        )
-    if "m365.calendar.update" not in existing_ids:
-        capabilities.append(
-            {
-                "id": "m365.calendar.update",
-                "kind": "write",
-                "auth_method": "m365_oauth",
-                "scopes": ["Calendars.ReadWrite", "User.Read", "offline_access"],
-                "data_classes": ["calendar_event"],
-                "effect": "external_write",
-                "approval": "exact",
-                "at_most_once": True,
-                "readback": "m365.calendar.observe_event",
-                "payload_fields": ["calendar", "conversation", "subject", "start_time", "end_time"],
-                "target_fields": ["calendar", "conversation"],
-            }
-        )
-    raw["capabilities"] = capabilities
-    return json.dumps(raw, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    """Return the immutable bundled Microsoft 365 connector manifest bytes.
+
+    Runtime manifest swapping is disallowed: write authority is enforced at
+    draft/send capability evaluation time via ``settings.m365_connector_writes_enabled``.
+    """
+    return M365_MANIFEST_PATH.read_bytes()
 
 
 def load_m365_write_manifest() -> ConnectorManifest:
-    """Load and validate the write-capable Microsoft 365 connector manifest."""
-    return load_manifest(m365_write_manifest_bytes(), connector_id=M365_CONNECTOR_ID)
+    """Load and validate the immutable bundled Microsoft 365 connector manifest."""
+    return load_m365_manifest()
 
 
 def _clean_text(raw: Any, *, max_length: int) -> str:
@@ -297,15 +163,19 @@ class M365ConnectorProvider:
         self._manifest = manifest
         self._writes_enabled = writes_enabled
 
+    def _require_writes_enabled(self) -> None:
+        if self._writes_enabled is None:
+            from config.settings import settings
+
+            enabled = bool(getattr(settings, "m365_connector_writes_enabled", False))
+        else:
+            enabled = self._writes_enabled
+        if not enabled:
+            raise ConnectorRefused("connector_writes_disabled")
+
     def manifest(self) -> ConnectorManifest:
         if self._manifest is None:
-            if self._writes_enabled is None:
-                from config.settings import settings
-
-                enabled = bool(getattr(settings, "m365_connector_writes_enabled", False))
-            else:
-                enabled = self._writes_enabled
-            self._manifest = load_m365_write_manifest() if enabled else load_m365_manifest()
+            self._manifest = load_m365_manifest()
         return self._manifest
 
     async def read(self, ctx: ReadContext, request: ReadRequest) -> ReadResult:
@@ -321,6 +191,7 @@ class M365ConnectorProvider:
 
     async def draft(self, ctx: DraftContext, request: DraftRequest) -> Draft:
         """Build an exact local-only M365 mail or calendar write payload (zero external contact)."""
+        self._require_writes_enabled()
         if ctx.capability_id == "m365.mail.draft" and ctx.send_capability_id == "m365.mail.send":
             label = _validate_selector_id(request.content.get("label") or "SentItems")
             conversation = _validate_selector_id(request.content.get("conversation"))
@@ -394,6 +265,7 @@ class M365ConnectorProvider:
 
     async def send(self, ctx: SendContext, intent: ClaimedIntent) -> SendReceipt:
         """Execute one exact approved M365 mail send or calendar write via Microsoft Graph."""
+        self._require_writes_enabled()
         if ctx.capability_id == "m365.mail.send":
             conversation = _validate_selector_id(intent.payload.get("conversation"))
             subject = intent.payload.get("subject")

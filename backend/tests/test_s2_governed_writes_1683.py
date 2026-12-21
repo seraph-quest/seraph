@@ -417,28 +417,102 @@ def test_slack_and_m365_registration_and_settings_fail_closed(monkeypatch: pytes
     assert runtime_for("slack").provider is SlackConnectorProvider
     assert runtime_for("m365").provider is M365ConnectorProvider
 
-    # Native Slack/M365 resolve_binding is default off; opt-in enables read-only, writes opt-in exposes writes.
+    # Fail-closed without a booted/pinned composition (zero bypass for native connectors).
+    from src.runtime_plugins.profiles import compose_profile
+
+    monkeypatch.setattr("src.runtime_plugins.profiles._booted", None)
+    with pytest.raises(ConnectorRefused, match="connector_provider_not_composed"):
+        resolve_binding("slack", require_enabled=False)
+    with pytest.raises(ConnectorRefused, match="connector_provider_not_composed"):
+        resolve_binding("m365", require_enabled=False)
+
+    # Digest mismatch fails closed even when booted.
+    bad_profile = compose_profile(
+        "local",
+        deployment_environment="development",
+        local_no_login=False,
+        operator_patch=None,
+        connector_pins={"slack": "0" * 64, "m365": "f" * 64},
+    )
+    monkeypatch.setattr("src.runtime_plugins.profiles._booted", bad_profile)
+    with pytest.raises(ConnectorRefused, match="connector_manifest_changed"):
+        resolve_binding("slack", require_enabled=False)
+    with pytest.raises(ConnectorRefused, match="connector_manifest_changed"):
+        resolve_binding("m365", require_enabled=False)
+
+    # Booted with pinned native manifest digests: immutable manifest is returned regardless of writes_enabled.
+    booted = compose_profile(
+        "local",
+        deployment_environment="development",
+        local_no_login=False,
+        operator_patch=None,
+    )
+    monkeypatch.setattr("src.runtime_plugins.profiles._booted", booted)
+    assert "slack" in booted.connectors and "m365" in booted.connectors
+
     monkeypatch.setattr(settings, "slack_connector_enabled", False)
     monkeypatch.setattr(settings, "slack_connector_writes_enabled", False)
     with pytest.raises(ConnectorRefused, match="connector_provider_off"):
         resolve_binding("slack", require_enabled=True)
-    assert resolve_binding("slack", require_enabled=False).manifest == load_slack_manifest()
-    assert SlackConnectorProvider().manifest().capability("slack.message.post") is None
+    slack_off_binding = resolve_binding("slack", require_enabled=False)
+    assert slack_off_binding.manifest == load_slack_manifest()
+    assert slack_off_binding.digest == booted.connectors["slack"]
+    assert slack_off_binding.manifest == load_slack_write_manifest()
 
     monkeypatch.setattr(settings, "slack_connector_enabled", True)
     monkeypatch.setattr(settings, "slack_connector_writes_enabled", True)
-    assert resolve_binding("slack", require_enabled=True).manifest.capability("slack.message.post") is not None
+    slack_on_binding = resolve_binding("slack", require_enabled=True)
+    assert slack_on_binding.digest == slack_off_binding.digest
+    assert slack_on_binding.manifest.capability("slack.message.post") is not None
     assert SlackConnectorProvider().manifest().capability("slack.message.post") is not None
 
     monkeypatch.setattr(settings, "m365_connector_enabled", False)
     monkeypatch.setattr(settings, "m365_connector_writes_enabled", False)
-    assert resolve_binding("m365", require_enabled=False).manifest == load_m365_manifest()
+    m365_off_binding = resolve_binding("m365", require_enabled=False)
+    assert m365_off_binding.manifest == load_m365_manifest()
+    assert m365_off_binding.digest == booted.connectors["m365"]
     monkeypatch.setattr(settings, "m365_connector_enabled", True)
     monkeypatch.setattr(settings, "m365_connector_writes_enabled", True)
-    m365_bound = resolve_binding("m365", require_enabled=True).manifest
-    assert m365_bound.capability("m365.mail.send") is not None
-    assert m365_bound.capability("m365.calendar.update") is not None
+    m365_bound = resolve_binding("m365", require_enabled=True)
+    assert m365_bound.digest == m365_off_binding.digest
+    assert m365_bound.manifest.capability("m365.mail.send") is not None
+    assert m365_bound.manifest.capability("m365.calendar.update") is not None
     assert M365ConnectorProvider().manifest().capability("m365.calendar.update") is not None
+
+    # Enforce writes_enabled strictly at draft/send execution time rather than swapping manifest bytes.
+    monkeypatch.setattr(settings, "slack_connector_writes_enabled", False)
+    monkeypatch.setattr(settings, "m365_connector_writes_enabled", False)
+    import asyncio
+    from src.connectors.sender import ClaimedIntent, DraftContext, SendContext
+
+    with pytest.raises(ConnectorRefused, match="connector_writes_disabled"):
+        asyncio.run(
+            SlackConnectorProvider().draft(
+                DraftContext("slack", "slack.message.draft", "slack.message.post", ("channel", "text")),
+                DraftRequest("c", "slack.message.draft", "g", 1, 1, {"channel": "C1", "text": "hi"}),
+            )
+        )
+    with pytest.raises(ConnectorRefused, match="connector_writes_disabled"):
+        asyncio.run(
+            SlackConnectorProvider().send(
+                SendContext("slack", "slack.message.post", credential=None),  # type: ignore[arg-type]
+                ClaimedIntent("j", "e", "slack.message.post", "0" * 64, {"channel": "C1", "text": "hi"}),
+            )
+        )
+    with pytest.raises(ConnectorRefused, match="connector_writes_disabled"):
+        asyncio.run(
+            M365ConnectorProvider().draft(
+                DraftContext("m365", "m365.mail.draft", "m365.mail.send", ("label", "conversation", "subject", "body")),
+                DraftRequest("c", "m365.mail.draft", "g", 1, 1, {"label": "SentItems", "conversation": "a@b.c", "subject": "s", "body": "b"}),
+            )
+        )
+    with pytest.raises(ConnectorRefused, match="connector_writes_disabled"):
+        asyncio.run(
+            M365ConnectorProvider().send(
+                SendContext("m365", "m365.mail.send", credential=None),  # type: ignore[arg-type]
+                ClaimedIntent("j", "e", "m365.mail.send", "0" * 64, {"label": "SentItems", "conversation": "a@b.c", "subject": "s", "body": "b"}),
+            )
+        )
 
     # Settings typed field fails closed when empty.
     monkeypatch.setattr(settings, "m365_oauth_client_id", "")
@@ -493,6 +567,7 @@ async def test_slack_draft_exact_approval_send_and_readback_end_to_end(
         connector_id="slack",
         manifest_bytes=slack_write_manifest_bytes(),
     )
+    monkeypatch.setattr(settings, "slack_connector_writes_enabled", True)
     provider = SlackConnectorProvider(load_slack_write_manifest())
     owner = ConnectorOwner("op-slack-1", "sess-slack-1")
     endpoints = OAuthEndpoints(
@@ -675,6 +750,7 @@ async def test_m365_mail_and_calendar_draft_approve_send_and_readback(
         connector_id="m365",
         manifest_bytes=m365_write_manifest_bytes(),
     )
+    monkeypatch.setattr(settings, "m365_connector_writes_enabled", True)
     provider = M365ConnectorProvider(load_m365_write_manifest())
     owner = ConnectorOwner("op-m365-1", "sess-m365-1")
     endpoints = OAuthEndpoints(
@@ -1410,7 +1486,12 @@ async def test_http_approvals_end_to_end_and_native_connectors_list(
     tampered_row = next(row for row in tampered_list if row["id"] == "ap-tampered-card")
     assert "action_approval_card" not in tampered_row
 
-    # 4) GET /api/connectors lists Slack & M365 natively with runtime=True and default enabled=False.
+    # 4) GET /api/connectors lists Slack & M365 natively with runtime=True and default enabled=False
+    # when pinned in the booted composition.
+    from src.runtime_plugins.profiles import compose_profile
+
+    booted = compose_profile("local", deployment_environment="development", local_no_login=False, operator_patch=None)
+    monkeypatch.setattr("src.runtime_plugins.profiles._booted", booted)
     monkeypatch.setattr(settings, "slack_connector_enabled", False)
     monkeypatch.setattr(settings, "m365_connector_enabled", False)
     conn_resp = await client.get("/api/connectors")
@@ -1427,6 +1508,10 @@ async def test_default_production_governed_write_executor_wiring(
 ) -> None:
     """High #3: execute_approved_action runs default_governed_write_executor without test-only injection."""
     from src.runtime_plugins.connectors_seam import connectors_seam
+    from src.runtime_plugins.profiles import compose_profile
+
+    booted = compose_profile("local", deployment_environment="development", local_no_login=False, operator_patch=None)
+    monkeypatch.setattr("src.runtime_plugins.profiles._booted", booted)
 
     now = fake_clock.now(timezone.utc)
     principal = await _seed_live_operator_session("op-prod-exec", "sess-prod-exec", now)

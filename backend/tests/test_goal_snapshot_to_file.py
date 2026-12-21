@@ -1305,3 +1305,42 @@ async def test_terminal_transition_failure_never_reports_success(monkeypatch, tm
     assert result.reason.startswith("durable_reconciliation_required:")
     assert result.execution_status != "succeeded"
     assert adapter.last_receipt["reconciliation_required"] is True
+
+
+@pytest.mark.asyncio
+async def test_goal_tools_run_coro_preserves_context_and_cancels_on_timeout_without_thread_leak(monkeypatch):
+    import asyncio
+    import contextvars
+    import threading
+    from src.tools import goal_tools
+
+    marker: contextvars.ContextVar[str] = contextvars.ContextVar("marker", default="missing")
+    token = marker.set("expected-ctx")
+    try:
+        async def _read_ctx() -> str:
+            return marker.get()
+
+        assert goal_tools._run_coro(_read_ctx()) == "expected-ctx"
+    finally:
+        marker.reset(token)
+
+    cancelled = threading.Event()
+    started = threading.Event()
+    gate = asyncio.Event()
+
+    async def _never_finishes() -> None:
+        started.set()
+        try:
+            await gate.wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    monkeypatch.setattr(goal_tools, "_CORO_BRIDGE_JOIN_TIMEOUT_SECONDS", 0.05)
+    with pytest.raises(TimeoutError, match="goal_tools_coro_bridge_timeout"):
+        goal_tools._run_coro(_never_finishes())
+
+    assert started.is_set()
+    assert cancelled.is_set()
+    leaked = [t.name for t in threading.enumerate() if t.name == "goal-tools-coro-bridge"]
+    assert leaked == []

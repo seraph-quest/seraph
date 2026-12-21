@@ -382,6 +382,76 @@ async def test_native_composition_host_lifecycle_refresh_restart_and_rust_edge_p
 
 
 @pytest.mark.asyncio
+async def test_native_composition_host_domain_readiness_blocks_unhealthy_reports():
+    host = NativeCompositionHost()
+    report_batch: list[dict[str, object]] = [
+        {"domain": "seraph.state.v1", "state": "active", "reason_code": None},
+        {"domain": "seraph.memory.v1", "state": "degraded", "reason_code": "memory_tables_missing"},
+    ]
+
+    async def _reports():
+        return list(report_batch)
+
+    host.provider_reports_source = _reports
+    snap = await host.start()
+    # Non-pinned degradable domain is blocked with its reason, boot_proof is None, host stays READY.
+    assert host.state == NativeHostState.READY.value
+    assert host.admitting is True
+    by_id = {item["id"]: item for item in snap["plugins"]}
+    assert by_id["seraph.memory.v1"]["state"] == NativeHostState.BLOCKED.value
+    assert by_id["seraph.memory.v1"]["reason"] == "memory_tables_missing"
+    assert by_id["seraph.state.v1"]["state"] == NativeHostState.READY.value
+    assert host.boot_proof("seraph.memory.v1") is None
+    assert host.boot_proof("seraph.state.v1") is not None
+
+    # When a pinned domain becomes unhealthy, check_readiness() re-evaluates and blocks the host.
+    report_batch = [
+        {"domain": "seraph.state.v1", "state": "failed", "reason_code": "db_unreachable"},
+        {"domain": "seraph.memory.v1", "state": "active", "reason_code": None},
+    ]
+    checked = await host.check_readiness()
+    assert checked["state"] == NativeHostState.BLOCKED.value
+    assert checked["reason"] == "db_unreachable"
+    assert host.admitting is False
+    assert host.boot_proof("seraph.state.v1") is None
+    assert host.boot_proof("seraph.memory.v1") is None
+    checked_by_id = {item["id"]: item for item in checked["plugins"]}
+    assert checked_by_id["seraph.state.v1"]["state"] == NativeHostState.BLOCKED.value
+    assert checked_by_id["seraph.state.v1"]["reason"] == "db_unreachable"
+
+    # Recovery re-checked via refresh_status() restores READY and proofs.
+    report_batch = [
+        {"domain": "seraph.state.v1", "state": "active", "reason_code": None},
+        {"domain": "seraph.memory.v1", "state": "active", "reason_code": None},
+    ]
+    recovered = await host.refresh_status()
+    assert recovered["state"] == NativeHostState.READY.value
+    assert host.admitting is True
+    assert host.boot_proof("seraph.state.v1") is not None
+    assert host.boot_proof("seraph.memory.v1") is not None
+
+    await host.stop()
+
+    # Startup with an unhealthy pinned domain never transitions host to READY.
+    blocked_host = NativeCompositionHost()
+
+    async def _failed_pinned():
+        return [{"domain": "seraph.audit.v1", "state": "failed", "reason_code": "audit_write_failed"}]
+
+    blocked_host.provider_reports_source = _failed_pinned
+    blocked_snap = await blocked_host.start()
+    assert blocked_host.state == NativeHostState.BLOCKED.value
+    assert blocked_host.admitting is False
+    assert blocked_snap["state"] == NativeHostState.BLOCKED.value
+    assert blocked_snap["reason"] == "audit_write_failed"
+    assert blocked_host.boot_proof("seraph.audit.v1") is None
+    assert blocked_host.boot_proof("seraph.state.v1") is None
+    blocked_by_id = {item["id"]: item for item in blocked_snap["plugins"]}
+    assert blocked_by_id["seraph.audit.v1"]["state"] == NativeHostState.BLOCKED.value
+    assert blocked_by_id["seraph.audit.v1"]["reason"] == "audit_write_failed"
+
+
+@pytest.mark.asyncio
 async def test_compose_application_boots_native_migrates_cordis_rows_and_serves_status(
     async_db, tmp_path, monkeypatch, capsys
 ):

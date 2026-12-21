@@ -115,6 +115,7 @@ class _DispatchVisitor(ast.NodeVisitor):
         self.litellm_functions: dict[str, str] = {}
         self.httpx_modules: set[str] = {"httpx"}
         self.httpx_client_types: set[str] = {"Client", "AsyncClient"}
+        self.httpx_client_factories: set[tuple[str, ...]] = set()
         self.httpx_client_bindings: set[str] = set()
         self.model_bindings: set[str] = set()
         self._collect_bindings(tree)
@@ -145,6 +146,15 @@ class _DispatchVisitor(ast.NodeVisitor):
         while changed:
             changed = False
             for node in nodes:
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    if any(
+                        isinstance(stmt, ast.Return) and self._is_httpx_client_constructor(stmt.value)
+                        for stmt in node.body
+                    ):
+                        factory = ("self", node.name)
+                        if factory not in self.httpx_client_factories:
+                            self.httpx_client_factories.add(factory)
+                            changed = True
                 if isinstance(node, (ast.With, ast.AsyncWith)):
                     for item in node.items:
                         if self._is_httpx_client_constructor(item.context_expr):
@@ -179,6 +189,8 @@ class _DispatchVisitor(ast.NodeVisitor):
             return False
         if len(chain) == 2 and chain[0] in self.httpx_modules:
             return chain[1] in {"Client", "AsyncClient"}
+        if chain in self.httpx_client_factories:
+            return True
         return len(chain) == 1 and chain[0] in self.httpx_client_types
 
     def _is_httpx_client_receiver(self, node: ast.AST) -> bool:
@@ -462,7 +474,7 @@ _REVIEWED_EXCEPTIONS = (
     ),
     _review(
         "connectors/slack_provider.py",
-        470,
+        428,
         "httpx_connector_transport._send",
         "client.stream",
         "non_model_transport",
@@ -507,47 +519,47 @@ _REVIEWED_EXCEPTIONS = (
     ),
     _review(
         "tools/plugins_config.py",
-        701,
+        727,
         "McpHostClient.health",
         "client.get",
         "non_model_transport",
-        "Loopback health GET to the native Rust seraph-mcp-host sidecar with trust_env=False; this is MCP host IPC, not model inference.",
+        "Loopback health GET to the native Rust seraph-mcp-host sidecar with trust_env=False and follow_redirects=False; this is MCP host IPC, not model inference.",
         "No model-fabric migration; keep scoped to the loopback seraph-mcp-host contract.",
     ),
     _review(
         "tools/plugins_config.py",
-        707,
+        733,
         "McpHostClient.list_servers",
         "client.get",
         "non_model_transport",
-        "Loopback GET /servers to the native Rust seraph-mcp-host sidecar with trust_env=False and bearer token auth; not model inference.",
+        "Loopback GET /servers to the native Rust seraph-mcp-host sidecar with trust_env=False, follow_redirects=False, and bearer token auth; not model inference.",
         "No model-fabric migration; keep scoped to the loopback seraph-mcp-host contract.",
     ),
     _review(
         "tools/plugins_config.py",
-        713,
+        739,
         "McpHostClient.list_tools",
         "client.get",
         "non_model_transport",
-        "Loopback GET /tools to the native Rust seraph-mcp-host sidecar with trust_env=False and bearer token auth; not model inference.",
+        "Loopback GET /tools to the native Rust seraph-mcp-host sidecar with trust_env=False, follow_redirects=False, and bearer token auth; not model inference.",
         "No model-fabric migration; keep scoped to the loopback seraph-mcp-host contract.",
     ),
     _review(
         "tools/plugins_config.py",
-        726,
+        752,
         "McpHostClient.call_tool",
         "client.post",
         "non_model_transport",
-        "Loopback POST /tools/call to the native Rust seraph-mcp-host sidecar with trust_env=False and bearer token auth; not model inference.",
+        "Loopback POST /tools/call to the native Rust seraph-mcp-host sidecar with trust_env=False, follow_redirects=False, and bearer token auth; not model inference.",
         "No model-fabric migration; keep scoped to the loopback seraph-mcp-host contract.",
     ),
     _review(
         "tools/plugins_config.py",
-        736,
+        762,
         "McpHostClient.reload",
         "client.post",
         "non_model_transport",
-        "Loopback POST /reload to the native Rust seraph-mcp-host sidecar with trust_env=False and bearer token auth; not model inference.",
+        "Loopback POST /reload to the native Rust seraph-mcp-host sidecar with trust_env=False, follow_redirects=False, and bearer token auth; not model inference.",
         "No model-fabric migration; keep scoped to the loopback seraph-mcp-host contract.",
     ),
     _review(

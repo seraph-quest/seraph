@@ -10,7 +10,7 @@ import tempfile
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qsl, urlparse
+from urllib.parse import parse_qsl, urlparse, urlsplit
 
 import httpx
 import yaml  # type: ignore[import-untyped]
@@ -687,9 +687,35 @@ class McpHostClient:
     """Loopback HTTP client for the native Rust `seraph-mcp-host` sidecar."""
 
     def __init__(self, base_url: str, bearer_token: str, *, timeout: float = 15.0) -> None:
-        self.base_url = base_url.strip().rstrip("/")
+        from src.auth.service import is_loopback_host
+
+        normalized = base_url.strip().rstrip("/")
+        parsed = urlsplit(normalized)
+        if (
+            parsed.scheme != "http"
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.query
+            or parsed.fragment
+            or "?" in normalized
+            or "#" in normalized
+            or not is_loopback_host(parsed.hostname)
+        ):
+            raise ValueError(
+                "McpHostClient base_url must be a loopback http:// URL without credentials, query, or fragment"
+            )
+        # Validate port syntax eagerly (raises ValueError on malformed ports).
+        _ = parsed.port
+        self.base_url = normalized
         self._token = bearer_token.strip()
         self.timeout = timeout
+
+    def _client(self, *, timeout: float | None = None) -> httpx.Client:
+        return httpx.Client(
+            timeout=self.timeout if timeout is None else timeout,
+            trust_env=False,
+            follow_redirects=False,
+        )
 
     def _headers(self) -> dict[str, str]:
         if not self._token:
@@ -697,19 +723,19 @@ class McpHostClient:
         return {"Authorization": f"Bearer {self._token}"}
 
     def health(self) -> dict[str, Any]:
-        with httpx.Client(timeout=self.timeout, trust_env=False) as client:
+        with self._client() as client:
             resp = client.get(f"{self.base_url}/health")
             resp.raise_for_status()
             return resp.json()
 
     def list_servers(self) -> list[dict[str, Any]]:
-        with httpx.Client(timeout=self.timeout, trust_env=False) as client:
+        with self._client() as client:
             resp = client.get(f"{self.base_url}/servers", headers=self._headers())
             resp.raise_for_status()
             return list(resp.json().get("servers", []))
 
     def list_tools(self) -> list[dict[str, Any]]:
-        with httpx.Client(timeout=self.timeout, trust_env=False) as client:
+        with self._client() as client:
             resp = client.get(f"{self.base_url}/tools", headers=self._headers())
             resp.raise_for_status()
             return list(resp.json().get("tools", []))
@@ -722,7 +748,7 @@ class McpHostClient:
         *,
         timeout: float = 35.0,
     ) -> dict[str, Any]:
-        with httpx.Client(timeout=timeout, trust_env=False) as client:
+        with self._client(timeout=timeout) as client:
             resp = client.post(
                 f"{self.base_url}/tools/call",
                 headers=self._headers(),
@@ -732,7 +758,7 @@ class McpHostClient:
             return resp.json()
 
     def reload(self) -> list[dict[str, Any]]:
-        with httpx.Client(timeout=self.timeout, trust_env=False) as client:
+        with self._client() as client:
             resp = client.post(f"{self.base_url}/reload", headers=self._headers())
             resp.raise_for_status()
             return list(resp.json().get("servers", []))

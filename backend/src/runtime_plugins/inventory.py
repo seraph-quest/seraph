@@ -238,8 +238,8 @@ OWNERS: tuple[Owner, ...] = (
         "src.model_fabric.local_model_pack:LocalLlamaServerManager.stop_pack": "thread",
         "src.model_fabric.local_model_pack:LocalLlamaServerManager.uninstall_onnx": "thread",
         "src.model_fabric.local_model_pack:LocalLlamaServerManager.uninstall_pack": "thread",
-        # ADR-040: own-server streaming pump and cancellation watcher tasks.
-        "src.model_fabric.own_server:own_server_tool_stream_transport": "background_task",
+        # ADR-040: own-server streaming pump and preemption/cancellation watcher tasks.
+        "src.model_fabric.own_server:_run_preemptible": "background_task",
     }, required=True),
     # seraph-agent.
     *_owned("seraph.agent-loop.v1", "seraph-agent", {"src.agent.direct_chat:run_direct_local_chat": "thread"}),

@@ -583,22 +583,38 @@ async def test_concurrent_rechecks_and_shutdown_serialize_status(contended_db, m
     entered = asyncio.Event()
     original = worker_module._tasks_predicate
 
+    from tests.support.sync import settle
+
+    release = asyncio.Event()
+
     async def slow_tasks():
         inside.append("enter")
         entered.set()
-        await asyncio.sleep(0.05)
+        await release.wait()
         inside.append("exit")
         return await original()
     monkeypatch.setitem(worker_module._PREDICATES, "tasks", slow_tasks)
-    first, second = await asyncio.gather(worker.readiness(), worker.readiness())
-    # The status lock serializes rechecks: never two predicate runs interleaved.
+    t1 = asyncio.create_task(worker.readiness())
+    t2 = asyncio.create_task(worker.readiness())
+    try:
+        await within(entered.wait(), what="first recheck entering slow_tasks")
+        await settle()
+        # The status lock serializes rechecks: the second waits until the first exits.
+        assert inside == ["enter"]
+    finally:
+        release.set()
+    first, second = await asyncio.gather(t1, t2)
     assert inside == ["enter", "exit", "enter", "exit"]
     assert first["mandatory_ready"] and second["mandatory_ready"]
     # Shutdown marks taken mid-recheck are never overwritten by that recheck.
     entered.clear()
+    release.clear()
     recheck = asyncio.create_task(worker.readiness())
-    await within(entered.wait(), what="the recheck running its predicate")
-    worker.close_gate()
+    try:
+        await within(entered.wait(), what="the recheck running its predicate")
+        worker.close_gate()
+    finally:
+        release.set()
     await recheck
     assert all(worker.status[name].state == "deactivated" for name in worker.status)
 

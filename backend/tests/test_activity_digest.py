@@ -171,7 +171,7 @@ class TestActivityDigest:
         })
 
         async def slow_completion(*args, **kwargs):
-            await asyncio.sleep(999)
+            await asyncio.Event().wait()
 
         mock_deliver = AsyncMock()
 

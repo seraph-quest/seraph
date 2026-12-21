@@ -68,8 +68,7 @@ def workspace_dir(tmp_path):
 
 
 @pytest.fixture
-def catalog_extension_runtime(tmp_path):
-    original_workspace_dir = settings.workspace_dir
+def catalog_extension_runtime(tmp_path, monkeypatch):
     original_skill_manager = (
         list(skill_manager._skills),
         list(skill_manager._load_errors),
@@ -113,7 +112,7 @@ def catalog_extension_runtime(tmp_path):
     (workspace / "runbooks").mkdir()
     manifest_roots = default_manifest_roots_for_workspace(str(workspace))
 
-    settings.workspace_dir = str(workspace)
+    monkeypatch.setattr(settings, "workspace_dir", str(workspace))
     skill_manager.init(str(workspace / "skills"), manifest_roots=manifest_roots)
     workflow_manager.init(str(workspace / "workflows"), manifest_roots=manifest_roots)
     runbook_manager.init(str(workspace / "runbooks"), manifest_roots=manifest_roots)
@@ -126,7 +125,6 @@ def catalog_extension_runtime(tmp_path):
 
     yield str(workspace)
 
-    settings.workspace_dir = original_workspace_dir
     (
         skill_manager._skills,
         skill_manager._load_errors,

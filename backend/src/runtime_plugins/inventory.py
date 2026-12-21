@@ -511,7 +511,11 @@ OWNERS = (*OWNERS,
            f"{_JOB}screen_cleanup]": "scheduler_job",
            "src.scheduler.jobs.screen_cleanup:_cleanup_capture_uploads": "thread"}),
     *_owned("seraph.channels.v1", "seraph-channels", {
-        "src.api.telegram:router": "router"}),
+        "src.api.telegram:router": "router",
+        "src.extensions.telegram_live_service:start_polling_loop": "background_task",
+        f"{_LS}LiveTelegramHTTPTransport]": "lifespan_step",
+        f"{_LS}start_polling_loop]": "lifespan_step",
+        f"{_PW}stop_polling_loop]": "lifespan_step"}),
     # The gate itself: begun first in the lifespan (the boot window refuses adapter jobs),
     # attached after the boot cutover and before the scheduler, detached after the lifecycle stops.
     *_owned("seraph.observer.v1", "seraph-edge", {f"{_LS}_boot_adapter_gate.begin]": "lifespan_step",

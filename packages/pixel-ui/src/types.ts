@@ -1168,6 +1168,10 @@ export interface TelegramStatusSummary {
   transport_mode?: string;
   live_transport?: boolean;
   polling_enabled?: boolean;
+  bot_username?: string;
+  pairing_code?: string;
+  deep_link?: string;
+  briefing_route_enabled?: boolean;
   consent?: Record<string, TelegramConsentEntry>;
 }
 

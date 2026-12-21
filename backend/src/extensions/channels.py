@@ -12,8 +12,8 @@ if TYPE_CHECKING:
     from src.extensions.registry import ExtensionContributionRecord
 
 
-_SUPPORTED_CHANNEL_TRANSPORTS = {"websocket", "native_notification"}
-_CHANNEL_TRANSPORT_ORDER = {"websocket": 0, "native_notification": 1}
+_SUPPORTED_CHANNEL_TRANSPORTS = {"websocket", "native_notification", "telegram"}
+_CHANNEL_TRANSPORT_ORDER = {"websocket": 0, "native_notification": 1, "telegram": 2}
 _PRESENCE_SURFACE_KINDS = {
     "channel_adapters": "channel_adapter",
     "messaging_connectors": "messaging_connector",

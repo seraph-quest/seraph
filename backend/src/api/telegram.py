@@ -54,6 +54,16 @@ class TelegramTaskNoticeBody(BaseModel):
     idempotency_key: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9:_-]+$")
 
 
+class TelegramBotTokenBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    bot_token: SecretStr = Field(..., min_length=1, max_length=4096, repr=False)
+
+
+class TelegramBriefingRouteBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    enabled: bool
+
+
 def _operator(request: Request) -> tuple[str, str, object]:
     operator = getattr(request.state, "operator", None)
     principal = getattr(operator, "principal", None)
@@ -74,11 +84,138 @@ def _error(exc: TelegramTransportError) -> HTTPException:
 
 @router.get("/telegram/status")
 async def telegram_status(request: Request) -> dict[str, Any]:
+    from src.extensions.channel_routing import get_channel_route_binding
+    from src.extensions.state import load_extension_state_payload
+    from src.extensions.telegram_live_service import read_bot_setup_status
+
     owner, session, _ = _operator(request)
     try:
-        return await default_telegram_transport.status(owner_principal_id=owner, operator_session_id=session)
+        payload = await default_telegram_transport.status(owner_principal_id=owner, operator_session_id=session)
+        extra = await read_bot_setup_status(default_telegram_transport, owner_principal_id=owner)
+        payload.update(extra)
+        binding = get_channel_route_binding(load_extension_state_payload(), "scheduled_delivery")
+        payload["briefing_route_enabled"] = (
+            binding.primary_transport == "telegram" or binding.fallback_transport == "telegram"
+        )
+        return payload
     except TelegramTransportError as exc:
         raise _error(exc) from exc
+
+
+@router.post("/telegram/bot-token")
+async def configure_telegram_bot_token(body: TelegramBotTokenBody, request: Request) -> dict[str, Any]:
+    from src.extensions.telegram_live_service import configure_bot_token, start_polling_loop
+
+    owner, session, _ = _operator(request)
+    try:
+        result = await configure_bot_token(
+            default_telegram_transport,
+            owner_principal_id=owner,
+            operator_session_id=session,
+            bot_token=body.bot_token.get_secret_value(),
+        )
+        if result.get("live_transport"):
+            start_polling_loop(default_telegram_transport)
+        return result
+    except TelegramTransportError as exc:
+        raise _error(exc) from exc
+
+
+@router.post("/telegram/poll-live")
+async def poll_telegram_live(request: Request) -> dict[str, Any]:
+    from src.extensions.telegram_live_service import poll_once
+
+    owner, _, _ = _operator(request)
+    try:
+        return await poll_once(
+            default_telegram_transport,
+            timeout_seconds=0.0,
+            limit=20,
+            expected_owner_principal_id=owner,
+        )
+    except TelegramTransportError as exc:
+        raise _error(exc) from exc
+
+
+@router.post("/telegram/test-send")
+async def test_send_telegram(request: Request) -> dict[str, Any]:
+    from src.extensions.telegram_live_service import send_test_message
+
+    owner, session, _ = _operator(request)
+    try:
+        return await send_test_message(
+            default_telegram_transport,
+            owner_principal_id=owner,
+            operator_session_id=session,
+        )
+    except TelegramTransportError as exc:
+        raise _error(exc) from exc
+
+
+@router.post("/telegram/briefing-route")
+async def set_telegram_briefing_route(body: TelegramBriefingRouteBody, request: Request) -> dict[str, Any]:
+    from src.api.capabilities import _require_authenticated_capability_operator
+    from src.api.extensions import _assert_extension_runtime_not_revoked
+    from src.audit.runtime import log_integration_event
+    from src.db import engine as db_engine
+    from src.extensions.channel_routing import get_channel_route_binding, set_channel_route_binding
+    from src.extensions.state import (
+        ExtensionStateRevisionConflict,
+        _state_revision,
+        load_extension_state_payload,
+        save_extension_state_payload,
+    )
+
+    operator = _require_authenticated_capability_operator(request)
+    owner = operator.principal.principal_id
+    if body.enabled:
+        async with db_engine.get_session() as db:
+            row = await default_telegram_transport._state(db)
+            if (
+                row is None
+                or row.pairing_state != "active"
+                or row.revoked_at is not None
+                or row.owner_principal_id != owner
+            ):
+                raise HTTPException(
+                    status_code=403,
+                    detail={"code": "telegram_authority_mismatch", "message": "Pair your own Telegram bot first"},
+                )
+    _assert_extension_runtime_not_revoked()
+    state_payload = load_extension_state_payload()
+    revision = _state_revision(state_payload)
+    if body.enabled:
+        set_channel_route_binding(
+            state_payload,
+            route="scheduled_delivery",
+            primary_transport="telegram",
+            fallback_transport="websocket",
+        )
+    else:
+        set_channel_route_binding(
+            state_payload,
+            route="scheduled_delivery",
+            primary_transport="native_notification",
+            fallback_transport="websocket",
+        )
+    try:
+        save_extension_state_payload(state_payload, expected_revision=revision)
+    except ExtensionStateRevisionConflict as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={"code": "extension_state_revision_conflict", "message": "Extension state changed; retry."},
+        ) from exc
+    await log_integration_event(
+        integration_type="channel_routing",
+        name="scheduled_delivery",
+        outcome="updated",
+        details={"route": "scheduled_delivery", "telegram_enabled": body.enabled},
+    )
+    binding = get_channel_route_binding(state_payload, "scheduled_delivery")
+    return {
+        "briefing_route_enabled": body.enabled,
+        "binding": binding.as_payload(),
+    }
 
 
 @router.put("/telegram/capture-selection")
@@ -189,9 +326,13 @@ async def revoke_telegram_consent(boundary: str, request: Request) -> dict[str, 
 
 @router.post("/telegram/revoke")
 async def revoke_telegram(request: Request) -> dict[str, Any]:
+    from src.extensions.telegram_live_service import stop_polling_loop
+
     owner, session, _ = _operator(request)
     try:
-        return await default_telegram_transport.revoke(owner_principal_id=owner, operator_session_id=session)
+        result = await default_telegram_transport.revoke(owner_principal_id=owner, operator_session_id=session)
+        await stop_polling_loop()
+        return result
     except TelegramTransportError as exc:
         raise _error(exc) from exc
 

@@ -437,6 +437,15 @@ _REVIEWED_EXCEPTIONS = (
         "Keep behind the guarded browser source-read contract; reclassify if the endpoint becomes an inference route.",
     ),
     _review(
+        "extensions/telegram_bot_http.py",
+        86,
+        "LiveTelegramHTTPTransport._post_json",
+        "client.stream",
+        "non_model_transport",
+        "Fixed https://api.telegram.org Bot API JSON call for paired/consented Telegram delivery and long-polling; redirects and env proxies disabled, TLS verified, bounded reads, token-bearing URLs never logged. It does not request model inference.",
+        "Keep behind the Telegram live transport owner; reclassify if this leaf ever contacts a model endpoint.",
+    ),
+    _review(
         "extensions/telegram_document_transport.py",
         49,
         "TelegramDocumentHTTP.acquire",

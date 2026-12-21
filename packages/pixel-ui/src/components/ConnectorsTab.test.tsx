@@ -306,7 +306,85 @@ describe("ConnectorsTab", () => {
     const calCard = screen.getByTestId("connector-card-calendar");
     await waitFor(() => expect(within(calCard).getByText(/Seraph server is starting up or unreachable/i)).toBeTruthy());
     expect(screen.getByTestId("connector-card-telegram")).toBeTruthy();
-    expect(screen.getByText(/unpaired/i)).toBeTruthy();
+    expect(within(screen.getByTestId("connector-card-telegram")).getByText("Not Connected")).toBeTruthy();
+  });
+
+  it("drives the 2-step Telegram setup flow and briefing delivery toggle", async () => {
+    const calls: Array<{ path: string; method: string; body?: string }> = [];
+    let tgState: Record<string, unknown> = {
+      configured: false,
+      pairing_state: "unpaired",
+      transport_mode: "unavailable",
+    };
+    const apiFetch = vi.fn(async (path: string, init?: RequestInit) => {
+      const method = (init?.method ?? "GET").toUpperCase();
+      calls.push({ path, method, body: typeof init?.body === "string" ? init.body : undefined });
+      if (path === "/api/telegram/status") return jsonResp(tgState);
+      if (path === "/api/telegram/outbox") return jsonResp({ outbox: [] });
+      if (path === "/api/telegram/bot-token" && method === "POST") {
+        tgState = {
+          configured: false,
+          pairing_state: "awaiting_start",
+          bot_username: "my_seraph_bot",
+          deep_link: "https://t.me/my_seraph_bot?start=abc123",
+          transport_mode: "live_http",
+          live_transport: true,
+        };
+        return jsonResp(tgState);
+      }
+      if (path === "/api/telegram/poll-live" && method === "POST") {
+        tgState = {
+          configured: true,
+          pairing_state: "active",
+          bot_username: "my_seraph_bot",
+          briefing_route_enabled: false,
+          transport_mode: "live_http",
+          live_transport: true,
+        };
+        return jsonResp({ status: "accepted" });
+      }
+      if (path === "/api/telegram/test-send" && method === "POST") {
+        return jsonResp({ status: "delivered" });
+      }
+      if (path === "/api/telegram/briefing-route" && method === "POST") {
+        tgState = { ...tgState, briefing_route_enabled: true };
+        return jsonResp({ briefing_route_enabled: true });
+      }
+      if (path === "/api/connectors") return jsonResp({ connectors: [] });
+      if (path === "/api/connectors/mcp") return jsonResp({ cards: [] });
+      if (path === "/api/capabilities/mail/connections") return jsonResp({ connections: [] });
+      if (path === "/api/capabilities/mail/read-consents") return jsonResp({ consents: [] });
+      if (path === "/api/calendar/connections") return jsonResp({ connections: [] });
+      if (path === "/api/capabilities/github/activity") return jsonResp({ source: { state: "stopped", revision: 0 } });
+      if (path === "/api/capabilities/forgejo/connection") return jsonResp({ configured: false, revision: 0, state: "configured" });
+      return jsonResp({}, 200);
+    });
+
+    render(<ConnectorsTab bridge={makeBridge({ apiFetch })} />);
+    await waitFor(() => expect(screen.getByTestId("telegram-step-1")).toBeTruthy());
+
+    fireEvent.change(screen.getByLabelText("Telegram Bot Token"), {
+      target: { value: "123456:ABCDEFGHIJKLMNOPQRSTUVWXYZ_12345" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Connect Bot" }));
+
+    await waitFor(() => expect(screen.getByTestId("telegram-step-2")).toBeTruthy());
+    expect(screen.getByRole("link", { name: /@my_seraph_bot/i }).getAttribute("href")).toBe(
+      "https://t.me/my_seraph_bot?start=abc123",
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Check Connection" }));
+    await waitFor(() => expect(within(screen.getByTestId("connector-card-telegram")).getByText("Connected")).toBeTruthy());
+
+    fireEvent.click(screen.getByRole("button", { name: "Send Test Message" }));
+    await waitFor(() =>
+      expect(calls.some((c) => c.path === "/api/telegram/test-send" && c.method === "POST")).toBe(true),
+    );
+
+    fireEvent.click(screen.getByLabelText("Deliver daily briefings to Telegram"));
+    await waitFor(() =>
+      expect(calls.some((c) => c.path === "/api/telegram/briefing-route" && c.body === JSON.stringify({ enabled: true }))).toBe(true),
+    );
   });
 
   it("makes zero API calls when mobile pairing is active", async () => {

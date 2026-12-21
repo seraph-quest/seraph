@@ -281,6 +281,11 @@ async def _provider_worker(app: FastAPI):
             # workspace owner lease is released below.
             await _stop_agent_processes()
             await _stop_local_model_packs()
+            try:
+                from src.extensions.telegram_live_service import stop_polling_loop
+                await stop_polling_loop()
+            except Exception:
+                logging.getLogger(__name__).exception("Telegram live polling shutdown cleanup failed")
             mcp_manager.disconnect_all()
         finally:
             try:
@@ -948,6 +953,17 @@ async def _full_services(app: FastAPI):
                                 seam_status.get("reason"))
                     except Exception:
                         logging.getLogger(__name__).exception("GitHub capability seam unavailable")
+                    try:
+                        from src.extensions.telegram_bot_http import LiveTelegramHTTPTransport
+                        from src.extensions.telegram_live_service import start_polling_loop
+                        from src.extensions.telegram_transport import default_telegram_transport
+
+                        if await default_telegram_transport.refresh_unattended_ready():
+                            if getattr(default_telegram_transport.transport, "intercepted", False):
+                                default_telegram_transport.transport = LiveTelegramHTTPTransport()
+                            start_polling_loop(default_telegram_transport)
+                    except Exception:
+                        logging.getLogger(__name__).exception("Telegram live polling startup failed")
                     try:
                         # #1309: the connector SDK seam, last of the capability seams.
                         seam_status = await connectors_seam.attach(

@@ -516,7 +516,14 @@ def test_ws_regular_agent_turn_injects_ui_context_without_altering_persisted_mes
                     }
                 )
             )
-            frames = [json.loads(ws.receive_text()) for _ in range(4)]
+            frames: list[dict[str, object]] = []
+            for _ in range(8):
+                frame = json.loads(ws.receive_text())
+                if frame.get("intervention_type") == "proactive_bundle":
+                    continue
+                frames.append(frame)
+                if frame.get("type") == "final":
+                    break
 
         assert frames[-1]["type"] == "final"
         assert frames[-1]["content"] == "Reviewed goals."

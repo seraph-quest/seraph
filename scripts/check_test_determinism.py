@@ -154,6 +154,7 @@ ISSUE_REFERENCE = re.compile(r"#?[1-9][0-9]*")
 CLOCK_SEAM_MODULES = (
     "api/auth.py",
     "api/extension_metadata.py",
+    "api/selected_context.py",
     "api/settings.py",
     "api/ws.py",
     "approval/repository.py",
@@ -181,6 +182,7 @@ CLOCK_SEAM_MODULES = (
     "model_fabric/near_attestation_evidence.py",
     "model_fabric/near_tee.py",
     "model_fabric/near_tee_catalog.py",
+    "nodes/desktop_rpc_relay.py",
     "observer/insight_queue.py",
     "observer/manager.py",
     "observer/native_notification_queue.py",
@@ -195,8 +197,11 @@ CLOCK_SEAM_MODULES = (
     "scheduler/job_status.py",
     "scheduler/jobs/activity_digest.py",
     "scheduler/jobs/calendar_scan.py",
+    "scheduler/jobs/connector_triage.py",
     "scheduler/jobs/daily_briefing.py",
     "scheduler/jobs/evening_review.py",
+    "scheduler/jobs/nightly_judgment_rules.py",
+    "scheduler/jobs/standing_goal_driver.py",
     "scheduler/jobs/strategist_tick.py",
     "scheduler/jobs/weekly_activity_review.py",
     "security/http_transport.py",
@@ -211,6 +216,8 @@ CLOCK_SEAM_MODULES = (
     "work_board/pipelines.py",
     "workflows/repo_repair_source.py",
     "workflows/repo_restart_recovery.py",
+    "workflows/selected_context_contract.py",
+    "workflows/selected_context_runtime.py",
 )
 CLOCK_SEAM_READS = frozenset(
     {f"time.{name}" for name in CLOCK_FUNCTIONS}

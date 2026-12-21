@@ -421,9 +421,9 @@ def build_browser_computer_use_production_contract() -> dict[str, Any]:
 
 
 async def _run_browser_computer_use_production_suites():
-    from src.evals.harness import run_benchmark_suites
+    from src.operator.retired_benchmark_harness import run_retired_benchmark_suites
 
-    return await run_benchmark_suites([
+    return await run_retired_benchmark_suites([
         BROWSER_COMPUTER_USE_PRODUCTION_SAFETY_V1_SUITE_NAME,
         SAFE_BROWSER_AUTOMATION_LIVE_OPS_V1_SUITE_NAME,
         CREDENTIALED_SITE_RECOVERY_V1_SUITE_NAME,

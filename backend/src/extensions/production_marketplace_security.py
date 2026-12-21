@@ -842,9 +842,9 @@ def _failure_report(summary: Any, *, suite_name: str) -> list[dict[str, str]]:
 
 
 async def _run_production_marketplace_security_suites():
-    from src.evals.harness import run_benchmark_suites
+    from src.operator.retired_benchmark_harness import run_retired_benchmark_suites
 
-    return await run_benchmark_suites([
+    return await run_retired_benchmark_suites([
         INDEPENDENT_PACKAGE_SECURITY_REVIEW_SUITE_NAME,
         HOSTILE_ECOSYSTEM_PACKAGE_DRILLS_SUITE_NAME,
         PACKAGE_NETWORK_INCIDENT_OPERATIONS_SUITE_NAME,

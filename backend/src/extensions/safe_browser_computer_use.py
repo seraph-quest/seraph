@@ -952,9 +952,9 @@ def _failure_report(summary: Any, *, suite_name: str) -> list[dict[str, str]]:
 
 
 async def _run_safe_browser_computer_use_suites():
-    from src.evals.harness import run_benchmark_suites
+    from src.operator.retired_benchmark_harness import run_retired_benchmark_suites
 
-    return await run_benchmark_suites([
+    return await run_retired_benchmark_suites([
         LIVE_BROWSER_TASK_DEPTH_SUITE_NAME,
         AUTONOMOUS_BROWSER_SAFETY_SUITE_NAME,
         BROWSER_SESSION_PARTITIONING_SUITE_NAME,

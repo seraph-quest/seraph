@@ -58,65 +58,17 @@ def load_slack_manifest() -> ConnectorManifest:
 
 
 def slack_write_manifest_bytes() -> bytes:
-    """Return canonical bytes for the Slack manifest extended with governed post/reply + readback."""
-    raw = json.loads(SLACK_MANIFEST_PATH.read_text(encoding="utf-8"))
-    scopes = list(raw["auth_methods"][0]["scopes"])
-    if not any(entry.get("scope") == "chat:write" for entry in scopes):
-        scopes.append(
-            {
-                "scope": "chat:write",
-                "why": "Post the exact Slack message or thread reply you approve.",
-            }
-        )
-    raw["auth_methods"][0]["scopes"] = scopes
-    capabilities = list(raw["capabilities"])
-    existing_ids = {cap["id"] for cap in capabilities}
-    if "slack.message.observe" not in existing_ids:
-        capabilities.append(
-            {
-                "id": "slack.message.observe",
-                "kind": "read",
-                "auth_method": "slack_oauth",
-                "scopes": ["channels:history", "groups:history", "im:history"],
-                "data_classes": ["channel_message", "direct_message"],
-                "grant_selectors": ["channel"],
-                "effect_readback": True,
-            }
-        )
-    if "slack.message.draft" not in existing_ids:
-        capabilities.append(
-            {
-                "id": "slack.message.draft",
-                "kind": "draft",
-                "auth_method": "slack_oauth",
-                "scopes": [],
-                "data_classes": ["channel_message", "direct_message"],
-                "drafts_for": "slack.message.post",
-            }
-        )
-    if "slack.message.post" not in existing_ids:
-        capabilities.append(
-            {
-                "id": "slack.message.post",
-                "kind": "send",
-                "auth_method": "slack_oauth",
-                "scopes": ["chat:write"],
-                "data_classes": ["channel_message", "direct_message"],
-                "effect": "external_write",
-                "approval": "exact",
-                "at_most_once": True,
-                "readback": "slack.message.observe",
-                "payload_fields": ["channel", "thread_ts", "text"],
-                "target_fields": ["channel"],
-            }
-        )
-    raw["capabilities"] = capabilities
-    return json.dumps(raw, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    """Return the immutable bundled Slack connector manifest bytes.
+
+    Runtime manifest swapping is disallowed: write authority is enforced at
+    draft/send capability evaluation time via ``settings.slack_connector_writes_enabled``.
+    """
+    return SLACK_MANIFEST_PATH.read_bytes()
 
 
 def load_slack_write_manifest() -> ConnectorManifest:
-    """Load and validate the write-capable Slack connector manifest."""
-    return load_manifest(slack_write_manifest_bytes(), connector_id=SLACK_CONNECTOR_ID)
+    """Load and validate the immutable bundled Slack connector manifest."""
+    return load_slack_manifest()
 
 
 def _clean_text(raw: Any, *, max_length: int) -> str:
@@ -169,21 +121,18 @@ class SlackConnectorProvider:
     def __init__(
         self,
         manifest: ConnectorManifest | None = None,
-        *,
-        writes_enabled: bool | None = None,
     ) -> None:
         self._manifest = manifest
-        self._writes_enabled = writes_enabled
+
+    def _require_writes_enabled(self) -> None:
+        from config.settings import settings
+
+        if not bool(getattr(settings, "slack_connector_writes_enabled", False)):
+            raise ConnectorRefused("connector_writes_disabled")
 
     def manifest(self) -> ConnectorManifest:
         if self._manifest is None:
-            if self._writes_enabled is None:
-                from config.settings import settings
-
-                enabled = bool(getattr(settings, "slack_connector_writes_enabled", False))
-            else:
-                enabled = self._writes_enabled
-            self._manifest = load_slack_write_manifest() if enabled else load_slack_manifest()
+            self._manifest = load_slack_manifest()
         return self._manifest
 
     async def read(self, ctx: ReadContext, request: ReadRequest) -> ReadResult:
@@ -197,6 +146,7 @@ class SlackConnectorProvider:
 
     async def draft(self, ctx: DraftContext, request: DraftRequest) -> Draft:
         """Build an exact local-only Slack post/reply payload (zero external contact)."""
+        self._require_writes_enabled()
         if ctx.capability_id != "slack.message.draft" or ctx.send_capability_id != "slack.message.post":
             raise ConnectorRefused("connector_capability_unknown")
         channel = _validate_channel_id(request.content.get("channel"))
@@ -217,6 +167,7 @@ class SlackConnectorProvider:
 
     async def send(self, ctx: SendContext, intent: ClaimedIntent) -> SendReceipt:
         """Post one exact approved Slack message or thread reply via ``chat.postMessage``."""
+        self._require_writes_enabled()
         if ctx.capability_id != "slack.message.post":
             raise ConnectorRefused("connector_capability_unknown")
         channel = _validate_channel_id(intent.payload.get("channel"))

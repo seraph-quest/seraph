@@ -296,9 +296,9 @@ def _failure_report(summary: Any, *, suite_name: str) -> list[dict[str, str]]:
 
 
 async def _run_marketplace_lifecycle_suites():
-    from src.evals.harness import run_benchmark_suites
+    from src.operator.retired_benchmark_harness import run_retired_benchmark_suites
 
-    return await run_benchmark_suites([
+    return await run_retired_benchmark_suites([
         MARKETPLACE_GRADE_CAPABILITY_LIFECYCLE_SUITE_NAME,
         GOVERNED_CAPABILITY_LIFECYCLE_V2_SUITE_NAME,
         CAPABILITY_ROLLBACK_FAILURE_DIAGNOSTICS_SUITE_NAME,

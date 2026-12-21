@@ -408,10 +408,7 @@ def reach_voice_media_false_claim_scan_v3_receipts() -> list[dict[str, Any]]:
         "docs/implementation/STATUS.md",
         "backend/src/extensions/post_dx_reach_voice_media_parity.py",
         "backend/src/api/operator.py",
-        "backend/src/evals/benchmark_catalog.py",
-        "backend/src/evals/harness.py",
         "backend/tests/test_post_dx_reach_voice_media_parity.py",
-        "backend/tests/test_eval_harness.py",
         "backend/tests/test_operator_api.py",
     ]
     rows = [
@@ -623,9 +620,9 @@ def post_dx_reach_voice_media_gate_checks(contract: dict[str, Any]) -> dict[str,
 
 
 async def _run_post_dx_reach_voice_media_suites():
-    from src.evals.harness import run_benchmark_suites
+    from src.operator.retired_benchmark_harness import run_retired_benchmark_suites
 
-    return await run_benchmark_suites([
+    return await run_retired_benchmark_suites([
         POST_DX_REACH_VOICE_MEDIA_PARITY_PROOF_SUITE_NAME,
         MULTI_CHANNEL_REACH_RELIABILITY_V3_SUITE_NAME,
         VOICE_MEDIA_QUALITY_LATENCY_V3_SUITE_NAME,

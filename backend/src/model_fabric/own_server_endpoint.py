@@ -356,8 +356,11 @@ def _check_response(response) -> None:
 
 async def read_pinned_response(client: httpx.AsyncClient, target: PinnedTarget, path: str, *,
                                body: bytes | None, key: str | None, timeout: float, cap: int,
-                               method: str = "POST") -> bytes:
+                               method: str = "POST",
+                               preemption_check: Callable[[], None] | None = None) -> bytes:
     """One bounded request to the pinned address; returns the raw body bytes."""
+    if preemption_check is not None:
+        preemption_check()
     if timeout <= 0:
         raise OwnServerError("own_server_deadline_expired")
     url = target.url(path)
@@ -366,10 +369,14 @@ async def read_pinned_response(client: httpx.AsyncClient, target: PinnedTarget, 
         async with get_clock().timeout(timeout):
             async with client.stream(method, url, content=body, headers=headers, timeout=timeout,
                     extensions=target.extensions()) as response:
+                if preemption_check is not None:
+                    preemption_check()
                 _check_response(response)
                 raw = bytearray()
                 async with closing_body(response.aiter_raw()) as chunks:
                     async for chunk in chunks:
+                        if preemption_check is not None:
+                            preemption_check()
                         if len(raw) + len(chunk) > cap:
                             raise OwnServerError("own_server_response_too_large")
                         raw.extend(chunk)
@@ -380,7 +387,8 @@ async def read_pinned_response(client: httpx.AsyncClient, target: PinnedTarget, 
 
 async def stream_pinned_events(client: httpx.AsyncClient, target: PinnedTarget, path: str, *, body: bytes,
                                key: str | None, stream_deadline: float, cap: int,
-                               on_open: Callable[[Any], None]):
+                               on_open: Callable[[Any], None],
+                               preemption_check: Callable[[], None] | None = None):
     """Bounded server-sent-events read from the pinned address.
 
     Same rules as the NEAR stream reader: identity encoding, HTTP 200 and
@@ -396,6 +404,8 @@ async def stream_pinned_events(client: httpx.AsyncClient, target: PinnedTarget, 
             raise OwnServerError("own_server_timeout")
         return value
 
+    if preemption_check is not None:
+        preemption_check()
     headers = target.headers(key=key, json_body=True)
     headers["Accept"] = "text/event-stream"
     request = client.build_request("POST", target.url(path), content=body, headers=headers, timeout=remaining(),
@@ -407,6 +417,8 @@ async def stream_pinned_events(client: httpx.AsyncClient, target: PinnedTarget, 
         raise OwnServerError(_transport_code(exc)) from None
     iterator = None
     try:
+        if preemption_check is not None:
+            preemption_check()
         on_open(response.headers)
         _check_response(response)
         if response.headers.get("content-type", "").split(";")[0].strip().lower() != "text/event-stream":
@@ -416,6 +428,8 @@ async def stream_pinned_events(client: httpx.AsyncClient, target: PinnedTarget, 
         buffer = bytearray()
         data_lines: list[bytes] = []
         while True:
+            if preemption_check is not None:
+                preemption_check()
             try:
                 async with get_clock().timeout(remaining()):
                     chunk = await iterator.__anext__()
@@ -425,6 +439,8 @@ async def stream_pinned_events(client: httpx.AsyncClient, target: PinnedTarget, 
                 raise OwnServerError("own_server_timeout") from None
             except httpx.HTTPError:
                 raise OwnServerError("own_server_stream_interrupted") from None
+            if preemption_check is not None:
+                preemption_check()
             total += len(chunk)
             if total > cap:
                 raise OwnServerError("own_server_response_too_large")
@@ -446,6 +462,8 @@ async def stream_pinned_events(client: httpx.AsyncClient, target: PinnedTarget, 
                     payload = strict_json_object(data)
                 except (ValueError, UnicodeDecodeError, RecursionError):
                     raise OwnServerError("own_server_stream_invalid") from None
+                if preemption_check is not None:
+                    preemption_check()
                 yield payload
             if len(buffer) > STREAM_LINE_CAP:
                 raise OwnServerError("own_server_stream_line_too_large")

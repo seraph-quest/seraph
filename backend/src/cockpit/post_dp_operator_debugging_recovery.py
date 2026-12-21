@@ -120,10 +120,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[3]
 _DU_FALSE_CLAIM_SCAN_SCOPE = (
     Path("backend/src/cockpit/post_dp_operator_debugging_recovery.py"),
     Path("backend/src/api/operator.py"),
-    Path("backend/src/evals/benchmark_catalog.py"),
-    Path("backend/src/evals/harness.py"),
     Path("backend/tests/test_post_dp_operator_debugging_recovery.py"),
-    Path("backend/tests/test_eval_harness.py"),
     Path("backend/tests/test_operator_api.py"),
     Path("docs/implementation/00-master-roadmap.md"),
     Path("docs/implementation/09-benchmark-status.md"),
@@ -578,9 +575,9 @@ def build_post_dp_operator_debugging_recovery_contract() -> dict[str, Any]:
 
 
 async def _run_post_dp_operator_debugging_recovery_suites():
-    from src.evals.harness import run_benchmark_suites
+    from src.operator.retired_benchmark_harness import run_retired_benchmark_suites
 
-    return await run_benchmark_suites([
+    return await run_retired_benchmark_suites([
         POST_DP_OPERATOR_DEBUGGING_RECOVERY_CONTROL_SUITE_NAME,
         DENSE_LONG_WORK_DEBUGGING_V2_SUITE_NAME,
         OPERATOR_RECOVERY_SLO_V3_SUITE_NAME,

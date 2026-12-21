@@ -34,7 +34,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator, Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 import errno
 import hashlib
@@ -42,6 +42,7 @@ import hmac
 import ipaddress
 import os
 from pathlib import Path
+import platform
 import re
 import secrets
 import select
@@ -127,12 +128,46 @@ class LocalAssetKind(StrEnum):
     LOCAL_ONNX = "local_onnx"
 
 
+class LocalPackPlatform(StrEnum):
+    """Supported OS/architecture keys for reviewed cross-platform pack binary pins."""
+
+    DARWIN_ARM64 = "darwin-arm64"
+    DARWIN_X86_64 = "darwin-x86_64"
+    LINUX_X86_64 = "linux-x86_64"
+    LINUX_ARM64 = "linux-arm64"
+
+
+def current_local_pack_platform(
+    *,
+    system: str | None = None,
+    machine: str | None = None,
+) -> LocalPackPlatform | None:
+    """Detect the host OS/architecture key, or ``None`` if unsupported."""
+    raw_sys = (platform.system() if system is None else system).strip().lower()
+    raw_arch = (platform.machine() if machine is None else machine).strip().lower()
+    arch_aliases = {
+        "arm64": "arm64",
+        "aarch64": "arm64",
+        "x86_64": "x86_64",
+        "amd64": "x86_64",
+    }
+    norm_arch = arch_aliases.get(raw_arch)
+    if norm_arch is None:
+        return None
+    if raw_sys == "darwin":
+        return LocalPackPlatform.DARWIN_ARM64 if norm_arch == "arm64" else LocalPackPlatform.DARWIN_X86_64
+    if raw_sys == "linux":
+        return LocalPackPlatform.LINUX_ARM64 if norm_arch == "arm64" else LocalPackPlatform.LINUX_X86_64
+    return None
+
+
 class LocalModelPackErrorCode(StrEnum):
     """Typed, closed error codes surfaced by local asset operations."""
 
     UNKNOWN_PACK = "local_pack_unknown"
     UNKNOWN_ONNX_MODEL = "local_onnx_model_not_allowlisted"
     MANIFEST_DIGEST_UNPINNED = "manifest_digest_unpinned"
+    UNSUPPORTED_PLATFORM = "local_pack_platform_unsupported"
     CONSENT_REQUIRED = "local_pack_consent_required"
     INVALID_URL = "local_asset_url_invalid"
     DISALLOWED_HOST = "local_asset_host_not_allowlisted"
@@ -176,6 +211,16 @@ class LocalModelPackError(RuntimeError):
 
 
 @dataclass(frozen=True)
+class LocalPackBinaryArtifact:
+    """Platform-specific reviewed binary artifact for a local ``llama.cpp`` pack."""
+
+    url: str
+    sha256: str | None
+    max_bytes: int
+    filename: str = "llama-server"
+
+
+@dataclass(frozen=True)
 class LocalModelPackSpec:
     """Closed, reviewed specification for an opt-in loopback ``llama.cpp`` pack."""
 
@@ -193,6 +238,39 @@ class LocalModelPackSpec:
     notes: str
     pin_status: ManifestPinStatus = ManifestPinStatus.PENDING_REVIEW
     binary_filename: str = "llama-server"
+    platform_binaries: Mapping[LocalPackPlatform, LocalPackBinaryArtifact] = field(
+        default_factory=lambda: MappingProxyType({})
+    )
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "platform_binaries", MappingProxyType(dict(self.platform_binaries)))
+
+    def resolve_binary(
+        self,
+        host_platform: LocalPackPlatform | None = None,
+    ) -> tuple[LocalPackPlatform | None, LocalPackBinaryArtifact]:
+        """Resolve the binary artifact for ``host_platform`` (or the current host)."""
+        if self.platform_binaries:
+            target = current_local_pack_platform() if host_platform is None else host_platform
+            if target is not None and target in self.platform_binaries:
+                return target, self.platform_binaries[target]
+            if target is None:
+                raise LocalModelPackError(
+                    LocalModelPackErrorCode.UNSUPPORTED_PLATFORM,
+                    "Unsupported OS/architecture for local model pack binary",
+                    status_code=409,
+                )
+            raise LocalModelPackError(
+                LocalModelPackErrorCode.UNSUPPORTED_PLATFORM,
+                f"No reviewed local model pack binary configured for platform '{target.value}'",
+                status_code=409,
+            )
+        return host_platform, LocalPackBinaryArtifact(
+            url=self.binary_url,
+            sha256=self.binary_sha256,
+            max_bytes=self.binary_max_bytes,
+            filename=self.binary_filename,
+        )
 
 
 @dataclass(frozen=True)
@@ -240,6 +318,7 @@ class LocalModelPackStatusView(BaseModel):
     error_message: str | None = None
     blocked_reason: str | None = None
     fallback_to_near_ai: bool = False
+    target_platform: LocalPackPlatform | None = None
     notes: str
 
 
@@ -355,6 +434,17 @@ def _validate_pack_spec(spec: LocalModelPackSpec) -> None:
         _validate_sha256_literal(spec.model_sha256, label=f"{spec.pack_id}.model_sha256")
     elif spec.binary_sha256 is not None or spec.model_sha256 is not None:
         raise RuntimeError(f"Unpinned pack '{spec.pack_id}' must not carry placeholder SHA-256 digests")
+    for platform_key, artifact in spec.platform_binaries.items():
+        if not isinstance(platform_key, LocalPackPlatform):
+            raise RuntimeError(f"Pack '{spec.pack_id}' uses non-enum platform key: {platform_key!r}")
+        _validate_safe_segment(artifact.filename, label=f"{spec.pack_id}.{platform_key.value}.filename")
+        validate_local_asset_url(artifact.url)
+        if spec.pin_status is ManifestPinStatus.PINNED:
+            _validate_sha256_literal(artifact.sha256, label=f"{spec.pack_id}.{platform_key.value}.sha256")
+        elif artifact.sha256 is not None:
+            raise RuntimeError(
+                f"Unpinned pack '{spec.pack_id}' ({platform_key.value}) must not carry placeholder SHA-256 digest"
+            )
 
 
 def _validate_onnx_spec(spec: LocalOnnxAssetSpec) -> None:
@@ -563,51 +653,35 @@ def _build_local_model_pack_manifests() -> Mapping[str, LocalModelPackSpec]:
 
 
 def _build_local_onnx_asset_manifests() -> Mapping[str, LocalOnnxAssetSpec]:
-    """Build closed ``local_onnx`` manifests aligned 1:1 with ``LOCAL_ONNX_EMBEDDING_ALLOWLIST``."""
-    raw_entries: tuple[LocalOnnxAssetSpec, ...] = (
-        LocalOnnxAssetSpec(
-            model_id="BAAI/bge-small-en-v1.5",
-            bundle_slug="baai-bge-small-en-v1.5",
-            display_name="BGE Small EN v1.5 (CPU ONNX, 384-dim)",
-            dimension=384,
-            max_tokens=512,
-            license_id="MIT",
-            model_url="https://huggingface.co/BAAI/bge-small-en-v1.5/resolve/5c38ec7c405ec4b44b94cc5a9bb96e735b38267a/onnx/model.onnx",
-            model_sha256=None,
-            model_max_bytes=160 * 1024 * 1024,
-            tokenizer_url="https://huggingface.co/BAAI/bge-small-en-v1.5/resolve/5c38ec7c405ec4b44b94cc5a9bb96e735b38267a/tokenizer.json",
-            tokenizer_sha256=None,
-            tokenizer_max_bytes=16 * 1024 * 1024,
-            bundle_sha256=None,
-            pin_status=ManifestPinStatus.PENDING_REVIEW,
-        ),
-        LocalOnnxAssetSpec(
-            model_id="intfloat/multilingual-e5-small",
-            bundle_slug="intfloat-multilingual-e5-small",
-            display_name="Multilingual E5 Small (CPU ONNX, 384-dim)",
-            dimension=384,
-            max_tokens=512,
-            license_id="MIT",
-            model_url="https://huggingface.co/intfloat/multilingual-e5-small/resolve/e4ce9877abf3edfe10b0d82785e83bdcb973e22e/onnx/model.onnx",
-            model_sha256=None,
-            model_max_bytes=520 * 1024 * 1024,
-            tokenizer_url="https://huggingface.co/intfloat/multilingual-e5-small/resolve/e4ce9877abf3edfe10b0d82785e83bdcb973e22e/tokenizer.json",
-            tokenizer_sha256=None,
-            tokenizer_max_bytes=32 * 1024 * 1024,
-            bundle_sha256=None,
-            pin_status=ManifestPinStatus.PENDING_REVIEW,
-        ),
-    )
+    """Derive ``local_onnx`` manifests from the single canonical ``LOCAL_ONNX_MODEL_SPECS`` catalog."""
     table: dict[str, LocalOnnxAssetSpec] = {}
-    for entry in raw_entries:
-        if entry.model_id not in LOCAL_ONNX_EMBEDDING_ALLOWLIST:
-            raise RuntimeError(f"ONNX manifest model '{entry.model_id}' is not in LOCAL_ONNX_EMBEDDING_ALLOWLIST")
-        allow_dim, allow_tokens = LOCAL_ONNX_EMBEDDING_ALLOWLIST[entry.model_id]
-        if (entry.dimension, entry.max_tokens) != (allow_dim, allow_tokens):
-            raise RuntimeError(f"ONNX manifest spec mismatch for '{entry.model_id}'")
-        embedder_spec = LOCAL_ONNX_MODEL_SPECS[entry.model_id]
-        if entry.license_id != embedder_spec.license_id:
-            raise RuntimeError(f"ONNX manifest license mismatch for '{entry.model_id}'")
+    for spec in LOCAL_ONNX_MODEL_SPECS.values():
+        if spec.model_id not in LOCAL_ONNX_EMBEDDING_ALLOWLIST:
+            raise RuntimeError(f"ONNX manifest model '{spec.model_id}' is not in LOCAL_ONNX_EMBEDDING_ALLOWLIST")
+        allow_dim, allow_tokens = LOCAL_ONNX_EMBEDDING_ALLOWLIST[spec.model_id]
+        if (spec.dimension, spec.max_tokens) != (allow_dim, allow_tokens):
+            raise RuntimeError(f"ONNX manifest spec mismatch for '{spec.model_id}'")
+        all_pinned = (
+            spec.model_sha256 is not None
+            and spec.tokenizer_sha256 is not None
+            and spec.expected_sha256 is not None
+        )
+        entry = LocalOnnxAssetSpec(
+            model_id=spec.model_id,
+            bundle_slug=spec.bundle_slug,
+            display_name=spec.display_name,
+            dimension=spec.dimension,
+            max_tokens=spec.max_tokens,
+            license_id=spec.license_id,
+            model_url=spec.model_url,
+            model_sha256=spec.model_sha256,
+            model_max_bytes=spec.model_max_bytes,
+            tokenizer_url=spec.tokenizer_url,
+            tokenizer_sha256=spec.tokenizer_sha256,
+            tokenizer_max_bytes=spec.tokenizer_max_bytes,
+            bundle_sha256=spec.expected_sha256,
+            pin_status=ManifestPinStatus.PINNED if all_pinned else ManifestPinStatus.PENDING_REVIEW,
+        )
         _validate_onnx_spec(entry)
         table[entry.model_id] = entry
 
@@ -1128,6 +1202,7 @@ class LocalLlamaServerManager:
         killpg_fn: KillProcessGroupFn | None = None,
         packs_root: Path | None = None,
         onnx_root: Path | None = None,
+        host_platform: LocalPackPlatform | None = None,
         terminate_timeout_seconds: float = _DEFAULT_TERMINATE_TIMEOUT_SECONDS,
         kill_timeout_seconds: float = _DEFAULT_KILL_TIMEOUT_SECONDS,
     ) -> None:
@@ -1142,6 +1217,7 @@ class LocalLlamaServerManager:
         self._killpg_fn = killpg_fn
         self._packs_root_override = packs_root
         self._onnx_root_override = onnx_root
+        self._host_platform = host_platform
         self._terminate_timeout_seconds = float(terminate_timeout_seconds)
         self._kill_timeout_seconds = float(kill_timeout_seconds)
         self._state_lock = threading.Lock()
@@ -1202,10 +1278,17 @@ class LocalLlamaServerManager:
             )
         return spec
 
+    def _resolve_pack_binary(
+        self,
+        spec: LocalModelPackSpec,
+    ) -> tuple[LocalPackPlatform | None, LocalPackBinaryArtifact]:
+        return spec.resolve_binary(self._host_platform)
+
     def _require_pinned_pack(self, spec: LocalModelPackSpec) -> tuple[str, str]:
+        _platform, binary = self._resolve_pack_binary(spec)
         if (
             spec.pin_status is not ManifestPinStatus.PINNED
-            or spec.binary_sha256 is None
+            or binary.sha256 is None
             or spec.model_sha256 is None
         ):
             raise LocalModelPackError(
@@ -1214,7 +1297,7 @@ class LocalLlamaServerManager:
                 status_code=409,
             )
         return (
-            _validate_sha256_literal(spec.binary_sha256, label="binary"),
+            _validate_sha256_literal(binary.sha256, label="binary"),
             _validate_sha256_literal(spec.model_sha256, label="model"),
         )
 
@@ -1246,6 +1329,7 @@ class LocalLlamaServerManager:
         killpg_fn: KillProcessGroupFn | None = None,
         packs_root: Path | None = None,
         onnx_root: Path | None = None,
+        host_platform: LocalPackPlatform | None = None,
     ) -> None:
         """Reconfigure seams hermetically in tests (restored automatically by ``reset()``)."""
         self.shutdown_sync()
@@ -1264,6 +1348,7 @@ class LocalLlamaServerManager:
             self._killpg_fn = killpg_fn
             self._packs_root_override = packs_root
             self._onnx_root_override = onnx_root
+            self._host_platform = host_platform
             self._pack_locks.clear()
             self._onnx_locks.clear()
             self._last_errors.clear()
@@ -1280,6 +1365,7 @@ class LocalLlamaServerManager:
             self._killpg_fn = None
             self._packs_root_override = None
             self._onnx_root_override = None
+            self._host_platform = None
             self._terminate_timeout_seconds = _DEFAULT_TERMINATE_TIMEOUT_SECONDS
             self._kill_timeout_seconds = _DEFAULT_KILL_TIMEOUT_SECONDS
             self._pack_locks.clear()
@@ -1432,6 +1518,10 @@ class LocalLlamaServerManager:
 
     def _inspect_pack_disk(self, spec: LocalModelPackSpec) -> tuple[LocalPackStatus, Path | None, str | None, str | None]:
         """Verify pack directory containment, exact file set, and SHA-256 digests with zero network contact."""
+        try:
+            _platform, binary = self._resolve_pack_binary(spec)
+        except LocalModelPackError as exc:
+            return LocalPackStatus.ERROR, None, exc.code.value, exc.message
         walk_base, prefix_parts = self._packs_walk_anchor()
         try:
             opened = _open_existing_dir_fd(walk_base, (*prefix_parts, spec.pack_id))
@@ -1444,7 +1534,7 @@ class LocalLlamaServerManager:
         dir_fd, pack_dir = opened
         try:
             entries = set(os.listdir(dir_fd))
-            expected = {spec.binary_filename, spec.model_filename}
+            expected = {binary.filename, spec.model_filename}
             if entries - expected:
                 return (
                     LocalPackStatus.TAMPERED,
@@ -1463,7 +1553,7 @@ class LocalLlamaServerManager:
                 )
             if (
                 spec.pin_status is not ManifestPinStatus.PINNED
-                or spec.binary_sha256 is None
+                or binary.sha256 is None
                 or spec.model_sha256 is None
             ):
                 return (
@@ -1475,8 +1565,8 @@ class LocalLlamaServerManager:
 
             binary_digest = _hash_regular_file_at(
                 dir_fd,
-                spec.binary_filename,
-                max_bytes=spec.binary_max_bytes,
+                binary.filename,
+                max_bytes=binary.max_bytes,
             )
             model_digest = _hash_regular_file_at(
                 dir_fd,
@@ -1495,7 +1585,7 @@ class LocalLlamaServerManager:
                 LocalModelPackErrorCode.INCOMPLETE_BUNDLE.value,
                 "Local model pack directory is incomplete",
             )
-        if not hmac.compare_digest(binary_digest, spec.binary_sha256):
+        if not hmac.compare_digest(binary_digest, binary.sha256):
             return (
                 LocalPackStatus.TAMPERED,
                 pack_dir,
@@ -1596,6 +1686,14 @@ class LocalLlamaServerManager:
         error_message: str | None = None,
         blocked_reason: str | None = None,
     ) -> LocalModelPackStatusView:
+        try:
+            resolved_platform, binary = self._resolve_pack_binary(spec)
+            binary_sha256: str | None = binary.sha256
+            binary_max_bytes = binary.max_bytes
+        except LocalModelPackError:
+            resolved_platform = self._host_platform or current_local_pack_platform()
+            binary_sha256 = None
+            binary_max_bytes = 0
         return LocalModelPackStatusView(
             pack_id=spec.pack_id,
             display_name=spec.display_name,
@@ -1608,15 +1706,16 @@ class LocalLlamaServerManager:
             else None,
             context_length=spec.context_length,
             model_filename=spec.model_filename,
-            binary_sha256=spec.binary_sha256,
+            binary_sha256=binary_sha256,
             model_sha256=spec.model_sha256,
-            binary_max_bytes=spec.binary_max_bytes,
+            binary_max_bytes=binary_max_bytes,
             model_max_bytes=spec.model_max_bytes,
             pid=active_handle.process.pid if active_handle is not None else None,
             error_code=error_code,
             error_message=error_message,
             blocked_reason=blocked_reason,
             fallback_to_near_ai=False,
+            target_platform=resolved_platform,
             notes=spec.notes,
         )
 
@@ -1634,6 +1733,15 @@ class LocalLlamaServerManager:
                 error_code=err_code,
                 error_message=err_msg,
                 blocked_reason=err_code or LocalModelPackErrorCode.TAMPERED_ARTIFACT.value,
+            )
+
+        if disk_status is LocalPackStatus.ERROR:
+            return self._build_pack_view(
+                spec,
+                status=LocalPackStatus.ERROR,
+                error_code=err_code,
+                error_message=err_msg,
+                blocked_reason=err_code or LocalModelPackErrorCode.UNSUPPORTED_PLATFORM.value,
             )
 
         if active_handle is not None and disk_status is LocalPackStatus.INSTALLED_STOPPED:
@@ -1778,6 +1886,7 @@ class LocalLlamaServerManager:
                 status_code=400,
             )
         spec = self._get_pack_spec(pack_id)
+        _platform, binary = self._resolve_pack_binary(spec)
         binary_sha, model_sha = self._require_pinned_pack(spec)
 
         async with self._get_pack_lock(pack_id):
@@ -1807,9 +1916,9 @@ class LocalLlamaServerManager:
             try:
                 tmp_bin = await self._download_to_temp_at(
                     dir_fd=dir_fd,
-                    url=spec.binary_url,
+                    url=binary.url,
                     expected_sha256=binary_sha,
-                    max_bytes=spec.binary_max_bytes,
+                    max_bytes=binary.max_bytes,
                     mode=0o700,
                 )
                 tmp_model = await self._download_to_temp_at(
@@ -1822,14 +1931,14 @@ class LocalLlamaServerManager:
 
                 def _promote_pack(b_tmp: str, m_tmp: str) -> None:
                     entries = set(os.listdir(dir_fd))
-                    allowed = {spec.binary_filename, spec.model_filename, b_tmp, m_tmp}
+                    allowed = {binary.filename, spec.model_filename, b_tmp, m_tmp}
                     if entries - allowed:
                         raise LocalModelPackError(
                             LocalModelPackErrorCode.UNEXPECTED_FILES,
                             "Unexpected files detected in local model pack directory during install",
                             status_code=409,
                         )
-                    os.replace(b_tmp, spec.binary_filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                    os.replace(b_tmp, binary.filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
                     os.replace(m_tmp, spec.model_filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
 
                 await asyncio.to_thread(_promote_pack, tmp_bin, tmp_model)
@@ -1861,6 +1970,7 @@ class LocalLlamaServerManager:
     ) -> LocalModelPackStatusView:
         """Verify pack SHA-256 on disk and launch ``llama-server`` bound strictly to ``127.0.0.1``."""
         spec = self._get_pack_spec(pack_id)
+        _platform, binary = self._resolve_pack_binary(spec)
         self._require_pinned_pack(spec)
         target_port = validate_local_pack_port(spec.default_port if port is None else port)
 
@@ -1890,6 +2000,14 @@ class LocalLlamaServerManager:
                         )
 
             disk_status, pack_dir, err_code, err_msg = await asyncio.to_thread(self._inspect_pack_disk, spec)
+            if disk_status is LocalPackStatus.ERROR:
+                raise LocalModelPackError(
+                    LocalModelPackErrorCode.UNSUPPORTED_PLATFORM
+                    if err_code == LocalModelPackErrorCode.UNSUPPORTED_PLATFORM.value
+                    else LocalModelPackErrorCode.LAUNCH_FAILED,
+                    err_msg or f"Local model pack unavailable ({err_code})",
+                    status_code=409,
+                )
             if disk_status is LocalPackStatus.UNINSTALLED or pack_dir is None:
                 raise LocalModelPackError(
                     LocalModelPackErrorCode.NOT_INSTALLED,
@@ -1911,7 +2029,7 @@ class LocalLlamaServerManager:
                         status_code=409,
                     )
 
-            binary_path = pack_dir / spec.binary_filename
+            binary_path = pack_dir / binary.filename
             model_path = pack_dir / spec.model_filename
             argv = [
                 str(binary_path),
@@ -2027,13 +2145,16 @@ class LocalLlamaServerManager:
                 handle = self._running.pop(pack_id, None)
             if handle is not None:
                 await asyncio.to_thread(self._terminate_and_reap_handle, handle)
+            expected_binary_names = {spec.binary_filename} | {
+                artifact.filename for artifact in spec.platform_binaries.values()
+            }
             walk_base, prefix_parts = self._packs_walk_anchor()
             await asyncio.to_thread(
                 _safe_remove_managed_subdir,
                 walk_base,
                 prefix_parts,
                 spec.pack_id,
-                (spec.binary_filename, spec.model_filename),
+                (*sorted(expected_binary_names), spec.model_filename),
             )
             with self._state_lock:
                 self._last_errors.pop(pack_id, None)
@@ -2200,6 +2321,8 @@ __all__ = [
     "LocalModelPackStatusView",
     "LocalOnnxAssetSpec",
     "LocalOnnxBundleStatusView",
+    "LocalPackBinaryArtifact",
+    "LocalPackPlatform",
     "LocalPackStatus",
     "LocalPacksInventoryResponse",
     "ManagedChildProcess",
@@ -2207,6 +2330,7 @@ __all__ = [
     "ProcessFactory",
     "canonical_local_packs_root",
     "compute_local_onnx_bundle_sha256_from_bytes",
+    "current_local_pack_platform",
     "local_model_pack_manager",
     "reserved_loopback_ports",
     "reset_local_model_pack_manager",

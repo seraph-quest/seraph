@@ -18,6 +18,9 @@ Importing this module creates nothing: no task, timer, session or file.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import os
+from pathlib import Path
+import stat
 from typing import Any, Mapping, Protocol
 from urllib.parse import urlsplit
 
@@ -105,35 +108,52 @@ class ConnectorBinding:
         return cls(load_manifest(data, connector_id=connector_id), manifest_digest(data))
 
 
-def _native_provider_enabled(connector_id: str, default_enabled: bool) -> bool:
-    """Resolve enablement for a Python-native connector provider (default off)."""
+def read_regular_manifest_bytes(
+    base_dir: Path,
+    rel_path: str,
+    *,
+    max_bytes: int = _manifest.MAX_MANIFEST_BYTES,
+) -> bytes:
+    """Safely read a regular non-symlink manifest file under ``base_dir``.
+
+    Resolves ``base_dir`` first so symlinked deployment roots (for example
+    ``/var -> /private/var``) work while rejecting symlinks on the manifest
+    file itself or traversal outside ``base_dir``, opening with ``O_NOFOLLOW``
+    and validating ``S_ISREG`` via ``fstat``.
+    """
+    base_resolved = base_dir.resolve(strict=True)
+    candidate = base_resolved / rel_path
+    if (
+        not candidate.parent.resolve(strict=True).is_relative_to(base_resolved)
+        or candidate.resolve(strict=True) != candidate
+    ):
+        raise OSError("connector manifest path is unsafe")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(candidate, flags)
+    try:
+        metadata = os.fstat(fd)
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_size > max_bytes:
+            raise OSError("connector manifest is not a bounded regular file")
+        chunks: list[bytes] = []
+        remaining = max_bytes + 1
+        while remaining > 0:
+            chunk = os.read(fd, remaining)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def native_writes_enabled(connector_id: str) -> bool:
+    """Return True unless a Python-native connector has write opt-in disabled."""
+    if connector_id not in _manifest.NATIVE_CONNECTOR_PROVIDERS:
+        return True
     from config.settings import settings
-    from src.runtime_plugins.profiles import booted_profile, connector_row_id
 
-    booted = booted_profile()
-    if booted is not None:
-        set_by_patch, value = booted.value(connector_row_id(connector_id))
-        if set_by_patch:
-            return bool(value)
-    return bool(getattr(settings, f"{connector_id}_connector_enabled", default_enabled))
-
-
-def _load_native_manifest_bytes(connector_id: str, manifest_path: str) -> bytes:
-    """Load bundled manifest bytes for a Python-native connector (respecting explicit write opt-in)."""
-    from pathlib import Path
-    from config.settings import settings
-    from .manifest import MAX_MANIFEST_BYTES
-
-    if connector_id == "slack":
-        if bool(getattr(settings, "slack_connector_writes_enabled", False)):
-            from .slack_provider import slack_write_manifest_bytes
-            return slack_write_manifest_bytes()
-    elif connector_id == "m365":
-        if bool(getattr(settings, "m365_connector_writes_enabled", False)):
-            from .m365_provider import m365_write_manifest_bytes
-            return m365_write_manifest_bytes()
-    path = Path(__file__).with_name(manifest_path)
-    return path.read_bytes()[:MAX_MANIFEST_BYTES + 1]
+    return bool(getattr(settings, f"{connector_id}_connector_writes_enabled", False))
 
 
 def resolve_binding(connector_id: str, *, require_enabled: bool = True) -> ConnectorBinding:
@@ -141,10 +161,11 @@ def resolve_binding(connector_id: str, *, require_enabled: bool = True) -> Conne
 
     Refuses ``connector_provider_not_composed`` (not reviewed, or the booted
     profile pins no digest for it), ``connector_provider_off`` (its
-    ``seraph.connectors.v1#provider_<id>`` row, else its reviewed default, is
-    off) and ``connector_manifest_changed`` (the file no longer matches the
-    pinned digest, or is missing or invalid). Disconnect resolves with
-    ``require_enabled=False``: turning a connector off never blocks removing it.
+    ``seraph.connectors.v1#provider_<id>`` row, else its reviewed default or
+    native opt-in setting, is off) and ``connector_manifest_changed`` (the file
+    no longer matches the pinned/reviewed digest, or is missing, symlinked, or
+    invalid). Disconnect resolves with ``require_enabled=False``: turning a
+    connector off never blocks removing it.
     """
     from src.runtime_plugins import composition
     from src.runtime_plugins.profiles import booted_profile, connector_row_id
@@ -155,31 +176,38 @@ def resolve_binding(connector_id: str, *, require_enabled: bool = True) -> Conne
     if entry is None:
         raise ConnectorRefused("connector_provider_not_composed")
 
-    if connector_id in _manifest.NATIVE_CONNECTOR_PROVIDERS and connector_id not in _manifest.CONNECTOR_PROVIDERS:
-        if require_enabled and not _native_provider_enabled(connector_id, entry.default_enabled):
-            raise ConnectorRefused("connector_provider_off")
-        try:
-            data = _load_native_manifest_bytes(connector_id, entry.manifest_path)
-            return ConnectorBinding.from_bytes(data, connector_id=connector_id)
-        except (OSError, ConnectorManifestInvalid):
-            raise ConnectorRefused("connector_manifest_changed") from None
-
+    is_native = (
+        connector_id in _manifest.NATIVE_CONNECTOR_PROVIDERS
+        and connector_id not in _manifest.CONNECTOR_PROVIDERS
+    )
     booted = booted_profile()
     pinned = None if booted is None else booted.connectors.get(connector_id)
     if pinned is None:
         raise ConnectorRefused("connector_provider_not_composed")
     if require_enabled:
         set_by_patch, value = booted.value(connector_row_id(connector_id))
-        if not (value if set_by_patch else entry.default_enabled):
+        if set_by_patch:
+            enabled = bool(value)
+        elif is_native:
+            from config.settings import settings
+
+            enabled = bool(getattr(settings, f"{connector_id}_connector_enabled", entry.default_enabled))
+        else:
+            enabled = entry.default_enabled
+        if not enabled:
             raise ConnectorRefused("connector_provider_off")
-    path = composition.PACKAGE_ROOT / entry.manifest_path
+    base_dir = Path(__file__).resolve().parent if is_native else composition.PACKAGE_ROOT
     try:
-        data = path.read_bytes()[:MAX_MANIFEST_BYTES + 1]
+        data = read_regular_manifest_bytes(base_dir, entry.manifest_path, max_bytes=MAX_MANIFEST_BYTES)
         binding = ConnectorBinding.from_bytes(data, connector_id=connector_id)
     except (OSError, ConnectorManifestInvalid):
         raise ConnectorRefused("connector_manifest_changed") from None
     if binding.digest != pinned:
         raise ConnectorRefused("connector_manifest_changed")
+    if is_native:
+        reviewed_digest = _manifest.NATIVE_CONNECTOR_MANIFEST_DIGESTS.get(connector_id)
+        if reviewed_digest is None or binding.digest != reviewed_digest:
+            raise ConnectorRefused("connector_manifest_changed")
     return binding
 
 
@@ -248,4 +276,4 @@ def vault_key(prefix: str, name: str) -> str:
 
 __all__ = ["ACCESS_TOKEN", "EVIDENCE_KEY", "PKCE_VERIFIER", "REFRESH_TOKEN", "VAULT_FIELDS", "ConnectorBinding", "ConnectorRefused",
            "ConnectorRequest", "ConnectorResponse", "ConnectorTransport", "OAuthEndpoints", "checked_url",
-           "resolve_binding", "vault_key", "vault_prefix"]
+           "native_writes_enabled", "read_regular_manifest_bytes", "resolve_binding", "vault_key", "vault_prefix"]

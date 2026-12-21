@@ -2084,6 +2084,12 @@ async def apply_action(
         return await apply_inbox_action(owner=owner_principal_id, root_id=owner_session_id,
             item_id=item_id, action=action, expected_revision=expected_revision,
             idempotency_key=idempotency_key, until=until, reason=reason)
+    if source_kind is not None and source_kind != SOURCE_KIND:
+        raise InboxError(
+            "unsupported_source_kind",
+            "This inbox item type does not support this action",
+            status_code=409,
+        )
     payload_digest = _digest(
         _json(
             {

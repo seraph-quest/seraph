@@ -7,7 +7,9 @@ import {
   type LocalPacksInventoryPayload,
 } from "./LocalModelPackCard";
 import type { ChatSnapshot, SeraphHostBridge } from "../runtime/hostBridge";
-import { AudioOwnership, CompanionState, HostPlatform, ThemeMode } from "../types";
+import { AudioOwnership, CompanionState, HostPlatform, SettingsSection, ThemeMode } from "../types";
+import { SettingsDrawer } from "./SettingsDrawer";
+import { SetupWizardModal } from "./SetupWizardModal";
 
 const SNAPSHOT: ChatSnapshot = {
   messages: [],
@@ -374,5 +376,102 @@ describe("LocalModelPackCard", () => {
     render(<LocalModelPackCard bridge={makeBridge(malformedFetch)} mobileLocked={false} />);
     const err = await screen.findByTestId("local-model-pack-error");
     expect(err.textContent).toContain("failed payload validation");
+  });
+
+  it("mounts inside SettingsDrawer Model tab and SetupWizardModal Step 1 with explicit mobileLocked", async () => {
+    const apiFetch = vi.fn(async (path: string) => {
+      if (path === "/api/runtime/status") {
+        return jsonResp({ effective_runtime: { inference_ready: false } });
+      }
+      if (path === "/api/model-fabric/local-packs") {
+        return jsonResp(sampleInventory());
+      }
+      return jsonResp({});
+    });
+
+    const unlockedBridge = makeBridge(apiFetch);
+    const { unmount } = render(
+      <SettingsDrawer
+        bridge={unlockedBridge}
+        open
+        section={SettingsSection.Model}
+        onSectionChange={() => {}}
+        onClose={() => {}}
+      />,
+    );
+    expect(await screen.findByTestId("local-model-pack-card")).toBeTruthy();
+    expect(screen.getByTestId("local-model-pack-default-notice")).toBeTruthy();
+    expect(apiFetch.mock.calls.some(([p]) => String(p).includes("/install"))).toBe(false);
+    unmount();
+
+    const lockedApiFetch = vi.fn(async (_path: string) => jsonResp(sampleInventory()));
+    const lockedBridge: SeraphHostBridge = {
+      ...makeBridge(lockedApiFetch),
+      getMobilePairingStatus: vi.fn(async () => ({
+        configured: true,
+        origin: "https://host.tail.ts.net",
+        pairing_id_prefix: "pair-",
+        paired_at: "2026-12-20T00:00:00Z",
+      })),
+    };
+    render(
+      <SetupWizardModal
+        bridge={lockedBridge}
+        snapshot={SNAPSHOT}
+        edgeStatus={null}
+        open
+        onClose={() => {}}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Next" }));
+    expect(await screen.findByTestId("wizard-step-ai")).toBeTruthy();
+    expect(await screen.findByTestId("local-model-pack-mobile-locked")).toBeTruthy();
+    expect(lockedApiFetch.mock.calls.some(([p]) => String(p).includes("/api/model-fabric/local-packs"))).toBe(false);
+  });
+
+  it("SetupWizardModal resets mobileLocked on close and re-checks when reopened after pairing", async () => {
+    let paired = false;
+    const apiFetch = vi.fn(async (path: string) => {
+      if (path === "/api/runtime/status") {
+        return jsonResp({ effective_runtime: { inference_ready: false } });
+      }
+      if (path === "/api/model-fabric/local-packs") {
+        return jsonResp(sampleInventory());
+      }
+      return jsonResp({});
+    });
+    const bridge: SeraphHostBridge = {
+      ...makeBridge(apiFetch),
+      getMobilePairingStatus: vi.fn(async () => ({
+        configured: paired,
+        origin: paired ? "https://host.tail.ts.net" : null,
+        pairing_id_prefix: paired ? "pair-" : null,
+        paired_at: paired ? "2026-12-20T00:00:00Z" : null,
+      })),
+    };
+
+    const { rerender } = render(
+      <SetupWizardModal bridge={bridge} snapshot={SNAPSHOT} edgeStatus={null} open onClose={() => {}} />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Next" }));
+    expect(await screen.findByTestId("local-model-pack-card")).toBeTruthy();
+    const callsBeforeClose = apiFetch.mock.calls.filter(([p]) =>
+      String(p).includes("/api/model-fabric/local-packs"),
+    ).length;
+    expect(callsBeforeClose).toBe(1);
+
+    // Close wizard, activate mobile pairing, then reopen -> must fail closed and NOT refetch local-packs.
+    rerender(
+      <SetupWizardModal bridge={bridge} snapshot={SNAPSHOT} edgeStatus={null} open={false} onClose={() => {}} />,
+    );
+    paired = true;
+    rerender(
+      <SetupWizardModal bridge={bridge} snapshot={SNAPSHOT} edgeStatus={null} open onClose={() => {}} />,
+    );
+    expect(await screen.findByTestId("local-model-pack-mobile-locked")).toBeTruthy();
+    const callsAfterReopen = apiFetch.mock.calls.filter(([p]) =>
+      String(p).includes("/api/model-fabric/local-packs"),
+    ).length;
+    expect(callsAfterReopen).toBe(callsBeforeClose);
   });
 });

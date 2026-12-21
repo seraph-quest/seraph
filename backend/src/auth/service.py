@@ -16,6 +16,7 @@ from typing import cast
 
 from sqlalchemy import select, update
 from sqlalchemy.exc import OperationalError
+from sqlmodel import col
 
 from fastapi import HTTPException, Request
 
@@ -524,6 +525,8 @@ async def create_session(
                 )
             record = OperatorSession(
                 token_hash=token_hash,
+                created_at=now,
+                last_seen_at=now,
                 idle_expires_at=min(
                     now + timedelta(seconds=settings.operator_auth_idle_seconds),
                     absolute_expires_at,
@@ -569,6 +572,8 @@ async def create_session(
             await db.flush()
             tombstone = OperatorSession(
                 token_hash=expected_token_hash,
+                created_at=now,
+                last_seen_at=now,
                 idle_expires_at=_aware(current.idle_expires_at),
                 absolute_expires_at=absolute_expires_at,
                 revoked_at=now,
@@ -724,6 +729,8 @@ async def _find_token_record(
         # revocation is committed before the failure is returned.
         record.revoked_at = now
         db.add(record)
+        from src.approval.grant_scopes import session_low_risk_grant_store
+        session_low_risk_grant_store.end_session(record.id)
         return None, "session_expired"
     return record, None
 
@@ -746,6 +753,8 @@ async def _find_session_record(
             return None, "authentication_required"
         if _is_local_root(record) and not local_no_login_active():
             # The no-login root carries authority only while its mode is on.
+            from src.approval.grant_scopes import session_low_risk_grant_store
+            session_low_risk_grant_store.end_session(record.id)
             return None, "session_revoked"
         # Tombstones hold retired bearer hashes only.  They are never owner
         # authorities, including for the narrow WebSocket continuity path.
@@ -765,6 +774,8 @@ async def _find_session_record(
             # the normal session-context exit before the error is raised.
             record.revoked_at = now
             db.add(record)
+            from src.approval.grant_scopes import session_low_risk_grant_store
+            session_low_risk_grant_store.end_session(record.id)
             return None, "session_expired"
         return record, None
     return None, "session_revoked"
@@ -1034,6 +1045,52 @@ def local_root_marker_valid(token_hash: str | None) -> bool:
     return token_hash != LOCAL_ROOT_TOKEN_MARKER or local_no_login_active()
 
 
+def is_operator_session_active(record: OperatorSession, now: datetime) -> bool:
+    """Shared active-session predicate matching ``_find_session_record``."""
+    if _is_local_root(record) and not local_no_login_active():
+        return False
+    if (
+        record.is_bearer_tombstone is not False
+        or record.revoked_at is not None
+        or record.replaced_by_id is not None
+    ):
+        return False
+    current = _aware(now)
+    idle_expires_at = _aware(record.idle_expires_at)
+    absolute_expires_at = _aware(record.absolute_expires_at)
+    return current < idle_expires_at and current < absolute_expires_at
+
+
+async def list_active_operator_sessions(
+    now: datetime | None = None,
+) -> list[tuple[str, str, str | None]]:
+    """Return active ``(session_id, principal_id, operator_identity_id)`` tuples."""
+    from src.utils.clock import get_clock
+
+    effective_now = _aware(now) if now is not None else get_clock().now(timezone.utc)
+    async with get_session() as db:
+        records = (
+            await db.execute(
+                select(OperatorSession)
+                .where(
+                    col(OperatorSession.is_bearer_tombstone).is_(False),
+                    col(OperatorSession.revoked_at).is_(None),
+                    col(OperatorSession.replaced_by_id).is_(None),
+                )
+                .order_by(
+                    col(OperatorSession.last_seen_at).desc(),
+                    col(OperatorSession.created_at).desc(),
+                    col(OperatorSession.id).asc(),
+                )
+            )
+        ).scalars().all()
+    return [
+        (record.id, record.principal_id, record.operator_identity_id)
+        for record in records
+        if is_operator_session_active(record, effective_now)
+    ]
+
+
 def _local_root_usable(record: OperatorSession, now: datetime) -> bool:
     return (
         record.is_bearer_tombstone is False
@@ -1145,12 +1202,14 @@ async def _create_local_root() -> tuple[AuthenticatedOperator, bool]:
                 identity = await db.get(OperatorIdentity, predecessor.operator_identity_id)
                 if identity is not None and identity.revoked_at is None:
                     identity_id = identity.id
+            retired_root_id: str | None = None
             if record is not None:
                 # Keep the retired root as revoked history and free the marker.
                 record.revoked_at = record.revoked_at or now
                 record.token_hash = f"{LOCAL_ROOT_TOKEN_MARKER}:retired:{record.id}"
                 db.add(record)
                 await db.flush()
+                retired_root_id = record.id
             if identity_id is None:
                 identity = OperatorIdentity()
                 db.add(identity)
@@ -1158,6 +1217,8 @@ async def _create_local_root() -> tuple[AuthenticatedOperator, bool]:
                 identity_id = identity.id
             record = OperatorSession(
                 token_hash=LOCAL_ROOT_TOKEN_MARKER,
+                created_at=now,
+                last_seen_at=now,
                 idle_expires_at=LOCAL_ROOT_EXPIRY,
                 absolute_expires_at=LOCAL_ROOT_EXPIRY,
                 is_bearer_tombstone=False,
@@ -1166,6 +1227,9 @@ async def _create_local_root() -> tuple[AuthenticatedOperator, bool]:
             db.add(record)
             await db.flush()
             operator = await _local_operator_from_record(db, record)
+    if retired_root_id is not None:
+        from src.approval.grant_scopes import session_low_risk_grant_store
+        session_low_risk_grant_store.end_session(retired_root_id)
     logger.warning(
         "Local no-login operator root created (principal %s); any loopback "
         "process or page passing the Host/Origin checks has operator authority",
@@ -1198,6 +1262,7 @@ async def reconcile_local_operator_root() -> dict:
         # The mode can never be active in the test environment, so no local
         # root can exist there; skip the store read for test-process startup.
         return status
+    retired_root_id: str | None = None
     async with get_session() as db:
         record = await _read_local_root(db)
         if record is not None:
@@ -1206,7 +1271,11 @@ async def reconcile_local_operator_root() -> dict:
                 record.revoked_at = now
             record.token_hash = f"{LOCAL_ROOT_TOKEN_MARKER}:retired:{record.id}"
             db.add(record)
+            retired_root_id = record.id
             status["local_root_retired"] = record.id
+    if retired_root_id is not None:
+        from src.approval.grant_scopes import session_low_risk_grant_store
+        session_low_risk_grant_store.end_session(retired_root_id)
     return status
 
 

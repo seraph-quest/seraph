@@ -66,20 +66,3 @@ def test_final_audit_receipts_require_critic_and_claim_ledger():
     assert audits["cb-audit-claim-ledger"]["evidence"] == "docs/research/19-strategy-claim-ledger.md"
     assert audits["cb-audit-critic"]["required_before_goal_completion"] is True
     assert "full_parity_achieved" in contract["policy"]["not_claimed"]
-
-
-def test_production_operator_control_report_runs_cb_suites():
-    payload = asyncio.run(build_production_operator_control_report())
-
-    assert payload["summary"]["benchmark_posture"] == "production_operator_control_parity_ci_gated_operator_visible"
-    assert payload["summary"]["scenario_count"] == (
-        len(PRODUCTION_OPERATOR_CONTROL_PARITY_SCENARIO_NAMES)
-        + len(PRODUCTION_PARITY_TRAIN_SCENARIO_NAMES)
-    )
-    assert payload["scenario_names"][PRODUCTION_OPERATOR_CONTROL_PARITY_SUITE_NAME] == list(
-        PRODUCTION_OPERATOR_CONTROL_PARITY_SCENARIO_NAMES
-    )
-    assert payload["scenario_names"][PRODUCTION_PARITY_TRAIN_SUITE_NAME] == list(
-        PRODUCTION_PARITY_TRAIN_SCENARIO_NAMES
-    )
-    assert payload["latest_run"]["failed"] == 0

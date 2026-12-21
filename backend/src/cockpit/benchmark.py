@@ -108,9 +108,9 @@ def _m7_operator_cockpit_failure_report(summary: Any) -> list[dict[str, str]]:
 
 
 async def _run_m7_operator_cockpit_benchmark_suite():
-    from src.evals.harness import run_benchmark_suites
+    from src.operator.retired_benchmark_harness import run_retired_benchmark_suites
 
-    return await run_benchmark_suites([M7_OPERATOR_COCKPIT_BENCHMARK_SUITE_NAME])
+    return await run_retired_benchmark_suites([M7_OPERATOR_COCKPIT_BENCHMARK_SUITE_NAME])
 
 
 async def build_m7_operator_cockpit_benchmark_report() -> dict[str, Any]:

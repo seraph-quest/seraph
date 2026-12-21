@@ -18,10 +18,6 @@ export {
   type SeraphPixelAppProps,
 } from "./views/SeraphPixelApp";
 export {
-  CompanionStage,
-  type CompanionStageProps,
-} from "./components/CompanionStage";
-export {
   SystemMapCanvas,
   SystemMapVariant,
   type SystemMapCanvasProps,
@@ -110,8 +106,12 @@ export {
 } from "./components/DesktopControlLaneCard";
 export {
   ActionApprovalCard,
+  SessionLowRiskOptIn,
   formatTruncatedDigest,
+  isLowRiskGrantActionEligible,
+  isLowRiskGrantEligible,
   type ActionApprovalCardProps,
+  type SessionLowRiskOptInProps,
 } from "./components/ActionApprovalCard";
 export {
   DockablePanel,

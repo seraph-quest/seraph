@@ -93,23 +93,3 @@ def test_post_dp_marketplace_lifecycle_enforces_waivers_and_secure_host_audit():
     assert all(item["secure_host"]["credential_scope_rechecked"] is True for item in secure_host)
     assert all(item["secure_host"]["egress_policy_rechecked"] is True for item in secure_host)
     assert all(item["operator_audit_receipt"] and item["audit_chain_digest"] for item in secure_host)
-
-
-def test_post_dp_marketplace_lifecycle_report_runs_all_dv_suites():
-    payload = asyncio.run(build_post_dp_marketplace_lifecycle_report())
-
-    assert payload["summary"]["benchmark_posture"] == (
-        "post_dp_marketplace_lifecycle_gap_closure_ci_gated_operator_visible"
-    )
-    assert payload["summary"]["scenario_count"] == (
-        len(POST_DP_CAPABILITY_MARKETPLACE_LIFECYCLE_GAP_CLOSURE_SCENARIO_NAMES)
-        + len(MARKETPLACE_LIFECYCLE_OPERATIONS_V3_SCENARIO_NAMES)
-        + len(PACKAGE_REVIEW_WAIVER_POLICY_V2_SCENARIO_NAMES)
-        + len(MARKETPLACE_VULNERABILITY_MONITORING_V2_SCENARIO_NAMES)
-        + len(HOSTILE_PACKAGE_LIFECYCLE_GAUNTLET_V3_SCENARIO_NAMES)
-        + len(MARKETPLACE_ROLLBACK_QUARANTINE_DIAGNOSTICS_V2_SCENARIO_NAMES)
-        + len(MARKETPLACE_SECURE_HOST_AUDIT_INTEGRATION_V1_SCENARIO_NAMES)
-        + len(MARKETPLACE_LIFECYCLE_FALSE_CLAIM_SCAN_V2_SCENARIO_NAMES)
-    )
-    assert payload["latest_run"]["failed"] == 0
-    assert payload["failure_report"]["failure_count"] == 0

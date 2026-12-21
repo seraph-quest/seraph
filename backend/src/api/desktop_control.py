@@ -23,6 +23,7 @@ from src.desktop_control import (
     bind_desktop_operator,
     load_or_create_vault_approval_secret,
 )
+from src.nodes.desktop_rpc_relay import desktop_rpc_relay
 
 router = APIRouter()
 
@@ -41,7 +42,7 @@ def get_desktop_control_service() -> DesktopControlService:
         _service_holder = DesktopControlService(
             ledger_path=ledger_path,
             secret_provider=load_or_create_vault_approval_secret,
-            adapter=DaemonAccessibilityAdapter(),
+            adapter=DaemonAccessibilityAdapter(rpc_caller=desktop_rpc_relay.call),
         )
     return _service_holder
 

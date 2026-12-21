@@ -475,9 +475,9 @@ def _failure_report(summary: Any, *, suite_name: str) -> list[dict[str, str]]:
 
 
 async def _run_independent_learning_memory_parity_suites():
-    from src.evals.harness import run_benchmark_suites
+    from src.operator.retired_benchmark_harness import run_retired_benchmark_suites
 
-    return await run_benchmark_suites([
+    return await run_retired_benchmark_suites([
         INDEPENDENT_OUTCOME_COHORT_REVIEW_SUITE_NAME,
         TASK_SCOPED_CAUSAL_LEARNING_SUITE_NAME,
         MEMORY_PROVIDER_PARITY_MATRIX_SUITE_NAME,

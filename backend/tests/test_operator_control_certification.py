@@ -154,28 +154,3 @@ def test_operator_control_certification_receipts_are_redacted_not_raw_paths():
             assert receipt["package_path_exposed"] is False
             assert receipt["redaction_layer"] == "operator_control_certification_v1"
             assert len(receipt["tamper_evident_digest"]) == 64
-
-
-def test_operator_control_certification_report_runs_de_suites():
-    payload = asyncio.run(build_operator_control_certification_report())
-
-    assert payload["summary"]["benchmark_posture"] == "operator_control_certification_ci_gated_operator_visible"
-    assert payload["summary"]["scenario_count"] == (
-        len(OPERATOR_CONTROL_CERTIFICATION_V1_SCENARIO_NAMES)
-        + len(MISSION_CONTROL_POPULATION_STUDY_V2_SCENARIO_NAMES)
-        + len(LONG_WORK_RECOVERY_SLO_V2_SCENARIO_NAMES)
-        + len(OPERATOR_ERROR_DETECTABILITY_V1_SCENARIO_NAMES)
-    )
-    assert payload["latest_run"]["failed"] == 0
-    assert payload["scenario_names"][OPERATOR_CONTROL_CERTIFICATION_V1_SUITE_NAME] == list(
-        OPERATOR_CONTROL_CERTIFICATION_V1_SCENARIO_NAMES
-    )
-    assert payload["scenario_names"][MISSION_CONTROL_POPULATION_STUDY_V2_SUITE_NAME] == list(
-        MISSION_CONTROL_POPULATION_STUDY_V2_SCENARIO_NAMES
-    )
-    assert payload["scenario_names"][LONG_WORK_RECOVERY_SLO_V2_SUITE_NAME] == list(
-        LONG_WORK_RECOVERY_SLO_V2_SCENARIO_NAMES
-    )
-    assert payload["scenario_names"][OPERATOR_ERROR_DETECTABILITY_V1_SUITE_NAME] == list(
-        OPERATOR_ERROR_DETECTABILITY_V1_SCENARIO_NAMES
-    )

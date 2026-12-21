@@ -320,9 +320,9 @@ def _failure_report(summary: Any, *, suite_name: str) -> list[dict[str, str]]:
 
 
 async def _run_live_human_outcome_learning_suites():
-    from src.evals.harness import run_benchmark_suites
+    from src.operator.retired_benchmark_harness import run_retired_benchmark_suites
 
-    return await run_benchmark_suites([
+    return await run_retired_benchmark_suites([
         LIVE_HUMAN_OUTCOME_QUALITY_STUDY_SUITE_NAME,
         GUARDIAN_LEARNING_CAUSAL_ATTRIBUTION_SUITE_NAME,
         MEMORY_PROVIDER_LIVE_REGRESSION_MONITOR_SUITE_NAME,

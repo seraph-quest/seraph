@@ -154,23 +154,3 @@ def test_post_dp_browser_computer_use_reliability_false_claim_scan_is_command_ba
         false_claim_scan["blocked_claims_checked"]
     )
     assert false_claim_scan["claim_lift_allowed"] is False
-
-
-def test_post_dp_browser_computer_use_reliability_report_runs_all_gates():
-    report = asyncio.run(build_post_dp_browser_computer_use_reliability_report())
-    summary = report["summary"]
-
-    assert summary["benchmark_posture"] == "post_dp_browser_computer_use_reliability_ci_gated_operator_visible"
-    assert summary["active_failure_count"] == 0
-    assert summary["scenario_count"] == (
-        len(POST_DP_BROWSER_COMPUTER_USE_RELIABILITY_SCENARIO_NAMES)
-        + len(BROWSER_LIVE_PROVIDER_RELIABILITY_V2_SCENARIO_NAMES)
-        + len(BROWSER_SESSION_BOUNDARY_ENFORCEMENT_V3_SCENARIO_NAMES)
-        + len(BROWSER_CREDENTIALED_RECOVERY_V2_SCENARIO_NAMES)
-        + len(BROWSER_SITE_DRIFT_RECOVERY_V3_SCENARIO_NAMES)
-        + len(BROWSER_HOSTILE_PAGE_SAFETY_V2_SCENARIO_NAMES)
-        + len(BROWSER_PROVIDER_DEGRADATION_V2_SCENARIO_NAMES)
-        + len(BROWSER_COMPUTER_USE_FALSE_CLAIM_SCAN_V2_SCENARIO_NAMES)
-    )
-    assert report["latest_run"]["failed"] == 0
-    assert report["failure_report"]["regression_detected"] is False

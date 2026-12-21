@@ -106,10 +106,12 @@ async def test_owning_services_disclose_only_closed_summary_fields(coach_owners,
         db.add(AuditEvent(
             actor="system", event_type="scheduler_job_succeeded", tool_name="daily_briefing",
             summary="Private briefing summary", details_json='{"raw":"Private screenshot"}',
+            created_at=now.replace(microsecond=0),
         ))
         db.add(MemoryEpisode(
             source_tool_name="end_of_day_goal_report", episode_type=MemoryEpisodeType.observer, content="Private screen narrative",
             metadata_json='{"artifact_schema":"seraph.end_of_day_goal_report.v1","kind":"end_of_day_goal_report","active_goal_count":2,"completed_goal_count":3,"screen_observation_count":999}',
+            observed_at=now.replace(microsecond=0), created_at=now.replace(microsecond=0),
         ))
     monkeypatch.setattr(manager, "_active_observer_definitions", lambda: [("calendar", "calendar")])
     monkeypatch.setattr(calendar_seam, "phase", "attached")

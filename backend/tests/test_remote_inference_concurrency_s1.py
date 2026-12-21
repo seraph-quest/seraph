@@ -35,6 +35,7 @@ from src.model_fabric.gpu_admission import (
     GpuAdmissionBroker,
     GpuAdmissionExpiredError,
     GpuAdmissionLeaseError,
+    GpuPreemptedError,
     GpuPriority,
     current_admission_lease,
 )
@@ -765,3 +766,397 @@ async def test_effective_provider_profiles_resets_stale_lane_and_maps_provider_m
     assert broker.interactive_reserve == 0
     assert broker.concurrency_mode is LaneConcurrencyMode.SERIAL_LOCAL_GPU
     assert broker._preemption_enabled is True
+
+
+@pytest.mark.asyncio
+async def test_interactive_chat_preempts_own_server_stream_and_closes_socket(monkeypatch):
+    """Real SERIAL_LOCAL_GPU broker proves INTERACTIVE_CHAT preempts own_server SSE streams cleanly."""
+    import httpx
+    from src.model_fabric.contracts import (
+        OWN_SERVER_PROVIDER_KIND,
+        InferenceRequestContext,
+        InferenceRequirements,
+        InferenceWorkload,
+        RouteDecision,
+    )
+    from src.model_fabric.own_server import (
+        OwnServerCall,
+        OwnServerStreamState,
+        own_server_stream_transport,
+        own_server_tool_stream_transport,
+    )
+    from src.model_fabric.own_server_endpoint import parse_base_url
+    from src.model_fabric.own_server_stream_tools import (
+        reset_own_server_stream_cancel_event,
+        set_own_server_stream_cancel_event,
+    )
+    from src.security.trust_contract import PrincipalType, TrustPrincipal
+
+    broker = use_inference_broker(
+        monkeypatch,
+        RemoteInferenceAdmissionBroker(
+            concurrency_mode=LaneConcurrencyMode.SERIAL_LOCAL_GPU,
+            durable_accounting=False,
+        ),
+    )
+
+    first_chunk_sent = asyncio.Event()
+    socket_closed = asyncio.Event()
+    allow_next_chunk = asyncio.Event()
+
+    class _SlowSseStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield (
+                b'data: {"id":"cmpl-1","model":"local-qwen","choices":[{"index":0,"delta":{"role":"assistant","content":"chunk1"}}]}\n\n'
+            )
+            first_chunk_sent.set()
+            await allow_next_chunk.wait()
+            yield (
+                b'data: {"id":"cmpl-1","model":"local-qwen","choices":[{"index":0,"delta":{"content":"chunk2"},"finish_reason":"stop"}]}\n\n'
+                b"data: [DONE]\n\n"
+            )
+
+        async def aclose(self) -> None:
+            socket_closed.set()
+
+    def _mock_client() -> httpx.AsyncClient:
+        transport = httpx.MockTransport(
+            lambda _req: httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream", "content-encoding": "identity"},
+                stream=_SlowSseStream(),
+            )
+        )
+        return httpx.AsyncClient(transport=transport, trust_env=False, follow_redirects=False)
+
+    monkeypatch.setattr("src.model_fabric.own_server_endpoint.own_server_http_client", _mock_client)
+
+    def _make_call(*, stream: bool = True) -> OwnServerCall:
+        now = 1_000_000_000.0
+        monkeypatch.setattr("src.model_fabric.own_server.get_clock", lambda: _FakeNowClock(now))
+        monkeypatch.setattr("src.model_fabric.own_server_endpoint.get_clock", lambda: _FakeNowClock(now))
+        base = parse_base_url("http://127.0.0.1:11434/v1")
+        ctx = InferenceRequestContext(
+            principal=TrustPrincipal(
+                principal_id="user:test",
+                principal_type=PrincipalType.OPERATOR,
+                session_id="sess-bg",
+                job_id="job-own-bg",
+            ),
+            session_id="sess-bg",
+            job_id="job-own-bg",
+            provenance=(),
+            data_digest="a" * 64,
+            egress_class=EgressClass.LOCAL_ONLY,
+            transformation_digest="b" * 64,
+            request_id="req-own-bg",
+            runtime_path="end_of_day_goal_report",
+            workload=InferenceWorkload.REPORT,
+            requirements=InferenceRequirements(
+                capabilities=("text", "streaming"),
+                context_tokens=512,
+                output_tokens=256,
+                max_cost_microusd=0,
+                max_local_resource_ms=None,
+                max_latency_ms=30_000,
+                task_class="chat",
+            ),
+            deadline_at=now + 60.0,
+            fallback_allowed=False,
+            allowed_profile_ids=("own_server.text",),
+            allowed_provider_kinds=(OWN_SERVER_PROVIDER_KIND,),
+        )
+        decision = RouteDecision(
+            selected=None,
+            trust_request_digest=None,
+            trust_decision_id="td-1",
+            rejections=(),
+            attempt_id="att-1",
+            route_decision_id="rd-1",
+            proof_hashes=(),
+        )
+        return OwnServerCall(
+            context=ctx,
+            decision=decision,
+            proof_hashes=(),
+            body={"model": "local-qwen", "messages": [{"role": "user", "content": "hi"}], "stream": stream},
+            key=None,
+            base=base,
+            addresses=("127.0.0.1",),
+            endpoint_revision=1,
+            slot_name="text",
+            inference_timeout_seconds=30.0,
+            stream=stream,
+        )
+
+    class _FakeNowClock:
+        def __init__(self, value: float) -> None:
+            self._value = value
+
+        def time(self) -> float:
+            return self._value
+
+        def monotonic(self) -> float:
+            return self._value
+
+        def timeout(self, seconds: float):
+            return asyncio.timeout(seconds)
+
+    # 1. Preempt own_server_stream_transport while blocked awaiting next SSE chunk.
+    call = _make_call(stream=True)
+    state = OwnServerStreamState()
+    received_deltas: list[str] = []
+
+    async def bg_stream_gen():
+        async for chunk in own_server_stream_transport(call, state):
+            received_deltas.append(chunk)
+            yield chunk
+
+    async def consume_bg() -> None:
+        async for _ in broker.stream(
+            _request("own-stream-bg", priority=RemoteInferencePriority.REPORTS_RESEARCH_MEMORY),
+            bg_stream_gen,
+        ):
+            pass
+
+    bg_task = asyncio.create_task(consume_bg())
+    await within(first_chunk_sent.wait(), what="own_server SSE stream emits first chunk")
+
+    chat_ran = asyncio.Event()
+
+    async def chat_cb() -> str:
+        chat_ran.set()
+        return "interactive-reply"
+
+    chat_task = asyncio.create_task(
+        broker.execute(
+            _request(
+                "own-stream-chat",
+                priority=RemoteInferencePriority.INTERACTIVE_CHAT,
+                runtime_path="chat_agent",
+            ),
+            chat_cb,
+        )
+    )
+
+    with pytest.raises(GpuPreemptedError) as preempted:
+        await within(bg_task, what="own_server stream yields cleanly with GpuPreemptedError")
+    assert preempted.value.reason == GPU_PREEMPTED_BY_INTERACTIVE_REASON
+    assert socket_closed.is_set()
+    assert received_deltas == ["chunk1"]
+    assert state.failure_code == GPU_PREEMPTED_BY_INTERACTIVE_REASON
+
+    bg_receipt = broker.receipt_for("own-stream-bg")
+    assert bg_receipt.status == "cancelled"
+    assert bg_receipt.reason_code == GPU_PREEMPTED_BY_INTERACTIVE_REASON
+    assert bg_receipt.preemption_requested is True
+    assert bg_receipt.reconciliation_required is False
+
+    assert await within(chat_task, what="interactive chat acquires released GPU slot") == "interactive-reply"
+    assert chat_ran.is_set()
+
+    # 2. Preempt own_server_tool_stream_transport while cancel_event is also bound (unset).
+    first_chunk_sent.clear()
+    socket_closed.clear()
+    cancel_event = threading.Event()
+    cancel_token = set_own_server_stream_cancel_event(cancel_event)
+    try:
+        async def run_tool_stream():
+            return await own_server_tool_stream_transport(call)
+
+        tool_bg_task = asyncio.create_task(
+            broker.execute(
+                _request("own-tool-bg", priority=RemoteInferencePriority.ACCEPTED_SCHEDULED_GOAL),
+                run_tool_stream,
+            )
+        )
+        await within(first_chunk_sent.wait(), what="own_server tool stream opens")
+        tool_chat_task = asyncio.create_task(
+            broker.execute(
+                _request(
+                    "own-tool-chat",
+                    priority=RemoteInferencePriority.INTERACTIVE_CHAT,
+                    runtime_path="chat_agent",
+                ),
+                chat_cb,
+            )
+        )
+        with pytest.raises(GpuPreemptedError) as tool_preempted:
+            await within(tool_bg_task, what="own_server tool stream preempts cleanly")
+        assert tool_preempted.value.reason == GPU_PREEMPTED_BY_INTERACTIVE_REASON
+        assert socket_closed.is_set()
+        assert await within(tool_chat_task, what="interactive chat acquires after tool stream preemption") == "interactive-reply"
+    finally:
+        reset_own_server_stream_cancel_event(cancel_token)
+
+
+@pytest.mark.asyncio
+async def test_reindex_preserves_checkpoints_when_preempted_by_interactive_chat(accounting_db, monkeypatch):
+    """When own_server embedding reindex hits GpuPreemptedError, batch 1 stays checkpointed and job yields cleanly."""
+    from types import SimpleNamespace
+    from src.memory import near_embedding_reindex as reindex
+    from src.memory.embedder import EmbeddingMetadata
+    from src.security.trust_contract import PrincipalType, TrustPrincipal
+    from src.workflows.job_runtime import DurableJobIdentity, DurableJobSpec, durable_job_repository
+
+    broker = use_inference_broker(
+        monkeypatch,
+        RemoteInferenceAdmissionBroker(
+            concurrency_mode=LaneConcurrencyMode.SERIAL_LOCAL_GPU,
+            durable_accounting=False,
+        ),
+    )
+
+    meta = EmbeddingMetadata("seraph.memory.embedding.v1", "own_server:r1", "bge-local", 3)
+    written_rows: list[dict] = []
+    embed_calls: list[list[str]] = []
+
+    monkeypatch.setattr(reindex, "namespace_complete", lambda _ns: False)
+    monkeypatch.setattr(reindex, "_update_namespace", lambda *_a, **_kw: None)
+    monkeypatch.setattr(reindex, "_decay_generation", lambda _ns: 0)
+
+    async def fake_items():
+        return [
+            ("mem-1", "alpha memory text", "fact", None, frozenset({"alpha memory text"})),
+            ("mem-2", "beta memory text", "fact", None, frozenset({"beta memory text"})),
+        ]
+
+    monkeypatch.setattr(reindex, "canonical_memory_items", fake_items)
+    monkeypatch.setattr("src.memory.repository.memory_repository.purge_pending_derived_vectors", _noop_async)
+    monkeypatch.setattr("src.memory.vector_store.namespace_row_texts", lambda _m: {})
+    monkeypatch.setattr(
+        "src.memory.vector_store.write_namespace_rows",
+        lambda _m, rows: written_rows.extend(rows),
+    )
+
+    batch1_checkpointed = asyncio.Event()
+
+    def fake_embed_own_server(texts: list[str], *, principal):
+        del principal
+        embed_calls.append(list(texts))
+        if len(embed_calls) == 1:
+            return [[1.0, 0.0, 0.0] for _ in texts], 0, meta
+        # Batch 2 encounters cooperative preemption raised by own_server_embeddings.
+        raise GpuPreemptedError(reason=GPU_PREEMPTED_BY_INTERACTIVE_REASON)
+
+    monkeypatch.setattr("src.memory.embedder.embed_batch_own_server", fake_embed_own_server)
+
+    owner = "user:reindex-test"
+    job_id = "near-reindex:preempt-checkpoint-test"
+    plan = {
+        "provider": "own_server",
+        "namespace": meta.namespace,
+        "model": meta.model,
+        "dimension": meta.dimension,
+        "max_items": 10,
+        "max_batch_size": 1,
+        "max_input_tokens": 512,
+    }
+    job = await durable_job_repository.admit_job(
+        DurableJobSpec(
+            identity=DurableJobIdentity(
+                job_id,
+                "user",
+                owner,
+                reindex.JOB_KIND,
+                reindex.CAPABILITY_ID,
+                "near-embedding-reindex",
+                "00000000-0000-4000-8000-000000000111",
+            ),
+            inputs=plan,
+            session_id="sess-r",
+            operator_session_id="sess-r",
+            priority=20,
+            declared_authority={"principal": owner, "session_id": "sess-r", "owner_kind": "user"},
+            max_attempts=1,
+            max_outstanding_jobs=1,
+            budget_microusd=0,
+            run_fingerprint="f" * 64,
+        )
+    )
+    job = await durable_job_repository.queue_job(job_id, expected_revision=job["revision"])
+    lease_owner = f"near-reindex:{job_id}"
+    job = await durable_job_repository.claim_job(
+        job_id,
+        owner=lease_owner,
+        lease_seconds=300,
+        expected_revision=job["revision"],
+    )
+    runner = reindex._Runner()
+    principal = TrustPrincipal(
+        principal_id=owner,
+        principal_type=PrincipalType.OPERATOR,
+        session_id="sess-r",
+        job_id=job_id,
+    )
+
+    async def run_reindex_under_broker():
+        await reindex._run(
+            job_id,
+            lease_owner,
+            job["lease"]["fencing_token"],
+            principal,
+            plan,
+            meta,
+            runner,
+        )
+        batch1_checkpointed.set()
+
+    await broker.execute(
+        _request("reindex-batch-test", priority=RemoteInferencePriority.REPORTS_RESEARCH_MEMORY),
+        run_reindex_under_broker,
+    )
+    assert batch1_checkpointed.is_set()
+    assert len(embed_calls) == 2
+    # Batch 1 persisted and stays intact!
+    assert [row["id"] for row in written_rows] == ["mem-1"]
+
+    final_job = await durable_job_repository.get_job(job_id)
+    assert final_job["status"] == "cancelled"
+    assert "yielded to interactive chat" in (final_job.get("result", {}).get("summary") or "")
+    checkpoints = [cp["payload"] for cp in (final_job.get("checkpoints") or [])]
+    assert any(
+        cp.get("batches") == 1
+        and cp.get("indexed_items") == 1
+        and cp.get("reason_code") == GPU_PREEMPTED_BY_INTERACTIVE_REASON
+        for cp in checkpoints
+    )
+
+
+async def _noop_async() -> None:
+    return None
+
+
+@pytest.mark.asyncio
+async def test_run_preemptible_closes_coroutine_when_preempted_before_start():
+    """Pre-set preemption event closes the unstarted coroutine cleanly (zero RuntimeWarning)."""
+    import warnings
+    from src.model_fabric.gpu_admission import GpuAdmissionLease
+    from src.model_fabric.own_server import _run_preemptible
+
+    preempted_event = asyncio.Event()
+    preempted_event.set()
+    lease = GpuAdmissionLease(
+        operation_id="op-preset",
+        job_id="job-preset",
+        owner_id="owner-preset",
+        fencing_token=1,
+        priority=GpuPriority.REPORTS_RESEARCH_MEMORY,
+        preemption_event=preempted_event,
+    )
+    entered = False
+
+    async def _never_started() -> str:
+        nonlocal entered
+        entered = True
+        return "should-not-run"
+
+    coro = _never_started()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", RuntimeWarning)
+        with pytest.raises(GpuPreemptedError) as exc:
+            await _run_preemptible(coro, preemption_lease=lease)
+    assert exc.value.reason == GPU_PREEMPTED_BY_INTERACTIVE_REASON
+    assert entered is False
+    assert coro.cr_frame is None
+    assert not [w for w in caught if issubclass(w.category, RuntimeWarning)]

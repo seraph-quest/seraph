@@ -206,6 +206,38 @@ def connector_row_id(connector_id: str) -> str:
     return f"{CONNECTORS_DOMAIN}#{CONNECTOR_ROW_PREFIX}{connector_id}"
 
 
+def reviewed_native_connector_pins(connectors_dir: Path | None = None) -> Mapping[str, str]:
+    """Connector id -> reviewed manifest digest for immutable Python-native connectors.
+
+    Reads each bundled manifest safely via ``O_NOFOLLOW`` + ``fstat`` and
+    verifies its SHA-256 digest matches the hardcoded reviewed value in
+    ``NATIVE_CONNECTOR_MANIFEST_DIGESTS`` (never trusting disk bytes alone).
+    An unreadable, symlinked, invalid, or tampered manifest is omitted (fail closed).
+    """
+    from src.connectors import manifest as _manifest
+    from src.connectors.sdk import read_regular_manifest_bytes
+
+    base = Path(__file__).resolve().parents[1] / "connectors" if connectors_dir is None else connectors_dir
+    pins: dict[str, str] = {}
+    for connector_id, entry in _manifest.NATIVE_CONNECTOR_PROVIDERS.items():
+        if connector_id in _manifest.CONNECTOR_PROVIDERS:
+            continue
+        expected_digest = _manifest.NATIVE_CONNECTOR_MANIFEST_DIGESTS.get(connector_id)
+        if expected_digest is None:
+            continue
+        try:
+            data = read_regular_manifest_bytes(base, entry.manifest_path, max_bytes=_manifest.MAX_MANIFEST_BYTES)
+            if _manifest.manifest_digest(data) != expected_digest:
+                continue
+            parsed = _manifest.load_manifest(data, connector_id=connector_id)
+            if parsed.provider_kind != "native":
+                continue
+            pins[connector_id] = expected_digest
+        except (OSError, _manifest.ConnectorManifestInvalid):
+            continue
+    return MappingProxyType(pins)
+
+
 def reviewed_connector_pins(root: Path | None = None) -> Mapping[str, str]:
     """Connector id -> pinned manifest digest, from the reviewed Cordis profile, validated.
 
@@ -398,8 +430,8 @@ def validate_patch(rows: Any, *, layer: str, bundles: tuple[str, ...],
             continue
         connector_id = _connector_row(domain, match[2])
         if connector_id is not None:
-            from src.connectors.manifest import CONNECTOR_PROVIDERS
-            if connector_id not in CONNECTOR_PROVIDERS:
+            from src.connectors.manifest import registered_connector_providers
+            if connector_id not in registered_connector_providers():
                 # No reviewed provider, so no reviewed manifest: the row can name nothing.
                 raise CompositionProfileInvalid("connector_manifest_missing", row_id=row_id)
             if connector_id not in connectors:
@@ -549,7 +581,10 @@ def compose_profile(requested: str | None, *, deployment_environment: str, local
         # Startup validation already refuses this; a profile never carries it either.
         raise CompositionProfileInvalid("profile_no_login_forbidden")
     bundles = validate_bundles(profile.bundles)
-    pins = MappingProxyType(dict(reviewed_connector_pins() if connector_pins is None else connector_pins))
+    if connector_pins is None:
+        pins = MappingProxyType({**reviewed_native_connector_pins(), **reviewed_connector_pins()})
+    else:
+        pins = MappingProxyType(dict(connector_pins))
     connectors = frozenset(pins)
     applied = validate_patch(list(profile.patch), layer="profile", bundles=bundles, connectors=connectors)
     if operator_patch is not None:
@@ -725,8 +760,8 @@ def recovery_text(error: CompositionProfileInvalid) -> str:
                 f"environment file and restart. Deleting {spec.env_name} without adding the row turns {subject} "
                 f"{'off' if not spec.default else 'back on'}.")
     if error.reason == "connector_manifest_missing":
-        from src.connectors.manifest import CONNECTOR_PROVIDERS
-        reviewed = ", ".join(connector_row_id(item) for item in sorted(CONNECTOR_PROVIDERS)) or "none yet"
+        from src.connectors.manifest import registered_connector_providers
+        reviewed = ", ".join(connector_row_id(item) for item in sorted(registered_connector_providers())) or "none yet"
         return (f"Composition refused: connector_manifest_missing. A {CONNECTORS_DOMAIN}#provider_* row names a "
                 f"connector with no reviewed manifest; remove it from <workspace>/{OPERATOR_PATCH_FILE} "
                 f"(reviewed connector rows: {reviewed}), then restart.")
@@ -750,7 +785,7 @@ def recovery_text(error: CompositionProfileInvalid) -> str:
 __all__ = ["LAUNCHER_ENV_FILE_ENV", "BUNDLES", "BUNDLE_NAMES", "CORE_BUNDLES", "DELEGATION_ROW", "END_OF_DAY_REPORT_ROW", "ENV_DEPRECATED_EVENT",
            "ENV_IGNORED_EVENT", "ENV_STAGES", "Bundle", "ComposedProfile", "CompositionProfileInvalid", "EnvBase",
            "OPERATOR_PATCH_FILE", "PATCH_ROWS", "PATCH_SCHEMA", "PROFILES", "PatchRow", "Profile",
-           "CONNECTOR_ROW_PREFIX", "CONNECTORS_DOMAIN", "SCHEDULER_ROW", "composed_connectors", "connector_row_id", "reviewed_connector_pins", "SCREENSHOT_FOLDER_INGEST_ROW", "SCREENSHOT_OBSERVATION_DIGEST_ROW",
+           "CONNECTOR_ROW_PREFIX", "CONNECTORS_DOMAIN", "SCHEDULER_ROW", "composed_connectors", "connector_row_id", "reviewed_connector_pins", "reviewed_native_connector_pins", "SCREENSHOT_FOLDER_INGEST_ROW", "SCREENSHOT_OBSERVATION_DIGEST_ROW",
            "SECURITY_SETTINGS", "boot_profile", "booted_profile", "compose_profile", "decode_operator_patch",
            "delegation_enabled", "effective_row", "end_of_day_report_enabled", "env_base_layer",
            "env_base_notices", "explicit_env_values", "load_operator_patch", "record_env_base_layer",

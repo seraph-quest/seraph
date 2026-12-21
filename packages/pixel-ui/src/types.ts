@@ -167,6 +167,34 @@ export enum GrantScope {
   SessionLowRisk = "session_low_risk",
 }
 
+export enum LowRiskActionKind {
+  LocalUnsentDraft = "local_unsent_draft",
+  BoundedLocalNoteAppend = "bounded_local_note_append",
+}
+
+export interface SessionLowRiskGrantMetadata {
+  grant_id: string;
+  grant_scope: GrantScope;
+  risk_tier: WriteRiskTier;
+  owner_principal_id: string;
+  operator_session_id: string;
+  allowed_actions: LowRiskActionKind[];
+  note_vault_root: string | null;
+  max_append_bytes: number;
+  granted_at: string;
+}
+
+export interface SessionLowRiskGrantStatus {
+  active: boolean;
+  grant: SessionLowRiskGrantMetadata | null;
+}
+
+export interface ActionApprovalDecisionOptions {
+  activateSessionGrant?: boolean;
+  allowedActions?: LowRiskActionKind[];
+  noteVaultRoot?: string;
+}
+
 export interface ActionApprovalCardPayload {
   card_id: string;
   connector_id: string;
@@ -194,6 +222,8 @@ export interface PixelMessage {
   approvalId?: string;
   actionApprovalCard?: ActionApprovalCardPayload;
   riskLevel?: string;
+  riskTier?: WriteRiskTier;
+  actionKind?: string;
   requiredPermissions?: string[];
   question?: string;
   reason?: string | null;
@@ -213,6 +243,9 @@ export interface PendingApprovalItem {
   summary?: string | null;
   session_id?: string | null;
   required_permissions?: string[];
+  risk_tier?: WriteRiskTier;
+  grant_scope?: GrantScope;
+  action_kind?: string;
   action_approval_card?: ActionApprovalCardPayload | null;
 }
 
@@ -1581,4 +1614,59 @@ export interface JudgmentRuleDraftItem {
   active_memory_id: string | null;
   created_at: string;
   updated_at: string;
+}
+
+export enum StandingGoalStatus {
+  Active = "active",
+  Paused = "paused",
+  Completed = "completed",
+  Failed = "failed",
+  BudgetExhausted = "budget_exhausted",
+  Cancelled = "cancelled",
+}
+
+export enum StandingGoalExitGateKind {
+  FileExists = "file_exists",
+  FileContains = "file_contains",
+  JsonFieldEquals = "json_field_equals",
+  TaskStatusEquals = "task_status_equals",
+  CommandExitZero = "command_exit_zero",
+}
+
+export interface StandingGoalExitGate {
+  gate_id: string;
+  kind: StandingGoalExitGateKind | string;
+  description?: string;
+  relative_path?: string | null;
+  pattern?: string | null;
+  json_path?: string | null;
+  expected_value?: string | number | boolean | null;
+  task_id?: string | null;
+  expected_task_status?: string | null;
+  argv?: string[];
+}
+
+export interface StandingGoalCheckpoint {
+  iteration: number;
+  recorded_at: string;
+  elapsed_seconds: number;
+  all_gates_passed: boolean;
+  status_after: StandingGoalStatus | string;
+  note?: string;
+  checkpoint_digest: string;
+}
+
+export interface StandingGoalContract {
+  contract_id: string;
+  goal_id: string;
+  title: string;
+  exit_gates: StandingGoalExitGate[];
+  max_iterations: number;
+  max_wall_clock_seconds: number;
+  status: StandingGoalStatus | string;
+  iteration_count: number;
+  revision: number;
+  created_at?: string | null;
+  updated_at?: string | null;
+  checkpoints?: StandingGoalCheckpoint[];
 }

@@ -23,7 +23,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlmodel import col, select
 
 from src.audit.repository import audit_repository
-from src.db.engine import get_session
+from src.db.engine import commit_guard, get_session
 from src.db.fact_models import MemoryFactProposal
 from src.db.models import (
     ApprovalRequest,
@@ -802,20 +802,21 @@ async def draft_nightly_judgment_rules(
         await db.commit()
 
     if created_or_updated:
-        await audit_repository.log_event(
-            actor=owner_principal_id,
-            event_type="judgment_rule_drafts_created",
-            tool_name=_JUDGMENT_RULE_TOOL_NAME,
-            risk_level="low",
-            policy_mode="operator_review",
-            session_id=owner_session_id,
-            summary=f"Drafted {len(created_or_updated)} pending judgment rule(s) for operator review",
-            details={
-                "draft_ids": [item.draft_id for item in created_or_updated],
-                "count": len(created_or_updated),
-                "auto_activated": False,
-            },
-        )
+        with commit_guard(None):
+            await audit_repository.log_event(
+                actor=owner_principal_id,
+                event_type="judgment_rule_drafts_created",
+                tool_name=_JUDGMENT_RULE_TOOL_NAME,
+                risk_level="low",
+                policy_mode="operator_review",
+                session_id=owner_session_id,
+                summary=f"Drafted {len(created_or_updated)} pending judgment rule(s) for operator review",
+                details={
+                    "draft_ids": [item.draft_id for item in created_or_updated],
+                    "count": len(created_or_updated),
+                    "auto_activated": False,
+                },
+            )
     return [item.to_dict() for item in created_or_updated]
 
 

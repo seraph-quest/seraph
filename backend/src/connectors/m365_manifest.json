@@ -14,7 +14,9 @@
         {"scope": "Mail.Read", "why": "Read Outlook messages only from folders you select."},
         {"scope": "Calendars.Read", "why": "Read Outlook calendar events only from calendars you select."},
         {"scope": "User.Read", "why": "Identify your signed-in Microsoft account for provenance."},
-        {"scope": "offline_access", "why": "Keep your read-only connection signed in between refreshes."}
+        {"scope": "offline_access", "why": "Keep your read-only connection signed in between refreshes."},
+        {"scope": "Mail.Send", "why": "Send the exact Outlook email you approve."},
+        {"scope": "Calendars.ReadWrite", "why": "Create or update the exact Outlook calendar event you approve."}
       ],
       "revoke": {"supported": false}
     }
@@ -45,6 +47,96 @@
         "provenance": ["tenant_id", "item_id", "start_at"],
         "dedupe_key": ["tenant_id", "item_id"]
       }
+    },
+    {
+      "id": "m365.mail.observe",
+      "kind": "read",
+      "auth_method": "m365_oauth",
+      "scopes": ["Mail.Read", "User.Read", "offline_access"],
+      "data_classes": ["message_metadata"],
+      "grant_selectors": ["label", "conversation"],
+      "effect_readback": true
+    },
+    {
+      "id": "m365.mail.draft",
+      "kind": "draft",
+      "auth_method": "m365_oauth",
+      "scopes": [],
+      "data_classes": ["message_body"],
+      "drafts_for": "m365.mail.send"
+    },
+    {
+      "id": "m365.mail.send",
+      "kind": "send",
+      "auth_method": "m365_oauth",
+      "scopes": ["Mail.Send", "User.Read", "offline_access"],
+      "data_classes": ["message_body"],
+      "effect": "external_write",
+      "approval": "exact",
+      "at_most_once": true,
+      "readback": "m365.mail.observe",
+      "payload_fields": ["label", "conversation", "subject", "body"],
+      "target_fields": ["label", "conversation"]
+    },
+    {
+      "id": "m365.calendar.observe",
+      "kind": "read",
+      "auth_method": "m365_oauth",
+      "scopes": ["Calendars.Read", "User.Read", "offline_access"],
+      "data_classes": ["calendar_event"],
+      "grant_selectors": ["calendar"],
+      "effect_readback": true
+    },
+    {
+      "id": "m365.calendar.draft",
+      "kind": "draft",
+      "auth_method": "m365_oauth",
+      "scopes": [],
+      "data_classes": ["calendar_event"],
+      "drafts_for": "m365.calendar.write"
+    },
+    {
+      "id": "m365.calendar.write",
+      "kind": "write",
+      "auth_method": "m365_oauth",
+      "scopes": ["Calendars.ReadWrite", "User.Read", "offline_access"],
+      "data_classes": ["calendar_event"],
+      "effect": "external_write",
+      "approval": "exact",
+      "at_most_once": true,
+      "readback": "m365.calendar.observe",
+      "payload_fields": ["calendar", "subject", "start_time", "end_time"],
+      "target_fields": ["calendar"]
+    },
+    {
+      "id": "m365.calendar.observe_event",
+      "kind": "read",
+      "auth_method": "m365_oauth",
+      "scopes": ["Calendars.Read", "User.Read", "offline_access"],
+      "data_classes": ["calendar_event"],
+      "grant_selectors": ["calendar", "conversation"],
+      "effect_readback": true
+    },
+    {
+      "id": "m365.calendar.update_draft",
+      "kind": "draft",
+      "auth_method": "m365_oauth",
+      "scopes": [],
+      "data_classes": ["calendar_event"],
+      "drafts_for": "m365.calendar.update"
+    },
+    {
+      "id": "m365.calendar.update",
+      "kind": "write",
+      "auth_method": "m365_oauth",
+      "scopes": ["Calendars.ReadWrite", "User.Read", "offline_access"],
+      "data_classes": ["calendar_event"],
+      "effect": "external_write",
+      "approval": "exact",
+      "at_most_once": true,
+      "readback": "m365.calendar.observe_event",
+      "payload_fields": ["calendar", "conversation", "subject", "start_time", "end_time"],
+      "target_fields": ["calendar", "conversation"]
     }
   ]
 }

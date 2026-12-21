@@ -69,15 +69,23 @@ _NATIVE_EDGE_AUTH_PATHS = {"/api/observer/captures", "/api/observer/context"}
 _NATIVE_NOTIFICATION_RECEIPT_PATH = re.compile(
     r"/api/observer/notifications/[0-9A-Za-z_-]{1,128}/(?:ack|fail|display-attempted)"
 )
+_DESKTOP_RPC_RESULT_PATH = re.compile(
+    r"/api/nodes/edge/desktop-rpc/[0-9A-Za-z_-]{1,128}/result"
+)
 
 
 def _is_native_notification_receipt_path(path: str) -> bool:
     return _NATIVE_NOTIFICATION_RECEIPT_PATH.fullmatch(path) is not None
 
 
+def _is_daemon_desktop_rpc_result_path(path: str) -> bool:
+    return _DESKTOP_RPC_RESULT_PATH.fullmatch(path) is not None
+
+
 _DAEMON_EDGE_GET_PATHS = frozenset({
     "/api/settings/screen-analysis",
     "/api/observer/notifications/next",
+    "/api/nodes/edge/desktop-rpc/poll",
 })
 
 
@@ -109,10 +117,29 @@ _MCP_SERVE_REVOKED_IDS: set[str] = set()
 _MCP_SERVE_REVOKED_DIGESTS: set[str] = set()
 _MCP_SERVE_TOKENS_LOCK = threading.Lock()
 _MCP_SERVE_VAULT_KEY = "mcp_serve.tokens"
+MCP_SERVE_VAULT_PREFIX = "seraph/mcp-serve/"
+MCP_SERVE_TOKEN_ID_RE = re.compile(r"^mcp_tok_[0-9a-f]{32}$")
 _MCP_SERVE_MIN_TOKEN_BYTES = 16
 _MCP_SERVE_SEGMENT = r"[A-Za-z0-9._:-]{1,128}"
 _MCP_SERVE_ENTITY_FACTS_RE = re.compile(rf"/api/memory/entities/({_MCP_SERVE_SEGMENT})/facts")
 _MCP_SERVE_WORKBOARD_TASK_RE = re.compile(rf"/api/work-board/tasks/({_MCP_SERVE_SEGMENT})")
+
+
+def mcp_serve_vault_key(token_id: str) -> str:
+    """Return the canonical per-token vault key for a minted `seraph-mcp-serve` credential."""
+    clean_id = str(token_id or "").strip()
+    if not clean_id or "/" in clean_id or clean_id in {".", ".."}:
+        raise ValueError("invalid mcp_serve token_id")
+    return f"{MCP_SERVE_VAULT_PREFIX}{clean_id}"
+
+
+def is_mcp_serve_token_revoked(token_id: str) -> bool:
+    """Return True if ``token_id`` has been monotonically revoked in this process."""
+    normalized_id = str(token_id or "").strip()
+    if not normalized_id:
+        return True
+    with _MCP_SERVE_TOKENS_LOCK:
+        return normalized_id in _MCP_SERVE_REVOKED_IDS
 
 
 def _parse_mcp_serve_scopes(scopes: Iterable[McpServeScope | str]) -> frozenset[McpServeScope]:
@@ -161,13 +188,20 @@ def register_mcp_serve_token(
     return binding
 
 
-def revoke_mcp_serve_token(token_id: str) -> bool:
+def revoke_mcp_serve_token(token_id: str, *, token_sha256: str | None = None) -> bool:
     """Monotonically revoke an in-memory or vault-loaded `seraph-mcp-serve` token."""
     normalized_id = str(token_id or "").strip()
     if not normalized_id:
         return False
+    normalized_digest = (
+        token_sha256.strip().lower()
+        if isinstance(token_sha256, str) and re.fullmatch(r"[0-9a-f]{64}", token_sha256.strip().lower())
+        else None
+    )
     with _MCP_SERVE_TOKENS_LOCK:
         _MCP_SERVE_REVOKED_IDS.add(normalized_id)
+        if normalized_digest is not None:
+            _MCP_SERVE_REVOKED_DIGESTS.add(normalized_digest)
         found = False
         existing = _MCP_SERVE_TOKENS.get(normalized_id)
         if existing is not None:
@@ -240,75 +274,164 @@ def mcp_serve_required_scopes(
     return None
 
 
+def _parse_mcp_serve_vault_entry(
+    item: object,
+    *,
+    expected_owner: str | None,
+    expected_token_id: str | None,
+    revoked_ids: set[str],
+    revoked_digests: set[str],
+) -> McpServeTokenBinding | None:
+    if not isinstance(item, dict) or item.get("active", True) is not True:
+        return None
+    token_id = item.get("token_id")
+    token_sha256 = item.get("token_sha256")
+    raw_token = item.get("token")
+    owner = item.get("owner_principal_id")
+    session = item.get("operator_session_id")
+    raw_scopes = item.get("scopes")
+    if (
+        not isinstance(token_id, str)
+        or not token_id.strip()
+        or not isinstance(owner, str)
+        or not owner.strip()
+        or not isinstance(session, str)
+        or not session.strip()
+        or not isinstance(raw_scopes, list)
+    ):
+        return None
+    clean_id = token_id.strip()
+    clean_owner = owner.strip()
+    if expected_token_id is not None and clean_id != expected_token_id:
+        return None
+    if expected_owner is not None and clean_owner != expected_owner:
+        return None
+    digest: str | None = None
+    if "token_sha256" in item:
+        if isinstance(token_sha256, str) and re.fullmatch(r"[0-9a-f]{64}", token_sha256.strip().lower()):
+            digest = token_sha256.strip().lower()
+        else:
+            # Fail closed when token_sha256 is present but malformed (no fallback to plaintext).
+            return None
+    elif (
+        expected_token_id is None
+        and isinstance(raw_token, str)
+        and len(raw_token.strip().encode("utf-8")) >= _MCP_SERVE_MIN_TOKEN_BYTES
+    ):
+        # Plaintext token fallback is allowed only for legacy mcp_serve.tokens entries.
+        digest = hashlib.sha256(raw_token.strip().encode("utf-8")).hexdigest()
+    if digest is None:
+        return None
+    if clean_id in revoked_ids or digest in revoked_digests:
+        return None
+    if not raw_scopes:
+        return None
+    try:
+        scopes = _parse_mcp_serve_scopes(raw_scopes)
+    except ValueError:
+        return None
+    if not scopes:
+        return None
+    return McpServeTokenBinding(
+        token_id=clean_id,
+        token_sha256=digest,
+        scopes=scopes,
+        owner_principal_id=clean_owner,
+        operator_session_id=session.strip(),
+        active=True,
+    )
+
+
 async def reload_mcp_serve_tokens_from_vault(
     *,
     owner_principal_id: str | None = None,
 ) -> int:
     """Explicitly load owner-scoped vault MCP-serve token bindings into memory.
 
-    Never called from the per-request HTTP middleware path, preventing DB/audit
-    write amplification on invalid inbound bearer tokens. Monotonically skips
-    revoked token IDs and digests, and enforces owner matching when
-    ``owner_principal_id`` is specified.
+    Reads both per-token entries under ``seraph/mcp-serve/<token_id>`` (canonical
+    multi-owner storage) and legacy list entries at ``mcp_serve.tokens``. Never
+    called from the per-request HTTP middleware path, preventing DB/audit write
+    amplification on invalid inbound bearer tokens. Monotonically skips revoked
+    token IDs and digests, and enforces owner matching against the vault row
+    owner (and ``owner_principal_id`` when specified).
     """
     from src.vault.repository import vault_repository
 
-    normalized_owner = owner_principal_id.strip() if isinstance(owner_principal_id, str) and owner_principal_id.strip() else None
-    raw = await vault_repository.get(_MCP_SERVE_VAULT_KEY, owner_principal_id=normalized_owner)
+    normalized_owner = (
+        owner_principal_id.strip()
+        if isinstance(owner_principal_id, str) and owner_principal_id.strip()
+        else None
+    )
     loaded: dict[str, McpServeTokenBinding] = {}
-    if raw:
+    with _MCP_SERVE_TOKENS_LOCK:
+        revoked_ids = set(_MCP_SERVE_REVOKED_IDS)
+        revoked_digests = set(_MCP_SERVE_REVOKED_DIGESTS)
+
+    # 1. Per-token owner-scoped entries: seraph/mcp-serve/<token_id>
+    per_token_rows = await vault_repository.list_by_prefix(
+        MCP_SERVE_VAULT_PREFIX,
+        owner_principal_id=normalized_owner,
+    )
+    for key, raw_val, row_owner in per_token_rows:
+        if not row_owner or not row_owner.strip():
+            continue
+        expected_owner = normalized_owner if normalized_owner is not None else row_owner.strip()
+        if row_owner.strip() != expected_owner:
+            continue
+        expected_token_id = key.removeprefix(MCP_SERVE_VAULT_PREFIX)
+        if not MCP_SERVE_TOKEN_ID_RE.fullmatch(expected_token_id):
+            continue
+        try:
+            parsed_item = json.loads(raw_val)
+        except ValueError:
+            continue
+        binding = _parse_mcp_serve_vault_entry(
+            parsed_item,
+            expected_owner=expected_owner,
+            expected_token_id=expected_token_id,
+            revoked_ids=revoked_ids,
+            revoked_digests=revoked_digests,
+        )
+        if binding is not None:
+            loaded[binding.token_id] = binding
+
+    # 2. Legacy single-key list entry: mcp_serve.tokens
+    if normalized_owner is not None:
+        legacy_raw = await vault_repository.get(
+            _MCP_SERVE_VAULT_KEY,
+            owner_principal_id=normalized_owner,
+        )
+        legacy_rows: list[tuple[str, str, str | None]] = (
+            [(_MCP_SERVE_VAULT_KEY, legacy_raw, normalized_owner)] if legacy_raw else []
+        )
+    else:
+        legacy_rows = [
+            row
+            for row in await vault_repository.list_by_prefix(_MCP_SERVE_VAULT_KEY)
+            if row[0] == _MCP_SERVE_VAULT_KEY
+        ]
+    for _key, raw, row_owner in legacy_rows:
+        if not row_owner or not row_owner.strip():
+            continue
+        expected_owner = normalized_owner if normalized_owner is not None else row_owner.strip()
+        if row_owner.strip() != expected_owner:
+            continue
         try:
             parsed = json.loads(raw)
         except ValueError:
-            parsed = []
-        if isinstance(parsed, list):
-            with _MCP_SERVE_TOKENS_LOCK:
-                revoked_ids = set(_MCP_SERVE_REVOKED_IDS)
-                revoked_digests = set(_MCP_SERVE_REVOKED_DIGESTS)
-            for item in parsed:
-                if not isinstance(item, dict) or item.get("active", True) is not True:
-                    continue
-                token_id = item.get("token_id")
-                token_sha256 = item.get("token_sha256")
-                raw_token = item.get("token")
-                owner = item.get("owner_principal_id")
-                session = item.get("operator_session_id")
-                raw_scopes = item.get("scopes")
-                if (
-                    not isinstance(token_id, str)
-                    or not token_id.strip()
-                    or not isinstance(owner, str)
-                    or not owner.strip()
-                    or not isinstance(session, str)
-                    or not session.strip()
-                    or not isinstance(raw_scopes, list)
-                ):
-                    continue
-                clean_id = token_id.strip()
-                clean_owner = owner.strip()
-                if normalized_owner is not None and clean_owner != normalized_owner:
-                    continue
-                digest: str | None = None
-                if isinstance(token_sha256, str) and re.fullmatch(r"[0-9a-f]{64}", token_sha256.strip().lower()):
-                    digest = token_sha256.strip().lower()
-                elif isinstance(raw_token, str) and len(raw_token.strip().encode("utf-8")) >= _MCP_SERVE_MIN_TOKEN_BYTES:
-                    digest = hashlib.sha256(raw_token.strip().encode("utf-8")).hexdigest()
-                if digest is None:
-                    continue
-                if clean_id in revoked_ids or digest in revoked_digests:
-                    continue
-                try:
-                    scopes = _parse_mcp_serve_scopes(raw_scopes)
-                except ValueError:
-                    continue
-                loaded[clean_id] = McpServeTokenBinding(
-                    token_id=clean_id,
-                    token_sha256=digest,
-                    scopes=scopes,
-                    owner_principal_id=clean_owner,
-                    operator_session_id=session.strip(),
-                    active=True,
-                )
+            continue
+        if not isinstance(parsed, list):
+            continue
+        for item in parsed:
+            binding = _parse_mcp_serve_vault_entry(
+                item,
+                expected_owner=expected_owner,
+                expected_token_id=None,
+                revoked_ids=revoked_ids,
+                revoked_digests=revoked_digests,
+            )
+            if binding is not None and binding.token_id not in loaded:
+                loaded[binding.token_id] = binding
 
     with _MCP_SERVE_TOKENS_LOCK:
         if normalized_owner is not None:
@@ -373,6 +496,7 @@ def _is_mcp_serve_bearer_request(request: Request) -> bool:
         or path in _PAIRED_EDGE_INGRESS_PATHS
         or path in _NATIVE_NO_ORIGIN_PATHS
         or _is_native_notification_receipt_path(path)
+        or _is_daemon_desktop_rpc_result_path(path)
     ):
         return False
     from src.workflows.selected_context_contract import PAIRED_PATHS
@@ -800,11 +924,18 @@ class OperatorAuthMiddleware(BaseHTTPMiddleware):
                 return JSONResponse({"detail": {"code": "selected_context_transport_denied"}}, status_code=403)
             return await call_next(request)
         daemon_no_origin = "origin" not in request.headers and "cookie" not in request.headers
+        is_desktop_rpc_relay_path = (
+            request.url.path == "/api/nodes/edge/desktop-rpc/poll"
+            or _is_daemon_desktop_rpc_result_path(request.url.path)
+        )
+        if is_desktop_rpc_relay_path and not daemon_no_origin:
+            return JSONResponse({"detail": {"code": "daemon_edge_transport_denied"}}, status_code=403)
         native_no_origin = (
             request.method == "POST"
             and (
                 request.url.path in _NATIVE_NO_ORIGIN_PATHS
                 or _is_native_notification_receipt_path(request.url.path)
+                or _is_daemon_desktop_rpc_result_path(request.url.path)
             )
             and daemon_no_origin
         )
@@ -829,13 +960,16 @@ class OperatorAuthMiddleware(BaseHTTPMiddleware):
                 return JSONResponse({"detail": {"code": "daemon_edge_transport_denied"}}, status_code=403)
             if is_daemon_get or (
                 native_no_origin
-                and _is_native_notification_receipt_path(request.url.path)
+                and (
+                    _is_native_notification_receipt_path(request.url.path)
+                    or _is_daemon_desktop_rpc_result_path(request.url.path)
+                )
                 and "x-seraph-node-pairing" in request.headers
             ):
                 from src.api.observer import authenticate_paired_daemon_operator
 
                 try:
-                    _uploader, operator = await authenticate_paired_daemon_operator(request)
+                    uploader, operator = await authenticate_paired_daemon_operator(request)
                 except HTTPException as exc:
                     content = (
                         {"detail": exc.detail}
@@ -853,13 +987,17 @@ class OperatorAuthMiddleware(BaseHTTPMiddleware):
                     return _auth_failure_response(request.url.path, "auth_storage_busy", status_code=503)
                 request.state.native_edge_ingress = True
                 request.state.operator = operator
+                request.state.paired_daemon_uploader = uploader
                 return await call_next(request)
         if native_no_origin and request.url.path in _NATIVE_EDGE_AUTH_PATHS:
             # No operator session is established here; the handler must
             # verify the paired-edge credential before acting (#1248).
             request.state.native_edge_ingress = True
             return await call_next(request)
-        if native_no_origin and _is_native_notification_receipt_path(request.url.path):
+        if native_no_origin and (
+            _is_native_notification_receipt_path(request.url.path)
+            or _is_daemon_desktop_rpc_result_path(request.url.path)
+        ):
             # Falls through to the operator session below; the handler must
             # also verify the paired-edge credential before acting (#1258).
             request.state.native_edge_ingress = True

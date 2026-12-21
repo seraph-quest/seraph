@@ -1,14 +1,30 @@
 from fastapi import APIRouter, HTTPException, Query, Request
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, ValidationError
 import json
 import re
 
-from src.approval.repository import approval_repository
+from src.approval.grant_scopes import (
+    GrantScope,
+    GrantScopeError,
+    LowRiskActionKind,
+    SessionLowRiskGrant,
+    WriteRiskTier,
+    coerce_low_risk_action,
+    session_low_risk_grant_store,
+    validate_session_grant_params,
+)
+from src.approval.repository import (
+    EXACT_PAYLOAD_APPROVAL_TOOLS,
+    approval_decision_digest,
+    approval_repository,
+)
 from src.approval.metadata import approval_wire_metadata
 from src.approval.surfaces import approval_surface_metadata
 from src.agent.session import session_manager
 from src.audit.repository import audit_repository
+from src.auth.service import AuthFailure, authenticate_session
 from src.conversation.identity import validate_attachment_refs
+from src.extensions.capability_execution import _ADOPTED_CAPABILITIES
 from src.observer.manager import context_manager
 from src.tools.policy import get_current_tool_policy_mode
 
@@ -335,6 +351,171 @@ async def list_pending_approvals(
     return items
 
 
+class ApproveRequest(BaseModel):
+    """Optional request payload for approving a pending approval request."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    payload_digest: str | None = None
+    activate_session_grant: StrictBool = False
+    allowed_actions: list[LowRiskActionKind] | None = None
+    note_vault_root: str | None = None
+
+
+def _serialize_session_grant(grant: SessionLowRiskGrant) -> dict[str, object]:
+    """Project non-secret ADR-044 session low-risk grant metadata for the owning session."""
+    return {
+        "grant_id": grant.grant_id,
+        "grant_scope": GrantScope.SESSION_LOW_RISK.value,
+        "risk_tier": WriteRiskTier.LOW_RISK_REVERSIBLE.value,
+        "owner_principal_id": grant.owner_principal_id,
+        "operator_session_id": grant.operator_session_id,
+        "allowed_actions": [action.value for action in grant.allowed_actions],
+        "note_vault_root": grant.note_vault_root,
+        "max_append_bytes": grant.max_append_bytes,
+        "granted_at": grant.granted_at.isoformat(),
+    }
+
+
+def _resolve_low_risk_approval_binding(
+    pending,
+    details: dict,
+) -> tuple[WriteRiskTier | None, LowRiskActionKind | None]:
+    """Resolve canonical ADR-044 (risk_tier, action_kind) fail-closed from server-persisted details."""
+    tool_name = str(getattr(pending, "tool_name", "") or "").strip()
+    if (
+        not tool_name
+        or tool_name in EXACT_PAYLOAD_APPROVAL_TOOLS
+        or tool_name in _ADOPTED_CAPABILITIES
+        or tool_name.startswith("mcp_")
+        or str(getattr(pending, "risk_level", "") or "").strip().lower() != "low"
+    ):
+        return None, None
+    sources: list[dict] = []
+    raw_card = details.get("action_approval_card")
+    if isinstance(raw_card, dict):
+        sources.append(raw_card)
+    approval_ctx = details.get("approval_context")
+    if isinstance(approval_ctx, dict):
+        sources.append(approval_ctx)
+    sources.append(details)
+
+    tiers: set[str] = set()
+    actions: set[str] = set()
+    for source in sources:
+        if "risk_tier" in source:
+            raw_tier = source.get("risk_tier")
+            if not isinstance(raw_tier, str) or not raw_tier.strip():
+                return None, None
+            tiers.add(raw_tier.strip())
+        if "action_kind" in source:
+            raw_action = source.get("action_kind")
+            if not isinstance(raw_action, str) or not raw_action.strip():
+                return None, None
+            actions.add(raw_action.strip())
+
+    if len(tiers) != 1 or len(actions) != 1:
+        return None, None
+    try:
+        risk_tier = WriteRiskTier(next(iter(tiers)))
+    except ValueError:
+        return None, None
+    action_kind = coerce_low_risk_action(next(iter(actions)))
+    if risk_tier is not WriteRiskTier.LOW_RISK_REVERSIBLE or action_kind is None:
+        return None, None
+    return risk_tier, action_kind
+
+
+async def _parse_approve_request(request: Request, *, exact_payload_tool: bool) -> ApproveRequest:
+    try:
+        raw = await request.body()
+    except RuntimeError as exc:
+        if not exact_payload_tool and str(exc) == "Receive channel has not been made available":
+            return ApproveRequest()
+        raise
+    if not raw or not raw.strip():
+        return ApproveRequest()
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        if exact_payload_tool:
+            return ApproveRequest()
+        raise HTTPException(
+            status_code=400,
+            detail={"code": "invalid_approve_request"},
+        )
+    if not isinstance(parsed, dict):
+        if exact_payload_tool:
+            return ApproveRequest()
+        raise HTTPException(
+            status_code=400,
+            detail={"code": "invalid_approve_request"},
+        )
+    try:
+        return ApproveRequest.model_validate(parsed)
+    except ValidationError as exc:
+        code = "invalid_approve_request"
+        for err in exc.errors():
+            loc = err.get("loc", ())
+            if loc and loc[0] == "allowed_actions":
+                code = "session_grant_not_allowed"
+                break
+        raise HTTPException(
+            status_code=400,
+            detail={"code": code},
+        ) from exc
+
+
+@router.get("/approvals/session-grants")
+async def get_session_low_risk_grant(request: Request):
+    """Return non-secret active ADR-044 session low-risk grant metadata for this session."""
+    operator = _require_approval_operator(request)
+    grant = session_low_risk_grant_store.get_active_grant(
+        operator.principal.principal_id,
+        operator.session_id,
+    )
+    return {
+        "active": grant is not None,
+        "grant": _serialize_session_grant(grant) if grant is not None else None,
+    }
+
+
+@router.delete("/approvals/session-grants")
+async def revoke_session_low_risk_grant(request: Request):
+    """Revoke any active ADR-044 session low-risk grant for this authenticated session."""
+    operator = _require_approval_operator(request)
+    context_manager.update_last_interaction()
+    existing = session_low_risk_grant_store.get_active_grant(
+        operator.principal.principal_id,
+        operator.session_id,
+    )
+    revoked = session_low_risk_grant_store.revoke_session(
+        operator.principal.principal_id,
+        operator.session_id,
+    )
+    if revoked:
+        await audit_repository.log_event(
+            session_id=None,
+            actor="user",
+            event_type="session_low_risk_grant_revoked",
+            tool_name=None,
+            risk_level=WriteRiskTier.LOW_RISK_REVERSIBLE.value,
+            policy_mode=get_current_tool_policy_mode(),
+            summary="Revoked active session low-risk grant",
+            details={
+                "grant_id": existing.grant_id if existing is not None else None,
+                "grant_scope": GrantScope.SESSION_LOW_RISK.value,
+                "owner_principal_id": operator.principal.principal_id,
+                "operator_session_id": operator.session_id,
+            },
+        )
+    return {
+        "revoked": revoked,
+        "active": False,
+        "grant": None,
+    }
+
+
 @router.post("/approvals/{approval_id}/approve")
 async def approve_request(approval_id: str, request: Request):
     operator = _require_approval_operator(request)
@@ -347,63 +528,147 @@ async def approve_request(approval_id: str, request: Request):
     details = _require_approval_owner(request, pending, operator)
     if pending.tool_name == "browser.forgejo-forms.v1":
         raise HTTPException(status_code=409, detail={"code": "forgejo_protected_literal_form_review_required"})
-    from src.approval.repository import EXACT_PAYLOAD_APPROVAL_TOOLS, approval_decision_digest
-    expected_payload_digest = None
-    if pending.tool_name in EXACT_PAYLOAD_APPROVAL_TOOLS:
-        # #1309 slice 4 & #1683 (ADR-044): connector sends and governed external
-        # writes are approved only with the exact payload digest shown to the
-        # operator; never blind.
+    approve_body = await _parse_approve_request(
+        request,
+        exact_payload_tool=pending.tool_name in EXACT_PAYLOAD_APPROVAL_TOOLS,
+    )
+    expected_payload_digest = (
+        approve_body.payload_digest
+        if pending.tool_name in EXACT_PAYLOAD_APPROVAL_TOOLS
+        else None
+    )
+
+    target_grant_actions: tuple[LowRiskActionKind, ...] | None = None
+    canonical_note_root: str | None = None
+    if approve_body.activate_session_grant:
+        resolved_tier, resolved_action = _resolve_low_risk_approval_binding(pending, details)
+        if resolved_tier is not WriteRiskTier.LOW_RISK_REVERSIBLE or resolved_action is None:
+            raise HTTPException(
+                status_code=403,
+                detail={"code": "session_grant_not_allowed"},
+            )
+        requested_actions = (
+            approve_body.allowed_actions
+            if approve_body.allowed_actions is not None
+            else [resolved_action]
+        )
+        if not requested_actions:
+            raise HTTPException(
+                status_code=400,
+                detail={"code": "session_grant_actions_empty"},
+            )
+        if any(action is not resolved_action for action in requested_actions):
+            raise HTTPException(
+                status_code=403,
+                detail={"code": "session_grant_not_allowed"},
+            )
         try:
-            body = await request.json()
-        except ValueError:
-            body = None
-        expected_payload_digest = body.get("payload_digest") if isinstance(body, dict) else None
+            target_grant_actions, canonical_note_root, _ = validate_session_grant_params(
+                allowed_actions=requested_actions,
+                note_vault_root=approve_body.note_vault_root,
+                explicit_operator_opt_in=True,
+            )
+        except GrantScopeError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail={"code": exc.code},
+            ) from exc
+
     try:
-        request = await approval_repository.resolve_exact(approval_id, "approved",
+        resolved = await approval_repository.resolve_exact(approval_id, "approved",
             expected_digest=approval_decision_digest(pending),
             owner_principal_id=operator.principal.principal_id, operator_session_id=operator.session_id,
             expected_payload_digest=expected_payload_digest)
     except ValueError as exc:
         code = str(exc) if str(exc).startswith("connector_send_") else "approval_binding_changed"
         raise HTTPException(status_code=409, detail={"code": code}) from exc
-    if request is None:
+    if resolved is None:
         raise HTTPException(status_code=404, detail="Approval request not found")
-    if request.status != "approved":
+    if resolved.status != "approved":
         raise HTTPException(
             status_code=409,
-            detail={"code": "approval_expired", "status": request.status},
+            detail={"code": "approval_expired", "status": resolved.status},
         )
 
     await audit_repository.log_event(
-        session_id=request.session_id,
+        session_id=resolved.session_id,
         actor="user",
         event_type="approval_approved",
-        tool_name=request.tool_name,
-        risk_level=request.risk_level,
+        tool_name=resolved.tool_name,
+        risk_level=resolved.risk_level,
         policy_mode=get_current_tool_policy_mode(),
-        summary=f"Approved high-risk action for {request.tool_name}",
+        summary=f"Approved high-risk action for {resolved.tool_name}",
     )
 
-    details = details if isinstance(details, dict) else _approval_details(request)
+    session_grant: SessionLowRiskGrant | None = None
+    if approve_body.activate_session_grant and target_grant_actions is not None:
+        try:
+            session_grant = session_low_risk_grant_store.grant_session(
+                owner_principal_id=operator.principal.principal_id,
+                operator_session_id=operator.session_id,
+                allowed_actions=target_grant_actions,
+                note_vault_root=canonical_note_root,
+                explicit_operator_opt_in=True,
+            )
+        except GrantScopeError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail={"code": exc.code},
+            ) from exc
+        # Recheck that the operator session was not concurrently revoked while
+        # approving/activating so a logout race cannot resurrect a grant.
+        try:
+            await authenticate_session(operator.session_id, touch=False)
+        except AuthFailure as exc:
+            session_low_risk_grant_store.revoke_session(
+                operator.principal.principal_id,
+                operator.session_id,
+            )
+            raise HTTPException(
+                status_code=401,
+                detail={"code": "authentication_required"},
+            ) from exc
+        await audit_repository.log_event(
+            session_id=resolved.session_id,
+            actor="user",
+            event_type="session_low_risk_grant_activated",
+            tool_name=resolved.tool_name,
+            risk_level=WriteRiskTier.LOW_RISK_REVERSIBLE.value,
+            policy_mode=get_current_tool_policy_mode(),
+            summary=f"Activated session low-risk grant {session_grant.grant_id}",
+            details={
+                "grant_id": session_grant.grant_id,
+                "grant_scope": GrantScope.SESSION_LOW_RISK.value,
+                "risk_tier": WriteRiskTier.LOW_RISK_REVERSIBLE.value,
+                "allowed_actions": [action.value for action in session_grant.allowed_actions],
+                "note_vault_root_configured": bool(session_grant.note_vault_root),
+                "max_append_bytes": session_grant.max_append_bytes,
+                "operator_session_id": operator.session_id,
+            },
+        )
+
+    details = details if isinstance(details, dict) else _approval_details(resolved)
     resume_message = details.get("resume_message")
 
     response = {
-        "status": request.status,
-        "id": request.id,
-        "approval_id": request.id,
-        "conversation_id": getattr(request, "conversation_id", None) or request.session_id,
-        "thread_id": getattr(request, "thread_id", None) or request.session_id,
-        "owner_principal_id": getattr(request, "owner_principal_id", None),
-        "operator_session_id": getattr(request, "operator_session_id", None),
-        "device_id": getattr(request, "device_id", None),
-        "channel": getattr(request, "channel", None),
-        "transport": getattr(request, "transport", None),
-        "correlation_id": getattr(request, "correlation_id", None),
-        "causation_id": getattr(request, "causation_id", None),
-        "attachment_refs": _approval_attachment_refs(request),
+        "status": resolved.status,
+        "id": resolved.id,
+        "approval_id": resolved.id,
+        "conversation_id": getattr(resolved, "conversation_id", None) or resolved.session_id,
+        "thread_id": getattr(resolved, "thread_id", None) or resolved.session_id,
+        "owner_principal_id": getattr(resolved, "owner_principal_id", None),
+        "operator_session_id": getattr(resolved, "operator_session_id", None),
+        "device_id": getattr(resolved, "device_id", None),
+        "channel": getattr(resolved, "channel", None),
+        "transport": getattr(resolved, "transport", None),
+        "correlation_id": getattr(resolved, "correlation_id", None),
+        "causation_id": getattr(resolved, "causation_id", None),
+        "attachment_refs": _approval_attachment_refs(resolved),
     }
-    if request.session_id and resume_message:
-        response["session_id"] = request.session_id
+    if session_grant is not None:
+        response["session_grant"] = _serialize_session_grant(session_grant)
+    if resolved.session_id and resume_message:
+        response["session_id"] = resolved.session_id
         response["resume_message"] = resume_message
     return response
 
@@ -416,7 +681,6 @@ async def deny_request(approval_id: str, request: Request):
     if pending is None:
         raise HTTPException(status_code=404, detail="Approval request not found")
     _require_approval_owner(request, pending, operator)
-    from src.approval.repository import approval_decision_digest
     try:
         request = await approval_repository.resolve_exact(approval_id, "denied",
             expected_digest=approval_decision_digest(pending),

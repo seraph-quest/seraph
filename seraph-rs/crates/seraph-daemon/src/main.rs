@@ -3,18 +3,20 @@
 use std::collections::BTreeSet;
 use std::net::IpAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use chrono::{DateTime, Utc};
 use clap::{Parser, Subcommand};
 use seraph_daemon::bridge::run_mcp_bridge;
-use seraph_daemon::client::{EdgeBackendClient, UploadOutcome};
+use seraph_daemon::client::{EdgeBackendClient, UploadOutcome, is_valid_rpc_request_id};
 use seraph_daemon::desktop_accessibility::{
     DesktopAccessibilityDriver, DesktopDriverPolicy, dispatch_desktop_rpc,
     native_desktop_driver_diagnostic,
 };
 use seraph_daemon::platform::{NativePlatformAdapter, PlatformAdapter};
 use seraph_protocol::edge::{
-    DesktopRpcRequest, ObserverContextPayload, PairedEdgeCredentials,
+    DesktopRpcRequest, DesktopRpcResponse, ObserverContextPayload, PairedEdgeCredentials,
 };
 use tracing::{info, warn};
 
@@ -41,6 +43,14 @@ enum Commands {
         idle_timeout: u64,
         #[arg(long, env = "SERAPH_EDGE_CREDENTIAL_FILE")]
         edge_credential_file: Option<PathBuf>,
+        #[arg(long, env = "SERAPH_DESKTOP_CONTROL_OPT_IN", default_value_t = false)]
+        desktop_control_opt_in: bool,
+        #[arg(
+            long = "desktop-allow-app",
+            env = "SERAPH_DESKTOP_ALLOW_APPS",
+            value_delimiter = ','
+        )]
+        desktop_allow_app: Vec<String>,
     },
     /// Verify origin validity, paired-edge credentials, and backend connectivity.
     Check {
@@ -132,11 +142,38 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             capture_interval,
             idle_timeout,
             edge_credential_file,
+            desktop_control_opt_in,
+            desktop_allow_app,
         } => {
             let creds = PairedEdgeCredentials::load_from_env(edge_credential_file.as_deref())?;
             let mut client = EdgeBackendClient::new(&url, default_worker_id(), creds)?;
             let platform = NativePlatformAdapter;
+            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+            let rpc_task = if client.is_paired() && desktop_control_opt_in {
+                let policy = DesktopDriverPolicy::new(true, desktop_allow_app);
+                match build_native_desktop_driver(policy) {
+                    Ok(driver) => {
+                        let driver: Arc<dyn DesktopAccessibilityDriver> = Arc::from(driver);
+                        let rpc_client = client.clone_for_rpc_poll();
+                        Some(tokio::spawn(desktop_rpc_poll_loop(
+                            rpc_client,
+                            driver,
+                            shutdown_rx,
+                        )))
+                    }
+                    Err(err) => {
+                        warn!("desktop accessibility driver unavailable (fail-closed): {err}");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
             run_loop(&mut client, &platform, poll_interval, ocr, capture_interval, idle_timeout).await;
+            let _ = shutdown_tx.send(true);
+            if let Some(handle) = rpc_task {
+                let _ = handle.await;
+            }
         }
         Commands::DesktopCheck { opt_in } => {
             let diagnostic = native_desktop_driver_diagnostic(opt_in);
@@ -328,4 +365,75 @@ async fn run_loop(
             }
         }
     }
+}
+
+async fn desktop_rpc_poll_loop(
+    client: EdgeBackendClient,
+    driver: Arc<dyn DesktopAccessibilityDriver>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    info!("desktop RPC relay poll loop started -> origin={}", client.origin());
+    loop {
+        if *shutdown.borrow() {
+            break;
+        }
+        let poll_result = tokio::select! {
+            _ = shutdown.changed() => break,
+            res = client.poll_desktop_rpc(5) => res,
+        };
+        match poll_result {
+            Ok(Some(envelope)) => {
+                let request_id = envelope.request_id.clone();
+                if !is_valid_rpc_request_id(&request_id) {
+                    warn!("dropping desktop RPC frame with invalid request_id");
+                    continue;
+                }
+                let expired = DateTime::parse_from_rfc3339(&envelope.expires_at)
+                    .map(|dt| dt.with_timezone(&Utc) <= Utc::now())
+                    .unwrap_or(true);
+                let rpc_response = if expired {
+                    DesktopRpcResponse::Error {
+                        code: "invalid_command".to_string(),
+                        message: "desktop rpc request expired before dispatch".to_string(),
+                    }
+                } else {
+                    match envelope.into_rpc_request() {
+                        Ok(req) => {
+                            let drv = Arc::clone(&driver);
+                            match tokio::task::spawn_blocking(move || {
+                                dispatch_desktop_rpc(drv.as_ref(), req)
+                            })
+                            .await
+                            {
+                                Ok(resp) => resp,
+                                Err(err) => DesktopRpcResponse::Error {
+                                    code: "driver_failure".to_string(),
+                                    message: format!("desktop rpc worker panicked: {err}"),
+                                },
+                            }
+                        }
+                        Err(message) => DesktopRpcResponse::Error {
+                            code: "invalid_command".to_string(),
+                            message,
+                        },
+                    }
+                };
+                if let Err(err) = client
+                    .post_desktop_rpc_result(&request_id, &rpc_response)
+                    .await
+                {
+                    warn!("failed posting desktop RPC result for {request_id}: {err}");
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                warn!("desktop RPC poll failed: {err}");
+                tokio::select! {
+                    _ = shutdown.changed() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                }
+            }
+        }
+    }
+    info!("desktop RPC relay poll loop stopped");
 }

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import re
 from collections.abc import AsyncGenerator, AsyncIterator
+from enum import StrEnum
 from typing import Any, get_args
 
 from config.settings import settings
@@ -301,12 +302,16 @@ def _stream_chunk_delta(chunk: Any) -> str:
     return str(text or "")
 
 
-_DIRECT_CHAT_PROFILES = frozenset({
-    "openrouter",
-    "openrouter.text",
-    "near_tee.text",
-    "own_server.text",
-})
+class DirectChatProfile(StrEnum):
+    """Governed text profiles eligible for the bounded direct-chat shortcut."""
+
+    OPENROUTER = "openrouter"
+    OPENROUTER_TEXT = "openrouter.text"
+    NEAR_TEE_TEXT = "near_tee.text"
+    OWN_SERVER_TEXT = "own_server.text"
+
+
+_DIRECT_CHAT_PROFILES: frozenset[str] = frozenset(profile.value for profile in DirectChatProfile)
 
 
 def _uses_openrouter_profile(runtime_path: str) -> bool:
@@ -341,8 +346,11 @@ def should_use_direct_local_chat(message: str, *, runtime_path: str, is_onboardi
 
     ``should_use_direct_local_chat`` is retained as a compatibility name for
     the existing REST/WebSocket callers.  Active direct turns are admitted only
-    on the governed OpenRouter profile; local model profiles are never revived
-    by this shortcut.
+    on an active governed text profile (NEAR TEE or the operator's own server);
+    legacy ``"openrouter"``, ``"openrouter.text"``, and ``"default"`` profile
+    entries remain in the selector for compatibility and are gated downstream by
+    model-fabric route policy. Local model profiles are never revived by this
+    shortcut.
     """
     if not _uses_openrouter_profile(runtime_path):
         return False
@@ -463,10 +471,10 @@ async def stream_direct_local_chat(
     session_id: str = "",
     ui_context: ChatUIContext | None = None,
 ) -> AsyncGenerator[str, None]:
-    """Yield governed OpenRouter token deltas for a lightweight turn."""
+    """Yield governed model token deltas for a lightweight turn."""
     if not _uses_openrouter_profile(runtime_path):
         raise RuntimeError(
-            f"Runtime path '{runtime_path}' is not configured for the active OpenRouter chat profile"
+            f"Runtime path '{runtime_path}' is not configured for an active governed chat profile"
         )
 
     messages = _direct_local_chat_messages(

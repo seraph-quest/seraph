@@ -433,9 +433,9 @@ def build_post_dp_marketplace_lifecycle_contract() -> dict[str, Any]:
 
 
 async def _run_post_dp_marketplace_lifecycle_suites():
-    from src.evals.harness import run_benchmark_suites
+    from src.operator.retired_benchmark_harness import run_retired_benchmark_suites
 
-    return await run_benchmark_suites([
+    return await run_retired_benchmark_suites([
         POST_DP_CAPABILITY_MARKETPLACE_LIFECYCLE_GAP_CLOSURE_SUITE_NAME,
         MARKETPLACE_LIFECYCLE_OPERATIONS_V3_SUITE_NAME,
         PACKAGE_REVIEW_WAIVER_POLICY_V2_SUITE_NAME,

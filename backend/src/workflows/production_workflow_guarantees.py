@@ -760,9 +760,9 @@ def _failure_report(summary: Any, *, suite_name: str) -> list[dict[str, str]]:
 
 
 async def _run_production_workflow_guarantee_suites():
-    from src.evals.harness import run_benchmark_suites
+    from src.operator.retired_benchmark_harness import run_retired_benchmark_suites
 
-    return await run_benchmark_suites([
+    return await run_retired_benchmark_suites([
         PRODUCTION_WORKFLOW_STATE_MACHINE_SUITE_NAME,
         CRASH_PROOF_ORCHESTRATION_FAULT_CAMPAIGN_SUITE_NAME,
         EXTERNAL_SIDE_EFFECT_RECONCILIATION_V3_SUITE_NAME,

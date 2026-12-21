@@ -348,9 +348,9 @@ def _failure_report(summary: Any) -> list[dict[str, str]]:
 
 
 async def _run_production_isolation_security_suites():
-    from src.evals.harness import run_benchmark_suites
+    from src.operator.retired_benchmark_harness import run_retired_benchmark_suites
 
-    return await run_benchmark_suites([
+    return await run_retired_benchmark_suites([
         PRODUCTION_ISOLATION_HARDENING_V2_SUITE_NAME,
         PRIVILEGED_PATH_RED_TEAM_GAUNTLET_V2_SUITE_NAME,
         SECURITY_INCIDENT_RECOVERY_DRILL_SUITE_NAME,

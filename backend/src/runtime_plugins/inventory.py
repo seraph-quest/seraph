@@ -193,6 +193,7 @@ OWNERS: tuple[Owner, ...] = (
     }, required=True),
     *_owned("seraph.authority.v1", _T, {
         f"{_LS}_reconcile_operator_auth_mode]": "lifespan_step",
+        f"{_LS}reload_mcp_serve_tokens_from_vault]": "lifespan_step",
         f"{_MO}_reconcile_operator_auth_mode]": "lifespan_step",
         "src.auth.service:verify_secret": "thread",
     }, required=True),
@@ -207,6 +208,7 @@ OWNERS: tuple[Owner, ...] = (
     *_owned("seraph.tasks.v1", _T, {
         f"{_LS}durable_job_repository.recover_stale_jobs]": "lifespan_step",
         f"{_LS}current_task_service]": "lifespan_step",
+        f"{_LS}_run_adr043_boot_recovery]": "lifespan_step",
         "src.work_board.general_task:GeneralTaskService": "lifecycle_method",
         "src.work_board.general_task:GeneralTaskService.retain_native_invocation.closed": "background_task",
     }, required=True),
@@ -238,8 +240,8 @@ OWNERS: tuple[Owner, ...] = (
         "src.model_fabric.local_model_pack:LocalLlamaServerManager.stop_pack": "thread",
         "src.model_fabric.local_model_pack:LocalLlamaServerManager.uninstall_onnx": "thread",
         "src.model_fabric.local_model_pack:LocalLlamaServerManager.uninstall_pack": "thread",
-        # ADR-040: own-server streaming pump and cancellation watcher tasks.
-        "src.model_fabric.own_server:own_server_tool_stream_transport": "background_task",
+        # ADR-040: own-server streaming pump and preemption/cancellation watcher tasks.
+        "src.model_fabric.own_server:_run_preemptible": "background_task",
     }, required=True),
     # seraph-agent.
     *_owned("seraph.agent-loop.v1", "seraph-agent", {"src.agent.direct_chat:run_direct_local_chat": "thread"}),
@@ -347,7 +349,8 @@ OWNERS: tuple[Owner, ...] = (
             "calendar_scan", "strategist_tick", "guardian_opportunity_assessment", "daily_briefing",
             "evening_review", "activity_digest", "end_of_day_goal_report", "weekly_activity_review",
             "screenshot_folder_ingest", "screenshot_folder_analysis", "screenshot_observation_digest",
-            "inference_ledger_verification")},
+            "inference_ledger_verification", "nightly_judgment_rule_drafting", "connector_triage_ingest",
+            "standing_goal_driver")},
     }),
     *_owned("seraph.dispatch.v1", "seraph-lifecycle", {
         f"{_JOB}work_board_dispatch]": "scheduler_job",
@@ -435,7 +438,7 @@ OWNERS = (*OWNERS,
         f"{_LS}voice_service_client.aclose]": "lifespan_step",
         "src.voice.client:_schedule_client_close": "background_task",
         **{f"src.api.operator:{name}": "thread" for name in (
-            "get_operator_background_sessions", "get_operator_benchmark_proof", "get_operator_control_plane",
+            "get_operator_background_sessions", "get_operator_control_plane",
             "get_operator_m5_operating_layer", "get_operator_m7_cockpit")},
         # Operator report routes that spawn the strategy-claim scan, inside an admitted request.
         "src.cockpit.post_dp_operator_debugging_recovery:_strategy_claim_scan_command_evidence": "subprocess",
@@ -508,12 +511,7 @@ OWNERS = (*OWNERS,
            f"{_JOB}screen_cleanup]": "scheduler_job",
            "src.scheduler.jobs.screen_cleanup:_cleanup_capture_uploads": "thread"}),
     *_owned("seraph.channels.v1", "seraph-channels", {
-        "src.api.telegram:router": "router",
-        # #1685: bidirectional Slack Socket Mode and Discord Gateway adapters (disabled by default).
-        "src.integrations.discord_bot:DiscordGatewayBot": "lifecycle_method",
-        "src.integrations.discord_bot:DiscordGatewayBot.start_gateway_loop": "background_task",
-        "src.integrations.slack_bot:SlackSocketModeBot": "lifecycle_method",
-        "src.integrations.slack_bot:SlackSocketModeBot.start_envelope_loop": "background_task"}),
+        "src.api.telegram:router": "router"}),
     # The gate itself: begun first in the lifespan (the boot window refuses adapter jobs),
     # attached after the boot cutover and before the scheduler, detached after the lifecycle stops.
     *_owned("seraph.observer.v1", "seraph-edge", {f"{_LS}_boot_adapter_gate.begin]": "lifespan_step",
@@ -848,6 +846,7 @@ EXCLUSIONS: tuple[Exclusion, ...] = (
         "src.nodes.mesh:_invoke_tool_with_timeout": ("thread", "runs sync MCP tool calls off the event loop under a bounded timeout"),
         "src.tools._personal_ops_auth:run_async": ("thread", _BRIDGE),
         "src.tools.goal_tools:_run_coro": ("thread", _BRIDGE),
+        "src.tools.goal_tools:_run_coro._runner": ("background_task", _BRIDGE),
         **{f"src.tools.{module}:_run": ("thread", _BRIDGE) for module in (
             "artifact_tools", "coach_tools", "github_tools", "guardian_routine_tools", "mesh_tools", "routine_tools",
             "scheduled_job_tools", "session_search_tool", "todo_tool", "vault_tools", "work_board_tools")},
@@ -855,15 +854,6 @@ EXCLUSIONS: tuple[Exclusion, ...] = (
     *_excluded("test_helper", {
         "src.utils.clock:FakeClock.wait": ("background_task", "explicit-advance test clock (#1225)"),
         "src.utils.clock:FakeClock.wait_for": ("background_task", "explicit-advance test clock (#1225)"),
-        "src.evals.harness:_SessionFactoryScope": ("lifecycle_method", "deterministic contract harness, not a runtime path"),
-        "src.evals.harness:_eval_websocket_chat_timeout_contract._timeout_wait_for": (
-            "background_task", "deterministic contract harness, not a runtime path"),
-        "src.evals.harness:_browse_webpage_async": ("thread", "deterministic contract harness, not a runtime path"),
-        "src.evals.harness:_run_governed_completion_fixture": (
-            "thread", "deterministic contract harness, not a runtime path"),
-        # #1026: its second composition can run only where none is live (compose_application refuses otherwise).
-        "src.evals.harness:_make_sync_client_with_db": (
-            "composition", "deterministic contract harness's own app; never inside a serving backend"),
         # #1211 PR B: bootstrap.js as its own program, for the cli probe diagnostic and the tests; never the application.
         "src.runtime_plugins.tree_channel:SpawnedTree.open_session": (
             "subprocess", "one separately run plugin-tree session for cordis probe and tests, never in the application"),
@@ -1041,7 +1031,6 @@ ENV_READS: Mapping[str, tuple[str, str]] = MappingProxyType({
     "XDG_CONFIG_HOME": ("platform", "the GitHub CLI's configuration directory"),
     "XDG_RUNTIME_DIR": ("platform", "the GitHub CLI's runtime directory"),
     "PLAYWRIGHT_BROWSERS_PATH": ("platform", "where the browser runtime is installed"),
-    "SERAPH_SECURE_HOST_SHOULD_NOT_LEAK": ("test", "deterministic contract harness canary"),
 })
 # Reads whose variable name is computed at runtime, by ``module:function``.
 DYNAMIC_ENV_READS: Mapping[str, str] = MappingProxyType({
@@ -1538,14 +1527,12 @@ def stale(found: set[tuple[str, str]]) -> list[tuple[str, str]]:
 #   module under ``backend/src``, except an importer listed in ``HELPER_IMPORTERS``;
 # * a module that is a test helper as a whole (``TEST_HELPER_MODULES``) may be
 #   imported only through its listed entry points, and each entry point's first
-#   statement is ``refuse_in_serving_process()`` (``src.evals.offline_proof``),
-#   so it never runs while a runtime composition is live.
+#   statement is ``refuse_in_serving_process()``, so it never runs while a
+#   runtime composition is live.
 #
 # Imports are read wherever they are written, function-local ones included.
 
-TEST_HELPER_MODULES: Mapping[str, frozenset[str]] = MappingProxyType({
-    "src.evals.harness": frozenset({"run_benchmark_suites"}),
-})
+TEST_HELPER_MODULES: Mapping[str, frozenset[str]] = MappingProxyType({})
 SERVING_REFUSAL = "refuse_in_serving_process"
 HELPER_IMPORTERS: Mapping[str, tuple[frozenset[str], str]] = MappingProxyType({
     "src.runtime_plugins.tree_channel:SpawnedTree": (

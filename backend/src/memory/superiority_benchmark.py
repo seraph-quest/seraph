@@ -123,9 +123,9 @@ def _m6_memory_superiority_failure_report(summary: Any) -> list[dict[str, str]]:
 
 
 async def _run_m6_memory_superiority_benchmark_suite():
-    from src.evals.harness import run_benchmark_suites
+    from src.operator.retired_benchmark_harness import run_retired_benchmark_suites
 
-    return await run_benchmark_suites([M6_MEMORY_SUPERIORITY_BENCHMARK_SUITE_NAME])
+    return await run_retired_benchmark_suites([M6_MEMORY_SUPERIORITY_BENCHMARK_SUITE_NAME])
 
 
 async def build_m6_memory_superiority_benchmark_report() -> dict[str, Any]:

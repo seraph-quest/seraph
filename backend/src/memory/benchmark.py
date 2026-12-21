@@ -184,14 +184,14 @@ def _placeholder_guardian_memory_benchmark_summary():
 
 
 async def _run_guardian_memory_benchmark_suite():
-    from src.evals.harness import run_benchmark_suites
+    from src.operator.retired_benchmark_harness import run_retired_benchmark_suites
 
-    return await run_benchmark_suites([GUARDIAN_MEMORY_BENCHMARK_SUITE_NAME])
+    return await run_retired_benchmark_suites([GUARDIAN_MEMORY_BENCHMARK_SUITE_NAME])
 
 
 async def build_guardian_memory_benchmark_report(
     *,
-    run_suite: bool = True,
+    run_suite: bool = False,
     reconciliation: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     summary = (

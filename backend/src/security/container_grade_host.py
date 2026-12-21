@@ -404,9 +404,9 @@ def _failure_report(summary: Any, *, suite_name: str) -> list[dict[str, str]]:
 
 
 async def _run_container_grade_secure_host_suites():
-    from src.evals.harness import run_benchmark_suites
+    from src.operator.retired_benchmark_harness import run_retired_benchmark_suites
 
-    return await run_benchmark_suites([
+    return await run_retired_benchmark_suites([
         CONTAINER_GRADE_CAPABILITY_ISOLATION_SUITE_NAME,
         EXTERNAL_SECURITY_VALIDATION_V1_SUITE_NAME,
         SECRET_EGRESS_CERTIFICATION_DRILL_SUITE_NAME,

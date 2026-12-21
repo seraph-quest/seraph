@@ -300,7 +300,7 @@ def bind_final_inference_payload(
         source_id="model_fabric_transport_payload",
         data_digest=transport_digest,
         egress_class=context.egress_class,
-        instruction_authority=True,
+        instruction_authority=False,
     )
     return replace(
         context,

@@ -1162,6 +1162,7 @@ async def reanalyze_screen_artifact(
     """Explicitly re-run Seraph semantic analysis for one local screenshot artifact."""
     from src.observer.screenshot_semantic_analysis import (
         ScreenshotSemanticAnalysisError,
+        ScreenshotSemanticAnalysisPreemptedError,
         analyze_screenshot_image,
         replace_semantic_analysis_details,
         validate_reanalysis_reason,
@@ -1188,6 +1189,17 @@ async def reanalyze_screen_artifact(
         analysis = await analyze_screenshot_image(image_path, artifacts)
         if analysis is None:
             error_reason = "provider not configured"
+    except ScreenshotSemanticAnalysisPreemptedError as exc:
+        # Leave existing observation details untouched so the operator can retry
+        # after interactive chat yields the local GPU lane.
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": exc.reason,
+                "error_reason": exc.reason,
+                "retryable": True,
+            },
+        ) from exc
     except ScreenshotSemanticAnalysisError as exc:
         error_reason = str(exc)
 

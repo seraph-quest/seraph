@@ -265,9 +265,9 @@ def _failure_report(summary: Any, *, suite_name: str) -> list[dict[str, str]]:
 
 
 async def _run_live_external_orchestration_suites():
-    from src.evals.harness import run_benchmark_suites
+    from src.operator.retired_benchmark_harness import run_retired_benchmark_suites
 
-    return await run_benchmark_suites([
+    return await run_retired_benchmark_suites([
         LIVE_EXTERNAL_ORCHESTRATION_SUITE_NAME,
         ORCHESTRATION_CRASH_RECOVERY_STUDY_SUITE_NAME,
     ])

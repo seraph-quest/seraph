@@ -186,7 +186,6 @@
   "tests/test_extensions_api.py": 153.71,
   "tests/test_external_adapters_seam_1331.py": 16.45,
   "tests/test_filesystem_runtime_owned_paths.py": 14.22,
-  "tests/test_final_parity_audit.py": 24.16,
   "tests/test_first_result_setup.py": 24.23,
   "tests/test_focus_queue.py": 21.57,
   "tests/test_forgejo_bootstrap.py": 6.55,

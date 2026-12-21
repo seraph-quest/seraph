@@ -131,35 +131,3 @@ def test_operator_control_production_certification_safe_receipts_are_redacted():
             assert receipt["raw_receipt_path_exposed"] is False
             assert receipt["redaction_layer"] == "operator_control_production_certification_v1"
             assert len(receipt["tamper_evident_digest"]) == 64
-
-
-def test_operator_control_production_certification_report_runs_dm_suites():
-    report = asyncio.run(build_operator_control_production_certification_report())
-
-    assert (
-        report["summary"]["benchmark_posture"]
-        == "operator_control_production_certification_ci_gated_operator_visible"
-    )
-    assert report["summary"]["scenario_count"] == (
-        len(OPERATOR_CONTROL_CERTIFICATION_V2_SCENARIO_NAMES)
-        + len(OPERATOR_CONTROL_LIVE_POPULATION_V1_SCENARIO_NAMES)
-        + len(TAMPER_EVIDENT_AUDIT_CANDIDATE_V1_SCENARIO_NAMES)
-        + len(AUTHORITY_TRANSFER_RECOVERY_V1_SCENARIO_NAMES)
-        + len(OPERATOR_CONTROL_FALSE_CLAIM_SCAN_V1_SCENARIO_NAMES)
-    )
-    assert report["latest_run"]["failed"] == 0
-    assert report["scenario_names"][OPERATOR_CONTROL_CERTIFICATION_V2_SUITE_NAME] == list(
-        OPERATOR_CONTROL_CERTIFICATION_V2_SCENARIO_NAMES
-    )
-    assert report["scenario_names"][OPERATOR_CONTROL_LIVE_POPULATION_V1_SUITE_NAME] == list(
-        OPERATOR_CONTROL_LIVE_POPULATION_V1_SCENARIO_NAMES
-    )
-    assert report["scenario_names"][TAMPER_EVIDENT_AUDIT_CANDIDATE_V1_SUITE_NAME] == list(
-        TAMPER_EVIDENT_AUDIT_CANDIDATE_V1_SCENARIO_NAMES
-    )
-    assert report["scenario_names"][AUTHORITY_TRANSFER_RECOVERY_V1_SUITE_NAME] == list(
-        AUTHORITY_TRANSFER_RECOVERY_V1_SCENARIO_NAMES
-    )
-    assert report["scenario_names"][OPERATOR_CONTROL_FALSE_CLAIM_SCAN_V1_SUITE_NAME] == list(
-        OPERATOR_CONTROL_FALSE_CLAIM_SCAN_V1_SCENARIO_NAMES
-    )

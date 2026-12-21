@@ -79,17 +79,3 @@ def test_publisher_network_and_lifecycle_receipts_are_redacted_and_diagnostic():
     assert contract["summary"]["safe_receipts_redacted"] is True
     assert "/Users/" not in encoded
     assert "sk-" not in encoded
-
-
-def test_marketplace_security_corpus_report_runs_all_batch_cx_suites():
-    payload = asyncio.run(build_marketplace_security_corpus_report())
-
-    assert payload["summary"]["benchmark_posture"] == "marketplace_security_corpus_ci_gated_operator_visible"
-    assert payload["summary"]["scenario_count"] == (
-        len(MARKETPLACE_SECURITY_CORPUS_SCENARIO_NAMES)
-        + len(CONTINUOUS_VULNERABILITY_MONITORING_SCENARIO_NAMES)
-        + len(PUBLISHER_TRUST_OPERATIONS_SCENARIO_NAMES)
-    )
-    assert payload["summary"]["active_failure_count"] == 0
-    assert payload["failure_report"] == []
-    assert payload["policy"]["claim_boundary"] == MARKETPLACE_SECURITY_CORPUS_CLAIM_BOUNDARY

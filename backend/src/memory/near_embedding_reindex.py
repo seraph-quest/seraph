@@ -780,6 +780,11 @@ async def _finish(job_id, owner, fence, status, *, reason=None, summary, result)
 async def _run(job_id, owner, fence, principal, plan, metadata, runner: _Runner) -> None:
     from src.memory import vector_store
     from src.memory.embedder import EmbeddingError, embed_batch_near_tee, embed_batch_own_server
+    from src.model_fabric.gpu_admission import (
+        GPU_PREEMPTED_BY_INTERACTIVE_REASON,
+        GpuPreemptedError,
+        current_preemptible_lease,
+    )
     from src.workflows.job_runtime import durable_job_repository
     # The run's provider is fixed by its plan: a run never switches provider.
     embed_batch = embed_batch_own_server if plan.get("provider") == "own_server" else embed_batch_near_tee
@@ -816,6 +821,14 @@ async def _run(job_id, owner, fence, principal, plan, metadata, runner: _Runner)
                 await _finish(job_id, owner, fence, "cancelled", reason="operator_cancelled",
                     summary="Re-index cancelled by the operator", result={**result, **progress})
                 return
+            lease = current_preemptible_lease()
+            if lease is not None and lease.preemption_requested:
+                progress["reason_code"] = GPU_PREEMPTED_BY_INTERACTIVE_REASON
+                await _finish(job_id, owner, fence, "cancelled",
+                    reason=GPU_PREEMPTED_BY_INTERACTIVE_REASON,
+                    summary="Re-index yielded to interactive chat; start another run to resume",
+                    result={**result, **progress})
+                return
             # Keep the lease live before each (possibly long) broker call and
             # yield so queued chat is admitted first by the broker.
             await durable_job_repository.heartbeat_job(job_id, owner=owner, fencing_token=fence,
@@ -824,6 +837,13 @@ async def _run(job_id, owner, fence, principal, plan, metadata, runner: _Runner)
             try:
                 vectors, cost, used = await asyncio.to_thread(embed_batch, [item[1] for item in batch],
                     principal=principal)
+            except GpuPreemptedError as exc:
+                # Previous batches are already persisted and checkpointed; yield cleanly.
+                progress["reason_code"] = exc.reason
+                await _finish(job_id, owner, fence, "cancelled", reason=exc.reason,
+                    summary="Re-index yielded to interactive chat; start another run to resume",
+                    result={**result, **progress})
+                return
             except EmbeddingError as exc:
                 progress["spent_microusd"] += int(getattr(exc, "cost_microusd", None) or 0)
                 # An uncertain call outcome is never replayed; a request NEAR

@@ -645,9 +645,16 @@ async def dispatch_to_mesh_node(
             reason_code=reason,
         )
 
-    # Targeted MCP tool call: fail closed on every policy/approval/seam/location gate.
+    # Targeted action dispatch: require explicit confirmation before running actions.
     if confirmed is not True:
         raise MeshError("node_dispatch_confirmation_required", status_code=403)
+
+    if action is MeshDispatchAction.DESKTOP_RPC:
+        # All desktop accessibility reads/actions must pass through DesktopControlService
+        # (/api/desktop-control/*) so grants, approval tokens, kill-switch, and ledger apply.
+        raise MeshError("node_desktop_rpc_use_desktop_control_api", status_code=403)
+
+    # Targeted MCP tool call: fail closed on every policy/approval/seam/location gate.
     if not isinstance(tool_name, str) or not _TOOL_NAME_RE.fullmatch(tool_name.strip()):
         raise MeshError("node_dispatch_tool_required", status_code=400)
     clean_tool = tool_name.strip()
@@ -806,11 +813,14 @@ async def dispatch_desktop_rpc_to_node(
         "action_kind": str(params.get("action_kind") or "")[:32],
         "idempotency_key": str(params.get("idempotency_key") or "")[:128],
     }
+    from src.nodes.desktop_rpc_relay import bind_desktop_rpc_owner
+
     try:
-        raw = await asyncio.wait_for(
-            rpc_caller(target, method, params),
-            timeout=DISPATCH_TIMEOUT_SECONDS,
-        )
+        with bind_desktop_rpc_owner(owner.principal.principal_id):
+            raw = await asyncio.wait_for(
+                rpc_caller(target, method, params),
+                timeout=DISPATCH_TIMEOUT_SECONDS,
+            )
     except TimeoutError as exc:
         await log_integration_event(
             integration_type="node_mesh",
@@ -822,7 +832,17 @@ async def dispatch_desktop_rpc_to_node(
             policy_mode=get_current_mcp_policy_mode(),
         )
         raise MeshError("node_dispatch_timeout", status_code=504) from exc
-    except MeshError:
+    except MeshError as exc:
+        if exc.code == "node_dispatch_timeout":
+            await log_integration_event(
+                integration_type="node_mesh",
+                name=f"{target.node_id}/desktop_rpc",
+                outcome=MeshDispatchStatus.UNAVAILABLE.value,
+                details={**audit_details, "status": "timeout"},
+                session_id=owner.session_id,
+                actor=owner.principal.principal_id,
+                policy_mode=get_current_mcp_policy_mode(),
+            )
         raise
     except Exception as exc:
         await log_integration_event(

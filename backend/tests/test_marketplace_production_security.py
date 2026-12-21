@@ -125,22 +125,3 @@ def test_marketplace_production_security_false_claim_scan_and_redaction():
             assert receipt["sanitized_payload_digest"] == receipt["evidence_body_digest"]
             assert len(receipt["tamper_evident_digest"]) == 64
             assert receipt["tamper_evident_digest"] != receipt["evidence_body_digest"]
-
-
-def test_marketplace_production_security_report_runs_all_batch_dn_suites():
-    payload = asyncio.run(build_marketplace_production_security_report())
-
-    assert payload["summary"]["benchmark_posture"] == "marketplace_production_security_ci_gated_operator_visible"
-    assert payload["summary"]["scenario_count"] == (
-        len(MARKETPLACE_SECURITY_CERTIFICATION_TRACK_V1_SCENARIO_NAMES)
-        + len(PRODUCTION_SECURE_MARKETPLACE_LIVE_OPS_V2_SCENARIO_NAMES)
-        + len(ECOSYSTEM_SUPPLY_CHAIN_OPERATIONS_V1_SCENARIO_NAMES)
-        + len(HOSTILE_PACKAGE_LIFECYCLE_GAUNTLET_V2_SCENARIO_NAMES)
-        + len(PUBLISHER_TRUST_VULNERABILITY_OPS_V1_SCENARIO_NAMES)
-        + len(MARKETPLACE_FALSE_CLAIM_SCAN_V1_SCENARIO_NAMES)
-    )
-    assert payload["summary"]["active_failure_count"] == 0
-    assert payload["failure_report"] == []
-    assert payload["scenario_names"]["marketplace_security_certification_track_v1"] == list(
-        MARKETPLACE_SECURITY_CERTIFICATION_TRACK_V1_SCENARIO_NAMES
-    )

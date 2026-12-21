@@ -89,7 +89,7 @@ jobs:
           SHARD: ${{ matrix.shard }}
           RUN_ID: ${{ github.run_id }}
         run: |
-          common=(--shard-count 10 --shard-index "$SHARD" --exclude-cancelled-eval-harness --quarantine exclude --junit-dir test-results/junit)
+          common=(--shard-count 10 --shard-index "$SHARD" --quarantine exclude --junit-dir test-results/junit)
           case "$LANE" in
             random-order)
               # Each file runs in its own process, its tests in a seeded random order.

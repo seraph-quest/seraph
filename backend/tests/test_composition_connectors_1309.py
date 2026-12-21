@@ -209,23 +209,36 @@ def _operator(rows):
 
 
 def test_a_patch_row_naming_a_connector_with_no_reviewed_manifest_is_refused_with_its_row_id():
-    row_id = connector_row_id("slack")
-    assert row_id == "seraph.connectors.v1#provider_slack"
+    row_id = connector_row_id("discord")
+    assert row_id == "seraph.connectors.v1#provider_discord"
     with pytest.raises(CompositionProfileInvalid) as caught:
         _operator([{"id": row_id, "value": True}])
     assert (caught.value.reason, caught.value.row_id) == ("connector_manifest_missing", row_id)
     # The operator's row text is never echoed in the recovery line.
     text = recovery_text(caught.value)
-    assert "connector_manifest_missing" in text and "slack" not in text and "provider_gmail" in text
+    assert "connector_manifest_missing" in text and "discord" not in text and "provider_gmail" in text
 
 
 def test_a_profile_patch_row_is_refused_by_the_same_rule():
     profiles = {"local": Profile("local", PROFILES["local"].bundles, "non_production", ".env.dev",
-                                 patch=({"id": connector_row_id("slack"), "value": False},))}
+                                 patch=({"id": connector_row_id("discord"), "value": False},))}
     with pytest.raises(CompositionProfileInvalid) as caught:
         compose_profile("local", deployment_environment="development", local_no_login=False, operator_patch=None,
                         profiles=profiles)
-    assert (caught.value.reason, caught.value.row_id) == ("connector_manifest_missing", connector_row_id("slack"))
+    assert (caught.value.reason, caught.value.row_id) == ("connector_manifest_missing", connector_row_id("discord"))
+
+
+def test_a_row_for_a_reviewed_native_connector_requires_a_pinned_digest():
+    row_id = connector_row_id("slack")
+    # Reviewed native connector is allowed when pinned in the composed profile.
+    composed = _operator([{"id": row_id, "value": True}])
+    assert "slack" in composed.connectors and "m365" in composed.connectors
+    assert composed.value(row_id) == (True, True)
+    # Without a pin in connector_pins, even a reviewed native connector is refused fail-closed.
+    with pytest.raises(CompositionProfileInvalid) as caught:
+        compose_profile("local", deployment_environment="development", local_no_login=False,
+                        operator_patch=[{"id": row_id, "value": True}], connector_pins={})
+    assert (caught.value.reason, caught.value.row_id) == ("connector_provider_not_composed", row_id)
 
 
 def test_a_row_for_a_reviewed_connector_the_profile_composes_turns_it_on_or_off(package, monkeypatch):
@@ -237,7 +250,8 @@ def test_a_row_for_a_reviewed_connector_the_profile_composes_turns_it_on_or_off(
     assert reviewed_connector_pins() == {"test_connector": _digest(package)}
     row_id = connector_row_id("test_connector")
     composed = _operator([{"id": row_id, "value": True}])
-    assert composed.connectors == {"test_connector": _digest(package)}
+    assert composed.connectors["test_connector"] == _digest(package)
+    assert {"slack", "m365"} <= set(composed.connectors)
     assert composed.value(row_id) == (True, True)
     assert composed.effective_patch == [{"id": row_id, "value": True, "layer": "operator"}]
     with pytest.raises(CompositionProfileInvalid) as caught:
@@ -256,10 +270,10 @@ def test_composed_connectors_reads_the_booted_composition_not_the_file_again(pac
     assert composed_connectors() == frozenset()  # nothing booted yet: none (fail closed)
     composed = _operator([])
     monkeypatch.setattr("src.runtime_plugins.profiles._booted", composed)
-    assert composed_connectors() == frozenset({"test_connector"})
+    assert composed_connectors() == frozenset({"test_connector", "slack", "m365"})
     # Changing or removing the file after boot changes nothing the process booted with.
     (package / "profile.json").unlink()
-    assert composed_connectors() == frozenset({"test_connector"})
+    assert composed_connectors() == frozenset({"test_connector", "slack", "m365"})
     assert reviewed_connector_pins() == {}
 
 

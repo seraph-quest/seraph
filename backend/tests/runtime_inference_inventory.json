@@ -140,18 +140,6 @@
    "category": "agent_turn",
    "count": 1
   },
-  "evals/harness.py::_eval_provider_fallback_chain::completion_with_fallback_sync": {
-   "category": "eval_facade",
-   "count": 1
-  },
-  "evals/harness.py::_eval_provider_health_reroute::completion_with_fallback_sync": {
-   "category": "eval_facade",
-   "count": 1
-  },
-  "evals/harness.py::_run_governed_completion_fixture._run_completion::completion_with_fallback_sync": {
-   "category": "eval_facade",
-   "count": 1
-  },
   "guardian/opportunity_plans.py::_invoke_plan_completion.adapter::_governed_research_chat_completion": {
    "category": "capability_owned",
    "count": 1

@@ -17,7 +17,7 @@ import uuid
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field, StrictInt, model_validator
 from sqlalchemy import or_
 from sqlmodel import col, select
@@ -8485,13 +8485,55 @@ async def _safe_repo_repair_projection(
     }
 
 
+_DELEGATABLE_SOURCE_RECOVERY_CODES = frozenset({
+    "repository_source_recovery_unavailable",
+    "original_producer_registration_missing",
+})
+
+
+def _has_live_repo_producer(source: Any, job_id: str) -> bool:
+    lanes = getattr(source, "_iterative_lanes", None) or {}
+    if lanes.get(job_id) is not None:
+        return True
+    process_jobs = getattr(source, "_iterative_process_jobs", None) or {}
+    matched_iterations = {
+        str(iteration_id)
+        for iteration_id, tracked_job in process_jobs.items()
+        if getattr(tracked_job, "job_id", None) == job_id
+    }
+    for attr in ("_iterative_process_callbacks", "_iterative_model_callbacks"):
+        callbacks = getattr(source, attr, None) or {}
+        for key, callback in callbacks.items():
+            if callback is None:
+                continue
+            done_fn = getattr(callback, "done", None)
+            if callable(done_fn) and done_fn():
+                continue
+            key_str = str(key)
+            raw_key = key_str.removeprefix("quarantine:")
+            if (
+                key_str == job_id
+                or raw_key == job_id
+                or raw_key in matched_iterations
+                or getattr(callback, "job_id", None) == job_id
+            ):
+                return True
+    return False
+
+
 @router.post("/workflows/repo-repair/{job_id}/source-recovery")
-async def recover_repo_repair_source(job_id: str, req: RepoSourceRecoveryRequest, request: Request):
+async def recover_repo_repair_source(
+    job_id: str,
+    req: RepoSourceRecoveryRequest,
+    request: Request,
+    response: Response,
+):
     operator = _require_authenticated_capability_operator(request)
     safe_job_id, _job = await _owned_repo_repair_job(job_id, operator)
     from src.workflows.repo_repair_source_recovery import (
         RepositorySourceRecoveryError, recover_original_repository_cleanup,
     )
+    source: Any = None
     try:
         if not await _repo_repair_source_root(safe_job_id, operator):
             raise RepositorySourceRecoveryError("repository_source_recovery_unavailable")
@@ -8501,6 +8543,52 @@ async def recover_repo_repair_source(job_id: str, req: RepoSourceRecoveryRequest
                 principal_id=str(operator.principal.principal_id), session_id=str(operator.session_id)),
             expected_job_revision=req.expected_job_revision, action=req.action)
     except RepositorySourceRecoveryError as exc:
+        restart_orphans = getattr(source, "_restart_orphans", None) if source is not None else None
+        if (
+            exc.code in _DELEGATABLE_SOURCE_RECOVERY_CODES
+            and restart_orphans is not None
+            and safe_job_id in restart_orphans
+            and not _has_live_repo_producer(source, safe_job_id)
+        ):
+            from sqlalchemy import select as sa_select
+            from sqlmodel import col, desc
+            from src.db.models import WorkBoardAttempt
+            from src.execution import repo_restart_reconciler as reconciler_mod
+
+            async with get_session() as db:
+                open_attempt = (
+                    await db.execute(
+                        sa_select(WorkBoardAttempt)
+                        .where(
+                            col(WorkBoardAttempt.workflow_run_id) == safe_job_id,
+                            col(WorkBoardAttempt.ended_at).is_(None),
+                        )
+                        .order_by(
+                            desc(col(WorkBoardAttempt.created_at)),
+                            desc(col(WorkBoardAttempt.attempt_id)),
+                        )
+                        .limit(1)
+                    )
+                ).scalar_one_or_none()
+            try:
+                receipt = await reconciler_mod.repo_restart_reconciler.reconcile_run(
+                    owner_principal_id=str(operator.principal.principal_id),
+                    job_id=safe_job_id,
+                    expected_job_revision=req.expected_job_revision,
+                    task_id=open_attempt.task_id if open_attempt is not None else None,
+                    attempt_id=open_attempt.attempt_id if open_attempt is not None else None,
+                    action=req.action,
+                )
+                response.headers["Cache-Control"] = "no-store"
+                return receipt.model_dump(mode="json")
+            except reconciler_mod.RepoRestartRecoveryError as rec_exc:
+                raise HTTPException(status_code=rec_exc.status_code, detail={
+                    "code": rec_exc.code.value,
+                    "message": rec_exc.message,
+                    "details": rec_exc.details,
+                    "operator_visible": True,
+                    "no_learning": True,
+                }) from rec_exc
         raise HTTPException(status_code=exc.status_code, detail={
             "code": exc.code, "operator_visible": True, "no_learning": True,
         }) from exc

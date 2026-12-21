@@ -76,7 +76,7 @@ def test_the_strategist_facade_is_referenced_only_by_evals():
     users = []
     for path in SRC.rglob("*.py"):
         relative = path.relative_to(SRC).as_posix()
-        if relative in {"agent/strategist.py"} or relative.startswith("evals/"):
+        if relative == "agent/strategist.py":
             continue
         if "create_strategist_agent" in path.read_text(encoding="utf-8"):
             users.append(relative)

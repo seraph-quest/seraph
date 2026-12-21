@@ -2111,9 +2111,9 @@ def _durable_workflow_engine_failure_report(summary: Any) -> list[dict[str, str]
 
 
 async def _run_durable_workflow_engine_suite():
-    from src.evals.harness import run_benchmark_suites
+    from src.operator.retired_benchmark_harness import run_retired_benchmark_suites
 
-    return await run_benchmark_suites([DURABLE_WORKFLOW_ENGINE_SUITE_NAME])
+    return await run_retired_benchmark_suites([DURABLE_WORKFLOW_ENGINE_SUITE_NAME])
 
 
 async def build_durable_workflow_state_report() -> dict[str, Any]:
@@ -2457,9 +2457,9 @@ def _durable_workflow_engine_v2_failure_report(summary: Any) -> list[dict[str, s
 
 
 async def _run_durable_workflow_engine_v2_suites():
-    from src.evals.harness import run_benchmark_suites
+    from src.operator.retired_benchmark_harness import run_retired_benchmark_suites
 
-    return await run_benchmark_suites([
+    return await run_retired_benchmark_suites([
         PRODUCTION_DURABLE_ORCHESTRATION_SUITE_NAME,
         DURABLE_WORKFLOW_ENGINE_V2_SUITE_NAME,
     ])

@@ -513,9 +513,9 @@ def _failure_report(summary: Any, *, suite_name: str) -> list[dict[str, str]]:
 
 
 async def _run_longitudinal_guardian_outcomes_suites():
-    from src.evals.harness import run_benchmark_suites
+    from src.operator.retired_benchmark_harness import run_retired_benchmark_suites
 
-    return await run_benchmark_suites([
+    return await run_retired_benchmark_suites([
         LONGITUDINAL_GUARDIAN_OUTCOME_STUDY_SUITE_NAME,
         NAMED_BASELINE_MEMORY_COMPARISON_SUITE_NAME,
         LEARNING_SAFETY_MONITOR_V2_SUITE_NAME,

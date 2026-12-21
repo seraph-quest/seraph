@@ -105,8 +105,28 @@ def _assert_skill_path_within_roots(
     allowed_roots: tuple[str | os.PathLike[str], ...],
 ) -> None:
     candidate = Path(path)
+    if ".." in candidate.parts:
+        raise PermissionError("skill_path_outside_root")
     if candidate.is_symlink():
         raise OSError(errno.ELOOP, "skill_symlink_forbidden", path)
+
+    # Check lexical relative path before resolve() so symlinked subdirs cannot hide behind '..'.
+    lexical_match_root: Path | None = None
+    for raw_root in allowed_roots:
+        if not raw_root:
+            continue
+        root_path = Path(raw_root)
+        try:
+            lexical_rel = candidate.relative_to(root_path)
+            lexical_match_root = root_path
+            current = root_path
+            for part in lexical_rel.parts:
+                current = current / part
+                if current.is_symlink():
+                    raise OSError(errno.ELOOP, "skill_symlink_forbidden", str(current))
+            break
+        except ValueError:
+            continue
 
     resolved_candidate = candidate.resolve()
     matched_root: Path | None = None
@@ -124,24 +144,8 @@ def _assert_skill_path_within_roots(
     if matched_root is None:
         raise PermissionError("skill_path_outside_root")
 
-    # Reject any symlink component strictly beneath the allowed root.
-    rel_parts = resolved_candidate.relative_to(matched_root).parts
-    # Also check lexical relative path if caller supplied a path under raw root.
-    for raw_root in allowed_roots:
-        if not raw_root:
-            continue
-        root_path = Path(raw_root)
-        try:
-            lexical_rel = candidate.relative_to(root_path)
-        except ValueError:
-            continue
-        current = root_path
-        for part in lexical_rel.parts:
-            current = current / part
-            if current.is_symlink():
-                raise OSError(errno.ELOOP, "skill_symlink_forbidden", str(current))
-        break
-    else:
+    if lexical_match_root is None:
+        rel_parts = resolved_candidate.relative_to(matched_root).parts
         current = matched_root
         for part in rel_parts:
             current = current / part
@@ -206,7 +210,11 @@ def _parse_skill_file(path: str) -> Skill | None:
 _loaded_skills: list[Skill] = []
 
 
-def scan_skill_paths(skill_paths: list[str]) -> tuple[list[Skill], list[dict[str, str]]]:
+def scan_skill_paths(
+    skill_paths: list[str],
+    *,
+    allowed_roots: tuple[str | os.PathLike[str], ...] | None = None,
+) -> tuple[list[Skill], list[dict[str, str]]]:
     """Parse an explicit set of skill file paths with structured errors."""
     global _loaded_skills
     skills: list[Skill] = []
@@ -214,7 +222,7 @@ def scan_skill_paths(skill_paths: list[str]) -> tuple[list[Skill], list[dict[str
 
     for path in sorted(skill_paths):
         try:
-            content, digest = read_skill_file_safely(path)
+            content, digest = read_skill_file_safely(path, allowed_roots=allowed_roots)
         except (OSError, ValueError, UnicodeDecodeError) as exc:
             _record_skill_error(errors, path=path, message=f"Failed to read skill file {path}: {exc}")
             continue

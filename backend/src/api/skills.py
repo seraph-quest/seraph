@@ -16,7 +16,7 @@ from src.agent.factory import get_base_tools_and_active_skills
 from src.auth.cancellation import RuntimeRevokedError, assert_runtime_not_revoked
 from src.auth.service import bind_operator_principal
 from src.evolution.engine import (
-    _SKILL_MAX_IMPORT_BYTES,
+    SKILL_MAX_IMPORT_BYTES,
     SkillDraftError,
     SkillDraftSourceKind,
     SkillDraftStatus,
@@ -87,7 +87,7 @@ class SkillDraftActivateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     expected_revision: int | None = Field(default=None, ge=1)
-    expected_digest: str | None = Field(default=None, max_length=128)
+    expected_digest: str = Field(min_length=1, max_length=128)
     edited_content: str | None = Field(default=None, max_length=16_384)
 
 
@@ -259,7 +259,7 @@ async def import_skill_draft_route(
     )
     try:
         assert_runtime_not_revoked()
-        if len(req.content.encode("utf-8")) > _SKILL_MAX_IMPORT_BYTES:
+        if len(req.content.encode("utf-8")) > SKILL_MAX_IMPORT_BYTES:
             raise HTTPException(
                 status_code=422,
                 detail={
@@ -474,16 +474,15 @@ async def activate_skill_draft_route(
                 409,
                 "Stored draft content does not match its recorded SHA-256 digest",
             )
-        if req.expected_digest is not None:
-            clean_expected = req.expected_digest.strip().lower()
-            if not re.fullmatch(r"[0-9a-f]{64}", clean_expected) or not hmac.compare_digest(
-                base_digest, clean_expected
-            ):
-                raise SkillDraftError(
-                    "skill_draft_digest_mismatch",
-                    409,
-                    "Draft digest does not match expected_digest",
-                )
+        clean_expected = req.expected_digest.strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", clean_expected) or not hmac.compare_digest(
+            base_digest, clean_expected
+        ):
+            raise SkillDraftError(
+                "skill_draft_digest_mismatch",
+                409,
+                "Draft digest does not match expected_digest",
+            )
 
         final_content = base_content if req.edited_content is None else req.edited_content
         source_kind = SkillDraftSourceKind(
@@ -519,8 +518,8 @@ async def activate_skill_draft_route(
             draft_id,
             owner_principal_id=owner_principal_id,
             owner_session_id=active_session_id,
-            expected_revision=req.expected_revision,
-            expected_digest=req.expected_digest,
+            expected_revision=int(draft["revision"]),
+            expected_digest=base_digest,
             edited_content=req.edited_content,
             authority_check=assert_runtime_not_revoked,
         )
@@ -563,6 +562,7 @@ async def reject_skill_draft_route(
     draft_id: str,
     req: SkillDraftRejectRequest,
     request: Request,
+    response: Response,
 ):
     """Reject a pending SKILL.md draft without mutating active skills."""
     operator = _require_authenticated_capability_operator(request)
@@ -582,6 +582,7 @@ async def reject_skill_draft_route(
             reason=req.reason,
             authority_check=assert_runtime_not_revoked,
         )
+        response.headers["Cache-Control"] = "no-store"
         await log_integration_event(
             integration_type="skill_draft",
             name=str(result["draft"]["skill_name"]),
@@ -672,7 +673,7 @@ async def validate_skill_draft(req: SkillDraftRequest):
 
 
 @router.post("/skills/save")
-async def save_skill_draft(req: SkillDraftRequest, request: Request):
+async def save_skill_draft(req: SkillDraftRequest, request: Request, response: Response):
     operator = _require_authenticated_capability_operator(request)
     active_session_id = operator.session_id
     tokens = set_runtime_context(
@@ -682,6 +683,14 @@ async def save_skill_draft(req: SkillDraftRequest, request: Request):
     )
     try:
         assert_runtime_not_revoked()
+        if len(req.content.encode("utf-8")) > SKILL_MAX_IMPORT_BYTES:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "code": "skill_content_too_large",
+                    "message": "Skill content exceeds maximum byte size.",
+                },
+            )
         validation = _validate_skill_content(req.content, path=req.file_name or "<draft>")
         if not bool(validation["valid"]) or not isinstance(validation["skill"], dict):
             raise HTTPException(status_code=400, detail={"message": "Skill draft is invalid", **validation})
@@ -706,26 +715,66 @@ async def save_skill_draft(req: SkillDraftRequest, request: Request):
             req.file_name,
             default_name=_safe_markdown_filename(str(validation["skill"]["name"])),
         )
+        validated = validate_skill_draft_for_activation(
+            req.content,
+            file_name=file_name,
+            required_provenance_trace_id=None,
+        )
+        skill_name = str(validated["skill_name"])
+        content_digest = hashlib.sha256(req.content.encode("utf-8")).hexdigest()
         _ensure_skill_manager_workspace_extensions_loaded()
+        if skill_name in skill_manager._quarantined_skills:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "skill_name_collision",
+                    "message": f"Skill '{skill_name}' is currently quarantined and cannot be overwritten.",
+                },
+            )
+        if skill_manager.get_pinned_digest(skill_name) is not None:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "skill_pinned_read_only",
+                    "message": f"Skill '{skill_name}' is digest-pinned; update it via the draft import and review flow.",
+                },
+            )
+        await _require_skill_activation_lifecycle_approval(
+            draft_id=f"save:{file_name}",
+            draft_digest=content_digest,
+            effective_digest=content_digest,
+            revision=1,
+            skill_name=skill_name,
+            file_name=file_name,
+            requires_tools=list(validated["requires_tools"]),
+            declared_permissions=list(validated["declared_permissions"]),
+            elevated_permissions=list(validated["elevated_permissions"]),
+            session_id=active_session_id,
+        )
+        assert_runtime_not_revoked()
         try:
             target_path = str(save_workspace_contribution("skills", file_name=file_name, content=req.content))
         except ValueError as exc:
             if str(exc) == EVOLUTION_CANDIDATE_FILE_NAME_ERROR:
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
             raise
+        skill_manager.pin_skill_digest(skill_name, content_digest)
         skills = skill_manager.reload()
+        response.headers["Cache-Control"] = "no-store"
         await log_integration_event(
             integration_type="skill",
-            name=str(validation["skill"]["name"]),
+            name=skill_name,
             outcome="succeeded",
             details={
                 "saved_path": target_path,
+                "draft_digest": content_digest,
                 "validation": validation,
             },
         )
         return {
             "status": "saved",
             "file_path": target_path,
+            "draft_digest": content_digest,
             "skills": skills,
             **_validate_skill_content(req.content, path=target_path),
         }
@@ -734,6 +783,8 @@ async def save_skill_draft(req: SkillDraftRequest, request: Request):
             status_code=401,
             detail={"code": "session_revoked", "message": "Operator session was revoked."},
         ) from exc
+    except SkillDraftError as exc:
+        raise HTTPException(status_code=exc.status_code, detail={"code": exc.code, "message": exc.detail}) from exc
     finally:
         reset_runtime_context(tokens)
 

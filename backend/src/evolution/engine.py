@@ -12,6 +12,7 @@ import fcntl
 import hashlib
 import hmac
 import json
+import logging
 import os
 from pathlib import Path, PureWindowsPath
 import re
@@ -40,13 +41,15 @@ from src.extensions.workspace_package import (
 from src.native_tools.registry import TOOL_METADATA
 from src.runbooks.loader import Runbook, parse_runbook_content
 from src.runbooks.manager import runbook_manager
-from src.skills.loader import Skill, parse_skill_content
+from src.skills.loader import Skill, parse_skill_content, read_skill_file_safely
 from src.skills.manager import skill_manager
 from src.starter_packs.loader import StarterPack, parse_starter_pack_payload
 from src.starter_packs.manager import starter_pack_manager
 from src.security.context_scan import ContextScanFinding, scan_text_for_suspicious_context
 from src.security.trust_contract import AuthorityGrant, PrincipalType, TrustPrincipal
 from src.utils.clock import get_clock
+
+logger = logging.getLogger(__name__)
 
 EvolutionTargetType = Literal["skill", "runbook", "starter_pack", "prompt_pack"]
 EvolutionAuthorityCheck = Callable[[], None]
@@ -1836,7 +1839,8 @@ _SKILL_DRAFT_DIR_NAME = "skill_drafts"
 _SKILL_DRAFT_SCHEMA_VERSION = "skill_trace_draft.v1"
 _SKILL_DRAFT_MAX_BYTES = 128 * 1024
 _SKILL_MAX_CONTENT_CHARS = 16_384
-_SKILL_MAX_IMPORT_BYTES = 64 * 1024
+SKILL_MAX_IMPORT_BYTES = 64 * 1024
+_SKILL_MAX_IMPORT_BYTES = SKILL_MAX_IMPORT_BYTES
 _SKILL_MAX_BODY_CHARS = 8_000
 _SKILL_MAX_TRACE_STEPS = 32
 _SKILL_CONTROL_CHAR_RE = re.compile(
@@ -2254,15 +2258,38 @@ def _assert_skill_not_manifest_shadowed(skill_name: str, target_file_name: str) 
 def _read_existing_skill_content(skill_name: str, file_name: str) -> tuple[str, str]:
     """Return (resolved_file_name, existing_content) if an active writable skill already exists."""
     _assert_skill_not_manifest_shadowed(skill_name, file_name)
+    allowed_roots = tuple(
+        root
+        for root in (skill_manager._skills_dir, *skill_manager._manifest_roots)
+        if root
+    )
     existing = skill_manager.get_skill(skill_name)
     if existing is not None and existing.file_path:
         path = Path(existing.file_path)
-        if path.is_file() and not path.is_symlink():
-            return path.name, path.read_text(encoding="utf-8")
+        if path.is_symlink():
+            raise SkillDraftError("skill_symlink_forbidden", 422)
+        if path.is_file():
+            try:
+                content, _digest = read_skill_file_safely(
+                    str(path),
+                    allowed_roots=allowed_roots or None,
+                )
+            except (OSError, ValueError, UnicodeDecodeError) as exc:
+                raise SkillDraftError("skill_existing_unreadable", 422, str(exc)) from exc
+            return path.name, content
     if skill_manager._skills_dir:
         direct = Path(skill_manager._skills_dir) / file_name
-        if direct.is_file() and not direct.is_symlink():
-            return direct.name, direct.read_text(encoding="utf-8")
+        if direct.is_symlink():
+            raise SkillDraftError("skill_symlink_forbidden", 422)
+        if direct.is_file():
+            try:
+                content, _digest = read_skill_file_safely(
+                    str(direct),
+                    allowed_roots=allowed_roots or None,
+                )
+            except (OSError, ValueError, UnicodeDecodeError) as exc:
+                raise SkillDraftError("skill_existing_unreadable", 422, str(exc)) from exc
+            return direct.name, content
     return file_name, ""
 
 
@@ -2396,7 +2423,7 @@ def import_skill_draft(
 
     if not isinstance(content, str) or not content.strip():
         raise SkillDraftError("skill_schema_invalid", 422, "Skill content must not be empty")
-    if len(content.encode("utf-8")) > _SKILL_MAX_IMPORT_BYTES:
+    if len(content.encode("utf-8")) > SKILL_MAX_IMPORT_BYTES:
         raise SkillDraftError("skill_content_too_large", 422, "Skill content exceeds maximum byte size")
 
     if file_name is not None and str(file_name).strip():
@@ -2789,6 +2816,12 @@ def activate_skill_draft(
             if skill_manager._skills_dir
             else None
         )
+        if new_skill_name in skill_manager._quarantined_skills:
+            raise SkillDraftError(
+                "skill_name_collision",
+                409,
+                f"Skill name '{new_skill_name}' is currently quarantined and cannot be overwritten by a draft",
+            )
         existing_named = skill_manager.get_skill(new_skill_name)
         if existing_named is not None and existing_named.file_path and expected_target is not None:
             if Path(existing_named.file_path).resolve() != expected_target:
@@ -2842,14 +2875,19 @@ def activate_skill_draft(
                 activated_path=str(installed_path),
             )
             _write_skill_draft_record(updated)
-        except Exception:
+        except Exception as exc:
             try:
                 if prior_pin is not None:
                     skill_manager.pin_skill_digest(new_skill_name, prior_pin)
                 else:
                     skill_manager.unpin_skill_digest(new_skill_name)
-            except (OSError, ValueError):
-                pass
+            except (OSError, ValueError) as rollback_exc:
+                logger.error(
+                    "Failed to roll back pinned digest for skill %s after activation failure: %s",
+                    new_skill_name,
+                    rollback_exc,
+                )
+                exc.add_note(f"pin_rollback_failed:{new_skill_name}:{rollback_exc}")
             _restore_skill_file_after_failed_activation(
                 installed_path,
                 prior_bytes=prior_bytes,

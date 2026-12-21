@@ -232,10 +232,16 @@ function useListRead<T>(path: string, key: "skills" | "drafts" | "items" | "serv
 
 const refreshToolRegistry = () => { void useChatStore.getState().fetchToolRegistry(); };
 
-/** A message the backend sent, when it is plain text or structured detail. */
+/** A message the backend sent, when it is plain text, structured detail, or FastAPI validation array. */
 const detailText = (payload: unknown): string | null => {
   const detail = (payload as { detail?: unknown } | null)?.detail;
   if (typeof detail === "string" && detail.trim()) return detail.trim();
+  if (Array.isArray(detail)) {
+    const messages = detail
+      .map((item) => (item && typeof item === "object" ? (item as { msg?: unknown }).msg : null))
+      .filter((msg): msg is string => typeof msg === "string" && Boolean(msg.trim()));
+    if (messages.length > 0) return messages.join("; ");
+  }
   if (detail && typeof detail === "object") {
     const record = detail as { message?: unknown; code?: unknown; type?: unknown };
     if (typeof record.message === "string" && record.message.trim()) return record.message.trim();
@@ -350,6 +356,9 @@ function SkillsCardView({
     const file = event.target.files?.[0];
     if (!file) return;
     if (file.size > MAX_SKILL_IMPORT_BYTES) {
+      setImportContent("");
+      setImportFileName("");
+      event.target.value = "";
       setImportStatus({ text: "Skill file exceeds 64 KiB limit.", isError: true });
       return;
     }
@@ -359,6 +368,8 @@ function SkillsCardView({
       setImportFileName(file.name);
       setImportStatus(null);
     } catch {
+      setImportContent("");
+      setImportFileName("");
       setImportStatus({ text: "Couldn't read the selected file.", isError: true });
     }
   };
@@ -419,6 +430,9 @@ function SkillsCardView({
           ? `Approval or conflict prevented activating ${draft.skill_name} (409).`
           : `Couldn't activate ${draft.skill_name}.`;
         setDraftStatus({ text: detailText(data) ?? fallback, isError: true });
+        if (response.status === 409) {
+          void refreshDrafts();
+        }
       } else {
         setDraftStatus({ text: `Activated ${draft.skill_name}.`, isError: false });
         void refresh();
@@ -446,6 +460,9 @@ function SkillsCardView({
           ? `Draft conflict while rejecting ${draft.skill_name} (409).`
           : `Couldn't reject ${draft.skill_name}.`;
         setDraftStatus({ text: detailText(data) ?? fallback, isError: true });
+        if (response.status === 409) {
+          void refreshDrafts();
+        }
       } else {
         setDraftStatus({ text: `Rejected ${draft.skill_name}.`, isError: false });
         void refreshDrafts();
@@ -548,11 +565,16 @@ function SkillsCardView({
           </div>
         </form>
 
-        {(pendingDrafts.length > 0 || draftStatus) && (
+        {(pendingDrafts.length > 0 || draftStatus || drafts.failed) && (
           <div className="border border-retro-text/15 rounded p-1.5 flex flex-col gap-1.5">
             <div className="text-[9px] font-bold uppercase tracking-wider text-retro-text/70">
               Pending review drafts ({pendingDrafts.length})
             </div>
+            {drafts.failed && (
+              <div role="alert" className="text-[9px] text-amber-300">
+                Couldn't load pending review drafts.
+              </div>
+            )}
             {draftStatus && (
               <div role={draftStatus.isError ? "alert" : "status"} className={`text-[9px] ${draftStatus.isError ? "text-red-300" : "text-green-400"}`}>
                 {draftStatus.text}

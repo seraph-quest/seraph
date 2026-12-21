@@ -104,7 +104,14 @@ def _worker_reported_domains() -> frozenset[str]:
 
 def _failure_reason_for(exc: BaseException, default: str = "native_provider_reports_failed") -> str:
     """Extract a typed reason from ``NativeCompositionError``, ``HostBlocked``, or ``ProviderHandshakeDeferred``."""
-    return str(getattr(exc, "reason_code", None) or getattr(exc, "reason", None) or default)
+    from .bridge import HostBlocked
+
+    explicit = getattr(exc, "reason_code", None) or getattr(exc, "reason", None)
+    if explicit:
+        return str(explicit)
+    if isinstance(exc, HostBlocked) and exc.args and isinstance(exc.args[0], str) and exc.args[0].strip():
+        return exc.args[0].strip()
+    return default
 
 
 def _evaluate_provider_report(

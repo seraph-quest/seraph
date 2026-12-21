@@ -761,7 +761,7 @@ class PolicyGatedSubprocessRunner:
             if minimal_env["PATH"] != initial_path:
                 re_resolved, re_err = _resolve_allowlisted_executable(
                     validated_argv[0],
-                    sanitized_path=sandbox_path,
+                    sanitized_path=minimal_env["PATH"],
                     workspace_root=resolved_root,
                 )
                 if re_err is not None or re_resolved is None:

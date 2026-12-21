@@ -1349,8 +1349,13 @@ async def test_goal_tools_run_coro_preserves_context_and_cancels_on_timeout_with
     orig_thread = threading.Thread
 
     class _ShortJoinThread(orig_thread):
+        _shrank_first = False
+
         def join(self, timeout=None):
-            return super().join(timeout=0.05 if timeout is not None and timeout > 1.0 else timeout)
+            if not self._shrank_first and timeout is not None and timeout > 1.0:
+                self._shrank_first = True
+                return super().join(timeout=0.05)
+            return super().join(timeout=timeout)
 
     cancelled_outer = threading.Event()
     started_outer = threading.Event()

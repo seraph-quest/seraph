@@ -191,6 +191,11 @@ def init_scheduler(*, retention_only: bool = False) -> AsyncIOScheduler | None:
     from src.scheduler.jobs.screen_cleanup import run_screen_cleanup
     from src.runtime_plugins.bound_adapters import run_cordis_mail_retention
     from src.scheduler.jobs.inference_ledger_verification import run_inference_ledger_verification
+    from src.scheduler.jobs.nightly_judgment_rules import run_nightly_judgment_rules
+    from src.scheduler.jobs.connector_triage import (
+        CONNECTOR_TRIAGE_INTERVAL_MINUTES,
+        run_connector_triage,
+    )
 
     jobs = [
         {
@@ -350,6 +355,31 @@ def init_scheduler(*, retention_only: bool = False) -> AsyncIOScheduler | None:
             "name": "Inference cost ledger full verification",
             "next_run_time": _startup_next_run(True, delay_seconds=120),
             "misfire_grace_time": 300,
+        },
+        {
+            # #1314: deterministic nightly clue sweep; creates PENDING_REVIEW drafts only.
+            "func": _async_job_wrapper(
+                run_nightly_judgment_rules,
+                loop,
+                job_id="nightly_judgment_rule_drafting",
+                allow_model_inference=False,
+            ),
+            "trigger": CronTrigger(hour=2, minute=30, timezone=validated_tz),
+            "id": "nightly_judgment_rule_drafting",
+            "name": "Nightly judgment-rule drafting",
+        },
+        {
+            # #1683: quiet-hours triage ingest over Slack/M365/Gmail evidence (no outbound writes).
+            "func": _async_job_wrapper(
+                run_connector_triage,
+                loop,
+                job_id="connector_triage_ingest",
+                allow_model_inference=False,
+            ),
+            "trigger": IntervalTrigger(minutes=CONNECTOR_TRIAGE_INTERVAL_MINUTES),
+            "id": "connector_triage_ingest",
+            "name": "Quiet-hours connector triage ingest",
+            "misfire_grace_time": 120,
         },
     ]
 

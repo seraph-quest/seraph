@@ -85,6 +85,12 @@ async def test_every_system_job_is_classified_and_deletion_jobs_are_exempt(servi
         if any(word in job_id for word in ("cleanup", "retention", "purge", "delete", "prune")):
             assert job_id in RETENTION_JOBS and job_domain(job_id) is None
     assert job_domain("work_board_dispatch") == DISPATCH_DOMAIN
+    assert job_domain("nightly_judgment_rule_drafting") == SCHEDULER_DOMAIN
+    assert job_domain("connector_triage_ingest") == SCHEDULER_DOMAIN
+    assert "nightly_judgment_rule_drafting" in SCHEDULER_GATED_JOBS
+    assert "connector_triage_ingest" in SCHEDULER_GATED_JOBS
+    assert "nightly_judgment_rule_drafting" not in RETENTION_JOBS
+    assert "connector_triage_ingest" not in RETENTION_JOBS
     assert job_domain("user_cron:any") == SCHEDULER_DOMAIN
     with pytest.raises(LifecycleBlocked) as unknown:
         job_domain("new_unclassified_job")

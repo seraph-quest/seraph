@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/seraph-quest/seraph/actions/workflows/test.yml?query=branch%3Adevelop"><img src="https://github.com/seraph-quest/seraph/actions/workflows/test.yml/badge.svg?branch=develop" alt="Tests on develop" /></a>
+  <a href="https://github.com/seraph-quest/seraph/actions/workflows/test.yml?query=branch%3Amain"><img src="https://github.com/seraph-quest/seraph/actions/workflows/test.yml/badge.svg?branch=main" alt="Tests on main" /></a>
   <a href="backend/pyproject.toml"><img src="https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white" alt="Python 3.12" /></a>
   <a href="frontend/package.json"><img src="https://img.shields.io/badge/React-19-149ECA?logo=react&logoColor=white" alt="React 19" /></a>
   <a href="https://github.com/seraph-quest/seraph/releases/latest"><img src="https://img.shields.io/github/v/release/seraph-quest/seraph?color=8B5CF6" alt="Latest release" /></a>

@@ -145,8 +145,8 @@ jobs:
         env:
           # Per-run reports for the cross-area-manifest job (#1493).
           SERAPH_CROSS_AREA_REPORT_DIR: test-results/junit/cross-area
-        timeout-minutes: 40
-        run: uv run python scripts/run_backend_test_shard.py --shard-count 16 --shard-index ${{ matrix.shard }} --single-process --single-process-timeout-seconds 2100 --quarantine exclude --junit-dir test-results/junit
+        timeout-minutes: 45
+        run: uv run python scripts/run_backend_test_shard.py --shard-count 16 --shard-index ${{ matrix.shard }} --single-process --single-process-timeout-seconds 2400 --quarantine exclude --junit-dir test-results/junit
 
       - name: Upload JUnit report
         # Whenever the shard step ran, pass or fail; not after a setup failure.

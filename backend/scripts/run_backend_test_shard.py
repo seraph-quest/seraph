@@ -1,4 +1,4 @@
-"""Run one backend test shard as isolated per-file pytest subprocesses."""
+"""Run one backend test shard as isolated per-file or single-process pytest invocations."""
 
 from __future__ import annotations
 
@@ -586,8 +586,9 @@ def run_shard_single_process(
 ) -> int:
     """Run every assigned file in one pytest process (#1220).
 
-    CI normally gives each file its own process, which hides state one file
-    leaks into the next. This lane exposes it. The specialized ``-k`` splits
+    ``backend-tests`` shards in ``test.yml`` use this mode to avoid per-file
+    cold-start import overhead, while ``backend-cross-read`` and
+    ``quarantine-lane`` run per-file. The specialized ``-k`` splits
     are not applied: each file runs whole.
     ``timeout_seconds`` kills the process in time to leave a synthetic JUnit
     error (as does a crash without a report), so the job still uploads one.

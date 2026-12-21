@@ -83,19 +83,3 @@ def test_publisher_vulnerability_and_rollback_diagnostics_keep_denials_visible()
     assert diagnostics["quarantine"]["quarantine_state"] == "quarantined"
     assert diagnostics["reentry_review"]["reentry_decision"] == "denied"
     assert diagnostics["rollback"]["state"] == "durable_restore_point_verified"
-
-
-def test_production_marketplace_security_report_runs_all_batch_co_suites():
-    payload = asyncio.run(build_production_marketplace_security_report())
-
-    assert payload["summary"]["benchmark_posture"] == "production_marketplace_security_ci_gated_operator_visible"
-    assert payload["summary"]["scenario_count"] == (
-        len(INDEPENDENT_PACKAGE_SECURITY_REVIEW_SCENARIO_NAMES)
-        + len(HOSTILE_ECOSYSTEM_PACKAGE_DRILLS_SCENARIO_NAMES)
-        + len(PACKAGE_NETWORK_INCIDENT_OPERATIONS_SCENARIO_NAMES)
-        + len(PUBLISHER_TRUST_VULNERABILITY_HANDLING_SCENARIO_NAMES)
-        + len(MARKETPLACE_ROLLBACK_QUARANTINE_DIAGNOSTICS_SCENARIO_NAMES)
-    )
-    assert payload["summary"]["active_failure_count"] == 0
-    assert payload["failure_report"] == []
-    assert payload["policy"]["claim_boundary"] == PRODUCTION_MARKETPLACE_SECURITY_CLAIM_BOUNDARY

@@ -493,7 +493,7 @@ async def _run_m6_memory_superiority_benchmark_suite():
     return await run_retired_benchmark_suites([M6_MEMORY_SUPERIORITY_BENCHMARK_SUITE_NAME])
 
 
-async def build_m6_memory_superiority_benchmark_report(*, run_suite: bool = True) -> dict[str, Any]:
+async def build_m6_memory_superiority_benchmark_report(*, run_suite: bool = False) -> dict[str, Any]:
     summary = await _run_m6_memory_superiority_benchmark_suite() if run_suite else _placeholder_summary()
     failures = _suite_failure_report(summary) if run_suite else []
     return {

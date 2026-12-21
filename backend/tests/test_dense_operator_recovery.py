@@ -131,13 +131,3 @@ def test_dense_operator_recovery_contract_preserves_claim_boundaries():
     assert "production_ready_product" in policy["not_claimed"]
     assert "/api/operator/dense-operator-recovery-control" in policy["receipt_surfaces"]
     assert "/api/operator/benchmark-proof" in policy["receipt_surfaces"]
-
-
-def test_dense_operator_recovery_report_exposes_ci_gated_posture():
-    report = asyncio.run(build_dense_operator_recovery_report())
-
-    assert report["summary"]["benchmark_posture"] == "dense_operator_recovery_control_ci_gated_operator_visible"
-    assert report["summary"]["scenario_count"] == 15
-    assert report["summary"]["active_failure_count"] == 0
-    assert report["latest_run"]["failed"] == 0
-    assert report["policy"]["claim_boundary"] == DENSE_OPERATOR_RECOVERY_CLAIM_BOUNDARY

@@ -92,7 +92,7 @@ from src.extensions.reach_voice_production_ops import build_reach_voice_producti
 from src.extensions.post_dp_reach_channel_gap_closure import build_post_dp_reach_channel_report
 from src.extensions.post_dx_reach_voice_media_parity import build_post_dx_reach_voice_media_report
 from src.extensions.reach_channel_canary import build_one_reach_channel_canary_report
-from src.guardian.benchmark import build_guardian_user_model_benchmark_report, build_m8_guardian_brain_benchmark_report
+from src.guardian.benchmark import build_m8_guardian_brain_benchmark_report
 from src.guardian.brain import (
     GuardianBrainContext,
     build_guardian_brain_decision,
@@ -3362,7 +3362,6 @@ def _operator_m8_guardian_brain_payload(state: Any | None, *, session_id: str | 
         "proof_receipts": [
             "/api/operator/m8-guardian-brain",
             "/api/operator/m8-guardian-intervention-benchmark",
-            "/api/operator/benchmark-proof",
             "/api/operator/guardian-state",
         ],
         "claim_boundaries": {

@@ -191,7 +191,7 @@ async def _run_guardian_memory_benchmark_suite():
 
 async def build_guardian_memory_benchmark_report(
     *,
-    run_suite: bool = True,
+    run_suite: bool = False,
     reconciliation: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     summary = (

@@ -131,21 +131,3 @@ def test_browser_computer_use_production_safe_receipts_are_redacted_and_false_cl
     assert all(len(receipt["evidence_body_digest"]) == 64 for receipt in receipts)
     assert all(len(receipt["sanitized_payload_digest"]) == 64 for receipt in receipts)
     assert all(receipt["tamper_evident_digest"] != receipt["evidence_body_digest"] for receipt in receipts)
-
-
-def test_browser_computer_use_production_report_runs_all_gates():
-    report = asyncio.run(build_browser_computer_use_production_report())
-    summary = report["summary"]
-
-    assert summary["benchmark_posture"] == "browser_computer_use_production_safety_ci_gated_operator_visible"
-    assert summary["active_failure_count"] == 0
-    assert summary["scenario_count"] == (
-        len(BROWSER_COMPUTER_USE_PRODUCTION_SAFETY_V1_SCENARIO_NAMES)
-        + len(SAFE_BROWSER_AUTOMATION_LIVE_OPS_V1_SCENARIO_NAMES)
-        + len(CREDENTIALED_SITE_RECOVERY_V1_SCENARIO_NAMES)
-        + len(BROWSER_PROVIDER_PARITY_CANDIDATE_V1_SCENARIO_NAMES)
-        + len(BROWSER_SESSION_PARTITION_ATTESTATION_V2_SCENARIO_NAMES)
-        + len(BROWSER_FALSE_CLAIM_SCAN_V1_SCENARIO_NAMES)
-    )
-    assert report["latest_run"]["failed"] == 0
-    assert report["failure_report"] == []

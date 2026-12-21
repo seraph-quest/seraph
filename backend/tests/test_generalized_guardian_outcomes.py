@@ -119,13 +119,3 @@ def test_generalized_guardian_outcomes_policy_keeps_completion_claims_blocked():
     assert "generalized_outcome_superiority" in policy["blocked_claims"]
     assert "/api/operator/generalized-guardian-outcomes" in policy["receipt_surfaces"]
     assert "/api/operator/benchmark-proof" in policy["receipt_surfaces"]
-
-
-def test_generalized_guardian_outcomes_report_exposes_ci_gated_posture():
-    report = asyncio.run(build_generalized_guardian_outcomes_report())
-
-    assert report["summary"]["operator_status"] == "generalized_guardian_outcomes_receipts_visible"
-    assert report["summary"]["benchmark_posture"] == "generalized_guardian_outcomes_ci_gated_operator_visible"
-    assert report["summary"]["active_failure_count"] == 0
-    assert report["summary"]["scenario_count"] == 18
-    assert report["latest_run"]["failed"] == 0

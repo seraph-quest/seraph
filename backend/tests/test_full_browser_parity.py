@@ -1,5 +1,3 @@
-import asyncio
-
 from src.extensions.full_browser_parity import (
     BROWSER_PARITY_EVIDENCE_BLOCKED_CLAIMS,
     BROWSER_PARITY_EVIDENCE_CLAIM_BOUNDARY,
@@ -12,7 +10,6 @@ from src.extensions.full_browser_parity import (
     REQUIRED_REAL_SITE_DRIFT_CLASSES,
     SAFE_AUTONOMOUS_BROWSER_RUNTIME_V1_SCENARIO_NAMES,
     build_full_browser_parity_contract,
-    build_full_browser_parity_report,
 )
 
 
@@ -129,19 +126,3 @@ def test_full_browser_parity_negative_cases_and_redactions_are_visible():
     assert all(receipt["contains_clipboard_content"] is False for receipt in receipts)
     assert all(receipt["contains_private_page_content"] is False for receipt in receipts)
     assert all(receipt["tamper_evident_digest"] != receipt["evidence_body_digest"] for receipt in receipts)
-
-
-def test_full_browser_parity_report_runs_all_gates():
-    report = asyncio.run(build_full_browser_parity_report())
-    summary = report["summary"]
-
-    assert summary["benchmark_posture"] == "browser_parity_evidence_ci_gated_operator_visible"
-    assert summary["active_failure_count"] == 0
-    assert summary["scenario_count"] == (
-        len(SAFE_AUTONOMOUS_BROWSER_RUNTIME_V1_SCENARIO_NAMES)
-        + len(FULL_BROWSER_PARITY_MATRIX_V1_SCENARIO_NAMES)
-        + len(REAL_SITE_DRIFT_RECOVERY_V2_SCENARIO_NAMES)
-        + len(BROWSER_SESSION_PARTITION_CERTIFICATION_V1_SCENARIO_NAMES)
-    )
-    assert report["latest_run"]["failed"] == 0
-    assert report["failure_report"] == []

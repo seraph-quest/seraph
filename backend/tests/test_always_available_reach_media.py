@@ -85,15 +85,3 @@ def test_always_available_reach_media_blocks_overclaims_and_raw_payloads():
     assert "openclaw_class_reach" in contract["policy"]["blocked_claims"]
     assert "voice_parity" in contract["policy"]["blocked_claims"]
     assert "full_parity" in contract["policy"]["blocked_claims"]
-
-
-@pytest.mark.asyncio
-async def test_always_available_reach_media_report_exposes_ci_gated_posture():
-    report = await build_always_available_reach_media_report()
-
-    assert report["summary"]["benchmark_posture"] == "always_available_reach_media_ci_gated_operator_visible"
-    assert report["summary"]["operator_status"] == "always_available_reach_media_receipts_visible"
-    assert report["summary"]["active_failure_count"] == 0
-    assert report["summary"]["scenario_count"] == 16
-    assert report["policy"]["claim_boundary"] == ALWAYS_AVAILABLE_REACH_MEDIA_CLAIM_BOUNDARY
-    assert "/api/operator/always-available-reach-media" in report["policy"]["receipt_surfaces"]

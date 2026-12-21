@@ -219,7 +219,7 @@
     "src/scheduler/screen_llm_policy.py": 1,
     "src/security/authority_envelope.py": 9,
     "src/security/http_transport.py": 3,
-    "src/security/post_dx_formal_secure_runtime_isolation.py": 3,
+    "src/security/post_dx_formal_secure_runtime_isolation.py": 2,
     "src/security/secure_host.py": 1,
     "src/security/trust_contract.py": 2,
     "src/skills/loader.py": 1,

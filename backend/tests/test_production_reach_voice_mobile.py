@@ -58,15 +58,3 @@ def test_production_reach_voice_mobile_contract_blocks_unpaired_and_unsafe_paths
         assert mobile["approval_handoff"]["mutation_allowed_without_approval"] is False
         assert mobile["memory_continuity"]["memory_import_requires_review"] is True
         assert mobile["revocation"]["revoked_device_blocks_action"] is True
-
-
-@pytest.mark.asyncio
-async def test_production_reach_voice_mobile_report_exposes_ci_gated_posture():
-    report = await build_production_reach_voice_mobile_report()
-
-    assert report["summary"]["benchmark_posture"] == "production_reach_voice_mobile_ci_gated_operator_visible"
-    assert report["summary"]["operator_status"] == "production_reach_voice_mobile_receipts_visible"
-    assert report["summary"]["active_failure_count"] == 0
-    assert report["summary"]["scenario_count"] == 12
-    assert report["policy"]["claim_boundary"] == PRODUCTION_REACH_VOICE_MOBILE_CLAIM_BOUNDARY
-    assert "/api/operator/production-reach-voice-mobile" in report["policy"]["receipt_surfaces"]

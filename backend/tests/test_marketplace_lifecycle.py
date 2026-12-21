@@ -87,18 +87,3 @@ def test_marketplace_lifecycle_family_coverage_spans_capability_surface():
     assert all(item["permission_delta_visible"] is True for item in families.values())
     assert all(item["rollback_visible"] is True for item in families.values())
     assert all(item["diagnostics_visible"] is True for item in families.values())
-
-
-def test_marketplace_lifecycle_report_runs_all_batch_ca_suites():
-    payload = asyncio.run(build_marketplace_lifecycle_report())
-
-    assert payload["summary"]["benchmark_posture"] == "marketplace_lifecycle_maturity_ci_gated_operator_visible"
-    assert payload["summary"]["scenario_count"] == (
-        len(MARKETPLACE_GRADE_CAPABILITY_LIFECYCLE_SCENARIO_NAMES)
-        + len(GOVERNED_CAPABILITY_LIFECYCLE_V2_SCENARIO_NAMES)
-        + len(CAPABILITY_ROLLBACK_FAILURE_DIAGNOSTICS_SCENARIO_NAMES)
-    )
-    assert payload["latest_run"]["total"] == 0
-    assert payload["latest_run"]["failed"] == 0
-    assert payload["failure_report"] == []
-    assert payload["policy"]["claim_boundary"] == MARKETPLACE_LIFECYCLE_CLAIM_BOUNDARY

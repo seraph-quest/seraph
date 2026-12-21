@@ -687,6 +687,16 @@ def create_app() -> FastAPI:
         return JSONResponse(status_code=error.status, content={"detail": {
             "code": error.code, "automatic_retry": False, "recovery_action": "explicit_review_or_discard"}})
     app.add_exception_handler(SelectedContextError, selected_context_failure)
+    # #1521: retired benchmark callers fail closed with HTTP 410 instead of fake passing summaries.
+    from src.operator.retired_benchmark_harness import EvalHarnessRetiredError
+
+    async def eval_harness_retired(_request, error):
+        return JSONResponse(
+            status_code=error.status_code,
+            content={"code": error.code.value, "detail": error.message, "retired": True},
+            headers={"Cache-Control": "no-store"},
+        )
+    app.add_exception_handler(EvalHarnessRetiredError, eval_harness_retired)
     # A route or service that lets an AuthFailure escape answers its typed
     # 4xx/503 with the reason code, never a bare 500 (#1175).
     app.add_exception_handler(AuthFailure, auth_failure_handler)

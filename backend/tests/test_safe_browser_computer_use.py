@@ -161,20 +161,3 @@ def test_safe_browser_computer_use_independent_usability_has_metadata():
     assert all(item["reviewer_independence"] for item in contract["independent_usability_reviews"])
     assert all(item["raw_receipt_location"] for item in contract["independent_usability_reviews"])
     assert all(item["residual_risk"] for item in contract["independent_usability_reviews"])
-
-
-def test_safe_browser_computer_use_report_runs_all_batch_cp_suites():
-    payload = asyncio.run(build_safe_browser_computer_use_report())
-
-    assert payload["summary"]["benchmark_posture"] == "safe_browser_computer_use_ci_gated_operator_visible"
-    assert payload["summary"]["scenario_count"] == (
-        len(LIVE_BROWSER_TASK_DEPTH_SCENARIO_NAMES)
-        + len(AUTONOMOUS_BROWSER_SAFETY_SCENARIO_NAMES)
-        + len(BROWSER_SESSION_PARTITIONING_SCENARIO_NAMES)
-        + len(SITE_SPECIFIC_BROWSER_RECOVERY_SCENARIO_NAMES)
-        + len(BROWSER_PROVIDER_RELIABILITY_MATRIX_SCENARIO_NAMES)
-        + len(INDEPENDENT_BROWSER_USABILITY_REVIEW_SCENARIO_NAMES)
-    )
-    assert payload["summary"]["active_failure_count"] == 0
-    assert payload["failure_report"] == []
-    assert payload["policy"]["claim_boundary"] == SAFE_BROWSER_COMPUTER_USE_CLAIM_BOUNDARY

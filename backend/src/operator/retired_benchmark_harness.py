@@ -1,17 +1,16 @@
-"""Retired benchmark harness shim (#1521).
+"""Fail-closed retired benchmark harness shim (#1521).
 
-The cancelled ``src.evals`` harness has been deleted. Out-of-scope domain
-report builders keep their module contracts by calling
-``run_retired_benchmark_suites``, which performs no eval execution, no
-inference, and no process-global mutation.
+The cancelled eval harness has been deleted. Callers that still
+invoke ``run_retired_benchmark_suites`` fail closed with
+``EvalHarnessRetiredError`` (HTTP 410) instead of returning synthetic passing
+results.
 """
 
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
 from enum import StrEnum
-from typing import Any
+from typing import NoReturn
 
 
 class RetiredBenchmarkReason(StrEnum):
@@ -20,49 +19,41 @@ class RetiredBenchmarkReason(StrEnum):
     EVAL_HARNESS_RETIRED = "eval_harness_retired_1521"
 
 
-@dataclass(frozen=True, slots=True)
-class RetiredBenchmarkSummary:
-    """Deterministic empty summary returned after retiring ``src.evals`` (#1521)."""
+DEFAULT_RETIRED_MESSAGE = (
+    "The cancelled eval benchmark harness has been removed (#1521)."
+)
 
-    results: tuple[Any, ...] = ()
-    duration_ms: int = 0
-    retired: bool = True
-    reason: RetiredBenchmarkReason = RetiredBenchmarkReason.EVAL_HARNESS_RETIRED
 
-    @property
-    def total(self) -> int:
-        return len(self.results)
+class EvalHarnessRetiredError(RuntimeError):
+    """Raised when a retired benchmark suite is invoked (#1521)."""
 
-    @property
-    def passed(self) -> int:
-        return 0
+    code: RetiredBenchmarkReason = RetiredBenchmarkReason.EVAL_HARNESS_RETIRED
+    status_code: int = 410
 
-    @property
-    def failed(self) -> int:
-        return 0
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "total": self.total,
-            "passed": self.passed,
-            "failed": self.failed,
-            "duration_ms": self.duration_ms,
-            "results": list(self.results),
-            "retired": self.retired,
-            "reason": self.reason.value,
-        }
+    def __init__(
+        self,
+        message: str = DEFAULT_RETIRED_MESSAGE,
+        *,
+        code: RetiredBenchmarkReason = RetiredBenchmarkReason.EVAL_HARNESS_RETIRED,
+        status_code: int = 410,
+    ) -> None:
+        self.code = code
+        self.status_code = status_code
+        self.message = message
+        super().__init__(message)
 
 
 async def run_retired_benchmark_suites(
     selected_suite_names: Sequence[str] | None = None,
-) -> RetiredBenchmarkSummary:
-    """Return a deterministic retired-harness summary without executing evals or inference."""
+) -> NoReturn:
+    """Always fail closed because the eval harness is retired (#1521)."""
     del selected_suite_names
-    return RetiredBenchmarkSummary()
+    raise EvalHarnessRetiredError()
 
 
 __all__ = [
+    "DEFAULT_RETIRED_MESSAGE",
+    "EvalHarnessRetiredError",
     "RetiredBenchmarkReason",
-    "RetiredBenchmarkSummary",
     "run_retired_benchmark_suites",
 ]

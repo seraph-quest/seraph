@@ -64,13 +64,3 @@ def test_live_human_outcome_learning_contract_preserves_claim_boundaries():
     assert "solved_live_learning" in policy["not_claimed"]
     assert "/api/operator/live-human-outcome-learning-proof" in policy["receipt_surfaces"]
     assert "/api/operator/benchmark-proof" in policy["receipt_surfaces"]
-
-
-def test_live_human_outcome_learning_report_exposes_ci_gated_posture():
-    report = asyncio.run(build_live_human_outcome_learning_report())
-
-    assert report["summary"]["benchmark_posture"] == "live_human_outcome_learning_ci_gated_operator_visible"
-    assert report["summary"]["scenario_count"] == 15
-    assert report["summary"]["active_failure_count"] == 0
-    assert report["latest_run"]["failed"] == 0
-    assert report["policy"]["claim_boundary"] == LIVE_HUMAN_OUTCOME_LEARNING_CLAIM_BOUNDARY

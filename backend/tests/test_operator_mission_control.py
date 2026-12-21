@@ -71,24 +71,3 @@ def test_operator_mission_control_receipts_are_redacted_handles_not_private_path
         assert all(item["safe_receipt"]["raw_receipt_path_exposed"] is False for item in receipt_group)
         assert all(item["safe_receipt"]["workspace_dir_exposed"] is False for item in receipt_group)
         assert all(item["safe_receipt"]["package_path_exposed"] is False for item in receipt_group)
-
-
-def test_operator_mission_control_report_runs_cw_suites():
-    payload = asyncio.run(build_operator_mission_control_report())
-
-    assert payload["summary"]["benchmark_posture"] == "operator_mission_control_population_ci_gated_operator_visible"
-    assert payload["summary"]["scenario_count"] == (
-        len(OPERATOR_CONTROL_POPULATION_STUDY_SCENARIO_NAMES)
-        + len(NAMED_BASELINE_COCKPIT_COMPARISON_SCENARIO_NAMES)
-        + len(LONG_WORK_DEBUGGING_SLO_SCENARIO_NAMES)
-    )
-    assert payload["latest_run"]["failed"] == 0
-    assert payload["scenario_names"][OPERATOR_CONTROL_POPULATION_STUDY_SUITE_NAME] == list(
-        OPERATOR_CONTROL_POPULATION_STUDY_SCENARIO_NAMES
-    )
-    assert payload["scenario_names"][NAMED_BASELINE_COCKPIT_COMPARISON_SUITE_NAME] == list(
-        NAMED_BASELINE_COCKPIT_COMPARISON_SCENARIO_NAMES
-    )
-    assert payload["scenario_names"][LONG_WORK_DEBUGGING_SLO_SUITE_NAME] == list(
-        LONG_WORK_DEBUGGING_SLO_SCENARIO_NAMES
-    )

@@ -257,14 +257,6 @@ SPECIALIZED_TEST_INVOCATIONS: dict[str, list[tuple[str, list[str]]]] = {
             ],
         ),
         (
-            "tests/test_operator_api.py::marketplace_and_ecosystem",
-            [
-                "tests/test_operator_api.py",
-                "-k",
-                "marketplace or capability_pack or governed_ecosystem or governed_improvement",
-            ],
-        ),
-        (
             "tests/test_operator_api.py::browser_computer_use",
             [
                 "tests/test_operator_api.py",
@@ -322,8 +314,7 @@ SPECIALIZED_TEST_INVOCATIONS: dict[str, list[tuple[str, list[str]]]] = {
                 (
                     "not (timeline or control_plane or benchmark_proof or final_parity "
                     "or final_production or full_parity or post_cq or post_dq_dw "
-                    "or marketplace or capability_pack or governed_ecosystem "
-                    "or governed_improvement or browser or computer_use or orchestration "
+                    "or browser or computer_use or orchestration "
                     "or workflow or durable or sla or cockpit or operator_control "
                     "or operator_debugging or dense_operator or control_population "
                     "or control_certification or guardian or memory or learning "

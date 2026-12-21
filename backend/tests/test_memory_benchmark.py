@@ -61,7 +61,7 @@ async def test_guardian_memory_benchmark_report_reflects_suite_failures():
             AsyncMock(return_value=reconciliation),
         ),
     ):
-        report = await build_guardian_memory_benchmark_report()
+        report = await build_guardian_memory_benchmark_report(run_suite=True)
 
     assert report["summary"]["benchmark_posture"] == "ci_regressions_detected_operator_visible"
     assert report["summary"]["active_failure_count"] == 1
@@ -103,7 +103,7 @@ async def test_guardian_memory_benchmark_report_stays_ci_gated_when_suite_passes
             AsyncMock(return_value=reconciliation),
         ),
     ):
-        report = await build_guardian_memory_benchmark_report()
+        report = await build_guardian_memory_benchmark_report(run_suite=True)
 
     assert report["summary"]["benchmark_posture"] == "ci_gated_operator_visible"
     assert report["summary"]["active_failure_count"] == 0

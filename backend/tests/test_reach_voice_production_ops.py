@@ -130,30 +130,3 @@ def test_reach_voice_production_ops_false_claim_scan_blocks_overclaims():
     assert "production_ready_product" in scan["blocked_claims_checked"]
     assert "full_parity" in scan["blocked_claims_checked"]
     assert "reference_systems_exceeded" in scan["blocked_claims_checked"]
-
-
-@pytest.mark.asyncio
-async def test_reach_voice_production_ops_report_exposes_ci_gated_posture():
-    report = await build_reach_voice_production_ops_report()
-
-    assert report["summary"]["benchmark_posture"] == "reach_voice_production_ops_ci_gated_operator_visible"
-    assert report["summary"]["operator_status"] == "reach_voice_production_ops_receipts_visible"
-    assert report["summary"]["active_failure_count"] == 0
-    assert report["summary"]["scenario_count"] == 18
-    assert report["summary"]["claim_boundary"] == REACH_VOICE_PRODUCTION_OPS_CLAIM_BOUNDARY
-    assert report["scenario_names"][ALWAYS_AVAILABLE_REACH_LIVE_OPS_V1_SUITE_NAME] == list(
-        ALWAYS_AVAILABLE_REACH_LIVE_OPS_V1_SCENARIO_NAMES
-    )
-    assert report["scenario_names"][VOICE_MEDIA_PRODUCTION_PARITY_CANDIDATE_V1_SUITE_NAME] == list(
-        VOICE_MEDIA_PRODUCTION_PARITY_CANDIDATE_V1_SCENARIO_NAMES
-    )
-    assert report["scenario_names"][CHANNEL_INCIDENT_RESPONSE_V1_SUITE_NAME] == list(
-        CHANNEL_INCIDENT_RESPONSE_V1_SCENARIO_NAMES
-    )
-    assert report["scenario_names"][CROSS_SURFACE_REACH_CONTINUITY_V2_SUITE_NAME] == list(
-        CROSS_SURFACE_REACH_CONTINUITY_V2_SCENARIO_NAMES
-    )
-    assert report["scenario_names"][REACH_MEDIA_FALSE_CLAIM_SCAN_V1_SUITE_NAME] == list(
-        REACH_MEDIA_FALSE_CLAIM_SCAN_V1_SCENARIO_NAMES
-    )
-    assert "/api/operator/reach-voice-production-ops" in report["policy"]["receipt_surfaces"]

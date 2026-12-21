@@ -66,24 +66,3 @@ def test_production_sla_orchestration_operator_controls_leave_receipts():
     assert all(item["receipt_after_action"] for item in controls.values())
     assert controls["resume"]["requires_approval_or_review"] is True
     assert controls["cancel"]["mode"] == "direct"
-
-
-def test_production_sla_orchestration_report_runs_batch_cj_suites():
-    payload = asyncio.run(build_production_sla_orchestration_report())
-
-    assert payload["summary"]["benchmark_posture"] == "production_sla_orchestration_ci_gated_operator_visible"
-    assert payload["summary"]["scenario_count"] == (
-        len(PRODUCTION_SLA_ORCHESTRATION_SCENARIO_NAMES)
-        + len(EXACTLY_ONCE_RECOVERY_EVIDENCE_SCENARIO_NAMES)
-        + len(DUPLICATE_SIDE_EFFECT_AUDIT_SCENARIO_NAMES)
-    )
-    assert payload["scenario_names"][PRODUCTION_SLA_ORCHESTRATION_SUITE_NAME] == list(
-        PRODUCTION_SLA_ORCHESTRATION_SCENARIO_NAMES
-    )
-    assert payload["scenario_names"][EXACTLY_ONCE_RECOVERY_EVIDENCE_SUITE_NAME] == list(
-        EXACTLY_ONCE_RECOVERY_EVIDENCE_SCENARIO_NAMES
-    )
-    assert payload["scenario_names"][DUPLICATE_SIDE_EFFECT_AUDIT_SUITE_NAME] == list(
-        DUPLICATE_SIDE_EFFECT_AUDIT_SCENARIO_NAMES
-    )
-    assert payload["latest_run"]["failed"] == 0

@@ -57,15 +57,3 @@ def test_production_reach_browser_voice_contract_requires_voice_media_privacy_an
         assert runtime["privacy"]["secret_payload_present"] is False
         assert runtime["correction_deletion"]["deletion_path"]
         assert runtime["revocation"]["fails_closed_after_revoke"] is True
-
-
-@pytest.mark.asyncio
-async def test_production_reach_browser_voice_report_exposes_ci_gated_posture():
-    report = await build_production_reach_browser_voice_report()
-
-    assert report["summary"]["benchmark_posture"] == "production_reach_browser_voice_ci_gated_operator_visible"
-    assert report["summary"]["operator_status"] == "production_reach_browser_voice_receipts_visible"
-    assert report["summary"]["active_failure_count"] == 0
-    assert report["summary"]["scenario_count"] == 14
-    assert report["policy"]["claim_boundary"] == PRODUCTION_REACH_BROWSER_VOICE_CLAIM_BOUNDARY
-    assert "/api/operator/production-reach-browser-voice" in report["policy"]["receipt_surfaces"]

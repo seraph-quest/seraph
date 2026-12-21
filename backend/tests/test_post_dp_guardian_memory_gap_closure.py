@@ -127,29 +127,3 @@ def test_post_dp_safety_and_redaction_keep_learning_reversible_and_private():
     assert all(receipt["contains_personal_identifier"] is False for receipt in receipts)
     assert all(receipt["contains_provider_payload"] is False for receipt in receipts)
     assert all(receipt["raw_receipt_path_exposed"] is False for receipt in receipts)
-
-
-def test_post_dp_guardian_memory_report_runs_all_dt_suites():
-    report = asyncio.run(build_post_dp_guardian_memory_report())
-
-    assert report["summary"]["benchmark_posture"] == "post_dp_guardian_learning_memory_ci_gated_operator_visible"
-    assert report["summary"]["active_failure_count"] == 0
-    assert report["latest_run"]["failed"] == 0
-    assert report["scenario_names"][POST_DP_GUARDIAN_MEMORY_GAP_CLOSURE_SUITE_NAME] == list(
-        POST_DP_GUARDIAN_MEMORY_GAP_CLOSURE_SCENARIO_NAMES
-    )
-    assert report["scenario_names"][LONG_HORIZON_LEARNING_QUALITY_V2_SUITE_NAME] == list(
-        LONG_HORIZON_LEARNING_QUALITY_V2_SCENARIO_NAMES
-    )
-    assert report["scenario_names"][MEMORY_BEHAVIOR_ABLATION_V2_SUITE_NAME] == list(
-        MEMORY_BEHAVIOR_ABLATION_V2_SCENARIO_NAMES
-    )
-    assert report["scenario_names"][MEMORY_PROVIDER_OPERATION_V2_SUITE_NAME] == list(
-        MEMORY_PROVIDER_OPERATION_V2_SCENARIO_NAMES
-    )
-    assert report["scenario_names"][LEARNING_SAFETY_REGRESSION_V2_SUITE_NAME] == list(
-        LEARNING_SAFETY_REGRESSION_V2_SCENARIO_NAMES
-    )
-    assert report["scenario_names"][GUARDIAN_MEMORY_FALSE_CLAIM_SCAN_V2_SUITE_NAME] == list(
-        GUARDIAN_MEMORY_FALSE_CLAIM_SCAN_V2_SCENARIO_NAMES
-    )

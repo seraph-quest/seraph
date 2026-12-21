@@ -87,15 +87,3 @@ def test_broad_reach_field_ops_contract_blocks_overclaims_and_unsafe_paths():
     assert "always_available_operation" in contract["policy"]["blocked_claims"]
     assert "openclaw_class_reach" in contract["policy"]["blocked_claims"]
     assert "voice_parity" in contract["policy"]["blocked_claims"]
-
-
-@pytest.mark.asyncio
-async def test_broad_reach_field_ops_report_exposes_ci_gated_posture():
-    report = await build_broad_reach_field_ops_report()
-
-    assert report["summary"]["benchmark_posture"] == "broad_reach_field_ops_ci_gated_operator_visible"
-    assert report["summary"]["operator_status"] == "broad_reach_field_ops_receipts_visible"
-    assert report["summary"]["active_failure_count"] == 0
-    assert report["summary"]["scenario_count"] == 13
-    assert report["policy"]["claim_boundary"] == BROAD_REACH_FIELD_OPS_CLAIM_BOUNDARY
-    assert "/api/operator/broad-reach-field-ops" in report["policy"]["receipt_surfaces"]

@@ -63,15 +63,3 @@ def test_live_reach_media_contract_requires_provider_consent_and_privacy():
         assert runtime["capture_boundary"]["provider_destination_visible"] is True
         assert runtime["operator_controls"]["deletion_path"]
         assert runtime["provider_failure"]["unsafe_action_allowed"] is False
-
-
-@pytest.mark.asyncio
-async def test_live_reach_media_report_exposes_ci_gated_posture():
-    report = await build_live_reach_media_report()
-
-    assert report["summary"]["benchmark_posture"] == "live_reach_media_ci_gated_operator_visible"
-    assert report["summary"]["operator_status"] == "live_reach_media_receipts_visible"
-    assert report["summary"]["active_failure_count"] == 0
-    assert report["summary"]["scenario_count"] == 12
-    assert report["policy"]["claim_boundary"] == LIVE_REACH_MEDIA_CLAIM_BOUNDARY
-    assert "/api/operator/live-reach-media-proof" in report["policy"]["receipt_surfaces"]

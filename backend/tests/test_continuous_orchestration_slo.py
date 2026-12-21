@@ -94,22 +94,3 @@ def test_continuous_orchestration_slo_runtime_tracks_recovery_and_reconciliation
     assert runtime["receipt_index"]["monitor_samples"][0]["within_budget"] is True
     assert runtime["receipt_index"]["side_effect_reconciliation_receipts"][2]["duplicate_safe"] is True
     assert runtime["claim_boundary"] == CONTINUOUS_ORCHESTRATION_SLO_CLAIM_BOUNDARY
-
-
-def test_continuous_orchestration_slo_report_runs_batch_cs_suites():
-    payload = asyncio.run(build_continuous_orchestration_slo_report())
-
-    assert payload["summary"]["benchmark_posture"] == "continuous_orchestration_slo_ci_gated_operator_visible"
-    assert payload["summary"]["scenario_count"] == (
-        len(CONTINUOUS_ORCHESTRATION_SLO_SCENARIO_NAMES)
-        + len(CRASH_FAILOVER_SOAK_SCENARIO_NAMES)
-        + len(SIDE_EFFECT_RECONCILIATION_V2_SCENARIO_NAMES)
-    )
-    assert payload["scenario_names"][CONTINUOUS_ORCHESTRATION_SLO_SUITE_NAME] == list(
-        CONTINUOUS_ORCHESTRATION_SLO_SCENARIO_NAMES
-    )
-    assert payload["scenario_names"][CRASH_FAILOVER_SOAK_SUITE_NAME] == list(CRASH_FAILOVER_SOAK_SCENARIO_NAMES)
-    assert payload["scenario_names"][SIDE_EFFECT_RECONCILIATION_V2_SUITE_NAME] == list(
-        SIDE_EFFECT_RECONCILIATION_V2_SCENARIO_NAMES
-    )
-    assert payload["latest_run"]["failed"] == 0

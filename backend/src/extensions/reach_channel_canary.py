@@ -57,13 +57,15 @@ def one_reach_channel_canary_policy_payload() -> dict[str, Any]:
 
 
 def one_reach_channel_canary_protocol() -> dict[str, Any]:
+    from src.operator.retired_benchmark_harness import RetiredBenchmarkReason
+
     return {
         "protocol_id": "seraph-one-reach-channel-native-notification-canary-v1",
         "time_anchor": "2026-05-11T11:00:00Z",
         "seed": "seraph-438-one-excellent-reach-channel-canary",
         "selected_channel": "native_notification",
         "replay_command": None,
-        "replay_status": "eval_harness_retired_1521",
+        "replay_status": RetiredBenchmarkReason.EVAL_HARNESS_RETIRED.value,
         "operator_receipt_endpoint": "/api/operator/one-reach-channel-canary",
     }
 

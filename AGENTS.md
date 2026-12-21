@@ -11,9 +11,12 @@ Implementation and acceptance must make zero paid, live, free-tier,
 alternate-provider, or local-model inference calls and must not use ambient
 credentials. Disable or intercept external inference at the transport boundary.
 Isolated regression, integration, and security tests, local effects/readback,
-and independent code review remain required. Build capabilities from ordinary
-task traces, explicit corrections, and skills; do not revive cancelled
-[#771](https://github.com/seraph-quest/seraph/issues/771) (`#736` excludes it).
+and independent code review remain required; tests establish the checked
+mechanics, not model quality or competitive superiority. Build capabilities
+from ordinary task traces, explicit corrections, and skills; do not revive
+cancelled [#771](https://github.com/seraph-quest/seraph/issues/771) (`#736`
+excludes it). This direction does not disable product inference for ordinary
+operator-approved tasks under existing consent, grants, and routing contracts.
 See the
 [canonical boundary](docs/implementation/00-project-constitution.md#no-evals-and-provider-free-implementation).
 
@@ -112,14 +115,15 @@ or private Compose); plain HTTP `local` is dev-only.
   via `src.utils.clock.get_clock()`. Tests use `fake_clock` (`tests/support/clock.py`).
 - **DB fixture (`#1222`, `#1241`):** use `db` (`backend/tests/support/db.py`).
   Never patch `get_session`; use `install_session_factory`/`install_fake_session`.
+  A test that connects to the canonical engine fails.
 - **Globals & leaks (`#1223`, `#1235`, `#1244`):** register module-level mutables
   in `backend/tests/support/process_state_registry.py`; spawn tasks via
   `src.utils.background.track_task`; read httpx bodies via
   `src.utils.http_body.closing_body` and `request.stream()` via `aclosing`.
   Pytest enforces `--strict-markers`, treats `ResourceWarning`/unraisables/never-awaited
-  coroutines as errors, and runs 240s/420s watchdogs. Leak exceptions go only in
-  `backend/tests/support/leaks.py` with an issue. Use
-  `get_remote_inference_admission_broker()` / `use_inference_broker`.
+  coroutines as errors, and runs 240s/420s watchdogs. Per-file leak exceptions
+  are banned (`#1235`); exceptions go only in `backend/tests/support/leaks.py`
+  with an issue. Use `get_remote_inference_admission_broker()` / `use_inference_broker`.
 - **CI & flaky triage (`#1220`, `#1493`):** CI runs affected areas
   (`scripts/ci_changed_areas.py`); keep `backend/tests/cross_area_reads.txt` exact.
   Changed tests run 20x under contention (no retries). Run
@@ -139,33 +143,46 @@ or private Compose); plain HTTP `local` is dev-only.
   secrets. Quote shell-sensitive values in `.env.*` (`manage.sh` sources it).
   Preserve canonical workspace ownership, additive migrations, backups, and
   lock ordering; never reset operator data to fix a test.
-- **Model routing (`ADR-035`, `ADR-040`, `ADR-042`, `ADR-037`):** slots target
+- **Model routing ([ADR-035](docs/implementation/decisions/035-near-tee-hosted-inference-only.md), [ADR-040](docs/implementation/decisions/040-operator-own-model-server.md), [ADR-042](docs/implementation/decisions/042-near-deployment-attestation.md), [ADR-037](docs/implementation/decisions/037-no-local-cost-limits.md)):** slots target
   only NEAR AI TEE-hosted models (closed allowlist; default, all slots disabled)
   or the operator's own OpenAI-compatible server (loopback/private/Tailscale,
-  zero-cost receipts). Opt-in local packs (`llama.cpp` `--host 127.0.0.1`,
-  `local_onnx` CPU embeddings) require explicit operator click/consent,
-  reviewed SHA-256 manifest pins (`PENDING_REVIEW` fails closed),
-  `trust_env=False`, no redirects, zero startup probing, and visible tamper
-  errors (never masquerading as uninstalled). OpenRouter is retired (no new
-  contact). No fallback between providers/slots/models. Seraph sets no cost
-  limit (`ADR-037`).
-- **Attestation & grants (`ADR-042`, `ADR-044`):** `UpToDate` TCB is the
+  zero-cost receipts). Opt-in local packs (`llama.cpp` `--host 127.0.0.1` with
+  Seraph-owned child reaping, `local_onnx` CPU embeddings with dimension-validated
+  LanceDB namespace) require explicit operator click/consent, reviewed SHA-256
+  manifest pins (`PENDING_REVIEW` fails closed), `trust_env=False`, no redirects,
+  byte caps, zero custom kernels, zero ambient credentials, zero startup probing,
+  zero external egress, clean lexical FTS5 fallback when uninstalled/disabled,
+  and visible tamper errors (never masquerading as uninstalled). Implementation
+  and tests never call the operator's server or download local packs. OpenRouter
+  is retired (no new contact). No fallback between providers/slots/models.
+  Providers remain inference-only; no coding-agent runtime may replace Seraph
+  authority. Seraph sets no cost limit (`ADR-037`).
+- **Attestation & grants ([ADR-042](docs/implementation/decisions/042-near-deployment-attestation.md), [ADR-044](docs/implementation/decisions/044-session-low-risk-write-grants.md)):** `UpToDate` TCB is the
   fail-closed default and non-overridable across the closed sensitive set
   (vault/secret/bearer refs, screenshot vision, canonical embeddings, private
   connector payloads, private doc comparison, repo code). Operator-only
-  `allow_outdated_tcb` applies strictly to non-sensitive chat slots with
-  `tee_verified=false` and amber disclosure. Plaintext SSE streaming withholds
-  tool execution, durable adoption, voice/TTS, caches, and follow-up context
-  until terminal receipt verification succeeds (retract/quarantine on failure).
-  `SESSION_LOW_RISK` allows only local unsent drafts and bounded local note
-  appends with explicit opt-in and auto-expiry; exact-digest approvals stay
-  mandatory for sends, remote/repo/vault/policy/shell/memory mutations.
-- **Admission (`ADR-002`):** single shared bounded admission broker; no lane
+  `allow_outdated_tcb` (unmodifiable by agents/tools/`SESSION_LOW_RISK`; toggling
+  immediately invalidates cached route bindings) applies strictly to non-sensitive
+  chat slots with zero secret/credential refs, keeping `tee_verified=false`,
+  `tcb_status="OutOfDate"`, and amber disclosure. Plaintext SSE streaming
+  withholds tool execution, durable adoption, voice/TTS, caches, and follow-up
+  context until terminal receipt verification succeeds (retract/quarantine on
+  failure). `SESSION_LOW_RISK` allows only local unsent drafts (never remote
+  Gmail/M365/Slack provider draft API calls) and bounded local note appends
+  inside an explicit operator-configured note vault root, with explicit opt-in
+  and auto-expiry on revoke, session end, or process restart; exact-digest
+  approvals stay mandatory for sends, remote drafts/mutations, deletes,
+  unbounded file overwrites, repo/vault/policy/`allow_outdated_tcb`/shell/memory
+  mutations.
+- **Admission ([ADR-002](docs/implementation/decisions/002-one-gpu-serial-priority-scheduling.md)):** single shared bounded admission broker; no lane
   per plugin/provider. `near_tee` uses `CONCURRENT_REMOTE` (`max_inflight`
-  1..8, default 4, `interactive_reserve` 1); `own_server` uses
+  1..8, default 4, `interactive_reserve` 1, enforcing
+  `0 <= interactive_reserve < max_inflight`, rejecting `1, 1`); `own_server` uses
   `SERIAL_LOCAL_GPU` (`max_inflight=1`, cooperative interactive preemption);
-  `local_onnx` runs off the GPU mutex.
-- **Composition (`ADR-026`):** `runtime/cordis` expansion is frozen. Pinned
+  `local_onnx` runs off the GPU mutex. Preserve original deadlines,
+  cancellation, idempotency, durable request/spend records, and per-slot
+  uncertain/blocked isolation. Background analysis must not starve chat.
+- **Composition ([ADR-026](docs/implementation/decisions/026-all-plugin-cordis-architecture.md)):** `runtime/cordis` expansion is frozen. Pinned
   trusted policy/authority services fail closed; loading a plugin grants no
   authority. Report effective runtime state (`/api/runtime/status` describes
   `chat_agent`, defaults in `default_*`). CPU hosts remain usable without GPU;

@@ -630,6 +630,24 @@ async def websocket_chat(websocket: WebSocket):
         owner_principal_id=operator.principal.principal_id,
         operator_session_id=operator.session_id,
     )
+    flush_task: asyncio.Task[None] | None = None
+    if not isinstance(operator, CoachPhoneOperator):
+        async def _flush_queued_briefings() -> None:
+            from src.observer.delivery import deliver_queued_bundle
+
+            try:
+                await deliver_queued_bundle()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.warning("Failed to flush queued briefings on WebSocket connect", exc_info=True)
+
+        from src.utils.background import track_task as _track_ws_task
+
+        flush_task = _track_ws_task(
+            _flush_queued_briefings(),
+            name=f"ws-briefing-flush:{operator.session_id[:8]}",
+        )
     auth_revoked = asyncio.Event()
     revocation_guard = Event()
     auth_session_id = operator.session_id if (auth_enabled() or local_no_login_active()) else None
@@ -1975,6 +1993,10 @@ async def websocket_chat(websocket: WebSocket):
             active_cordis_turn.sensitive.clear()
         if legacy_turn_held:
             legacy_turns.leave(AGENT_LOOP_DOMAIN)
+        if flush_task is not None and not flush_task.done():
+            flush_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await flush_task
         if not revocation_task.done():
             revocation_task.cancel()
             with suppress(asyncio.CancelledError):

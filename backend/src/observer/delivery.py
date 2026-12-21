@@ -1,7 +1,9 @@
 """Delivery coordinator — single entry point for all proactive messages."""
 
+import asyncio
 import hashlib
 import logging
+import uuid
 from contextlib import contextmanager
 from dataclasses import replace
 
@@ -24,6 +26,7 @@ from src.observer.user_state import InterruptionMode
 logger = logging.getLogger(__name__)
 
 _BUILTIN_CHANNEL_TRANSPORTS = {"websocket", "native_notification"}
+_BUNDLE_DELIVERY_LOCK = asyncio.Lock()
 
 
 def _current_trust_principal():
@@ -136,7 +139,12 @@ def _active_channel_adapters() -> set[str]:
         enabled_overrides=connector_enabled_overrides(state_by_id),
     )
     active_transports = {item.transport for item in active_adapters}
-    return active_transports | (_BUILTIN_CHANNEL_TRANSPORTS - active_transports)
+    result = active_transports | (_BUILTIN_CHANNEL_TRANSPORTS - active_transports)
+    from src.extensions.telegram_transport import default_telegram_transport
+
+    if default_telegram_transport.is_ready_for_unattended_delivery():
+        result.add("telegram")
+    return result
 
 
 def _delivery_route_name(*, message: WSResponse, is_scheduled: bool) -> str:
@@ -150,6 +158,7 @@ def _delivery_route_name(*, message: WSResponse, is_scheduled: bool) -> str:
 def _route_transport_order(route_name: str, *, active_channel_adapters: set[str]) -> tuple[dict[str, str | None], list[str]]:
     from src.extensions.channel_routing import route_runtime_status
     from src.extensions.state import load_extension_state_payload
+    from src.extensions.telegram_transport import default_telegram_transport
     from src.observer.manager import context_manager
     from src.scheduler.connection_manager import ws_manager
 
@@ -160,6 +169,7 @@ def _route_transport_order(route_name: str, *, active_channel_adapters: set[str]
         active_transports=active_channel_adapters,
         websocket_connection_count=ws_manager.active_count,
         daemon_connected=context_manager.is_daemon_connected(),
+        telegram_available=default_telegram_transport.is_ready_for_unattended_delivery(),
     )
     return route_status, list(route_status.get("delivery_order") or [])
 
@@ -1011,6 +1021,8 @@ async def deliver_or_queue(
                 if isinstance(route_binding.get("failure_reason"), str) and route_binding.get("failure_reason")
                 else _route_disabled_error(primary_transport=route_binding["primary_transport"])
             )
+            had_transport_failure = False
+            last_failed_transport: str | None = None
             for transport in transport_order:
                 if transport == "websocket":
                     websocket_enabled = "websocket" in active_channel_adapters
@@ -1024,6 +1036,9 @@ async def deliver_or_queue(
                             delivered_connections=0,
                             failed_connections=0,
                         )
+                    if broadcast_result.failed_connections > 0 and not is_scheduled:
+                        had_transport_failure = True
+                        last_failed_transport = "websocket"
                     event_details.update(
                         {
                             "attempted_connections": broadcast_result.attempted_connections,
@@ -1102,6 +1117,8 @@ async def deliver_or_queue(
                                 budget_limit=(notification_budget or {}).get("budget_limit"),
                             )
                     except NativeNotificationBudgetDenied as exc:
+                        had_transport_failure = True
+                        last_failed_transport = "native_notification"
                         last_error = _prefer_delivery_error(last_error, str(exc))
                         event_details.update(
                             {
@@ -1157,6 +1174,120 @@ async def deliver_or_queue(
                     )
                     return policy_decision
 
+                if transport == "telegram":
+                    from src.extensions.telegram_transport import (
+                        TelegramTransportError,
+                        default_telegram_transport,
+                    )
+                    if not default_telegram_transport.is_ready_for_unattended_delivery():
+                        last_error = _prefer_delivery_error(last_error, "telegram_unpaired")
+                        continue
+                    is_ambient_scheduler = (
+                        trusted_type == "service"
+                        and trusted_principal.principal_id.startswith("service:scheduler:")
+                        and owner_principal_id == trusted_principal.principal_id
+                        and session_id is None
+                        and operator_session_id is None
+                    )
+                    if not is_ambient_scheduler and not owner_principal_id:
+                        last_error = _prefer_delivery_error(last_error, "telegram_owner_required")
+                        continue
+                    try:
+                        tg_key = f"guardian-delivery:{intervention_id or uuid.uuid4().hex}"
+                        tg_receipt = await default_telegram_transport.send_proactive_message(
+                            content=message.content,
+                            idempotency_key=tg_key,
+                            expected_owner_principal_id=None if is_ambient_scheduler else owner_principal_id,
+                        )
+                    except TelegramTransportError as exc:
+                        _offline_tg_codes = {
+                            "telegram_pairing_not_active",
+                            "telegram_pairing_expired",
+                            "consent_missing",
+                            "telegram_unconfigured",
+                            "telegram_token_unavailable",
+                            "telegram_send_failed",
+                            "telegram_http_failed",
+                        }
+                        if exc.code not in _offline_tg_codes:
+                            had_transport_failure = True
+                            last_failed_transport = "telegram"
+                        last_error = _prefer_delivery_error(last_error, exc.code)
+                        continue
+                    if tg_receipt.get("status") == "delivered":
+                        if policy_decision.should_cost_budget:
+                            context_manager.decrement_attention_budget()
+                        await _update_intervention_outcome(
+                            intervention_id,
+                            latest_outcome="delivered",
+                            transport="telegram",
+                        )
+                        await log_observer_delivery_event(
+                            decision="delivered",
+                            message_type=message.type,
+                            intervention_type=intervention_type,
+                            urgency=urgency,
+                            is_scheduled=is_scheduled,
+                            details={**event_details, "transport": "telegram"},
+                        )
+                        return policy_decision
+                    had_transport_failure = True
+                    last_failed_transport = "telegram"
+                    last_error = _prefer_delivery_error(
+                        last_error,
+                        str(tg_receipt.get("last_error") or tg_receipt.get("status") or "telegram_delivery_failed"),
+                    )
+                    continue
+
+            if is_scheduled and not goal_bound_notification and not had_transport_failure and message.content.strip():
+                for_everyone = (
+                    trusted_type == "service"
+                    and trusted_principal.principal_id.startswith("service:scheduler:")
+                    and owner_principal_id == trusted_principal.principal_id
+                    and session_id is None
+                    and operator_session_id is None
+                )
+                include_owner = not for_everyone and (
+                    session_id is not None or owner_principal_id is not None or operator_session_id is not None
+                )
+                await insight_queue.enqueue(
+                    content=message.content,
+                    intervention_type=intervention_type,
+                    urgency=urgency,
+                    reasoning=message.reasoning or "",
+                    intervention_id=intervention_id,
+                    session_id=session_id,
+                    owner_principal_id=owner_principal_id if include_owner else None,
+                    operator_session_id=operator_session_id if include_owner else None,
+                )
+                await _update_intervention_outcome(
+                    intervention_id,
+                    latest_outcome="queued_offline",
+                    transport=None,
+                )
+                logger.info(
+                    "Queued offline scheduled proactive message (type=%s, route=%s, reason=%s)",
+                    message.type,
+                    route_name,
+                    last_error,
+                )
+                await log_observer_delivery_event(
+                    decision="queued_offline",
+                    message_type=message.type,
+                    intervention_type=intervention_type,
+                    urgency=urgency,
+                    is_scheduled=is_scheduled,
+                    details={
+                        **event_details,
+                        "transport": None,
+                        "delivery_decision": policy_decision.delivery_decision.value
+                        if policy_decision.delivery_decision is not None
+                        else None,
+                        "error": last_error,
+                    },
+                )
+                return policy_decision
+
             logger.warning(
                 "Failed to deliver proactive message (type=%s, route=%s, error=%s)",
                 message.type,
@@ -1166,7 +1297,7 @@ async def deliver_or_queue(
             await _update_intervention_outcome(
                 intervention_id,
                 latest_outcome="failed",
-                transport=transport_order[0] if transport_order else None,
+                transport=last_failed_transport or (transport_order[0] if transport_order else None),
             )
             await log_observer_delivery_event(
                 decision="failed",
@@ -1285,6 +1416,11 @@ async def deliver_queued_bundle() -> int:
     Called on state transitions from blocked → unblocked and when focus mode ends.
     Sends nothing in focus mode: the items stay queued. Returns the number of items delivered.
     """
+    async with _BUNDLE_DELIVERY_LOCK:
+        return await _deliver_queued_bundle_locked()
+
+
+async def _deliver_queued_bundle_locked() -> int:
     from src.observer.insight_queue import insight_queue
     from src.observer.manager import context_manager
     from src.scheduler.connection_manager import ws_manager
@@ -1517,6 +1653,56 @@ async def deliver_queued_bundle() -> int:
                 },
             )
             return 0
+
+        if transport == "telegram":
+            if not ambient_items:
+                continue
+            from src.extensions.telegram_transport import (
+                TelegramTransportError,
+                default_telegram_transport,
+            )
+            if not default_telegram_transport.is_ready_for_unattended_delivery():
+                last_error = _prefer_delivery_error(last_error, "telegram_unpaired")
+                continue
+            try:
+                tg_receipt = await default_telegram_transport.send_proactive_message(
+                    content=message.content,
+                    idempotency_key=f"guardian-bundle:{hashlib.sha256(','.join(str(i.id) for i in ambient_items).encode()).hexdigest()[:24]}",
+                )
+            except TelegramTransportError as exc:
+                last_error = _prefer_delivery_error(last_error, exc.code)
+                continue
+            if tg_receipt.get("status") == "delivered":
+                sent_ids = [item.id for item in ambient_items if getattr(item, "id", None)]
+                context_manager.broadcast_insight_ids.update(sent_ids)
+                await insight_queue.delete_many(sent_ids)
+                context_manager.broadcast_insight_ids.difference_update(sent_ids)
+                for item in ambient_items:
+                    await _update_intervention_outcome(
+                        item.intervention_id,
+                        latest_outcome="bundle_delivered",
+                        transport="telegram",
+                    )
+                await log_observer_delivery_event(
+                    decision="delivered",
+                    message_type=message.type,
+                    intervention_type=message.intervention_type,
+                    urgency=message.urgency,
+                    is_scheduled=False,
+                    details={
+                        **details,
+                        "transport": "telegram",
+                        "bundle_item_count": len(ambient_items),
+                        "intervention_ids": [item.intervention_id for item in ambient_items if item.intervention_id],
+                        "queue_retained": len(ambient_items) < len(items),
+                    },
+                )
+                return len(ambient_items)
+            last_error = _prefer_delivery_error(
+                last_error,
+                str(tg_receipt.get("last_error") or "telegram_delivery_failed"),
+            )
+            continue
 
         if transport == "websocket":
             if not ambient_items or (

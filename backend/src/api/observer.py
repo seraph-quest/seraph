@@ -2793,6 +2793,9 @@ def _observer_reach_payload() -> dict[str, list[dict[str, Any]]]:
             daemon_status.get("recovery_hint") if isinstance(daemon_status.get("recovery_hint"), str) else None
         ),
     }
+    from src.extensions.telegram_transport import default_telegram_transport
+
+    telegram_available = default_telegram_transport.is_ready_for_unattended_delivery()
     state_payload = load_extension_state_payload()
     return {
         "transport_statuses": [
@@ -2802,6 +2805,7 @@ def _observer_reach_payload() -> dict[str, list[dict[str, Any]]]:
                 websocket_connection_count=websocket_connection_count,
                 daemon_connected=daemon_connected,
                 daemon_unavailable_status=daemon_unavailable_status,
+                telegram_available=telegram_available,
             )
             for transport in SUPPORTED_CHANNEL_ROUTE_TRANSPORTS
         ],
@@ -2811,6 +2815,7 @@ def _observer_reach_payload() -> dict[str, list[dict[str, Any]]]:
             websocket_connection_count=websocket_connection_count,
             daemon_connected=daemon_connected,
             daemon_unavailable_status=daemon_unavailable_status,
+            telegram_available=telegram_available,
         ),
     }
 

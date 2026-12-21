@@ -124,6 +124,7 @@ export function ConnectorsTab({ bridge }: ConnectorsTabProps) {
   const [telegramStatus, setTelegramStatus] = useState<TelegramStatusSummary | null>(null);
   const [telegramOutbox, setTelegramOutbox] = useState<TelegramOutboxSummary[]>([]);
   const [telegramError, setTelegramError] = useState<string | null>(null);
+  const [telegramTokenInput, setTelegramTokenInput] = useState("");
 
   const [mcpCards, setMcpCards] = useState<McpConnectorCard[]>([]);
   const [mcpError, setMcpError] = useState<string | null>(null);
@@ -707,34 +708,191 @@ export function ConnectorsTab({ bridge }: ConnectorsTabProps) {
         <PixelFrame className="px-editor-card" data-testid="connector-card-telegram">
           <div className="px-row-between">
             <strong>Telegram</strong>
-            <PixelBadge tone={telegramStatus?.configured ? BadgeTone.Ready : BadgeTone.Off}>
-              {telegramStatus?.pairing_state ?? "unpaired"}
+            <PixelBadge tone={telegramStatus?.configured ? BadgeTone.Ready : telegramStatus?.pairing_state === "awaiting_start" ? BadgeTone.NeedsYou : BadgeTone.Off}>
+              {telegramStatus?.configured ? "Connected" : telegramStatus?.pairing_state === "awaiting_start" ? "Waiting for /start" : "Not Connected"}
             </PixelBadge>
           </div>
           {telegramError ? <div className="px-muted">{telegramError}</div> : null}
           {telegramStatus ? (
             <>
               <div className="px-muted">
+                {telegramStatus.bot_username ? `@${telegramStatus.bot_username} · ` : ""}
                 Mode: {telegramStatus.transport_mode ?? "unavailable"} · Outbox items: {telegramOutbox.length}
               </div>
-              {telegramStatus.pairing_state === "active" ? (
-                <div className="px-row-gap">
-                  <PixelButton
-                    variant={ButtonVariant.Danger}
+              {!telegramStatus.configured && telegramStatus.pairing_state !== "awaiting_start" ? (
+                <div className="px-sidebar-stack" data-testid="telegram-step-1">
+                  <label className="px-form-row">
+                    <span className="px-muted">1. Paste @BotFather token</span>
+                    <input
+                      className="px-input"
+                      type="password"
+                      aria-label="Telegram Bot Token"
+                      placeholder="123456:ABC-DEF..."
+                      value={telegramTokenInput}
+                      onChange={(e) => setTelegramTokenInput(e.target.value)}
+                    />
+                  </label>
+                  <div className="px-row-gap">
+                    <PixelButton
+                      variant={ButtonVariant.Primary}
+                      disabled={busyKey !== null || !telegramTokenInput.trim()}
+                      onClick={() => {
+                        const token = telegramTokenInput.trim();
+                        setTelegramTokenInput("");
+                        void runAction(
+                          "telegram:token",
+                          "/api/telegram/bot-token",
+                          {
+                            method: "POST",
+                            headers: { "Content-Type": "application/json" },
+                            body: JSON.stringify({ bot_token: token }),
+                          },
+                          "Bot verified. Open Telegram and tap Start to finish pairing.",
+                          "Failed to verify Telegram bot token",
+                          setTelegramError,
+                        );
+                      }}
+                    >
+                      <span>Connect Bot</span>
+                    </PixelButton>
+                  </div>
+                </div>
+              ) : null}
+              {telegramStatus.pairing_state === "awaiting_start"
+                && typeof telegramStatus.deep_link === "string"
+                && telegramStatus.deep_link.startsWith("https://t.me/") ? (
+                <div className="px-sidebar-stack" data-testid="telegram-step-2">
+                  <div className="px-muted">
+                    2. Open your bot in Telegram and send Start to pair automatically. Pairing grants 1-year unattended delivery consent; you can revoke anytime.
+                  </div>
+                  <div className="px-row-gap">
+                    <a
+                      href={telegramStatus.deep_link}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="px-link"
+                    >
+                      Open @{telegramStatus.bot_username || "bot"} in Telegram
+                    </a>
+                    <PixelButton
+                      variant={ButtonVariant.Secondary}
+                      disabled={busyKey !== null}
+                      onClick={() =>
+                        void runAction(
+                          "telegram:poll-pair",
+                          "/api/telegram/poll-live",
+                          { method: "POST" },
+                          "Checked Telegram for pairing update.",
+                          "Failed to check Telegram updates",
+                          setTelegramError,
+                        )
+                      }
+                    >
+                      <span>Check Connection</span>
+                    </PixelButton>
+                  </div>
+                </div>
+              ) : null}
+              {telegramStatus.pairing_state !== "active" && telegramStatus.briefing_route_enabled ? (
+                <label className="px-row-gap">
+                  <input
+                    type="checkbox"
+                    checked
                     disabled={busyKey !== null}
-                    onClick={() =>
+                    onChange={() =>
                       void runAction(
-                        "telegram:revoke",
-                        "/api/telegram/revoke",
-                        { method: "POST" },
-                        "Revoked Telegram pairing.",
-                        "Failed to revoke Telegram pairing",
+                        "telegram:briefing-route",
+                        "/api/telegram/briefing-route",
+                        {
+                          method: "POST",
+                          headers: { "Content-Type": "application/json" },
+                          body: JSON.stringify({ enabled: false }),
+                        },
+                        "Daily briefings reverted to desktop/web.",
+                        "Failed to update briefing delivery route",
                         setTelegramError,
                       )
                     }
-                  >
-                    <span>Revoke</span>
-                  </PixelButton>
+                  />
+                  <span>Deliver daily briefings to Telegram (uncheck to revert)</span>
+                </label>
+              ) : null}
+              {telegramStatus.pairing_state === "active" ? (
+                <div className="px-sidebar-stack">
+                  <label className="px-row-gap">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(telegramStatus.briefing_route_enabled)}
+                      disabled={busyKey !== null}
+                      onChange={(e) =>
+                        void runAction(
+                          "telegram:briefing-route",
+                          "/api/telegram/briefing-route",
+                          {
+                            method: "POST",
+                            headers: { "Content-Type": "application/json" },
+                            body: JSON.stringify({ enabled: e.target.checked }),
+                          },
+                          e.target.checked
+                            ? "Daily briefings will deliver to Telegram first."
+                            : "Daily briefings reverted to desktop/web.",
+                          "Failed to update briefing delivery route",
+                          setTelegramError,
+                        )
+                      }
+                    />
+                    <span>Deliver daily briefings to Telegram</span>
+                  </label>
+                  <div className="px-row-gap">
+                    <PixelButton
+                      variant={ButtonVariant.Secondary}
+                      disabled={busyKey !== null}
+                      onClick={() =>
+                        void runAction(
+                          "telegram:test-send",
+                          "/api/telegram/test-send",
+                          { method: "POST" },
+                          "Sent test message to Telegram.",
+                          "Failed to send Telegram test message",
+                          setTelegramError,
+                        )
+                      }
+                    >
+                      <span>Send Test Message</span>
+                    </PixelButton>
+                    <PixelButton
+                      variant={ButtonVariant.Secondary}
+                      disabled={busyKey !== null}
+                      onClick={() =>
+                        void runAction(
+                          "telegram:poll-live",
+                          "/api/telegram/poll-live",
+                          { method: "POST" },
+                          "Checked Telegram updates.",
+                          "Failed to check Telegram updates",
+                          setTelegramError,
+                        )
+                      }
+                    >
+                      <span>Check Updates</span>
+                    </PixelButton>
+                    <PixelButton
+                      variant={ButtonVariant.Danger}
+                      disabled={busyKey !== null}
+                      onClick={() =>
+                        void runAction(
+                          "telegram:revoke",
+                          "/api/telegram/revoke",
+                          { method: "POST" },
+                          "Revoked Telegram pairing.",
+                          "Failed to revoke Telegram pairing",
+                          setTelegramError,
+                        )
+                      }
+                    >
+                      <span>Revoke</span>
+                    </PixelButton>
+                  </div>
                 </div>
               ) : null}
             </>

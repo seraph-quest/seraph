@@ -9,21 +9,28 @@ Projects active items from:
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from enum import StrEnum
+import logging
 from typing import Any
 
+from sqlalchemy import desc, or_
+from sqlmodel import col, select
+
 from src.auth.service import AuthFailure, AuthenticatedOperator
-from src.coach.checkin_delivery import held_id
+from src.coach.checkin_delivery import HELD_TYPE, held_id
 from src.coach.checkins import CheckinKind
 from src.db import engine as db_engine
-from src.db.models import OperatorIdentity, OperatorSession, QueuedInsight
+from src.db.models import GuardianIntervention, OperatorIdentity, OperatorSession, QueuedInsight
 from src.guardian import inbox as inbox_service
 from src.guardian import opportunities as opportunity_service
 from src.guardian import programme_digest as programme_digest_service
 from src.guardian.goal_programmes import GoalProgrammeError
 from src.guardian.opportunity_contracts import OpportunityError
+from src.utils.clock import get_clock
 from src.work_board.repository import BoardError
+
+logger = logging.getLogger(__name__)
 
 
 class AttentionSourceKind(StrEnum):
@@ -31,6 +38,7 @@ class AttentionSourceKind(StrEnum):
     PROGRAMME_DIGEST = "programme_digest"
     GUARDIAN_OPPORTUNITY = "guardian_opportunity"
     COACH_CHECKIN = "coach_checkin"
+    SCHEDULED_BRIEFING = "scheduled_briefing"
 
 
 def _parse_sort_ts(raw: Any) -> float:
@@ -213,6 +221,96 @@ async def build_attention_projection(
                                 "available_actions": ["discuss"],
                             }
                         )
+
+    # 5. Queued offline / missed scheduled briefings so they stay visible when the app was closed.
+    try:
+        owner_id = operator.principal.principal_id
+        cutoff = get_clock().now(timezone.utc) - timedelta(hours=48)
+        async with db_engine.get_session() as db:
+            queued_rows = list(
+                (
+                    await db.execute(
+                        select(QueuedInsight)
+                        .where(col(QueuedInsight.intervention_type) != HELD_TYPE)
+                        .where(col(QueuedInsight.created_at) >= cutoff)
+                        .where(
+                            or_(
+                                col(QueuedInsight.owner_principal_id).is_(None),
+                                col(QueuedInsight.owner_principal_id) == owner_id,
+                            )
+                        )
+                        .where(
+                            or_(
+                                col(QueuedInsight.operator_session_id).is_(None),
+                                col(QueuedInsight.operator_session_id) == operator.session_id,
+                            )
+                        )
+                        .order_by(desc(col(QueuedInsight.created_at)))
+                        .limit(min(bounded_limit, 10))
+                    )
+                ).scalars().all()
+            )
+            seen_interventions: set[str] = set()
+            for qrow in queued_rows:
+                qid = str(qrow.intervention_id or qrow.id).strip()
+                if not qid or qid in seen_interventions:
+                    continue
+                seen_interventions.add(qid)
+                created_iso = _iso_or_none(qrow.created_at)
+                _add(
+                    {
+                        "id": qid,
+                        "source_kind": AttentionSourceKind.SCHEDULED_BRIEFING.value,
+                        "title": str(qrow.reasoning or "Queued Update")[:120],
+                        "summary": str(qrow.content or "")[:600],
+                        "state": "queued_offline",
+                        "revision": 1,
+                        "created_at": created_iso,
+                        "updated_at": created_iso,
+                        "available_actions": [],
+                    }
+                )
+            missed_rows = list(
+                (
+                    await db.execute(
+                        select(GuardianIntervention)
+                        .where(col(GuardianIntervention.is_scheduled).is_(True))
+                        .where(col(GuardianIntervention.latest_outcome).in_(("queued_offline", "deferred", "failed")))
+                        .where(col(GuardianIntervention.updated_at) >= cutoff)
+                        .where(
+                            or_(
+                                col(GuardianIntervention.owner_principal_id).is_(None),
+                                col(GuardianIntervention.owner_principal_id) == owner_id,
+                            )
+                        )
+                        .order_by(desc(col(GuardianIntervention.updated_at)))
+                        .limit(min(bounded_limit, 10))
+                    )
+                ).scalars().all()
+            )
+            for mrow in missed_rows:
+                mid = str(mrow.id or "").strip()
+                if not mid or mid in seen_interventions or not str(mrow.content_excerpt or "").strip():
+                    continue
+                seen_interventions.add(mid)
+                created_iso = _iso_or_none(mrow.created_at)
+                updated_iso = _iso_or_none(mrow.updated_at or mrow.created_at)
+                _add(
+                    {
+                        "id": mid,
+                        "source_kind": AttentionSourceKind.SCHEDULED_BRIEFING.value,
+                        "title": str(mrow.reasoning or "Scheduled Briefing")[:120],
+                        "summary": str(mrow.content_excerpt or "")[:600],
+                        "state": str(mrow.latest_outcome or "queued_offline"),
+                        "revision": 1,
+                        "created_at": created_iso,
+                        "updated_at": updated_iso,
+                        "available_actions": [],
+                    }
+                )
+    except Exception:
+        logger.warning("Failed to project scheduled briefings into attention feed", exc_info=True)
+        degraded_sources.append(AttentionSourceKind.SCHEDULED_BRIEFING.value)
 
     projected.sort(
         key=lambda item: (

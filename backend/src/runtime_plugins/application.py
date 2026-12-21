@@ -418,6 +418,95 @@ async def _management_only_services(cause: str):
             await seam.detach()
 
 
+async def _run_adr043_boot_recovery(source: object) -> None:
+    """Record ADR-043 boot orphans and attempt fail-soft kernel-proof reconciliation.
+
+    Runs inside ``with current_task_service():`` after
+    ``repository_source_service`` is attached and strictly before
+    ``init_scheduler()``. Never crashes server boot if an orphan cannot be
+    proven dead or recovered.
+    """
+    log = logging.getLogger(__name__)
+    from sqlalchemy import select
+    from sqlmodel import col, desc
+
+    from src.db.engine import get_session
+    from src.db.models import WorkBoardAttempt, WorkflowRunState
+    from src.execution.repo_restart_reconciler import (
+        RepoRestartRecoveryError,
+        repo_restart_reconciler,
+    )
+    from src.workflows.repo_restart_recovery import record_boot_orphans
+
+    try:
+        orphan_ids = await record_boot_orphans(source)
+    except Exception:
+        log.warning("ADR-043 boot orphan recording failed; continuing boot fail-soft", exc_info=True)
+        return
+
+    if not orphan_ids:
+        return
+
+    log.warning("ADR-043 boot recovery detected %d orphaned repository run(s)", len(orphan_ids))
+    for job_id in sorted(orphan_ids):
+        try:
+            async with get_session() as db:
+                run = (
+                    await db.execute(
+                        select(WorkflowRunState).where(col(WorkflowRunState.run_identity) == job_id)
+                    )
+                ).scalar_one_or_none()
+                if run is None:
+                    log.warning("ADR-043 boot recovery skipped missing run job_id=%s", job_id)
+                    continue
+                owner_principal_id = str(run.owner_principal_id or "")
+                if not owner_principal_id:
+                    log.warning("ADR-043 boot recovery skipped run without owner job_id=%s", job_id)
+                    continue
+                attempt = (
+                    await db.execute(
+                        select(WorkBoardAttempt)
+                        .where(
+                            col(WorkBoardAttempt.workflow_run_id) == job_id,
+                            col(WorkBoardAttempt.ended_at).is_(None),
+                        )
+                        .order_by(
+                            desc(col(WorkBoardAttempt.created_at)),
+                            desc(col(WorkBoardAttempt.attempt_id)),
+                        )
+                        .limit(1)
+                    )
+                ).scalar_one_or_none()
+                task_id = attempt.task_id if attempt is not None else None
+                attempt_id = attempt.attempt_id if attempt is not None else None
+
+            receipt = await repo_restart_reconciler.reconcile_run(
+                owner_principal_id=owner_principal_id,
+                job_id=job_id,
+                task_id=task_id,
+                attempt_id=attempt_id,
+            )
+            log.info(
+                "ADR-043 boot recovery reconciled job_id=%s outcome=%s reason=%s",
+                job_id,
+                receipt.outcome.value,
+                receipt.reason,
+            )
+        except RepoRestartRecoveryError as exc:
+            log.warning(
+                "ADR-043 boot recovery held job_id=%s code=%s message=%s",
+                job_id,
+                exc.code.value,
+                exc.message,
+            )
+        except Exception:
+            log.warning(
+                "ADR-043 boot recovery failed unexpectedly for job_id=%s; leaving orphan visible",
+                job_id,
+                exc_info=True,
+            )
+
+
 @asynccontextmanager
 async def _full_services(app: FastAPI):
     """Start and stop the services; their ``.stop()`` calls run with the gate open."""
@@ -739,6 +828,11 @@ async def _full_services(app: FastAPI):
                             logging.getLogger(__name__).warning(
                                 "Runtime adapter %s degraded (%s)", status.get("adapter") or status.get("domain"),
                                 status.get("reason"))
+                    # ADR-043 (#1063): record boot orphans and reconcile provably dead
+                    # repository runs while repository_source_service is attached and
+                    # strictly before init_scheduler() starts any background tick.
+                    if _dispatcher.general_tasks is not None and _dispatcher.general_tasks.repository_source_service is not None:
+                        await _run_adr043_boot_recovery(_dispatcher.general_tasks.repository_source_service)
                     # #1025: the host started and the boot cutover ran first, so gated
                     # timers start only under the post-cutover epoch. The one scheduler
                     # instance runs retention jobs whatever the owner rows say; the

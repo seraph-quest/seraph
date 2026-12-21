@@ -230,4 +230,168 @@ describe("QuestLogView P3 Routines tab and Proactive Triage Desk", () => {
     fireEvent.click(screen.getByRole("tab", { name: "Routines" }));
     await waitFor(() => expect(screen.getByTestId("routines-tab")).toBeTruthy());
   });
+
+  it("renders Standing Goals card on desktop, supports create/evaluate/pause/resume/cancel, and hides on paired mobile", async () => {
+    const calls: Array<{ path: string; method: string; body?: Record<string, unknown> }> = [];
+    let contracts = [
+      {
+        contract_id: "sgc-1",
+        goal_id: "g-1",
+        title: "Keep README green",
+        exit_gates: [{ gate_id: "gate-1", kind: "file_exists", relative_path: "README.md" }],
+        max_iterations: 5,
+        max_wall_clock_seconds: 3600,
+        status: "active",
+        iteration_count: 1,
+        revision: 2,
+        checkpoints: [
+          {
+            iteration: 1,
+            recorded_at: "2026-12-21T09:00:00Z",
+            elapsed_seconds: 12,
+            all_gates_passed: false,
+            status_after: "active",
+            checkpoint_digest: "a".repeat(64),
+          },
+        ],
+      },
+    ];
+
+    const apiFetch = vi.fn(async (path: string, init?: RequestInit) => {
+      const method = (init?.method ?? "GET").toUpperCase();
+      const body = typeof init?.body === "string" ? (JSON.parse(init.body) as Record<string, unknown>) : undefined;
+      calls.push({ path, method, body });
+
+      if (path === "/api/goals/tree") {
+        return jsonResp([
+          { id: "g-1", title: "Ship C2", level: "weekly", domain: "productivity", status: "active", revision: 1, children: [] },
+        ]);
+      }
+      if (path === "/api/goals/dashboard") return jsonResp({ active_count: 1, completed_count: 0 });
+      if (path === "/api/guardian/opportunities?limit=10") return jsonResp({ opportunities: [] });
+      if (path === "/api/coach/journal/rhythm") return jsonResp({ paused: false });
+      if (path === "/api/coach/journal/checkins/morning/focus") return jsonResp({});
+      if (path === "/api/guardian/inbox/attention?limit=20") return jsonResp({ unread_count: 0, items: [] });
+      if (path === "/api/work-board/standing-goals" && method === "GET") {
+        return jsonResp({ contracts });
+      }
+      if (path === "/api/work-board/standing-goals" && method === "POST") {
+        contracts = [
+          ...contracts,
+          {
+            contract_id: "sgc-2",
+            goal_id: "g-1",
+            title: "Docs gate",
+            exit_gates: [{ gate_id: "gate-1", kind: "file_exists", relative_path: "docs/done.md" }],
+            max_iterations: 4,
+            max_wall_clock_seconds: 3600,
+            status: "active",
+            iteration_count: 0,
+            revision: 1,
+            checkpoints: [],
+          },
+        ];
+        return jsonResp({ contract: contracts[1] });
+      }
+      if (path === "/api/work-board/standing-goals/sgc-1/evaluate") {
+        return jsonResp({ contract: contracts[0] });
+      }
+      if (path === "/api/work-board/standing-goals/sgc-1/pause") {
+        contracts = contracts.map((c) => (c.contract_id === "sgc-1" ? { ...c, status: "paused" } : c));
+        return jsonResp({ contract: contracts[0] });
+      }
+      if (path === "/api/work-board/standing-goals/sgc-1/resume") {
+        contracts = contracts.map((c) => (c.contract_id === "sgc-1" ? { ...c, status: "active" } : c));
+        return jsonResp({ contract: contracts[0] });
+      }
+      if (path === "/api/work-board/standing-goals/sgc-1/cancel") {
+        contracts = contracts.map((c) => (c.contract_id === "sgc-1" ? { ...c, status: "cancelled" } : c));
+        return jsonResp({ contract: contracts[0] });
+      }
+      return jsonResp({}, 404);
+    });
+
+    render(
+      <QuestLogView
+        bridge={makeBridge({ apiFetch })}
+        onStartCheckInInSanctum={vi.fn(async () => true)}
+      />,
+    );
+
+    const card = await screen.findByTestId("standing-goals-card");
+    await waitFor(() => expect(within(card).getByText("Keep README green")).toBeTruthy());
+    expect(within(card).getByText(/Iterations: 1\/5/)).toBeTruthy();
+
+    fireEvent.click(within(card).getByRole("button", { name: "New Contract" }));
+    fireEvent.change(within(card).getByLabelText("Standing Goal Title"), { target: { value: "Docs gate" } });
+    fireEvent.change(within(card).getByLabelText("Exit Gate Path"), { target: { value: "docs/done.md" } });
+    fireEvent.change(within(card).getByLabelText("Max Iterations"), { target: { value: "4" } });
+    fireEvent.click(within(card).getByRole("button", { name: "Add Standing Goal" }));
+    await waitFor(() => expect(within(card).getByText("Docs gate")).toBeTruthy());
+    expect(calls.find((c) => c.path === "/api/work-board/standing-goals" && c.method === "POST")?.body).toMatchObject({
+      goal_id: "g-1",
+      title: "Docs gate",
+      max_iterations: 4,
+      exit_gates: [{ gate_id: "gate-1", kind: "file_exists", relative_path: "docs/done.md" }],
+    });
+
+    const firstItem = within(card).getByText("Keep README green").closest("li") as HTMLElement;
+    fireEvent.click(within(firstItem).getByRole("button", { name: "Evaluate" }));
+    await waitFor(() => expect(calls.some((c) => c.path === "/api/work-board/standing-goals/sgc-1/evaluate")).toBe(true));
+
+    fireEvent.click(within(firstItem).getByRole("button", { name: "Pause" }));
+    await waitFor(() => expect(within(firstItem).getByRole("button", { name: "Resume" })).toBeTruthy());
+
+    fireEvent.click(within(firstItem).getByRole("button", { name: "Resume" }));
+    await waitFor(() => expect(within(firstItem).getByRole("button", { name: "Pause" })).toBeTruthy());
+
+    fireEvent.click(within(firstItem).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(within(firstItem).getByText("cancelled")).toBeTruthy());
+
+    // Paired mobile hides Standing Goals card and never requests standing-goals endpoint.
+    cleanup();
+    calls.length = 0;
+    render(
+      <QuestLogView
+        bridge={makeBridge({
+          platform: HostPlatform.TauriIos,
+          apiFetch,
+          getMobilePairingStatus: async () => ({
+            configured: true,
+            origin: "https://seraph.ts.net",
+            pairing_id_prefix: "pair-1",
+          }),
+        })}
+        onStartCheckInInSanctum={vi.fn(async () => true)}
+      />,
+    );
+    await screen.findByTestId("quest-mobile-scope-note");
+    expect(screen.queryByTestId("standing-goals-card")).toBeNull();
+    expect(calls.some((c) => c.path.includes("standing-goals"))).toBe(false);
+  });
+
+  it("shows standing goal error notice when GET /api/work-board/standing-goals fails", async () => {
+    const apiFetch = vi.fn(async (path: string) => {
+      if (path === "/api/goals/tree") return jsonResp([]);
+      if (path === "/api/goals/dashboard") return jsonResp({ active_count: 0, completed_count: 0 });
+      if (path === "/api/guardian/opportunities?limit=10") return jsonResp({ opportunities: [] });
+      if (path === "/api/coach/journal/rhythm") return jsonResp({ paused: false });
+      if (path === "/api/coach/journal/checkins/morning/focus") return jsonResp({});
+      if (path === "/api/guardian/inbox/attention?limit=20") return jsonResp({ unread_count: 0, items: [] });
+      if (path === "/api/work-board/standing-goals") return jsonResp({ detail: "boom" }, 500);
+      return jsonResp({}, 404);
+    });
+
+    render(
+      <QuestLogView
+        bridge={makeBridge({ apiFetch })}
+        onStartCheckInInSanctum={vi.fn(async () => true)}
+      />,
+    );
+
+    const card = await screen.findByTestId("standing-goals-card");
+    await waitFor(() =>
+      expect(within(card).getByTestId("standing-goal-notice").textContent).toContain("HTTP 500"),
+    );
+  });
 });

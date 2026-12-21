@@ -208,6 +208,7 @@ OWNERS: tuple[Owner, ...] = (
     *_owned("seraph.tasks.v1", _T, {
         f"{_LS}durable_job_repository.recover_stale_jobs]": "lifespan_step",
         f"{_LS}current_task_service]": "lifespan_step",
+        f"{_LS}_run_adr043_boot_recovery]": "lifespan_step",
         "src.work_board.general_task:GeneralTaskService": "lifecycle_method",
         "src.work_board.general_task:GeneralTaskService.retain_native_invocation.closed": "background_task",
     }, required=True),
@@ -348,7 +349,8 @@ OWNERS: tuple[Owner, ...] = (
             "calendar_scan", "strategist_tick", "guardian_opportunity_assessment", "daily_briefing",
             "evening_review", "activity_digest", "end_of_day_goal_report", "weekly_activity_review",
             "screenshot_folder_ingest", "screenshot_folder_analysis", "screenshot_observation_digest",
-            "inference_ledger_verification", "nightly_judgment_rule_drafting", "connector_triage_ingest")},
+            "inference_ledger_verification", "nightly_judgment_rule_drafting", "connector_triage_ingest",
+            "standing_goal_driver")},
     }),
     *_owned("seraph.dispatch.v1", "seraph-lifecycle", {
         f"{_JOB}work_board_dispatch]": "scheduler_job",

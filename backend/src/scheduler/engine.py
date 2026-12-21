@@ -196,6 +196,10 @@ def init_scheduler(*, retention_only: bool = False) -> AsyncIOScheduler | None:
         CONNECTOR_TRIAGE_INTERVAL_MINUTES,
         run_connector_triage,
     )
+    from src.scheduler.jobs.standing_goal_driver import (
+        STANDING_GOAL_DRIVER_INTERVAL_MINUTES,
+        run_standing_goal_driver,
+    )
 
     jobs = [
         {
@@ -379,6 +383,19 @@ def init_scheduler(*, retention_only: bool = False) -> AsyncIOScheduler | None:
             "trigger": IntervalTrigger(minutes=CONNECTOR_TRIAGE_INTERVAL_MINUTES),
             "id": "connector_triage_ingest",
             "name": "Quiet-hours connector triage ingest",
+            "misfire_grace_time": 120,
+        },
+        {
+            # #1108: bounded deterministic evaluator for active standing /goal contracts (no inference).
+            "func": _async_job_wrapper(
+                run_standing_goal_driver,
+                loop,
+                job_id="standing_goal_driver",
+                allow_model_inference=False,
+            ),
+            "trigger": IntervalTrigger(minutes=STANDING_GOAL_DRIVER_INTERVAL_MINUTES),
+            "id": "standing_goal_driver",
+            "name": "Standing goal contract driver",
             "misfire_grace_time": 120,
         },
     ]

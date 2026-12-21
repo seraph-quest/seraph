@@ -1615,3 +1615,58 @@ export interface JudgmentRuleDraftItem {
   created_at: string;
   updated_at: string;
 }
+
+export enum StandingGoalStatus {
+  Active = "active",
+  Paused = "paused",
+  Completed = "completed",
+  Failed = "failed",
+  BudgetExhausted = "budget_exhausted",
+  Cancelled = "cancelled",
+}
+
+export enum StandingGoalExitGateKind {
+  FileExists = "file_exists",
+  FileContains = "file_contains",
+  JsonFieldEquals = "json_field_equals",
+  TaskStatusEquals = "task_status_equals",
+  CommandExitZero = "command_exit_zero",
+}
+
+export interface StandingGoalExitGate {
+  gate_id: string;
+  kind: StandingGoalExitGateKind | string;
+  description?: string;
+  relative_path?: string | null;
+  pattern?: string | null;
+  json_path?: string | null;
+  expected_value?: string | number | boolean | null;
+  task_id?: string | null;
+  expected_task_status?: string | null;
+  argv?: string[];
+}
+
+export interface StandingGoalCheckpoint {
+  iteration: number;
+  recorded_at: string;
+  elapsed_seconds: number;
+  all_gates_passed: boolean;
+  status_after: StandingGoalStatus | string;
+  note?: string;
+  checkpoint_digest: string;
+}
+
+export interface StandingGoalContract {
+  contract_id: string;
+  goal_id: string;
+  title: string;
+  exit_gates: StandingGoalExitGate[];
+  max_iterations: number;
+  max_wall_clock_seconds: number;
+  status: StandingGoalStatus | string;
+  iteration_count: number;
+  revision: number;
+  created_at?: string | null;
+  updated_at?: string | null;
+  checkpoints?: StandingGoalCheckpoint[];
+}

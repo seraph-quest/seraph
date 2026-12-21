@@ -28,6 +28,7 @@ import asyncio
 import errno
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -46,9 +47,16 @@ from sqlalchemy import text
 from sqlmodel import col, select
 
 from config.settings import settings
-from src.auth.service import AuthenticatedOperator
+from src.auth.service import AuthenticatedOperator, list_active_operator_sessions
 from src.db import engine as database
 from src.db.models import AuditEvent, Goal, WorkBoardStatus, WorkBoardTask
+from src.runtime_plugins.lifecycle import (
+    LifecycleBlocked,
+    assert_tick_fence,
+    current_tick,
+    fenced_step,
+)
+from src.security.trust_contract import PrincipalType, TrustPrincipal
 from src.utils.background import run_in_tracked_thread
 from src.utils.clock import get_clock
 
@@ -1611,6 +1619,93 @@ class StandingGoalContractService:
                 )
             )
             return updated
+
+    async def evaluate_due_contracts(
+        self,
+        *,
+        now: datetime | None = None,
+        workspace_root: Path | None = None,
+        command_runner: SandboxedCommandRunner | None = None,
+        max_contracts_per_session: int = MAX_STANDING_CONTRACTS_PER_GOAL,
+        counts: dict[str, int] | None = None,
+    ) -> dict[str, int]:
+        """Evaluate active standing goal contracts for all active operator sessions.
+
+        Uses ``list_active_operator_sessions(now)`` so revoked, replaced,
+        tombstoned, or expired sessions are never evaluated. Wraps each
+        evaluation in ``with fenced_step():`` so stale scheduler epochs cannot
+        commit writes. Re-raises ``LifecycleBlocked`` / ``LifecycleFenced`` so
+        the scheduler records a visible block. Never performs model inference.
+        """
+        effective_now = _aware_utc(now) if now is not None else self._now()
+        bound = max(1, int(max_contracts_per_session))
+        active_sessions = await list_active_operator_sessions(effective_now)
+        if counts is None:
+            counts = {
+                "sessions_checked": 0,
+                "contracts_checked": 0,
+                "completed_count": 0,
+                "exhausted_count": 0,
+                "failed_contracts": 0,
+            }
+        if not active_sessions:
+            return counts
+
+        log = logging.getLogger(__name__)
+        for session_id, principal_id, identity_id in active_sessions:
+            operator = AuthenticatedOperator(
+                session_id=session_id,
+                principal=TrustPrincipal(
+                    principal_id=principal_id,
+                    principal_type=PrincipalType.OPERATOR,
+                    grants=(),
+                ),
+                idle_expires_at=effective_now,
+                absolute_expires_at=effective_now,
+                operator_identity_id=identity_id,
+            )
+            counts["sessions_checked"] += 1
+            try:
+                contracts = await self.list_contracts(operator=operator)
+                active_contracts = [
+                    contract for contract in contracts if contract.status is StandingGoalStatus.ACTIVE
+                ][:bound]
+                for contract in active_contracts:
+                    try:
+                        if current_tick() is not None:
+                            async with database.get_session() as fence_db:
+                                await assert_tick_fence(fence_db)
+                        with fenced_step():
+                            updated, _record = await self.evaluate_iteration(
+                                operator=operator,
+                                contract_id=contract.contract_id,
+                                note="",
+                                workspace_root=workspace_root,
+                                command_runner=command_runner,
+                            )
+                        counts["contracts_checked"] += 1
+                        if updated.status is StandingGoalStatus.COMPLETED:
+                            counts["completed_count"] += 1
+                        elif updated.status is StandingGoalStatus.BUDGET_EXHAUSTED:
+                            counts["exhausted_count"] += 1
+                    except LifecycleBlocked:
+                        raise
+                    except Exception:
+                        counts["failed_contracts"] += 1
+                        log.exception(
+                            "standing_goal_driver evaluation failed for contract_id=%s session_id=%s",
+                            contract.contract_id,
+                            session_id,
+                        )
+            except LifecycleBlocked:
+                raise
+            except Exception:
+                counts["failed_contracts"] += 1
+                log.exception(
+                    "standing_goal_driver failed loading contracts for session_id=%s",
+                    session_id,
+                )
+        return counts
 
 
 standing_goal_service = StandingGoalContractService()

@@ -419,24 +419,61 @@ export function WorkBoardTaskInspector({
 
   const handleSourceRecovery = (action: RepoSourceRecoveryAction) =>
     runAction("repo-recovery", async (gen) => {
-      const jobId = resolveRepairJobId();
       const jobRev = repoRepair?.revision;
-      if (!jobId || typeof jobRev !== "number") {
-        throw new Error("Missing repository repair revision for source recovery.");
+      const taskRev = detail?.task_revision;
+      const hasValidTaskRev = typeof taskRev === "number" && Number.isInteger(taskRev) && taskRev >= 1;
+      const hasValidJobRev = typeof jobRev === "number" && Number.isInteger(jobRev) && jobRev >= 0;
+      let resp: Response;
+      if (taskId && hasValidTaskRev) {
+        const body: {
+          expected_task_revision: number;
+          expected_job_revision?: number;
+          action: RepoSourceRecoveryAction;
+        } = {
+          expected_task_revision: taskRev,
+          action,
+        };
+        if (hasValidJobRev) {
+          body.expected_job_revision = jobRev;
+        }
+        resp = await bridge.apiFetch(
+          `/api/work-board/tasks/${encodeURIComponent(taskId)}/source-recovery`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(body),
+          },
+        );
+      } else {
+        const jobId = resolveRepairJobId();
+        if (!jobId || !hasValidJobRev) {
+          throw new Error("Missing repository repair revision for source recovery.");
+        }
+        resp = await bridge.apiFetch(
+          `/api/workflows/repo-repair/${encodeURIComponent(jobId)}/source-recovery`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              expected_job_revision: jobRev,
+              action,
+            }),
+          },
+        );
       }
-      const resp = await bridge.apiFetch(
-        `/api/workflows/repo-repair/${encodeURIComponent(jobId)}/source-recovery`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            expected_job_revision: jobRev,
-            action,
-          }),
-        },
-      );
       if (gen !== generationRef.current) return;
-      if (!resp.ok) throw new Error(`Source recovery failed (HTTP ${resp.status}).`);
+      if (!resp.ok) {
+        const payload = (await resp.json().catch(() => null)) as { detail?: { code?: unknown } | string } | null;
+        const detailCode = typeof payload?.detail === "object" && payload?.detail !== null
+          && typeof payload.detail.code === "string"
+          ? payload.detail.code
+          : null;
+        throw new Error(
+          detailCode
+            ? `Source recovery failed (HTTP ${resp.status}: ${detailCode}).`
+            : `Source recovery failed (HTTP ${resp.status}).`,
+        );
+      }
       setNotice(`Source recovery (${action}) submitted.`);
       await loadInspector();
     });

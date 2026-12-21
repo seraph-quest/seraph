@@ -656,7 +656,7 @@ def create_app() -> FastAPI:
     app = FastAPI(
         **schema_routes,
         title="Seraph AI Assistant",
-        version="2026.12.3",
+        version="2026.12.4",
         debug=settings.debug,
     )
     # A pure factory (#1211): building the application starts nothing. Only the worker entry

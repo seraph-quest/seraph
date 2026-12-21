@@ -16,11 +16,29 @@ from src.observer.screenshot_folder_source import (
 from src.observer.screenshot_semantic_analysis import (screenshot_semantic_analysis_background_slots,
                                                            screenshot_semantic_analysis_enabled)
 from src.utils.background import track_task
+from src.utils.clock import get_clock
 
 logger = logging.getLogger(__name__)
 _ANALYSIS_LOCK = asyncio.Lock()
 _MAX_SCHEDULED_ANALYSIS_LIMIT = 100
 _MAX_SCHEDULED_ANALYSIS_CONCURRENCY = 2
+_EMPTY_BACKLOG_AUDIT_INTERVAL_SECONDS = 3600.0
+_LAST_AUDITED_AT_KEY = "last_audited_at"
+_EMPTY_BACKLOG_AUDIT_STATE: dict[str, float] = {}
+
+
+def reset_empty_backlog_audit_throttle() -> None:
+    """Clear the in-process empty-backlog skip audit throttle."""
+    _EMPTY_BACKLOG_AUDIT_STATE.clear()
+
+
+def _should_audit_empty_backlog() -> bool:
+    now = get_clock().monotonic()
+    last = _EMPTY_BACKLOG_AUDIT_STATE.get(_LAST_AUDITED_AT_KEY)
+    if last is not None and 0.0 <= (now - last) < _EMPTY_BACKLOG_AUDIT_INTERVAL_SECONDS:
+        return False
+    _EMPTY_BACKLOG_AUDIT_STATE[_LAST_AUDITED_AT_KEY] = now
+    return True
 
 
 def _clamped_limit() -> int:
@@ -71,6 +89,7 @@ async def run_screenshot_folder_analysis() -> None:
         return
     from src.runtime_plugins.profiles import screenshot_folder_ingest_enabled
     if not screenshot_folder_ingest_enabled():
+        reset_empty_backlog_audit_throttle()
         logger.info("screenshot_folder_analysis: skipped; screenshot folder ingest disabled")
         await log_scheduler_job_event(
             job_name="screenshot_folder_analysis",
@@ -147,6 +166,7 @@ async def run_screenshot_folder_analysis() -> None:
                     stopped_reason = "backlog_empty"
                     break
     except asyncio.TimeoutError:
+        reset_empty_backlog_audit_throttle()
         await adapter_gate.record_run(
             "screenshot_folder_analysis", "screenshot_analysis_timed_out",
             "The last screenshot analysis did not finish in time. Check the vision model in Settings; the next "
@@ -167,6 +187,7 @@ async def run_screenshot_folder_analysis() -> None:
         )
         return
     except Exception as exc:
+        reset_empty_backlog_audit_throttle()
         await adapter_gate.record_run(
             "screenshot_folder_analysis", "screenshot_analysis_error",
             "The last screenshot analysis stopped on an internal error. See the backend log, and restart Seraph if it "
@@ -198,34 +219,48 @@ async def run_screenshot_folder_analysis() -> None:
         outcome = "degraded"
     elif result.analyzed == 0:
         outcome = "skipped"
-    logger.info(
-        "screenshot_folder_analysis: completed outcome=%s scanned=%d analyzed=%d failed=%d skipped=%d duration_ms=%d",
-        outcome,
-        result.scanned,
-        result.analyzed,
-        result.failed,
-        result.skipped,
-        int((perf_counter() - started_at) * 1000),
-    )
-    await log_scheduler_job_event(
-        job_name="screenshot_folder_analysis",
-        outcome=outcome,
-        details={
-            "duration_ms": int((perf_counter() - started_at) * 1000),
-            "scanned": result.scanned,
-            "analyzed": result.analyzed,
-            "failed": result.failed,
-            "skipped": result.skipped,
-            "concurrency": _clamped_concurrency(),
-            "batch_limit": last_batch_limit,
-            "feeder_iterations": feeder_iterations,
-            "stopped_reason": stopped_reason,
-        },
-    )
-    logger.info(
-        "screenshot_folder_analysis: scanned=%d analyzed=%d failed=%d skipped=%d",
-        result.scanned,
-        result.analyzed,
-        result.failed,
-        result.skipped,
-    )
+    duration_ms = int((perf_counter() - started_at) * 1000)
+    if outcome == "skipped" and result.scanned == 0 and stopped_reason == "backlog_empty":
+        # Polled every second: audit only on transition into empty backlog and at most hourly thereafter.
+        should_audit = _should_audit_empty_backlog()
+    else:
+        should_audit = True
+        if result.scanned > 0:
+            reset_empty_backlog_audit_throttle()
+    if should_audit:
+        logger.info(
+            "screenshot_folder_analysis: completed outcome=%s scanned=%d analyzed=%d failed=%d skipped=%d duration_ms=%d",
+            outcome,
+            result.scanned,
+            result.analyzed,
+            result.failed,
+            result.skipped,
+            duration_ms,
+        )
+        await log_scheduler_job_event(
+            job_name="screenshot_folder_analysis",
+            outcome=outcome,
+            details={
+                "duration_ms": duration_ms,
+                "scanned": result.scanned,
+                "analyzed": result.analyzed,
+                "failed": result.failed,
+                "skipped": result.skipped,
+                "concurrency": _clamped_concurrency(),
+                "batch_limit": last_batch_limit,
+                "feeder_iterations": feeder_iterations,
+                "stopped_reason": stopped_reason,
+            },
+        )
+        logger.info(
+            "screenshot_folder_analysis: scanned=%d analyzed=%d failed=%d skipped=%d",
+            result.scanned,
+            result.analyzed,
+            result.failed,
+            result.skipped,
+        )
+    else:
+        logger.debug(
+            "screenshot_folder_analysis: empty backlog skip suppressed duration_ms=%d",
+            duration_ms,
+        )

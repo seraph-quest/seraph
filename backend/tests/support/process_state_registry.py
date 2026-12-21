@@ -219,6 +219,10 @@ PROCESS_STATE: dict[str, Entry] = {
     "src.scheduler.background_inference:_lock": Entry("primitive", RESTORE),
     "src.execution.agent_network_allowlist:_lock": Entry("primitive", RESTORE),
     "src.scheduler.jobs.screenshot_folder_analysis:_ANALYSIS_LOCK": Entry("primitive", RESTORE),
+    "src.scheduler.jobs.screenshot_folder_analysis:_EMPTY_BACKLOG_AUDIT_STATE": Entry(
+        "container",
+        Reset("src.scheduler.jobs.screenshot_folder_analysis:reset_empty_backlog_audit_throttle"),
+    ),
     "src.scheduler.jobs.screenshot_folder_ingest:_INGEST_LOCK": Entry("primitive", RESTORE),
     "src.vault.refs:_lock": Entry("primitive", RESTORE),
     "src.workflows.native_software_engineering:_NATIVE_EXECUTION_LOCK": Entry("primitive", RESTORE),

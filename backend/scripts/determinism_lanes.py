@@ -189,6 +189,30 @@ def invocations_for(files: list[str], *, quiet: bool = False) -> list[tuple[str,
     return result
 
 
+def batched_stress_invocations(files: list[str]) -> list[tuple[str, list[str]]]:
+    """Batch plain test files into one pytest process while keeping specialized targets separate.
+
+    Cross-file shuffling inside the plain batch mirrors CI's ``--single-process`` shards.
+    Duplicate paths are preserved only once.
+    """
+    unique_files = list(dict.fromkeys(files))
+    plain: list[str] = []
+    specialized: list[tuple[str, list[str]]] = []
+    for path in unique_files:
+        entries = invocations_for([path], quiet=True)
+        if len(entries) == 1 and entries[0] == (path, [path]):
+            plain.append(path)
+        else:
+            specialized.extend(entries)
+    result: list[tuple[str, list[str]]] = []
+    if len(plain) == 1:
+        result.append((plain[0], [plain[0]]))
+    elif plain:
+        result.append(("changed-files", plain))
+    result.extend(specialized)
+    return result
+
+
 # -- JUnit --------------------------------------------------------------------------
 def node_id(classname: str, name: str, backend: Path = BACKEND) -> str:
     """Rebuild a pytest node id from a JUnit testcase (``tests.test_x.TestY`` + ``test_z``).
@@ -341,20 +365,37 @@ def plan_stress(files: list[str], *, runs: int, contention: int, budget_seconds:
     unmeasured = statistics.median(durations.values()) if durations else 15.0
     slowdown = contention + 1
 
-    def cost(path: str) -> float:
-        per_run = durations.get(path, unmeasured) * slowdown + len(invocations_for([path], quiet=True)) * (
-            CONTENDED_STARTUP_SECONDS)
+    unique_files = list(dict.fromkeys(files))
+    cached_entries: dict[str, list[tuple[str, list[str]]]] = {
+        path: invocations_for([path], quiet=True) for path in unique_files
+    }
+
+    def is_plain(path: str) -> bool:
+        entries = cached_entries[path]
+        return len(entries) == 1 and entries[0] == (path, [path])
+
+    def cost(path: str, *, plain_batched: bool) -> float:
+        startup_count = 0 if (is_plain(path) and plain_batched) else len(cached_entries[path])
+        per_run = durations.get(path, unmeasured) * slowdown + startup_count * CONTENDED_STARTUP_SECONDS
         return per_run * runs
 
     selected: list[str] = []
     skipped: list[tuple[str, float]] = []
     estimate = 0.0
-    for path in sorted(files, key=lambda item: (cost(item), item)):
-        if estimate + cost(path) > budget_seconds:
-            skipped.append((path, cost(path)))
+    plain_batched = False
+    remaining = list(unique_files)
+    while remaining:
+        remaining.sort(key=lambda item: (cost(item, plain_batched=plain_batched), item))
+        path = remaining.pop(0)
+        item_cost = cost(path, plain_batched=plain_batched)
+        if estimate + item_cost > budget_seconds:
+            # Record standalone cost since the warning suggests rerunning this file alone.
+            skipped.append((path, cost(path, plain_batched=False)))
             continue
         selected.append(path)
-        estimate += cost(path)
+        estimate += item_cost
+        if is_plain(path):
+            plain_batched = True
     return selected, skipped, estimate
 
 
@@ -379,7 +420,7 @@ def lane_stress(args: argparse.Namespace) -> int:
     if not selected:
         log("no changed test file fits the stress budget; nothing stressed")
         return 0
-    invocations = invocations_for(selected)
+    invocations = batched_stress_invocations(selected)
     scale = args.contention + 1
     base_seed = args.seed if args.seed is not None else random.SystemRandom().randrange(1, 2**31)
     log(f"stressing {len(selected)} file(s), {args.runs} runs, base seed {base_seed} "
@@ -400,9 +441,11 @@ def lane_stress(args: argparse.Namespace) -> int:
                     break
                 report = junit_dir / f"run{run:02d}-{re.sub(r'[^A-Za-z0-9_.-]+', '_', label)}.xml"
                 began = time.perf_counter()
-                cut_by_deadline = remaining < run_timeout
+                batch_size = len(invocation) if label == "changed-files" else 1
+                invocation_timeout = run_timeout * max(1, batch_size)
+                cut_by_deadline = remaining < invocation_timeout
                 code = run_pytest(pytest_command(invocation, seed=seed, junit=report, watchdog_scale=scale),
-                                  timeout=min(run_timeout, remaining))
+                                  timeout=min(invocation_timeout, remaining))
                 log(f"run {run}/{args.runs} seed {seed} {label} -> {code} ({time.perf_counter() - began:.1f}s)")
                 if code == 124 and cut_by_deadline:
                     # Killed by the lane's own deadline, not the test's bound:
@@ -414,7 +457,8 @@ def lane_stress(args: argparse.Namespace) -> int:
                 if code == NO_TESTS_COLLECTED:
                     log(f"{label}: no test ran (all quarantined or none selected); not a failure")
                 elif code != 0:
-                    failing_runs.append((run, label, seed))
+                    display_label = f"{label} [{', '.join(invocation)}]" if label == "changed-files" else label
+                    failing_runs.append((run, display_label, seed))
             if stopped:
                 break
             completed_runs = run

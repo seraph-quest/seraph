@@ -167,6 +167,34 @@ export enum GrantScope {
   SessionLowRisk = "session_low_risk",
 }
 
+export enum LowRiskActionKind {
+  LocalUnsentDraft = "local_unsent_draft",
+  BoundedLocalNoteAppend = "bounded_local_note_append",
+}
+
+export interface SessionLowRiskGrantMetadata {
+  grant_id: string;
+  grant_scope: GrantScope;
+  risk_tier: WriteRiskTier;
+  owner_principal_id: string;
+  operator_session_id: string;
+  allowed_actions: LowRiskActionKind[];
+  note_vault_root: string | null;
+  max_append_bytes: number;
+  granted_at: string;
+}
+
+export interface SessionLowRiskGrantStatus {
+  active: boolean;
+  grant: SessionLowRiskGrantMetadata | null;
+}
+
+export interface ActionApprovalDecisionOptions {
+  activateSessionGrant?: boolean;
+  allowedActions?: LowRiskActionKind[];
+  noteVaultRoot?: string;
+}
+
 export interface ActionApprovalCardPayload {
   card_id: string;
   connector_id: string;
@@ -194,6 +222,8 @@ export interface PixelMessage {
   approvalId?: string;
   actionApprovalCard?: ActionApprovalCardPayload;
   riskLevel?: string;
+  riskTier?: WriteRiskTier;
+  actionKind?: string;
   requiredPermissions?: string[];
   question?: string;
   reason?: string | null;
@@ -213,6 +243,9 @@ export interface PendingApprovalItem {
   summary?: string | null;
   session_id?: string | null;
   required_permissions?: string[];
+  risk_tier?: WriteRiskTier;
+  grant_scope?: GrantScope;
+  action_kind?: string;
   action_approval_card?: ActionApprovalCardPayload | null;
 }
 

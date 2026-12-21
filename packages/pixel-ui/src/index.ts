@@ -110,8 +110,12 @@ export {
 } from "./components/DesktopControlLaneCard";
 export {
   ActionApprovalCard,
+  SessionLowRiskOptIn,
   formatTruncatedDigest,
+  isLowRiskGrantActionEligible,
+  isLowRiskGrantEligible,
   type ActionApprovalCardProps,
+  type SessionLowRiskOptInProps,
 } from "./components/ActionApprovalCard";
 export {
   DockablePanel,

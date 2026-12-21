@@ -690,6 +690,14 @@ class McpHostClient:
         from src.auth.service import is_loopback_host
 
         normalized = base_url.strip().rstrip("/")
+        if (
+            not normalized
+            or "\\" in normalized
+            or any(ord(ch) < 33 or ord(ch) == 127 for ch in normalized)
+        ):
+            raise ValueError(
+                "McpHostClient base_url must be a loopback http:// URL without credentials, query, or fragment"
+            )
         parsed = urlsplit(normalized)
         if (
             parsed.scheme != "http"
@@ -704,8 +712,10 @@ class McpHostClient:
             raise ValueError(
                 "McpHostClient base_url must be a loopback http:// URL without credentials, query, or fragment"
             )
-        # Validate port syntax eagerly (raises ValueError on malformed ports).
-        _ = parsed.port
+        # Validate port syntax eagerly (raises ValueError on malformed ports; reject port 0).
+        port = parsed.port
+        if port == 0:
+            raise ValueError("McpHostClient base_url port must be non-zero")
         self.base_url = normalized
         self._token = bearer_token.strip()
         self.timeout = timeout

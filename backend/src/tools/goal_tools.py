@@ -80,7 +80,13 @@ def _run_coro(coro: Coroutine[Any, Any, _T]) -> _T:
                         loop.run_until_complete(task)
                     except BaseException:  # noqa: BLE001 - draining cancelled task
                         pass
+                pending = [t for t in asyncio.all_tasks(loop) if not t.done()]
+                for pending_task in pending:
+                    pending_task.cancel()
+                if pending:
+                    loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
                 loop.run_until_complete(loop.shutdown_asyncgens())
+                loop.run_until_complete(loop.shutdown_default_executor())
             except BaseException:  # noqa: BLE001 - closing worker loop
                 pass
             finally:

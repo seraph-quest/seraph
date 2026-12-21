@@ -713,6 +713,10 @@ async def test_review_fixes_secret_scrub_args_yaml_alias_extra_keys_seam_close_a
         "http://127.0.0.1:7222#frag",
         "http://127.0.0.1:7222#",
         "http://127.0.0.1:notaport",
+        "http://127.0.0.1:0",
+        "http://127.0.0.1:7222\\@evil.example",
+        "http://127.0.0.1:7222/\nX-Evil: 1",
+        "http://127.0.0.1:7222/ bad",
         "ftp://127.0.0.1:7222",
         "",
     ],
@@ -739,23 +743,22 @@ def test_mcp_host_client_accepts_loopback_and_disables_redirects():
             assert http_client.follow_redirects is False
             assert http_client.trust_env is False
 
-    # Verify every public method routes through _client() with follow_redirects=False.
-    captured: list[bool] = []
-    client = McpHostClient("http://127.0.0.1:7222", "tok")
+    # Spy on httpx.Client directly to verify kwargs passed by _client() across all 5 methods.
+    observed_kwargs: list[dict] = []
+    real_client = httpx.Client
 
-    def _recording_client(*, timeout: float | None = None):
-        http_client = httpx.Client(
-            timeout=client.timeout if timeout is None else timeout,
-            trust_env=False,
-            follow_redirects=False,
+    def _spy_httpx_client(*args, **kwargs):
+        observed_kwargs.append(dict(kwargs))
+        return real_client(
+            *args,
             transport=httpx.MockTransport(
                 lambda _req: httpx.Response(302, headers={"Location": "http://169.254.169.254/latest/meta-data"})
             ),
+            **kwargs,
         )
-        captured.append(http_client.follow_redirects)
-        return http_client
 
-    with patch.object(client, "_client", side_effect=_recording_client):
+    client = McpHostClient("http://127.0.0.1:7222", "tok")
+    with patch("src.tools.plugins_config.httpx.Client", side_effect=_spy_httpx_client):
         for fn in (
             client.health,
             client.list_servers,
@@ -766,4 +769,7 @@ def test_mcp_host_client_accepts_loopback_and_disables_redirects():
             with pytest.raises(httpx.HTTPStatusError) as exc_info:
                 fn()
             assert exc_info.value.response.status_code == 302
-    assert captured == [False, False, False, False, False]
+    assert len(observed_kwargs) == 5
+    for kw in observed_kwargs:
+        assert kw.get("follow_redirects") is False
+        assert kw.get("trust_env") is False

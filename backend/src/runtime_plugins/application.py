@@ -673,6 +673,8 @@ async def _full_services(app: FastAPI):
                             active_host.node_path = Path(settings.cordis_node_path)
                         # Every (re)start reports what Python hosts to the facades (#1024).
                         active_host.provider_reports_source = app.state.provider_worker.current_reports
+                        if hasattr(active_host, "status_reports_source"):
+                            active_host.status_reports_source = app.state.provider_worker.status_reports
                         # ... then asks each Cordis-owned facade domain's facade to activate.
                         active_host.facade_activation_source = app.state.provider_worker.activate_facades
                         await active_host.start()
@@ -881,6 +883,8 @@ async def _full_services(app: FastAPI):
                     from src.runtime_plugins.adapters import adapter_gate
                     adapter_gate.detach()
                     active_host.provider_reports_source = None
+                    if hasattr(active_host, "status_reports_source"):
+                        active_host.status_reports_source = None
                     active_host.facade_activation_source = None
                     try:
                         await active_host.stop()

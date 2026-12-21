@@ -121,20 +121,13 @@ class SlackConnectorProvider:
     def __init__(
         self,
         manifest: ConnectorManifest | None = None,
-        *,
-        writes_enabled: bool | None = None,
     ) -> None:
         self._manifest = manifest
-        self._writes_enabled = writes_enabled
 
     def _require_writes_enabled(self) -> None:
-        if self._writes_enabled is None:
-            from config.settings import settings
+        from config.settings import settings
 
-            enabled = bool(getattr(settings, "slack_connector_writes_enabled", False))
-        else:
-            enabled = self._writes_enabled
-        if not enabled:
+        if not bool(getattr(settings, "slack_connector_writes_enabled", False)):
             raise ConnectorRefused("connector_writes_disabled")
 
     def manifest(self) -> ConnectorManifest:

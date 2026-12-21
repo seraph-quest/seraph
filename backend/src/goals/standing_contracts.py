@@ -758,7 +758,7 @@ class PolicyGatedSubprocessRunner:
                 else None
             )
             minimal_env = _build_sanitized_gate_env(worker_root=worker_root, sandbox_path=sandbox_path)
-            if sandbox_path is not None and sandbox_path != initial_path:
+            if minimal_env["PATH"] != initial_path:
                 re_resolved, re_err = _resolve_allowlisted_executable(
                     validated_argv[0],
                     sanitized_path=sandbox_path,

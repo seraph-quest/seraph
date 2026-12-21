@@ -899,6 +899,10 @@ async def _admit_send(owner: ConnectorOwner, connector_id: str, binding: Connect
             raise ConnectorRefused("connector_send_intent_changed")
         if inputs["manifest_digest"] != binding.digest or resolve_binding(connector_id).digest != binding.digest:
             raise ConnectorRefused("connector_manifest_changed")
+        from .sdk import native_writes_enabled
+
+        if not native_writes_enabled(connector_id):
+            raise ConnectorRefused("connector_writes_disabled")
         row = await load_row(db, inputs["connection_id"])
         grant = await load_grant(db, inputs["grant_id"])
         code = refusal_for(row, owner, binding, inputs["connection_revision"])

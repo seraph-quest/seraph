@@ -242,9 +242,21 @@ async def begin_connect(owner: ConnectorOwner, binding: ConnectorBinding, auth_m
         db.add(row)
         add_audit(db, "connector_connect_started", f"Connector {binding.connector_id}: connect started",
                   audit_details(row, revision=1, auth_method=method.method_id), actor="operator", risk_level="low")
+    from .sdk import native_writes_enabled
+
     await vault_repository.store(vault_key(prefix, PKCE_VERIFIER), verifier, owner_principal_id=owner.principal_id)
+    if native_writes_enabled(binding.connector_id):
+        requested_scopes = method.scopes
+    else:
+        read_scopes = {
+            scope
+            for cap in binding.manifest.capabilities
+            if cap.auth_method == method.method_id and cap.kind == "read" and not cap.effect_readback
+            for scope in cap.scopes
+        }
+        requested_scopes = tuple(scope for scope in method.scopes if scope in read_scopes)
     query = urlencode({"response_type": "code", "client_id": endpoints.client_id,
-                       "redirect_uri": endpoints.redirect_uri, "scope": " ".join(method.scopes), "state": state,
+                       "redirect_uri": endpoints.redirect_uri, "scope": " ".join(requested_scopes), "state": state,
                        "code_challenge": _challenge(verifier), "code_challenge_method": "S256"})
     return ConnectStart(connection_id, 1, f"{endpoints.authorize_url}?{query}")
 

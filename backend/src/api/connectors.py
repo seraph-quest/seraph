@@ -179,19 +179,29 @@ def _enabled(connector_id: str) -> tuple[bool, str]:
 
 
 def _manifest_view(binding: ConnectorBinding) -> dict[str, Any]:
+    from src.connectors.sdk import native_writes_enabled
+
     manifest = binding.manifest
+    writes_on = native_writes_enabled(binding.connector_id)
+    visible_capabilities = [
+        item
+        for item in manifest.capabilities
+        if writes_on or (item.kind == "read" and not item.effect_readback)
+    ]
+    visible_scopes = {scope for item in visible_capabilities for scope in item.scopes}
     return {
         "display_name": manifest.display_name,
         "auth_methods": [{"id": method.method_id, "kind": method.kind, "revoke_supported": method.revoke_supported}
                          for method in manifest.auth_methods],
         "scopes": [{"scope": scope, "why": why} for method in manifest.auth_methods
-                   for scope, why in zip(method.scopes, method.scope_whys)],
+                   for scope, why in zip(method.scopes, method.scope_whys)
+                   if writes_on or scope in visible_scopes],
         "data_classes": list(manifest.data_classes),
         "capabilities": [{"id": item.capability_id, "kind": item.kind, "grant_selectors": list(item.grant_selectors),
                           "evidence": item.stores_evidence, "effect_readback": item.effect_readback,
                           "data_classes": list(item.data_classes), "drafts_for": item.drafts_for,
                           "readback": item.readback, "payload_fields": list(item.payload_fields),
-                          "target_fields": list(item.target_fields)} for item in manifest.capabilities],
+                          "target_fields": list(item.target_fields)} for item in visible_capabilities],
     }
 
 

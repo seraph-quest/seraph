@@ -1344,3 +1344,31 @@ async def test_goal_tools_run_coro_preserves_context_and_cancels_on_timeout_with
     assert cancelled.is_set()
     leaked = [t.name for t in threading.enumerate() if t.name == "goal-tools-coro-bridge"]
     assert leaked == []
+
+    # Also exercise the outer worker.is_alive() -> loop.call_soon_threadsafe(task.cancel) path.
+    orig_thread = threading.Thread
+
+    class _ShortJoinThread(orig_thread):
+        def join(self, timeout=None):
+            return super().join(timeout=0.05 if timeout is not None and timeout > 1.0 else timeout)
+
+    cancelled_outer = threading.Event()
+    started_outer = threading.Event()
+    gate_outer = asyncio.Event()
+
+    async def _blocked_outer() -> None:
+        started_outer.set()
+        try:
+            await gate_outer.wait()
+        except asyncio.CancelledError:
+            cancelled_outer.set()
+            raise
+
+    monkeypatch.setattr(goal_tools, "_CORO_BRIDGE_JOIN_TIMEOUT_SECONDS", 10.0)
+    monkeypatch.setattr(threading, "Thread", _ShortJoinThread)
+    with pytest.raises(TimeoutError, match="goal_tools_coro_bridge_timeout"):
+        goal_tools._run_coro(_blocked_outer())
+
+    assert started_outer.is_set()
+    assert cancelled_outer.is_set()
+    assert [t.name for t in threading.enumerate() if t.name == "goal-tools-coro-bridge"] == []

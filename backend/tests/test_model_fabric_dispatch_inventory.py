@@ -474,7 +474,7 @@ _REVIEWED_EXCEPTIONS = (
     ),
     _review(
         "connectors/slack_provider.py",
-        428,
+        421,
         "httpx_connector_transport._send",
         "client.stream",
         "non_model_transport",
@@ -519,7 +519,7 @@ _REVIEWED_EXCEPTIONS = (
     ),
     _review(
         "tools/plugins_config.py",
-        727,
+        737,
         "McpHostClient.health",
         "client.get",
         "non_model_transport",
@@ -528,7 +528,7 @@ _REVIEWED_EXCEPTIONS = (
     ),
     _review(
         "tools/plugins_config.py",
-        733,
+        743,
         "McpHostClient.list_servers",
         "client.get",
         "non_model_transport",
@@ -537,7 +537,7 @@ _REVIEWED_EXCEPTIONS = (
     ),
     _review(
         "tools/plugins_config.py",
-        739,
+        749,
         "McpHostClient.list_tools",
         "client.get",
         "non_model_transport",
@@ -546,7 +546,7 @@ _REVIEWED_EXCEPTIONS = (
     ),
     _review(
         "tools/plugins_config.py",
-        752,
+        762,
         "McpHostClient.call_tool",
         "client.post",
         "non_model_transport",
@@ -555,7 +555,7 @@ _REVIEWED_EXCEPTIONS = (
     ),
     _review(
         "tools/plugins_config.py",
-        762,
+        772,
         "McpHostClient.reload",
         "client.post",
         "non_model_transport",

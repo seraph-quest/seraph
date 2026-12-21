@@ -207,29 +207,32 @@ def connector_row_id(connector_id: str) -> str:
 
 
 def reviewed_native_connector_pins(connectors_dir: Path | None = None) -> Mapping[str, str]:
-    """Connector id -> pinned manifest digest for immutable Python-native connectors.
+    """Connector id -> reviewed manifest digest for immutable Python-native connectors.
 
-    Validates each bundled manifest under ``backend/src/connectors/`` (regular
-    non-symlink file, valid ``seraph-connector-manifest.v1`` schema,
-    ``provider_kind == "native"``). An unreadable or invalid manifest is omitted
-    (fail closed).
+    Reads each bundled manifest safely via ``O_NOFOLLOW`` + ``fstat`` and
+    verifies its SHA-256 digest matches the hardcoded reviewed value in
+    ``NATIVE_CONNECTOR_MANIFEST_DIGESTS`` (never trusting disk bytes alone).
+    An unreadable, symlinked, invalid, or tampered manifest is omitted (fail closed).
     """
     from src.connectors import manifest as _manifest
+    from src.connectors.sdk import read_regular_manifest_bytes
 
     base = Path(__file__).resolve().parents[1] / "connectors" if connectors_dir is None else connectors_dir
     pins: dict[str, str] = {}
     for connector_id, entry in _manifest.NATIVE_CONNECTOR_PROVIDERS.items():
         if connector_id in _manifest.CONNECTOR_PROVIDERS:
             continue
-        path = base / entry.manifest_path
+        expected_digest = _manifest.NATIVE_CONNECTOR_MANIFEST_DIGESTS.get(connector_id)
+        if expected_digest is None:
+            continue
         try:
-            if path.resolve(strict=True) != path or not path.is_file():
+            data = read_regular_manifest_bytes(base, entry.manifest_path, max_bytes=_manifest.MAX_MANIFEST_BYTES)
+            if _manifest.manifest_digest(data) != expected_digest:
                 continue
-            data = path.read_bytes()[:_manifest.MAX_MANIFEST_BYTES + 1]
             parsed = _manifest.load_manifest(data, connector_id=connector_id)
             if parsed.provider_kind != "native":
                 continue
-            pins[connector_id] = _manifest.manifest_digest(data)
+            pins[connector_id] = expected_digest
         except (OSError, _manifest.ConnectorManifestInvalid):
             continue
     return MappingProxyType(pins)

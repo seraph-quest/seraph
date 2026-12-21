@@ -18,6 +18,9 @@ Importing this module creates nothing: no task, timer, session or file.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import os
+from pathlib import Path
+import stat
 from typing import Any, Mapping, Protocol
 from urllib.parse import urlsplit
 
@@ -105,6 +108,54 @@ class ConnectorBinding:
         return cls(load_manifest(data, connector_id=connector_id), manifest_digest(data))
 
 
+def read_regular_manifest_bytes(
+    base_dir: Path,
+    rel_path: str,
+    *,
+    max_bytes: int = _manifest.MAX_MANIFEST_BYTES,
+) -> bytes:
+    """Safely read a regular non-symlink manifest file under ``base_dir``.
+
+    Resolves ``base_dir`` first so symlinked deployment roots (for example
+    ``/var -> /private/var``) work while rejecting symlinks on the manifest
+    file itself or traversal outside ``base_dir``, opening with ``O_NOFOLLOW``
+    and validating ``S_ISREG`` via ``fstat``.
+    """
+    base_resolved = base_dir.resolve(strict=True)
+    candidate = base_resolved / rel_path
+    if (
+        not candidate.parent.resolve(strict=True).is_relative_to(base_resolved)
+        or candidate.resolve(strict=True) != candidate
+    ):
+        raise OSError("connector manifest path is unsafe")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(candidate, flags)
+    try:
+        metadata = os.fstat(fd)
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_size > max_bytes:
+            raise OSError("connector manifest is not a bounded regular file")
+        chunks: list[bytes] = []
+        remaining = max_bytes + 1
+        while remaining > 0:
+            chunk = os.read(fd, remaining)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def native_writes_enabled(connector_id: str) -> bool:
+    """Return True unless a Python-native connector has write opt-in disabled."""
+    if connector_id not in _manifest.NATIVE_CONNECTOR_PROVIDERS:
+        return True
+    from config.settings import settings
+
+    return bool(getattr(settings, f"{connector_id}_connector_writes_enabled", False))
+
+
 def resolve_binding(connector_id: str, *, require_enabled: bool = True) -> ConnectorBinding:
     """The binding of a connector the booted composition pins (and, by default, turns on).
 
@@ -112,11 +163,10 @@ def resolve_binding(connector_id: str, *, require_enabled: bool = True) -> Conne
     profile pins no digest for it), ``connector_provider_off`` (its
     ``seraph.connectors.v1#provider_<id>`` row, else its reviewed default or
     native opt-in setting, is off) and ``connector_manifest_changed`` (the file
-    no longer matches the pinned digest, or is missing, symlinked, or invalid).
-    Disconnect resolves with ``require_enabled=False``: turning a connector off
-    never blocks removing it.
+    no longer matches the pinned/reviewed digest, or is missing, symlinked, or
+    invalid). Disconnect resolves with ``require_enabled=False``: turning a
+    connector off never blocks removing it.
     """
-    from pathlib import Path
     from src.runtime_plugins import composition
     from src.runtime_plugins.profiles import booted_profile, connector_row_id
     from .manifest import ConnectorManifestInvalid, MAX_MANIFEST_BYTES
@@ -146,20 +196,18 @@ def resolve_binding(connector_id: str, *, require_enabled: bool = True) -> Conne
             enabled = entry.default_enabled
         if not enabled:
             raise ConnectorRefused("connector_provider_off")
-    path = (
-        Path(__file__).with_name(entry.manifest_path)
-        if is_native
-        else composition.PACKAGE_ROOT / entry.manifest_path
-    )
+    base_dir = Path(__file__).resolve().parent if is_native else composition.PACKAGE_ROOT
     try:
-        if path.resolve(strict=True) != path or not path.is_file():
-            raise ConnectorRefused("connector_manifest_changed")
-        data = path.read_bytes()[:MAX_MANIFEST_BYTES + 1]
+        data = read_regular_manifest_bytes(base_dir, entry.manifest_path, max_bytes=MAX_MANIFEST_BYTES)
         binding = ConnectorBinding.from_bytes(data, connector_id=connector_id)
     except (OSError, ConnectorManifestInvalid):
         raise ConnectorRefused("connector_manifest_changed") from None
     if binding.digest != pinned:
         raise ConnectorRefused("connector_manifest_changed")
+    if is_native:
+        reviewed_digest = _manifest.NATIVE_CONNECTOR_MANIFEST_DIGESTS.get(connector_id)
+        if reviewed_digest is None or binding.digest != reviewed_digest:
+            raise ConnectorRefused("connector_manifest_changed")
     return binding
 
 
@@ -228,4 +276,4 @@ def vault_key(prefix: str, name: str) -> str:
 
 __all__ = ["ACCESS_TOKEN", "EVIDENCE_KEY", "PKCE_VERIFIER", "REFRESH_TOKEN", "VAULT_FIELDS", "ConnectorBinding", "ConnectorRefused",
            "ConnectorRequest", "ConnectorResponse", "ConnectorTransport", "OAuthEndpoints", "checked_url",
-           "resolve_binding", "vault_key", "vault_prefix"]
+           "native_writes_enabled", "read_regular_manifest_bytes", "resolve_binding", "vault_key", "vault_prefix"]

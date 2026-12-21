@@ -95,15 +95,45 @@ _HEALTHY_PROVIDER_REPORT_STATES: frozenset[str] = frozenset({
 })
 
 
-def _evaluate_provider_report(report: Mapping[str, Any] | None) -> tuple[bool, str | None]:
-    """Return ``(healthy, failure_reason)`` for a provider report dict (or ``None`` if unreported)."""
+def _worker_reported_domains() -> frozenset[str]:
+    """Worker-backed domains that must report health whenever a report source is bound."""
+    from .worker import PROVIDERS, PYTHON_ONLY
+
+    return frozenset(f"seraph.{name}.v1" for name in PROVIDERS if name not in PYTHON_ONLY)
+
+
+def _failure_reason_for(exc: BaseException, default: str = "native_provider_reports_failed") -> str:
+    """Extract a typed reason from ``NativeCompositionError``, ``HostBlocked``, or ``ProviderHandshakeDeferred``."""
+    return str(getattr(exc, "reason_code", None) or getattr(exc, "reason", None) or default)
+
+
+def _evaluate_provider_report(
+    report: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None,
+    *,
+    required: bool = False,
+) -> tuple[bool, str | None]:
+    """Return ``(healthy, failure_reason)`` for a provider report or list of reports.
+
+    Fails closed when a required worker domain has no report or when any
+    duplicate report for a domain is unhealthy.
+    """
     if report is None:
+        if required:
+            return False, "native_provider_report_missing"
         return True, None
-    state = str(report.get("state") or "").strip().lower()
-    reason = str(report.get("reason_code") or report.get("reason") or "").strip() or None
-    if state in _HEALTHY_PROVIDER_REPORT_STATES:
+    entries: Sequence[Mapping[str, Any]] = (
+        (report,) if isinstance(report, Mapping) else tuple(report)
+    )
+    if not entries:
+        if required:
+            return False, "native_provider_report_missing"
         return True, None
-    return False, reason or f"native_provider_{state or 'unknown'}"
+    for entry in entries:
+        state = str(entry.get("state") or "").strip().lower()
+        reason = str(entry.get("reason_code") or entry.get("reason") or "").strip() or None
+        if state not in _HEALTHY_PROVIDER_REPORT_STATES:
+            return False, reason or f"native_provider_{state or 'unknown'}"
+    return True, None
 
 
 class NativeCompositionError(ValueError):
@@ -464,10 +494,11 @@ class NativeCompositionHost:
         self.reviewed: NativeReviewedComposition | None = None
         self.boot_nonce: str | None = None
         self.provider_reports_source: Any = None
+        self.status_reports_source: Any = None
         self.facade_activation_source: Any = None
         self.on_session_lost: Any = None
         self._plugins: list[dict[str, Any]] = []
-        self._provider_reports: dict[str, dict[str, Any]] = {}
+        self._provider_reports: dict[str, list[dict[str, Any]]] = {}
         self._facade_activations: dict[str, dict[str, Any]] = {}
         self._readiness_checked_at: int | None = None
         self._declined_reason: str | None = None
@@ -497,7 +528,14 @@ class NativeCompositionHost:
         plugin = next((item for item in self._plugins if item.get("id") == domain), None)
         if plugin is None or plugin.get("state") != NativeHostState.READY.value:
             return None
-        healthy, _ = _evaluate_provider_report(self._provider_reports.get(domain))
+        report_required = (
+            (self.provider_reports_source is not None or self.status_reports_source is not None)
+            and domain in _worker_reported_domains()
+        )
+        healthy, _ = _evaluate_provider_report(
+            self._provider_reports.get(domain),
+            required=report_required,
+        )
         if not healthy:
             return None
         native_digest = self.reviewed.plugin_digests.get(domain)
@@ -532,20 +570,20 @@ class NativeCompositionHost:
         self.state = NativeHostState.BLOCKED.value
         self.reason = reason
 
-    async def _collect_provider_reports(self) -> list[dict[str, Any]]:
-        source = self.provider_reports_source
-        if source is None:
+    async def _collect_provider_reports(self, *, source: Any = None) -> list[dict[str, Any]]:
+        selected = self.provider_reports_source if source is None else source
+        if selected is None:
             return []
         try:
-            sig = inspect.signature(source)
+            sig = inspect.signature(selected)
             params = list(sig.parameters.values())
             accepts_host = any(
                 p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.VAR_POSITIONAL)
                 for p in params
             )
-            result = source(self) if accepts_host else source()
+            result = selected(self) if accepts_host else selected()
         except (TypeError, ValueError):
-            result = source(self)
+            result = selected(self)
         if inspect.isawaitable(result):
             result = await result
         return [dict(item) for item in (result or ()) if isinstance(item, dict)]
@@ -554,18 +592,26 @@ class NativeCompositionHost:
         self,
         reviewed: NativeReviewedComposition,
         reports: list[dict[str, Any]],
+        *,
+        require_worker_domains: bool = False,
     ) -> tuple[list[dict[str, Any]], list[tuple[str, str]]]:
-        """Store provider reports and compute per-domain readiness plus any blocked pinned domains."""
-        self._provider_reports = {
-            str(item.get("domain") or item.get("provider") or idx): item
-            for idx, item in enumerate(reports)
-        }
+        """Store provider reports (preserving duplicates) and compute per-domain readiness."""
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for idx, item in enumerate(reports):
+            key = str(item.get("domain") or item.get("provider") or idx)
+            grouped.setdefault(key, []).append(item)
+        self._provider_reports = grouped
+
+        required_domains = _worker_reported_domains() if require_worker_domains else frozenset()
         spec_by_domain = {spec.domain: spec for spec in reviewed.services}
         plugins: list[dict[str, Any]] = []
         blocked_pinned: list[tuple[str, str]] = []
         for domain in reviewed.topological_order:
             spec = spec_by_domain[domain]
-            healthy, failure_reason = _evaluate_provider_report(self._provider_reports.get(domain))
+            healthy, failure_reason = _evaluate_provider_report(
+                grouped.get(domain),
+                required=domain in required_domains,
+            )
             if healthy:
                 plugin_state = NativeHostState.READY.value
                 plugin_reason: str | None = None
@@ -625,10 +671,14 @@ class NativeCompositionHost:
             self._provider_reports.clear()
             self._facade_activations.clear()
             self.state = NativeHostState.BLOCKED.value
-            self.reason = getattr(exc, "reason_code", None) or "native_provider_reports_failed"
+            self.reason = _failure_reason_for(exc, "native_provider_reports_failed")
             return self.snapshot()
 
-        self._plugins, blocked_pinned = self._apply_provider_reports(reviewed, reports)
+        self._plugins, blocked_pinned = self._apply_provider_reports(
+            reviewed,
+            reports,
+            require_worker_domains=self.provider_reports_source is not None,
+        )
         self._readiness_checked_at = int(get_clock().time() * 1000)
         if blocked_pinned:
             self.boot_nonce = None
@@ -656,7 +706,7 @@ class NativeCompositionHost:
                 self._provider_reports.clear()
                 self._facade_activations.clear()
                 self.state = NativeHostState.BLOCKED.value
-                self.reason = getattr(exc, "reason_code", None) or "native_facade_activation_failed"
+                self.reason = _failure_reason_for(exc, "native_facade_activation_failed")
                 return self.snapshot()
 
         return self.snapshot()
@@ -715,13 +765,28 @@ class NativeCompositionHost:
             await self._stop_locked()
 
     async def refresh_status(self, *, deadline_at: int | None = None) -> dict[str, Any]:
-        """Re-collect provider reports and return a fresh status snapshot."""
+        """Re-collect provider reports without mutating or deferring handshakes and return a fresh snapshot."""
         _ = deadline_at
-        if self.reviewed is not None and self.boot_nonce is not None and self._declined_reason is None:
-            try:
-                reports = await self._collect_provider_reports()
-            except Exception as exc:
-                failure = getattr(exc, "reason_code", None) or "native_provider_reports_failed"
+        original_boot = self.boot_nonce
+        original_reviewed = self.reviewed
+        source = (
+            self.status_reports_source
+            if self.status_reports_source is not None
+            else self.provider_reports_source
+        )
+        if original_reviewed is None or original_boot is None or self._declined_reason is not None:
+            return self.snapshot()
+        try:
+            reports = await self._collect_provider_reports(source=source)
+        except Exception as exc:
+            failure = _failure_reason_for(exc, "native_provider_reports_failed")
+            async with self._lifecycle_lock:
+                if (
+                    self.boot_nonce != original_boot
+                    or self.reviewed is not original_reviewed
+                    or self._declined_reason is not None
+                ):
+                    return self.snapshot()
                 self._provider_reports.clear()
                 self._plugins = [
                     {**item, "state": NativeHostState.BLOCKED.value, "reason": failure}
@@ -731,7 +796,18 @@ class NativeCompositionHost:
                 self.reason = failure
                 self._readiness_checked_at = int(get_clock().time() * 1000)
                 return self.snapshot()
-            self._plugins, blocked_pinned = self._apply_provider_reports(self.reviewed, reports)
+        async with self._lifecycle_lock:
+            if (
+                self.boot_nonce != original_boot
+                or self.reviewed is not original_reviewed
+                or self._declined_reason is not None
+            ):
+                return self.snapshot()
+            self._plugins, blocked_pinned = self._apply_provider_reports(
+                original_reviewed,
+                reports,
+                require_worker_domains=source is not None,
+            )
             if blocked_pinned:
                 self.state = NativeHostState.BLOCKED.value
                 self.reason = blocked_pinned[0][1]
@@ -739,7 +815,7 @@ class NativeCompositionHost:
                 self.state = NativeHostState.READY.value
                 self.reason = None
             self._readiness_checked_at = int(get_clock().time() * 1000)
-        return self.snapshot()
+            return self.snapshot()
 
     async def check_readiness(self) -> dict[str, Any]:
         """Refresh readiness timestamp and return current verified snapshot."""

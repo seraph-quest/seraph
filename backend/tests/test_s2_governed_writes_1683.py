@@ -440,6 +440,28 @@ def test_slack_and_m365_registration_and_settings_fail_closed(monkeypatch: pytes
     with pytest.raises(ConnectorRefused, match="connector_manifest_changed"):
         resolve_binding("m365", require_enabled=False)
 
+    # Pre-boot tampering of a native manifest file is refused by reviewed_native_connector_pins() (fail closed).
+    from src.connectors.manifest import NATIVE_CONNECTOR_MANIFEST_DIGESTS
+    from src.runtime_plugins.profiles import reviewed_native_connector_pins
+    from pathlib import Path
+    import shutil
+    import tempfile
+
+    assert reviewed_native_connector_pins() == NATIVE_CONNECTOR_MANIFEST_DIGESTS
+    with tempfile.TemporaryDirectory() as td:
+        tampered_dir = Path(td)
+        src_dir = Path(__file__).resolve().parents[1] / "src" / "connectors"
+        shutil.copyfile(src_dir / "slack_manifest.json", tampered_dir / "slack_manifest.json")
+        shutil.copyfile(src_dir / "m365_manifest.json", tampered_dir / "m365_manifest.json")
+        raw_slack = json.loads((tampered_dir / "slack_manifest.json").read_text(encoding="utf-8"))
+        raw_slack["display_name"] = "Slack (tampered)"
+        (tampered_dir / "slack_manifest.json").write_text(json.dumps(raw_slack), encoding="utf-8")
+        # Symlink replacing m365 manifest must also be refused via O_NOFOLLOW + resolve check.
+        outside_m365 = tampered_dir / "outside_m365.json"
+        shutil.move(str(tampered_dir / "m365_manifest.json"), str(outside_m365))
+        (tampered_dir / "m365_manifest.json").symlink_to(outside_m365)
+        assert reviewed_native_connector_pins(connectors_dir=tampered_dir) == {}
+
     # Booted with pinned native manifest digests: immutable manifest is returned regardless of writes_enabled.
     booted = compose_profile(
         "local",
@@ -738,6 +760,48 @@ async def test_slack_draft_exact_approval_send_and_readback_end_to_end(
     )
     assert dup_out.status == "unknown_external_effect"
     assert dup_out.readback == "not_observed"
+
+    # Least-privilege OAuth scopes when writes are disabled.
+    monkeypatch.setattr(settings, "slack_connector_writes_enabled", False)
+    ro_start = await begin_connect(owner, binding, "slack_oauth", endpoints)
+    ro_scopes = set(parse_qs(urlsplit(ro_start.authorize_url).query)["scope"][0].split())
+    assert "chat:write" not in ro_scopes
+    assert "channels:history" in ro_scopes
+
+    # Disabling writes after approval MUST fail closed in _admit_send() WITHOUT consuming the approval!
+    monkeypatch.setattr(settings, "slack_connector_writes_enabled", True)
+    draft_keep = await create_draft(
+        owner,
+        "slack",
+        DraftRequest(
+            connection_id=conn["connection_id"],
+            capability_id="slack.message.draft",
+            grant_id=grant["grant_id"],
+            expected_connection_revision=conn["revision"],
+            expected_grant_revision=grant["revision"],
+            content={"channel": "C_TEAM", "text": "Keep approval intact"},
+            request_key="slack-keep-approval",
+        ),
+        provider=provider,
+    )
+    await approval_repository.resolve(
+        draft_keep.approval_id,
+        "approved",
+        expected_payload_digest=draft_keep.payload_digest,
+    )
+    monkeypatch.setattr(settings, "slack_connector_writes_enabled", False)
+    with pytest.raises(ConnectorRefused, match="connector_writes_disabled"):
+        await send_draft(
+            owner,
+            "slack",
+            draft_keep.job_id,
+            provider=provider,
+            transport=fake_slack_transport,
+            endpoints=endpoints,
+        )
+    async with get_session() as s:
+        kept_approval = await s.get(ApprovalRequest, draft_keep.approval_id)
+        assert kept_approval is not None and kept_approval.status == "approved"
 
 
 @pytest.mark.asyncio
@@ -1487,19 +1551,25 @@ async def test_http_approvals_end_to_end_and_native_connectors_list(
     assert "action_approval_card" not in tampered_row
 
     # 4) GET /api/connectors lists Slack & M365 natively with runtime=True and default enabled=False
-    # when pinned in the booted composition.
+    # when pinned in the booted composition, hiding write capabilities/scopes while writes are disabled.
     from src.runtime_plugins.profiles import compose_profile
 
     booted = compose_profile("local", deployment_environment="development", local_no_login=False, operator_patch=None)
     monkeypatch.setattr("src.runtime_plugins.profiles._booted", booted)
     monkeypatch.setattr(settings, "slack_connector_enabled", False)
+    monkeypatch.setattr(settings, "slack_connector_writes_enabled", False)
     monkeypatch.setattr(settings, "m365_connector_enabled", False)
+    monkeypatch.setattr(settings, "m365_connector_writes_enabled", False)
     conn_resp = await client.get("/api/connectors")
     assert conn_resp.status_code == 200
     by_id = {entry["connector_id"]: entry for entry in conn_resp.json()["connectors"]}
     assert "slack" in by_id and "m365" in by_id
     assert by_id["slack"]["runtime"] is True and by_id["slack"]["available"] is True and by_id["slack"]["enabled"] is False
     assert by_id["m365"]["runtime"] is True and by_id["m365"]["available"] is True and by_id["m365"]["enabled"] is False
+    assert "chat:write" not in {s["scope"] for s in by_id["slack"]["scopes"]}
+    assert "slack.message.post" not in {c["id"] for c in by_id["slack"]["capabilities"]}
+    assert {"Mail.Send", "Calendars.ReadWrite"}.isdisjoint({s["scope"] for s in by_id["m365"]["scopes"]})
+    assert "m365.mail.send" not in {c["id"] for c in by_id["m365"]["capabilities"]}
 
 
 @pytest.mark.asyncio

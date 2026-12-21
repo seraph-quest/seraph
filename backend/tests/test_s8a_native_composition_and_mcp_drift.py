@@ -383,17 +383,38 @@ async def test_native_composition_host_lifecycle_refresh_restart_and_rust_edge_p
 
 @pytest.mark.asyncio
 async def test_native_composition_host_domain_readiness_blocks_unhealthy_reports():
-    host = NativeCompositionHost()
-    report_batch: list[dict[str, object]] = [
-        {"domain": "seraph.state.v1", "state": "active", "reason_code": None},
-        {"domain": "seraph.memory.v1", "state": "degraded", "reason_code": "memory_tables_missing"},
-    ]
+    from src.runtime_plugins.worker import PROVIDERS, PYTHON_ONLY
 
-    async def _reports():
+    worker_domains = [f"seraph.{name}.v1" for name in PROVIDERS if name not in PYTHON_ONLY]
+
+    def _reports_with(**overrides: tuple[str, str | None]) -> list[dict[str, object]]:
+        items: list[dict[str, object]] = []
+        for domain in worker_domains:
+            state, reason = overrides.get(domain, ("active", None))
+            items.append({"domain": domain, "state": state, "reason_code": reason})
+        return items
+
+    host = NativeCompositionHost()
+    report_batch: list[dict[str, object]] = _reports_with(
+        **{"seraph.memory.v1": ("degraded", "memory_tables_missing")}
+    )
+    boot_calls = 0
+    status_calls = 0
+
+    async def _boot_reports():
+        nonlocal boot_calls
+        boot_calls += 1
         return list(report_batch)
 
-    host.provider_reports_source = _reports
+    async def _status_reports():
+        nonlocal status_calls
+        status_calls += 1
+        return list(report_batch)
+
+    host.provider_reports_source = _boot_reports
+    host.status_reports_source = _status_reports
     snap = await host.start()
+    assert boot_calls == 1 and status_calls == 0
     # Non-pinned degradable domain is blocked with its reason, boot_proof is None, host stays READY.
     assert host.state == NativeHostState.READY.value
     assert host.admitting is True
@@ -404,12 +425,10 @@ async def test_native_composition_host_domain_readiness_blocks_unhealthy_reports
     assert host.boot_proof("seraph.memory.v1") is None
     assert host.boot_proof("seraph.state.v1") is not None
 
-    # When a pinned domain becomes unhealthy, check_readiness() re-evaluates and blocks the host.
-    report_batch = [
-        {"domain": "seraph.state.v1", "state": "failed", "reason_code": "db_unreachable"},
-        {"domain": "seraph.memory.v1", "state": "active", "reason_code": None},
-    ]
+    # When a pinned domain becomes unhealthy, check_readiness() uses status_reports_source and blocks the host.
+    report_batch = _reports_with(**{"seraph.state.v1": ("failed", "db_unreachable")})
     checked = await host.check_readiness()
+    assert boot_calls == 1 and status_calls == 1
     assert checked["state"] == NativeHostState.BLOCKED.value
     assert checked["reason"] == "db_unreachable"
     assert host.admitting is False
@@ -419,24 +438,67 @@ async def test_native_composition_host_domain_readiness_blocks_unhealthy_reports
     assert checked_by_id["seraph.state.v1"]["state"] == NativeHostState.BLOCKED.value
     assert checked_by_id["seraph.state.v1"]["reason"] == "db_unreachable"
 
-    # Recovery re-checked via refresh_status() restores READY and proofs.
+    # Duplicate failed + active report for the same domain MUST fail closed (never last-write-win).
     report_batch = [
+        *_reports_with(),
+        {"domain": "seraph.state.v1", "state": "failed", "reason_code": "dup_failure"},
         {"domain": "seraph.state.v1", "state": "active", "reason_code": None},
-        {"domain": "seraph.memory.v1", "state": "active", "reason_code": None},
     ]
+    dup_snap = await host.refresh_status()
+    assert dup_snap["state"] == NativeHostState.BLOCKED.value
+    assert dup_snap["reason"] == "dup_failure"
+    assert host.boot_proof("seraph.state.v1") is None
+
+    # Recovery re-checked via refresh_status() restores READY and proofs.
+    report_batch = _reports_with()
     recovered = await host.refresh_status()
     assert recovered["state"] == NativeHostState.READY.value
     assert host.admitting is True
     assert host.boot_proof("seraph.state.v1") is not None
     assert host.boot_proof("seraph.memory.v1") is not None
 
+    # Race check: stop() running while refresh_status() awaits reports must NOT be overwritten back to READY.
+    import asyncio
+
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def _slow_status():
+        entered.set()
+        await release.wait()
+        return _reports_with()
+
+    host.status_reports_source = _slow_status
+    refresh_task = asyncio.create_task(host.refresh_status())
+    await entered.wait()
     await host.stop()
+    release.set()
+    race_snap = await refresh_task
+    assert host.state == NativeHostState.STOPPED.value
+    assert host.admitting is False
+    assert race_snap["state"] == NativeHostState.STOPPED.value
+
+    # Startup with an omitted pinned worker domain MUST fail closed with native_provider_report_missing.
+    missing_host = NativeCompositionHost()
+
+    async def _missing_audit():
+        return [item for item in _reports_with() if item["domain"] != "seraph.audit.v1"]
+
+    missing_host.provider_reports_source = _missing_audit
+    missing_snap = await missing_host.start()
+    assert missing_host.state == NativeHostState.BLOCKED.value
+    assert missing_host.admitting is False
+    assert missing_snap["reason"] == "native_provider_report_missing"
+    assert missing_host.boot_proof("seraph.audit.v1") is None
+    missing_by_id = {item["id"]: item for item in missing_snap["plugins"]}
+    assert missing_by_id["seraph.audit.v1"]["state"] == NativeHostState.BLOCKED.value
+    assert missing_by_id["seraph.audit.v1"]["reason"] == "native_provider_report_missing"
 
     # Startup with an unhealthy pinned domain never transitions host to READY.
     blocked_host = NativeCompositionHost()
 
     async def _failed_pinned():
-        return [{"domain": "seraph.audit.v1", "state": "failed", "reason_code": "audit_write_failed"}]
+        return _reports_with(**{"seraph.audit.v1": ("failed", "audit_write_failed")})
 
     blocked_host.provider_reports_source = _failed_pinned
     blocked_snap = await blocked_host.start()

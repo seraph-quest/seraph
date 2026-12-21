@@ -24,7 +24,7 @@
 #   ./manage.sh -e prod health --format json - Emit a redacted Epic #736 health receipt.
 #   ./manage.sh -e [dev|prod] daemon start|stop|status|logs - Manage screen daemon.
 #   ./manage.sh -e [dev|prod] proxy start|stop|status|logs  - Manage stdio MCP proxy.
-#   ./manage.sh -e [dev|prod] mcp-serve [stdio|http] [options] - Run scoped bidirectional seraph-mcp-serve (tokens via env/file/stdin only).
+#   ./manage.sh -e [dev|prod] mcp-serve [stdio|http|build|write-token-file|config] [options] - Build, configure, or run scoped bidirectional seraph-mcp-serve (tokens via env/file/stdin only).
 #
 # Examples:
 #   ./manage.sh -e dev up -d            - Starts the development stack.
@@ -91,7 +91,7 @@ function display_help() {
     echo "  health  Emit the redacted Epic #736 health receipt (prod only)."
     echo "  daemon  Manage screen daemon: start, stop, status, logs."
     echo "  proxy   Manage stdio-to-HTTP MCP proxy: start, stop, status, logs."
-    echo "  mcp-serve  Run scoped seraph-mcp-serve (stdio or loopback 127.0.0.1:7224 http; tokens via env/file/stdin only)."
+    echo "  mcp-serve  Build, configure, or run scoped seraph-mcp-serve (stdio|http|build|write-token-file|config; tokens via env/file/stdin only)."
     echo
     echo "Examples:"
     echo "  $PROG_NAME -e dev up -d"
@@ -670,6 +670,75 @@ function run_mcp_serve() {
     local token_stdin=false
     local backend_token_stdin=false
     local mcp_serve_bin="$PROXY_DIR/target/release/seraph-mcp-serve"
+    local helper_script="$SCRIPT_DIR/scripts/mcp_serve_client_config.py"
+    local helper_python="python3"
+    if [ -x "$SCRIPT_DIR/backend/.venv/bin/python" ]; then
+        helper_python="$SCRIPT_DIR/backend/.venv/bin/python"
+    fi
+
+    case "${1:-}" in
+        build)
+            shift
+            if [ "${1:-}" = "--help" ] || [ "${1:-}" = "-h" ]; then
+                echo "Usage: $PROG_NAME -e $ENV mcp-serve build"
+                echo "Prebuild seraph-rs/target/release/seraph-mcp-serve with ambient token env vars cleared."
+                [ "$trace_was_enabled" = true ] && set -x
+                return 0
+            fi
+            if [ $# -gt 0 ]; then
+                error_exit "Unknown mcp-serve build option '${1%%=*}'. Usage: $PROG_NAME -e $ENV mcp-serve build"
+            fi
+            echo "Building seraph-mcp-serve (release)..." >&2
+            env -u SERAPH_MCP_SERVE_TOKEN -u SERAPH_MCP_SERVE_BACKEND_TOKEN \
+                cargo build --manifest-path "$PROXY_DIR/Cargo.toml" --release -p seraph-mcp-host --bin seraph-mcp-serve
+            local build_status=$?
+            [ "$trace_was_enabled" = true ] && set -x
+            return "$build_status"
+            ;;
+        write-token-file)
+            shift
+            local arg
+            for arg in "$@"; do
+                case "$arg" in
+                    --token|--token=*|--backend-token|--backend-token=*)
+                        error_exit "Refusing to accept mcp-serve tokens on CLI argv. Pipe the token via stdin to 'mcp-serve write-token-file'."
+                        ;;
+                esac
+            done
+            env -u SERAPH_MCP_SERVE_TOKEN -u SERAPH_MCP_SERVE_BACKEND_TOKEN \
+                "$helper_python" -B "$helper_script" write-token-file "$@"
+            local write_status=$?
+            [ "$trace_was_enabled" = true ] && set -x
+            return "$write_status"
+            ;;
+        config)
+            shift
+            local arg
+            local has_env_arg=false
+            local has_repo_root_arg=false
+            for arg in "$@"; do
+                case "$arg" in
+                    --token|--token=*|--backend-token|--backend-token=*)
+                        error_exit "Refusing to accept mcp-serve tokens on CLI argv. Pass --token-file instead."
+                        ;;
+                    --env|--env=*)
+                        has_env_arg=true
+                        ;;
+                    --repo-root|--repo-root=*)
+                        has_repo_root_arg=true
+                        ;;
+                esac
+            done
+            local config_args=()
+            [ "$has_env_arg" = false ] && config_args+=("--env" "$ENV")
+            [ "$has_repo_root_arg" = false ] && config_args+=("--repo-root" "$REAL_SCRIPT_DIR")
+            env -u SERAPH_MCP_SERVE_TOKEN -u SERAPH_MCP_SERVE_BACKEND_TOKEN \
+                "$helper_python" -B "$helper_script" render-config "${config_args[@]}" "$@"
+            local config_status=$?
+            [ "$trace_was_enabled" = true ] && set -x
+            return "$config_status"
+            ;;
+    esac
 
     if [ "${1:-}" = "stdio" ] || [ "${1:-}" = "http" ]; then
         transport="$1"

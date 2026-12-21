@@ -269,10 +269,8 @@ PROCESS_STATE: dict[str, Entry] = {
     "src.guardian.goal_discovery:goal_discovery_service": Entry("singleton", RESTORE),
     "src.guardian.goal_programmes:goal_programme_service": Entry("singleton", RESTORE),
     "src.guardian.source_watch:source_watch_service": Entry("singleton", RESTORE),
-    "src.integrations.discord_bot:default_discord_bot": Entry("singleton", RESTORE),
     "src.integrations.forgejo_controls:forgejo_service": Entry("singleton", RESTORE),
     "src.integrations.moltbook_controls:moltbook_service": Entry("singleton", RESTORE),
-    "src.integrations.slack_bot:default_slack_bot": Entry("singleton", RESTORE),
     "src.memory.repository:memory_repository": Entry("singleton", RESTORE),
     "src.memory.snapshots:CHAT_PREFIX_SNAPSHOT_BUDGETS": Entry("singleton", Shared(
         "immutable frozen dataclass of static chat-prefix snapshot budget constants; never mutated")),

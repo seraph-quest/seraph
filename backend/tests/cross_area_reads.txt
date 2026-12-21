@@ -31,7 +31,6 @@ tests/test_near_tee_no_time_expiry.py
 tests/test_near_tee_vertical_journeys.py
 tests/test_no_cost_limits.py
 tests/test_node_version_manager_shim.py
-tests/test_operator_api.py
 tests/test_operator_device_credential_revocation.py
 tests/test_operator_identity_restore.py
 tests/test_operator_principal_migration.py

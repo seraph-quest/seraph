@@ -16,6 +16,7 @@ from typing import cast
 
 from sqlalchemy import select, update
 from sqlalchemy.exc import OperationalError
+from sqlmodel import col
 
 from fastapi import HTTPException, Request
 
@@ -1072,14 +1073,14 @@ async def list_active_operator_sessions(
             await db.execute(
                 select(OperatorSession)
                 .where(
-                    OperatorSession.is_bearer_tombstone.is_(False),
-                    OperatorSession.revoked_at.is_(None),
-                    OperatorSession.replaced_by_id.is_(None),
+                    col(OperatorSession.is_bearer_tombstone).is_(False),
+                    col(OperatorSession.revoked_at).is_(None),
+                    col(OperatorSession.replaced_by_id).is_(None),
                 )
                 .order_by(
-                    OperatorSession.last_seen_at.desc(),
-                    OperatorSession.created_at.desc(),
-                    OperatorSession.id.asc(),
+                    col(OperatorSession.last_seen_at).desc(),
+                    col(OperatorSession.created_at).desc(),
+                    col(OperatorSession.id).asc(),
                 )
             )
         ).scalars().all()

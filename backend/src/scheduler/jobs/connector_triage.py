@@ -18,7 +18,7 @@ import logging
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from sqlalchemy import and_, exists, literal, or_
+from sqlalchemy import and_, exists, literal, or_, select as sa_select
 from sqlmodel import col, select
 
 from config.settings import settings
@@ -137,7 +137,7 @@ async def _fetch_pending_evidence_batch(
         )
     )
     stmt = (
-        select(
+        sa_select(
             col(ConnectorEvidence.evidence_id),
             col(ConnectorEvidence.owner_principal_id),
             col(ConnectorEvidence.connector_id),

@@ -182,6 +182,7 @@ CLOCK_SEAM_MODULES = (
     "model_fabric/near_attestation_evidence.py",
     "model_fabric/near_tee.py",
     "model_fabric/near_tee_catalog.py",
+    "nodes/desktop_rpc_relay.py",
     "observer/insight_queue.py",
     "observer/manager.py",
     "observer/native_notification_queue.py",

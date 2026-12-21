@@ -341,7 +341,13 @@ class DaemonAccessibilityAdapter:
                 rpc_caller=self._rpc_caller,
             )
         except MeshError as exc:
-            status_code = 503 if exc.status_code in (404, 409, 502, 503, 504) else exc.status_code
+            status_code = (
+                504
+                if exc.status_code == 504
+                else 503
+                if exc.status_code in (404, 409, 502, 503)
+                else exc.status_code
+            )
             raise DesktopControlError(
                 DesktopControlErrorCode.ADAPTER_UNAVAILABLE,
                 f"Paired desktop daemon dispatch refused ({exc.code}).",

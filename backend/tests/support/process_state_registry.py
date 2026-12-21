@@ -285,6 +285,10 @@ PROCESS_STATE: dict[str, Entry] = {
     ),
     "src.model_fabric.near_tee_catalog:near_tee_catalog_refresher": Entry("singleton", RESTORE),
     "src.model_fabric.repository:model_fabric_repository": Entry("singleton", RESTORE),
+    "src.nodes.desktop_rpc_relay:desktop_rpc_relay": Entry(
+        "singleton",
+        Reset("src.nodes.desktop_rpc_relay:reset_desktop_rpc_relay"),
+    ),
     "src.observer.local_capture_upload:upload_rate_limiter": Entry("singleton", RESTORE),
     "src.observer.manager:context_manager": Entry("singleton", RESTORE),
     "src.observer.screen_repository:screen_observation_repo": Entry("singleton", RESTORE),

@@ -769,7 +769,7 @@ async def test_ws_voice_emits_scrubbed_tool_call_and_result_frames(coach_owners,
         "authorization": f"Bearer {pair['credential']}",
     }
 
-    secret_token = "sk-fixture-secret-value-1234567890"
+    secret_token = "vault-fixture-secret-value-1234567890"
 
     async def fake_redact(text, *, fail_closed=False):
         return text.replace(secret_token, "[REDACTED]")

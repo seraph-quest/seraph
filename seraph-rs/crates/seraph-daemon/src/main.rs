@@ -390,7 +390,7 @@ async fn desktop_rpc_poll_loop(
                 }
                 let expired = DateTime::parse_from_rfc3339(&envelope.expires_at)
                     .map(|dt| dt.with_timezone(&Utc) <= Utc::now())
-                    .unwrap_or(false);
+                    .unwrap_or(true);
                 let rpc_response = if expired {
                     DesktopRpcResponse::Error {
                         code: "invalid_command".to_string(),

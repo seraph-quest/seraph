@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime, timezone
 from typing import Annotated, Any, Literal
 from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 from sqlmodel import col, select
 
 from config.settings import settings
@@ -1153,8 +1154,20 @@ class DesktopRpcResultRequest(BaseModel):
         }
 
 
+_DESKTOP_RPC_REQUEST_ID_RE = re.compile(r"^[0-9A-Za-z_-]{1,128}$")
+
+
+def _reject_non_finite_json(value: str) -> Any:
+    raise ValueError(f"non-finite JSON constant rejected: {value}")
+
+
 async def _authenticate_paired_edge_rpc(request: Request) -> tuple[str, str]:
     """Authenticate a paired desktop daemon and return ``(owner_principal_id, device_id)``."""
+    if "cookie" in request.headers or "origin" in request.headers:
+        raise HTTPException(
+            status_code=403,
+            detail={"code": "daemon_edge_transport_denied"},
+        )
     cached = getattr(request.state, "paired_daemon_uploader", None)
     if isinstance(cached, dict):
         owner_id = str(cached.get("owner_principal_id") or "").strip()
@@ -1180,14 +1193,18 @@ async def poll_edge_desktop_rpc(
 ):
     """Long-poll for the next pending desktop RPC command for this authenticated paired node."""
     from src.nodes.desktop_rpc_relay import desktop_rpc_relay
+    from src.nodes.mesh import MeshError
 
     owner_principal_id, node_id = await _authenticate_paired_edge_rpc(request)
     response.headers["Cache-Control"] = "no-store"
-    payload = await desktop_rpc_relay.poll(
-        owner_principal_id=owner_principal_id,
-        node_id=node_id,
-        wait_seconds=wait_seconds,
-    )
+    try:
+        payload = await desktop_rpc_relay.poll(
+            owner_principal_id=owner_principal_id,
+            node_id=node_id,
+            wait_seconds=wait_seconds,
+        )
+    except MeshError as exc:
+        raise HTTPException(status_code=exc.status_code, detail={"code": exc.code}) from None
     if payload is None:
         return Response(status_code=204, headers={"Cache-Control": "no-store"})
     return payload
@@ -1196,20 +1213,38 @@ async def poll_edge_desktop_rpc(
 @router.post("/nodes/edge/desktop-rpc/{request_id}/result")
 async def submit_edge_desktop_rpc_result(
     request_id: str,
-    body: DesktopRpcResultRequest,
     request: Request,
     response: Response,
 ):
     """Submit a single-use desktop RPC result for the authenticated paired node."""
-    from src.nodes.desktop_rpc_relay import DesktopRpcSubmitStatus, desktop_rpc_relay
+    from src.api.observer import _read_bounded_body
+    from src.nodes.desktop_rpc_relay import (
+        MAX_RESULT_PAYLOAD_BYTES,
+        DesktopRpcSubmitStatus,
+        desktop_rpc_relay,
+    )
 
     owner_principal_id, node_id = await _authenticate_paired_edge_rpc(request)
+    if not _DESKTOP_RPC_REQUEST_ID_RE.fullmatch(request_id):
+        raise HTTPException(status_code=400, detail={"code": "desktop_rpc_request_id_invalid"})
+
+    raw = await _read_bounded_body(
+        request,
+        limit=MAX_RESULT_PAYLOAD_BYTES,
+        too_large_code="desktop_rpc_payload_too_large",
+    )
+    try:
+        decoded = json.loads(raw.decode("utf-8"), parse_constant=_reject_non_finite_json)
+        parsed = DesktopRpcResultRequest.model_validate(decoded)
+    except (UnicodeDecodeError, ValueError, ValidationError):
+        raise HTTPException(status_code=422, detail={"code": "desktop_rpc_result_invalid"}) from None
+
     response.headers["Cache-Control"] = "no-store"
     status = desktop_rpc_relay.submit_result(
         owner_principal_id=owner_principal_id,
         node_id=node_id,
         request_id=request_id,
-        response=body.to_rpc_envelope(),
+        response=parsed.to_rpc_envelope(),
     )
     if status is DesktopRpcSubmitStatus.ACCEPTED:
         return {"accepted": True, "request_id": request_id}
@@ -1219,6 +1254,8 @@ async def submit_edge_desktop_rpc_result(
         raise HTTPException(status_code=410, detail={"code": "desktop_rpc_request_expired"})
     if status is DesktopRpcSubmitStatus.PAYLOAD_TOO_LARGE:
         raise HTTPException(status_code=413, detail={"code": "desktop_rpc_payload_too_large"})
+    if status is DesktopRpcSubmitStatus.INVALID_PAYLOAD:
+        raise HTTPException(status_code=422, detail={"code": "desktop_rpc_result_invalid"})
     raise HTTPException(status_code=404, detail={"code": "desktop_rpc_request_not_found"})
 
 

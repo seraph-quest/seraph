@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 from collections import OrderedDict, deque
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -19,6 +20,7 @@ from src.utils.clock import get_clock
 DEFAULT_RPC_TIMEOUT_SECONDS = 30.0
 MAX_PENDING_PER_NODE = 16
 MAX_POLL_WAIT_SECONDS = 25.0
+MAX_WAITERS_PER_NODE = 8
 MAX_COMPLETED_TRACKED = 512
 MAX_RESULT_PAYLOAD_BYTES = 256 * 1024
 
@@ -44,6 +46,7 @@ class DesktopRpcSubmitStatus(StrEnum):
     ALREADY_COMPLETED = "already_completed"
     EXPIRED = "expired"
     PAYLOAD_TOO_LARGE = "payload_too_large"
+    INVALID_PAYLOAD = "invalid_payload"
 
 
 @dataclass
@@ -60,6 +63,7 @@ class _PendingDesktopRpc:
     future: asyncio.Future[dict[str, Any]]
     loop: asyncio.AbstractEventLoop
     delivered: bool = False
+    expired: bool = False
 
     @property
     def node_key(self) -> tuple[str, str]:
@@ -103,12 +107,14 @@ class DesktopRpcRelay:
         default_timeout_seconds: float = DEFAULT_RPC_TIMEOUT_SECONDS,
         max_pending_per_node: int = MAX_PENDING_PER_NODE,
         max_poll_wait_seconds: float = MAX_POLL_WAIT_SECONDS,
+        max_waiters_per_node: int = MAX_WAITERS_PER_NODE,
         max_completed_tracked: int = MAX_COMPLETED_TRACKED,
         max_result_payload_bytes: int = MAX_RESULT_PAYLOAD_BYTES,
     ) -> None:
         self._default_timeout_seconds = max(0.01, float(default_timeout_seconds))
         self._max_pending_per_node = max(1, int(max_pending_per_node))
         self._max_poll_wait_seconds = max(0.0, float(max_poll_wait_seconds))
+        self._max_waiters_per_node = max(1, int(max_waiters_per_node))
         self._max_completed_tracked = max(1, int(max_completed_tracked))
         self._max_result_payload_bytes = max(256, int(max_result_payload_bytes))
         self._queues: dict[tuple[str, str], deque[str]] = {}
@@ -159,6 +165,8 @@ class DesktopRpcRelay:
                 continue
             self._remove_from_queue(entry.node_key, rid)
             self._decrement_node_count(entry.node_key)
+            if entry.expires_monotonic <= now_mono:
+                entry.expired = True
             if not entry.future.done():
                 entry.future.cancel()
 
@@ -175,6 +183,7 @@ class DesktopRpcRelay:
         for waiter in list(waiters):
             if not waiter.done():
                 waiter.set_result(None)
+                return
 
     def _pop_next_undelivered(self, key: tuple[str, str], now_mono: float) -> _PendingDesktopRpc | None:
         queue = self._queues.get(key)
@@ -188,6 +197,7 @@ class DesktopRpcRelay:
             if entry.expires_monotonic <= now_mono:
                 self._in_flight.pop(rid, None)
                 self._decrement_node_count(key)
+                entry.expired = True
                 if not entry.future.done():
                     entry.future.cancel()
                 continue
@@ -261,6 +271,10 @@ class DesktopRpcRelay:
             return await clock.wait_for(future, timeout=timeout)
         except TimeoutError as exc:
             raise MeshError("node_dispatch_timeout", status_code=504) from exc
+        except asyncio.CancelledError as exc:
+            if entry.expired:
+                raise MeshError("node_dispatch_timeout", status_code=504) from exc
+            raise
         finally:
             removed = self._in_flight.pop(request_id, None)
             if removed is not None:
@@ -291,6 +305,10 @@ class DesktopRpcRelay:
         if entry is not None:
             return entry.to_poll_payload()
 
+        from src.nodes.mesh import MeshError
+
+        if not isinstance(wait_seconds, (int, float)) or isinstance(wait_seconds, bool) or not math.isfinite(wait_seconds):
+            raise MeshError("node_desktop_rpc_wait_invalid", status_code=400)
         clamped_wait = min(max(float(wait_seconds), 0.0), self._max_poll_wait_seconds)
         if clamped_wait <= 0.0:
             return None
@@ -298,6 +316,9 @@ class DesktopRpcRelay:
         deadline = now_mono + clamped_wait
         loop = asyncio.get_running_loop()
         while True:
+            waiters = self._waiters.get(key)
+            if waiters is not None and len(waiters) >= self._max_waiters_per_node:
+                raise MeshError("node_desktop_rpc_waiters_full", status_code=429)
             waiter: asyncio.Future[None] = loop.create_future()
             waiters = self._waiters.setdefault(key, [])
             waiters.append(waiter)
@@ -350,7 +371,7 @@ class DesktopRpcRelay:
         try:
             encoded = json.dumps(response, ensure_ascii=False, allow_nan=False).encode("utf-8")
         except (TypeError, ValueError):
-            return DesktopRpcSubmitStatus.PAYLOAD_TOO_LARGE
+            return DesktopRpcSubmitStatus.INVALID_PAYLOAD
         if len(encoded) > self._max_result_payload_bytes:
             return DesktopRpcSubmitStatus.PAYLOAD_TOO_LARGE
 
@@ -374,6 +395,7 @@ class DesktopRpcRelay:
             self._in_flight.pop(clean_request_id, None)
             self._remove_from_queue(entry.node_key, clean_request_id)
             self._decrement_node_count(entry.node_key)
+            entry.expired = True
             if not entry.future.done():
                 entry.future.cancel()
             return DesktopRpcSubmitStatus.EXPIRED
@@ -430,6 +452,7 @@ __all__ = [
     "MAX_PENDING_PER_NODE",
     "MAX_POLL_WAIT_SECONDS",
     "MAX_RESULT_PAYLOAD_BYTES",
+    "MAX_WAITERS_PER_NODE",
     "bind_desktop_rpc_owner",
     "desktop_rpc_relay",
     "reset_desktop_rpc_relay",

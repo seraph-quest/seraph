@@ -37,10 +37,10 @@ from src.extensions.state import (
     set_node_adapter_pairing_entry,
 )
 from src.nodes.desktop_rpc_relay import (
+    MAX_RESULT_PAYLOAD_BYTES,
     DesktopRpcRelay,
     DesktopRpcSubmitStatus,
     bind_desktop_rpc_owner,
-    desktop_rpc_relay,
     reset_desktop_rpc_relay,
 )
 from src.nodes.mesh import MeshError
@@ -245,36 +245,21 @@ async def test_asgi_end_to_end_desktop_control_rpc_relay_no_injected_caller(
         assert body["window_title"] == "Scratchpad"
         assert body["nodes"][0]["element_id"] == "editor-1"
 
-        # Also exercise POST /api/nodes/mesh/{node_id}/dispatch with action=desktop_rpc.
-        mesh_task = asyncio.create_task(
-            client.post(
-                "/api/nodes/mesh/mac-alice-1/dispatch",
-                json={
-                    "action": "desktop_rpc",
-                    "tool_name": "desktop.frontmost_app",
-                    "arguments": {},
-                    "confirmed": True,
-                },
-                headers=op_headers,
-            )
+        # Generic mesh dispatch MUST refuse DESKTOP_RPC so callers cannot bypass DesktopControlService.
+        mesh_blocked = await client.post(
+            "/api/nodes/mesh/mac-alice-1/dispatch",
+            json={
+                "action": "desktop_rpc",
+                "tool_name": "desktop.perform_action",
+                "arguments": {"app_id": "com.example.notes"},
+                "confirmed": True,
+            },
+            headers=op_headers,
         )
-        polled_mesh = await _wait_until_polled(client, edge_headers)
-        assert polled_mesh["method"] == "desktop.frontmost_app"
-        assert polled_mesh["params"] == {}
-        mesh_post = await client.post(
-            f"/api/nodes/edge/desktop-rpc/{polled_mesh['request_id']}/result",
-            json={"status": "ok", "result": {"status": "ok", "result": {"app_id": "com.example.notes"}}},
-            headers=edge_headers,
-        )
-        assert mesh_post.status_code == 200, mesh_post.text
-        mesh_resp = await mesh_task
-        assert mesh_resp.status_code == 200, mesh_resp.text
-        mesh_body = mesh_resp.json()
-        assert mesh_body["action"] == "desktop_rpc"
-        assert mesh_body["status"] == "completed"
-        assert "com.example.notes" in (mesh_body["output"] or "")
+        assert mesh_blocked.status_code == 403, mesh_blocked.text
+        assert mesh_blocked.json()["detail"]["code"] == "node_desktop_rpc_use_desktop_control_api"
 
-        # Unconfirmed DESKTOP_RPC dispatch fails closed with 403.
+        # Unconfirmed DESKTOP_RPC dispatch also fails closed with 403.
         unconfirmed = await client.post(
             "/api/nodes/mesh/mac-alice-1/dispatch",
             json={
@@ -286,6 +271,70 @@ async def test_asgi_end_to_end_desktop_control_rpc_relay_no_injected_caller(
             headers=op_headers,
         )
         assert unconfirmed.status_code == 403
+
+        # Reject browser Cookie and Origin headers on paired-edge desktop RPC routes (403).
+        for bad_headers in (
+            {**edge_headers, "cookie": "session=abc"},
+            {**edge_headers, "origin": ORIGIN},
+        ):
+            bad_poll = await client.get(
+                "/api/nodes/edge/desktop-rpc/poll",
+                params={"wait_seconds": 0},
+                headers=bad_headers,
+            )
+            assert bad_poll.status_code == 403
+            bad_result = await client.post(
+                f"/api/nodes/edge/desktop-rpc/{polled['request_id']}/result",
+                json={"status": "ok", "result": {"app_id": "com.example.notes"}},
+                headers=bad_headers,
+            )
+            assert bad_result.status_code == 403
+
+        # Reject dot / malformed request IDs and oversized / non-finite payloads.
+        bad_id = await client.post(
+            "/api/nodes/edge/desktop-rpc/bad.id/result",
+            json={"status": "ok", "result": {"app_id": "com.example.notes"}},
+            headers=edge_headers,
+        )
+        assert bad_id.status_code in (400, 403, 404)
+
+        oversized = await client.post(
+            f"/api/nodes/edge/desktop-rpc/{polled['request_id']}/result",
+            content=b'{"status":"ok","result":{"pad":"' + b"x" * MAX_RESULT_PAYLOAD_BYTES + b'"}}',
+            headers={**edge_headers, "content-type": "application/json"},
+        )
+        assert oversized.status_code == 413, oversized.text
+
+        nan_resp = await client.post(
+            f"/api/nodes/edge/desktop-rpc/{polled['request_id']}/result",
+            content=b'{"status":"ok","result":{"x":NaN}}',
+            headers={**edge_headers, "content-type": "application/json"},
+        )
+        assert nan_resp.status_code == 422, nan_resp.text
+
+        # Wrong node / cross-owner result submission over HTTP returns 404 (not disclosed).
+        bob_owner_id, _bob_tok = await _seed_operator()
+        _bob_cred, bob_headers = await _pair_desktop_node(
+            owner_principal_id=bob_owner_id,
+            device_id="mac-bob-xowner",
+            pairing_id="pair-bob-xowner",
+        )
+        cross_read = asyncio.create_task(
+            client.post(
+                "/api/desktop-control/read-tree",
+                json={"app_id": "com.example.notes"},
+                headers=op_headers,
+            )
+        )
+        # Re-read is scoped to bob now since default bridge pairing slot holds bob; verify wrong-node 404.
+        cross_resp = await client.post(
+            f"/api/nodes/edge/desktop-rpc/{polled['request_id']}/result",
+            json={"status": "ok", "result": {"app_id": "evil"}},
+            headers=bob_headers,
+        )
+        assert cross_resp.status_code == 404, cross_resp.text
+        cross_result = await cross_read
+        assert cross_result.status_code == 503
 
 
 @pytest.mark.asyncio
@@ -461,9 +510,70 @@ async def test_relay_ownership_queue_cap_long_poll_and_cleanup(fake_clock) -> No
     )
     assert (await call1)["result"]["app_id"] == "com.example.notes"
 
-    # Cancellation cleans up pending slot.
+    # Cancellation cleans up pending slot on the local relay instance.
     call2.cancel()
     with pytest.raises(asyncio.CancelledError):
         await call2
     assert await relay.poll(owner_principal_id="op:alice", node_id="mac-a", wait_seconds=0.0) is None
-    assert not desktop_rpc_relay._in_flight
+    assert not relay._in_flight
+    assert not relay._queues
+    assert not relay._node_counts
+    assert not relay._waiters
+
+    # Non-finite wait_seconds fails closed with 400.
+    with pytest.raises(MeshError) as inf_exc:
+        await relay.poll(owner_principal_id="op:alice", node_id="mac-a", wait_seconds=float("inf"))
+    assert inf_exc.value.status_code == 400
+
+    # Non-JSON-serializable / NaN payloads return INVALID_PAYLOAD (not PAYLOAD_TOO_LARGE).
+    with bind_desktop_rpc_owner("op:alice"):
+        call_nan = asyncio.create_task(relay.call(node_a, "desktop.frontmost_app", {}))
+    await asyncio.sleep(0)
+    polled_nan = await relay.poll(owner_principal_id="op:alice", node_id="mac-a", wait_seconds=0.0)
+    assert polled_nan is not None
+    assert (
+        relay.submit_result(
+            owner_principal_id="op:alice",
+            node_id="mac-a",
+            request_id=polled_nan["request_id"],
+            response={"status": "ok", "result": {"bad": float("nan")}},
+        )
+        is DesktopRpcSubmitStatus.INVALID_PAYLOAD
+    )
+    call_nan.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await call_nan
+
+    # Expiry via _prune_expired converts CancelledError into MeshError 504.
+    with bind_desktop_rpc_owner("op:alice"):
+        call_exp = asyncio.create_task(relay.call(node_a, "desktop.frontmost_app", {}, timeout_seconds=5.0))
+    await asyncio.sleep(0)
+    fake_clock.advance(6.0)
+    relay._prune_expired(fake_clock.monotonic())
+    with pytest.raises(MeshError) as exp_exc:
+        await call_exp
+    assert exp_exc.value.status_code == 504
+
+    # Waiter cap enforced and only ONE waiter is woken per enqueued item.
+    capped_relay = DesktopRpcRelay(default_timeout_seconds=10.0, max_waiters_per_node=2)
+    w1 = asyncio.create_task(capped_relay.poll(owner_principal_id="op:alice", node_id="mac-w", wait_seconds=5.0))
+    w2 = asyncio.create_task(capped_relay.poll(owner_principal_id="op:alice", node_id="mac-w", wait_seconds=5.0))
+    await asyncio.sleep(0)
+    with pytest.raises(MeshError) as wcap_exc:
+        await capped_relay.poll(owner_principal_id="op:alice", node_id="mac-w", wait_seconds=5.0)
+    assert wcap_exc.value.status_code == 429
+    with bind_desktop_rpc_owner("op:alice"):
+        enqueued = asyncio.create_task(capped_relay.call(SimpleNamespace(node_id="mac-w"), "desktop.frontmost_app", {}))
+    await asyncio.sleep(0)
+    done_w, pending_w = await asyncio.wait({w1, w2}, return_when=asyncio.FIRST_COMPLETED)
+    assert len(done_w) == 1
+    assert len(pending_w) == 1
+    for p in pending_w:
+        p.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await p
+    enqueued.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await enqueued
+    assert not capped_relay._in_flight
+    assert not capped_relay._waiters

@@ -106,12 +106,14 @@ impl DesktopRpcPollEnvelope {
     }
 }
 
+pub const MAX_DESKTOP_RPC_POLL_BYTES: usize = 128 * 1024;
+
 pub fn is_valid_rpc_request_id(raw: &str) -> bool {
     !raw.is_empty()
         && raw.len() <= 128
         && raw
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-'))
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
 pub struct EdgeBackendClient {
@@ -433,7 +435,7 @@ impl EdgeBackendClient {
         poll_url
             .query_pairs_mut()
             .append_pair("wait_seconds", &clamped_wait.to_string());
-        let resp = self
+        let mut resp = self
             .http
             .get(poll_url)
             .headers(self.build_headers(true))
@@ -451,7 +453,31 @@ impl EdgeBackendClient {
                 body,
             });
         }
-        let envelope = resp.json::<DesktopRpcPollEnvelope>().await?;
+        if resp
+            .content_length()
+            .is_some_and(|len| len > MAX_DESKTOP_RPC_POLL_BYTES as u64)
+        {
+            return Err(DaemonClientError::Rejected {
+                status: 502,
+                body: "desktop rpc poll response exceeds max size".to_string(),
+            });
+        }
+        let mut buf = Vec::new();
+        while let Some(chunk) = resp.chunk().await? {
+            if buf.len().saturating_add(chunk.len()) > MAX_DESKTOP_RPC_POLL_BYTES {
+                return Err(DaemonClientError::Rejected {
+                    status: 502,
+                    body: "desktop rpc poll response exceeds max size".to_string(),
+                });
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        let envelope = serde_json::from_slice::<DesktopRpcPollEnvelope>(&buf).map_err(|e| {
+            DaemonClientError::Rejected {
+                status: 502,
+                body: format!("invalid desktop rpc poll envelope: {e}"),
+            }
+        })?;
         Ok(Some(envelope))
     }
 
@@ -467,12 +493,16 @@ impl EdgeBackendClient {
                 body: "invalid desktop rpc request_id".to_string(),
             });
         }
+        let mut post_url = url::Url::parse(&format!("{}/api/nodes/edge/desktop-rpc", self.origin))
+            .map_err(|e| DaemonClientError::Origin(e.to_string()))?;
+        post_url
+            .path_segments_mut()
+            .map_err(|_| DaemonClientError::Origin("invalid base url for desktop rpc".to_string()))?
+            .push(request_id)
+            .push("result");
         let resp = self
             .http
-            .post(format!(
-                "{}/api/nodes/edge/desktop-rpc/{request_id}/result",
-                self.origin
-            ))
+            .post(post_url)
             .headers(self.build_headers(true))
             .json(response)
             .send()
@@ -597,6 +627,15 @@ mod tests {
         ]);
         assert_eq!(telemetry.edge_mcp_servers, vec!["apple-edge", "local_notes"]);
         assert!(telemetry.platform.is_some());
+    }
+
+    #[test]
+    fn validates_rpc_request_id_strictly() {
+        assert!(is_valid_rpc_request_id("drpc-abc_123"));
+        for bad in ["", ".", "..", "a.b", "../evil", "a/b", "a:b", "a b"] {
+            assert!(!is_valid_rpc_request_id(bad), "expected reject for {bad:?}");
+        }
+        assert!(!is_valid_rpc_request_id(&"a".repeat(129)));
     }
 
     #[test]
@@ -738,13 +777,13 @@ mod tests {
         assert_eq!(recorded_body["status"], "ok");
         assert_eq!(recorded_body["result"]["app_id"], "com.example.notes");
 
-        // Reject path traversal request IDs before making any HTTP request.
-        assert!(
-            client
-                .post_desktop_rpc_result("../evil", &resp)
-                .await
-                .is_err()
-        );
+        // Reject path traversal / dot request IDs before making any HTTP request.
+        for bad_id in [".", "..", "a.b", "../evil"] {
+            assert!(
+                client.post_desktop_rpc_result(bad_id, &resp).await.is_err(),
+                "expected reject for {bad_id:?}"
+            );
+        }
 
         server.abort();
     }

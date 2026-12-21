@@ -645,34 +645,14 @@ async def dispatch_to_mesh_node(
             reason_code=reason,
         )
 
-    # Targeted action dispatch: require explicit confirmation for both DESKTOP_RPC and MCP_TOOL.
+    # Targeted action dispatch: require explicit confirmation before running actions.
     if confirmed is not True:
         raise MeshError("node_dispatch_confirmation_required", status_code=403)
 
     if action is MeshDispatchAction.DESKTOP_RPC:
-        from src.nodes.desktop_rpc_relay import desktop_rpc_relay
-
-        method = tool_name.strip() if isinstance(tool_name, str) else ""
-        params = {} if arguments is None else arguments
-        raw_result = await dispatch_desktop_rpc_to_node(
-            owner,
-            node_id,
-            method=method,
-            params=params,
-            now=current_now,
-            rpc_caller=desktop_rpc_relay.call,
-        )
-        return MeshDispatchResult(
-            node_id=target.node_id,
-            action=action,
-            status=MeshDispatchStatus.COMPLETED,
-            checked_at=_iso_utc(current_now) or "",
-            node_status=target.status,
-            tool_name=method,
-            output=_bound_output(raw_result),
-            capabilities=target.capabilities,
-            mcp_servers=target.mcp_servers,
-        )
+        # All desktop accessibility reads/actions must pass through DesktopControlService
+        # (/api/desktop-control/*) so grants, approval tokens, kill-switch, and ledger apply.
+        raise MeshError("node_desktop_rpc_use_desktop_control_api", status_code=403)
 
     # Targeted MCP tool call: fail closed on every policy/approval/seam/location gate.
     if not isinstance(tool_name, str) or not _TOOL_NAME_RE.fullmatch(tool_name.strip()):

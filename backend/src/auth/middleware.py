@@ -70,7 +70,7 @@ _NATIVE_NOTIFICATION_RECEIPT_PATH = re.compile(
     r"/api/observer/notifications/[0-9A-Za-z_-]{1,128}/(?:ack|fail|display-attempted)"
 )
 _DESKTOP_RPC_RESULT_PATH = re.compile(
-    r"/api/nodes/edge/desktop-rpc/[0-9A-Za-z_.:-]{1,128}/result"
+    r"/api/nodes/edge/desktop-rpc/[0-9A-Za-z_-]{1,128}/result"
 )
 
 
@@ -809,6 +809,12 @@ class OperatorAuthMiddleware(BaseHTTPMiddleware):
                 return JSONResponse({"detail": {"code": "selected_context_transport_denied"}}, status_code=403)
             return await call_next(request)
         daemon_no_origin = "origin" not in request.headers and "cookie" not in request.headers
+        is_desktop_rpc_relay_path = (
+            request.url.path == "/api/nodes/edge/desktop-rpc/poll"
+            or _is_daemon_desktop_rpc_result_path(request.url.path)
+        )
+        if is_desktop_rpc_relay_path and not daemon_no_origin:
+            return JSONResponse({"detail": {"code": "daemon_edge_transport_denied"}}, status_code=403)
         native_no_origin = (
             request.method == "POST"
             and (

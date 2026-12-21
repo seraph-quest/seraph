@@ -1,0 +1,158 @@
+name: PR size advisory
+
+# Non-blocking PR size check to encourage focused, reviewable pull requests.
+# Counts net additions (insertions - deletions) against the PR base branch,
+# excluding binary files and generated lockfiles (uv.lock, package-lock.json,
+# Cargo.lock). Emits a step summary and warning annotation when net additions
+# exceed 1500 LOC, but always exits 0 so large cleanup/deletion PRs (e.g. #1521)
+# are never flagged and the check never blocks merging.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    branches: [develop, main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-size-advisory-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pr-size:
+    name: PR size advisory (non-blocking)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Measure PR net additions
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          MAX_NET_ADDITIONS: "1500"
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import PurePosixPath
+          import subprocess
+          import sys
+
+          LOCKFILE_NAMES = frozenset({"uv.lock", "package-lock.json", "Cargo.lock"})
+          MAX_LISTED_FILES = 50
+
+
+          def _safe_label(value: str) -> str:
+              return json.dumps(value).replace("`", "\\u0060")
+
+
+          base_ref = os.environ["BASE_REF"]
+          threshold = int(os.environ.get("MAX_NET_ADDITIONS", "1500"))
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+
+          raw = subprocess.check_output(
+              ["git", "diff", "--numstat", "-z", f"origin/{base_ref}...HEAD"],
+              text=False,
+          )
+          tokens = raw.split(b"\0")
+          idx = 0
+          insertions = 0
+          deletions = 0
+          counted_files = 0
+          excluded_lockfiles: list[str] = []
+          excluded_binaries: list[str] = []
+
+          while idx < len(tokens):
+              entry = tokens[idx]
+              idx += 1
+              if not entry:
+                  continue
+              parts = entry.split(b"\t", 2)
+              if len(parts) != 3:
+                  continue
+              added_b, deleted_b, path_b = parts
+              if path_b == b"" and idx + 1 < len(tokens):
+                  # Rename entry: "added\tdeleted\t\0old_path\0new_path\0"
+                  old_path = tokens[idx].decode("utf-8", errors="replace")
+                  new_path = tokens[idx + 1].decode("utf-8", errors="replace")
+                  idx += 2
+                  path = new_path
+                  match_names = (PurePosixPath(old_path).name, PurePosixPath(new_path).name)
+              else:
+                  path = path_b.decode("utf-8", errors="replace")
+                  match_names = (PurePosixPath(path).name,)
+
+              if added_b == b"-" or deleted_b == b"-":
+                  excluded_binaries.append(path)
+                  continue
+              if all(name in LOCKFILE_NAMES for name in match_names):
+                  excluded_lockfiles.append(path)
+                  continue
+
+              insertions += int(added_b)
+              deletions += int(deleted_b)
+              counted_files += 1
+
+          net_additions = insertions - deletions
+          exceeded = net_additions > threshold
+          status_line = (
+              f"ADVISORY: Net additions ({net_additions:+d} LOC) exceed threshold ({threshold} LOC)."
+              if exceeded
+              else f"Within advisory threshold ({net_additions:+d} LOC <= {threshold} LOC)."
+          )
+
+          summary_lines = [
+              "## PR Size Advisory",
+              "",
+              f"- **Base ref:** `{base_ref}`",
+              f"- **Counted files:** {counted_files}",
+              f"- **Insertions:** +{insertions} LOC",
+              f"- **Deletions:** -{deletions} LOC",
+              f"- **Net additions:** {net_additions:+d} LOC (insertions - deletions)",
+              f"- **Advisory threshold:** {threshold} LOC",
+              f"- **Excluded lockfiles:** {len(excluded_lockfiles)}",
+              f"- **Excluded binaries:** {len(excluded_binaries)}",
+              "",
+              f"**Result:** {status_line}",
+              "",
+              "_This check is strictly advisory and never blocks merging._",
+          ]
+          if excluded_lockfiles:
+              summary_lines.extend(["", "Excluded lockfiles:"])
+              sorted_locks = sorted(excluded_lockfiles)
+              for p in sorted_locks[:MAX_LISTED_FILES]:
+                  summary_lines.append(f"- `{_safe_label(p)}`")
+              if len(sorted_locks) > MAX_LISTED_FILES:
+                  summary_lines.append(f"- ... (+{len(sorted_locks) - MAX_LISTED_FILES} more)")
+          if excluded_binaries:
+              summary_lines.extend(["", "Excluded binaries:"])
+              sorted_bins = sorted(excluded_binaries)
+              for p in sorted_bins[:MAX_LISTED_FILES]:
+                  summary_lines.append(f"- `{_safe_label(p)}`")
+              if len(sorted_bins) > MAX_LISTED_FILES:
+                  summary_lines.append(f"- ... (+{len(sorted_bins) - MAX_LISTED_FILES} more)")
+
+          summary_text = "\n".join(summary_lines) + "\n"
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as fh:
+                  fh.write(summary_text)
+          else:
+              sys.stdout.write(summary_text)
+
+          if exceeded:
+              print(
+                  f"::warning title=PR size advisory::"
+                  f"Net additions ({net_additions} LOC: +{insertions}/-{deletions}) "
+                  f"exceed advisory threshold of {threshold} LOC "
+                  f"(excluding {len(excluded_lockfiles)} lockfile(s) and "
+                  f"{len(excluded_binaries)} binary file(s)). "
+                  f"Consider splitting if feasible."
+              )
+          sys.exit(0)
+          PY

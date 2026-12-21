@@ -5,12 +5,12 @@ a scripted extractor.
 """
 
 import pytest
-from sqlalchemy import delete, select
+from sqlalchemy import delete, event, select
 
 from src.agent.session import session_manager
 from src.db.engine import get_session
 from src.db.fact_models import MemoryFact, MemoryFactProposal, MemoryFactSource
-from src.db.models import AuditEvent, Message
+from src.db.models import AuditEvent, Memory, MemoryStatus, MemoryTombstone, Message
 from src.memory.facts import (
     FactCandidate,
     FactReviewError,
@@ -255,3 +255,32 @@ def test_quoted_slice_matches_whole_words_across_case_and_spacing():
     assert quoted_slice(message, "   ") is None
     # The message's own edges are boundaries too.
     assert quoted_slice("Tea is fine", "Tea is fine") == "Tea is fine"
+
+
+async def test_before_commit_hook_checks_out_only_one_connection(fact_owners):
+    """_facts_before_commit_hook must inspect session.connection(), not the Engine."""
+    async with get_session() as db:
+        memory = Memory(content="Temporary note", summary="Temporary note", status=MemoryStatus.active)
+        db.add(memory)
+        await db.flush()
+        memory_id = memory.id
+        sync_engine = db.get_bind()
+
+    checkouts = 0
+
+    def on_checkout(*_args):
+        nonlocal checkouts
+        checkouts += 1
+
+    event.listen(sync_engine, "checkout", on_checkout)
+    try:
+        async with get_session() as db:
+            row = (await db.execute(select(Memory).where(Memory.id == memory_id))).scalars().first()
+            assert row is not None
+            row.status = MemoryStatus.archived
+            db.add(MemoryTombstone(memory_id=memory_id, actor="operator:test", reason="delete_export"))
+            await db.commit()
+    finally:
+        event.remove(sync_engine, "checkout", on_checkout)
+
+    assert checkouts == 1

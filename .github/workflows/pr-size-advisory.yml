@@ -38,12 +38,20 @@ jobs:
           set -euo pipefail
           git fetch --no-tags origin "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
           python3 - <<'PY'
+          import json
           import os
           from pathlib import PurePosixPath
           import subprocess
           import sys
 
           LOCKFILE_NAMES = frozenset({"uv.lock", "package-lock.json", "Cargo.lock"})
+          MAX_LISTED_FILES = 50
+
+
+          def _safe_label(value: str) -> str:
+              return json.dumps(value).replace("`", "\\u0060")
+
+
           base_ref = os.environ["BASE_REF"]
           threshold = int(os.environ.get("MAX_NET_ADDITIONS", "1500"))
           summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
@@ -83,7 +91,7 @@ jobs:
               if added_b == b"-" or deleted_b == b"-":
                   excluded_binaries.append(path)
                   continue
-              if any(name in LOCKFILE_NAMES for name in match_names):
+              if all(name in LOCKFILE_NAMES for name in match_names):
                   excluded_lockfiles.append(path)
                   continue
 
@@ -117,12 +125,18 @@ jobs:
           ]
           if excluded_lockfiles:
               summary_lines.extend(["", "Excluded lockfiles:"])
-              for p in sorted(excluded_lockfiles):
-                  summary_lines.append(f"- `{p}`")
+              sorted_locks = sorted(excluded_lockfiles)
+              for p in sorted_locks[:MAX_LISTED_FILES]:
+                  summary_lines.append(f"- `{_safe_label(p)}`")
+              if len(sorted_locks) > MAX_LISTED_FILES:
+                  summary_lines.append(f"- ... (+{len(sorted_locks) - MAX_LISTED_FILES} more)")
           if excluded_binaries:
               summary_lines.extend(["", "Excluded binaries:"])
-              for p in sorted(excluded_binaries):
-                  summary_lines.append(f"- `{p}`")
+              sorted_bins = sorted(excluded_binaries)
+              for p in sorted_bins[:MAX_LISTED_FILES]:
+                  summary_lines.append(f"- `{_safe_label(p)}`")
+              if len(sorted_bins) > MAX_LISTED_FILES:
+                  summary_lines.append(f"- ... (+{len(sorted_bins) - MAX_LISTED_FILES} more)")
 
           summary_text = "\n".join(summary_lines) + "\n"
           if summary_path:

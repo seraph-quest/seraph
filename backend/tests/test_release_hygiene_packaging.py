@@ -25,9 +25,9 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import sqlite3
-import stat
 import subprocess
 import sys
 import tarfile
@@ -120,7 +120,7 @@ def _stage_installer_env(tmp_path: Path) -> tuple[Path, Path, Path, Path, Path, 
     uv_log = tmp_path / "uv.log"
     uv_shim = fake_bin / "uv"
     uv_shim.write_text(
-        f"#!/usr/bin/env bash\nprintf 'VENV=%s ARGS=%s\\n' \"${{UV_PROJECT_ENVIRONMENT:-}}\" \"$*\" >> {json.dumps(str(uv_log))}\n",
+        f"#!/usr/bin/env bash\nprintf 'VENV=%s ARGS=%s\\n' \"${{UV_PROJECT_ENVIRONMENT:-}}\" \"$*\" >> {shlex.quote(str(uv_log))}\n",
         encoding="utf-8",
     )
     os.chmod(uv_shim, 0o755)
@@ -220,6 +220,7 @@ def test_package_release_reproducible_checksums_and_tar_metadata(tmp_path: Path)
     # Verify gzip header embeds mtime=0 and empty filename for bit-for-bit reproducibility.
     raw_gz = tar_path.read_bytes()
     assert raw_gz[:2] == b"\x1f\x8b"
+    assert (raw_gz[3] & 0x08) == 0  # RFC 1952 FNAME flag unset (empty filename)
     assert int.from_bytes(raw_gz[4:8], "little") == 0
     with gzip.GzipFile(fileobj=None, filename=str(tar_path), mode="rb") as gz:
         assert gz.read(1)  # readable stream
@@ -227,7 +228,8 @@ def test_package_release_reproducible_checksums_and_tar_metadata(tmp_path: Path)
     with tarfile.open(tar_path, "r:gz") as tf:
         members = tf.getmembers()
         names = [m.name for m in members]
-        assert names == sorted(names) or names[0] == "seraph-2026.12.4"
+        assert names[0] == "seraph-2026.12.4"
+        assert names[1:] == sorted(names[1:])
         by_name = {m.name: m for m in members}
         assert by_name["seraph-2026.12.4/backend/src/pkg/__init__.py"].mode == 0o644
         assert by_name["seraph-2026.12.4/backend/src/pkg/run.sh"].mode == 0o755
@@ -446,8 +448,12 @@ def test_package_release_validation_checksum_dedup_and_non_darwin_guard(
         assert pkg_mod.write_checksums_manifest(empty_out, []).read_text(encoding="utf-8") == ""
 
         # Non-macOS macos-dmg without --stage-only fails closed without invoking hdiutil.
+        def _forbid_subprocess(*_args: object, **_kwargs: object) -> None:
+            raise AssertionError("hdiutil must not be invoked")
+
         src = _make_source_tree(tmp_path / "guard-src")
         monkeypatch.setattr(pkg_mod.sys, "platform", "linux")
+        monkeypatch.setattr(pkg_mod.subprocess, "run", _forbid_subprocess)
         cfg = pkg_mod.ReleaseConfig(
             target=pkg_mod.ReleaseTarget.MACOS_DMG,
             output_dir=tmp_path / "guard-out",
@@ -587,6 +593,27 @@ def test_install_local_sh_symlink_refusals(tmp_path: Path) -> None:
         assert res.returncode != 0
         assert "symlink" in res.stderr.lower()
 
+    # 4. Symlinked backups/ dir inside workspace MUST be refused on --upgrade.
+    ws_with_sym_backups = tmp_path / "ws-sym-backups"
+    ws_with_sym_backups.mkdir()
+    (ws_with_sym_backups / "backups").symlink_to(outside_dir)
+    r_backups = _run_installer(
+        installer,
+        [
+            "--upgrade",
+            "--repo-dir",
+            str(repo),
+            "--workspace-dir",
+            str(ws_with_sym_backups),
+            "--env-file",
+            str(valid_env),
+        ],
+        cwd=tmp_path,
+        env=child_env,
+    )
+    assert r_backups.returncode != 0
+    assert "symlink" in r_backups.stderr.lower()
+
     assert not uv_log.exists()
 
 
@@ -688,6 +715,16 @@ def test_install_local_sh_env_creation_dry_run_backup_depth2_and_uninstall_safet
     outside_meta.write_text('{"leak":true}\n', encoding="utf-8")
     (workspace / "starter-packs.json").symlink_to(outside_meta)
 
+    # Seed a depth-2 SQLite file under backups/ to verify backups/ itself is never backed up recursively.
+    (workspace / "backups").mkdir()
+    existing_backup_db = workspace / "backups" / "existing.sqlite3"
+    eb_conn = sqlite3.connect(str(existing_backup_db))
+    try:
+        eb_conn.execute("CREATE TABLE old_backup (id INTEGER PRIMARY KEY)")
+        eb_conn.commit()
+    finally:
+        eb_conn.close()
+
     r_up1 = _run_installer(
         installer,
         [
@@ -716,6 +753,8 @@ def test_install_local_sh_env_creation_dry_run_backup_depth2_and_uninstall_safet
     assert "backed_up=own-server-endpoint.json" in manifest_text
     assert "backed_up=composition.patch.json" in manifest_text
     assert "backed_up_count=3" in manifest_text
+    assert "existing.sqlite3" not in manifest_text
+    assert not (bdir / "backups" / "existing.sqlite3").exists()
     assert not (bdir / "decoy.db").exists()
     assert not (bdir / "starter-packs.json").exists()
     assert ((bdir / "nested" / "state.sqlite3").stat().st_mode & 0o777) == 0o600
@@ -903,3 +942,57 @@ def test_pr_size_advisory_workflow_contract_and_diff_logic(tmp_path: Path) -> No
     large_text = large_summary.read_text(encoding="utf-8")
     assert "**Excluded lockfiles:** 2" in large_text
     assert "ADVISORY: Net additions (+1601 LOC) exceed threshold (1500 LOC)." in large_text
+
+    # Case C: exact 1500 boundary (+1500 / 0) MUST NOT emit ::warning::.
+    git("checkout", "-b", "exact-boundary", "develop")
+    (git_repo / "exact.py").write_text(
+        "".join(f"exact_{i} = {i}\n" for i in range(1500)),
+        encoding="utf-8",
+    )
+    git("add", "-A")
+    git("commit", "-m", "exact boundary")
+
+    exact_summary = tmp_path / "exact-summary.md"
+    r_exact = run_counter(exact_summary)
+    assert r_exact.returncode == 0, r_exact.stderr
+    assert "::warning" not in r_exact.stdout
+    exact_text = exact_summary.read_text(encoding="utf-8")
+    assert "**Net additions:** +1500 LOC" in exact_text
+    assert "Within advisory threshold (+1500 LOC <= 1500 LOC)." in exact_text
+
+    # Case D: rename non-lockfile -> uv.lock with additions MUST be counted, while
+    # pure lockfile -> lockfile rename is excluded. Also verify filename sanitization
+    # and the 50-entry summary cap.
+    base_notes = "".join(f"line_{i}\n" for i in range(50))
+    git("checkout", "-b", "rename-base", "develop")
+    (git_repo / "notes.txt").write_text(base_notes, encoding="utf-8")
+    (git_repo / "Cargo.lock").write_text("version = 3\n", encoding="utf-8")
+    git("add", "-A")
+    git("commit", "-m", "rename base")
+    git("update-ref", "refs/remotes/origin/develop", "HEAD")
+
+    git("checkout", "-b", "rename-pr", "rename-base")
+    git("mv", "notes.txt", "uv.lock")
+    (git_repo / "uv.lock").write_text(
+        base_notes + "".join(f"smuggled_{i} = {i}\n" for i in range(20)),
+        encoding="utf-8",
+    )
+    (git_repo / "moved").mkdir()
+    git("mv", "Cargo.lock", "moved/Cargo.lock")
+    (git_repo / "00_evil`name.bin").write_bytes(b"\x00\x01\x02\x03")
+    for idx in range(50):
+        (git_repo / f"bin_{idx:02d}.bin").write_bytes(b"\x00\x01")
+    git("add", "-A")
+    git("commit", "-m", "rename test")
+
+    rename_summary = tmp_path / "rename-summary.md"
+    r_rename = run_counter(rename_summary)
+    assert r_rename.returncode == 0, r_rename.stderr
+    rename_text = rename_summary.read_text(encoding="utf-8")
+    assert "**Counted files:** 1" in rename_text
+    assert "**Insertions:** +20 LOC" in rename_text
+    assert "**Net additions:** +20 LOC" in rename_text
+    assert "**Excluded lockfiles:** 1" in rename_text
+    assert "**Excluded binaries:** 51" in rename_text
+    assert "00_evil\\u0060name.bin" in rename_text
+    assert "- ... (+1 more)" in rename_text

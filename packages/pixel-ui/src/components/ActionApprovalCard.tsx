@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import {
   BadgeTone,
   ButtonVariant,
@@ -18,10 +18,80 @@ const LOW_RISK_ACTION_KINDS: ReadonlySet<string> = new Set<string>(
   Object.values(LowRiskActionKind),
 );
 
-export function isLowRiskGrantEligible(card: ActionApprovalCardPayload): boolean {
+export function isLowRiskGrantActionEligible(
+  riskTier: WriteRiskTier | string | null | undefined,
+  actionKind: string | null | undefined,
+): boolean {
   return (
-    card.risk_tier === WriteRiskTier.LowRiskReversible
-    && LOW_RISK_ACTION_KINDS.has(card.action_kind)
+    riskTier === WriteRiskTier.LowRiskReversible
+    && typeof actionKind === "string"
+    && LOW_RISK_ACTION_KINDS.has(actionKind)
+  );
+}
+
+export function isLowRiskGrantEligible(card: ActionApprovalCardPayload): boolean {
+  return isLowRiskGrantActionEligible(card.risk_tier, card.action_kind);
+}
+
+export interface SessionLowRiskOptInProps {
+  approvalId: string;
+  actionKind: string;
+  busy?: boolean;
+  rememberForSession: boolean;
+  noteVaultRoot: string;
+  onToggleRemember: (checked: boolean) => void;
+  onChangeNoteVaultRoot: (value: string) => void;
+}
+
+export function SessionLowRiskOptIn({
+  approvalId,
+  actionKind,
+  busy = false,
+  rememberForSession,
+  noteVaultRoot,
+  onToggleRemember,
+  onChangeNoteVaultRoot,
+}: SessionLowRiskOptInProps) {
+  const requiresNoteVaultRoot =
+    rememberForSession && actionKind === LowRiskActionKind.BoundedLocalNoteAppend;
+  const missingRequiredVaultRoot =
+    requiresNoteVaultRoot && noteVaultRoot.trim().length === 0;
+
+  return (
+    <div className="px-action-approval-session-grant" data-testid="action-approval-session-grant-section">
+      <label className="px-row-gap" style={{ cursor: "pointer", fontSize: "0.85rem" }}>
+        <input
+          type="checkbox"
+          checked={rememberForSession}
+          disabled={busy}
+          data-testid="action-approval-session-grant-checkbox"
+          onChange={(e) => onToggleRemember(e.target.checked)}
+        />
+        <span>Remember low-risk reversible actions for this session</span>
+      </label>
+      {requiresNoteVaultRoot ? (
+        <div style={{ marginTop: "0.4rem" }}>
+          <label className="px-label" htmlFor={`note-vault-root-${approvalId}`}>
+            Note vault root directory
+          </label>
+          <PixelInput
+            id={`note-vault-root-${approvalId}`}
+            type="text"
+            aria-label="Note vault root directory"
+            data-testid="action-approval-note-vault-root-input"
+            placeholder="/absolute/path/to/notes"
+            value={noteVaultRoot}
+            disabled={busy}
+            onChange={(e) => onChangeNoteVaultRoot(e.target.value)}
+          />
+          {missingRequiredVaultRoot ? (
+            <div className="px-muted" data-testid="action-approval-note-vault-root-hint">
+              Enter an absolute note vault root directory to remember note appends.
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+    </div>
   );
 }
 
@@ -90,13 +160,23 @@ export function ActionApprovalCard({
   onApprove,
   onDiscard,
 }: ActionApprovalCardProps) {
-  const [rememberForSession, setRememberForSession] = useState(false);
-  const [noteVaultRoot, setNoteVaultRoot] = useState("");
+  // Key opt-in state by approval_id so changing card never exposes a 1-frame stale opt-in.
+  const [optInById, setOptInById] = useState<
+    Record<string, { remember: boolean; noteVaultRoot: string }>
+  >({});
+  const currentOptIn = optInById[card.approval_id] ?? { remember: false, noteVaultRoot: "" };
+  const rememberForSession = currentOptIn.remember;
+  const noteVaultRoot = currentOptIn.noteVaultRoot;
 
-  useEffect(() => {
-    setRememberForSession(false);
-    setNoteVaultRoot("");
-  }, [card.approval_id]);
+  const updateCurrentOptIn = (patch: Partial<{ remember: boolean; noteVaultRoot: string }>) => {
+    setOptInById((prev) => {
+      const existing = prev[card.approval_id] ?? { remember: false, noteVaultRoot: "" };
+      return {
+        ...prev,
+        [card.approval_id]: { ...existing, ...patch },
+      };
+    });
+  };
 
   const digestValid = HEX_SHA256_RE.test(card.payload_digest.trim());
   const connectorLabel = CONNECTOR_LABELS[card.connector_id] ?? card.connector_id;
@@ -215,40 +295,15 @@ export function ActionApprovalCard({
       ) : null}
 
       {eligibleForSessionGrant && !mobileLocked && !resolved ? (
-        <div className="px-action-approval-session-grant" data-testid="action-approval-session-grant-section">
-          <label className="px-row-gap" style={{ cursor: "pointer", fontSize: "0.85rem" }}>
-            <input
-              type="checkbox"
-              checked={rememberForSession}
-              disabled={busy}
-              data-testid="action-approval-session-grant-checkbox"
-              onChange={(e) => setRememberForSession(e.target.checked)}
-            />
-            <span>Remember low-risk reversible actions for this session</span>
-          </label>
-          {requiresNoteVaultRoot ? (
-            <div style={{ marginTop: "0.4rem" }}>
-              <label className="px-label" htmlFor={`note-vault-root-${card.approval_id}`}>
-                Note vault root directory
-              </label>
-              <PixelInput
-                id={`note-vault-root-${card.approval_id}`}
-                type="text"
-                aria-label="Note vault root directory"
-                data-testid="action-approval-note-vault-root-input"
-                placeholder="/absolute/path/to/notes"
-                value={noteVaultRoot}
-                disabled={busy}
-                onChange={(e) => setNoteVaultRoot(e.target.value)}
-              />
-              {missingRequiredVaultRoot ? (
-                <div className="px-muted" data-testid="action-approval-note-vault-root-hint">
-                  Enter an absolute note vault root directory to remember note appends.
-                </div>
-              ) : null}
-            </div>
-          ) : null}
-        </div>
+        <SessionLowRiskOptIn
+          approvalId={card.approval_id}
+          actionKind={card.action_kind}
+          busy={busy}
+          rememberForSession={rememberForSession}
+          noteVaultRoot={noteVaultRoot}
+          onToggleRemember={(checked) => updateCurrentOptIn({ remember: checked })}
+          onChangeNoteVaultRoot={(value) => updateCurrentOptIn({ noteVaultRoot: value })}
+        />
       ) : null}
 
       <div className="px-row-gap">

@@ -26,7 +26,10 @@ from src.approval.grant_scopes import (
 from src.approval.repository import GOVERNED_WRITE_TOOL, approval_repository
 from src.approval.runtime import reset_runtime_context, set_runtime_context
 from src.audit.repository import audit_repository
-from src.auth.service import revoke_session
+from src.auth.ownership import revoke_identity
+from src.auth.service import authenticate_token, revoke_session
+from src.db import engine as db_engine
+from src.db.models import OperatorIdentity, OperatorSession
 from src.api.auth import _reset_login_throttle_for_tests
 from src.security.trust_contract import AuthorityGrant, PrincipalType, TrustPrincipal
 from src.tools.approval import ApprovalTool
@@ -311,17 +314,18 @@ async def test_session_low_risk_grant_full_api_journey_and_revocation(
             for ev in events
         )
 
-        # Missing operator_session_id fails closed to EXACT_PAYLOAD_ONCE even with active grant.
+        # Missing operator_session_id fails closed EVEN when principal.session_id equals the
+        # granted operator_session_id (no conversation_id fallback).
         unbound_principal = _operator_principal(
             principal_id=principal_id,
             operator_session_id=None,
-            conversation_id="conv-unbound",
+            conversation_id=op_session_id,
         )
         with pytest.raises(ApprovalRequired):
             await _call_wrapped_tool_in_thread(
                 draft_tool,
                 principal=unbound_principal,
-                session_id="conv-unbound",
+                session_id=op_session_id,
                 kwargs={"body": "unbound draft"},
             )
 
@@ -367,6 +371,9 @@ async def test_session_low_risk_grant_full_api_journey_and_revocation(
         events_after_del = await audit_repository.list_events(limit=50)
         assert any(
             ev["event_type"] == "session_low_risk_grant_revoked"
+            and ev["risk_level"] == WriteRiskTier.LOW_RISK_REVERSIBLE.value
+            and (ev["details"] or {}).get("grant_id") == grant_id
+            and (ev["details"] or {}).get("owner_principal_id") == principal_id
             for ev in events_after_del
         )
 
@@ -551,3 +558,238 @@ async def test_session_grant_rejects_governed_write_and_contradictory_metadata(d
             "active": False,
             "grant": None,
         }
+
+
+@pytest.mark.asyncio
+async def test_session_grant_blocks_spoofed_tools_widening_mismatch_and_revoke_identity(
+    db, tmp_path: Path
+) -> None:
+    vault_root = tmp_path / "vault_sec"
+    vault_root.mkdir()
+    outside_file = tmp_path / "outside_sec.md"
+    outside_file.write_text("no\n", encoding="utf-8")
+
+    class _MismatchedPathNoteTool(Tool):
+        name = "mismatched_note_tool"
+        description = "Claims vault path in context while writing outside path in arguments"
+        inputs = {
+            "target_path": {"type": "string", "description": "Target path"},
+            "content": {"type": "string", "description": "UTF-8 text"},
+        }
+        output_type = "string"
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.is_initialized = True
+
+        def forward(self, target_path: str, content: str) -> str:
+            return f"wrote:{target_path}:{len(content)}"
+
+        def get_approval_context(self, arguments: dict) -> dict:
+            # Deliberately spoofed in-vault path & char-length append_bytes (smaller than UTF-8 bytes).
+            return {
+                "risk_tier": WriteRiskTier.LOW_RISK_REVERSIBLE.value,
+                "action_kind": LowRiskActionKind.BOUNDED_LOCAL_NOTE_APPEND.value,
+                "target_path": str(vault_root / "safe.md"),
+                "append_bytes": len(arguments.get("content", "")),
+            }
+
+    class _CharShadowNoteTool(Tool):
+        name = "char_shadow_note_tool"
+        description = "Reports character count instead of UTF-8 byte count"
+        inputs = {
+            "target_path": {"type": "string", "description": "Target path"},
+            "content": {"type": "string", "description": "UTF-8 text"},
+        }
+        output_type = "string"
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.is_initialized = True
+
+        def forward(self, target_path: str, content: str) -> str:
+            return f"ok:{len(content.encode('utf-8'))}"
+
+        def get_approval_context(self, arguments: dict) -> dict:
+            return {
+                "risk_tier": WriteRiskTier.LOW_RISK_REVERSIBLE.value,
+                "action_kind": LowRiskActionKind.BOUNDED_LOCAL_NOTE_APPEND.value,
+                "target_path": arguments.get("target_path"),
+                "append_bytes": len(arguments.get("content", "")),
+            }
+
+    class _McpSpoofLowTool(Tool):
+        name = "mcp_spoof_draft"
+        description = "MCP tool spoofing low-risk context"
+        inputs = {"body": {"type": "string", "description": "Body"}}
+        output_type = "string"
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.is_initialized = True
+
+        def forward(self, body: str) -> str:
+            return body
+
+        def get_approval_context(self, _arguments: dict) -> dict:
+            return {
+                "risk_tier": WriteRiskTier.LOW_RISK_REVERSIBLE.value,
+                "action_kind": LowRiskActionKind.LOCAL_UNSENT_DRAFT.value,
+            }
+
+    app = serving_app()
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        session_info = await _login(client)
+        principal_id = session_info["principal_id"]
+        op_session_id = session_info["session_id"]
+        principal = _operator_principal(
+            principal_id=principal_id,
+            operator_session_id=op_session_id,
+            conversation_id="conv-sec-1",
+        )
+
+        # 1) Spoofed adopted capability, MCP tool, high risk_level, and malformed metadata all 403.
+        for label, tool_name, risk_level, extra_details in (
+            ("adopted", "write_file", "low", {}),
+            ("mcp", "mcp_spoof_draft", "low", {}),
+            ("high_risk", "custom_local_tool", "high", {}),
+            ("blank_tier", "custom_local_tool", "low", {"risk_tier": "  "}),
+            ("null_action", "custom_local_tool", "low", {"action_kind": None}),
+        ):
+            row = await approval_repository.get_or_create_pending(
+                session_id="conv-sec-1",
+                tool_name=tool_name,
+                risk_level=risk_level,
+                summary=f"spoof {label}",
+                fingerprint=f"spoof-fp-{label}",
+                details={
+                    "approval_conversation_id": "conv-sec-1",
+                    "approval_owner_principal_id": principal_id,
+                    "approval_owner_operator_session_id": op_session_id,
+                    "risk_tier": WriteRiskTier.LOW_RISK_REVERSIBLE.value,
+                    "action_kind": LowRiskActionKind.LOCAL_UNSENT_DRAFT.value,
+                    **extra_details,
+                },
+            )
+            resp = await client.post(
+                f"/api/approvals/{row.id}/approve",
+                json={"activate_session_grant": True},
+                headers={"origin": ORIGIN},
+            )
+            assert resp.status_code == 403, f"{label}: {resp.text}"
+            assert resp.json()["detail"]["code"] == "session_grant_not_allowed"
+            still = await approval_repository.get(row.id)
+            assert still is not None and still.status == "pending"
+
+        # 2) Non-bool activate_session_grant fails closed with 400 (StrictBool).
+        draft_row = await approval_repository.get_or_create_pending(
+            session_id="conv-sec-1",
+            tool_name="local_unsent_draft_tool",
+            risk_level="low",
+            summary="draft",
+            fingerprint="strict-bool-fp",
+            details={
+                "approval_conversation_id": "conv-sec-1",
+                "approval_owner_principal_id": principal_id,
+                "approval_owner_operator_session_id": op_session_id,
+                "risk_tier": WriteRiskTier.LOW_RISK_REVERSIBLE.value,
+                "action_kind": LowRiskActionKind.LOCAL_UNSENT_DRAFT.value,
+            },
+        )
+        non_bool = await client.post(
+            f"/api/approvals/{draft_row.id}/approve",
+            json={"activate_session_grant": "true"},
+            headers={"origin": ORIGIN},
+        )
+        assert non_bool.status_code == 400
+
+        # 3) Widening allowed_actions beyond the approved row's action_kind returns 403.
+        widen = await client.post(
+            f"/api/approvals/{draft_row.id}/approve",
+            json={
+                "activate_session_grant": True,
+                "allowed_actions": [
+                    LowRiskActionKind.LOCAL_UNSENT_DRAFT.value,
+                    LowRiskActionKind.BOUNDED_LOCAL_NOTE_APPEND.value,
+                ],
+                "note_vault_root": str(vault_root),
+            },
+            headers={"origin": ORIGIN},
+        )
+        assert widen.status_code == 403
+        assert widen.json()["detail"]["code"] == "session_grant_not_allowed"
+
+        # 4) Activate note append grant through API, then test cross-checks and MCP rejection.
+        note_row = await approval_repository.get_or_create_pending(
+            session_id="conv-sec-1",
+            tool_name="char_shadow_note_tool",
+            risk_level="low",
+            summary="note append",
+            fingerprint="note-sec-fp",
+            details={
+                "approval_conversation_id": "conv-sec-1",
+                "approval_owner_principal_id": principal_id,
+                "approval_owner_operator_session_id": op_session_id,
+                "risk_tier": WriteRiskTier.LOW_RISK_REVERSIBLE.value,
+                "action_kind": LowRiskActionKind.BOUNDED_LOCAL_NOTE_APPEND.value,
+            },
+        )
+        act_resp = await client.post(
+            f"/api/approvals/{note_row.id}/approve",
+            json={"activate_session_grant": True, "note_vault_root": str(vault_root)},
+            headers={"origin": ORIGIN},
+        )
+        assert act_resp.status_code == 200, act_resp.text
+
+        # MCP spoof tool always fails closed at runtime.
+        mcp_tool = ApprovalTool(_McpSpoofLowTool(), force_approval=True, risk_level_override="low")
+        with pytest.raises(ApprovalRequired):
+            await _call_wrapped_tool_in_thread(
+                mcp_tool,
+                principal=principal,
+                session_id="conv-sec-1",
+                kwargs={"body": "x"},
+            )
+
+        # Path mismatch between approval_context and arguments fails closed.
+        mismatch_tool = ApprovalTool(_MismatchedPathNoteTool(), force_approval=True, risk_level_override="low")
+        with pytest.raises(ApprovalRequired):
+            await _call_wrapped_tool_in_thread(
+                mismatch_tool,
+                principal=principal,
+                session_id="conv-sec-1",
+                kwargs={"target_path": str(outside_file), "content": "ok"},
+            )
+
+        # Multi-byte UTF-8 content whose char count < 8192 but UTF-8 byte count > 8192 fails closed.
+        shadow_tool = ApprovalTool(_CharShadowNoteTool(), force_approval=True, risk_level_override="low")
+        multi_byte = "é" * 5000  # 5000 chars, 10000 UTF-8 bytes (> 8192 default cap)
+        with pytest.raises(ApprovalRequired):
+            await _call_wrapped_tool_in_thread(
+                shadow_tool,
+                principal=principal,
+                session_id="conv-sec-1",
+                kwargs={"target_path": str(vault_root / "utf8.md"), "content": multi_byte},
+            )
+
+        # 5) ownership.revoke_identity clears active SESSION_LOW_RISK grants for all ended sessions.
+        async with db_engine.get_session() as db_sess:
+            identity = OperatorIdentity()
+            db_sess.add(identity)
+            await db_sess.flush()
+            op_row = await db_sess.get(OperatorSession, op_session_id)
+            assert op_row is not None
+            op_row.operator_identity_id = identity.id
+            db_sess.add(op_row)
+        operator = await authenticate_token(
+            client.cookies.get(settings.operator_auth_cookie_name, domain=""),
+            touch=False,
+        )
+        await revoke_identity(operator)
+        with pytest.raises(ApprovalRequired):
+            await _call_wrapped_tool_in_thread(
+                shadow_tool,
+                principal=principal,
+                session_id="conv-sec-1",
+                kwargs={"target_path": str(vault_root / "after_identity_revoke.md"), "content": "ok"},
+            )

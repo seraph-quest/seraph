@@ -274,7 +274,7 @@ def validate_session_grant_params(
         if coerced is None:
             raise GrantScopeError(
                 "session_grant_not_allowed",
-                f"Action {raw_action!r} is outside the closed ADR-044 SESSION_LOW_RISK allowlist "
+                "Requested action is outside the closed ADR-044 SESSION_LOW_RISK allowlist "
                 "and requires EXACT_PAYLOAD_ONCE approval.",
             )
         if coerced not in normalized_actions:

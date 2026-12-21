@@ -1,5 +1,5 @@
 from fastapi import APIRouter, HTTPException, Query, Request
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, ValidationError
 import json
 import re
 
@@ -22,7 +22,9 @@ from src.approval.metadata import approval_wire_metadata
 from src.approval.surfaces import approval_surface_metadata
 from src.agent.session import session_manager
 from src.audit.repository import audit_repository
+from src.auth.service import AuthFailure, authenticate_session
 from src.conversation.identity import validate_attachment_refs
+from src.extensions.capability_execution import _ADOPTED_CAPABILITIES
 from src.observer.manager import context_manager
 from src.tools.policy import get_current_tool_policy_mode
 
@@ -355,7 +357,7 @@ class ApproveRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     payload_digest: str | None = None
-    activate_session_grant: bool = False
+    activate_session_grant: StrictBool = False
     allowed_actions: list[LowRiskActionKind] | None = None
     note_vault_root: str | None = None
 
@@ -380,7 +382,14 @@ def _resolve_low_risk_approval_binding(
     details: dict,
 ) -> tuple[WriteRiskTier | None, LowRiskActionKind | None]:
     """Resolve canonical ADR-044 (risk_tier, action_kind) fail-closed from server-persisted details."""
-    if pending.tool_name in EXACT_PAYLOAD_APPROVAL_TOOLS:
+    tool_name = str(getattr(pending, "tool_name", "") or "").strip()
+    if (
+        not tool_name
+        or tool_name in EXACT_PAYLOAD_APPROVAL_TOOLS
+        or tool_name in _ADOPTED_CAPABILITIES
+        or tool_name.startswith("mcp_")
+        or str(getattr(pending, "risk_level", "") or "").strip().lower() != "low"
+    ):
         return None, None
     sources: list[dict] = []
     raw_card = details.get("action_approval_card")
@@ -394,11 +403,15 @@ def _resolve_low_risk_approval_binding(
     tiers: set[str] = set()
     actions: set[str] = set()
     for source in sources:
-        raw_tier = source.get("risk_tier")
-        if isinstance(raw_tier, str) and raw_tier.strip():
+        if "risk_tier" in source:
+            raw_tier = source.get("risk_tier")
+            if not isinstance(raw_tier, str) or not raw_tier.strip():
+                return None, None
             tiers.add(raw_tier.strip())
-        raw_action = source.get("action_kind")
-        if isinstance(raw_action, str) and raw_action.strip():
+        if "action_kind" in source:
+            raw_action = source.get("action_kind")
+            if not isinstance(raw_action, str) or not raw_action.strip():
+                return None, None
             actions.add(raw_action.strip())
 
     if len(tiers) != 1 or len(actions) != 1:
@@ -472,6 +485,10 @@ async def revoke_session_low_risk_grant(request: Request):
     """Revoke any active ADR-044 session low-risk grant for this authenticated session."""
     operator = _require_approval_operator(request)
     context_manager.update_last_interaction()
+    existing = session_low_risk_grant_store.get_active_grant(
+        operator.principal.principal_id,
+        operator.session_id,
+    )
     revoked = session_low_risk_grant_store.revoke_session(
         operator.principal.principal_id,
         operator.session_id,
@@ -482,11 +499,13 @@ async def revoke_session_low_risk_grant(request: Request):
             actor="user",
             event_type="session_low_risk_grant_revoked",
             tool_name=None,
-            risk_level="low",
+            risk_level=WriteRiskTier.LOW_RISK_REVERSIBLE.value,
             policy_mode=get_current_tool_policy_mode(),
             summary="Revoked active session low-risk grant",
             details={
+                "grant_id": existing.grant_id if existing is not None else None,
                 "grant_scope": GrantScope.SESSION_LOW_RISK.value,
+                "owner_principal_id": operator.principal.principal_id,
                 "operator_session_id": operator.session_id,
             },
         )
@@ -533,6 +552,16 @@ async def approve_request(approval_id: str, request: Request):
             if approve_body.allowed_actions is not None
             else [resolved_action]
         )
+        if not requested_actions:
+            raise HTTPException(
+                status_code=400,
+                detail={"code": "session_grant_actions_empty"},
+            )
+        if any(action is not resolved_action for action in requested_actions):
+            raise HTTPException(
+                status_code=403,
+                detail={"code": "session_grant_not_allowed"},
+            )
         try:
             target_grant_actions, canonical_note_root, _ = validate_session_grant_params(
                 allowed_actions=requested_actions,
@@ -542,7 +571,7 @@ async def approve_request(approval_id: str, request: Request):
         except GrantScopeError as exc:
             raise HTTPException(
                 status_code=400,
-                detail={"code": exc.code, "message": str(exc)},
+                detail={"code": exc.code},
             ) from exc
 
     try:
@@ -584,7 +613,20 @@ async def approve_request(approval_id: str, request: Request):
         except GrantScopeError as exc:
             raise HTTPException(
                 status_code=400,
-                detail={"code": exc.code, "message": str(exc)},
+                detail={"code": exc.code},
+            ) from exc
+        # Recheck that the operator session was not concurrently revoked while
+        # approving/activating so a logout race cannot resurrect a grant.
+        try:
+            await authenticate_session(operator.session_id, touch=False)
+        except AuthFailure as exc:
+            session_low_risk_grant_store.revoke_session(
+                operator.principal.principal_id,
+                operator.session_id,
+            )
+            raise HTTPException(
+                status_code=401,
+                detail={"code": "authentication_required"},
             ) from exc
         await audit_repository.log_event(
             session_id=resolved.session_id,

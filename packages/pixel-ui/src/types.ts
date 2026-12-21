@@ -222,6 +222,8 @@ export interface PixelMessage {
   approvalId?: string;
   actionApprovalCard?: ActionApprovalCardPayload;
   riskLevel?: string;
+  riskTier?: WriteRiskTier;
+  actionKind?: string;
   requiredPermissions?: string[];
   question?: string;
   reason?: string | null;

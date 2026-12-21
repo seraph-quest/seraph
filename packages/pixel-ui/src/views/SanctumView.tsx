@@ -6,6 +6,7 @@ import {
   CockpitOverlayMode,
   CompanionState,
   FrameVariant,
+  LowRiskActionKind,
   MessageKind,
   PixelIconName,
   SettingsSection,
@@ -36,7 +37,11 @@ import {
   PixelSelect,
   stripInlineMarkdown,
 } from "../components/primitives";
-import { ActionApprovalCard } from "../components/ActionApprovalCard";
+import {
+  ActionApprovalCard,
+  SessionLowRiskOptIn,
+  isLowRiskGrantActionEligible,
+} from "../components/ActionApprovalCard";
 import { DockablePanel } from "../components/DockablePanel";
 
 export interface SanctumViewProps {
@@ -163,6 +168,38 @@ export function SanctumView({
   const [activeSessionGrant, setActiveSessionGrant] = useState<SessionLowRiskGrantMetadata | null>(null);
   const [sessionGrantBusy, setSessionGrantBusy] = useState(false);
   const [sessionGrantError, setSessionGrantError] = useState<string | null>(null);
+  const [sessionGrantOptIns, setSessionGrantOptIns] = useState<
+    Record<string, { remember: boolean; noteVaultRoot: string }>
+  >({});
+
+  const updateSessionGrantOptIn = useCallback(
+    (approvalId: string, patch: Partial<{ remember: boolean; noteVaultRoot: string }>) => {
+      setSessionGrantOptIns((prev) => {
+        const existing = prev[approvalId] ?? { remember: false, noteVaultRoot: "" };
+        return {
+          ...prev,
+          [approvalId]: { ...existing, ...patch },
+        };
+      });
+    },
+    [],
+  );
+
+  const buildLowRiskApproveOptions = useCallback(
+    (approvalId: string, actionKind: string | null | undefined): ActionApprovalDecisionOptions | undefined => {
+      const optIn = sessionGrantOptIns[approvalId];
+      if (!optIn?.remember || !actionKind) return undefined;
+      const trimmedRoot = optIn.noteVaultRoot.trim();
+      return {
+        activateSessionGrant: true,
+        allowedActions: [actionKind as LowRiskActionKind],
+        ...(actionKind === LowRiskActionKind.BoundedLocalNoteAppend && trimmedRoot
+          ? { noteVaultRoot: trimmedRoot }
+          : {}),
+      };
+    },
+    [sessionGrantOptIns],
+  );
   const [actionError, setActionError] = useState<string | null>(null);
   const [inlinePassword, setInlinePassword] = useState("");
   const [inlineAuthBusy, setInlineAuthBusy] = useState(false);
@@ -357,6 +394,7 @@ export function SanctumView({
       if (paired) {
         setApprovals([]);
         setActiveSessionGrant(null);
+        setSessionGrantError(null);
         return;
       }
       const [pendingResult, grantResult] = await Promise.allSettled([
@@ -373,14 +411,18 @@ export function SanctumView({
           setApprovals(data as PendingApprovalItem[]);
         }
       }
-      if (grantResult.status === "fulfilled" && grantResult.value.ok) {
-        const grantPayload = (await grantResult.value.json().catch(() => null)) as
-          | Partial<SessionLowRiskGrantStatus>
-          | null;
-        if (grantPayload?.active === true && grantPayload.grant) {
-          setActiveSessionGrant(grantPayload.grant);
-        } else {
+      if (grantResult.status === "fulfilled") {
+        if (!grantResult.value.ok) {
           setActiveSessionGrant(null);
+        } else {
+          const grantPayload = (await grantResult.value.json().catch(() => null)) as
+            | Partial<SessionLowRiskGrantStatus>
+            | null;
+          if (grantPayload?.active === true && grantPayload.grant) {
+            setActiveSessionGrant(grantPayload.grant);
+          } else {
+            setActiveSessionGrant(null);
+          }
         }
       }
     } catch {
@@ -586,6 +628,12 @@ export function SanctumView({
       setResolvedApprovalIds((prev) => {
         const next = new Set(prev);
         next.add(approvalId);
+        return next;
+      });
+      setSessionGrantOptIns((prev) => {
+        if (!(approvalId in prev)) return prev;
+        const next = { ...prev };
+        delete next[approvalId];
         return next;
       });
       await loadApprovals();
@@ -983,60 +1031,94 @@ export function SanctumView({
                     }
                     onDiscard={(card) => void handleApprovalDecision(card.approval_id, "deny")}
                   />
-                ) : (
-                  <>
-                    <div className="px-row-between">
-                      <strong>{item.tool_name}</strong>
-                      <PixelBadge tone={BadgeTone.NeedsYou}>{item.risk_level}</PixelBadge>
-                    </div>
-                    {item.summary ? <div className="px-muted">{item.summary}</div> : null}
-                    {approvalErrors[item.id] ? (
-                      <div className="px-muted" role="alert" style={{ color: "var(--px-bad)" }}>
-                        {approvalErrors[item.id]}
+                ) : (() => {
+                  const isSettingsOnly =
+                    item.tool_name === "connector.send"
+                    || item.tool_name === "governed_write.execute"
+                    || item.tool_name === "browser.forgejo-forms.v1";
+                  const lowRiskEligible =
+                    !mobilePaired
+                    && !isSettingsOnly
+                    && isLowRiskGrantActionEligible(item.risk_tier, item.action_kind);
+                  const optIn = sessionGrantOptIns[item.id] ?? { remember: false, noteVaultRoot: "" };
+                  const missingRequiredVaultRoot =
+                    lowRiskEligible
+                    && optIn.remember
+                    && item.action_kind === LowRiskActionKind.BoundedLocalNoteAppend
+                    && optIn.noteVaultRoot.trim().length === 0;
+                  return (
+                    <>
+                      <div className="px-row-between">
+                        <strong>{item.tool_name}</strong>
+                        <PixelBadge tone={BadgeTone.NeedsYou}>{item.risk_level}</PixelBadge>
                       </div>
-                    ) : null}
-                    <div className="px-row-gap">
-                      {item.tool_name === "connector.send"
-                        || item.tool_name === "governed_write.execute"
-                        || item.tool_name === "browser.forgejo-forms.v1" ? (
-                        <PixelButton
-                          variant={ButtonVariant.Primary}
-                          onClick={() => {
-                            const target =
-                              item.tool_name === "browser.forgejo-forms.v1"
-                                ? SettingsSection.Forgejo
-                                : SettingsSection.Connectors;
-                            if (bridge.openSettings && !mobilePaired) {
-                              bridge.openSettings(target);
-                            } else {
-                              onOpenArmory?.();
+                      {item.summary ? <div className="px-muted">{item.summary}</div> : null}
+                      {lowRiskEligible && item.action_kind ? (
+                        <SessionLowRiskOptIn
+                          approvalId={item.id}
+                          actionKind={item.action_kind}
+                          busy={approvalBusyId === item.id}
+                          rememberForSession={optIn.remember}
+                          noteVaultRoot={optIn.noteVaultRoot}
+                          onToggleRemember={(checked) => updateSessionGrantOptIn(item.id, { remember: checked })}
+                          onChangeNoteVaultRoot={(value) => updateSessionGrantOptIn(item.id, { noteVaultRoot: value })}
+                        />
+                      ) : null}
+                      {approvalErrors[item.id] ? (
+                        <div className="px-muted" role="alert" style={{ color: "var(--px-bad)" }}>
+                          {approvalErrors[item.id]}
+                        </div>
+                      ) : null}
+                      <div className="px-row-gap">
+                        {isSettingsOnly ? (
+                          <PixelButton
+                            variant={ButtonVariant.Primary}
+                            onClick={() => {
+                              const target =
+                                item.tool_name === "browser.forgejo-forms.v1"
+                                  ? SettingsSection.Forgejo
+                                  : SettingsSection.Connectors;
+                              if (bridge.openSettings && !mobilePaired) {
+                                bridge.openSettings(target);
+                              } else {
+                                onOpenArmory?.();
+                              }
+                            }}
+                          >
+                            <PixelIcon name={PixelIconName.Settings} />
+                            <span>Review in Settings</span>
+                          </PixelButton>
+                        ) : (
+                          <PixelButton
+                            variant={ButtonVariant.Primary}
+                            disabled={approvalBusyId === item.id || missingRequiredVaultRoot}
+                            onClick={() =>
+                              void handleApprovalDecision(
+                                item.id,
+                                "approve",
+                                undefined,
+                                lowRiskEligible
+                                  ? buildLowRiskApproveOptions(item.id, item.action_kind)
+                                  : undefined,
+                              )
                             }
-                          }}
-                        >
-                          <PixelIcon name={PixelIconName.Settings} />
-                          <span>Review in Settings</span>
-                        </PixelButton>
-                      ) : (
+                          >
+                            <PixelIcon name={PixelIconName.Check} />
+                            <span>Approve</span>
+                          </PixelButton>
+                        )}
                         <PixelButton
-                          variant={ButtonVariant.Primary}
+                          variant={ButtonVariant.Danger}
                           disabled={approvalBusyId === item.id}
-                          onClick={() => void handleApprovalDecision(item.id, "approve")}
+                          onClick={() => void handleApprovalDecision(item.id, "deny")}
                         >
-                          <PixelIcon name={PixelIconName.Check} />
-                          <span>Approve</span>
+                          <PixelIcon name={PixelIconName.Close} />
+                          <span>Deny</span>
                         </PixelButton>
-                      )}
-                      <PixelButton
-                        variant={ButtonVariant.Danger}
-                        disabled={approvalBusyId === item.id}
-                        onClick={() => void handleApprovalDecision(item.id, "deny")}
-                      >
-                        <PixelIcon name={PixelIconName.Close} />
-                        <span>Deny</span>
-                      </PixelButton>
-                    </div>
-                  </>
-                )}
+                      </div>
+                    </>
+                  );
+                })()}
               </li>
             ))}
           </ul>
@@ -1171,6 +1253,15 @@ export function SanctumView({
                   || msg.toolName === "connector.send"
                   || msg.toolName === "governed_write.execute"
                   || msg.toolName === "browser.forgejo-forms.v1";
+                const lowRiskEligible =
+                  !isSettingsOnly
+                  && isLowRiskGrantActionEligible(msg.riskTier, msg.actionKind);
+                const optIn = sessionGrantOptIns[msg.approvalId] ?? { remember: false, noteVaultRoot: "" };
+                const missingRequiredVaultRoot =
+                  lowRiskEligible
+                  && optIn.remember
+                  && msg.actionKind === LowRiskActionKind.BoundedLocalNoteAppend
+                  && optIn.noteVaultRoot.trim().length === 0;
                 return (
                   <article key={msg.id} className="px-msg px-msg--approval" data-testid="inline-approval-card">
                     <header className="px-msg-meta px-label">
@@ -1178,6 +1269,17 @@ export function SanctumView({
                       <PixelBadge tone={BadgeTone.NeedsYou}>{msg.riskLevel || "approval"}</PixelBadge>
                     </header>
                     <PixelMarkdown content={msg.content} className="px-msg-body" />
+                    {lowRiskEligible && msg.actionKind ? (
+                      <SessionLowRiskOptIn
+                        approvalId={msg.approvalId}
+                        actionKind={msg.actionKind}
+                        busy={approvalBusyId === msg.approvalId}
+                        rememberForSession={optIn.remember}
+                        noteVaultRoot={optIn.noteVaultRoot}
+                        onToggleRemember={(checked) => updateSessionGrantOptIn(msg.approvalId!, { remember: checked })}
+                        onChangeNoteVaultRoot={(value) => updateSessionGrantOptIn(msg.approvalId!, { noteVaultRoot: value })}
+                      />
+                    ) : null}
                     {approvalErrors[msg.approvalId] ? (
                       <div className="px-muted" role="alert" style={{ color: "var(--px-bad)" }}>
                         {approvalErrors[msg.approvalId]}
@@ -1205,8 +1307,17 @@ export function SanctumView({
                       ) : (
                         <PixelButton
                           variant={ButtonVariant.Primary}
-                          disabled={approvalBusyId === msg.approvalId}
-                          onClick={() => void handleApprovalDecision(msg.approvalId!, "approve")}
+                          disabled={approvalBusyId === msg.approvalId || missingRequiredVaultRoot}
+                          onClick={() =>
+                            void handleApprovalDecision(
+                              msg.approvalId!,
+                              "approve",
+                              undefined,
+                              lowRiskEligible
+                                ? buildLowRiskApproveOptions(msg.approvalId!, msg.actionKind)
+                                : undefined,
+                            )
+                          }
                         >
                           <PixelIcon name={PixelIconName.Check} />
                           <span>Approve</span>

@@ -446,17 +446,19 @@ def _evaluate_session_low_risk_grant(
     tool: Tool,
     tool_name: str,
     is_mcp: bool,
+    effective_risk_level: str,
     arguments: dict[str, Any],
     approval_context: dict[str, Any] | None,
-    session_id: str | None,
     principal: TrustPrincipal | None,
 ) -> tuple[LowRiskActionKind | None, SessionLowRiskGrantDecision | None, str | None]:
     """Evaluate ADR-044 ``SESSION_LOW_RISK`` eligibility; fail closed to ``EXACT_PAYLOAD_ONCE``."""
     if (
         is_mcp
+        or tool_name.startswith("mcp_")
         or _card_always_asks(tool, tool_name, is_mcp=is_mcp)
         or tool_name in EXACT_PAYLOAD_APPROVAL_TOOLS
         or tool_name in _ADOPTED_CAPABILITIES
+        or str(effective_risk_level or "").strip().lower() != "low"
         or not isinstance(approval_context, dict)
     ):
         return None, None, None
@@ -468,28 +470,44 @@ def _evaluate_session_low_risk_grant(
     if low_risk_action is None:
         return None, None, None
 
-    owner_principal_id = (
-        str(principal.principal_id).strip()
-        if principal is not None and principal.principal_id
-        else ""
-    )
-    operator_session_id = (
-        approval_owner_operator_session_id(session_id=session_id, principal=principal) or ""
-    ).strip()
+    if (
+        principal is None
+        or principal.authenticated is not True
+        or getattr(principal, "revoked", False) is True
+    ):
+        return low_risk_action, None, None
+    owner_principal_id = str(principal.principal_id or "").strip()
+    # Require explicit auth operator_session_id; never fall back to conversation_id.
+    operator_session_id = str(getattr(principal, "operator_session_id", "") or "").strip()
     if not owner_principal_id or not operator_session_id:
         return low_risk_action, None, None
 
     target_path: Any = None
     append_bytes: Any = None
     if low_risk_action is LowRiskActionKind.BOUNDED_LOCAL_NOTE_APPEND:
-        if "target_path" in approval_context:
-            target_path = approval_context.get("target_path")
+        ctx_has_path = "target_path" in approval_context
+        arg_has_path = "target_path" in arguments or "path" in arguments
+        arg_path = arguments.get("target_path") if "target_path" in arguments else arguments.get("path")
+        if ctx_has_path and arg_has_path:
+            ctx_path = approval_context.get("target_path")
+            if not isinstance(ctx_path, str) or not isinstance(arg_path, str) or ctx_path != arg_path:
+                return low_risk_action, None, None
+            target_path = ctx_path
         else:
-            target_path = arguments.get("target_path") or arguments.get("path")
+            target_path = approval_context.get("target_path") if ctx_has_path else arg_path
+
+        content_bytes = (
+            len(arguments["content"].encode("utf-8"))
+            if isinstance(arguments.get("content"), str)
+            else None
+        )
         if "append_bytes" in approval_context:
-            append_bytes = approval_context.get("append_bytes")
-        elif isinstance(arguments.get("content"), str):
-            append_bytes = len(arguments["content"].encode("utf-8"))
+            ctx_bytes = approval_context.get("append_bytes")
+            if type(ctx_bytes) is not int or ctx_bytes < 1:
+                return low_risk_action, None, None
+            append_bytes = max(ctx_bytes, content_bytes) if content_bytes is not None else ctx_bytes
+        else:
+            append_bytes = content_bytes
 
     decision = session_low_risk_grant_store.evaluate(
         owner_principal_id=owner_principal_id,
@@ -661,14 +679,15 @@ class ApprovalTool(Tool):
                     approval_binding=approval_binding,
                 )
 
+            risk_level = self.risk_level_override or get_tool_risk_level(self.name, is_mcp=self.is_mcp)
             low_risk_action, session_grant_decision, grant_operator_session_id = (
                 _evaluate_session_low_risk_grant(
                     tool=self.wrapped_tool,
                     tool_name=self.name,
                     is_mcp=self.is_mcp,
+                    effective_risk_level=risk_level,
                     arguments=arguments,
                     approval_context=approval_context,
-                    session_id=session_id,
                     principal=principal,
                 )
             )
@@ -702,6 +721,7 @@ class ApprovalTool(Tool):
                         },
                     )
                 )
+                assert_runtime_not_revoked()
                 return _invoke_adopted_tool(
                     wrapped_tool=self.wrapped_tool,
                     tool_name=self.name,
@@ -717,7 +737,6 @@ class ApprovalTool(Tool):
             notes = (approval_context or {}).get("approval_notes")
             if isinstance(notes, list) and notes and all(isinstance(note, str) for note in notes):
                 summary = f"{summary} | " + " ".join(notes)
-            risk_level = self.risk_level_override or get_tool_risk_level(self.name, is_mcp=self.is_mcp)
             fallback_context = dict(approval_context or {})
             if low_risk_action is not None:
                 fallback_context["grant_scope"] = GrantScope.EXACT_PAYLOAD_ONCE.value

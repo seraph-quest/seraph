@@ -481,4 +481,211 @@ describe("ActionApprovalCard", () => {
       expect(screen.queryByTestId("active-session-grant-badge")).not.toBeInTheDocument();
     });
   });
+
+  it("resets opt-in state cleanly when card approval_id changes without stale checked state", () => {
+    const cardA = makeCard({
+      approval_id: "approval-low-a",
+      connector_id: "local",
+      action_kind: LowRiskActionKind.LocalUnsentDraft,
+      risk_tier: WriteRiskTier.LowRiskReversible,
+      reversible: true,
+      readback_supported: false,
+    });
+    const cardB = makeCard({
+      approval_id: "approval-low-b",
+      connector_id: "local",
+      action_kind: LowRiskActionKind.LocalUnsentDraft,
+      risk_tier: WriteRiskTier.LowRiskReversible,
+      reversible: true,
+      readback_supported: false,
+    });
+
+    const { rerender } = render(
+      <ActionApprovalCard card={cardA} onApprove={vi.fn()} onDiscard={vi.fn()} />,
+    );
+    fireEvent.click(screen.getByTestId("action-approval-session-grant-checkbox"));
+    expect(screen.getByTestId("action-approval-session-grant-checkbox")).toBeChecked();
+
+    rerender(<ActionApprovalCard card={cardB} onApprove={vi.fn()} onDiscard={vi.fn()} />);
+    expect(screen.getByTestId("action-approval-session-grant-checkbox")).not.toBeChecked();
+  });
+
+  it("supports session-grant opt-in and note_vault_root on generic non-card pending approvals in SanctumView", async () => {
+    const fetchCalls: Array<{ url: string; body?: string }> = [];
+    const apiFetch: SeraphHostBridge["apiFetch"] = vi.fn(async (input, init) => {
+      const url = String(input);
+      fetchCalls.push({ url, body: typeof init?.body === "string" ? init.body : undefined });
+      if (url.startsWith("/api/approvals/pending")) {
+        return new Response(
+          JSON.stringify([
+            {
+              id: "approval-generic-note-1",
+              tool_name: "local_note_append_tool",
+              risk_level: "low",
+              risk_tier: WriteRiskTier.LowRiskReversible,
+              grant_scope: GrantScope.ExactPayloadOnce,
+              action_kind: LowRiskActionKind.BoundedLocalNoteAppend,
+              summary: "Append daily note",
+            },
+          ]),
+          { status: 200 },
+        );
+      }
+      if (url === "/api/approvals/session-grants") {
+        return new Response(JSON.stringify({ active: false, grant: null }), { status: 200 });
+      }
+      if (url === "/api/approvals/approval-generic-note-1/approve") {
+        return new Response(JSON.stringify({ status: "approved" }), { status: 200 });
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    });
+
+    render(<SanctumView bridge={makeBridge(apiFetch)} snapshot={makeSnapshot()} />);
+    await waitFor(() => {
+      expect(screen.getByTestId("action-approval-session-grant-checkbox")).toBeInTheDocument();
+    });
+    const checkbox = screen.getByTestId("action-approval-session-grant-checkbox");
+    expect(checkbox).not.toBeChecked();
+
+    fireEvent.click(checkbox);
+    const approveBtn = screen.getByRole("button", { name: /^Approve$/i });
+    expect(approveBtn).toBeDisabled();
+
+    fireEvent.change(screen.getByTestId("action-approval-note-vault-root-input"), {
+      target: { value: "/Users/operator/notes" },
+    });
+    expect(approveBtn).not.toBeDisabled();
+    fireEvent.click(approveBtn);
+
+    await waitFor(() => {
+      const call = fetchCalls.find((c) => c.url === "/api/approvals/approval-generic-note-1/approve");
+      expect(call).toBeDefined();
+      expect(JSON.parse(call?.body ?? "{}")).toEqual({
+        activate_session_grant: true,
+        allowed_actions: [LowRiskActionKind.BoundedLocalNoteAppend],
+        note_vault_root: "/Users/operator/notes",
+      });
+    });
+  });
+
+  it("clears active session grant badge on 401 and on mobile pairing activation", async () => {
+    let grantStatus = 200;
+    let paired = false;
+    const grantMeta = {
+      grant_id: "slrg:live-1",
+      grant_scope: GrantScope.SessionLowRisk,
+      risk_tier: WriteRiskTier.LowRiskReversible,
+      owner_principal_id: "operator:1",
+      operator_session_id: "sess-1",
+      allowed_actions: [LowRiskActionKind.LocalUnsentDraft],
+      note_vault_root: null,
+      max_append_bytes: 8192,
+      granted_at: "2026-12-21T06:00:00+00:00",
+    };
+
+    const apiFetch: SeraphHostBridge["apiFetch"] = vi.fn(async (input) => {
+      const url = String(input);
+      if (url.startsWith("/api/approvals/pending")) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      if (url === "/api/approvals/session-grants") {
+        return grantStatus === 200
+          ? new Response(JSON.stringify({ active: true, grant: grantMeta }), { status: 200 })
+          : new Response(JSON.stringify({ detail: "unauthorized" }), { status: grantStatus });
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    });
+
+    const bridge = makeBridge(apiFetch, {
+      getMobilePairingStatus: vi.fn(async () => ({
+        configured: paired,
+        origin: paired ? "https://edge.example" : null,
+        pairing_id_prefix: paired ? "pair" : null,
+      })),
+    });
+
+    const { rerender } = render(<SanctumView bridge={bridge} snapshot={makeSnapshot()} />);
+    await waitFor(() => {
+      expect(screen.getByTestId("active-session-grant-badge")).toBeInTheDocument();
+    });
+
+    grantStatus = 401;
+    rerender(
+      <SanctumView
+        bridge={bridge}
+        snapshot={makeSnapshot({
+          messages: [
+            {
+              id: "m1",
+              kind: MessageKind.User,
+              content: "refresh",
+              timestamp: Date.now(),
+            },
+          ],
+        })}
+      />,
+    );
+    await waitFor(() => {
+      expect(screen.queryByTestId("active-session-grant-badge")).not.toBeInTheDocument();
+    });
+
+    grantStatus = 200;
+    paired = false;
+    rerender(
+      <SanctumView
+        bridge={bridge}
+        snapshot={makeSnapshot({
+          messages: [
+            {
+              id: "m1",
+              kind: MessageKind.User,
+              content: "refresh",
+              timestamp: Date.now(),
+            },
+            {
+              id: "m2",
+              kind: MessageKind.User,
+              content: "again",
+              timestamp: Date.now(),
+            },
+          ],
+        })}
+      />,
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId("active-session-grant-badge")).toBeInTheDocument();
+    });
+
+    paired = true;
+    rerender(
+      <SanctumView
+        bridge={bridge}
+        snapshot={makeSnapshot({
+          messages: [
+            {
+              id: "m1",
+              kind: MessageKind.User,
+              content: "refresh",
+              timestamp: Date.now(),
+            },
+            {
+              id: "m2",
+              kind: MessageKind.User,
+              content: "again",
+              timestamp: Date.now(),
+            },
+            {
+              id: "m3",
+              kind: MessageKind.User,
+              content: "paired",
+              timestamp: Date.now(),
+            },
+          ],
+        })}
+      />,
+    );
+    await waitFor(() => {
+      expect(screen.queryByTestId("active-session-grant-badge")).not.toBeInTheDocument();
+    });
+  });
 });

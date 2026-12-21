@@ -16,6 +16,7 @@ from typing import cast
 
 from sqlalchemy import select, update
 from sqlalchemy.exc import OperationalError
+from sqlmodel import col
 
 from fastapi import HTTPException, Request
 
@@ -1042,6 +1043,52 @@ def local_root_marker_valid(token_hash: str | None) -> bool:
     even before startup reconciliation retires the row.
     """
     return token_hash != LOCAL_ROOT_TOKEN_MARKER or local_no_login_active()
+
+
+def is_operator_session_active(record: OperatorSession, now: datetime) -> bool:
+    """Shared active-session predicate matching ``_find_session_record``."""
+    if _is_local_root(record) and not local_no_login_active():
+        return False
+    if (
+        record.is_bearer_tombstone is not False
+        or record.revoked_at is not None
+        or record.replaced_by_id is not None
+    ):
+        return False
+    current = _aware(now)
+    idle_expires_at = _aware(record.idle_expires_at)
+    absolute_expires_at = _aware(record.absolute_expires_at)
+    return current < idle_expires_at and current < absolute_expires_at
+
+
+async def list_active_operator_sessions(
+    now: datetime | None = None,
+) -> list[tuple[str, str, str | None]]:
+    """Return active ``(session_id, principal_id, operator_identity_id)`` tuples."""
+    from src.utils.clock import get_clock
+
+    effective_now = _aware(now) if now is not None else get_clock().now(timezone.utc)
+    async with get_session() as db:
+        records = (
+            await db.execute(
+                select(OperatorSession)
+                .where(
+                    col(OperatorSession.is_bearer_tombstone).is_(False),
+                    col(OperatorSession.revoked_at).is_(None),
+                    col(OperatorSession.replaced_by_id).is_(None),
+                )
+                .order_by(
+                    col(OperatorSession.last_seen_at).desc(),
+                    col(OperatorSession.created_at).desc(),
+                    col(OperatorSession.id).asc(),
+                )
+            )
+        ).scalars().all()
+    return [
+        (record.id, record.principal_id, record.operator_identity_id)
+        for record in records
+        if is_operator_session_active(record, effective_now)
+    ]
 
 
 def _local_root_usable(record: OperatorSession, now: datetime) -> bool:

@@ -1031,7 +1031,6 @@ ENV_READS: Mapping[str, tuple[str, str]] = MappingProxyType({
     "XDG_CONFIG_HOME": ("platform", "the GitHub CLI's configuration directory"),
     "XDG_RUNTIME_DIR": ("platform", "the GitHub CLI's runtime directory"),
     "PLAYWRIGHT_BROWSERS_PATH": ("platform", "where the browser runtime is installed"),
-    "SERAPH_SECURE_HOST_SHOULD_NOT_LEAK": ("test", "deterministic contract harness canary"),
 })
 # Reads whose variable name is computed at runtime, by ``module:function``.
 DYNAMIC_ENV_READS: Mapping[str, str] = MappingProxyType({

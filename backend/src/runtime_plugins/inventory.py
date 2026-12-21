@@ -795,7 +795,8 @@ EXCLUSIONS: tuple[Exclusion, ...] = (
         f"{_MO}select_composition_host]": ("lifespan_step", _BOOTSTRAP + "selects composition host in management-only boot (#1622)"),
         f"{_MO}active_host.decline]": ("lifespan_step", _BOOTSTRAP + "records why a management-only boot declines the active composition host (#1622)"),
         f"{_MO}native_host.decline]": ("lifespan_step", _BOOTSTRAP + "records why a management-only boot declines the native host (#1622)"),
-        f"{_MO}cordis_host.decline]": ("lifespan_step", _BOOTSTRAP + "records why a management-only boot opens no session"),
+        f"{_MO}_resolved_cordis_host]": ("lifespan_step", _BOOTSTRAP + "resolves the canonical Cordis host in management-only boot"),
+        f"{_MO}resolved_cordis.decline]": ("lifespan_step", _BOOTSTRAP + "records why a management-only boot opens no session"),
         "src.runtime_plugins.application:compose_application[step=boot_profile]": ("lifespan_step", _BOOTSTRAP + "validates the named profile and patch layers"),
         "src.runtime_plugins.application:compose_application[step=release_profile]": ("lifespan_step", _BOOTSTRAP + "clears the booted profile record"),
         "src.runtime_plugins.application:compose_application[step=_claim_composition]": (

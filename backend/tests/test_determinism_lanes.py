@@ -433,3 +433,91 @@ def test_a_passing_stress_run_writes_no_report(tmp_path: Path, monkeypatch) -> N
                        "--seed", "1", "--contention", "0", "--junit-dir", str(tmp_path / "junit"),
                        "--report-json", str(report)]) == 0
     assert not report.exists()
+
+
+def test_batched_stress_invocations_groups_plain_files_and_keeps_specialized_separate() -> None:
+    invocations = lanes.batched_stress_invocations([
+        "tests/test_alpha.py",
+        "tests/test_capabilities_api.py",
+        "tests/test_beta.py",
+        "tests/test_alpha.py",
+    ])
+    assert invocations[0] == ("changed-files", ["tests/test_alpha.py", "tests/test_beta.py"])
+    assert len(invocations) > 1
+    assert all(label.startswith("tests/test_capabilities_api.py") for label, _ in invocations[1:])
+
+
+def test_plan_stress_charges_startup_once_for_batched_plain_files(monkeypatch) -> None:
+    monkeypatch.setattr(lanes, "invocations_for", lambda files, **_: [(path, [path]) for path in files])
+    selected, skipped, estimate = lanes.plan_stress(
+        ["tests/test_a.py", "tests/test_b.py", "tests/test_c.py", "tests/test_a.py"],
+        runs=20,
+        contention=2,
+        budget_seconds=10**6,
+        durations={"tests/test_a.py": 10.0, "tests/test_b.py": 10.0, "tests/test_c.py": 10.0},
+    )
+    assert skipped == []
+    assert selected == ["tests/test_a.py", "tests/test_b.py", "tests/test_c.py"]
+    assert estimate == (3 * 10.0 * 3 + lanes.CONTENDED_STARTUP_SECONDS) * 20
+
+
+def test_plan_stress_resorts_using_marginal_batched_cost_and_reports_standalone_skip_cost(monkeypatch) -> None:
+    def fake_invocations(files, **_):
+        out = []
+        for path in files:
+            if path == "tests/test_spec.py":
+                out.extend([("tests/test_spec.py::a", [path, "-k", "a"]), ("tests/test_spec.py::b", [path, "-k", "b"])])
+            else:
+                out.append((path, [path]))
+        return out
+
+    monkeypatch.setattr(lanes, "invocations_for", fake_invocations)
+    # runs=20, contention=2 => slowdown=3, startup*runs=160.
+    # plain_a: 1s => 220 unbatched, 60 marginal.
+    # spec: 2 inv, 4s => 560.
+    # plain_c: 8s => 640 unbatched, 480 marginal.
+    # Budget 1000 fits [plain_a, plain_c] (700) and skips spec (560 standalone).
+    selected, skipped, estimate = lanes.plan_stress(
+        ["tests/test_plain_a.py", "tests/test_spec.py", "tests/test_plain_c.py"],
+        runs=20,
+        contention=2,
+        budget_seconds=1000,
+        durations={"tests/test_plain_a.py": 1.0, "tests/test_spec.py": 4.0, "tests/test_plain_c.py": 8.0},
+    )
+    assert selected == ["tests/test_plain_a.py", "tests/test_plain_c.py"]
+    assert estimate == 700.0
+    assert skipped == [("tests/test_spec.py", 560.0)]
+
+
+def test_lane_stress_batches_plain_files_scales_timeout_and_keeps_specialized_separate(
+        tmp_path: Path, monkeypatch, capsys) -> None:
+    calls: list[tuple[list[str], float]] = []
+
+    def fake_run(command: list[str], *, timeout: int) -> int:
+        calls.append((command, timeout))
+        return 1 if len(calls) == 1 else 0
+
+    def fake_invocations(files, **_):
+        out = []
+        for path in files:
+            if path == "tests/test_spec.py":
+                out.append(("tests/test_spec.py::only", [path, "-k", "only"]))
+            else:
+                out.append((path, [path]))
+        return out
+
+    monkeypatch.setattr(lanes, "load_measured_durations",
+                        lambda: {"tests/test_a.py": 1.0, "tests/test_b.py": 1.0, "tests/test_spec.py": 1.0})
+    monkeypatch.setattr(lanes, "invocations_for", fake_invocations)
+    monkeypatch.setattr(lanes, "run_pytest", fake_run)
+    monkeypatch.setattr(lanes, "failed_nodes", lambda reports: [])
+    code = lanes.main(["stress", "--files", "tests/test_a.py", "tests/test_b.py", "tests/test_spec.py",
+                       "--runs", "2", "--seed", "40", "--contention", "0", "--run-timeout-seconds", "500",
+                       "--junit-dir", str(tmp_path)])
+    output = capsys.readouterr().out
+    assert code == 1
+    assert len(calls) == 4  # 2 runs x (1 batched plain + 1 specialized)
+    assert calls[0][0][-2:] == ["tests/test_a.py", "tests/test_b.py"]
+    assert calls[0][1] == 1000  # scaled by 2 batched plain files
+    assert calls[1][1] == 500   # single specialized invocation
+    assert "FAILED run 1 changed-files [tests/test_a.py, tests/test_b.py] (replay: --shuffle-seed=41)" in output

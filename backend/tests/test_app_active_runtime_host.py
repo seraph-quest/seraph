@@ -57,3 +57,41 @@ def test_active_runtime_host_ignores_stale_import_time_cordis_host(monkeypatch):
             setattr(src_package, "app", previous_attr)
         elif hasattr(src_package, "app"):
             delattr(src_package, "app")
+
+
+def test_application_resolved_cordis_host_ignores_stale_import_binding(monkeypatch):
+    """application._resolved_cordis_host() must fall back to bridge's canonical
+    singleton when imported under a bridge.cordis_host patch, while honoring
+    explicit application.cordis_host overrides.
+    """
+    stale_host = CordisHost()
+    explicit_override = CordisHost()
+    import src.runtime_plugins as rp_pkg
+
+    previous = sys.modules.pop("src.runtime_plugins.application", None)
+    had_attr = hasattr(rp_pkg, "application")
+    previous_attr = getattr(rp_pkg, "application", None)
+    try:
+        with monkeypatch.context() as import_ctx:
+            import_ctx.setattr(bridge, "cordis_host", stale_host)
+            reloaded = importlib.import_module("src.runtime_plugins.application")
+            assert reloaded.cordis_host is stale_host
+            assert reloaded._resolved_cordis_host() is canonical_cordis_host()
+
+        assert reloaded.cordis_host is stale_host
+        assert reloaded._resolved_cordis_host() is canonical_cordis_host()
+
+        with monkeypatch.context() as override_ctx:
+            override_ctx.setattr(reloaded, "cordis_host", explicit_override)
+            assert reloaded._resolved_cordis_host() is explicit_override
+
+        assert reloaded._resolved_cordis_host() is canonical_cordis_host()
+    finally:
+        if previous is not None:
+            sys.modules["src.runtime_plugins.application"] = previous
+        else:
+            sys.modules.pop("src.runtime_plugins.application", None)
+        if had_attr:
+            setattr(rp_pkg, "application", previous_attr)
+        elif hasattr(rp_pkg, "application"):
+            delattr(rp_pkg, "application")

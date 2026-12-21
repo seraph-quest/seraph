@@ -29,11 +29,17 @@ from .contracts import (
     bind_final_inference_payload,
     finalized_openai_compatible_embeddings_body,
 )
+from .gpu_admission import (
+    GpuPreemptedError,
+    check_gpu_preemption,
+    current_preemptible_lease,
+)
 from .own_server import (
     OWN_SERVER_EMBEDDING_RESPONSE_CAP,
     OwnServerCall,
     OwnServerDenied,
     _pinned,
+    _run_preemptible,
     _window,
     own_server_embedding_vectors,
 )
@@ -124,13 +130,30 @@ async def own_server_embedding_transport(call: OwnServerCall) -> tuple[list[list
 
     if call.slot_name != EMBEDDING_SLOT or call.dimension < 1 or "input" not in call.body:
         raise OwnServerError("own_server_request_invalid")
+    preemption_lease = current_preemptible_lease()
+    check_gpu_preemption(preemption_lease)
     target = await _pinned(call.base, call.addresses, call.endpoint_revision,
         deadline=min(call.context.deadline_at, get_clock().time() + call.inference_timeout_seconds))
     encoded = json.dumps(call.body, ensure_ascii=False, separators=(",", ":")).encode()
     timeout = _window(call)
-    async with own_server_http_client() as client:
-        raw = await read_pinned_response(client, target, "/embeddings", body=encoded, key=call.key,
-            timeout=timeout, cap=OWN_SERVER_EMBEDDING_RESPONSE_CAP)
+    check_gpu_preemption(preemption_lease)
+
+    async def _fetch() -> bytes:
+        async with own_server_http_client() as client:
+            return await read_pinned_response(
+                client,
+                target,
+                "/embeddings",
+                body=encoded,
+                key=call.key,
+                timeout=timeout,
+                cap=OWN_SERVER_EMBEDDING_RESPONSE_CAP,
+                preemption_check=(lambda: check_gpu_preemption(preemption_lease))
+                if preemption_lease is not None
+                else None,
+            )
+
+    raw = await _run_preemptible(_fetch(), preemption_lease=preemption_lease)
     try:
         payload = strict_json_object(raw)
     except (ValueError, UnicodeDecodeError, RecursionError):
@@ -191,11 +214,26 @@ def embed_texts_own_server_sync(texts: list[str], *, principal, request_id: str)
                 operation=operation)
     except BaseException as error:
         if started:
-            code = getattr(error, "code", None) if isinstance(error, OwnServerError) else "transport_failed"
-            receipt_session.attempt_finished(outcome="failed", error_code=code or "transport_failed",
-                decision=call.decision, degradation_code="transport_failed")
-            _finalize_route_receipt_sync(receipt_session, outcome="failed", request_id=None,
-                degradation_codes=("own_server_transport_failed",))
+            if isinstance(error, GpuPreemptedError):
+                code = error.reason
+                receipt_session.attempt_finished(
+                    outcome="failed",
+                    error_code=code,
+                    decision=call.decision,
+                    degradation_code=code,
+                )
+                _finalize_route_receipt_sync(
+                    receipt_session,
+                    outcome="failed",
+                    request_id=None,
+                    degradation_codes=(code,),
+                )
+            else:
+                code = getattr(error, "code", None) if isinstance(error, OwnServerError) else "transport_failed"
+                receipt_session.attempt_finished(outcome="failed", error_code=code or "transport_failed",
+                    decision=call.decision, degradation_code="transport_failed")
+                _finalize_route_receipt_sync(receipt_session, outcome="failed", request_id=None,
+                    degradation_codes=("own_server_transport_failed",))
         raise
     if failure is not None or vectors is None:
         code = failure or "own_server_embedding_invalid"

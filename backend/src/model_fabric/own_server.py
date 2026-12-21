@@ -19,9 +19,10 @@ No import-time side effects; no global credential holder.
 from __future__ import annotations
 
 import asyncio
-from contextlib import aclosing
+from contextlib import aclosing, suppress
 from dataclasses import dataclass, field
 import json
+import threading
 
 from src.utils.clock import get_clock
 
@@ -32,6 +33,13 @@ from .contracts import (
     NoCompliantModelRouteError,
     RouteDecision,
     bind_final_inference_payload,
+)
+from .gpu_admission import (
+    GPU_PREEMPTED_BY_INTERACTIVE_REASON,
+    GpuAdmissionLease,
+    GpuPreemptedError,
+    check_gpu_preemption,
+    current_preemptible_lease,
 )
 from .own_server_endpoint import OwnServerBase, OwnServerError, bounded_model_id
 
@@ -295,20 +303,106 @@ def _window(call: OwnServerCall) -> float:
     return remaining
 
 
+async def _await_abort_event(event: asyncio.Event | threading.Event) -> None:
+    """Wait for either an asyncio.Event (zero-poll) or a threading.Event (no leaked thread)."""
+    if isinstance(event, asyncio.Event):
+        await event.wait()
+        return
+    while not event.is_set():
+        await asyncio.sleep(0.01)
+
+
+async def _run_preemptible(
+    coro,
+    *,
+    preemption_lease: GpuAdmissionLease | None,
+    cancel_event: threading.Event | None = None,
+):
+    """Await ``coro`` while watching cooperative preemption and optional cancel events.
+
+    Always cancels and drains ``coro`` before returning or raising so HTTP
+    streams and sockets close deterministically.
+    """
+    check_gpu_preemption(preemption_lease)
+    preemption_event = (
+        preemption_lease.preemption_event
+        if preemption_lease is not None
+        else None
+    )
+    if preemption_event is None and cancel_event is None:
+        return await coro
+
+    work_task = asyncio.create_task(coro)
+    waiters: list[asyncio.Task[str]] = []
+
+    async def _watch(event: asyncio.Event | threading.Event, kind: str) -> str:
+        await _await_abort_event(event)
+        return kind
+
+    if preemption_event is not None:
+        waiters.append(asyncio.create_task(_watch(preemption_event, "preempt")))
+    if cancel_event is not None:
+        waiters.append(asyncio.create_task(_watch(cancel_event, "cancel")))
+
+    try:
+        done, _pending = await asyncio.wait(
+            {work_task, *waiters},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if work_task in done:
+            result = work_task.result()
+            check_gpu_preemption(preemption_lease)
+            return result
+        aborted_by_preemption = preemption_lease is not None and preemption_lease.preemption_requested
+        work_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await work_task
+        if aborted_by_preemption:
+            raise GpuPreemptedError(reason=GPU_PREEMPTED_BY_INTERACTIVE_REASON)
+        return None
+    finally:
+        for waiter in waiters:
+            if not waiter.done():
+                waiter.cancel()
+                with suppress(asyncio.CancelledError):
+                    await waiter
+        if not work_task.done():
+            work_task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await work_task
+
+
 async def own_server_transport(call: OwnServerCall) -> OwnServerOutcome:
     """The admitted provider callback; runs only inside the broker lease."""
     from .near_client import strict_json_object
     from .near_tee import near_tee_finish_reason
     from .own_server_endpoint import own_server_http_client, read_pinned_response
 
+    preemption_lease = current_preemptible_lease()
+    check_gpu_preemption(preemption_lease)
     target = await _pinned(call.base, call.addresses, call.endpoint_revision,
         deadline=min(call.context.deadline_at, get_clock().time() + call.inference_timeout_seconds))
     encoded = json.dumps(call.body, ensure_ascii=False, separators=(",", ":")).encode()
     model = str(call.body["model"])
     timeout = _window(call)
-    async with own_server_http_client() as client:
-        raw = await read_pinned_response(client, target, "/chat/completions", body=encoded, key=call.key,
-            timeout=timeout, cap=OWN_SERVER_RESPONSE_CAP)
+    check_gpu_preemption(preemption_lease)
+
+    async def _fetch() -> bytes:
+        async with own_server_http_client() as client:
+            return await read_pinned_response(
+                client,
+                target,
+                "/chat/completions",
+                body=encoded,
+                key=call.key,
+                timeout=timeout,
+                cap=OWN_SERVER_RESPONSE_CAP,
+                preemption_check=(lambda: check_gpu_preemption(preemption_lease))
+                if preemption_lease is not None
+                else None,
+            )
+
+    raw = await _run_preemptible(_fetch(), preemption_lease=preemption_lease)
     try:
         payload = strict_json_object(raw)
     except (ValueError, UnicodeDecodeError, RecursionError):
@@ -330,13 +424,14 @@ async def own_server_transport(call: OwnServerCall) -> OwnServerOutcome:
 
 async def own_server_tool_stream_transport(call: OwnServerCall, *, on_delta=None) -> OwnServerOutcome:
     """Stream an own-server agent/direct completion, emitting live deltas and returning the assembled outcome."""
-    from contextlib import suppress
     from .near_tee import near_tee_finish_reason
     from .own_server_endpoint import own_server_http_client, stream_pinned_events
     from .own_server_stream_tools import OwnServerToolStreamReader, get_own_server_stream_cancel_event
 
     if not call.stream or call.body.get("stream") is not True:
         raise OwnServerError("own_server_stream_request_invalid")
+    preemption_lease = current_preemptible_lease()
+    check_gpu_preemption(preemption_lease)
     cancel_event = get_own_server_stream_cancel_event()
     if cancel_event is not None and cancel_event.is_set():
         return OwnServerOutcome(text=None, failure_code="own_server_stream_cancelled", response_model=None, message=None)
@@ -353,6 +448,11 @@ async def own_server_tool_stream_transport(call: OwnServerCall, *, on_delta=None
     reader = OwnServerToolStreamReader(model, expect_tools=bool(call.tool_names), on_delta=on_delta)
     opened: list = []
     failure: str | None = None
+    preemption_check = (
+        (lambda: check_gpu_preemption(preemption_lease))
+        if preemption_lease is not None
+        else None
+    )
 
     async def _pump_stream() -> str | None:
         async with own_server_http_client() as client:
@@ -366,42 +466,31 @@ async def own_server_tool_stream_transport(call: OwnServerCall, *, on_delta=None
                     stream_deadline=stream_deadline,
                     cap=OWN_SERVER_STREAM_CAP,
                     on_open=opened.append,
+                    preemption_check=preemption_check,
                 )
             ) as events:
                 async for event in events:
+                    check_gpu_preemption(preemption_lease)
                     if cancel_event is not None and cancel_event.is_set():
                         return "own_server_stream_cancelled"
                     err = reader.feed_event(event)
                     if err is not None:
                         return err
+                    check_gpu_preemption(preemption_lease)
                     if cancel_event is not None and cancel_event.is_set():
                         return "own_server_stream_cancelled"
         return None
 
-    if cancel_event is not None:
-        pump_task = asyncio.create_task(_pump_stream())
-
-        async def _watch_cancel():
-            while not cancel_event.is_set():
-                await asyncio.sleep(0.03)
-            pump_task.cancel()
-
-        watch_task = asyncio.create_task(_watch_cancel())
-        try:
-            failure = await pump_task
-        except asyncio.CancelledError:
-            if not cancel_event.is_set():
-                raise
+    if cancel_event is not None or (
+        preemption_lease is not None and preemption_lease.preemption_event is not None
+    ):
+        failure = await _run_preemptible(
+            _pump_stream(),
+            preemption_lease=preemption_lease,
+            cancel_event=cancel_event,
+        )
+        if failure is None and cancel_event is not None and cancel_event.is_set():
             failure = "own_server_stream_cancelled"
-        finally:
-            if not watch_task.done():
-                watch_task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await watch_task
-            if not pump_task.done():
-                pump_task.cancel()
-                with suppress(asyncio.CancelledError, Exception):
-                    await pump_task
     else:
         failure = await _pump_stream()
     if failure is not None:
@@ -451,12 +540,14 @@ class _OwnServerStreamReader:
 
 
 async def _own_server_stream_deltas(client, target, *, body: dict[str, object], key: str | None,
-                                    stream_seconds: float, reader: _OwnServerStreamReader, opened: list):
+                                    stream_seconds: float, reader: _OwnServerStreamReader, opened: list,
+                                    preemption_check=None):
     from .own_server_endpoint import stream_pinned_events
     encoded = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode()
     stream_deadline = get_clock().monotonic() + stream_seconds
     async with aclosing(stream_pinned_events(client, target, "/chat/completions", body=encoded, key=key,
-            stream_deadline=stream_deadline, cap=OWN_SERVER_STREAM_CAP, on_open=opened.append)) as events:
+            stream_deadline=stream_deadline, cap=OWN_SERVER_STREAM_CAP, on_open=opened.append,
+            preemption_check=preemption_check)) as events:
         async for event in events:
             text, failure = reader.delta(event)
             if failure is not None:
@@ -478,6 +569,8 @@ async def own_server_stream_transport(call: OwnServerCall, state: OwnServerStrea
 
     if not call.stream or call.tool_names or call.body.get("stream") is not True:
         raise OwnServerError("own_server_stream_request_invalid")
+    preemption_lease = current_preemptible_lease()
+    check_gpu_preemption(preemption_lease)
     cancel_event = get_own_server_stream_cancel_event()
     if cancel_event is not None and cancel_event.is_set():
         raise OwnServerError("own_server_stream_cancelled")
@@ -486,20 +579,47 @@ async def own_server_stream_transport(call: OwnServerCall, state: OwnServerStrea
     reader = _OwnServerStreamReader(str(call.body["model"]))
     opened: list = []
     failure = None
+    preemption_check = (
+        (lambda: check_gpu_preemption(preemption_lease))
+        if preemption_lease is not None
+        else None
+    )
     async with own_server_http_client() as client:
         stream_seconds = _window(call)
         try:
             async with aclosing(_own_server_stream_deltas(client, target, body=call.body, key=call.key,
-                    stream_seconds=stream_seconds, reader=reader, opened=opened)) as deltas:
-                async for text in deltas:
+                    stream_seconds=stream_seconds, reader=reader, opened=opened,
+                    preemption_check=preemption_check)) as deltas:
+                while True:
+                    check_gpu_preemption(preemption_lease)
+                    try:
+                        text = await _run_preemptible(
+                            deltas.__anext__(),
+                            preemption_lease=preemption_lease,
+                            cancel_event=cancel_event,
+                        )
+                    except StopAsyncIteration:
+                        break
+                    if text is None and cancel_event is not None and cancel_event.is_set():
+                        failure = "own_server_stream_cancelled"
+                        break
+                    if text is None:
+                        continue
+                    check_gpu_preemption(preemption_lease)
                     if cancel_event is not None and cancel_event.is_set():
                         failure = "own_server_stream_cancelled"
                         break
                     state.delivered = True
                     yield text
+                    check_gpu_preemption(preemption_lease)
                     if state.stop_requested or (cancel_event is not None and cancel_event.is_set()):
                         failure = "own_server_stream_cancelled"
                         break
+        except GpuPreemptedError:
+            state.failure_code = GPU_PREEMPTED_BY_INTERACTIVE_REASON
+            state.response_model = reader.response_model
+            state.stream_ended_at = get_clock().time()
+            raise
         except OwnServerError as exc:
             if not opened:
                 raise

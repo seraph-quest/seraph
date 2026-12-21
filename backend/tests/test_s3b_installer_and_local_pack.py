@@ -56,13 +56,17 @@ from src.model_fabric.local_model_pack import (
     LocalModelPackErrorCode,
     LocalModelPackSpec,
     LocalOnnxAssetSpec,
+    LocalPackBinaryArtifact,
+    LocalPackPlatform,
     LocalPackStatus,
     ManifestPinStatus,
     compute_local_onnx_bundle_sha256_from_bytes,
+    current_local_pack_platform,
     local_model_pack_manager,
     validate_local_asset_url,
     validate_local_pack_port,
 )
+from src.memory.local_onnx_embedder import LOCAL_ONNX_MODEL_SPECS
 from tests.support.application import serving_app
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -1305,3 +1309,128 @@ def test_seraph_app_readme_covers_sidestore_tailscale_and_macos_build():
         "physical iPhone",
     ):
         assert required_fragment.lower() in text.lower(), f"Missing expected section/reference: {required_fragment}"
+
+
+# ---------------------------------------------------------------------------
+# 9. Canonical local_onnx sync & cross-platform LocalModelPackSpec pins
+# ---------------------------------------------------------------------------
+
+
+def test_local_onnx_catalog_single_source_of_truth_sync():
+    assert set(LOCAL_ONNX_EMBEDDING_ALLOWLIST) == set(LOCAL_ONNX_MODEL_SPECS) == set(LOCAL_ONNX_ASSET_MANIFESTS)
+    for model_id, (dim, max_tokens) in LOCAL_ONNX_EMBEDDING_ALLOWLIST.items():
+        canonical = LOCAL_ONNX_MODEL_SPECS[model_id]
+        manifest = LOCAL_ONNX_ASSET_MANIFESTS[model_id]
+        assert (canonical.dimension, canonical.max_tokens) == (dim, max_tokens)
+        assert (manifest.dimension, manifest.max_tokens) == (canonical.dimension, canonical.max_tokens)
+        assert manifest.license_id == canonical.license_id
+        assert manifest.bundle_slug == canonical.bundle_slug
+        assert manifest.display_name == canonical.display_name
+        assert manifest.model_url == canonical.model_url
+        assert manifest.model_sha256 == canonical.model_sha256
+        assert manifest.model_max_bytes == canonical.model_max_bytes
+        assert manifest.tokenizer_url == canonical.tokenizer_url
+        assert manifest.tokenizer_sha256 == canonical.tokenizer_sha256
+        assert manifest.tokenizer_max_bytes == canonical.tokenizer_max_bytes
+        assert manifest.bundle_sha256 == canonical.expected_sha256
+        assert manifest.pin_status is ManifestPinStatus.PENDING_REVIEW
+
+
+@pytest.mark.asyncio
+async def test_local_model_pack_platform_binaries_resolution(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(settings, "workspace_dir", str(tmp_path))
+    assert current_local_pack_platform(system="Darwin", machine="arm64") is LocalPackPlatform.DARWIN_ARM64
+    assert current_local_pack_platform(system="Linux", machine="x86_64") is LocalPackPlatform.LINUX_X86_64
+    assert current_local_pack_platform(system="Linux", machine="aarch64") is LocalPackPlatform.LINUX_ARM64
+    assert current_local_pack_platform(system="Windows", machine="x86_64") is None
+
+    arm64_bin = b"#!/bin/sh\necho darwin-arm64\n"
+    linux_bin = b"#!/bin/sh\necho linux-x86_64\n"
+    model_bytes = b"GGUF-platform-test"
+    arm64_url = "https://github.com/ggml-org/llama.cpp/releases/download/b4560/llama-server-darwin-arm64"
+    linux_url = "https://github.com/ggml-org/llama.cpp/releases/download/b4560/llama-server-linux-x86_64"
+    model_url = "https://huggingface.co/Qwen/Test-GGUF/resolve/main/test-q4.gguf"
+
+    multi_spec = LocalModelPackSpec(
+        pack_id="multi-arch-pack",
+        display_name="Multi-Arch Test Pack",
+        binary_url=arm64_url,
+        binary_sha256=_sha256(arm64_bin),
+        binary_max_bytes=4096,
+        model_url=model_url,
+        model_sha256=_sha256(model_bytes),
+        model_max_bytes=4096,
+        model_filename="test-q4.gguf",
+        default_port=18095,
+        context_length=4096,
+        pin_status=ManifestPinStatus.PINNED,
+        notes="Cross-platform pin test.",
+        platform_binaries={
+            LocalPackPlatform.DARWIN_ARM64: LocalPackBinaryArtifact(
+                url=arm64_url,
+                sha256=_sha256(arm64_bin),
+                max_bytes=4096,
+                filename="llama-server-arm64",
+            ),
+            LocalPackPlatform.LINUX_X86_64: LocalPackBinaryArtifact(
+                url=linux_url,
+                sha256=_sha256(linux_bin),
+                max_bytes=4096,
+                filename="llama-server-x86_64",
+            ),
+        },
+    )
+
+    transport = _make_mock_transport(
+        {arm64_url: arm64_bin, linux_url: linux_bin, model_url: model_bytes}
+    )
+
+    mgr_darwin = LocalLlamaServerManager(
+        pack_specs={multi_spec.pack_id: multi_spec},
+        http_transport=transport,
+        host_platform=LocalPackPlatform.DARWIN_ARM64,
+    )
+    installed_darwin = await mgr_darwin.install_pack(multi_spec.pack_id, consent_acknowledged=True)
+    assert installed_darwin.target_platform is LocalPackPlatform.DARWIN_ARM64
+    assert installed_darwin.binary_sha256 == _sha256(arm64_bin)
+    assert (tmp_path / "models" / "local_packs" / multi_spec.pack_id / "llama-server-arm64").is_file()
+
+    # Unsupported platform fails closed with UNSUPPORTED_PLATFORM without crashing inventory.
+    mgr_unsupported = LocalLlamaServerManager(
+        pack_specs={multi_spec.pack_id: multi_spec},
+        http_transport=transport,
+        host_platform=LocalPackPlatform.LINUX_ARM64,
+    )
+    inv = mgr_unsupported.list_inventory()
+    assert inv.packs[0].status is LocalPackStatus.ERROR
+    assert inv.packs[0].error_code == LocalModelPackErrorCode.UNSUPPORTED_PLATFORM.value
+    with pytest.raises(LocalModelPackError) as exc:
+        await mgr_unsupported.install_pack(multi_spec.pack_id, consent_acknowledged=True)
+    assert exc.value.code is LocalModelPackErrorCode.UNSUPPORTED_PLATFORM
+    assert exc.value.status_code == 409
+
+    # Pending review pack must not accept placeholder SHA-256 in platform_binaries.
+    bad_pending = LocalModelPackSpec(
+        pack_id="bad-pending-platform",
+        display_name="Bad Pending",
+        binary_url=arm64_url,
+        binary_sha256=None,
+        binary_max_bytes=4096,
+        model_url=model_url,
+        model_sha256=None,
+        model_max_bytes=4096,
+        model_filename="test-q4.gguf",
+        default_port=18096,
+        context_length=4096,
+        pin_status=ManifestPinStatus.PENDING_REVIEW,
+        notes="Must fail validation.",
+        platform_binaries={
+            LocalPackPlatform.DARWIN_ARM64: LocalPackBinaryArtifact(
+                url=arm64_url,
+                sha256=_sha256(arm64_bin),
+                max_bytes=4096,
+            ),
+        },
+    )
+    with pytest.raises(RuntimeError, match="placeholder SHA-256"):
+        LocalLlamaServerManager().configure_for_tests(pack_specs={bad_pending.pack_id: bad_pending})

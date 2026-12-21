@@ -181,6 +181,19 @@ describe("Slice 9 onboarding, checkup, voice catalog & pairing link UX", () => {
           { status: 200 },
         );
       }
+      if (path.includes("/api/model-fabric/local-packs")) {
+        return new Response(
+          JSON.stringify({
+            default_provider: "near_tee",
+            default_slots_disabled: true,
+            opt_in_only: true,
+            silent_fallback_to_near_ai: false,
+            packs: [],
+            local_onnx_bundles: [],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
       if (path.includes("/api/voice/status")) {
         return new Response(JSON.stringify({ available: false, voices: [] }), { status: 200 });
       }
@@ -218,6 +231,8 @@ describe("Slice 9 onboarding, checkup, voice catalog & pairing link UX", () => {
     expect(await screen.findByTestId("wizard-step-ai")).toBeTruthy();
     expect(screen.getByText("Private Cloud (NEAR AI)")).toBeTruthy();
     expect(screen.getByText("My Own Server")).toBeTruthy();
+    expect(await screen.findByTestId("local-model-pack-card")).toBeTruthy();
+    expect(screen.getByTestId("local-model-pack-default-notice")).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: "Next" }));
     expect(await screen.findByTestId("wizard-step-voice")).toBeTruthy();
@@ -236,6 +251,8 @@ describe("Slice 9 onboarding, checkup, voice catalog & pairing link UX", () => {
     expect(onClose).toHaveBeenCalledTimes(1);
     expect(apiFetch.mock.calls.some((call) => String(call[0]).includes("/tts"))).toBe(false);
     expect(apiFetch.mock.calls.some((call) => String(call[0]).includes("/chat"))).toBe(false);
+    expect(apiFetch.mock.calls.some((call) => String(call[0]).includes("/install"))).toBe(false);
+    expect(apiFetch.mock.calls.some((call) => String(call[0]).includes("/start"))).toBe(false);
   });
 
   it("renders CheckupPanel calm rows, collapsed technical details, and respects mobile lockout", async () => {

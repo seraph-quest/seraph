@@ -92,7 +92,7 @@ class LocalOnnxInstallState(str, Enum):
 
 @dataclass(frozen=True)
 class LocalModelBundleSpec:
-    """Declarative bundle metadata seam for the Setup Wizard (S3b)."""
+    """Single canonical reviewed metadata source for ``local_onnx`` bundles."""
 
     model_id: str
     dimension: int
@@ -102,25 +102,71 @@ class LocalModelBundleSpec:
     approx_bytes: int
     pad_token: str
     pad_id: int
+    bundle_slug: str = ""
+    display_name: str = ""
+    model_url: str = ""
+    model_sha256: str | None = None
+    model_max_bytes: int = 0
+    tokenizer_url: str = ""
+    tokenizer_sha256: str | None = None
+    tokenizer_max_bytes: int = 0
 
 
 def _build_model_specs() -> Mapping[str, LocalModelBundleSpec]:
-    catalog_meta: dict[str, tuple[str, int, str, int]] = {
-        "BAAI/bge-small-en-v1.5": ("MIT", 133_000_000, "[PAD]", 0),
-        "intfloat/multilingual-e5-small": ("MIT", 470_000_000, "<pad>", 1),
+    reviewed_catalog: dict[str, dict[str, object]] = {
+        "BAAI/bge-small-en-v1.5": {
+            "license_id": "MIT",
+            "approx_bytes": 133_000_000,
+            "pad_token": "[PAD]",
+            "pad_id": 0,
+            "bundle_slug": "baai-bge-small-en-v1.5",
+            "display_name": "BGE Small EN v1.5 (CPU ONNX, 384-dim)",
+            "model_url": "https://huggingface.co/BAAI/bge-small-en-v1.5/resolve/5c38ec7c405ec4b44b94cc5a9bb96e735b38267a/onnx/model.onnx",
+            "model_sha256": None,
+            "model_max_bytes": 160 * 1024 * 1024,
+            "tokenizer_url": "https://huggingface.co/BAAI/bge-small-en-v1.5/resolve/5c38ec7c405ec4b44b94cc5a9bb96e735b38267a/tokenizer.json",
+            "tokenizer_sha256": None,
+            "tokenizer_max_bytes": 16 * 1024 * 1024,
+            "expected_sha256": None,
+        },
+        "intfloat/multilingual-e5-small": {
+            "license_id": "MIT",
+            "approx_bytes": 470_000_000,
+            "pad_token": "<pad>",
+            "pad_id": 1,
+            "bundle_slug": "intfloat-multilingual-e5-small",
+            "display_name": "Multilingual E5 Small (CPU ONNX, 384-dim)",
+            "model_url": "https://huggingface.co/intfloat/multilingual-e5-small/resolve/e4ce9877abf3edfe10b0d82785e83bdcb973e22e/onnx/model.onnx",
+            "model_sha256": None,
+            "model_max_bytes": 520 * 1024 * 1024,
+            "tokenizer_url": "https://huggingface.co/intfloat/multilingual-e5-small/resolve/e4ce9877abf3edfe10b0d82785e83bdcb973e22e/tokenizer.json",
+            "tokenizer_sha256": None,
+            "tokenizer_max_bytes": 32 * 1024 * 1024,
+            "expected_sha256": None,
+        },
     }
+    if set(reviewed_catalog) != set(LOCAL_ONNX_EMBEDDING_ALLOWLIST):
+        raise RuntimeError("LOCAL_ONNX_MODEL_SPECS must align 1:1 with LOCAL_ONNX_EMBEDDING_ALLOWLIST")
     specs: dict[str, LocalModelBundleSpec] = {}
     for model_id, (dimension, max_tokens) in LOCAL_ONNX_EMBEDDING_ALLOWLIST.items():
-        license_id, approx_bytes, pad_token, pad_id = catalog_meta[model_id]
+        meta = reviewed_catalog[model_id]
         specs[model_id] = LocalModelBundleSpec(
             model_id=model_id,
             dimension=dimension,
             max_tokens=max_tokens,
-            expected_sha256=None,
-            license_id=license_id,
-            approx_bytes=approx_bytes,
-            pad_token=pad_token,
-            pad_id=pad_id,
+            expected_sha256=meta["expected_sha256"],  # type: ignore[arg-type]
+            license_id=str(meta["license_id"]),
+            approx_bytes=int(meta["approx_bytes"]),  # type: ignore[arg-type]
+            pad_token=str(meta["pad_token"]),
+            pad_id=int(meta["pad_id"]),  # type: ignore[arg-type]
+            bundle_slug=str(meta["bundle_slug"]),
+            display_name=str(meta["display_name"]),
+            model_url=str(meta["model_url"]),
+            model_sha256=meta["model_sha256"],  # type: ignore[arg-type]
+            model_max_bytes=int(meta["model_max_bytes"]),  # type: ignore[arg-type]
+            tokenizer_url=str(meta["tokenizer_url"]),
+            tokenizer_sha256=meta["tokenizer_sha256"],  # type: ignore[arg-type]
+            tokenizer_max_bytes=int(meta["tokenizer_max_bytes"]),  # type: ignore[arg-type]
         )
     return MappingProxyType(specs)
 

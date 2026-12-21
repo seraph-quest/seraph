@@ -26,8 +26,10 @@ from src.model_fabric.remote_inference_admission import RemoteInferenceAdmission
 from src.observer.image_metadata import image_metadata_label, local_image_metadata
 from src.observer.screen_analysis_settings import effective_delete_after_analysis
 from src.observer.screen_repository import screen_observation_repo
+from src.model_fabric.gpu_admission import GpuPreemptedError, current_preemptible_lease
 from src.observer.screenshot_semantic_analysis import (
     ScreenshotSemanticAnalysisError,
+    ScreenshotSemanticAnalysisPreemptedError,
     analyze_screenshot_image,
     screenshot_analysis_detail,
     screenshot_analysis_error_detail,
@@ -263,9 +265,14 @@ async def analyze_pending_screenshot_folder_observations(
 
     semaphore = asyncio.Semaphore(worker_limit)
     source_missing = 0
+    preempted = False
 
     async def analyze_one(observation: ScreenObservation) -> tuple[bool, bool, bool]:
-        nonlocal source_missing
+        nonlocal source_missing, preempted
+        lease = current_preemptible_lease()
+        if preempted or (lease is not None and lease.preemption_requested):
+            preempted = True
+            return False, False, True
         details = _observation_details(observation)
         artifacts = _capture_artifacts_from_details(details)
         if not artifacts:
@@ -287,6 +294,10 @@ async def analyze_pending_screenshot_folder_observations(
                 source_missing += 1
                 raise ScreenshotFolderImageError("image file not found")
             async with semaphore:
+                lease = current_preemptible_lease()
+                if preempted or (lease is not None and lease.preemption_requested):
+                    preempted = True
+                    return False, False, True
                 logger.info("screenshot_folder_analysis: analyzing %s", image_path.name)
                 analysis = await analyze_screenshot_image(image_path, artifacts)
                 logger.info("screenshot_folder_analysis: analyzed %s", image_path.name)
@@ -295,6 +306,12 @@ async def analyze_pending_screenshot_folder_observations(
                 analysis=analysis,
                 error_reason=None if analysis is not None else "provider not configured",
             )
+        except (GpuPreemptedError, ScreenshotSemanticAnalysisPreemptedError):
+            # Yield cleanly without overwriting the observation status so pending
+            # items resume on the next run while already-analyzed items stay saved.
+            preempted = True
+            logger.info("screenshot_folder_analysis: yielded %s to interactive chat", image_path.name)
+            return False, False, True
         except (
             OSError,
             ScreenshotFolderImageError,

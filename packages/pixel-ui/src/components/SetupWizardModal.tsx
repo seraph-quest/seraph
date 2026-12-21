@@ -11,10 +11,11 @@ import {
   type EdgeRuntimeStatus,
   type VoiceMetadataItem,
 } from "../types";
-import type { ChatSnapshot, SeraphHostBridge } from "../runtime/hostBridge";
+import { isMobilePairingActive, type ChatSnapshot, type SeraphHostBridge } from "../runtime/hostBridge";
 import { QrCodeSvg, encodePairingUrl } from "../lib/qrSvg";
 import { humanizeReadinessReason } from "../lib/humanErrors";
 import { describeVoiceItem, samplePhraseForLanguage } from "../lib/voiceCatalog";
+import { LocalModelPackCard } from "./LocalModelPackCard";
 import { PixelBadge, PixelButton, PixelFrame, PixelIcon } from "./primitives";
 
 export interface SetupWizardModalProps {
@@ -72,6 +73,9 @@ export function SetupWizardModal({
   const [stepError, setStepError] = useState<string | null>(null);
 
   const [aiSummary, setAiSummary] = useState<{ ready: boolean; label: string; detail: string } | null>(null);
+  const [mobileLocked, setMobileLocked] = useState<boolean | null>(() =>
+    bridge.getMobilePairingStatus ? null : false,
+  );
   const [voiceAvailable, setVoiceAvailable] = useState(false);
   const [voiceMetadata, setVoiceMetadata] = useState<VoiceMetadataItem[]>([]);
   const [sampleBusy, setSampleBusy] = useState(false);
@@ -157,6 +161,22 @@ export function SetupWizardModal({
       cleanupSampleAudio();
     };
   }, []);
+
+  useEffect(() => {
+    setMobileLocked(bridge.getMobilePairingStatus ? null : false);
+  }, [bridge]);
+
+  useEffect(() => {
+    if (!open || step !== 1) return;
+    let cancelled = false;
+    void (async () => {
+      const paired = await isMobilePairingActive(bridge);
+      if (!cancelled) setMobileLocked(paired);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [bridge, open, step]);
 
   useEffect(() => {
     if (!open || step !== 1) return;
@@ -570,6 +590,7 @@ export function SetupWizardModal({
               <div className="px-muted">
                 Setup makes zero live inference calls — you test chat whenever you&apos;re ready.
               </div>
+              <LocalModelPackCard bridge={bridge} mobileLocked={mobileLocked} />
             </div>
           ) : null}
 

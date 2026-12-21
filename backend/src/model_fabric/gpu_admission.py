@@ -151,6 +151,22 @@ class GpuAdmissionLeaseError(GpuAdmissionError):
     code = "stale_owner_or_fencing_token"
 
 
+class GpuPreemptedError(RuntimeError):
+    """Raised cooperatively by local GPU callbacks when interactive chat requests preemption."""
+
+    code = GPU_PREEMPTED_BY_INTERACTIVE_REASON
+
+    def __init__(
+        self,
+        message: str = "Local GPU operation preempted by interactive chat",
+        *,
+        reason: str = GPU_PREEMPTED_BY_INTERACTIVE_REASON,
+    ) -> None:
+        super().__init__(message)
+        self.reason = _normalize_reason_code(reason, field_name="reason")
+        self.code = self.reason
+
+
 class GpuAdmissionIdentityError(ValueError):
     code = "identity_conflict"
 
@@ -396,6 +412,25 @@ _current_admission_lease: ContextVar[GpuAdmissionLease | None] = ContextVar(
 def current_admission_lease() -> GpuAdmissionLease | None:
     """Return the active admission lease bound to the current execution task/thread."""
     return _current_admission_lease.get()
+
+
+def current_preemptible_lease() -> GpuAdmissionLease | None:
+    """Return the active lease when cooperative preemption applies (rank <= ACCEPTED_SCHEDULED_GOAL)."""
+    lease = current_admission_lease()
+    if lease is not None and lease.priority.rank <= GpuPriority.ACCEPTED_SCHEDULED_GOAL.rank:
+        return lease
+    return None
+
+
+def check_gpu_preemption(lease: GpuAdmissionLease | None = None) -> None:
+    """Raise ``GpuPreemptedError`` when a preemptible lease has preemption requested."""
+    active = current_preemptible_lease() if lease is None else lease
+    if (
+        active is not None
+        and active.priority.rank <= GpuPriority.ACCEPTED_SCHEDULED_GOAL.rank
+        and active.preemption_requested
+    ):
+        raise GpuPreemptedError(reason=GPU_PREEMPTED_BY_INTERACTIVE_REASON)
 
 
 @dataclass(slots=True)
@@ -1131,6 +1166,23 @@ class GpuAdmissionBroker(Generic[T]):
                     receipt=receipt,
                 )
             raise
+        except GpuPreemptedError as error:
+            _current_admission_lease.reset(lease_token)
+            self._mark_callback_completed(lease)
+            receipt = await asyncio.shield(
+                self.release(
+                    lease,
+                    outcome="cancelled",
+                    reason_code=error.reason,
+                    uncertain=False,
+                )
+            )
+            if receipt.status == "blocked":
+                raise GpuAdmissionUncertainError(
+                    "GPU operation preemption reached its deadline; reconciliation required",
+                    receipt=receipt,
+                ) from error
+            raise
         except BaseException as error:
             _current_admission_lease.reset(lease_token)
             self._mark_callback_completed(lease)
@@ -1239,6 +1291,21 @@ class GpuAdmissionBroker(Generic[T]):
                     "GPU operation cancellation reached its deadline; reconciliation required",
                     receipt=receipt,
                 )
+            raise
+        except GpuPreemptedError as error:
+            _current_admission_lease.reset(lease_token)
+            self._mark_callback_completed(lease)
+            receipt = self._release_sync(
+                lease,
+                outcome="cancelled",
+                reason_code=error.reason,
+                uncertain=False,
+            )
+            if receipt.status == "blocked":
+                raise GpuAdmissionUncertainError(
+                    "GPU operation preemption reached its deadline; reconciliation required",
+                    receipt=receipt,
+                ) from error
             raise
         except BaseException as error:
             _current_admission_lease.reset(lease_token)
@@ -1758,6 +1825,24 @@ class GpuAdmissionBroker(Generic[T]):
             stream_iterator = operation()
             async for item in stream_iterator:
                 yield item
+        except GpuPreemptedError as error:
+            _current_admission_lease.reset(lease_token)
+            await self._close_stream_iterator(stream_iterator)
+            self._mark_callback_completed(lease)
+            receipt = await asyncio.shield(
+                self.release(
+                    lease,
+                    outcome="cancelled",
+                    reason_code=error.reason,
+                    uncertain=False,
+                )
+            )
+            if receipt.status == "blocked":
+                raise GpuAdmissionUncertainError(
+                    "GPU stream preemption reached its deadline; reconciliation required",
+                    receipt=receipt,
+                ) from error
+            raise
         except BaseException as error:
             _current_admission_lease.reset(lease_token)
             await self._close_stream_iterator(stream_iterator)
@@ -2227,8 +2312,11 @@ __all__ = [
     "GpuAdmissionLeaseError",
     "GpuAdmissionReceipt",
     "GpuAdmissionRequest",
+    "GpuPreemptedError",
     "GpuPriority",
+    "check_gpu_preemption",
     "current_admission_lease",
+    "current_preemptible_lease",
     "gpu_admission_broker",
     "priority_for_inference_context",
 ]

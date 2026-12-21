@@ -110,9 +110,11 @@ EXEMPT_ROUTES = (
     ("GET", r"/api/mcp/.+"),
     ("POST", r"/api/mcp/servers/validate"),
     ("POST", r"/api/mcp/plugins-config/validate"),
+    ("POST", r"/api/mcp/serve-tokens"),
     ("PUT", r"/api/mcp/plugins-config"),
     ("PUT", r"/api/mcp/servers/[^/]+"),
     ("DELETE", r"/api/mcp/servers/[^/]+"),
+    ("DELETE", r"/api/mcp/serve-tokens/[^/]+"),
 )
 
 # Set only by the WorkBoard native owner around a step its claim admitted.

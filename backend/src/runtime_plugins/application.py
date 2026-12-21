@@ -464,6 +464,22 @@ async def _full_services(app: FastAPI):
                 "OpenRouter credential hydration failed; inference remains fail-closed",
                 exc_info=True,
             )
+        # Reload persisted scoped seraph-mcp-serve bearer tokens from vault
+        # (fail-closed per vault row owner; never blocks boot on empty/degraded vault).
+        try:
+            from src.auth.middleware import reload_mcp_serve_tokens_from_vault
+
+            reloaded_mcp_tokens = await reload_mcp_serve_tokens_from_vault()
+            if reloaded_mcp_tokens:
+                logging.getLogger(__name__).info(
+                    "Reloaded %d seraph-mcp-serve token binding(s) from vault",
+                    reloaded_mcp_tokens,
+                )
+        except Exception:
+            logging.getLogger(__name__).warning(
+                "seraph-mcp-serve token reload from vault failed; tokens remain fail-closed",
+                exc_info=True,
+            )
         # ADR-035: publish the route-scoped revoke of stored OpenRouter routes
         # once, before any scheduler or inference path runs. Idempotent; a
         # failure is logged and surfaced as degraded, never a startup crash.

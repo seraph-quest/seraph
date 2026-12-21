@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from cryptography.fernet import InvalidToken
-from sqlmodel import select
+from sqlmodel import col, select
 
 from src.audit.runtime import log_integration_event
 from src.db.engine import get_session
@@ -285,6 +285,69 @@ class VaultRepository:
                 return decrypted
         except Exception as exc:
             await _log_vault_event("failed", "list_secret_values", error=str(exc))
+            raise
+
+    async def list_by_prefix(
+        self,
+        prefix: str,
+        *,
+        owner_principal_id: str | None = None,
+    ) -> list[tuple[str, str, str | None]]:
+        """Return ``(key, decrypted_value, owner_principal_id)`` for unrevoked keys matching ``prefix``.
+
+        When ``owner_principal_id`` is provided, only rows owned by that principal are returned.
+        When omitted (``None``), all unrevoked rows matching ``prefix`` are returned with each
+        row's ``owner_principal_id`` so callers can enforce per-row owner binding.
+        """
+        if not isinstance(prefix, str) or not prefix:
+            raise ValueError("vault_prefix_required")
+        escaped_prefix = (
+            prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        )
+        try:
+            async with get_session() as db:
+                stmt = select(Secret).where(
+                    col(Secret.key).like(f"{escaped_prefix}%", escape="\\"),
+                    col(Secret.revoked_at).is_(None),
+                )
+                if owner_principal_id is not None:
+                    stmt = stmt.where(col(Secret.owner_principal_id) == owner_principal_id)
+                secrets = (await db.execute(stmt)).scalars().all()
+                if not secrets:
+                    await _log_vault_event("empty_result", "list_by_prefix", reason="no_matches")
+                    return []
+
+                results: list[tuple[str, str, str | None]] = []
+                undecryptable_count = 0
+                for secret in secrets:
+                    try:
+                        results.append(
+                            (secret.key, decrypt(secret.encrypted_value), secret.owner_principal_id)
+                        )
+                    except (InvalidToken, ValueError, TypeError):
+                        undecryptable_count += 1
+                        logger.warning(
+                            "Vault: skipping undecryptable secret during prefix lookup"
+                        )
+                if not results:
+                    await _log_vault_event(
+                        "empty_result",
+                        "list_by_prefix",
+                        reason="no_decryptable_secrets",
+                        secret_count=len(secrets),
+                        undecryptable_count=undecryptable_count,
+                    )
+                    return []
+                await _log_vault_event(
+                    "succeeded",
+                    "list_by_prefix",
+                    secret_count=len(secrets),
+                    decryptable_count=len(results),
+                    undecryptable_count=undecryptable_count,
+                )
+                return results
+        except Exception as exc:
+            await _log_vault_event("failed", "list_by_prefix", error=str(exc))
             raise
 
     async def delete(self, key: str, *, owner_principal_id: str | None = None) -> bool:

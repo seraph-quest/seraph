@@ -2,7 +2,6 @@
 
 import asyncio
 import logging
-import re
 from typing import Callable
 from urllib.parse import urlparse, urlunparse
 
@@ -38,15 +37,10 @@ def _safe_url_for_error(url: str) -> str:
 
 
 def redact_browser_error(content: object) -> str:
-    """Redact URL credentials/query values in provider-generated error text."""
-    text = str(content or "")
-    if not text.startswith("Error:"):
-        return text
-    return re.sub(
-        r"https?://[^\s'\"<>]+",
-        lambda match: _safe_url_for_error(match.group(0)),
-        text,
-    )
+    """Redact URL credentials/query values and inline tokens in provider-generated error text."""
+    from src.audit.formatting import sanitize_inline_secrets
+
+    return sanitize_inline_secrets(str(content or ""))
 
 
 def _browser_details(url: str, action: str, decision: SiteAccessDecision | None = None) -> dict[str, object]:

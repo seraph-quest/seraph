@@ -254,37 +254,59 @@ def build_provider_replay_receipt(
     return receipt
 
 
-def redact_secret_values_from_payload(value: Any, secret_values: list[str] | tuple[str, ...]) -> tuple[Any, bool]:
-    """Recursively redact known secret values from tool output payloads."""
+def redact_secret_values_from_payload(
+    value: Any,
+    secret_values: list[str] | tuple[str, ...],
+    *,
+    min_length: int = 6,
+) -> tuple[Any, bool]:
+    """Recursively redact known secret values from tool output payloads in a single pass."""
+    import re
+
+    effective_min = max(1, min_length)
     filtered_values = sorted(
-        {str(item) for item in secret_values if isinstance(item, str) and len(item) >= 6},
-        key=len,
-        reverse=True,
+        {str(item) for item in secret_values if isinstance(item, str) and item and len(item) >= effective_min},
+        key=lambda s: (-len(s), s),
     )
     if not filtered_values:
         return value, False
-    if isinstance(value, str):
-        redacted = value
-        for secret_value in filtered_values:
-            redacted = redacted.replace(secret_value, "[redacted secret]")
-        return redacted, redacted != value
-    if isinstance(value, list):
-        changed = False
-        redacted_items: list[Any] = []
-        for item in value:
-            redacted_item, item_changed = redact_secret_values_from_payload(item, filtered_values)
-            changed = changed or item_changed
-            redacted_items.append(redacted_item)
-        return redacted_items, changed
-    if isinstance(value, tuple):
-        redacted_list, changed = redact_secret_values_from_payload(list(value), filtered_values)
-        return tuple(redacted_list), changed
-    if isinstance(value, dict):
-        changed = False
-        redacted_dict: dict[Any, Any] = {}
-        for key, item in value.items():
-            redacted_item, item_changed = redact_secret_values_from_payload(item, filtered_values)
-            changed = changed or item_changed
-            redacted_dict[key] = redacted_item
-        return redacted_dict, changed
-    return value, False
+    pattern = re.compile("|".join(re.escape(secret_value) for secret_value in filtered_values))
+
+    def _walk(node: Any) -> tuple[Any, bool]:
+        if isinstance(node, str):
+            redacted = pattern.sub(lambda _m: "[redacted secret]", node)
+            return redacted, redacted != node
+        if isinstance(node, list):
+            changed = False
+            out_list: list[Any] = []
+            for item in node:
+                r_item, c_item = _walk(item)
+                changed = changed or c_item
+                out_list.append(r_item)
+            return out_list, changed
+        if isinstance(node, tuple):
+            r_list, changed = _walk(list(node))
+            return tuple(r_list), changed
+        if isinstance(node, set):
+            changed = False
+            out_set: set[Any] = set()
+            for item in node:
+                r_item, c_item = _walk(item)
+                changed = changed or c_item
+                out_set.add(r_item)
+            return out_set, changed
+        if isinstance(node, frozenset):
+            r_set, changed = _walk(set(node))
+            return frozenset(r_set), changed
+        if isinstance(node, dict):
+            changed = False
+            out_dict: dict[Any, Any] = {}
+            for key, item in node.items():
+                r_key, c_key = _walk(key)
+                r_item, c_item = _walk(item)
+                changed = changed or c_key or c_item
+                out_dict[r_key] = r_item
+            return out_dict, changed
+        return node, False
+
+    return _walk(value)

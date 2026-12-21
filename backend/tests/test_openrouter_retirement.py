@@ -187,11 +187,12 @@ async def test_screenshot_vision_never_contacts_openrouter(tmp_path, monkeypatch
 
 def test_embeddings_never_contact_openrouter():
     from src.memory.embedder import EmbeddingConfigurationError, embed, embed_batch
+    from src.model_fabric.retirement import NO_ACTIVE_PROVIDER_REASON
     with _no_provider_contact():
         for call in (lambda: embed("hello"), lambda: embed_batch(["a", "b"])):
             with pytest.raises(EmbeddingConfigurationError) as raised:
                 call()
-            assert getattr(raised.value, "reason_code", None) == OPENROUTER_RETIRED_REASON or OPENROUTER_RETIRED_REASON in str(raised.value)
+            assert getattr(raised.value, "reason_code", None) == NO_ACTIVE_PROVIDER_REASON
 
 
 def test_governed_transport_fence_refuses_openrouter_endpoint():

@@ -127,6 +127,8 @@ def web_search(query: str, max_results: int = 5) -> str:
         )
         return f"Search error: timed out after {settings.web_search_timeout}s"
     except Exception as e:
+        from src.audit.formatting import sanitize_inline_secrets
+        safe_err = sanitize_inline_secrets(str(e))
         log_integration_event_sync(
             integration_type="web_search",
             name="duckduckgo",
@@ -134,8 +136,8 @@ def web_search(query: str, max_results: int = 5) -> str:
             details=_search_details(
                 query,
                 max_results,
-                error=str(e),
+                error=safe_err,
             ),
         )
-        logger.exception("Web search failed")
-        return f"Search error: {e}"
+        logger.error("Web search failed (%s): %s", type(e).__name__, safe_err)
+        return f"Search error: {safe_err}"

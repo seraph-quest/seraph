@@ -483,18 +483,12 @@ def unseal_invocation(tool_obj, invocation: dict) -> tuple[dict, list[str]]:
 
 def guard_result(tool_name: str, live_values: list[str], result: Any) -> Any:
     """A tool's result never carries a live sensitive value back up the chain."""
+    del tool_name
     if not live_values:
         return result
     from src.security.secure_host import redact_secret_values_from_payload
-    redacted, leaked = redact_secret_values_from_payload(result, live_values)
-    if leaked:
-        return redacted
-    if isinstance(result, str):
-        # Values shorter than the payload redactor's minimum.
-        for value in sorted(live_values, key=len, reverse=True):
-            if value and value in result:
-                result = result.replace(value, "[sensitive:withheld]")
-    return result
+    redacted, _leaked = redact_secret_values_from_payload(result, live_values, min_length=MIN_ECHO_LENGTH)
+    return redacted
 
 
 def guard_exception(tool_name: str, live_values: list[str], error: BaseException) -> BaseException | None:

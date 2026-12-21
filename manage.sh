@@ -24,6 +24,7 @@
 #   ./manage.sh -e prod health --format json - Emit a redacted Epic #736 health receipt.
 #   ./manage.sh -e [dev|prod] daemon start|stop|status|logs - Manage screen daemon.
 #   ./manage.sh -e [dev|prod] proxy start|stop|status|logs  - Manage stdio MCP proxy.
+#   ./manage.sh -e [dev|prod] mcp-serve [stdio|http] [options] - Run scoped bidirectional seraph-mcp-serve (tokens via env/file/stdin only).
 #
 # Examples:
 #   ./manage.sh -e dev up -d            - Starts the development stack.
@@ -90,6 +91,7 @@ function display_help() {
     echo "  health  Emit the redacted Epic #736 health receipt (prod only)."
     echo "  daemon  Manage screen daemon: start, stop, status, logs."
     echo "  proxy   Manage stdio-to-HTTP MCP proxy: start, stop, status, logs."
+    echo "  mcp-serve  Run scoped seraph-mcp-serve (stdio or loopback 127.0.0.1:7224 http; tokens via env/file/stdin only)."
     echo
     echo "Examples:"
     echo "  $PROG_NAME -e dev up -d"
@@ -641,6 +643,212 @@ function proxy_status() {
     else
         echo "Proxy is not running"
     fi
+}
+
+function run_mcp_serve() {
+    # Disable xtrace around token handling, env scrubbing, and exec (mirrors env sourcing).
+    local trace_was_enabled=false
+    case "$-" in
+        *x*)
+            trace_was_enabled=true
+            set +x
+            ;;
+    esac
+
+    local transport="stdio"
+    local host="127.0.0.1"
+    local port="${SERAPH_MCP_SERVE_PORT:-7224}"
+    local default_backend_port="8004"
+    if [ "$ENV" = "prod" ]; then
+        default_backend_port="8003"
+    fi
+    local backend_url="${SERAPH_MCP_SERVE_BACKEND_URL:-http://127.0.0.1:$default_backend_port}"
+    local scopes="${SERAPH_MCP_SERVE_SCOPES:-}"
+    local allow_tailscale_url="${SERAPH_MCP_SERVE_ALLOW_TAILSCALE_URL:-false}"
+    local token_file="${SERAPH_MCP_SERVE_TOKEN_FILE:-}"
+    local backend_token_file="${SERAPH_MCP_SERVE_BACKEND_TOKEN_FILE:-}"
+    local token_stdin=false
+    local backend_token_stdin=false
+    local mcp_serve_bin="$PROXY_DIR/target/release/seraph-mcp-serve"
+
+    if [ "${1:-}" = "stdio" ] || [ "${1:-}" = "http" ]; then
+        transport="$1"
+        shift
+    fi
+
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --transport)
+                [ $# -ge 2 ] || error_exit "mcp-serve --transport requires stdio or http"
+                transport="$2"
+                shift 2
+                ;;
+            --transport=*)
+                transport="${1#--transport=}"
+                shift
+                ;;
+            --host)
+                [ $# -ge 2 ] || error_exit "mcp-serve --host requires a loopback address"
+                host="$2"
+                shift 2
+                ;;
+            --host=*)
+                host="${1#--host=}"
+                shift
+                ;;
+            --port)
+                [ $# -ge 2 ] || error_exit "mcp-serve --port requires a port number"
+                port="$2"
+                shift 2
+                ;;
+            --port=*)
+                port="${1#--port=}"
+                shift
+                ;;
+            --backend-url)
+                [ $# -ge 2 ] || error_exit "mcp-serve --backend-url requires a URL"
+                backend_url="$2"
+                shift 2
+                ;;
+            --backend-url=*)
+                backend_url="${1#--backend-url=}"
+                shift
+                ;;
+            --scopes)
+                [ $# -ge 2 ] || error_exit "mcp-serve --scopes requires a comma-separated list"
+                scopes="$2"
+                shift 2
+                ;;
+            --scopes=*)
+                scopes="${1#--scopes=}"
+                shift
+                ;;
+            --allow-tailscale-url)
+                allow_tailscale_url=true
+                shift
+                ;;
+            --token-file)
+                [ $# -ge 2 ] || error_exit "mcp-serve --token-file requires a file path"
+                token_file="$2"
+                shift 2
+                ;;
+            --token-file=*)
+                token_file="${1#--token-file=}"
+                shift
+                ;;
+            --backend-token-file)
+                [ $# -ge 2 ] || error_exit "mcp-serve --backend-token-file requires a file path"
+                backend_token_file="$2"
+                shift 2
+                ;;
+            --backend-token-file=*)
+                backend_token_file="${1#--backend-token-file=}"
+                shift
+                ;;
+            --token-stdin)
+                token_stdin=true
+                shift
+                ;;
+            --backend-token-stdin)
+                backend_token_stdin=true
+                shift
+                ;;
+            --token|--token=*|--backend-token|--backend-token=*)
+                error_exit "Refusing to accept mcp-serve tokens on CLI argv. Pass tokens via SERAPH_MCP_SERVE_TOKEN / SERAPH_MCP_SERVE_BACKEND_TOKEN env vars, --token-file / --backend-token-file, or --token-stdin / --backend-token-stdin (http mode only)."
+                ;;
+            *)
+                error_exit "Unknown mcp-serve option '${1%%=*}'. Use: stdio|http [--port N] [--backend-url URL] [--scopes CSV] [--token-file PATH] [--backend-token-file PATH] [--token-stdin] [--backend-token-stdin] [--allow-tailscale-url]"
+                ;;
+        esac
+    done
+
+    case "$transport" in
+        stdio|http) ;;
+        *) error_exit "Invalid mcp-serve transport '$transport'. Expected 'stdio' or 'http'." ;;
+    esac
+
+    if [ "$transport" = "http" ]; then
+        case "$host" in
+            127.0.0.1|::1) ;;
+            *) error_exit "Refusing non-loopback mcp-serve bind host '$host'. Use 127.0.0.1 or ::1." ;;
+        esac
+        if ! [[ "$port" =~ ^[0-9]+$ ]] || [ "$((10#$port))" -lt 1 ] || [ "$((10#$port))" -gt 65535 ]; then
+            error_exit "Invalid mcp-serve port '$port'. Expected an integer between 1 and 65535."
+        fi
+        port="$((10#$port))"
+    else
+        if [ "$token_stdin" = true ] || [ "$backend_token_stdin" = true ]; then
+            error_exit "--token-stdin and --backend-token-stdin cannot be used with stdio transport (stdin carries JSON-RPC 2.0). Use env vars or --token-file."
+        fi
+    fi
+
+    if [ "$token_stdin" = true ] && [ "$backend_token_stdin" = true ]; then
+        error_exit "Cannot read both inbound and backend tokens from stdin simultaneously; pass one via env var or --*-token-file."
+    fi
+
+    local inbound_token="${SERAPH_MCP_SERVE_TOKEN:-}"
+    local backend_token="${SERAPH_MCP_SERVE_BACKEND_TOKEN:-}"
+    if [ "$token_stdin" = true ]; then
+        if [ -n "$inbound_token" ] || [ -n "$token_file" ]; then
+            error_exit "Specify only one inbound token source (env, --token-file, or --token-stdin)."
+        fi
+        IFS= read -r -s inbound_token || [ -n "$inbound_token" ] || error_exit "Failed reading inbound token from stdin."
+    fi
+    if [ "$backend_token_stdin" = true ]; then
+        if [ -n "$backend_token" ] || [ -n "$backend_token_file" ]; then
+            error_exit "Specify only one backend token source (env, --backend-token-file, or --backend-token-stdin)."
+        fi
+        IFS= read -r -s backend_token || [ -n "$backend_token" ] || error_exit "Failed reading backend token from stdin."
+    fi
+
+    if [ ! -x "$mcp_serve_bin" ]; then
+        echo "Building seraph-mcp-serve..." >&2
+        if ! env -u SERAPH_MCP_SERVE_TOKEN -u SERAPH_MCP_SERVE_BACKEND_TOKEN \
+            cargo build --manifest-path "$PROXY_DIR/Cargo.toml" --release -p seraph-mcp-host --bin seraph-mcp-serve; then
+            [ "$trace_was_enabled" = true ] && set -x
+            return 1
+        fi
+    fi
+
+    local saved_path="$PATH"
+    local saved_home="${HOME:-}"
+    local saved_user="${USER:-$(id -un)}"
+    local saved_lang="${LANG:-C.UTF-8}"
+    local saved_rust_log="${RUST_LOG:-}"
+
+    local mcp_args=(
+        "--transport" "$transport"
+        "--backend-url" "$backend_url"
+    )
+    if [ "$transport" = "http" ]; then
+        mcp_args+=("--host" "$host" "--port" "$port")
+    fi
+    if [ "$allow_tailscale_url" = true ] || [ "$allow_tailscale_url" = "1" ]; then
+        mcp_args+=("--allow-tailscale-url")
+    fi
+
+    # Scrub exported ambient environment in-process and export only allowlisted vars
+    # directly before exec so plaintext tokens never appear on any command argv (/proc/<pid>/cmdline).
+    local var_name
+    while IFS= read -r var_name; do
+        case "$var_name" in
+            PATH|HOME|USER|LANG|RUST_LOG) ;;
+            *) unset "$var_name" 2>/dev/null || true ;;
+        esac
+    done < <(compgen -e)
+
+    export PATH="$saved_path"
+    export HOME="$saved_home"
+    export USER="$saved_user"
+    export LANG="$saved_lang"
+    [ -n "$saved_rust_log" ] && export RUST_LOG="$saved_rust_log"
+    [ -n "$inbound_token" ] && export SERAPH_MCP_SERVE_TOKEN="$inbound_token"
+    [ -n "$backend_token" ] && export SERAPH_MCP_SERVE_BACKEND_TOKEN="$backend_token"
+    [ -n "$token_file" ] && export SERAPH_MCP_SERVE_TOKEN_FILE="$token_file"
+    [ -n "$backend_token_file" ] && export SERAPH_MCP_SERVE_BACKEND_TOKEN_FILE="$backend_token_file"
+    [ -n "$scopes" ] && export SERAPH_MCP_SERVE_SCOPES="$scopes"
+
+    exec "$mcp_serve_bin" "${mcp_args[@]}"
 }
 
 function proxy_logs() {
@@ -2049,6 +2257,12 @@ if [ "$COMMAND" = "cordis" ]; then
     esac
     exec env -i PATH="$PATH" PYTHONPATH="$SCRIPT_DIR/backend" LANG=C.UTF-8 TZ=UTC \
         "$(cordis_cli_python)" -B -m src.runtime_plugins.cli "$@"
+fi
+if [ "$COMMAND" = "mcp-serve" ]; then
+    # Runs with a minimal env (-i) before sourcing .env.*, so no ambient secrets
+    # or provider credentials reach seraph-mcp-serve.
+    run_mcp_serve "$@"
+    exit $?
 fi
 if [ "$COMMAND" = "composition" ] && [ "$ENV" != "dev" ]; then
     # Refused before any env file is required or sourced (#1201).

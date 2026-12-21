@@ -4,12 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import fcntl
+import hashlib
 import hmac
+import json
 import logging
 import os
 import re
+import secrets
+from datetime import timezone
 from typing import Any
 from urllib.parse import urlparse
+from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
@@ -17,12 +22,23 @@ from pydantic import BaseModel, ConfigDict, Field
 from src.api.capabilities import _require_authenticated_capability_operator
 from src.approval.runtime import reset_runtime_context, set_runtime_context
 from src.audit.formatting import redact_for_audit
+from src.auth.middleware import (
+    MCP_SERVE_TOKEN_ID_RE,
+    MCP_SERVE_VAULT_PREFIX,
+    McpServeScope,
+    is_mcp_serve_token_revoked,
+    mcp_serve_vault_key,
+    register_mcp_serve_token,
+    revoke_mcp_serve_token,
+)
 from src.auth.service import bind_operator_principal
 from src.audit.runtime import log_integration_event
 from src.connectors.mcp_cards import build_card
 from src.observer.manager import context_manager
 from src.tools.mcp_client import ManagedMCPClient
 from src.tools.mcp_manager import MCPManager, MCPToolReallowConflict, mcp_manager
+from src.utils.clock import get_clock
+from src.vault.repository import vault_repository
 
 router = APIRouter()
 
@@ -95,6 +111,79 @@ class PluginsConfigUpdateRequest(BaseModel):
     config: dict[str, object] | None = None
 
 
+_NO_STORE_HEADERS = {"Cache-Control": "no-store"}
+logger = logging.getLogger(__name__)
+
+
+class CreateMcpServeTokenRequest(BaseModel):
+    """Operator request to mint a scoped `seraph-mcp-serve` bearer token."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    scopes: list[str]
+    label: str | None = Field(default=None, max_length=128)
+
+
+class McpServeTokenSummary(BaseModel):
+    """Redacted metadata projection for an active `seraph-mcp-serve` token."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    token_id: str
+    scopes: list[str]
+    created_at: str
+    label: str | None = None
+    operator_session_id: str
+    active: bool = True
+
+
+class McpServeTokenCreatedResponse(McpServeTokenSummary):
+    """One-time response carrying the plaintext token on mint only."""
+
+    token: str
+
+
+class McpServeTokenListResponse(BaseModel):
+    """Owner-scoped listing of active `seraph-mcp-serve` tokens (zero secrets)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    tokens: list[McpServeTokenSummary]
+
+
+def _parse_requested_mcp_serve_scopes(raw_scopes: list[str]) -> list[McpServeScope]:
+    allowed = sorted(scope.value for scope in McpServeScope)
+    if not raw_scopes:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": "mcp_serve_scope_invalid",
+                "message": "At least one valid scope is required.",
+                "allowed_scopes": allowed,
+            },
+            headers=_NO_STORE_HEADERS,
+        )
+    parsed: set[McpServeScope] = set()
+    invalid: list[str] = []
+    for raw in raw_scopes:
+        candidate = raw.strip()
+        try:
+            parsed.add(McpServeScope(candidate))
+        except ValueError:
+            invalid.append(raw)
+    if invalid:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": "mcp_serve_scope_invalid",
+                "message": f"Unknown scope(s): {', '.join(invalid)}",
+                "allowed_scopes": allowed,
+            },
+            headers=_NO_STORE_HEADERS,
+        )
+    return sorted(parsed, key=lambda scope: scope.value)
+
+
 def _plugins_config_path():
     import os
     from pathlib import Path
@@ -141,6 +230,245 @@ def _validate_header_credentials(headers: dict[str, str] | None) -> list[str]:
 def _validate_mcp_endpoint_url(url: str) -> list[str]:
     """Validate MCP endpoints against the shared site/network guard."""
     return MCPManager.endpoint_policy_issues(url)
+
+
+@router.post("/mcp/serve-tokens", response_model=McpServeTokenCreatedResponse, status_code=201)
+async def create_mcp_serve_token(
+    req: CreateMcpServeTokenRequest,
+    request: Request,
+    response: Response,
+) -> McpServeTokenCreatedResponse:
+    """Mint an owner- and session-bound scoped `seraph-mcp-serve` bearer token.
+
+    Persists metadata and SHA-256 digest only under ``seraph/mcp-serve/<token_id>``
+    and returns the plaintext token once (never persisted in plaintext or logged).
+    """
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        operator = _require_authenticated_capability_operator(request)
+    except HTTPException as exc:
+        merged_headers = {**(exc.headers or {}), **_NO_STORE_HEADERS}
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail, headers=merged_headers) from exc
+
+    parsed_scopes = _parse_requested_mcp_serve_scopes(req.scopes)
+    scope_values = [scope.value for scope in parsed_scopes]
+    clean_label = req.label.strip() or None if req.label is not None else None
+    owner_principal_id = operator.principal.principal_id
+    operator_session_id = operator.session_id
+
+    token_id = f"mcp_tok_{uuid4().hex}"
+    plaintext_token = f"seraph_mcp_{secrets.token_urlsafe(32)}"
+    token_sha256 = hashlib.sha256(plaintext_token.encode("utf-8")).hexdigest()
+    now = get_clock().now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    created_at = now.isoformat().replace("+00:00", "Z")
+    vault_key = mcp_serve_vault_key(token_id)
+
+    vault_payload: dict[str, Any] = {
+        "token_id": token_id,
+        "token_sha256": token_sha256,
+        "scopes": scope_values,
+        "owner_principal_id": owner_principal_id,
+        "operator_session_id": operator_session_id,
+        "active": True,
+        "created_at": created_at,
+        "label": clean_label,
+    }
+    await vault_repository.store(
+        vault_key,
+        json.dumps(vault_payload, sort_keys=True, separators=(",", ":")),
+        description="Scoped seraph-mcp-serve bearer token metadata and hash",
+        owner_principal_id=owner_principal_id,
+    )
+    try:
+        register_mcp_serve_token(
+            token=plaintext_token,
+            scopes=parsed_scopes,
+            owner_principal_id=owner_principal_id,
+            operator_session_id=operator_session_id,
+            token_id=token_id,
+        )
+    except Exception:
+        try:
+            await vault_repository.delete(vault_key, owner_principal_id=owner_principal_id)
+        except Exception:
+            logger.warning(
+                "Failed to roll back vault entry after mcp_serve token registration error (binding_id=%s)",
+                token_id,
+            )
+        raise
+
+    tokens = set_runtime_context(
+        operator_session_id,
+        context_manager.get_context().approval_mode,
+        trust_principal=bind_operator_principal(operator, operator_session_id),
+    )
+    try:
+        await log_integration_event(
+            integration_type="mcp_serve_token",
+            name="mint",
+            outcome="succeeded",
+            session_id=operator_session_id,
+            principal_id=owner_principal_id,
+            details=redact_for_audit(
+                {
+                    "binding_id": token_id,
+                    "scopes": scope_values,
+                    "label_present": clean_label is not None,
+                }
+            ),
+        )
+    finally:
+        reset_runtime_context(tokens)
+
+    return McpServeTokenCreatedResponse(
+        token_id=token_id,
+        token=plaintext_token,
+        scopes=scope_values,
+        created_at=created_at,
+        label=clean_label,
+        operator_session_id=operator_session_id,
+        active=True,
+    )
+
+
+@router.get("/mcp/serve-tokens", response_model=McpServeTokenListResponse)
+async def list_mcp_serve_tokens(
+    request: Request,
+    response: Response,
+) -> McpServeTokenListResponse:
+    """List the authenticated operator's active `seraph-mcp-serve` tokens (zero secrets)."""
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        operator = _require_authenticated_capability_operator(request)
+    except HTTPException as exc:
+        merged_headers = {**(exc.headers or {}), **_NO_STORE_HEADERS}
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail, headers=merged_headers) from exc
+
+    owner_principal_id = operator.principal.principal_id
+    rows = await vault_repository.list_by_prefix(
+        MCP_SERVE_VAULT_PREFIX,
+        owner_principal_id=owner_principal_id,
+    )
+    summaries: list[McpServeTokenSummary] = []
+    for key, raw_val, row_owner in rows:
+        if row_owner != owner_principal_id:
+            continue
+        expected_id = key.removeprefix(MCP_SERVE_VAULT_PREFIX)
+        if not MCP_SERVE_TOKEN_ID_RE.fullmatch(expected_id):
+            continue
+        if is_mcp_serve_token_revoked(expected_id):
+            continue
+        try:
+            item = json.loads(raw_val)
+        except ValueError:
+            continue
+        if not isinstance(item, dict) or item.get("active", True) is not True:
+            continue
+        if item.get("token_id") != expected_id or item.get("owner_principal_id") != owner_principal_id:
+            continue
+        raw_scopes = item.get("scopes")
+        created_at = item.get("created_at")
+        operator_session_id = item.get("operator_session_id")
+        if (
+            not isinstance(raw_scopes, list)
+            or not isinstance(created_at, str)
+            or not isinstance(operator_session_id, str)
+        ):
+            continue
+        valid_scopes: list[str] = []
+        scope_ok = True
+        for scope_item in raw_scopes:
+            if not isinstance(scope_item, str):
+                scope_ok = False
+                break
+            try:
+                valid_scopes.append(McpServeScope(scope_item).value)
+            except ValueError:
+                scope_ok = False
+                break
+        if not scope_ok or not valid_scopes:
+            continue
+        raw_label = item.get("label")
+        label = raw_label if isinstance(raw_label, str) and raw_label.strip() else None
+        summaries.append(
+            McpServeTokenSummary(
+                token_id=expected_id,
+                scopes=sorted(set(valid_scopes)),
+                created_at=created_at,
+                label=label,
+                operator_session_id=operator_session_id,
+                active=True,
+            )
+        )
+    summaries.sort(key=lambda entry: (entry.created_at, entry.token_id), reverse=True)
+    return McpServeTokenListResponse(tokens=summaries)
+
+
+@router.delete("/mcp/serve-tokens/{token_id}")
+async def delete_mcp_serve_token(
+    token_id: str,
+    request: Request,
+    response: Response,
+) -> dict[str, str]:
+    """Revoke and delete an operator-owned `seraph-mcp-serve` token."""
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        operator = _require_authenticated_capability_operator(request)
+    except HTTPException as exc:
+        merged_headers = {**(exc.headers or {}), **_NO_STORE_HEADERS}
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail, headers=merged_headers) from exc
+
+    clean_id = token_id.strip()
+    if not MCP_SERVE_TOKEN_ID_RE.fullmatch(clean_id):
+        raise HTTPException(
+            status_code=404,
+            detail={"code": "mcp_serve_token_not_found"},
+            headers=_NO_STORE_HEADERS,
+        )
+
+    owner_principal_id = operator.principal.principal_id
+    operator_session_id = operator.session_id
+    vault_key = mcp_serve_vault_key(clean_id)
+    token_sha256: str | None = None
+    existing_raw = await vault_repository.get(vault_key, owner_principal_id=owner_principal_id)
+    if existing_raw is not None:
+        try:
+            existing_item = json.loads(existing_raw)
+        except ValueError:
+            existing_item = None
+        if isinstance(existing_item, dict):
+            raw_digest = existing_item.get("token_sha256")
+            if isinstance(raw_digest, str) and re.fullmatch(r"[0-9a-f]{64}", raw_digest.strip().lower()):
+                token_sha256 = raw_digest.strip().lower()
+    deleted = await vault_repository.delete(vault_key, owner_principal_id=owner_principal_id)
+    if not deleted:
+        raise HTTPException(
+            status_code=404,
+            detail={"code": "mcp_serve_token_not_found"},
+            headers=_NO_STORE_HEADERS,
+        )
+
+    revoke_mcp_serve_token(clean_id, token_sha256=token_sha256)
+    tokens = set_runtime_context(
+        operator_session_id,
+        context_manager.get_context().approval_mode,
+        trust_principal=bind_operator_principal(operator, operator_session_id),
+    )
+    try:
+        await log_integration_event(
+            integration_type="mcp_serve_token",
+            name="revoke",
+            outcome="succeeded",
+            session_id=operator_session_id,
+            principal_id=owner_principal_id,
+            details=redact_for_audit({"binding_id": clean_id}),
+        )
+    finally:
+        reset_runtime_context(tokens)
+
+    return {"status": "revoked", "token_id": clean_id}
 
 
 @router.get("/mcp/servers")

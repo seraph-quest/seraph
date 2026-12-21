@@ -193,6 +193,7 @@ OWNERS: tuple[Owner, ...] = (
     }, required=True),
     *_owned("seraph.authority.v1", _T, {
         f"{_LS}_reconcile_operator_auth_mode]": "lifespan_step",
+        f"{_LS}reload_mcp_serve_tokens_from_vault]": "lifespan_step",
         f"{_MO}_reconcile_operator_auth_mode]": "lifespan_step",
         "src.auth.service:verify_secret": "thread",
     }, required=True),

@@ -14,21 +14,24 @@ fi
 if [ -d "${GEN_APPLE}/seraph-app_iOS" ]; then
   IOS_SCHEME="seraph-app_iOS"
 else
-  IOS_SCHEME=""
+  ios_count=0
+  ios_match=""
+  shopt -s nullglob
   for candidate in "${GEN_APPLE}"/*_iOS; do
     if [ -d "${candidate}" ]; then
-      IOS_SCHEME="$(basename "${candidate}")"
-      break
+      ios_count=$((ios_count + 1))
+      ios_match="${candidate}"
     fi
   done
-fi
-if [ -z "${IOS_SCHEME}" ]; then
-  echo "Error: could not locate generated *_iOS target directory under ${GEN_APPLE}" >&2
-  exit 1
+  shopt -u nullglob
+  if [ "${ios_count}" -ne 1 ]; then
+    echo "Error: expected exactly one *_iOS target directory under ${GEN_APPLE}, found ${ios_count}" >&2
+    exit 1
+  fi
+  IOS_SCHEME="$(basename -- "${ios_match}")"
 fi
 
 IOS_TARGET_DIR="${GEN_APPLE}/${IOS_SCHEME}"
-ARCHIVE_DIR="${GEN_APPLE}/build/${IOS_SCHEME}.xcarchive"
 INFO_PLIST="${IOS_TARGET_DIR}/Info.plist"
 if [ ! -f "${INFO_PLIST}" ]; then
   echo "Error: expected generated Info.plist at ${INFO_PLIST}" >&2
@@ -53,21 +56,28 @@ strip_entitlements() {
 
 strip_entitlements
 
-rm -rf "${ARCHIVE_DIR}"
+shopt -s nullglob
+for old_archive in "${GEN_APPLE}"/build/*.xcarchive; do
+  if [ -d "${old_archive}" ]; then
+    rm -rf "${old_archive}"
+  fi
+done
+shopt -u nullglob
 CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" ./node_modules/.bin/tauri ios build \
   --no-sign --archive-only --ci --target aarch64
 
-if [ ! -d "${ARCHIVE_DIR}" ]; then
-  ARCHIVE_DIR=""
-  for candidate in "${GEN_APPLE}"/build/*.xcarchive; do
-    if [ -d "${candidate}" ]; then
-      ARCHIVE_DIR="${candidate}"
-      break
-    fi
-  done
-fi
-if [ -z "${ARCHIVE_DIR}" ] || [ ! -d "${ARCHIVE_DIR}" ]; then
-  echo "Error: expected iOS xcarchive under ${GEN_APPLE}/build" >&2
+archive_count=0
+ARCHIVE_DIR=""
+shopt -s nullglob
+for candidate in "${GEN_APPLE}"/build/*.xcarchive; do
+  if [ -d "${candidate}" ]; then
+    archive_count=$((archive_count + 1))
+    ARCHIVE_DIR="${candidate}"
+  fi
+done
+shopt -u nullglob
+if [ "${archive_count}" -ne 1 ]; then
+  echo "Error: expected exactly one *.xcarchive directory under ${GEN_APPLE}/build, found ${archive_count}" >&2
   exit 1
 fi
 

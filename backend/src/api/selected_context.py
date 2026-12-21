@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import contextlib
-import time
 from fastapi import APIRouter, Request, HTTPException
 from fastapi.routing import APIRoute
 from fastapi.responses import JSONResponse
@@ -12,6 +11,7 @@ from src.db.models import WorkflowRunState
 from src.extensions.state import load_extension_state_payload
 from src.extensions.node_adapters import list_node_adapter_inventory
 from src.api.nodes import _node_inventory_for_owner
+from src.utils.clock import get_clock
 from src.work_board.contracts import WorkBoardOwner
 from src.work_board.repository import WorkBoardRepository
 from src.workflows import selected_context_runtime as runtime
@@ -181,7 +181,8 @@ async def ingress(request: Request, action: str):
     async with runtime.stage_pair(locator, credential=credential) as (proof, secret):
         verify_signature(secret, action, value.model_dump(), signature)
         expiry = value.metadata.expires_at if action == "upload" else value.expires_at
-        if not int(time.time()) < expiry <= min(int(time.time()) + 120, proof.target.expires_at):
+        now_ts = int(get_clock().time())
+        if not now_ts < expiry <= min(now_ts + 120, proof.target.expires_at):
             deny("selected_context_ticket_expired", 410)
         if action == "target":
             async with runtime.writer() as db:

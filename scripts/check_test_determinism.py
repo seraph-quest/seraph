@@ -154,6 +154,7 @@ ISSUE_REFERENCE = re.compile(r"#?[1-9][0-9]*")
 CLOCK_SEAM_MODULES = (
     "api/auth.py",
     "api/extension_metadata.py",
+    "api/selected_context.py",
     "api/settings.py",
     "api/ws.py",
     "approval/repository.py",
@@ -211,6 +212,7 @@ CLOCK_SEAM_MODULES = (
     "work_board/pipelines.py",
     "workflows/repo_repair_source.py",
     "workflows/repo_restart_recovery.py",
+    "workflows/selected_context_contract.py",
     "workflows/selected_context_runtime.py",
 )
 CLOCK_SEAM_READS = frozenset(

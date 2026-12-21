@@ -347,7 +347,10 @@ def should_use_direct_local_chat(message: str, *, runtime_path: str, is_onboardi
     ``should_use_direct_local_chat`` is retained as a compatibility name for
     the existing REST/WebSocket callers.  Active direct turns are admitted only
     on an active governed text profile (NEAR TEE or the operator's own server);
-    local model profiles are never revived by this shortcut.
+    legacy ``"openrouter"``, ``"openrouter.text"``, and ``"default"`` profile
+    entries remain in the selector for compatibility and are gated downstream by
+    model-fabric route policy. Local model profiles are never revived by this
+    shortcut.
     """
     if not _uses_openrouter_profile(runtime_path):
         return False

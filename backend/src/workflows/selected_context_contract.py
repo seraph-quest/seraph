@@ -4,12 +4,13 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
-import time
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
 import uuid
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator
+
+from src.utils.clock import get_clock
 
 CAPABILITY_ID = "work.context.selected_text.v1"
 JOB_KIND = "selected_context_v1"
@@ -187,7 +188,7 @@ def verify_signature(credential: str, action: str, body: dict, supplied: str):
 
 
 def validate_metadata(metadata: Metadata):
-    current = int(time.time())
+    current = int(get_clock().time())
     if metadata.adapter_build_digest != ADAPTER_BUILD_DIGEST:
         deny("selected_context_adapter_build_unsupported", 422)
     if not metadata.privacy_reviewed or not metadata.source.reviewed_origin or not metadata.source.protected_surface_checked:

@@ -8,8 +8,9 @@ strictly when changed signals exist.
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from enum import Enum
 import errno
 import hashlib
@@ -38,8 +39,10 @@ from src.audit.formatting import sanitize_inline_secrets
 from src.extensions.capability_pack import InferencePriority
 from src.workflows.blueprint_engine import (
     BlueprintEngine,
+    BlueprintEngineError,
     BlueprintInputSlot,
     BlueprintInputType,
+    BlueprintInstance,
     BlueprintRunReceipt,
     BlueprintTemplate,
     ChangePredicateKind,
@@ -107,6 +110,25 @@ class ActionCardKind(str, Enum):
     LOCAL_UNSENT_DRAFT = "local_unsent_draft"
     BOUNDED_NOTE_APPEND = "bounded_note_append"
     EXTERNAL_WRITE_APPROVAL = "external_write_approval"
+
+
+def _validate_iso_date(value: str) -> str:
+    cleaned = value.strip()
+    if not _DATE_RE.match(cleaned):
+        raise ProactiveResearchError(
+            "invalid_dossier_date",
+            "dossier_date must use YYYY-MM-DD format.",
+            status_code=422,
+        )
+    try:
+        date.fromisoformat(cleaned)
+    except ValueError as exc:
+        raise ProactiveResearchError(
+            "invalid_dossier_date",
+            f"Invalid calendar date '{cleaned}'.",
+            status_code=422,
+        ) from exc
+    return cleaned
 
 
 def _utc_now() -> datetime:
@@ -855,13 +877,7 @@ def build_and_persist_daily_dossier(
 ) -> DailyResearchDossier:
     """Build deterministic Markdown + JSON daily Work + Research dossiers and register artifacts."""
     root = Path(workspace_dir or settings.workspace_dir)
-    effective_date = (dossier_date or _utc_now().strftime("%Y-%m-%d")).strip()
-    if not _DATE_RE.match(effective_date):
-        raise ProactiveResearchError(
-            "invalid_dossier_date",
-            "dossier_date must use YYYY-MM-DD format.",
-            status_code=422,
-        )
+    effective_date = _validate_iso_date(dossier_date or _utc_now().strftime("%Y-%m-%d"))
 
     sections: list[DossierSection] = []
     changed_receipt_items = 0
@@ -1023,13 +1039,7 @@ def list_persisted_dossiers(
         return []
 
     if dossier_date is not None:
-        cleaned_date = dossier_date.strip()
-        if not _DATE_RE.match(cleaned_date):
-            raise ProactiveResearchError(
-                "invalid_dossier_date",
-                "dossier_date must use YYYY-MM-DD format.",
-                status_code=422,
-            )
+        cleaned_date = _validate_iso_date(dossier_date)
         target_date_dir = _check_safe_existing_dir(base_dir / cleaned_date, label=cleaned_date)
         date_dirs = [target_date_dir] if target_date_dir is not None else []
     else:
@@ -1103,14 +1113,457 @@ def list_persisted_dossiers(
     return dossiers
 
 
+class TelegramDossierDeliveryStatus(str, Enum):
+    """Outcome state for idempotent daily dossier Telegram summary notifications."""
+
+    SENT = "sent"
+    SKIPPED_ALREADY_SENT = "skipped_already_sent"
+    SKIPPED_NOT_PAIRED = "skipped_not_paired"
+    SKIPPED_DISABLED = "skipped_disabled"
+    FAILED = "failed"
+
+
+class TelegramDossierNotificationReceipt(BaseModel):
+    """Typed receipt for an idempotent daily dossier Telegram summary attempt."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: TelegramDossierDeliveryStatus
+    dossier_date: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")
+    dossier_id: str = Field(min_length=1, max_length=128)
+    idempotency_key: str = Field(min_length=1, max_length=256)
+    reason: str | None = None
+    external_message_id: str | None = None
+
+
+class FailedBlueprintInstance(BaseModel):
+    """Structured failure record for a blueprint instance skipped during daily dossier evaluation."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    instance_id: str = Field(min_length=1, max_length=128)
+    error: str = Field(min_length=1, max_length=500)
+
+
+class DailyDossierRunResult(BaseModel):
+    """Structured result of evaluating enabled research blueprints and persisting a daily dossier."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    dossier: DailyResearchDossier
+    markdown: str
+    evaluated_instance_count: int = Field(ge=0)
+    skipped_instance_count: int = Field(ge=0)
+    failed_instances: list[FailedBlueprintInstance] = Field(default_factory=list)
+    blueprint_receipts: list[BlueprintRunReceipt] = Field(default_factory=list)
+
+
+_TELEGRAM_DELIVERY_STATE_FILENAME = "telegram_delivery_state.json"
+_TELEGRAM_DELIVERY_LOCK_FILENAME = ".telegram_delivery.lock"
+_MAX_TELEGRAM_DELIVERY_STATE_BYTES = 256 * 1024
+_MAX_TELEGRAM_DELIVERY_DATES = 365
+_TELEGRAM_DELIVERY_LOCKS: dict[str, asyncio.Lock] = {}
+_TELEGRAM_UNPAIRED_CODES = frozenset(
+    {
+        "telegram_pairing_not_active",
+        "telegram_pairing_expired",
+        "consent_missing",
+        "telegram_unconfigured",
+        "telegram_token_unavailable",
+        "telegram_transport_unavailable",
+    }
+)
+
+
+def build_research_blueprint_engine(workspace_dir: str | Path | None = None) -> BlueprintEngine:
+    """Return a BlueprintEngine with all proactive research templates registered."""
+    engine = BlueprintEngine(workspace_dir=workspace_dir)
+    existing_ids = {tpl.template_id for tpl in engine.list_templates()}
+    for template in proactive_research_blueprint_templates():
+        if template.template_id not in existing_ids:
+            engine.register_template(template)
+    return engine
+
+
+def _default_signal_payload_for_instance(
+    instance: BlueprintInstance,
+    template: BlueprintTemplate,
+    captures: Sequence[InboxCaptureItem],
+) -> Mapping[str, Any] | None:
+    """Build deterministic zero-network signal payloads for scheduled/API blueprint evaluation."""
+    if template.signal_adapter is SignalAdapterKind.WORKSPACE_TEXT:
+        return None
+    if template.signal_adapter is SignalAdapterKind.INBOX_CAPTURE:
+        raw_tags = instance.input_values.get("tags")
+        filter_tags = (
+            {str(tag).strip().lower() for tag in raw_tags if isinstance(tag, str) and tag.strip()}
+            if isinstance(raw_tags, list)
+            else set()
+        )
+        matched_items: list[dict[str, Any]] = []
+        for item in captures:
+            if filter_tags:
+                item_tags = {t.lower() for t in item.tags}
+                if not (item_tags & filter_tags):
+                    continue
+            matched_items.append(item.model_dump(mode="json"))
+        return {"items": matched_items}
+    return {"items": []}
+
+
+def run_enabled_research_blueprints_and_build_dossier(
+    *,
+    workspace_dir: str | Path | None = None,
+    dossier_date: str | None = None,
+    title: str | None = None,
+    include_inbox_captures: bool = True,
+    max_captures: int = 50,
+    signal_payloads: Mapping[str, Any] | None = None,
+    dry_run: bool = False,
+) -> DailyDossierRunResult:
+    """Evaluate all enabled research blueprints deterministically (zero LLM) and persist the daily dossier."""
+    root = Path(workspace_dir or settings.workspace_dir)
+    engine = build_research_blueprint_engine(workspace_dir=root)
+    captures: list[InboxCaptureItem] = []
+    if include_inbox_captures:
+        captures, _ = InboxCaptureStore(workspace_dir=root).list_captures(limit=max_captures)
+
+    templates_by_id = {tpl.template_id: tpl for tpl in engine.list_templates()}
+    instances = engine.list_instances()
+
+    receipts: list[BlueprintRunReceipt] = []
+    failed_instances: list[FailedBlueprintInstance] = []
+    evaluated_count = 0
+    skipped_count = 0
+
+    for instance in instances:
+        if not instance.enabled:
+            skipped_count += 1
+            continue
+        template = templates_by_id.get(instance.template_id)
+        if template is None:
+            failed_instances.append(
+                FailedBlueprintInstance(
+                    instance_id=instance.instance_id,
+                    error=f"blueprint_template_not_found: Blueprint template '{instance.template_id}' not found.",
+                )
+            )
+            continue
+
+        if signal_payloads is not None and instance.instance_id in signal_payloads:
+            payload = signal_payloads[instance.instance_id]
+        else:
+            payload = _default_signal_payload_for_instance(instance, template, captures)
+
+        try:
+            receipt = engine.run_blueprint(
+                instance.instance_id,
+                signal_payload=payload,
+                synthesizer=None,
+                dry_run=dry_run,
+            )
+            receipts.append(receipt)
+            evaluated_count += 1
+        except BlueprintEngineError as exc:
+            failed_instances.append(
+                FailedBlueprintInstance(
+                    instance_id=instance.instance_id,
+                    error=f"{exc.code}: {exc}"[:500],
+                )
+            )
+
+    dossier = build_and_persist_daily_dossier(
+        workspace_dir=root,
+        dossier_date=dossier_date,
+        blueprint_receipts=receipts,
+        inbox_captures=captures,
+        title=title,
+        synthesizer=None,
+    )
+    markdown = _render_dossier_markdown(dossier)
+    return DailyDossierRunResult(
+        dossier=dossier,
+        markdown=markdown,
+        evaluated_instance_count=evaluated_count,
+        skipped_instance_count=skipped_count,
+        failed_instances=failed_instances,
+        blueprint_receipts=receipts,
+    )
+
+
+def read_dossier_markdown(
+    *,
+    dossier_id: str,
+    workspace_dir: str | Path | None = None,
+) -> str:
+    """Safely read a persisted dossier's Markdown file without following symlinks."""
+    cleaned_id = dossier_id.strip()
+    if not _DOSSIER_ID_RE.match(cleaned_id):
+        raise ProactiveResearchError(
+            "invalid_dossier_id",
+            "Invalid dossier identifier.",
+            status_code=422,
+        )
+    root = Path(workspace_dir or settings.workspace_dir)
+    if _check_safe_existing_dir(root, label="workspace_root") is None:
+        raise ProactiveResearchError("dossier_not_found", f"Dossier '{cleaned_id}' not found.", status_code=404)
+    artifacts_dir = _check_safe_existing_dir(root / "artifacts", label="artifacts")
+    if artifacts_dir is None:
+        raise ProactiveResearchError("dossier_not_found", f"Dossier '{cleaned_id}' not found.", status_code=404)
+    base_dir = _check_safe_existing_dir(artifacts_dir / "research-dossiers", label="research-dossiers")
+    if base_dir is None:
+        raise ProactiveResearchError("dossier_not_found", f"Dossier '{cleaned_id}' not found.", status_code=404)
+
+    for entry in sorted(base_dir.iterdir(), key=lambda p: p.name, reverse=True):
+        if not _DATE_RE.match(entry.name):
+            continue
+        date_dir = _check_safe_existing_dir(entry, label=entry.name)
+        if date_dir is None:
+            continue
+        md_file = date_dir / f"{cleaned_id}.md"
+        try:
+            raw = _read_bounded_regular_file(md_file, max_bytes=_MAX_DOSSIER_BYTES)
+        except FileNotFoundError:
+            continue
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ProactiveResearchError(
+                "dossier_markdown_corrupt",
+                f"Dossier markdown '{cleaned_id}' is not valid UTF-8.",
+                status_code=500,
+            ) from exc
+
+    raise ProactiveResearchError("dossier_not_found", f"Dossier '{cleaned_id}' not found.", status_code=404)
+
+
+def _get_telegram_delivery_lock(root: Path) -> asyncio.Lock:
+    key = str(root.resolve())
+    lock = _TELEGRAM_DELIVERY_LOCKS.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _TELEGRAM_DELIVERY_LOCKS[key] = lock
+    return lock
+
+
+@contextmanager
+def _telegram_delivery_file_lock(root: Path) -> Iterator[None]:
+    target_dir = _ensure_safe_dir(root, ("artifacts", "research-dossiers"))
+    lock_file = target_dir / _TELEGRAM_DELIVERY_LOCK_FILENAME
+    try:
+        fd = os.open(lock_file, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ProactiveResearchError(
+                "workspace_symlink_forbidden",
+                "Telegram delivery lock file cannot be a symlink.",
+                status_code=403,
+            ) from exc
+        raise ProactiveResearchError(
+            "telegram_delivery_lock_failed",
+            f"Failed to open Telegram delivery lock file: {exc}",
+            status_code=500,
+        ) from exc
+    try:
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def _load_telegram_delivery_state_unlocked(root: Path) -> dict[str, dict[str, str]]:
+    artifacts_dir = _check_safe_existing_dir(root / "artifacts", label="artifacts")
+    if artifacts_dir is None:
+        return {}
+    base_dir = _check_safe_existing_dir(artifacts_dir / "research-dossiers", label="research-dossiers")
+    if base_dir is None:
+        return {}
+    state_file = base_dir / _TELEGRAM_DELIVERY_STATE_FILENAME
+    try:
+        raw_bytes = _read_bounded_regular_file(state_file, max_bytes=_MAX_TELEGRAM_DELIVERY_STATE_BYTES)
+    except FileNotFoundError:
+        return {}
+    try:
+        parsed = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ProactiveResearchError(
+            "telegram_delivery_state_corrupt",
+            f"Telegram delivery state file is corrupt: {exc}",
+            status_code=500,
+        ) from exc
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("sent_by_date"), dict):
+        raise ProactiveResearchError(
+            "telegram_delivery_state_corrupt",
+            "Telegram delivery state payload is malformed.",
+            status_code=500,
+        )
+    result: dict[str, dict[str, str]] = {}
+    for date_key, entry in parsed["sent_by_date"].items():
+        if not isinstance(date_key, str) or not _DATE_RE.match(date_key) or not isinstance(entry, dict):
+            raise ProactiveResearchError(
+                "telegram_delivery_state_corrupt",
+                "Telegram delivery state contains invalid entry.",
+                status_code=500,
+            )
+        result[date_key] = {str(k): str(v) for k, v in entry.items() if isinstance(k, str) and v is not None}
+    return result
+
+
+def _save_telegram_delivery_state_unlocked(root: Path, sent_by_date: dict[str, dict[str, str]]) -> None:
+    target_dir = _ensure_safe_dir(root, ("artifacts", "research-dossiers"))
+    trimmed_keys = sorted(sent_by_date.keys())[-_MAX_TELEGRAM_DELIVERY_DATES:]
+    trimmed = {key: sent_by_date[key] for key in trimmed_keys}
+    payload = json.dumps({"schema_version": 1, "sent_by_date": trimmed}, indent=2, sort_keys=True) + "\n"
+    _atomic_write_text_0600(
+        target_dir / _TELEGRAM_DELIVERY_STATE_FILENAME,
+        payload,
+        prefix=".dossier-tg-state-",
+    )
+
+
+def format_dossier_telegram_summary(dossier: DailyResearchDossier) -> str:
+    """Format a concise operator-facing Telegram notification for a daily dossier."""
+    lines = [
+        f"Daily Research Dossier ({dossier.dossier_date})",
+        dossier.push_summary,
+    ]
+    if dossier.action_cards:
+        lines.append(f"Action cards: {len(dossier.action_cards)}")
+    return "\n".join(lines)[:4096]
+
+
+async def send_dossier_telegram_summary(
+    dossier: DailyResearchDossier,
+    *,
+    workspace_dir: str | Path | None = None,
+    telegram_adapter: Any | None = None,
+    expected_owner_principal_id: str | None = None,
+) -> TelegramDossierNotificationReceipt:
+    """Send an idempotent Telegram summary keyed by `dossier_date`; fail-safe if unpaired.
+
+    Uses a per-workspace asyncio lock plus an exclusive file lock around
+    check -> claim (`in_flight`) -> reload-merge -> record (`sent`) so
+    concurrent invocations for the same date never double-send and concurrent
+    dates never clobber each other. Corrupt state files fail closed.
+    """
+    root = Path(workspace_dir or settings.workspace_dir)
+    dossier_date = _validate_iso_date(dossier.dossier_date)
+    idempotency_key = f"research-dossier-daily:{dossier_date}"
+
+    async with _get_telegram_delivery_lock(root):
+        with _telegram_delivery_file_lock(root):
+            sent_by_date = _load_telegram_delivery_state_unlocked(root)
+            existing = sent_by_date.get(dossier_date)
+            if existing is not None:
+                existing_status = existing.get("status", "sent")
+                reason = "in_flight_for_date" if existing_status == "in_flight" else "already_sent_for_date"
+                return TelegramDossierNotificationReceipt(
+                    status=TelegramDossierDeliveryStatus.SKIPPED_ALREADY_SENT,
+                    dossier_date=dossier_date,
+                    dossier_id=dossier.dossier_id,
+                    idempotency_key=idempotency_key,
+                    reason=reason,
+                    external_message_id=existing.get("external_message_id"),
+                )
+            sent_by_date[dossier_date] = {
+                "status": "in_flight",
+                "dossier_id": dossier.dossier_id,
+                "idempotency_key": idempotency_key,
+                "claimed_at": _utc_now_iso(),
+            }
+            _save_telegram_delivery_state_unlocked(root, sent_by_date)
+
+        from src.extensions.telegram_transport import TelegramTransportError, default_telegram_transport
+
+        adapter = telegram_adapter if telegram_adapter is not None else default_telegram_transport
+        content = format_dossier_telegram_summary(dossier)
+
+        delivery: Any = None
+        failure_status: TelegramDossierDeliveryStatus | None = None
+        failure_reason: str | None = None
+        try:
+            delivery = await adapter.send_proactive_message(
+                content=content,
+                idempotency_key=idempotency_key,
+                expected_owner_principal_id=expected_owner_principal_id,
+            )
+        except TelegramTransportError as exc:
+            if exc.code in _TELEGRAM_UNPAIRED_CODES:
+                failure_status = TelegramDossierDeliveryStatus.SKIPPED_NOT_PAIRED
+            else:
+                failure_status = TelegramDossierDeliveryStatus.FAILED
+            failure_reason = exc.code
+        except Exception as exc:
+            failure_status = TelegramDossierDeliveryStatus.FAILED
+            failure_reason = type(exc).__name__
+
+        if failure_status is None and isinstance(delivery, dict) and delivery.get("status") == "delivered":
+            ext_id = delivery.get("external_message_id")
+            ext_id_str = str(ext_id) if ext_id is not None else None
+            with _telegram_delivery_file_lock(root):
+                merged = _load_telegram_delivery_state_unlocked(root)
+                merged[dossier_date] = {
+                    "status": "sent",
+                    "dossier_id": dossier.dossier_id,
+                    "idempotency_key": idempotency_key,
+                    "sent_at": _utc_now_iso(),
+                    **({"external_message_id": ext_id_str} if ext_id_str is not None else {}),
+                }
+                _save_telegram_delivery_state_unlocked(root, merged)
+            return TelegramDossierNotificationReceipt(
+                status=TelegramDossierDeliveryStatus.SENT,
+                dossier_date=dossier_date,
+                dossier_id=dossier.dossier_id,
+                idempotency_key=idempotency_key,
+                external_message_id=ext_id_str,
+            )
+
+        # Release the in_flight claim on non-delivered outcome so a later retry can succeed.
+        with _telegram_delivery_file_lock(root):
+            merged = _load_telegram_delivery_state_unlocked(root)
+            current_entry = merged.get(dossier_date)
+            if current_entry is not None and current_entry.get("status") == "in_flight":
+                merged.pop(dossier_date, None)
+                _save_telegram_delivery_state_unlocked(root, merged)
+
+        if failure_status is not None:
+            return TelegramDossierNotificationReceipt(
+                status=failure_status,
+                dossier_date=dossier_date,
+                dossier_id=dossier.dossier_id,
+                idempotency_key=idempotency_key,
+                reason=failure_reason,
+            )
+
+        reason = (
+            str(delivery.get("last_error") or delivery.get("status") or "delivery_failed")
+            if isinstance(delivery, dict)
+            else "delivery_failed"
+        )
+        return TelegramDossierNotificationReceipt(
+            status=TelegramDossierDeliveryStatus.FAILED,
+            dossier_date=dossier_date,
+            dossier_id=dossier.dossier_id,
+            idempotency_key=idempotency_key,
+            reason=reason,
+        )
+
+
 __all__ = [
     "ActionCardKind",
     "ActionCardRiskTier",
+    "DailyDossierRunResult",
     "DailyResearchDossier",
     "DossierActionCard",
     "DossierArtifactBundle",
     "DossierSection",
     "DossierSynthesizer",
+    "FailedBlueprintInstance",
     "INBOX_CAPTURE_DIGEST_TEMPLATE_ID",
     "InboxCaptureItem",
     "InboxCaptureRequest",
@@ -1118,10 +1571,17 @@ __all__ = [
     "InboxCaptureStore",
     "MCP_KNOWLEDGE_DIGEST_TEMPLATE_ID",
     "ProactiveResearchError",
+    "TelegramDossierDeliveryStatus",
+    "TelegramDossierNotificationReceipt",
     "WORK_AND_PAPER_RADAR_TEMPLATE_ID",
     "build_and_persist_daily_dossier",
+    "build_research_blueprint_engine",
+    "format_dossier_telegram_summary",
     "list_persisted_dossiers",
     "proactive_research_blueprint_templates",
+    "read_dossier_markdown",
     "redact_capture_text",
     "register_proactive_research_blueprints",
+    "run_enabled_research_blueprints_and_build_dossier",
+    "send_dossier_telegram_summary",
 ]

@@ -146,5 +146,17 @@ export {
   ExtensionsTab,
   type ExtensionsTabProps,
 } from "./components/ExtensionsTab";
+export {
+  ResearchRoutinesPanel,
+  DossierActionCardKind,
+  DossierActionCardRiskTier,
+  MarkdownBlockKind,
+  parseSafeMarkdownBlocks,
+  type ResearchRoutinesPanelProps,
+  type SignalBlueprintTemplate,
+  type SignalBlueprintInstance,
+  type DailyResearchDossierItem,
+  type DossierActionCardItem,
+} from "./components/ResearchRoutinesPanel";
 export * from "./lib/voiceCatalog";
 export * from "./lib/humanErrors";

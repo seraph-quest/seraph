@@ -200,6 +200,7 @@ def init_scheduler(*, retention_only: bool = False) -> AsyncIOScheduler | None:
         STANDING_GOAL_DRIVER_INTERVAL_MINUTES,
         run_standing_goal_driver,
     )
+    from src.scheduler.jobs.research_dossier_daily import run_research_dossier_daily
 
     jobs = [
         {
@@ -397,6 +398,23 @@ def init_scheduler(*, retention_only: bool = False) -> AsyncIOScheduler | None:
             "id": "standing_goal_driver",
             "name": "Standing goal contract driver",
             "misfire_grace_time": 120,
+        },
+        {
+            # #1752: deterministic daily proactive research dossier build (zero inference).
+            "func": _async_job_wrapper(
+                run_research_dossier_daily,
+                loop,
+                job_id="research_dossier_daily",
+                allow_model_inference=False,
+            ),
+            "trigger": CronTrigger(
+                hour=_settings_int("research_dossier_daily_hour", 8, minimum=0, maximum=23),
+                minute=15,
+                timezone=validated_tz,
+            ),
+            "id": "research_dossier_daily",
+            "name": "Daily proactive research dossier",
+            "misfire_grace_time": 300,
         },
     ]
 

@@ -21,6 +21,7 @@ import math
 import threading
 from contextlib import contextmanager
 from contextvars import ContextVar
+from datetime import datetime, timezone
 from enum import StrEnum
 from types import MethodType
 from pathlib import Path
@@ -35,6 +36,14 @@ if TYPE_CHECKING:
 
 from src.audit.formatting import redact_for_audit
 from src.audit.runtime import log_integration_event_sync
+from src.connectors.mcp_classification import (
+    McpStoreSource,
+    McpToolKind,
+    classify_mcp_tool,
+    compute_mcp_server_url_digest,
+    is_tool_name_showable,
+    resolve_mcp_store_source,
+)
 from src.connectors.sender import _look_alike
 from src.security.site_policy import evaluate_site_access
 from src.utils.background import track_task
@@ -674,7 +683,7 @@ class MCPManager:
     # --- Connection management ---
 
     @staticmethod
-    def endpoint_policy_issues(url: str) -> list[str]:
+    def endpoint_policy_issues(url: str, *, resolve_dns: bool = True) -> list[str]:
         """Validate MCP endpoints against the shared site/network guard."""
         normalized = (url or "").strip()
         if not normalized:
@@ -682,7 +691,7 @@ class MCPManager:
         parsed = urlparse(normalized)
         if parsed.scheme not in {"http", "https"} or not parsed.netloc:
             return []
-        decision = evaluate_site_access(normalized, resolve_dns=True)
+        decision = evaluate_site_access(normalized, resolve_dns=resolve_dns)
         if decision.allowed:
             return []
         reason = decision.reason or "blocked"
@@ -1663,6 +1672,8 @@ class MCPManager:
         listed = sum(1 for tool in self._tools.get(name, []) if str(getattr(tool, "name", "")) == tool_name)
         if listed > 1:
             return "mcp_tool_name_collides"
+        if not is_tool_name_showable(tool_name):
+            return "mcp_tool_name_unshowable"
         if _look_alike(tool_name):
             return "mcp_tool_name_look_alike"
         drift = self._tool_schema_drift_for(name, tool_name)
@@ -1691,11 +1702,174 @@ class MCPManager:
             raise MCPToolNotAllowed(MCP_TOOL_SCHEMA_DRIFTED_CODE, name, tool_name)
 
     def tool_always_asks(self, name: str, tool_name: str) -> bool:
-        """Every tool of a card-managed server asks every time, whatever the approval mode (#1309 S6).
+        """Return ``True`` for every managed MCP tool except verified, non-drifted classified ``read`` tools (#1740).
 
-        Nothing says what an MCP tool does, so each is treated as a send (design question 13).
+        Fails closed to ``True`` on any unclassified, drifted, renamed, duplicate, unshowable,
+        or confusable tool.
         """
-        return self.allowed_tool_names(name) is not None
+        if self.allowed_tool_names(name) is None:
+            return False
+        if self.card_tool_refusal(name, tool_name, audit_on_drift=False) is not None:
+            return True
+        listed = sum(1 for tool in self._tools.get(name, []) if str(getattr(tool, "name", "")) == tool_name)
+        current_digest = self.tool_current_digest(name, tool_name)
+        classification = classify_mcp_tool(
+            server_id=name,
+            tool_name=tool_name,
+            schema_digest=current_digest,
+            server_config=self._config.get(name),
+            schema_drifted=False,
+            duplicate=(listed != 1),
+        )
+        return classification.kind is not McpToolKind.READ
+
+    def operator_read_pins(self, name: str) -> dict[str, dict[str, str]]:
+        """Return valid operator-pinned read-only overrides stored for ``name``."""
+        config = self._config.get(name)
+        raw = config.get("operator_read_pins") if isinstance(config, dict) else None
+        if not isinstance(raw, dict):
+            return {}
+        pins: dict[str, dict[str, str]] = {}
+        for tool_name, entry in raw.items():
+            if not isinstance(tool_name, str) or not isinstance(entry, dict):
+                continue
+            digest = entry.get("schema_digest")
+            url_digest = entry.get("server_url_digest")
+            if (
+                isinstance(digest, str)
+                and _SHA256_HEX_RE.fullmatch(digest)
+                and isinstance(url_digest, str)
+                and _SHA256_HEX_RE.fullmatch(url_digest)
+            ):
+                pins[tool_name] = {
+                    "schema_digest": digest,
+                    "server_url_digest": url_digest,
+                    "server_url": str(entry.get("server_url") or ""),
+                    "pinned_at": str(entry.get("pinned_at") or ""),
+                }
+        return pins
+
+    def pin_tool_read_only(
+        self,
+        name: str,
+        tool_name: str,
+        *,
+        expected_schema_digest: str,
+    ) -> dict[str, Any]:
+        """Explicitly pin a discovered tool on an operator-owned server as read-only by exact schema + URL digest."""
+        if name not in self._config:
+            raise MCPToolReallowConflict("mcp_server_not_found", name, tool_name)
+        server = self._config[name]
+        if resolve_mcp_store_source(server) is not McpStoreSource.OPERATOR_JSON:
+            raise MCPToolReallowConflict(
+                "mcp_server_not_operator_owned",
+                name,
+                tool_name,
+                message=f"Operator read pins are only permitted on operator-owned MCP servers ('{name}').",
+            )
+        if not is_tool_name_showable(tool_name):
+            raise MCPToolReallowConflict("mcp_tool_name_unshowable", name, tool_name)
+        if _look_alike(tool_name):
+            raise MCPToolReallowConflict("mcp_tool_name_look_alike", name, tool_name)
+        listed = sum(1 for tool in self._tools.get(name, []) if str(getattr(tool, "name", "")) == tool_name)
+        if listed > 1:
+            raise MCPToolReallowConflict("mcp_tool_name_collides", name, tool_name)
+        live_tool = self._live_tool_for(name, tool_name)
+        if live_tool is None:
+            raise MCPToolReallowConflict("mcp_tool_not_listed", name, tool_name)
+        try:
+            current_digest, _meta = self._pin_entry_for_tool(live_tool)
+        except (ValueError, TypeError) as exc:
+            raise MCPToolReallowConflict(
+                "mcp_tool_definition_invalid",
+                name,
+                tool_name,
+                message=f"Tool '{tool_name}' on server '{name}' has an invalid non-JSON definition and cannot be pinned.",
+            ) from exc
+        if (
+            not isinstance(expected_schema_digest, str)
+            or not _SHA256_HEX_RE.fullmatch(expected_schema_digest)
+            or not hmac.compare_digest(expected_schema_digest, current_digest)
+        ):
+            raise MCPToolReallowConflict(
+                "mcp_tool_digest_mismatch",
+                name,
+                tool_name,
+                current_digest=current_digest,
+                expected_digest=expected_schema_digest if isinstance(expected_schema_digest, str) else None,
+                message=(
+                    f"Tool '{tool_name}' on server '{name}' schema digest did not match expected_schema_digest."
+                ),
+            )
+        server_url = str(server.get("url") or "").strip()
+        if not server_url:
+            raise MCPToolReallowConflict("mcp_server_url_missing", name, tool_name)
+        server_url_digest = compute_mcp_server_url_digest(server_url)
+        pinned_at = datetime.fromtimestamp(get_clock().time(), tz=timezone.utc).isoformat()
+        had_pins = "operator_read_pins" in server
+        raw_pins = server.get("operator_read_pins")
+        prev_pins = json.loads(json.dumps(raw_pins)) if had_pins else None
+        pins: dict[str, dict[str, str]] = (
+            json.loads(json.dumps(raw_pins)) if isinstance(raw_pins, dict) else {}
+        )
+        pins[tool_name] = {
+            "schema_digest": current_digest,
+            "server_url": server_url,
+            "server_url_digest": server_url_digest,
+            "pinned_at": pinned_at,
+        }
+        server["operator_read_pins"] = pins
+        try:
+            self._save_config()
+        except BaseException:
+            if had_pins:
+                server["operator_read_pins"] = prev_pins
+            else:
+                server.pop("operator_read_pins", None)
+            raise
+        return {
+            "server": name,
+            "tool_name": tool_name,
+            "schema_digest": current_digest,
+            "server_url_digest": server_url_digest,
+            "pinned_at": pinned_at,
+        }
+
+    def unpin_tool_read_only(self, name: str, tool_name: str) -> dict[str, Any]:
+        """Remove an operator read-only pin for ``tool_name`` on ``name``."""
+        if name not in self._config:
+            raise MCPToolReallowConflict("mcp_server_not_found", name, tool_name)
+        server = self._config[name]
+        had_pins = "operator_read_pins" in server
+        raw_pins = server.get("operator_read_pins")
+        if not isinstance(raw_pins, dict) or tool_name not in raw_pins:
+            return {"server": name, "tool_name": tool_name, "removed": False, "previous_digest": None}
+        prev_pins = json.loads(json.dumps(raw_pins))
+        updated_pins = json.loads(json.dumps(raw_pins))
+        removed_entry = updated_pins.pop(tool_name, None)
+        if updated_pins:
+            server["operator_read_pins"] = updated_pins
+        else:
+            server.pop("operator_read_pins", None)
+        try:
+            self._save_config()
+        except BaseException:
+            if had_pins:
+                server["operator_read_pins"] = prev_pins
+            else:
+                server.pop("operator_read_pins", None)
+            raise
+        prev_digest = (
+            removed_entry.get("schema_digest")
+            if isinstance(removed_entry, dict) and isinstance(removed_entry.get("schema_digest"), str)
+            else None
+        )
+        return {
+            "server": name,
+            "tool_name": tool_name,
+            "removed": True,
+            "previous_digest": prev_digest,
+        }
 
     def _pin_discovered_allowed_tools(self, name: str, server: dict, allowed: list[str]) -> tuple[dict[str, str], dict[str, dict[str, str]]]:
         existing_digests = server.get("allowed_tool_digests")
@@ -2011,6 +2185,8 @@ class MCPManager:
 
         if "url" in kwargs:
             server["url"] = kwargs["url"]
+            if kwargs["url"] != previous_url:
+                server.pop("operator_read_pins", None)
             if kwargs["url"] != previous_url and isinstance(server.get("allowed_tools"), list):
                 # #1309 S6: another URL is another server; tools allowed on the old one are not allowed on it.
                 # #1553: the reset clears pinned digests and bumps the persisted revision.
@@ -2057,6 +2233,8 @@ class MCPManager:
                 server.pop("source", None)
 
         current_headers = dict(server.get("headers", {})) if isinstance(server.get("headers"), dict) else None
+        if "headers" in kwargs and current_headers != previous_headers:
+            server.pop("operator_read_pins", None)
         reconnect_required = (
             bool(server.get("enabled", True))
             and not reconnected_from_toggle

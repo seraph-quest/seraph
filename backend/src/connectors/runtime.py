@@ -4,11 +4,11 @@
 reviewed and where their manifests live. The routes also need, per
 connector, the provider object (``read``, ``draft``, ``send``), its OAuth
 endpoints for the cockpit's callback and the one transport every contact
-crosses. ``CONNECTOR_RUNTIMES`` is that closed, reviewed table: an immutable
-mapping, still empty — no native SDK provider is reviewed yet (Slack is #1310) —
-so the SDK's generic connect/read/draft/send route path serves no connector. A
-connector with a manifest but no runtime entry shows on the Accounts card and
-can be disconnected, but cannot connect, read or send (``connector_runtime_missing``).
+crosses. ``CONNECTOR_RUNTIMES`` is that closed, reviewed table: an immutable mapping
+registering the reviewed Python-native SDK providers (``slack`` and ``m365``,
+#1675/#1683). A connector with a manifest but no runtime entry shows on the
+Accounts card and can be disconnected, but cannot connect, read or send
+(``connector_runtime_missing``).
 The four reviewed manifest providers (#1553 M1) are wired through three
 coexisting mechanisms instead of this table: Gmail and Calendar through the
 Cordis bound adapter (``runtime_plugins.bound_adapters``, whose operations

@@ -13,6 +13,7 @@ import {
   TalkKeyPreset,
   ThemeMode,
   type AttentionProjection,
+  type CatalogSearchEntry,
   type EdgeRuntimeStatus,
   type MobilePairingSummary,
 } from "../types";
@@ -28,6 +29,7 @@ import {
   VpnConnectivityBanner,
   type PixelTabItem,
 } from "../components/primitives";
+import { CommandSearchModal } from "../components/CommandSearchModal";
 import { SystemMapCanvas, SystemMapVariant } from "../components/SystemMapCanvas";
 import { SetupWizardModal } from "../components/SetupWizardModal";
 import { humanizeToolName } from "../lib/humanErrors";
@@ -149,6 +151,7 @@ export function SeraphPixelApp({
   const [edgeStatus, setEdgeStatus] = useState<EdgeRuntimeStatus | null>(null);
   const [wizardOpen, setWizardOpen] = useState(false);
   const [wizardDismissed, setWizardDismissed] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
   const [hotkeyBannerDismissed, setHotkeyBannerDismissed] = useState(false);
   const [pendingPairingLink, setPendingPairingLink] = useState<{
     raw: string;
@@ -190,11 +193,54 @@ export function SeraphPixelApp({
     setActiveView(view);
   }, []);
 
+  const handleSelectSearchEntry = useCallback(
+    (entry: CatalogSearchEntry) => {
+      if (entry.target_section && bridge.openSettings) {
+        bridge.openSettings(entry.target_section as SettingsSection, entry.focus_target ?? undefined);
+        return;
+      }
+      if (entry.target_view === RpgView.QuestLog) {
+        navigateToView(RpgView.QuestLog);
+      } else if (entry.target_view === RpgView.Codex) {
+        navigateToView(RpgView.Codex);
+      } else if (entry.target_view === RpgView.Armory) {
+        navigateToView(RpgView.Armory);
+      } else if (entry.target_view === RpgView.Sanctum) {
+        navigateToView(RpgView.Sanctum);
+      } else if (bridge.openSettings) {
+        bridge.openSettings(SettingsSection.General, entry.focus_target ?? undefined);
+      }
+    },
+    [bridge, navigateToView],
+  );
+
   useEffect(() => {
     if (typeof window === "undefined") return;
     const handleKeyDown = (event: KeyboardEvent) => {
       if (mode === "hud" && event.key === "Escape") {
         void bridge.hideHud?.();
+        return;
+      }
+      if (
+        mode === "console"
+        && (event.metaKey || event.ctrlKey)
+        && !event.altKey
+        && !event.shiftKey
+        && (event.code === "KeyK" || event.key === "k" || event.key === "K")
+      ) {
+        const target = event.target as HTMLElement | null;
+        const tag = target?.tagName?.toLowerCase();
+        if (
+          tag === "input"
+          || tag === "textarea"
+          || tag === "select"
+          || target?.isContentEditable
+          || (typeof document !== "undefined" && Boolean(document.querySelector('[data-recording-hotkey="true"]')))
+        ) {
+          return;
+        }
+        event.preventDefault();
+        setSearchOpen((prev) => !prev);
         return;
       }
       if (
@@ -511,6 +557,15 @@ export function SeraphPixelApp({
           >
             <span>{snapshot.theme === ThemeMode.Night ? "Marble" : "Obsidian"}</span>
           </PixelButton>
+          <PixelButton
+            variant={ButtonVariant.Ghost}
+            data-testid="topbar-search-button"
+            aria-label="Search Seraph"
+            title="Universal search (Cmd+K / Ctrl+K)"
+            onClick={() => setSearchOpen(true)}
+          >
+            <span>Search</span>
+          </PixelButton>
           {bridge.openSettings ? (
             <PixelButton
               variant={ButtonVariant.Secondary}
@@ -687,6 +742,13 @@ export function SeraphPixelApp({
           ) : null}
         </div>
       </main>
+
+      <CommandSearchModal
+        bridge={bridge}
+        open={searchOpen}
+        onClose={() => setSearchOpen(false)}
+        onSelectEntry={handleSelectSearchEntry}
+      />
 
       <SetupWizardModal
         bridge={bridge}

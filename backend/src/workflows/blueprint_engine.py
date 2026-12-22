@@ -249,7 +249,9 @@ def _validate_workspace_relative_path(relative_path: str) -> list[str]:
             "workspace_path_escape",
             "Workspace path contains empty or traversal segments.",
         )
-    if parts[0].lower() == "blueprints":
+    if parts[0].lower() == "blueprints" or (
+        len(parts) >= 2 and parts[0].lower() == "workflows" and parts[1].lower() == "blueprints"
+    ):
         raise BlueprintEngineError(
             "workspace_path_forbidden",
             "Reading internal blueprints/ state directory is forbidden.",
@@ -622,8 +624,8 @@ class BlueprintEngine:
 
     def __init__(self, workspace_dir: str | Path | None = None) -> None:
         self._workspace_dir = Path(workspace_dir or settings.workspace_dir)
-        self._state_file = self._workspace_dir / "blueprints" / "state.json"
-        self._lock_file = self._workspace_dir / "blueprints" / ".state.lock"
+        self._state_file = self._workspace_dir / "workflows" / "blueprints" / "state.json"
+        self._lock_file = self._workspace_dir / "workflows" / "blueprints" / ".state.lock"
         self._thread_lock = threading.RLock()
 
     @property

@@ -1,0 +1,67 @@
+name: gleanly-mcp-research
+provider: gleanly
+description: Operator-pinned read-only Gleanly MCP research connector for literature, notes, and knowledge-graph lookup.
+auth_kind: api_key
+enabled: false
+classification:
+  access_mode: read_only
+  operator_pinned: true
+  ambient_credentials: false
+capabilities:
+  - literature.read
+  - notes.search
+  - highlights.read
+setup_steps:
+  - Provide your Gleanly MCP HTTPS endpoint URL.
+  - Bind an operator-approved read-only API credential in Seraph settings before enabling.
+  - Select the Gleanly workspace and read tool used by your daily digest blueprint.
+config_fields:
+  - key: endpoint_url
+    label: Gleanly MCP HTTPS Endpoint
+    secret: false
+    required: true
+    input: url
+  - key: library_id
+    label: Gleanly Library ID
+    secret: false
+    required: true
+    input: text
+  - key: tag_filter
+    label: Optional Tag Filter
+    secret: false
+    required: false
+    input: text
+  - key: access_profile
+    label: Access Profile
+    secret: false
+    required: true
+    input: select
+data:
+  default_server_name: gleanly-research
+  pinned_read_tools:
+    - search_library
+    - list_recent_highlights
+  max_items_per_snapshot: 25
+options:
+  access_profile:
+    - read_only_pinned
+  cadence:
+    - daily
+    - weekly
+help_md: |
+  # Gleanly MCP (Read-Only Research Template)
+
+  Connects Seraph to Gleanly in operator-pinned read-only mode for daily research digests.
+  Credentials are never read from ambient environment variables and the connector ships disabled by default.
+runtime_adapter:
+  kind: mcp_server
+  server_names:
+    - gleanly-research
+  routes:
+    literature.read:
+      tool_names:
+        - search_library
+        - list_recent_highlights
+      result_kind: literature_record
+      query_param: query
+      per_page_param: limit

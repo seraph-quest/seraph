@@ -39,6 +39,7 @@ from src.api.sessions import router as sessions_router
 from src.api.selected_context import router as selected_context_router
 from src.api.observer import router as observer_router
 from src.api.settings import router as settings_router
+from src.api.signals import router as signals_router
 from src.api.skills import router as skills_router
 from src.api.teams import router as teams_router
 from src.api.tools import router as tools_router
@@ -98,6 +99,7 @@ api_router.include_router(teams_router, prefix="/api", tags=["teams"])
 api_router.include_router(workflows_router, prefix="/api", tags=["workflows"])
 api_router.include_router(observer_router, prefix="/api", tags=["observer"])
 api_router.include_router(settings_router, prefix="/api", tags=["settings"])
+api_router.include_router(signals_router, prefix="/api", tags=["signals"])
 api_router.include_router(vault_router, prefix="/api", tags=["vault"])
 api_router.include_router(work_board_router, prefix="/api", tags=["work-board"])
 api_router.include_router(ws_router, prefix="/ws", tags=["websocket"])

@@ -1,0 +1,68 @@
+name: leitro-mcp-research
+provider: leitro
+description: Operator-pinned read-only Leitro MCP research connector for structured project and knowledge retrieval.
+auth_kind: api_key
+enabled: false
+classification:
+  access_mode: read_only
+  operator_pinned: true
+  ambient_credentials: false
+capabilities:
+  - knowledge.read
+  - documents.search
+  - citations.read
+setup_steps:
+  - Confirm your Leitro MCP HTTPS endpoint URL with your workspace administrator.
+  - Configure an operator-scoped read-only token in Seraph settings before enabling.
+  - Pin the allowed read-only tool names in your blueprint instance configuration.
+config_fields:
+  - key: endpoint_url
+    label: Leitro MCP HTTPS Endpoint
+    secret: false
+    required: true
+    input: url
+  - key: workspace_slug
+    label: Workspace Slug
+    secret: false
+    required: true
+    input: text
+  - key: default_collection
+    label: Default Research Collection
+    secret: false
+    required: false
+    input: text
+  - key: access_profile
+    label: Access Profile
+    secret: false
+    required: true
+    input: select
+data:
+  default_server_name: leitro-research
+  pinned_read_tools:
+    - search_knowledge
+    - fetch_document
+  max_items_per_snapshot: 25
+options:
+  access_profile:
+    - read_only_pinned
+  cadence:
+    - hourly
+    - daily
+    - weekly
+help_md: |
+  # Leitro MCP (Read-Only Research Template)
+
+  Connects Seraph to a Leitro MCP server strictly in operator-pinned read-only mode.
+  No ambient credentials are read and no live network requests are made until explicitly enabled.
+runtime_adapter:
+  kind: mcp_server
+  server_names:
+    - leitro-research
+  routes:
+    knowledge.read:
+      tool_names:
+        - search_knowledge
+        - fetch_document
+      result_kind: knowledge_record
+      query_param: query
+      per_page_param: limit

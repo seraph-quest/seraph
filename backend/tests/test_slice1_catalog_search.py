@@ -73,7 +73,7 @@ async def test_catalog_search_never_leaks_mcp_secrets(
             }
         },
     )
-    resp = await client.get("/api/catalog/search", params={"q": "leitro"})
+    resp = await client.get("/api/catalog/search", params={"q": "leitro", "kind": "connection"})
     assert resp.status_code == 200
     raw_text = resp.text
     assert secret_token not in raw_text

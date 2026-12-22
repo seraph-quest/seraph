@@ -11,6 +11,7 @@
 tests/test_authored_adapter_contract.py
 tests/test_check_cross_area_manifest.py
 tests/test_check_test_determinism.py
+tests/test_check_versions.py
 tests/test_ci_changed_areas.py
 tests/test_coach_conversation_route_1474.py
 tests/test_coach_phone_turn_1478.py

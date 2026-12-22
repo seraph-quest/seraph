@@ -37,6 +37,8 @@ def selected(*paths: str) -> dict[str, bool]:
     # Frontend only: frontend-tests and the backend tests that read frontend/ or docs/.
     (["frontend/src/components/cockpit/WorkBoardPanel.tsx", "frontend/src/App.test.tsx"],
      {"backend": False, "frontend": True, "daemon": False, "cross_read": True}),
+    (["packages/pixel-ui/src/components/ConnectorsTab.tsx"],
+     {"backend": False, "frontend": True, "daemon": False, "cross_read": True}),
     # Docs only: only the cross-reading backend tests (docs-contract always runs).
     (["docs/implementation/STATUS.md"], {"backend": False, "frontend": False, "daemon": False, "cross_read": True}),
     (["frontend/src/main.tsx", "docs/implementation/12-current-app-guide.md"],
@@ -48,9 +50,12 @@ def selected(*paths: str) -> dict[str, bool]:
      {"backend": True, "frontend": False, "daemon": False, "cross_read": False}),
     (["backend/src/api/chat.py", "frontend/src/main.tsx"],
      {"backend": True, "frontend": True, "daemon": False, "cross_read": False}),
-    # Daemon: outside frontend/ and docs/, so the backend suites run too.
+    # Daemon & Rust workspace: outside frontend/ and docs/, so the backend suites run too.
     (["daemon/main.py"], {"backend": True, "frontend": False, "daemon": True, "cross_read": False}),
+    (["seraph-rs/crates/seraph-daemon/src/main.rs"],
+     {"backend": True, "frontend": False, "daemon": True, "cross_read": False}),
     # Shared: workflows, CI scripts, deployment files and dependency files run everything.
+    (["packages/pixel-ui/package.json"], ALL),
     ([".github/workflows/test.yml"], ALL),
     ([".github/actions/backend-test-env/action.yml"], ALL),
     (["scripts/check_docs_contract.py"], ALL),

@@ -660,10 +660,12 @@ def create_app() -> FastAPI:
     # Production serves no API schema or docs pages: they need no sign-in (#1138).
     production = settings.deployment_environment.strip().lower() in {"prod", "production"}
     schema_routes = {"docs_url": None, "redoc_url": None, "openapi_url": None} if production else {}
+    from src.version import SERAPH_VERSION
+
     app = FastAPI(
         **schema_routes,
         title="Seraph AI Assistant",
-        version="2026.12.4",
+        version=SERAPH_VERSION,
         debug=settings.debug,
     )
     # A pure factory (#1211): building the application starts nothing. Only the worker entry

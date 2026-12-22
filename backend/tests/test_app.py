@@ -112,10 +112,12 @@ async def test_runtime_status_exposes_release_and_model(client):
     ):
         response = await client.get("/api/runtime/status")
 
+    from src.version import SERAPH_BUILD_ID, SERAPH_VERSION
+
     assert response.status_code == 200
     payload = response.json()
-    assert payload["version"] == "2026.12.4"
-    assert payload["build_id"] == "SERAPH_PRIME_v2026.12.4"
+    assert payload["version"] == SERAPH_VERSION
+    assert payload["build_id"] == SERAPH_BUILD_ID
     # ADR-035 (#1189): OpenRouter is retired and no NEAR TEE slot exists, so
     # no model serves chat; the env default is reported only as the default.
     assert payload["provider"] == "none"

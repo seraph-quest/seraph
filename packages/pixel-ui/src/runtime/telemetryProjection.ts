@@ -466,6 +466,8 @@ function buildConnectorNodes(
   for (let i = 0; i < connectors.length; i += 1) {
     const connector = connectors[i];
     if (!connector || typeof connector !== "object") continue;
+    // Omit disabled connectors (e.g., Slack, Microsoft 365) from the radial map.
+    if (connector.enabled === false) continue;
     const rawId = (connector.connector_id ?? connector.id ?? `connector-${i}`).trim();
     const label = (connector.display_name ?? connector.name ?? rawId).trim() || rawId;
     const connections: ReadonlyArray<ConnectorConnectionLike> = Array.isArray(connector.connections)
@@ -476,11 +478,17 @@ function buildConnectorNodes(
     );
     const hasActiveConn = connections.some((c) => c?.state === "active");
     const hasReadyConn = connections.some((c) => c?.state === ReviewedConnectionState.Ready);
+    const activeOrReadyCount = connections.filter(
+      (c) => c?.state !== ReviewedConnectionState.Revoked,
+    ).length;
     const onlyRevokedConns = connections.length > 0
       && connections.every((c) => c?.state === ReviewedConnectionState.Revoked);
+    const firstConnectedLabel = connections
+      .find((c) => (c?.state === "active" || c?.state === ReviewedConnectionState.Ready) && typeof c?.account_label === "string" && c.account_label.trim())
+      ?.account_label?.trim();
 
     let status: SystemNodeStatus;
-    if (connector.enabled === false || onlyRevokedConns) {
+    if (onlyRevokedConns) {
       status = SystemNodeStatus.Disabled;
     } else if (hasNeedsReconnect) {
       status = SystemNodeStatus.Attention;
@@ -491,29 +499,31 @@ function buildConnectorNodes(
     } else if (connector.available === false) {
       status = connector.unavailable_reason ? SystemNodeStatus.Attention : SystemNodeStatus.Offline;
     } else if (connector.available === true && connections.length === 0) {
-      status = SystemNodeStatus.Ready;
+      // Installed != connected: show neutral grey Disabled (not red Offline or green Ready).
+      status = SystemNodeStatus.Disabled;
     } else {
       // Fail closed on preparing/unknown connection states or missing availability.
       status = SystemNodeStatus.Offline;
     }
 
     const meta: Record<string, string> = {};
-    if (connections.length > 0) meta.Connections = String(connections.length);
+    if (activeOrReadyCount > 0) meta.Connections = String(activeOrReadyCount);
+    if (firstConnectedLabel) meta.Account = firstConnectedLabel;
     if (connector.unavailable_reason) meta.Reason = connector.unavailable_reason;
 
-    const summary = connector.enabled === false
-      ? "Disabled"
-      : onlyRevokedConns
-        ? "Revoked"
-        : hasNeedsReconnect
-          ? "Reconnect needed"
-          : connections.length > 0
-            ? `${connections.length} connection${connections.length === 1 ? "" : "s"}`
+    const summary = onlyRevokedConns
+      ? "Revoked"
+      : hasNeedsReconnect
+        ? "Reconnect needed"
+        : firstConnectedLabel && activeOrReadyCount === 1
+          ? firstConnectedLabel
+          : activeOrReadyCount > 0
+            ? `${activeOrReadyCount} connection${activeOrReadyCount === 1 ? "" : "s"}`
             : connector.available === false
               ? "Unavailable"
-              : status === SystemNodeStatus.Offline
-                ? "Status unknown"
-                : "Ready";
+              : connector.available === true
+                ? "Not connected"
+                : "Status unknown";
 
     result.push({
       id: `connector:${rawId}`,
@@ -525,12 +535,12 @@ function buildConnectorNodes(
         ? connector.unavailable_reason
         : onlyRevokedConns
           ? "All connector links are revoked."
-          : connections.length > 0
-            ? `${connections.length} reviewed connector link${connections.length === 1 ? "" : "s"} configured.`
+          : activeOrReadyCount > 0
+            ? `${activeOrReadyCount} reviewed connector link${activeOrReadyCount === 1 ? "" : "s"} configured.`
             : "Reviewed external service connector.",
       meta: Object.keys(meta).length > 0 ? meta : undefined,
       targetSection: SettingsSection.Connectors,
-      count: connections.length > 0 ? connections.length : undefined,
+      count: activeOrReadyCount > 0 ? activeOrReadyCount : undefined,
     });
   }
   return result;

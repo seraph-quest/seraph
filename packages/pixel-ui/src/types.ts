@@ -1093,6 +1093,20 @@ export interface ReviewedConnectorConnection {
   grants?: ReviewedConnectorGrant[];
 }
 
+export type ReviewedConnectorAuthMethodKind =
+  | "oauth2_pkce"
+  | "oauth2_imported"
+  | "api_token"
+  | "password_session"
+  | "local_cli"
+  | "mcp_server";
+
+export interface ReviewedConnectorAuthMethod {
+  id: string;
+  kind?: ReviewedConnectorAuthMethodKind;
+  revoke_supported?: boolean;
+}
+
 export interface ReviewedConnectorItem {
   connector_id: string;
   display_name: string;
@@ -1100,6 +1114,7 @@ export interface ReviewedConnectorItem {
   runtime: boolean;
   available: boolean;
   unavailable_reason?: string | null;
+  auth_methods?: ReviewedConnectorAuthMethod[];
   connections: ReviewedConnectorConnection[];
 }
 
@@ -1168,6 +1183,10 @@ export interface TelegramStatusSummary {
   transport_mode?: string;
   live_transport?: boolean;
   polling_enabled?: boolean;
+  bot_username?: string;
+  pairing_code?: string;
+  deep_link?: string;
+  briefing_route_enabled?: boolean;
   consent?: Record<string, TelegramConsentEntry>;
 }
 

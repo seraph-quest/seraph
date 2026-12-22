@@ -39,7 +39,7 @@ effect and never strands a lease, a lane or an approval.
 * Moltbook private Home read: ``prepare`` inside the writer that binds the
   connection's active job; ``execute`` inside its one-attempt claim
   (``claim_job``'s last step before the claim), so a refusal spends no attempt.
-* the ``browse_webpage`` and ``browser_session`` tools: the tool's
+* the ``browse_webpage``, ``browser_session``, and ``browser_interact`` tools: the tool's
   ``get_capability_admission`` hook, which ``ApprovalTool`` runs inside the
   approval's consuming transaction (a refusal leaves the approval approved and
   unconsumed) and the authority wrapper runs as the last step before the call.
@@ -102,7 +102,9 @@ async def _activate() -> None:
 
 
 async def _deactivate() -> None:
-    from src.browser import sessions
+    import asyncio
+    from src.browser import live_runtime, sessions
+    await asyncio.to_thread(live_runtime.live_browser_runtime.close_all)
     await sessions.profiled_interaction_sessions.stop()
 
 

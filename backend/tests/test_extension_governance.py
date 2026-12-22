@@ -51,8 +51,7 @@ def _write_skill(package_dir: Path, *, body: str = "Use the helper skill.\n") ->
 
 
 @pytest.fixture
-def extension_runtime(tmp_path: Path):
-    original_workspace_dir = settings.workspace_dir
+def extension_runtime(tmp_path: Path, monkeypatch):
     original_skill_manager = (
         list(skill_manager._skills),
         list(skill_manager._load_errors),
@@ -106,7 +105,7 @@ def extension_runtime(tmp_path: Path):
     runbooks_dir.mkdir()
     extensions_dir.mkdir()
 
-    settings.workspace_dir = str(workspace_dir)
+    monkeypatch.setattr(settings, "workspace_dir", str(workspace_dir))
     manifest_roots = default_manifest_roots_for_workspace(str(workspace_dir))
     skill_manager.init(str(skills_dir), manifest_roots=manifest_roots)
     workflow_manager.init(str(workflows_dir), manifest_roots=manifest_roots)
@@ -120,7 +119,6 @@ def extension_runtime(tmp_path: Path):
 
     yield workspace_dir
 
-    settings.workspace_dir = original_workspace_dir
     (
         skill_manager._skills,
         skill_manager._load_errors,

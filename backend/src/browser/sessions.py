@@ -446,6 +446,10 @@ class BrowserSessionRuntime:
             # A journal entry carries only the public URL.  Once that is the
             # recovered state, the private execution target is unavailable.
             existing.replayable = False
+        if entry.get("action") == "navigate":
+            nav_url = str(session_payload.get("url") or "")
+            if nav_url:
+                existing.url = nav_url
         existing.status = str(session_payload.get("status") or existing.status)
         existing.risk_state = str(session_payload.get("risk_state") or existing.risk_state)
         existing.recovery_state = str(session_payload.get("recovery_state") or existing.recovery_state)
@@ -515,9 +519,10 @@ class BrowserSessionRuntime:
         execution_mode: str,
         capture: str,
         content: str,
+        session_id: str | None = None,
     ) -> dict[str, object]:
         created_at = _utc_now()
-        session_id = f"bs-{uuid.uuid4().hex[:10]}"
+        session_id = session_id or f"bs-{uuid.uuid4().hex[:10]}"
         ref = f"{session_id}:1"
         snapshot = BrowserSnapshot(
             ref=ref,
@@ -575,6 +580,9 @@ class BrowserSessionRuntime:
         )
         with self._lock:
             self._ensure_loaded_locked()
+            existing = self._sessions.get(session_id)
+            if existing is not None and existing.owner_session_id != owner_session_id:
+                raise ValueError(f"Browser session id '{session_id}' is already owned by another session.")
             self._sessions[session_id] = session
             self._refs[snapshot.ref] = (session_id, 0)
             self._append_session_journal_entry_locked(
@@ -641,6 +649,135 @@ class BrowserSessionRuntime:
                 status="recorded",
                 snapshot=snapshot,
                 event=session.control_events[-1],
+            )
+            payload = session.as_summary()
+            payload["content"] = snapshot.content
+            return payload
+
+    def navigate_session(
+        self,
+        *,
+        owner_session_id: str,
+        session_id: str,
+        url: str,
+        capture: str,
+        content: str,
+    ) -> dict[str, object] | None:
+        with self._lock:
+            self._ensure_loaded_locked()
+            session = self._sessions.get(session_id)
+            if session is None or session.owner_session_id != owner_session_id:
+                return None
+            if session.status == "quarantined":
+                return {"error": "session_quarantined", "session": session.as_summary()}
+            session.url = url
+            created_at = _utc_now()
+            ref = f"{session_id}:{len(session.snapshots) + 1}"
+            snapshot = BrowserSnapshot(
+                ref=ref,
+                capture=capture,
+                content=content,
+                created_at=created_at,
+                summary=_metadata_summary(capture=capture, content=content),
+                artifact_provenance=_safe_artifact_provenance(
+                    session_id=session_id,
+                    ref=ref,
+                    capture=capture,
+                    url=session.url,
+                    provider_name=session.provider_name,
+                    provider_kind=session.provider_kind,
+                    execution_mode=session.execution_mode,
+                    content=content,
+                ),
+            )
+            session.snapshots.append(snapshot)
+            session.updated_at = created_at
+            self._refs[snapshot.ref] = (session_id, len(session.snapshots) - 1)
+            session.control_events.append(
+                {
+                    "id": f"browser-control:{session_id}:navigate:{len(session.control_events) + 1}",
+                    "action": "navigate",
+                    "status": "recorded",
+                    "created_at": created_at,
+                    "operator_visible": True,
+                    "artifact_handle": snapshot.artifact_provenance["handle"],
+                }
+            )
+            self._append_session_journal_entry_locked(
+                session,
+                action="navigate",
+                status="recorded",
+                snapshot=snapshot,
+                event=session.control_events[-1],
+            )
+            payload = session.as_summary()
+            payload["content"] = snapshot.content
+            return payload
+
+    def record_live_action(
+        self,
+        *,
+        owner_session_id: str,
+        session_id: str,
+        action: str,
+        url: str,
+        content: str,
+        capture: str = "interactive",
+        ref_target: str = "",
+        value_sha256: str = "",
+        value_bytes: int = 0,
+        is_submit: bool = False,
+    ) -> dict[str, object] | None:
+        with self._lock:
+            self._ensure_loaded_locked()
+            session = self._sessions.get(session_id)
+            if session is None or session.owner_session_id != owner_session_id:
+                return None
+            if session.status == "quarantined":
+                return {"error": "session_quarantined", "session": session.as_summary()}
+            session.url = url
+            created_at = _utc_now()
+            ref = f"{session_id}:{len(session.snapshots) + 1}"
+            snapshot = BrowserSnapshot(
+                ref=ref,
+                capture=capture,
+                content=content,
+                created_at=created_at,
+                summary=_metadata_summary(capture=capture, content=content),
+                artifact_provenance=_safe_artifact_provenance(
+                    session_id=session_id,
+                    ref=ref,
+                    capture=capture,
+                    url=session.url,
+                    provider_name=session.provider_name,
+                    provider_kind=session.provider_kind,
+                    execution_mode=session.execution_mode,
+                    content=content,
+                ),
+            )
+            session.snapshots.append(snapshot)
+            session.updated_at = created_at
+            self._refs[snapshot.ref] = (session_id, len(session.snapshots) - 1)
+            event: dict[str, object] = {
+                "id": f"browser-control:{session_id}:{action}:{len(session.control_events) + 1}",
+                "action": action,
+                "status": "recorded",
+                "created_at": created_at,
+                "operator_visible": True,
+                "artifact_handle": snapshot.artifact_provenance["handle"],
+                "element_ref": ref_target,
+                "is_submit": is_submit,
+            }
+            if value_sha256:
+                event["value_sha256"] = value_sha256
+                event["value_bytes"] = value_bytes
+            session.control_events.append(event)
+            self._append_session_journal_entry_locked(
+                session,
+                action=action,
+                status="recorded",
+                snapshot=snapshot,
+                event=event,
             )
             payload = session.as_summary()
             payload["content"] = snapshot.content

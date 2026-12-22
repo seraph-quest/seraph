@@ -29,6 +29,7 @@ export interface SettingsDrawerProps {
   bridge: SeraphHostBridge;
   open: boolean;
   section: SettingsSection;
+  focusTarget?: string | null;
   onSectionChange: (section: SettingsSection) => void;
   onClose: () => void;
   onOpenSetup?: () => void;
@@ -100,6 +101,7 @@ export function SettingsDrawer({
   bridge,
   open,
   section,
+  focusTarget,
   onSectionChange,
   onClose,
   onOpenSetup,
@@ -591,7 +593,7 @@ export function SettingsDrawer({
               </div>
             </PixelFrame>
           ) : activeTab === SettingsSection.Connectors ? (
-            <ConnectorsTab bridge={bridge} />
+            <ConnectorsTab bridge={bridge} focusTarget={focusTarget} />
           ) : activeTab === SettingsSection.Checkup ? (
             <CheckupPanel
               bridge={bridge}

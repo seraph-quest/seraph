@@ -627,7 +627,7 @@ export function SeraphPixelApp({
                     onOpenControls={() => navigateToView(RpgView.Armory)}
                     onOpenSettings={
                       bridge.openSettings
-                        ? (section) => bridge.openSettings?.(section)
+                        ? (section, focusTarget) => bridge.openSettings?.(section, focusTarget)
                         : undefined
                     }
                   />

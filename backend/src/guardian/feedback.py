@@ -230,7 +230,11 @@ def _positive_delivery_outcome_weight(item: GuardianIntervention) -> float:
 def _negative_outcome_weight(item: GuardianIntervention) -> float:
     if item.intervention_type == "opportunity":
         return 0.0
-    if item.feedback_type == "not_helpful" or item.latest_outcome == "failed":
+    if item.feedback_type == "not_helpful":
+        return 1.0
+    # Offline misses (no reachable delivery transport) must not poison
+    # scheduled_outcome_instability and silence future daily briefings.
+    if item.latest_outcome == "failed" and item.transport is not None:
         return 1.0
     return 0.0
 

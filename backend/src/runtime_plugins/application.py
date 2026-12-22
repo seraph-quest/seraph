@@ -35,13 +35,22 @@ from src.extensions.registry import default_manifest_roots_for_workspace
 from src.llm_logger import init_llm_logging
 from src.memory.soul import ensure_soul_exists
 from src.runbooks.manager import runbook_manager
-from src.runtime_plugins.bridge import cordis_host
+from src.runtime_plugins.bridge import CordisHost, canonical_cordis_host, cordis_host
 from src.scheduler.engine import init_scheduler, shutdown_scheduler, sync_scheduled_jobs
 from src.skills.manager import skill_manager
 from src.starter_packs.manager import starter_pack_manager
 from src.tools.mcp_manager import mcp_manager
 from src.utils.background import drain_tracked_tasks, join_tracked_threads
 from src.workflows.manager import workflow_manager
+
+_IMPORTED_CORDIS_HOST = cordis_host
+
+
+def _resolved_cordis_host() -> CordisHost:
+    # Fall back to bridge's canonical singleton if this module was first imported
+    # while bridge.cordis_host was patched, while preserving explicit
+    # application.cordis_host monkeypatches in tests.
+    return cordis_host if cordis_host is not _IMPORTED_CORDIS_HOST else canonical_cordis_host()
 
 COMPOSITION_ALREADY_RUNNING = "composition_already_running"
 
@@ -272,6 +281,11 @@ async def _provider_worker(app: FastAPI):
             # workspace owner lease is released below.
             await _stop_agent_processes()
             await _stop_local_model_packs()
+            try:
+                from src.extensions.telegram_live_service import stop_polling_loop
+                await stop_polling_loop()
+            except Exception:
+                logging.getLogger(__name__).exception("Telegram live polling shutdown cleanup failed")
             mcp_manager.disconnect_all()
         finally:
             try:
@@ -357,14 +371,15 @@ async def _management_only_services(cause: str):
     from src.runtime_plugins.native_host import native_host
 
     reason = management_only_reason(cause)
-    active_host = select_composition_host(override=cordis_host)
+    resolved_cordis = _resolved_cordis_host()
+    active_host = select_composition_host(override=resolved_cordis)
     seams = (browser_seam, documents_seam, sandbox_seam, repository_seam, external_adapters_seam, mail_seam,
              calendar_seam, github_seam, connectors_seam, coach_seam)
     adapter_gate.begin(declined=reason)
     for seam in seams:
         seam.begin(reason)
-    cordis_host.decline(cause)
-    if active_host is not cordis_host:
+    resolved_cordis.decline(cause)
+    if active_host is not resolved_cordis:
         active_host.decline(cause)
     elif native_host is not active_host and not native_host.admitting:
         native_host.decline(cause)
@@ -409,8 +424,8 @@ async def _management_only_services(cause: str):
         shutdown_scheduler()
         adapter_gate.detach()
         runtime_lifecycle.decline(None)
-        cordis_host.decline(None)
-        if active_host is not cordis_host:
+        resolved_cordis.decline(None)
+        if active_host is not resolved_cordis:
             active_host.decline(None)
         elif native_host is not active_host and not native_host.admitting:
             native_host.decline(None)
@@ -752,7 +767,7 @@ async def _full_services(app: FastAPI):
                 from src.runtime_plugins.coach_seam import coach_seam
                 coach_seam.begin()
                 from src.runtime_plugins.bridge import CordisHost, select_composition_host
-                active_host = select_composition_host(override=cordis_host)
+                active_host = select_composition_host(override=_resolved_cordis_host())
                 app.state.composition_host = active_host
                 try:
                     # ADR-026 D3 (#1622): default native Python + Rust host boots
@@ -938,6 +953,17 @@ async def _full_services(app: FastAPI):
                                 seam_status.get("reason"))
                     except Exception:
                         logging.getLogger(__name__).exception("GitHub capability seam unavailable")
+                    try:
+                        from src.extensions.telegram_bot_http import LiveTelegramHTTPTransport
+                        from src.extensions.telegram_live_service import start_polling_loop
+                        from src.extensions.telegram_transport import default_telegram_transport
+
+                        if await default_telegram_transport.refresh_unattended_ready():
+                            if getattr(default_telegram_transport.transport, "intercepted", False):
+                                default_telegram_transport.transport = LiveTelegramHTTPTransport()
+                            start_polling_loop(default_telegram_transport)
+                    except Exception:
+                        logging.getLogger(__name__).exception("Telegram live polling startup failed")
                     try:
                         # #1309: the connector SDK seam, last of the capability seams.
                         seam_status = await connectors_seam.attach(

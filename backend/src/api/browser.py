@@ -567,6 +567,16 @@ async def control_browser_session(
             return result
 
         assert_runtime_not_revoked()
+        if request.action.strip().lower() == "close" and owner_session_id:
+            from src.browser.live_runtime import live_browser_runtime
+            try:
+                await asyncio.to_thread(
+                    live_browser_runtime.close_session,
+                    owner_session_id=owner_session_id,
+                    session_id=session_id,
+                )
+            except Exception:
+                pass
         result = browser_session_runtime.control_session(
             session_id,
             owner_session_id=owner_session_id,
@@ -588,6 +598,15 @@ async def close_browser_session(
     owner_session_id: str = Query(..., min_length=1),
 ):
     async with _browser_request_authority(http_request, owner_session_id) as owner_session_id:
+        from src.browser.live_runtime import live_browser_runtime
+        try:
+            await asyncio.to_thread(
+                live_browser_runtime.close_session,
+                owner_session_id=owner_session_id,
+                session_id=session_id,
+            )
+        except Exception:
+            pass
         payload = browser_session_runtime.close_session(session_id, owner_session_id=owner_session_id)
         if payload is None:
             raise HTTPException(status_code=404, detail="browser_session_not_found")

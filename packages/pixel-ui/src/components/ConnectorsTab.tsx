@@ -22,6 +22,71 @@ import { PixelBadge, PixelButton, PixelFrame, PixelIcon } from "./primitives";
 
 export interface ConnectorsTabProps {
   bridge: SeraphHostBridge;
+  focusTarget?: string | null;
+}
+
+function normalizeFocusCardKey(target?: string | null): string | null {
+  const raw = (target ?? "").trim().toLowerCase();
+  if (!raw) return null;
+  const cleaned = raw.startsWith("connector:") ? raw.slice("connector:".length) : raw;
+  if (cleaned === "gmail" || cleaned === "mail") return "gmail";
+  if (cleaned === "google_calendar" || cleaned === "calendar") return "calendar";
+  if (cleaned === "github") return "github";
+  if (cleaned === "forgejo") return "forgejo";
+  if (cleaned === "telegram") return "telegram";
+  return null;
+}
+
+function isWebCockpitOrigin(): boolean {
+  if (typeof window === "undefined" || !window.location) return false;
+  const proto = window.location.protocol;
+  const port = window.location.port;
+  const host = window.location.hostname;
+  if (proto === "tauri:" || port === "1420" || host === "tauri.localhost") return false;
+  return proto === "http:" || proto === "https:";
+}
+
+function oauthCallbackUrl(): string | null {
+  if (!isWebCockpitOrigin()) return null;
+  return `${window.location.origin}/connectors/callback`;
+}
+
+function pkceAuthMethod(connector?: ReviewedConnectorItem): string | null {
+  if (!connector || !connector.enabled || !connector.available || !connector.runtime) return null;
+  const method = connector.auth_methods?.find((m) => m.kind === "oauth2_pkce");
+  return method?.id ?? null;
+}
+
+function parseSafeAuthorizeUrl(raw: unknown): string | null {
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== "https:") return null;
+    if (parsed.username || parsed.password) return null;
+    if (!parsed.hostname) return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+function reviewedConnectorBadge(connector: ReviewedConnectorItem): { tone: BadgeTone; label: string } {
+  if (!connector.enabled) return { tone: BadgeTone.Off, label: "Disabled" };
+  const conns = connector.connections;
+  if (conns.length === 0) return { tone: BadgeTone.Off, label: "Not connected" };
+  if (conns.some((c) => c.state === ReviewedConnectionState.NeedsReconnect || c.state === ReviewedConnectionState.Revoking)) {
+    return { tone: BadgeTone.NeedsYou, label: "Reconnect needed" };
+  }
+  if (conns.some((c) => c.state === "active" || c.state === ReviewedConnectionState.Ready)) {
+    return { tone: BadgeTone.Ready, label: "Connected" };
+  }
+  if (conns.every((c) => c.state === ReviewedConnectionState.Revoked)) {
+    return { tone: BadgeTone.Off, label: "Revoked" };
+  }
+  if (conns.some((c) => c.state === ReviewedConnectionState.Preparing)) {
+    return { tone: BadgeTone.NeedsYou, label: "Preparing" };
+  }
+  return { tone: BadgeTone.Off, label: "Not connected" };
 }
 
 function makeIdempotencyKey(prefix: string): string {
@@ -100,10 +165,13 @@ function isFutureIso(value?: string): boolean {
   return Number.isFinite(parsed) && parsed > Date.now();
 }
 
-export function ConnectorsTab({ bridge }: ConnectorsTabProps) {
+export function ConnectorsTab({ bridge, focusTarget }: ConnectorsTabProps) {
   const [loading, setLoading] = useState(false);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [forgejoVaultKey, setForgejoVaultKey] = useState("");
+  const focusedCardKey = normalizeFocusCardKey(focusTarget);
+  const tabRootRef = useRef<HTMLDivElement | null>(null);
 
   const [reviewedConnectors, setReviewedConnectors] = useState<ReviewedConnectorItem[]>([]);
   const [reviewedError, setReviewedError] = useState<string | null>(null);
@@ -124,6 +192,7 @@ export function ConnectorsTab({ bridge }: ConnectorsTabProps) {
   const [telegramStatus, setTelegramStatus] = useState<TelegramStatusSummary | null>(null);
   const [telegramOutbox, setTelegramOutbox] = useState<TelegramOutboxSummary[]>([]);
   const [telegramError, setTelegramError] = useState<string | null>(null);
+  const [telegramTokenInput, setTelegramTokenInput] = useState("");
 
   const [mcpCards, setMcpCards] = useState<McpConnectorCard[]>([]);
   const [mcpError, setMcpError] = useState<string | null>(null);
@@ -134,6 +203,14 @@ export function ConnectorsTab({ bridge }: ConnectorsTabProps) {
   const [installDescription, setInstallDescription] = useState("");
 
   const loadSeqRef = useRef(0);
+
+  useEffect(() => {
+    if (!focusedCardKey || !tabRootRef.current) return;
+    const el = tabRootRef.current.querySelector(`[data-testid="connector-card-${focusedCardKey}"]`);
+    if (el && typeof (el as HTMLElement).scrollIntoView === "function") {
+      (el as HTMLElement).scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+  }, [focusedCardKey]);
 
   const syncDraftTools = useCallback((cards: McpConnectorCard[], resetServer?: string) => {
     setMcpDraftTools((prev) => {
@@ -337,7 +414,7 @@ export function ConnectorsTab({ bridge }: ConnectorsTabProps) {
       errorFallback: string,
       onError: (msg: string | null) => void,
       resetMcpServer?: string,
-    ) => {
+    ): Promise<boolean> => {
       setBusyKey(key);
       setNotice(null);
       onError(null);
@@ -345,12 +422,14 @@ export function ConnectorsTab({ bridge }: ConnectorsTabProps) {
         const resp = await bridge.apiFetch(url, init);
         if (!resp.ok) {
           onError(await readApiError(resp, errorFallback));
-          return;
+          return false;
         }
         setNotice(successText);
         await loadAll(resetMcpServer);
+        return true;
       } catch (err) {
         onError(humanizeError(err instanceof Error ? err.message : String(err)).summary);
+        return false;
       } finally {
         setBusyKey(null);
       }
@@ -414,8 +493,82 @@ export function ConnectorsTab({ bridge }: ConnectorsTabProps) {
     );
   };
 
+  const handleConnectReviewed = async (
+    connector: ReviewedConnectorItem,
+    setSectionError: (msg: string | null) => void,
+  ) => {
+    const authMethod = pkceAuthMethod(connector);
+    if (!authMethod) {
+      setSectionError(`Interactive browser sign-in is not available for ${connector.display_name || connector.connector_id} on this host.`);
+      return;
+    }
+    const key = `conn:connect:${connector.connector_id}`;
+    setBusyKey(key);
+    setNotice(null);
+    setSectionError(null);
+    try {
+      const resp = await bridge.apiFetch(
+        `/api/connectors/${encodeURIComponent(connector.connector_id)}/connect`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ auth_method: authMethod }),
+        },
+      );
+      if (!resp.ok) {
+        setSectionError(await readApiError(resp, `Failed to start ${connector.display_name || connector.connector_id} sign-in`));
+        return;
+      }
+      const data = (await resp.json()) as { authorize_url?: unknown };
+      const safeUrl = parseSafeAuthorizeUrl(data.authorize_url);
+      if (!safeUrl) {
+        setSectionError(`Invalid or unsupported sign-in URL returned for ${connector.display_name || connector.connector_id}.`);
+        return;
+      }
+      if (typeof window !== "undefined" && typeof window.open === "function") {
+        const opened = window.open(safeUrl, "_blank", "noopener,noreferrer");
+        setNotice(
+          opened
+            ? `Opened ${connector.display_name || connector.connector_id} sign-in in your browser.`
+            : "Popup blocked by browser. Allow popups for this site and try again.",
+        );
+      } else {
+        setNotice(`Sign-in started for ${connector.display_name || connector.connector_id}.`);
+      }
+      await loadAll();
+    } catch (err) {
+      setSectionError(humanizeError(String(err)).summary);
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleCopyCallbackUrl = async () => {
+    const url = oauthCallbackUrl();
+    if (!url) {
+      setNotice("Open the web cockpit to complete OAuth sign-in callbacks.");
+      return;
+    }
+    try {
+      if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(url);
+        setNotice(`Copied callback URL: ${url}`);
+      } else {
+        setNotice(`Callback URL: ${url}`);
+      }
+    } catch {
+      setNotice(`Callback URL: ${url}`);
+    }
+  };
+
+  const findReviewed = (...ids: string[]): ReviewedConnectorItem | undefined =>
+    reviewedConnectors.find((c) => ids.includes(c.connector_id.toLowerCase()));
+
+  const gmailReviewed = findReviewed("gmail", "mail");
+  const calendarReviewed = findReviewed("google_calendar", "calendar");
+
   return (
-    <div className="px-sidebar-stack" data-testid="connectors-tab">
+    <div ref={tabRootRef} className="px-sidebar-stack" data-testid="connectors-tab">
       <div className="px-row-between">
         <span className="px-label">Connections Hub</span>
         <PixelButton
@@ -434,7 +587,11 @@ export function ConnectorsTab({ bridge }: ConnectorsTabProps) {
       <div className="px-label">Personal Integrations</div>
       <div className="px-editor-grid">
         {/* Gmail */}
-        <PixelFrame className="px-editor-card" data-testid="connector-card-gmail">
+        <PixelFrame
+          className={`px-editor-card${focusedCardKey === "gmail" ? " px-editor-card--focused" : ""}`}
+          data-testid="connector-card-gmail"
+          data-focused={focusedCardKey === "gmail" ? "true" : undefined}
+        >
           <div className="px-row-between">
             <strong>Gmail</strong>
             <PixelBadge tone={mailConnections.some((c) => c.state === "active") ? BadgeTone.Ready : BadgeTone.Off}>
@@ -443,7 +600,34 @@ export function ConnectorsTab({ bridge }: ConnectorsTabProps) {
           </div>
           {mailError ? <div className="px-muted">{mailError}</div> : null}
           {mailConnections.length === 0 ? (
-            <div className="px-muted">No Gmail connections configured.</div>
+            <div className="px-sidebar-stack">
+              <div className="px-muted">No Gmail connections configured.</div>
+              <div className="px-muted">
+                {oauthCallbackUrl()
+                  ? `Callback URL: ${oauthCallbackUrl()}`
+                  : "Open the web cockpit to complete Google OAuth sign-in."}
+              </div>
+              <div className="px-row-gap">
+                {pkceAuthMethod(gmailReviewed) && isWebCockpitOrigin() ? (
+                  <PixelButton
+                    variant={ButtonVariant.Primary}
+                    disabled={busyKey !== null}
+                    onClick={() => gmailReviewed && void handleConnectReviewed(gmailReviewed, setMailError)}
+                  >
+                    <span>Connect Gmail</span>
+                  </PixelButton>
+                ) : null}
+                {oauthCallbackUrl() ? (
+                  <PixelButton
+                    variant={ButtonVariant.Ghost}
+                    disabled={busyKey !== null}
+                    onClick={() => void handleCopyCallbackUrl()}
+                  >
+                    <span>Copy Callback URL</span>
+                  </PixelButton>
+                ) : null}
+              </div>
+            </div>
           ) : (
             <ul className="px-list">
               {mailConnections.map((conn) => {
@@ -519,7 +703,11 @@ export function ConnectorsTab({ bridge }: ConnectorsTabProps) {
         </PixelFrame>
 
         {/* Google Calendar */}
-        <PixelFrame className="px-editor-card" data-testid="connector-card-calendar">
+        <PixelFrame
+          className={`px-editor-card${focusedCardKey === "calendar" ? " px-editor-card--focused" : ""}`}
+          data-testid="connector-card-calendar"
+          data-focused={focusedCardKey === "calendar" ? "true" : undefined}
+        >
           <div className="px-row-between">
             <strong>Google Calendar</strong>
             <PixelBadge tone={calendarConnections.some((c) => c.state === "active") ? BadgeTone.Ready : BadgeTone.Off}>
@@ -528,7 +716,34 @@ export function ConnectorsTab({ bridge }: ConnectorsTabProps) {
           </div>
           {calendarError ? <div className="px-muted">{calendarError}</div> : null}
           {calendarConnections.length === 0 ? (
-            <div className="px-muted">No Calendar connections configured.</div>
+            <div className="px-sidebar-stack">
+              <div className="px-muted">No Calendar connections configured.</div>
+              <div className="px-muted">
+                {oauthCallbackUrl()
+                  ? `Callback URL: ${oauthCallbackUrl()}`
+                  : "Open the web cockpit to complete Google OAuth sign-in."}
+              </div>
+              <div className="px-row-gap">
+                {pkceAuthMethod(calendarReviewed) && isWebCockpitOrigin() ? (
+                  <PixelButton
+                    variant={ButtonVariant.Primary}
+                    disabled={busyKey !== null}
+                    onClick={() => calendarReviewed && void handleConnectReviewed(calendarReviewed, setCalendarError)}
+                  >
+                    <span>Connect Google Calendar</span>
+                  </PixelButton>
+                ) : null}
+                {oauthCallbackUrl() ? (
+                  <PixelButton
+                    variant={ButtonVariant.Ghost}
+                    disabled={busyKey !== null}
+                    onClick={() => void handleCopyCallbackUrl()}
+                  >
+                    <span>Copy Callback URL</span>
+                  </PixelButton>
+                ) : null}
+              </div>
+            </div>
           ) : (
             <ul className="px-list">
               {calendarConnections.map((conn) => (
@@ -592,7 +807,11 @@ export function ConnectorsTab({ bridge }: ConnectorsTabProps) {
         </PixelFrame>
 
         {/* GitHub Activity */}
-        <PixelFrame className="px-editor-card" data-testid="connector-card-github">
+        <PixelFrame
+          className={`px-editor-card${focusedCardKey === "github" ? " px-editor-card--focused" : ""}`}
+          data-testid="connector-card-github"
+          data-focused={focusedCardKey === "github" ? "true" : undefined}
+        >
           <div className="px-row-between">
             <strong>GitHub Activity</strong>
             <PixelBadge tone={connectionBadgeTone(githubStatus?.source?.state)}>
@@ -605,7 +824,7 @@ export function ConnectorsTab({ bridge }: ConnectorsTabProps) {
               <div className="px-muted">
                 {githubStatus.source?.identity_login
                   ? `Login: ${githubStatus.source.identity_login}`
-                  : githubStatus.message || "Local gh CLI activity source is not active."}
+                  : githubStatus.message || "Run `gh auth login` on the Seraph host, then click Check gh login."}
               </div>
               <div className="px-row-gap">
                 <PixelButton
@@ -658,7 +877,11 @@ export function ConnectorsTab({ bridge }: ConnectorsTabProps) {
         </PixelFrame>
 
         {/* Forgejo */}
-        <PixelFrame className="px-editor-card" data-testid="connector-card-forgejo">
+        <PixelFrame
+          className={`px-editor-card${focusedCardKey === "forgejo" ? " px-editor-card--focused" : ""}`}
+          data-testid="connector-card-forgejo"
+          data-focused={focusedCardKey === "forgejo" ? "true" : undefined}
+        >
           <div className="px-row-between">
             <strong>Forgejo</strong>
             <PixelBadge tone={forgejoStatus?.configured ? connectionBadgeTone(forgejoStatus.state) : BadgeTone.Off}>
@@ -671,8 +894,53 @@ export function ConnectorsTab({ bridge }: ConnectorsTabProps) {
               <div className="px-muted">
                 {forgejoStatus.configured
                   ? `Login: ${forgejoStatus.provider_login || "unverified"} · Read consent: ${forgejoStatus.read_consent_active ? "active" : "off"}`
-                  : "No Forgejo connection configured."}
+                  : "Bind an owner Vault key containing {\"user_name\", \"password\"} for Forgejo (codeberg.org)."}
               </div>
+              {!forgejoStatus.configured || forgejoStatus.state === "revoked" ? (
+                <div className="px-sidebar-stack" data-testid="forgejo-setup-form">
+                  <label className="px-form-row">
+                    <span className="px-muted">Vault key</span>
+                    <input
+                      className="px-input"
+                      aria-label="Forgejo Vault Key"
+                      placeholder="forgejo.credentials"
+                      maxLength={256}
+                      autoComplete="off"
+                      value={forgejoVaultKey}
+                      onChange={(e) => setForgejoVaultKey(e.target.value)}
+                    />
+                  </label>
+                  <div className="px-row-gap">
+                    <PixelButton
+                      variant={ButtonVariant.Primary}
+                      disabled={busyKey !== null || !forgejoVaultKey.trim()}
+                      onClick={() => {
+                        const vaultKey = forgejoVaultKey.trim();
+                        void (async () => {
+                          const ok = await runAction(
+                            "forgejo:configure",
+                            "/api/capabilities/forgejo/connection",
+                            {
+                              method: "PUT",
+                              headers: { "Content-Type": "application/json" },
+                              body: JSON.stringify({
+                                vault_key: vaultKey,
+                                expected_revision: forgejoStatus.revision,
+                              }),
+                            },
+                            "Configured Forgejo connection from Vault key.",
+                            "Failed to configure Forgejo connection",
+                            setForgejoError,
+                          );
+                          if (ok) setForgejoVaultKey("");
+                        })();
+                      }}
+                    >
+                      <span>Connect Forgejo</span>
+                    </PixelButton>
+                  </div>
+                </div>
+              ) : null}
               {forgejoStatus.configured && forgejoStatus.revision >= 1 && forgejoStatus.state !== "revoked" ? (
                 <div className="px-row-gap">
                   <PixelButton
@@ -704,37 +972,198 @@ export function ConnectorsTab({ bridge }: ConnectorsTabProps) {
         </PixelFrame>
 
         {/* Telegram */}
-        <PixelFrame className="px-editor-card" data-testid="connector-card-telegram">
+        <PixelFrame
+          className={`px-editor-card${focusedCardKey === "telegram" ? " px-editor-card--focused" : ""}`}
+          data-testid="connector-card-telegram"
+          data-focused={focusedCardKey === "telegram" ? "true" : undefined}
+        >
           <div className="px-row-between">
             <strong>Telegram</strong>
-            <PixelBadge tone={telegramStatus?.configured ? BadgeTone.Ready : BadgeTone.Off}>
-              {telegramStatus?.pairing_state ?? "unpaired"}
+            <PixelBadge tone={telegramStatus?.configured ? BadgeTone.Ready : telegramStatus?.pairing_state === "awaiting_start" ? BadgeTone.NeedsYou : BadgeTone.Off}>
+              {telegramStatus?.configured ? "Connected" : telegramStatus?.pairing_state === "awaiting_start" ? "Waiting for /start" : "Not Connected"}
             </PixelBadge>
           </div>
           {telegramError ? <div className="px-muted">{telegramError}</div> : null}
           {telegramStatus ? (
             <>
               <div className="px-muted">
+                {telegramStatus.bot_username ? `@${telegramStatus.bot_username} · ` : ""}
                 Mode: {telegramStatus.transport_mode ?? "unavailable"} · Outbox items: {telegramOutbox.length}
               </div>
-              {telegramStatus.pairing_state === "active" ? (
-                <div className="px-row-gap">
-                  <PixelButton
-                    variant={ButtonVariant.Danger}
+              {!telegramStatus.configured && telegramStatus.pairing_state !== "awaiting_start" ? (
+                <div className="px-sidebar-stack" data-testid="telegram-step-1">
+                  <label className="px-form-row">
+                    <span className="px-muted">1. Paste @BotFather token</span>
+                    <input
+                      className="px-input"
+                      type="password"
+                      aria-label="Telegram Bot Token"
+                      placeholder="123456:ABC-DEF..."
+                      value={telegramTokenInput}
+                      onChange={(e) => setTelegramTokenInput(e.target.value)}
+                    />
+                  </label>
+                  <div className="px-row-gap">
+                    <PixelButton
+                      variant={ButtonVariant.Primary}
+                      disabled={busyKey !== null || !telegramTokenInput.trim()}
+                      onClick={() => {
+                        const token = telegramTokenInput.trim();
+                        setTelegramTokenInput("");
+                        void runAction(
+                          "telegram:token",
+                          "/api/telegram/bot-token",
+                          {
+                            method: "POST",
+                            headers: { "Content-Type": "application/json" },
+                            body: JSON.stringify({ bot_token: token }),
+                          },
+                          "Bot verified. Open Telegram and tap Start to finish pairing.",
+                          "Failed to verify Telegram bot token",
+                          setTelegramError,
+                        );
+                      }}
+                    >
+                      <span>Connect Bot</span>
+                    </PixelButton>
+                  </div>
+                </div>
+              ) : null}
+              {telegramStatus.pairing_state === "awaiting_start"
+                && typeof telegramStatus.deep_link === "string"
+                && telegramStatus.deep_link.startsWith("https://t.me/") ? (
+                <div className="px-sidebar-stack" data-testid="telegram-step-2">
+                  <div className="px-muted">
+                    2. Open your bot in Telegram and send Start to pair automatically. Pairing grants 1-year unattended delivery consent; you can revoke anytime.
+                  </div>
+                  <div className="px-row-gap">
+                    <a
+                      href={telegramStatus.deep_link}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="px-link"
+                    >
+                      Open @{telegramStatus.bot_username || "bot"} in Telegram
+                    </a>
+                    <PixelButton
+                      variant={ButtonVariant.Secondary}
+                      disabled={busyKey !== null}
+                      onClick={() =>
+                        void runAction(
+                          "telegram:poll-pair",
+                          "/api/telegram/poll-live",
+                          { method: "POST" },
+                          "Checked Telegram for pairing update.",
+                          "Failed to check Telegram updates",
+                          setTelegramError,
+                        )
+                      }
+                    >
+                      <span>Check Connection</span>
+                    </PixelButton>
+                  </div>
+                </div>
+              ) : null}
+              {telegramStatus.pairing_state !== "active" && telegramStatus.briefing_route_enabled ? (
+                <label className="px-row-gap">
+                  <input
+                    type="checkbox"
+                    checked
                     disabled={busyKey !== null}
-                    onClick={() =>
+                    onChange={() =>
                       void runAction(
-                        "telegram:revoke",
-                        "/api/telegram/revoke",
-                        { method: "POST" },
-                        "Revoked Telegram pairing.",
-                        "Failed to revoke Telegram pairing",
+                        "telegram:briefing-route",
+                        "/api/telegram/briefing-route",
+                        {
+                          method: "POST",
+                          headers: { "Content-Type": "application/json" },
+                          body: JSON.stringify({ enabled: false }),
+                        },
+                        "Daily briefings reverted to desktop/web.",
+                        "Failed to update briefing delivery route",
                         setTelegramError,
                       )
                     }
-                  >
-                    <span>Revoke</span>
-                  </PixelButton>
+                  />
+                  <span>Deliver daily briefings to Telegram (uncheck to revert)</span>
+                </label>
+              ) : null}
+              {telegramStatus.pairing_state === "active" ? (
+                <div className="px-sidebar-stack">
+                  <label className="px-row-gap">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(telegramStatus.briefing_route_enabled)}
+                      disabled={busyKey !== null}
+                      onChange={(e) =>
+                        void runAction(
+                          "telegram:briefing-route",
+                          "/api/telegram/briefing-route",
+                          {
+                            method: "POST",
+                            headers: { "Content-Type": "application/json" },
+                            body: JSON.stringify({ enabled: e.target.checked }),
+                          },
+                          e.target.checked
+                            ? "Daily briefings will deliver to Telegram first."
+                            : "Daily briefings reverted to desktop/web.",
+                          "Failed to update briefing delivery route",
+                          setTelegramError,
+                        )
+                      }
+                    />
+                    <span>Deliver daily briefings to Telegram</span>
+                  </label>
+                  <div className="px-row-gap">
+                    <PixelButton
+                      variant={ButtonVariant.Secondary}
+                      disabled={busyKey !== null}
+                      onClick={() =>
+                        void runAction(
+                          "telegram:test-send",
+                          "/api/telegram/test-send",
+                          { method: "POST" },
+                          "Sent test message to Telegram.",
+                          "Failed to send Telegram test message",
+                          setTelegramError,
+                        )
+                      }
+                    >
+                      <span>Send Test Message</span>
+                    </PixelButton>
+                    <PixelButton
+                      variant={ButtonVariant.Secondary}
+                      disabled={busyKey !== null}
+                      onClick={() =>
+                        void runAction(
+                          "telegram:poll-live",
+                          "/api/telegram/poll-live",
+                          { method: "POST" },
+                          "Checked Telegram updates.",
+                          "Failed to check Telegram updates",
+                          setTelegramError,
+                        )
+                      }
+                    >
+                      <span>Check Updates</span>
+                    </PixelButton>
+                    <PixelButton
+                      variant={ButtonVariant.Danger}
+                      disabled={busyKey !== null}
+                      onClick={() =>
+                        void runAction(
+                          "telegram:revoke",
+                          "/api/telegram/revoke",
+                          { method: "POST" },
+                          "Revoked Telegram pairing.",
+                          "Failed to revoke Telegram pairing",
+                          setTelegramError,
+                        )
+                      }
+                    >
+                      <span>Revoke</span>
+                    </PixelButton>
+                  </div>
                 </div>
               ) : null}
             </>
@@ -755,20 +1184,32 @@ export function ConnectorsTab({ bridge }: ConnectorsTabProps) {
         <div className="px-muted">No reviewed connectors reported.</div>
       ) : (
         <ul className="px-list" data-testid="reviewed-connectors-list">
-          {reviewedConnectors.map((connector) => (
-            <li key={connector.connector_id} className="px-list-item">
-              <div className="px-row-between">
-                <strong>{connector.display_name || connector.connector_id}</strong>
-                <PixelBadge tone={connector.enabled ? BadgeTone.Ready : BadgeTone.Off}>
-                  {connector.enabled ? "Enabled" : "Disabled"}
-                </PixelBadge>
-              </div>
-              {connector.unavailable_reason ? (
-                <div className="px-muted">Unavailable: {connector.unavailable_reason}</div>
-              ) : null}
-              {connector.connections.length === 0 ? (
-                <div className="px-muted">No active connections.</div>
-              ) : (
+          {reviewedConnectors.map((connector) => {
+            const badge = reviewedConnectorBadge(connector);
+            const canConnect = Boolean(pkceAuthMethod(connector) && isWebCockpitOrigin());
+            return (
+              <li key={connector.connector_id} className="px-list-item">
+                <div className="px-row-between">
+                  <strong>{connector.display_name || connector.connector_id}</strong>
+                  <PixelBadge tone={badge.tone}>{badge.label}</PixelBadge>
+                </div>
+                {connector.unavailable_reason ? (
+                  <div className="px-muted">Unavailable: {connector.unavailable_reason}</div>
+                ) : null}
+                {connector.connections.length === 0 ? (
+                  <div className="px-row-between">
+                    <span className="px-muted">No active connections.</span>
+                    {canConnect ? (
+                      <PixelButton
+                        variant={ButtonVariant.Primary}
+                        disabled={busyKey !== null}
+                        onClick={() => void handleConnectReviewed(connector, setReviewedError)}
+                      >
+                        <span>Connect</span>
+                      </PixelButton>
+                    ) : null}
+                  </div>
+                ) : (
                 connector.connections.map((conn) => (
                   <div key={conn.connection_id} className="px-sidebar-stack">
                     <div className="px-row-between">
@@ -833,7 +1274,8 @@ export function ConnectorsTab({ bridge }: ConnectorsTabProps) {
                 ))
               )}
             </li>
-          ))}
+            );
+          })}
         </ul>
       )}
 

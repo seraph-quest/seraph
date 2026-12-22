@@ -6,10 +6,11 @@ from dataclasses import dataclass
 from typing import Any
 
 
-SUPPORTED_CHANNEL_ROUTE_TRANSPORTS = ("websocket", "native_notification")
+SUPPORTED_CHANNEL_ROUTE_TRANSPORTS = ("websocket", "native_notification", "telegram")
 _TRANSPORT_LABELS = {
     "websocket": "browser websocket",
     "native_notification": "native notification",
+    "telegram": "Telegram",
 }
 
 
@@ -200,6 +201,7 @@ def transport_runtime_status(
     websocket_connection_count: int,
     daemon_connected: bool,
     daemon_unavailable_status: dict[str, str | None] | None = None,
+    telegram_available: bool = False,
 ) -> dict[str, Any]:
     websocket_connection_count = _normalized_websocket_connection_count(websocket_connection_count)
     daemon_connected = _normalized_daemon_connected(daemon_connected)
@@ -279,6 +281,26 @@ def transport_runtime_status(
             "repair_hint": "Reconnect the native daemon or route this delivery class to websocket first.",
             "daemon_connected": daemon_connected,
         }
+    if transport == "telegram":
+        if telegram_available:
+            return {
+                "transport": transport,
+                "label": _transport_label(transport),
+                "status": "ready",
+                "available": True,
+                "summary": "Paired Telegram bot is ready for delivery.",
+                "repair_hint": None,
+                "telegram_available": True,
+            }
+        return {
+            "transport": transport,
+            "label": _transport_label(transport),
+            "status": "telegram_unpaired",
+            "available": False,
+            "summary": "Telegram is not paired with an active live bot yet.",
+            "repair_hint": "Connect your bot token in Connectors and send /start in Telegram.",
+            "telegram_available": False,
+        }
     return {
         "transport": transport,
         "label": _transport_label(transport),
@@ -297,6 +319,7 @@ def route_runtime_status(
     websocket_connection_count: int,
     daemon_connected: bool,
     daemon_unavailable_status: dict[str, str | None] | None = None,
+    telegram_available: bool = False,
 ) -> tuple[ChannelRouteBinding, dict[str, Any]]:
     binding = get_channel_route_binding(payload, route)
     configured_order: list[str] = []
@@ -311,6 +334,7 @@ def route_runtime_status(
             websocket_connection_count=websocket_connection_count,
             daemon_connected=daemon_connected,
             daemon_unavailable_status=daemon_unavailable_status,
+            telegram_available=telegram_available,
         )
         for transport in configured_order
     ]
@@ -395,6 +419,7 @@ def route_runtime_statuses(
     websocket_connection_count: int,
     daemon_connected: bool,
     daemon_unavailable_status: dict[str, str | None] | None = None,
+    telegram_available: bool = False,
 ) -> list[dict[str, Any]]:
     return [
         route_runtime_status(
@@ -404,6 +429,7 @@ def route_runtime_statuses(
             websocket_connection_count=websocket_connection_count,
             daemon_connected=daemon_connected,
             daemon_unavailable_status=daemon_unavailable_status,
+            telegram_available=telegram_available,
         )[1]
         for spec in _CHANNEL_ROUTE_SPECS
     ]

@@ -17,9 +17,14 @@ from litellm.integrations.custom_logger import CustomLogger
 
 from config.settings import settings
 from src.approval.runtime import get_current_session_id
+from src.audit.formatting import sanitize_inline_secrets
 from src.llm_runtime import get_current_llm_request_id
 
 logger = logging.getLogger(__name__)
+
+
+def _redact_endpoint_for_log(value: object) -> str:
+    return sanitize_inline_secrets(str(value or ""))
 
 
 def _infer_request_origin(request_id: str | None, session_id: str | None = None) -> tuple[str, str]:
@@ -182,7 +187,7 @@ class SeraphLLMLogger(CustomLogger):
             "cost_usd": slo.get("response_cost", 0),
             "latency_ms": latency_ms,
             "stream": kwargs.get("stream", False),
-            "api_base": slo.get("api_base") or kwargs.get("api_base", ""),
+            "api_base": _redact_endpoint_for_log(slo.get("api_base") or kwargs.get("api_base", "")),
             "session_id": session_id,
             "request_id": request_id,
             "actor": actor,
@@ -191,7 +196,8 @@ class SeraphLLMLogger(CustomLogger):
 
         if not success:
             exc = kwargs.get("exception") or kwargs.get("traceback_exception")
-            entry["error"] = str(exc) if exc else slo.get("error_str", "")
+            raw_err = str(exc) if exc else str(slo.get("error_str", ""))
+            entry["error"] = _redact_endpoint_for_log(raw_err)
 
         if settings.llm_log_content:
             messages = kwargs.get("messages")

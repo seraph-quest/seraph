@@ -467,7 +467,7 @@ async def test_screenshot_folder_analysis_job_times_out_stuck_analysis(monkeypat
         return 1
 
     async def fake_analyze_pending(*, limit, concurrency):
-        await asyncio.sleep(1)
+        await asyncio.Event().wait()
         raise AssertionError("stuck analysis should be cancelled by the job timeout")
 
     async def fake_log_scheduler_job_event(*, job_name, outcome, details):
@@ -975,3 +975,94 @@ async def test_retryable_failed_cooldown_does_not_starve_pending_and_expired_ret
     second = await analyze_pending_screenshot_folder_observations(limit=1)
     assert second.scanned == 1 and second.analyzed == 1
     assert calls == ["newer-pending.png", "retry-failed.png"]
+
+
+@pytest.mark.asyncio
+async def test_screenshot_folder_analysis_throttles_empty_backlog_skip_audit_events(monkeypatch):
+    from src.scheduler.jobs.screenshot_folder_analysis import (
+        _EMPTY_BACKLOG_AUDIT_INTERVAL_SECONDS,
+        reset_empty_backlog_audit_throttle,
+        run_screenshot_folder_analysis,
+    )
+    from tests.support.clock import use_fake_clock
+
+    reset_empty_backlog_audit_throttle()
+    events: list[dict] = []
+    results = iter([
+        ScreenshotFolderAnalysisResult(scanned=0, analyzed=0, failed=0, skipped=0),  # poll 1: empty (audited)
+        ScreenshotFolderAnalysisResult(scanned=0, analyzed=0, failed=0, skipped=0),  # poll 2: empty (suppressed)
+        ScreenshotFolderAnalysisResult(scanned=0, analyzed=0, failed=0, skipped=0),  # poll 3: at 3599s (suppressed)
+        ScreenshotFolderAnalysisResult(scanned=0, analyzed=0, failed=0, skipped=0),  # poll 4: after 1h (audited)
+        ScreenshotFolderAnalysisResult(scanned=1, analyzed=1, failed=0, skipped=0),  # poll 5: batch 1 (work)
+        ScreenshotFolderAnalysisResult(scanned=0, analyzed=0, failed=0, skipped=0),  # poll 5: batch 2 (end loop)
+        ScreenshotFolderAnalysisResult(scanned=0, analyzed=0, failed=0, skipped=0),  # poll 6: empty after work (audited)
+        ScreenshotFolderAnalysisResult(scanned=0, analyzed=0, failed=0, skipped=0),  # poll 7: empty (suppressed)
+    ])
+
+    async def fake_background_slots():
+        return 1
+
+    async def fake_analyze_pending(*, limit, concurrency):
+        del limit, concurrency
+        return next(results)
+
+    async def fake_log_scheduler_job_event(*, job_name, outcome, details):
+        events.append({"job_name": job_name, "outcome": outcome, "details": details})
+
+    monkeypatch.setattr(
+        "src.scheduler.jobs.screenshot_folder_analysis.screenshot_semantic_analysis_background_slots",
+        fake_background_slots,
+    )
+    monkeypatch.setattr(
+        "src.scheduler.jobs.screenshot_folder_analysis.analyze_pending_screenshot_folder_observations",
+        fake_analyze_pending,
+    )
+    monkeypatch.setattr(
+        "src.scheduler.jobs.screenshot_folder_analysis.log_scheduler_job_event",
+        fake_log_scheduler_job_event,
+    )
+    monkeypatch.setattr(
+        "src.runtime_plugins.profiles.screenshot_folder_ingest_enabled",
+        lambda: True,
+    )
+
+    with use_fake_clock() as fake_clock:
+        # First empty poll audits transition; second consecutive empty poll is suppressed.
+        await run_screenshot_folder_analysis()
+        await run_screenshot_folder_analysis()
+        assert len(events) == 1
+        assert events[0]["outcome"] == "skipped"
+        assert events[0]["details"]["stopped_reason"] == "backlog_empty"
+
+        # Still suppressed just before the hourly interval elapses.
+        fake_clock.advance(_EMPTY_BACKLOG_AUDIT_INTERVAL_SECONDS - 1.0)
+        await run_screenshot_folder_analysis()
+        assert len(events) == 1
+
+        # After the hourly interval elapses, empty backlog audits again.
+        fake_clock.advance(2.0)
+        await run_screenshot_folder_analysis()
+        assert len(events) == 2
+        assert events[1]["details"]["stopped_reason"] == "backlog_empty"
+
+        # Real work audits immediately and clears the throttle so the next empty poll audits again,
+        # and the following empty poll is suppressed again.
+        await run_screenshot_folder_analysis()
+        await run_screenshot_folder_analysis()
+        await run_screenshot_folder_analysis()
+    assert [ev["outcome"] for ev in events] == ["skipped", "skipped", "succeeded", "skipped"]
+    assert events[-1]["details"]["stopped_reason"] == "backlog_empty"
+
+    # Backward clock jump never suppresses an empty-backlog audit indefinitely.
+    from types import SimpleNamespace
+    from src.scheduler.jobs.screenshot_folder_analysis import _should_audit_empty_backlog
+    current_monotonic = 100.0
+    monkeypatch.setattr(
+        "src.scheduler.jobs.screenshot_folder_analysis.get_clock",
+        lambda: SimpleNamespace(monotonic=lambda: current_monotonic),
+    )
+    reset_empty_backlog_audit_throttle()
+    assert _should_audit_empty_backlog() is True
+    assert _should_audit_empty_backlog() is False
+    current_monotonic = 10.0
+    assert _should_audit_empty_backlog() is True

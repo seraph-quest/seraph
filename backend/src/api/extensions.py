@@ -101,6 +101,12 @@ _BUILTIN_CHANNEL_ADAPTERS = (
         "reference": "builtin:native_notification",
     },
 )
+_TELEGRAM_BUILTIN_CHANNEL_ADAPTER = {
+    "extension_id": "seraph.builtin-channel-adapters",
+    "name": "telegram",
+    "transport": "telegram",
+    "reference": "builtin:telegram",
+}
 _REDACTED_CONFIG_SENTINEL = "__SERAPH_STORED_SECRET__"
 _NEW_SECRET_CONFIG_SENTINEL = "__SERAPH_NEW_SECRET_VALUE__"
 _LIFECYCLE_APPROVAL_TTL_SECONDS = 5 * 60.0
@@ -572,6 +578,13 @@ def _active_channel_adapter_payloads(state_payload: dict[str, Any]) -> list[dict
         if builtin["transport"] in active_transports:
             continue
         payloads.append(dict(builtin))
+    from src.extensions.telegram_transport import default_telegram_transport
+
+    if (
+        "telegram" not in active_transports
+        and default_telegram_transport.is_ready_for_unattended_delivery()
+    ):
+        payloads.append(dict(_TELEGRAM_BUILTIN_CHANNEL_ADAPTER))
     return payloads
 
 
@@ -581,6 +594,9 @@ def _channel_routing_response(state_payload: dict[str, Any]) -> dict[str, Any]:
     from src.scheduler.connection_manager import ws_manager
 
     active_transports = {item["transport"] for item in adapters}
+    from src.extensions.telegram_transport import default_telegram_transport
+
+    telegram_available = default_telegram_transport.is_ready_for_unattended_delivery()
     transport_statuses = [
         {
             **transport_runtime_status(
@@ -588,6 +604,7 @@ def _channel_routing_response(state_payload: dict[str, Any]) -> dict[str, Any]:
                 active_transports=active_transports,
                 websocket_connection_count=ws_manager.active_count,
                 daemon_connected=context_manager.is_daemon_connected(),
+                telegram_available=telegram_available,
             ),
             "adapter": next((item for item in adapters if item["transport"] == transport), None),
         }
@@ -604,6 +621,7 @@ def _channel_routing_response(state_payload: dict[str, Any]) -> dict[str, Any]:
             active_transports=active_transports,
             websocket_connection_count=ws_manager.active_count,
             daemon_connected=context_manager.is_daemon_connected(),
+            telegram_available=telegram_available,
         ),
     }
 

@@ -756,7 +756,12 @@ def _embed_texts(
     _validate_inputs(texts)
     if not texts:
         return []
-    from src.model_fabric.retirement import OPENROUTER_RETIRED_REASON, openrouter_retired
+    from src.model_fabric.retirement import (
+        NO_ACTIVE_PROVIDER_REASON,
+        OPENROUTER_RETIRED_REASON,
+        PROVIDER_POLICY_REVOKED_REASON,
+        openrouter_retired,
+    )
     if openrouter_retired():
         # ADR-035: the OpenRouter embedding route is retired. Only a
         # configured local ONNX, own-server, or NEAR TEE embedding slot may
@@ -768,7 +773,16 @@ def _embed_texts(
             # ADR-040: the slot is on the operator's own server; no NEAR fallback.
             return embed_batch_own_server(texts, principal=principal)[0]
         if not near_tee_embedding_configured():
-            _raise_configuration(OPENROUTER_RETIRED_REASON, batch_size=len(texts))
+            configured = read_model_fabric_configuration()
+            if getattr(configured, "egress_revoked", False):
+                reason = PROVIDER_POLICY_REVOKED_REASON
+            elif getattr(configured, "status", None) == "degraded":
+                reason = str(getattr(configured, "error_code", None) or OPENROUTER_RETIRED_REASON)
+            elif getattr(configured, "openrouter_setup", None) is not None:
+                reason = OPENROUTER_RETIRED_REASON
+            else:
+                reason = NO_ACTIVE_PROVIDER_REASON
+            _raise_configuration(reason, batch_size=len(texts))
         return embed_batch_near_tee(texts, principal=principal)[0]
     model = _configured_model(batch_size=len(texts))
     _validate_route_policy(batch_size=len(texts), model=model)

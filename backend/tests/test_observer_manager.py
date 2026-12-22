@@ -39,29 +39,25 @@ class TestContextManagerDefaults:
 
 
 class TestContextManagerRefresh:
-    def test_active_observer_definitions_can_disable_all_packaged_sources(self, tmp_path):
+    def test_active_observer_definitions_can_disable_all_packaged_sources(self, tmp_path, monkeypatch):
         workspace_dir = tmp_path / "workspace"
         workspace_dir.mkdir()
-        original_workspace_dir = settings.workspace_dir
-        settings.workspace_dir = str(workspace_dir)
-        try:
-            save_extension_state_payload(
-                {
-                    "extensions": {
-                        "seraph.core-observer-sources": {
-                            "connector_state": {
-                                "observers/definitions/time.yaml": {"enabled": False},
-                                "observers/definitions/calendar.yaml": {"enabled": False},
-                                "observers/definitions/git.yaml": {"enabled": False},
-                                "observers/definitions/goals.yaml": {"enabled": False},
-                            }
+        monkeypatch.setattr(settings, "workspace_dir", str(workspace_dir))
+        save_extension_state_payload(
+            {
+                "extensions": {
+                    "seraph.core-observer-sources": {
+                        "connector_state": {
+                            "observers/definitions/time.yaml": {"enabled": False},
+                            "observers/definitions/calendar.yaml": {"enabled": False},
+                            "observers/definitions/git.yaml": {"enabled": False},
+                            "observers/definitions/goals.yaml": {"enabled": False},
                         }
                     }
                 }
-            )
-            assert _active_observer_definitions() == []
-        finally:
-            settings.workspace_dir = original_workspace_dir
+            }
+        )
+        assert _active_observer_definitions() == []
 
     @pytest.mark.asyncio
     async def test_refresh_populates_time(self):
@@ -561,14 +557,14 @@ class TestContextManagerUpdates:
 
     def test_update_screen_context_records_heartbeat(self):
         """Every update_screen_context call records a heartbeat timestamp."""
+        from tests.support.clock import use_fake_clock
+
         mgr = ContextManager()
         assert mgr.get_context().last_daemon_post is None
-        before = time.time()
-        mgr.update_screen_context("Terminal", None)
-        after = time.time()
-        ts = mgr.get_context().last_daemon_post
-        assert ts is not None
-        assert before <= ts <= after
+        with use_fake_clock(start=1_000.0) as clock:
+            mgr.update_screen_context("Terminal", None)
+            ts = mgr.get_context().last_daemon_post
+            assert ts == clock.time()
 
     def test_heartbeat_updates_on_every_post(self):
         """Heartbeat timestamp updates on each call, even partial."""

@@ -34,7 +34,7 @@ async def test_drain_tracked_tasks_cancels_stalled_work():
 
     async def _worker():
         try:
-            await asyncio.sleep(60)
+            await asyncio.Event().wait()
         except asyncio.CancelledError:
             cancelled.set()
             raise

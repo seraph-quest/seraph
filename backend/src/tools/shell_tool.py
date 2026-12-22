@@ -202,22 +202,25 @@ def run_sandboxed_code(
         )
         return f"Error: Code execution timed out after {settings.sandbox_timeout}s."
     except httpx.ConnectError:
+        from src.audit.formatting import sanitize_inline_secrets
         log_integration_event_sync(
             integration_type="sandbox",
             name="snekbox",
             outcome="unavailable",
-            details={"sandbox_url": sandbox_url},
+            details={"sandbox_url": sanitize_inline_secrets(sandbox_url)},
         )
         return "Error: Sandbox service is not available. The snekbox container may not be running."
     except Exception as e:
+        from src.audit.formatting import sanitize_inline_secrets
+        safe_err = sanitize_inline_secrets(str(e))
         log_integration_event_sync(
             integration_type="sandbox",
             name="snekbox",
             outcome="failed",
-            details={"error": str(e)},
+            details={"error": safe_err},
         )
-        logger.exception("Shell execution failed")
-        return f"Error: {e}"
+        logger.error("Shell execution failed (%s): %s", type(e).__name__, safe_err)
+        return f"Error: {safe_err}"
 
 
 def shell_execute(code: str, language: str = "python") -> str:

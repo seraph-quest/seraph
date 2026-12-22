@@ -21,7 +21,6 @@ import yaml
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import text, update
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import select
@@ -90,6 +89,25 @@ from src.workflows.routine_templates import (
     routine_slug,
     validate_generated_files,
 )
+from src.workflows.routine_contracts import (
+    _ROUTINE_NAME_PATTERN,
+    RoutineActivateRequest,
+    RoutineError,
+    RoutineExecuteRequest,
+    RoutineFromBoardCreateRequest,
+    RoutineFromBoardPreviewRequest,
+    RoutineFromRunRequest,
+    RoutineInstallRequest,
+    RoutineInvokeRequest,
+    RoutinePackageActivationRequest,
+    RoutinePackageDecisionRequest,
+    RoutinePackageRequest,
+    RoutinePublicationRequest,
+    RoutineRecoverRequest,
+    RoutineRevisionRequest,
+    RoutineRollbackRequest,
+    RoutineVersionRequest,
+)
 from src.workflows.routine_steps import RoutineStepContext, github_followthrough, guardian_watch_run
 from src.memory.procedure_recommendations import ProcedureFeedbackRequest
 from src.memory.procedure_recommendation_job import ProcedureRecommendationRequest, ProcedureRecommendationCancelRequest
@@ -147,129 +165,12 @@ ROUTINE_PACK_STEP_CONTRACT = (
 BOARD_ROUTINE_PREVIEW_TTL_SECONDS = 15 * 60
 BOARD_ROUTINE_NAMESPACE = uuid.UUID("b8cc4b0b-09bc-5f2d-9f91-3f1a3f76a8d4")
 BOARD_ROUTINE_INPUT_SCHEMA_VERSION = 1
-_ROUTINE_NAME_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9 _.-]{0,79}$"
 
 
 def _routine_reason_code(exc: BaseException) -> str:
     """A child's blocked reason: the exception type, except the typed GitHub seam refusal (#1335)."""
     from src.runtime_plugins.github_seam import UNAVAILABLE_CODE
     return UNAVAILABLE_CODE if getattr(exc, "code", None) == UNAVAILABLE_CODE else type(exc).__name__
-
-
-class RoutineError(ValueError):
-    def __init__(self, code: str, message: str | None = None, *, status_code: int = 409):
-        self.code = code
-        self.status_code = status_code
-        super().__init__(message or code)
-
-
-class RoutineFromRunRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    source_watch_job_id: str = Field(min_length=1, max_length=256)
-    source_packet_id: str = Field(min_length=1, max_length=256)
-    source_m3_job_id: str = Field(min_length=1, max_length=256)
-    name: str = Field(min_length=1, max_length=80, pattern=_ROUTINE_NAME_PATTERN)
-
-
-class RoutineFromBoardPreviewRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    source_task_id: str = Field(min_length=1, max_length=256)
-    action_task_id: str = Field(min_length=1, max_length=256)
-    expected_source_revision: int = Field(ge=1)
-    expected_action_revision: int = Field(ge=1)
-    name: str = Field(min_length=1, max_length=80, pattern=_ROUTINE_NAME_PATTERN)
-    idempotency_key: str = Field(min_length=1, max_length=256)
-
-
-class RoutineFromBoardCreateRequest(RoutineFromBoardPreviewRequest):
-    preview_digest: str = Field(min_length=64, max_length=64)
-
-
-class RoutineVersionRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    source_watch_job_id: str = Field(min_length=1, max_length=256)
-    source_packet_id: str = Field(min_length=1, max_length=256)
-    source_m3_job_id: str = Field(min_length=1, max_length=256)
-    name: str = Field(min_length=1, max_length=80, pattern=_ROUTINE_NAME_PATTERN)
-    expected_routine_revision: int = Field(ge=1)
-
-
-class RoutineInstallRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    version: int = Field(ge=1)
-    expected_routine_revision: int = Field(ge=1)
-    approval_id: str = Field(min_length=1, max_length=256)
-
-
-class RoutineActivateRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    version: int = Field(ge=1)
-    expected_routine_revision: int = Field(ge=1)
-
-
-class RoutinePackageRequest(BaseModel):
-    """Server derives every package identity and content from this selector."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    expected_routine_revision: int = Field(ge=1)
-
-
-class RoutinePackageActivationRequest(RoutinePackageRequest):
-    approval_id: str = Field(min_length=1, max_length=256)
-
-
-class RoutinePackageDecisionRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    expected_routine_revision: int = Field(ge=1)
-    decision: str = Field(pattern=r"^(approved|denied)$")
-
-
-class RoutineInvokeRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    version: int = Field(ge=1)
-    expected_routine_revision: int = Field(ge=1)
-    goal_id: str = Field(min_length=1, max_length=256)
-    expected_goal_revision: int = Field(ge=1)
-    source_watch_id: str = Field(min_length=1, max_length=256)
-    expected_watch_revision: int = Field(ge=1)
-    invocation_uuid: str = Field(min_length=1, max_length=80)
-
-
-class RoutineExecuteRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    approval_id: str = Field(min_length=1, max_length=256)
-    expected_routine_revision: int = Field(ge=1)
-
-
-class RoutinePublicationRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    title: str | None = Field(default=None, max_length=160)
-    body: str = Field(min_length=1, max_length=32_000)
-
-
-class RoutineRevisionRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    expected_routine_revision: int = Field(ge=1)
-    reason: str = Field(min_length=1, max_length=500)
-
-
-class RoutineRollbackRequest(RoutineRevisionRequest):
-    target_version: int = Field(ge=1)
-
-
-class RoutineRecoverRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
 
 
 def _now() -> datetime:

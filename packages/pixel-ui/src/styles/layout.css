@@ -1190,6 +1190,11 @@ html.px-console-document #root > :not(.px-shell) {
   border: 2px solid var(--px-line);
 }
 
+.px-editor-card--focused {
+  outline: 2px solid var(--px-accent);
+  outline-offset: 2px;
+}
+
 .px-editor-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));

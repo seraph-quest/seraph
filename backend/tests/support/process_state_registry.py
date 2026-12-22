@@ -64,6 +64,7 @@ PROCESS_STATE: dict[str, Entry] = {
     "src.execution.repo_isolation:_userns_flag_cache": Entry("container", RESTORE),
     "src.extensions.capability_execution:_JOURNAL_LOCKS": Entry("container", RESTORE),
     "src.extensions.capability_execution:_workspace_hosts": Entry("container", RESTORE),
+    "src.extensions.telegram_live_service:_LIVE_STATE": Entry("container", RESTORE),
     "src.guardian.opportunity_runtime:_executions": Entry("container", RESTORE),
     "src.integrations.calendar_controls:_CONTROL_LOCKS": Entry("container", RESTORE),
     "src.integrations.calendar_reschedule_runtime:_active_workers": Entry("container", RESTORE),
@@ -197,6 +198,7 @@ PROCESS_STATE: dict[str, Entry] = {
     "src.execution.repo_isolation:_cache_lock": Entry("primitive", RESTORE),
     "src.extensions.capability_execution:_JOURNAL_LOCKS_GUARD": Entry("primitive", RESTORE),
     "src.extensions.capability_execution:_workspace_hosts_lock": Entry("primitive", RESTORE),
+    "src.observer.delivery:_BUNDLE_DELIVERY_LOCK": Entry("primitive", RESTORE),
     "src.integrations.calendar_controls:_CONTROL_LOCKS_GUARD": Entry("primitive", RESTORE),
     "src.llm_runtime:_runtime_request_lock": Entry("primitive", RESTORE),
     "src.llm_runtime:_target_feedback_lock": Entry("primitive", RESTORE),
@@ -219,6 +221,10 @@ PROCESS_STATE: dict[str, Entry] = {
     "src.scheduler.background_inference:_lock": Entry("primitive", RESTORE),
     "src.execution.agent_network_allowlist:_lock": Entry("primitive", RESTORE),
     "src.scheduler.jobs.screenshot_folder_analysis:_ANALYSIS_LOCK": Entry("primitive", RESTORE),
+    "src.scheduler.jobs.screenshot_folder_analysis:_EMPTY_BACKLOG_AUDIT_STATE": Entry(
+        "container",
+        Reset("src.scheduler.jobs.screenshot_folder_analysis:reset_empty_backlog_audit_throttle"),
+    ),
     "src.scheduler.jobs.screenshot_folder_ingest:_INGEST_LOCK": Entry("primitive", RESTORE),
     "src.vault.refs:_lock": Entry("primitive", RESTORE),
     "src.workflows.native_software_engineering:_NATIVE_EXECUTION_LOCK": Entry("primitive", RESTORE),
@@ -239,6 +245,10 @@ PROCESS_STATE: dict[str, Entry] = {
     "src.auth.coach_phone:_POLICY": Entry("singleton", Shared(
         "#1478 the coach phone ingress policy: a frozen dataclass of tuple allow-lists, assigned once "
         "at import and never mutated, carrying no per-test state")),
+    "src.browser.live_runtime:live_browser_runtime": Entry(
+        "singleton",
+        Reset("src.browser.live_runtime:reset_live_browser_runtime"),
+    ),
     "src.browser.sessions:browser_session_runtime": Entry("singleton", RESTORE),
     "src.browser.sessions:profiled_interaction_sessions": Entry("singleton", RESTORE),
     "src.connectors.gmail_provider:gmail_mail_provider": Entry("singleton", RESTORE),

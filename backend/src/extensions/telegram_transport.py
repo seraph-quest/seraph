@@ -62,6 +62,7 @@ from src.vault.repository import vault_repository
 TELEGRAM_TRANSPORT_SCHEMA_VERSION = "seraph.telegram.transport.v1"
 TELEGRAM_TOKEN_SECRET_PREFIX = "telegram.transport.token:"
 TELEGRAM_CONSENT_TTL = timedelta(minutes=15)
+TELEGRAM_UNATTENDED_CONSENT_TTL = timedelta(days=365)
 TELEGRAM_PAIRING_MAX_TTL = timedelta(days=30)
 TELEGRAM_DEFAULT_MAX_ATTEMPTS = 3
 TELEGRAM_MAX_TEXT_CHARS = 50_000
@@ -258,7 +259,9 @@ class TelegramTransportReceipt:
 
 
 def _now() -> datetime:
-    return datetime.now(timezone.utc)
+    from src.utils.clock import get_clock
+
+    return get_clock().now(timezone.utc)
 
 
 def _aware(value: datetime | None) -> datetime | None:
@@ -385,6 +388,137 @@ class TelegramTransportAdapter:
         self.delivery_deadline_seconds = int(delivery_deadline_seconds)
         self.worker_id = f"telegram-worker:{uuid.uuid4().hex}"
         self._lock = asyncio.Lock()
+        self._poll_lock = asyncio.Lock()
+        self._unattended_ready = False
+        self._unattended_ready_until: datetime | None = None
+
+    def _clear_unattended_ready(self) -> None:
+        self._unattended_ready = False
+        self._unattended_ready_until = None
+
+    def _set_unattended_ready(self, *, consent_expires: datetime | None, pairing_expires: datetime | None) -> bool:
+        if consent_expires is None:
+            self._clear_unattended_ready()
+            return False
+        until = consent_expires
+        if pairing_expires is not None and pairing_expires < until:
+            until = pairing_expires
+        if until <= _now():
+            self._clear_unattended_ready()
+            return False
+        self._unattended_ready = True
+        self._unattended_ready_until = until
+        return True
+
+    def is_ready_for_unattended_delivery(self) -> bool:
+        """Non-blocking readiness check used by synchronous routing projections."""
+        if not self._unattended_ready:
+            return False
+        until = self._unattended_ready_until
+        if until is not None and until <= _now():
+            self._clear_unattended_ready()
+            return False
+        return True
+
+    async def refresh_unattended_ready(self) -> bool:
+        """Refresh ``_unattended_ready`` from durable pairing + consent state."""
+        current = _now()
+        async with db_engine.get_session() as db:
+            row = await self._state(db)
+            if row is None or row.pairing_state != "active" or row.revoked_at is not None:
+                self._clear_unattended_ready()
+                return False
+            if not row.token_secret_ref or not row.chat_id:
+                self._clear_unattended_ready()
+                return False
+            pairing_exp = _aware(row.pairing_expires_at)
+            if pairing_exp is not None and pairing_exp <= current:
+                self._clear_unattended_ready()
+                return False
+            consent_exp = _aware(row.transit_consent_expires_at)
+            if not row.transit_consent_reference or consent_exp is None or consent_exp <= current:
+                self._clear_unattended_ready()
+                return False
+            return self._set_unattended_ready(consent_expires=consent_exp, pairing_expires=pairing_exp)
+
+    async def send_proactive_message(
+        self,
+        *,
+        content: str,
+        idempotency_key: str,
+        reply_markup: dict[str, Any] | None = None,
+        expected_owner_principal_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Deliver an unattended message to the paired Telegram chat.
+
+        Requires an active, non-revoked pairing with valid transit consent and
+        a usable bot token in Vault; enforces ``expected_owner_principal_id``
+        when provided so one operator's message never routes to another's chat.
+        """
+        text = str(content or "").strip()
+        if not text:
+            raise TelegramTransportError("telegram_empty_content", "Message content is empty")
+        current = _now()
+        async with self._lock:
+            async with db_engine.get_session() as db:
+                row = await self._state(db)
+                if row is None or row.pairing_state != "active" or row.revoked_at is not None:
+                    self._clear_unattended_ready()
+                    raise TelegramTransportError("telegram_pairing_not_active", "Telegram pairing is not active")
+                if expected_owner_principal_id is not None and row.owner_principal_id != expected_owner_principal_id:
+                    raise TelegramTransportError("telegram_authority_mismatch", "Telegram pairing belongs to another operator")
+                pairing_exp = _aware(row.pairing_expires_at)
+                if pairing_exp is not None and pairing_exp <= current:
+                    self._clear_unattended_ready()
+                    raise TelegramTransportError("telegram_pairing_expired", "Telegram pairing has expired")
+                consent_exp = _aware(row.transit_consent_expires_at)
+                if not row.transit_consent_reference or not consent_exp or consent_exp <= current:
+                    self._clear_unattended_ready()
+                    raise TelegramTransportError("consent_missing", "Telegram transit consent is required")
+                if not row.chat_id or not row.token_secret_ref:
+                    self._clear_unattended_ready()
+                    raise TelegramTransportError("telegram_unconfigured", "Telegram pairing is incomplete")
+                token = await vault_repository.get(row.token_secret_ref)
+                if not token:
+                    self._clear_unattended_ready()
+                    raise TelegramTransportError("telegram_token_unavailable", "Telegram bot token is unavailable")
+                chat_id = int(row.chat_id)
+                owner = str(row.owner_principal_id or "")
+                session_id = str(row.operator_session_id or "")
+        sender = getattr(self.transport, "send_message", None)
+        if not callable(sender):
+            raise TelegramTransportError("telegram_transport_unavailable", "Telegram transport cannot send messages")
+        try:
+            response = await asyncio.wait_for(
+                sender(
+                    token=token,
+                    chat_id=chat_id,
+                    text=text[:4096],
+                    idempotency_key=idempotency_key,
+                    reply_markup=reply_markup,
+                ),
+                timeout=self.effect_timeout_seconds,
+            )
+        except TelegramTransportError:
+            raise
+        except Exception:
+            raise TelegramTransportError("telegram_send_failed", "Telegram delivery failed") from None
+        code, message_id = self._response(response)
+        if code is not None and 200 <= code < 300:
+            return {
+                "status": "delivered",
+                "response_code": code,
+                "external_message_id": message_id,
+                "chat_id": chat_id,
+                "owner_principal_id": owner,
+                "operator_session_id": session_id,
+            }
+        return {
+            "status": "failed",
+            "response_code": code,
+            "last_error": f"telegram_transport_http_{code or 502}",
+            "chat_id": chat_id,
+        }
 
     async def _state(self, db) -> TelegramTransportState | None:
         result = await db.execute(select(TelegramTransportState).where(TelegramTransportState.id == "telegram"))
@@ -478,6 +612,7 @@ class TelegramTransportAdapter:
                         setattr(existing, key, value)
                     db.add(existing)
                 await db.flush()
+                self._clear_unattended_ready()
                 return self._state_payload_from_row(await self._state(db), now=current)
 
     async def grant_consent(
@@ -487,12 +622,14 @@ class TelegramTransportAdapter:
         operator_session_id: str,
         boundary: str,
         ttl: timedelta = TELEGRAM_CONSENT_TTL,
+        unattended: bool = False,
     ) -> dict[str, Any]:
         owner = _owner(owner_principal_id)
         operator_session = _session(operator_session_id)
         if boundary not in {TELEGRAM_TRANSIT_CONSENT_SCOPE, OPENROUTER_INFERENCE_CONSENT_SCOPE}:
             raise TelegramTransportError("consent_scope_invalid", "Telegram consent boundary is invalid")
-        if ttl.total_seconds() <= 0 or ttl > TELEGRAM_CONSENT_TTL:
+        max_ttl = TELEGRAM_UNATTENDED_CONSENT_TTL if unattended else TELEGRAM_CONSENT_TTL
+        if ttl.total_seconds() <= 0 or ttl > max_ttl:
             raise TelegramTransportError("consent_expiry_invalid", "Telegram consent lifetime is outside the bound")
         async with self._lock:
             async with db_engine.get_session() as db:
@@ -507,6 +644,7 @@ class TelegramTransportAdapter:
                 if boundary == TELEGRAM_TRANSIT_CONSENT_SCOPE:
                     row.transit_consent_reference = reference
                     row.transit_consent_expires_at = expiry
+                    self._set_unattended_ready(consent_expires=expiry, pairing_expires=_aware(row.pairing_expires_at))
                 else:
                     row.model_consent_reference = reference
                     row.model_consent_expires_at = expiry
@@ -535,6 +673,7 @@ class TelegramTransportAdapter:
                 if boundary == TELEGRAM_TRANSIT_CONSENT_SCOPE:
                     row.transit_consent_expires_at = current
                     row.transit_consent_reference = None
+                    self._clear_unattended_ready()
                     await db.execute(
                         update(TelegramTransportOutbox)
                         .where(
@@ -566,6 +705,7 @@ class TelegramTransportAdapter:
                 row.pairing_state = "revoked"
                 row.revoked_at = current
                 row.updated_at = current
+                self._clear_unattended_ready()
                 db.add(row)
                 await db.execute(
                     update(TelegramTransportOutbox)
@@ -617,12 +757,16 @@ class TelegramTransportAdapter:
                 "telegram_transit": consent_payload(row.transit_consent_reference, row.transit_consent_expires_at),
                 "openrouter_inference": consent_payload(row.model_consent_reference, row.model_consent_expires_at),
             },
-            "transport_mode": "injected_recording" if getattr(self.transport, "intercepted", False) else "unavailable",
-            "live_transport": False,
+            "transport_mode": (
+                "live_http"
+                if getattr(self.transport, "live_transport", False)
+                else "injected_recording" if getattr(self.transport, "intercepted", False) else "unavailable"
+            ),
+            "live_transport": bool(getattr(self.transport, "live_transport", False)),
             "polling_enabled": bool(
-                getattr(self.transport, "intercepted", False)
+                (getattr(self.transport, "live_transport", False) or getattr(self.transport, "intercepted", False))
                 and callable(getattr(self.transport, "get_updates", None))
-                and row.pairing_state == "active"
+                and row.pairing_state in {"active", "awaiting_start"}
             ),
         }
 
@@ -844,8 +988,12 @@ class TelegramTransportAdapter:
             "updates_received": len(items),
             "updates_processed": len(results),
             "updates": results,
-            "transport": "injected_recording" if getattr(self.transport, "intercepted", False) else "unavailable",
-            "live_transport": False,
+            "transport": (
+                "live_http"
+                if getattr(self.transport, "live_transport", False)
+                else "injected_recording" if getattr(self.transport, "intercepted", False) else "unavailable"
+            ),
+            "live_transport": bool(getattr(self.transport, "live_transport", False)),
         }
 
     async def _build_update(self, payload: dict[str, Any], row: TelegramTransportState, *, now: datetime) -> TelegramUpdate:

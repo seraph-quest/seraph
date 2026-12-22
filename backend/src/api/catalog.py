@@ -30,6 +30,7 @@ from src.extensions.permissions import evaluate_tool_permissions
 from src.extensions.registry import (
     ExtensionRecord,
     ExtensionRegistry,
+    ExtensionRegistrySnapshot,
     bundled_manifest_root,
     default_manifest_roots_for_workspace,
 )
@@ -112,8 +113,14 @@ def _extension_catalog_entry(
     *,
     doctor_result: Any | None = None,
     load_errors: list[Any] | None = None,
+    runtime_snapshot: ExtensionRegistrySnapshot | None = None,
 ) -> dict[str, Any]:
-    installed = _runtime_extension_registry().snapshot().get_extension(extension.id)
+    effective_runtime_snapshot = (
+        runtime_snapshot
+        if runtime_snapshot is not None
+        else _runtime_extension_registry().snapshot()
+    )
+    installed = effective_runtime_snapshot.get_extension(extension.id)
     installed_version = (
         installed.manifest.version
         if installed is not None and installed.manifest is not None
@@ -204,6 +211,7 @@ def _extension_catalog_entry(
 def _load_catalog_extension_packages() -> list[dict[str, Any]]:
     registry = _catalog_extension_registry()
     snapshot = registry.snapshot()
+    runtime_snapshot = _runtime_extension_registry().snapshot()
     doctor = doctor_snapshot(snapshot)
     doctor_by_id = {result.extension_id: result for result in doctor.results}
     return [
@@ -211,6 +219,7 @@ def _load_catalog_extension_packages() -> list[dict[str, Any]]:
             extension,
             doctor_result=doctor_by_id.get(extension.id),
             load_errors=snapshot.load_errors,
+            runtime_snapshot=runtime_snapshot,
         )
         for extension in snapshot.extensions
     ]
@@ -812,26 +821,38 @@ async def get_catalog():
     return {"items": items}
 
 
+_CATALOG_DEPENDENT_SEARCH_KINDS: frozenset[CatalogSearchKind] = frozenset({
+    CatalogSearchKind.SKILL,
+    CatalogSearchKind.PACK,
+})
+
+
 @router.get("/catalog/search", response_model=CatalogSearchResponse)
 async def get_catalog_search(
     q: str = Query(default="", max_length=200),
     kind: CatalogSearchKind | None = Query(default=None),
-    limit: int = Query(default=50, ge=1, le=200),
+    limit: int = Query(default=50, ge=1, le=500),
 ) -> CatalogSearchResponse:
     """Unified search across connections, skills, packs, routines, tools, and settings."""
-    try:
-        catalog = _load_catalog()
-    except (OSError, json.JSONDecodeError, ValueError):
-        logger.warning("Failed to load catalog JSON during search", exc_info=True)
-        catalog = {"skills": [], "mcp_servers": [], "extension_packages": []}
+    needs_catalog = kind is None or kind in _CATALOG_DEPENDENT_SEARCH_KINDS
+    catalog: dict[str, list[dict[str, Any]]] = {
+        "skills": [],
+        "mcp_servers": [],
+        "extension_packages": [],
+    }
     installed_skills: set[str] = set()
-    try:
-        for loaded in skill_manager.list_skills():
-            name = loaded.get("name") if isinstance(loaded, dict) else getattr(loaded, "name", None)
-            if isinstance(name, str) and name.strip():
-                installed_skills.add(name.strip())
-    except Exception:
-        logger.debug("Skipping loaded skill set during catalog search", exc_info=True)
+    if needs_catalog:
+        try:
+            catalog = _load_catalog()
+        except (OSError, json.JSONDecodeError, ValueError):
+            logger.warning("Failed to load catalog JSON during search", exc_info=True)
+        try:
+            for loaded in skill_manager.list_skills():
+                name = loaded.get("name") if isinstance(loaded, dict) else getattr(loaded, "name", None)
+                if isinstance(name, str) and name.strip():
+                    installed_skills.add(name.strip())
+        except Exception:
+            logger.debug("Skipping loaded skill set during catalog search", exc_info=True)
     return search_catalog(
         query=q,
         kind=kind,

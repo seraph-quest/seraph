@@ -8,6 +8,7 @@ import {
   HostPlatform,
   MessageKind,
   RpgView,
+  SettingsSection,
   SttBackendMode,
   ThemeMode,
   VpnConnectivityState,
@@ -1354,5 +1355,48 @@ describe("SeraphPixelApp 4-view cockpit and Floating HUD", () => {
     const sanctum = screen.getByTestId("sanctum-view");
     expect(within(sanctum).getByText("Offline")).toBeInTheDocument();
     expect(within(sanctum).queryByText("Ready")).not.toBeInTheDocument();
+  });
+
+  it("shows Companion | Focus switch only on Chat and wires ArmoryView bento + System Map inspector CTAs", async () => {
+    const openSettings = vi.fn();
+    const { bridge } = createMockBridge({ openSettings });
+    render(<SeraphPixelApp bridge={bridge} />);
+
+    // Chat (Sanctum) shows Companion | Focus mode switch
+    expect(screen.getByTestId("overlay-mode-companion")).toBeInTheDocument();
+    expect(screen.getByTestId("overlay-mode-deep_work")).toBeInTheDocument();
+
+    // Navigating to Work hides Companion | Focus switch
+    fireEvent.click(screen.getByRole("tab", { name: /Work/i }));
+    await waitFor(() => expect(screen.getByTestId("quest-log-view")).toBeInTheDocument());
+    expect(screen.queryByTestId("overlay-mode-companion")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("overlay-mode-deep_work")).not.toBeInTheDocument();
+
+    // Navigating to System (Armory) keeps Companion | Focus hidden and uses bento layout outside subtabs
+    fireEvent.click(screen.getByRole("tab", { name: /System/i }));
+    await waitFor(() => expect(screen.getByTestId("armory-view")).toBeInTheDocument());
+    expect(screen.queryByTestId("overlay-mode-companion")).not.toBeInTheDocument();
+    const armoryView = screen.getByTestId("armory-view");
+    expect(armoryView).toHaveClass("px-armory-shell");
+    const controlsPanel = document.getElementById("system-panel-controls");
+    expect(controlsPanel).toHaveClass("px-armory-bento");
+    expect(controlsPanel?.style.display).not.toBe("contents");
+
+    // Switch to System Map sub-tab and verify inspector CTAs work
+    fireEvent.click(screen.getByTestId("system-tab-map"));
+    await waitFor(() => expect(screen.getByTestId("system-map-canvas")).toBeInTheDocument());
+    fireEvent.click(screen.getByTestId("sysmap-node-model-route"));
+    const settingsBtn = screen.getByTestId("sysmap-inspector-settings");
+    fireEvent.click(settingsBtn);
+    expect(openSettings).toHaveBeenCalledWith(SettingsSection.Model, "model-route");
+
+    const controlsBtn = screen.getByTestId("sysmap-inspector-controls");
+    fireEvent.click(controlsBtn);
+    await waitFor(() => expect(document.getElementById("system-panel-controls")).toBeInTheDocument());
+
+    // Returning to Chat restores Companion | Focus switch
+    fireEvent.click(screen.getByRole("tab", { name: /Chat/i }));
+    await waitFor(() => expect(screen.getByTestId("sanctum-view")).toBeInTheDocument());
+    expect(screen.getByTestId("overlay-mode-companion")).toBeInTheDocument();
   });
 });

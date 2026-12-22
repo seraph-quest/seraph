@@ -5,6 +5,7 @@ export interface PixelBadgeProps {
   tone?: BadgeTone;
   children: ReactNode;
   className?: string;
+  title?: string;
 }
 
 const TONE_CLASS: Record<BadgeTone, string> = {
@@ -19,9 +20,10 @@ export function PixelBadge({
   tone = BadgeTone.Off,
   children,
   className = "",
+  title,
 }: PixelBadgeProps) {
   return (
-    <span className={`${TONE_CLASS[tone]} ${className}`.trim()}>
+    <span className={`${TONE_CLASS[tone]} ${className}`.trim()} title={title}>
       <span className="px-badge-dot" aria-hidden="true" />
       <span>{children}</span>
     </span>

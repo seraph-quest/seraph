@@ -61,6 +61,7 @@ jobs:
           cache-dependency-path: docs/package-lock.json
       - run: python3 scripts/check_docs_contract.py
       - run: python3 scripts/check_strategy_claims.py
+      - run: python3 scripts/check_versions.py
       - run: npm ci
         working-directory: docs
       - run: npm run typecheck

@@ -1601,6 +1601,7 @@ export function ArmoryView({
                   <PixelButton
                     variant={recordingHotkey ? ButtonVariant.Primary : ButtonVariant.Secondary}
                     aria-pressed={recordingHotkey}
+                    data-recording-hotkey={recordingHotkey ? "true" : undefined}
                     onClick={() => setRecordingHotkey((prev) => !prev)}
                   >
                     <span>{recordingHotkey ? "Press combo… (Esc)" : "Record Key"}</span>

@@ -23,6 +23,7 @@ import { ConnectorsTab } from "./ConnectorsTab";
 import { DedicatedBrowserProfileCard } from "./DedicatedBrowserProfileCard";
 import { DesktopControlLaneCard } from "./DesktopControlLaneCard";
 import { DeviceMeshGrid } from "./DeviceMeshGrid";
+import { ExtensionsTab } from "./ExtensionsTab";
 import { LocalModelPackCard } from "./LocalModelPackCard";
 
 export interface SettingsDrawerProps {
@@ -40,6 +41,7 @@ const DRAWER_TABS = [
   { id: SettingsSection.General, label: "General", icon: <PixelIcon name={PixelIconName.Settings} /> },
   { id: SettingsSection.Model, label: "Model", icon: <PixelIcon name={PixelIconName.Spark} /> },
   { id: SettingsSection.Connectors, label: "Connectors", icon: <PixelIcon name={PixelIconName.Plug} /> },
+  { id: SettingsSection.Extensions, label: "Extensions", icon: <PixelIcon name={PixelIconName.Armory} /> },
   { id: SettingsSection.Checkup, label: "Checkup", icon: <PixelIcon name={PixelIconName.Check} /> },
   { id: SettingsSection.Security, label: "Security", icon: <PixelIcon name={PixelIconName.Shield} /> },
   { id: SettingsSection.Audit, label: "Audit", icon: <PixelIcon name={PixelIconName.Codex} /> },
@@ -56,6 +58,8 @@ export function normalizeSettingsDrawerTab(section?: SettingsSection | string): 
     case SettingsSection.Forgejo:
     case SettingsSection.Integrations:
       return SettingsSection.Connectors;
+    case SettingsSection.Extensions:
+      return SettingsSection.Extensions;
     case SettingsSection.Checkup:
     case "diagnostics":
       return SettingsSection.Checkup;
@@ -163,7 +167,11 @@ export function SettingsDrawer({
         if (paired) {
           return;
         }
-        if (tab === SettingsSection.Checkup || tab === SettingsSection.Connectors) {
+        if (
+          tab === SettingsSection.Checkup
+          || tab === SettingsSection.Connectors
+          || tab === SettingsSection.Extensions
+        ) {
           return;
         }
         if (tab === SettingsSection.Model) {
@@ -594,6 +602,8 @@ export function SettingsDrawer({
             </PixelFrame>
           ) : activeTab === SettingsSection.Connectors ? (
             <ConnectorsTab bridge={bridge} focusTarget={focusTarget} />
+          ) : activeTab === SettingsSection.Extensions ? (
+            <ExtensionsTab bridge={bridge} focusTarget={focusTarget} onOpenArmory={onOpenArmory} />
           ) : activeTab === SettingsSection.Checkup ? (
             <CheckupPanel
               bridge={bridge}

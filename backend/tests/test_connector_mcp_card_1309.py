@@ -199,6 +199,9 @@ async def test_turning_on_connects_through_the_manager_and_allows_no_tool(client
         {
             "name": "create_issue",
             "kind": "send",
+            "effect": "external_write",
+            "approval": "ask_every_time",
+            "classification_source": "default_send",
             "allowed": False,
             "schema_drifted": False,
             "pinned_digest": None,
@@ -208,6 +211,9 @@ async def test_turning_on_connects_through_the_manager_and_allows_no_tool(client
         {
             "name": "search_issues",
             "kind": "send",
+            "effect": "external_write",
+            "approval": "ask_every_time",
+            "classification_source": "default_send",
             "allowed": False,
             "schema_drifted": False,
             "pinned_digest": None,

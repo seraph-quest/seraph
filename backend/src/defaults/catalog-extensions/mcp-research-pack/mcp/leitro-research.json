@@ -1,0 +1,8 @@
+{
+  "name": "leitro-research",
+  "url": "https://mcp.leitro.example/mcp",
+  "description": "Operator-pinned read-only Leitro MCP research adapter (disabled by default; configure endpoint and token before enabling).",
+  "auth_hint": "Configure an operator-scoped read-only Leitro MCP credential in Seraph settings before enabling.",
+  "transport": "streamable-http",
+  "enabled": false
+}

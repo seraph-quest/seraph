@@ -1,0 +1,8 @@
+name: mcp-research-readonly
+description: Operator-pinned read-only MCP research preset for Leitro MCP and Gleanly knowledge digests.
+mode: balanced
+include_tools: []
+capabilities:
+  - mcp_research_readonly
+  - knowledge_digest
+enabled: false

@@ -1,0 +1,26 @@
+id: seraph.research-radar-pack
+version: 2026.12.22
+display_name: Proactive Research Radar Pack
+kind: capability-pack
+compatibility:
+  seraph: ">=2026.4.11"
+publisher:
+  name: Seraph
+trust: bundled
+summary: Multi-repo Git work-context and academic feed radar via pinned HTTPS.
+description: Declarative proactive research pack combining local Git work-context signals with pinned HTTPS academic feeds (arXiv, OpenAlex, Semantic Scholar) for daily dossier synthesis.
+permissions:
+  tools:
+    - web_search
+    - browse_webpage
+    - write_file
+  execution_boundaries:
+    - external_read
+    - workspace_write
+  network: true
+contributes:
+  skills:
+    - skills/work-and-paper-radar.md
+    - skills/inbox-capture-digest.md
+  toolset_presets:
+    - presets/toolset/research-radar.yaml

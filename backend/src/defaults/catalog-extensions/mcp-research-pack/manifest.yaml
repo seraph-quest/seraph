@@ -1,0 +1,24 @@
+id: seraph.mcp-research-pack
+version: 2026.12.22
+display_name: MCP Read-Only Research Pack
+kind: connector-pack
+compatibility:
+  seraph: ">=2026.4.11"
+publisher:
+  name: Seraph
+trust: bundled
+summary: Declarative read-only MCP research pack templates for Leitro MCP and Gleanly.
+description: Packages operator-pinned read-only MCP connector templates for Leitro MCP and Gleanly with structured setup fields, options, and help documentation, using zero ambient credentials.
+permissions:
+  execution_boundaries:
+    - external_mcp
+  network: true
+contributes:
+  managed_connectors:
+    - connectors/managed/leitro-mcp.yaml
+    - connectors/managed/gleanly-mcp.yaml
+  mcp_servers:
+    - mcp/leitro-research.json
+    - mcp/gleanly-research.json
+  toolset_presets:
+    - presets/toolset/mcp-research-readonly.yaml

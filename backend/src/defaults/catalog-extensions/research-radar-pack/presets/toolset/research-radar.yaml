@@ -1,0 +1,12 @@
+name: research-radar
+description: Read-heavy research radar toolset for academic feeds, work context, and daily dossier artifacts.
+mode: balanced
+include_tools:
+  - web_search
+  - browse_webpage
+  - write_file
+capabilities:
+  - research
+  - synthesis
+  - dossier_artifacts
+enabled: true

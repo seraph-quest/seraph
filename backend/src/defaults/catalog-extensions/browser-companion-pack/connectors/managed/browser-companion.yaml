@@ -1,0 +1,85 @@
+name: browser-companion
+provider: dsh_browser_agent
+description: Declarative setup guide and metadata for the local dsh-browser-agent MV3 browser extension (Chrome, Brave, Firefox). Ships disabled with zero ambient credentials and fail-closed ask_every_time governance.
+auth_kind: api_key
+enabled: false
+classification:
+  access_mode: ask_every_time
+  operator_pinned: false
+  ambient_credentials: false
+capabilities:
+  - browser.snapshot
+  - browser.interact
+  - browser.tabs
+setup_steps:
+  - Install and load the dsh-browser-agent Manifest V3 extension in Chrome, Brave, or Firefox (~/.dsh/browser-extension for Chromium, or dist-firefox/manifest.json in Firefox).
+  - "Enable mcp.enabled: true in the local bridge-browser plugin configuration so it listens on 127.0.0.1 and writes ~/.dsh/browser-mcp.json and ~/.dsh/browser-mcp-token."
+  - Record your local bridge URL and DSH home path in the declarative connector fields below for operator reference. Note that Seraph's site_policy.py currently blocks 127.0.0.1 loopback MCP URLs until explicit opt-in loopback MCP support ships.
+  - Open the browser extension side panel and confirm Connected status before using dsh-browser-agent with a compatible local MCP client (or packages/browser/mcp-server/bin/dsh-browser-mcp.mjs).
+config_fields:
+  - key: bridge_url
+    label: Local Bridge Loopback URL (Declarative Reference)
+    secret: false
+    required: true
+    input: url
+    group: data
+    help_md: "Declarative operator metadata recording the local bridge URL from `~/.dsh/browser-mcp.json` (when `mcp.enabled: true` is active in `bridge-browser`). This field is stored as connector metadata only; it is not enforced as loopback-only by connector validation and does not register or mutate a live MCP server."
+  - key: dsh_home
+    label: Local DSH Home Directory (Declarative Reference)
+    secret: false
+    required: false
+    input: text
+    group: data
+    help_md: "Declarative operator metadata recording the local directory containing `browser-mcp.json` and `browser-mcp-token` (typically `~/.dsh`). Seraph never reads ambient files or credentials from this path."
+  - key: browser_family
+    label: Companion Browser
+    secret: false
+    required: true
+    input: select
+    group: options
+    options:
+      - chrome
+      - brave
+      - firefox
+    help_md: Choose the local browser running the dsh-browser-agent MV3 extension.
+  - key: approval_posture
+    label: Approval Governance
+    secret: false
+    required: true
+    input: select
+    group: options
+    options:
+      - ask_every_time
+    help_md: "Fixed fail-closed posture. REVIEWED_READ_ONLY_MCP_TOOLS is currently empty, and `operator_read_pins` rejects `PACK_MANAGED` (`source=\"extension\"`) and URL-less stdio servers."
+data:
+  bridge_endpoint_file: "~/.dsh/browser-mcp.json"
+  bridge_token_file: "~/.dsh/browser-mcp-token"
+  stdio_shim_path: "packages/browser/mcp-server/bin/dsh-browser-mcp.mjs"
+options:
+  browser_family:
+    - chrome
+    - brave
+    - firefox
+  approval_posture:
+    - ask_every_time
+  transport_mode:
+    - streamable-http
+    - stdio-shim
+help_md: |
+  # Browser Companion Pack (dsh-browser-agent)
+
+  Declarative companion pack documenting how to pair the local `dsh-browser-agent` Manifest V3 browser extension (Chrome, Brave, or Firefox) with Seraph's governance model.
+
+  ## Setup
+  1. Install `dsh-browser-agent` locally and load the MV3 extension in your browser (`~/.dsh/browser-extension` for Chrome/Brave, or `extensions/dsh-browser/dist-firefox/manifest.json` in Firefox).
+  2. Enable the loopback MCP endpoint in your `bridge-browser` plugin config (`mcp: { enabled: true }`). On startup, the plugin listens on `127.0.0.1` only and writes `~/.dsh/browser-mcp.json` (`{ url, pid }`) and `~/.dsh/browser-mcp-token` (mode `0600`).
+  3. Record `bridge_url` and `dsh_home` here as declarative operator metadata. For local stdio MCP clients, point the client at `packages/browser/mcp-server/bin/dsh-browser-mcp.mjs` with `DSH_HOME` (or `DSH_BROWSER_MCP_URL` and `DSH_BROWSER_MCP_TOKEN`).
+
+  ## Current Seraph Backend Boundaries (Honest Status)
+  - **Loopback MCP transport not yet enabled in `site_policy.py`:** Seraph's `site_policy.py` currently blocks `127.0.0.1` (`internal_private`) MCP URLs until explicit opt-in loopback MCP support ships. Accordingly, this pack does not register a live `mcp_servers` entry on install, and `bridge_url` / `dsh_home` are stored strictly as declarative operator metadata.
+  - **No `PACK_MANAGED` URL/credential mutation:** Seraph rejects URL or credential edits on `PACK_MANAGED` MCP servers with HTTP 409; when opt-in loopback MCP support ships, operator-managed loopback entries will be configured directly under operator ownership rather than mutated through a pack-managed server record.
+  - **Disabled by default & zero ambient credentials:** Installing this pack makes zero live network calls and reads zero ambient environment variables or local token files.
+
+  ## Fail-Closed Governance & Security
+  - **Strict `ask_every_time` approval:** `REVIEWED_READ_ONLY_MCP_TOOLS` is currently empty, and Seraph's `mcp_classification.py` explicitly rejects `operator_read_pins` for `PACK_MANAGED` (`source="extension"`) servers and URL-less stdio servers. Every `browser_*` tool call fails closed to `send` / `external_write` / `ask_every_time` with no automatic read-only exemption.
+  - **Defense in depth:** In addition to Seraph's approval gate, `dsh-browser-agent` enforces payload-bound side-panel approval cards, site rules, taint tracking, a kill switch, and a local hash-chained audit log.

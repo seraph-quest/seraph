@@ -9,6 +9,7 @@ from src.api.blueprints import router as blueprints_router
 from src.api.browser import router as browser_router
 from src.api.calendar import router as calendar_router
 from src.api.mail import router as mail_router
+from src.api.connections import router as connections_router
 from src.api.connectors import router as connectors_router
 from src.api.canvas import router as canvas_router
 from src.api.catalog import router as catalog_router
@@ -61,6 +62,7 @@ api_router.include_router(blueprints_router, prefix="/api", tags=["blueprints"])
 api_router.include_router(browser_router, prefix="/api", tags=["browser"])
 api_router.include_router(calendar_router, prefix="/api", tags=["calendar"])
 api_router.include_router(mail_router, prefix="/api", tags=["mail"])
+api_router.include_router(connections_router, prefix="/api", tags=["connections"])
 api_router.include_router(connectors_router, prefix="/api", tags=["connectors"])
 api_router.include_router(canvas_router, prefix="/api", tags=["canvas"])
 api_router.include_router(catalog_router, prefix="/api", tags=["catalog"])

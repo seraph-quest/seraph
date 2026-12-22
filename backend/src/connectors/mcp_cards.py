@@ -39,13 +39,20 @@ network of its own.
 from __future__ import annotations
 
 import re
-from typing import Any
+from typing import Any, Mapping
 import unicodedata
 
 from src.connectors.manifest import (MAX_DISPLAY_NAME, MAX_MCP_TOOLS, MAX_MCP_TOOL_NAME, MCP_DATA_CLASS,
                                      MCP_SEND_APPROVAL, SCHEMA, ConnectorManifest, ConnectorManifestInvalid,
                                      validate_manifest)
 from src.connectors.manifest import _REFUSED_TEXT_CATEGORIES
+from src.connectors.mcp_classification import (
+    McpStoreSource,
+    McpToolClassification,
+    McpToolKind,
+    classify_mcp_tool,
+    resolve_mcp_store_source,
+)
 from src.connectors.sender import _look_alike
 
 AUTH_METHOD = "mcp"
@@ -100,7 +107,13 @@ def card_tool_names(tool_names: list[str]) -> list[str]:
                   if count == 1 and shown_plainly(name) and not _look_alike(name))[:MAX_MCP_TOOLS]
 
 
-def generate_manifest(server_name: str, config: dict[str, Any] | None, tool_names: list[str]) -> dict[str, Any]:
+def generate_manifest(
+    server_name: str,
+    config: dict[str, Any] | None,
+    tool_names: list[str],
+    *,
+    tool_classifications: Mapping[str, McpToolClassification] | None = None,
+) -> dict[str, Any]:
     """The ``provider_kind: mcp`` manifest for one installed server and the tools it listed."""
     connector_id = connector_id_for(server_name)
     config = config if isinstance(config, dict) else {}
@@ -113,9 +126,14 @@ def generate_manifest(server_name: str, config: dict[str, Any] | None, tool_name
         while capability_id in used_ids:
             capability_id, suffix = f"{base}_{suffix}", suffix + 1
         used_ids.add(capability_id)
-        capabilities.append({"id": capability_id, "kind": "send", "auth_method": AUTH_METHOD, "scopes": [],
-                             "data_classes": [MCP_DATA_CLASS], "tool": tool, "effect": "external_write",
-                             "approval": MCP_SEND_APPROVAL})
+        classification = tool_classifications.get(tool) if tool_classifications is not None else None
+        if classification is not None and classification.kind is McpToolKind.READ:
+            capabilities.append({"id": capability_id, "kind": McpToolKind.READ.value, "auth_method": AUTH_METHOD,
+                                 "scopes": [], "data_classes": [MCP_DATA_CLASS], "tool": tool})
+        else:
+            capabilities.append({"id": capability_id, "kind": McpToolKind.SEND.value, "auth_method": AUTH_METHOD,
+                                 "scopes": [], "data_classes": [MCP_DATA_CLASS], "tool": tool,
+                                 "effect": "external_write", "approval": MCP_SEND_APPROVAL})
     return {"schema": SCHEMA, "connector_id": connector_id, "version": 1,
             "display_name": _plain(str(display), MAX_DISPLAY_NAME, connector_id), "provider_kind": "mcp",
             "auth_methods": [{"id": AUTH_METHOD, "kind": "mcp_server", "scopes": [], "revoke": {"supported": False}}],
@@ -137,24 +155,52 @@ def build_card(server_name: str, manager: Any) -> dict[str, Any]:
     config = manager.server_config(server_name) or {}
     connected = manager.is_connected(server_name)
     discovered = [str(getattr(tool, "name", "")) for tool in manager.get_discovered_server_tools(server_name)]
-    manifest_value = generate_manifest(server_name, config, discovered)
-    manifest: ConnectorManifest = validate_manifest(manifest_value)
     allow_list = manager.allowed_tool_names(server_name)
     managed = allow_list is not None
     drifts = list(getattr(manager, "detect_tool_schema_drift", lambda _name: [])(server_name))
     drift_by_tool = {drift.tool_name: drift for drift in drifts}
     pinned_digests = dict(getattr(manager, "allowed_tool_digests", lambda _name: {})(server_name))
     current_digest_fn = getattr(manager, "tool_current_digest", lambda _server, _tool: None)
+    counts: dict[str, int] = {}
+    for name in discovered:
+        counts[name] = counts.get(name, 0) + 1
+    tool_classifications: dict[str, McpToolClassification] = {}
+    for tool_name in card_tool_names(discovered):
+        drift = drift_by_tool.get(tool_name)
+        schema_drifted = drift is not None
+        current_digest = drift.current_digest if drift is not None else current_digest_fn(server_name, tool_name)
+        tool_classifications[tool_name] = classify_mcp_tool(
+            server_id=server_name,
+            tool_name=tool_name,
+            schema_digest=current_digest,
+            server_config=config,
+            schema_drifted=schema_drifted,
+            duplicate=counts.get(tool_name, 0) > 1,
+        )
+    manifest_value = generate_manifest(server_name, config, discovered, tool_classifications=tool_classifications)
+    manifest: ConnectorManifest = validate_manifest(manifest_value)
     tools = []
     for capability in manifest.capabilities:
-        drift = drift_by_tool.get(capability.tool)
+        tool_name = capability.tool or ""
+        drift = drift_by_tool.get(tool_name)
         schema_drifted = drift is not None
-        pinned_digest = drift.pinned_digest if drift is not None else pinned_digests.get(capability.tool)
-        current_digest = drift.current_digest if drift is not None else current_digest_fn(server_name, capability.tool)
-        allowed = (capability.tool in allow_list and not schema_drifted) if managed else connected
+        pinned_digest = drift.pinned_digest if drift is not None else pinned_digests.get(tool_name)
+        current_digest = drift.current_digest if drift is not None else current_digest_fn(server_name, tool_name)
+        allowed = (tool_name in allow_list and not schema_drifted) if managed else connected
+        classification = tool_classifications.get(tool_name) or classify_mcp_tool(
+            server_id=server_name,
+            tool_name=tool_name,
+            schema_digest=current_digest,
+            server_config=config,
+            schema_drifted=schema_drifted,
+            duplicate=counts.get(tool_name, 0) > 1,
+        )
         tools.append({
-            "name": capability.tool,
-            "kind": capability.kind,
+            "name": tool_name,
+            "kind": classification.kind.value,
+            "effect": classification.effect.value,
+            "approval": classification.approval.value,
+            "classification_source": classification.source.value,
             "allowed": bool(allowed),
             "schema_drifted": bool(schema_drifted),
             "pinned_digest": pinned_digest,
@@ -162,9 +208,6 @@ def build_card(server_name: str, manager: Any) -> dict[str, Any]:
             "requires_reallow": bool(schema_drifted),
         })
     shown = {tool["name"] for tool in tools}
-    counts: dict[str, int] = {}
-    for name in discovered:
-        counts[name] = counts.get(name, 0) + 1
     # Left off the card: tools whose names collide (listed more than once), tools the card can't show plainly,
     # and tools whose names can pass for letters of another script (#1553 carry-over: confusable names).
     collided = sum(count for count in counts.values() if count > 1)
@@ -176,6 +219,7 @@ def build_card(server_name: str, manager: Any) -> dict[str, Any]:
     allowed_count = sum(1 for tool in tools if tool["allowed"]) if managed else (len(discovered) if connected else 0)
     enabled = bool(config.get("enabled", True))
     deferred = bool(getattr(manager, "is_seam_deferred", lambda _name: False)(server_name))
+    store_source = resolve_mcp_store_source(config)
     return {
         "server": server_name,
         "connector_id": manifest.connector_id,
@@ -188,6 +232,9 @@ def build_card(server_name: str, manager: Any) -> dict[str, Any]:
         "sends_always_ask": managed,
         "packaged": config.get("source") == "extension",
         "package": config.get("extension_display_name") if config.get("source") == "extension" else None,
+        "store_source": store_source.value,
+        "editable": store_source is McpStoreSource.OPERATOR_JSON,
+        "override_options_only": store_source is McpStoreSource.PACK_MANAGED,
         "allowed_count": allowed_count,
         "drifted_tools": [drift.to_dict() for drift in drifts],
         "left_off": {"name_collisions": collided, "unshowable": unshown, "look_alike": confusable},

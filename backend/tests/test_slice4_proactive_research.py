@@ -338,7 +338,7 @@ async def test_signals_capture_api_auth_validation_redaction_and_atomic_persiste
         assert item["tags"] == ["research", "security"]
 
         # Verify atomic 0o600 persistence on disk
-        store_file = tmp_path / "signals" / "inbox_capture.json"
+        store_file = tmp_path / "artifacts" / "signals" / "inbox_capture.json"
         assert store_file.is_file()
         mode = stat.S_IMODE(store_file.stat().st_mode)
         assert mode == 0o600
@@ -568,7 +568,7 @@ def test_symlink_rejection_in_inbox_capture_store_and_list_persisted_dossiers(
     outside_file.write_text("secret", encoding="utf-8")
 
     # Symlink lock file in InboxCaptureStore must fail closed
-    signals_dir = tmp_path / "signals"
+    signals_dir = tmp_path / "artifacts" / "signals"
     signals_dir.mkdir(parents=True)
     (signals_dir / ".inbox_capture.lock").symlink_to(outside_file)
     store = InboxCaptureStore(workspace_dir=tmp_path)
@@ -577,15 +577,16 @@ def test_symlink_rejection_in_inbox_capture_store_and_list_persisted_dossiers(
     assert lock_exc.value.code == "workspace_symlink_forbidden"
 
     # Symlinked artifacts directory in list_persisted_dossiers must fail closed
+    ws2 = tmp_path / "ws2"
+    ws2.mkdir()
     outside_dir = tmp_path / "outside_dir"
     outside_dir.mkdir()
-    (tmp_path / "artifacts").symlink_to(outside_dir)
+    (ws2 / "artifacts").symlink_to(outside_dir)
     with pytest.raises(ProactiveResearchError) as dir_exc:
-        list_persisted_dossiers(workspace_dir=tmp_path)
+        list_persisted_dossiers(workspace_dir=ws2)
     assert dir_exc.value.code == "workspace_symlink_forbidden"
 
     # Symlinked dossier json file must fail closed
-    (tmp_path / "artifacts").unlink()
     date_dir = tmp_path / "artifacts" / "research-dossiers" / "2026-12-22"
     date_dir.mkdir(parents=True)
     (date_dir / "dossier-2026-12-22-deadbeef1234.json").symlink_to(outside_file)

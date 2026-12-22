@@ -1656,8 +1656,6 @@ _RUNTIME_PATH_SPECS = (
     ("workflows-config.json", WorkspaceStateClass.CANONICAL),
     ("project-watch", WorkspaceStateClass.CANONICAL),
     ("evolution", WorkspaceStateClass.CANONICAL),
-    ("blueprints", WorkspaceStateClass.CANONICAL),
-    ("signals", WorkspaceStateClass.CANONICAL),
     # Written by the screen daemon (#1141). CACHE, not DERIVED: restore
     # refuses stored derived files, and the daemon rewrites it on its next
     # heartbeat. Never archived; read-only to agents.

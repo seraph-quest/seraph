@@ -556,7 +556,7 @@ class InboxCaptureStore:
 
     def __init__(self, workspace_dir: str | Path | None = None) -> None:
         self._workspace_dir = Path(workspace_dir or settings.workspace_dir)
-        self._signals_dir = self._workspace_dir / "signals"
+        self._signals_dir = self._workspace_dir / "artifacts" / "signals"
         self._store_file = self._signals_dir / "inbox_capture.json"
         self._lock_file = self._signals_dir / ".inbox_capture.lock"
         self._thread_lock = threading.RLock()
@@ -567,7 +567,7 @@ class InboxCaptureStore:
 
     @contextmanager
     def _file_lock(self) -> Iterator[None]:
-        _ensure_safe_dir(self._workspace_dir, ("signals",))
+        _ensure_safe_dir(self._workspace_dir, ("artifacts", "signals"))
         with self._thread_lock:
             try:
                 fd = os.open(self._lock_file, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)

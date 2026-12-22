@@ -1,0 +1,8 @@
+{
+  "name": "gleanly-research",
+  "url": "https://mcp.gleanly.example/mcp",
+  "description": "Operator-pinned read-only Gleanly MCP research adapter (disabled by default; configure endpoint and token before enabling).",
+  "auth_hint": "Configure an operator-scoped read-only Gleanly MCP credential in Seraph settings before enabling.",
+  "transport": "streamable-http",
+  "enabled": false
+}

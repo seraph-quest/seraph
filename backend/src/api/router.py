@@ -5,9 +5,11 @@ from src.api.auth import router as auth_router
 from src.api.audit import router as audit_router
 from src.api.approvals import router as approvals_router
 from src.api.automation import router as automation_router
+from src.api.blueprints import router as blueprints_router
 from src.api.browser import router as browser_router
 from src.api.calendar import router as calendar_router
 from src.api.mail import router as mail_router
+from src.api.connections import router as connections_router
 from src.api.connectors import router as connectors_router
 from src.api.canvas import router as canvas_router
 from src.api.catalog import router as catalog_router
@@ -37,6 +39,7 @@ from src.api.sessions import router as sessions_router
 from src.api.selected_context import router as selected_context_router
 from src.api.observer import router as observer_router
 from src.api.settings import router as settings_router
+from src.api.signals import router as signals_router
 from src.api.skills import router as skills_router
 from src.api.teams import router as teams_router
 from src.api.tools import router as tools_router
@@ -56,9 +59,11 @@ api_router.include_router(activity_router, prefix="/api", tags=["activity"])
 api_router.include_router(audit_router, prefix="/api", tags=["audit"])
 api_router.include_router(approvals_router, prefix="/api", tags=["approvals"])
 api_router.include_router(automation_router, prefix="/api", tags=["automation"])
+api_router.include_router(blueprints_router, prefix="/api", tags=["blueprints"])
 api_router.include_router(browser_router, prefix="/api", tags=["browser"])
 api_router.include_router(calendar_router, prefix="/api", tags=["calendar"])
 api_router.include_router(mail_router, prefix="/api", tags=["mail"])
+api_router.include_router(connections_router, prefix="/api", tags=["connections"])
 api_router.include_router(connectors_router, prefix="/api", tags=["connectors"])
 api_router.include_router(canvas_router, prefix="/api", tags=["canvas"])
 api_router.include_router(catalog_router, prefix="/api", tags=["catalog"])
@@ -94,6 +99,7 @@ api_router.include_router(teams_router, prefix="/api", tags=["teams"])
 api_router.include_router(workflows_router, prefix="/api", tags=["workflows"])
 api_router.include_router(observer_router, prefix="/api", tags=["observer"])
 api_router.include_router(settings_router, prefix="/api", tags=["settings"])
+api_router.include_router(signals_router, prefix="/api", tags=["signals"])
 api_router.include_router(vault_router, prefix="/api", tags=["vault"])
 api_router.include_router(work_board_router, prefix="/api", tags=["work-board"])
 api_router.include_router(ws_router, prefix="/ws", tags=["websocket"])

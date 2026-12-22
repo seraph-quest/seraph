@@ -687,6 +687,7 @@ export enum SettingsSection {
   Grants = "grants",
   Devices = "devices",
   Connectors = "connectors",
+  Extensions = "extensions",
   Forgejo = "forgejo",
   Integrations = "integrations",
   Policies = "policies",
@@ -1107,6 +1108,13 @@ export interface ReviewedConnectorAuthMethod {
   revoke_supported?: boolean;
 }
 
+export interface ReviewedConnectorCapability {
+  id: string;
+  kind: "read" | "draft" | "send" | string;
+  description?: string;
+  grant_selectors?: string[];
+}
+
 export interface ReviewedConnectorItem {
   connector_id: string;
   display_name: string;
@@ -1115,6 +1123,7 @@ export interface ReviewedConnectorItem {
   available: boolean;
   unavailable_reason?: string | null;
   auth_methods?: ReviewedConnectorAuthMethod[];
+  capabilities?: ReviewedConnectorCapability[];
   connections: ReviewedConnectorConnection[];
 }
 
@@ -1688,4 +1697,69 @@ export interface StandingGoalContract {
   created_at?: string | null;
   updated_at?: string | null;
   checkpoints?: StandingGoalCheckpoint[];
+}
+
+export enum CatalogSearchKind {
+  Connection = "connection",
+  Skill = "skill",
+  Pack = "pack",
+  Blueprint = "blueprint",
+  Routine = "routine",
+  Tool = "tool",
+  Setting = "setting",
+}
+
+export enum SchemaFieldGroup {
+  Data = "data",
+  Options = "options",
+}
+
+export enum SchemaFieldInput {
+  Text = "text",
+  Password = "password",
+  Url = "url",
+  Select = "select",
+  Checkbox = "checkbox",
+}
+
+export interface SchemaFieldSpec {
+  key: string;
+  label: string;
+  input: SchemaFieldInput | "text" | "password" | "url" | "select" | "checkbox";
+  group?: SchemaFieldGroup | "data" | "options";
+  required?: boolean;
+  sensitive?: boolean;
+  hasStoredSecret?: boolean;
+  placeholder?: string;
+  help_md?: string;
+  options?: string[];
+}
+
+export interface ConnectionTestReceipt {
+  ok: boolean;
+  message: string;
+  latency_ms?: number | null;
+}
+
+export interface CatalogSearchEntry {
+  id: string;
+  kind: CatalogSearchKind | string;
+  title: string;
+  subtitle?: string;
+  description?: string;
+  status?: string;
+  installed?: boolean | null;
+  target_view?: string | null;
+  target_section?: string | null;
+  focus_target?: string | null;
+  group?: SchemaFieldGroup | string | null;
+  help_md?: string;
+  tags?: string[];
+}
+
+export interface CatalogSearchResponse {
+  query: string;
+  kind?: CatalogSearchKind | string | null;
+  total: number;
+  items: CatalogSearchEntry[];
 }

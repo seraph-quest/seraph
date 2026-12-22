@@ -34,6 +34,7 @@ from src.evolution.engine import (
     validate_skill_draft_for_activation,
 )
 from src.extensions.layout import expected_layout_prefixes
+from src.extensions.pack_scanner import TrustDiffReport, scan_pack_trust_diff
 from src.extensions.permissions import LIFECYCLE_APPROVAL_BOUNDARIES, evaluate_tool_permissions
 from src.extensions.registry import default_manifest_roots_for_workspace
 from src.extensions.workspace_package import (
@@ -59,6 +60,17 @@ class UpdateSkillRequest(BaseModel):
 class SkillDraftRequest(BaseModel):
     content: str
     file_name: str | None = None
+
+
+class SkillTrustDiffRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    content: str = Field(min_length=1, max_length=262_144)
+    previous_content: str | None = Field(default=None, max_length=262_144)
+    previous_content_sha256: str | None = Field(default=None, pattern=r"^[0-9a-fA-F]{64}$")
+    approved_content_sha256: str | None = Field(default=None, pattern=r"^[0-9a-fA-F]{64}$")
+    allowed_hosts: list[str] = Field(default_factory=list, max_length=64)
+    enforce_freeze: bool = False
 
 
 class TraceStepRequest(BaseModel):
@@ -677,6 +689,32 @@ async def get_skill_source(name: str, response: Response):
 @router.post("/skills/validate")
 async def validate_skill_draft(req: SkillDraftRequest):
     return _validate_skill_content(req.content, path=req.file_name or "<draft>")
+
+
+@router.post("/skills/scan-trust-diff", response_model=TrustDiffReport)
+async def scan_skill_trust_diff(
+    req: SkillTrustDiffRequest,
+    request: Request,
+) -> TrustDiffReport:
+    """Run deterministic, zero-LLM static Trust Diff scan on SKILL.md content."""
+    _require_authenticated_capability_operator(request)
+    report = scan_pack_trust_diff(
+        content=req.content,
+        previous_content=req.previous_content,
+        previous_content_sha256=req.previous_content_sha256,
+        approved_content_sha256=req.approved_content_sha256,
+        allowed_hosts=req.allowed_hosts,
+    )
+    if req.enforce_freeze and report.update_frozen:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "skill_update_frozen",
+                "message": report.freeze_reason,
+                "report": report.model_dump(mode="json"),
+            },
+        )
+    return report
 
 
 def _assert_skill_save_allowed(skill_name: str) -> None:

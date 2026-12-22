@@ -587,4 +587,87 @@ describe("ConnectorsTab", () => {
       openSpy.mockRestore();
     }
   });
+
+  it("creates a read grant with manifest capability_id, integer how_far_back, deduplicated list selectors, default model_egress_allowed=false, and stays open on 409", async () => {
+    const grantPosts: Array<Record<string, unknown>> = [];
+    let failFirst = true;
+    const apiFetch = vi.fn(async (path: string, init?: RequestInit) => {
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (path === "/api/connectors" && method === "GET") {
+        return jsonResp({
+          connectors: [
+            {
+              connector_id: "slack",
+              display_name: "Slack",
+              enabled: true,
+              runtime: true,
+              available: true,
+              capabilities: [
+                {
+                  id: "slack.messages.read",
+                  kind: "read",
+                  grant_selectors: ["channel", "how_far_back"],
+                },
+              ],
+              connections: [
+                {
+                  connection_id: "c-slack-1",
+                  connector_id: "slack",
+                  account_label: "acme-team",
+                  state: "active",
+                  revision: 3,
+                  grants: [],
+                },
+              ],
+            },
+          ],
+        });
+      }
+      if (path === "/api/connectors/connections/c-slack-1/grants" && method === "POST") {
+        const parsed = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        grantPosts.push(parsed);
+        if (failFirst) {
+          failFirst = false;
+          return jsonResp({ detail: { code: "connector_selectors_invalid" } }, 409);
+        }
+        return jsonResp({ grant: { grant_id: "g-1", state: "active", revision: 1 } }, 201);
+      }
+      if (path === "/api/connectors/mcp") return jsonResp({ cards: [] });
+      if (path === "/api/capabilities/mail/connections") return jsonResp({ connections: [] });
+      if (path === "/api/capabilities/mail/read-consents") return jsonResp({ consents: [] });
+      if (path === "/api/calendar/connections") return jsonResp({ connections: [] });
+      if (path === "/api/capabilities/github/activity") return jsonResp({ source: { state: "stopped", revision: 0 } });
+      if (path === "/api/capabilities/forgejo/connection") return jsonResp({ configured: false, revision: 0, state: "configured" });
+      if (path === "/api/telegram/status") return jsonResp({ configured: false, pairing_state: "unpaired" });
+      if (path === "/api/telegram/outbox") return jsonResp({ outbox: [] });
+      return jsonResp({}, 200);
+    });
+
+    render(<ConnectorsTab bridge={makeBridge({ apiFetch })} />);
+    const reviewedList = await screen.findByTestId("reviewed-connectors-list");
+    fireEvent.click(within(reviewedList).getByRole("button", { name: "Grant Read Access" }));
+
+    const form = await screen.findByTestId("connector-grant-form-c-slack-1");
+    fireEvent.change(within(form).getByLabelText("Grant selector channel"), {
+      target: { value: "general, research, general" },
+    });
+
+    // First submit returns 409 -> form stays open
+    fireEvent.click(within(form).getByRole("button", { name: "Save Grant" }));
+    await waitFor(() => expect(grantPosts).toHaveLength(1));
+    expect(screen.getByTestId("connector-grant-form-c-slack-1")).toBeInTheDocument();
+    expect(grantPosts[0]).toEqual({
+      capability_id: "slack.messages.read",
+      expected_connection_revision: 3,
+      selectors: { how_far_back: 7, channel: ["general", "research"] },
+      model_egress_allowed: false,
+    });
+
+    // Second submit succeeds -> form closes
+    fireEvent.click(within(form).getByRole("button", { name: "Save Grant" }));
+    await waitFor(() => expect(grantPosts).toHaveLength(2));
+    await waitFor(() =>
+      expect(screen.queryByTestId("connector-grant-form-c-slack-1")).not.toBeInTheDocument(),
+    );
+  });
 });

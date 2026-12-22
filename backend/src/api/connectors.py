@@ -532,6 +532,11 @@ class McpToolsBody(_Strict):
     allowed: list[str] = Field(max_length=256)
 
 
+class McpReadPinBody(_Strict):
+    tool_name: str = Field(min_length=1, max_length=128)
+    expected_schema_digest: str = Field(min_length=64, max_length=64, pattern=r"^[a-f0-9]{64}$")
+
+
 def _mcp_operator_context(request: Request):
     """The authenticated operator bound as the runtime principal, as the ``/api/mcp`` routes bind it."""
     from contextlib import contextmanager
@@ -565,6 +570,8 @@ def _mcp_card(name: str) -> dict[str, Any]:
 
 
 def _mcp_server_for_change(name: str) -> dict[str, Any]:
+    from src.connectors.mcp_classification import McpStoreSource, resolve_mcp_store_source
+
     config = _mcp_manager().server_config(name)
     if config is None:
         raise HTTPException(status_code=404, detail={"code": "mcp_server_not_found"})
@@ -572,6 +579,8 @@ def _mcp_server_for_change(name: str) -> dict[str, Any]:
         raise HTTPException(status_code=409, detail={"code": "mcp_server_packaged"})
     if config.get("source") == "seraph_mcp_host":
         raise HTTPException(status_code=409, detail={"code": "mcp_server_managed_by_plugins_yaml"})
+    if resolve_mcp_store_source(config) is not McpStoreSource.OPERATOR_JSON:
+        raise HTTPException(status_code=409, detail={"code": "mcp_server_source_unknown"})
     return config
 
 
@@ -659,3 +668,84 @@ async def check_mcp_card_again(name: str, request: Request):
             manager.connect(name, config["url"], headers=config.get("headers"))
         await _mcp_event(name, "checked_again", {"connected": manager.is_connected(name)})
         return {"card": _mcp_card(name)}
+
+
+@router.post("/connectors/mcp/{server}/read-pins")
+async def pin_mcp_tool_read_only(server: str, body: McpReadPinBody, request: Request):
+    """Explicitly pin a discovered tool on an operator-owned MCP server as read-only by exact schema + URL digest."""
+    from src.audit.runtime import log_integration_event
+    from src.tools.mcp_manager import MCPToolReallowConflict
+
+    owner = _owner(request)
+    manager = _mcp_manager()
+    with _mcp_operator_context(request):
+        _mcp_server_for_change(server)
+        try:
+            pin = manager.pin_tool_read_only(
+                server,
+                body.tool_name,
+                expected_schema_digest=body.expected_schema_digest,
+            )
+        except MCPToolReallowConflict as exc:
+            status = 404 if exc.code == "mcp_server_not_found" else 409
+            raise HTTPException(
+                status_code=status,
+                detail={
+                    "code": exc.code,
+                    "server": exc.server_name,
+                    "tool_name": exc.tool_name,
+                    "current_digest": exc.current_digest,
+                    "message": str(exc),
+                },
+            ) from exc
+        await log_integration_event(
+            integration_type="mcp_read_pin",
+            name=f"{server}:{body.tool_name}",
+            outcome="pinned",
+            actor=owner.principal_id,
+            principal_id=owner.principal_id,
+            session_id=owner.session_id,
+            details={
+                "server": server,
+                "tool_name": body.tool_name,
+                "schema_digest": pin["schema_digest"],
+                "server_url_digest": pin["server_url_digest"],
+            },
+        )
+        return {"pin": pin, "card": _mcp_card(server)}
+
+
+@router.delete("/connectors/mcp/{server}/read-pins/{tool}")
+async def unpin_mcp_tool_read_only(server: str, tool: str, request: Request):
+    """Remove an operator read-only pin for one MCP tool, restoring fail-closed send classification."""
+    from src.audit.runtime import log_integration_event
+    from src.tools.mcp_manager import MCPToolReallowConflict
+
+    owner = _owner(request)
+    manager = _mcp_manager()
+    with _mcp_operator_context(request):
+        _mcp_server_for_change(server)
+        try:
+            result = manager.unpin_tool_read_only(server, tool)
+        except MCPToolReallowConflict as exc:
+            status = 404 if exc.code == "mcp_server_not_found" else 409
+            raise HTTPException(
+                status_code=status,
+                detail={"code": exc.code, "server": exc.server_name, "tool_name": exc.tool_name},
+            ) from exc
+        if not result["removed"]:
+            raise HTTPException(status_code=404, detail={"code": "mcp_read_pin_not_found"})
+        await log_integration_event(
+            integration_type="mcp_read_pin",
+            name=f"{server}:{tool}",
+            outcome="unpinned",
+            actor=owner.principal_id,
+            principal_id=owner.principal_id,
+            session_id=owner.session_id,
+            details={
+                "server": server,
+                "tool_name": tool,
+                "previous_digest": result["previous_digest"],
+            },
+        )
+        return {"unpinned": result, "card": _mcp_card(server)}

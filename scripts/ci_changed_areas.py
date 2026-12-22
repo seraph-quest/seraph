@@ -7,14 +7,16 @@ standard input and prints GitHub Actions step outputs, ``name=true|false``:
 ``backend``
     The backend suites (16 shards, changed-test stress, quarantine lane,
     container sandbox, determinism check). True when any path is outside
-    ``frontend/`` and ``docs/``.
+    ``frontend/``, ``packages/pixel-ui/``, and ``docs/``.
 ``frontend``
-    ``frontend-tests``. True when a path is under ``frontend/``, or is
-    outside the areas the frontend tests are known not to read
-    (``backend/``, ``docs/``, ``daemon/``).
+    ``frontend-tests`` and ``pixel-ui-tests``. True when a path is under
+    ``frontend/`` or ``packages/pixel-ui/``, or is outside the areas the
+    frontend tests are known not to read (``backend/``, ``docs/``, ``daemon/``,
+    ``seraph-rs/``).
 ``daemon``
-    ``daemon-tests``. True when a path is under ``daemon/``, or is outside
-    ``backend/``, ``frontend/`` and ``docs/``.
+    ``daemon-tests``. True when a path is under ``daemon/`` or ``seraph-rs/``,
+    or is outside ``backend/``, ``frontend/``, ``packages/pixel-ui/``, and
+    ``docs/``.
 ``cross_read``
     The backend test files listed in ``backend/tests/cross_area_reads.txt``
     (those that read ``frontend/`` or ``docs/``). True when the backend suites
@@ -46,6 +48,15 @@ SHARED_NAMES = frozenset({
 })
 # Directories whose changes are confined to their own suites.
 AREAS = ("backend", "frontend", "docs", "daemon")
+# Subtrees outside frontend/ whose TypeScript/React UI code is tested by
+# pixel-ui-tests and frontend-tests (zero backend tests read them).
+FRONTEND_SUBTREES = (
+    "packages/pixel-ui/",
+)
+# Native Rust/Tauri workspace subtree tested by daemon-tests (and backend suites).
+DAEMON_SUBTREES = (
+    "seraph-rs/",
+)
 
 
 @dataclass(frozen=True)
@@ -69,6 +80,10 @@ def area_of(path: str) -> str:
     if (path.startswith(SHARED_PREFIXES) or name in SHARED_NAMES
             or (name.startswith("requirements") and name.endswith(".txt"))):
         return "shared"
+    if path.startswith(FRONTEND_SUBTREES):
+        return "frontend"
+    if path.startswith(DAEMON_SUBTREES):
+        return "daemon"
     top = path.split("/", 1)[0]
     if "/" in path and top in AREAS:
         return top

@@ -18,7 +18,10 @@ import uuid
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from inspect import isawaitable
-from typing import Any, Protocol
+from pathlib import Path
+import re
+from typing import Any, Mapping, Protocol
+from urllib.parse import urlparse
 
 from sqlalchemy import select, update
 
@@ -2092,6 +2095,111 @@ class TelegramTransportAdapter:
                 return payload
 
 
+_TELEGRAM_FORWARD_URL_RE: re.Pattern[str] = re.compile(r"https?://[^\s<>\"'\)\]]+", re.IGNORECASE)
+
+
+def extract_forward_metadata(raw_message: Mapping[str, Any]) -> dict[str, str] | None:
+    """Extract bounded forward-origin metadata from a Telegram message payload, or None if not forwarded."""
+    if not isinstance(raw_message, Mapping):
+        return None
+    metadata: dict[str, str] = {}
+
+    forward_origin = raw_message.get("forward_origin")
+    if isinstance(forward_origin, Mapping):
+        origin_type = str(forward_origin.get("type") or "").strip()
+        if origin_type:
+            metadata["origin_type"] = origin_type[:64]
+        if isinstance(forward_origin.get("sender_user"), Mapping):
+            sender = forward_origin["sender_user"]
+            label = str(sender.get("username") or sender.get("first_name") or "").strip()
+            if label:
+                metadata["origin_name"] = label[:128]
+        elif isinstance(forward_origin.get("chat"), Mapping):
+            chat = forward_origin["chat"]
+            label = str(chat.get("title") or chat.get("username") or "").strip()
+            if label:
+                metadata["origin_name"] = label[:128]
+        elif isinstance(forward_origin.get("sender_user_name"), str) and forward_origin["sender_user_name"].strip():
+            metadata["origin_name"] = forward_origin["sender_user_name"].strip()[:128]
+        origin_date = forward_origin.get("date")
+        if isinstance(origin_date, int):
+            metadata["forward_date"] = str(origin_date)
+
+    if not metadata:
+        if isinstance(raw_message.get("forward_from"), Mapping):
+            sender = raw_message["forward_from"]
+            metadata["origin_type"] = "user"
+            label = str(sender.get("username") or sender.get("first_name") or "").strip()
+            if label:
+                metadata["origin_name"] = label[:128]
+        elif isinstance(raw_message.get("forward_from_chat"), Mapping):
+            chat = raw_message["forward_from_chat"]
+            metadata["origin_type"] = str(chat.get("type") or "chat").strip()[:64]
+            label = str(chat.get("title") or chat.get("username") or "").strip()
+            if label:
+                metadata["origin_name"] = label[:128]
+        elif isinstance(raw_message.get("forward_sender_name"), str) and raw_message["forward_sender_name"].strip():
+            metadata["origin_type"] = "hidden_user"
+            metadata["origin_name"] = raw_message["forward_sender_name"].strip()[:128]
+        if metadata and isinstance(raw_message.get("forward_date"), int):
+            metadata["forward_date"] = str(raw_message["forward_date"])
+
+    return metadata or None
+
+
+def capture_forwarded_signal(
+    raw_message: Mapping[str, Any],
+    *,
+    workspace_dir: str | Path | None = None,
+    tags: list[str] | None = None,
+    no_learning: bool = False,
+) -> Any | None:
+    """Capture a forwarded Telegram message as a unified `inbox_capture` signal item.
+
+    Non-forwarded messages and `/task ` commands are left untouched (returns None).
+    """
+    forward_meta = extract_forward_metadata(raw_message)
+    if forward_meta is None:
+        return None
+    raw_text = str(raw_message.get("text") or raw_message.get("caption") or "").strip()
+    if not raw_text or raw_text.startswith("/task "):
+        return None
+
+    extracted_url: str | None = None
+    url_match = _TELEGRAM_FORWARD_URL_RE.search(raw_text)
+    if url_match:
+        candidate = url_match.group(0).rstrip(".,;:")
+        parsed = urlparse(candidate)
+        if (
+            parsed.scheme.lower() in {"http", "https"}
+            and parsed.hostname
+            and parsed.username is None
+            and parsed.password is None
+            and "@" not in (parsed.netloc or "")
+        ):
+            extracted_url = candidate
+
+    first_line = raw_text.splitlines()[0].strip()
+    origin_label = forward_meta.get("origin_name")
+    title = f"Forwarded from {origin_label}: {first_line}" if origin_label else first_line
+
+    from src.workflows.proactive_research import (
+        InboxCaptureRequest,
+        InboxCaptureSource,
+        InboxCaptureStore,
+    )
+
+    request = InboxCaptureRequest(
+        source=InboxCaptureSource.TELEGRAM_FORWARD,
+        title=title[:240],
+        content=raw_text[:16_000],
+        url=extracted_url,
+        tags=list(tags or ["telegram", "forward"]),
+        no_learning=no_learning,
+    )
+    return InboxCaptureStore(workspace_dir=workspace_dir).append(request, metadata=forward_meta)
+
+
 default_telegram_transport = TelegramTransportAdapter()
 
 
@@ -2102,5 +2210,7 @@ __all__ = [
     "TelegramTransportAdapter",
     "TelegramTransportError",
     "TelegramTransportReceipt",
+    "capture_forwarded_signal",
     "default_telegram_transport",
+    "extract_forward_metadata",
 ]

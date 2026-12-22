@@ -201,6 +201,11 @@ export function ConnectorsTab({ bridge, focusTarget }: ConnectorsTabProps) {
   const [installName, setInstallName] = useState("");
   const [installUrl, setInstallUrl] = useState("");
   const [installDescription, setInstallDescription] = useState("");
+  const [grantFormConnId, setGrantFormConnId] = useState<string | null>(null);
+  const [grantCapabilityId, setGrantCapabilityId] = useState("");
+  const [grantHowFarBackDays, setGrantHowFarBackDays] = useState<number>(7);
+  const [grantSelectorInputs, setGrantSelectorInputs] = useState<Record<string, string>>({});
+  const [grantModelEgress, setGrantModelEgress] = useState(false);
 
   const loadSeqRef = useRef(0);
 
@@ -1270,6 +1275,158 @@ export function ConnectorsTab({ bridge, focusTarget }: ConnectorsTabProps) {
                         </PixelButton>
                       </div>
                     ))}
+                    {(conn.state === "active" || conn.state === ReviewedConnectionState.Ready) ? (() => {
+                      const readCaps = (connector.capabilities ?? []).filter((cap) => cap.kind === "read");
+                      if (readCaps.length === 0) return null;
+                      const selectedCap = readCaps.find((c) => c.id === grantCapabilityId) ?? readCaps[0];
+                      const requiredSelectors = selectedCap.grant_selectors ?? [];
+                      const itemSelectors = requiredSelectors.filter((s) => s !== "how_far_back");
+                      const needsLookback = requiredSelectors.includes("how_far_back");
+                      const canSaveGrant = itemSelectors.every((sel) =>
+                        (grantSelectorInputs[sel] ?? "")
+                          .split(",")
+                          .map((v) => v.trim())
+                          .filter(Boolean).length > 0,
+                      );
+                      return (
+                      <div className="px-sidebar-stack">
+                        {grantFormConnId === conn.connection_id ? (
+                          <PixelFrame
+                            variant={FrameVariant.Recessed}
+                            className="px-editor-card"
+                            data-testid={`connector-grant-form-${conn.connection_id}`}
+                          >
+                            <div className="px-label">Create Read Grant</div>
+                            <label className="px-form-row">
+                              <span className="px-muted">Capability</span>
+                              <select
+                                className="px-select"
+                                aria-label="Grant Capability"
+                                value={selectedCap.id}
+                                onChange={(e) => {
+                                  setGrantCapabilityId(e.target.value);
+                                  setGrantSelectorInputs({});
+                                }}
+                              >
+                                {readCaps.map((cap) => (
+                                  <option key={cap.id} value={cap.id}>
+                                    {cap.id}
+                                  </option>
+                                ))}
+                              </select>
+                            </label>
+                            {needsLookback ? (
+                              <label className="px-form-row">
+                                <span className="px-muted">Lookback Window (days)</span>
+                                <select
+                                  className="px-select"
+                                  aria-label="Lookback Window"
+                                  value={String(grantHowFarBackDays)}
+                                  onChange={(e) => setGrantHowFarBackDays(Number(e.target.value))}
+                                >
+                                  <option value="1">Last 1 day</option>
+                                  <option value="7">Last 7 days</option>
+                                  <option value="30">Last 30 days</option>
+                                </select>
+                              </label>
+                            ) : null}
+                            {itemSelectors.map((sel) => (
+                              <label key={sel} className="px-form-row">
+                                <span className="px-muted">{sel} (comma-separated)</span>
+                                <input
+                                  className="px-input"
+                                  aria-label={`Grant selector ${sel}`}
+                                  placeholder={`e.g. ${sel}-1`}
+                                  value={grantSelectorInputs[sel] ?? ""}
+                                  onChange={(e) =>
+                                    setGrantSelectorInputs((prev) => ({
+                                      ...prev,
+                                      [sel]: e.target.value,
+                                    }))
+                                  }
+                                />
+                              </label>
+                            ))}
+                            <label className="px-row-gap">
+                              <input
+                                type="checkbox"
+                                aria-label="Allow model egress for this grant"
+                                checked={grantModelEgress}
+                                onChange={(e) => setGrantModelEgress(e.target.checked)}
+                              />
+                              <span>Allow model egress for this read grant</span>
+                            </label>
+                            <div className="px-row-gap">
+                              <PixelButton
+                                variant={ButtonVariant.Primary}
+                                disabled={busyKey !== null || !canSaveGrant}
+                                onClick={() => {
+                                  const selectorsPayload: Record<string, number | string[]> = {};
+                                  if (needsLookback) {
+                                    selectorsPayload.how_far_back = grantHowFarBackDays;
+                                  }
+                                  for (const sel of itemSelectors) {
+                                    selectorsPayload[sel] = Array.from(
+                                      new Set(
+                                        (grantSelectorInputs[sel] ?? "")
+                                          .split(",")
+                                          .map((v) => v.trim())
+                                          .filter(Boolean),
+                                      ),
+                                    );
+                                  }
+                                  void runAction(
+                                    `grant:create:${conn.connection_id}`,
+                                    `/api/connectors/connections/${encodeURIComponent(conn.connection_id)}/grants`,
+                                    {
+                                      method: "POST",
+                                      headers: { "Content-Type": "application/json" },
+                                      body: JSON.stringify({
+                                        capability_id: selectedCap.id,
+                                        expected_connection_revision: conn.revision,
+                                        selectors: selectorsPayload,
+                                        model_egress_allowed: grantModelEgress,
+                                      }),
+                                    },
+                                    `Created read grant "${selectedCap.id}".`,
+                                    "Failed to create connector read grant",
+                                    setReviewedError,
+                                  ).then((ok) => {
+                                    if (ok) setGrantFormConnId(null);
+                                  });
+                                }}
+                              >
+                                <span>Save Grant</span>
+                              </PixelButton>
+                              <PixelButton
+                                variant={ButtonVariant.Ghost}
+                                disabled={busyKey !== null}
+                                onClick={() => setGrantFormConnId(null)}
+                              >
+                                <span>Cancel</span>
+                              </PixelButton>
+                            </div>
+                          </PixelFrame>
+                        ) : (
+                          <div className="px-row-gap">
+                            <PixelButton
+                              variant={ButtonVariant.Secondary}
+                              disabled={busyKey !== null}
+                              onClick={() => {
+                                setGrantFormConnId(conn.connection_id);
+                                setGrantCapabilityId(readCaps[0].id);
+                                setGrantHowFarBackDays(7);
+                                setGrantSelectorInputs({});
+                                setGrantModelEgress(false);
+                              }}
+                            >
+                              <span>Grant Read Access</span>
+                            </PixelButton>
+                          </div>
+                        )}
+                      </div>
+                      );
+                    })() : null}
                   </div>
                 ))
               )}

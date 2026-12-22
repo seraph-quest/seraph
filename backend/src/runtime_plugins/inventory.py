@@ -371,10 +371,10 @@ OWNERS: tuple[Owner, ...] = (
 )
 
 _HTTP_ROUTERS = (
-    "activity", "approvals", "audit", "auth", "automation", "browser", "calendar", "calendar_reschedule", "canvas",
-    "capabilities", "capability_packs", "catalog", "chat", "connectors", "desktop_control", "documents", "evolution",
+    "activity", "approvals", "audit", "auth", "automation", "blueprints", "browser", "calendar", "calendar_reschedule", "canvas",
+    "capabilities", "capability_packs", "catalog", "chat", "connections", "connectors", "desktop_control", "documents", "evolution",
     "extensions", "forgejo", "goals", "guardian_inbox", "local_drafts", "local_model_pack", "mail", "mcp", "memory",
-    "moltbook", "nodes", "operator", "reports", "sessions", "skills", "task_evidence", "teams", "tools", "voice",
+    "moltbook", "nodes", "operator", "reports", "sessions", "signals", "skills", "task_evidence", "teams", "tools", "voice",
     "work_board", "workflows",
 )
 _COCKPIT = "seraph-cockpit"

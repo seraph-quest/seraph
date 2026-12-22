@@ -1580,9 +1580,11 @@ def _runtime_status_payload() -> dict[str, Any]:
         raise HTTPException(status_code=410, detail=exc.payload()) from exc
     # Same chat identity as /api/runtime/status (#1189); local metadata only.
     runtime, _ = _adr035_chat_identity(runtime, _effective_runtime_route_status(runtime, {}))
+    from src.version import SERAPH_BUILD_ID, SERAPH_VERSION
+
     return {
-        "version": "2026.12.4",
-        "build_id": "SERAPH_PRIME_v2026.12.4",
+        "version": SERAPH_VERSION,
+        "build_id": SERAPH_BUILD_ID,
         **runtime,
         "provider_profiles": provider_profile_statuses(),
         "timezone": settings.user_timezone,

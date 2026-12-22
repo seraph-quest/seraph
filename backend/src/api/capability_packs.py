@@ -14,6 +14,12 @@ from src.extensions.capability_pack import (
     CapabilityPackLifecycleError,
     canonical_digest,
 )
+from src.extensions.pack_scanner import (
+    TrustDiffReport,
+    compute_pack_content_sha256,
+    read_pack_text_content_safely,
+    scan_pack_trust_diff,
+)
 from src.goals.repository import deserialize_success_criterion, goal_repository
 
 
@@ -62,6 +68,23 @@ class CapabilityPackVersionRequest(BaseModel):
     approval_id: str = Field(min_length=1, max_length=256)
     content_digest: str | None = Field(default=None, min_length=64, max_length=64)
     authority_digest: str | None = Field(default=None, min_length=64, max_length=64)
+    previous_content_sha256: str | None = Field(default=None, pattern=r"^[0-9a-fA-F]{64}$")
+    approved_content_sha256: str | None = Field(default=None, pattern=r"^[0-9a-fA-F]{64}$")
+
+
+class TrustDiffScanRequest(BaseModel):
+    """Static zero-LLM Trust Diff scan request for SKILL.md or capability pack manifests."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    content: str = Field(default="", max_length=262_144)
+    manifest: dict[str, Any] | None = None
+    previous_content: str | None = Field(default=None, max_length=262_144)
+    previous_manifest: dict[str, Any] | None = None
+    previous_content_sha256: str | None = Field(default=None, pattern=r"^[0-9a-fA-F]{64}$")
+    approved_content_sha256: str | None = Field(default=None, pattern=r"^[0-9a-fA-F]{64}$")
+    allowed_hosts: list[str] = Field(default_factory=list, max_length=64)
+    enforce_freeze: bool = False
 
 
 class CapabilityPackApprovalRequest(BaseModel):
@@ -151,6 +174,34 @@ def _authored_packet(root_path, *, inspect_runtime_profile=True):
         "content_digest":capability_pack_digest(root),"authority_digest":manifest.authority_digest,
         "descriptor":adapter.descriptor,"code_text":adapter.code.decode(),"profile":profile,
         "publisher_verified":False,"signature_status":"unsigned-local","no_learning":True}
+
+
+@router.post("/capability-packs/scan-trust-diff", response_model=TrustDiffReport)
+async def capability_pack_scan_trust_diff(
+    req: TrustDiffScanRequest,
+    request: Request,
+) -> TrustDiffReport:
+    """Run deterministic, zero-LLM static Trust Diff scan before pack/skill install or update."""
+    _require_authenticated_capability_operator(request)
+    report = scan_pack_trust_diff(
+        content=req.content,
+        manifest=req.manifest,
+        previous_content=req.previous_content,
+        previous_manifest=req.previous_manifest,
+        previous_content_sha256=req.previous_content_sha256,
+        approved_content_sha256=req.approved_content_sha256,
+        allowed_hosts=req.allowed_hosts,
+    )
+    if req.enforce_freeze and report.update_frozen:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "pack_update_frozen",
+                "message": report.freeze_reason,
+                "report": report.model_dump(mode="json"),
+            },
+        )
+    return report
 
 
 @router.post("/capability-packs/authored/inspect")
@@ -488,6 +539,111 @@ async def capability_pack_activate(
         raise _lifecycle_http_error(exc) from exc
 
 
+def _enforce_update_trust_diff_gate(
+    pack_id: str,
+    req: CapabilityPackVersionRequest,
+    *,
+    principal_id: str,
+    session_id: str,
+) -> None:
+    """Unconditionally scan candidate pack update and verify server-side approval before unfreezing."""
+    import hmac
+    from pathlib import Path
+    from src.extensions.capability_pack import capability_pack_digest
+
+    lifecycle = _store()
+    try:
+        with lifecycle._state_lock(shared=True):
+            state = lifecycle._load()
+    except CapabilityPackLifecycleError as exc:
+        raise _lifecycle_http_error(exc) from exc
+
+    pointer = state.get("active", {}).get(pack_id)
+    if not isinstance(pointer, dict):
+        return
+
+    active_digest = str(pointer.get("digest") or "")
+    prev_record = state.get("versions", {}).get(pack_id, {}).get(active_digest, {})
+    prev_manifest = prev_record.get("manifest") if isinstance(prev_record, dict) else None
+    prev_root = (
+        (prev_record.get("root_path") if isinstance(prev_record, dict) else None)
+        or pointer.get("root_path")
+    )
+
+    try:
+        candidate_text = read_pack_text_content_safely(req.root_path)
+        candidate_pkg_digest = capability_pack_digest(Path(req.root_path))
+    except (OSError, ValueError) as exc:
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "pack_update_scan_failed", "message": str(exc)},
+        ) from exc
+
+    prev_text: str | None = None
+    if isinstance(prev_root, str) and prev_root and Path(prev_root).is_dir():
+        try:
+            prev_text = read_pack_text_content_safely(prev_root)
+        except (OSError, ValueError):
+            prev_text = None
+
+    candidate_content_sha256 = compute_pack_content_sha256(candidate_text, manifest=req.manifest)
+    prev_content_sha256: str | None = req.previous_content_sha256
+    if prev_content_sha256 is None and (prev_text is not None or isinstance(prev_manifest, dict)):
+        prev_content_sha256 = compute_pack_content_sha256(
+            prev_text or "",
+            manifest=prev_manifest if isinstance(prev_manifest, dict) else None,
+        )
+
+    # Verify approval strictly from server-side approval and review records; never trust client hash alone.
+    approval = state.get("approvals", {}).get(req.approval_id)
+    review = state.get("reviews", {}).get(req.review_id)
+    verified_approved_sha256: str | None = None
+    if (
+        isinstance(approval, dict)
+        and approval.get("status") == "approved"
+        and approval.get("pack_id") == pack_id
+        and approval.get("action") == "update"
+        and approval.get("owner_principal_id") == principal_id
+        and approval.get("session_id") == session_id
+        and isinstance(approval.get("digest"), str)
+        and hmac.compare_digest(str(approval["digest"]).lower(), candidate_pkg_digest.lower())
+    ):
+        approval_content_digest = approval.get("content_digest")
+        content_digest_ok = (
+            approval_content_digest is None
+            or hmac.compare_digest(str(approval_content_digest).lower(), candidate_pkg_digest.lower())
+        )
+        review_ok = (
+            not isinstance(review, dict)
+            or not review.get("digest")
+            or hmac.compare_digest(str(review["digest"]).lower(), candidate_pkg_digest.lower())
+        )
+        client_hash_ok = (
+            req.approved_content_sha256 is None
+            or hmac.compare_digest(req.approved_content_sha256.strip().lower(), candidate_content_sha256)
+        )
+        if content_digest_ok and review_ok and client_hash_ok:
+            verified_approved_sha256 = candidate_content_sha256
+
+    trust_report = scan_pack_trust_diff(
+        content=candidate_text,
+        manifest=req.manifest,
+        previous_content=prev_text,
+        previous_manifest=prev_manifest if isinstance(prev_manifest, dict) else None,
+        previous_content_sha256=prev_content_sha256,
+        approved_content_sha256=verified_approved_sha256,
+    )
+    if trust_report.update_frozen:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "pack_update_frozen",
+                "message": trust_report.freeze_reason,
+                "report": trust_report.model_dump(mode="json"),
+            },
+        )
+
+
 @router.post(
     "/capability-packs/{pack_id}/update",
     response_model=CapabilityPackLifecycleResponse,
@@ -500,6 +656,12 @@ async def capability_pack_update(
     _operator, principal_id, session_id = _operator_identity(request)
     if str(req.manifest.get("id") or "") != pack_id:
         raise HTTPException(status_code=422, detail={"code": "pack_identity_mismatch"})
+    _enforce_update_trust_diff_gate(
+        pack_id,
+        req,
+        principal_id=principal_id,
+        session_id=session_id,
+    )
     try:
         await _validate_authored_lifecycle_goal(pack_id,principal_id=principal_id,session_id=session_id,review_id=req.review_id,digest=req.content_digest)
         return _store().update(
@@ -721,5 +883,6 @@ __all__ = [
     "CapabilityPackVersionRequest",
     "LocalExecutionRequest",
     "ReconciliationResolutionRequest",
+    "TrustDiffScanRequest",
     "router",
 ]

@@ -133,5 +133,18 @@ export {
   type LocalOnnxBundleItem,
   type LocalPacksInventoryPayload,
 } from "./components/LocalModelPackCard";
+export {
+  SchemaConfigForm,
+  STORED_SECRET_SENTINEL,
+  type SchemaConfigFormProps,
+} from "./components/SchemaConfigForm";
+export {
+  CommandSearchModal,
+  type CommandSearchModalProps,
+} from "./components/CommandSearchModal";
+export {
+  ExtensionsTab,
+  type ExtensionsTabProps,
+} from "./components/ExtensionsTab";
 export * from "./lib/voiceCatalog";
 export * from "./lib/humanErrors";

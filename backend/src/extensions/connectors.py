@@ -3,10 +3,18 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
 from typing import Any
 
 import yaml
+
+
+class ConnectorFieldGroup(str, Enum):
+    """Config form grouping matching Home Assistant's data vs options split."""
+
+    DATA = "data"
+    OPTIONS = "options"
 
 
 class ConnectorDefinitionError(ValueError):
@@ -42,15 +50,24 @@ class ManagedConnectorField:
     secret: bool = False
     required: bool = True
     input: str = "text"
+    group: ConnectorFieldGroup = ConnectorFieldGroup.DATA
+    help_md: str = ""
+    options: tuple[str, ...] = ()
 
     def as_metadata(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "key": self.key,
             "label": self.label,
             "secret": self.secret,
             "required": self.required,
             "input": self.input,
+            "group": self.group.value,
         }
+        if self.help_md:
+            payload["help_md"] = self.help_md
+        if self.options:
+            payload["options"] = list(self.options)
+        return payload
 
 
 @dataclass(frozen=True)
@@ -423,6 +440,33 @@ def parse_managed_connector_definition(payload: Any, *, source: str) -> ManagedC
             raise ConnectorDefinitionError(
                 f"{source}: managed connector config field '{raw_key}' input '{input_kind}' is not supported"
             )
+        raw_group = entry.get("group")
+        if raw_group is not None and not isinstance(raw_group, str):
+            raise ConnectorDefinitionError(
+                f"{source}: managed connector config field '{raw_key}' group must be a string"
+            )
+        group_str = raw_group.strip() if isinstance(raw_group, str) and raw_group.strip() else ConnectorFieldGroup.DATA.value
+        try:
+            field_group = ConnectorFieldGroup(group_str)
+        except ValueError:
+            raise ConnectorDefinitionError(
+                f"{source}: managed connector config field '{raw_key}' group '{group_str}' is not supported"
+            ) from None
+        raw_help_md = entry.get("help_md")
+        if raw_help_md is not None and not isinstance(raw_help_md, str):
+            raise ConnectorDefinitionError(
+                f"{source}: managed connector config field '{raw_key}' help_md must be a string"
+            )
+        help_md = raw_help_md.strip() if isinstance(raw_help_md, str) else ""
+        field_options = _parse_string_list(
+            entry.get("options"),
+            source=source,
+            field_name=f"config_fields.{raw_key}.options",
+        )
+        if input_kind == "select" and entry.get("options") is not None and not field_options:
+            raise ConnectorDefinitionError(
+                f"{source}: managed connector config field '{raw_key}' select options must be non-empty when provided"
+            )
         config_fields.append(
             ManagedConnectorField(
                 key=raw_key.strip(),
@@ -430,6 +474,9 @@ def parse_managed_connector_definition(payload: Any, *, source: str) -> ManagedC
                 secret=bool(raw_secret) if raw_secret is not None else False,
                 required=True if raw_required is None else raw_required,
                 input=input_kind,
+                group=field_group,
+                help_md=help_md,
+                options=field_options,
             )
         )
 

@@ -10,7 +10,7 @@ from pathlib import Path
 import tempfile
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 from packaging.version import InvalidVersion, Version
 import yaml
 
@@ -37,6 +37,8 @@ from src.extensions.scaffold import validate_extension_package
 from src.skills.loader import parse_skill_content, scan_skill_paths
 from src.skills.manager import skill_manager
 from src.tools.mcp_manager import mcp_manager
+
+from src.api.catalog_search import CatalogSearchKind, CatalogSearchResponse, search_catalog
 
 logger = logging.getLogger(__name__)
 
@@ -808,6 +810,35 @@ async def get_catalog():
         items.append(dict(extension))
 
     return {"items": items}
+
+
+@router.get("/catalog/search", response_model=CatalogSearchResponse)
+async def get_catalog_search(
+    q: str = Query(default="", max_length=200),
+    kind: CatalogSearchKind | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200),
+) -> CatalogSearchResponse:
+    """Unified search across connections, skills, packs, routines, tools, and settings."""
+    try:
+        catalog = _load_catalog()
+    except (OSError, json.JSONDecodeError, ValueError):
+        logger.warning("Failed to load catalog JSON during search", exc_info=True)
+        catalog = {"skills": [], "mcp_servers": [], "extension_packages": []}
+    installed_skills: set[str] = set()
+    try:
+        for loaded in skill_manager.list_skills():
+            name = loaded.get("name") if isinstance(loaded, dict) else getattr(loaded, "name", None)
+            if isinstance(name, str) and name.strip():
+                installed_skills.add(name.strip())
+    except Exception:
+        logger.debug("Skipping loaded skill set during catalog search", exc_info=True)
+    return search_catalog(
+        query=q,
+        kind=kind,
+        limit=limit,
+        catalog_items=catalog,
+        installed_skill_names=installed_skills,
+    )
 
 
 @router.post("/catalog/install/{name}", status_code=201)

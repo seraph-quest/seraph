@@ -8,6 +8,18 @@ export interface TodayStripProps {
   mobileLocked: boolean | null;
   activeWorkCount: number;
   onDiscussInSanctum?: (prompt: string) => void;
+  onOpenConnectors?: (focusTarget?: string) => void;
+}
+
+enum TodayPillActionMode {
+  Ask = "ask",
+  Connect = "connect",
+  None = "none",
+}
+
+interface ResolvedTodaySourcePill extends TodaySourcePill {
+  actionMode: TodayPillActionMode;
+  focusTarget?: string;
 }
 
 function summarizeConnections(payload: unknown): { total: number; ready: number } {
@@ -27,8 +39,9 @@ export function TodayStrip({
   mobileLocked,
   activeWorkCount,
   onDiscussInSanctum,
+  onOpenConnectors,
 }: TodayStripProps) {
-  const [sourcePills, setSourcePills] = useState<TodaySourcePill[]>([]);
+  const [sourcePills, setSourcePills] = useState<ResolvedTodaySourcePill[]>([]);
   const mountedRef = useRef(true);
   const loadSeqRef = useRef(0);
 
@@ -57,7 +70,7 @@ export function TodayStrip({
       ]);
       if (!isCurrent()) return;
       const [mailRes, calRes, ghRes, fjRes] = results;
-      const next: TodaySourcePill[] = [];
+      const next: ResolvedTodaySourcePill[] = [];
 
       // Gmail
       if (mailRes.status === "fulfilled" && mailRes.value.ok) {
@@ -69,6 +82,8 @@ export function TodayStrip({
             detail: total === 0 ? "Off" : `${ready}/${total} ready`,
             tone: ready > 0 ? BadgeTone.Ready : total > 0 ? BadgeTone.NeedsYou : BadgeTone.Off,
             prompt: "Summarize what needs attention in my connected email today.",
+            actionMode: ready > 0 ? TodayPillActionMode.Ask : TodayPillActionMode.Connect,
+            focusTarget: "connector:gmail",
           });
         } catch {
           next.push({
@@ -77,6 +92,7 @@ export function TodayStrip({
             detail: "Unavailable",
             tone: BadgeTone.Off,
             prompt: "Check my email connection status.",
+            actionMode: TodayPillActionMode.None,
           });
         }
       }
@@ -91,6 +107,8 @@ export function TodayStrip({
             detail: total === 0 ? "Off" : `${ready}/${total} ready`,
             tone: ready > 0 ? BadgeTone.Ready : total > 0 ? BadgeTone.NeedsYou : BadgeTone.Off,
             prompt: "What is on my connected calendar for today?",
+            actionMode: ready > 0 ? TodayPillActionMode.Ask : TodayPillActionMode.Connect,
+            focusTarget: "connector:calendar",
           });
         } catch {
           next.push({
@@ -99,6 +117,7 @@ export function TodayStrip({
             detail: "Unavailable",
             tone: BadgeTone.Off,
             prompt: "Check my calendar connection status.",
+            actionMode: TodayPillActionMode.None,
           });
         }
       }
@@ -117,6 +136,8 @@ export function TodayStrip({
             detail: active ? data?.source?.identity_login || "Active" : "Off",
             tone: active ? BadgeTone.Ready : BadgeTone.Off,
             prompt: "Summarize my recent GitHub activity.",
+            actionMode: active ? TodayPillActionMode.Ask : TodayPillActionMode.Connect,
+            focusTarget: "connector:github",
           });
         } catch {
           next.push({
@@ -125,6 +146,7 @@ export function TodayStrip({
             detail: "Unavailable",
             tone: BadgeTone.Off,
             prompt: "Check my GitHub activity connection status.",
+            actionMode: TodayPillActionMode.None,
           });
         }
       }
@@ -145,6 +167,8 @@ export function TodayStrip({
             detail: ready ? data?.provider_login || "Ready" : data?.configured ? state || "Needs check" : "Off",
             tone: ready ? BadgeTone.Ready : data?.configured ? BadgeTone.NeedsYou : BadgeTone.Off,
             prompt: "Summarize my Forgejo connection and open work.",
+            actionMode: ready ? TodayPillActionMode.Ask : TodayPillActionMode.Connect,
+            focusTarget: "connector:forgejo",
           });
         } catch {
           next.push({
@@ -153,6 +177,7 @@ export function TodayStrip({
             detail: "Unavailable",
             tone: BadgeTone.Off,
             prompt: "Check my Forgejo connection status.",
+            actionMode: TodayPillActionMode.None,
           });
         }
       }
@@ -167,13 +192,14 @@ export function TodayStrip({
     return null;
   }
 
-  const allPills: TodaySourcePill[] = [
+  const allPills: ResolvedTodaySourcePill[] = [
     {
       id: "workboard",
       label: "WorkBoard",
       detail: `${activeWorkCount} active`,
       tone: activeWorkCount > 0 ? BadgeTone.Working : BadgeTone.Off,
       prompt: "Give me a concise brief on my active WorkBoard tasks.",
+      actionMode: TodayPillActionMode.Ask,
     },
     ...sourcePills,
   ];
@@ -188,13 +214,21 @@ export function TodayStrip({
               <PixelBadge tone={pill.tone}>
                 {pill.label}: {pill.detail}
               </PixelBadge>
-              {onDiscussInSanctum ? (
+              {pill.actionMode === TodayPillActionMode.Ask && onDiscussInSanctum ? (
                 <PixelButton
                   variant={ButtonVariant.Ghost}
                   onClick={() => onDiscussInSanctum(pill.prompt)}
                   aria-label={`Ask Seraph about ${pill.label}`}
                 >
                   <span>Ask</span>
+                </PixelButton>
+              ) : pill.actionMode === TodayPillActionMode.Connect && onOpenConnectors ? (
+                <PixelButton
+                  variant={ButtonVariant.Ghost}
+                  onClick={() => onOpenConnectors(pill.focusTarget)}
+                  aria-label={`Connect ${pill.label} in Settings`}
+                >
+                  <span>Connect</span>
                 </PixelButton>
               ) : null}
             </div>

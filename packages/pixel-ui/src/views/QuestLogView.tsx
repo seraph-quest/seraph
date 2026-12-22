@@ -151,6 +151,7 @@ export interface QuestLogViewProps {
   onStartCheckInInSanctum: (prompt: string, options?: { stayOnView?: boolean }) => Promise<boolean | void>;
   onOpenSanctum?: () => void;
   onDiscussInSanctum?: (prompt: string) => void;
+  onOpenConnectors?: (focusTarget?: string) => void;
   onUnreadCountChange?: (count: number) => void;
   highlightedInboxItemId?: string | null;
 }
@@ -231,6 +232,7 @@ export function QuestLogView({
   onStartCheckInInSanctum,
   onOpenSanctum,
   onDiscussInSanctum,
+  onOpenConnectors,
   onUnreadCountChange,
   highlightedInboxItemId = null,
 }: QuestLogViewProps) {
@@ -824,6 +826,7 @@ export function QuestLogView({
           mobileLocked={mobileLocked}
           activeWorkCount={activeWorkCount}
           onDiscussInSanctum={onDiscussInSanctum}
+          onOpenConnectors={onOpenConnectors}
         />
       ) : null}
       <div className="px-row-between">

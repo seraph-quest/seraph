@@ -515,31 +515,41 @@ export function SeraphPixelApp({
           {!snapshot.runtimeStatus.ready ? (
             <button
               type="button"
-              className="px-badge-btn"
-              title="Open System to sign in or configure host"
+              className="px-badge-btn px-brand-status-btn"
+              title={`Open System to sign in or configure host — ${snapshot.runtimeStatus.label}`}
               onClick={() => navigateToView(RpgView.Armory)}
             >
-              <PixelBadge tone={BadgeTone.NeedsYou}>{snapshot.runtimeStatus.label}</PixelBadge>
+              <PixelBadge tone={BadgeTone.NeedsYou} className="px-brand-status">
+                {snapshot.runtimeStatus.label}
+              </PixelBadge>
             </button>
           ) : (
-            <PixelBadge tone={BadgeTone.Ready}>{snapshot.runtimeStatus.label}</PixelBadge>
+            <PixelBadge
+              tone={BadgeTone.Ready}
+              className="px-brand-status"
+              title={snapshot.runtimeStatus.label}
+            >
+              {snapshot.runtimeStatus.label}
+            </PixelBadge>
           )}
         </div>
 
         <PixelTabs tabs={tabs} active={activeView} onSelect={navigateToView} />
 
         <div className="px-topbar-actions">
-          <PixelSegmentedControl
-            ariaLabel="Overlay mode"
-            value={overlayMode}
-            onChange={selectOverlayMode}
-            options={OVERLAY_MODE_OPTIONS.map((opt) => ({
-              value: opt.mode,
-              label: opt.label,
-              title: opt.title,
-              testId: `overlay-mode-${opt.mode}`,
-            }))}
-          />
+          {activeView === RpgView.Sanctum ? (
+            <PixelSegmentedControl
+              ariaLabel="Overlay mode"
+              value={overlayMode}
+              onChange={selectOverlayMode}
+              options={OVERLAY_MODE_OPTIONS.map((opt) => ({
+                value: opt.mode,
+                label: opt.label,
+                title: opt.title,
+                testId: `overlay-mode-${opt.mode}`,
+              }))}
+            />
+          ) : null}
           {bridge.toggleHud ? (
             <PixelButton
               variant={ButtonVariant.Ghost}
@@ -710,6 +720,11 @@ export function SeraphPixelApp({
                 setActiveView(RpgView.Sanctum);
               }}
               onOpenSanctum={() => setActiveView(RpgView.Sanctum)}
+              onOpenConnectors={
+                bridge.openSettings
+                  ? (focusTarget) => bridge.openSettings?.(SettingsSection.Connectors, focusTarget)
+                  : undefined
+              }
               onStartCheckInInSanctum={async (prompt, options) => {
                 if (bridge.sendConfirmedMessage) {
                   const ok = await bridge.sendConfirmedMessage(prompt);
@@ -738,6 +753,11 @@ export function SeraphPixelApp({
               currentTheme={snapshot.theme}
               onRunSetupWizard={() => setWizardOpen(true)}
               onScannedPairingInput={handleRequestPairingConfirm}
+              onOpenSettings={
+                bridge.openSettings
+                  ? (section, focusTarget) => bridge.openSettings?.(section, focusTarget)
+                  : undefined
+              }
             />
           ) : null}
         </div>

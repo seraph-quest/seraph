@@ -36,7 +36,7 @@ html.px-console-document #root > :not(.px-shell) {
 .px-topbar {
   flex: 0 0 auto;
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   justify-content: space-between;
   gap: var(--px-space-3);
@@ -50,6 +50,27 @@ html.px-console-document #root > :not(.px-shell) {
   display: flex;
   align-items: center;
   gap: var(--px-space-2);
+  min-width: 0;
+  flex: 0 1 auto;
+}
+
+.px-brand-status-btn {
+  min-width: 0;
+  max-width: 220px;
+}
+
+.px-brand-status {
+  min-width: 0;
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.px-brand-status > span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .px-brand-mark {
@@ -68,7 +89,8 @@ html.px-console-document #root > :not(.px-shell) {
 
 .px-tabs {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  flex-shrink: 0;
   gap: var(--px-space-1);
 }
 
@@ -105,7 +127,8 @@ html.px-console-document #root > :not(.px-shell) {
 .px-topbar-actions {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  flex-shrink: 0;
   gap: var(--px-space-2);
 }
 
@@ -477,6 +500,16 @@ html.px-console-document #root > :not(.px-shell) {
   margin: 0 auto;
 }
 
+@media (max-width: 1040px) {
+  .px-topbar {
+    flex-wrap: wrap;
+  }
+
+  .px-topbar-actions {
+    flex-wrap: wrap;
+  }
+}
+
 @media (max-width: 860px) {
   .px-topbar--floating {
     order: 1;
@@ -841,6 +874,43 @@ html.px-console-document #root > :not(.px-shell) {
   align-items: start;
 }
 
+.px-armory-shell {
+  display: flex;
+  flex-direction: column;
+  gap: var(--px-space-4);
+  width: 100%;
+  min-width: 0;
+}
+
+.px-armory-panel {
+  width: 100%;
+  min-width: 0;
+}
+
+.px-armory-bento {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--px-space-4);
+  align-items: start;
+  width: 100%;
+  min-width: 0;
+}
+
+.px-armory-bento > * {
+  min-width: 0;
+}
+
+.px-armory-bento-wide {
+  grid-column: 1 / -1;
+  min-width: 0;
+}
+
+@media (max-width: 960px) {
+  .px-armory-bento {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
 .px-card {
   padding: var(--px-space-4);
   display: flex;
@@ -1176,6 +1246,104 @@ html.px-console-document #root > :not(.px-shell) {
   flex-direction: column;
   gap: var(--px-space-3);
   padding-right: 4px;
+}
+
+/* Centered Spotlight Universal Search Modal (Cmd+K) */
+.px-search-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 95;
+  background-color: rgba(8, 6, 22, 0.58);
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: min(10vh, 72px) var(--px-space-4) var(--px-space-4);
+  box-sizing: border-box;
+  font-family: var(--px-font-body);
+  color: var(--px-ink);
+}
+
+.px-search-modal {
+  width: min(640px, 100%);
+  max-width: 640px;
+  max-height: 70vh;
+  display: flex;
+  flex-direction: column;
+  gap: var(--px-space-3);
+  padding: var(--px-space-4);
+  background-color: var(--px-bg-1);
+  color: var(--px-ink);
+  box-sizing: border-box;
+  overflow: hidden;
+}
+
+.px-search-modal-header {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--px-space-2);
+  flex: 0 0 auto;
+}
+
+.px-search-modal-controls {
+  display: flex;
+  flex-direction: column;
+  gap: var(--px-space-2);
+  flex: 0 0 auto;
+}
+
+.px-search-modal-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--px-space-1);
+}
+
+.px-search-modal-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.px-search-result-item {
+  list-style: none;
+}
+
+.px-search-result-btn {
+  width: 100%;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
+  padding: var(--px-space-2) var(--px-space-3);
+  border: 1px solid var(--px-line);
+  border-radius: var(--px-radius-sm);
+  background-color: var(--px-bg-1);
+  color: var(--px-ink);
+  font-family: var(--px-font-body);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+
+.px-search-result-btn:hover,
+.px-search-result-btn--active {
+  border-color: var(--px-accent);
+  background-color: var(--px-bg-2);
+}
+
+.px-search-result-title {
+  color: var(--px-ink);
+  font-size: var(--px-text-md);
+}
+
+.px-search-result-subtitle {
+  color: var(--px-ink-3);
+  font-size: var(--px-text-xs);
+  letter-spacing: 0.02em;
 }
 
 .px-editor-card {

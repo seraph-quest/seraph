@@ -110,6 +110,7 @@ PROCESS_STATE: dict[str, Entry] = {
     "src.workflows.inference_ledger:_running_pass": Entry("container", RESTORE),
     "src.workflows.inference_ledger:_checked_revision": Entry("container", RESTORE),
     "src.workflows.native_software_engineering:_NATIVE_EXECUTIONS": Entry("container", RESTORE),
+    "src.workflows.proactive_research:_TELEGRAM_DELIVERY_LOCKS": Entry("container", RESTORE),
     "src.workflows.repair_capacity:_QUARANTINED_LANES": Entry("container", RESTORE),
     "src.workflows.repo_repair_source:_COMPLETION_APPENDS": Entry("container", RESTORE),
     "src.workflows.repo_repair_source:_COMPLETION_APPEND_STAGES": Entry("container", RESTORE),

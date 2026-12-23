@@ -15,6 +15,7 @@ import {
 import { humanizeError } from "../lib/humanErrors";
 import { isMobilePairingActive, type SeraphHostBridge } from "../runtime/hostBridge";
 import { PixelBadge, PixelButton, PixelFrame, PixelIcon } from "./primitives";
+import { ResearchRoutinesPanel } from "./ResearchRoutinesPanel";
 
 export interface RoutinesTabProps {
   bridge: SeraphHostBridge;
@@ -657,6 +658,8 @@ export function RoutinesTab({ bridge }: RoutinesTabProps) {
           </ul>
         )}
       </PixelFrame>
+      {/* Proactive Research Blueprints & Daily Dossiers */}
+      <ResearchRoutinesPanel bridge={bridge} />
     </div>
   );
 }

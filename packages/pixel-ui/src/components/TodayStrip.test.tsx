@@ -64,8 +64,9 @@ describe("TodayStrip", () => {
     expect(apiFetch).not.toHaveBeenCalled();
   });
 
-  it("summarizes WorkBoard and connector status pills and deep-links to Sanctum", async () => {
+  it("summarizes WorkBoard and connector status pills, shows Connect on Off integrations, and silently omits 503", async () => {
     const onDiscuss = vi.fn();
+    const onOpenConnectors = vi.fn();
     const apiFetch = vi.fn(async (path: string) => {
       switch (path) {
         case "/api/capabilities/mail/connections":
@@ -87,6 +88,7 @@ describe("TodayStrip", () => {
         mobileLocked={false}
         activeWorkCount={3}
         onDiscussInSanctum={onDiscuss}
+        onOpenConnectors={onOpenConnectors}
       />,
     );
 
@@ -97,9 +99,38 @@ describe("TodayStrip", () => {
     // 503 on Forgejo degrades silently without crashing or showing an error pill
     expect(screen.queryByText(/Forgejo:/i)).toBeNull();
 
+    // Connected integration shows Ask
     fireEvent.click(screen.getByRole("button", { name: "Ask Seraph about Mail" }));
     expect(onDiscuss).toHaveBeenCalledWith(
       "Summarize what needs attention in my connected email today.",
     );
+
+    // Off integration shows Connect (NOT Ask) and opens Settings -> Connectors
+    expect(screen.queryByRole("button", { name: "Ask Seraph about Calendar" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Connect Calendar in Settings" }));
+    expect(onOpenConnectors).toHaveBeenCalledWith("connector:calendar");
+  });
+
+  it("renders Unavailable honestly without Ask or Connect CTA when a 200 payload is malformed", async () => {
+    const apiFetch = vi.fn(async (path: string) => {
+      if (path === "/api/capabilities/forgejo/connection") {
+        return new Response("not-json", { status: 200 });
+      }
+      return jsonResp({}, 404);
+    });
+
+    render(
+      <TodayStrip
+        bridge={makeBridge(apiFetch)}
+        mobileLocked={false}
+        activeWorkCount={0}
+        onDiscussInSanctum={vi.fn()}
+        onOpenConnectors={vi.fn()}
+      />,
+    );
+
+    expect(await screen.findByText(/Forgejo: Unavailable/i)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Ask Seraph about Forgejo" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Connect Forgejo in Settings" })).toBeNull();
   });
 });

@@ -1344,3 +1344,18 @@ class TestCatalogAPI:
 
         assert resp.status_code == 422
         assert "could not be loaded" in resp.json()["detail"]
+
+    def test_load_catalog_extension_packages_hoists_runtime_snapshot(self):
+        real_runtime_registry = catalog_api._runtime_extension_registry
+        call_count = 0
+
+        def counting_runtime_registry():
+            nonlocal call_count
+            call_count += 1
+            return real_runtime_registry()
+
+        with patch("src.api.catalog._runtime_extension_registry", side_effect=counting_runtime_registry):
+            packages = catalog_api._load_catalog_extension_packages()
+
+        assert len(packages) >= 2
+        assert call_count == 1

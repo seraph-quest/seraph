@@ -165,3 +165,65 @@ def test_managed_connector_field_rejects_invalid_group() -> None:
             },
             source="bad.yaml",
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "kind",
+    [
+        CatalogSearchKind.CONNECTION.value,
+        CatalogSearchKind.ROUTINE.value,
+        CatalogSearchKind.BLUEPRINT.value,
+        CatalogSearchKind.TOOL.value,
+        CatalogSearchKind.SETTING.value,
+    ],
+)
+async def test_catalog_search_skips_catalog_load_for_non_extension_kinds(
+    client: AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str,
+) -> None:
+    from src.api import catalog as catalog_api
+
+    calls = 0
+
+    def fail_if_called() -> dict[str, list[dict[str, object]]]:
+        nonlocal calls
+        calls += 1
+        raise AssertionError(f"_load_catalog should not be called for kind={kind}")
+
+    monkeypatch.setattr(catalog_api, "_load_catalog", fail_if_called)
+
+    resp = await client.get("/api/catalog/search", params={"kind": kind})
+    assert resp.status_code == 200
+    assert calls == 0
+
+
+@pytest.mark.asyncio
+async def test_catalog_search_accepts_limit_500_and_rejects_above_500(client: AsyncClient) -> None:
+    resp = await client.get("/api/catalog/search", params={"limit": 500})
+    assert resp.status_code == 200
+    payload = resp.json()
+    assert payload["total"] >= len(payload["items"]) > 0
+
+    resp_over = await client.get("/api/catalog/search", params={"limit": 501})
+    assert resp_over.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_catalog_search_serializes_extra_keywords_in_tags_for_client_parity(
+    client: AsyncClient,
+) -> None:
+    resp = await client.get("/api/catalog/search", params={"limit": 500})
+    assert resp.status_code == 200
+    items_by_id = {item["id"]: item for item in resp.json()["items"]}
+
+    briefing = items_by_id["routine:daily_briefing"]
+    assert {"morning", "evening", "schedule"}.issubset(set(briefing["tags"]))
+
+    watches = items_by_id["routine:source_watches"]
+    assert {"source", "feed", "research"}.issubset(set(watches["tags"]))
+
+    pack_items = [item for item in items_by_id.values() if item["kind"] == CatalogSearchKind.PACK.value]
+    assert pack_items
+    assert all("plugin" in item["tags"] for item in pack_items)

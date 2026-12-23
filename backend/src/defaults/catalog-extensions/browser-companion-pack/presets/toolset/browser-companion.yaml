@@ -1,0 +1,7 @@
+name: browser-companion
+description: Fail-closed operator preset for the local dsh-browser-agent MCP companion (all tool calls require ask_every_time approval).
+mode: strict
+include_tools: []
+capabilities:
+  - browser_companion_mcp
+enabled: false

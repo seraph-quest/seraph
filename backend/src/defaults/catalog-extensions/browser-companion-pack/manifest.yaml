@@ -1,0 +1,20 @@
+id: seraph.browser-companion-pack
+version: 2026.12.22
+display_name: Browser Companion Pack (dsh-browser-agent)
+kind: connector-pack
+compatibility:
+  seraph: ">=2026.4.11"
+publisher:
+  name: Seraph
+trust: bundled
+summary: Declarative companion pack for pairing the local dsh-browser-agent Chrome, Brave, or Firefox MV3 extension with Seraph.
+description: Packages a disabled-by-default managed connector setup guide and strict operator preset for dsh-browser-agent with zero ambient credentials. Seraph's site_policy.py currently blocks 127.0.0.1 loopback MCP URLs until explicit opt-in loopback MCP support ships; all browser companion actions remain under fail-closed ask_every_time approval governance (REVIEWED_READ_ONLY_MCP_TOOLS is empty, and operator_read_pins rejects PACK_MANAGED and URL-less stdio servers).
+permissions:
+  execution_boundaries:
+    - external_mcp
+  network: true
+contributes:
+  managed_connectors:
+    - connectors/managed/browser-companion.yaml
+  toolset_presets:
+    - presets/toolset/browser-companion.yaml

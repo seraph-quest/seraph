@@ -7,6 +7,7 @@ import {
   HostPlatform,
   McpHostSyncState,
   PixelIconName,
+  SettingsSection,
   StarterPackAvailability,
   SttBackendMode,
   TalkKeyPreset,
@@ -50,6 +51,7 @@ export interface ArmoryViewProps {
   onRequestedSubTabConsumed?: (token: number) => void;
   onRunSetupWizard?: () => void;
   onScannedPairingInput?: (raw: string) => Promise<void> | void;
+  onOpenSettings?: (section?: SettingsSection, focusTarget?: string) => void;
 }
 
 const STT_MODE_LABELS: Readonly<Record<SttBackendMode, string>> = {
@@ -266,6 +268,7 @@ export function ArmoryView({
   onRequestedSubTabConsumed,
   onRunSetupWizard,
   onScannedPairingInput,
+  onOpenSettings,
 }: ArmoryViewProps) {
   const [subTab, setSubTab] = useState<SystemSubTab>(
     requestedSubTab?.tab ?? initialSubTab ?? SystemSubTab.Controls,
@@ -1014,7 +1017,7 @@ export function ArmoryView({
   const yamlPlugins = normalizeYamlPlugins(pluginsConfig);
 
   return (
-    <div className="px-panel-grid" data-testid="armory-view">
+    <div className="px-armory-shell" data-testid="armory-view">
       <div className="px-sysmap-subtabs" role="tablist" aria-label="System sections">
         <button
           ref={controlsTabRef}
@@ -1052,12 +1055,19 @@ export function ArmoryView({
           id="system-panel-map"
           role="tabpanel"
           aria-labelledby="system-tab-map"
-          style={{ display: "contents" }}
+          className="px-armory-panel"
         >
           <SystemMapCanvas
             bridge={bridge}
             snapshot={snapshot}
             pendingApprovalsCount={pendingApprovalsCount}
+            onOpenControls={() => setSubTab(SystemSubTab.Controls)}
+            onOpenSettings={
+              onOpenSettings
+                ?? (bridge.openSettings
+                  ? (section, focusTarget) => bridge.openSettings?.(section, focusTarget)
+                  : undefined)
+            }
           />
         </div>
       ) : (
@@ -1065,7 +1075,7 @@ export function ArmoryView({
         id="system-panel-controls"
         role="tabpanel"
         aria-labelledby="system-tab-controls"
-        style={{ display: "contents" }}
+        className="px-armory-bento"
       >
       <PixelFrame variant={FrameVariant.Gold} className="px-card">
         <div className="px-row-between">
@@ -1367,8 +1377,7 @@ export function ArmoryView({
         )}
       </PixelFrame>
 
-      <div className="px-sidebar-stack">
-        <PixelFrame className="px-card">
+      <PixelFrame className="px-card">
           <div className="px-row-between">
             <div className="px-row-gap">
               <h3 className="px-title">Progressive Skills ({skills.length})</h3>
@@ -1840,10 +1849,13 @@ export function ArmoryView({
           </PixelFrame>
         ) : null}
         {pairingChecked && !isMobilePaired ? (
-          <DeviceMeshGrid bridge={bridge} mobileLocked={false} />
+          <div className="px-armory-bento-wide">
+            <DeviceMeshGrid bridge={bridge} mobileLocked={false} />
+          </div>
         ) : null}
-        <SpecialistTeamPanel bridge={bridge} />
-      </div>
+        <div className="px-armory-bento-wide">
+          <SpecialistTeamPanel bridge={bridge} />
+        </div>
       </div>
       )}
     </div>

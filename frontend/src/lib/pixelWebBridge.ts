@@ -3,6 +3,7 @@ import {
   CompanionState,
   HostPlatform,
   MessageKind,
+  SettingsSection,
   ThemeMode,
   type ChatSnapshot,
   type PixelMessage,
@@ -14,10 +15,10 @@ import { useChatStore, type ThemePreference } from "../stores/chatStore";
 import type { ChatMessage } from "../types";
 import type { VoiceModeState, VoiceSettingsPatch } from "../hooks/useVoiceMode";
 import { apiFetch } from "./api";
-import { openSettingsSection, settingsSectionFrom } from "./settingsNavigation";
 
 export interface WebBridgeDeps {
   sendMessage: (message: string) => Promise<boolean>;
+  onOpenSettings?: (section?: SettingsSection | string, focusTarget?: string) => void;
   voice: {
     voiceState: VoiceModeState;
     speakEnabled: boolean;
@@ -337,20 +338,8 @@ export function createPixelWebBridge(depsRef: { current: WebBridgeDeps }): {
       notify();
     },
 
-    openSettings: (section?: string) => {
-      const aliasMap: Record<string, string> = {
-        integrations: "forgejo",
-        security: "policies",
-        devices: "native",
-        grants: "accounts",
-        checkup: "diagnostics",
-        model: "model",
-      };
-      const normalized = section ? (aliasMap[section] ?? section) : undefined;
-      const target = settingsSectionFrom(normalized);
-      if (target) {
-        openSettingsSection(target);
-      }
+    openSettings: (section?: SettingsSection | string, focusTarget?: string) => {
+      depsRef.current.onOpenSettings?.(section, focusTarget);
       useChatStore.getState().setSettingsPanelOpen(true);
     },
   };

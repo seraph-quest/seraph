@@ -40,8 +40,22 @@ export {
 export {
   SettingsDrawer,
   normalizeSettingsDrawerTab,
+  resolveKnownSettingsDrawerTab,
   type SettingsDrawerProps,
 } from "./components/SettingsDrawer";
+export {
+  ModelConfigSection,
+  ModelProviderTab,
+  type ModelConfigSectionProps,
+} from "./components/ModelConfigSection";
+export {
+  AccountRecoverySection,
+  type AccountRecoverySectionProps,
+} from "./components/AccountRecoverySection";
+export {
+  DevicePairingCards,
+  type DevicePairingCardsProps,
+} from "./components/DevicePairingCards";
 export {
   CheckupPanel,
   type CheckupPanelProps,

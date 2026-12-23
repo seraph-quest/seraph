@@ -528,7 +528,7 @@ _REVIEWED_EXCEPTIONS = (
     ),
     _review(
         "tools/plugins_config.py",
-        737,
+        750,
         "McpHostClient.health",
         "client.get",
         "non_model_transport",
@@ -537,7 +537,7 @@ _REVIEWED_EXCEPTIONS = (
     ),
     _review(
         "tools/plugins_config.py",
-        743,
+        756,
         "McpHostClient.list_servers",
         "client.get",
         "non_model_transport",
@@ -546,7 +546,7 @@ _REVIEWED_EXCEPTIONS = (
     ),
     _review(
         "tools/plugins_config.py",
-        749,
+        762,
         "McpHostClient.list_tools",
         "client.get",
         "non_model_transport",
@@ -555,7 +555,7 @@ _REVIEWED_EXCEPTIONS = (
     ),
     _review(
         "tools/plugins_config.py",
-        762,
+        775,
         "McpHostClient.call_tool",
         "client.post",
         "non_model_transport",
@@ -564,7 +564,7 @@ _REVIEWED_EXCEPTIONS = (
     ),
     _review(
         "tools/plugins_config.py",
-        772,
+        785,
         "McpHostClient.reload",
         "client.post",
         "non_model_transport",

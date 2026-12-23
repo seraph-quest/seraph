@@ -692,25 +692,261 @@ def revoke_node_adapter_pairing_entry(
     name: str,
     reason: str = "",
     revoked_at: str = "",
+    owner_principal_id: str | None = None,
 ) -> dict[str, Any]:
     state_entry = extension_state_entry(payload, extension_id, create=True)
     assert state_entry is not None
-    entry = node_adapter_pairing_entry(state_entry, reference=reference, name=name, create=True)
-    assert entry is not None
+    if owner_principal_id is not None and not owner_principal_id.strip():
+        raise ValueError("owner_principal_id must not be blank")
+    clean_owner = owner_principal_id.strip() if isinstance(owner_principal_id, str) else None
+
+    def _owner_matches(target: dict[str, Any]) -> bool:
+        if clean_owner is None:
+            return True
+        return str(target.get("owner_principal_id") or "").strip() == clean_owner
+
+    def _mark_revoked(target: dict[str, Any]) -> None:
+        target.setdefault("name", name)
+        target.setdefault("reference", reference)
+        target["revoked"] = True
+        target["trusted"] = False
+        target["trust_state"] = "untrusted"
+        target["pairing_state"] = "revoked"
+        # Keep the canonical lifecycle field in sync with the legacy operator
+        # fields.  Pairing validation reads this field first so revocation takes
+        # effect on the very next ingest, including requests using the old secret.
+        target["lifecycle"] = "revoked"
+        if reason:
+            target["revocation_reason"] = _safe_reason(reason, default="node adapter revocation")
+        if revoked_at:
+            target["revoked_at"] = revoked_at
+
+    entry = node_adapter_pairing_entry(
+        state_entry,
+        reference=reference,
+        name=name,
+        create=(clean_owner is None),
+    )
+    revoked_result: dict[str, Any] = {}
+    if isinstance(entry, dict) and _owner_matches(entry):
+        _mark_revoked(entry)
+        revoked_result = entry
+
+    # Cascade revocation to matching keyed device pairings bound to this adapter
+    # reference (scoped to `owner_principal_id` whenever provided; `None` is
+    # reserved for host-local reset).
+    by_device = state_entry.get("node_pairings_by_device")
+    if isinstance(by_device, dict):
+        for candidate in by_device.values():
+            if not isinstance(candidate, dict):
+                continue
+            entry_ref = candidate.get("reference")
+            if entry_ref and entry_ref != reference:
+                continue
+            if not _owner_matches(candidate):
+                continue
+            _mark_revoked(candidate)
+            if not revoked_result:
+                revoked_result = candidate
+    return revoked_result
+
+
+def node_adapter_device_pairings(
+    state_entry: dict[str, Any] | None,
+    *,
+    reference: str,
+    name: str,
+) -> dict[str, dict[str, Any]]:
+    """Return all pairings for an adapter keyed by ``device_id``.
+
+    Reads both the multi-device ``node_pairings_by_device`` map and the legacy
+    single-slot ``node_pairings[reference]`` entry so existing single-node
+    installs remain 100% readable without forced migration.
+    """
+    if not isinstance(state_entry, dict):
+        return {}
+    result: dict[str, dict[str, Any]] = {}
+    by_device = state_entry.get("node_pairings_by_device")
+    if isinstance(by_device, dict):
+        for raw_device_id, raw_entry in by_device.items():
+            if not isinstance(raw_device_id, str) or not raw_device_id.strip():
+                continue
+            if not isinstance(raw_entry, dict) or not raw_entry:
+                continue
+            entry_ref = raw_entry.get("reference")
+            if isinstance(entry_ref, str) and entry_ref and entry_ref != reference:
+                continue
+            result[raw_device_id.strip()] = raw_entry
+
+    legacy = node_adapter_pairing_entry(state_entry, reference=reference, name=name, create=False)
+    if isinstance(legacy, dict) and legacy:
+        legacy_device_id = str(legacy.get("device_id") or "").strip()
+        if legacy_device_id and legacy_device_id not in result:
+            result[legacy_device_id] = legacy
+    return result
+
+
+def node_adapter_pairing_entry_for_device(
+    state_entry: dict[str, Any] | None,
+    *,
+    reference: str,
+    name: str,
+    device_id: str | None = None,
+    pairing_id: str | None = None,
+    create: bool = False,
+) -> dict[str, Any] | None:
+    """Resolve one pairing entry by ``device_id`` and/or ``pairing_id`` with legacy fallback.
+
+    When both ``device_id`` and ``pairing_id`` are supplied, BOTH must match
+    the same entry (fail-closed AND semantics).
+    """
+    if not isinstance(state_entry, dict):
+        return None
+    clean_device = device_id.strip() if isinstance(device_id, str) and device_id.strip() else None
+    clean_pairing = pairing_id.strip() if isinstance(pairing_id, str) and pairing_id.strip() else None
+    if clean_device is None and clean_pairing is None:
+        return node_adapter_pairing_entry(state_entry, reference=reference, name=name, create=create)
+
+    def _matches(candidate: dict[str, Any]) -> bool:
+        entry_ref = candidate.get("reference")
+        if entry_ref and entry_ref != reference:
+            return False
+        cand_dev = str(candidate.get("device_id") or "").strip()
+        cand_pair = str(candidate.get("pairing_id") or "").strip()
+        if clean_device is not None and cand_dev != clean_device:
+            return False
+        if clean_pairing is not None and cand_pair != clean_pairing:
+            return False
+        return True
+
+    by_device = state_entry.get("node_pairings_by_device")
+    if isinstance(by_device, dict):
+        if clean_device is not None:
+            candidate = by_device.get(clean_device)
+            if isinstance(candidate, dict):
+                return candidate if _matches(candidate) else None
+        elif clean_pairing is not None:
+            for candidate in by_device.values():
+                if isinstance(candidate, dict) and _matches(candidate):
+                    return candidate
+
+    legacy = node_adapter_pairing_entry(state_entry, reference=reference, name=name, create=False)
+    if isinstance(legacy, dict) and legacy and _matches(legacy):
+        return legacy
+
+    if not create or clean_device is None:
+        return None
+    if not isinstance(by_device, dict):
+        by_device = {}
+        state_entry["node_pairings_by_device"] = by_device
+    entry: dict[str, Any] = {"name": name, "reference": reference, "device_id": clean_device}
+    by_device[clean_device] = entry
+    return entry
+
+
+def set_node_adapter_device_pairing_entry(
+    payload: dict[str, Any],
+    *,
+    extension_id: str,
+    reference: str,
+    name: str,
+    device_id: str,
+    pairing: dict[str, Any],
+) -> dict[str, Any]:
+    """Persist a device-keyed pairing while preserving any prior legacy single-slot device."""
+    clean_device = device_id.strip()
+    if not clean_device:
+        raise ValueError("device_id_required")
+    state_entry = extension_state_entry(payload, extension_id, create=True)
+    assert state_entry is not None
+    by_device = state_entry.get("node_pairings_by_device")
+    if not isinstance(by_device, dict):
+        by_device = {}
+        state_entry["node_pairings_by_device"] = by_device
+
+    # Migrate any existing legacy scalar slot into node_pairings_by_device so
+    # pairing a second device never clobbers the first device.
+    legacy = node_adapter_pairing_entry(state_entry, reference=reference, name=name, create=False)
+    if isinstance(legacy, dict) and legacy:
+        legacy_device_id = str(legacy.get("device_id") or "").strip()
+        if legacy_device_id and legacy_device_id != clean_device and legacy_device_id not in by_device:
+            copied = dict(legacy)
+            copied.setdefault("name", name)
+            copied.setdefault("reference", reference)
+            by_device[legacy_device_id] = copied
+
+    entry = by_device.get(clean_device)
+    if not isinstance(entry, dict):
+        entry = {}
+        by_device[clean_device] = entry
+    entry.clear()
+    entry.update(pairing)
+    entry["device_id"] = clean_device
     entry.setdefault("name", name)
     entry.setdefault("reference", reference)
-    entry["revoked"] = True
-    entry["trusted"] = False
-    entry["trust_state"] = "untrusted"
-    entry["pairing_state"] = "revoked"
-    # Keep the canonical lifecycle field in sync with the legacy operator
-    # fields.  Pairing validation reads this field first so revocation takes
-    # effect on the very next ingest, including requests using the old secret.
-    entry["lifecycle"] = "revoked"
-    if reason:
-        entry["revocation_reason"] = _safe_reason(reason, default="node adapter revocation")
-    if revoked_at:
-        entry["revoked_at"] = revoked_at
+
+    # Keep the legacy scalar slot in sync only when it is empty or already
+    # refers to this exact device (never clobber a non-empty legacy record with
+    # a missing/empty device_id).
+    if not isinstance(legacy, dict) or not legacy or str(legacy.get("device_id") or "").strip() == clean_device:
+        set_node_adapter_pairing_entry(
+            payload,
+            extension_id=extension_id,
+            reference=reference,
+            name=name,
+            pairing=dict(entry),
+        )
+    return entry
+
+
+def revoke_node_adapter_device_pairing_entry(
+    payload: dict[str, Any],
+    *,
+    extension_id: str,
+    reference: str,
+    name: str,
+    device_id: str | None = None,
+    pairing_id: str | None = None,
+    reason: str = "",
+    revoked_at: str = "",
+) -> dict[str, Any] | None:
+    """Revoke one device-keyed pairing (and the legacy scalar slot if it matches)."""
+    state_entry = extension_state_entry(payload, extension_id, create=False)
+    if not isinstance(state_entry, dict):
+        return None
+    entry = node_adapter_pairing_entry_for_device(
+        state_entry,
+        reference=reference,
+        name=name,
+        device_id=device_id,
+        pairing_id=pairing_id,
+        create=False,
+    )
+    if not isinstance(entry, dict) or not entry:
+        return None
+
+    def _apply_revoke(target: dict[str, Any]) -> None:
+        target.setdefault("name", name)
+        target.setdefault("reference", reference)
+        target["revoked"] = True
+        target["trusted"] = False
+        target["trust_state"] = "untrusted"
+        target["pairing_state"] = "revoked"
+        target["lifecycle"] = "revoked"
+        if reason:
+            target["revocation_reason"] = _safe_reason(reason, default="node adapter revocation")
+        if revoked_at:
+            target["revoked_at"] = revoked_at
+
+    _apply_revoke(entry)
+    target_device = str(entry.get("device_id") or "").strip()
+    target_pairing = str(entry.get("pairing_id") or "").strip()
+    legacy = node_adapter_pairing_entry(state_entry, reference=reference, name=name, create=False)
+    if isinstance(legacy, dict) and legacy is not entry:
+        legacy_dev = str(legacy.get("device_id") or "").strip()
+        legacy_pair = str(legacy.get("pairing_id") or "").strip()
+        if (target_device and legacy_dev == target_device) or (target_pairing and legacy_pair == target_pairing):
+            _apply_revoke(legacy)
     return entry
 
 
@@ -720,29 +956,62 @@ def clear_node_adapter_pairing_entry(
     extension_id: str,
     reference: str,
     name: str,
+    owner_principal_id: str | None = None,
+    device_id: str | None = None,
+    pairing_id: str | None = None,
 ) -> bool:
     state_entry = extension_state_entry(payload, extension_id, create=False)
     if not isinstance(state_entry, dict):
         return False
+    if owner_principal_id is not None and not owner_principal_id.strip():
+        raise ValueError("owner_principal_id must not be blank")
+    clean_owner = owner_principal_id.strip() if isinstance(owner_principal_id, str) else None
+    clean_device = device_id.strip() if isinstance(device_id, str) and device_id.strip() else None
+    clean_pairing = pairing_id.strip() if isinstance(pairing_id, str) and pairing_id.strip() else None
+
+    def _matches(candidate: Any) -> bool:
+        if not isinstance(candidate, dict):
+            return clean_owner is None and clean_device is None and clean_pairing is None
+        entry_ref = candidate.get("reference")
+        if entry_ref and entry_ref != reference:
+            return False
+        if clean_owner is not None and str(candidate.get("owner_principal_id") or "").strip() != clean_owner:
+            return False
+        if clean_device is not None and str(candidate.get("device_id") or "").strip() != clean_device:
+            return False
+        if clean_pairing is not None and str(candidate.get("pairing_id") or "").strip() != clean_pairing:
+            return False
+        return True
+
     removed = False
     pairings = state_entry.get("node_pairings")
     if isinstance(pairings, dict):
         for key in (reference, name):
-            if key in pairings:
+            if key in pairings and _matches(pairings.get(key)):
                 pairings.pop(key, None)
                 removed = True
+    by_device = state_entry.get("node_pairings_by_device")
+    if isinstance(by_device, dict):
+        to_remove = [
+            dev_key
+            for dev_key, candidate in by_device.items()
+            if isinstance(candidate, dict) and _matches(candidate)
+        ]
+        for dev_key in to_remove:
+            by_device.pop(dev_key, None)
+            removed = True
     legacy_pairings = state_entry.get("pairings")
     if isinstance(legacy_pairings, dict):
         node_pairings = legacy_pairings.get("node_adapters")
         if isinstance(node_pairings, dict):
             for key in (reference, name):
-                if key in node_pairings:
+                if key in node_pairings and _matches(node_pairings.get(key)):
                     node_pairings.pop(key, None)
                     removed = True
     connector_state = state_entry.get("connector_state")
     if isinstance(connector_state, dict):
         connector_entry = connector_state.get(reference)
-        if isinstance(connector_entry, dict) and "pairing" in connector_entry:
+        if isinstance(connector_entry, dict) and "pairing" in connector_entry and _matches(connector_entry.get("pairing")):
             connector_entry.pop("pairing", None)
             removed = True
     return removed

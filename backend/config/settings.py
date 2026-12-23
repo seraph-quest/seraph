@@ -312,6 +312,7 @@ class Settings(BaseSettings):
     mcp_host_url: str = ""
     mcp_host_token: str = ""
     plugins_config_path: str = ""
+    core_host_label: str = ""
 
     # Vault
     vault_encryption_key: str = ""  # Fernet key; auto-generates key file when empty

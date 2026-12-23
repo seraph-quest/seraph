@@ -30,9 +30,11 @@ from src.extensions.paired_edge import (
     artifact_metadata,
     authenticate_edge_request,
     content_hash,
+    create_device_pairing,
     create_pairing,
     current_pairing,
     decode_content,
+    list_pairings,
     pairing_entry_from_state,
     rotate_pairing,
     server_artifact_id,
@@ -45,10 +47,13 @@ from src.extensions.state import (
     ExtensionStateRevisionConflict,
     load_extension_state_payload,
     node_adapter_pairing_entry,
+    revoke_node_adapter_device_pairing_entry,
     revoke_node_adapter_pairing_entry,
     save_extension_state_payload,
+    set_node_adapter_device_pairing_entry,
     set_node_adapter_pairing_entry,
 )
+from src.nodes.mesh import NodeCapabilityKind, NodeCapabilityState
 
 router = APIRouter()
 
@@ -64,6 +69,20 @@ class NodePairingMutationRequest(BaseModel):
     data_purpose: str = Field(default="screen_capture", min_length=1, max_length=128)
     credential: str | None = Field(default=None, min_length=1, max_length=4096)
     expected_revision: int | None = Field(default=None, ge=0)
+
+
+class NodeCapabilityAnnouncement(BaseModel):
+    """Sanitized capability advertisement sent by a paired edge daemon/app."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_.:-]{1,64}$")
+    kind: NodeCapabilityKind
+    display_name: str = Field(min_length=1, max_length=80)
+    state: NodeCapabilityState = NodeCapabilityState.READY
+    tools: list[
+        Annotated[str, Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.:/-]{1,128}$")]
+    ] = Field(default_factory=list, max_length=32)
 
 
 class EdgeIngressRequest(BaseModel):
@@ -95,6 +114,8 @@ class EdgeIngressRequest(BaseModel):
     degraded_state: str | None = Field(default=None, max_length=160)
     platform: str | None = Field(default=None, max_length=32)
     edge_mcp_servers: list[Annotated[str, Field(max_length=64)]] | None = Field(default=None, max_length=32)
+    advertised_capabilities: list[NodeCapabilityAnnouncement] | None = Field(default=None, max_length=32)
+    desktop_control_enabled: bool | None = None
 
 
 class EdgeHeartbeatRequest(EdgeIngressRequest):
@@ -128,12 +149,17 @@ def _require_pairing_owner(
     state_payload: dict[str, Any],
     adapter: NodeAdapterInventoryEntry,
     owner_principal_id: str,
+    *,
+    device_id: str | None = None,
+    pairing_id: str | None = None,
 ) -> None:
     entry, _ = current_pairing(
         state_payload,
         extension_id=adapter.extension_id,
         reference=adapter.reference,
         name=adapter.name,
+        device_id=device_id,
+        pairing_id=pairing_id,
     )
     stored_owner = str(entry.get("owner_principal_id") or "").strip()
     if not stored_owner or stored_owner != owner_principal_id:
@@ -323,6 +349,7 @@ class DesktopDaemonPairRequest(BaseModel):
 class DesktopDaemonRevokeRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     pairing_id: str | None = Field(default=None, min_length=1, max_length=128)
+    device_id: str | None = Field(default=None, min_length=1, max_length=128)
 
 
 def _require_desktop_pairing_operator(
@@ -390,20 +417,19 @@ async def list_desktop_daemon_pairings(request: Request, response: Response):
         if exc.status_code == 404:
             return {"pairings": []}
         raise
-    entry, state = current_pairing(
+    pairings = []
+    for entry, state in list_pairings(
         state_payload,
         extension_id=adapter.extension_id,
         reference=adapter.reference,
         name=adapter.name,
-    )
-    if (
-        not entry
-        or str(entry.get("owner_principal_id") or "").strip() != owner_principal_id
-        or state.lifecycle is not PairingLifecycleState.PAIRED
     ):
-        return {"pairings": []}
-    return {
-        "pairings": [
+        if (
+            str(entry.get("owner_principal_id") or "").strip() != owner_principal_id
+            or state.lifecycle is not PairingLifecycleState.PAIRED
+        ):
+            continue
+        pairings.append(
             {
                 "extension_id": adapter.extension_id,
                 "reference": adapter.reference,
@@ -413,8 +439,8 @@ async def list_desktop_daemon_pairings(request: Request, response: Response):
                 "paired_at": str(entry.get("paired_at") or ""),
                 "revoked": False,
             }
-        ]
-    }
+        )
+    return {"pairings": pairings}
 
 
 @router.post("/nodes/pairings/desktop-daemon")
@@ -423,26 +449,18 @@ async def pair_desktop_daemon(
     response: Response,
     body: DesktopDaemonPairRequest | None = None,
 ):
-    """Auto-install the local bridge if needed and pair a Mac desktop daemon in one click."""
+    """Auto-install the local bridge if needed and pair a desktop daemon node keyed by device_id."""
     _, owner_principal_id = _require_desktop_pairing_operator(request, response)
     request_body = body or DesktopDaemonPairRequest()
     state_payload = load_extension_state_payload()
     state_payload, adapter = await _ensure_desktop_bridge_adapter(state_payload)
-    existing, _ = current_pairing(
-        state_payload,
-        extension_id=adapter.extension_id,
-        reference=adapter.reference,
-        name=adapter.name,
-    )
-    if existing and str(existing.get("owner_principal_id") or "").strip() != owner_principal_id:
-        raise HTTPException(status_code=404, detail={"code": "node_pairing_not_found"})
 
     label = request_body.label.strip() or "Mac"
     device_id = f"mac-{uuid4().hex[:12]}"
     pairing_id = f"pairing-{uuid4().hex[:16]}"
     expected_revision = int(state_payload.get("revision") or 0)
     try:
-        entry, credential, revision = await create_pairing(
+        entry, credential, revision = await create_device_pairing(
             state_payload,
             extension_id=adapter.extension_id,
             reference=adapter.reference,
@@ -477,7 +495,7 @@ async def revoke_desktop_daemon(
     response: Response,
     body: DesktopDaemonRevokeRequest | None = None,
 ):
-    """Revoke the active Mac desktop daemon pairing for this operator."""
+    """Revoke one active desktop daemon pairing for this operator."""
     _, owner_principal_id = _require_desktop_pairing_operator(request, response)
     state_payload = load_extension_state_payload()
     try:
@@ -490,23 +508,44 @@ async def revoke_desktop_daemon(
         if exc.status_code == 404:
             raise HTTPException(status_code=404, detail={"code": "node_pairing_not_found"}) from exc
         raise
-    _require_pairing_owner(state_payload, adapter, owner_principal_id)
-    entry, state = current_pairing(
-        state_payload,
-        extension_id=adapter.extension_id,
-        reference=adapter.reference,
-        name=adapter.name,
-    )
-    if state.lifecycle is not PairingLifecycleState.PAIRED:
-        raise HTTPException(status_code=404, detail={"code": "node_pairing_not_found"})
-    if body and body.pairing_id and body.pairing_id != state.pairing_id:
+    active_owned = [
+        (entry, state)
+        for entry, state in list_pairings(
+            state_payload,
+            extension_id=adapter.extension_id,
+            reference=adapter.reference,
+            name=adapter.name,
+        )
+        if str(entry.get("owner_principal_id") or "").strip() == owner_principal_id
+        and state.lifecycle is PairingLifecycleState.PAIRED
+    ]
+    if not active_owned:
         raise HTTPException(status_code=404, detail={"code": "node_pairing_not_found"})
 
-    revoke_node_adapter_pairing_entry(
+    req_pairing_id = body.pairing_id if body else None
+    req_device_id = body.device_id if body else None
+    if req_pairing_id or req_device_id:
+        matched = [
+            (entry, state)
+            for entry, state in active_owned
+            if (not req_pairing_id or state.pairing_id == req_pairing_id)
+            and (not req_device_id or state.device_id == req_device_id)
+        ]
+        if not matched:
+            raise HTTPException(status_code=404, detail={"code": "node_pairing_not_found"})
+        entry, state = matched[0]
+    elif len(active_owned) == 1:
+        entry, state = active_owned[0]
+    else:
+        raise HTTPException(status_code=400, detail={"code": "pairing_id_or_device_id_required"})
+
+    revoke_node_adapter_device_pairing_entry(
         state_payload,
         extension_id=adapter.extension_id,
         reference=adapter.reference,
         name=adapter.name,
+        device_id=state.device_id,
+        pairing_id=state.pairing_id,
         reason="desktop_daemon_revoked",
         revoked_at=datetime.now(timezone.utc).isoformat(),
     )
@@ -571,7 +610,7 @@ async def pair_node(request: NodePairingMutationRequest, http_request: Request):
     except ValueError as exc:
         raise HTTPException(status_code=400, detail={"code": str(exc)}) from exc
     updated = _find_adapter(
-        _node_inventory(state_payload),
+        _node_inventory_for_owner(owner_principal_id),
         extension_id=adapter.extension_id,
         reference=adapter.reference,
     )
@@ -598,7 +637,13 @@ async def rotate_node_pairing(request: NodePairingMutationRequest, http_request:
         extension_id=request.extension_id,
         reference=request.reference,
     )
-    _require_pairing_owner(state_payload, adapter, owner_principal_id)
+    _require_pairing_owner(
+        state_payload,
+        adapter,
+        owner_principal_id,
+        device_id=request.device_id,
+        pairing_id=request.pairing_id,
+    )
     expected_revision = (
         request.expected_revision
         if request.expected_revision is not None
@@ -612,6 +657,8 @@ async def rotate_node_pairing(request: NodePairingMutationRequest, http_request:
             name=adapter.name,
             current_credential=request.credential,
             expected_revision=expected_revision,
+            device_id=request.device_id,
+            pairing_id=request.pairing_id,
         )
     except ExtensionStateRevisionConflict as exc:
         raise HTTPException(
@@ -621,7 +668,7 @@ async def rotate_node_pairing(request: NodePairingMutationRequest, http_request:
     except ValueError as exc:
         raise HTTPException(status_code=401 if str(exc) == "current_credential_invalid" else 400, detail={"code": str(exc)}) from exc
     updated = _find_adapter(
-        _node_inventory(state_payload),
+        _node_inventory_for_owner(owner_principal_id),
         extension_id=adapter.extension_id,
         reference=adapter.reference,
     )
@@ -684,12 +731,20 @@ async def expire_node_pairing(request: NodePairingMutationRequest, http_request:
         extension_id=request.extension_id,
         reference=request.reference,
     )
-    _require_pairing_owner(state_payload, adapter, owner_principal_id)
+    _require_pairing_owner(
+        state_payload,
+        adapter,
+        owner_principal_id,
+        device_id=request.device_id,
+        pairing_id=request.pairing_id,
+    )
     entry, state = current_pairing(
         state_payload,
         extension_id=adapter.extension_id,
         reference=adapter.reference,
         name=adapter.name,
+        device_id=request.device_id,
+        pairing_id=request.pairing_id,
     )
     transition = apply_pairing_transition(state, "expire")
     if not transition.accepted:
@@ -701,13 +756,27 @@ async def expire_node_pairing(request: NodePairingMutationRequest, http_request:
         credential_scope=str(entry.get("credential_scope") or "") or None,
         owner_principal_id=str(entry.get("owner_principal_id") or "") or None,
     )
-    set_node_adapter_pairing_entry(
-        state_payload,
-        extension_id=adapter.extension_id,
-        reference=adapter.reference,
-        name=adapter.name,
-        pairing=updated_entry,
-    )
+    if request.device_id or (
+        adapter.extension_id == DEFAULT_NODE_EXTENSION_ID
+        and adapter.reference == DEFAULT_NODE_REFERENCE
+        and state.device_id
+    ):
+        set_node_adapter_device_pairing_entry(
+            state_payload,
+            extension_id=adapter.extension_id,
+            reference=adapter.reference,
+            name=adapter.name,
+            device_id=state.device_id,
+            pairing=updated_entry,
+        )
+    else:
+        set_node_adapter_pairing_entry(
+            state_payload,
+            extension_id=adapter.extension_id,
+            reference=adapter.reference,
+            name=adapter.name,
+            pairing=updated_entry,
+        )
     try:
         revision = save_extension_state_payload(
             state_payload,
@@ -717,8 +786,35 @@ async def expire_node_pairing(request: NodePairingMutationRequest, http_request:
         )
     except ExtensionStateRevisionConflict as exc:
         raise HTTPException(status_code=409, detail={"code": "revision_conflict", "actual_revision": exc.actual}) from exc
-    updated = _find_adapter(_node_inventory(state_payload), extension_id=adapter.extension_id, reference=adapter.reference)
+    updated = _find_adapter(_node_inventory_for_owner(owner_principal_id), extension_id=adapter.extension_id, reference=adapter.reference)
     return {"adapter": _adapter_payload(updated), "revision": revision, "action_authority": False}
+
+
+def _owned_adapter_entries(
+    state_payload: dict[str, Any],
+    adapter: NodeAdapterInventoryEntry,
+    owner_principal_id: str,
+) -> list[dict[str, Any]]:
+    owned = [
+        entry
+        for entry, _state in list_pairings(
+            state_payload,
+            extension_id=adapter.extension_id,
+            reference=adapter.reference,
+            name=adapter.name,
+        )
+        if str(entry.get("owner_principal_id") or "").strip() == owner_principal_id
+    ]
+    if not owned:
+        legacy_entry, _ = current_pairing(
+            state_payload,
+            extension_id=adapter.extension_id,
+            reference=adapter.reference,
+            name=adapter.name,
+        )
+        if legacy_entry and str(legacy_entry.get("owner_principal_id") or "").strip() == owner_principal_id:
+            owned.append(legacy_entry)
+    return owned
 
 
 @router.post("/nodes/pairings/revoke")
@@ -730,15 +826,39 @@ async def revoke_node_pairing(request: NodePairingMutationRequest, http_request:
         extension_id=request.extension_id,
         reference=request.reference,
     )
-    _require_pairing_owner(state_payload, adapter, owner_principal_id)
-    revoke_node_adapter_pairing_entry(
-        state_payload,
-        extension_id=adapter.extension_id,
-        reference=adapter.reference,
-        name=adapter.name,
-        reason=request.reason.strip(),
-        revoked_at=datetime.now(timezone.utc).isoformat(),
-    )
+    if request.device_id or request.pairing_id:
+        _require_pairing_owner(
+            state_payload,
+            adapter,
+            owner_principal_id,
+            device_id=request.device_id,
+            pairing_id=request.pairing_id,
+        )
+        revoke_node_adapter_device_pairing_entry(
+            state_payload,
+            extension_id=adapter.extension_id,
+            reference=adapter.reference,
+            name=adapter.name,
+            device_id=request.device_id,
+            pairing_id=request.pairing_id,
+            reason=request.reason.strip(),
+            revoked_at=datetime.now(timezone.utc).isoformat(),
+        )
+    else:
+        owned = _owned_adapter_entries(state_payload, adapter, owner_principal_id)
+        if not owned:
+            raise HTTPException(status_code=404, detail={"code": "node_pairing_not_found"})
+        if len(owned) > 1:
+            raise HTTPException(status_code=400, detail={"code": "pairing_id_or_device_id_required"})
+        revoke_node_adapter_pairing_entry(
+            state_payload,
+            extension_id=adapter.extension_id,
+            reference=adapter.reference,
+            name=adapter.name,
+            reason=request.reason.strip(),
+            revoked_at=datetime.now(timezone.utc).isoformat(),
+            owner_principal_id=owner_principal_id,
+        )
     try:
         revision = save_extension_state_payload(
             state_payload,
@@ -749,7 +869,7 @@ async def revoke_node_pairing(request: NodePairingMutationRequest, http_request:
     except ExtensionStateRevisionConflict as exc:
         raise HTTPException(status_code=409, detail={"code": "revision_conflict", "actual_revision": exc.actual}) from exc
     updated = _find_adapter(
-        _node_inventory(state_payload),
+        _node_inventory_for_owner(owner_principal_id),
         extension_id=adapter.extension_id,
         reference=adapter.reference,
     )
@@ -765,12 +885,28 @@ async def clear_node_pairing(request: NodePairingMutationRequest, http_request: 
         extension_id=request.extension_id,
         reference=request.reference,
     )
-    _require_pairing_owner(state_payload, adapter, owner_principal_id)
+    if request.device_id or request.pairing_id:
+        _require_pairing_owner(
+            state_payload,
+            adapter,
+            owner_principal_id,
+            device_id=request.device_id,
+            pairing_id=request.pairing_id,
+        )
+    else:
+        owned = _owned_adapter_entries(state_payload, adapter, owner_principal_id)
+        if not owned:
+            raise HTTPException(status_code=404, detail={"code": "node_pairing_not_found"})
+        if len(owned) > 1:
+            raise HTTPException(status_code=400, detail={"code": "pairing_id_or_device_id_required"})
     removed = clear_node_adapter_pairing_entry(
         state_payload,
         extension_id=adapter.extension_id,
         reference=adapter.reference,
         name=adapter.name,
+        owner_principal_id=owner_principal_id,
+        device_id=request.device_id,
+        pairing_id=request.pairing_id,
     )
     revision = save_extension_state_payload(
         state_payload,
@@ -779,7 +915,7 @@ async def clear_node_pairing(request: NodePairingMutationRequest, http_request: 
         else int(state_payload.get("revision") or 0),
     )
     updated = _find_adapter(
-        _node_inventory(state_payload),
+        _node_inventory_for_owner(owner_principal_id),
         extension_id=adapter.extension_id,
         reference=adapter.reference,
     )
@@ -1037,7 +1173,12 @@ async def _edge_ingest(body: EdgeIngressRequest, request: Request, *, heartbeat:
         policy=authenticated.policy,
     )
     now_iso = datetime.now(timezone.utc).isoformat()
-    from src.nodes.mesh import MeshPlatform, normalize_platform, sanitize_edge_mcp_servers
+    from src.nodes.mesh import (
+        MeshPlatform,
+        normalize_platform,
+        sanitize_advertised_capabilities,
+        sanitize_edge_mcp_servers,
+    )
 
     normalized_platform = normalize_platform(body.platform)
     sanitized_edge_servers = sanitize_edge_mcp_servers(body.edge_mcp_servers)
@@ -1060,13 +1201,34 @@ async def _edge_ingest(body: EdgeIngressRequest, request: Request, *, heartbeat:
         updated_entry["platform"] = normalized_platform.value
     if body.edge_mcp_servers is not None:
         updated_entry["advertised_mcp_servers"] = sanitized_edge_servers
-    set_node_adapter_pairing_entry(
-        state_payload,
-        extension_id=adapter.extension_id,
-        reference=adapter.reference,
-        name=adapter.name,
-        pairing=updated_entry,
-    )
+    if body.advertised_capabilities is not None:
+        updated_entry["advertised_capabilities"] = sanitize_advertised_capabilities(
+            [item.model_dump(mode="json") for item in body.advertised_capabilities]
+        )
+    if body.desktop_control_enabled is not None:
+        # Advisory telemetry from the daemon only; NEVER overwrites the
+        # host-authoritative `desktop_control_enabled` opt-in field.
+        updated_entry["daemon_desktop_control_reported"] = bool(body.desktop_control_enabled)
+    if (
+        adapter.extension_id == DEFAULT_NODE_EXTENSION_ID
+        and adapter.reference == DEFAULT_NODE_REFERENCE
+    ):
+        set_node_adapter_device_pairing_entry(
+            state_payload,
+            extension_id=adapter.extension_id,
+            reference=adapter.reference,
+            name=adapter.name,
+            device_id=body.device_id,
+            pairing=updated_entry,
+        )
+    else:
+        set_node_adapter_pairing_entry(
+            state_payload,
+            extension_id=adapter.extension_id,
+            reference=adapter.reference,
+            name=adapter.name,
+            pairing=updated_entry,
+        )
     try:
         save_extension_state_payload(state_payload, expected_revision=authenticated.payload_revision)
     except ExtensionStateRevisionConflict:

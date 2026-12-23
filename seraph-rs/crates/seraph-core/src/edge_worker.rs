@@ -6,14 +6,17 @@
 
 #![cfg(feature = "desktop-edge")]
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use seraph_daemon::client::{DaemonClientError, EdgeBackendClient, NotificationReceiptAction};
 use seraph_protocol::edge::{
-    NativeNotificationItem, PairedEdgeCredentials, validate_notification_deep_link,
+    NativeNotificationItem, PairedEdgeCredentials, build_edge_capability_announcements,
+    validate_notification_deep_link,
 };
+use seraph_protocol::plugins::enabled_edge_mcp_server_names;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
@@ -27,6 +30,9 @@ pub struct EdgeWorkerConfig {
     pub worker_id: String,
     pub creds: PairedEdgeCredentials,
     pub poll_interval: Duration,
+    pub plugins_config_path: Option<PathBuf>,
+    pub heartbeat_interval: Duration,
+    pub mcp_bridge_running: Arc<AtomicBool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -159,7 +165,7 @@ pub fn spawn_edge_worker(
 ) -> EdgeWorkerHandle {
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
     let task = tokio::spawn(async move {
-        let client = match EdgeBackendClient::new(
+        let mut client = match EdgeBackendClient::new(
             &config.origin,
             config.worker_id,
             Some(config.creds),
@@ -173,12 +179,42 @@ pub fn spawn_edge_worker(
         };
 
         running_flag.store(true, Ordering::Release);
-        info!("edge notification worker started");
+        info!("edge notification & heartbeat worker started");
         let base_interval = config.poll_interval.max(Duration::from_secs(5));
+        let heartbeat_interval = config.heartbeat_interval.max(Duration::from_secs(15));
         let max_backoff = Duration::from_secs(300);
         let mut backoff = base_interval;
+        let mut last_heartbeat: Option<Instant> = None;
 
         loop {
+            let heartbeat_due = last_heartbeat
+                .map(|t| t.elapsed() >= heartbeat_interval)
+                .unwrap_or(true);
+            if heartbeat_due {
+                let edge_servers = config
+                    .plugins_config_path
+                    .as_deref()
+                    .map(enabled_edge_mcp_server_names)
+                    .unwrap_or_default();
+                let bridge_running = config.mcp_bridge_running.load(Ordering::Acquire);
+                let announcements =
+                    build_edge_capability_announcements(&edge_servers, bridge_running, false);
+                match client
+                    .post_heartbeat_with_capabilities(&edge_servers, &announcements, Some(false))
+                    .await
+                {
+                    Ok(()) => {}
+                    Err(DaemonClientError::Rejected { status: 401 | 403, .. }) => {
+                        warn!("edge worker heartbeat auth rejected; parking");
+                        break;
+                    }
+                    Err(err) => {
+                        warn!("edge worker heartbeat failed: {err}");
+                    }
+                }
+                last_heartbeat = Some(Instant::now());
+            }
+
             let sleep_dur = match client.poll_next_notification().await {
                 Ok(Some(item)) => {
                     backoff = base_interval;
@@ -381,5 +417,121 @@ mod tests {
         assert!(!called.load(Ordering::SeqCst));
         assert_eq!(*seen.lock().unwrap(), vec!["display-attempted"]);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn edge_worker_posts_heartbeat_with_platform_and_edge_servers() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "seraph-edge-worker-hb-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let plugins_yaml = tmp_dir.join("seraph.plugins.yaml");
+        std::fs::write(
+            &plugins_yaml,
+            r#"
+version: 1
+mcp_servers:
+  apple-notes:
+    enabled: true
+    location: edge
+    transport: stdio
+    command: /usr/bin/true
+  core-only:
+    enabled: true
+    location: core
+    transport: streamable-http
+    url: http://127.0.0.1:8080/mcp
+"#,
+        )
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured_hb: Arc<Mutex<Option<serde_json::Value>>> = Arc::new(Mutex::new(None));
+        let captured_clone = Arc::clone(&captured_hb);
+        let (hb_tx, hb_rx) = oneshot::channel::<()>();
+        let hb_tx = Arc::new(Mutex::new(Some(hb_tx)));
+
+        let server = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let body = if first_line.contains("/api/nodes/edge/heartbeat") {
+                    if let Some((_, json_part)) = req.split_once("\r\n\r\n") {
+                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(json_part.trim())
+                        {
+                            *captured_clone.lock().unwrap() = Some(val);
+                            if let Some(tx) = hb_tx.lock().unwrap().take() {
+                                let _ = tx.send(());
+                            }
+                        }
+                    }
+                    r#"{"accepted":true}"#
+                } else {
+                    r#"{"notification":null}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.flush().await;
+            }
+        });
+
+        let running = Arc::new(AtomicBool::new(false));
+        let bridge_running = Arc::new(AtomicBool::new(false));
+        let handle = spawn_edge_worker(
+            EdgeWorkerConfig {
+                origin: format!("http://{addr}"),
+                worker_id: "seraph-desktop-test".to_string(),
+                creds: dummy_creds(),
+                poll_interval: Duration::from_secs(60),
+                plugins_config_path: Some(plugins_yaml.clone()),
+                heartbeat_interval: Duration::from_secs(60),
+                mcp_bridge_running: Arc::clone(&bridge_running),
+            },
+            Arc::clone(&running),
+            Arc::new(|_, _, _, _| Ok(())),
+        );
+
+        tokio::time::timeout(Duration::from_secs(5), hb_rx)
+            .await
+            .expect("heartbeat should be posted immediately on worker start")
+            .unwrap();
+        handle.stop().await;
+        server.abort();
+
+        let payload = captured_hb
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("heartbeat payload captured");
+        assert_eq!(payload["action_authority"], serde_json::json!(false));
+        assert_eq!(payload["edge_mcp_servers"], serde_json::json!(["apple-notes"]));
+        assert_eq!(payload["desktop_control_enabled"], serde_json::json!(false));
+        assert!(payload["platform"].as_str().is_some());
+        assert_eq!(
+            payload["advertised_capabilities"][0]["id"],
+            serde_json::json!("mcp:apple-notes")
+        );
+        assert_eq!(
+            payload["advertised_capabilities"][0]["kind"],
+            serde_json::json!("mcp_server")
+        );
+        // Bridge is not running, so MCP capability must report offline, not ready.
+        assert_eq!(
+            payload["advertised_capabilities"][0]["state"],
+            serde_json::json!("offline")
+        );
+
+        let _ = std::fs::remove_file(&plugins_yaml);
+        let _ = std::fs::remove_dir(&tmp_dir);
     }
 }

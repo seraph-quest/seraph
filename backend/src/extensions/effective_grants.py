@@ -369,16 +369,26 @@ async def inventory(request):
     # reset requirement, never pairing ids, device names or credentials.
     from src.api.nodes import _node_inventory_for_owner
     from src.extensions.state import load_extension_state_payload
-    from src.extensions.paired_edge import current_pairing
+    from src.extensions.paired_edge import current_pairing, list_pairings
     payload=load_extension_state_payload()
     for adapter in _node_inventory_for_owner(principal):
-        entry,_=current_pairing(payload,extension_id=adapter.extension_id,reference=adapter.reference,name=adapter.name)
-        own=entry.get('owner_principal_id')==principal
-        if entry:
-            rows.append(_entry('node',adapter.reference,boundary='observation',purpose='paired_observation',source='paired_device',destination='local_observation',
+        entries=[entry for entry,_ in list_pairings(payload,extension_id=adapter.extension_id,reference=adapter.reference,name=adapter.name)]
+        if not entries:
+            legacy_entry,_=current_pairing(payload,extension_id=adapter.extension_id,reference=adapter.reference,name=adapter.name)
+            if legacy_entry:
+                entries=[legacy_entry]
+        multi=len(entries)>1
+        for entry in entries:
+            own=entry.get('owner_principal_id')==principal
+            dev_id=str(entry.get('device_id') or '').strip()
+            record_id=f'{adapter.reference}#{dev_id}' if (multi and own and dev_id) else adapter.reference
+            limits={'extension_id':adapter.extension_id,'reference':adapter.reference}
+            if multi and own and dev_id:
+                limits['device_id']=dev_id
+            rows.append(_entry('node',record_id,boundary='observation',purpose='paired_observation',source='paired_device',destination='local_observation',
                 state=str(entry.get('lifecycle') or entry.get('pairing_state') or 'unverified') if own else 're_pair_required',
                 revision=int(payload.get('revision') or 0),controls=['revoke'] if own else ['host_local_reset'],
-                limits={'extension_id':adapter.extension_id,'reference':adapter.reference}))
+                limits=limits))
     # #1553 (carry-over from the #1549 review): the MCP-backed connector card keeps
     # its allow list in the MCP server entry, not in grant rows (design §5 deviation
     # the lead accepted). Each card-managed server is shown with its allow list and

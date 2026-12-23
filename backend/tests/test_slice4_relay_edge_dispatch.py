@@ -132,20 +132,14 @@ async def _pair_desktop_node(
 async def _wait_until_polled(
     client: httpx.AsyncClient,
     edge_headers: dict[str, str],
-    *,
-    max_yields: int = 200,
 ) -> dict:
-    for _ in range(max_yields):
-        resp = await client.get(
-            "/api/nodes/edge/desktop-rpc/poll",
-            params={"wait_seconds": 0},
-            headers=edge_headers,
-        )
-        if resp.status_code == 200:
-            return resp.json()
-        assert resp.status_code == 204, f"unexpected poll status {resp.status_code}: {resp.text}"
-        await asyncio.sleep(0)
-    raise AssertionError("RPC request never appeared on poll endpoint")
+    resp = await client.get(
+        "/api/nodes/edge/desktop-rpc/poll",
+        params={"wait_seconds": 5},
+        headers=edge_headers,
+    )
+    assert resp.status_code == 200, f"unexpected poll status {resp.status_code}: {resp.text}"
+    return resp.json()
 
 
 def test_plugins_config_target_node_id_validation_and_redaction() -> None:
@@ -233,12 +227,7 @@ async def test_write_ahead_in_doubt_ledger_survives_core_restart(
             )
 
     call_task = asyncio.create_task(_start_call())
-    polled = None
-    for _ in range(50):
-        polled = await desktop_rpc_relay.poll(owner_principal_id="op:alice", node_id="mac-1", wait_seconds=0)
-        if polled is not None:
-            break
-        await asyncio.sleep(0)
+    polled = await desktop_rpc_relay.poll(owner_principal_id="op:alice", node_id="mac-1", wait_seconds=5)
     assert polled is not None
     req_id = polled["request_id"]
 
@@ -557,22 +546,18 @@ async def test_governed_node_invoke_approval_flow_and_fail_closed_checks(
 
     # Exact matching arguments consume the approval once and dispatch over relay.
     async def _daemon_responder() -> None:
-        for _ in range(100):
-            polled = await desktop_rpc_relay.poll(
-                owner_principal_id=alice.principal.principal_id,
-                node_id="mac-alice-gov",
-                wait_seconds=0,
-            )
-            if polled is not None:
-                desktop_rpc_relay.submit_result(
-                    owner_principal_id=alice.principal.principal_id,
-                    node_id="mac-alice-gov",
-                    request_id=polled["request_id"],
-                    response={"status": "ok", "result": {"ok": True, "count": 2}},
-                )
-                return
-            await asyncio.sleep(0)
-        raise AssertionError("relay never received node_invoke call")
+        polled = await desktop_rpc_relay.poll(
+            owner_principal_id=alice.principal.principal_id,
+            node_id="mac-alice-gov",
+            wait_seconds=5,
+        )
+        assert polled is not None, "relay never received node_invoke call"
+        desktop_rpc_relay.submit_result(
+            owner_principal_id=alice.principal.principal_id,
+            node_id="mac-alice-gov",
+            request_id=polled["request_id"],
+            response={"status": "ok", "result": {"ok": True, "count": 2}},
+        )
 
     responder_task = asyncio.create_task(_daemon_responder())
     executed = json.loads(
@@ -748,22 +733,18 @@ async def test_node_invoke_full_mode_cannot_bypass_exact_digest_approval_via_htt
 
     # Matching conversation_session_id consumes the approval and dispatches via relay.
     async def _responder() -> None:
-        for _ in range(100):
-            polled = await desktop_rpc_relay.poll(
-                owner_principal_id=alice.principal.principal_id,
-                node_id="mac-full-1",
-                wait_seconds=0,
-            )
-            if polled is not None:
-                desktop_rpc_relay.submit_result(
-                    owner_principal_id=alice.principal.principal_id,
-                    node_id="mac-full-1",
-                    request_id=polled["request_id"],
-                    response={"status": "ok", "result": {"ok": True}},
-                )
-                return
-            await asyncio.sleep(0)
-        raise AssertionError("relay never received call")
+        polled = await desktop_rpc_relay.poll(
+            owner_principal_id=alice.principal.principal_id,
+            node_id="mac-full-1",
+            wait_seconds=5,
+        )
+        assert polled is not None, "relay never received call"
+        desktop_rpc_relay.submit_result(
+            owner_principal_id=alice.principal.principal_id,
+            node_id="mac-full-1",
+            request_id=polled["request_id"],
+            response={"status": "ok", "result": {"ok": True}},
+        )
 
     responder = asyncio.create_task(_responder())
     executed = json.loads(
